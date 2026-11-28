@@ -176,10 +176,10 @@ export function resolveDeepLinkTarget(
       s.worktrees?.some((w) => normalizePath(w.path) === normWorktree),
     );
   }
-  if (!session && branch) {
+  if (!session && !normWorktree && branch) {
     session = sessions.find((s) => s.branch === branch);
   }
-  if (!session && branch) {
+  if (!session && !normWorktree && branch) {
     session = sessions.find((s) => s.worktrees?.some((w) => w.branch === branch));
   }
   if (!session) return null;
@@ -189,7 +189,7 @@ export function resolveDeepLinkTarget(
     if (normWorktree) {
       worktree = session.worktrees.find((w) => normalizePath(w.path) === normWorktree) ?? null;
     }
-    if (!worktree && branch) {
+    if (!worktree && !normWorktree && branch) {
       worktree = session.worktrees.find((w) => w.branch === branch) ?? null;
     }
   }
@@ -619,9 +619,12 @@ export function createDiffSessionController(
           }
         }
         if (state.activeSession?.sessionId === ev.session.sessionId) {
-          const nextActive = { ...state.activeSession, ...ev.session };
+          const nextActive: PiSession = { ...state.activeSession, ...ev.session };
           writeStoredSession(storage, nextActive);
-          commitState({ sessions: nextSessions, activeSession: nextActive });
+          const nextActiveWorktree = state.activeWorktree
+            ? (nextActive.worktrees?.find((w: Worktree) => normalizePath(w.path) === normalizePath(state.activeWorktree!.path)) ?? state.activeWorktree)
+            : null;
+          commitState({ sessions: nextSessions, activeSession: nextActive, activeWorktree: nextActiveWorktree });
           return;
         }
         commitState({ sessions: nextSessions });

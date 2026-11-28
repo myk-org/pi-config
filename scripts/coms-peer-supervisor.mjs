@@ -33,6 +33,7 @@ import {
   prepareSandboxAgentDir,
   prepareSandboxWorkspace,
   resolveHostGitIdentity,
+  resolveHostPidiffPort,
   resolvePackageRoot,
   resolveSandboxBaseDir,
 } from "./podman-peer-image.mjs";
@@ -267,6 +268,7 @@ function startPodmanPeer() {
   fs.mkdirSync(path.join(comsBase, "sockets"), { recursive: true, mode: 0o700 });
 
   let workspacePath;
+  let workspaceSourceCwd = cwd;
   try {
     const ws = prepareSandboxWorkspace({
       sandboxDir,
@@ -277,6 +279,9 @@ function startPodmanPeer() {
       logger: log,
     });
     workspacePath = ws.workspaceDir;
+    if (typeof ws.sourceCwd === "string" && ws.sourceCwd.trim()) {
+      workspaceSourceCwd = ws.sourceCwd;
+    }
   } catch (err) {
     const msg = err?.message ?? String(err);
     log.error("sandbox_workspace_prepare_failed", { containerName, cwd, error: msg });
@@ -319,6 +324,8 @@ function startPodmanPeer() {
     } catch { /* gh not authenticated or unavailable */ }
   }
 
+  const pidiffPort = resolveHostPidiffPort(workspaceSourceCwd, { logger: log }) ?? undefined;
+
   const runArgs = buildPodmanRunArgs({
     containerName,
     imageTag,
@@ -346,6 +353,7 @@ function startPodmanPeer() {
     session,
     parentSessionId: parentSessionId || undefined,
     pidashPort: process.env.PI_PIDASH_PORT ? Number.parseInt(process.env.PI_PIDASH_PORT, 10) || undefined : undefined,
+    pidiffPort,
     env: containerEnv,
   });
 
@@ -399,6 +407,7 @@ function startPodmanPeer() {
     hostPid,
     imageTag,
     workspacePath,
+    pidiffPort: pidiffPort ?? null,
   });
 
   let stopping = false;

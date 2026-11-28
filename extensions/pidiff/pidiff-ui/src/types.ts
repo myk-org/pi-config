@@ -28,6 +28,9 @@ export interface Worktree {
   branch: string;
   head: string;
   isMain: boolean;
+  sandbox?: "podman";
+  containerName?: string;
+  peerName?: string;
 }
 
 export interface PiSession {
@@ -36,6 +39,9 @@ export interface PiSession {
   branch: string;
   repo: string;
   worktrees: Worktree[];
+  sandbox?: "podman";
+  containerName?: string;
+  peerName?: string;
 }
 
 export interface ReviewCommentReply {

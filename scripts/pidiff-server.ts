@@ -15,11 +15,15 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import { createDaemonServer, resolveUiDir } from "./daemon-shared.ts";
 import {
+  SAFE_GIT_FLAGS,
   batchReadGitObjects,
   createRepoCheckoutMatcher,
+  inspectVerifiedPodmanSandbox,
   parseDiffEntries,
   parseWorktreeList,
+  resolveDefaultBaseBranch,
   type FileContentsData,
+  type VerifiedPodmanSandbox,
   type WorktreeInfo,
 } from "./pidiff-git-diff.ts";
 import { isGitIgnoredRelPath, parseGitIgnoredWatchFilter, type GitIgnoredWatchFilter } from "./pidiff-git-ignore.ts";
@@ -79,14 +83,15 @@ resolveGitBin();
 const repoCheckoutMatcher = createRepoCheckoutMatcher(PROJECT_CWD, () => GIT_BIN);
 
 function gitExec(args: string[], cwd: string): string {
+  const fullArgs = [...SAFE_GIT_FLAGS, ...args];
   try {
-    return execFileSync(GIT_BIN, args, { ...GIT_OPTS, cwd }).trim();
+    return execFileSync(GIT_BIN, fullArgs, { ...GIT_OPTS, cwd }).trim();
   } catch (e: any) {
     if (e.code === "ENOENT") {
-      log(`gitExec ENOENT: binary=${GIT_BIN} args=${args.join(" ")} cwd=${cwd} — re-resolving git binary`);
+      slog.warn("gitExec ENOENT — re-resolving git binary", { binary: GIT_BIN, args: args.join(" "), cwd });
       resolveGitBin();
       if (gitBinResolved) {
-        return execFileSync(GIT_BIN, args, { ...GIT_OPTS, cwd }).trim();
+        return execFileSync(GIT_BIN, fullArgs, { ...GIT_OPTS, cwd }).trim();
       }
     }
     throw e;
@@ -94,18 +99,9 @@ function gitExec(args: string[], cwd: string): string {
 }
 
 function getDefaultRemoteBranch(cwd: string): string {
-  try {
-    const ref = gitExec(["symbolic-ref", "refs/remotes/origin/HEAD"], cwd);
-    const branch = ref.replace("refs/remotes/", "");
-    log(`getDefaultRemoteBranch(${cwd}): ${branch}`);
-    return branch;
-  } catch {
-    for (const name of ["origin/main", "origin/master", "origin/develop"]) {
-      try { gitExec(["rev-parse", "--verify", name], cwd); log(`getDefaultRemoteBranch(${cwd}): ${name} (fallback)`); return name; } catch {}
-    }
-    log(`getDefaultRemoteBranch(${cwd}): (none found)`);
-    return "";
-  }
+  const branch = resolveDefaultBaseBranch(gitExec, cwd);
+  slog.debug("getDefaultRemoteBranch", { cwd, branch: branch || "(none)" });
+  return branch;
 }
 
 function getBranch(cwd: string): string {
@@ -114,17 +110,17 @@ function getBranch(cwd: string): string {
 
 function getWorktrees(cwd: string): WorktreeInfo[] {
   try {
-    const raw = execFileSync(GIT_BIN, ["worktree", "list", "--porcelain"], {
+    const raw = execFileSync(GIT_BIN, [...SAFE_GIT_FLAGS, "worktree", "list", "--porcelain"], {
       cwd, encoding: "utf-8", timeout: 5000,
       stdio: ["ignore", "pipe", "ignore"], maxBuffer: 1024 * 1024,
     });
     return parseWorktreeList(raw);
-  } catch (e: any) { log(`getWorktrees error: ${e.message}`); return []; }
+  } catch (e: any) { slog.warn("getWorktrees error", { cwd, err: e?.message }); return []; }
 }
 
 async function getWorktreesAsync(cwd: string): Promise<WorktreeInfo[]> {
   try {
-    const { stdout } = await execFileAsync(GIT_BIN, ["worktree", "list", "--porcelain"], {
+    const { stdout } = await execFileAsync(GIT_BIN, [...SAFE_GIT_FLAGS, "worktree", "list", "--porcelain"], {
       cwd, encoding: "utf-8", timeout: 5000, maxBuffer: 1024 * 1024,
     });
     return parseWorktreeList(stdout);
@@ -179,7 +175,7 @@ function readGitObjects(cwd: string, specs: string[]): Map<string, string> {
 
 function getChangedFiles(cwd: string, baseRef: string, headRef: string = "HEAD"): FileContentsData[] {
   try {
-    const raw = gitExec(["diff", "--name-status", baseRef, headRef], cwd);
+    const raw = gitExec(["diff", "--no-ext-diff", "--name-status", baseRef, headRef], cwd);
     if (!raw) return [];
     const entries = parseDiffEntries(raw);
     const specs: string[] = [];
@@ -199,7 +195,7 @@ function getChangedFiles(cwd: string, baseRef: string, headRef: string = "HEAD")
 
 function getStagedFiles(cwd: string): FileContentsData[] {
   try {
-    const stagedRaw = gitExec(["diff", "--name-status", "--staged"], cwd);
+    const stagedRaw = gitExec(["diff", "--no-ext-diff", "--name-status", "--staged"], cwd);
     if (!stagedRaw) return [];
     const entries = parseDiffEntries(stagedRaw);
     const specs: string[] = [];
@@ -220,7 +216,7 @@ function getStagedFiles(cwd: string): FileContentsData[] {
 function getUnstagedFiles(cwd: string): FileContentsData[] {
   const unstaged: FileContentsData[] = [];
   try {
-    const unstagedRaw = gitExec(["diff", "--name-status"], cwd);
+    const unstagedRaw = gitExec(["diff", "--no-ext-diff", "--name-status"], cwd);
     if (unstagedRaw) {
       const entries = parseDiffEntries(unstagedRaw);
       const specs: string[] = [];
@@ -312,13 +308,83 @@ interface SessionInfo {
   sessionId: string;
   cwd: string;
   branch: string;
-  repo: string; // basename of cwd
+  repo: string; // basename of repo (host repo name for Podman sandboxes)
   worktrees: WorktreeInfo[];
+  sandbox?: "podman";
+  containerName?: string;
+  peerName?: string;
 }
 
 interface PiClient {
   ws: any;
   session: SessionInfo;
+  ownWorktrees: WorktreeInfo[];
+}
+
+function tagOwnWorktrees(
+  cwd: string,
+  branch: string,
+  rawWorktrees: WorktreeInfo[],
+  sandbox: VerifiedPodmanSandbox | null,
+): WorktreeInfo[] {
+  if (!sandbox) return rawWorktrees;
+  const peerName = sandbox.cname || sandbox.containerName;
+  const resolvedCwd = path.resolve(cwd);
+  if (rawWorktrees.length === 0) {
+    return [{
+      path: cwd,
+      branch: branch || getBranch(cwd) || "(unknown)",
+      head: "",
+      isMain: true,
+      sandbox: "podman",
+      containerName: sandbox.containerName,
+      peerName,
+    }];
+  }
+  return rawWorktrees.map((wt, idx) => {
+    const isSelf = path.resolve(wt.path) === resolvedCwd || idx === 0;
+    return {
+      ...wt,
+      isMain: isSelf,
+      sandbox: "podman" as const,
+      containerName: sandbox.containerName,
+      peerName,
+    };
+  });
+}
+
+function worktreesFingerprint(worktrees: readonly WorktreeInfo[]): string {
+  return worktrees
+    .map((w) => `${w.path}:${w.branch}:${w.isMain ? "1" : "0"}:${w.sandbox ?? ""}:${w.containerName ?? ""}:${w.peerName ?? ""}`)
+    .sort()
+    .join("|");
+}
+
+function buildMergedWorktrees(targetClient: PiClient): WorktreeInfo[] {
+  const merged: WorktreeInfo[] = targetClient.ownWorktrees.map((wt) => ({ ...wt }));
+  const seen = new Set(merged.map((wt) => path.resolve(wt.path)));
+  for (const other of piClients.values() as Iterable<PiClient>) {
+    if (other === targetClient) continue;
+    for (const wt of other.ownWorktrees || []) {
+      const norm = path.resolve(wt.path);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      merged.push({ ...wt, isMain: false });
+    }
+  }
+  return merged;
+}
+
+function syncMergedWorktreesAcrossSessions(skipBroadcastSessionId?: string): void {
+  for (const client of piClients.values() as Iterable<PiClient>) {
+    const merged = buildMergedWorktrees(client);
+    if (worktreesFingerprint(client.session.worktrees) !== worktreesFingerprint(merged)) {
+      client.session.worktrees = merged;
+      if (client.session.sessionId !== skipBroadcastSessionId) {
+        broadcastToBrowsers({ type: "session_updated", session: client.session });
+      }
+    }
+  }
 }
 
 // Keep pidiff-server strictly bound to host loopback (127.0.0.1) — never expose a plaintext
@@ -335,14 +401,34 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
     if (parsed.type === "register") {
       const sessionId = parsed.sessionId || `${parsed.pid}:${parsed.cwd}`;
       const cwd = parsed.cwd || "";
-      if (!cwd) { log(`register rejected: empty cwd from ${sessionId}`); return; }
-      const completeRegister = (worktrees: WorktreeInfo[]) => {
+      if (!cwd) { slog.warn("register rejected: empty cwd", { sessionId }); return; }
+      const completeRegister = (rawWorktrees: WorktreeInfo[], sandbox: VerifiedPodmanSandbox | null) => {
         if (ws.readyState !== 1) return;
-        const session: SessionInfo = { sessionId, cwd, branch: parsed.branch || "", repo: cwd.split("/").pop() || "", worktrees };
-        const piClient = { ws, session };
+        const ownWorktrees = tagOwnWorktrees(cwd, parsed.branch || "", rawWorktrees, sandbox);
+        const repo = sandbox
+          ? (path.basename(PROJECT_CWD || sandbox.sourceCwd) || "workspace")
+          : (path.basename(cwd) || "");
+        const peerName = sandbox ? (sandbox.cname || sandbox.containerName) : undefined;
+        const session: SessionInfo = {
+          sessionId,
+          cwd,
+          branch: parsed.branch || ownWorktrees[0]?.branch || "",
+          repo,
+          worktrees: ownWorktrees,
+          ...(sandbox ? { sandbox: "podman" as const, containerName: sandbox.containerName, peerName } : {}),
+        };
+        const piClient: PiClient = { ws, session, ownWorktrees };
         setPiClient(piClient);
         piClients.set(sessionId, piClient);
-        log(`session registered: ${sessionId} (${session.repo})`);
+        session.worktrees = buildMergedWorktrees(piClient);
+        slog.info("session registered", {
+          sessionId,
+          repo: session.repo,
+          sandbox: session.sandbox ?? "native",
+          containerName: session.containerName ?? null,
+          peerName: session.peerName ?? null,
+        });
+        syncMergedWorktreesAcrossSessions(sessionId);
         broadcastToBrowsers({ type: "session_added", session });
         // Auto-watch for browsers without a session (per-project mode); build payloads once lazily
         let diffJson: string | null = null;
@@ -360,23 +446,25 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
             try { browser.send(commitsJson!); } catch { browserClients.delete(browser); }
           }
         }
-        for (const wt of session.worktrees) startWatching(sessionId, wt.path);
-        if (session.worktrees.length === 0) startWatching(sessionId, session.cwd);
+        for (const wt of piClient.ownWorktrees) startWatching(sessionId, wt.path);
+        if (piClient.ownWorktrees.length === 0) startWatching(sessionId, session.cwd);
       };
 
-      // In per-project mode, allow the project checkout and linked worktrees of the same repo
+      // In per-project mode, allow the project checkout, linked worktrees, and host-verified Podman sandboxes
       if (!PROJECT_CWD || repoCheckoutMatcher.isExactMatch(cwd)) {
-        completeRegister(getWorktrees(cwd));
+        const sandbox = inspectVerifiedPodmanSandbox(cwd);
+        completeRegister(getWorktrees(cwd), sandbox);
         return;
       }
       void repoCheckoutMatcher.matchesAsync(cwd).then(async (allowed) => {
         if (!allowed) {
-          log(`register rejected: cwd ${cwd} does not match PROJECT_CWD ${PROJECT_CWD}`);
+          slog.warn("register rejected: cwd does not match PROJECT_CWD", { cwd, projectCwd: PROJECT_CWD });
           return;
         }
         if (ws.readyState !== 1) return;
+        const sandbox = inspectVerifiedPodmanSandbox(cwd);
         const worktrees = await getWorktreesAsync(cwd);
-        completeRegister(worktrees);
+        completeRegister(worktrees, sandbox);
       }).catch((err: unknown) => {
         slog.error("register checkout validation failed", { sessionId, cwd, err });
       });
@@ -384,12 +472,20 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
     }
 
     if (parsed.type === "update_info" && getPiClient()) {
-      const piClient = getPiClient();
+      const piClient = getPiClient() as PiClient;
       const branchChanged = parsed.branch !== undefined && parsed.branch !== piClient.session.branch;
-      if (parsed.branch !== undefined) piClient.session.branch = parsed.branch;
+      if (parsed.branch !== undefined) {
+        piClient.session.branch = parsed.branch;
+        const resolvedCwd = path.resolve(piClient.session.cwd);
+        piClient.ownWorktrees = piClient.ownWorktrees.map((wt) =>
+          path.resolve(wt.path) === resolvedCwd ? { ...wt, branch: parsed.branch } : wt,
+        );
+        piClient.session.worktrees = buildMergedWorktrees(piClient);
+      }
       broadcastToBrowsers({ type: "session_updated", session: piClient.session });
       if (branchChanged) {
-        log(`branch changed for ${piClient.session.sessionId}: ${parsed.branch}`);
+        syncMergedWorktreesAcrossSessions(piClient.session.sessionId);
+        slog.info("branch changed", { sessionId: piClient.session.sessionId, branch: parsed.branch });
         notifyWatchingBrowsers(piClient.session.sessionId, [piClient.session.cwd]);
       }
       return;
@@ -399,13 +495,14 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
   onPiClose: (piClient) => {
     stopAllWatchers(piClient.session.sessionId);
     piClients.delete(piClient.session.sessionId);
-    log(`session disconnected: ${piClient.session.sessionId}`);
+    slog.info("session disconnected", { sessionId: piClient.session.sessionId });
     broadcastToBrowsers({ type: "session_removed", sessionId: piClient.session.sessionId });
     // Last session gone — server exits
     if (piClients.size === 0) {
-      log("last session disconnected — shutting down");
+      slog.info("last session disconnected — shutting down");
       process.exit(0);
     }
+    syncMergedWorktreesAcrossSessions();
   },
 
   onBrowserWatch: (ws, watchId, client) => {
@@ -504,8 +601,17 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
 // ── File watcher (chokidar) ─ real-time change detection ───────────────
 
 function notifyWatchingBrowsers(sessionId: string, changedWorktrees: string[]): void {
+  const changedSet = new Set(changedWorktrees.map((p) => path.resolve(p)));
   sendToMatchingBrowsers(
-    (_browser, watchInfo) => watchInfo?.sessionId === sessionId,
+    (_browser, watchInfo) => {
+      if (!watchInfo?.sessionId) return false;
+      if (watchInfo.sessionId === sessionId) return true;
+      if (typeof watchInfo.worktreePath === "string" && changedSet.has(path.resolve(watchInfo.worktreePath))) {
+        return true;
+      }
+      const watchedClient = piClients.get(watchInfo.sessionId) as PiClient | undefined;
+      return Boolean(watchedClient?.session.worktrees.some((wt) => changedSet.has(path.resolve(wt.path))));
+    },
     { type: "status_changed", sessionId, changedWorktrees },
   );
 }
@@ -520,7 +626,7 @@ const MAX_CHOKIDAR_RETRIES = 10;
 /** Gitignored paths for chokidar: whole top-level dirs plus nested prefixes. */
 function getGitIgnoredDirs(worktreePath: string): GitIgnoredWatchFilter {
   try {
-    const raw = execFileSync(GIT_BIN, ["ls-files", "-oi", "--directory", "--exclude-standard"], {
+    const raw = execFileSync(GIT_BIN, [...SAFE_GIT_FLAGS, "ls-files", "-oi", "--directory", "--exclude-standard"], {
       cwd: worktreePath, encoding: "utf-8", timeout: 5000,
       stdio: ["ignore", "pipe", "ignore"], maxBuffer: 5 * 1024 * 1024,
     }).trim();
@@ -663,27 +769,29 @@ async function refreshWorktreesForAllSessions(): Promise<void> {
   if (worktreeRefreshInFlight || piClients.size === 0) return;
   worktreeRefreshInFlight = true;
   try {
-    for (const [sessionId, client] of [...piClients.entries()]) {
+    for (const [sessionId, client] of [...(piClients.entries() as Iterable<[string, PiClient]>)]) {
       try {
-        const freshWorktrees = await getWorktreesAsync(client.session.cwd);
+        const freshRaw = await getWorktreesAsync(client.session.cwd);
         if (piClients.get(sessionId) !== client) continue;
-        const oldFingerprint = client.session.worktrees.map((w: WorktreeInfo) => `${w.path}:${w.branch}`).sort().join("|");
-        const newFingerprint = freshWorktrees.map(w => `${w.path}:${w.branch}`).sort().join("|");
-        if (oldFingerprint !== newFingerprint) {
-          // Start/stop watchers for new/removed worktrees
-          const oldPaths = new Set(client.session.worktrees.map((w: WorktreeInfo) => w.path));
-          const newPaths = new Set(freshWorktrees.map(w => w.path));
-          for (const wt of freshWorktrees) {
+        const sandbox = client.session.sandbox === "podman"
+          ? inspectVerifiedPodmanSandbox(client.session.cwd)
+          : null;
+        const freshOwn = tagOwnWorktrees(client.session.cwd, client.session.branch, freshRaw, sandbox);
+        if (worktreesFingerprint(client.ownWorktrees) !== worktreesFingerprint(freshOwn)) {
+          // Start/stop watchers for new/removed own worktrees
+          const oldPaths = new Set(client.ownWorktrees.map((w: WorktreeInfo) => w.path));
+          const newPaths = new Set(freshOwn.map((w) => w.path));
+          for (const wt of freshOwn) {
             if (!oldPaths.has(wt.path)) startWatching(sessionId, wt.path);
           }
-          for (const wt of client.session.worktrees) {
+          for (const wt of client.ownWorktrees) {
             if (!newPaths.has(wt.path)) stopWatching(sessionId, wt.path);
           }
-          client.session.worktrees = freshWorktrees;
-          broadcastToBrowsers({ type: "session_updated", session: client.session });
+          client.ownWorktrees = freshOwn;
         }
       } catch (e: any) { slog.warn("worktreeRefresh error", { sessionId, err: e?.message }); }
     }
+    syncMergedWorktreesAcrossSessions();
   } finally {
     worktreeRefreshInFlight = false;
   }

@@ -101,9 +101,14 @@ export function resolveDefaultBuildPaths(homeDir = os.homedir()) {
   };
 }
 
-/** Per-container sandboxes live under `~/.pi/sandboxes/<container>` — outside `~/.pi/coms/`. */
-export function resolveSandboxBaseDir(homeDir = os.homedir()) {
-  return path.join(homeDir, ".pi", "sandboxes");
+/** Per-container sandboxes live under `~/.pi/sandboxes/<container>` (or `PI_COMS_SANDBOX_DIR`) — outside `~/.pi/coms/`. */
+export function resolveSandboxBaseDir(homeDir, env = process.env) {
+  if (homeDir !== undefined) {
+    return path.join(homeDir, ".pi", "sandboxes");
+  }
+  const configured = (env?.PI_COMS_SANDBOX_DIR || "").trim();
+  if (configured) return path.resolve(configured);
+  return path.join(os.homedir(), ".pi", "sandboxes");
 }
 
 export function resolvePackageRoot(moduleUrl = import.meta.url) {
@@ -677,6 +682,53 @@ export function resolveProjectPiSourceRoots(sourceCwd, execFn = execFileSync) {
     unique.push(normalized);
   }
   return unique;
+}
+
+const MAX_LOCK_INT_FILE_BYTES = 64;
+
+function readRegularSmallIntFile(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > MAX_LOCK_INT_FILE_BYTES) {
+      return null;
+    }
+    const raw = fs.readFileSync(filePath, "utf8").trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const val = Number.parseInt(raw, 10);
+    return Number.isSafeInteger(val) && val > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Discover the host repository's running `pidiff` daemon port from `<repoRoot>/.pi/run/pidiff.{port,pid}`
+ * (falling back read-only to legacy `.pi/tmp`). Resolves the main repo root when `sourceCwd` is a linked
+ * worktree, verifies the recorded PID is alive, and returns `null` when `pidiff` is not running (never auto-spawns).
+ */
+export function resolveHostPidiffPort(sourceCwd, opts = {}) {
+  if (typeof sourceCwd !== "string" || !sourceCwd.trim()) return null;
+  const execFn = opts.execFileSync ?? execFileSync;
+  const pidAliveFn = opts.pidAliveFn ?? isPidAlive;
+  const log = opts.logger;
+  const roots = resolveProjectPiSourceRoots(sourceCwd, execFn);
+
+  for (const root of roots) {
+    for (const sub of [".pi/run", ".pi/tmp"]) {
+      const dir = path.join(root, sub);
+      const port = readRegularSmallIntFile(path.join(dir, "pidiff.port"));
+      if (port === null || port > 65535) continue;
+      const pid = readRegularSmallIntFile(path.join(dir, "pidiff.pid"));
+      if (pid === null || !pidAliveFn(pid)) {
+        log?.debug?.("podman_pidiff_lock_not_alive", { dir, port, pid });
+        continue;
+      }
+      log?.debug?.("podman_pidiff_port_resolved", { sourceCwd, dir, port, pid });
+      return port;
+    }
+  }
+  log?.debug?.("podman_pidiff_port_not_found", { sourceCwd, roots });
+  return null;
 }
 
 function ensureWorkspacePiExcluded(workspaceDir) {
@@ -1703,7 +1755,11 @@ export function prepareSandboxWorkspace(opts) {
       });
     }
     log.info("sandbox_workspace_revived", { workspaceDir, project, cname });
-    return { workspaceDir, cloned: false, revived: true };
+    const revivedSourceCwd =
+      typeof existingMarker?.sourceCwd === "string" && existingMarker.sourceCwd.trim()
+        ? existingMarker.sourceCwd
+        : resolvedSource;
+    return { workspaceDir, cloned: false, revived: true, sourceCwd: revivedSourceCwd };
   }
 
   let isGit = false;
@@ -1762,7 +1818,7 @@ export function prepareSandboxWorkspace(opts) {
       stagedProjectPiFiles: synced.stagedFiles,
     });
     log.info("sandbox_workspace_reused", { sourceCwd: resolvedSource, workspaceDir, headSha: sourceHead });
-    return { workspaceDir, cloned: false, revived: false, backupPath: null };
+    return { workspaceDir, cloned: false, revived: false, backupPath: null, sourceCwd: resolvedSource };
   }
 
   fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
@@ -1935,7 +1991,7 @@ export function prepareSandboxWorkspace(opts) {
       httpsOrigin: Boolean(httpsOrigin),
       ...(backupPath ? { backupPath } : {}),
     });
-    return { workspaceDir, cloned: true, revived: false, backupPath };
+    return { workspaceDir, cloned: true, revived: false, backupPath, sourceCwd: resolvedSource };
   } catch (err) {
     try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
     throw err;
@@ -2034,6 +2090,9 @@ export function buildPodmanRunArgs(opts) {
   ];
   if (opts.pidashPort) {
     envFlags.push("-e", `PI_PIDASH_PORT=${opts.pidashPort}`);
+  }
+  if (Number.isInteger(opts.pidiffPort) && opts.pidiffPort > 0 && opts.pidiffPort <= 65535) {
+    envFlags.push("-e", `PI_PIDIFF_PORT=${opts.pidiffPort}`);
   }
   if (opts.purpose) {
     envFlags.push("-e", `PI_PEER_PURPOSE=${opts.purpose}`);

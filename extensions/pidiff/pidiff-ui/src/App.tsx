@@ -11,7 +11,7 @@ import { useDiffSessionController, type RefreshButtonState } from "./lib/diff-se
 import { Button } from "@ui/button";
 import { Separator } from "@ui/separator";
 import { Switch } from "./components/ui/switch";
-import type { FileDiffData, GitCommit, OpenCommentForm, ReviewComment } from "./types";
+import type { FileDiffData, GitCommit, OpenCommentForm, PiSession, ReviewComment, Worktree } from "./types";
 
 export type { OpenCommentForm };
 
@@ -121,6 +121,27 @@ export function groupOpenFormsByFile(openForms: readonly OpenCommentForm[]): Map
     list.push(form);
   }
   return byFile;
+}
+
+export function formatSessionRepoLabel(
+  session: Pick<PiSession, "repo" | "sandbox" | "peerName" | "containerName">,
+): string {
+  if (session.sandbox === "podman" && (!session.repo || session.repo === "workspace")) {
+    return session.peerName || session.containerName || "podman";
+  }
+  return session.repo || session.peerName || session.containerName || "workspace";
+}
+
+export function formatWorktreeLabel(
+  wt: Pick<Worktree, "branch" | "sandbox" | "peerName" | "containerName">,
+): string {
+  const branch = wt.branch && wt.branch !== "(unknown)" ? wt.branch : "";
+  if (wt.sandbox === "podman") {
+    const peer = wt.peerName || wt.containerName || "";
+    if (peer && branch && peer !== branch) return `${peer} · ${branch}`;
+    return peer || branch || "podman";
+  }
+  return wt.branch || "(unknown)";
 }
 
 // ── RefreshButton ───────────────────────────────────────────────────
@@ -236,6 +257,9 @@ export function App() {
   const preparedFiles = useMemo(() => prepareDiffFiles(diffData.files), [diffData.files]);
   const commentsByFile = useMemo(() => groupCommentsByFile(comments), [comments]);
   const openFormsByFile = useMemo(() => groupOpenFormsByFile(openForms), [openForms]);
+  const activeSandbox = activeWorktree
+    ? (activeWorktree.sandbox === "podman" ? activeWorktree : null)
+    : (activeSession?.sandbox === "podman" ? activeSession : null);
 
   // ── Render ────────────────────────────────────────────────────────
 
@@ -247,15 +271,28 @@ export function App() {
         <div className="flex items-center justify-between px-4 h-11 bg-card">
           <div className="flex items-center gap-3 h-full">
             {activeSession ? (
-              <span className="text-xs font-medium text-foreground">{activeSession.repo}</span>
+              <span className="text-xs font-medium text-foreground">{formatSessionRepoLabel(activeSession)}</span>
             ) : (
               <span className="text-xs text-muted-foreground">Waiting for session...</span>
             )}
             {activeSession && (
               <div className="flex items-center gap-1.5">
                 <GitBranch className="h-3.5 w-3.5 text-muted-foreground" />
-                <span className="text-xs text-muted-foreground">{activeWorktree?.branch || diffData.branch}</span>
+                <span className="text-xs text-muted-foreground">{activeWorktree?.branch || diffData.branch || activeSession.branch}</span>
               </div>
+            )}
+            {activeSandbox && (
+              <span
+                data-pidiff-sandbox="podman"
+                className="inline-flex items-center gap-1 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-foreground"
+                title={
+                  activeSandbox.containerName
+                    ? `Podman sandbox: ${activeSandbox.containerName}`
+                    : "Podman sandbox workspace"
+                }
+              >
+                🐳 {activeSandbox.peerName || activeSandbox.containerName || "podman"}
+              </span>
             )}
             <Separator orientation="vertical" className="h-5" />
             <div className="flex items-center gap-1">
@@ -401,25 +438,36 @@ export function App() {
           </div>
         )}
 
-        {/* Workspace tabs — each branch/worktree is a tab. */}
+        {/* Workspace tabs — each branch/worktree/Podman sandbox is a tab. */}
         {activeSession && (() => {
-          const tabs = activeSession.worktrees && activeSession.worktrees.length > 0
+          const tabs: Worktree[] = activeSession.worktrees && activeSession.worktrees.length > 0
             ? activeSession.worktrees
-            : [{ path: activeSession.cwd, branch: diffData.branch || activeSession.branch, head: "", isMain: true }];
+            : [{
+                path: activeSession.cwd,
+                branch: diffData.branch || activeSession.branch,
+                head: "",
+                isMain: true,
+                ...(activeSession.sandbox ? { sandbox: activeSession.sandbox } : {}),
+                ...(activeSession.containerName ? { containerName: activeSession.containerName } : {}),
+                ...(activeSession.peerName ? { peerName: activeSession.peerName } : {}),
+              }];
           return (
             <div className="flex items-center gap-1 px-4 py-1 bg-card border-t border-border overflow-x-auto">
               {tabs.map(wt => {
                 const isActive = activeWorktree ? activeWorktree.path === wt.path : wt.isMain;
                 const isStale = staleWorktrees.has(wt.path);
+                const isPodman = wt.sandbox === "podman";
                 return (
                   <button key={wt.path} onClick={() => controller.switchWorktree(wt)}
+                    title={isPodman ? `Podman sandbox: ${wt.containerName || wt.peerName || wt.path}` : wt.path}
+                    data-pidiff-sandbox-tab={isPodman ? "podman" : undefined}
                     className={cn(
                       "flex items-center gap-1.5 px-3 py-1 rounded-md text-xs whitespace-nowrap transition-colors",
                       isActive ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground hover:bg-secondary/50",
                     )}>
-                    <GitBranch className="h-3 w-3" />
-                    {wt.branch}
-                    {wt.isMain && tabs.length > 1 && <span className="text-[9px] text-muted-foreground">(root)</span>}
+                    {isPodman ? <span aria-hidden="true">🐳</span> : <GitBranch className="h-3 w-3" />}
+                    {formatWorktreeLabel(wt)}
+                    {wt.isMain && !isPodman && tabs.length > 1 && <span className="text-[9px] text-muted-foreground">(root)</span>}
                     {isStale && !isActive && <span className="h-2 w-2 rounded-full bg-amber-400 flex-shrink-0" />}
                   </button>
                 );

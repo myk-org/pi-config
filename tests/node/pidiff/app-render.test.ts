@@ -125,3 +125,74 @@ describe("RefreshButton", () => {
     assert.equal(clicks, 1);
   });
 });
+
+describe("Podman sandbox labels in App (#1542)", () => {
+  it("formats Podman worktree tab label with peer name before branch", async () => {
+    const { formatWorktreeLabel } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    assert.equal(
+      formatWorktreeLabel({
+        branch: "feat/issue-1542",
+        sandbox: "podman",
+        peerName: "peer-1542",
+        containerName: "pi-peer-proj-1542-deadbeef",
+      }),
+      "peer-1542 · feat/issue-1542",
+    );
+  });
+
+  it("replaces generic workspace repo label with peer name for Podman sandboxes", async () => {
+    const { formatSessionRepoLabel } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    assert.equal(
+      formatSessionRepoLabel({
+        repo: "workspace",
+        sandbox: "podman",
+        peerName: "peer-1542",
+        containerName: "pi-peer-proj-1542-deadbeef",
+      }),
+      "peer-1542",
+    );
+  });
+
+  it("renders Podman header badge with whale icon", async () => {
+    const prevStorage = globalThis.localStorage;
+    globalThis.localStorage = {
+      getItem: (k: string) =>
+        k === "pidiff-session"
+          ? JSON.stringify({
+              sessionId: "7:/sb/workspace",
+              cwd: "/sb/workspace",
+              branch: "feat/issue-1542",
+              repo: "pi-config",
+              sandbox: "podman",
+              containerName: "pi-peer-proj-1542-deadbeef",
+              peerName: "peer-1542",
+              worktrees: [
+                {
+                  path: "/sb/workspace",
+                  branch: "feat/issue-1542",
+                  head: "abc",
+                  isMain: true,
+                  sandbox: "podman",
+                  containerName: "pi-peer-proj-1542-deadbeef",
+                  peerName: "peer-1542",
+                },
+                { path: "/repo/main", branch: "main", head: "def", isMain: false },
+              ],
+            })
+          : null,
+      setItem() {},
+      removeItem() {},
+    } as unknown as Storage;
+    try {
+      const { App } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+      const html = renderToString(createElement(App));
+      assert.match(html, /data-pidiff-sandbox="podman"/);
+      assert.match(html, /data-pidiff-sandbox-tab="podman"/);
+      assert.match(html, /🐳/);
+      assert.match(html, /peer-1542/);
+      assert.doesNotMatch(html, /\(root\)/);
+    } finally {
+      globalThis.localStorage = prevStorage;
+    }
+  });
+});
