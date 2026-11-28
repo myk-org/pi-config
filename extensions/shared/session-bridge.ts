@@ -510,6 +510,18 @@ export function markHumanRelayedPrompt(text: string, sessionKey?: string): void 
 }
 
 /**
+ * Non-destructive check for whether `text` matches a queued human-relayed prompt mark
+ * for `sessionKey` (for `input` listeners that run before `consumeHumanRelayedPrompt`).
+ */
+export function hasHumanRelayedPrompt(text: string, sessionKey?: string): boolean {
+  const normalized = typeof text === "string" ? text.trim() : "";
+  if (!normalized) return false;
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const queue = getSessionSlot(key)?.humanRelayedPrompts;
+  return Array.isArray(queue) && queue.includes(normalized);
+}
+
+/**
  * Consume a matching human-relayed prompt mark for `sessionKey`.
  * Returns `true` when `text` matches a queued mark (exact match after trimming).
  */

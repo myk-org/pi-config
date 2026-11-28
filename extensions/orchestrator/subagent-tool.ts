@@ -18,6 +18,7 @@ import { createLogger } from "../shared/logger.js";
 import { sendSystemNote } from "../shared/system-note.js";
 import { publishedTaskStore } from "../shared/session-bridge.js";
 import { createBridgedUi } from "../shared/ui-bridge.js";
+import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import {
   getMarkdownTheme,
   withFileMutationQueue,
@@ -1861,18 +1862,23 @@ export function registerSubagentTool(
             "Run project-local agents?",
             `Agents: ${projAgents.map((a) => a.name).join(", ")}\nSource: ${uniqueSources.join(", ")}`,
           );
-          if (!ok)
+          if (!ok) {
+            const afkState = getAfkState(ctx);
+            const reason = afkState.afkActive
+              ? `Canceled: project-local agents not approved.\n\n${buildAfkDeferredApprovalNote(afkState)}`
+              : "Canceled: project-local agents not approved.";
             return {
               content: [
                 {
                   type: "text",
-                  text: "Canceled: project-local agents not approved.",
+                  text: reason,
                 },
               ],
               details: mkd(
                 hasChain ? "chain" : hasTasks ? "parallel" : "single",
               )([]),
             };
+          }
         }
       }
 

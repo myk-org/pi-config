@@ -23,6 +23,13 @@ import {
 import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import {
+  activateAfk,
+  buildAfkAskUserSkippedMessage,
+  buildAfkAskUserTimeoutMessage,
+  getAfkState,
+  startAutoAfkTimer,
+} from "./afk-state.js";
+import {
   FILTER_AUTO_SHOW_THRESHOLD,
   QuestionViewport,
   computeBoxHeightBudget,
@@ -180,12 +187,12 @@ export function registerAskUser(
     exposure: "model-only",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     description:
-      "Ask the user a question with selectable options or free-text input. Never ask via plain text.",
+      "Ask the user a question with selectable options or free text. Never ask via plain text. Defers immediately if AFK.",
     executionMode: "sequential",
     promptSnippet: "Ask the user a question with selectable options",
     promptGuidelines: [
-      "Use ask_user for approvals, selections, or confirmations — never ask via plain text.",
-      "Include clear options and a 'no'/'cancel' choice when appropriate.",
+      "Use ask_user for approvals, selections, or confirmations — never plain text.",
+      "Include clear options and a cancel choice; skip while AFK.",
     ],
     parameters: Type.Object({
       question: Type.String({
@@ -198,7 +205,7 @@ export function registerAskUser(
       ),
     }),
 
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id, params, signal, _onUpdate, ctx) {
       const isSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER === "1";
       const isNonTuiMode = ctx.mode !== undefined && ctx.mode !== "tui";
       if (!ctx.hasUI || isNonTuiMode || isSupervisedPeer) {
@@ -232,6 +239,20 @@ export function registerAskUser(
         };
       }
 
+      const afkState = getAfkState(ctx);
+      if (afkState.afkActive) {
+        log.info("ask_user_skipped_afk_active", { reason: afkState.afkReason ?? null });
+        return {
+          content: [
+            {
+              type: "text",
+              text: buildAfkAskUserSkippedMessage(params.question, afkState),
+            },
+          ],
+          details: { afkSkipped: true, afkReason: afkState.afkReason },
+        };
+      }
+
       terminalNotify("pi", "Action required");
 
       const assembled = buildAskOptions(params.options);
@@ -251,11 +272,21 @@ export function registerAskUser(
 
       // Track if resolved (from TUI or browser)
       let externalDone: ((value: string | null) => void) | null = null;
+      let timedOutMinutes: number | null = null;
+      let autoAfkTimer = startAutoAfkTimer(
+        ctx.cwd,
+        (minutes) => {
+          timedOutMinutes = minutes;
+          externalDone?.(null);
+        },
+        signal,
+      );
 
       // Listen for browser response
       const unsubscribe = pi.events.on("pidash:ui-response", (data: unknown) => {
         const resp = data as any;
         if (resp.id === askId && externalDone) {
+          autoAfkTimer.cancel();
           if (resp.cancelled) externalDone(null);
           else if (resp.value) externalDone(resp.value);
           else if (resp.confirmed !== undefined) externalDone(resp.confirmed ? "Yes" : "No");
@@ -263,28 +294,36 @@ export function registerAskUser(
       });
 
       log.debug("ask_user prompt opened with blocked status", { askId, mode: assembled.length ? "select" : "input" });
-      const result = await ctx.ui.custom<string | null>(
-        (tui, theme, _kb, done) => {
-          // Allow browser to resolve this dialog
-          externalDone = done;
+      let result: string | null;
+      try {
+        result = await ctx.ui.custom<string | null>(
+          (tui, theme, _kb, done) => {
+            // Allow browser to resolve this dialog
+            externalDone = done;
 
-          let mode: "select" | "input" = assembled.length ? "select" : "input";
-          let minimized = false;
-          let lastRenderWidth = 0;
-          let lastRenderTermRows = -1;
-          let resolved = false;
+            let mode: "select" | "input" = assembled.length ? "select" : "input";
+            let minimized = false;
+            let lastRenderWidth = 0;
+            let lastRenderTermRows = -1;
+            let resolved = false;
 
-          const resolve = (value: string | null) => {
-            if (resolved) return;
-            resolved = true;
-            externalDone = null;
-            // Dismiss browser dialog if TUI answered
-            pi.events.emit("pidash:ui-dismiss", { type: "ui-dismiss", id: askId });
-            done(value);
-          };
+            const resolve = (value: string | null) => {
+              if (resolved) return;
+              resolved = true;
+              externalDone = null;
+              autoAfkTimer.dispose();
+              // Dismiss browser dialog if TUI answered or auto-AFK timed out
+              pi.events.emit("pidash:ui-dismiss", { type: "ui-dismiss", id: askId });
+              done(value);
+            };
 
-          // Override externalDone to use resolve (prevents double-resolve)
-          externalDone = resolve;
+            // Override externalDone to use resolve (prevents double-resolve)
+            externalDone = resolve;
+
+            // If timer somehow fired synchronously before factory ran, resolve immediately
+            if (timedOutMinutes !== null) {
+              resolve(null);
+            }
 
           const getTermRows = () => tui.terminal?.rows ?? 24;
           const alwaysShowFilter = (params.options?.length ?? 0) >= FILTER_AUTO_SHOW_THRESHOLD;
@@ -321,16 +360,19 @@ export function registerAskUser(
           );
           const optionPreview = new OptionPreview(theme, getTermRows);
 
-          const inputLabel = new Text(
-            theme.fg(
-              "dim",
-              assembled.length > 0
-                ? "Type your response · alt+p peek chat · enter submit · shift+enter newline · esc back"
-                : "Type your response · alt+p peek chat · enter submit · shift+enter newline · esc cancel",
-            ),
-            1,
-            0,
-          );
+          const inputLabel = new Text("", 1, 0);
+          const updateInputLabel = () => {
+            inputLabel.setText(
+              theme.fg(
+                "dim",
+                (assembled.length > 0
+                  ? "Type your response · alt+p peek chat · enter submit · shift+enter newline · esc back"
+                  : "Type your response · alt+p peek chat · enter submit · shift+enter newline · esc cancel") +
+                  autoAfkTimer.suffix,
+              ),
+            );
+          };
+          updateInputLabel();
 
           const minimizedBar = createMinimizedBar(theme, "ask_user");
 
@@ -348,9 +390,10 @@ export function registerAskUser(
             selectHelp.setText(
               theme.fg(
                 "dim",
-                filterVisible
+                (filterVisible
                   ? `tab/alt+p peek chat · type to filter · ↑↓ · enter · esc ${alwaysShowFilter ? "cancel" : "close"}`
-                  : "tab/alt+p peek chat · / filter · ↑↓ navigate · enter select · esc cancel",
+                  : "tab/alt+p peek chat · / filter · ↑↓ navigate · enter select · esc cancel") +
+                  autoAfkTimer.suffix,
               ),
             );
           };
@@ -503,6 +546,14 @@ export function registerAskUser(
             invalidate: () => container.invalidate(),
             handleInput: (data: string) => {
               if (resolved) return;
+
+              // Any TUI keypress proves the user is present — cancel auto-AFK immediately.
+              if (autoAfkTimer.cancel()) {
+                updateSelectHelp();
+                updateInputLabel();
+                container.invalidate();
+                tui.requestRender();
+              }
 
               // Ctrl+C always cancels immediately regardless of mode or minimized state.
               if (matchesKey(data, Key.ctrl("c"))) {
@@ -661,8 +712,24 @@ export function registerAskUser(
         },
         { blocked: { kind: "question", message: params.question } },
       );
+      } finally {
+        autoAfkTimer.dispose();
+        unsubscribe();
+      }
 
-      unsubscribe();
+      if (timedOutMinutes !== null) {
+        activateAfk(pi, ctx, "auto", timedOutMinutes);
+        log.info("ask_user_auto_afk_timeout", { askId, minutes: timedOutMinutes });
+        return {
+          content: [
+            {
+              type: "text",
+              text: buildAfkAskUserTimeoutMessage(params.question, timedOutMinutes),
+            },
+          ],
+          details: { autoAfk: true, timeoutMinutes: timedOutMinutes },
+        };
+      }
 
       if (result === null) {
         return {
@@ -695,10 +762,16 @@ export function registerAskUser(
     renderResult(result, _options, theme) {
       const text = result.content[0];
       const value = text?.type === "text" ? text.text : "(no response)";
+      const isAfk =
+        Boolean((result.details as any)?.autoAfk || (result.details as any)?.afkSkipped) ||
+        value.startsWith("Auto-AFK triggered") ||
+        value.startsWith("AFK mode is active");
       const icon =
         value.startsWith("User cancelled")
           ? theme.fg("warning", "✗")
-          : theme.fg("success", "✓");
+          : isAfk
+            ? theme.fg("warning", "⏸")
+            : theme.fg("success", "✓");
       return new Text(`${icon} ${theme.fg("toolOutput", value)}`, 0, 0);
     },
   });

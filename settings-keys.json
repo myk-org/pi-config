@@ -820,6 +820,15 @@
     "allow_zero": true,
     "group": "Session"
   },
+  "auto_afk_minutes": {
+    "description": "Opt-in inactivity timeout (minutes) for open interactive prompts (ask_user or bridged approvals/selections): discards/denies the prompt and activates session AFK mode (0 disables)",
+    "type": "int",
+    "env": "PI_AUTO_AFK_MINUTES",
+    "default": 0,
+    "min": 0,
+    "max": 1440,
+    "group": "Session"
+  },
   "magic_keywords": {
     "description": "Enable per-turn magic keywords (ultrathink / chillax) in user prose to temporarily raise or lower thinking effort for one turn",
     "type": "bool",

@@ -35,6 +35,7 @@ pi-config/
 │   ├── orchestrator/                # Orchestrator extension
 │   │   ├── index.ts                 # Main entry — imports and wires all modules
 │   │   ├── agents.ts                # Agent discovery
+│   │   ├── afk-state.ts             # Shared per-session AFK mode state (`/afk` + `auto_afk_minutes` prompt inactivity timer, TUI status badge, PiDash sync) (#1540)
 │   │   ├── ask-user.ts              # ask_user tool (exposure: model-only)
 │   │   ├── codemode-activation.ts   # Auto-activate Pi 1.6 codemode on session_start (respects --no-tools / --exclude-tools)
 │   │   ├── async-agents.ts          # Async background agent infrastructure (fireAndForget, group-aware delivery, onComplete callbacks, async_status tool)

@@ -766,3 +766,56 @@ def test_auto_compact_threshold_pct_rejects_invalid_env_values(
 ) -> None:
     monkeypatch.setenv("PI_AUTO_COMPACT_THRESHOLD_PCT", env_raw)
     assert get_setting("auto_compact_threshold_pct", cwd=_isolated_settings) == 0
+
+
+def test_auto_afk_minutes_default_is_zero(_isolated_settings: Path) -> None:
+    assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == 0
+
+
+@pytest.mark.parametrize("valid_value", [0, 1, 15, 1440])
+def test_auto_afk_minutes_accepts_valid_file_values(
+    _isolated_settings: Path,
+    valid_value: int,
+) -> None:
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir(exist_ok=True)
+    (pi_dir / "pi-config-settings.json").write_text(
+        json.dumps({"auto_afk_minutes": valid_value}),
+        encoding="utf-8",
+    )
+    assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == valid_value
+
+
+@pytest.mark.parametrize("invalid_value", [-1, 1441, 2.5, True, "10"])
+def test_auto_afk_minutes_rejects_invalid_file_values(
+    _isolated_settings: Path,
+    invalid_value: object,
+) -> None:
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir(exist_ok=True)
+    (pi_dir / "pi-config-settings.json").write_text(
+        json.dumps({"auto_afk_minutes": invalid_value}),
+        encoding="utf-8",
+    )
+    assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == 0
+
+
+@pytest.mark.parametrize(("env_raw", "expected"), [("0", 0), ("5", 5), ("1440", 1440)])
+def test_auto_afk_minutes_env_override(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+    expected: int,
+) -> None:
+    monkeypatch.setenv("PI_AUTO_AFK_MINUTES", env_raw)
+    assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == expected
+
+
+@pytest.mark.parametrize("env_raw", ["-1", "1441", "2.5", "abc"])
+def test_auto_afk_minutes_rejects_invalid_env_values(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+) -> None:
+    monkeypatch.setenv("PI_AUTO_AFK_MINUTES", env_raw)
+    assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == 0

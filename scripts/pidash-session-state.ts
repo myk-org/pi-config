@@ -131,7 +131,14 @@ export function shouldDeliverSupervisedPeerBroadcast(opts: {
  */
 export function buildSessionUpdatedBroadcast(
   session: SessionInfo,
-  parsed?: { comsName?: unknown; comsPurpose?: unknown; comsProject?: unknown },
+  parsed?: {
+    comsName?: unknown;
+    comsPurpose?: unknown;
+    comsProject?: unknown;
+    afkActive?: unknown;
+    afkReason?: unknown;
+    afkActivatedAt?: unknown;
+  },
 ): { type: "session_updated"; session: Record<string, unknown> } {
   const wire: Record<string, unknown> = { ...session };
   if (session.supervisedPeer !== true) {
@@ -139,6 +146,8 @@ export function buildSessionUpdatedBroadcast(
     if (parsed?.comsPurpose === null) wire.comsPurpose = null;
     if (parsed?.comsProject === null) wire.comsProject = null;
   }
+  if (parsed?.afkActive === false || parsed?.afkReason === null) wire.afkReason = null;
+  if (parsed?.afkActive === false || parsed?.afkActivatedAt === null) wire.afkActivatedAt = null;
   return { type: "session_updated", session: wire };
 }
 
@@ -1170,6 +1179,13 @@ function registeredSession(parsed: any): SessionInfo {
     worktreeCount: Number.isSafeInteger(parsed.worktreeCount) && parsed.worktreeCount >= 0 ? parsed.worktreeCount : undefined,
     worktreeDirtyCount: Number.isSafeInteger(parsed.worktreeDirtyCount) && parsed.worktreeDirtyCount >= 0 ? parsed.worktreeDirtyCount : undefined,
     inLinkedWorktree: typeof parsed.inLinkedWorktree === "boolean" ? parsed.inLinkedWorktree : undefined,
+    afkActive: parsed.afkActive === true,
+    ...(parsed.afkActive === true && (parsed.afkReason === "auto" || parsed.afkReason === "manual")
+      ? { afkReason: parsed.afkReason }
+      : {}),
+    ...(parsed.afkActive === true && typeof parsed.afkActivatedAt === "number" && Number.isFinite(parsed.afkActivatedAt)
+      ? { afkActivatedAt: parsed.afkActivatedAt }
+      : {}),
     ...initialActivityState(),
     activity,
     activitySequence: Number.isSafeInteger(parsed.activitySequence) ? parsed.activitySequence : 0,
@@ -1281,6 +1297,25 @@ export function updatePidashSession(session: SessionInfo, parsed: any): void {
   if (typeof parsed.inLinkedWorktree === "boolean") {
     session.inLinkedWorktree = parsed.inLinkedWorktree;
   }
+  if (typeof parsed.afkActive === "boolean") {
+    session.afkActive = parsed.afkActive;
+    if (!parsed.afkActive) {
+      session.afkReason = undefined;
+      session.afkActivatedAt = undefined;
+    }
+  }
+  if (session.afkActive) {
+    if (parsed.afkReason === "auto" || parsed.afkReason === "manual") {
+      session.afkReason = parsed.afkReason;
+    } else if (parsed.afkReason === null) {
+      session.afkReason = undefined;
+    }
+    if (typeof parsed.afkActivatedAt === "number" && Number.isFinite(parsed.afkActivatedAt)) {
+      session.afkActivatedAt = parsed.afkActivatedAt;
+    } else if (parsed.afkActivatedAt === null) {
+      session.afkActivatedAt = undefined;
+    }
+  }
   session.lastActivity = Date.now();
 }
 
@@ -1300,6 +1335,9 @@ export function disconnectPidashSession(
   client.session.streaming = false;
   client.session.working = false;
   client.session.runningAsyncAgents = 0;
+  client.session.afkActive = false;
+  client.session.afkReason = undefined;
+  client.session.afkActivatedAt = undefined;
   client.asyncStatusRunningIds = undefined;
   client.asyncStatusAnonymousCount = 0;
   client.viewState.streaming = false;

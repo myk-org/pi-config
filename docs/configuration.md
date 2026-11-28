@@ -1195,6 +1195,12 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
 |---|---|---|---|---|---|
 | `auto_compact_threshold_pct` | integer `0` or `20`-`99` | `0` | `PI_AUTO_COMPACT_THRESHOLD_PCT` | Opt-in context window usage percentage that triggers LLM auto-compaction on `agent_settled`. | `0` disables percentage-based auto-compaction and leaves Pi's default token reserve (`compaction.reserveTokens`) in charge. Values `20`-`99` trigger `ctx.compact()` on `agent_settled` (Pi's final settled boundary after mechanical `pre_compaction_elision` runs on `turn_end` and any retries or queued follow-ups finish) whenever context usage reaches `>= N%`, skipping aborted runs, pending follow-ups, oneshot runs (`pi -p` / `--mode json`), and subagent children (`PI_SUBAGENT_CHILD=1`), and suppressing immediate repeat attempts until usage drops below the threshold, grows by at least 10 percentage points above the post-compaction floor, or the session resets. Values `1`-`19`, `<0`, `>99`, and non-integers are rejected. |
 
+### `auto_afk_minutes`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `auto_afk_minutes` | integer `0`-`1440` | `0` | `PI_AUTO_AFK_MINUTES` | Opt-in inactivity timeout (in minutes) on an open interactive prompt (`ask_user`, bridged approval/selection dialogs, or `settings_set`) before safely discarding/denying the prompt and activating session AFK mode. | `0` disables the Auto-AFK timer. Values `1`-`1440` start a single timer when an interactive prompt opens (showing `auto-AFK in Xm` in the prompt footer) and cancel it immediately on any TUI keypress or PiDash/Discord response. On timeout, the prompt is strictly discarded/denied (never auto-approved), PiDash and Discord cards are dismissed via `pidash:ui-dismiss`, session AFK mode activates (same policy as `/afk`, with an `AFK` badge in the TUI footer, PiDash `InfoBar`/`SessionSidebar`, and `/api/sessions` + `/api/status`), subsequent `ask_user` calls return immediate non-blocking deferral text, and subsequent approval prompts fail closed until the next real user message automatically exits AFK mode (automated COMS, async, and cron follow-ups keep AFK active). |
+
 ```json
 {
   "session_spill_enabled": true,
@@ -1204,7 +1210,8 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
   "pre_compaction_elision_threshold_pct": 70,
   "pre_compaction_elision_keep_turns": 6,
   "pre_compaction_elision_min_chars": 2000,
-  "auto_compact_threshold_pct": 0
+  "auto_compact_threshold_pct": 0,
+  "auto_afk_minutes": 0
 }
 ```
 

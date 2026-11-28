@@ -50,6 +50,12 @@ export interface SessionInfo {
   worktreeDirtyCount?: number;
   /** True when this session's cwd is inside a linked (non-main) worktree. */
   inLinkedWorktree?: boolean;
+  /** True when session AFK mode is active (manual `/afk` or Auto-AFK prompt timeout) (#1540). */
+  afkActive?: boolean;
+  /** How AFK mode was activated when `afkActive` is true. */
+  afkReason?: "auto" | "manual";
+  /** Epoch ms timestamp when AFK mode was activated when `afkActive` is true. */
+  afkActivatedAt?: number;
 }
 
 export interface WorktreeDirtyCounts {
