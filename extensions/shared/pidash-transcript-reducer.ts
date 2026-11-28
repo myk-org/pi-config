@@ -264,7 +264,8 @@ export function buildCompactCustomSummary(
 
   switch (customType as CompactCustomType) {
     case "async-agent-result": {
-      const hasPrimary = typeof d?.displayName === "string" && d.displayName.length > 0 && typeof d?.status === "string";
+      const structuredStatus = d?.status === "complete" || d?.status === "failed" ? d.status : undefined;
+      const hasPrimary = typeof d?.displayName === "string" && d.displayName.length > 0 && structuredStatus !== undefined;
       const needFallback = !hasPrimary
         || !(typeof d?.durationMs === "number" && Number.isFinite(d.durationMs))
         || !(typeof d?.summaryLine === "string" && d.summaryLine.trim().length > 0);
@@ -274,9 +275,7 @@ export function buildCompactCustomSummary(
         || fallback?.displayName
         || "async-agent";
       const displayName = stripAnsiAndControl(rawName).replace(/[\r\n]+/g, " ").trim() || "async-agent";
-      const status: "complete" | "failed" = d?.status === "failed" || (!d?.status && fallback?.status === "failed")
-        ? "failed"
-        : "complete";
+      const status: "complete" | "failed" = structuredStatus ?? fallback?.status ?? "complete";
       const durationStr = typeof d?.durationMs === "number" && Number.isFinite(d.durationMs)
         ? formatCompactDuration(d.durationMs)
         : (fallback?.durationStr || "");
@@ -286,10 +285,12 @@ export function buildCompactCustomSummary(
       const summary = typeof d?.summaryLine === "string" && d.summaryLine.trim().length > 0
         ? extractCompactSummaryLine(d.summaryLine)
         : (killLabel || fallback?.summaryLine || (status === "complete" ? "completed" : "failed"));
-      const isLate = d?.late === true || (!d && fallback?.late === true);
+      const isLate = typeof d?.late === "boolean"
+        ? d.late
+        : (!hasPrimary && fallback?.late === true);
       const warningText = typeof d?.warning === "string" && d.warning.trim().length > 0
         ? extractCompactSummaryLine(d.warning, 60)
-        : (!d && fallback?.warning ? fallback.warning : "");
+        : (!hasPrimary && d?.warning === undefined && fallback?.warning ? fallback.warning : "");
       const badgeParts: string[] = [];
       if (warningText) badgeParts.push(warningText);
       if (isLate && !warningText.toLowerCase().includes("late")) badgeParts.push("late");

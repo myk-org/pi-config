@@ -691,15 +691,10 @@ export function CompactCustomMessage({
   const toneStyle = compactToneStyles[compact.tone];
   const cv = { contentVisibility: "auto" as const, containIntrinsicSize: "auto 32px" };
 
-  const handleOpenChange = useCallback((next: boolean) => {
-    setOpen(next);
-    log.debug("toggled compact custom message", { customType: compact.customType, open: next });
-  }, [compact.customType]);
-
   return (
     <Collapsible
       open={isExpanded}
-      onOpenChange={handleOpenChange}
+      onOpenChange={setOpen}
       style={cv}
       data-testid="compact-custom-message"
       data-custom-type={compact.customType}

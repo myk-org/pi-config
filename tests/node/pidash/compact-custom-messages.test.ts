@@ -202,6 +202,84 @@ describe("compact custom message reducer (#1546)", () => {
     });
   });
 
+  it("parses failed late warning metadata from body when details only carries jobId", () => {
+    const { messages, refs, sink } = makeReducerHarness();
+    const legacyBody = [
+      "## Async Agent Result: build-check ❌ failed",
+      "_(late result arrived after timeout)_",
+      "Task: verify build",
+      "Duration: 9.8s",
+      "",
+      "Build exited with code 1",
+      "⚠️ Failed to auto-complete task 12",
+    ].join("\n");
+
+    applyTranscriptEvent(
+      {
+        type: "message_start",
+        timestamp: 2003,
+        message: {
+          role: "custom",
+          display: true,
+          customType: "async-agent-result",
+          content: legacyBody,
+          details: { jobId: "job-123" },
+        },
+      },
+      refs,
+      sink,
+    );
+
+    assert.deepEqual(messages[0].meta?.compactCustom, {
+      customType: "async-agent-result",
+      icon: "✗",
+      tone: "error",
+      label: "build-check",
+      metaText: "(9.8s)",
+      badge: "⚠ task auto-complete failed; late",
+      separator: " — ",
+      summary: "Build exited with code 1",
+    });
+  });
+
+  it("falls back to legacy status when partial details carries non-status displayName only", () => {
+    const { messages, refs, sink } = makeReducerHarness();
+    const legacyBody = [
+      "## Async Agent Result: deploy-runner ❌ failed",
+      "_(late result arrived after timeout)_",
+      "Duration: 5.0s",
+      "",
+      "Container exited unexpectedly",
+    ].join("\n");
+
+    applyTranscriptEvent(
+      {
+        type: "message_start",
+        timestamp: 2003,
+        message: {
+          role: "custom",
+          display: true,
+          customType: "async-agent-result",
+          content: legacyBody,
+          details: { displayName: "deploy-runner" },
+        },
+      },
+      refs,
+      sink,
+    );
+
+    assert.deepEqual(messages[0].meta?.compactCustom, {
+      customType: "async-agent-result",
+      icon: "✗",
+      tone: "error",
+      label: "deploy-runner",
+      metaText: "(5.0s)",
+      badge: "⚠ late",
+      separator: " — ",
+      summary: "Container exited unexpectedly",
+    });
+  });
+
   it("extracts compact summary metadata for coms-inbound with user steer bundle details", () => {
     const { messages, refs, sink } = makeReducerHarness();
     const body = "[from USER (a human), via feature-manager @ /repo] Stop current run\n\nFull instructions";
