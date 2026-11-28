@@ -2,21 +2,28 @@
  * #1546 — PiDash 1-line collapsible cards for `async-agent-result` and `coms-*`
  * custom messages (TUI parity with #1454).
  */
-import path from "node:path";
+import { EventEmitter } from "node:events";
+import { rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import path, { join } from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { WebSocketServer } from "ws";
 import * as rootReact from "react";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import * as pidashReact from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
 import type { Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
-import { replaySessionHistory } from "../../../extensions/pidash/pidash.ts";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerPidash, replaySessionHistory } from "../../../extensions/pidash/pidash.ts";
+import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import {
   applyTranscriptEvent,
   type TranscriptRefs,
   type TranscriptSink,
 } from "../../../extensions/shared/pidash-transcript-reducer.ts";
 import type { ChatMessage } from "../../../extensions/shared/types.ts";
+import { makeTempDir } from "../helpers/temp-dirs.js";
 import { elements, installReactDomShim } from "./react-dom-shim.mjs";
 
 function makeReducerHarness() {
@@ -530,6 +537,297 @@ describe("compact custom message reducer (#1546)", () => {
     assert.equal(messages[0].meta?.compactCustom?.metaText, "(4.2s)");
     assert.equal(messages[0].meta?.compactCustom?.summary, "Updated 3 PRs");
     assert.equal(messages[0].text, "Full replayed output\nwith multiple lines");
+  });
+
+  it("replays top-level custom_message async-agent-result JSONL entries with details", () => {
+    const buffered: string[] = [];
+    const isoTs = "2026-11-28T21:15:00.000Z";
+    const entries = [
+      {
+        type: "custom_message",
+        customType: "async-agent-result",
+        display: true,
+        timestamp: isoTs,
+        content: "## Async Agent Result: Cron: Refresh statuspage ✅ completed\n\nAll green",
+        details: {
+          displayName: "Cron: Refresh statuspage",
+          agent: "worker",
+          status: "complete",
+          durationMs: 35_200,
+          summaryLine: "All green",
+        },
+      },
+    ];
+
+    replaySessionHistory(
+      { send: () => {} },
+      { sessionManager: { getEntries: () => entries } },
+      (frame) => buffered.push(frame),
+    );
+
+    const { messages, refs, sink } = makeReducerHarness();
+    for (const raw of buffered) {
+      applyTranscriptEvent(JSON.parse(raw), refs, sink);
+    }
+
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].timestamp, Date.parse(isoTs));
+    assert.equal(messages[0].className, "async-agent-result");
+    assert.equal(messages[0].meta?.compactCustom?.label, "Cron: Refresh statuspage");
+    assert.equal(messages[0].meta?.compactCustom?.metaText, "(35.2s)");
+    assert.equal(messages[0].meta?.compactCustom?.summary, "All green");
+  });
+
+  it("replays top-level custom_message coms entries into compact summaries", () => {
+    const buffered: string[] = [];
+    const entries = [
+      {
+        type: "custom_message",
+        customType: "coms-inbound",
+        display: true,
+        timestamp: "2026-11-28T21:16:00.000Z",
+        content: "[from feature-manager @ /repo] Start work",
+        details: { sender: "feature-manager", summaryLine: "Start work" },
+      },
+      {
+        type: "custom_message",
+        customType: "coms-response",
+        display: true,
+        timestamp: "2026-11-28T21:16:01.000Z",
+        content: "PR ready",
+        details: { sender: "peer-1546", error: null, queuedMsgIds: [], summaryLine: "PR ready" },
+      },
+      {
+        type: "custom_message",
+        customType: "coms-peer-joined",
+        display: true,
+        timestamp: "2026-11-28T21:16:02.000Z",
+        content: "📡 Peer joined: peer-1547",
+        details: { peer: "peer-1547" },
+      },
+      {
+        type: "custom_message",
+        customType: "coms-peer-left",
+        display: true,
+        timestamp: "2026-11-28T21:16:03.000Z",
+        content: "📡 Peer left: peer-1547",
+        details: { peer: "peer-1547" },
+      },
+    ];
+
+    replaySessionHistory(
+      { send: () => {} },
+      { sessionManager: { getEntries: () => entries } },
+      (frame) => buffered.push(frame),
+    );
+
+    const { messages, refs, sink } = makeReducerHarness();
+    for (const raw of buffered) {
+      applyTranscriptEvent(JSON.parse(raw), refs, sink);
+    }
+
+    assert.deepEqual(
+      messages.map((m) => m.className),
+      ["coms-inbound", "coms-response", "coms-peer-joined", "coms-peer-left"],
+    );
+    assert.deepEqual(
+      messages.map((m) => m.meta?.compactCustom?.label),
+      ["feature-manager", "peer-1546", "peer-1547", "peer-1547"],
+    );
+  });
+
+  it("replays top-level custom_message lsp-startup-summary without compactCustom metadata", () => {
+    const buffered: string[] = [];
+    const entries = [
+      {
+        type: "custom_message",
+        customType: "lsp-startup-summary",
+        display: true,
+        timestamp: "2026-11-28T21:17:00.000Z",
+        content: "LSP: typescript-language-server, gopls",
+      },
+    ];
+
+    replaySessionHistory(
+      { send: () => {} },
+      { sessionManager: { getEntries: () => entries } },
+      (frame) => buffered.push(frame),
+    );
+
+    const { messages, refs, sink } = makeReducerHarness();
+    for (const raw of buffered) {
+      applyTranscriptEvent(JSON.parse(raw), refs, sink);
+    }
+
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].className, "lsp-startup-summary");
+    assert.equal(messages[0].meta, undefined);
+    assert.equal(messages[0].text, "LSP: typescript-language-server, gopls");
+  });
+
+  it("skips top-level custom_message entries with display false during replaySessionHistory", () => {
+    const buffered: string[] = [];
+    const entries = [
+      {
+        type: "custom_message",
+        customType: "standing-project-memory",
+        display: false,
+        timestamp: "2026-11-28T21:18:00.000Z",
+        content: "Internal memory injection",
+      },
+      {
+        type: "custom_message",
+        customType: "async-agent-result",
+        display: false,
+        timestamp: "2026-11-28T21:18:01.000Z",
+        content: "Hidden result",
+      },
+    ];
+
+    replaySessionHistory(
+      { send: () => {} },
+      { sessionManager: { getEntries: () => entries } },
+      (frame) => buffered.push(frame),
+    );
+
+    const { messages, refs, sink } = makeReducerHarness();
+    for (const raw of buffered) {
+      applyTranscriptEvent(JSON.parse(raw), refs, sink);
+    }
+
+    assert.equal(messages.length, 0);
+  });
+
+  it("normalizes content-block arrays on top-level custom_message entries with numeric timestamps", () => {
+    const buffered: string[] = [];
+    const numericTs = 1_795_900_000_000;
+    const entries = [
+      {
+        type: "custom_message",
+        customType: "coms-response",
+        display: true,
+        timestamp: numericTs,
+        content: [
+          { type: "text", text: "First block" },
+          { type: "text", text: "Second block" },
+        ],
+        details: { sender: "peer-array", error: null, queuedMsgIds: [], summaryLine: "First block" },
+      },
+    ];
+
+    replaySessionHistory(
+      { send: () => {} },
+      { sessionManager: { getEntries: () => entries } },
+      (frame) => buffered.push(frame),
+    );
+
+    const { messages, refs, sink } = makeReducerHarness();
+    for (const raw of buffered) {
+      applyTranscriptEvent(JSON.parse(raw), refs, sink);
+    }
+
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].timestamp, numericTs);
+    assert.equal(messages[0].text, "First block\nSecond block");
+    assert.equal(messages[0].meta?.compactCustom?.label, "peer-array");
+  });
+
+  it("forwards details on live pidash:coms-peer-event frames when present", async () => {
+    const dir = makeTempDir("pidash-coms-peer-event-");
+    const server = createServer((_req, res) => {
+      res.end(JSON.stringify({ status: "ok" }));
+    });
+    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const previousChild = process.env.PI_SUBAGENT_CHILD;
+    const previousHost = process.env.PI_PIDASH_HOST;
+    const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
+    const events = new EventEmitter();
+    const frames: Array<Record<string, unknown>> = [];
+
+    const pi = {
+      events,
+      on: (name: string, handler: (event: unknown, ctx: unknown) => void) => {
+        const list = handlers.get(name) ?? [];
+        list.push(handler);
+        handlers.set(name, list);
+      },
+      registerCommand: () => {},
+      getThinkingLevel: () => "medium",
+    } as unknown as ExtensionAPI;
+
+    const ctx = {
+      mode: "tui",
+      cwd: process.cwd(),
+      model: null,
+      sessionManager: {
+        getEntries: () => [],
+        getSessionFile: () => "/tmp/session-coms-peer-event.jsonl",
+      },
+    };
+    const emitPi = (name: string, event: unknown) => {
+      for (const h of handlers.get(name) ?? []) h(event, ctx);
+    };
+
+    sockets.on("connection", (socket) => {
+      socket.on("message", (raw) => {
+        frames.push(JSON.parse(raw.toString()) as Record<string, unknown>);
+      });
+    });
+
+    const waitFor = (predicate: () => boolean, label: string, timeoutMs = 3000): Promise<void> =>
+      new Promise((resolve, reject) => {
+        if (predicate()) return resolve();
+        const deadline = Date.now() + timeoutMs;
+        const timer = setInterval(() => {
+          if (predicate()) {
+            clearInterval(timer);
+            resolve();
+          } else if (Date.now() >= deadline) {
+            clearInterval(timer);
+            reject(new Error(`timed out waiting for ${label}`));
+          }
+        }, 5);
+        timer.unref();
+      });
+
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+      const settingsPath = join(dir, "settings.json");
+      writeFileSync(settingsPath, JSON.stringify({ pidash_enable: true, pidash_port: addr.port }));
+      setGlobalSettingsPath(settingsPath);
+      delete process.env.PI_SUBAGENT_CHILD;
+      delete process.env.PI_PIDASH_HOST;
+
+      registerPidash(pi, {
+        fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+        fetchWorktreeSummary: async () => ({ worktreeCount: 0, worktreeDirtyCount: 0, inLinkedWorktree: false }),
+      });
+
+      emitPi("session_start", { reason: "startup" });
+      await waitFor(() => frames.some((f) => f.type === "replay_complete"), "initial replay_complete");
+
+      events.emit("pidash:coms-peer-event", {
+        customType: "coms-peer-joined",
+        content: "📡 Peer joined: peer-live (gemini-4-neon)",
+        details: { peer: "peer-live", model: "gemini-4-neon" },
+      });
+
+      await waitFor(() => frames.some((f) => f.type === "coms_peer_event"), "coms_peer_event frame");
+      const frame = frames.find((f) => f.type === "coms_peer_event");
+      assert.deepEqual(frame?.details, { peer: "peer-live", model: "gemini-4-neon" });
+      assert.equal(frame?.customType, "coms-peer-joined");
+    } finally {
+      emitPi("session_shutdown", { reason: "exit" });
+      setGlobalSettingsPath(null);
+      if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = previousChild;
+      if (previousHost === undefined) delete process.env.PI_PIDASH_HOST;
+      else process.env.PI_PIDASH_HOST = previousHost;
+      await new Promise<void>((resolve) => sockets.close(() => server.close(() => resolve())));
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("leaves lsp-startup-summary free of compactCustom metadata", () => {

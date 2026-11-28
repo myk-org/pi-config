@@ -178,14 +178,50 @@ export function isLocalDaemonHost(host: string): boolean {
   return parts.every((octet) => /^(?:0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255);
 }
 
+function parseReplayTimestamp(timestamp: unknown): number {
+  if (typeof timestamp === "number" && Number.isFinite(timestamp)) return timestamp;
+  if (typeof timestamp === "string" && timestamp) {
+    const parsed = new Date(timestamp).getTime();
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now();
+}
+
+function normalizeCustomReplayContent(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (raw == null) return "";
+  if (Array.isArray(raw)) {
+    return extractToolContentText(raw) || JSON.stringify(raw);
+  }
+  return JSON.stringify(raw);
+}
+
+function buildCustomMessageReplayEvent(
+  source: { display?: unknown; content?: unknown; customType?: unknown; details?: unknown },
+  timestamp: number,
+): string | null {
+  if (!source.display) return null;
+  const content = normalizeCustomReplayContent(source.content);
+  return JSON.stringify({
+    type: "message_start",
+    message: {
+      role: "custom",
+      display: true,
+      content,
+      customType: source.customType,
+      ...(source.details !== undefined ? { details: source.details } : {}),
+    },
+    timestamp,
+  });
+}
+
 function buildCustomEntryReplayEvent(entry: any): string | null {
   if (!entry || entry.type !== "custom" || entry.customType !== "lsp-startup-summary") {
     return null;
   }
   const summary = typeof entry.data?.summary === "string" ? entry.data.summary.trim() : "";
   if (!summary) return null;
-  const parsedTs = entry.timestamp ? new Date(entry.timestamp).getTime() : NaN;
-  const ts = Number.isFinite(parsedTs) ? parsedTs : Date.now();
+  const ts = parseReplayTimestamp(entry.timestamp);
   return JSON.stringify({
     type: "message_start",
     message: {
@@ -217,9 +253,18 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
         historyCount++;
         continue;
       }
-      if (e.type !== "message" || !e.message) continue;
+      // Pi SessionManager persists `pi.sendMessage(...)` as top-level `custom_message` entries.
+      if (e && e.type === "custom_message") {
+        const customMsgEv = buildCustomMessageReplayEvent(e, parseReplayTimestamp(e.timestamp));
+        if (customMsgEv) {
+          pushBuffered(customMsgEv);
+          historyCount++;
+        }
+        continue;
+      }
+      if (!e || e.type !== "message" || !e.message) continue;
       const msg = e.message;
-      const ts = e.timestamp ? new Date(e.timestamp).getTime() : Date.now();
+      const ts = parseReplayTimestamp(e.timestamp);
 
       if (msg.role === "user") {
         pushBuffered(JSON.stringify({ type: "message_start", message: msg, timestamp: ts }));
@@ -284,24 +329,10 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
         pushBuffered(resultEv);
       }
 
-      // Custom messages (async agent results, coms-*, etc.)
+      // Custom messages fallback shape (`e.type === "message"` with `msg.role === "custom"`)
       if (msg.role === "custom" && msg.display) {
-        const content = typeof msg.content === "string"
-          ? msg.content
-          : Array.isArray(msg.content)
-            ? (extractToolContentText(msg.content) || JSON.stringify(msg.content))
-            : JSON.stringify(msg.content || "");
-        pushBuffered(JSON.stringify({
-          type: "message_start",
-          message: {
-            role: "custom",
-            display: true,
-            content,
-            customType: msg.customType,
-            ...(msg.details !== undefined ? { details: msg.details } : {}),
-          },
-          timestamp: ts,
-        }));
+        const customMsgEv = buildCustomMessageReplayEvent(msg, ts);
+        if (customMsgEv) pushBuffered(customMsgEv);
       }
 
       // Catch-all: any other message role — forward as-is
@@ -1459,9 +1490,14 @@ export function registerPidash(
 
     // Forward coms peer join/leave events to browser
     pi.events.on("pidash:coms-peer-event", (data: unknown) => {
-      const d = data as { customType?: string; content?: string };
+      const d = data as { customType?: string; content?: string; details?: unknown };
       if (!d?.customType) return;
-      client.send({ type: "coms_peer_event", customType: d.customType, content: d.content || "" });
+      client.send({
+        type: "coms_peer_event",
+        customType: d.customType,
+        content: d.content || "",
+        ...(d.details !== undefined ? { details: d.details } : {}),
+      });
     });
 
     // Forward rootless Podman peer image build status to browser (#1512)
