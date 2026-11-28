@@ -293,7 +293,9 @@ function buildDiffPayloadWithBranch(
   cwd: string,
   mode: DiffMode,
   refs?: { from: string; to: string },
+  displayCwd?: string,
 ): { payload: object; defaultBranch?: string } {
+  const reportedCwd = displayCwd || cwd;
   const branch = getBranch(cwd);
   const status = getStatus(cwd);
 
@@ -309,25 +311,25 @@ function buildDiffPayloadWithBranch(
     const working = status.dirty ? getWorkingTreeFiles(cwd) : { staged: [], unstaged: [] };
     log(`buildDiffPayload: branch mode, cwd=${cwd} defaultBranch=${defaultBranch} base=${base.slice(0, 8) || "(empty)"} branch=${branch} committed=${committed.length} staged=${working.staged.length} unstaged=${working.unstaged.length}`);
     return {
-      payload: { type: "diff_update", mode: "branch", committed, staged: working.staged, unstaged: working.unstaged, branch, cwd },
+      payload: { type: "diff_update", mode: "branch", committed, staged: working.staged, unstaged: working.unstaged, branch, cwd: reportedCwd },
       defaultBranch,
     };
   }
 
   if (mode === "commits" && refs) {
     const committed = getChangedFiles(cwd, refs.from, refs.to);
-    return { payload: { type: "diff_update", mode: "commits", committed, staged: [], unstaged: [], branch, cwd, fromRef: refs.from, toRef: refs.to } };
+    return { payload: { type: "diff_update", mode: "commits", committed, staged: [], unstaged: [], branch, cwd: reportedCwd, fromRef: refs.from, toRef: refs.to } };
   }
 
-  return { payload: { type: "diff_update", mode, committed: [], staged: [], unstaged: [], branch, cwd } };
+  return { payload: { type: "diff_update", mode, committed: [], staged: [], unstaged: [], branch, cwd: reportedCwd } };
 }
 
-function buildDiffPayload(cwd: string, mode: DiffMode, refs?: { from: string; to: string }): object {
-  return buildDiffPayloadWithBranch(cwd, mode, refs).payload;
+function buildDiffPayload(cwd: string, mode: DiffMode, refs?: { from: string; to: string }, displayCwd?: string): object {
+  return buildDiffPayloadWithBranch(cwd, mode, refs, displayCwd).payload;
 }
 
-function sendBranchDiffAndCommits(ws: any, cwd: string): void {
-  const { payload, defaultBranch } = buildDiffPayloadWithBranch(cwd, "branch");
+function sendBranchDiffAndCommits(ws: any, cwd: string, displayCwd?: string): void {
+  const { payload, defaultBranch } = buildDiffPayloadWithBranch(cwd, "branch", undefined, displayCwd);
   try { ws.send(JSON.stringify(payload)); } catch {}
   const commits = getLog(cwd, 30, defaultBranch);
   try { ws.send(JSON.stringify({ type: "commits-list", commits })); } catch {}
@@ -362,16 +364,16 @@ function resolveClientRepoKey(cwd: string, sandbox: VerifiedPodmanSandbox | null
 }
 
 function findOwningClientForWorktree(worktreePath: string): PiClient | null {
-  const target = path.resolve(worktreePath);
+  const target = normalizeFsPath(worktreePath);
   // First pass: prefer a client whose active session cwd matches the target checkout exactly
   // (covers both Podman sandbox peers and linked-worktree agents when multiple agents share a repo).
   for (const client of piClients.values() as Iterable<PiClient>) {
-    if (path.resolve(client.session.cwd) === target) return client;
+    if (normalizeFsPath(client.session.cwd) === target) return client;
   }
   // Second pass: only fall back to a dedicated Podman sandbox entry in ownWorktrees; unmanaged
   // native worktrees fall back to the browser's watched session at the caller.
   for (const client of piClients.values() as Iterable<PiClient>) {
-    if (client.ownWorktrees?.some((wt) => wt.sandbox === "podman" && path.resolve(wt.path) === target)) {
+    if (client.ownWorktrees?.some((wt) => wt.sandbox === "podman" && normalizeFsPath(wt.path) === target)) {
       return client;
     }
   }
@@ -386,11 +388,11 @@ function tagOwnWorktrees(
 ): WorktreeInfo[] {
   if (!sandbox) return rawWorktrees;
   const peerName = sandbox.cname || sandbox.containerName;
-  const resolvedCwd = path.resolve(cwd);
+  const canonicalCwd = normalizeFsPath(cwd);
   if (rawWorktrees.length === 0) {
     return [{
-      path: cwd,
-      branch: branch || getBranch(cwd) || "(unknown)",
+      path: sandbox.displayWorkspacePath,
+      branch: branch || getBranch(sandbox.workspaceDir) || "(unknown)",
       head: "",
       isMain: true,
       sandbox: "podman",
@@ -399,9 +401,10 @@ function tagOwnWorktrees(
     }];
   }
   return rawWorktrees.map((wt, idx) => {
-    const isSelf = path.resolve(wt.path) === resolvedCwd || idx === 0;
+    const isSelf = normalizeFsPath(wt.path) === canonicalCwd || idx === 0;
     return {
       ...wt,
+      path: isSelf ? sandbox.displayWorkspacePath : wt.path,
       isMain: isSelf,
       sandbox: "podman" as const,
       containerName: sandbox.containerName,
@@ -419,7 +422,7 @@ function worktreesFingerprint(worktrees: readonly WorktreeInfo[]): string {
 
 const MAX_ON_DISK_SANDBOXES = 32;
 const ON_DISK_SANDBOX_WATCH_OWNER = "__on_disk_sandbox__";
-const onDiskVerifiedSandboxes = new Map<string, { worktree: WorktreeInfo; repoKey: string }>();
+const onDiskVerifiedSandboxes = new Map<string, { worktree: WorktreeInfo; repoKey: string; canonicalPath: string }>();
 const browserWatchGen = new WeakMap<object, number>();
 
 function nextBrowserWatchGen(ws: object): number {
@@ -430,7 +433,7 @@ function nextBrowserWatchGen(ws: object): number {
 
 function buildOnDiskSandboxWorktree(sandbox: VerifiedPodmanSandbox): WorktreeInfo {
   return {
-    path: sandbox.workspaceDir,
+    path: sandbox.displayWorkspacePath,
     branch: getBranch(sandbox.workspaceDir) || "(unknown)",
     head: getHead(sandbox.workspaceDir),
     isMain: false,
@@ -456,14 +459,16 @@ async function verifyOnDiskPodmanSandboxForClient(
 }
 
 function stopOnDiskSandboxWatchers(workspacePath: string): void {
-  const norm = path.resolve(workspacePath);
+  const norm = normalizeFsPath(workspacePath);
   // Keep watchers owned by an actively connected PiClient intact.
   for (const client of piClients.values() as Iterable<PiClient>) {
-    if (path.resolve(client.session.cwd) === norm) return;
-    if (client.ownWorktrees.some((wt) => path.resolve(wt.path) === norm)) return;
+    if (normalizeFsPath(client.session.cwd) === norm) return;
+    if (client.ownWorktrees.some((wt) => normalizeFsPath(wt.path) === norm)) return;
   }
   for (const [wKey, state] of [...activeWatchers.entries()]) {
-    if (wKey.endsWith(`:${workspacePath}`) || wKey.endsWith(`:${norm}`)) {
+    const colonIdx = wKey.indexOf(":");
+    const watchedPath = colonIdx >= 0 ? wKey.slice(colonIdx + 1) : wKey;
+    if (watchedPath === workspacePath || normalizeFsPath(watchedPath) === norm) {
       if (state.debounceTimer) clearTimeout(state.debounceTimer);
       state.watcher.close();
       if (state.gitignoreWatcher) state.gitignoreWatcher.close();
@@ -473,14 +478,14 @@ function stopOnDiskSandboxWatchers(workspacePath: string): void {
 }
 
 function recordOnDiskVerifiedSandbox(sandbox: VerifiedPodmanSandbox, repoKey: string): WorktreeInfo {
-  const key = path.resolve(sandbox.workspaceDir);
+  const key = normalizeFsPath(sandbox.workspaceDir);
   const worktree = buildOnDiskSandboxWorktree(sandbox);
   setBoundedMapEntry(
     onDiskVerifiedSandboxes,
     key,
-    { worktree, repoKey },
+    { worktree, repoKey, canonicalPath: sandbox.workspaceDir },
     MAX_ON_DISK_SANDBOXES,
-    (_evictedKey, evicted) => stopOnDiskSandboxWatchers(evicted.worktree.path),
+    (_evictedKey, evicted) => stopOnDiskSandboxWatchers(evicted.canonicalPath),
   );
   return worktree;
 }
@@ -488,12 +493,12 @@ function recordOnDiskVerifiedSandbox(sandbox: VerifiedPodmanSandbox, repoKey: st
 function buildMergedWorktrees(targetClient: PiClient): WorktreeInfo[] {
   const merged: WorktreeInfo[] = targetClient.ownWorktrees.map((wt) => ({ ...wt }));
   if (!targetClient.repoKey) return merged;
-  const seen = new Set(merged.map((wt) => path.resolve(wt.path)));
+  const seen = new Set(merged.map((wt) => normalizeFsPath(wt.path)));
   for (const other of piClients.values() as Iterable<PiClient>) {
     if (other === targetClient) continue;
     if (!other.repoKey || other.repoKey !== targetClient.repoKey) continue;
     for (const wt of other.ownWorktrees || []) {
-      const norm = path.resolve(wt.path);
+      const norm = normalizeFsPath(wt.path);
       if (seen.has(norm)) continue;
       seen.add(norm);
       merged.push({ ...wt, isMain: false });
@@ -501,7 +506,7 @@ function buildMergedWorktrees(targetClient: PiClient): WorktreeInfo[] {
   }
   for (const entry of onDiskVerifiedSandboxes.values()) {
     if (entry.repoKey !== targetClient.repoKey) continue;
-    const norm = path.resolve(entry.worktree.path);
+    const norm = normalizeFsPath(entry.canonicalPath);
     if (seen.has(norm)) continue;
     seen.add(norm);
     merged.push({ ...entry.worktree, isMain: false });
@@ -719,7 +724,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
     for (const [key, entry] of [...onDiskVerifiedSandboxes.entries()]) {
       if (!activeRepoKeys.has(entry.repoKey)) {
         onDiskVerifiedSandboxes.delete(key);
-        stopOnDiskSandboxWatchers(entry.worktree.path);
+        stopOnDiskSandboxWatchers(entry.canonicalPath);
       }
     }
     syncMergedWorktreesAcrossSessions();
@@ -757,17 +762,32 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
 
       const requestedPath = parsed.worktreePath || client.session.cwd;
       const reqGen = nextBrowserWatchGen(ws);
-      // Validate: allow known worktree paths, session cwd, or a host-verified same-repo
-      // on-disk Podman sandbox (e.g. deep-linked from Statuspage before/without a /ws/pi peer).
-      const allowedPaths = new Set([
-        normalizeFsPath(client.session.cwd),
-        ...client.session.worktrees.map((w: any) => normalizeFsPath(w.path)),
-      ]);
+      // Validate: allow known worktree paths (matching logical or canonical paths), session cwd,
+      // or a host-verified same-repo on-disk Podman sandbox (e.g. deep-linked from Statuspage).
+      const allowedPathMap = new Map<string, { canonicalPath: string; displayPath: string }>();
+      const registerAllowed = (displayPath: string) => {
+        const canonicalPath = normalizeFsPath(displayPath);
+        allowedPathMap.set(canonicalPath, { canonicalPath, displayPath });
+        allowedPathMap.set(path.resolve(displayPath), { canonicalPath, displayPath });
+      };
+      registerAllowed(client.session.cwd);
+      for (const w of client.session.worktrees as WorktreeInfo[]) {
+        registerAllowed(w.path);
+      }
+
       const resolvedPath = normalizeFsPath(requestedPath);
-      if (allowedPaths.has(resolvedPath)) {
-        browserWatchMap.set(ws, { ...watchInfo, worktreePath: resolvedPath });
-        slog.debug("browser watching worktree", { worktreePath: resolvedPath });
-        sendBranchDiffAndCommits(ws, resolvedPath);
+      const allowed = allowedPathMap.get(resolvedPath) ?? allowedPathMap.get(path.resolve(requestedPath));
+      if (allowed) {
+        browserWatchMap.set(ws, {
+          ...watchInfo,
+          worktreePath: allowed.canonicalPath,
+          displayWorktreePath: allowed.displayPath,
+        });
+        slog.debug("browser watching worktree", {
+          worktreePath: allowed.canonicalPath,
+          displayWorktreePath: allowed.displayPath,
+        });
+        sendBranchDiffAndCommits(ws, allowed.canonicalPath, allowed.displayPath);
         return;
       }
 
@@ -788,14 +808,19 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
         // even if the initial session disconnects while another same-repo session survives.
         startWatching(ON_DISK_SANDBOX_WATCH_OWNER, sandbox.workspaceDir);
         syncMergedWorktreesAcrossSessions();
-        browserWatchMap.set(ws, { ...latestWatch, worktreePath: sandbox.workspaceDir });
+        browserWatchMap.set(ws, {
+          ...latestWatch,
+          worktreePath: sandbox.workspaceDir,
+          displayWorktreePath: sandbox.displayWorkspacePath,
+        });
         slog.info("browser watching verified on-disk Podman sandbox", {
           sessionId: expectedSessionId,
           workspaceDir: sandbox.workspaceDir,
+          displayWorkspacePath: sandbox.displayWorkspacePath,
           containerName: sandbox.containerName,
           peerName: sandbox.cname ?? sandbox.containerName,
         });
-        sendBranchDiffAndCommits(ws, sandbox.workspaceDir);
+        sendBranchDiffAndCommits(ws, sandbox.workspaceDir, sandbox.displayWorkspacePath);
       }).catch((err: unknown) => {
         slog.error("watch-worktree sandbox validation failed", { requestedPath, sessionId: expectedSessionId, err });
       });
@@ -810,10 +835,11 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       if (!client) return;
 
       const cwd = watchInfo.worktreePath || client.session.cwd;
+      const displayCwd = watchInfo.displayWorktreePath || watchInfo.worktreePath || client.session.cwd;
       const mode: DiffMode = parsed.mode || "branch";
       const refs = parsed.fromRef && parsed.toRef ? { from: parsed.fromRef, to: parsed.toRef } : undefined;
-      slog.debug("request-diffs", { cwd, mode, fromRef: refs?.from, toRef: refs?.to });
-      const payload = buildDiffPayload(cwd, mode, refs);
+      slog.debug("request-diffs", { cwd, displayCwd, mode, fromRef: refs?.from, toRef: refs?.to });
+      const payload = buildDiffPayload(cwd, mode, refs, displayCwd);
       try { ws.send(JSON.stringify(payload)); } catch {}
       return;
     }
@@ -859,18 +885,34 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
 // ── File watcher (chokidar) ─ real-time change detection ───────────────
 
 function notifyWatchingBrowsers(sessionId: string, changedWorktrees: string[]): void {
-  const changedSet = new Set(changedWorktrees.map((p) => path.resolve(p)));
+  const changedCanonical = new Set(changedWorktrees.map((p) => normalizeFsPath(p)));
+  // Include any matching logical display paths (e.g. symlinked ~/.pi/sandboxes/...) alongside
+  // canonical paths so browsers match stale tabs regardless of Stow/symlinked home dirs.
+  const reportedSet = new Set(changedWorktrees);
+  for (const entry of onDiskVerifiedSandboxes.values()) {
+    if (changedCanonical.has(normalizeFsPath(entry.canonicalPath))) {
+      reportedSet.add(entry.worktree.path);
+    }
+  }
+  for (const client of piClients.values() as Iterable<PiClient>) {
+    for (const wt of client.session.worktrees) {
+      if (changedCanonical.has(normalizeFsPath(wt.path))) {
+        reportedSet.add(wt.path);
+      }
+    }
+  }
+  const reportedWorktrees = Array.from(reportedSet);
   sendToMatchingBrowsers(
     (_browser, watchInfo) => {
       if (!watchInfo?.sessionId) return false;
       if (watchInfo.sessionId === sessionId) return true;
-      if (typeof watchInfo.worktreePath === "string" && changedSet.has(path.resolve(watchInfo.worktreePath))) {
+      if (typeof watchInfo.worktreePath === "string" && changedCanonical.has(normalizeFsPath(watchInfo.worktreePath))) {
         return true;
       }
       const watchedClient = piClients.get(watchInfo.sessionId) as PiClient | undefined;
-      return Boolean(watchedClient?.session.worktrees.some((wt) => changedSet.has(path.resolve(wt.path))));
+      return Boolean(watchedClient?.session.worktrees.some((wt) => changedCanonical.has(normalizeFsPath(wt.path))));
     },
-    { type: "status_changed", sessionId, changedWorktrees },
+    { type: "status_changed", sessionId, changedWorktrees: reportedWorktrees },
   );
 }
 
@@ -1052,7 +1094,7 @@ async function refreshWorktreesForAllSessions(): Promise<void> {
     // Revalidate and refresh any on-disk verified Podman sandboxes so deleted/tampered
     // or re-targeted sandboxes are dropped and branch/head changes stay up to date.
     for (const [key, entry] of [...onDiskVerifiedSandboxes.entries()]) {
-      const stillValid = inspectVerifiedPodmanSandbox(entry.worktree.path);
+      const stillValid = inspectVerifiedPodmanSandbox(entry.canonicalPath);
       const stillSameRepo = stillValid
         ? (PROJECT_CWD
             ? await repoCheckoutMatcher.matchesAsync(stillValid.workspaceDir)
@@ -1060,13 +1102,14 @@ async function refreshWorktreesForAllSessions(): Promise<void> {
         : false;
       if (!stillValid || !stillSameRepo) {
         onDiskVerifiedSandboxes.delete(key);
-        stopOnDiskSandboxWatchers(entry.worktree.path);
+        stopOnDiskSandboxWatchers(entry.canonicalPath);
         continue;
       }
       const freshRaw = await getWorktreesAsync(stillValid.workspaceDir);
       const primary = freshRaw[0];
       entry.worktree = {
         ...entry.worktree,
+        path: stillValid.displayWorkspacePath,
         branch: primary?.branch || getBranch(stillValid.workspaceDir) || "(unknown)",
         head: primary?.head || getHead(stillValid.workspaceDir),
       };

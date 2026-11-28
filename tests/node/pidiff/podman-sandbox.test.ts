@@ -1259,4 +1259,78 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       fx.cleanup();
     }
   });
+
+  it("preserves logical sandbox display path when sandboxBase is under a symlinked .pi directory", async () => {
+    const dir = makeTempDir("pidiff-stow-");
+    const repoDir = join(dir, "repo");
+    const dotfilesPi = join(dir, "dotfiles", ".pi");
+    const realSandboxBase = join(dotfilesPi, "sandboxes");
+    const homeDir = join(dir, "home");
+    const symlinkDotPi = join(homeDir, ".pi");
+    const logicalSandboxBase = join(symlinkDotPi, "sandboxes");
+    let proc: ChildProcess | null = null;
+    const sockets: WebSocket[] = [];
+    try {
+      initGitRepo(repoDir, "main");
+      mkdirSync(realSandboxBase, { recursive: true });
+      mkdirSync(homeDir, { recursive: true });
+      symlinkSync(dotfilesPi, symlinkDotPi);
+
+      const containerName = "pi-peer-repo-stow-0001";
+      const sb = createSandboxClone(realSandboxBase, containerName, repoDir, { cname: "peer-stow" });
+      execFileSync("git", ["checkout", "-b", "feat/stow"], { cwd: sb.workspaceDir, stdio: "ignore" });
+      writeFileSync(join(sb.workspaceDir, "stow.ts"), "export const stow = true;\n");
+      execFileSync("git", ["add", "stow.ts"], { cwd: sb.workspaceDir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "feat: stow commit"], { cwd: sb.workspaceDir, stdio: "ignore" });
+
+      const logicalWorkspace = join(logicalSandboxBase, containerName, "workspace");
+      const port = await findFreePort("pidiff-stow-test");
+      const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
+      proc = spawn(tsxBin, [join(REPO_ROOT, "scripts", "pidiff-server.ts")], {
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+          PI_PIDIFF_PORT: String(port),
+          PI_PIDIFF_CWD: repoDir,
+          PI_COMS_SANDBOX_DIR: logicalSandboxBase,
+        },
+        stdio: "ignore",
+      });
+      await waitForHealth(port);
+
+      const browser = await connectWs(`ws://127.0.0.1:${port}/ws/browser`);
+      sockets.push(browser.ws);
+      await browser.waitFor((m) => m.type === "sessions-list");
+
+      const hostPi = await connectWs(`ws://127.0.0.1:${port}/ws/pi`);
+      sockets.push(hostPi.ws);
+      const hostSessionId = `3001:${repoDir}`;
+      hostPi.ws.send(JSON.stringify({ type: "register", pid: 3001, sessionId: hostSessionId, cwd: repoDir, branch: "main" }));
+      await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === hostSessionId);
+
+      browser.ws.send(JSON.stringify({ type: "watch", sessionId: hostSessionId }));
+      await browser.waitFor((m) => m.type === "diff_update" && m.cwd === repoDir);
+
+      const beforeCount = browser.messages.length;
+      browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: logicalWorkspace }));
+
+      const updated = await browser.waitFor(
+        (m) =>
+          browser.messages.indexOf(m) >= beforeCount &&
+          m.type === "session_updated" &&
+          m.session?.worktrees?.some((w: any) => w.peerName === "peer-stow"),
+      );
+      const tab = updated.session.worktrees.find((w: any) => w.peerName === "peer-stow");
+      assert.equal(tab.path, logicalWorkspace);
+
+      const diffMsg = await browser.waitFor(
+        (m) => browser.messages.indexOf(m) >= beforeCount && m.type === "diff_update" && m.cwd === logicalWorkspace,
+      );
+      assert.equal(diffMsg.committed.some((f: any) => f.name === "stow.ts"), true);
+    } finally {
+      for (const s of sockets) { try { s.terminate(); } catch {} }
+      if (proc && !proc.killed) { try { proc.kill("SIGTERM"); } catch {} }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

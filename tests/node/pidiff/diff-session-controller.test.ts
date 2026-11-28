@@ -1764,4 +1764,77 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     ]);
     ctrl.dispose();
   });
+
+  it("matches symlinked deep-link worktree against canonical Podman sandbox path by containerName", () => {
+    const logicalPath = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
+    const canonicalPath = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        {
+          path: canonicalPath,
+          branch: "feat/stow",
+          head: "bbb2222",
+          isMain: false,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-stow-0001",
+          peerName: "peer-stow",
+        },
+      ],
+    });
+    const ctrl = createDiffSessionController({
+      send: () => true,
+      locationSearch: `?worktree=${encodeURIComponent(logicalPath)}&branch=feat%2Fstow`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+
+    assert.equal(ctrl.getState().activeWorktree?.containerName, "pi-peer-proj-stow-0001");
+    assert.equal(ctrl.getState().activeWorktree?.peerName, "peer-stow");
+    ctrl.dispose();
+  });
+
+  it("accepts canonical diff_update cwd when active Podman sandbox uses symlinked path", () => {
+    const logicalPath = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0002/workspace";
+    const canonicalPath = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0002/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        {
+          path: logicalPath,
+          branch: "feat/stow",
+          head: "bbb2222",
+          isMain: false,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-stow-0002",
+          peerName: "peer-stow",
+        },
+      ],
+    });
+    const ctrl = createDiffSessionController({
+      send: () => true,
+      locationSearch: `?worktree=${encodeURIComponent(logicalPath)}`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "feat/stow",
+      cwd: canonicalPath,
+      committed: [{ name: "stow.ts", oldContents: "", newContents: "ok\n", status: "added" }],
+      staged: [],
+      unstaged: [],
+    });
+
+    assert.equal(ctrl.getState().diffData.files.length, 1);
+    assert.equal(ctrl.getState().diffData.files[0].name, "stow.ts");
+    ctrl.dispose();
+  });
 });

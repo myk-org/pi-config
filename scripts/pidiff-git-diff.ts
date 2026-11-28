@@ -460,6 +460,7 @@ export interface WorktreeInfo {
 export interface VerifiedPodmanSandbox {
   sandboxDir: string;
   workspaceDir: string;
+  displayWorkspacePath: string;
   containerName: string;
   sourceCwd: string;
   cname?: string;
@@ -903,10 +904,14 @@ export function inspectVerifiedPodmanSandbox(
 
   const cname = typeof parsed.cname === "string" && parsed.cname.trim() ? parsed.cname.trim() : undefined;
   const project = typeof parsed.project === "string" && parsed.project.trim() ? parsed.project.trim() : undefined;
+  // Logical path under the configured sandbox base (preserves Stow/symlinked `~/.pi` prefixes
+  // matching `session.cwd` and Statuspage `?worktree=` URLs while `workspaceDir` stays canonical).
+  const displayWorkspacePath = path.join(sandboxBase, containerName, "workspace");
 
   return {
     sandboxDir,
     workspaceDir: realCandidate,
+    displayWorkspacePath,
     containerName,
     sourceCwd,
     ...(cname ? { cname } : {}),

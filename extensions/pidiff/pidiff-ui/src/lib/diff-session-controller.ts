@@ -139,6 +139,30 @@ function normalizePath(p: string): string {
   return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
 }
 
+const PODMAN_SANDBOX_CONTAINER_PATH_RE = /(?:^|\/)(pi-peer-[a-z0-9][a-z0-9._-]{0,55})\/workspace$/;
+
+export function extractPodmanContainerFromPath(p: string | null | undefined): string | null {
+  const norm = p ? normalizePath(p) : "";
+  if (!norm) return null;
+  const match = PODMAN_SANDBOX_CONTAINER_PATH_RE.exec(norm);
+  return match ? match[1] : null;
+}
+
+/**
+ * Compare two workspace paths, matching either exact normalized paths or two rootless Podman
+ * sandbox paths referencing the same container (`.../<containerName>/workspace`) so logical
+ * Stow/symlinked `~/.pi` paths and canonical realpaths match consistently.
+ */
+function matchesWorkspacePath(a: string | null | undefined, b: string | null | undefined): boolean {
+  const na = a ? normalizePath(a) : "";
+  const nb = b ? normalizePath(b) : "";
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const ca = extractPodmanContainerFromPath(na);
+  const cb = extractPodmanContainerFromPath(nb);
+  return Boolean(ca && cb && ca === cb);
+}
+
 /** Parse optional `?session=...&worktree=...&branch=...` deep-link query params. */
 export function parseDeepLinkParams(search?: string): DeepLinkParams | null {
   if (!search) return null;
@@ -170,8 +194,8 @@ export function resolveDeepLinkTarget(
   const branch = deepLink.branch || "";
 
   const sessionHasWorktree = (s: PiSession, wt: string): boolean =>
-    normalizePath(s.cwd) === wt ||
-    Boolean(s.worktrees?.some((w) => normalizePath(w.path) === wt));
+    matchesWorkspacePath(s.cwd, wt) ||
+    Boolean(s.worktrees?.some((w) => matchesWorkspacePath(w.path, wt)));
 
   let session: PiSession | undefined;
   if (deepLink.session) {
@@ -180,11 +204,11 @@ export function resolveDeepLinkTarget(
     );
   }
   if (!session && normWorktree) {
-    session = sessions.find((s) => normalizePath(s.cwd) === normWorktree);
+    session = sessions.find((s) => matchesWorkspacePath(s.cwd, normWorktree));
   }
   if (!session && normWorktree) {
     session = sessions.find((s) =>
-      s.worktrees?.some((w) => normalizePath(w.path) === normWorktree),
+      s.worktrees?.some((w) => matchesWorkspacePath(w.path, normWorktree)),
     );
   }
   if (!session && !normWorktree && branch) {
@@ -198,13 +222,13 @@ export function resolveDeepLinkTarget(
   let worktree: Worktree | null = null;
   if (session.worktrees?.length) {
     if (normWorktree) {
-      worktree = session.worktrees.find((w) => normalizePath(w.path) === normWorktree) ?? null;
+      worktree = session.worktrees.find((w) => matchesWorkspacePath(w.path, normWorktree)) ?? null;
     }
     if (!worktree && !normWorktree && branch) {
       worktree = session.worktrees.find((w) => w.branch === branch) ?? null;
     }
   }
-  if (normWorktree && !worktree && normalizePath(session.cwd) !== normWorktree) {
+  if (normWorktree && !worktree && !matchesWorkspacePath(session.cwd, normWorktree)) {
     return null;
   }
   return { session, worktree };
@@ -504,7 +528,7 @@ export function createDiffSessionController(
     });
     bindSession(resolved.session, { resetWorktree: true, sessions });
     const wt = resolved.worktree;
-    if (wt && (!wt.isMain || normalizePath(wt.path) !== normalizePath(resolved.session.cwd))) {
+    if (wt && (!wt.isMain || !matchesWorkspacePath(wt.path, resolved.session.cwd))) {
       selectWorktree(wt);
     }
   }
@@ -519,7 +543,7 @@ export function createDiffSessionController(
           return;
         }
         const activePath = getActivePath();
-        if (typeof ev.cwd === "string" && ev.cwd && activePath && normalizePath(ev.cwd) !== normalizePath(activePath)) {
+        if (typeof ev.cwd === "string" && ev.cwd && activePath && !matchesWorkspacePath(ev.cwd, activePath)) {
           log.debug("ignoring diff_update for inactive path", { incoming: ev.cwd, active: activePath });
           return;
         }
@@ -553,7 +577,7 @@ export function createDiffSessionController(
           const nextStaleWorktrees = new Set(state.staleWorktrees);
           for (const p of ev.changedWorktrees) nextStaleWorktrees.add(p);
           const activePath = getActivePath();
-          const nextStale = activePath && ev.changedWorktrees.includes(activePath)
+          const nextStale = activePath && ev.changedWorktrees.some((p: string) => matchesWorkspacePath(p, activePath))
             ? true
             : state.stale;
           commitState({ staleWorktrees: nextStaleWorktrees, stale: nextStale });
@@ -671,7 +695,7 @@ export function createDiffSessionController(
           writeStoredSession(storage, nextActive);
           if (state.activeWorktree && Array.isArray(ev.session.worktrees)) {
             const matchedWorktree = nextActive.worktrees.find(
-              (w: Worktree) => normalizePath(w.path) === normalizePath(state.activeWorktree!.path),
+              (w: Worktree) => matchesWorkspacePath(w.path, state.activeWorktree!.path),
             );
             if (!matchedWorktree) {
               log.info("active worktree removed from session, resetting to session root", {
