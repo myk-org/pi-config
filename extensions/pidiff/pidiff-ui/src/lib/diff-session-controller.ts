@@ -290,6 +290,7 @@ export function createDiffSessionController(
   const listeners = new Set<() => void>();
   let sessionBound = false;
   let commitsRequested = false;
+  let deepLinkProbeSentFor: string | null = null;
   let loadingTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -473,11 +474,25 @@ export function createDiffSessionController(
     });
   }
 
+  function maybeProbePendingDeepLinkWorktree(session: PiSession): void {
+    const targetWorktree = pendingDeepLink?.worktree ? normalizePath(pendingDeepLink.worktree) : "";
+    if (!targetWorktree) return;
+    const probeKey = `${session.sessionId}\0${targetWorktree}`;
+    if (deepLinkProbeSentFor === probeKey) return;
+    deepLinkProbeSentFor = probeKey;
+    log.debug("probing server watch-worktree for unresolved deep-link", {
+      sessionId: session.sessionId,
+      worktreePath: targetWorktree,
+    });
+    send({ type: "watch-worktree", worktreePath: targetWorktree });
+  }
+
   function applyDeepLinkResolution(
     resolved: DeepLinkResolution,
     sessions?: PiSession[],
   ): void {
     pendingDeepLink = null;
+    deepLinkProbeSentFor = null;
     log.info("deep-link selected session", {
       sessionId: resolved.session.sessionId,
       worktreePath: resolved.worktree?.path || "",
@@ -561,6 +576,7 @@ export function createDiffSessionController(
             : sessions[0];
           log.info("auto-selected session from sessions-list", { sessionId: target.sessionId });
           bindSession(target, { resetWorktree: true, sessions });
+          maybeProbePendingDeepLinkWorktree(target);
           return;
         }
         if (!sessionBound && sessions.length === 0 && state.activeSession) {
@@ -594,6 +610,7 @@ export function createDiffSessionController(
         if (!sessionBound) {
           log.info("auto-selected added session", { sessionId: ev.session.sessionId });
           bindSession(ev.session, { resetWorktree: true, sessions: nextSessions });
+          maybeProbePendingDeepLinkWorktree(ev.session);
           return;
         }
         commitState({ sessions: nextSessions });
@@ -691,12 +708,14 @@ export function createDiffSessionController(
 
   function switchSession(session: PiSession): void {
     pendingDeepLink = null;
+    deepLinkProbeSentFor = null;
     log.info("switchSession", { sessionId: session.sessionId, branch: session.branch });
     bindSession(session, { resetWorktree: true, clearStaleWorktrees: true });
   }
 
   function switchWorktree(worktree: Worktree): void {
     pendingDeepLink = null;
+    deepLinkProbeSentFor = null;
     log.info("switchWorktree", { worktreePath: worktree.path, branch: worktree.branch });
     selectWorktree(worktree);
   }

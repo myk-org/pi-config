@@ -1066,4 +1066,64 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       fx.cleanup();
     }
   });
+
+  it("accepts watch-worktree for a host-verified on-disk same-repo Podman sandbox without a connected peer", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      // Create a second verified same-repo Podman sandbox on disk that NEVER connects over /ws/pi.
+      const offlineSb = createSandboxClone(fx.sandboxBase, "pi-peer-my-repo-offline-beef0001", fx.wtDir, {
+        cname: "peer-offline",
+      });
+      writeFileSync(join(offlineSb.workspaceDir, "offline-edit.ts"), "export const offline = 1;\n");
+      execFileSync("git", ["add", "offline-edit.ts"], { cwd: offlineSb.workspaceDir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "feat: offline commit"], { cwd: offlineSb.workspaceDir, stdio: "ignore" });
+      writeFileSync(join(offlineSb.workspaceDir, "README.md"), "base content\noffline unstaged\n");
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+
+      const beforeCount = fx.browser.messages.length;
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: offlineSb.workspaceDir }));
+
+      const updated = await fx.browser.waitFor(
+        (m) =>
+          fx.browser.messages.indexOf(m) >= beforeCount &&
+          m.type === "session_updated" &&
+          m.session?.sessionId === fx.hostSessionId &&
+          m.session.worktrees?.some((w: any) => w.sandbox === "podman" && w.peerName === "peer-offline"),
+      );
+      const tab = updated.session.worktrees.find((w: any) => w.peerName === "peer-offline");
+      assert.equal(tab.containerName, "pi-peer-my-repo-offline-beef0001");
+      assert.equal(tab.branch, "feat/issue-1542");
+
+      const diffMsg = await fx.browser.waitFor(
+        (m) => fx.browser.messages.indexOf(m) >= beforeCount && m.type === "diff_update" && m.cwd === realpathSync(offlineSb.workspaceDir),
+      );
+      assert.equal(diffMsg.committed.some((f: any) => f.name === "offline-edit.ts"), true);
+      assert.equal(diffMsg.unstaged.some((f: any) => f.name === "README.md"), true);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("rejects watch-worktree for an unrelated-repo on-disk Podman sandbox", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+
+      const beforeCount = fx.browser.messages.length;
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: fx.otherSb.workspaceDir }));
+      await new Promise((r) => setTimeout(r, 250));
+
+      const after = fx.browser.messages.slice(beforeCount);
+      assert.equal(after.some((m) => m.type === "diff_update" && m.cwd === realpathSync(fx.otherSb.workspaceDir)), false);
+      assert.equal(
+        after.some((m) => m.type === "session_updated" && m.session?.worktrees?.some((w: any) => w.peerName === "peer-other")),
+        false,
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
 });

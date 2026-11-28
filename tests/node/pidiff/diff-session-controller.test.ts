@@ -1661,4 +1661,49 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     assert.equal(ctrl.getState().openForms[0].file, "dual.ts");
     ctrl.dispose();
   });
+
+  it("probes server watch-worktree when deep-link worktree is absent from sessions-list", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-offline-beef0001/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [{ path: "/repo/main", branch: "main", head: "aaa1111", isMain: true }],
+    });
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({
+      send: (m) => { sent.push(m); return true; },
+      locationSearch: `?worktree=${encodeURIComponent(sandboxPath)}&branch=feat%2Foffline`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+
+    assert.deepEqual(sent, [
+      { type: "watch", sessionId: "main-1" },
+      { type: "watch-worktree", worktreePath: sandboxPath },
+    ]);
+
+    // When the server verifies the on-disk sandbox and broadcasts session_updated, the tab activates.
+    ctrl.handleMessage({
+      type: "session_updated",
+      session: {
+        ...sMain,
+        worktrees: [
+          ...sMain.worktrees,
+          {
+            path: sandboxPath,
+            branch: "feat/offline",
+            head: "bbb2222",
+            isMain: false,
+            sandbox: "podman",
+            containerName: "pi-peer-proj-offline-beef0001",
+            peerName: "peer-offline",
+          },
+        ],
+      },
+    });
+    assert.equal(ctrl.getState().activeWorktree?.path, sandboxPath);
+    assert.equal(ctrl.getState().activeWorktree?.peerName, "peer-offline");
+    ctrl.dispose();
+  });
 });
