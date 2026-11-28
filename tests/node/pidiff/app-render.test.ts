@@ -125,3 +125,142 @@ describe("RefreshButton", () => {
     assert.equal(clicks, 1);
   });
 });
+
+describe("CommitsBar (#1544)", () => {
+  const LONG_COMMITS = [
+    {
+      hash: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+      short: "aaaa111",
+      subject: "feat(pidiff): very long commit subject line designed to exceed standard viewport widths when rendered twice",
+      date: "2026-11-28",
+    },
+    {
+      hash: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+      short: "bbbb222",
+      subject: "fix(pidiff): another very long commit subject line that must truncate cleanly inside flex-1 min-w-0",
+      date: "2026-11-27",
+    },
+  ];
+
+  it("constrains CommitSelect wrappers with flex-1 min-w-0", async () => {
+    const { CommitsBar } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    const html = renderToString(
+      createElement(CommitsBar, {
+        commits: LONG_COMMITS,
+        commitFrom: LONG_COMMITS[1].hash,
+        commitTo: LONG_COMMITS[0].hash,
+        onChangeFrom: () => {},
+        onChangeTo: () => {},
+        onSwap: () => {},
+        onCompare: () => {},
+      }),
+    );
+    const wrappers = html.match(/class="flex-1 min-w-0"/g) ?? [];
+    assert.equal(wrappers.length, 2);
+  });
+
+  it("truncates CommitSelect elements with w-full min-w-0 truncate", async () => {
+    const { CommitsBar } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    const html = renderToString(
+      createElement(CommitsBar, {
+        commits: LONG_COMMITS,
+        commitFrom: LONG_COMMITS[1].hash,
+        commitTo: LONG_COMMITS[0].hash,
+        onChangeFrom: () => {},
+        onChangeTo: () => {},
+        onSwap: () => {},
+        onCompare: () => {},
+      }),
+    );
+    const selects = html.match(/<select[^>]*class="[^"]*w-full min-w-0[^"]*truncate[^"]*"/g) ?? [];
+    assert.equal(selects.length, 2);
+  });
+
+  it("marks the Compare button shrink-0", async () => {
+    const { CommitsBar } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    const html = renderToString(
+      createElement(CommitsBar, {
+        commits: LONG_COMMITS,
+        commitFrom: LONG_COMMITS[1].hash,
+        commitTo: LONG_COMMITS[0].hash,
+        onChangeFrom: () => {},
+        onChangeTo: () => {},
+        onSwap: () => {},
+        onCompare: () => {},
+      }),
+    );
+    assert.match(html, /data-pidiff-compare-commits="true"[^>]*class="[^"]*shrink-0[^"]*"/);
+  });
+
+  it("marks the Swap button shrink-0 with descriptive title", async () => {
+    const { CommitsBar } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    const html = renderToString(
+      createElement(CommitsBar, {
+        commits: LONG_COMMITS,
+        commitFrom: LONG_COMMITS[1].hash,
+        commitTo: LONG_COMMITS[0].hash,
+        onChangeFrom: () => {},
+        onChangeTo: () => {},
+        onSwap: () => {},
+        onCompare: () => {},
+      }),
+    );
+    assert.match(html, /data-pidiff-swap-commits="true"[^>]*class="[^"]*shrink-0[^"]*"[^>]*title="Swap base and head commits"/);
+  });
+
+  it("disables Swap when commitFrom is empty", async () => {
+    const { CommitsBar } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    const html = renderToString(
+      createElement(CommitsBar, {
+        commits: [LONG_COMMITS[0]],
+        commitFrom: "",
+        commitTo: LONG_COMMITS[0].hash,
+        onChangeFrom: () => {},
+        onChangeTo: () => {},
+        onSwap: () => {},
+        onCompare: () => {},
+      }),
+    );
+    assert.match(html, /data-pidiff-swap-commits="true"[^>]*disabled/);
+  });
+
+  it("invokes onSwap when Swap button is clicked", async () => {
+    const { CommitsBar } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    let swaps = 0;
+    const vnode = CommitsBar({
+      commits: LONG_COMMITS,
+      commitFrom: LONG_COMMITS[1].hash,
+      commitTo: LONG_COMMITS[0].hash,
+      onChangeFrom: () => {},
+      onChangeTo: () => {},
+      onSwap: () => { swaps += 1; },
+      onCompare: () => {},
+    }) as { props: { children: { props: { children: Array<{ props?: Record<string, unknown> }> } } } };
+    const swapBtn = vnode.props.children.props.children.find(
+      (child) => child?.props?.["data-pidiff-swap-commits"] === "true",
+    );
+    assert.ok(swapBtn);
+    (swapBtn.props!.onClick as () => void)();
+    assert.equal(swaps, 1);
+  });
+
+  it("invokes onCompare when Compare button is clicked", async () => {
+    const { CommitsBar } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    let compares = 0;
+    const vnode = CommitsBar({
+      commits: LONG_COMMITS,
+      commitFrom: LONG_COMMITS[1].hash,
+      commitTo: LONG_COMMITS[0].hash,
+      onChangeFrom: () => {},
+      onChangeTo: () => {},
+      onSwap: () => {},
+      onCompare: () => { compares += 1; },
+    }) as { props: { children: { props: { children: Array<{ props?: Record<string, unknown> }> } } } };
+    const compareBtn = vnode.props.children.props.children.find(
+      (child) => child?.props?.["data-pidiff-compare-commits"] === "true",
+    );
+    assert.ok(compareBtn);
+    (compareBtn.props!.onClick as () => void)();
+    assert.equal(compares, 1);
+  });
+});

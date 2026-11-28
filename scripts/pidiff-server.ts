@@ -16,10 +16,15 @@ import { promisify } from "node:util";
 import { createDaemonServer, resolveUiDir } from "./daemon-shared.ts";
 import {
   batchReadGitObjects,
+  buildCommitsDiffPayload,
   createRepoCheckoutMatcher,
+  parseCommitRefs,
   parseDiffEntries,
   parseWorktreeList,
+  readChangedFiles,
+  readGitLog,
   type FileContentsData,
+  type GitLogEntry,
   type WorktreeInfo,
 } from "./pidiff-git-diff.ts";
 import { isGitIgnoredRelPath, parseGitIgnoredWatchFilter, type GitIgnoredWatchFilter } from "./pidiff-git-ignore.ts";
@@ -148,27 +153,9 @@ function getLog(
   cwd: string,
   count: number = 30,
   resolvedDefaultBranch?: string,
-): Array<{ hash: string; short: string; subject: string; date: string }> {
-  count = Math.min(count, 100); // Clamp to prevent DoS
-  try {
-    const defaultBranch = resolvedDefaultBranch !== undefined ? resolvedDefaultBranch : getDefaultRemoteBranch(cwd);
-    // Use %x00 (NUL) as record separator and %x01 as field separator to handle newlines in subjects
-    const fmt = "%H%x01%h%x01%s%x01%ai%x00";
-    let args = ["log", `--format=${fmt}`, `-${count}`];
-    if (defaultBranch) {
-      args = ["log", `--format=${fmt}`, `-${count}`, `${defaultBranch}..HEAD`];
-    }
-    const raw = gitExec(args, cwd);
-    if (!raw) return [];
-    const commits: Array<{ hash: string; short: string; subject: string; date: string }> = [];
-    for (const record of raw.split("\0").filter(Boolean)) {
-      const fields = record.split("\x01");
-      if (fields.length >= 4) {
-        commits.push({ hash: fields[0], short: fields[1], subject: fields[2], date: fields[3] });
-      }
-    }
-    return commits;
-  } catch (e: any) { log(`getLog error: ${e.message}`); return []; }
+): GitLogEntry[] {
+  const defaultBranch = resolvedDefaultBranch !== undefined ? resolvedDefaultBranch : getDefaultRemoteBranch(cwd);
+  return readGitLog(GIT_BIN, cwd, count, defaultBranch, () => resolveGitBin());
 }
 
 // ── File-contents diff helpers ───────────────────────────────────────
@@ -178,23 +165,7 @@ function readGitObjects(cwd: string, specs: string[]): Map<string, string> {
 }
 
 function getChangedFiles(cwd: string, baseRef: string, headRef: string = "HEAD"): FileContentsData[] {
-  try {
-    const raw = gitExec(["diff", "--name-status", baseRef, headRef], cwd);
-    if (!raw) return [];
-    const entries = parseDiffEntries(raw);
-    const specs: string[] = [];
-    for (const entry of entries) {
-      if (entry.status !== "added") specs.push(`${baseRef}:${entry.oldName}`);
-      if (entry.status !== "deleted") specs.push(`${headRef}:${entry.name}`);
-    }
-    const blobs = readGitObjects(cwd, specs);
-    return entries.map((entry) => ({
-      name: entry.name,
-      oldContents: entry.status !== "added" ? (blobs.get(`${baseRef}:${entry.oldName}`) ?? "") : "",
-      newContents: entry.status !== "deleted" ? (blobs.get(`${headRef}:${entry.name}`) ?? "") : "",
-      status: entry.status,
-    }));
-  } catch (e: any) { log(`getChangedFiles error (base=${baseRef} head=${headRef}): ${e.message}`); return []; }
+  return readChangedFiles(GIT_BIN, cwd, baseRef, headRef, () => resolveGitBin());
 }
 
 function getStagedFiles(cwd: string): FileContentsData[] {
@@ -287,9 +258,10 @@ function buildDiffPayloadWithBranch(
     };
   }
 
-  if (mode === "commits" && refs) {
-    const committed = getChangedFiles(cwd, refs.from, refs.to);
-    return { payload: { type: "diff_update", mode: "commits", committed, staged: [], unstaged: [], branch, cwd, fromRef: refs.from, toRef: refs.to } };
+  if (mode === "commits") {
+    return {
+      payload: buildCommitsDiffPayload(GIT_BIN, cwd, branch, refs, () => resolveGitBin()),
+    };
   }
 
   return { payload: { type: "diff_update", mode, committed: [], staged: [], unstaged: [], branch, cwd } };
@@ -464,8 +436,22 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       if (!client) return;
 
       const cwd = watchInfo.worktreePath || client.session.cwd;
-      const mode: DiffMode = parsed.mode || "branch";
-      const refs = parsed.fromRef && parsed.toRef ? { from: parsed.fromRef, to: parsed.toRef } : undefined;
+      const mode: DiffMode = parsed.mode === "commits" ? "commits" : "branch";
+      let refs: { from: string; to: string } | undefined;
+      if (mode === "commits" && (parsed.fromRef !== undefined || parsed.toRef !== undefined)) {
+        const sanitized = parseCommitRefs(parsed.fromRef, parsed.toRef);
+        if (!sanitized) {
+          slog.warn("request-diffs rejected invalid commit refs", {
+            cwd,
+            fromRef: parsed.fromRef,
+            toRef: parsed.toRef,
+          });
+          const payload = buildDiffPayload(cwd, "commits");
+          try { ws.send(JSON.stringify(payload)); } catch {}
+          return;
+        }
+        refs = sanitized;
+      }
       slog.debug("request-diffs", { cwd, mode, fromRef: refs?.from, toRef: refs?.to });
       const payload = buildDiffPayload(cwd, mode, refs);
       try { ws.send(JSON.stringify(payload)); } catch {}
