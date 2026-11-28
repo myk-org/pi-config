@@ -83,7 +83,7 @@ describe("isPeerBusy (#1509)", () => {
 describe("coms_peers formatters (#1509)", () => {
 	it("marks a peer with busy false plus workload.agents 1 as busy in formatPeerTable", () => {
 		const table = formatPeerTable([makeRow({ name: "runner", busy: false, workload: { agents: 1, tasks: 0, crons: 0 } })]);
-		assert.match(table, /● runner · proj-a \(busy ctx:18% pid:4242\) ⏳1/);
+		assert.match(table, /● runner · proj-a \(busy ctx:18% pid:4242 💻\) ⏳1/);
 	});
 
 	it("counts a peer running async agents in the formatPeerTable header", () => {
@@ -97,7 +97,7 @@ describe("coms_peers formatters (#1509)", () => {
 	it("keeps a peer with only pending tasks idle in formatPeerTable", () => {
 		const table = formatPeerTable([makeRow({ name: "planner", busy: false, workload: { agents: 0, tasks: 3, crons: 0 } })]);
 		assert.match(table, /^1 peer\(s\):/);
-		assert.match(table, /● planner · proj-a \(idle ctx:18% pid:4242\) ☰3/);
+		assert.match(table, /● planner · proj-a \(idle ctx:18% pid:4242 💻\) ☰3/);
 	});
 
 	it("reports busy in formatPeerDetailLines when workload.agents is positive", () => {
