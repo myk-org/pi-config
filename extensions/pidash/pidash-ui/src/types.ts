@@ -1,5 +1,7 @@
 import type {
   ChatMessage,
+  CompactCustomSummary,
+  CompactCustomType,
   MessageRole,
   PendingUiRequestPayload,
   SessionCommandInfo,
@@ -17,6 +19,8 @@ import type {
 } from "../../../shared/types.ts";
 export type {
   ChatMessage,
+  CompactCustomSummary,
+  CompactCustomType,
   MessageRole,
   PendingUiRequestPayload,
   SessionCommandInfo,
