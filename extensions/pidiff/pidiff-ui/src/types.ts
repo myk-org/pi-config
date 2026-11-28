@@ -6,6 +6,8 @@ export interface FileDiffData {
   newContents: string;
   status: "added" | "modified" | "deleted" | "renamed";
   area: "staged" | "unstaged" | "committed";
+  contentUnavailable?: boolean;
+  unavailableReason?: "oversized" | "symlink" | "unavailable";
 }
 
 export interface GitCommit {
@@ -25,17 +27,25 @@ export interface DiffData {
 
 export interface Worktree {
   path: string;
+  canonicalPath?: string;
   branch: string;
   head: string;
   isMain: boolean;
+  sandbox?: "podman";
+  containerName?: string;
+  peerName?: string;
 }
 
 export interface PiSession {
   sessionId: string;
   cwd: string;
+  canonicalPath?: string;
   branch: string;
   repo: string;
   worktrees: Worktree[];
+  sandbox?: "podman";
+  containerName?: string;
+  peerName?: string;
 }
 
 export interface ReviewCommentReply {

@@ -4,6 +4,8 @@ export declare const MIN_PI_VERSION: string;
 export declare const DEFAULT_PIDS_LIMIT: number;
 export declare const DEFAULT_PIDASH_HOST: string;
 export declare const DEFAULT_PIDIFF_HOST: string;
+export declare const CONTAINER_PIDIFF_BRIDGE_DIR: string;
+export declare const CONTAINER_PIDIFF_BRIDGE_SOCK: string;
 export declare const MAX_SANDBOX_BACKUPS: number;
 export declare const PROJECT_PI_RESOURCE_DIRS: readonly string[];
 export declare const BUNDLED_CONTAINER_PACKAGES: Set<string>;
@@ -57,6 +59,8 @@ export interface PodmanRunArgsOptions {
   pidashHost?: string;
   pidiffHost?: string;
   pidashPort?: number;
+  pidiffPort?: number;
+  pidiffBridgeDir?: string;
   passthroughEnvKeys?: string[];
   env?: Record<string, string | undefined>;
 }
@@ -99,7 +103,7 @@ export declare function createPodmanLogger(logPath?: string): {
 };
 
 export declare function resolveDefaultBuildPaths(homeDir?: string): BuildPaths;
-export declare function resolveSandboxBaseDir(homeDir?: string): string;
+export declare function resolveSandboxBaseDir(homeDir?: string, env?: Record<string, string | undefined>): string;
 export declare function resolvePackageRoot(moduleUrl?: string): string;
 export declare function isValidPeerContainerName(value: unknown): value is string;
 export declare function validateBaseImage(baseImage: unknown): { ok: true; value: string } | { ok: false; error: string };
@@ -172,6 +176,24 @@ export declare function resolveProjectPiSourceRoots(
   sourceCwd: string,
   execFn?: (...args: any[]) => any,
 ): string[];
+export declare function probeLoopbackPidiffHealth(port: number, timeoutMs?: number): Promise<boolean>;
+export declare function resolveHostPidiffPort(
+  sourceCwd: string,
+  opts?: {
+    execFileSync?: (...args: any[]) => any;
+    pidAliveFn?: (pid: number) => boolean;
+    probeHealthFn?: (port: number) => Promise<boolean>;
+    logger?: ReturnType<typeof createPodmanLogger>;
+  },
+): Promise<number | null>;
+export declare function startHostPidiffBridge(
+  pidiffPort: number,
+  opts?: {
+    tmpDir?: string;
+    workspacePath?: string;
+    logger?: ReturnType<typeof createPodmanLogger>;
+  },
+): Promise<{ bridgeDir: string; socketPath: string; close: () => void }>;
 export declare function syncProjectPiResources(opts: {
   sandboxDir: string;
   workspaceDir: string;
@@ -206,7 +228,7 @@ export declare function prepareSandboxWorkspace(opts: {
   maxBackups?: number;
   execFileSync?: (...args: any[]) => any;
   logger?: ReturnType<typeof createPodmanLogger>;
-}): { workspaceDir: string; cloned: boolean; revived: boolean; backupPath?: string | null };
+}): { workspaceDir: string; cloned: boolean; revived: boolean; backupPath?: string | null; sourceCwd?: string };
 export declare function buildPodmanRunArgs(opts: PodmanRunArgsOptions): string[];
 export declare function isPidAlive(pid: unknown): boolean;
 export declare function readBuildLock(lockPath: string): Record<string, any> | null;

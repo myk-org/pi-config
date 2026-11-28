@@ -568,7 +568,13 @@ describe("coms_auto_start interactive lifecycle (#1503)", { concurrency: false }
 		cleanupFns.push(() => reg.runtime.stop({ reason: "test_cleanup" }));
 		const ctx = makeSessionCtx(workspace, "sess-locked", { entries: fake.customEntries });
 
-		await fake.handlers.get("session_start")!({ reason: "startup" }, ctx);
+		// Keep the Node event loop alive while awaiting the unref'd lock poll timer in this test.
+		const keepAlive = setInterval(() => {}, 1000);
+		try {
+			await fake.handlers.get("session_start")!({ reason: "startup" }, ctx);
+		} finally {
+			clearInterval(keepAlive);
+		}
 
 		assert.equal(reg.runtime.isActive(), false);
 		assert.equal(isComsActive("sess-locked"), false);

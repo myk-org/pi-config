@@ -8,6 +8,7 @@ export function FileTree() {
   return null;
 }
 
+const EMPTY_SELECTION = [];
 export function useFileTreeSelection() {
-  return {};
+  return EMPTY_SELECTION;
 }

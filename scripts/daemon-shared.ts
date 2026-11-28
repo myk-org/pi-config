@@ -178,6 +178,7 @@ export interface DaemonServerOptions {
   /** Extra /api/* routes before fallback to serveUi */
   extraApiRoutes?: (url: URL, req: IncomingMessage, res: ServerResponse) => boolean;
   /** Called when a pi session WebSocket sends a message (5th arg is the raw decoded WS text). */
+  onPiConnect?: (ws: any, req?: IncomingMessage) => void;
   onPiMessage: (ws: any, parsed: any, getPiClient: () => any, setPiClient: (c: any) => void, raw?: string) => void;
   /** Called when a pi session WebSocket closes */
   onPiClose: (piClient: any, ws: any) => void;
@@ -207,7 +208,7 @@ export function createDaemonServer(opts: DaemonServerOptions) {
   const {
     port, uiDir, uiName, log,
     extraApiRoutes,
-    onPiMessage, onPiClose, onPiError,
+    onPiConnect, onPiMessage, onPiClose, onPiError,
     onBrowserConnect, onBrowserMessage, onBrowserWatch,
     extraUpgrades,
     listenAddress = "127.0.0.1",
@@ -261,8 +262,9 @@ export function createDaemonServer(opts: DaemonServerOptions) {
   // ── Pi WebSocket ────────────────────────────────────────────────
 
   const piWss = new WebSocket.Server({ noServer: true });
-  piWss.on("connection", (ws: any) => {
+  piWss.on("connection", (ws: any, req?: IncomingMessage) => {
     let piClient: any = null;
+    if (onPiConnect) onPiConnect(ws, req);
 
     ws.on("message", (data: Buffer) => {
       try {

@@ -10,6 +10,8 @@
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +27,8 @@ export const MIN_PI_VERSION = "1.7.0";
 export const DEFAULT_PIDS_LIMIT = 512;
 export const DEFAULT_PIDASH_HOST = "host.containers.internal";
 export const DEFAULT_PIDIFF_HOST = "host.containers.internal";
+export const CONTAINER_PIDIFF_BRIDGE_DIR = "/run/pi-pidiff";
+export const CONTAINER_PIDIFF_BRIDGE_SOCK = `${CONTAINER_PIDIFF_BRIDGE_DIR}/s`;
 export const MAX_SANDBOX_BACKUPS = 3;
 export const PROJECT_PI_RESOURCE_DIRS = ["skills", "agents", "prompts"];
 export const BUNDLED_CONTAINER_PACKAGES = new Set([
@@ -101,9 +105,14 @@ export function resolveDefaultBuildPaths(homeDir = os.homedir()) {
   };
 }
 
-/** Per-container sandboxes live under `~/.pi/sandboxes/<container>` — outside `~/.pi/coms/`. */
-export function resolveSandboxBaseDir(homeDir = os.homedir()) {
-  return path.join(homeDir, ".pi", "sandboxes");
+/** Per-container sandboxes live under `~/.pi/sandboxes/<container>` (or `PI_COMS_SANDBOX_DIR`) — outside `~/.pi/coms/`. */
+export function resolveSandboxBaseDir(homeDir, env = process.env) {
+  if (homeDir !== undefined) {
+    return path.join(homeDir, ".pi", "sandboxes");
+  }
+  const configured = (env?.PI_COMS_SANDBOX_DIR || "").trim();
+  if (configured) return path.resolve(configured);
+  return path.join(os.homedir(), ".pi", "sandboxes");
 }
 
 export function resolvePackageRoot(moduleUrl = import.meta.url) {
@@ -677,6 +686,328 @@ export function resolveProjectPiSourceRoots(sourceCwd, execFn = execFileSync) {
     unique.push(normalized);
   }
   return unique;
+}
+
+const MAX_LOCK_INT_FILE_BYTES = 64;
+
+function readRegularSmallIntFile(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > MAX_LOCK_INT_FILE_BYTES) {
+      return null;
+    }
+    const raw = fs.readFileSync(filePath, "utf8").trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const val = Number.parseInt(raw, 10);
+    return Number.isSafeInteger(val) && val > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Probe host loopback `pidiff-server` `/api/health` without spawning anything. */
+export function probeLoopbackPidiffHealth(port, timeoutMs = 1000) {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = http.get(
+      { host: "127.0.0.1", port, path: "/api/health", timeout: timeoutMs },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          finish(false);
+          return;
+        }
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (body.length < 4096) body += chunk;
+        });
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(body);
+            finish(Boolean(parsed && typeof parsed === "object" && parsed.status === "ok"));
+          } catch {
+            finish(false);
+          }
+        });
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on("error", () => finish(false));
+  });
+}
+
+/**
+ * Discover the host repository's running `pidiff` daemon port from `<repoRoot>/.pi/run/pidiff.{port,pid}`
+ * (falling back read-only to legacy `.pi/tmp`). Resolves the main repo root when `sourceCwd` is a linked
+ * worktree, verifies the recorded PID is alive AND probes `127.0.0.1:<port>/api/health` (protecting
+ * against PID reuse on stale lockfiles), and returns `null` when `pidiff` is not running (never auto-spawns).
+ */
+export async function resolveHostPidiffPort(sourceCwd, opts = {}) {
+  if (typeof sourceCwd !== "string" || !sourceCwd.trim()) return null;
+  const execFn = opts.execFileSync ?? execFileSync;
+  const pidAliveFn = opts.pidAliveFn ?? isPidAlive;
+  const probeHealthFn = opts.probeHealthFn ?? probeLoopbackPidiffHealth;
+  const log = opts.logger;
+  const roots = resolveProjectPiSourceRoots(sourceCwd, execFn);
+  const probedPorts = new Set();
+
+  for (const root of roots) {
+    for (const sub of [".pi/run", ".pi/tmp"]) {
+      const dir = path.join(root, sub);
+      const port = readRegularSmallIntFile(path.join(dir, "pidiff.port"));
+      if (port === null || port > 65535 || probedPorts.has(port)) continue;
+      const pid = readRegularSmallIntFile(path.join(dir, "pidiff.pid"));
+      if (pid === null || !pidAliveFn(pid)) {
+        log?.debug?.("podman_pidiff_lock_not_alive", { dir, port, pid });
+        continue;
+      }
+      probedPorts.add(port);
+      const healthy = await probeHealthFn(port);
+      if (!healthy) {
+        log?.debug?.("podman_pidiff_health_failed", { dir, port, pid });
+        continue;
+      }
+      log?.debug?.("podman_pidiff_port_resolved", { sourceCwd, dir, port, pid });
+      return port;
+    }
+  }
+  log?.debug?.("podman_pidiff_port_not_found", { sourceCwd, roots });
+  return null;
+}
+
+const MAX_BRIDGE_HEADER_BYTES = 8192;
+const BRIDGE_HEADER_TIMEOUT_MS = 5000;
+const BRIDGE_HEADER_END = Buffer.from("\r\n\r\n");
+const BRIDGE_ALLOWED_REQ_LINE_RE = /^GET (\/api\/health|\/ws\/pi) HTTP\/1\.1$/;
+const BRIDGE_WORKSPACE_HEADER = "x-pi-pidiff-bridge-workspace";
+
+/**
+ * Validate and sanitize the initial HTTP/1.1 request arriving over a per-container
+ * `pidiff` Unix-domain-socket bridge.
+ *
+ * Only two endpoints are ever permitted from a containerized peer:
+ * - `GET /api/health` (single non-pipelined request with `Connection: close`)
+ * - `GET /ws/pi` (WebSocket upgrade with `Upgrade: websocket` + `Sec-WebSocket-Key`;
+ *   strips any client-supplied `X-Pi-Pidiff-Bridge-Workspace` header and injects the
+ *   host-verified sandbox workspace path so the container cannot impersonate other sessions)
+ *
+ * `/ws/browser`, static assets, and all other paths/methods are rejected with 403 so
+ * code inside the container cannot watch host sessions or inject `publish-review` prompts.
+ */
+function inspectPidiffBridgeRequest(buf, boundWorkspacePath = "") {
+  const headerEnd = buf.indexOf(BRIDGE_HEADER_END);
+  if (headerEnd < 0) return { kind: "incomplete" };
+
+  const headerBlock = buf.subarray(0, headerEnd).toString("latin1");
+  const trailing = buf.subarray(headerEnd + 4);
+  const lines = headerBlock.split("\r\n");
+  const reqMatch = BRIDGE_ALLOWED_REQ_LINE_RE.exec(lines[0] || "");
+  if (!reqMatch) {
+    return { kind: "reject", status: 403, reason: "disallowed_request_line" };
+  }
+  const reqPath = reqMatch[1];
+
+  const headers = new Map();
+  const keptLines = [lines[0]];
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    const colon = line.indexOf(":");
+    if (colon <= 0) {
+      return { kind: "reject", status: 400, reason: "malformed_header" };
+    }
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (!name || /[\r\n\x00]/.test(value)) {
+      return { kind: "reject", status: 400, reason: "invalid_header" };
+    }
+    if (name === "transfer-encoding") {
+      return { kind: "reject", status: 400, reason: "unexpected_transfer_encoding" };
+    }
+    if (name === "content-length" && value !== "0") {
+      return { kind: "reject", status: 400, reason: "unexpected_body" };
+    }
+    const prev = headers.get(name);
+    headers.set(name, prev ? `${prev}, ${value}` : value);
+    // Always strip any client-forged bridge identity header before forwarding.
+    if (name === BRIDGE_WORKSPACE_HEADER) {
+      continue;
+    }
+    if (reqPath === "/api/health" && (name === "connection" || name === "upgrade")) {
+      continue;
+    }
+    keptLines.push(line);
+  }
+
+  if (reqPath === "/api/health") {
+    if (trailing.length > 0) {
+      return { kind: "reject", status: 403, reason: "pipelined_request_rejected" };
+    }
+    keptLines.push("Connection: close");
+    return {
+      kind: "health",
+      payload: Buffer.from(`${keptLines.join("\r\n")}\r\n\r\n`, "latin1"),
+    };
+  }
+
+  const upgrade = (headers.get("upgrade") || "").toLowerCase();
+  const connTokens = (headers.get("connection") || "")
+    .toLowerCase()
+    .split(",")
+    .map((t) => t.trim());
+  const wsKey = headers.get("sec-websocket-key") || "";
+  if (upgrade !== "websocket" || !connTokens.includes("upgrade") || !wsKey) {
+    return { kind: "reject", status: 403, reason: "ws_upgrade_required" };
+  }
+
+  if (boundWorkspacePath) {
+    // Base64url-encode UTF-8 path so non-Latin-1 / Unicode home or sandbox paths survive HTTP headers intact.
+    const encodedWorkspace = `b64u:${Buffer.from(boundWorkspacePath, "utf8").toString("base64url")}`;
+    keptLines.push(`X-Pi-Pidiff-Bridge-Workspace: ${encodedWorkspace}`);
+  }
+  const rebuiltHeader = Buffer.from(`${keptLines.join("\r\n")}\r\n\r\n`, "latin1");
+  const payload = trailing.length > 0 ? Buffer.concat([rebuiltHeader, trailing]) : rebuiltHeader;
+  return { kind: "ws-pi", payload };
+}
+
+/**
+ * Start a host-side application-aware Unix-domain-socket bridge dedicated to ONE rootless
+ * Podman container, forwarding ONLY `GET /api/health` and `GET /ws/pi` upgrades (bound via
+ * host-injected `X-Pi-Pidiff-Bridge-Workspace`) to host `127.0.0.1:<pidiffPort>` and
+ * rejecting `/ws/browser` and every other path with 403.
+ */
+export async function startHostPidiffBridge(pidiffPort, opts = {}) {
+  if (!Number.isInteger(pidiffPort) || pidiffPort <= 0 || pidiffPort > 65535) {
+    throw new Error(`Invalid pidiffPort for host bridge: ${pidiffPort}`);
+  }
+  const log = opts.logger;
+  const rawWorkspace = typeof opts.workspacePath === "string" ? opts.workspacePath.trim() : "";
+  const boundWorkspacePath =
+    rawWorkspace && !/[\r\n\x00]/.test(rawWorkspace) ? safeRealPath(rawWorkspace) : "";
+  const baseTmp = opts.tmpDir ?? os.tmpdir();
+  const bridgeDir = fs.mkdtempSync(path.join(baseTmp, "pi-pd-"));
+  fs.chmodSync(bridgeDir, 0o700);
+  const socketPath = path.join(bridgeDir, "s");
+  const activeSockets = new Set();
+
+  const server = net.createServer((clientSock) => {
+    activeSockets.add(clientSock);
+    let upstream = null;
+    let decided = false;
+    let chunks = [];
+    let totalBytes = 0;
+
+    const teardown = () => {
+      clearTimeout(headerTimer);
+      activeSockets.delete(clientSock);
+      if (upstream) activeSockets.delete(upstream);
+      if (!clientSock.destroyed) clientSock.destroy();
+      if (upstream && !upstream.destroyed) upstream.destroy();
+    };
+
+    const rejectWithStatus = (status, reason) => {
+      if (decided) return;
+      decided = true;
+      clearTimeout(headerTimer);
+      log?.warn?.("podman_pidiff_bridge_request_rejected", { pidiffPort, status, reason });
+      const label = status === 400 ? "Bad Request" : status === 408 ? "Request Timeout" : "Forbidden";
+      try {
+        clientSock.end(`HTTP/1.1 ${status} ${label}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      } catch {
+        teardown();
+      }
+    };
+
+    const headerTimer = setTimeout(() => rejectWithStatus(408, "header_timeout"), BRIDGE_HEADER_TIMEOUT_MS);
+    headerTimer.unref?.();
+
+    clientSock.on("error", teardown);
+    clientSock.on("close", teardown);
+
+    const onData = (chunk) => {
+      if (decided) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BRIDGE_HEADER_BYTES) {
+        rejectWithStatus(403, "header_too_large");
+        return;
+      }
+      chunks.push(chunk);
+      const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+      const verdict = inspectPidiffBridgeRequest(combined, boundWorkspacePath);
+      if (verdict.kind === "incomplete") return;
+
+      clientSock.off("data", onData);
+      chunks = [];
+      if (verdict.kind === "reject") {
+        rejectWithStatus(verdict.status, verdict.reason);
+        return;
+      }
+
+      decided = true;
+      clearTimeout(headerTimer);
+      upstream = net.connect({ host: "127.0.0.1", port: pidiffPort });
+      activeSockets.add(upstream);
+      upstream.on("error", teardown);
+      upstream.on("close", teardown);
+
+      if (verdict.kind === "health") {
+        // One-shot health request: half-close client write direction so pipelined requests cannot follow.
+        upstream.write(verdict.payload);
+        upstream.end();
+        upstream.pipe(clientSock);
+        return;
+      }
+
+      // Verified WebSocket upgrade to /ws/pi: forward handshake and switch to bidirectional tunnel.
+      upstream.write(verdict.payload);
+      clientSock.pipe(upstream);
+      upstream.pipe(clientSock);
+    };
+
+    clientSock.on("data", onData);
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    fs.chmodSync(socketPath, 0o600);
+  } catch (err) {
+    try { server.close(); } catch { /* ignore */ }
+    try { fs.rmSync(bridgeDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    for (const sock of activeSockets) {
+      try { sock.destroy(); } catch { /* ignore */ }
+    }
+    activeSockets.clear();
+    try { server.close(); } catch { /* ignore */ }
+    try { fs.rmSync(bridgeDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    log?.debug?.("podman_pidiff_bridge_closed", { pidiffPort, bridgeDir });
+  };
+
+  log?.debug?.("podman_pidiff_bridge_started", { pidiffPort, socketPath });
+  return { bridgeDir, socketPath, close };
 }
 
 function ensureWorkspacePiExcluded(workspaceDir) {
@@ -1703,7 +2034,11 @@ export function prepareSandboxWorkspace(opts) {
       });
     }
     log.info("sandbox_workspace_revived", { workspaceDir, project, cname });
-    return { workspaceDir, cloned: false, revived: true };
+    const revivedSourceCwd =
+      typeof existingMarker?.sourceCwd === "string" && existingMarker.sourceCwd.trim()
+        ? existingMarker.sourceCwd
+        : resolvedSource;
+    return { workspaceDir, cloned: false, revived: true, sourceCwd: revivedSourceCwd };
   }
 
   let isGit = false;
@@ -1762,7 +2097,7 @@ export function prepareSandboxWorkspace(opts) {
       stagedProjectPiFiles: synced.stagedFiles,
     });
     log.info("sandbox_workspace_reused", { sourceCwd: resolvedSource, workspaceDir, headSha: sourceHead });
-    return { workspaceDir, cloned: false, revived: false, backupPath: null };
+    return { workspaceDir, cloned: false, revived: false, backupPath: null, sourceCwd: resolvedSource };
   }
 
   fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
@@ -1935,7 +2270,7 @@ export function prepareSandboxWorkspace(opts) {
       httpsOrigin: Boolean(httpsOrigin),
       ...(backupPath ? { backupPath } : {}),
     });
-    return { workspaceDir, cloned: true, revived: false, backupPath };
+    return { workspaceDir, cloned: true, revived: false, backupPath, sourceCwd: resolvedSource };
   } catch (err) {
     try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
     throw err;
@@ -2013,27 +2348,42 @@ export function buildPodmanRunArgs(opts) {
       args.push("-v", `${mount.hostPath}:${mount.containerPath}:ro`);
     }
   }
+  const hasValidPidiffPort = Number.isInteger(opts.pidiffPort) && opts.pidiffPort > 0 && opts.pidiffPort <= 65535;
+  const hasPidiffBridge =
+    hasValidPidiffPort &&
+    typeof opts.pidiffBridgeDir === "string" &&
+    opts.pidiffBridgeDir.trim().length > 0 &&
+    !/[:\x00-\x1f]/.test(opts.pidiffBridgeDir);
+
   args.push(
     "-v", `${opts.entrypointPath}:/opt/entrypoint.sh:ro`,
     "-v", `${opts.gitconfigSeedPath}:/opt/gitconfig.seed:ro`,
     "-v", `${opts.workspacePath}:${opts.workspacePath}:rw`,
     "-v", `${projectComsDir}:${projectComsDir}:rw`,
     "-v", `${socketsComsDir}:${socketsComsDir}:rw`,
+    ...(hasPidiffBridge ? ["-v", `${opts.pidiffBridgeDir}:${CONTAINER_PIDIFF_BRIDGE_DIR}:rw`] : []),
     "-w", opts.workspacePath,
   );
 
+  const effectivePidiffHost = hasPidiffBridge ? "127.0.0.1" : pidiffHost;
   const envFlags = [
     "-e", "PI_COMS_SUPERVISED_PEER=1",
     "-e", "PI_CODING_AGENT_DIR=/home/peer/.pi/agent",
     "-e", `PI_COMS_DIR=${opts.comsDir}`,
     "-e", `PI_COMS_CONTAINER_NAME=${containerName}`,
     "-e", `PI_PIDASH_HOST=${pidashHost}`,
-    "-e", `PI_PIDIFF_HOST=${pidiffHost}`,
+    "-e", `PI_PIDIFF_HOST=${effectivePidiffHost}`,
     "-e", `PI_PEER_CNAME=${opts.cname}`,
     "-e", `PI_PEER_PROJECT=${opts.project}`,
   ];
   if (opts.pidashPort) {
     envFlags.push("-e", `PI_PIDASH_PORT=${opts.pidashPort}`);
+  }
+  if (hasValidPidiffPort) {
+    envFlags.push("-e", `PI_PIDIFF_PORT=${opts.pidiffPort}`);
+  }
+  if (hasPidiffBridge) {
+    envFlags.push("-e", `PI_PIDIFF_BRIDGE_SOCK=${CONTAINER_PIDIFF_BRIDGE_SOCK}`);
   }
   if (opts.purpose) {
     envFlags.push("-e", `PI_PEER_PURPOSE=${opts.purpose}`);
