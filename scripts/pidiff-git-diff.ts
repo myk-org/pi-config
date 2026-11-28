@@ -944,6 +944,30 @@ export interface RepoCheckoutMatcherOptions {
 }
 
 /**
+ * Insert or refresh an entry in a bounded insertion-ordered map, evicting the oldest entry
+ * (and invoking `onEvict` when provided) whenever inserting a new key would exceed `maxEntries`.
+ */
+export function setBoundedMapEntry<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  maxEntries: number,
+  onEvict?: (evictedKey: K, evictedValue: V) => void,
+): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      const oldestValue = map.get(oldestKey)!;
+      map.delete(oldestKey);
+      onEvict?.(oldestKey, oldestValue);
+    }
+  }
+  map.set(key, value);
+}
+
+/**
  * Non-blocking checkout matcher for `pidiff-server`'s `register` path.
  * Resolves `projectCwd`'s git common dir once asynchronously, deduplicates
  * concurrent in-flight candidate lookups, revalidates each registration's

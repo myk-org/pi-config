@@ -441,13 +441,16 @@ export function createDiffSessionController(
     // Restore watches only on a disconnected -> connected transition.
     // Bind session first, then active worktree (server requires session watch first).
     if (reconnected) {
+      deepLinkProbeSentFor = null;
       if (sessionBound && state.activeSession?.sessionId) {
         log.debug("restore watch session", { sessionId: state.activeSession.sessionId });
         send({ type: "watch", sessionId: state.activeSession.sessionId });
-      }
-      if (state.activeWorktree?.path) {
-        log.debug("restore watch worktree", { worktreePath: state.activeWorktree.path });
-        send({ type: "watch-worktree", worktreePath: state.activeWorktree.path });
+        if (state.activeWorktree?.path) {
+          log.debug("restore watch worktree", { worktreePath: state.activeWorktree.path });
+          send({ type: "watch-worktree", worktreePath: state.activeWorktree.path });
+        } else {
+          maybeProbePendingDeepLinkWorktree(state.activeSession);
+        }
       }
     }
   }
@@ -479,12 +482,13 @@ export function createDiffSessionController(
     if (!targetWorktree) return;
     const probeKey = `${session.sessionId}\0${targetWorktree}`;
     if (deepLinkProbeSentFor === probeKey) return;
-    deepLinkProbeSentFor = probeKey;
     log.debug("probing server watch-worktree for unresolved deep-link", {
       sessionId: session.sessionId,
       worktreePath: targetWorktree,
     });
-    send({ type: "watch-worktree", worktreePath: targetWorktree });
+    if (send({ type: "watch-worktree", worktreePath: targetWorktree })) {
+      deepLinkProbeSentFor = probeKey;
+    }
   }
 
   function applyDeepLinkResolution(
@@ -570,10 +574,15 @@ export function createDiffSessionController(
           }
         }
         if (!sessionBound && sessions.length > 0) {
+          // If a pending deep link names an existing session whose worktree is not yet listed,
+          // prefer that session over saved/first so sandbox probing targets the right repository.
+          const deepLinkSession = pendingDeepLink?.session
+            ? sessions.find((s) => s.sessionId === pendingDeepLink!.session)
+            : undefined;
           const saved = state.activeSession ?? readStoredSession(storage);
-          const target = saved
-            ? sessions.find((s) => s.sessionId === saved.sessionId) || sessions[0]
-            : sessions[0];
+          const target =
+            deepLinkSession ||
+            (saved ? sessions.find((s) => s.sessionId === saved.sessionId) || sessions[0] : sessions[0]);
           log.info("auto-selected session from sessions-list", { sessionId: target.sessionId });
           bindSession(target, { resetWorktree: true, sessions });
           maybeProbePendingDeepLinkWorktree(target);

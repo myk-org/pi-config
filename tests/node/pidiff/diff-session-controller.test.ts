@@ -1706,4 +1706,62 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     assert.equal(ctrl.getState().activeWorktree?.peerName, "peer-offline");
     ctrl.dispose();
   });
+
+  it("prefers the deep-link sessionId for probing when its worktree is not yet listed", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-offline-beef0001/workspace";
+    const sOther = makeSession({ sessionId: "other-repo", cwd: "/repo/other", branch: "main" });
+    const sTarget = makeSession({
+      sessionId: "target-repo",
+      cwd: "/repo/target",
+      branch: "main",
+      worktrees: [{ path: "/repo/target", branch: "main", head: "aaa1111", isMain: true }],
+    });
+    const sent: object[] = [];
+    const storage = createMemoryStorage({ "pidiff-session": JSON.stringify(sOther) });
+    const ctrl = createDiffSessionController({
+      send: (m) => { sent.push(m); return true; },
+      storage,
+      locationSearch: `?session=target-repo&worktree=${encodeURIComponent(sandboxPath)}`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sOther, sTarget] });
+
+    assert.equal(ctrl.getState().activeSession?.sessionId, "target-repo");
+    assert.deepEqual(sent, [
+      { type: "watch", sessionId: "target-repo" },
+      { type: "watch-worktree", worktreePath: sandboxPath },
+    ]);
+    ctrl.dispose();
+  });
+
+  it("retries pending deep-link watch-worktree probe on reconnect when initial send failed", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-offline-beef0002/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [{ path: "/repo/main", branch: "main", head: "aaa1111", isMain: true }],
+    });
+    let online = false;
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({
+      send: (m) => {
+        if (!online) return false;
+        sent.push(m);
+        return true;
+      },
+      locationSearch: `?worktree=${encodeURIComponent(sandboxPath)}`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+    assert.deepEqual(sent, []);
+
+    online = true;
+    ctrl.setConnected(true);
+    assert.deepEqual(sent, [
+      { type: "watch", sessionId: "main-1" },
+      { type: "watch-worktree", worktreePath: sandboxPath },
+    ]);
+    ctrl.dispose();
+  });
 });

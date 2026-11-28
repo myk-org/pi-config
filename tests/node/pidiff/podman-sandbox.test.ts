@@ -19,6 +19,7 @@ import {
   inspectVerifiedPodmanSandbox,
   readWorkspaceFileSafely,
   resolveDefaultBaseBranch,
+  setBoundedMapEntry,
 } from "../../../scripts/pidiff-git-diff.ts";
 import { startHostPidiffBridge } from "../../../scripts/podman-peer-image.mjs";
 import { findFreePort } from "../../../extensions/pidiff/lockfile.ts";
@@ -1067,17 +1068,22 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
     }
   });
 
-  it("accepts watch-worktree for a host-verified on-disk same-repo Podman sandbox without a connected peer", async () => {
+  it("evicts the oldest entry via setBoundedMapEntry when capacity is exceeded", () => {
+    const cache = new Map<string, number>();
+    const evicted: Array<[string, number]> = [];
+    setBoundedMapEntry(cache, "a", 1, 2, (k, v) => evicted.push([k, v]));
+    setBoundedMapEntry(cache, "b", 2, 2, (k, v) => evicted.push([k, v]));
+    setBoundedMapEntry(cache, "c", 3, 2, (k, v) => evicted.push([k, v]));
+    assert.deepEqual(evicted, [["a", 1]]);
+    assert.deepEqual([...cache.keys()], ["b", "c"]);
+  });
+
+  it("surfaces verified on-disk Podman sandbox tab metadata on watch-worktree", async () => {
     const fx = await createPidiffLiveFixture();
     try {
-      // Create a second verified same-repo Podman sandbox on disk that NEVER connects over /ws/pi.
       const offlineSb = createSandboxClone(fx.sandboxBase, "pi-peer-my-repo-offline-beef0001", fx.wtDir, {
         cname: "peer-offline",
       });
-      writeFileSync(join(offlineSb.workspaceDir, "offline-edit.ts"), "export const offline = 1;\n");
-      execFileSync("git", ["add", "offline-edit.ts"], { cwd: offlineSb.workspaceDir, stdio: "ignore" });
-      execFileSync("git", ["commit", "-m", "feat: offline commit"], { cwd: offlineSb.workspaceDir, stdio: "ignore" });
-      writeFileSync(join(offlineSb.workspaceDir, "README.md"), "base content\noffline unstaged\n");
 
       fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
       await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
@@ -1095,11 +1101,53 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       const tab = updated.session.worktrees.find((w: any) => w.peerName === "peer-offline");
       assert.equal(tab.containerName, "pi-peer-my-repo-offline-beef0001");
       assert.equal(tab.branch, "feat/issue-1542");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("returns committed branch diffs for a verified on-disk Podman sandbox", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      const offlineSb = createSandboxClone(fx.sandboxBase, "pi-peer-my-repo-offline-beef0002", fx.wtDir, {
+        cname: "peer-offline-committed",
+      });
+      writeFileSync(join(offlineSb.workspaceDir, "offline-edit.ts"), "export const offline = 1;\n");
+      execFileSync("git", ["add", "offline-edit.ts"], { cwd: offlineSb.workspaceDir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "feat: offline commit"], { cwd: offlineSb.workspaceDir, stdio: "ignore" });
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+
+      const beforeCount = fx.browser.messages.length;
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: offlineSb.workspaceDir }));
 
       const diffMsg = await fx.browser.waitFor(
         (m) => fx.browser.messages.indexOf(m) >= beforeCount && m.type === "diff_update" && m.cwd === realpathSync(offlineSb.workspaceDir),
       );
       assert.equal(diffMsg.committed.some((f: any) => f.name === "offline-edit.ts"), true);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("returns unstaged working-tree diffs for a verified on-disk Podman sandbox", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      const offlineSb = createSandboxClone(fx.sandboxBase, "pi-peer-my-repo-offline-beef0003", fx.wtDir, {
+        cname: "peer-offline-unstaged",
+      });
+      writeFileSync(join(offlineSb.workspaceDir, "README.md"), "base content\noffline unstaged\n");
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+
+      const beforeCount = fx.browser.messages.length;
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: offlineSb.workspaceDir }));
+
+      const diffMsg = await fx.browser.waitFor(
+        (m) => fx.browser.messages.indexOf(m) >= beforeCount && m.type === "diff_update" && m.cwd === realpathSync(offlineSb.workspaceDir),
+      );
       assert.equal(diffMsg.unstaged.some((f: any) => f.name === "README.md"), true);
     } finally {
       fx.cleanup();

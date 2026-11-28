@@ -27,6 +27,7 @@ import {
   readWorkspaceFileSafelyDetailed,
   resolveDefaultBaseBranch,
   resolveGitCommonDir,
+  setBoundedMapEntry,
   type FileContentsData,
   type VerifiedPodmanSandbox,
   type WorktreeInfo,
@@ -417,7 +418,15 @@ function worktreesFingerprint(worktrees: readonly WorktreeInfo[]): string {
 }
 
 const MAX_ON_DISK_SANDBOXES = 32;
+const ON_DISK_SANDBOX_WATCH_OWNER = "__on_disk_sandbox__";
 const onDiskVerifiedSandboxes = new Map<string, { worktree: WorktreeInfo; repoKey: string }>();
+const browserWatchGen = new WeakMap<object, number>();
+
+function nextBrowserWatchGen(ws: object): number {
+  const next = (browserWatchGen.get(ws) ?? 0) + 1;
+  browserWatchGen.set(ws, next);
+  return next;
+}
 
 function buildOnDiskSandboxWorktree(sandbox: VerifiedPodmanSandbox): WorktreeInfo {
   return {
@@ -466,15 +475,13 @@ function stopOnDiskSandboxWatchers(workspacePath: string): void {
 function recordOnDiskVerifiedSandbox(sandbox: VerifiedPodmanSandbox, repoKey: string): WorktreeInfo {
   const key = path.resolve(sandbox.workspaceDir);
   const worktree = buildOnDiskSandboxWorktree(sandbox);
-  if (!onDiskVerifiedSandboxes.has(key) && onDiskVerifiedSandboxes.size >= MAX_ON_DISK_SANDBOXES) {
-    const oldestKey = onDiskVerifiedSandboxes.keys().next().value;
-    if (oldestKey !== undefined) {
-      const evicted = onDiskVerifiedSandboxes.get(oldestKey);
-      onDiskVerifiedSandboxes.delete(oldestKey);
-      if (evicted) stopOnDiskSandboxWatchers(evicted.worktree.path);
-    }
-  }
-  onDiskVerifiedSandboxes.set(key, { worktree, repoKey });
+  setBoundedMapEntry(
+    onDiskVerifiedSandboxes,
+    key,
+    { worktree, repoKey },
+    MAX_ON_DISK_SANDBOXES,
+    (_evictedKey, evicted) => stopOnDiskSandboxWatchers(evicted.worktree.path),
+  );
   return worktree;
 }
 
@@ -719,6 +726,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
   },
 
   onBrowserWatch: (ws, watchId, client) => {
+    nextBrowserWatchGen(ws);
     if (client) {
       sendBranchDiffAndCommits(ws, client.session.cwd);
     }
@@ -748,6 +756,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       if (!client) return;
 
       const requestedPath = parsed.worktreePath || client.session.cwd;
+      const reqGen = nextBrowserWatchGen(ws);
       // Validate: allow known worktree paths, session cwd, or a host-verified same-repo
       // on-disk Podman sandbox (e.g. deep-linked from Statuspage before/without a /ws/pi peer).
       const allowedPaths = new Set([
@@ -769,12 +778,15 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
           return;
         }
         if (ws.readyState !== 1) return;
+        if ((browserWatchGen.get(ws) ?? 0) !== reqGen) return;
         const latestWatch = browserWatchMap.get(ws);
         if (!latestWatch || latestWatch.sessionId !== expectedSessionId) return;
         if (piClients.get(expectedSessionId) !== client) return;
 
         recordOnDiskVerifiedSandbox(sandbox, client.repoKey!);
-        startWatching(expectedSessionId, sandbox.workspaceDir);
+        // Use a session-independent watch owner so retained sandboxes keep reporting edits
+        // even if the initial session disconnects while another same-repo session survives.
+        startWatching(ON_DISK_SANDBOX_WATCH_OWNER, sandbox.workspaceDir);
         syncMergedWorktreesAcrossSessions();
         browserWatchMap.set(ws, { ...latestWatch, worktreePath: sandbox.workspaceDir });
         slog.info("browser watching verified on-disk Podman sandbox", {
