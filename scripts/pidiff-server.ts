@@ -10,18 +10,20 @@
  */
 
 import { execFile, execFileSync } from "node:child_process";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { createDaemonServer, resolveUiDir } from "./daemon-shared.ts";
 import {
-  SAFE_GIT_FLAGS,
   batchReadGitObjects,
+  buildSafeGitArgs,
+  buildSafeGitEnv,
   createRepoCheckoutMatcher,
   inspectVerifiedPodmanSandbox,
   parseDiffEntries,
   parseWorktreeList,
+  readWorkspaceFileSafely,
   resolveDefaultBaseBranch,
+  resolveGitCommonDir,
   type FileContentsData,
   type VerifiedPodmanSandbox,
   type WorktreeInfo,
@@ -83,15 +85,16 @@ resolveGitBin();
 const repoCheckoutMatcher = createRepoCheckoutMatcher(PROJECT_CWD, () => GIT_BIN);
 
 function gitExec(args: string[], cwd: string): string {
-  const fullArgs = [...SAFE_GIT_FLAGS, ...args];
+  const fullArgs = buildSafeGitArgs(GIT_BIN, cwd, args);
+  const safeEnv = buildSafeGitEnv();
   try {
-    return execFileSync(GIT_BIN, fullArgs, { ...GIT_OPTS, cwd }).trim();
+    return execFileSync(GIT_BIN, fullArgs, { ...GIT_OPTS, cwd, env: safeEnv }).trim();
   } catch (e: any) {
     if (e.code === "ENOENT") {
       slog.warn("gitExec ENOENT — re-resolving git binary", { binary: GIT_BIN, args: args.join(" "), cwd });
       resolveGitBin();
       if (gitBinResolved) {
-        return execFileSync(GIT_BIN, fullArgs, { ...GIT_OPTS, cwd }).trim();
+        return execFileSync(GIT_BIN, buildSafeGitArgs(GIT_BIN, cwd, args), { ...GIT_OPTS, cwd, env: safeEnv }).trim();
       }
     }
     throw e;
@@ -110,8 +113,8 @@ function getBranch(cwd: string): string {
 
 function getWorktrees(cwd: string): WorktreeInfo[] {
   try {
-    const raw = execFileSync(GIT_BIN, [...SAFE_GIT_FLAGS, "worktree", "list", "--porcelain"], {
-      cwd, encoding: "utf-8", timeout: 5000,
+    const raw = execFileSync(GIT_BIN, buildSafeGitArgs(GIT_BIN, cwd, ["worktree", "list", "--porcelain"]), {
+      cwd, encoding: "utf-8", timeout: 5000, env: buildSafeGitEnv(),
       stdio: ["ignore", "pipe", "ignore"], maxBuffer: 1024 * 1024,
     });
     return parseWorktreeList(raw);
@@ -120,8 +123,8 @@ function getWorktrees(cwd: string): WorktreeInfo[] {
 
 async function getWorktreesAsync(cwd: string): Promise<WorktreeInfo[]> {
   try {
-    const { stdout } = await execFileAsync(GIT_BIN, [...SAFE_GIT_FLAGS, "worktree", "list", "--porcelain"], {
-      cwd, encoding: "utf-8", timeout: 5000, maxBuffer: 1024 * 1024,
+    const { stdout } = await execFileAsync(GIT_BIN, buildSafeGitArgs(GIT_BIN, cwd, ["worktree", "list", "--porcelain"]), {
+      cwd, encoding: "utf-8", timeout: 5000, env: buildSafeGitEnv(), maxBuffer: 1024 * 1024,
     });
     return parseWorktreeList(stdout);
   } catch (e: any) {
@@ -175,7 +178,7 @@ function readGitObjects(cwd: string, specs: string[]): Map<string, string> {
 
 function getChangedFiles(cwd: string, baseRef: string, headRef: string = "HEAD"): FileContentsData[] {
   try {
-    const raw = gitExec(["diff", "--no-ext-diff", "--name-status", baseRef, headRef], cwd);
+    const raw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--name-status", baseRef, headRef], cwd);
     if (!raw) return [];
     const entries = parseDiffEntries(raw);
     const specs: string[] = [];
@@ -195,7 +198,7 @@ function getChangedFiles(cwd: string, baseRef: string, headRef: string = "HEAD")
 
 function getStagedFiles(cwd: string): FileContentsData[] {
   try {
-    const stagedRaw = gitExec(["diff", "--no-ext-diff", "--name-status", "--staged"], cwd);
+    const stagedRaw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--name-status", "--staged"], cwd);
     if (!stagedRaw) return [];
     const entries = parseDiffEntries(stagedRaw);
     const specs: string[] = [];
@@ -216,7 +219,7 @@ function getStagedFiles(cwd: string): FileContentsData[] {
 function getUnstagedFiles(cwd: string): FileContentsData[] {
   const unstaged: FileContentsData[] = [];
   try {
-    const unstagedRaw = gitExec(["diff", "--no-ext-diff", "--name-status"], cwd);
+    const unstagedRaw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--name-status"], cwd);
     if (unstagedRaw) {
       const entries = parseDiffEntries(unstagedRaw);
       const specs: string[] = [];
@@ -227,7 +230,9 @@ function getUnstagedFiles(cwd: string): FileContentsData[] {
       for (const entry of entries) {
         let newContents = "";
         if (entry.status !== "deleted") {
-          try { newContents = fs.readFileSync(path.join(cwd, entry.name), "utf-8"); } catch {}
+          const safe = readWorkspaceFileSafely(cwd, entry.name);
+          if (safe === null) continue;
+          newContents = safe;
         }
         unstaged.push({
           name: entry.name,
@@ -240,13 +245,13 @@ function getUnstagedFiles(cwd: string): FileContentsData[] {
     const untrackedRaw = gitExec(["ls-files", "--others", "--exclude-standard"], cwd);
     if (untrackedRaw) {
       for (const file of untrackedRaw.split("\n").filter(Boolean)) {
-        try {
-          const newContents = fs.readFileSync(path.join(cwd, file), "utf-8");
+        const newContents = readWorkspaceFileSafely(cwd, file);
+        if (newContents !== null) {
           unstaged.push({ name: file, oldContents: "", newContents, status: "added" });
-        } catch {}
+        }
       }
     }
-  } catch (e: any) { log(`getWorkingTreeFiles unstaged error: ${e.message}`); }
+  } catch (e: any) { slog.warn("getWorkingTreeFiles unstaged error", { cwd, err: e?.message }); }
   return unstaged;
 }
 
@@ -319,6 +324,26 @@ interface PiClient {
   ws: any;
   session: SessionInfo;
   ownWorktrees: WorktreeInfo[];
+  repoKey: string | null;
+}
+
+function resolveClientRepoKey(cwd: string, sandbox: VerifiedPodmanSandbox | null): string | null {
+  if (PROJECT_CWD) {
+    return resolveGitCommonDir(GIT_BIN, PROJECT_CWD) || path.resolve(PROJECT_CWD);
+  }
+  const source = sandbox ? sandbox.sourceCwd : cwd;
+  return resolveGitCommonDir(GIT_BIN, source);
+}
+
+function findOwningClientForWorktree(worktreePath: string): PiClient | null {
+  const target = path.resolve(worktreePath);
+  for (const client of piClients.values() as Iterable<PiClient>) {
+    if (path.resolve(client.session.cwd) === target) return client;
+    if (client.ownWorktrees?.some((wt) => path.resolve(wt.path) === target)) {
+      return client;
+    }
+  }
+  return null;
 }
 
 function tagOwnWorktrees(
@@ -362,9 +387,11 @@ function worktreesFingerprint(worktrees: readonly WorktreeInfo[]): string {
 
 function buildMergedWorktrees(targetClient: PiClient): WorktreeInfo[] {
   const merged: WorktreeInfo[] = targetClient.ownWorktrees.map((wt) => ({ ...wt }));
+  if (!targetClient.repoKey) return merged;
   const seen = new Set(merged.map((wt) => path.resolve(wt.path)));
   for (const other of piClients.values() as Iterable<PiClient>) {
     if (other === targetClient) continue;
+    if (!other.repoKey || other.repoKey !== targetClient.repoKey) continue;
     for (const wt of other.ownWorktrees || []) {
       const norm = path.resolve(wt.path);
       if (seen.has(norm)) continue;
@@ -417,7 +444,12 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
           worktrees: ownWorktrees,
           ...(sandbox ? { sandbox: "podman" as const, containerName: sandbox.containerName, peerName } : {}),
         };
-        const piClient: PiClient = { ws, session, ownWorktrees };
+        const piClient: PiClient = {
+          ws,
+          session,
+          ownWorktrees,
+          repoKey: resolveClientRepoKey(cwd, sandbox),
+        };
         setPiClient(piClient);
         piClients.set(sessionId, piClient);
         session.worktrees = buildMergedWorktrees(piClient);
@@ -582,14 +614,23 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       return;
     }
 
-    // Publish review comments → forward to the watched pi session
+    // Publish review comments → route to the client owning the active worktree (e.g. Podman peer)
+    // rather than always sending to the watched host session.
     if (parsed.type === "publish-review") {
       const watchInfo = browserWatchMap.get(ws);
       if (!watchInfo?.sessionId) return;
-      const client = piClients.get(watchInfo.sessionId);
-      if (client?.ws) {
-        log(`review published for ${watchInfo.sessionId}: ${parsed.comments?.length || 0} comments`);
-        try { client.ws.send(JSON.stringify(parsed)); } catch {}
+      const targetClient =
+        (typeof watchInfo.worktreePath === "string" && watchInfo.worktreePath
+          ? findOwningClientForWorktree(watchInfo.worktreePath)
+          : null) ?? (piClients.get(watchInfo.sessionId) as PiClient | undefined);
+      if (targetClient?.ws) {
+        slog.info("review published", {
+          watchedSessionId: watchInfo.sessionId,
+          targetSessionId: targetClient.session.sessionId,
+          worktreePath: watchInfo.worktreePath ?? null,
+          comments: parsed.comments?.length || 0,
+        });
+        try { targetClient.ws.send(JSON.stringify(parsed)); } catch {}
       }
       return;
     }
@@ -626,8 +667,8 @@ const MAX_CHOKIDAR_RETRIES = 10;
 /** Gitignored paths for chokidar: whole top-level dirs plus nested prefixes. */
 function getGitIgnoredDirs(worktreePath: string): GitIgnoredWatchFilter {
   try {
-    const raw = execFileSync(GIT_BIN, [...SAFE_GIT_FLAGS, "ls-files", "-oi", "--directory", "--exclude-standard"], {
-      cwd: worktreePath, encoding: "utf-8", timeout: 5000,
+    const raw = execFileSync(GIT_BIN, buildSafeGitArgs(GIT_BIN, worktreePath, ["ls-files", "-oi", "--directory", "--exclude-standard"]), {
+      cwd: worktreePath, encoding: "utf-8", timeout: 5000, env: buildSafeGitEnv(),
       stdio: ["ignore", "pipe", "ignore"], maxBuffer: 5 * 1024 * 1024,
     }).trim();
     const filter = parseGitIgnoredWatchFilter(raw);

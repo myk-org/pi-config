@@ -1264,4 +1264,93 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     ]);
     ctrl.dispose();
   });
+
+  it("keeps deep-link pending until exact session lists the requested sandbox worktree", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-1542-deadbeef/workspace";
+    const sMainBefore = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [{ path: "/repo/main", branch: "main", head: "aaa1111", isMain: true }],
+    });
+    const sMainAfter = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        {
+          path: sandboxPath,
+          branch: "feat/issue-1542",
+          head: "ddd4444",
+          isMain: false,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-1542-deadbeef",
+          peerName: "peer-1542",
+        },
+      ],
+    });
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({
+      send: (m) => { sent.push(m); return true; },
+      locationSearch: `?session=main-1&worktree=${encodeURIComponent(sandboxPath)}&branch=feat%2Fissue-1542`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMainBefore] });
+    assert.equal(ctrl.getState().activeSession?.sessionId, "main-1");
+    assert.equal(ctrl.getState().activeWorktree, null);
+
+    sent.length = 0;
+    ctrl.handleMessage({ type: "session_updated", session: sMainAfter });
+
+    assert.equal(ctrl.getState().activeWorktree?.path, sandboxPath);
+    assert.equal(ctrl.getState().activeWorktree?.sandbox, "podman");
+    assert.deepEqual(sent, [
+      { type: "watch", sessionId: "main-1" },
+      { type: "watch-worktree", worktreePath: sandboxPath },
+    ]);
+    ctrl.dispose();
+  });
+
+  it("resets active worktree to session root when session_updated removes the selected Podman tab", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-1542-deadbeef/workspace";
+    const sandboxWt: Worktree = {
+      path: sandboxPath,
+      branch: "feat/issue-1542",
+      head: "ddd4444",
+      isMain: false,
+      sandbox: "podman",
+      containerName: "pi-peer-proj-1542-deadbeef",
+      peerName: "peer-1542",
+    };
+    const sMainWithPeer = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        sandboxWt,
+      ],
+    });
+    const sMainWithoutPeer = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [{ path: "/repo/main", branch: "main", head: "aaa1111", isMain: true }],
+    });
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({ send: (m) => { sent.push(m); return true; } });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMainWithPeer] });
+    ctrl.switchWorktree(sandboxWt);
+    assert.equal(ctrl.getState().activeWorktree?.path, sandboxPath);
+
+    sent.length = 0;
+    ctrl.handleMessage({ type: "session_updated", session: sMainWithoutPeer });
+
+    assert.equal(ctrl.getState().activeWorktree, null);
+    assert.equal(ctrl.getState().diffData.branch, "main");
+    assert.deepEqual(sent, [{ type: "watch", sessionId: "main-1" }]);
+    ctrl.dispose();
+  });
 });

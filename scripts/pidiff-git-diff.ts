@@ -23,8 +23,170 @@ export const SAFE_GIT_FLAGS = [
   "-c", "core.sshCommand=false",
   "-c", "core.pager=cat",
   "-c", "core.editor=false",
+  "-c", "core.attributesFile=/dev/null",
   "-c", "diff.external=",
+  "-c", "diff.textconv=",
+  "-c", "gpg.program=false",
+  "-c", "log.showSignature=false",
+  "-c", "credential.helper=",
 ] as const;
+
+/** Hardened environment isolating host git calls from system/global config and attributes. */
+export function buildSafeGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...baseEnv,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_ATTR_NOSYSTEM: "1",
+  };
+}
+
+/**
+ * Enumerate repository-configured `filter.<name>.*` and `diff.<name>.*` driver names
+ * (using `git config --local`, which reads config/includes without executing any external
+ * programs) and return `-c` overrides that neutralize every driver's executable hooks.
+ */
+export function collectRepoDriverDisableFlags(gitBin: string, cwd: string): string[] {
+  const filterDrivers = new Set<string>();
+  const diffDrivers = new Set<string>();
+  try {
+    const out = execFileSync(
+      gitBin,
+      [
+        ...SAFE_GIT_FLAGS,
+        "config",
+        "--local",
+        "--null",
+        "--name-only",
+        "--get-regexp",
+        "^(filter|diff)\\..+\\.(clean|smudge|process|required|command|textconv)$",
+      ],
+      {
+        cwd,
+        encoding: "utf-8",
+        timeout: 2000,
+        env: buildSafeGitEnv(),
+        stdio: ["ignore", "pipe", "ignore"],
+        maxBuffer: 1024 * 1024,
+      },
+    );
+    for (const key of out.split("\0")) {
+      if (!key) continue;
+      if (key.startsWith("filter.")) {
+        const lastDot = key.lastIndexOf(".");
+        if (lastDot > 7) {
+          const driver = key.slice(7, lastDot);
+          if (driver) filterDrivers.add(driver);
+        }
+      } else if (key.startsWith("diff.")) {
+        const lastDot = key.lastIndexOf(".");
+        if (lastDot > 5) {
+          const driver = key.slice(5, lastDot);
+          if (driver) diffDrivers.add(driver);
+        }
+      }
+    }
+  } catch {
+    // Exit 1 means no matching keys (common case); non-git dirs also safely return [].
+  }
+
+  const overrides: string[] = [];
+  for (const name of filterDrivers) {
+    overrides.push(
+      "-c", `filter.${name}.clean=`,
+      "-c", `filter.${name}.smudge=`,
+      "-c", `filter.${name}.process=`,
+      "-c", `filter.${name}.required=false`,
+    );
+  }
+  for (const name of diffDrivers) {
+    overrides.push(
+      "-c", `diff.${name}.command=`,
+      "-c", `diff.${name}.textconv=`,
+    );
+  }
+  return overrides;
+}
+
+/** Build full hardened git argv neutralizing both static and repo-declared driver commands. */
+export function buildSafeGitArgs(gitBin: string, cwd: string, args: readonly string[]): string[] {
+  return [...SAFE_GIT_FLAGS, ...collectRepoDriverDisableFlags(gitBin, cwd), ...args];
+}
+
+const MAX_WORKSPACE_READ_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Safely read a regular, non-symlink file strictly contained inside `workspaceRoot`.
+ * Rejects symlinks on any path segment (including parent dirs), opens with `O_NOFOLLOW`
+ * to prevent TOCTOU symlink swaps, verifies `(dev, ino)` against the realpath-verified
+ * target inside `workspaceRoot`, and bounds file size to prevent memory/FIFO DoS.
+ * Returns `null` when the target is absent, a symlink, outside the workspace, or non-regular.
+ */
+export function readWorkspaceFileSafely(workspaceRoot: string, relFile: string): string | null {
+  if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) return null;
+  if (typeof relFile !== "string" || !relFile || relFile.includes("\0") || path.isAbsolute(relFile)) {
+    return null;
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(path.resolve(workspaceRoot));
+  } catch {
+    return null;
+  }
+
+  const segments = relFile.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0 || segments.some((s) => s === "." || s === "..")) {
+    return null;
+  }
+
+  // Walk every intermediate path component rejecting symlinks before touching the leaf.
+  let current = realRoot;
+  for (let i = 0; i < segments.length - 1; i++) {
+    current = path.join(current, segments[i]);
+    try {
+      const st = fs.lstatSync(current);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        log.warn("workspace_file_symlink_parent_rejected", { workspaceRoot, relFile });
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  const targetPath = path.join(current, segments[segments.length - 1]);
+  let fd: number | null = null;
+  try {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    fd = fs.openSync(targetPath, flags);
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile() || fstat.size > MAX_WORKSPACE_READ_BYTES) {
+      log.warn("workspace_file_non_regular_rejected", { workspaceRoot, relFile, size: fstat.size });
+      return null;
+    }
+    const realTarget = fs.realpathSync(targetPath);
+    if (!realTarget.startsWith(`${realRoot}${path.sep}`)) {
+      log.warn("workspace_file_escape_rejected", { workspaceRoot, relFile });
+      return null;
+    }
+    const postStat = fs.lstatSync(realTarget);
+    if (postStat.isSymbolicLink() || postStat.dev !== fstat.dev || postStat.ino !== fstat.ino) {
+      log.warn("workspace_file_toctou_rejected", { workspaceRoot, relFile });
+      return null;
+    }
+    return fs.readFileSync(fd, "utf-8");
+  } catch (err: any) {
+    if (err?.code === "ELOOP") {
+      log.warn("workspace_file_symlink_rejected", { workspaceRoot, relFile });
+    }
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
 
 /** Strict container-name validation matching `scripts/podman-peer-image.mjs`. */
 export const VALID_PEER_CONTAINER_RE = /^pi-peer-[a-z0-9][a-z0-9._-]{0,55}$/;
@@ -173,12 +335,14 @@ export function batchReadGitObjects(
   let bin = gitBin;
 
   const runShowFallback = (targetSpecs: readonly string[]) => {
+    const safeEnv = buildSafeGitEnv();
     for (const spec of targetSpecs) {
       try {
-        const content = execFileSync(bin, [...SAFE_GIT_FLAGS, "show", spec], {
+        const content = execFileSync(bin, buildSafeGitArgs(bin, cwd, ["show", spec]), {
           cwd,
           encoding: "utf-8",
           timeout: FALLBACK_SHOW_TIMEOUT_MS,
+          env: safeEnv,
           stdio: ["ignore", "pipe", "ignore"],
           maxBuffer: FALLBACK_SHOW_MAX_BUFFER,
         });
@@ -191,11 +355,13 @@ export function batchReadGitObjects(
 
   if (batchable.length > 0) {
     const input = `${batchable.join("\n")}\n`;
+    const safeEnv = buildSafeGitEnv();
     const runBatch = () =>
-      execFileSync(bin, [...SAFE_GIT_FLAGS, "cat-file", "--batch"], {
+      execFileSync(bin, buildSafeGitArgs(bin, cwd, ["cat-file", "--batch"]), {
         cwd,
         input,
         timeout: CAT_FILE_BATCH_TIMEOUT_MS,
+        env: safeEnv,
         stdio: ["pipe", "pipe", "ignore"],
         maxBuffer: CAT_FILE_BATCH_MAX_BUFFER,
       });
@@ -284,12 +450,13 @@ function normalizeCheckoutPath(cwd: string): string {
   }
 }
 
-function resolveGitCommonDir(gitBin: string, cwd: string): string | null {
+export function resolveGitCommonDir(gitBin: string, cwd: string): string | null {
   try {
     const out = execFileSync(gitBin, [...SAFE_GIT_FLAGS, "rev-parse", "--git-common-dir"], {
       cwd,
       encoding: "utf-8",
       timeout: 3000,
+      env: buildSafeGitEnv(),
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
     if (!out) return null;
@@ -305,6 +472,7 @@ async function resolveGitCommonDirAsync(gitBin: string, cwd: string): Promise<st
       cwd,
       encoding: "utf-8",
       timeout: 3000,
+      env: buildSafeGitEnv(),
     });
     const out = stdout.trim();
     if (!out) return null;

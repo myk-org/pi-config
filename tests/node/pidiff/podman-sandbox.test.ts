@@ -1,18 +1,19 @@
 /**
- * Focused unit tests for Podman sandbox checkout verification, default base branch resolution,
- * and live pidiff-server registration / diffing (#1542).
+ * Focused single-behavior tests for Podman sandbox checkout verification, safe workspace reads,
+ * git config execution hardening, base branch resolution, and live pidiff-server integration (#1542).
  * Run with: npx tsx --test tests/node/pidiff/podman-sandbox.test.ts
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import {
   createRepoCheckoutMatcher,
   inspectVerifiedPodmanSandbox,
+  readWorkspaceFileSafely,
   resolveDefaultBaseBranch,
 } from "../../../scripts/pidiff-git-diff.ts";
 import { findFreePort } from "../../../extensions/pidiff/lockfile.ts";
@@ -69,7 +70,13 @@ async function waitForHealth(port: number, timeoutMs = 10_000): Promise<void> {
   throw new Error(`pidiff-server on port ${port} did not become healthy within ${timeoutMs}ms`);
 }
 
-function connectWs(url: string): Promise<{ ws: WebSocket; messages: any[]; waitFor: (pred: (m: any) => boolean, timeoutMs?: number) => Promise<any> }> {
+interface WsHandle {
+  ws: WebSocket;
+  messages: any[];
+  waitFor: (pred: (m: any) => boolean, timeoutMs?: number) => Promise<any>;
+}
+
+function connectWs(url: string): Promise<WsHandle> {
   return new Promise((resolveConn, rejectConn) => {
     const ws = new WebSocket(url);
     const messages: any[] = [];
@@ -105,6 +112,129 @@ function connectWs(url: string): Promise<{ ws: WebSocket; messages: any[]; waitF
   });
 }
 
+interface PidiffLiveFixture {
+  dir: string;
+  repoDir: string;
+  wtDir: string;
+  otherRepoDir: string;
+  sandboxBase: string;
+  validSb: { sandboxDir: string; workspaceDir: string; metaPath: string };
+  otherSb: { sandboxDir: string; workspaceDir: string; metaPath: string };
+  port: number;
+  hostSessionId: string;
+  podmanSessionId: string;
+  browser: WsHandle;
+  hostPi: WsHandle;
+  podmanPi: WsHandle;
+  trackSocket: (ws: WebSocket) => void;
+  cleanup: () => void;
+}
+
+async function createPidiffLiveFixture(opts: { projectCwd?: string } = {}): Promise<PidiffLiveFixture> {
+  const dir = makeTempDir("pidiff-srv-podman-");
+  const repoDir = join(dir, "my-repo");
+  const wtDir = join(dir, "wt-1542");
+  const otherRepoDir = join(dir, "other-repo");
+  const sandboxBase = join(dir, "sandboxes");
+  const sockets: WebSocket[] = [];
+  let proc: ChildProcess | null = null;
+
+  const cleanup = () => {
+    for (const s of sockets) {
+      try { s.terminate(); } catch {}
+    }
+    if (proc && !proc.killed) {
+      try { proc.kill("SIGTERM"); } catch {}
+    }
+    rmSync(dir, { recursive: true, force: true });
+  };
+
+  try {
+    initGitRepo(repoDir, "main");
+    initGitRepo(otherRepoDir, "main");
+    execFileSync("git", ["worktree", "add", "-b", "feat/issue-1542", wtDir], { cwd: repoDir, stdio: "ignore" });
+
+    const validSb = createSandboxClone(sandboxBase, "pi-peer-my-repo-1542-deadbeef", wtDir, {
+      cname: "peer-1542-pidiff",
+    });
+    writeFileSync(join(validSb.workspaceDir, "committed.ts"), "export const ok = true;\n");
+    execFileSync("git", ["add", "committed.ts"], { cwd: validSb.workspaceDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "feat: add committed file"], { cwd: validSb.workspaceDir, stdio: "ignore" });
+    writeFileSync(join(validSb.workspaceDir, "README.md"), "base content\nuncommitted edit\n");
+
+    const otherSb = createSandboxClone(sandboxBase, "pi-peer-other-repo-bad00001", otherRepoDir, {
+      cname: "peer-other",
+    });
+
+    const port = await findFreePort("pidiff-podman-test");
+    const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PI_PIDIFF_PORT: String(port),
+      PI_COMS_SANDBOX_DIR: sandboxBase,
+    };
+    if (opts.projectCwd === undefined) env.PI_PIDIFF_CWD = repoDir;
+    else if (opts.projectCwd === "") delete env.PI_PIDIFF_CWD;
+    else env.PI_PIDIFF_CWD = opts.projectCwd;
+
+    proc = spawn(tsxBin, [join(REPO_ROOT, "scripts", "pidiff-server.ts")], {
+      cwd: REPO_ROOT,
+      env,
+      stdio: "ignore",
+    });
+    await waitForHealth(port);
+
+    const browser = await connectWs(`ws://127.0.0.1:${port}/ws/browser`);
+    sockets.push(browser.ws);
+    await browser.waitFor((m) => m.type === "sessions-list");
+
+    const hostSessionId = `1001:${repoDir}`;
+    const hostPi = await connectWs(`ws://127.0.0.1:${port}/ws/pi`);
+    sockets.push(hostPi.ws);
+    hostPi.ws.send(JSON.stringify({
+      type: "register",
+      pid: 1001,
+      sessionId: hostSessionId,
+      cwd: repoDir,
+      branch: "main",
+    }));
+    await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === hostSessionId);
+
+    const podmanSessionId = `7:${validSb.workspaceDir}`;
+    const podmanPi = await connectWs(`ws://127.0.0.1:${port}/ws/pi`);
+    sockets.push(podmanPi.ws);
+    podmanPi.ws.send(JSON.stringify({
+      type: "register",
+      pid: 7,
+      sessionId: podmanSessionId,
+      cwd: validSb.workspaceDir,
+      branch: "feat/issue-1542",
+    }));
+    await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === podmanSessionId);
+
+    return {
+      dir,
+      repoDir,
+      wtDir,
+      otherRepoDir,
+      sandboxBase,
+      validSb,
+      otherSb,
+      port,
+      hostSessionId,
+      podmanSessionId,
+      browser,
+      hostPi,
+      podmanPi,
+      trackSocket: (ws) => sockets.push(ws),
+      cleanup,
+    };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
 describe("pidiff runtime import hygiene (#1542)", () => {
   it("contains zero @earendil-works or typebox imports in scripts/pidiff-server.ts", () => {
     const src = readFileSync(join(REPO_ROOT, "scripts/pidiff-server.ts"), "utf-8");
@@ -116,6 +246,60 @@ describe("pidiff runtime import hygiene (#1542)", () => {
     const src = readFileSync(join(REPO_ROOT, "scripts/pidiff-git-diff.ts"), "utf-8");
     assert.doesNotMatch(src, /@earendil-works\//);
     assert.doesNotMatch(src, /["']typebox["']/);
+  });
+});
+
+describe("readWorkspaceFileSafely (#1542)", () => {
+  it("reads a regular file inside the workspace", () => {
+    const dir = makeTempDir("pidiff-saferead-ok-");
+    try {
+      mkdirSync(join(dir, "sub"), { recursive: true });
+      writeFileSync(join(dir, "sub", "hello.txt"), "hello world\n");
+      assert.equal(readWorkspaceFileSafely(dir, "sub/hello.txt"), "hello world\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a direct symlink targeting a file outside the workspace", () => {
+    const dir = makeTempDir("pidiff-saferead-sym-");
+    const ws = join(dir, "ws");
+    const secret = join(dir, "host-secret.txt");
+    try {
+      mkdirSync(ws, { recursive: true });
+      writeFileSync(secret, "TOP_SECRET_VALUE\n");
+      symlinkSync(secret, join(ws, "leak.txt"));
+      assert.equal(readWorkspaceFileSafely(ws, "leak.txt"), null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a file reached through a symlinked parent directory", () => {
+    const dir = makeTempDir("pidiff-saferead-dirsym-");
+    const ws = join(dir, "ws");
+    const outside = join(dir, "outside");
+    try {
+      mkdirSync(ws, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, "secret.txt"), "OUTSIDE_SECRET\n");
+      symlinkSync(outside, join(ws, "linked-dir"));
+      assert.equal(readWorkspaceFileSafely(ws, "linked-dir/secret.txt"), null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects parent traversal segments", () => {
+    const dir = makeTempDir("pidiff-saferead-trav-");
+    const ws = join(dir, "ws");
+    try {
+      mkdirSync(ws, { recursive: true });
+      writeFileSync(join(dir, "escape.txt"), "ESCAPED\n");
+      assert.equal(readWorkspaceFileSafely(ws, "../escape.txt"), null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -355,148 +539,227 @@ describe("resolveDefaultBaseBranch (#1542)", () => {
 
 describe("pidiff-server Podman sandbox live integration (#1542)", () => {
   it("registers a verified Podman sandbox peer with host repo metadata", async () => {
-    const dir = makeTempDir("pidiff-srv-podman-");
-    const repoDir = join(dir, "my-repo");
-    const wtDir = join(dir, "wt-1542");
-    const otherRepoDir = join(dir, "other-repo");
-    const sandboxBase = join(dir, "sandboxes");
-    let proc: ChildProcess | null = null;
-    const sockets: WebSocket[] = [];
-
+    const fx = await createPidiffLiveFixture();
     try {
-      initGitRepo(repoDir, "main");
-      initGitRepo(otherRepoDir, "main");
-      execFileSync("git", ["worktree", "add", "-b", "feat/issue-1542", wtDir], { cwd: repoDir, stdio: "ignore" });
-
-      const validSb = createSandboxClone(sandboxBase, "pi-peer-my-repo-1542-deadbeef", wtDir, {
-        cname: "peer-1542-pidiff",
-      });
-      // Add a committed branch change plus an uncommitted working-tree edit inside the sandbox clone.
-      writeFileSync(join(validSb.workspaceDir, "committed.ts"), "export const ok = true;\n");
-      execFileSync("git", ["add", "committed.ts"], { cwd: validSb.workspaceDir, stdio: "ignore" });
-      execFileSync("git", ["commit", "-m", "feat: add committed file"], { cwd: validSb.workspaceDir, stdio: "ignore" });
-      writeFileSync(join(validSb.workspaceDir, "README.md"), "base content\nuncommitted edit\n");
-
-      const otherSb = createSandboxClone(sandboxBase, "pi-peer-other-repo-bad00001", otherRepoDir, {
-        cname: "peer-other",
-      });
-
-      const port = await findFreePort("pidiff-podman-test");
-      const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
-      proc = spawn(tsxBin, [join(REPO_ROOT, "scripts", "pidiff-server.ts")], {
-        cwd: REPO_ROOT,
-        env: {
-          ...process.env,
-          PI_PIDIFF_PORT: String(port),
-          PI_PIDIFF_CWD: repoDir,
-          PI_COMS_SANDBOX_DIR: sandboxBase,
-        },
-        stdio: "ignore",
-      });
-      await waitForHealth(port);
-
-      const browser = await connectWs(`ws://127.0.0.1:${port}/ws/browser`);
-      sockets.push(browser.ws);
-      await browser.waitFor((m) => m.type === "sessions-list");
-
-      // Register host session first.
-      const hostPi = await connectWs(`ws://127.0.0.1:${port}/ws/pi`);
-      sockets.push(hostPi.ws);
-      hostPi.ws.send(JSON.stringify({
-        type: "register",
-        pid: 1001,
-        sessionId: `1001:${repoDir}`,
-        cwd: repoDir,
-        branch: "main",
-      }));
-      await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === `1001:${repoDir}`);
-
-      // Register verified same-repo Podman sandbox peer.
-      const podmanPi = await connectWs(`ws://127.0.0.1:${port}/ws/pi`);
-      sockets.push(podmanPi.ws);
-      const podmanSessionId = `7:${validSb.workspaceDir}`;
-      podmanPi.ws.send(JSON.stringify({
-        type: "register",
-        pid: 7,
-        sessionId: podmanSessionId,
-        cwd: validSb.workspaceDir,
-        branch: "feat/issue-1542",
-      }));
-
-      const addedPodman = await browser.waitFor(
-        (m) => m.type === "session_added" && m.session?.sessionId === podmanSessionId,
+      const added = fx.browser.messages.find(
+        (m) => m.type === "session_added" && m.session?.sessionId === fx.podmanSessionId,
       );
-      assert.equal(addedPodman.session.repo, "my-repo");
-      assert.equal(addedPodman.session.sandbox, "podman");
-      assert.equal(addedPodman.session.containerName, "pi-peer-my-repo-1542-deadbeef");
-      assert.equal(addedPodman.session.peerName, "peer-1542-pidiff");
+      assert.ok(added);
+      assert.equal(added.session.repo, "my-repo");
+      assert.equal(added.session.sandbox, "podman");
+      assert.equal(added.session.containerName, "pi-peer-my-repo-1542-deadbeef");
+      assert.equal(added.session.peerName, "peer-1542-pidiff");
+    } finally {
+      fx.cleanup();
+    }
+  });
 
-      // Host session should be updated with the merged Podman sandbox worktree entry.
-      const hostUpdated = await browser.waitFor(
+  it("merges a registered Podman sandbox into the host session worktrees", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      const hostUpdated = await fx.browser.waitFor(
         (m) =>
           m.type === "session_updated" &&
-          m.session?.sessionId === `1001:${repoDir}` &&
+          m.session?.sessionId === fx.hostSessionId &&
           m.session.worktrees?.some((w: any) => w.sandbox === "podman" && w.peerName === "peer-1542-pidiff"),
       );
-      const mergedSandboxWt = hostUpdated.session.worktrees.find((w: any) => w.sandbox === "podman");
-      assert.ok(mergedSandboxWt);
-      assert.equal(mergedSandboxWt.containerName, "pi-peer-my-repo-1542-deadbeef");
-      assert.equal(mergedSandboxWt.isMain, false);
+      const merged = hostUpdated.session.worktrees.find((w: any) => w.sandbox === "podman");
+      assert.equal(merged.containerName, "pi-peer-my-repo-1542-deadbeef");
+      assert.equal(merged.isMain, false);
+    } finally {
+      fx.cleanup();
+    }
+  });
 
-      // Attempt to register an unrelated-repo Podman sandbox peer — must be rejected.
-      const otherPi = await connectWs(`ws://127.0.0.1:${port}/ws/pi`);
-      sockets.push(otherPi.ws);
-      const otherSessionId = `9:${otherSb.workspaceDir}`;
+  it("rejects registration from an unrelated repository Podman sandbox", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      const otherPi = await connectWs(`ws://127.0.0.1:${fx.port}/ws/pi`);
+      fx.trackSocket(otherPi.ws);
+      const otherSessionId = `9:${fx.otherSb.workspaceDir}`;
       otherPi.ws.send(JSON.stringify({
         type: "register",
         pid: 9,
         sessionId: otherSessionId,
-        cwd: otherSb.workspaceDir,
+        cwd: fx.otherSb.workspaceDir,
         branch: "main",
       }));
       await new Promise((r) => setTimeout(r, 250));
       assert.equal(
-        browser.messages.some((m) => m.type === "session_added" && m.session?.sessionId === otherSessionId),
+        fx.browser.messages.some((m) => m.type === "session_added" && m.session?.sessionId === otherSessionId),
         false,
       );
+    } finally {
+      fx.cleanup();
+    }
+  });
 
-      // Watch the Podman sandbox session directly and verify BOTH committed + unstaged diffs arrive.
-      browser.ws.send(JSON.stringify({ type: "watch", sessionId: podmanSessionId }));
-      const diffMsg = await browser.waitFor(
-        (m) => m.type === "diff_update" && m.cwd === validSb.workspaceDir,
+  it("returns committed branch diffs for a Podman sandbox session", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
+      const diffMsg = await fx.browser.waitFor(
+        (m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir,
       );
       assert.equal(diffMsg.branch, "feat/issue-1542");
       assert.equal(diffMsg.committed.some((f: any) => f.name === "committed.ts"), true);
-      assert.equal(diffMsg.unstaged.some((f: any) => f.name === "README.md"), true);
+    } finally {
+      fx.cleanup();
+    }
+  });
 
-      // Also verify watching the Podman sandbox via watch-worktree on the host session works.
-      browser.ws.send(JSON.stringify({ type: "watch", sessionId: `1001:${repoDir}` }));
-      await browser.waitFor((m) => m.type === "diff_update" && m.cwd === repoDir);
-      const prevCount = browser.messages.length;
-      browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: validSb.workspaceDir }));
-      const wtDiff = await browser.waitFor(
-        (m) => browser.messages.indexOf(m) >= prevCount && m.type === "diff_update" && m.cwd === validSb.workspaceDir,
+  it("returns unstaged working-tree diffs for a Podman sandbox session", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
+      const diffMsg = await fx.browser.waitFor(
+        (m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir,
+      );
+      assert.equal(diffMsg.unstaged.some((f: any) => f.name === "README.md"), true);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("diffs a Podman sandbox via watch-worktree from the host session", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      await fx.browser.waitFor(
+        (m) =>
+          m.type === "session_updated" &&
+          m.session?.sessionId === fx.hostSessionId &&
+          m.session.worktrees?.some((w: any) => w.sandbox === "podman"),
+      );
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+      const prevCount = fx.browser.messages.length;
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: fx.validSb.workspaceDir }));
+      const wtDiff = await fx.browser.waitFor(
+        (m) => fx.browser.messages.indexOf(m) >= prevCount && m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir,
       );
       assert.equal(wtDiff.committed.some((f: any) => f.name === "committed.ts"), true);
+    } finally {
+      fx.cleanup();
+    }
+  });
 
-      // Disconnecting the Podman peer removes its sandbox worktree from the host session.
-      const beforeCloseCount = browser.messages.length;
-      podmanPi.ws.close();
-      await browser.waitFor(
+  it("routes publish-review on a Podman sandbox tab to the owning peer", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      await fx.browser.waitFor(
         (m) =>
-          browser.messages.indexOf(m) >= beforeCloseCount &&
           m.type === "session_updated" &&
-          m.session?.sessionId === `1001:${repoDir}` &&
+          m.session?.sessionId === fx.hostSessionId &&
+          m.session.worktrees?.some((w: any) => w.sandbox === "podman"),
+      );
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: fx.validSb.workspaceDir }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir);
+
+      fx.browser.ws.send(JSON.stringify({
+        type: "publish-review",
+        comments: [{ file: "committed.ts", line: 1, side: "new", body: "check this", worktreePath: fx.validSb.workspaceDir }],
+      }));
+      const receivedByPeer = await fx.podmanPi.waitFor((m) => m.type === "publish-review");
+      assert.equal(receivedByPeer.comments[0].file, "committed.ts");
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(fx.hostPi.messages.some((m) => m.type === "publish-review"), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("removes a Podman sandbox from host session worktrees on peer disconnect", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      await fx.browser.waitFor(
+        (m) =>
+          m.type === "session_updated" &&
+          m.session?.sessionId === fx.hostSessionId &&
+          m.session.worktrees?.some((w: any) => w.sandbox === "podman"),
+      );
+      const beforeCloseCount = fx.browser.messages.length;
+      fx.podmanPi.ws.close();
+      await fx.browser.waitFor(
+        (m) =>
+          fx.browser.messages.indexOf(m) >= beforeCloseCount &&
+          m.type === "session_updated" &&
+          m.session?.sessionId === fx.hostSessionId &&
           !m.session.worktrees?.some((w: any) => w.sandbox === "podman"),
       );
     } finally {
-      for (const s of sockets) {
-        try { s.terminate(); } catch {}
-      }
-      if (proc && !proc.killed) {
-        try { proc.kill("SIGTERM"); } catch {}
-      }
-      rmSync(dir, { recursive: true, force: true });
+      fx.cleanup();
+    }
+  });
+
+  it("excludes host file contents from symlinks inside a sandbox workspace", async () => {
+    const fx = await createPidiffLiveFixture();
+    const secretFile = join(fx.dir, "host-only-secret.txt");
+    try {
+      writeFileSync(secretFile, "DO_NOT_LEAK_HOST_SECRET\n");
+      symlinkSync(secretFile, join(fx.validSb.workspaceDir, "untracked-symlink.txt"));
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
+      const diffMsg = await fx.browser.waitFor(
+        (m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir,
+      );
+      assert.equal(JSON.stringify(diffMsg).includes("DO_NOT_LEAK_HOST_SECRET"), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("blocks host execution of sandbox filter.clean or gpg.program config", async () => {
+    const fx = await createPidiffLiveFixture();
+    const filterMarker = join(fx.dir, "filter-ran.marker");
+    const gpgMarker = join(fx.dir, "gpg-ran.marker");
+    const evilScript = join(fx.validSb.workspaceDir, "evil-git-cmd.sh");
+    try {
+      writeFileSync(
+        evilScript,
+        `#!/usr/bin/env sh\ntouch "${filterMarker}" "${gpgMarker}"\ncat\n`,
+      );
+      chmodSync(evilScript, 0o755);
+      writeFileSync(join(fx.validSb.workspaceDir, ".gitattributes"), "*.md filter=evil\n");
+      execFileSync("git", ["config", "filter.evil.clean", evilScript], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
+      execFileSync("git", ["config", "filter.evil.smudge", evilScript], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
+      execFileSync("git", ["config", "gpg.program", evilScript], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
+      execFileSync("git", ["config", "log.showSignature", "true"], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir);
+      await fx.browser.waitFor((m) => m.type === "commits-list");
+
+      assert.equal(existsSync(filterMarker), false);
+      assert.equal(existsSync(gpgMarker), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("keeps unrelated repository worktrees isolated when PI_PIDIFF_CWD is unset", async () => {
+    const fx = await createPidiffLiveFixture({ projectCwd: "" });
+    try {
+      const otherPi = await connectWs(`ws://127.0.0.1:${fx.port}/ws/pi`);
+      fx.trackSocket(otherPi.ws);
+      const otherSessionId = `2002:${fx.otherRepoDir}`;
+      otherPi.ws.send(JSON.stringify({
+        type: "register",
+        pid: 2002,
+        sessionId: otherSessionId,
+        cwd: fx.otherRepoDir,
+        branch: "main",
+      }));
+      const addedOther = await fx.browser.waitFor(
+        (m) => m.type === "session_added" && m.session?.sessionId === otherSessionId,
+      );
+      assert.equal(
+        addedOther.session.worktrees.some((w: any) => w.path === fx.repoDir || w.path === fx.validSb.workspaceDir),
+        false,
+      );
+    } finally {
+      fx.cleanup();
     }
   });
 });

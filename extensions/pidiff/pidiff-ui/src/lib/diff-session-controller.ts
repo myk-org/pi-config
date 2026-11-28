@@ -164,9 +164,15 @@ export function resolveDeepLinkTarget(
   const normWorktree = deepLink.worktree ? normalizePath(deepLink.worktree) : "";
   const branch = deepLink.branch || "";
 
+  const sessionHasWorktree = (s: PiSession, wt: string): boolean =>
+    normalizePath(s.cwd) === wt ||
+    Boolean(s.worktrees?.some((w) => normalizePath(w.path) === wt));
+
   let session: PiSession | undefined;
   if (deepLink.session) {
-    session = sessions.find((s) => s.sessionId === deepLink.session);
+    session = sessions.find(
+      (s) => s.sessionId === deepLink.session && (!normWorktree || sessionHasWorktree(s, normWorktree)),
+    );
   }
   if (!session && normWorktree) {
     session = sessions.find((s) => normalizePath(s.cwd) === normWorktree);
@@ -192,6 +198,9 @@ export function resolveDeepLinkTarget(
     if (!worktree && !normWorktree && branch) {
       worktree = session.worktrees.find((w) => w.branch === branch) ?? null;
     }
+  }
+  if (normWorktree && !worktree && normalizePath(session.cwd) !== normWorktree) {
+    return null;
   }
   return { session, worktree };
 }
@@ -621,10 +630,39 @@ export function createDiffSessionController(
         if (state.activeSession?.sessionId === ev.session.sessionId) {
           const nextActive: PiSession = { ...state.activeSession, ...ev.session };
           writeStoredSession(storage, nextActive);
-          const nextActiveWorktree = state.activeWorktree
-            ? (nextActive.worktrees?.find((w: Worktree) => normalizePath(w.path) === normalizePath(state.activeWorktree!.path)) ?? state.activeWorktree)
-            : null;
-          commitState({ sessions: nextSessions, activeSession: nextActive, activeWorktree: nextActiveWorktree });
+          if (state.activeWorktree && Array.isArray(ev.session.worktrees)) {
+            const matchedWorktree = nextActive.worktrees.find(
+              (w: Worktree) => normalizePath(w.path) === normalizePath(state.activeWorktree!.path),
+            );
+            if (!matchedWorktree) {
+              log.info("active worktree removed from session, resetting to session root", {
+                sessionId: nextActive.sessionId,
+                removedPath: state.activeWorktree.path,
+              });
+              commitsRequested = false;
+              clearRefreshTimer();
+              const sent = Boolean(send({ type: "watch", sessionId: nextActive.sessionId }));
+              if (sent) armLoadingTimer();
+              else clearLoadingTimer();
+              commitState({
+                sessions: nextSessions,
+                activeSession: nextActive,
+                activeWorktree: null,
+                mode: "branch",
+                diffData: { mode: "branch", files: [], branch: nextActive.branch },
+                commits: null,
+                commitFrom: "",
+                commitTo: "",
+                stale: false,
+                refreshing: false,
+                loading: sent,
+              });
+              return;
+            }
+            commitState({ sessions: nextSessions, activeSession: nextActive, activeWorktree: matchedWorktree });
+            return;
+          }
+          commitState({ sessions: nextSessions, activeSession: nextActive });
           return;
         }
         commitState({ sessions: nextSessions });
