@@ -196,6 +196,7 @@ export function App() {
     comments,
     openForms,
     editingCommentIndex,
+    editingCommentDraft,
     refreshButton,
   } = state;
 
@@ -261,6 +262,14 @@ export function App() {
   const preparedFiles = useMemo(() => prepareDiffFiles(diffData.files), [diffData.files]);
   const commentsByFile = useMemo(() => groupCommentsByFile(comments), [comments]);
   const openFormsByFile = useMemo(() => groupOpenFormsByFile(openForms), [openForms]);
+  const handleAvailableEditComment = useCallback(
+    (index: number) => controller.editComment(index, { inPlace: false }),
+    [controller],
+  );
+  const handleUnavailableEditComment = useCallback(
+    (index: number) => controller.editComment(index, { inPlace: true }),
+    [controller],
+  );
   const activeSandbox = activeWorktree
     ? (activeWorktree.sandbox === "podman" ? activeWorktree : null)
     : (activeSession?.sandbox === "podman" ? activeSession : null);
@@ -574,7 +583,9 @@ export function App() {
                     file={file}
                     comments={commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS}
                     editingCommentIndex={editingCommentIndex}
-                    onEditComment={controller.editComment}
+                    editingCommentDraft={editingCommentDraft}
+                    onEditComment={handleUnavailableEditComment}
+                    onChangeEditingDraft={controller.setEditingCommentDraft}
                     onSaveEditedComment={controller.saveEditedComment}
                     onCancelEditComment={controller.cancelEditComment}
                     onDeleteComment={controller.deleteComment}
@@ -602,7 +613,7 @@ export function App() {
                   onAddCommentForm={controller.addCommentForm}
                   onSubmitComment={controller.submitComment}
                   onCancelCommentForm={controller.cancelCommentForm}
-                  onEditComment={controller.editComment}
+                  onEditComment={handleAvailableEditComment}
                   onDeleteComment={controller.deleteComment}
                   onResolveComment={controller.resolveComment}
                   onReplyComment={controller.replyToComment} />
@@ -623,7 +634,9 @@ export function UnavailableFileCard({
   file,
   comments,
   editingCommentIndex,
+  editingCommentDraft,
   onEditComment,
+  onChangeEditingDraft,
   onSaveEditedComment,
   onCancelEditComment,
   onDeleteComment,
@@ -633,7 +646,9 @@ export function UnavailableFileCard({
   file: Pick<PreparedDiffFile, "path" | "area" | "unavailableReason">;
   comments: readonly IndexedFileComment[];
   editingCommentIndex: number | null;
+  editingCommentDraft: string;
   onEditComment: (index: number) => void;
+  onChangeEditingDraft: (draft: string) => void;
   onSaveEditedComment: (index: number, body: string) => void;
   onCancelEditComment: () => void;
   onDeleteComment: (index: number) => void;
@@ -669,14 +684,15 @@ export function UnavailableFileCard({
           {comments.map(({ comment, globalIndex }) => (
             editingCommentIndex === globalIndex ? (
               <InlineCommentEditForm
-                key={globalIndex}
-                initialBody={comment.body}
+                key="active-edit-form"
+                draft={editingCommentDraft}
+                onChangeDraft={onChangeEditingDraft}
                 onSave={(body) => onSaveEditedComment(globalIndex, body)}
                 onCancel={onCancelEditComment}
               />
             ) : (
               <InlineComment
-                key={globalIndex}
+                key={`${comment.file}:${comment.line}:${globalIndex}`}
                 comment={comment}
                 globalIndex={globalIndex}
                 onEdit={onEditComment}
@@ -693,30 +709,31 @@ export function UnavailableFileCard({
 }
 
 function InlineCommentEditForm({
-  initialBody,
+  draft,
+  onChangeDraft,
   onSave,
   onCancel,
 }: {
-  initialBody: string;
+  draft: string;
+  onChangeDraft: (value: string) => void;
   onSave: (body: string) => void;
   onCancel: () => void;
 }) {
-  const [text, setText] = useState(initialBody);
   return (
     <div data-pidiff-unavailable-edit-form="true" className="max-w-[95%] sm:max-w-[70%] m-5">
       <div className="bg-card rounded-lg border p-5 shadow-sm">
         <textarea
-          value={text}
-          onChange={e => setText(e.target.value)}
+          value={draft}
+          onChange={e => onChangeDraft(e.target.value)}
           placeholder="Edit comment"
           className="min-h-[60px] w-full resize-none rounded-md border bg-background p-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
           onKeyDown={e => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) onSave(text);
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) onSave(draft);
             if (e.key === "Escape") onCancel();
           }}
         />
         <div className="mt-3 flex items-center gap-2">
-          <Button size="sm" className="cursor-pointer" onClick={() => onSave(text)} disabled={!text.trim()}>
+          <Button size="sm" className="cursor-pointer" onClick={() => onSave(draft)} disabled={!draft.trim()}>
             Save
           </Button>
           <button

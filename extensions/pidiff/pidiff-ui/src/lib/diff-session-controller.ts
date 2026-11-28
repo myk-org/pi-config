@@ -54,6 +54,7 @@ export interface DiffSessionState {
   comments: ReviewComment[];
   openForms: OpenCommentForm[];
   editingCommentIndex: number | null;
+  editingCommentDraft: string;
   refreshButton: RefreshButtonState;
 }
 
@@ -91,7 +92,8 @@ export interface DiffSessionController {
   addCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
   submitComment: (file: string, side: "deletions" | "additions", lineNumber: number, body: string) => void;
   cancelCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
-  editComment: (index: number) => void;
+  editComment: (index: number, opts?: { inPlace?: boolean }) => void;
+  setEditingCommentDraft: (draft: string) => void;
   saveEditedComment: (index: number, body: string) => void;
   cancelEditComment: () => void;
   deleteComment: (index: number) => void;
@@ -311,6 +313,7 @@ export function createDiffSessionController(
     comments: initialComments,
     openForms: [],
     editingCommentIndex: null,
+    editingCommentDraft: "",
     refreshButton: getRefreshButtonState(false, false),
   };
 
@@ -409,6 +412,8 @@ export function createDiffSessionController(
       commitTo: "",
       stale: false,
       ...(clearStaleWorktrees ? { staleWorktrees: new Set<string>() } : {}),
+      editingCommentIndex: null,
+      editingCommentDraft: "",
       refreshing: false,
       loading: sent,
     });
@@ -460,6 +465,8 @@ export function createDiffSessionController(
       commitFrom: "",
       commitTo: "",
       stale: state.staleWorktrees.has(worktree.path),
+      editingCommentIndex: null,
+      editingCommentDraft: "",
       diffData: { mode: "branch", files: [], branch: worktree.branch },
       refreshing: false,
       loading: sent,
@@ -612,6 +619,7 @@ export function createDiffSessionController(
             loading: false,
             staleWorktrees: new Set<string>(),
             editingCommentIndex: null,
+            editingCommentDraft: "",
             diffData: { mode: "branch", files: [], branch: "" },
           });
           return;
@@ -659,6 +667,8 @@ export function createDiffSessionController(
                 commitFrom: "",
                 commitTo: "",
                 stale: false,
+                editingCommentIndex: null,
+                editingCommentDraft: "",
                 refreshing: false,
                 loading: sent,
               });
@@ -698,6 +708,8 @@ export function createDiffSessionController(
       commitState({
         mode: nextMode,
         refreshing: false,
+        editingCommentIndex: null,
+        editingCommentDraft: "",
         diffData: { ...state.diffData, files: [], fromRef: undefined, toRef: undefined },
       });
       if (!commitsRequested) {
@@ -710,7 +722,7 @@ export function createDiffSessionController(
     const sent = sendRequestDiffs(nextMode, "", "");
     if (sent) armLoadingTimer();
     else clearLoadingTimer();
-    commitState({ mode: nextMode, refreshing: false, loading: sent });
+    commitState({ mode: nextMode, refreshing: false, loading: sent, editingCommentIndex: null, editingCommentDraft: "" });
   }
 
   function setCommitFrom(hash: string): void {
@@ -804,14 +816,19 @@ export function createDiffSessionController(
     commitState({ comments: nextComments, openForms: nextForms });
   }
 
-  function editComment(index: number): void {
+  function editComment(index: number, opts?: { inPlace?: boolean }): void {
     const target = state.comments[index];
     if (!target) return;
-    // For files whose diff preview is unavailable, edit in-place without deleting the stored
-    // comment so the original text stays preserved until the user explicitly saves.
-    if (state.diffData.files.some((f) => f.name === target.file && f.contentUnavailable)) {
+    // Choose in-place editing when explicitly triggered from an unavailable card, or from the
+    // sidebar when no available diff block exists for the file; never redirect an available block click.
+    const useInPlace =
+      opts?.inPlace !== undefined
+        ? opts.inPlace
+        : state.diffData.files.some((f) => f.name === target.file && f.contentUnavailable) &&
+          !state.diffData.files.some((f) => f.name === target.file && !f.contentUnavailable);
+    if (useInPlace) {
       log.debug("editComment opened in-place editor for unavailable file", { file: target.file, line: target.line });
-      commitState({ editingCommentIndex: index });
+      commitState({ editingCommentIndex: index, editingCommentDraft: target.body });
       return;
     }
     const nextComments = state.comments.filter((_, i) => i !== index);
@@ -823,7 +840,12 @@ export function createDiffSessionController(
       ? state.openForms
       : [...state.openForms, { file: target.file, side, lineNumber: target.line }];
     writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments, openForms: nextForms, editingCommentIndex: null });
+    commitState({ comments: nextComments, openForms: nextForms, editingCommentIndex: null, editingCommentDraft: "" });
+  }
+
+  function setEditingCommentDraft(draft: string): void {
+    if (state.editingCommentIndex === null || draft === state.editingCommentDraft) return;
+    commitState({ editingCommentDraft: draft });
   }
 
   function saveEditedComment(index: number, body: string): void {
@@ -831,12 +853,12 @@ export function createDiffSessionController(
     if (!trimmed || index < 0 || index >= state.comments.length) return;
     const nextComments = state.comments.map((c, i) => (i === index ? { ...c, body: trimmed } : c));
     writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments, editingCommentIndex: null });
+    commitState({ comments: nextComments, editingCommentIndex: null, editingCommentDraft: "" });
   }
 
   function cancelEditComment(): void {
     if (state.editingCommentIndex === null) return;
-    commitState({ editingCommentIndex: null });
+    commitState({ editingCommentIndex: null, editingCommentDraft: "" });
   }
 
   function deleteComment(index: number): void {
@@ -850,16 +872,19 @@ export function createDiffSessionController(
           : state.editingCommentIndex > index
             ? state.editingCommentIndex - 1
             : state.editingCommentIndex;
+    const nextDraft = nextEditing === null ? "" : state.editingCommentDraft;
     writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments, editingCommentIndex: nextEditing });
+    commitState({ comments: nextComments, editingCommentIndex: nextEditing, editingCommentDraft: nextDraft });
   }
 
   function resolveComment(index: number): void {
     if (index < 0 || index >= state.comments.length) return;
     const nextComments = state.comments.map((c, i) => (i === index ? { ...c, resolved: true } : c));
-    const nextEditing = state.editingCommentIndex === index ? null : state.editingCommentIndex;
+    const cleared = state.editingCommentIndex === index;
+    const nextEditing = cleared ? null : state.editingCommentIndex;
+    const nextDraft = cleared ? "" : state.editingCommentDraft;
     writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments, editingCommentIndex: nextEditing });
+    commitState({ comments: nextComments, editingCommentIndex: nextEditing, editingCommentDraft: nextDraft });
   }
 
   function replyToComment(index: number, body: string): void {
@@ -882,7 +907,7 @@ export function createDiffSessionController(
     }
     log.info("publish-review sent", { count: state.comments.length });
     writeStoredComments(storage, []);
-    commitState({ comments: [], editingCommentIndex: null });
+    commitState({ comments: [], editingCommentIndex: null, editingCommentDraft: "" });
     return true;
   }
 
@@ -913,6 +938,7 @@ export function createDiffSessionController(
     submitComment,
     cancelCommentForm,
     editComment,
+    setEditingCommentDraft,
     saveEditedComment,
     cancelEditComment,
     deleteComment,

@@ -17,7 +17,11 @@ import { createLogger } from "../../../extensions/pidiff/pidiff-ui/src/lib/creat
 const require = createRequire(import.meta.url);
 const { JSDOM } = require("jsdom") as {
   JSDOM: new (html: string, opts?: { url?: string }) => {
-    window: Window & { HTMLFormElement: unknown; close: () => void };
+    window: Window & {
+      HTMLFormElement: unknown;
+      KeyboardEvent: typeof KeyboardEvent;
+      close: () => void;
+    };
   };
 };
 
@@ -234,7 +238,9 @@ describe("Podman sandbox labels in App (#1542)", () => {
           },
         ],
         editingCommentIndex: null,
+        editingCommentDraft: "",
         onEditComment: () => {},
+        onChangeEditingDraft: () => {},
         onSaveEditedComment: () => {},
         onCancelEditComment: () => {},
         onDeleteComment: () => {},
@@ -259,7 +265,9 @@ describe("Podman sandbox labels in App (#1542)", () => {
           },
         ],
         editingCommentIndex: 0,
+        editingCommentDraft: "Editable unavailable comment",
         onEditComment: () => {},
+        onChangeEditingDraft: () => {},
         onSaveEditedComment: () => {},
         onCancelEditComment: () => {},
         onDeleteComment: () => {},
@@ -270,6 +278,102 @@ describe("Podman sandbox labels in App (#1542)", () => {
     assert.match(html, /data-pidiff-unavailable-edit-form="true"/);
     assert.match(html, /Editable unavailable comment/);
     assert.match(html, /Save/);
+  });
+
+  it("saves the draft on Cmd+Enter inside UnavailableFileCard", async () => {
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const prevActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+    const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" });
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    globalThis.window = dom.window as unknown as Window & typeof globalThis;
+    globalThis.document = dom.window.document;
+
+    const saved: Array<{ index: number; body: string }> = [];
+    const container = dom.window.document.getElementById("root")!;
+    const root = createRoot(container);
+    try {
+      const { UnavailableFileCard } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+      await act(async () => {
+        root.render(
+          createElement(UnavailableFileCard, {
+            file: { path: "huge.bin", area: "unstaged", unavailableReason: "oversized" },
+            comments: [{ globalIndex: 0, comment: { file: "huge.bin", line: 1, side: "new", body: "old" } }],
+            editingCommentIndex: 0,
+            editingCommentDraft: "edited via shortcut",
+            onEditComment: () => {},
+            onChangeEditingDraft: () => {},
+            onSaveEditedComment: (index, body) => { saved.push({ index, body }); },
+            onCancelEditComment: () => {},
+            onDeleteComment: () => {},
+            onResolveComment: () => {},
+            onReplyComment: () => {},
+          }),
+        );
+      });
+      const textarea = container.querySelector("textarea");
+      assert.ok(textarea, "expected edit textarea");
+      await act(async () => {
+        textarea.focus();
+        textarea.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }));
+      });
+      assert.deepEqual(saved, [{ index: 0, body: "edited via shortcut" }]);
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.window.close();
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+      if (prevActEnv === undefined) delete (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+      else (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    }
+  });
+
+  it("cancels inline editing on Escape inside UnavailableFileCard", async () => {
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const prevActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+    const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" });
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    globalThis.window = dom.window as unknown as Window & typeof globalThis;
+    globalThis.document = dom.window.document;
+
+    let cancelled = 0;
+    const container = dom.window.document.getElementById("root")!;
+    const root = createRoot(container);
+    try {
+      const { UnavailableFileCard } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+      await act(async () => {
+        root.render(
+          createElement(UnavailableFileCard, {
+            file: { path: "huge.bin", area: "unstaged", unavailableReason: "oversized" },
+            comments: [{ globalIndex: 0, comment: { file: "huge.bin", line: 1, side: "new", body: "old" } }],
+            editingCommentIndex: 0,
+            editingCommentDraft: "draft",
+            onEditComment: () => {},
+            onChangeEditingDraft: () => {},
+            onSaveEditedComment: () => {},
+            onCancelEditComment: () => { cancelled += 1; },
+            onDeleteComment: () => {},
+            onResolveComment: () => {},
+            onReplyComment: () => {},
+          }),
+        );
+      });
+      const textarea = container.querySelector("textarea");
+      assert.ok(textarea, "expected edit textarea");
+      await act(async () => {
+        textarea.focus();
+        textarea.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      assert.equal(cancelled, 1);
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.window.close();
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+      if (prevActEnv === undefined) delete (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+      else (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    }
   });
 
   it("wires UnavailableFileCard inside App when diff_update marks a commented file unavailable", async () => {

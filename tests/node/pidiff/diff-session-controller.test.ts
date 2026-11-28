@@ -1458,4 +1458,207 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     assert.equal(ctrl.getState().comments[0].body, "original");
     ctrl.dispose();
   });
+
+  it("decrements editingCommentIndex while keeping editingCommentDraft when deleting an earlier comment", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("other.ts", "additions", 1, "first");
+    ctrl.submitComment("large.ts", "additions", 2, "second");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(1);
+    ctrl.setEditingCommentDraft("unsaved draft text");
+    ctrl.deleteComment(0);
+
+    assert.equal(ctrl.getState().editingCommentIndex, 0);
+    assert.equal(ctrl.getState().editingCommentDraft, "unsaved draft text");
+    assert.equal(ctrl.getState().comments[0].body, "second");
+    ctrl.dispose();
+  });
+
+  it("clears editingCommentIndex when deleting the comment currently being edited", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 2, "target");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    ctrl.deleteComment(0);
+
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    assert.equal(ctrl.getState().editingCommentDraft, "");
+    ctrl.dispose();
+  });
+
+  it("ignores saveEditedComment when body is whitespace-only", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const storage = createMemoryStorage();
+    const ctrl = createDiffSessionController({ send: () => true, storage });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    ctrl.saveEditedComment(0, "   \n  ");
+
+    assert.equal(ctrl.getState().editingCommentIndex, 0);
+    assert.equal(ctrl.getState().comments[0].body, "original");
+    ctrl.dispose();
+  });
+
+  it("ignores saveEditedComment when index is out of range", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.saveEditedComment(99, "bad");
+
+    assert.equal(ctrl.getState().comments[0].body, "original");
+    ctrl.dispose();
+  });
+
+  it("clears editingCommentIndex when resolveComment resolves the edited comment", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    ctrl.resolveComment(0);
+
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    assert.equal(ctrl.getState().comments[0].resolved, true);
+    ctrl.dispose();
+  });
+
+  it("clears editingCommentIndex when switching sessions or worktrees", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const s2 = makeSession({ sessionId: "s2", cwd: "/repo/other", branch: "other" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1, s2] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    assert.equal(ctrl.getState().editingCommentIndex, 0);
+
+    ctrl.switchWorktree(WORKTREE_A);
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+
+    ctrl.editComment(0, { inPlace: true });
+    assert.equal(ctrl.getState().editingCommentIndex, 0);
+    ctrl.switchSession(s2);
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    ctrl.dispose();
+  });
+
+  it("opens line form instead of in-place editor when editComment targets an available entry", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("dual.ts", "additions", 5, "staged comment");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [{ name: "dual.ts", oldContents: "a\n", newContents: "b\n", status: "modified" }],
+      unstaged: [{
+        name: "dual.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+
+    ctrl.editComment(0, { inPlace: false });
+
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    assert.equal(ctrl.getState().openForms.length, 1);
+    assert.equal(ctrl.getState().openForms[0].file, "dual.ts");
+    ctrl.dispose();
+  });
 });
