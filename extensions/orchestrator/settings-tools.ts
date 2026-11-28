@@ -21,6 +21,7 @@ import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { isBrowserDispatch } from "../shared/live-ctx.js";
+import { resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import {
   activateAfk,
   buildAfkDeferredApprovalNote,
@@ -595,14 +596,18 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
         // Local-terminal-only select (bypasses unauthenticated PiDash WebSocket bridge).
         let timedOutMinutes: number | null = null;
         const ac = new AbortController();
-        const autoAfkTimer = startAutoAfkTimer(cwd, (minutes) => {
-          timedOutMinutes = minutes;
-          ac.abort();
-        });
+        const autoAfkTimer = startAutoAfkTimer(
+          cwd,
+          (minutes) => {
+            timedOutMinutes = minutes;
+            ac.abort();
+          },
+          { sessionKey: resolveBridgeSessionKey(ctx) },
+        );
         const unsubInput =
           autoAfkTimer.active && typeof (ctx.ui as any)?.onTerminalInput === "function"
             ? (ctx.ui as any).onTerminalInput(() => {
-                autoAfkTimer.cancel();
+                autoAfkTimer.reset();
                 return undefined;
               })
             : undefined;

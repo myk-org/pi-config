@@ -33,6 +33,7 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createLogger } from "./logger.js";
+import { resolveBridgeSessionKey } from "./session-bridge.js";
 import { activateAfk, isAfkActive, startAutoAfkTimer } from "../orchestrator/afk-state.js";
 
 const log = createLogger("ui-bridge");
@@ -249,20 +250,25 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
     }
 
     const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
+    const sessionKey = resolveBridgeSessionKey(ctx);
 
     // No ui.custom (older runtime / embedded mock) — plain prompt, TUI only.
     if (typeof ctx.ui?.custom !== "function") {
       log.debug("bridged prompt degraded — no ui.custom", { method, blockedKind });
       let degradedTimedOutMinutes: number | null = null;
       const ac = new AbortController();
-      const degradedTimer = startAutoAfkTimer(cwd, (minutes) => {
-        degradedTimedOutMinutes = minutes;
-        ac.abort();
-      });
+      const degradedTimer = startAutoAfkTimer(
+        cwd,
+        (minutes) => {
+          degradedTimedOutMinutes = minutes;
+          ac.abort();
+        },
+        { sessionKey },
+      );
       const unsubInput =
         degradedTimer.active && typeof ctx.ui?.onTerminalInput === "function"
           ? ctx.ui.onTerminalInput(() => {
-              degradedTimer.cancel();
+              degradedTimer.reset();
               return undefined;
             })
           : undefined;
@@ -322,10 +328,14 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
 
     let externalDone: ((value: any) => void) | null = null;
     let timedOutMinutes: number | null = null;
-    const autoAfkTimer = startAutoAfkTimer(cwd, (minutes) => {
-      timedOutMinutes = minutes;
-      externalDone?.(undefined);
-    });
+    const autoAfkTimer = startAutoAfkTimer(
+      cwd,
+      (minutes) => {
+        timedOutMinutes = minutes;
+        externalDone?.(undefined);
+      },
+      { sessionKey },
+    );
 
     // Browser response — resolves through the same done() the TUI uses,
     // closing the TUI dialog if it is still open. The answer is validated
@@ -444,11 +454,7 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
             invalidate: () => container.invalidate(),
             handleInput: (data: string) => {
               if (resolved) return;
-              if (autoAfkTimer.cancel()) {
-                updateInputLabel();
-                container.invalidate();
-                tui.requestRender();
-              }
+              autoAfkTimer.reset();
               if (matchesKey(data, Key.ctrl("c"))) {
                 resolve(undefined);
                 return;
@@ -595,11 +601,7 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           invalidate: () => container.invalidate(),
           handleInput: (data: string) => {
             if (resolved) return;
-            if (autoAfkTimer.cancel()) {
-              updateHelp();
-              container.invalidate();
-              tui.requestRender();
-            }
+            autoAfkTimer.reset();
             if (matchesKey(data, Key.ctrl("c"))) {
               resolve(undefined);
               return;

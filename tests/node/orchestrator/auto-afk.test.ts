@@ -12,6 +12,7 @@ import {
   getAfkState,
   isAfkActive,
   registerAfkState,
+  resetAfkState,
   resetAllAfkStates,
 } from "../../../extensions/orchestrator/afk-state.js";
 import { registerAskUser } from "../../../extensions/orchestrator/ask-user.js";
@@ -26,6 +27,7 @@ import {
 } from "../../../extensions/orchestrator/project-settings.js";
 import { registerSettingsTools } from "../../../extensions/orchestrator/settings-tools.js";
 import {
+  markHumanRelayedImagePrompt,
   markHumanRelayedPrompt,
   resetSessionBridge,
 } from "../../../extensions/shared/session-bridge.js";
@@ -327,7 +329,7 @@ describe("ask_user Auto-AFK timeout", () => {
     timers.restore();
   });
 
-  it("cancels Auto-AFK timer on any TUI keypress", async () => {
+  it("resets Auto-AFK countdown on TUI keypress", async () => {
     const timers = installFakeTimers();
     const cwd = createTempProject({ auto_afk_minutes: 5 });
     const { pi, tools } = makeFakePi();
@@ -335,19 +337,43 @@ describe("ask_user Auto-AFK timeout", () => {
     const harness = makeSessionCtx({ cwd });
 
     const promise = tools.get("ask_user").execute("c1", { question: "Pick?", options: ["First", "Second"] }, undefined, undefined, harness.ctx);
+    assert.equal(timers.scheduled.length, 1);
     assert.equal(timers.scheduled[0].cleared, false);
 
-    // Arrow down proves user is active
+    // Arrow down resets the countdown: clears initial timer and schedules a fresh full-window timer
     harness.getComponent().handleInput("\x1b[B");
     assert.equal(timers.scheduled[0].cleared, true);
-    assert.doesNotMatch(harness.getComponent().render(120).join("\n"), /auto-AFK in/);
+    assert.equal(timers.scheduled.length, 2);
+    assert.equal(timers.scheduled[1].cleared, false);
+    assert.equal(timers.scheduled[1].delay, 5 * 60_000);
 
-    timers.fireAll();
-    assert.equal(isAfkActive(harness.ctx), false);
-
+    // Selecting an answer cancels the re-armed timer
     harness.getComponent().handleInput("\r");
     const result = await promise;
+    assert.equal(timers.scheduled[1].cleared, true);
     assert.equal(result.content[0].text, "Second");
+    assert.equal(isAfkActive(harness.ctx), false);
+    timers.restore();
+  });
+
+  it("keeps Auto-AFK timer running when a malformed PiDash response arrives", async () => {
+    const timers = installFakeTimers();
+    const cwd = createTempProject({ auto_afk_minutes: 5 });
+    const { pi, tools, emitted } = makeFakePi();
+    withSubagentChildEnv(undefined, () => { registerAskUser(pi, () => {}); });
+    const harness = makeSessionCtx({ cwd, sessionId: "sess-malformed-resp" });
+
+    const promise = tools.get("ask_user").execute("c1", { question: "Pick?", options: ["Alpha", "Beta"] }, undefined, undefined, harness.ctx);
+    const req = emitted.find((e) => e.name === "pidash:ui-request");
+    assert.ok(req);
+
+    pi.events.emit("pidash:ui-response", { id: req.payload.id });
+    assert.equal(timers.scheduled[0].cleared, false);
+
+    timers.fireAll();
+    const result = await promise;
+    assert.match(result.content[0].text, /Auto-AFK triggered/);
+    assert.equal(isAfkActive(harness.ctx), true);
     timers.restore();
   });
 
@@ -443,7 +469,7 @@ describe("ui-bridge Auto-AFK fail-closed safety", () => {
     timers.restore();
   });
 
-  it("cancels bridged Auto-AFK timer on TUI keypress", async () => {
+  it("resets bridged Auto-AFK countdown on TUI keypress", async () => {
     const timers = installFakeTimers();
     const cwd = createTempProject({ auto_afk_minutes: 3 });
     const { pi } = makeFakePi();
@@ -451,16 +477,19 @@ describe("ui-bridge Auto-AFK fail-closed safety", () => {
     const harness = makeSessionCtx({ cwd, sessionId: "sess-bridge-key" });
 
     const promise = bridged.select(harness.ctx, "Choose option:", ["Allow", "Deny"]);
+    assert.equal(timers.scheduled.length, 1);
     assert.equal(timers.scheduled[0].cleared, false);
 
     harness.getComponent().handleInput("\x1b[B");
     assert.equal(timers.scheduled[0].cleared, true);
-
-    timers.fireAll();
-    assert.equal(isAfkActive(harness.ctx), false);
+    assert.equal(timers.scheduled.length, 2);
+    assert.equal(timers.scheduled[1].cleared, false);
+    assert.equal(timers.scheduled[1].delay, 3 * 60_000);
 
     harness.getComponent().handleInput("\r");
     const choice = await promise;
+    assert.equal(timers.scheduled[1].cleared, true);
+    assert.equal(isAfkActive(harness.ctx), false);
     assert.equal(choice, "Deny");
     timers.restore();
   });
@@ -567,18 +596,20 @@ describe("shared session AFK lifecycle", () => {
     assert.ok(emitted.some((e) => e.name === "pidash:afk-state" && e.payload.afkActive === true));
   });
 
-  it("injects hidden AFK reminder on before_agent_start while AFK is active", async () => {
+  it("injects hidden AFK reminder once across repeated automated turns", async () => {
     const cwd = createTempProject();
     const { pi, fire } = makeFakePi();
     registerAfkState(pi);
     const harness = makeSessionCtx({ cwd, sessionId: "sess-remind" });
 
     activateAfk(pi, harness.ctx, "auto", 5);
-    const result = await fire("before_agent_start", { prompt: "Async agent finished" }, harness.ctx);
+    const first = await fire("before_agent_start", { prompt: "Async agent finished" }, harness.ctx);
+    const second = await fire("before_agent_start", { prompt: "Cron tick ran" }, harness.ctx);
 
-    assert.equal(result?.message?.customType, "afk-active-reminder");
-    assert.equal(result?.message?.display, false);
-    assert.match(result?.message?.content ?? "", /AFK mode active/);
+    assert.equal(first?.message?.customType, "afk-active-reminder");
+    assert.equal(first?.message?.display, false);
+    assert.match(first?.message?.content ?? "", /AFK mode active/);
+    assert.equal(second, undefined);
   });
 
   it("deactivates AFK mode on next real interactive user input", async () => {
@@ -609,6 +640,39 @@ describe("shared session AFK lifecycle", () => {
     assert.equal(isAfkActive(harness.ctx), false);
   });
 
+  it("deactivates AFK mode on human-relayed image-only browser prompt", async () => {
+    const cwd = createTempProject();
+    const { pi, fire } = makeFakePi();
+    registerAfkState(pi);
+    const harness = makeSessionCtx({ cwd, sessionId: "sess-img-return" });
+
+    activateAfk(pi, harness.ctx, "manual");
+    markHumanRelayedImagePrompt("sess-img-return");
+    await fire(
+      "input",
+      { text: "", images: [{ type: "image", data: "abc", mimeType: "image/png" }], source: "extension" },
+      harness.ctx,
+    );
+
+    assert.equal(isAfkActive(harness.ctx), false);
+  });
+
+  it("keeps AFK mode active on unmarked extension image input", async () => {
+    const cwd = createTempProject();
+    const { pi, fire } = makeFakePi();
+    registerAfkState(pi);
+    const harness = makeSessionCtx({ cwd, sessionId: "sess-img-synthetic" });
+
+    activateAfk(pi, harness.ctx, "manual");
+    await fire(
+      "input",
+      { text: "", images: [{ type: "image", data: "abc", mimeType: "image/png" }], source: "extension" },
+      harness.ctx,
+    );
+
+    assert.equal(isAfkActive(harness.ctx), true);
+  });
+
   it("keeps AFK mode active on automated extension follow-ups", async () => {
     const cwd = createTempProject();
     const { pi, fire } = makeFakePi();
@@ -633,6 +697,46 @@ describe("shared session AFK lifecycle", () => {
     assert.equal(isAfkActive(s2.ctx), false);
     assert.equal(deactivateAfk(pi, s2.ctx, "test"), false);
     assert.equal(isAfkActive(s1.ctx), true);
+  });
+
+  it("clears only the targeted session in resetAfkState", () => {
+    const cwd = createTempProject();
+    const { pi } = makeFakePi();
+    const s1 = makeSessionCtx({ cwd, sessionId: "sess-reset-1" });
+    const s2 = makeSessionCtx({ cwd, sessionId: "sess-reset-2" });
+
+    activateAfk(pi, s1.ctx, "manual");
+    activateAfk(pi, s2.ctx, "auto", 3);
+    resetAfkState("sess-reset-1");
+
+    assert.equal(isAfkActive(s1.ctx), false);
+    assert.equal(isAfkActive(s2.ctx), true);
+
+    resetAfkState("sess-reset-2");
+    assert.equal(isAfkActive(s2.ctx), false);
+  });
+
+  it("keeps sibling session prompt timers running on unrelated session shutdown", async () => {
+    const timers = installFakeTimers();
+    const cwd = createTempProject({ auto_afk_minutes: 4 });
+    const { pi, tools, fire } = makeFakePi();
+    registerAfkState(pi);
+    withSubagentChildEnv(undefined, () => { registerAskUser(pi, () => {}); });
+    const s1 = makeSessionCtx({ cwd, sessionId: "sess-owner" });
+    const s2 = makeSessionCtx({ cwd, sessionId: "sess-other" });
+
+    const promise = tools.get("ask_user").execute("c1", { question: "Still waiting?" }, undefined, undefined, s1.ctx);
+    assert.equal(timers.scheduled.length, 1);
+    assert.equal(timers.scheduled[0].cleared, false);
+
+    await fire("session_shutdown", { reason: "exit" }, s2.ctx);
+    assert.equal(timers.scheduled[0].cleared, false);
+
+    timers.fireAll();
+    const res = await promise;
+    assert.match(res.content[0].text, /Auto-AFK triggered/);
+    assert.equal(isAfkActive(s1.ctx), true);
+    timers.restore();
   });
 
   it("preserves AFK state across reload shutdown", async () => {

@@ -14,6 +14,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import {
+  consumeHumanRelayedImagePrompt,
   hasHumanRelayedPrompt,
   normalizeBridgeSessionKey,
   resolveBridgeSessionKey,
@@ -34,6 +35,8 @@ export interface SessionAfkState {
   afkActivatedAt?: number;
   /** Auto-AFK timeout minutes that triggered this AFK session, when `afkReason === "auto"`. */
   timeoutMinutes?: number;
+  /** True once the hidden AFK policy reminder has been injected for the current AFK period. */
+  reminderInjected?: boolean;
 }
 
 export interface AutoAfkTimerHandle {
@@ -41,13 +44,44 @@ export interface AutoAfkTimerHandle {
   readonly minutes: number;
   /** Footer hint suffix (`" · auto-AFK in Xm"`) while running, or `""` when disabled/cancelled. */
   readonly suffix: string;
-  /** Cancel the timer on user activity; returns `true` if a running timer was cancelled. */
+  /** Reset (re-arm) the countdown on user keypress so an active user is never timed out while still catching a later walk-away. */
+  reset(): boolean;
+  /** Cancel the timer permanently on prompt resolution/dismissal; returns `true` if a running timer was cancelled. */
   cancel(): boolean;
   /** Idempotent cleanup on dialog close/abort/shutdown. */
   dispose(): void;
 }
 
-const activeAutoAfkTimers = new Set<() => void>();
+export interface StartAutoAfkTimerOptions {
+  signal?: AbortSignal;
+  sessionKey?: string;
+}
+
+const activeAutoAfkTimers = new Map<string, Set<() => void>>();
+
+function registerSessionTimer(sessionKey: string, dispose: () => void): void {
+  let set = activeAutoAfkTimers.get(sessionKey);
+  if (!set) {
+    set = new Set<() => void>();
+    activeAutoAfkTimers.set(sessionKey, set);
+  }
+  set.add(dispose);
+}
+
+function unregisterSessionTimer(sessionKey: string, dispose: () => void): void {
+  const set = activeAutoAfkTimers.get(sessionKey);
+  if (!set) return;
+  set.delete(dispose);
+  if (set.size === 0) activeAutoAfkTimers.delete(sessionKey);
+}
+
+function disposeSessionTimers(sessionKey: string): void {
+  const set = activeAutoAfkTimers.get(sessionKey);
+  if (!set) return;
+  for (const dispose of [...set]) {
+    dispose();
+  }
+}
 
 function getExistingAfkMap(): Map<string, SessionAfkState> | undefined {
   const value = (globalThis as Record<symbol, unknown>)[AFK_STATE_SYMBOL];
@@ -123,6 +157,7 @@ export function activateAfk(
     afkActive: true,
     afkReason: reason,
     afkActivatedAt: Date.now(),
+    reminderInjected: false,
     ...(typeof timeoutMinutes === "number" && timeoutMinutes > 0 ? { timeoutMinutes } : {}),
   };
   getOrCreateAfkMap().set(key, next);
@@ -161,9 +196,10 @@ export function deactivateAfk(
   return true;
 }
 
-/** Clear AFK state for one session key (tests / teardown). */
+/** Clear AFK state and pending prompt timers for one session key (tests / teardown). */
 export function resetAfkState(sessionKey?: string): void {
   const key = normalizeBridgeSessionKey(sessionKey);
+  disposeSessionTimers(key);
   const map = getExistingAfkMap();
   if (!map) return;
   map.delete(key);
@@ -174,8 +210,8 @@ export function resetAfkState(sessionKey?: string): void {
 
 /** Clear all AFK state and dispose any pending prompt timers (tests / teardown). */
 export function resetAllAfkStates(): void {
-  for (const dispose of [...activeAutoAfkTimers]) {
-    dispose();
+  for (const key of [...activeAutoAfkTimers.keys()]) {
+    disposeSessionTimers(key);
   }
   delete (globalThis as Record<symbol, unknown>)[AFK_STATE_SYMBOL];
 }
@@ -185,19 +221,25 @@ export function resetAllAfkStates(): void {
  *
  * Returns an inert handle when `auto_afk_minutes === 0` (default) or already aborted.
  * Always `.unref?.()`'d and guaranteed to clear on `cancel()`, `dispose()`, `signal` abort,
- * or `session_shutdown`.
+ * or that session's `session_shutdown`. Call `reset()` on user keypresses to restart the
+ * countdown for the full configured window.
  */
 export function startAutoAfkTimer(
   cwd: string | undefined,
   onTimeout: (minutes: number) => void,
-  signal?: AbortSignal,
+  options?: AbortSignal | StartAutoAfkTimerOptions,
 ): AutoAfkTimerHandle {
+  const signal = options && "aborted" in options ? options : options?.signal;
+  const sessionKey = normalizeBridgeSessionKey(
+    options && !("aborted" in options) ? options.sessionKey : undefined,
+  );
   const minutes = getAutoAfkMinutes(cwd);
   if (minutes <= 0 || signal?.aborted) {
     return {
       active: false,
       minutes: 0,
       suffix: "",
+      reset: () => false,
       cancel: () => false,
       dispose: () => {},
     };
@@ -205,6 +247,7 @@ export function startAutoAfkTimer(
 
   let active = true;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  const delayMs = minutes * 60_000;
 
   const cleanup = (): boolean => {
     if (!active) return false;
@@ -213,7 +256,7 @@ export function startAutoAfkTimer(
       clearTimeout(timer);
       timer = null;
     }
-    activeAutoAfkTimers.delete(dispose);
+    unregisterSessionTimer(sessionKey, dispose);
     signal?.removeEventListener("abort", onAbort);
     return true;
   };
@@ -226,18 +269,24 @@ export function startAutoAfkTimer(
     cleanup();
   };
 
-  activeAutoAfkTimers.add(dispose);
+  const arm = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    timer = setTimeout(() => {
+      if (!cleanup()) return;
+      log.info("auto_afk_prompt_timer_fired", { sessionKey, minutes });
+      onTimeout(minutes);
+    }, delayMs);
+    timer.unref?.();
+  };
+
+  registerSessionTimer(sessionKey, dispose);
   signal?.addEventListener("abort", onAbort, { once: true });
+  arm();
 
-  const delayMs = minutes * 60_000;
-  timer = setTimeout(() => {
-    if (!cleanup()) return;
-    log.info("auto_afk_prompt_timer_fired", { minutes });
-    onTimeout(minutes);
-  }, delayMs);
-  timer.unref?.();
-
-  log.debug("auto_afk_prompt_timer_started", { minutes, delayMs });
+  log.debug("auto_afk_prompt_timer_started", { sessionKey, minutes, delayMs });
 
   return {
     get active(): boolean {
@@ -247,10 +296,16 @@ export function startAutoAfkTimer(
     get suffix(): string {
       return active ? ` · auto-AFK in ${minutes}m` : "";
     },
+    reset: (): boolean => {
+      if (!active) return false;
+      arm();
+      log.debug("auto_afk_prompt_timer_reset", { sessionKey, minutes });
+      return true;
+    },
     cancel: (): boolean => {
       const wasActive = cleanup();
       if (wasActive) {
-        log.debug("auto_afk_prompt_timer_cancelled", { minutes });
+        log.debug("auto_afk_prompt_timer_cancelled", { sessionKey, minutes });
       }
       return wasActive;
     },
@@ -325,10 +380,14 @@ export function registerAfkState(pi: ExtensionAPI): void {
 
     // Automated extension inputs (COMS, async agent completions, cron, reload) must NEVER
     // deactivate AFK mode. Human-relayed browser/Discord/PiDiff prompts are marked explicitly
-    // via `markHumanRelayedPrompt` before `pi.sendUserMessage`.
+    // via `markHumanRelayedPrompt` (text) or `markHumanRelayedImagePrompt` (image-only).
     if (event?.source === "extension") {
-      if (!hasHumanRelayedPrompt(text, resolveBridgeSessionKey(ctx))) {
-        log.debug("afk_input_ignored_synthetic_extension", { chars: text.length });
+      const sessionKey = resolveBridgeSessionKey(ctx);
+      const isHumanRelayed = text
+        ? hasHumanRelayedPrompt(text, sessionKey)
+        : hasImages && consumeHumanRelayedImagePrompt(sessionKey);
+      if (!isHumanRelayed) {
+        log.debug("afk_input_ignored_synthetic_extension", { chars: text.length, hasImages });
         return;
       }
     }
@@ -345,22 +404,31 @@ export function registerAfkState(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", (event, ctx) => {
     lastCtx = ctx;
-    const state = getAfkState(ctx);
-    if (!state.afkActive) return;
+    const key = resolveBridgeSessionKey(ctx);
+    const live = getExistingAfkMap()?.get(key);
+    if (!live?.afkActive) return;
 
     setSlot("afk", renderAfkBadge(ctx), ctx);
 
     // Avoid duplicating prompts/afk.md on the exact turn `/afk` itself expands.
     const prompt = typeof (event as any)?.prompt === "string" ? (event as any).prompt : "";
     if (prompt.includes("I am AFK.") && prompt.includes("Do not call `ask_user`")) {
+      live.reminderInjected = true;
       return;
     }
 
-    log.debug("afk_reminder_injected", { reason: state.afkReason ?? null });
+    // Inject the hidden policy reminder once per AFK period so repeated automated
+    // cron/COMS/async turns do not accumulate duplicate copies in session context.
+    if (live.reminderInjected) {
+      return;
+    }
+
+    live.reminderInjected = true;
+    log.debug("afk_reminder_injected", { reason: live.afkReason ?? null });
     return {
       message: {
         customType: "afk-active-reminder",
-        content: buildAfkBeforeAgentStartReminder(state),
+        content: buildAfkBeforeAgentStartReminder(live),
         display: false,
       },
     };
@@ -387,9 +455,7 @@ export function registerAfkState(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", (event: any, ctx) => {
-    for (const dispose of [...activeAutoAfkTimers]) {
-      dispose();
-    }
+    disposeSessionTimers(resolveBridgeSessionKey(ctx));
     if (event?.reason === "reload") return;
     deactivateAfk(pi, ctx, `shutdown_${event?.reason ?? "unknown"}`);
   });

@@ -82,6 +82,7 @@ export interface SessionBridgeSlot {
   comsPeerName?: string;
   streamLoopAborted?: boolean;
   humanRelayedPrompts?: string[];
+  humanRelayedImageCount?: number;
 }
 
 export type SessionBridgeSlotName = keyof SessionBridgeSlot;
@@ -541,6 +542,39 @@ export function consumeHumanRelayedPrompt(text: string, sessionKey?: string): bo
     pruneSessionSlot(map, key);
   }
   log.debug("human_relayed_prompt_consumed", { sessionKey: key, remaining: queue.length });
+  return true;
+}
+
+const MAX_HUMAN_RELAYED_IMAGES = 32;
+
+/**
+ * Mark an image-only human-relayed prompt (e.g. PiDash image message with no text)
+ * so downstream AFK hooks distinguish it from automated extension inputs.
+ */
+export function markHumanRelayedImagePrompt(sessionKey?: string): void {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const slot = getOrCreateSessionSlot(key);
+  const next = Math.min(MAX_HUMAN_RELAYED_IMAGES, (slot.humanRelayedImageCount ?? 0) + 1);
+  slot.humanRelayedImageCount = next;
+  log.debug("human_relayed_image_prompt_marked", { sessionKey: key, queued: next });
+}
+
+/**
+ * Consume one queued image-only human-relayed prompt mark for `sessionKey`.
+ */
+export function consumeHumanRelayedImagePrompt(sessionKey?: string): boolean {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const map = getExistingBridgeMap();
+  const slot = map?.get(key);
+  const count = slot?.humanRelayedImageCount ?? 0;
+  if (count <= 0) return false;
+  if (count === 1) {
+    delete slot!.humanRelayedImageCount;
+    pruneSessionSlot(map, key);
+  } else {
+    slot!.humanRelayedImageCount = count - 1;
+  }
+  log.debug("human_relayed_image_prompt_consumed", { sessionKey: key, remaining: count - 1 });
   return true;
 }
 

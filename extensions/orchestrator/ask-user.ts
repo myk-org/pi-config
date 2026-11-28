@@ -22,6 +22,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
+import { resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import {
   activateAfk,
   buildAfkAskUserSkippedMessage,
@@ -273,23 +274,28 @@ export function registerAskUser(
       // Track if resolved (from TUI or browser)
       let externalDone: ((value: string | null) => void) | null = null;
       let timedOutMinutes: number | null = null;
-      let autoAfkTimer = startAutoAfkTimer(
+      const autoAfkTimer = startAutoAfkTimer(
         ctx.cwd,
         (minutes) => {
           timedOutMinutes = minutes;
           externalDone?.(null);
         },
-        signal,
+        { signal, sessionKey: resolveBridgeSessionKey(ctx) },
       );
 
-      // Listen for browser response
+      // Listen for browser response — validate shape before resolving so a malformed
+      // reply never cancels the auto-AFK timer without closing the prompt.
       const unsubscribe = pi.events.on("pidash:ui-response", (data: unknown) => {
         const resp = data as any;
-        if (resp.id === askId && externalDone) {
-          autoAfkTimer.cancel();
-          if (resp.cancelled) externalDone(null);
-          else if (resp.value) externalDone(resp.value);
-          else if (resp.confirmed !== undefined) externalDone(resp.confirmed ? "Yes" : "No");
+        if (!resp || resp.id !== askId || !externalDone) return;
+        if (resp.cancelled === true) {
+          externalDone(null);
+        } else if (typeof resp.value === "string" && resp.value.length > 0) {
+          externalDone(resp.value);
+        } else if (typeof resp.confirmed === "boolean") {
+          externalDone(resp.confirmed ? "Yes" : "No");
+        } else {
+          log.warn("ask_user_browser_response_malformed", { askId });
         }
       });
 
@@ -547,13 +553,9 @@ export function registerAskUser(
             handleInput: (data: string) => {
               if (resolved) return;
 
-              // Any TUI keypress proves the user is present — cancel auto-AFK immediately.
-              if (autoAfkTimer.cancel()) {
-                updateSelectHelp();
-                updateInputLabel();
-                container.invalidate();
-                tui.requestRender();
-              }
+              // Any TUI keypress proves the user is active — reset the auto-AFK countdown
+              // for the full configured window while still timing out if they later step away.
+              autoAfkTimer.reset();
 
               // Ctrl+C always cancels immediately regardless of mode or minimized state.
               if (matchesKey(data, Key.ctrl("c"))) {

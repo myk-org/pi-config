@@ -30,7 +30,11 @@ import { firstLiveExtensionCtx, isLiveExtensionCtx, resolveSessionStartCtx } fro
 import { markBrowserDispatch } from "../shared/ui-bridge.js";
 import { createLogger } from "../shared/logger.js";
 import { extractToolContentText } from "../shared/pidash-transcript-reducer.js";
-import { markHumanRelayedPrompt, resolveBridgeSessionKey } from "../shared/session-bridge.js";
+import {
+  markHumanRelayedImagePrompt,
+  markHumanRelayedPrompt,
+  resolveBridgeSessionKey,
+} from "../shared/session-bridge.js";
 import { projectTurnEndEvent } from "./event-projection.js";
 import { pidashModelInfo } from "./model-info.js";
 import {
@@ -654,6 +658,8 @@ export function registerPidash(
         if (isStreaming) client.send({ type: "prompt-queued" });
         if (typeof parsed.text === "string" && parsed.text.trim()) {
           markHumanRelayedPrompt(parsed.text, resolveBridgeSessionKey(client.lastCtx));
+        } else if (Array.isArray(parsed.images) && parsed.images.length > 0) {
+          markHumanRelayedImagePrompt(resolveBridgeSessionKey(client.lastCtx));
         }
         if (parsed.images && parsed.images.length > 0) {
           // Build content array with text + images
