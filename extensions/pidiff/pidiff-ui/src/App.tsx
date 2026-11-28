@@ -592,6 +592,21 @@ export function App() {
                           ? "Working-tree diff preview unavailable (symlink target not followed)."
                           : "Working-tree diff preview unavailable (non-regular file or submodule)."}
                     </div>
+                    {(commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS).length > 0 && (
+                      <div className="border-t border-border">
+                        {(commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS).map(({ comment, globalIndex }) => (
+                          <InlineComment
+                            key={globalIndex}
+                            comment={comment}
+                            globalIndex={globalIndex}
+                            onEdit={controller.editComment}
+                            onDelete={controller.deleteComment}
+                            onResolve={controller.resolveComment}
+                            onReply={controller.replyToComment}
+                          />
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ) : (
                 <FileBlock key={file.key}

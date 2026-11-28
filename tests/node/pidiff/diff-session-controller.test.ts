@@ -1353,4 +1353,47 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     assert.deepEqual(sent, [{ type: "watch", sessionId: "main-1" }]);
     ctrl.dispose();
   });
+
+  it("preserves pending comment when editComment is called after file becomes contentUnavailable", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const storage = createMemoryStorage();
+    const ctrl = createDiffSessionController({ send: () => true, storage });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{ name: "large.ts", oldContents: "a\n", newContents: "b\n", status: "modified" }],
+    });
+    ctrl.submitComment("large.ts", "additions", 1, "keep me");
+    assert.equal(ctrl.getState().comments.length, 1);
+
+    // File later exceeds safe read limit and transitions to contentUnavailable.
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+
+    assert.equal(ctrl.getState().comments.length, 1);
+    assert.equal(ctrl.getState().comments[0].body, "keep me");
+    assert.equal(ctrl.getState().openForms.length, 0);
+    ctrl.dispose();
+  });
 });

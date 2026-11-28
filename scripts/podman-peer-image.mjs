@@ -872,7 +872,9 @@ function inspectPidiffBridgeRequest(buf, boundWorkspacePath = "") {
   }
 
   if (boundWorkspacePath) {
-    keptLines.push(`X-Pi-Pidiff-Bridge-Workspace: ${boundWorkspacePath}`);
+    // Base64url-encode UTF-8 path so non-Latin-1 / Unicode home or sandbox paths survive HTTP headers intact.
+    const encodedWorkspace = `b64u:${Buffer.from(boundWorkspacePath, "utf8").toString("base64url")}`;
+    keptLines.push(`X-Pi-Pidiff-Bridge-Workspace: ${encodedWorkspace}`);
   }
   const rebuiltHeader = Buffer.from(`${keptLines.join("\r\n")}\r\n\r\n`, "latin1");
   const payload = trailing.length > 0 ? Buffer.concat([rebuiltHeader, trailing]) : rebuiltHeader;

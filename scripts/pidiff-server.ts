@@ -139,7 +139,7 @@ async function getWorktreesAsync(cwd: string): Promise<WorktreeInfo[]> {
 
 function getStatus(cwd: string): { dirty: boolean; changes: number } {
   try {
-    const s = gitExec(["status", "--porcelain"], cwd);
+    const s = gitExec(["status", "--porcelain", "--ignore-submodules=all"], cwd);
     const changes = s ? s.split("\n").length : 0;
     return { dirty: changes > 0, changes };
   } catch { return { dirty: false, changes: 0 }; }
@@ -182,7 +182,7 @@ function readGitObjects(cwd: string, specs: string[]): Map<string, string> {
 
 function getChangedFiles(cwd: string, baseRef: string, headRef: string = "HEAD"): FileContentsData[] {
   try {
-    const raw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--name-status", baseRef, headRef], cwd);
+    const raw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", baseRef, headRef], cwd);
     if (!raw) return [];
     const entries = parseDiffEntries(raw);
     const specs: string[] = [];
@@ -202,7 +202,7 @@ function getChangedFiles(cwd: string, baseRef: string, headRef: string = "HEAD")
 
 function getStagedFiles(cwd: string): FileContentsData[] {
   try {
-    const stagedRaw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--name-status", "--staged"], cwd);
+    const stagedRaw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", "--staged"], cwd);
     if (!stagedRaw) return [];
     const entries = parseDiffEntries(stagedRaw);
     const specs: string[] = [];
@@ -223,7 +223,7 @@ function getStagedFiles(cwd: string): FileContentsData[] {
 function getUnstagedFiles(cwd: string): FileContentsData[] {
   const unstaged: FileContentsData[] = [];
   try {
-    const unstagedRaw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--name-status"], cwd);
+    const unstagedRaw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status"], cwd);
     if (unstagedRaw) {
       const entries = parseDiffEntries(unstagedRaw);
       const specs: string[] = [];
@@ -452,6 +452,24 @@ function normalizeFsPath(p: string): string {
   }
 }
 
+function decodeBridgeWorkspaceHeader(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("b64u:")) {
+    const encoded = trimmed.slice(5);
+    if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
+    try {
+      const decoded = Buffer.from(encoded, "base64url").toString("utf8");
+      if (!decoded || decoded.includes("\0") || !path.isAbsolute(decoded)) return null;
+      return normalizeFsPath(decoded);
+    } catch {
+      return null;
+    }
+  }
+  if (trimmed.includes("\0") || !path.isAbsolute(trimmed)) return null;
+  return normalizeFsPath(trimmed);
+}
+
 // Keep pidiff-server strictly bound to host loopback (127.0.0.1) — never expose a plaintext
 // diff listener on non-loopback interfaces; rootless Podman peers connect via a per-container
 // host-side Unix-domain-socket bridge that pins `X-Pi-Pidiff-Bridge-Workspace` to their sandbox.
@@ -466,7 +484,13 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
     const rawHeader = req?.headers?.["x-pi-pidiff-bridge-workspace"];
     const bound = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
     if (typeof bound === "string" && bound.trim()) {
-      piBridgeWorkspaceMap.set(ws, normalizeFsPath(bound.trim()));
+      const decoded = decodeBridgeWorkspaceHeader(bound);
+      if (!decoded) {
+        slog.warn("rejected malformed bridge workspace header");
+        try { ws.close(1008, "invalid bridge workspace header"); } catch {}
+        return;
+      }
+      piBridgeWorkspaceMap.set(ws, decoded);
     }
   },
 

@@ -802,6 +802,11 @@ export function createDiffSessionController(
   function editComment(index: number): void {
     const target = state.comments[index];
     if (!target) return;
+    // Refuse to delete a pending comment when its diff preview is unavailable so no comment is lost.
+    if (state.diffData.files.some((f) => f.name === target.file && f.contentUnavailable)) {
+      log.debug("editComment skipped for unavailable file", { file: target.file, line: target.line });
+      return;
+    }
     const nextComments = state.comments.filter((_, i) => i !== index);
     const side: "deletions" | "additions" = target.side === "old" ? "deletions" : "additions";
     const alreadyOpen = state.openForms.some(

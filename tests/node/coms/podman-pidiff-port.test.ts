@@ -429,7 +429,10 @@ describe("startHostPidiffBridge (#1542)", () => {
         ws.once("message", () => res());
         ws.once("error", rej);
       });
-      assert.equal(receivedHeader, realpathSync(wsDir));
+      assert.equal(
+        receivedHeader,
+        `b64u:${Buffer.from(realpathSync(wsDir), "utf8").toString("base64url")}`,
+      );
       ws.close();
     } finally {
       await new Promise<void>((r) => proxy.close(() => r()));

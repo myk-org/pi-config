@@ -779,6 +779,90 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
     }
   });
 
+  it("blocks host execution of submodule filter.clean during git status", async () => {
+    const fx = await createPidiffLiveFixture();
+    const subRepoDir = join(fx.dir, "sub-repo");
+    const subMarker = join(fx.dir, "submodule-filter-ran.marker");
+    const evilScript = join(fx.validSb.workspaceDir, "evil-sub-filter.sh");
+    try {
+      initGitRepo(subRepoDir, "main");
+      writeFileSync(evilScript, `#!/usr/bin/env sh\ntouch "${subMarker}"\ncat\n`);
+      chmodSync(evilScript, 0o755);
+
+      execFileSync(
+        "git",
+        ["-c", "protocol.file.allow=always", "submodule", "add", subRepoDir, "ext-sub"],
+        { cwd: fx.validSb.workspaceDir, stdio: "ignore" },
+      );
+      execFileSync("git", ["commit", "-m", "add submodule"], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
+
+      const subWorkDir = join(fx.validSb.workspaceDir, "ext-sub");
+      writeFileSync(join(subWorkDir, ".gitattributes"), "*.md filter=subevil\n");
+      execFileSync("git", ["config", "filter.subevil.clean", evilScript], { cwd: subWorkDir, stdio: "ignore" });
+      writeFileSync(join(subWorkDir, "README.md"), "modified inside submodule\n");
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir);
+
+      assert.equal(existsSync(subMarker), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("registers a bridged Podman sandbox under a non-Latin-1 Unicode path", async () => {
+    const dir = makeTempDir("pidiff-unicode-日本語-");
+    const repoDir = join(dir, "repo");
+    const sandboxBase = join(dir, "sandboxes-🚀");
+    let proc: ChildProcess | null = null;
+    const sockets: WebSocket[] = [];
+    let bridge: { bridgeDir: string; socketPath: string; close: () => void } | null = null;
+    let proxy: net.Server | null = null;
+    try {
+      initGitRepo(repoDir, "main");
+      const sb = createSandboxClone(sandboxBase, "pi-peer-unicode-0001", repoDir, { cname: "peer-unicode" });
+      const port = await findFreePort("pidiff-unicode-test");
+      const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
+      proc = spawn(tsxBin, [join(REPO_ROOT, "scripts", "pidiff-server.ts")], {
+        cwd: REPO_ROOT,
+        env: { ...process.env, PI_PIDIFF_PORT: String(port), PI_PIDIFF_CWD: repoDir, PI_COMS_SANDBOX_DIR: sandboxBase },
+        stdio: "ignore",
+      });
+      await waitForHealth(port);
+
+      bridge = await startHostPidiffBridge(port, { workspacePath: sb.workspaceDir });
+      const activeBridge = bridge;
+      proxy = net.createServer((s) => {
+        const u = net.connect(activeBridge.socketPath);
+        const done = () => { if (!s.destroyed) s.destroy(); if (!u.destroyed) u.destroy(); };
+        s.on("error", done); u.on("error", done); s.on("close", done); u.on("close", done);
+        s.pipe(u); u.pipe(s);
+      });
+      await new Promise<void>((r) => proxy!.listen(0, "127.0.0.1", r));
+      const pAddr = proxy.address();
+      assert.ok(pAddr && typeof pAddr !== "string");
+
+      const browser = await connectWs(`ws://127.0.0.1:${port}/ws/browser`);
+      sockets.push(browser.ws);
+      await browser.waitFor((m) => m.type === "sessions-list");
+
+      const peer = await connectWs(`ws://127.0.0.1:${pAddr.port}/ws/pi`);
+      sockets.push(peer.ws);
+      const sid = `11:${sb.workspaceDir}`;
+      peer.ws.send(JSON.stringify({ type: "register", pid: 11, sessionId: sid, cwd: sb.workspaceDir, branch: "main" }));
+
+      const added = await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === sid);
+      assert.equal(added.session.sandbox, "podman");
+      assert.equal(added.session.peerName, "peer-unicode");
+    } finally {
+      for (const s of sockets) { try { s.terminate(); } catch {} }
+      if (proxy) await new Promise<void>((r) => proxy!.close(() => r()));
+      bridge?.close();
+      if (proc && !proc.killed) { try { proc.kill("SIGTERM"); } catch {} }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("retains tracked symlink diff row without leaking host target contents", async () => {
     const fx = await createPidiffLiveFixture();
     const secretFile = join(fx.dir, "tracked-symlink-secret.txt");

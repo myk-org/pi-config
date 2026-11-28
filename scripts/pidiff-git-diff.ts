@@ -27,6 +27,9 @@ export const SAFE_GIT_FLAGS = [
   "-c", "core.attributesFile=/dev/null",
   "-c", "diff.external=",
   "-c", "diff.textconv=",
+  "-c", "diff.ignoreSubmodules=all",
+  "-c", "status.submoduleSummary=false",
+  "-c", "submodule.recurse=false",
   "-c", "gpg.program=false",
   "-c", "log.showSignature=false",
   "-c", "credential.helper=",
@@ -214,14 +217,16 @@ function storeDriverFlagsCache(cacheKey: string, fingerprint: string | null, fla
  * (using `git config --includes` under `buildSafeGitEnv()`, covering `.git/config`,
  * `config.worktree`, and all `include.*`/`includeIf.*` targets without executing external
  * programs) and return `-c` overrides neutralizing every driver's executable hooks.
- * Cached per-cwd by config file `(dev, ino, size, mtimeMs)` whenever no includes exist.
+ * Never caches Podman sandbox workspaces (which are container-writable); for host repos
+ * without includes, caches only when before- and after-enumeration SHA-256 content hashes match.
  */
 export function collectRepoDriverDisableFlags(gitBin: string, cwd: string): string[] {
+  const isUntrustedSandbox = inspectVerifiedPodmanSandbox(cwd) !== null;
   const cacheKey = `${gitBin}\0${path.resolve(cwd)}`;
-  const fingerprint = computeConfigFingerprint(cwd);
-  if (fingerprint) {
+  const beforeFingerprint = isUntrustedSandbox ? null : computeConfigFingerprint(cwd);
+  if (beforeFingerprint) {
     const cached = driverFlagsCache.get(cacheKey);
-    if (cached && cached.fingerprint === fingerprint) {
+    if (cached && cached.fingerprint === beforeFingerprint) {
       return cached.flags;
     }
   }
@@ -245,17 +250,20 @@ export function collectRepoDriverDisableFlags(gitBin: string, cwd: string): stri
   }
 
   const { flags, hasIncludes } = parseDriverDisableOutput(raw);
-  storeDriverFlagsCache(cacheKey, fingerprint, flags, hasIncludes);
+  const afterFingerprint = beforeFingerprint ? computeConfigFingerprint(cwd) : null;
+  const stableFingerprint = beforeFingerprint && afterFingerprint === beforeFingerprint ? afterFingerprint : null;
+  storeDriverFlagsCache(cacheKey, stableFingerprint, flags, hasIncludes);
   return flags;
 }
 
 /** Async non-blocking counterpart to `collectRepoDriverDisableFlags` for async registration/refresh paths. */
 export async function collectRepoDriverDisableFlagsAsync(gitBin: string, cwd: string): Promise<string[]> {
+  const isUntrustedSandbox = inspectVerifiedPodmanSandbox(cwd) !== null;
   const cacheKey = `${gitBin}\0${path.resolve(cwd)}`;
-  const fingerprint = computeConfigFingerprint(cwd);
-  if (fingerprint) {
+  const beforeFingerprint = isUntrustedSandbox ? null : computeConfigFingerprint(cwd);
+  if (beforeFingerprint) {
     const cached = driverFlagsCache.get(cacheKey);
-    if (cached && cached.fingerprint === fingerprint) {
+    if (cached && cached.fingerprint === beforeFingerprint) {
       return cached.flags;
     }
   }
@@ -279,7 +287,9 @@ export async function collectRepoDriverDisableFlagsAsync(gitBin: string, cwd: st
   }
 
   const { flags, hasIncludes } = parseDriverDisableOutput(raw);
-  storeDriverFlagsCache(cacheKey, fingerprint, flags, hasIncludes);
+  const afterFingerprint = beforeFingerprint ? computeConfigFingerprint(cwd) : null;
+  const stableFingerprint = beforeFingerprint && afterFingerprint === beforeFingerprint ? afterFingerprint : null;
+  storeDriverFlagsCache(cacheKey, stableFingerprint, flags, hasIncludes);
   return flags;
 }
 
