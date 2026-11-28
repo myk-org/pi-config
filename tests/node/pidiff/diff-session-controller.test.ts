@@ -1914,3 +1914,116 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     ctrl.dispose();
   });
 });
+
+describe("commits-list defaults & swapCommits (#1544)", () => {
+  const COMMITS_3 = [
+    { hash: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111", short: "aaaa111", subject: "newest", date: "2026-11-28" },
+    { hash: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222", short: "bbbb222", subject: "previous", date: "2026-11-27" },
+    { hash: "cccc3333cccc3333cccc3333cccc3333cccc3333", short: "cccc333", subject: "oldest", date: "2026-11-26" },
+  ];
+
+  it("defaults commitFrom to commits[1] on multi-commit commits-list", () => {
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "commits-list", commits: COMMITS_3 });
+
+    assert.equal(ctrl.getState().commitFrom, COMMITS_3[1].hash);
+    ctrl.dispose();
+  });
+
+  it("defaults commitTo to commits[0] on multi-commit commits-list", () => {
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "commits-list", commits: COMMITS_3 });
+
+    assert.equal(ctrl.getState().commitTo, COMMITS_3[0].hash);
+    ctrl.dispose();
+  });
+
+  it("preserves valid selected commits across commits-list updates", () => {
+    const ctrl = createDiffSessionController({ send: () => true });
+    ctrl.handleMessage({ type: "commits-list", commits: COMMITS_3 });
+    ctrl.setCommitFrom(COMMITS_3[2].hash);
+    ctrl.setCommitTo(COMMITS_3[1].hash);
+
+    ctrl.handleMessage({ type: "commits-list", commits: COMMITS_3 });
+
+    assert.equal(ctrl.getState().commitFrom, COMMITS_3[2].hash);
+    assert.equal(ctrl.getState().commitTo, COMMITS_3[1].hash);
+    ctrl.dispose();
+  });
+
+  it("resets stale commit refs to latest defaults when worktree commits change", () => {
+    const ctrl = createDiffSessionController({ send: () => true });
+    ctrl.handleMessage({ type: "commits-list", commits: COMMITS_3 });
+    const otherBranchCommits = [
+      { hash: "dddd4444dddd4444dddd4444dddd4444dddd4444", short: "dddd444", subject: "other-new", date: "2026-11-28" },
+      { hash: "eeee5555eeee5555eeee5555eeee5555eeee5555", short: "eeee555", subject: "other-old", date: "2026-11-27" },
+    ];
+
+    ctrl.handleMessage({ type: "commits-list", commits: otherBranchCommits });
+
+    assert.equal(ctrl.getState().commitFrom, otherBranchCommits[1].hash);
+    assert.equal(ctrl.getState().commitTo, otherBranchCommits[0].hash);
+    ctrl.dispose();
+  });
+
+  it("defaults commitTo to commits[0] with empty commitFrom for single-commit branches", () => {
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "commits-list", commits: [COMMITS_3[0]] });
+
+    assert.equal(ctrl.getState().commitFrom, "");
+    assert.equal(ctrl.getState().commitTo, COMMITS_3[0].hash);
+    ctrl.dispose();
+  });
+
+  it("clears commit refs when commits-list is empty", () => {
+    const ctrl = createDiffSessionController({ send: () => true });
+    ctrl.handleMessage({ type: "commits-list", commits: COMMITS_3 });
+
+    ctrl.handleMessage({ type: "commits-list", commits: [] });
+
+    assert.equal(ctrl.getState().commitFrom, "");
+    assert.equal(ctrl.getState().commitTo, "");
+    ctrl.dispose();
+  });
+
+  it("swaps commitFrom with commitTo via swapCommits", () => {
+    const ctrl = createDiffSessionController({ send: () => true });
+    ctrl.handleMessage({ type: "commits-list", commits: COMMITS_3 });
+
+    ctrl.swapCommits();
+
+    assert.equal(ctrl.getState().commitFrom, COMMITS_3[0].hash);
+    assert.equal(ctrl.getState().commitTo, COMMITS_3[1].hash);
+    ctrl.dispose();
+  });
+
+  it("ignores swapCommits when both refs are empty", () => {
+    const ctrl = createDiffSessionController({ send: () => true });
+    let notifications = 0;
+    ctrl.subscribe(() => { notifications += 1; });
+
+    ctrl.swapCommits();
+
+    assert.equal(notifications, 0);
+    assert.equal(ctrl.getState().commitFrom, "");
+    assert.equal(ctrl.getState().commitTo, "");
+    ctrl.dispose();
+  });
+
+  it("ignores delayed commits-list whose cwd does not match the active worktree", () => {
+    const s1 = makeSession();
+    const ctrl = createDiffSessionController({ send: () => true });
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.switchWorktree(WORKTREE_A);
+
+    ctrl.handleMessage({ type: "commits-list", commits: COMMITS_3, cwd: s1.cwd });
+
+    assert.equal(ctrl.getState().commits, null);
+    assert.equal(ctrl.getState().commitFrom, "");
+    assert.equal(ctrl.getState().commitTo, "");
+    ctrl.dispose();
+  });
+});

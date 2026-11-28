@@ -468,6 +468,235 @@ export interface VerifiedPodmanSandbox {
   project?: string;
 }
 
+export interface GitLogEntry {
+  hash: string;
+  short: string;
+  subject: string;
+  date: string;
+}
+
+export const GIT_LOG_FORMAT = "%H%x01%h%x01%s%x01%ai";
+
+/** Parse NUL-delimited `git log -z --format=...` output into clean commit records. */
+export function parseGitLog(raw: string): GitLogEntry[] {
+  if (!raw) return [];
+  const commits: GitLogEntry[] = [];
+  for (const record of raw.split("\0")) {
+    const cleaned = record.replace(/^\r?\n+|\r?\n+$/g, "");
+    if (!cleaned) continue;
+    const fields = cleaned.split("\x01");
+    if (fields.length >= 4) {
+      const hash = fields[0].trim();
+      const short = fields[1].trim();
+      const subject = fields[2];
+      const date = fields[3].trim();
+      if (hash && short) {
+        commits.push({ hash, short, subject, date });
+      }
+    }
+  }
+  return commits;
+}
+
+/**
+ * Sanitize a git commit ref supplied over WebSocket/API:
+ * reject control chars (including CR/LF/NUL), trim outer spaces, and reject
+ * empty refs, leading dashes (git option injection), or internal whitespace.
+ */
+export function sanitizeCommitRef(ref: unknown): string | null {
+  if (typeof ref !== "string") return null;
+  if (/[\r\n\x00-\x1f\x7f]/.test(ref)) return null;
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith("-") || /\s/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/** Validate and sanitize a `(fromRef, toRef)` pair for `git diff`. */
+export function parseCommitRefs(
+  fromRef: unknown,
+  toRef: unknown,
+): { from: string; to: string } | null {
+  const from = sanitizeCommitRef(fromRef);
+  const to = sanitizeCommitRef(toRef);
+  if (!from || !to) return null;
+  return { from, to };
+}
+
+export interface ResolvedRequestDiffsParams {
+  mode: "branch" | "commits";
+  refs?: { from: string; to: string };
+  rejected?: boolean;
+}
+
+/**
+ * Parse and validate browser `request-diffs` parameters before invoking git.
+ * Returns `rejected: true` when `commits` mode supplies an invalid ref pair.
+ */
+export function resolveRequestDiffsParams(parsed: {
+  mode?: unknown;
+  fromRef?: unknown;
+  toRef?: unknown;
+}): ResolvedRequestDiffsParams {
+  const mode: "branch" | "commits" = parsed.mode === "commits" ? "commits" : "branch";
+  if (mode !== "commits") return { mode: "branch" };
+  if (parsed.fromRef === undefined && parsed.toRef === undefined) {
+    return { mode: "commits" };
+  }
+  const refs = parseCommitRefs(parsed.fromRef, parsed.toRef);
+  if (!refs) return { mode: "commits", rejected: true };
+  return { mode: "commits", refs };
+}
+
+/** Read recent git commits using `-z` (NUL record separator) so hashes never carry a leading newline. */
+export function readGitLog(
+  gitBin: string,
+  cwd: string,
+  count = 30,
+  defaultBranch?: string,
+  onEnoent?: () => string,
+): GitLogEntry[] {
+  const clamped = Number.isFinite(count) ? Math.max(0, Math.min(Math.floor(count), 100)) : 30;
+  if (clamped === 0) return [];
+  const args = ["log", "-z", `--format=${GIT_LOG_FORMAT}`, `-${clamped}`];
+  const safeDefaultBranch = defaultBranch ? sanitizeCommitRef(defaultBranch) : null;
+  if (safeDefaultBranch) {
+    args.push(`${safeDefaultBranch}..HEAD`);
+  }
+  let bin = gitBin;
+  const run = () =>
+    execFileSync(bin, buildSafeGitArgs(bin, cwd, args), {
+      cwd,
+      encoding: "utf-8",
+      timeout: 3000,
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 10 * 1024 * 1024,
+      env: buildSafeGitEnv(),
+    });
+  try {
+    return parseGitLog(run());
+  } catch (e: any) {
+    if (e?.code === "ENOENT" && onEnoent) {
+      bin = onEnoent();
+      try {
+        return parseGitLog(run());
+      } catch (retryErr: any) {
+        log.warn("readGitLog retry failed", { cwd, err: retryErr?.message });
+        return [];
+      }
+    }
+    log.warn("readGitLog failed", { cwd, err: e?.message });
+    return [];
+  }
+}
+
+/** Read file diffs between two validated git refs using batched `git cat-file --batch`. */
+export function readChangedFiles(
+  gitBin: string,
+  cwd: string,
+  baseRef: string,
+  headRef = "HEAD",
+  onEnoent?: () => string,
+): FileContentsData[] {
+  const refs = parseCommitRefs(baseRef, headRef);
+  if (!refs) {
+    log.warn("readChangedFiles rejected invalid refs", { cwd, baseRef, headRef });
+    return [];
+  }
+  let bin = gitBin;
+  const runDiff = () =>
+    execFileSync(
+      bin,
+      buildSafeGitArgs(bin, cwd, [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=all",
+        "--name-status",
+        refs.from,
+        refs.to,
+        "--",
+      ]),
+      {
+        cwd,
+        encoding: "utf-8",
+        timeout: 3000,
+        stdio: ["ignore", "pipe", "ignore"],
+        maxBuffer: 10 * 1024 * 1024,
+        env: buildSafeGitEnv(),
+      },
+    ).trim();
+  try {
+    let raw: string;
+    try {
+      raw = runDiff();
+    } catch (e: any) {
+      if (e?.code === "ENOENT" && onEnoent) {
+        bin = onEnoent();
+        raw = runDiff();
+      } else {
+        throw e;
+      }
+    }
+    if (!raw) return [];
+    const entries = parseDiffEntries(raw);
+    const specs: string[] = [];
+    for (const entry of entries) {
+      if (entry.status !== "added") specs.push(`${refs.from}:${entry.oldName}`);
+      if (entry.status !== "deleted") specs.push(`${refs.to}:${entry.name}`);
+    }
+    const blobs = batchReadGitObjects(bin, cwd, specs, onEnoent);
+    return entries.map((entry) => ({
+      name: entry.name,
+      oldContents: entry.status !== "added" ? (blobs.get(`${refs.from}:${entry.oldName}`) ?? "") : "",
+      newContents: entry.status !== "deleted" ? (blobs.get(`${refs.to}:${entry.name}`) ?? "") : "",
+      status: entry.status,
+    }));
+  } catch (e: any) {
+    log.warn("readChangedFiles failed", { cwd, baseRef: refs.from, headRef: refs.to, err: e?.message });
+    return [];
+  }
+}
+
+/** Build the `diff_update` payload for `commits` mode with defensive ref validation. */
+export function buildCommitsDiffPayload(
+  gitBin: string,
+  cwd: string,
+  branch: string,
+  refs?: { from: unknown; to: unknown },
+  onEnoent?: () => string,
+): {
+  type: "diff_update";
+  mode: "commits";
+  committed: FileContentsData[];
+  staged: FileContentsData[];
+  unstaged: FileContentsData[];
+  branch: string;
+  cwd: string;
+  fromRef?: string;
+  toRef?: string;
+} {
+  if (!refs) {
+    return { type: "diff_update", mode: "commits", committed: [], staged: [], unstaged: [], branch, cwd };
+  }
+  const sanitized = parseCommitRefs(refs.from, refs.to);
+  if (!sanitized) {
+    log.warn("buildCommitsDiffPayload rejected invalid refs", { cwd, from: refs.from, to: refs.to });
+    return { type: "diff_update", mode: "commits", committed: [], staged: [], unstaged: [], branch, cwd };
+  }
+  const committed = readChangedFiles(gitBin, cwd, sanitized.from, sanitized.to, onEnoent);
+  return {
+    type: "diff_update",
+    mode: "commits",
+    committed,
+    staged: [],
+    unstaged: [],
+    branch,
+    cwd,
+    fromRef: sanitized.from,
+    toRef: sanitized.to,
+  };
+}
+
 /** Parse `git diff --name-status` stdout into structured entries. */
 export function parseDiffEntries(raw: string): ParsedDiffEntry[] {
   const entries: ParsedDiffEntry[] = [];

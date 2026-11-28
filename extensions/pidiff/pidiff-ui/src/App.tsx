@@ -278,11 +278,11 @@ export function App() {
 
   return (
     <WorkerPoolContextProvider poolOptions={WORKER_POOL_OPTIONS} highlighterOptions={HIGHLIGHTER_OPTIONS}>
-    <div className="flex h-screen flex-col bg-background text-foreground">
+    <div className="flex h-screen w-full min-w-0 flex-col overflow-x-hidden overflow-y-auto bg-background text-foreground">
       {/* ── Header ─────────────────────────────────────────────── */}
-      <header className="flex-shrink-0 border-b border-border">
-        <div className="flex items-center justify-between px-4 h-11 bg-card">
-          <div className="flex items-center gap-3 h-full">
+      <header className="w-full min-w-0 flex-shrink-0 border-b border-border">
+        <div className="flex w-full min-w-0 items-center justify-between gap-2 px-4 h-11 bg-card">
+          <div className="flex min-w-0 items-center gap-3 h-full">
             {activeSession ? (
               <span className="text-xs font-medium text-foreground">{formatSessionRepoLabel(activeSession)}</span>
             ) : (
@@ -320,7 +320,7 @@ export function App() {
               </span>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <div className="flex rounded-md border border-border overflow-hidden">
               <Button variant={diffStyle === "split" ? "secondary" : "ghost"} size="sm"
                 className="h-6 px-2.5 text-[11px] rounded-none border-0" onClick={() => setDiffStyle("split")}>Split</Button>
@@ -438,17 +438,15 @@ export function App() {
         </div>
 
         {mode === "commits" && (
-          <div className="flex items-end gap-3 px-4 py-2.5 bg-background/50 border-t border-border">
-            {commits === null ? (
-              <span className="text-xs text-muted-foreground animate-pulse py-1">Loading commits…</span>
-            ) : commits.length === 0 ? (
-              <span className="text-xs text-muted-foreground py-1">No commits on this branch</span>
-            ) : (<>
-              <CommitSelect label="Base (older)" value={commitFrom} onChange={controller.setCommitFrom} commits={commits} />
-              <CommitSelect label="Head (newer)" value={commitTo} onChange={controller.setCommitTo} commits={commits} />
-              <Button size="sm" className="h-8" onClick={controller.compareCommits} disabled={!commitFrom || !commitTo}>Compare</Button>
-            </>)}
-          </div>
+          <CommitsBar
+            commits={commits}
+            commitFrom={commitFrom}
+            commitTo={commitTo}
+            onChangeFrom={controller.setCommitFrom}
+            onChangeTo={controller.setCommitTo}
+            onSwap={controller.swapCommits}
+            onCompare={controller.compareCommits}
+          />
         )}
 
         {/* Workspace tabs — each branch/worktree/Podman sandbox is a tab. */}
@@ -465,7 +463,7 @@ export function App() {
                 ...(activeSession.peerName ? { peerName: activeSession.peerName } : {}),
               }];
           return (
-            <div className="flex items-center gap-1 px-4 py-1 bg-card border-t border-border overflow-x-auto">
+            <div className="flex w-full min-w-0 items-center gap-1 px-4 py-1 bg-card border-t border-border overflow-x-auto">
               {tabs.map(wt => {
                 const isActive = activeWorktree ? activeWorktree.path === wt.path : wt.isMain;
                 const isStale = staleWorktrees.has(wt.path);
@@ -748,16 +746,76 @@ function InlineCommentEditForm({
   );
 }
 
-// ── CommitSelect ────────────────────────────────────────────────────
+// ── CommitsBar & CommitSelect ───────────────────────────────────────
 
-function CommitSelect({ label, value, onChange, commits }: {
+export function CommitsBar({
+  commits,
+  commitFrom,
+  commitTo,
+  onChangeFrom,
+  onChangeTo,
+  onSwap,
+  onCompare,
+}: {
+  commits: GitCommit[] | null;
+  commitFrom: string;
+  commitTo: string;
+  onChangeFrom: (v: string) => void;
+  onChangeTo: (v: string) => void;
+  onSwap: () => void;
+  onCompare: () => void;
+}) {
+  return (
+    <div
+      data-pidiff-commits-bar="true"
+      className="flex w-full min-w-0 items-end gap-2 px-4 py-2.5 bg-background/50 border-t border-border"
+    >
+      {commits === null ? (
+        <span className="text-xs text-muted-foreground animate-pulse py-1">Loading commits…</span>
+      ) : commits.length === 0 ? (
+        <span className="text-xs text-muted-foreground py-1">No commits on this branch</span>
+      ) : (<>
+        <CommitSelect label="Base (older)" value={commitFrom} onChange={onChangeFrom} commits={commits} />
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-pidiff-swap-commits="true"
+          className="h-8 shrink-0 px-2.5 text-xs border border-border bg-card text-foreground hover:bg-secondary/50"
+          title="Swap base and head commits"
+          aria-label="Swap base and head commits"
+          onClick={onSwap}
+          disabled={!commitFrom || !commitTo}
+        >
+          ⇄
+        </Button>
+        <CommitSelect label="Head (newer)" value={commitTo} onChange={onChangeTo} commits={commits} />
+        <Button
+          type="button"
+          size="sm"
+          data-pidiff-compare-commits="true"
+          className="h-8 shrink-0 px-3 text-xs"
+          onClick={onCompare}
+          disabled={!commitFrom || !commitTo}
+        >
+          Compare
+        </Button>
+      </>)}
+    </div>
+  );
+}
+
+export function CommitSelect({ label, value, onChange, commits }: {
   label: string; value: string; onChange: (v: string) => void; commits: GitCommit[];
 }) {
   return (
     <div className="flex-1 min-w-0">
-      <label className="block text-[10px] font-medium text-muted-foreground uppercase tracking-wide mb-1">{label}</label>
-      <select value={value} onChange={e => onChange(e.target.value)}
-        className="w-full bg-card border border-border rounded-md px-2.5 py-1.5 text-xs text-foreground outline-none focus:ring-1 focus:ring-ring">
+      <label className="block text-[10px] font-medium text-muted-foreground uppercase tracking-wide mb-1 truncate">{label}</label>
+      <select
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        className="block w-full min-w-0 max-w-full truncate bg-card border border-border rounded-md px-2.5 py-1.5 text-xs text-foreground outline-none focus:ring-1 focus:ring-ring"
+      >
         <option value="">Select commit…</option>
         {commits.map(c => <option key={c.hash} value={c.hash}>{c.short} — {c.subject.slice(0, 80)}</option>)}
       </select>

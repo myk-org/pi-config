@@ -87,6 +87,7 @@ export interface DiffSessionController {
   switchMode: (mode: DiffMode) => void;
   setCommitFrom: (hash: string) => void;
   setCommitTo: (hash: string) => void;
+  swapCommits: () => void;
   compareCommits: () => boolean;
   refresh: () => boolean;
   addCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
@@ -286,6 +287,24 @@ function writeStoredComments(storage: StorageLike | undefined, comments: ReviewC
   } catch (err) {
     log.warn("failed to persist comments", { error: String(err) });
   }
+}
+
+function resolveDefaultCommitRange(
+  commits: readonly GitCommit[],
+  currentFrom: string,
+  currentTo: string,
+): { commitFrom: string; commitTo: string } {
+  if (commits.length === 0) {
+    return { commitFrom: "", commitTo: "" };
+  }
+  const hashes = new Set(commits.map((c) => c.hash));
+  if (currentFrom && currentTo && hashes.has(currentFrom) && hashes.has(currentTo)) {
+    return { commitFrom: currentFrom, commitTo: currentTo };
+  }
+  if (commits.length >= 2) {
+    return { commitFrom: commits[1].hash, commitTo: commits[0].hash };
+  }
+  return { commitFrom: "", commitTo: commits[0].hash };
 }
 
 function deduplicateDiffFiles(ev: {
@@ -584,8 +603,24 @@ export function createDiffSessionController(
       }
 
       case "commits-list": {
-        if (ev.commits) {
-          commitState({ commits: ev.commits });
+        if (Array.isArray(ev.commits)) {
+          const activePath = getActivePath();
+          if (
+            typeof ev.cwd === "string" &&
+            ev.cwd &&
+            activePath &&
+            !matchesPathWithAlias(ev.cwd, activePath, getActiveCanonicalPath())
+          ) {
+            log.debug("ignoring commits-list for inactive path", { incoming: ev.cwd, active: activePath });
+            return;
+          }
+          const nextRange = resolveDefaultCommitRange(ev.commits, state.commitFrom, state.commitTo);
+          log.debug("commits-list received", {
+            count: ev.commits.length,
+            commitFrom: nextRange.commitFrom,
+            commitTo: nextRange.commitTo,
+          });
+          commitState({ commits: ev.commits, ...nextRange });
         }
         return;
       }
@@ -812,6 +847,13 @@ export function createDiffSessionController(
     commitState({ commitTo: hash });
   }
 
+  function swapCommits(): void {
+    if (!state.commitFrom && !state.commitTo) return;
+    if (state.commitFrom === state.commitTo) return;
+    log.debug("swapCommits", { from: state.commitTo, to: state.commitFrom });
+    commitState({ commitFrom: state.commitTo, commitTo: state.commitFrom });
+  }
+
   function compareCommits(): boolean {
     if (!state.commitFrom || !state.commitTo) return false;
     clearRefreshTimer();
@@ -1009,6 +1051,7 @@ export function createDiffSessionController(
     switchMode,
     setCommitFrom,
     setCommitTo,
+    swapCommits,
     compareCommits,
     refresh,
     addCommentForm,

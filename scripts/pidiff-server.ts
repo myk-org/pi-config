@@ -16,6 +16,7 @@ import { promisify } from "node:util";
 import { createDaemonServer, resolveUiDir } from "./daemon-shared.ts";
 import {
   batchReadGitObjects,
+  buildCommitsDiffPayload,
   buildSafeGitArgs,
   buildSafeGitArgsAsync,
   buildSafeGitEnv,
@@ -24,12 +25,16 @@ import {
   inspectVerifiedPodmanSandbox,
   parseDiffEntries,
   parseWorktreeList,
+  readChangedFiles,
+  readGitLog,
   readWorkspaceFileSafely,
   readWorkspaceFileSafelyDetailed,
   resolveDefaultBaseBranch,
   resolveGitCommonDir,
+  resolveRequestDiffsParams,
   setBoundedMapEntry,
   type FileContentsData,
+  type GitLogEntry,
   type VerifiedPodmanSandbox,
   type WorktreeInfo,
 } from "./pidiff-git-diff.ts";
@@ -157,27 +162,9 @@ function getLog(
   cwd: string,
   count: number = 30,
   resolvedDefaultBranch?: string,
-): Array<{ hash: string; short: string; subject: string; date: string }> {
-  count = Math.min(count, 100); // Clamp to prevent DoS
-  try {
-    const defaultBranch = resolvedDefaultBranch !== undefined ? resolvedDefaultBranch : getDefaultRemoteBranch(cwd);
-    // Use %x00 (NUL) as record separator and %x01 as field separator to handle newlines in subjects
-    const fmt = "%H%x01%h%x01%s%x01%ai%x00";
-    let args = ["log", `--format=${fmt}`, `-${count}`];
-    if (defaultBranch) {
-      args = ["log", `--format=${fmt}`, `-${count}`, `${defaultBranch}..HEAD`];
-    }
-    const raw = gitExec(args, cwd);
-    if (!raw) return [];
-    const commits: Array<{ hash: string; short: string; subject: string; date: string }> = [];
-    for (const record of raw.split("\0").filter(Boolean)) {
-      const fields = record.split("\x01");
-      if (fields.length >= 4) {
-        commits.push({ hash: fields[0], short: fields[1], subject: fields[2], date: fields[3] });
-      }
-    }
-    return commits;
-  } catch (e: any) { log(`getLog error: ${e.message}`); return []; }
+): GitLogEntry[] {
+  const defaultBranch = resolvedDefaultBranch !== undefined ? resolvedDefaultBranch : getDefaultRemoteBranch(cwd);
+  return readGitLog(GIT_BIN, cwd, count, defaultBranch, () => resolveGitBin());
 }
 
 // ── File-contents diff helpers ───────────────────────────────────────
@@ -187,23 +174,7 @@ function readGitObjects(cwd: string, specs: string[]): Map<string, string> {
 }
 
 function getChangedFiles(cwd: string, baseRef: string, headRef: string = "HEAD"): FileContentsData[] {
-  try {
-    const raw = gitExec(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", baseRef, headRef], cwd);
-    if (!raw) return [];
-    const entries = parseDiffEntries(raw);
-    const specs: string[] = [];
-    for (const entry of entries) {
-      if (entry.status !== "added") specs.push(`${baseRef}:${entry.oldName}`);
-      if (entry.status !== "deleted") specs.push(`${headRef}:${entry.name}`);
-    }
-    const blobs = readGitObjects(cwd, specs);
-    return entries.map((entry) => ({
-      name: entry.name,
-      oldContents: entry.status !== "added" ? (blobs.get(`${baseRef}:${entry.oldName}`) ?? "") : "",
-      newContents: entry.status !== "deleted" ? (blobs.get(`${headRef}:${entry.name}`) ?? "") : "",
-      status: entry.status,
-    }));
-  } catch (e: any) { log(`getChangedFiles error (base=${baseRef} head=${headRef}): ${e.message}`); return []; }
+  return readChangedFiles(GIT_BIN, cwd, baseRef, headRef, () => resolveGitBin());
 }
 
 function getStagedFiles(cwd: string): FileContentsData[] {
@@ -317,9 +288,13 @@ function buildDiffPayloadWithBranch(
     };
   }
 
-  if (mode === "commits" && refs) {
-    const committed = getChangedFiles(cwd, refs.from, refs.to);
-    return { payload: { type: "diff_update", mode: "commits", committed, staged: [], unstaged: [], branch, cwd: reportedCwd, fromRef: refs.from, toRef: refs.to } };
+  if (mode === "commits") {
+    return {
+      payload: {
+        ...buildCommitsDiffPayload(GIT_BIN, cwd, branch, refs, () => resolveGitBin()),
+        cwd: reportedCwd,
+      },
+    };
   }
 
   return { payload: { type: "diff_update", mode, committed: [], staged: [], unstaged: [], branch, cwd: reportedCwd } };
@@ -330,10 +305,11 @@ function buildDiffPayload(cwd: string, mode: DiffMode, refs?: { from: string; to
 }
 
 function sendBranchDiffAndCommits(ws: any, cwd: string, displayCwd?: string): void {
-  const { payload, defaultBranch } = buildDiffPayloadWithBranch(cwd, "branch", undefined, displayCwd);
+  const reportedCwd = displayCwd || cwd;
+  const { payload, defaultBranch } = buildDiffPayloadWithBranch(cwd, "branch", undefined, reportedCwd);
   try { ws.send(JSON.stringify(payload)); } catch {}
   const commits = getLog(cwd, 30, defaultBranch);
-  try { ws.send(JSON.stringify({ type: "commits-list", commits })); } catch {}
+  try { ws.send(JSON.stringify({ type: "commits-list", commits, cwd: reportedCwd })); } catch {}
 }
 
 // ── Session state ───────────────────────────────────────────────────
@@ -660,7 +636,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
             if (diffJson === null) {
               const { payload, defaultBranch } = buildDiffPayloadWithBranch(cwd, "branch");
               diffJson = JSON.stringify(payload);
-              commitsJson = JSON.stringify({ type: "commits-list", commits: getLog(cwd, 30, defaultBranch) });
+              commitsJson = JSON.stringify({ type: "commits-list", commits: getLog(cwd, 30, defaultBranch), cwd });
             }
             try { browser.send(diffJson); } catch { browserClients.delete(browser); continue; }
             try { browser.send(commitsJson!); } catch { browserClients.delete(browser); }
@@ -844,10 +820,20 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
 
       const cwd = watchInfo.worktreePath || client.session.cwd;
       const displayCwd = watchInfo.displayWorktreePath || watchInfo.worktreePath || client.session.cwd;
-      const mode: DiffMode = parsed.mode || "branch";
-      const refs = parsed.fromRef && parsed.toRef ? { from: parsed.fromRef, to: parsed.toRef } : undefined;
-      slog.debug("request-diffs", { cwd, displayCwd, mode, fromRef: refs?.from, toRef: refs?.to });
-      const payload = buildDiffPayload(cwd, mode, refs, displayCwd);
+      const resolved = resolveRequestDiffsParams(parsed);
+      if (resolved.rejected) {
+        slog.warn("request-diffs rejected invalid commit refs", {
+          cwd,
+          displayCwd,
+          fromRef: parsed.fromRef,
+          toRef: parsed.toRef,
+        });
+        const payload = buildDiffPayload(cwd, "commits", undefined, displayCwd);
+        try { ws.send(JSON.stringify(payload)); } catch {}
+        return;
+      }
+      slog.debug("request-diffs", { cwd, displayCwd, mode: resolved.mode, fromRef: resolved.refs?.from, toRef: resolved.refs?.to });
+      const payload = buildDiffPayload(cwd, resolved.mode, resolved.refs, displayCwd);
       try { ws.send(JSON.stringify(payload)); } catch {}
       return;
     }
@@ -860,8 +846,9 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       if (!client) return;
 
       const cwd = watchInfo.worktreePath || client.session.cwd;
+      const displayCwd = watchInfo.displayWorktreePath || watchInfo.worktreePath || client.session.cwd;
       const commits = getLog(cwd, 30);
-      try { ws.send(JSON.stringify({ type: "commits-list", commits })); } catch {}
+      try { ws.send(JSON.stringify({ type: "commits-list", commits, cwd: displayCwd })); } catch {}
       return;
     }
 
