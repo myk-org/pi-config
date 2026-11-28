@@ -107,11 +107,11 @@ export function isPeerSandboxed(
   return (typeof peer.container === "string" && peer.container.trim().length > 0) || peer.sandbox === "podman";
 }
 
-/** Single-glyph runtime icon for a peer: Podman sandbox (`🐳`) vs native host (`🖥`) (#1547). */
+/** Single-glyph runtime icon for a peer: Podman sandbox (`🐳`) vs native host (`💻`) (#1547). */
 export function peerRuntimeIcon(
   peer: { container?: string | null; sandbox?: string | null } | null | undefined,
-): "🐳" | "🖥" {
-  return isPeerSandboxed(peer) ? "🐳" : "🖥";
+): "🐳" | "💻" {
+  return isPeerSandboxed(peer) ? "🐳" : "💻";
 }
 
 /** A peer is live only while it keeps writing its heartbeat.

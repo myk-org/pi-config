@@ -411,7 +411,7 @@ describe("PiDash container badges", () => {
       });
       const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "coms-peer-host-badge");
       assert.ok(badge, "expected host runtime badge in ComsPanel");
-      assert.equal(badge.textContent.trim(), "🖥");
+      assert.equal(badge.textContent.trim(), "💻");
       assert.equal(badge.getAttribute("title"), "Host process");
     } finally {
       globalThis.fetch = origFetch;
@@ -482,7 +482,7 @@ describe("PiDash container badges", () => {
     });
     const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge");
     assert.ok(badge, "expected host runtime badge in SessionSidebar");
-    assert.equal(badge.textContent.trim(), "🖥");
+    assert.equal(badge.textContent.trim(), "💻");
     assert.equal(badge.getAttribute("title"), "Host process");
   });
 

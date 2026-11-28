@@ -83,7 +83,7 @@ export function formatPeerTable(rows: RegistryRow[]): string {
       const container = row.container?.trim() || "";
       const runtime = isPeerSandboxed(row)
         ? (container ? ` 🐳 ${sanitizePeerText(container, 48)}` : " 🐳")
-        : " 🖥";
+        : " 💻";
       // #1084: peer-supplied text is sanitized before it reaches a terminal.
       return `● ${sanitizePeerText(row.name, 40)} · ${sanitizePeerText(row.project, 40)} (${state}${queue}${ctx}${pid}${runtime})${formatWorkloadSuffix(row.workload)} — ${sanitizePeerText(row.cwd, 120) || "?"}`;
     });
@@ -683,7 +683,7 @@ export function formatComsPeersPlainText(
       const container = row.container?.trim() || "";
       const runtime = isPeerSandboxed(row)
         ? (container ? ` 🐳 ${sanitizePeerText(container, 48)}` : " 🐳")
-        : " 🖥";
+        : " 💻";
       const sessionHint = row.piSessionId ? " [session]" : "";
       lines.push(
         `○ ${sanitizePeerText(row.name, 40)} · ${sanitizePeerText(row.project, 40)} (stopped${runtime}${sessionHint}) — ${sanitizePeerText(row.cwd, 120) || "?"}`,

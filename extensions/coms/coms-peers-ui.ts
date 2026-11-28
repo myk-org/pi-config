@@ -449,7 +449,7 @@ export async function openComsPeersOverlay(
                 isReviving ? theme.fg("warning", "reviving…") : theme.fg("muted", "stopped"),
                 isPeerSandboxed(row)
                   ? theme.fg("accent", container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳")
-                  : theme.fg("dim", "🖥"),
+                  : theme.fg("dim", "💻"),
                 ...(row.piSessionId ? [theme.fg("dim", "session")] : []),
                 ...(typeof row.exitCode === "number" && row.exitCode !== 0
                   ? [theme.fg("error", `exit:${row.exitCode}`)]
@@ -472,7 +472,7 @@ export async function openComsPeersOverlay(
               ...(row.contextUsedPct === null ? [] : [theme.fg("dim", `ctx:${Math.round(row.contextUsedPct)}%`)]),
               isPeerSandboxed(row)
                 ? theme.fg("accent", container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳")
-                : theme.fg("dim", "🖥"),
+                : theme.fg("dim", "💻"),
               ...((row.hostPid ?? row.pid) ? [theme.fg("dim", `pid:${row.hostPid ?? row.pid}`)] : []),
               ...(workload ? [workload] : []),
             ],
@@ -669,7 +669,7 @@ export async function openComsPeersOverlay(
 function peerHeader(row: Row, deps: ComsPeersOverlayDeps): string {
   const parts = [sanitizePeerText(row.name, 40), sanitizePeerText(row.project, 40), isPeerBusy(row) ? "busy" : "idle"];
   const container = row.container?.trim() || "";
-  parts.push(isPeerSandboxed(row) ? (container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳") : "🖥");
+  parts.push(isPeerSandboxed(row) ? (container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳") : "💻");
   if (row.contextUsedPct !== null) parts.push(`ctx ${Math.round(row.contextUsedPct)}%`);
   if (row.queueDepth) parts.push(`queue ${row.queueDepth}`);
   const age = deps.heartbeatAgeSeconds?.(row);

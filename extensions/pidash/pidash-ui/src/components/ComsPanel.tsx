@@ -305,7 +305,7 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
                       className="px-1 py-0.2 rounded border border-border text-[9px] text-muted-foreground shrink-0"
                       title="Host process"
                     >
-                      🖥
+                      💻
                     </span>
                   )}
                   {p.supervised && (

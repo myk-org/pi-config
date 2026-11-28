@@ -1,6 +1,6 @@
 /**
  * Focused single-behavior unit tests for #1547:
- * show sandbox/host runtime icon (🐳 vs 🖥) per peer across TUI COMS pool widget
+ * show sandbox/host runtime icon (🐳 vs 💻) per peer across TUI COMS pool widget
  * (active & stale rows), /coms overlay, formatPeerTable, and plain-text fallback.
  */
 import assert from "node:assert/strict";
@@ -73,19 +73,19 @@ describe("peer runtime icon helpers (#1547)", () => {
 
 	it("treats whitespace-only container name as host peer", () => {
 		assert.equal(isPeerSandboxed({ container: "   ", sandbox: "off" }), false);
-		assert.equal(peerRuntimeIcon({ container: "   ", sandbox: "off" }), "🖥");
+		assert.equal(peerRuntimeIcon({ container: "   ", sandbox: "off" }), "💻");
 	});
 
 	it("treats absent container metadata as host peer", () => {
 		assert.equal(isPeerSandboxed({}), false);
-		assert.equal(peerRuntimeIcon({}), "🖥");
+		assert.equal(peerRuntimeIcon({}), "💻");
 	});
 });
 
 describe("formatPeerTable runtime icons (#1547)", () => {
 	it("shows host icon for native host peers in formatPeerTable", () => {
 		const table = formatPeerTable([makeRow({ name: "native-worker", container: null })]);
-		assert.match(table, /● native-worker · proj-a \(idle ctx:18% pid:4242 🖥\)/);
+		assert.match(table, /● native-worker · proj-a \(idle ctx:18% pid:4242 💻\)/);
 	});
 
 	it("shows whale icon with container name for Podman peers in formatPeerTable", () => {
@@ -108,7 +108,7 @@ describe("formatPeerTable runtime icons (#1547)", () => {
 			[],
 			[makeRow({ name: "host-stopped", stopped: true, container: null, sandbox: "off" })],
 		);
-		assert.match(text, /○ host-stopped · proj-a \(stopped 🖥\)/);
+		assert.match(text, /○ host-stopped · proj-a \(stopped 💻\)/);
 	});
 });
 
@@ -138,7 +138,7 @@ describe("openComsPeersOverlay runtime icons (#1547)", () => {
 				rightParts = options.listSpec.rowParts(row, plainTheme).rightParts;
 			},
 		});
-		assert.ok(rightParts.includes("🖥"));
+		assert.ok(rightParts.includes("💻"));
 	});
 
 	it("shows whale badge for stopped Podman peer in overlay rowParts", async () => {
@@ -172,7 +172,7 @@ describe("openComsPeersOverlay runtime icons (#1547)", () => {
 				rightParts = options.listSpec.rowParts(row, plainTheme).rightParts;
 			},
 		});
-		assert.ok(rightParts.includes("🖥"));
+		assert.ok(rightParts.includes("💻"));
 	});
 });
 
@@ -294,7 +294,7 @@ describe("coms-pool TUI widget runtime icons (#1547)", () => {
 		const lines: string[] = widgetFactory(null, plainTheme).render(120);
 		const rowLine = lines.find((l) => l.includes("host-peer"));
 		assert.ok(rowLine, "expected host-peer row");
-		assert.match(stripAnsi(rowLine), /● 🖥\s+host-peer/);
+		assert.match(stripAnsi(rowLine), /● 💻 host-peer/);
 	});
 
 	it("preserves whale icon on stale sandboxed peer row in coms-pool widget", async () => {
@@ -320,7 +320,7 @@ describe("coms-pool TUI widget runtime icons (#1547)", () => {
 		const lines: string[] = widgetFactory(null, plainTheme).render(120);
 		const rowLine = lines.find((l) => l.includes("host-stale"));
 		assert.ok(rowLine, "expected stale host-stale row");
-		assert.match(rowLine, /✗ 🖥\s+host-stale/);
+		assert.match(rowLine, /✗ 💻 host-stale/);
 	});
 
 	it("aligns peer name column width identically for whale vs host icon rows", async () => {
@@ -373,7 +373,7 @@ describe("coms-pool TUI widget runtime icons (#1547)", () => {
 		const card = runtime.getPeerCards().find((c) => c.name === "reload-peer");
 		assert.equal(card?.container, null);
 		const afterLine = widgetFactory(null, plainTheme).render(120).find((l: string) => l.includes("reload-peer")) ?? "";
-		assert.match(stripAnsi(afterLine), /● 🖥\s+reload-peer/);
+		assert.match(stripAnsi(afterLine), /● 💻 reload-peer/);
 		assert.equal(afterLine.includes("🐳"), false);
 	});
 });

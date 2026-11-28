@@ -16,7 +16,7 @@
  */
 
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { Text, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { applyExtensionDefaults } from "./themeMap.js";
@@ -3429,10 +3429,9 @@ Do not respond to this message.`;
 			const empty = 15 - filled;
 			const pctLabel = r.pct == null ? "--%" : `${r.pct}%`;
 			const runtimeIcon = peerRuntimeIcon(r);
-			const iconCol = visibleWidth(runtimeIcon) < 2 ? `${runtimeIcon} ` : runtimeIcon;
 
 			if (r.stale) {
-				const dimRow = `✗ ${iconCol} ${sanitizePeerText(r.name, 40).padEnd(12)} ${abbreviateModel(r.model).padEnd(14)} [${"-".repeat(15)}] ${pctLabel.padStart(4)}  —  ${sanitizePeerText(r.purpose, 120)}`;
+				const dimRow = `✗ ${runtimeIcon} ${sanitizePeerText(r.name, 40).padEnd(12)} ${abbreviateModel(r.model).padEnd(14)} [${"-".repeat(15)}] ${pctLabel.padStart(4)}  —  ${sanitizePeerText(r.purpose, 120)}`;
 				out.push(truncateToWidth(" " + theme.fg("dim", dimRow), width));
 				continue;
 			}
@@ -3456,7 +3455,7 @@ Do not respond to this message.`;
 			const queuePart = renderQueuePart(r.queue_depth, theme);
 			const busyPart = isPeerBusy(r) ? " " + theme.fg("warning", "⚙busy") : "";
 			const progressPart = r.progress ? " " + theme.fg("dim", `⏳${r.progress}`) : "";
-			const line = " " + swatch + " " + iconCol + " " + namePart + " " + modelPart + " " + bar + pctPart + workloadPart + queuePart + busyPart + progressPart + sep + purposePart;
+			const line = " " + swatch + " " + runtimeIcon + " " + namePart + " " + modelPart + " " + bar + pctPart + workloadPart + queuePart + busyPart + progressPart + sep + purposePart;
 			out.push(truncateToWidth(line, width));
 		}
 

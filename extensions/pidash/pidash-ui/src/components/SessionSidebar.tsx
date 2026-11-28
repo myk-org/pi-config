@@ -533,7 +533,7 @@ export function SessionSidebar({
               className="text-[8px] px-1 py-0 h-3 shrink-0"
               title="Host process"
             >
-              🖥
+              💻
             </Badge>
           ) : null}
         </div>
