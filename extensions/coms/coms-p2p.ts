@@ -2995,7 +2995,7 @@ export function createComsPeerRuntime(
 				tasks_summary: null,
 				staleCount: 0,
 				workload: entry.workload ?? null,
-				container: entry.container ?? null,
+				container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 			});
 			knownPeerSessions.set(entry.coms_session_id, entry.name);
 		}
@@ -3056,7 +3056,10 @@ Do not respond to this message.`;
 				// #1083: `null` is a real answer (sources missing) and must overwrite a
 				// previous count — a stale number is worse than `unknown`.
 				existing.workload = entry.workload ?? null;
-				existing.container = entry.container ?? existing.container ?? null;
+				// #1547: treat each refreshed registry entry's `container` as authoritative so
+				// a peer reloading as a native host process under the same session ID clears
+				// any stale sandbox icon.
+				existing.container = typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null;
 				existing.staleCount = 0;
 				log.debug(opts.refreshOnUpdate ? "fs_watch_heartbeat_rename" : "fs_watch_heartbeat", entry.name, "ctx", entry.context_used_pct, "busy", existing.busy);
 				if (opts.refreshOnUpdate) maybeRefreshWidget();
@@ -3068,7 +3071,7 @@ Do not respond to this message.`;
 				color: entry.color, context_used_pct: entry.context_used_pct ?? 0,
 				queue_depth: entry.queue_depth ?? 0, busy: entry.busy ?? false, tasks_summary: null, staleCount: 0,
 				workload: entry.workload ?? null,
-				container: entry.container ?? null,
+				container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 			};
 			peerCards.set(entry.coms_session_id, card);
 			log.info(opts.refreshOnUpdate ? "fs_watch_peer_added" : "fs_watch_peer_added_via_change", entry.name, entry.coms_session_id);

@@ -439,7 +439,7 @@ describe("pidash loopback /api/* surface", () => {
     fs.mkdirSync(reg.peersDir(), { recursive: true });
     fs.writeFileSync(
       path.join(reg.peersDir(), "alpha@proj-a.json"),
-      JSON.stringify({ cname: "alpha", project: "proj-a", container: "pi-peer-proj-a-alpha" }),
+      JSON.stringify({ cname: "alpha", project: "proj-a", childPid: process.pid, container: "pi-peer-proj-a-alpha" }),
     );
     return deps;
   }
@@ -491,6 +491,57 @@ describe("pidash loopback /api/* surface", () => {
     const beta = response.json().peers.find((p: any) => p.name === "beta");
     assert.equal(beta.container, null);
     assert.equal(beta.sandbox, "off");
+  });
+
+  it("keeps sandbox off for a replacement native peer when an unretired Podman record shares its name", async () => {
+    const now = 1_750_000_000_000;
+    const deps = makeBaseDeps(tmpRoot, { now: () => now });
+    const reg = new ComsRegistry(deps.comsDir!);
+    const sock = path.join(deps.comsDir!, "sockets", "reused.sock");
+    fs.mkdirSync(path.dirname(sock), { recursive: true });
+    fs.writeFileSync(sock, "");
+
+    reg.writeEntryAtomic(
+      {
+        coms_session_id: "sid-native-replacement",
+        name: "reused-worker",
+        purpose: "native replacement",
+        model: "claude-sonnet",
+        color: "#fff",
+        pid: process.pid,
+        endpoint: sock,
+        cwd: tmpRoot,
+        started_at: new Date(now - 10_000).toISOString(),
+        heartbeat_at: new Date(now - 1_000).toISOString(),
+        explicit: true,
+        version: 1,
+        busy: false,
+        pi_session_id: "sess-native-new",
+      },
+      "proj-a",
+    );
+    fs.mkdirSync(reg.peersDir(), { recursive: true });
+    fs.writeFileSync(
+      path.join(reg.peersDir(), "reused-worker@proj-a.json"),
+      JSON.stringify({
+        cname: "reused-worker",
+        project: "proj-a",
+        pid: 999991,
+        childPid: 999992,
+        sandbox: "podman",
+        container: "pi-peer-proj-a-reused-worker",
+        piSessionId: "sess-podman-old",
+        startedAt: new Date(now - 60_000).toISOString(),
+      }),
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, { urlPath: "/api/peers?project=proj-a" });
+    assert.equal(response.statusCode, 200);
+    const peer = response.json().peers.find((p: any) => p.name === "reused-worker");
+    assert.ok(peer);
+    assert.equal(peer.container, null);
+    assert.equal(peer.sandbox, "off");
   });
 
   it("returns legacy bare array on /api/peers when format=array is requested", async () => {

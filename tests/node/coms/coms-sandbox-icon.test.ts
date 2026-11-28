@@ -274,7 +274,7 @@ describe("coms-pool TUI widget runtime icons (#1547)", () => {
 		assert.ok(self, "viewer must start");
 		activePeers.push({ shutdown: (opts) => runtime.stop(opts) });
 		assert.ok(typeof widgetFactory === "function", "coms-pool widget factory must be installed");
-		return { runtime, widgetFactory };
+		return { runtime, widgetFactory, reg, workspace, comsDir };
 	}
 
 	it("renders whale icon on active sandboxed peer row in coms-pool widget", async () => {
@@ -334,5 +334,46 @@ describe("coms-pool TUI widget runtime icons (#1547)", () => {
 		const podPrefixWidth = visibleWidth(podLine.slice(0, podLine.indexOf("alpha")));
 		const hostPrefixWidth = visibleWidth(hostLine.slice(0, hostLine.indexOf("beta")));
 		assert.equal(podPrefixWidth, hostPrefixWidth);
+	});
+
+	it("clears sandbox icon when a refreshed registry entry omits container for the same session ID", async () => {
+		const { runtime, widgetFactory, reg, workspace, comsDir } = await bootViewerWithSeededPeers([
+			{ sid: "sid-reload", name: "reload-peer", container: "pi-peer-p1547-reload-12345678", purpose: "initially podman" },
+		]);
+		const beforeLine = widgetFactory(null, plainTheme).render(120).find((l: string) => l.includes("reload-peer")) ?? "";
+		assert.match(stripAnsi(beforeLine), /● 🐳 reload-peer/);
+
+		reg.writeEntryAtomic(
+			{
+				coms_session_id: "sid-reload",
+				name: "reload-peer",
+				purpose: "reloaded on host",
+				model: "claude-sonnet",
+				color: "#36F9F6",
+				pid: process.pid,
+				endpoint: join(comsDir, "sockets", "sid-reload.sock"),
+				cwd: workspace,
+				started_at: new Date().toISOString(),
+				explicit: false,
+				version: 1,
+				context_used_pct: 30,
+				queue_depth: 0,
+				busy: false,
+			},
+			"p1547",
+		);
+
+		const deadline = Date.now() + 3000;
+		while (Date.now() < deadline) {
+			const card = runtime.getPeerCards().find((c) => c.name === "reload-peer");
+			if (card && card.container === null) break;
+			await new Promise((r) => setTimeout(r, 25));
+		}
+
+		const card = runtime.getPeerCards().find((c) => c.name === "reload-peer");
+		assert.equal(card?.container, null);
+		const afterLine = widgetFactory(null, plainTheme).render(120).find((l: string) => l.includes("reload-peer")) ?? "";
+		assert.match(stripAnsi(afterLine), /● 🖥\s+reload-peer/);
+		assert.equal(afterLine.includes("🐳"), false);
 	});
 });

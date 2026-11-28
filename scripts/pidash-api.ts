@@ -366,11 +366,27 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
     .filter((row) => !normalizedProject || row.project === normalizedProject)
     .map((row) => {
       const sup = pickSupervisionRecord(supervisionRecords, row);
-      const container =
-        row.container ??
-        (typeof sup?.container === "string" && sup.container.trim() ? sup.container.trim() : null);
+      const rowContainer = typeof row.container === "string" && row.container.trim() ? row.container.trim() : null;
+      const supContainer = typeof sup?.container === "string" && sup.container.trim() ? sup.container.trim() : null;
+      // Only attribute supervision runtime metadata when the record is verified to belong
+      // to THIS live peer instance (matching container, live child PID, or Pi session ID),
+      // never via the name-and-project fallback (#1547).
+      const supMatchesRow = Boolean(
+        sup &&
+          ((rowContainer && supContainer === rowContainer) ||
+            (typeof sup.childPid === "number" &&
+              Number.isInteger(sup.childPid) &&
+              sup.childPid > 0 &&
+              (sup.childPid === row.pid || sup.childPid === row.hostPid)) ||
+            (typeof row.piSessionId === "string" &&
+              row.piSessionId.trim().length > 0 &&
+              (sup.piSessionId === row.piSessionId || sup.session === row.piSessionId))),
+      );
+      const container = rowContainer ?? (supMatchesRow ? supContainer : null);
       const sandbox: "podman" | "off" =
-        container || row.sandbox === "podman" || sup?.sandbox === "podman" ? "podman" : "off";
+        container || row.sandbox === "podman" || (supMatchesRow && sup?.sandbox === "podman")
+          ? "podman"
+          : "off";
       const hostPid =
         container && sup?.container === container && Number.isInteger(sup?.childPid) && (sup.childPid as number) > 0
           ? (sup.childPid as number)
