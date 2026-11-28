@@ -284,7 +284,7 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
         pushBuffered(resultEv);
       }
 
-      // Custom messages (async agent results, etc.)
+      // Custom messages (async agent results, coms-*, etc.)
       if (msg.role === "custom" && msg.display) {
         const content = typeof msg.content === "string"
           ? msg.content
@@ -293,7 +293,13 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
             : JSON.stringify(msg.content || "");
         pushBuffered(JSON.stringify({
           type: "message_start",
-          message: { role: "custom", display: true, content, customType: msg.customType },
+          message: {
+            role: "custom",
+            display: true,
+            content,
+            customType: msg.customType,
+            ...(msg.details !== undefined ? { details: msg.details } : {}),
+          },
           timestamp: ts,
         }));
       }

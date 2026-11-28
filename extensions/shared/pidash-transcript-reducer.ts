@@ -7,7 +7,14 @@
  * never drift.
  */
 
-import type { ChatMessage, MessageRole, SessionCommandInfo, TokenUsage } from "./types.ts";
+import type {
+  ChatMessage,
+  CompactCustomSummary,
+  CompactCustomType,
+  MessageRole,
+  SessionCommandInfo,
+  TokenUsage,
+} from "./types.ts";
 
 export const ASYNC_AGENT_TEXT_MAX = 32_768;
 const TRUNCATED_PREFIX = "...(truncated)\n";
@@ -146,6 +153,258 @@ export function formatToolCallSummary(text: string, maxLen = 120): string {
   }
   const firstNonEmpty = text.split("\n").find((line) => line.trim().length > 0) ?? "";
   return firstNonEmpty.trim().slice(0, maxLen);
+}
+
+// ── Compact Custom Message Summaries (#1546 — TUI parity with #1454) ────────
+
+const COMPACT_SUMMARY_MAX_CHARS = 120;
+const KILL_ORIGIN_LABELS: Record<string, string> = {
+  user: "Killed by user",
+  orchestrator: "Killed by orchestrator",
+  "task-system": "Killed by task system",
+};
+const BUNDLE_SEPARATOR_LINE_RE = /^---\s*Message\s+\d+\s+of\s+\d+(?:\s+\[[^\]]*\])?\s*---\s*$/gm;
+const ORIGIN_MARKER_FULL_RE = /\[from USER \(a human\), via[^\]]{0,120}\]/gi;
+const ORIGIN_MARKER_HUMAN_RE = /\bfrom user\s*\(a human\)|^\s*\(a human\)\s*$/gi;
+const ORIGIN_MARKER_FROM_USER_RE = /\bfrom USER\b/g;
+const ORIGIN_MARKER_LEADING_RE = /^\s*\[from\s+/i;
+
+function stripAnsiAndControl(value: string): string {
+  return value
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+}
+
+function stripOriginMarker(text: string): string {
+  return text
+    .replace(ORIGIN_MARKER_FULL_RE, " ")
+    .replace(ORIGIN_MARKER_HUMAN_RE, " ")
+    .replace(ORIGIN_MARKER_FROM_USER_RE, " ")
+    .replace(ORIGIN_MARKER_LEADING_RE, " ");
+}
+
+function sanitizeComsName(name: string): string {
+  return stripOriginMarker(name)
+    .replace(/[\x00-\x1f\x7f-\x9f\[\]]/g, "")
+    .trim()
+    .replace(/\s+/g, "-") || "?";
+}
+
+function extractCompactSummaryLine(text: string, maxChars = COMPACT_SUMMARY_MAX_CHARS): string {
+  if (!text) return "";
+  const cleaned = stripAnsiAndControl(text);
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    if (/^```/.test(line) || /^[-*_=`]{3,}$/.test(line) || /^[\[\]{},]+$/.test(line)) continue;
+    line = line
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^>\s*/, "")
+      .replace(/^[-*+]\s+/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!line) continue;
+    if (maxChars > 0 && line.length > maxChars) {
+      return `${line.slice(0, Math.max(1, maxChars - 1))}…`;
+    }
+    return line;
+  }
+  return "";
+}
+
+function formatCompactDuration(ms: number): string {
+  const safeMs = Math.max(0, ms);
+  if (safeMs < 1000) return `${Math.round(safeMs)}ms`;
+  if (safeMs < 60_000) return `${(safeMs / 1000).toFixed(1)}s`;
+  const m = Math.floor(safeMs / 60_000);
+  const s = Math.floor((safeMs % 60_000) / 1000);
+  return `${m}m${s}s`;
+}
+
+function parseLegacyAsyncResultFallback(body: string): {
+  displayName: string;
+  status: "complete" | "failed";
+  durationStr: string;
+  summaryLine: string;
+  late: boolean;
+  warning?: string;
+} {
+  const headerMatch = body.match(/^## Async Agent Result:\s*(.+?)\s+(✅ completed|❌ failed)/m);
+  const displayName = headerMatch?.[1]?.trim() || "async-agent";
+  const status: "complete" | "failed" = headerMatch?.[2]?.startsWith("❌") ? "failed" : "complete";
+  const durMatch = body.match(/^Duration:\s*(.+)$/m);
+  const durationStr = durMatch?.[1]?.trim() || "";
+  const late = /_\(late result/m.test(body);
+  const warnings: string[] = [];
+  if (/⚠️ Failed to auto-complete task/.test(body)) warnings.push("task auto-complete failed");
+  if (/⚠️ Reviewer .+ produced its result AFTER the delivery timeout/.test(body)) warnings.push("late reviewer unapplied");
+  const stripped = body
+    .replace(/^## Async Agent Result:[^\n]*\n*/m, "")
+    .replace(/^_\(late result[^\n]*\n*/m, "")
+    .replace(/^Task:[^\n]*\n*/m, "")
+    .replace(/^Duration:[^\n]*\n*/m, "");
+  const summaryLine = extractCompactSummaryLine(stripped) || (status === "complete" ? "completed" : "failed");
+  return { displayName, status, durationStr, summaryLine, late, warning: warnings.join("; ") || undefined };
+}
+
+/**
+ * Build structured 1-line summary metadata for `async-agent-result` and `coms-*`
+ * displayable custom messages while leaving the full untruncated `body` intact.
+ * Returns `undefined` for all other custom message types (e.g. `lsp-startup-summary`).
+ */
+export function buildCompactCustomSummary(
+  customType: unknown,
+  body: string,
+  details?: unknown,
+): CompactCustomSummary | undefined {
+  if (typeof customType !== "string") return undefined;
+  const d = details && typeof details === "object" ? (details as Record<string, unknown>) : undefined;
+
+  switch (customType as CompactCustomType) {
+    case "async-agent-result": {
+      const hasPrimary = typeof d?.displayName === "string" && d.displayName.length > 0 && typeof d?.status === "string";
+      const needFallback = !hasPrimary
+        || !(typeof d?.durationMs === "number" && Number.isFinite(d.durationMs))
+        || !(typeof d?.summaryLine === "string" && d.summaryLine.trim().length > 0);
+      const fallback = needFallback ? parseLegacyAsyncResultFallback(body) : null;
+      const rawName = (typeof d?.displayName === "string" && d.displayName)
+        || (typeof d?.agent === "string" && d.agent)
+        || fallback?.displayName
+        || "async-agent";
+      const displayName = stripAnsiAndControl(rawName).replace(/[\r\n]+/g, " ").trim() || "async-agent";
+      const status: "complete" | "failed" = d?.status === "failed" || (!d?.status && fallback?.status === "failed")
+        ? "failed"
+        : "complete";
+      const durationStr = typeof d?.durationMs === "number" && Number.isFinite(d.durationMs)
+        ? formatCompactDuration(d.durationMs)
+        : (fallback?.durationStr || "");
+      const killLabel = typeof d?.killOrigin === "string" && Object.prototype.hasOwnProperty.call(KILL_ORIGIN_LABELS, d.killOrigin)
+        ? KILL_ORIGIN_LABELS[d.killOrigin]
+        : "";
+      const summary = typeof d?.summaryLine === "string" && d.summaryLine.trim().length > 0
+        ? extractCompactSummaryLine(d.summaryLine)
+        : (killLabel || fallback?.summaryLine || (status === "complete" ? "completed" : "failed"));
+      const isLate = d?.late === true || (!d && fallback?.late === true);
+      const warningText = typeof d?.warning === "string" && d.warning.trim().length > 0
+        ? extractCompactSummaryLine(d.warning, 60)
+        : (!d && fallback?.warning ? fallback.warning : "");
+      const badgeParts: string[] = [];
+      if (warningText) badgeParts.push(warningText);
+      if (isLate && !warningText.toLowerCase().includes("late")) badgeParts.push("late");
+      const ok = status === "complete";
+      return {
+        customType: "async-agent-result",
+        icon: ok ? "✓" : "✗",
+        tone: ok ? "success" : "error",
+        label: displayName,
+        ...(durationStr ? { metaText: `(${durationStr})` } : {}),
+        ...(badgeParts.length > 0 ? { badge: `⚠ ${badgeParts.join("; ")}` } : {}),
+        separator: " — ",
+        summary,
+      };
+    }
+
+    case "coms-inbound": {
+      const parsedSender = body.match(/^\[from (?:USER \(a human\), via )?([^\s@\]]+)/)?.[1];
+      const sender = sanitizeComsName(
+        (typeof d?.sender === "string" && d.sender) || parsedSender || "peer",
+      );
+      const isUser = d?.origin === "user";
+      const summaryIsUser = isUser || d?.summaryOrigin === "user";
+      const isMixedUserFirst = !isUser && d?.summaryOrigin === "user";
+      const strippedBody = body
+        .replace(/^\[from [^\]]+\]\s*/, "")
+        .replace(/^\[BUNDLED:[^\]]*\]\s*/m, "")
+        .replace(BUNDLE_SEPARATOR_LINE_RE, "")
+        .replace(/^\[from [^\]]+\]\s*/gm, "")
+        .replace(/\n\nReply to me via coms_send\([^)]*\)/g, "");
+      let summary = typeof d?.summaryLine === "string" && d.summaryLine.trim().length > 0
+        ? extractCompactSummaryLine(summaryIsUser ? d.summaryLine : stripOriginMarker(d.summaryLine))
+        : extractCompactSummaryLine(summaryIsUser ? strippedBody : stripOriginMarker(strippedBody));
+      const bundledCount = Array.isArray(d?.bundled_msg_ids) ? d.bundled_msg_ids.length : 0;
+      if (bundledCount > 1 && !summary.startsWith(`(${bundledCount} msgs`)) {
+        const badge = isMixedUserFirst ? `(${bundledCount} msgs, USER)` : `(${bundledCount} msgs)`;
+        summary = summary ? `${badge} ${summary}` : badge;
+      } else if (bundledCount <= 1 && isMixedUserFirst && !summary.startsWith("(USER)")) {
+        summary = summary ? `(USER) ${summary}` : "(USER)";
+      }
+      const tags: string[] = [];
+      if (isUser) tags.push("USER");
+      if (d?.steer === true) tags.push("steer");
+      return {
+        customType: "coms-inbound",
+        icon: "📡 ←",
+        tone: "accent",
+        label: sender,
+        ...(tags.length > 0 ? { badge: `(${tags.join(", ")})` } : {}),
+        separator: ": ",
+        ...(summary ? { summary } : {}),
+      };
+    }
+
+    case "coms-response": {
+      const queued = Array.isArray(d?.queuedMsgIds)
+        ? d.queuedMsgIds
+        : (Array.isArray(d?.queued_msg_ids) ? d.queued_msg_ids : []);
+      const rawSender = (typeof d?.sender === "string" && d.sender)
+        || (typeof d?.target_name === "string" && d.target_name)
+        || body.match(/^\[from (?:USER \(a human\), via )?([^\s@\]]+)/)?.[1]
+        || "peer";
+      const sender = sanitizeComsName(rawSender);
+      const isError = typeof d?.error === "string" && d.error.trim().length > 0;
+      const summary = typeof d?.summaryLine === "string" && d.summaryLine.trim().length > 0
+        ? extractCompactSummaryLine(d.summaryLine)
+        : extractCompactSummaryLine(body);
+      return {
+        customType: "coms-response",
+        icon: "📡 ←",
+        tone: isError ? "error" : "success",
+        label: sender,
+        ...(queued.length > 0 ? { badge: `(+${queued.length})` } : {}),
+        separator: ": ",
+        ...(summary ? { summary } : {}),
+      };
+    }
+
+    case "coms-peer-joined": {
+      const rawPeer = (typeof d?.peer === "string" && d.peer)
+        || body.match(/Peer joined:\s*([^\s(\[]+)/)?.[1]
+        || "peer";
+      return {
+        customType: "coms-peer-joined",
+        icon: "📡 +",
+        tone: "success",
+        label: sanitizeComsName(rawPeer),
+        metaText: "joined",
+      };
+    }
+
+    case "coms-peer-left": {
+      const rawPeer = (typeof d?.peer === "string" && d.peer)
+        || body.match(/Peer left:\s*([^\s\[]+)/)?.[1]
+        || "peer";
+      return {
+        customType: "coms-peer-left",
+        icon: "📡 -",
+        tone: "muted",
+        label: sanitizeComsName(rawPeer),
+        metaText: "left",
+      };
+    }
+
+    default:
+      return undefined;
+  }
+}
+
+/** Flatten compact summary metadata into searchable text so search matches header fields as well as full body. */
+export function formatCompactCustomSearchText(compact?: CompactCustomSummary): string {
+  if (!compact) return "";
+  return [compact.icon, compact.label, compact.metaText, compact.badge, compact.summary]
+    .filter((part): part is string => typeof part === "string" && part.length > 0)
+    .join(" ");
 }
 
 /**
@@ -404,11 +663,15 @@ export function applyTranscriptEvent(
           : Array.isArray(content)
             ? (extractToolContentText(content) || safeFormatJson(content))
             : safeFormatJson(content);
+        const compactCustom = buildCompactCustomSummary(msg.customType, text, msg.details);
+        const className = msg.customType === "lsp-startup-summary"
+          ? "lsp-startup-summary"
+          : compactCustom?.customType;
         sink.add(
           "system",
           text,
-          msg.customType === "lsp-startup-summary" ? "lsp-startup-summary" : undefined,
-          undefined,
+          className,
+          compactCustom ? { compactCustom } : undefined,
           { timestamp: ts },
         );
       }
@@ -664,11 +927,13 @@ export function applyTranscriptEvent(
 
     case "coms_peer_event": {
       const content = ev.content || "";
+      const text = typeof content === "string" ? content : JSON.stringify(content);
+      const compactCustom = buildCompactCustomSummary(ev.customType, text, ev.details);
       sink.add(
         "system",
-        typeof content === "string" ? content : JSON.stringify(content),
-        undefined,
-        undefined,
+        text,
+        compactCustom?.customType,
+        compactCustom ? { compactCustom } : undefined,
         { timestamp: ts },
       );
       return true;

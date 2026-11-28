@@ -148,6 +148,24 @@ export interface TokenUsage {
 
 export type MessageRole = "user" | "assistant" | "tool" | "thinking" | "system";
 
+export type CompactCustomType =
+  | "async-agent-result"
+  | "coms-inbound"
+  | "coms-response"
+  | "coms-peer-joined"
+  | "coms-peer-left";
+
+export interface CompactCustomSummary {
+  customType: CompactCustomType;
+  icon: string;
+  tone: "success" | "error" | "accent" | "warning" | "muted";
+  label: string;
+  metaText?: string;
+  badge?: string;
+  separator?: string;
+  summary?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: MessageRole;
@@ -166,6 +184,7 @@ export interface ChatMessage {
     cost?: number;
     callId?: string;
     partialOutput?: string;
+    compactCustom?: CompactCustomSummary;
   };
 }
 

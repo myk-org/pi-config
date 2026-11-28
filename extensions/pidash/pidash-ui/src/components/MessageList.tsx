@@ -2,9 +2,10 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@ui/collapsible";
 import { ChevronRight, ChevronDown, Copy, Check } from "lucide-react";
 import { cn } from "@/lib/utils";
-import type { ChatMessage } from "@/types";
+import type { ChatMessage, CompactCustomSummary } from "@/types";
 import {
   findActiveSelectHotkeyId,
+  formatCompactCustomSearchText,
   formatToolCallSummary,
   isEditableTarget,
   resolvePromptOptionIndex,
@@ -87,7 +88,13 @@ export function MessageList({ messages, searchQuery, searchType, streaming, scro
     const filtered = messages.filter((msg) => {
       if (searchType && searchType !== "all" && msg.role !== searchType) return false;
       const searchableText = getSearchableMessageText(msg);
-      if (q && !searchableText.toLowerCase().includes(q) && !msg.meta?.partialOutput?.toLowerCase().includes(q)) {
+      const compactText = formatCompactCustomSearchText(msg.meta?.compactCustom);
+      if (
+        q &&
+        !searchableText.toLowerCase().includes(q) &&
+        !compactText.toLowerCase().includes(q) &&
+        !msg.meta?.partialOutput?.toLowerCase().includes(q)
+      ) {
         return false;
       }
       return true;
@@ -543,6 +550,10 @@ export const MessageItem = memo(function MessageItem({
     );
   }
 
+  if (msg.meta?.compactCustom) {
+    return <CompactCustomMessage msg={msg} compact={msg.meta.compactCustom} searchQuery={searchQuery} />;
+  }
+
   if (msg.role !== "user" && msg.role !== "assistant") {
     return <CollapsibleMessage msg={msg} searchQuery={searchQuery} />;
   }
@@ -650,6 +661,102 @@ export const ToolGroup = memo(function ToolGroup({ call, result, searchQuery }: 
     </Collapsible>
   );
 });
+
+const compactToneStyles: Record<CompactCustomSummary["tone"], { icon: string; border: string; summary: string }> = {
+  success: { icon: "text-green-500", border: "border-green-600", summary: "text-muted-foreground" },
+  error: { icon: "text-red-500", border: "border-red-500", summary: "text-red-400" },
+  accent: { icon: "text-cyan-400", border: "border-cyan-500", summary: "text-muted-foreground" },
+  warning: { icon: "text-yellow-500", border: "border-yellow-500", summary: "text-muted-foreground" },
+  muted: { icon: "text-muted-foreground", border: "border-border", summary: "text-muted-foreground" },
+};
+
+export function CompactCustomMessage({
+  msg,
+  compact,
+  searchQuery,
+}: {
+  msg: ChatMessage;
+  compact: CompactCustomSummary;
+  searchQuery?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const q = searchQuery?.toLowerCase();
+  const matchesSearch = Boolean(
+    q && (
+      msg.text.toLowerCase().includes(q) ||
+      formatCompactCustomSearchText(compact).toLowerCase().includes(q)
+    ),
+  );
+  const isExpanded = open || matchesSearch;
+  const toneStyle = compactToneStyles[compact.tone];
+  const cv = { contentVisibility: "auto" as const, containIntrinsicSize: "auto 32px" };
+
+  const handleOpenChange = useCallback((next: boolean) => {
+    setOpen(next);
+    log.debug("toggled compact custom message", { customType: compact.customType, open: next });
+  }, [compact.customType]);
+
+  return (
+    <Collapsible
+      open={isExpanded}
+      onOpenChange={handleOpenChange}
+      style={cv}
+      data-testid="compact-custom-message"
+      data-custom-type={compact.customType}
+      data-expanded={isExpanded ? "true" : "false"}
+    >
+      <div className="flex items-center gap-1.5 min-w-0 py-0.5">
+        <CollapsibleTrigger
+          className="flex items-center gap-1.5 text-xs cursor-pointer select-none hover:opacity-80 flex-1 min-w-0 overflow-hidden whitespace-nowrap text-left"
+          data-testid="compact-custom-trigger"
+        >
+          {isExpanded ? (
+            <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+          ) : (
+            <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
+          )}
+          {msg.timestamp && (
+            <span className="text-[10px] text-muted-foreground shrink-0">[{formatClock(msg.timestamp)}]</span>
+          )}
+          <span className={cn("shrink-0 font-semibold", toneStyle.icon)}>{compact.icon}</span>
+          <span className={cn(compact.summary ? "shrink-0 max-w-[45%] truncate" : "truncate min-w-0", "font-semibold text-foreground")}>
+            <HighlightText text={compact.label} query={searchQuery} />
+          </span>
+          {compact.metaText && (
+            <span className="shrink-0 text-muted-foreground">
+              <HighlightText text={compact.metaText} query={searchQuery} />
+            </span>
+          )}
+          {compact.badge && (
+            <span className="shrink-0 text-yellow-500 font-medium">
+              <HighlightText text={compact.badge} query={searchQuery} />
+            </span>
+          )}
+          {compact.summary && (
+            <span className={cn("truncate min-w-0", toneStyle.summary)}>
+              {compact.separator ?? " — "}
+              <HighlightText text={compact.summary} query={searchQuery} />
+            </span>
+          )}
+        </CollapsibleTrigger>
+        <CopyOutputButton text={msg.text} compact label="Copy message" />
+      </div>
+      <CollapsibleContent>
+        <div
+          className={cn(
+            "mt-1 rounded-md bg-card p-2.5 text-[13px] whitespace-pre-wrap break-words [overflow-wrap:anywhere] border-l-2 min-w-0",
+            toneStyle.border,
+          )}
+          data-testid="compact-custom-body"
+        >
+          {msg.text
+            ? <HighlightText text={msg.text} query={searchQuery} />
+            : <span className="text-muted-foreground italic">(empty)</span>}
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
 
 export function CollapsibleMessage({ msg, searchQuery }: { msg: ChatMessage; searchQuery?: string }) {
   const [open, setOpen] = useState(false);
