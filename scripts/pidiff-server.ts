@@ -10,6 +10,7 @@
  */
 
 import { execFile, execFileSync } from "node:child_process";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { createDaemonServer, resolveUiDir } from "./daemon-shared.ts";
@@ -23,6 +24,7 @@ import {
   parseDiffEntries,
   parseWorktreeList,
   readWorkspaceFileSafely,
+  readWorkspaceFileSafelyDetailed,
   resolveDefaultBaseBranch,
   resolveGitCommonDir,
   type FileContentsData,
@@ -230,16 +232,33 @@ function getUnstagedFiles(cwd: string): FileContentsData[] {
       }
       const blobs = readGitObjects(cwd, specs);
       for (const entry of entries) {
-        let newContents = "";
         if (entry.status !== "deleted") {
-          // Retain the tracked change row with empty newContents when the path is a symlink,
-          // submodule gitlink, FIFO, or oversized file so changes never vanish from reviews.
-          newContents = readWorkspaceFileSafely(cwd, entry.name) ?? "";
+          const readRes = readWorkspaceFileSafelyDetailed(cwd, entry.name);
+          if (!readRes.ok) {
+            // Retain the tracked change row explicitly marked unavailable so oversized files,
+            // tracked symlinks, or submodules never render as full-content deletions.
+            unstaged.push({
+              name: entry.name,
+              oldContents: "",
+              newContents: "",
+              status: entry.status,
+              contentUnavailable: true,
+              unavailableReason: readRes.reason,
+            });
+            continue;
+          }
+          unstaged.push({
+            name: entry.name,
+            oldContents: entry.status !== "added" ? (blobs.get(`:${entry.oldName}`) ?? "") : "",
+            newContents: readRes.content,
+            status: entry.status,
+          });
+          continue;
         }
         unstaged.push({
           name: entry.name,
-          oldContents: entry.status !== "added" ? (blobs.get(`:${entry.oldName}`) ?? "") : "",
-          newContents,
+          oldContents: blobs.get(`:${entry.oldName}`) ?? "",
+          newContents: "",
           status: entry.status,
         });
       }
@@ -422,9 +441,20 @@ function syncMergedWorktreesAcrossSessions(skipBroadcastSessionId?: string): voi
   }
 }
 
+const piBridgeWorkspaceMap = new WeakMap<object, string>();
+
+function normalizeFsPath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 // Keep pidiff-server strictly bound to host loopback (127.0.0.1) — never expose a plaintext
-// diff listener on non-loopback interfaces; rootless Podman pasta/slirp4netns reaches host
-// loopback via host.containers.internal over a local-only channel.
+// diff listener on non-loopback interfaces; rootless Podman peers connect via a per-container
+// host-side Unix-domain-socket bridge that pins `X-Pi-Pidiff-Bridge-Workspace` to their sandbox.
 const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToMatchingBrowsers, start } = createDaemonServer({
   port,
   uiDir: resolveUiDir(process.argv[1], import.meta.url, "..", "extensions", "pidiff", "pidiff-ui", "dist"),
@@ -432,13 +462,46 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
   log,
   listenAddress: "127.0.0.1",
 
+  onPiConnect: (ws, req) => {
+    const rawHeader = req?.headers?.["x-pi-pidiff-bridge-workspace"];
+    const bound = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+    if (typeof bound === "string" && bound.trim()) {
+      piBridgeWorkspaceMap.set(ws, normalizeFsPath(bound.trim()));
+    }
+  },
+
   onPiMessage: (ws, parsed, getPiClient, setPiClient) => {
     if (parsed.type === "register") {
       const sessionId = parsed.sessionId || `${parsed.pid}:${parsed.cwd}`;
       const cwd = parsed.cwd || "";
       if (!cwd) { slog.warn("register rejected: empty cwd", { sessionId }); return; }
+
+      // Enforce per-container bridge binding so a sandboxed container cannot register
+      // another checkout or impersonate a host session.
+      const boundBridgeWorkspace = piBridgeWorkspaceMap.get(ws);
+      if (boundBridgeWorkspace && normalizeFsPath(cwd) !== boundBridgeWorkspace) {
+        slog.warn("register rejected: bridged container cwd mismatch", {
+          sessionId,
+          cwd,
+          boundBridgeWorkspace,
+        });
+        try { ws.close(1008, "workspace mismatch"); } catch {}
+        return;
+      }
+
+      const existing = piClients.get(sessionId) as PiClient | undefined;
+      if (existing && existing.ws !== ws && existing.ws?.readyState === 1) {
+        slog.warn("register rejected: sessionId already owned by an active connection", { sessionId, cwd });
+        return;
+      }
+
       const completeRegister = (rawWorktrees: WorktreeInfo[], sandbox: VerifiedPodmanSandbox | null) => {
         if (ws.readyState !== 1) return;
+        const currentOwner = piClients.get(sessionId) as PiClient | undefined;
+        if (currentOwner && currentOwner.ws !== ws && currentOwner.ws?.readyState === 1) {
+          slog.warn("register rejected: sessionId claimed while validation was in flight", { sessionId, cwd });
+          return;
+        }
         const ownWorktrees = tagOwnWorktrees(cwd, parsed.branch || "", rawWorktrees, sandbox);
         const repo = sandbox
           ? (path.basename(PROJECT_CWD || sandbox.sourceCwd) || "workspace")
@@ -533,6 +596,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
   },
 
   onPiClose: (piClient) => {
+    if (piClients.get(piClient.session.sessionId) !== piClient) return;
     stopAllWatchers(piClient.session.sessionId);
     piClients.delete(piClient.session.sessionId);
     slog.info("session disconnected", { sessionId: piClient.session.sessionId });

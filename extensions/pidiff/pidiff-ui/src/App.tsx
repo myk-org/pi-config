@@ -62,6 +62,8 @@ export interface PreparedDiffFile {
   area?: "staged" | "unstaged";
   oldFile: FileContents;
   newFile: FileContents;
+  contentUnavailable?: boolean;
+  unavailableReason?: "oversized" | "symlink" | "unavailable";
 }
 
 export interface IndexedFileComment {
@@ -97,6 +99,7 @@ export function prepareDiffFiles(files: readonly FileDiffData[]): PreparedDiffFi
       area: file.area !== "committed" ? file.area : undefined,
       oldFile: { name: file.name, contents: oldContents, cacheKey: pierreFileCacheKey(file.name, oldContents) },
       newFile: { name: file.name, contents: newContents, cacheKey: pierreFileCacheKey(file.name, newContents) },
+      ...(file.contentUnavailable ? { contentUnavailable: true, unavailableReason: file.unavailableReason } : {}),
     };
   });
 }
@@ -564,6 +567,33 @@ export function App() {
           <main ref={scrollRef} className="flex-1 overflow-y-auto">
             <div className="p-4 space-y-4">
               {preparedFiles.map(file => (
+                file.contentUnavailable ? (
+                  <div
+                    key={file.key}
+                    data-diff-file={file.path}
+                    data-pidiff-unavailable={file.unavailableReason || "unavailable"}
+                    className="overflow-hidden rounded-lg border border-neutral-800 bg-card"
+                  >
+                    <div className="flex items-center justify-between px-3 py-2 border-b border-border text-xs font-mono text-foreground">
+                      <span>{file.path}</span>
+                      {file.area && (
+                        <span className={cn(
+                          "rounded px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wider",
+                          file.area === "staged" ? "bg-green-500/15 text-green-400" : "bg-yellow-500/15 text-yellow-400",
+                        )}>
+                          {file.area}
+                        </span>
+                      )}
+                    </div>
+                    <div className="px-4 py-3 text-xs text-muted-foreground">
+                      {file.unavailableReason === "oversized"
+                        ? "Working-tree diff preview unavailable (file exceeds 10 MiB limit)."
+                        : file.unavailableReason === "symlink"
+                          ? "Working-tree diff preview unavailable (symlink target not followed)."
+                          : "Working-tree diff preview unavailable (non-regular file or submodule)."}
+                    </div>
+                  </div>
+                ) : (
                 <FileBlock key={file.key}
                   oldFile={file.oldFile}
                   newFile={file.newFile}
@@ -588,6 +618,7 @@ export function App() {
                   onDeleteComment={controller.deleteComment}
                   onResolveComment={controller.resolveComment}
                   onReplyComment={controller.replyToComment} />
+                )
               ))}
             </div>
           </main>

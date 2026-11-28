@@ -6,17 +6,21 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import {
   buildSafeGitArgsAsync,
+  collectRepoDriverDisableFlags,
+  collectRepoDriverDisableFlagsAsync,
   createRepoCheckoutMatcher,
   inspectVerifiedPodmanSandbox,
   readWorkspaceFileSafely,
   resolveDefaultBaseBranch,
 } from "../../../scripts/pidiff-git-diff.ts";
+import { startHostPidiffBridge } from "../../../scripts/podman-peer-image.mjs";
 import { findFreePort } from "../../../extensions/pidiff/lockfile.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -790,10 +794,119 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       );
       const readmeEntry = diffMsg.unstaged.find((f: any) => f.name === "README.md");
       assert.ok(readmeEntry, "tracked changed row must stay visible");
+      assert.equal(readmeEntry.contentUnavailable, true);
+      assert.equal(readmeEntry.unavailableReason, "symlink");
       assert.equal(readmeEntry.newContents, "");
       assert.equal(JSON.stringify(diffMsg).includes("TRACKED_SYMLINK_SECRET"), false);
     } finally {
       fx.cleanup();
+    }
+  });
+
+  it("marks oversized tracked files as contentUnavailable instead of empty deletions", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      // Write a tracked README.md larger than the 10 MiB safe-read limit.
+      writeFileSync(join(fx.validSb.workspaceDir, "README.md"), Buffer.alloc(10 * 1024 * 1024 + 64, 0x61));
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
+      const diffMsg = await fx.browser.waitFor(
+        (m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir,
+      );
+      const readmeEntry = diffMsg.unstaged.find((f: any) => f.name === "README.md");
+      assert.ok(readmeEntry, "oversized tracked row must stay visible");
+      assert.equal(readmeEntry.contentUnavailable, true);
+      assert.equal(readmeEntry.unavailableReason, "oversized");
+      assert.equal(readmeEntry.oldContents, "");
+      assert.equal(readmeEntry.newContents, "");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("rejects bridged container attempts to impersonate host checkout or sessionId", async () => {
+    const fx = await createPidiffLiveFixture();
+    const bridge = await startHostPidiffBridge(fx.port, { workspacePath: fx.validSb.workspaceDir });
+    const proxy = net.createServer((s) => {
+      const u = net.connect(bridge.socketPath);
+      const done = () => { if (!s.destroyed) s.destroy(); if (!u.destroyed) u.destroy(); };
+      s.on("error", done); u.on("error", done); s.on("close", done); u.on("close", done);
+      s.pipe(u); u.pipe(s);
+    });
+    try {
+      await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+      const pAddr = proxy.address();
+      assert.ok(pAddr && typeof pAddr !== "string");
+
+      // Bridged client tries to register the host checkout cwd with the host sessionId.
+      const attacker = await connectWs(`ws://127.0.0.1:${pAddr.port}/ws/pi`);
+      fx.trackSocket(attacker.ws);
+      const closed = new Promise<number>((res) => attacker.ws.once("close", (code) => res(code)));
+      attacker.ws.send(JSON.stringify({
+        type: "register",
+        pid: 999,
+        sessionId: fx.hostSessionId,
+        cwd: fx.repoDir,
+        branch: "main",
+      }));
+      assert.equal(await closed, 1008);
+
+      // Host session must still be live and receive published reviews.
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+      fx.browser.ws.send(JSON.stringify({
+        type: "publish-review",
+        comments: [{ file: "README.md", line: 1, side: "new", body: "still host" }],
+      }));
+      const hostReview = await fx.hostPi.waitFor((m) => m.type === "publish-review");
+      assert.equal(hostReview.comments[0].body, "still host");
+    } finally {
+      await new Promise<void>((r) => proxy.close(() => r()));
+      bridge.close();
+      fx.cleanup();
+    }
+  });
+
+  it("invalidates cached driver flags after same-size restored-mtime git config edits", async () => {
+    const dir = makeTempDir("pidiff-cfg-hash-");
+    try {
+      initGitRepo(dir);
+      const cfgPath = join(dir, ".git", "config");
+      execFileSync("git", ["config", "filter.aaaa.clean", "cat"], { cwd: dir, stdio: "ignore" });
+      const flagsBefore = collectRepoDriverDisableFlags("git", dir);
+      assert.ok(flagsBefore.includes("filter.aaaa.clean="));
+
+      const beforeStat = statSync(cfgPath);
+      const raw = readFileSync(cfgPath, "utf8");
+      const edited = raw.replace('filter "aaaa"', 'filter "bbbb"');
+      assert.equal(Buffer.byteLength(edited), Buffer.byteLength(raw));
+      writeFileSync(cfgPath, edited);
+      utimesSync(cfgPath, beforeStat.atime, beforeStat.mtime);
+
+      const syncAfter = collectRepoDriverDisableFlags("git", dir);
+      const asyncAfter = await collectRepoDriverDisableFlagsAsync("git", dir);
+      assert.ok(syncAfter.includes("filter.bbbb.clean="));
+      assert.ok(asyncAfter.includes("filter.bbbb.clean="));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when driver enumeration exceeds maxBuffer on an oversized git config", async () => {
+    const dir = makeTempDir("pidiff-cfg-big-");
+    try {
+      initGitRepo(dir);
+      const cfgPath = join(dir, ".git", "config");
+      const lines: string[] = [];
+      for (let i = 0; i < 16_000; i++) {
+        lines.push(`[filter "driver-${"x".repeat(48)}-${String(i).padStart(6, "0")}"]\n\tclean = cat\n`);
+      }
+      writeFileSync(cfgPath, readFileSync(cfgPath, "utf8") + "\n" + lines.join(""));
+
+      assert.throws(() => collectRepoDriverDisableFlags("git", dir));
+      await assert.rejects(() => collectRepoDriverDisableFlagsAsync("git", dir));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

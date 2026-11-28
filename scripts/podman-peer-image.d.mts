@@ -190,6 +190,7 @@ export declare function startHostPidiffBridge(
   pidiffPort: number,
   opts?: {
     tmpDir?: string;
+    workspacePath?: string;
     logger?: ReturnType<typeof createPodmanLogger>;
   },
 ): Promise<{ bridgeDir: string; socketPath: string; close: () => void }>;

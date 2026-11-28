@@ -329,7 +329,7 @@ async function startPodmanPeer() {
   let pidiffBridge = null;
   if (pidiffPort) {
     try {
-      pidiffBridge = await startHostPidiffBridge(pidiffPort, { logger: log });
+      pidiffBridge = await startHostPidiffBridge(pidiffPort, { workspacePath, logger: log });
     } catch (err) {
       log.warn("podman_pidiff_bridge_start_failed", { pidiffPort, error: err?.message ?? String(err) });
       pidiffBridge = null;

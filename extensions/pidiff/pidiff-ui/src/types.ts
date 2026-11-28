@@ -6,6 +6,8 @@ export interface FileDiffData {
   newContents: string;
   status: "added" | "modified" | "deleted" | "renamed";
   area: "staged" | "unstaged" | "committed";
+  contentUnavailable?: boolean;
+  unavailableReason?: "oversized" | "symlink" | "unavailable";
 }
 
 export interface GitCommit {

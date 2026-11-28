@@ -195,4 +195,22 @@ describe("Podman sandbox labels in App (#1542)", () => {
       globalThis.localStorage = prevStorage;
     }
   });
+
+  it("preserves contentUnavailable metadata in prepareDiffFiles", async () => {
+    const { prepareDiffFiles } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    const prepared = prepareDiffFiles([
+      {
+        name: "huge.bin",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        area: "unstaged",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      },
+    ]);
+    assert.equal(prepared.length, 1);
+    assert.equal(prepared[0].contentUnavailable, true);
+    assert.equal(prepared[0].unavailableReason, "oversized");
+  });
 });

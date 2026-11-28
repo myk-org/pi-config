@@ -51,10 +51,17 @@ const bridgePort = Number.parseInt((process.env.PI_PIDIFF_PORT || "").trim(), 10
 let bridgeServer = null;
 let launched = false;
 
-function launchPi() {
+function launchPi(bridgeFailed = false) {
   if (launched) return;
   launched = true;
-  const child = spawn("pi", args, { stdio: ["pipe", "pipe", "inherit"] });
+  const childEnv = { ...process.env };
+  if (bridgeFailed) {
+    // Strip broken bridge endpoint vars so Pi does not target an occupied or unbound local port.
+    delete childEnv.PI_PIDIFF_PORT;
+    delete childEnv.PI_PIDIFF_HOST;
+    delete childEnv.PI_PIDIFF_BRIDGE_SOCK;
+  }
+  const child = spawn("pi", args, { stdio: ["pipe", "pipe", "inherit"], env: childEnv });
   child.stdout.on("data", () => {});
   child.on("error", (err) => {
     process.stderr.write(`[entrypoint] failed to spawn pi: ${err.message}\n`);
@@ -91,7 +98,7 @@ if (bridgeSock && Number.isInteger(bridgePort) && bridgePort > 0 && bridgePort <
   const onStartupError = (err) => {
     process.stderr.write(`[entrypoint] warning: pidiff bridge failed: ${err.message}\n`);
     bridgeServer = null;
-    launchPi();
+    launchPi(true);
   };
   bridgeServer.once("error", onStartupError);
   bridgeServer.listen(bridgePort, "127.0.0.1", () => {
@@ -99,9 +106,9 @@ if (bridgeSock && Number.isInteger(bridgePort) && bridgePort > 0 && bridgePort <
     bridgeServer.on("error", (err) => {
       process.stderr.write(`[entrypoint] warning: pidiff bridge error: ${err.message}\n`);
     });
-    launchPi();
+    launchPi(false);
   });
 } else {
-  launchPi();
+  launchPi(false);
 }
 '

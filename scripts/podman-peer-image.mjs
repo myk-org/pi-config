@@ -791,6 +791,7 @@ const MAX_BRIDGE_HEADER_BYTES = 8192;
 const BRIDGE_HEADER_TIMEOUT_MS = 5000;
 const BRIDGE_HEADER_END = Buffer.from("\r\n\r\n");
 const BRIDGE_ALLOWED_REQ_LINE_RE = /^GET (\/api\/health|\/ws\/pi) HTTP\/1\.1$/;
+const BRIDGE_WORKSPACE_HEADER = "x-pi-pidiff-bridge-workspace";
 
 /**
  * Validate and sanitize the initial HTTP/1.1 request arriving over a per-container
@@ -798,12 +799,14 @@ const BRIDGE_ALLOWED_REQ_LINE_RE = /^GET (\/api\/health|\/ws\/pi) HTTP\/1\.1$/;
  *
  * Only two endpoints are ever permitted from a containerized peer:
  * - `GET /api/health` (single non-pipelined request with `Connection: close`)
- * - `GET /ws/pi` (WebSocket upgrade with `Upgrade: websocket` + `Sec-WebSocket-Key`)
+ * - `GET /ws/pi` (WebSocket upgrade with `Upgrade: websocket` + `Sec-WebSocket-Key`;
+ *   strips any client-supplied `X-Pi-Pidiff-Bridge-Workspace` header and injects the
+ *   host-verified sandbox workspace path so the container cannot impersonate other sessions)
  *
  * `/ws/browser`, static assets, and all other paths/methods are rejected with 403 so
  * code inside the container cannot watch host sessions or inject `publish-review` prompts.
  */
-function inspectPidiffBridgeRequest(buf) {
+function inspectPidiffBridgeRequest(buf, boundWorkspacePath = "") {
   const headerEnd = buf.indexOf(BRIDGE_HEADER_END);
   if (headerEnd < 0) return { kind: "incomplete" };
 
@@ -837,6 +840,10 @@ function inspectPidiffBridgeRequest(buf) {
     }
     const prev = headers.get(name);
     headers.set(name, prev ? `${prev}, ${value}` : value);
+    // Always strip any client-forged bridge identity header before forwarding.
+    if (name === BRIDGE_WORKSPACE_HEADER) {
+      continue;
+    }
     if (reqPath === "/api/health" && (name === "connection" || name === "upgrade")) {
       continue;
     }
@@ -864,24 +871,28 @@ function inspectPidiffBridgeRequest(buf) {
     return { kind: "reject", status: 403, reason: "ws_upgrade_required" };
   }
 
-  return { kind: "ws-pi", payload: buf };
+  if (boundWorkspacePath) {
+    keptLines.push(`X-Pi-Pidiff-Bridge-Workspace: ${boundWorkspacePath}`);
+  }
+  const rebuiltHeader = Buffer.from(`${keptLines.join("\r\n")}\r\n\r\n`, "latin1");
+  const payload = trailing.length > 0 ? Buffer.concat([rebuiltHeader, trailing]) : rebuiltHeader;
+  return { kind: "ws-pi", payload };
 }
 
 /**
  * Start a host-side application-aware Unix-domain-socket bridge dedicated to ONE rootless
- * Podman container, forwarding ONLY `GET /api/health` and `GET /ws/pi` upgrades to host
- * `127.0.0.1:<pidiffPort>` (rejecting `/ws/browser` and every other path with 403).
- *
- * Rootless Podman's default `pasta` networking does not route `host.containers.internal` to
- * host loopback (`127.0.0.1`) listeners. Mounting a per-container `0700` temp socket directory
- * (keeping `sun_path` short, well under Linux's 108-byte limit) gives the container private
- * access to host `pidiff-server` without exposing `pidiff-server` on `0.0.0.0` or needing `socat`.
+ * Podman container, forwarding ONLY `GET /api/health` and `GET /ws/pi` upgrades (bound via
+ * host-injected `X-Pi-Pidiff-Bridge-Workspace`) to host `127.0.0.1:<pidiffPort>` and
+ * rejecting `/ws/browser` and every other path with 403.
  */
 export async function startHostPidiffBridge(pidiffPort, opts = {}) {
   if (!Number.isInteger(pidiffPort) || pidiffPort <= 0 || pidiffPort > 65535) {
     throw new Error(`Invalid pidiffPort for host bridge: ${pidiffPort}`);
   }
   const log = opts.logger;
+  const rawWorkspace = typeof opts.workspacePath === "string" ? opts.workspacePath.trim() : "";
+  const boundWorkspacePath =
+    rawWorkspace && !/[\r\n\x00]/.test(rawWorkspace) ? safeRealPath(rawWorkspace) : "";
   const baseTmp = opts.tmpDir ?? os.tmpdir();
   const bridgeDir = fs.mkdtempSync(path.join(baseTmp, "pi-pd-"));
   fs.chmodSync(bridgeDir, 0o700);
@@ -931,7 +942,7 @@ export async function startHostPidiffBridge(pidiffPort, opts = {}) {
       }
       chunks.push(chunk);
       const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
-      const verdict = inspectPidiffBridgeRequest(combined);
+      const verdict = inspectPidiffBridgeRequest(combined, boundWorkspacePath);
       if (verdict.kind === "incomplete") return;
 
       clientSock.off("data", onData);

@@ -5,11 +5,12 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import net from "node:net";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import WebSocket, { WebSocketServer } from "ws";
 import {
   CONTAINER_PIDIFF_BRIDGE_DIR,
@@ -393,6 +394,168 @@ describe("startHostPidiffBridge (#1542)", () => {
     } finally {
       bridge.close();
       await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("strips forged bridge header before injecting host workspacePath on /ws/pi", async () => {
+    const dir = makeTempDir("podman-bridge-hdr-");
+    const wsDir = join(dir, "workspace");
+    mkdirSync(wsDir, { recursive: true });
+    let receivedHeader: string | string[] | undefined;
+    const server = createServer((_req, res) => { res.writeHead(404); res.end(); });
+    const wss = new WebSocketServer({ server, path: "/ws/pi" });
+    wss.on("connection", (ws, req) => {
+      receivedHeader = req.headers["x-pi-pidiff-bridge-workspace"];
+      ws.send("ok");
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const bridge = await startHostPidiffBridge(addr.port, { workspacePath: wsDir });
+    const proxy = net.createServer((s) => {
+      const u = net.connect(bridge.socketPath);
+      const done = () => { if (!s.destroyed) s.destroy(); if (!u.destroyed) u.destroy(); };
+      s.on("error", done); u.on("error", done); s.on("close", done); u.on("close", done);
+      s.pipe(u); u.pipe(s);
+    });
+    try {
+      await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+      const pAddr = proxy.address();
+      assert.ok(pAddr && typeof pAddr !== "string");
+      const ws = new WebSocket(`ws://127.0.0.1:${pAddr.port}/ws/pi`, {
+        headers: { "X-Pi-Pidiff-Bridge-Workspace": "/forged/host/repo" },
+      });
+      await new Promise<void>((res, rej) => {
+        ws.once("message", () => res());
+        ws.once("error", rej);
+      });
+      assert.equal(receivedHeader, realpathSync(wsDir));
+      ws.close();
+    } finally {
+      await new Promise<void>((r) => proxy.close(() => r()));
+      bridge.close();
+      await new Promise<void>((r) => wss.close(() => r()));
+      await new Promise<void>((r) => server.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+function extractEntrypointNodeScript(): string {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+  const src = readFileSync(join(repoRoot, "scripts", "podman-peer-entrypoint.sh"), "utf8");
+  const match = /exec node -e '([\s\S]*)'\s*$/.exec(src);
+  assert.ok(match, "expected embedded node -e script in scripts/podman-peer-entrypoint.sh");
+  return match[1];
+}
+
+describe("podman-peer-entrypoint bridge lifecycle (#1542)", () => {
+  it("strips inherited PI_PIDIFF env vars when the container bridge fails to bind", async () => {
+    const dir = makeTempDir("podman-entry-bindfail-");
+    const binDir = join(dir, "bin");
+    const envOut = join(dir, "pi-env.json");
+    const occupier = net.createServer();
+    try {
+      mkdirSync(binDir, { recursive: true });
+      await new Promise<void>((r) => occupier.listen(0, "127.0.0.1", r));
+      const occAddr = occupier.address();
+      assert.ok(occAddr && typeof occAddr !== "string");
+
+      const stubPi = join(binDir, "pi");
+      writeFileSync(
+        stubPi,
+        `#!/usr/bin/env node\n` +
+        `const fs = require("node:fs");\n` +
+        `fs.writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({\n` +
+        `  host: process.env.PI_PIDIFF_HOST ?? null,\n` +
+        `  port: process.env.PI_PIDIFF_PORT ?? null,\n` +
+        `  sock: process.env.PI_PIDIFF_BRIDGE_SOCK ?? null,\n` +
+        `}));\n`,
+      );
+      chmodSync(stubPi, 0o755);
+
+      const script = extractEntrypointNodeScript();
+      const res = spawnSync(process.execPath, ["-e", script], {
+        encoding: "utf8",
+        timeout: 10_000,
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH || ""}`,
+          PI_PEER_CNAME: "peer-bindfail",
+          PI_PEER_PROJECT: "demo",
+          PI_PIDIFF_HOST: "127.0.0.1",
+          PI_PIDIFF_PORT: String(occAddr.port),
+          PI_PIDIFF_BRIDGE_SOCK: join(dir, "unused.sock"),
+        },
+      });
+      assert.equal(res.status, 0);
+      assert.deepEqual(JSON.parse(readFileSync(envOut, "utf8")), {
+        host: null,
+        port: null,
+        sock: null,
+      });
+    } finally {
+      await new Promise<void>((r) => occupier.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("spawns pi exactly once when a late bridge error fires after listen succeeds", async () => {
+    const dir = makeTempDir("podman-entry-lateerr-");
+    const binDir = join(dir, "bin");
+    const launchesFile = join(dir, "launches.log");
+    const preloadPath = join(dir, "inject-late-error.cjs");
+    const probeServer = net.createServer();
+    try {
+      mkdirSync(binDir, { recursive: true });
+      // Pick a free port then immediately close it for the entrypoint bridge to bind.
+      await new Promise<void>((r) => probeServer.listen(0, "127.0.0.1", r));
+      const addr = probeServer.address();
+      assert.ok(addr && typeof addr !== "string");
+      const freePort = addr.port;
+      await new Promise<void>((r) => probeServer.close(() => r()));
+
+      const stubPi = join(binDir, "pi");
+      writeFileSync(
+        stubPi,
+        `#!/usr/bin/env node\n` +
+        `const fs = require("node:fs");\n` +
+        `fs.appendFileSync(${JSON.stringify(launchesFile)}, "spawn\\n");\n` +
+        `setTimeout(() => process.exit(0), 120);\n`,
+      );
+      chmodSync(stubPi, 0o755);
+
+      // Monkey-patch net.createServer to emit a synthetic post-listen error event.
+      writeFileSync(
+        preloadPath,
+        `const net = require("node:net");\n` +
+        `const orig = net.createServer;\n` +
+        `net.createServer = function(...a) {\n` +
+        `  const srv = orig.apply(this, a);\n` +
+        `  srv.once("listening", () => setTimeout(() => srv.emit("error", new Error("synthetic EMFILE")), 25));\n` +
+        `  return srv;\n` +
+        `};\n`,
+      );
+
+      const script = extractEntrypointNodeScript();
+      const res = spawnSync(process.execPath, ["-r", preloadPath, "-e", script], {
+        encoding: "utf8",
+        timeout: 10_000,
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH || ""}`,
+          PI_PEER_CNAME: "peer-lateerr",
+          PI_PEER_PROJECT: "demo",
+          PI_PIDIFF_HOST: "127.0.0.1",
+          PI_PIDIFF_PORT: String(freePort),
+          PI_PIDIFF_BRIDGE_SOCK: join(dir, "unused.sock"),
+        },
+      });
+      assert.equal(res.status, 0);
+      const lines = readFileSync(launchesFile, "utf8").trim().split("\n").filter(Boolean);
+      assert.equal(lines.length, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

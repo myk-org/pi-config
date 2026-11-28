@@ -6,6 +6,7 @@
  */
 
 import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -98,24 +99,50 @@ function resolveConfigFilesToStat(cwd: string): string[] {
   return files;
 }
 
+const MAX_CACHED_CONFIG_BYTES = 256 * 1024;
+
 function computeConfigFingerprint(cwd: string): string | null {
   const files = resolveConfigFilesToStat(cwd);
   if (files.length === 0) return null;
   const parts: string[] = [];
   for (const file of files) {
+    let fd: number | null = null;
     try {
       const st = fs.lstatSync(file);
-      if (st.isSymbolicLink()) return null;
-      parts.push(`${file}:${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_CACHED_CONFIG_BYTES) return null;
+      const flags =
+        fs.constants.O_RDONLY |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_NONBLOCK ?? 0);
+      fd = fs.openSync(file, flags);
+      const fstat = fs.fstatSync(fd);
+      if (!fstat.isFile() || fstat.size > MAX_CACHED_CONFIG_BYTES) return null;
+      const content = fs.readFileSync(fd);
+      const digest = createHash("sha256").update(content).digest("hex");
+      parts.push(`${file}:${digest}`);
     } catch (err: any) {
       if (err?.code === "ENOENT") {
         parts.push(`${file}:absent`);
       } else {
         return null;
       }
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
     }
   }
   return parts.join("|");
+}
+
+function isNoMatchingConfigKeysError(err: any): boolean {
+  const exitCode = typeof err?.status === "number" ? err.status : err?.code;
+  return (
+    exitCode === 1 &&
+    !err?.killed &&
+    !err?.signal &&
+    err?.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+  );
 }
 
 function parseDriverDisableOutput(raw: string): { flags: string[]; hasIncludes: boolean } {
@@ -209,8 +236,12 @@ export function collectRepoDriverDisableFlags(gitBin: string, cwd: string): stri
       stdio: ["ignore", "pipe", "ignore"],
       maxBuffer: 1024 * 1024,
     });
-  } catch {
-    // Exit 1 means no matching keys (common case); non-git dirs also safely return [].
+  } catch (err: any) {
+    if (!isNoMatchingConfigKeysError(err)) {
+      driverFlagsCache.delete(cacheKey);
+      log.warn("driver_enum_failed_closed", { cwd, code: err?.code ?? err?.status ?? null, message: err?.message });
+      throw err;
+    }
   }
 
   const { flags, hasIncludes } = parseDriverDisableOutput(raw);
@@ -239,8 +270,12 @@ export async function collectRepoDriverDisableFlagsAsync(gitBin: string, cwd: st
       maxBuffer: 1024 * 1024,
     });
     raw = stdout;
-  } catch {
-    // Exit 1 means no matching keys (common case); non-git dirs also safely return [].
+  } catch (err: any) {
+    if (!isNoMatchingConfigKeysError(err)) {
+      driverFlagsCache.delete(cacheKey);
+      log.warn("driver_enum_async_failed_closed", { cwd, code: err?.code ?? err?.status ?? null, message: err?.message });
+      throw err;
+    }
   }
 
   const { flags, hasIncludes } = parseDriverDisableOutput(raw);
@@ -261,30 +296,40 @@ export async function buildSafeGitArgsAsync(gitBin: string, cwd: string, args: r
 
 const MAX_WORKSPACE_READ_BYTES = 10 * 1024 * 1024;
 
+export type WorkspaceFileUnavailableReason = "oversized" | "symlink" | "unavailable";
+
+export type SafeWorkspaceReadResult =
+  | { ok: true; content: string }
+  | { ok: false; reason: WorkspaceFileUnavailableReason };
+
 /**
  * Safely read a regular, non-symlink file strictly contained inside `workspaceRoot`.
  * Rejects symlinks and non-regular files (such as FIFOs) before opening, opens with
  * `O_NOFOLLOW | O_NONBLOCK` so a TOCTOU swap to a symlink or FIFO cannot leak host files
  * or block the event loop, verifies `(dev, ino)` against the realpath-verified target
  * inside `workspaceRoot`, and bounds file size to prevent memory DoS.
- * Returns `null` when the target is absent, a symlink, outside the workspace, or non-regular.
  */
-export function readWorkspaceFileSafely(workspaceRoot: string, relFile: string): string | null {
-  if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) return null;
+export function readWorkspaceFileSafelyDetailed(
+  workspaceRoot: string,
+  relFile: string,
+): SafeWorkspaceReadResult {
+  if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) {
+    return { ok: false, reason: "unavailable" };
+  }
   if (typeof relFile !== "string" || !relFile || relFile.includes("\0") || path.isAbsolute(relFile)) {
-    return null;
+    return { ok: false, reason: "unavailable" };
   }
 
   let realRoot: string;
   try {
     realRoot = fs.realpathSync(path.resolve(workspaceRoot));
   } catch {
-    return null;
+    return { ok: false, reason: "unavailable" };
   }
 
   const segments = relFile.split(/[\\/]+/).filter(Boolean);
   if (segments.length === 0 || segments.some((s) => s === "." || s === "..")) {
-    return null;
+    return { ok: false, reason: "unavailable" };
   }
 
   // Walk every intermediate path component rejecting symlinks before touching the leaf.
@@ -293,12 +338,15 @@ export function readWorkspaceFileSafely(workspaceRoot: string, relFile: string):
     current = path.join(current, segments[i]);
     try {
       const st = fs.lstatSync(current);
-      if (st.isSymbolicLink() || !st.isDirectory()) {
+      if (st.isSymbolicLink()) {
         log.warn("workspace_file_symlink_parent_rejected", { workspaceRoot, relFile });
-        return null;
+        return { ok: false, reason: "symlink" };
+      }
+      if (!st.isDirectory()) {
+        return { ok: false, reason: "unavailable" };
       }
     } catch {
-      return null;
+      return { ok: false, reason: "unavailable" };
     }
   }
 
@@ -306,18 +354,20 @@ export function readWorkspaceFileSafely(workspaceRoot: string, relFile: string):
   // Pre-open lstat rejects symlinks, FIFOs, devices, dirs, and oversized files before openSync.
   try {
     const preStat = fs.lstatSync(targetPath);
-    if (preStat.isSymbolicLink() || !preStat.isFile() || preStat.size > MAX_WORKSPACE_READ_BYTES) {
-      log.warn("workspace_file_prestat_rejected", {
-        workspaceRoot,
-        relFile,
-        isSymlink: preStat.isSymbolicLink(),
-        isFile: preStat.isFile(),
-        size: preStat.size,
-      });
-      return null;
+    if (preStat.isSymbolicLink()) {
+      log.warn("workspace_file_prestat_rejected", { workspaceRoot, relFile, isSymlink: true });
+      return { ok: false, reason: "symlink" };
+    }
+    if (!preStat.isFile()) {
+      log.warn("workspace_file_prestat_rejected", { workspaceRoot, relFile, isFile: false });
+      return { ok: false, reason: "unavailable" };
+    }
+    if (preStat.size > MAX_WORKSPACE_READ_BYTES) {
+      log.warn("workspace_file_prestat_rejected", { workspaceRoot, relFile, size: preStat.size });
+      return { ok: false, reason: "oversized" };
     }
   } catch {
-    return null;
+    return { ok: false, reason: "unavailable" };
   }
 
   let fd: number | null = null;
@@ -328,31 +378,42 @@ export function readWorkspaceFileSafely(workspaceRoot: string, relFile: string):
       (fs.constants.O_NONBLOCK ?? 0);
     fd = fs.openSync(targetPath, flags);
     const fstat = fs.fstatSync(fd);
-    if (!fstat.isFile() || fstat.size > MAX_WORKSPACE_READ_BYTES) {
+    if (!fstat.isFile()) {
       log.warn("workspace_file_non_regular_rejected", { workspaceRoot, relFile, size: fstat.size });
-      return null;
+      return { ok: false, reason: "unavailable" };
+    }
+    if (fstat.size > MAX_WORKSPACE_READ_BYTES) {
+      log.warn("workspace_file_non_regular_rejected", { workspaceRoot, relFile, size: fstat.size });
+      return { ok: false, reason: "oversized" };
     }
     const realTarget = fs.realpathSync(targetPath);
     if (!realTarget.startsWith(`${realRoot}${path.sep}`)) {
       log.warn("workspace_file_escape_rejected", { workspaceRoot, relFile });
-      return null;
+      return { ok: false, reason: "symlink" };
     }
     const postStat = fs.lstatSync(realTarget);
     if (postStat.isSymbolicLink() || postStat.dev !== fstat.dev || postStat.ino !== fstat.ino) {
       log.warn("workspace_file_toctou_rejected", { workspaceRoot, relFile });
-      return null;
+      return { ok: false, reason: "symlink" };
     }
-    return fs.readFileSync(fd, "utf-8");
+    return { ok: true, content: fs.readFileSync(fd, "utf-8") };
   } catch (err: any) {
     if (err?.code === "ELOOP") {
       log.warn("workspace_file_symlink_rejected", { workspaceRoot, relFile });
+      return { ok: false, reason: "symlink" };
     }
-    return null;
+    return { ok: false, reason: "unavailable" };
   } finally {
     if (fd !== null) {
       try { fs.closeSync(fd); } catch {}
     }
   }
+}
+
+/** Convenience wrapper returning UTF-8 contents or `null` when unavailable/rejected. */
+export function readWorkspaceFileSafely(workspaceRoot: string, relFile: string): string | null {
+  const res = readWorkspaceFileSafelyDetailed(workspaceRoot, relFile);
+  return res.ok ? res.content : null;
 }
 
 /** Strict container-name validation matching `scripts/podman-peer-image.mjs`. */
@@ -366,6 +427,8 @@ export interface FileContentsData {
   oldContents: string;
   newContents: string;
   status: "added" | "modified" | "deleted" | "renamed";
+  contentUnavailable?: boolean;
+  unavailableReason?: WorkspaceFileUnavailableReason;
 }
 
 export interface ParsedDiffEntry {
