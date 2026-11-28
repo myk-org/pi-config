@@ -449,6 +449,7 @@ export interface ParsedDiffEntry {
 
 export interface WorktreeInfo {
   path: string;
+  canonicalPath?: string;
   branch: string;
   head: string;
   isMain: boolean;
@@ -970,6 +971,30 @@ export function setBoundedMapEntry<K, V>(
     }
   }
   map.set(key, value);
+}
+
+/**
+ * Return watcher map keys belonging strictly to `owner` (prefixed `${owner}:`) whose path
+ * suffix matches `targetPath` either directly or via `normalizeFn`, leaving all other
+ * session-owned keys (including `pid:cwd` keys containing colons) untouched.
+ */
+export function collectOwnerWatcherKeysForPath(
+  keys: Iterable<string>,
+  owner: string,
+  targetPath: string,
+  normalizeFn: (p: string) => string = (p) => path.resolve(p),
+): string[] {
+  const prefix = `${owner}:`;
+  const targetNorm = normalizeFn(targetPath);
+  const matched: string[] = [];
+  for (const key of keys) {
+    if (!key.startsWith(prefix)) continue;
+    const watchedPath = key.slice(prefix.length);
+    if (watchedPath === targetPath || normalizeFn(watchedPath) === targetNorm) {
+      matched.push(key);
+    }
+  }
+  return matched;
 }
 
 /**

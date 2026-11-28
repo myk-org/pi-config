@@ -139,28 +139,34 @@ function normalizePath(p: string): string {
   return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
 }
 
-const PODMAN_SANDBOX_CONTAINER_PATH_RE = /(?:^|\/)(pi-peer-[a-z0-9][a-z0-9._-]{0,55})\/workspace$/;
-
-export function extractPodmanContainerFromPath(p: string | null | undefined): string | null {
-  const norm = p ? normalizePath(p) : "";
-  if (!norm) return null;
-  const match = PODMAN_SANDBOX_CONTAINER_PATH_RE.exec(norm);
-  return match ? match[1] : null;
+/**
+ * Compare a candidate path against a trusted server-supplied target path and its optional
+ * host-verified `canonicalPath` alias (for Stow/symlinked `~/.pi` sandboxes). Never infers
+ * alias equivalence from container names alone, so distinct sandbox bases cannot collide.
+ */
+function matchesPathWithAlias(
+  candidate: string | null | undefined,
+  targetPath: string | null | undefined,
+  targetCanonicalPath?: string | null,
+): boolean {
+  const nc = candidate ? normalizePath(candidate) : "";
+  if (!nc) return false;
+  const nt = targetPath ? normalizePath(targetPath) : "";
+  if (nt && nc === nt) return true;
+  const nCanon = targetCanonicalPath ? normalizePath(targetCanonicalPath) : "";
+  return Boolean(nCanon && nc === nCanon);
 }
 
-/**
- * Compare two workspace paths, matching either exact normalized paths or two rootless Podman
- * sandbox paths referencing the same container (`.../<containerName>/workspace`) so logical
- * Stow/symlinked `~/.pi` paths and canonical realpaths match consistently.
- */
-function matchesWorkspacePath(a: string | null | undefined, b: string | null | undefined): boolean {
-  const na = a ? normalizePath(a) : "";
-  const nb = b ? normalizePath(b) : "";
-  if (!na || !nb) return false;
-  if (na === nb) return true;
-  const ca = extractPodmanContainerFromPath(na);
-  const cb = extractPodmanContainerFromPath(nb);
-  return Boolean(ca && cb && ca === cb);
+function matchesTwoEntriesWithAliases(
+  pathA: string | null | undefined,
+  canonA: string | null | undefined,
+  pathB: string | null | undefined,
+  canonB: string | null | undefined,
+): boolean {
+  return (
+    matchesPathWithAlias(pathA, pathB, canonB) ||
+    Boolean(canonA && matchesPathWithAlias(canonA, pathB, canonB))
+  );
 }
 
 /** Parse optional `?session=...&worktree=...&branch=...` deep-link query params. */
@@ -194,8 +200,8 @@ export function resolveDeepLinkTarget(
   const branch = deepLink.branch || "";
 
   const sessionHasWorktree = (s: PiSession, wt: string): boolean =>
-    matchesWorkspacePath(s.cwd, wt) ||
-    Boolean(s.worktrees?.some((w) => matchesWorkspacePath(w.path, wt)));
+    matchesPathWithAlias(wt, s.cwd, s.canonicalPath) ||
+    Boolean(s.worktrees?.some((w) => matchesPathWithAlias(wt, w.path, w.canonicalPath)));
 
   let session: PiSession | undefined;
   if (deepLink.session) {
@@ -204,11 +210,11 @@ export function resolveDeepLinkTarget(
     );
   }
   if (!session && normWorktree) {
-    session = sessions.find((s) => matchesWorkspacePath(s.cwd, normWorktree));
+    session = sessions.find((s) => matchesPathWithAlias(normWorktree, s.cwd, s.canonicalPath));
   }
   if (!session && normWorktree) {
     session = sessions.find((s) =>
-      s.worktrees?.some((w) => matchesWorkspacePath(w.path, normWorktree)),
+      s.worktrees?.some((w) => matchesPathWithAlias(normWorktree, w.path, w.canonicalPath)),
     );
   }
   if (!session && !normWorktree && branch) {
@@ -222,13 +228,13 @@ export function resolveDeepLinkTarget(
   let worktree: Worktree | null = null;
   if (session.worktrees?.length) {
     if (normWorktree) {
-      worktree = session.worktrees.find((w) => matchesWorkspacePath(w.path, normWorktree)) ?? null;
+      worktree = session.worktrees.find((w) => matchesPathWithAlias(normWorktree, w.path, w.canonicalPath)) ?? null;
     }
     if (!worktree && !normWorktree && branch) {
       worktree = session.worktrees.find((w) => w.branch === branch) ?? null;
     }
   }
-  if (normWorktree && !worktree && !matchesWorkspacePath(session.cwd, normWorktree)) {
+  if (normWorktree && !worktree && !matchesPathWithAlias(normWorktree, session.cwd, session.canonicalPath)) {
     return null;
   }
   return { session, worktree };
@@ -515,6 +521,10 @@ export function createDiffSessionController(
     }
   }
 
+  function getActiveCanonicalPath(): string | undefined {
+    return state.activeWorktree?.canonicalPath || state.activeSession?.canonicalPath;
+  }
+
   function applyDeepLinkResolution(
     resolved: DeepLinkResolution,
     sessions?: PiSession[],
@@ -528,7 +538,10 @@ export function createDiffSessionController(
     });
     bindSession(resolved.session, { resetWorktree: true, sessions });
     const wt = resolved.worktree;
-    if (wt && (!wt.isMain || !matchesWorkspacePath(wt.path, resolved.session.cwd))) {
+    if (
+      wt &&
+      (!wt.isMain || !matchesTwoEntriesWithAliases(wt.path, wt.canonicalPath, resolved.session.cwd, resolved.session.canonicalPath))
+    ) {
       selectWorktree(wt);
     }
   }
@@ -543,7 +556,12 @@ export function createDiffSessionController(
           return;
         }
         const activePath = getActivePath();
-        if (typeof ev.cwd === "string" && ev.cwd && activePath && !matchesWorkspacePath(ev.cwd, activePath)) {
+        if (
+          typeof ev.cwd === "string" &&
+          ev.cwd &&
+          activePath &&
+          !matchesPathWithAlias(ev.cwd, activePath, getActiveCanonicalPath())
+        ) {
           log.debug("ignoring diff_update for inactive path", { incoming: ev.cwd, active: activePath });
           return;
         }
@@ -577,7 +595,8 @@ export function createDiffSessionController(
           const nextStaleWorktrees = new Set(state.staleWorktrees);
           for (const p of ev.changedWorktrees) nextStaleWorktrees.add(p);
           const activePath = getActivePath();
-          const nextStale = activePath && ev.changedWorktrees.some((p: string) => matchesWorkspacePath(p, activePath))
+          const activeCanon = getActiveCanonicalPath();
+          const nextStale = activePath && ev.changedWorktrees.some((p: string) => matchesPathWithAlias(p, activePath, activeCanon))
             ? true
             : state.stale;
           commitState({ staleWorktrees: nextStaleWorktrees, stale: nextStale });
@@ -695,7 +714,13 @@ export function createDiffSessionController(
           writeStoredSession(storage, nextActive);
           if (state.activeWorktree && Array.isArray(ev.session.worktrees)) {
             const matchedWorktree = nextActive.worktrees.find(
-              (w: Worktree) => matchesWorkspacePath(w.path, state.activeWorktree!.path),
+              (w: Worktree) =>
+                matchesTwoEntriesWithAliases(
+                  w.path,
+                  w.canonicalPath,
+                  state.activeWorktree!.path,
+                  state.activeWorktree!.canonicalPath,
+                ),
             );
             if (!matchedWorktree) {
               log.info("active worktree removed from session, resetting to session root", {

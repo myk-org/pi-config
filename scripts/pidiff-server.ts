@@ -19,6 +19,7 @@ import {
   buildSafeGitArgs,
   buildSafeGitArgsAsync,
   buildSafeGitEnv,
+  collectOwnerWatcherKeysForPath,
   createRepoCheckoutMatcher,
   inspectVerifiedPodmanSandbox,
   parseDiffEntries,
@@ -340,6 +341,7 @@ function sendBranchDiffAndCommits(ws: any, cwd: string, displayCwd?: string): vo
 interface SessionInfo {
   sessionId: string;
   cwd: string;
+  canonicalPath?: string;
   branch: string;
   repo: string; // basename of repo (host repo name for Podman sandboxes)
   worktrees: WorktreeInfo[];
@@ -389,9 +391,12 @@ function tagOwnWorktrees(
   if (!sandbox) return rawWorktrees;
   const peerName = sandbox.cname || sandbox.containerName;
   const canonicalCwd = normalizeFsPath(cwd);
+  const canonicalAlias =
+    sandbox.workspaceDir !== sandbox.displayWorkspacePath ? { canonicalPath: sandbox.workspaceDir } : {};
   if (rawWorktrees.length === 0) {
     return [{
       path: sandbox.displayWorkspacePath,
+      ...canonicalAlias,
       branch: branch || getBranch(sandbox.workspaceDir) || "(unknown)",
       head: "",
       isMain: true,
@@ -405,6 +410,7 @@ function tagOwnWorktrees(
     return {
       ...wt,
       path: isSelf ? sandbox.displayWorkspacePath : wt.path,
+      ...(isSelf ? canonicalAlias : {}),
       isMain: isSelf,
       sandbox: "podman" as const,
       containerName: sandbox.containerName,
@@ -434,6 +440,7 @@ function nextBrowserWatchGen(ws: object): number {
 function buildOnDiskSandboxWorktree(sandbox: VerifiedPodmanSandbox): WorktreeInfo {
   return {
     path: sandbox.displayWorkspacePath,
+    ...(sandbox.workspaceDir !== sandbox.displayWorkspacePath ? { canonicalPath: sandbox.workspaceDir } : {}),
     branch: getBranch(sandbox.workspaceDir) || "(unknown)",
     head: getHead(sandbox.workspaceDir),
     isMain: false,
@@ -459,21 +466,21 @@ async function verifyOnDiskPodmanSandboxForClient(
 }
 
 function stopOnDiskSandboxWatchers(workspacePath: string): void {
-  const norm = normalizeFsPath(workspacePath);
-  // Keep watchers owned by an actively connected PiClient intact.
-  for (const client of piClients.values() as Iterable<PiClient>) {
-    if (normalizeFsPath(client.session.cwd) === norm) return;
-    if (client.ownWorktrees.some((wt) => normalizeFsPath(wt.path) === norm)) return;
-  }
-  for (const [wKey, state] of [...activeWatchers.entries()]) {
-    const colonIdx = wKey.indexOf(":");
-    const watchedPath = colonIdx >= 0 ? wKey.slice(colonIdx + 1) : wKey;
-    if (watchedPath === workspacePath || normalizeFsPath(watchedPath) === norm) {
-      if (state.debounceTimer) clearTimeout(state.debounceTimer);
-      state.watcher.close();
-      if (state.gitignoreWatcher) state.gitignoreWatcher.close();
-      activeWatchers.delete(wKey);
-    }
+  // Always close only the dedicated on-disk watcher entry (`__on_disk_sandbox__:<path>`),
+  // leaving any session-owned watchers untouched (even if a live peer also watches this path).
+  const keysToClose = collectOwnerWatcherKeysForPath(
+    activeWatchers.keys(),
+    ON_DISK_SANDBOX_WATCH_OWNER,
+    workspacePath,
+    normalizeFsPath,
+  );
+  for (const wKey of keysToClose) {
+    const state = activeWatchers.get(wKey);
+    if (!state) continue;
+    if (state.debounceTimer) clearTimeout(state.debounceTimer);
+    state.watcher.close();
+    if (state.gitignoreWatcher) state.gitignoreWatcher.close();
+    activeWatchers.delete(wKey);
   }
 }
 
@@ -619,6 +626,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
         const session: SessionInfo = {
           sessionId,
           cwd,
+          ...(sandbox && sandbox.workspaceDir !== cwd ? { canonicalPath: sandbox.workspaceDir } : {}),
           branch: parsed.branch || ownWorktrees[0]?.branch || "",
           repo,
           worktrees: ownWorktrees,
@@ -688,9 +696,9 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       const branchChanged = parsed.branch !== undefined && parsed.branch !== piClient.session.branch;
       if (parsed.branch !== undefined) {
         piClient.session.branch = parsed.branch;
-        const resolvedCwd = path.resolve(piClient.session.cwd);
+        const canonicalCwd = normalizeFsPath(piClient.session.cwd);
         piClient.ownWorktrees = piClient.ownWorktrees.map((wt) =>
-          path.resolve(wt.path) === resolvedCwd ? { ...wt, branch: parsed.branch } : wt,
+          normalizeFsPath(wt.path) === canonicalCwd ? { ...wt, branch: parsed.branch } : wt,
         );
         piClient.session.worktrees = buildMergedWorktrees(piClient);
       }

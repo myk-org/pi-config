@@ -1765,7 +1765,7 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     ctrl.dispose();
   });
 
-  it("matches symlinked deep-link worktree against canonical Podman sandbox path by containerName", () => {
+  it("matches symlinked deep-link worktree against canonical Podman sandbox path via server canonicalPath alias", () => {
     const logicalPath = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
     const canonicalPath = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
     const sMain = makeSession({
@@ -1775,7 +1775,8 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
       worktrees: [
         { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
         {
-          path: canonicalPath,
+          path: logicalPath,
+          canonicalPath,
           branch: "feat/stow",
           head: "bbb2222",
           isMain: false,
@@ -1787,17 +1788,50 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     });
     const ctrl = createDiffSessionController({
       send: () => true,
-      locationSearch: `?worktree=${encodeURIComponent(logicalPath)}&branch=feat%2Fstow`,
+      locationSearch: `?worktree=${encodeURIComponent(canonicalPath)}&branch=feat%2Fstow`,
     });
 
     ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
 
-    assert.equal(ctrl.getState().activeWorktree?.containerName, "pi-peer-proj-stow-0001");
+    assert.equal(ctrl.getState().activeWorktree?.path, logicalPath);
     assert.equal(ctrl.getState().activeWorktree?.peerName, "peer-stow");
     ctrl.dispose();
   });
 
-  it("accepts canonical diff_update cwd when active Podman sandbox uses symlinked path", () => {
+  it("rejects deep-link sharing containerName under a different sandbox base", () => {
+    const logicalPath = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
+    const canonicalPath = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
+    const otherBasePath = "/tmp/other-sandboxes/pi-peer-proj-stow-0001/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        {
+          path: logicalPath,
+          canonicalPath,
+          branch: "feat/stow",
+          head: "bbb2222",
+          isMain: false,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-stow-0001",
+          peerName: "peer-stow",
+        },
+      ],
+    });
+    const ctrl = createDiffSessionController({
+      send: () => true,
+      locationSearch: `?worktree=${encodeURIComponent(otherBasePath)}`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+
+    assert.equal(ctrl.getState().activeWorktree, null);
+    ctrl.dispose();
+  });
+
+  it("accepts canonical diff_update cwd when active Podman sandbox carries canonicalPath alias", () => {
     const logicalPath = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0002/workspace";
     const canonicalPath = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0002/workspace";
     const sMain = makeSession({
@@ -1808,6 +1842,7 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
         { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
         {
           path: logicalPath,
+          canonicalPath,
           branch: "feat/stow",
           head: "bbb2222",
           isMain: false,

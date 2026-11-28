@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import {
   buildSafeGitArgsAsync,
+  collectOwnerWatcherKeysForPath,
   collectRepoDriverDisableFlags,
   collectRepoDriverDisableFlagsAsync,
   createRepoCheckoutMatcher,
@@ -1332,5 +1333,83 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       if (proc && !proc.killed) { try { proc.kill("SIGTERM"); } catch {} }
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("updates worktree tab branch on update_info under a symlinked .pi sandbox base", async () => {
+    const dir = makeTempDir("pidiff-stow-branch-");
+    const repoDir = join(dir, "repo");
+    const dotfilesPi = join(dir, "dotfiles", ".pi");
+    const realSandboxBase = join(dotfilesPi, "sandboxes");
+    const homeDir = join(dir, "home");
+    const symlinkDotPi = join(homeDir, ".pi");
+    const logicalSandboxBase = join(symlinkDotPi, "sandboxes");
+    let proc: ChildProcess | null = null;
+    const sockets: WebSocket[] = [];
+    try {
+      initGitRepo(repoDir, "main");
+      mkdirSync(realSandboxBase, { recursive: true });
+      mkdirSync(homeDir, { recursive: true });
+      symlinkSync(dotfilesPi, symlinkDotPi);
+
+      const containerName = "pi-peer-repo-stow-0002";
+      const sb = createSandboxClone(realSandboxBase, containerName, repoDir, { cname: "peer-stow-br" });
+      const logicalWorkspace = join(logicalSandboxBase, containerName, "workspace");
+
+      const port = await findFreePort("pidiff-stow-br-test");
+      const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
+      proc = spawn(tsxBin, [join(REPO_ROOT, "scripts", "pidiff-server.ts")], {
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+          PI_PIDIFF_PORT: String(port),
+          PI_PIDIFF_CWD: repoDir,
+          PI_COMS_SANDBOX_DIR: logicalSandboxBase,
+        },
+        stdio: "ignore",
+      });
+      await waitForHealth(port);
+
+      const browser = await connectWs(`ws://127.0.0.1:${port}/ws/browser`);
+      sockets.push(browser.ws);
+      await browser.waitFor((m) => m.type === "sessions-list");
+
+      const peerPi = await connectWs(`ws://127.0.0.1:${port}/ws/pi`);
+      sockets.push(peerPi.ws);
+      const peerSid = `77:${sb.workspaceDir}`;
+      peerPi.ws.send(JSON.stringify({ type: "register", pid: 77, sessionId: peerSid, cwd: sb.workspaceDir, branch: "main" }));
+      await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === peerSid);
+
+      const beforeUpdate = browser.messages.length;
+      peerPi.ws.send(JSON.stringify({ type: "update_info", branch: "feat/renamed-branch" }));
+
+      const updated = await browser.waitFor(
+        (m) =>
+          browser.messages.indexOf(m) >= beforeUpdate &&
+          m.type === "session_updated" &&
+          m.session?.sessionId === peerSid &&
+          m.session.branch === "feat/renamed-branch",
+      );
+      const tab = updated.session.worktrees.find((w: any) => w.peerName === "peer-stow-br");
+      assert.ok(tab);
+      assert.equal(tab.path, logicalWorkspace);
+      assert.equal(tab.branch, "feat/renamed-branch");
+    } finally {
+      for (const s of sockets) { try { s.terminate(); } catch {} }
+      if (proc && !proc.killed) { try { proc.kill("SIGTERM"); } catch {} }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes only on-disk owner watcher keys when session watchers share the same workspace", () => {
+    const canonical = "/home/user/dotfiles/.pi/sandboxes/pi-peer-demo-0001/workspace";
+    const logical = "/home/user/.pi/sandboxes/pi-peer-demo-0001/workspace";
+    const keys = [
+      `7:${canonical}:${canonical}`,
+      `__on_disk_sandbox__:${canonical}`,
+      `__on_disk_sandbox__:/other/sandbox/workspace`,
+    ];
+    const normalize = (p: string) => (p === logical ? canonical : p);
+    const matched = collectOwnerWatcherKeysForPath(keys, "__on_disk_sandbox__", logical, normalize);
+    assert.deepEqual(matched, [`__on_disk_sandbox__:${canonical}`]);
   });
 });

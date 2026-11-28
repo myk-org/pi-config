@@ -27,6 +27,7 @@ export interface DiffData {
 
 export interface Worktree {
   path: string;
+  canonicalPath?: string;
   branch: string;
   head: string;
   isMain: boolean;
@@ -38,6 +39,7 @@ export interface Worktree {
 export interface PiSession {
   sessionId: string;
   cwd: string;
+  canonicalPath?: string;
   branch: string;
   repo: string;
   worktrees: Worktree[];
