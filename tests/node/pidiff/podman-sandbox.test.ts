@@ -1154,6 +1154,91 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
     }
   });
 
+  it("discards stale async on-disk sandbox verification when a newer watch-worktree supersedes it", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      const offlineSb = createSandboxClone(fx.sandboxBase, "pi-peer-my-repo-offline-beef0004", fx.wtDir, {
+        cname: "peer-offline-race",
+      });
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+
+      const beforeCount = fx.browser.messages.length;
+      // Send unlisted sandbox watch (async) immediately followed by known worktree watch (sync).
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: offlineSb.workspaceDir }));
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: fx.wtDir }));
+
+      const wtDiff = await fx.browser.waitFor(
+        (m) => fx.browser.messages.indexOf(m) >= beforeCount && m.type === "diff_update" && m.cwd === realpathSync(fx.wtDir),
+      );
+      const wtDiffIdx = fx.browser.messages.indexOf(wtDiff);
+      await new Promise((r) => setTimeout(r, 300));
+
+      const afterWt = fx.browser.messages.slice(wtDiffIdx + 1);
+      assert.equal(
+        afterWt.some((m) => m.type === "diff_update" && m.cwd === realpathSync(offlineSb.workspaceDir)),
+        false,
+      );
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("keeps reporting edits on a retained on-disk sandbox after the initial session disconnects", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      const offlineSb = createSandboxClone(fx.sandboxBase, "pi-peer-my-repo-offline-beef0005", fx.wtDir, {
+        cname: "peer-offline-retained",
+      });
+      const wtSessionId = `2099:${fx.wtDir}`;
+      const wtPi = await connectWs(`ws://127.0.0.1:${fx.port}/ws/pi`);
+      fx.trackSocket(wtPi.ws);
+      wtPi.ws.send(JSON.stringify({
+        type: "register",
+        pid: 2099,
+        sessionId: wtSessionId,
+        cwd: fx.wtDir,
+        branch: "feat/issue-1542",
+      }));
+      await fx.browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === wtSessionId);
+
+      // Probe the on-disk sandbox through hostSession first, then switch browser to wtSession.
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: offlineSb.workspaceDir }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === realpathSync(offlineSb.workspaceDir));
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: wtSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.wtDir);
+      const beforeSecondWatch = fx.browser.messages.length;
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: offlineSb.workspaceDir }));
+      await fx.browser.waitFor(
+        (m) => fx.browser.messages.indexOf(m) >= beforeSecondWatch && m.type === "diff_update" && m.cwd === realpathSync(offlineSb.workspaceDir),
+      );
+
+      // Disconnect the initial session while wtSession survives.
+      fx.hostPi.ws.close();
+      await fx.browser.waitFor((m) => m.type === "session_removed" && m.sessionId === fx.hostSessionId);
+      // Give chokidar a brief beat to settle before mutating a tracked file in the retained sandbox.
+      await new Promise((r) => setTimeout(r, 250));
+      const beforeEdit = fx.browser.messages.length;
+      writeFileSync(join(offlineSb.workspaceDir, "README.md"), "base content\nretained edit\n");
+
+      const statusMsg = await fx.browser.waitFor(
+        (m) =>
+          fx.browser.messages.indexOf(m) >= beforeEdit &&
+          m.type === "status_changed" &&
+          Array.isArray(m.changedWorktrees) &&
+          m.changedWorktrees.includes(realpathSync(offlineSb.workspaceDir)),
+        5000,
+      );
+      assert.ok(statusMsg);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it("rejects watch-worktree for an unrelated-repo on-disk Podman sandbox", async () => {
     const fx = await createPidiffLiveFixture();
     try {
