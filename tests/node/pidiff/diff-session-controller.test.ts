@@ -1242,4 +1242,18 @@ describe("commits-list defaults & swapCommits (#1544)", () => {
     assert.equal(ctrl.getState().commitTo, "");
     ctrl.dispose();
   });
+
+  it("ignores delayed commits-list whose cwd does not match the active worktree", () => {
+    const s1 = makeSession();
+    const ctrl = createDiffSessionController({ send: () => true });
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.switchWorktree(WORKTREE_A);
+
+    ctrl.handleMessage({ type: "commits-list", commits: COMMITS_3, cwd: s1.cwd });
+
+    assert.equal(ctrl.getState().commits, null);
+    assert.equal(ctrl.getState().commitFrom, "");
+    assert.equal(ctrl.getState().commitTo, "");
+    ctrl.dispose();
+  });
 });

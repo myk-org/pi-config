@@ -523,6 +523,11 @@ export function createDiffSessionController(
 
       case "commits-list": {
         if (Array.isArray(ev.commits)) {
+          const activePath = getActivePath();
+          if (typeof ev.cwd === "string" && ev.cwd && activePath && normalizePath(ev.cwd) !== normalizePath(activePath)) {
+            log.debug("ignoring commits-list for inactive path", { incoming: ev.cwd, active: activePath });
+            return;
+          }
           const nextRange = resolveDefaultCommitRange(ev.commits, state.commitFrom, state.commitTo);
           log.debug("commits-list received", {
             count: ev.commits.length,

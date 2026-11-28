@@ -2,16 +2,24 @@
  * Render App and RefreshButton to verify presentation over DiffSessionController.
  * Run with: npx tsx --test tests/node/pidiff/app-render.test.ts
  */
-import { register } from "node:module";
+import { createRequire, register } from "node:module";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import React, { createElement } from "react";
+import React, { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { createLogger } from "../../../extensions/pidiff/pidiff-ui/src/lib/create-logger.ts";
+
+interface JsdomInstance {
+  window: Window & typeof globalThis & { close: () => void };
+}
+const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+  JSDOM: new (html: string) => JsdomInstance;
+};
 
 (globalThis as { __PIDIFF_DEBUG?: boolean }).__PIDIFF_DEBUG = true;
 
@@ -224,43 +232,61 @@ describe("CommitsBar (#1544)", () => {
     assert.match(html, /data-pidiff-swap-commits="true"[^>]*disabled/);
   });
 
-  it("invokes onSwap when Swap button is clicked", async () => {
+  async function withRenderedCommitsBar(
+    handlers: { onSwap?: () => void; onCompare?: () => void },
+    fn: (container: HTMLElement) => void,
+  ): Promise<void> {
     const { CommitsBar } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const container = dom.window.document.getElementById("root")!;
+    const root = createRoot(container);
+    try {
+      act(() => {
+        root.render(
+          createElement(CommitsBar, {
+            commits: LONG_COMMITS,
+            commitFrom: LONG_COMMITS[1].hash,
+            commitTo: LONG_COMMITS[0].hash,
+            onChangeFrom: () => {},
+            onChangeTo: () => {},
+            onSwap: handlers.onSwap ?? (() => {}),
+            onCompare: handlers.onCompare ?? (() => {}),
+          }),
+        );
+      });
+      fn(container);
+    } finally {
+      act(() => { root.unmount(); });
+      dom.window.close();
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct;
+    }
+  }
+
+  it("invokes onSwap when Swap button is clicked", async () => {
     let swaps = 0;
-    const vnode = CommitsBar({
-      commits: LONG_COMMITS,
-      commitFrom: LONG_COMMITS[1].hash,
-      commitTo: LONG_COMMITS[0].hash,
-      onChangeFrom: () => {},
-      onChangeTo: () => {},
-      onSwap: () => { swaps += 1; },
-      onCompare: () => {},
-    }) as { props: { children: { props: { children: Array<{ props?: Record<string, unknown> }> } } } };
-    const swapBtn = vnode.props.children.props.children.find(
-      (child) => child?.props?.["data-pidiff-swap-commits"] === "true",
-    );
-    assert.ok(swapBtn);
-    (swapBtn.props!.onClick as () => void)();
-    assert.equal(swaps, 1);
+    await withRenderedCommitsBar({ onSwap: () => { swaps += 1; } }, (container) => {
+      const swapBtn = container.querySelector<HTMLButtonElement>('[data-pidiff-swap-commits="true"]');
+      assert.ok(swapBtn);
+      act(() => { swapBtn.click(); });
+      assert.equal(swaps, 1);
+    });
   });
 
   it("invokes onCompare when Compare button is clicked", async () => {
-    const { CommitsBar } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
     let compares = 0;
-    const vnode = CommitsBar({
-      commits: LONG_COMMITS,
-      commitFrom: LONG_COMMITS[1].hash,
-      commitTo: LONG_COMMITS[0].hash,
-      onChangeFrom: () => {},
-      onChangeTo: () => {},
-      onSwap: () => {},
-      onCompare: () => { compares += 1; },
-    }) as { props: { children: { props: { children: Array<{ props?: Record<string, unknown> }> } } } };
-    const compareBtn = vnode.props.children.props.children.find(
-      (child) => child?.props?.["data-pidiff-compare-commits"] === "true",
-    );
-    assert.ok(compareBtn);
-    (compareBtn.props!.onClick as () => void)();
-    assert.equal(compares, 1);
+    await withRenderedCommitsBar({ onCompare: () => { compares += 1; } }, (container) => {
+      const compareBtn = container.querySelector<HTMLButtonElement>('[data-pidiff-compare-commits="true"]');
+      assert.ok(compareBtn);
+      act(() => { compareBtn.click(); });
+      assert.equal(compares, 1);
+    });
   });
 });

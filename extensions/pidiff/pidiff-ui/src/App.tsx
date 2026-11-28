@@ -241,7 +241,7 @@ export function App() {
 
   return (
     <WorkerPoolContextProvider poolOptions={WORKER_POOL_OPTIONS} highlighterOptions={HIGHLIGHTER_OPTIONS}>
-    <div className="flex h-screen w-full min-w-0 flex-col overflow-hidden bg-background text-foreground">
+    <div className="flex h-screen w-full min-w-0 flex-col overflow-x-hidden overflow-y-auto bg-background text-foreground">
       {/* ── Header ─────────────────────────────────────────────── */}
       <header className="w-full min-w-0 flex-shrink-0 border-b border-border">
         <div className="flex w-full min-w-0 items-center justify-between gap-2 px-4 h-11 bg-card">

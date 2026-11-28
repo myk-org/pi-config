@@ -89,6 +89,31 @@ export function parseCommitRefs(
   return { from, to };
 }
 
+export interface ResolvedRequestDiffsParams {
+  mode: "branch" | "commits";
+  refs?: { from: string; to: string };
+  rejected?: boolean;
+}
+
+/**
+ * Parse and validate browser `request-diffs` parameters before invoking git.
+ * Returns `rejected: true` when `commits` mode supplies an invalid ref pair.
+ */
+export function resolveRequestDiffsParams(parsed: {
+  mode?: unknown;
+  fromRef?: unknown;
+  toRef?: unknown;
+}): ResolvedRequestDiffsParams {
+  const mode: "branch" | "commits" = parsed.mode === "commits" ? "commits" : "branch";
+  if (mode !== "commits") return { mode: "branch" };
+  if (parsed.fromRef === undefined && parsed.toRef === undefined) {
+    return { mode: "commits" };
+  }
+  const refs = parseCommitRefs(parsed.fromRef, parsed.toRef);
+  if (!refs) return { mode: "commits", rejected: true };
+  return { mode: "commits", refs };
+}
+
 /** Read recent git commits using `-z` (NUL record separator) so hashes never carry a leading newline. */
 export function readGitLog(
   gitBin: string,

@@ -5,20 +5,17 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   buildCommitsDiffPayload,
   parseCommitRefs,
   parseGitLog,
   readGitLog,
+  resolveRequestDiffsParams,
   sanitizeCommitRef,
 } from "../../../scripts/pidiff-git-diff.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-
-const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = join(here, "../../..");
 
 const SHA_1 = "1111111111111111111111111111111111111111";
 const SHA_2 = "2222222222222222222222222222222222222222";
@@ -208,11 +205,31 @@ describe("sanitizeCommitRef (#1544)", () => {
   });
 });
 
-describe("pidiff-server request-diffs wiring (#1544)", () => {
-  it("routes request-diffs commit refs through parseCommitRefs in pidiff-server.ts", () => {
-    const src = readFileSync(join(repoRoot, "scripts/pidiff-server.ts"), "utf-8");
-    assert.match(src, /parseCommitRefs\(parsed\.fromRef,\s*parsed\.toRef\)/);
-    assert.match(src, /buildCommitsDiffPayload\(/);
-    assert.match(src, /readGitLog\(/);
+describe("resolveRequestDiffsParams (#1544)", () => {
+  it("returns sanitized refs for a valid commits request", () => {
+    assert.deepEqual(
+      resolveRequestDiffsParams({ mode: "commits", fromRef: ` ${SHA_2} `, toRef: SHA_1 }),
+      { mode: "commits", refs: { from: SHA_2, to: SHA_1 } },
+    );
+  });
+
+  it("marks commits request rejected when a ref contains a newline", () => {
+    assert.deepEqual(
+      resolveRequestDiffsParams({ mode: "commits", fromRef: `\n${SHA_2}`, toRef: SHA_1 }),
+      { mode: "commits", rejected: true },
+    );
+  });
+
+  it("marks commits request rejected when a ref starts with a dash", () => {
+    assert.deepEqual(
+      resolveRequestDiffsParams({ mode: "commits", fromRef: "--stat", toRef: SHA_1 }),
+      { mode: "commits", rejected: true },
+    );
+  });
+
+  it("defaults to branch mode without refs for non-commits requests", () => {
+    assert.deepEqual(resolveRequestDiffsParams({ mode: "branch", fromRef: SHA_2, toRef: SHA_1 }), {
+      mode: "branch",
+    });
   });
 });
