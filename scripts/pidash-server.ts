@@ -172,6 +172,11 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     if (parsed.contextWindow !== undefined) piClient.session.contextWindow = parsed.contextWindow;
     if (parsed.thinkingLevel !== undefined) piClient.session.thinkingLevel = parsed.thinkingLevel;
     updatePidashSession(piClient.session, parsed);
+    if (typeof parsed.afkActive !== "boolean") {
+      piClient.session.afkActive = false;
+      piClient.session.afkReason = undefined;
+      piClient.session.afkActivatedAt = undefined;
+    }
     piClient.session.activity = "idle";
     piClient.session.activitySequence = 0;
     piClient.session.activityBeforePrompt = undefined;

@@ -11,6 +11,7 @@ import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { createBridgedUi } from "../shared/ui-bridge.js";
+import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import {
   clearDangerousSessionApprovals,
   evaluateBashPolicy,
@@ -132,12 +133,26 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       /* enforcement should never break normal flow */
     }
 
+    let promptedInThisCall = false;
     const ui: BashPolicyUi | null = ctx.hasUI
       ? {
-          select: (title, options) => bridgedUi.select(ctx, title, options, { blockedKind: "permission" }),
+          select: (title, options) => {
+            promptedInThisCall = true;
+            return bridgedUi.select(ctx, title, options, { blockedKind: "permission" });
+          },
           notify: (message, level) => ctx.ui.notify(message, level),
         }
       : null;
+
+    const withAfkDeferredNote = <T extends { block: true; reason: string } | undefined>(decision: T): T => {
+      if (!decision?.block || !promptedInThisCall) return decision;
+      const afkState = getAfkState(ctx);
+      if (!afkState.afkActive) return decision;
+      return {
+        ...decision,
+        reason: `${decision.reason}\n\n${buildAfkDeferredApprovalNote(afkState)}`,
+      };
+    };
 
     const eventToolName = isToolCallEventType("bash", event)
       ? "bash"
@@ -206,7 +221,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
         sessionId: sessionIdOf(ctx),
         ui,
       });
-      if (restrictedWrite) return restrictedWrite;
+      if (restrictedWrite) return withAfkDeferredNote(restrictedWrite);
     } else if (
       // Restricted folder & HMAC key checks for read and search tools (read/grep/find/ls).
       isToolCallEventType("read", event) ||
@@ -228,7 +243,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
         sessionId: sessionIdOf(ctx),
         ui,
       });
-      if (restrictedRead) return restrictedRead;
+      if (restrictedRead) return withAfkDeferredNote(restrictedRead);
     } else if (isToolCallEventType("bash", event)) {
       const decision = await evaluateBashPolicy({
         command: event.input.command,
@@ -265,7 +280,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       });
 
       if (decision.action === "block") {
-        return { block: true, reason: decision.reason };
+        return withAfkDeferredNote({ block: true, reason: decision.reason });
       }
       const effectiveCommand = decision.modifiedCommand ?? event.input.command;
       const restrictedBash = await evaluateRestrictedFolderAccess({
@@ -275,7 +290,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
         sessionId: sessionIdOf(ctx),
         ui,
       });
-      if (restrictedBash) return restrictedBash;
+      if (restrictedBash) return withAfkDeferredNote(restrictedBash);
       pendingBashDecision = decision;
       toolPermInput = { ...event.input, command: effectiveCommand };
     }
@@ -291,7 +306,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
         annotations: toolAnnotations,
         ui,
       });
-      if (permDecision) return permDecision;
+      if (permDecision) return withAfkDeferredNote(permDecision);
     }
 
     if (pendingBashDecision && isToolCallEventType("bash", event)) {

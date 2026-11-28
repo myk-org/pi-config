@@ -15,6 +15,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { registerAfkState } from "./afk-state.js";
 import { registerAskUser } from "./ask-user.js";
 import { registerAsyncAgents } from "./async-agents.js";
 import { registerDreaming } from "./dreaming.js";
@@ -164,6 +165,9 @@ export default function (pi: ExtensionAPI) {
     terminalNotify(title, body, { sessionKey: workloadSessionKey });
   };
 
+  // Shared per-session AFK state (`/afk` + Auto-AFK prompt timeout) (#1540).
+  // Registered before `registerAdvisor` so `input` peeks human-relayed markers before advisor consumes them.
+  registerAfkState(pi);
   registerAskUser(pi, sessionTerminalNotify);
   const { spawnAsyncAgent, killAsyncAgent, getAsyncJobs } = registerAsyncAgents(pi, sessionTerminalNotify);
   registerSubagentTool(pi, spawnAsyncAgent, killAsyncAgent);

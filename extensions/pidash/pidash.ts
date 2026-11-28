@@ -30,7 +30,11 @@ import { firstLiveExtensionCtx, isLiveExtensionCtx, resolveSessionStartCtx } fro
 import { markBrowserDispatch } from "../shared/ui-bridge.js";
 import { createLogger } from "../shared/logger.js";
 import { extractToolContentText } from "../shared/pidash-transcript-reducer.js";
-import { markHumanRelayedPrompt, resolveBridgeSessionKey } from "../shared/session-bridge.js";
+import {
+  markHumanRelayedImagePrompt,
+  markHumanRelayedPrompt,
+  resolveBridgeSessionKey,
+} from "../shared/session-bridge.js";
 import { projectTurnEndEvent } from "./event-projection.js";
 import { pidashModelInfo } from "./model-info.js";
 import {
@@ -548,6 +552,9 @@ export function registerPidash(
   let comsIdentityPurpose: string | undefined;
   let comsIdentityProject: string | undefined;
   let trailTokenSavings: number | undefined;
+  let afkActive = false;
+  let afkReason: "auto" | "manual" | undefined;
+  let afkActivatedAt: number | undefined;
   let lastGitStatus: GitStatus | null = null;
   let lastWorktreeSummary: WorktreeSummary | null = null;
   let lastWorktreeDirtyScanAt = 0;
@@ -602,6 +609,20 @@ export function registerPidash(
     client.send({ type: "update_info", trailTokenSavings });
   });
 
+  pi.events.on("pidash:afk-state", (data: any) => {
+    afkActive = data?.afkActive === true;
+    afkReason = afkActive && (data?.afkReason === "auto" || data?.afkReason === "manual") ? data.afkReason : undefined;
+    afkActivatedAt = afkActive && typeof data?.afkActivatedAt === "number" && Number.isFinite(data.afkActivatedAt) ? data.afkActivatedAt : undefined;
+    log.debug("afk_state_received", { afkActive, afkReason: afkReason ?? null });
+    client.send({
+      type: "update_info",
+      afkActive,
+      afkReason: afkReason ?? null,
+      afkActivatedAt: afkActivatedAt ?? null,
+    });
+  });
+  pi.events.emit("pidash:request-afk-state", undefined);
+
   // ── Command handler bridge via pi.events ──────────────────────────
   // TODO: Remove once pidash uses PiClient/RemoteSession (#732) — native
   // command dispatch via RemoteSession.submit() eliminates this.
@@ -637,6 +658,8 @@ export function registerPidash(
         if (isStreaming) client.send({ type: "prompt-queued" });
         if (typeof parsed.text === "string" && parsed.text.trim()) {
           markHumanRelayedPrompt(parsed.text, resolveBridgeSessionKey(client.lastCtx));
+        } else if (Array.isArray(parsed.images) && parsed.images.length > 0) {
+          markHumanRelayedImagePrompt(resolveBridgeSessionKey(client.lastCtx));
         }
         if (parsed.images && parsed.images.length > 0) {
           // Build content array with text + images
@@ -1149,6 +1172,9 @@ export function registerPidash(
         ...(supervisedPeer ? { supervisedPeer: true } : {}),
         ...(parentSessionId ? { parentSessionId } : {}),
         trailTokenSavings,
+        afkActive,
+        ...(afkActive && afkReason ? { afkReason } : {}),
+        ...(afkActive && afkActivatedAt !== undefined ? { afkActivatedAt } : {}),
       });
       log.debug(`sending register: ${reg}`);
       wsClient.send(reg);
@@ -1574,6 +1600,9 @@ export function registerPidash(
     log.debug("session_start", (event as any)?.reason);
     if (["new", "fork"].includes(event?.reason)) trailTokenSavings = 0;
     if (["new", "resume", "fork"].includes(event?.reason)) {
+      afkActive = false;
+      afkReason = undefined;
+      afkActivatedAt = undefined;
       const cleared = clearPendingUiRequests(pendingUiStore);
       if (cleared > 0) log.debug("cleared pending UI requests on session_start", { reason: event?.reason, count: cleared });
     }
@@ -1632,6 +1661,9 @@ export function registerPidash(
         ...modelInfoPayload(switchCtx.model),
         thinkingLevel: (pi as any).getThinkingLevel?.() || "medium",
         trailTokenSavings,
+        afkActive,
+        afkReason: afkReason ?? null,
+        afkActivatedAt: afkActivatedAt ?? null,
       });
       log.debug(`session_switch sent: cwd=${switchCtx.cwd}`);
       if (event?.reason === "new") {

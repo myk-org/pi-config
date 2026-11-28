@@ -24,6 +24,12 @@ export function mergeSessionUpdate(prev: SessionInfo, update: Partial<SessionInf
     if (isSupervised) merged.comsProject = prev.comsProject;
     else delete merged.comsProject;
   }
+  if (merged.afkActive === false || raw.afkReason === null) {
+    delete merged.afkReason;
+  }
+  if (merged.afkActive === false || raw.afkActivatedAt === null) {
+    delete merged.afkActivatedAt;
+  }
   return merged;
 }
 

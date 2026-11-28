@@ -1700,6 +1700,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
             sessions: {
               total: allSessions.length,
               active: activeSessions.length,
+              afk: activeSessions.filter((s) => s.afkActive === true).length,
               sessions: allSessions,
             },
             peers,

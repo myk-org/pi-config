@@ -21,6 +21,7 @@ const log = createLogger("status-bar");
 
 /** Slot sort-keys — alphabetical order determines left-to-right position in the bar. */
 const SLOTS = {
+  afk:       "0-afk",
   time:      "1-time",
   async:     "2-async",
   crons:     "3-crons",

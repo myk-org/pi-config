@@ -641,6 +641,21 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           </a>
         )}
 
+        {/* AFK mode indicator (#1540) — mount only when session AFK mode is active. */}
+        {session.afkActive && (
+          <span
+            data-testid="pidash-afk-badge"
+            className="text-[10px] px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold shrink-0"
+            title={
+              session.afkReason === "auto"
+                ? "AFK mode active (auto-AFK timeout) — prompts are deferred until you reply"
+                : "AFK mode active (/afk) — prompts are deferred until you reply"
+            }
+          >
+            AFK
+          </span>
+        )}
+
         {/* Container — mount only when running inside a container. */}
         {(session.container || session.containerName) && (
           <span

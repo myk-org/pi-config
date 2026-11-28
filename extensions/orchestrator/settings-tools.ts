@@ -21,6 +21,13 @@ import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { isBrowserDispatch } from "../shared/live-ctx.js";
+import { resolveBridgeSessionKey } from "../shared/session-bridge.js";
+import {
+  activateAfk,
+  buildAfkDeferredApprovalNote,
+  getAfkState,
+  startAutoAfkTimer,
+} from "./afk-state.js";
 import {
   SETTINGS_KEYS,
   type SettingMutation,
@@ -578,12 +585,51 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
           );
         }
 
+        const currentAfk = getAfkState(ctx);
+        if (currentAfk.afkActive) {
+          log.info("settings_set_denied_afk_active", { key, scope, action });
+          return errorResult(
+            `Cancelled: settings_set requires local interactive approval for "${key}" in ${scope} scope.\n\n${buildAfkDeferredApprovalNote(currentAfk)}`,
+          );
+        }
+
         // Local-terminal-only select (bypasses unauthenticated PiDash WebSocket bridge).
-        const choice = await (ctx.ui.select as any)(
-          promptTitle,
-          [SETTINGS_APPROVAL_DENY, SETTINGS_APPROVAL_APPROVE],
-          { blockedKind: "permission" },
+        let timedOutMinutes: number | null = null;
+        const ac = new AbortController();
+        const autoAfkTimer = startAutoAfkTimer(
+          cwd,
+          (minutes) => {
+            timedOutMinutes = minutes;
+            ac.abort();
+          },
+          { sessionKey: resolveBridgeSessionKey(ctx) },
         );
+        const unsubInput =
+          autoAfkTimer.active && typeof (ctx.ui as any)?.onTerminalInput === "function"
+            ? (ctx.ui as any).onTerminalInput(() => {
+                autoAfkTimer.reset();
+                return undefined;
+              })
+            : undefined;
+        let choice: string | undefined;
+        try {
+          choice = await (ctx.ui.select as any)(
+            promptTitle,
+            [SETTINGS_APPROVAL_DENY, SETTINGS_APPROVAL_APPROVE],
+            autoAfkTimer.active ? { blockedKind: "permission", signal: ac.signal } : { blockedKind: "permission" },
+          );
+        } finally {
+          autoAfkTimer.dispose();
+          unsubInput?.();
+        }
+
+        if (timedOutMinutes !== null) {
+          const nextAfk = activateAfk(pi, ctx, "auto", timedOutMinutes);
+          log.info("settings_set_auto_afk_timeout", { key, scope, action, minutes: timedOutMinutes });
+          return errorResult(
+            `Cancelled: approval prompt for "${key}" in ${scope} scope timed out.\n\n${buildAfkDeferredApprovalNote(nextAfk)}`,
+          );
+        }
 
         if (choice !== SETTINGS_APPROVAL_APPROVE) {
           log.info("settings_set_denied", { key, scope, action, choice: choice ?? "cancelled" });

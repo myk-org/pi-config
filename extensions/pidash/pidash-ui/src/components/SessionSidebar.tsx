@@ -335,6 +335,7 @@ export function SessionSidebar({
         key={rowKey}
         data-session-id={s.sessionId}
         data-waiting={isWaiting ? "true" : undefined}
+        data-afk={s.active && s.afkActive ? "true" : undefined}
         data-supervised-peer={s.supervisedPeer ? "true" : undefined}
         data-nested-under={opts.nestedUnder}
         data-nested-under-project={opts.nestedUnderProject}
@@ -498,6 +499,19 @@ export function SessionSidebar({
           {isWaiting && (
             <span className="shrink-0 rounded px-1 bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 font-medium whitespace-nowrap">
               waiting for input
+            </span>
+          )}
+          {s.active && s.afkActive && (
+            <span
+              data-afk-badge="true"
+              className="shrink-0 rounded px-1 bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold whitespace-nowrap"
+              title={
+                s.afkReason === "auto"
+                  ? "AFK mode active (auto-AFK timeout)"
+                  : "AFK mode active (/afk)"
+              }
+            >
+              AFK
             </span>
           )}
           {(s.container || s.containerName) && (

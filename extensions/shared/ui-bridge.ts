@@ -33,6 +33,8 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createLogger } from "./logger.js";
+import { resolveBridgeSessionKey } from "./session-bridge.js";
+import { activateAfk, isAfkActive, startAutoAfkTimer } from "../orchestrator/afk-state.js";
 
 const log = createLogger("ui-bridge");
 
@@ -241,25 +243,76 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
     const blockedKind: BridgedBlockedKind =
       opts?.blockedKind ?? (method === "confirm" ? "permission" : "question");
 
+    // While session AFK mode is active, fail closed immediately (deny/cancel, NEVER approve).
+    if (isAfkActive(ctx)) {
+      log.info("bridged_prompt_denied_afk_active", { method, blockedKind });
+      return undefined;
+    }
+
+    const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
+    const sessionKey = resolveBridgeSessionKey(ctx);
+
     // No ui.custom (older runtime / embedded mock) — plain prompt, TUI only.
     if (typeof ctx.ui?.custom !== "function") {
       log.debug("bridged prompt degraded — no ui.custom", { method, blockedKind });
-      const dialogOpts = opts?.blockedKind ? { blockedKind: opts.blockedKind } : undefined;
-      if (method === "select") {
-        return (
-          dialogOpts ? await ctx.ui.select(title, options, dialogOpts) : await ctx.ui.select(title, options)
-        ) as T | undefined;
+      let degradedTimedOutMinutes: number | null = null;
+      const ac = new AbortController();
+      const degradedTimer = startAutoAfkTimer(
+        cwd,
+        (minutes) => {
+          degradedTimedOutMinutes = minutes;
+          ac.abort();
+        },
+        { sessionKey },
+      );
+      const unsubInput =
+        degradedTimer.active && typeof ctx.ui?.onTerminalInput === "function"
+          ? ctx.ui.onTerminalInput(() => {
+              degradedTimer.reset();
+              return undefined;
+            })
+          : undefined;
+      const dialogOpts: Record<string, unknown> | undefined =
+        opts?.blockedKind || degradedTimer.active
+          ? {
+              ...(opts?.blockedKind ? { blockedKind: opts.blockedKind } : {}),
+              ...(degradedTimer.active ? { signal: ac.signal } : {}),
+            }
+          : undefined;
+      try {
+        let degradedResult: T | undefined;
+        if (method === "select") {
+          degradedResult = (
+            dialogOpts ? await ctx.ui.select(title, options, dialogOpts) : await ctx.ui.select(title, options)
+          ) as T | undefined;
+        } else if (method === "confirm") {
+          // The confirm wrapper compares against the "__confirmed__"/"Yes" sentinels, so a raw
+          // boolean here was always rejected — every prompt without ui.custom cancelled, and an
+          // approval could never succeed. Translate the answer to the sentinel the caller expects.
+          const confirmOpts = degradedTimer.active ? { blockedKind, signal: ac.signal } : { blockedKind };
+          const confirmed = await ctx.ui.confirm(title, message, confirmOpts);
+          degradedResult = (confirmed ? "__confirmed__" : "__denied__") as T | undefined;
+        } else {
+          degradedResult = (
+            dialogOpts ? await ctx.ui.input(title, undefined, dialogOpts) : await ctx.ui.input(title)
+          ) as T | undefined;
+        }
+        if (degradedTimedOutMinutes !== null) {
+          activateAfk(pi, ctx, "auto", degradedTimedOutMinutes);
+          log.info("bridged_prompt_auto_afk_timeout", {
+            method,
+            blockedKind,
+            minutes: degradedTimedOutMinutes,
+            degraded: true,
+          });
+          // Strictly deny/cancel on timeout — never auto-approve.
+          return undefined;
+        }
+        return degradedResult;
+      } finally {
+        degradedTimer.dispose();
+        unsubInput?.();
       }
-      // The confirm wrapper compares against the "__confirmed__"/"Yes" sentinels, so a raw
-      // boolean here was always rejected — every prompt without ui.custom cancelled, and an
-      // approval could never succeed. Translate the answer to the sentinel the caller expects.
-      if (method === "confirm") {
-        const confirmed = await ctx.ui.confirm(title, message, { blockedKind });
-        return (confirmed ? "__confirmed__" : "__denied__") as T | undefined;
-      }
-      return (
-        dialogOpts ? await ctx.ui.input(title, undefined, dialogOpts) : await ctx.ui.input(title)
-      ) as T | undefined;
     }
 
     const id = requestId(method);
@@ -274,6 +327,15 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
     log.debug("bridged prompt emitted", { id, method, optionCount: options.length });
 
     let externalDone: ((value: any) => void) | null = null;
+    let timedOutMinutes: number | null = null;
+    const autoAfkTimer = startAutoAfkTimer(
+      cwd,
+      (minutes) => {
+        timedOutMinutes = minutes;
+        externalDone?.(undefined);
+      },
+      { sessionKey },
+    );
 
     // Browser response — resolves through the same done() the TUI uses,
     // closing the TUI dialog if it is still open. The answer is validated
@@ -287,11 +349,13 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
       if (!resp || resp.id !== id || !externalDone) return;
       log.debug("bridged prompt answered from browser", { id, method });
       if (resp.cancelled) {
+        autoAfkTimer.cancel();
         externalDone(undefined);
         return;
       }
       if (method === "confirm") {
         if (typeof resp.confirmed === "boolean") {
+          autoAfkTimer.cancel();
           externalDone(resp.confirmed ? "__confirmed__" : "__denied__");
         } else {
           log.warn("bridged confirm answer malformed — ignored", { id });
@@ -306,6 +370,7 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
         log.warn("bridged select answer not an offered option — ignored", { id });
         return;
       }
+      autoAfkTimer.cancel();
       externalDone(resp.value);
     });
 
@@ -322,13 +387,18 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           if (resolved) return;
           resolved = true;
           externalDone = null;
-          // Dismiss the browser dialog if the TUI answered
+          autoAfkTimer.dispose();
+          // Dismiss the browser dialog if the TUI answered or auto-AFK timed out
           pi.events?.emit?.("pidash:ui-dismiss", { type: "ui-dismiss", id });
           done(value);
         };
 
         // Route browser answers through resolve (first-answer-wins)
         externalDone = resolve;
+
+        if (timedOutMinutes !== null) {
+          resolve(undefined);
+        }
 
         const getTermRows = () => tui.terminal?.rows ?? 24;
         const fullTitle = message ? `${title}\n${message}` : title;
@@ -342,11 +412,13 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           input.onSubmit = (value: string) => { const t = value.trim(); if (t) resolve(t); };
           input.onEscape = () => resolve(undefined);
           const questionViewport = new QuestionViewport(fullTitle, getTermRows, theme, () => false, "accent");
-          const label = new Text(
-            theme.fg("dim", "Type your response · alt+p peek chat · enter submit · esc cancel"),
-            1,
-            0,
-          );
+          const label = new Text("", 1, 0);
+          const updateInputLabel = () => {
+            label.setText(
+              theme.fg("dim", `Type your response · alt+p peek chat · enter submit · esc cancel${autoAfkTimer.suffix}`),
+            );
+          };
+          updateInputLabel();
           const container = new Container();
           let focused = false;
           let lastRenderTermRows = -1;
@@ -382,6 +454,7 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
             invalidate: () => container.invalidate(),
             handleInput: (data: string) => {
               if (resolved) return;
+              autoAfkTimer.reset();
               if (matchesKey(data, Key.ctrl("c"))) {
                 resolve(undefined);
                 return;
@@ -446,9 +519,10 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           help.setText(
             theme.fg(
               "dim",
-              filterVisible
+              (filterVisible
                 ? `tab/alt+p peek chat · type to filter · ↑↓ · enter · esc ${alwaysShowFilter ? "cancel" : "close"}`
-                : "tab/alt+p peek chat · / filter · ↑↓ navigate · enter select · esc cancel",
+                : "tab/alt+p peek chat · / filter · ↑↓ navigate · enter select · esc cancel") +
+                autoAfkTimer.suffix,
             ),
           );
         };
@@ -527,6 +601,7 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           invalidate: () => container.invalidate(),
           handleInput: (data: string) => {
             if (resolved) return;
+            autoAfkTimer.reset();
             if (matchesKey(data, Key.ctrl("c"))) {
               resolve(undefined);
               return;
@@ -639,8 +714,20 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
           },
         };
       }, { blocked })) as T | undefined;
+      if (timedOutMinutes !== null) {
+        activateAfk(pi, ctx, "auto", timedOutMinutes);
+        log.info("bridged_prompt_auto_afk_timeout", {
+          id,
+          method,
+          blockedKind,
+          minutes: timedOutMinutes,
+        });
+        // CRITICAL SAFETY INVARIANT: timeout ALWAYS denies/cancels (never approves).
+        return undefined;
+      }
       return result;
     } finally {
+      autoAfkTimer.dispose();
       unsubscribe?.();
     }
   }
