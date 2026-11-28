@@ -1143,4 +1143,774 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     assert.equal(ctrl.getState().activeWorktree?.path, WORKTREE_B.path);
     ctrl.dispose();
   });
+
+  it("deep-links directly to a Podman sandbox session workspace", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-1542-deadbeef/workspace";
+    const sMain = makeSession({ sessionId: "main-1", cwd: "/repo/main", branch: "main" });
+    const sPodman = makeSession({
+      sessionId: `7:${sandboxPath}`,
+      cwd: sandboxPath,
+      branch: "feat/issue-1542",
+      repo: "pi-config",
+      sandbox: "podman",
+      containerName: "pi-peer-proj-1542-deadbeef",
+      peerName: "peer-1542",
+      worktrees: [
+        {
+          path: sandboxPath,
+          branch: "feat/issue-1542",
+          head: "ddd4444",
+          isMain: true,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-1542-deadbeef",
+          peerName: "peer-1542",
+        },
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: false },
+      ],
+    });
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({
+      send: (m) => { sent.push(m); return true; },
+      locationSearch: `?session=${encodeURIComponent(sPodman.sessionId)}&worktree=${encodeURIComponent(sandboxPath)}&branch=feat%2Fissue-1542`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain, sPodman] });
+
+    assert.equal(ctrl.getState().activeSession?.sessionId, sPodman.sessionId);
+    assert.equal(ctrl.getState().activeSession?.sandbox, "podman");
+    assert.equal(ctrl.getState().mode, "branch");
+    assert.deepEqual(sent, [{ type: "watch", sessionId: sPodman.sessionId }]);
+    ctrl.dispose();
+  });
+
+  it("waits for late Podman sandbox session instead of matching host worktree with identical branch", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-1542-deadbeef/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        { path: "/repo/.worktrees/issue-1542", branch: "feat/issue-1542", head: "aaa1111", isMain: false },
+      ],
+    });
+    const sPodman = makeSession({
+      sessionId: `7:${sandboxPath}`,
+      cwd: sandboxPath,
+      branch: "feat/issue-1542",
+      repo: "pi-config",
+      sandbox: "podman",
+      containerName: "pi-peer-proj-1542-deadbeef",
+      peerName: "peer-1542",
+      worktrees: [
+        {
+          path: sandboxPath,
+          branch: "feat/issue-1542",
+          head: "ddd4444",
+          isMain: true,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-1542-deadbeef",
+          peerName: "peer-1542",
+        },
+      ],
+    });
+    const ctrl = createDiffSessionController({
+      send: () => true,
+      locationSearch: `?session=${encodeURIComponent(sPodman.sessionId)}&worktree=${encodeURIComponent(sandboxPath)}&branch=feat%2Fissue-1542`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+    assert.equal(ctrl.getState().activeSession?.sessionId, "main-1");
+    assert.equal(ctrl.getState().activeWorktree, null);
+
+    ctrl.handleMessage({ type: "session_added", session: sPodman });
+    assert.equal(ctrl.getState().activeSession?.sessionId, sPodman.sessionId);
+    ctrl.dispose();
+  });
+
+  it("deep-links to a Podman sandbox worktree merged into host session when sessionId is omitted", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-1542-deadbeef/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        {
+          path: sandboxPath,
+          branch: "feat/issue-1542",
+          head: "ddd4444",
+          isMain: false,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-1542-deadbeef",
+          peerName: "peer-1542",
+        },
+      ],
+    });
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({
+      send: (m) => { sent.push(m); return true; },
+      locationSearch: `?worktree=${encodeURIComponent(sandboxPath)}&branch=feat%2Fissue-1542`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+
+    assert.equal(ctrl.getState().activeSession?.sessionId, "main-1");
+    assert.equal(ctrl.getState().activeWorktree?.path, sandboxPath);
+    assert.equal(ctrl.getState().activeWorktree?.sandbox, "podman");
+    assert.deepEqual(sent, [
+      { type: "watch", sessionId: "main-1" },
+      { type: "watch-worktree", worktreePath: sandboxPath },
+    ]);
+    ctrl.dispose();
+  });
+
+  it("keeps deep-link pending until exact session lists the requested sandbox worktree", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-1542-deadbeef/workspace";
+    const sMainBefore = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [{ path: "/repo/main", branch: "main", head: "aaa1111", isMain: true }],
+    });
+    const sMainAfter = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        {
+          path: sandboxPath,
+          branch: "feat/issue-1542",
+          head: "ddd4444",
+          isMain: false,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-1542-deadbeef",
+          peerName: "peer-1542",
+        },
+      ],
+    });
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({
+      send: (m) => { sent.push(m); return true; },
+      locationSearch: `?session=main-1&worktree=${encodeURIComponent(sandboxPath)}&branch=feat%2Fissue-1542`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMainBefore] });
+    assert.equal(ctrl.getState().activeSession?.sessionId, "main-1");
+    assert.equal(ctrl.getState().activeWorktree, null);
+
+    sent.length = 0;
+    ctrl.handleMessage({ type: "session_updated", session: sMainAfter });
+
+    assert.equal(ctrl.getState().activeWorktree?.path, sandboxPath);
+    assert.equal(ctrl.getState().activeWorktree?.sandbox, "podman");
+    assert.deepEqual(sent, [
+      { type: "watch", sessionId: "main-1" },
+      { type: "watch-worktree", worktreePath: sandboxPath },
+    ]);
+    ctrl.dispose();
+  });
+
+  it("resets active worktree to session root when session_updated removes the selected Podman tab", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-1542-deadbeef/workspace";
+    const sandboxWt: Worktree = {
+      path: sandboxPath,
+      branch: "feat/issue-1542",
+      head: "ddd4444",
+      isMain: false,
+      sandbox: "podman",
+      containerName: "pi-peer-proj-1542-deadbeef",
+      peerName: "peer-1542",
+    };
+    const sMainWithPeer = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        sandboxWt,
+      ],
+    });
+    const sMainWithoutPeer = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [{ path: "/repo/main", branch: "main", head: "aaa1111", isMain: true }],
+    });
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({ send: (m) => { sent.push(m); return true; } });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMainWithPeer] });
+    ctrl.switchWorktree(sandboxWt);
+    assert.equal(ctrl.getState().activeWorktree?.path, sandboxPath);
+
+    sent.length = 0;
+    ctrl.handleMessage({ type: "session_updated", session: sMainWithoutPeer });
+
+    assert.equal(ctrl.getState().activeWorktree, null);
+    assert.equal(ctrl.getState().diffData.branch, "main");
+    assert.deepEqual(sent, [{ type: "watch", sessionId: "main-1" }]);
+    ctrl.dispose();
+  });
+
+  it("preserves pending comment when editComment is called after file becomes contentUnavailable", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const storage = createMemoryStorage();
+    const ctrl = createDiffSessionController({ send: () => true, storage });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{ name: "large.ts", oldContents: "a\n", newContents: "b\n", status: "modified" }],
+    });
+    ctrl.submitComment("large.ts", "additions", 1, "keep me");
+    assert.equal(ctrl.getState().comments.length, 1);
+
+    // File later exceeds safe read limit and transitions to contentUnavailable.
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+
+    assert.equal(ctrl.getState().comments.length, 1);
+    assert.equal(ctrl.getState().comments[0].body, "keep me");
+    assert.equal(ctrl.getState().editingCommentIndex, 0);
+    assert.equal(ctrl.getState().openForms.length, 0);
+    ctrl.dispose();
+  });
+
+  it("updates stored comment body via saveEditedComment for unavailable files", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const storage = createMemoryStorage();
+    const ctrl = createDiffSessionController({ send: () => true, storage });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    ctrl.saveEditedComment(0, "updated body");
+
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    assert.equal(ctrl.getState().comments[0].body, "updated body");
+    ctrl.dispose();
+  });
+
+  it("retains original comment when cancelEditComment closes the unavailable-file editor", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    ctrl.cancelEditComment();
+
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    assert.equal(ctrl.getState().comments[0].body, "original");
+    ctrl.dispose();
+  });
+
+  it("decrements editingCommentIndex while keeping editingCommentDraft when deleting an earlier comment", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("other.ts", "additions", 1, "first");
+    ctrl.submitComment("large.ts", "additions", 2, "second");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(1);
+    ctrl.setEditingCommentDraft("unsaved draft text");
+    ctrl.deleteComment(0);
+
+    assert.equal(ctrl.getState().editingCommentIndex, 0);
+    assert.equal(ctrl.getState().editingCommentDraft, "unsaved draft text");
+    assert.equal(ctrl.getState().comments[0].body, "second");
+    ctrl.dispose();
+  });
+
+  it("clears editingCommentIndex when deleting the comment currently being edited", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 2, "target");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    ctrl.deleteComment(0);
+
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    assert.equal(ctrl.getState().editingCommentDraft, "");
+    ctrl.dispose();
+  });
+
+  it("ignores saveEditedComment when body is whitespace-only", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const storage = createMemoryStorage();
+    const ctrl = createDiffSessionController({ send: () => true, storage });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    ctrl.saveEditedComment(0, "   \n  ");
+
+    assert.equal(ctrl.getState().editingCommentIndex, 0);
+    assert.equal(ctrl.getState().comments[0].body, "original");
+    ctrl.dispose();
+  });
+
+  it("ignores saveEditedComment when index is out of range", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.saveEditedComment(99, "bad");
+
+    assert.equal(ctrl.getState().comments[0].body, "original");
+    ctrl.dispose();
+  });
+
+  it("clears editingCommentIndex when resolveComment resolves the edited comment", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    ctrl.resolveComment(0);
+
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    assert.equal(ctrl.getState().comments[0].resolved, true);
+    ctrl.dispose();
+  });
+
+  it("clears editingCommentIndex when switching sessions or worktrees", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const s2 = makeSession({ sessionId: "s2", cwd: "/repo/other", branch: "other" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1, s2] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    assert.equal(ctrl.getState().editingCommentIndex, 0);
+
+    ctrl.switchWorktree(WORKTREE_A);
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+
+    ctrl.editComment(0, { inPlace: true });
+    assert.equal(ctrl.getState().editingCommentIndex, 0);
+    ctrl.switchSession(s2);
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    ctrl.dispose();
+  });
+
+  it("opens line form instead of in-place editor when editComment targets an available entry", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("dual.ts", "additions", 5, "staged comment");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [{ name: "dual.ts", oldContents: "a\n", newContents: "b\n", status: "modified" }],
+      unstaged: [{
+        name: "dual.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+
+    ctrl.editComment(0, { inPlace: false });
+
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    assert.equal(ctrl.getState().openForms.length, 1);
+    assert.equal(ctrl.getState().openForms[0].file, "dual.ts");
+    ctrl.dispose();
+  });
+
+  it("probes server watch-worktree when deep-link worktree is absent from sessions-list", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-offline-beef0001/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [{ path: "/repo/main", branch: "main", head: "aaa1111", isMain: true }],
+    });
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({
+      send: (m) => { sent.push(m); return true; },
+      locationSearch: `?worktree=${encodeURIComponent(sandboxPath)}&branch=feat%2Foffline`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+
+    assert.deepEqual(sent, [
+      { type: "watch", sessionId: "main-1" },
+      { type: "watch-worktree", worktreePath: sandboxPath },
+    ]);
+
+    // When the server verifies the on-disk sandbox and broadcasts session_updated, the tab activates.
+    ctrl.handleMessage({
+      type: "session_updated",
+      session: {
+        ...sMain,
+        worktrees: [
+          ...sMain.worktrees,
+          {
+            path: sandboxPath,
+            branch: "feat/offline",
+            head: "bbb2222",
+            isMain: false,
+            sandbox: "podman",
+            containerName: "pi-peer-proj-offline-beef0001",
+            peerName: "peer-offline",
+          },
+        ],
+      },
+    });
+    assert.equal(ctrl.getState().activeWorktree?.path, sandboxPath);
+    assert.equal(ctrl.getState().activeWorktree?.peerName, "peer-offline");
+    ctrl.dispose();
+  });
+
+  it("prefers the deep-link sessionId for probing when its worktree is not yet listed", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-offline-beef0001/workspace";
+    const sOther = makeSession({ sessionId: "other-repo", cwd: "/repo/other", branch: "main" });
+    const sTarget = makeSession({
+      sessionId: "target-repo",
+      cwd: "/repo/target",
+      branch: "main",
+      worktrees: [{ path: "/repo/target", branch: "main", head: "aaa1111", isMain: true }],
+    });
+    const sent: object[] = [];
+    const storage = createMemoryStorage({ "pidiff-session": JSON.stringify(sOther) });
+    const ctrl = createDiffSessionController({
+      send: (m) => { sent.push(m); return true; },
+      storage,
+      locationSearch: `?session=target-repo&worktree=${encodeURIComponent(sandboxPath)}`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sOther, sTarget] });
+
+    assert.equal(ctrl.getState().activeSession?.sessionId, "target-repo");
+    assert.deepEqual(sent, [
+      { type: "watch", sessionId: "target-repo" },
+      { type: "watch-worktree", worktreePath: sandboxPath },
+    ]);
+    ctrl.dispose();
+  });
+
+  it("retries pending deep-link watch-worktree probe on reconnect when initial send failed", () => {
+    const sandboxPath = "/home/user/.pi/sandboxes/pi-peer-proj-offline-beef0002/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [{ path: "/repo/main", branch: "main", head: "aaa1111", isMain: true }],
+    });
+    let online = false;
+    const sent: object[] = [];
+    const ctrl = createDiffSessionController({
+      send: (m) => {
+        if (!online) return false;
+        sent.push(m);
+        return true;
+      },
+      locationSearch: `?worktree=${encodeURIComponent(sandboxPath)}`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+    assert.deepEqual(sent, []);
+
+    online = true;
+    ctrl.setConnected(true);
+    assert.deepEqual(sent, [
+      { type: "watch", sessionId: "main-1" },
+      { type: "watch-worktree", worktreePath: sandboxPath },
+    ]);
+    ctrl.dispose();
+  });
+
+  it("matches symlinked deep-link worktree against canonical Podman sandbox path via server canonicalPath alias", () => {
+    const logicalPath = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
+    const canonicalPath = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        {
+          path: logicalPath,
+          canonicalPath,
+          branch: "feat/stow",
+          head: "bbb2222",
+          isMain: false,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-stow-0001",
+          peerName: "peer-stow",
+        },
+      ],
+    });
+    const ctrl = createDiffSessionController({
+      send: () => true,
+      locationSearch: `?worktree=${encodeURIComponent(canonicalPath)}&branch=feat%2Fstow`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+
+    assert.equal(ctrl.getState().activeWorktree?.path, logicalPath);
+    assert.equal(ctrl.getState().activeWorktree?.peerName, "peer-stow");
+    ctrl.dispose();
+  });
+
+  it("rejects deep-link sharing containerName under a different sandbox base", () => {
+    const logicalPath = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
+    const canonicalPath = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0001/workspace";
+    const otherBasePath = "/tmp/other-sandboxes/pi-peer-proj-stow-0001/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        {
+          path: logicalPath,
+          canonicalPath,
+          branch: "feat/stow",
+          head: "bbb2222",
+          isMain: false,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-stow-0001",
+          peerName: "peer-stow",
+        },
+      ],
+    });
+    const ctrl = createDiffSessionController({
+      send: () => true,
+      locationSearch: `?worktree=${encodeURIComponent(otherBasePath)}`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+
+    assert.equal(ctrl.getState().activeWorktree, null);
+    ctrl.dispose();
+  });
+
+  it("accepts canonical diff_update cwd when active Podman sandbox carries canonicalPath alias", () => {
+    const logicalPath = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0002/workspace";
+    const canonicalPath = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0002/workspace";
+    const sMain = makeSession({
+      sessionId: "main-1",
+      cwd: "/repo/main",
+      branch: "main",
+      worktrees: [
+        { path: "/repo/main", branch: "main", head: "aaa1111", isMain: true },
+        {
+          path: logicalPath,
+          canonicalPath,
+          branch: "feat/stow",
+          head: "bbb2222",
+          isMain: false,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-stow-0002",
+          peerName: "peer-stow",
+        },
+      ],
+    });
+    const ctrl = createDiffSessionController({
+      send: () => true,
+      locationSearch: `?worktree=${encodeURIComponent(logicalPath)}`,
+    });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "feat/stow",
+      cwd: canonicalPath,
+      committed: [{ name: "stow.ts", oldContents: "", newContents: "ok\n", status: "added" }],
+      staged: [],
+      unstaged: [],
+    });
+
+    assert.equal(ctrl.getState().diffData.files.length, 1);
+    assert.equal(ctrl.getState().diffData.files[0].name, "stow.ts");
+    ctrl.dispose();
+  });
+
+  it("does not mark an active host worktree tab stale when the owning Podman session canonical sandbox changes", () => {
+    const logicalSandbox = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0003/workspace";
+    const canonicalSandbox = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0003/workspace";
+    const hostWt: Worktree = { path: "/repo/main", branch: "main", head: "aaa1111", isMain: false };
+    const sPodman = makeSession({
+      sessionId: `7:${logicalSandbox}`,
+      cwd: logicalSandbox,
+      canonicalPath: canonicalSandbox,
+      branch: "feat/stow",
+      sandbox: "podman",
+      containerName: "pi-peer-proj-stow-0003",
+      peerName: "peer-stow",
+      worktrees: [
+        {
+          path: logicalSandbox,
+          canonicalPath: canonicalSandbox,
+          branch: "feat/stow",
+          head: "bbb2222",
+          isMain: true,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-stow-0003",
+          peerName: "peer-stow",
+        },
+        hostWt,
+      ],
+    });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sPodman] });
+    ctrl.switchWorktree(hostWt);
+    ctrl.handleMessage({
+      type: "status_changed",
+      sessionId: sPodman.sessionId,
+      changedWorktrees: [canonicalSandbox],
+    });
+
+    assert.equal(ctrl.getState().stale, false);
+    assert.equal(ctrl.getState().staleWorktrees.has(canonicalSandbox), true);
+    ctrl.dispose();
+  });
 });

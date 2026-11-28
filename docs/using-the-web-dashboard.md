@@ -64,7 +64,7 @@ Launch the diff viewer from your project session:
 /pidiff start
 ```
 
-1. The TUI status line will display a clickable `pi-diff` label and dynamically allocated port for this specific project's diff viewer (`http://localhost:<port>`). In PiDash, the InfoBar `diff` link appends `?session=<sessionId>&worktree=<cwd>&branch=<branch>` so opening it jumps directly to that session or supervised COMS peer's worktree and branch in branch diff mode instead of restoring the last `localStorage` session.
+1. The TUI status line will display a clickable `pi-diff` label and dynamically allocated port for this specific project's diff viewer (`http://localhost:<port>`). In PiDash, the InfoBar `diff` link appends `?session=<sessionId>&worktree=<cwd>&branch=<branch>` so opening it jumps directly to that session, linked worktree, or rootless Podman sandbox peer workspace (labeled with a `🐳` badge and peer/branch name) in branch diff mode instead of restoring the last `localStorage` session.
 2. Click the `pi-diff` label (or PiDash's `diff` link) to inspect local git diffs side-by-side and annotate specific lines of code.
 3. Once you publish review comments from the web UI, they are automatically injected into your TUI session as formatted instructions. The active agent will read the comments and begin resolving them.
 

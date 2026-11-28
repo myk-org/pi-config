@@ -53,6 +53,8 @@ export interface DiffSessionState {
   staleWorktrees: ReadonlySet<string>;
   comments: ReviewComment[];
   openForms: OpenCommentForm[];
+  editingCommentIndex: number | null;
+  editingCommentDraft: string;
   refreshButton: RefreshButtonState;
 }
 
@@ -90,7 +92,10 @@ export interface DiffSessionController {
   addCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
   submitComment: (file: string, side: "deletions" | "additions", lineNumber: number, body: string) => void;
   cancelCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
-  editComment: (index: number) => void;
+  editComment: (index: number, opts?: { inPlace?: boolean }) => void;
+  setEditingCommentDraft: (draft: string) => void;
+  saveEditedComment: (index: number, body: string) => void;
+  cancelEditComment: () => void;
   deleteComment: (index: number) => void;
   resolveComment: (index: number) => void;
   replyToComment: (index: number, body: string) => void;
@@ -134,6 +139,36 @@ function normalizePath(p: string): string {
   return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
 }
 
+/**
+ * Compare a candidate path against a trusted server-supplied target path and its optional
+ * host-verified `canonicalPath` alias (for Stow/symlinked `~/.pi` sandboxes). Never infers
+ * alias equivalence from container names alone, so distinct sandbox bases cannot collide.
+ */
+function matchesPathWithAlias(
+  candidate: string | null | undefined,
+  targetPath: string | null | undefined,
+  targetCanonicalPath?: string | null,
+): boolean {
+  const nc = candidate ? normalizePath(candidate) : "";
+  if (!nc) return false;
+  const nt = targetPath ? normalizePath(targetPath) : "";
+  if (nt && nc === nt) return true;
+  const nCanon = targetCanonicalPath ? normalizePath(targetCanonicalPath) : "";
+  return Boolean(nCanon && nc === nCanon);
+}
+
+function matchesTwoEntriesWithAliases(
+  pathA: string | null | undefined,
+  canonA: string | null | undefined,
+  pathB: string | null | undefined,
+  canonB: string | null | undefined,
+): boolean {
+  return (
+    matchesPathWithAlias(pathA, pathB, canonB) ||
+    Boolean(canonA && matchesPathWithAlias(canonA, pathB, canonB))
+  );
+}
+
 /** Parse optional `?session=...&worktree=...&branch=...` deep-link query params. */
 export function parseDeepLinkParams(search?: string): DeepLinkParams | null {
   if (!search) return null;
@@ -164,22 +199,28 @@ export function resolveDeepLinkTarget(
   const normWorktree = deepLink.worktree ? normalizePath(deepLink.worktree) : "";
   const branch = deepLink.branch || "";
 
+  const sessionHasWorktree = (s: PiSession, wt: string): boolean =>
+    matchesPathWithAlias(wt, s.cwd, s.canonicalPath) ||
+    Boolean(s.worktrees?.some((w) => matchesPathWithAlias(wt, w.path, w.canonicalPath)));
+
   let session: PiSession | undefined;
   if (deepLink.session) {
-    session = sessions.find((s) => s.sessionId === deepLink.session);
+    session = sessions.find(
+      (s) => s.sessionId === deepLink.session && (!normWorktree || sessionHasWorktree(s, normWorktree)),
+    );
   }
   if (!session && normWorktree) {
-    session = sessions.find((s) => normalizePath(s.cwd) === normWorktree);
+    session = sessions.find((s) => matchesPathWithAlias(normWorktree, s.cwd, s.canonicalPath));
   }
   if (!session && normWorktree) {
     session = sessions.find((s) =>
-      s.worktrees?.some((w) => normalizePath(w.path) === normWorktree),
+      s.worktrees?.some((w) => matchesPathWithAlias(normWorktree, w.path, w.canonicalPath)),
     );
   }
-  if (!session && branch) {
+  if (!session && !normWorktree && branch) {
     session = sessions.find((s) => s.branch === branch);
   }
-  if (!session && branch) {
+  if (!session && !normWorktree && branch) {
     session = sessions.find((s) => s.worktrees?.some((w) => w.branch === branch));
   }
   if (!session) return null;
@@ -187,11 +228,14 @@ export function resolveDeepLinkTarget(
   let worktree: Worktree | null = null;
   if (session.worktrees?.length) {
     if (normWorktree) {
-      worktree = session.worktrees.find((w) => normalizePath(w.path) === normWorktree) ?? null;
+      worktree = session.worktrees.find((w) => matchesPathWithAlias(normWorktree, w.path, w.canonicalPath)) ?? null;
     }
-    if (!worktree && branch) {
+    if (!worktree && !normWorktree && branch) {
       worktree = session.worktrees.find((w) => w.branch === branch) ?? null;
     }
+  }
+  if (normWorktree && !worktree && !matchesPathWithAlias(normWorktree, session.cwd, session.canonicalPath)) {
+    return null;
   }
   return { session, worktree };
 }
@@ -276,6 +320,7 @@ export function createDiffSessionController(
   const listeners = new Set<() => void>();
   let sessionBound = false;
   let commitsRequested = false;
+  let deepLinkProbeSentFor: string | null = null;
   let loadingTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -298,6 +343,8 @@ export function createDiffSessionController(
     staleWorktrees: new Set<string>(),
     comments: initialComments,
     openForms: [],
+    editingCommentIndex: null,
+    editingCommentDraft: "",
     refreshButton: getRefreshButtonState(false, false),
   };
 
@@ -396,6 +443,8 @@ export function createDiffSessionController(
       commitTo: "",
       stale: false,
       ...(clearStaleWorktrees ? { staleWorktrees: new Set<string>() } : {}),
+      editingCommentIndex: null,
+      editingCommentDraft: "",
       refreshing: false,
       loading: sent,
     });
@@ -422,13 +471,16 @@ export function createDiffSessionController(
     // Restore watches only on a disconnected -> connected transition.
     // Bind session first, then active worktree (server requires session watch first).
     if (reconnected) {
+      deepLinkProbeSentFor = null;
       if (sessionBound && state.activeSession?.sessionId) {
         log.debug("restore watch session", { sessionId: state.activeSession.sessionId });
         send({ type: "watch", sessionId: state.activeSession.sessionId });
-      }
-      if (state.activeWorktree?.path) {
-        log.debug("restore watch worktree", { worktreePath: state.activeWorktree.path });
-        send({ type: "watch-worktree", worktreePath: state.activeWorktree.path });
+        if (state.activeWorktree?.path) {
+          log.debug("restore watch worktree", { worktreePath: state.activeWorktree.path });
+          send({ type: "watch-worktree", worktreePath: state.activeWorktree.path });
+        } else {
+          maybeProbePendingDeepLinkWorktree(state.activeSession);
+        }
       }
     }
   }
@@ -447,10 +499,30 @@ export function createDiffSessionController(
       commitFrom: "",
       commitTo: "",
       stale: state.staleWorktrees.has(worktree.path),
+      editingCommentIndex: null,
+      editingCommentDraft: "",
       diffData: { mode: "branch", files: [], branch: worktree.branch },
       refreshing: false,
       loading: sent,
     });
+  }
+
+  function maybeProbePendingDeepLinkWorktree(session: PiSession): void {
+    const targetWorktree = pendingDeepLink?.worktree ? normalizePath(pendingDeepLink.worktree) : "";
+    if (!targetWorktree) return;
+    const probeKey = `${session.sessionId}\0${targetWorktree}`;
+    if (deepLinkProbeSentFor === probeKey) return;
+    log.debug("probing server watch-worktree for unresolved deep-link", {
+      sessionId: session.sessionId,
+      worktreePath: targetWorktree,
+    });
+    if (send({ type: "watch-worktree", worktreePath: targetWorktree })) {
+      deepLinkProbeSentFor = probeKey;
+    }
+  }
+
+  function getActiveCanonicalPath(): string | undefined {
+    return state.activeWorktree ? state.activeWorktree.canonicalPath : state.activeSession?.canonicalPath;
   }
 
   function applyDeepLinkResolution(
@@ -458,6 +530,7 @@ export function createDiffSessionController(
     sessions?: PiSession[],
   ): void {
     pendingDeepLink = null;
+    deepLinkProbeSentFor = null;
     log.info("deep-link selected session", {
       sessionId: resolved.session.sessionId,
       worktreePath: resolved.worktree?.path || "",
@@ -465,7 +538,10 @@ export function createDiffSessionController(
     });
     bindSession(resolved.session, { resetWorktree: true, sessions });
     const wt = resolved.worktree;
-    if (wt && (!wt.isMain || normalizePath(wt.path) !== normalizePath(resolved.session.cwd))) {
+    if (
+      wt &&
+      (!wt.isMain || !matchesTwoEntriesWithAliases(wt.path, wt.canonicalPath, resolved.session.cwd, resolved.session.canonicalPath))
+    ) {
       selectWorktree(wt);
     }
   }
@@ -480,7 +556,12 @@ export function createDiffSessionController(
           return;
         }
         const activePath = getActivePath();
-        if (typeof ev.cwd === "string" && ev.cwd && activePath && normalizePath(ev.cwd) !== normalizePath(activePath)) {
+        if (
+          typeof ev.cwd === "string" &&
+          ev.cwd &&
+          activePath &&
+          !matchesPathWithAlias(ev.cwd, activePath, getActiveCanonicalPath())
+        ) {
           log.debug("ignoring diff_update for inactive path", { incoming: ev.cwd, active: activePath });
           return;
         }
@@ -514,7 +595,8 @@ export function createDiffSessionController(
           const nextStaleWorktrees = new Set(state.staleWorktrees);
           for (const p of ev.changedWorktrees) nextStaleWorktrees.add(p);
           const activePath = getActivePath();
-          const nextStale = activePath && ev.changedWorktrees.includes(activePath)
+          const activeCanon = getActiveCanonicalPath();
+          const nextStale = activePath && ev.changedWorktrees.some((p: string) => matchesPathWithAlias(p, activePath, activeCanon))
             ? true
             : state.stale;
           commitState({ staleWorktrees: nextStaleWorktrees, stale: nextStale });
@@ -535,12 +617,18 @@ export function createDiffSessionController(
           }
         }
         if (!sessionBound && sessions.length > 0) {
+          // If a pending deep link names an existing session whose worktree is not yet listed,
+          // prefer that session over saved/first so sandbox probing targets the right repository.
+          const deepLinkSession = pendingDeepLink?.session
+            ? sessions.find((s) => s.sessionId === pendingDeepLink!.session)
+            : undefined;
           const saved = state.activeSession ?? readStoredSession(storage);
-          const target = saved
-            ? sessions.find((s) => s.sessionId === saved.sessionId) || sessions[0]
-            : sessions[0];
+          const target =
+            deepLinkSession ||
+            (saved ? sessions.find((s) => s.sessionId === saved.sessionId) || sessions[0] : sessions[0]);
           log.info("auto-selected session from sessions-list", { sessionId: target.sessionId });
           bindSession(target, { resetWorktree: true, sessions });
+          maybeProbePendingDeepLinkWorktree(target);
           return;
         }
         if (!sessionBound && sessions.length === 0 && state.activeSession) {
@@ -574,6 +662,7 @@ export function createDiffSessionController(
         if (!sessionBound) {
           log.info("auto-selected added session", { sessionId: ev.session.sessionId });
           bindSession(ev.session, { resetWorktree: true, sessions: nextSessions });
+          maybeProbePendingDeepLinkWorktree(ev.session);
           return;
         }
         commitState({ sessions: nextSessions });
@@ -598,6 +687,8 @@ export function createDiffSessionController(
             refreshing: false,
             loading: false,
             staleWorktrees: new Set<string>(),
+            editingCommentIndex: null,
+            editingCommentDraft: "",
             diffData: { mode: "branch", files: [], branch: "" },
           });
           return;
@@ -619,8 +710,48 @@ export function createDiffSessionController(
           }
         }
         if (state.activeSession?.sessionId === ev.session.sessionId) {
-          const nextActive = { ...state.activeSession, ...ev.session };
+          const nextActive: PiSession = { ...state.activeSession, ...ev.session };
           writeStoredSession(storage, nextActive);
+          if (state.activeWorktree && Array.isArray(ev.session.worktrees)) {
+            const matchedWorktree = nextActive.worktrees.find(
+              (w: Worktree) =>
+                matchesTwoEntriesWithAliases(
+                  w.path,
+                  w.canonicalPath,
+                  state.activeWorktree!.path,
+                  state.activeWorktree!.canonicalPath,
+                ),
+            );
+            if (!matchedWorktree) {
+              log.info("active worktree removed from session, resetting to session root", {
+                sessionId: nextActive.sessionId,
+                removedPath: state.activeWorktree.path,
+              });
+              commitsRequested = false;
+              clearRefreshTimer();
+              const sent = Boolean(send({ type: "watch", sessionId: nextActive.sessionId }));
+              if (sent) armLoadingTimer();
+              else clearLoadingTimer();
+              commitState({
+                sessions: nextSessions,
+                activeSession: nextActive,
+                activeWorktree: null,
+                mode: "branch",
+                diffData: { mode: "branch", files: [], branch: nextActive.branch },
+                commits: null,
+                commitFrom: "",
+                commitTo: "",
+                stale: false,
+                editingCommentIndex: null,
+                editingCommentDraft: "",
+                refreshing: false,
+                loading: sent,
+              });
+              return;
+            }
+            commitState({ sessions: nextSessions, activeSession: nextActive, activeWorktree: matchedWorktree });
+            return;
+          }
           commitState({ sessions: nextSessions, activeSession: nextActive });
           return;
         }
@@ -635,12 +766,14 @@ export function createDiffSessionController(
 
   function switchSession(session: PiSession): void {
     pendingDeepLink = null;
+    deepLinkProbeSentFor = null;
     log.info("switchSession", { sessionId: session.sessionId, branch: session.branch });
     bindSession(session, { resetWorktree: true, clearStaleWorktrees: true });
   }
 
   function switchWorktree(worktree: Worktree): void {
     pendingDeepLink = null;
+    deepLinkProbeSentFor = null;
     log.info("switchWorktree", { worktreePath: worktree.path, branch: worktree.branch });
     selectWorktree(worktree);
   }
@@ -652,6 +785,8 @@ export function createDiffSessionController(
       commitState({
         mode: nextMode,
         refreshing: false,
+        editingCommentIndex: null,
+        editingCommentDraft: "",
         diffData: { ...state.diffData, files: [], fromRef: undefined, toRef: undefined },
       });
       if (!commitsRequested) {
@@ -664,7 +799,7 @@ export function createDiffSessionController(
     const sent = sendRequestDiffs(nextMode, "", "");
     if (sent) armLoadingTimer();
     else clearLoadingTimer();
-    commitState({ mode: nextMode, refreshing: false, loading: sent });
+    commitState({ mode: nextMode, refreshing: false, loading: sent, editingCommentIndex: null, editingCommentDraft: "" });
   }
 
   function setCommitFrom(hash: string): void {
@@ -758,9 +893,21 @@ export function createDiffSessionController(
     commitState({ comments: nextComments, openForms: nextForms });
   }
 
-  function editComment(index: number): void {
+  function editComment(index: number, opts?: { inPlace?: boolean }): void {
     const target = state.comments[index];
     if (!target) return;
+    // Choose in-place editing when explicitly triggered from an unavailable card, or from the
+    // sidebar when no available diff block exists for the file; never redirect an available block click.
+    const useInPlace =
+      opts?.inPlace !== undefined
+        ? opts.inPlace
+        : state.diffData.files.some((f) => f.name === target.file && f.contentUnavailable) &&
+          !state.diffData.files.some((f) => f.name === target.file && !f.contentUnavailable);
+    if (useInPlace) {
+      log.debug("editComment opened in-place editor for unavailable file", { file: target.file, line: target.line });
+      commitState({ editingCommentIndex: index, editingCommentDraft: target.body });
+      return;
+    }
     const nextComments = state.comments.filter((_, i) => i !== index);
     const side: "deletions" | "additions" = target.side === "old" ? "deletions" : "additions";
     const alreadyOpen = state.openForms.some(
@@ -770,21 +917,51 @@ export function createDiffSessionController(
       ? state.openForms
       : [...state.openForms, { file: target.file, side, lineNumber: target.line }];
     writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments, openForms: nextForms });
+    commitState({ comments: nextComments, openForms: nextForms, editingCommentIndex: null, editingCommentDraft: "" });
+  }
+
+  function setEditingCommentDraft(draft: string): void {
+    if (state.editingCommentIndex === null || draft === state.editingCommentDraft) return;
+    commitState({ editingCommentDraft: draft });
+  }
+
+  function saveEditedComment(index: number, body: string): void {
+    const trimmed = body.trim();
+    if (!trimmed || index < 0 || index >= state.comments.length) return;
+    const nextComments = state.comments.map((c, i) => (i === index ? { ...c, body: trimmed } : c));
+    writeStoredComments(storage, nextComments);
+    commitState({ comments: nextComments, editingCommentIndex: null, editingCommentDraft: "" });
+  }
+
+  function cancelEditComment(): void {
+    if (state.editingCommentIndex === null) return;
+    commitState({ editingCommentIndex: null, editingCommentDraft: "" });
   }
 
   function deleteComment(index: number): void {
     if (index < 0 || index >= state.comments.length) return;
     const nextComments = state.comments.filter((_, i) => i !== index);
+    const nextEditing =
+      state.editingCommentIndex === null
+        ? null
+        : state.editingCommentIndex === index
+          ? null
+          : state.editingCommentIndex > index
+            ? state.editingCommentIndex - 1
+            : state.editingCommentIndex;
+    const nextDraft = nextEditing === null ? "" : state.editingCommentDraft;
     writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments });
+    commitState({ comments: nextComments, editingCommentIndex: nextEditing, editingCommentDraft: nextDraft });
   }
 
   function resolveComment(index: number): void {
     if (index < 0 || index >= state.comments.length) return;
     const nextComments = state.comments.map((c, i) => (i === index ? { ...c, resolved: true } : c));
+    const cleared = state.editingCommentIndex === index;
+    const nextEditing = cleared ? null : state.editingCommentIndex;
+    const nextDraft = cleared ? "" : state.editingCommentDraft;
     writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments });
+    commitState({ comments: nextComments, editingCommentIndex: nextEditing, editingCommentDraft: nextDraft });
   }
 
   function replyToComment(index: number, body: string): void {
@@ -807,7 +984,7 @@ export function createDiffSessionController(
     }
     log.info("publish-review sent", { count: state.comments.length });
     writeStoredComments(storage, []);
-    commitState({ comments: [] });
+    commitState({ comments: [], editingCommentIndex: null, editingCommentDraft: "" });
     return true;
   }
 
@@ -838,6 +1015,9 @@ export function createDiffSessionController(
     submitComment,
     cancelCommentForm,
     editComment,
+    setEditingCommentDraft,
+    saveEditedComment,
+    cancelEditComment,
     deleteComment,
     resolveComment,
     replyToComment,

@@ -11,7 +11,7 @@ import { useDiffSessionController, type RefreshButtonState } from "./lib/diff-se
 import { Button } from "@ui/button";
 import { Separator } from "@ui/separator";
 import { Switch } from "./components/ui/switch";
-import type { FileDiffData, GitCommit, OpenCommentForm, ReviewComment } from "./types";
+import type { FileDiffData, GitCommit, OpenCommentForm, PiSession, ReviewComment, Worktree } from "./types";
 
 export type { OpenCommentForm };
 
@@ -62,6 +62,8 @@ export interface PreparedDiffFile {
   area?: "staged" | "unstaged";
   oldFile: FileContents;
   newFile: FileContents;
+  contentUnavailable?: boolean;
+  unavailableReason?: "oversized" | "symlink" | "unavailable";
 }
 
 export interface IndexedFileComment {
@@ -97,6 +99,7 @@ export function prepareDiffFiles(files: readonly FileDiffData[]): PreparedDiffFi
       area: file.area !== "committed" ? file.area : undefined,
       oldFile: { name: file.name, contents: oldContents, cacheKey: pierreFileCacheKey(file.name, oldContents) },
       newFile: { name: file.name, contents: newContents, cacheKey: pierreFileCacheKey(file.name, newContents) },
+      ...(file.contentUnavailable ? { contentUnavailable: true, unavailableReason: file.unavailableReason } : {}),
     };
   });
 }
@@ -121,6 +124,27 @@ export function groupOpenFormsByFile(openForms: readonly OpenCommentForm[]): Map
     list.push(form);
   }
   return byFile;
+}
+
+export function formatSessionRepoLabel(
+  session: Pick<PiSession, "repo" | "sandbox" | "peerName" | "containerName">,
+): string {
+  if (session.sandbox === "podman" && (!session.repo || session.repo === "workspace")) {
+    return session.peerName || session.containerName || "podman";
+  }
+  return session.repo || session.peerName || session.containerName || "workspace";
+}
+
+export function formatWorktreeLabel(
+  wt: Pick<Worktree, "branch" | "sandbox" | "peerName" | "containerName">,
+): string {
+  const branch = wt.branch && wt.branch !== "(unknown)" ? wt.branch : "";
+  if (wt.sandbox === "podman") {
+    const peer = wt.peerName || wt.containerName || "";
+    if (peer && branch && peer !== branch) return `${peer} · ${branch}`;
+    return peer || branch || "podman";
+  }
+  return wt.branch || "(unknown)";
 }
 
 // ── RefreshButton ───────────────────────────────────────────────────
@@ -171,6 +195,8 @@ export function App() {
     staleWorktrees,
     comments,
     openForms,
+    editingCommentIndex,
+    editingCommentDraft,
     refreshButton,
   } = state;
 
@@ -236,6 +262,17 @@ export function App() {
   const preparedFiles = useMemo(() => prepareDiffFiles(diffData.files), [diffData.files]);
   const commentsByFile = useMemo(() => groupCommentsByFile(comments), [comments]);
   const openFormsByFile = useMemo(() => groupOpenFormsByFile(openForms), [openForms]);
+  const handleAvailableEditComment = useCallback(
+    (index: number) => controller.editComment(index, { inPlace: false }),
+    [controller],
+  );
+  const handleUnavailableEditComment = useCallback(
+    (index: number) => controller.editComment(index, { inPlace: true }),
+    [controller],
+  );
+  const activeSandbox = activeWorktree
+    ? (activeWorktree.sandbox === "podman" ? activeWorktree : null)
+    : (activeSession?.sandbox === "podman" ? activeSession : null);
 
   // ── Render ────────────────────────────────────────────────────────
 
@@ -247,15 +284,28 @@ export function App() {
         <div className="flex items-center justify-between px-4 h-11 bg-card">
           <div className="flex items-center gap-3 h-full">
             {activeSession ? (
-              <span className="text-xs font-medium text-foreground">{activeSession.repo}</span>
+              <span className="text-xs font-medium text-foreground">{formatSessionRepoLabel(activeSession)}</span>
             ) : (
               <span className="text-xs text-muted-foreground">Waiting for session...</span>
             )}
             {activeSession && (
               <div className="flex items-center gap-1.5">
                 <GitBranch className="h-3.5 w-3.5 text-muted-foreground" />
-                <span className="text-xs text-muted-foreground">{activeWorktree?.branch || diffData.branch}</span>
+                <span className="text-xs text-muted-foreground">{activeWorktree?.branch || diffData.branch || activeSession.branch}</span>
               </div>
+            )}
+            {activeSandbox && (
+              <span
+                data-pidiff-sandbox="podman"
+                className="inline-flex items-center gap-1 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-foreground"
+                title={
+                  activeSandbox.containerName
+                    ? `Podman sandbox: ${activeSandbox.containerName}`
+                    : "Podman sandbox workspace"
+                }
+              >
+                🐳 {activeSandbox.peerName || activeSandbox.containerName || "podman"}
+              </span>
             )}
             <Separator orientation="vertical" className="h-5" />
             <div className="flex items-center gap-1">
@@ -401,25 +451,36 @@ export function App() {
           </div>
         )}
 
-        {/* Workspace tabs — each branch/worktree is a tab. */}
+        {/* Workspace tabs — each branch/worktree/Podman sandbox is a tab. */}
         {activeSession && (() => {
-          const tabs = activeSession.worktrees && activeSession.worktrees.length > 0
+          const tabs: Worktree[] = activeSession.worktrees && activeSession.worktrees.length > 0
             ? activeSession.worktrees
-            : [{ path: activeSession.cwd, branch: diffData.branch || activeSession.branch, head: "", isMain: true }];
+            : [{
+                path: activeSession.cwd,
+                branch: diffData.branch || activeSession.branch,
+                head: "",
+                isMain: true,
+                ...(activeSession.sandbox ? { sandbox: activeSession.sandbox } : {}),
+                ...(activeSession.containerName ? { containerName: activeSession.containerName } : {}),
+                ...(activeSession.peerName ? { peerName: activeSession.peerName } : {}),
+              }];
           return (
             <div className="flex items-center gap-1 px-4 py-1 bg-card border-t border-border overflow-x-auto">
               {tabs.map(wt => {
                 const isActive = activeWorktree ? activeWorktree.path === wt.path : wt.isMain;
                 const isStale = staleWorktrees.has(wt.path);
+                const isPodman = wt.sandbox === "podman";
                 return (
                   <button key={wt.path} onClick={() => controller.switchWorktree(wt)}
+                    title={isPodman ? `Podman sandbox: ${wt.containerName || wt.peerName || wt.path}` : wt.path}
+                    data-pidiff-sandbox-tab={isPodman ? "podman" : undefined}
                     className={cn(
                       "flex items-center gap-1.5 px-3 py-1 rounded-md text-xs whitespace-nowrap transition-colors",
                       isActive ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground hover:bg-secondary/50",
                     )}>
-                    <GitBranch className="h-3 w-3" />
-                    {wt.branch}
-                    {wt.isMain && tabs.length > 1 && <span className="text-[9px] text-muted-foreground">(root)</span>}
+                    {isPodman ? <span aria-hidden="true">🐳</span> : <GitBranch className="h-3 w-3" />}
+                    {formatWorktreeLabel(wt)}
+                    {wt.isMain && !isPodman && tabs.length > 1 && <span className="text-[9px] text-muted-foreground">(root)</span>}
                     {isStale && !isActive && <span className="h-2 w-2 rounded-full bg-amber-400 flex-shrink-0" />}
                   </button>
                 );
@@ -516,6 +577,22 @@ export function App() {
           <main ref={scrollRef} className="flex-1 overflow-y-auto">
             <div className="p-4 space-y-4">
               {preparedFiles.map(file => (
+                file.contentUnavailable ? (
+                  <UnavailableFileCard
+                    key={file.key}
+                    file={file}
+                    comments={commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS}
+                    editingCommentIndex={editingCommentIndex}
+                    editingCommentDraft={editingCommentDraft}
+                    onEditComment={handleUnavailableEditComment}
+                    onChangeEditingDraft={controller.setEditingCommentDraft}
+                    onSaveEditedComment={controller.saveEditedComment}
+                    onCancelEditComment={controller.cancelEditComment}
+                    onDeleteComment={controller.deleteComment}
+                    onResolveComment={controller.resolveComment}
+                    onReplyComment={controller.replyToComment}
+                  />
+                ) : (
                 <FileBlock key={file.key}
                   oldFile={file.oldFile}
                   newFile={file.newFile}
@@ -536,10 +613,11 @@ export function App() {
                   onAddCommentForm={controller.addCommentForm}
                   onSubmitComment={controller.submitComment}
                   onCancelCommentForm={controller.cancelCommentForm}
-                  onEditComment={controller.editComment}
+                  onEditComment={handleAvailableEditComment}
                   onDeleteComment={controller.deleteComment}
                   onResolveComment={controller.resolveComment}
                   onReplyComment={controller.replyToComment} />
+                )
               ))}
             </div>
           </main>
@@ -547,6 +625,126 @@ export function App() {
       )}
     </div>
     </WorkerPoolContextProvider>
+  );
+}
+
+// ── UnavailableFileCard ─────────────────────────────────────────────
+
+export function UnavailableFileCard({
+  file,
+  comments,
+  editingCommentIndex,
+  editingCommentDraft,
+  onEditComment,
+  onChangeEditingDraft,
+  onSaveEditedComment,
+  onCancelEditComment,
+  onDeleteComment,
+  onResolveComment,
+  onReplyComment,
+}: {
+  file: Pick<PreparedDiffFile, "path" | "area" | "unavailableReason">;
+  comments: readonly IndexedFileComment[];
+  editingCommentIndex: number | null;
+  editingCommentDraft: string;
+  onEditComment: (index: number) => void;
+  onChangeEditingDraft: (draft: string) => void;
+  onSaveEditedComment: (index: number, body: string) => void;
+  onCancelEditComment: () => void;
+  onDeleteComment: (index: number) => void;
+  onResolveComment: (index: number) => void;
+  onReplyComment: (index: number, body: string) => void;
+}) {
+  return (
+    <div
+      data-diff-file={file.path}
+      data-pidiff-unavailable={file.unavailableReason || "unavailable"}
+      className="overflow-hidden rounded-lg border border-neutral-800 bg-card"
+    >
+      <div className="flex items-center justify-between px-3 py-2 border-b border-border text-xs font-mono text-foreground">
+        <span>{file.path}</span>
+        {file.area && (
+          <span className={cn(
+            "rounded px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wider",
+            file.area === "staged" ? "bg-green-500/15 text-green-400" : "bg-yellow-500/15 text-yellow-400",
+          )}>
+            {file.area}
+          </span>
+        )}
+      </div>
+      <div className="px-4 py-3 text-xs text-muted-foreground">
+        {file.unavailableReason === "oversized"
+          ? "Working-tree diff preview unavailable (file exceeds 10 MiB limit)."
+          : file.unavailableReason === "symlink"
+            ? "Working-tree diff preview unavailable (symlink target not followed)."
+            : "Working-tree diff preview unavailable (non-regular file or submodule)."}
+      </div>
+      {comments.length > 0 && (
+        <div className="border-t border-border">
+          {comments.map(({ comment, globalIndex }) => (
+            editingCommentIndex === globalIndex ? (
+              <InlineCommentEditForm
+                key="active-edit-form"
+                draft={editingCommentDraft}
+                onChangeDraft={onChangeEditingDraft}
+                onSave={(body) => onSaveEditedComment(globalIndex, body)}
+                onCancel={onCancelEditComment}
+              />
+            ) : (
+              <InlineComment
+                key={`${comment.file}:${comment.line}:${globalIndex}`}
+                comment={comment}
+                globalIndex={globalIndex}
+                onEdit={onEditComment}
+                onDelete={onDeleteComment}
+                onResolve={onResolveComment}
+                onReply={onReplyComment}
+              />
+            )
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InlineCommentEditForm({
+  draft,
+  onChangeDraft,
+  onSave,
+  onCancel,
+}: {
+  draft: string;
+  onChangeDraft: (value: string) => void;
+  onSave: (body: string) => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div data-pidiff-unavailable-edit-form="true" className="max-w-[95%] sm:max-w-[70%] m-5">
+      <div className="bg-card rounded-lg border p-5 shadow-sm">
+        <textarea
+          value={draft}
+          onChange={e => onChangeDraft(e.target.value)}
+          placeholder="Edit comment"
+          className="min-h-[60px] w-full resize-none rounded-md border bg-background p-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+          onKeyDown={e => {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) onSave(draft);
+            if (e.key === "Escape") onCancel();
+          }}
+        />
+        <div className="mt-3 flex items-center gap-2">
+          <Button size="sm" className="cursor-pointer" onClick={() => onSave(draft)} disabled={!draft.trim()}>
+            Save
+          </Button>
+          <button
+            onClick={onCancel}
+            className="cursor-pointer px-3 py-1 text-sm text-muted-foreground transition-colors hover:text-foreground"
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 

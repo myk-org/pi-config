@@ -6,7 +6,9 @@
  */
 
 import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { createLogger } from "../extensions/shared/logger.ts";
@@ -15,11 +17,428 @@ const execFileAsync = promisify(execFile);
 
 const log = createLogger("pidiff");
 
+/** Hardened git flags preventing container/repo `.git/config` from executing host commands. */
+export const SAFE_GIT_FLAGS = [
+  "-c", "core.fsmonitor=false",
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.sshCommand=false",
+  "-c", "core.pager=cat",
+  "-c", "core.editor=false",
+  "-c", "core.attributesFile=/dev/null",
+  "-c", "diff.external=",
+  "-c", "diff.textconv=",
+  "-c", "diff.ignoreSubmodules=all",
+  "-c", "status.submoduleSummary=false",
+  "-c", "submodule.recurse=false",
+  "-c", "gpg.program=false",
+  "-c", "log.showSignature=false",
+  "-c", "credential.helper=",
+] as const;
+
+/** Hardened environment isolating host git calls from system/global config and attributes. */
+export function buildSafeGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...baseEnv,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_ATTR_NOSYSTEM: "1",
+  };
+}
+
+const DRIVER_ENUM_ARGS = [
+  ...SAFE_GIT_FLAGS,
+  "config",
+  "--includes",
+  "--show-origin",
+  "--null",
+  "--name-only",
+  "--get-regexp",
+  "^(filter|diff|include|includeIf)\\.",
+] as const;
+
+interface DriverFlagsCacheEntry {
+  fingerprint: string;
+  flags: string[];
+}
+
+const DRIVER_FLAGS_CACHE_MAX = 64;
+const driverFlagsCache = new Map<string, DriverFlagsCacheEntry>();
+
+function resolveConfigFilesToStat(cwd: string): string[] {
+  const resolvedCwd = path.resolve(cwd);
+  const dotGit = path.join(resolvedCwd, ".git");
+  const files: string[] = [];
+  try {
+    const st = fs.lstatSync(dotGit);
+    if (st.isDirectory()) {
+      files.push(path.join(dotGit, "config"));
+      files.push(path.join(dotGit, "config.worktree"));
+      return files;
+    }
+    if (st.isFile() && st.size <= 4096) {
+      const raw = fs.readFileSync(dotGit, "utf-8").trim();
+      const match = /^gitdir:\s*(.+)$/i.exec(raw);
+      if (match) {
+        const wtGitDir = path.resolve(resolvedCwd, match[1].trim());
+        files.push(path.join(wtGitDir, "config"));
+        files.push(path.join(wtGitDir, "config.worktree"));
+        const commondirFile = path.join(wtGitDir, "commondir");
+        try {
+          const cst = fs.lstatSync(commondirFile);
+          if (cst.isFile() && cst.size <= 4096) {
+            const commonRel = fs.readFileSync(commondirFile, "utf-8").trim();
+            if (commonRel) {
+              const commonDir = path.resolve(wtGitDir, commonRel);
+              files.push(path.join(commonDir, "config"));
+            }
+          }
+        } catch { /* no commondir */ }
+        return files;
+      }
+    }
+  } catch {
+    // Non-root subdirectory or non-git path — return empty to bypass cache.
+  }
+  return files;
+}
+
+const MAX_CACHED_CONFIG_BYTES = 256 * 1024;
+
+function computeConfigFingerprint(cwd: string): string | null {
+  const files = resolveConfigFilesToStat(cwd);
+  if (files.length === 0) return null;
+  const parts: string[] = [];
+  for (const file of files) {
+    let fd: number | null = null;
+    try {
+      const st = fs.lstatSync(file);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_CACHED_CONFIG_BYTES) return null;
+      const flags =
+        fs.constants.O_RDONLY |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_NONBLOCK ?? 0);
+      fd = fs.openSync(file, flags);
+      const fstat = fs.fstatSync(fd);
+      if (!fstat.isFile() || fstat.size > MAX_CACHED_CONFIG_BYTES) return null;
+      const content = fs.readFileSync(fd);
+      const digest = createHash("sha256").update(content).digest("hex");
+      parts.push(`${file}:${digest}`);
+    } catch (err: any) {
+      if (err?.code === "ENOENT") {
+        parts.push(`${file}:absent`);
+      } else {
+        return null;
+      }
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+  }
+  return parts.join("|");
+}
+
+function isNoMatchingConfigKeysError(err: any): boolean {
+  const exitCode = typeof err?.status === "number" ? err.status : err?.code;
+  return (
+    exitCode === 1 &&
+    !err?.killed &&
+    !err?.signal &&
+    err?.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+  );
+}
+
+function parseDriverDisableOutput(raw: string): { flags: string[]; hasIncludes: boolean } {
+  const filterDrivers = new Set<string>();
+  const diffDrivers = new Set<string>();
+  let hasIncludes = false;
+  const tokens = raw.split("\0");
+  // `--show-origin --null --name-only` emits alternating `origin\0key\0` pairs.
+  for (let i = 1; i < tokens.length; i += 2) {
+    const key = tokens[i];
+    if (!key) continue;
+    if (key.startsWith("include.") || key.startsWith("includeif.")) {
+      hasIncludes = true;
+      continue;
+    }
+    if (key.startsWith("filter.")) {
+      const lastDot = key.lastIndexOf(".");
+      if (lastDot > 7) {
+        const attr = key.slice(lastDot + 1);
+        if (attr === "clean" || attr === "smudge" || attr === "process" || attr === "required") {
+          const driver = key.slice(7, lastDot);
+          if (driver) filterDrivers.add(driver);
+        }
+      }
+    } else if (key.startsWith("diff.")) {
+      const lastDot = key.lastIndexOf(".");
+      if (lastDot > 5) {
+        const attr = key.slice(lastDot + 1);
+        if (attr === "command" || attr === "textconv") {
+          const driver = key.slice(5, lastDot);
+          if (driver) diffDrivers.add(driver);
+        }
+      }
+    }
+  }
+
+  const flags: string[] = [];
+  for (const name of filterDrivers) {
+    flags.push(
+      "-c", `filter.${name}.clean=`,
+      "-c", `filter.${name}.smudge=`,
+      "-c", `filter.${name}.process=`,
+      "-c", `filter.${name}.required=false`,
+    );
+  }
+  for (const name of diffDrivers) {
+    flags.push(
+      "-c", `diff.${name}.command=`,
+      "-c", `diff.${name}.textconv=`,
+    );
+  }
+  return { flags, hasIncludes };
+}
+
+function storeDriverFlagsCache(cacheKey: string, fingerprint: string | null, flags: string[], hasIncludes: boolean): void {
+  if (!fingerprint || hasIncludes) {
+    driverFlagsCache.delete(cacheKey);
+    return;
+  }
+  if (driverFlagsCache.size >= DRIVER_FLAGS_CACHE_MAX && !driverFlagsCache.has(cacheKey)) {
+    const oldest = driverFlagsCache.keys().next().value;
+    if (oldest !== undefined) driverFlagsCache.delete(oldest);
+  }
+  driverFlagsCache.set(cacheKey, { fingerprint, flags });
+}
+
+/**
+ * Enumerate repository-configured `filter.<name>.*` and `diff.<name>.*` driver names
+ * (using `git config --includes` under `buildSafeGitEnv()`, covering `.git/config`,
+ * `config.worktree`, and all `include.*`/`includeIf.*` targets without executing external
+ * programs) and return `-c` overrides neutralizing every driver's executable hooks.
+ * Never caches Podman sandbox workspaces (which are container-writable); for host repos
+ * without includes, caches only when before- and after-enumeration SHA-256 content hashes match.
+ */
+export function collectRepoDriverDisableFlags(gitBin: string, cwd: string): string[] {
+  const isUntrustedSandbox = inspectVerifiedPodmanSandbox(cwd) !== null;
+  const cacheKey = `${gitBin}\0${path.resolve(cwd)}`;
+  const beforeFingerprint = isUntrustedSandbox ? null : computeConfigFingerprint(cwd);
+  if (beforeFingerprint) {
+    const cached = driverFlagsCache.get(cacheKey);
+    if (cached && cached.fingerprint === beforeFingerprint) {
+      return cached.flags;
+    }
+  }
+
+  let raw = "";
+  try {
+    raw = execFileSync(gitBin, [...DRIVER_ENUM_ARGS], {
+      cwd,
+      encoding: "utf-8",
+      timeout: 2000,
+      env: buildSafeGitEnv(),
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 1024 * 1024,
+    });
+  } catch (err: any) {
+    if (!isNoMatchingConfigKeysError(err)) {
+      driverFlagsCache.delete(cacheKey);
+      log.warn("driver_enum_failed_closed", { cwd, code: err?.code ?? err?.status ?? null, message: err?.message });
+      throw err;
+    }
+  }
+
+  const { flags, hasIncludes } = parseDriverDisableOutput(raw);
+  const afterFingerprint = beforeFingerprint ? computeConfigFingerprint(cwd) : null;
+  const stableFingerprint = beforeFingerprint && afterFingerprint === beforeFingerprint ? afterFingerprint : null;
+  storeDriverFlagsCache(cacheKey, stableFingerprint, flags, hasIncludes);
+  return flags;
+}
+
+/** Async non-blocking counterpart to `collectRepoDriverDisableFlags` for async registration/refresh paths. */
+export async function collectRepoDriverDisableFlagsAsync(gitBin: string, cwd: string): Promise<string[]> {
+  const isUntrustedSandbox = inspectVerifiedPodmanSandbox(cwd) !== null;
+  const cacheKey = `${gitBin}\0${path.resolve(cwd)}`;
+  const beforeFingerprint = isUntrustedSandbox ? null : computeConfigFingerprint(cwd);
+  if (beforeFingerprint) {
+    const cached = driverFlagsCache.get(cacheKey);
+    if (cached && cached.fingerprint === beforeFingerprint) {
+      return cached.flags;
+    }
+  }
+
+  let raw = "";
+  try {
+    const { stdout } = await execFileAsync(gitBin, [...DRIVER_ENUM_ARGS], {
+      cwd,
+      encoding: "utf-8",
+      timeout: 2000,
+      env: buildSafeGitEnv(),
+      maxBuffer: 1024 * 1024,
+    });
+    raw = stdout;
+  } catch (err: any) {
+    if (!isNoMatchingConfigKeysError(err)) {
+      driverFlagsCache.delete(cacheKey);
+      log.warn("driver_enum_async_failed_closed", { cwd, code: err?.code ?? err?.status ?? null, message: err?.message });
+      throw err;
+    }
+  }
+
+  const { flags, hasIncludes } = parseDriverDisableOutput(raw);
+  const afterFingerprint = beforeFingerprint ? computeConfigFingerprint(cwd) : null;
+  const stableFingerprint = beforeFingerprint && afterFingerprint === beforeFingerprint ? afterFingerprint : null;
+  storeDriverFlagsCache(cacheKey, stableFingerprint, flags, hasIncludes);
+  return flags;
+}
+
+/** Build full hardened git argv neutralizing both static and repo-declared driver commands. */
+export function buildSafeGitArgs(gitBin: string, cwd: string, args: readonly string[]): string[] {
+  return [...SAFE_GIT_FLAGS, ...collectRepoDriverDisableFlags(gitBin, cwd), ...args];
+}
+
+/** Async non-blocking variant of `buildSafeGitArgs`. */
+export async function buildSafeGitArgsAsync(gitBin: string, cwd: string, args: readonly string[]): Promise<string[]> {
+  const driverFlags = await collectRepoDriverDisableFlagsAsync(gitBin, cwd);
+  return [...SAFE_GIT_FLAGS, ...driverFlags, ...args];
+}
+
+const MAX_WORKSPACE_READ_BYTES = 10 * 1024 * 1024;
+
+export type WorkspaceFileUnavailableReason = "oversized" | "symlink" | "unavailable";
+
+export type SafeWorkspaceReadResult =
+  | { ok: true; content: string }
+  | { ok: false; reason: WorkspaceFileUnavailableReason };
+
+/**
+ * Safely read a regular, non-symlink file strictly contained inside `workspaceRoot`.
+ * Rejects symlinks and non-regular files (such as FIFOs) before opening, opens with
+ * `O_NOFOLLOW | O_NONBLOCK` so a TOCTOU swap to a symlink or FIFO cannot leak host files
+ * or block the event loop, verifies `(dev, ino)` against the realpath-verified target
+ * inside `workspaceRoot`, and bounds file size to prevent memory DoS.
+ */
+export function readWorkspaceFileSafelyDetailed(
+  workspaceRoot: string,
+  relFile: string,
+): SafeWorkspaceReadResult {
+  if (typeof workspaceRoot !== "string" || !workspaceRoot.trim()) {
+    return { ok: false, reason: "unavailable" };
+  }
+  if (typeof relFile !== "string" || !relFile || relFile.includes("\0") || path.isAbsolute(relFile)) {
+    return { ok: false, reason: "unavailable" };
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(path.resolve(workspaceRoot));
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  }
+
+  const segments = relFile.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0 || segments.some((s) => s === "." || s === "..")) {
+    return { ok: false, reason: "unavailable" };
+  }
+
+  // Walk every intermediate path component rejecting symlinks before touching the leaf.
+  let current = realRoot;
+  for (let i = 0; i < segments.length - 1; i++) {
+    current = path.join(current, segments[i]);
+    try {
+      const st = fs.lstatSync(current);
+      if (st.isSymbolicLink()) {
+        log.warn("workspace_file_symlink_parent_rejected", { workspaceRoot, relFile });
+        return { ok: false, reason: "symlink" };
+      }
+      if (!st.isDirectory()) {
+        return { ok: false, reason: "unavailable" };
+      }
+    } catch {
+      return { ok: false, reason: "unavailable" };
+    }
+  }
+
+  const targetPath = path.join(current, segments[segments.length - 1]);
+  // Pre-open lstat rejects symlinks, FIFOs, devices, dirs, and oversized files before openSync.
+  try {
+    const preStat = fs.lstatSync(targetPath);
+    if (preStat.isSymbolicLink()) {
+      log.warn("workspace_file_prestat_rejected", { workspaceRoot, relFile, isSymlink: true });
+      return { ok: false, reason: "symlink" };
+    }
+    if (!preStat.isFile()) {
+      log.warn("workspace_file_prestat_rejected", { workspaceRoot, relFile, isFile: false });
+      return { ok: false, reason: "unavailable" };
+    }
+    if (preStat.size > MAX_WORKSPACE_READ_BYTES) {
+      log.warn("workspace_file_prestat_rejected", { workspaceRoot, relFile, size: preStat.size });
+      return { ok: false, reason: "oversized" };
+    }
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  }
+
+  let fd: number | null = null;
+  try {
+    const flags =
+      fs.constants.O_RDONLY |
+      (fs.constants.O_NOFOLLOW ?? 0) |
+      (fs.constants.O_NONBLOCK ?? 0);
+    fd = fs.openSync(targetPath, flags);
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) {
+      log.warn("workspace_file_non_regular_rejected", { workspaceRoot, relFile, size: fstat.size });
+      return { ok: false, reason: "unavailable" };
+    }
+    if (fstat.size > MAX_WORKSPACE_READ_BYTES) {
+      log.warn("workspace_file_non_regular_rejected", { workspaceRoot, relFile, size: fstat.size });
+      return { ok: false, reason: "oversized" };
+    }
+    const realTarget = fs.realpathSync(targetPath);
+    if (!realTarget.startsWith(`${realRoot}${path.sep}`)) {
+      log.warn("workspace_file_escape_rejected", { workspaceRoot, relFile });
+      return { ok: false, reason: "symlink" };
+    }
+    const postStat = fs.lstatSync(realTarget);
+    if (postStat.isSymbolicLink() || postStat.dev !== fstat.dev || postStat.ino !== fstat.ino) {
+      log.warn("workspace_file_toctou_rejected", { workspaceRoot, relFile });
+      return { ok: false, reason: "symlink" };
+    }
+    return { ok: true, content: fs.readFileSync(fd, "utf-8") };
+  } catch (err: any) {
+    if (err?.code === "ELOOP") {
+      log.warn("workspace_file_symlink_rejected", { workspaceRoot, relFile });
+      return { ok: false, reason: "symlink" };
+    }
+    return { ok: false, reason: "unavailable" };
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+/** Convenience wrapper returning UTF-8 contents or `null` when unavailable/rejected. */
+export function readWorkspaceFileSafely(workspaceRoot: string, relFile: string): string | null {
+  const res = readWorkspaceFileSafelyDetailed(workspaceRoot, relFile);
+  return res.ok ? res.content : null;
+}
+
+/** Strict container-name validation matching `scripts/podman-peer-image.mjs`. */
+export const VALID_PEER_CONTAINER_RE = /^pi-peer-[a-z0-9][a-z0-9._-]{0,55}$/;
+
+const MAX_SANDBOX_META_BYTES = 65_536;
+const DEFAULT_BASE_BRANCH_NAMES = new Set(["main", "master", "develop"]);
+
 export interface FileContentsData {
   name: string;
   oldContents: string;
   newContents: string;
   status: "added" | "modified" | "deleted" | "renamed";
+  contentUnavailable?: boolean;
+  unavailableReason?: WorkspaceFileUnavailableReason;
 }
 
 export interface ParsedDiffEntry {
@@ -30,9 +449,23 @@ export interface ParsedDiffEntry {
 
 export interface WorktreeInfo {
   path: string;
+  canonicalPath?: string;
   branch: string;
   head: string;
   isMain: boolean;
+  sandbox?: "podman";
+  containerName?: string;
+  peerName?: string;
+}
+
+export interface VerifiedPodmanSandbox {
+  sandboxDir: string;
+  workspaceDir: string;
+  displayWorkspacePath: string;
+  containerName: string;
+  sourceCwd: string;
+  cname?: string;
+  project?: string;
 }
 
 /** Parse `git diff --name-status` stdout into structured entries. */
@@ -144,12 +577,14 @@ export function batchReadGitObjects(
   let bin = gitBin;
 
   const runShowFallback = (targetSpecs: readonly string[]) => {
+    const safeEnv = buildSafeGitEnv();
     for (const spec of targetSpecs) {
       try {
-        const content = execFileSync(bin, ["show", spec], {
+        const content = execFileSync(bin, buildSafeGitArgs(bin, cwd, ["show", spec]), {
           cwd,
           encoding: "utf-8",
           timeout: FALLBACK_SHOW_TIMEOUT_MS,
+          env: safeEnv,
           stdio: ["ignore", "pipe", "ignore"],
           maxBuffer: FALLBACK_SHOW_MAX_BUFFER,
         });
@@ -162,11 +597,13 @@ export function batchReadGitObjects(
 
   if (batchable.length > 0) {
     const input = `${batchable.join("\n")}\n`;
+    const safeEnv = buildSafeGitEnv();
     const runBatch = () =>
-      execFileSync(bin, ["cat-file", "--batch"], {
+      execFileSync(bin, buildSafeGitArgs(bin, cwd, ["cat-file", "--batch"]), {
         cwd,
         input,
         timeout: CAT_FILE_BATCH_TIMEOUT_MS,
+        env: safeEnv,
         stdio: ["pipe", "pipe", "ignore"],
         maxBuffer: CAT_FILE_BATCH_MAX_BUFFER,
       });
@@ -255,12 +692,13 @@ function normalizeCheckoutPath(cwd: string): string {
   }
 }
 
-function resolveGitCommonDir(gitBin: string, cwd: string): string | null {
+export function resolveGitCommonDir(gitBin: string, cwd: string): string | null {
   try {
-    const out = execFileSync(gitBin, ["rev-parse", "--git-common-dir"], {
+    const out = execFileSync(gitBin, [...SAFE_GIT_FLAGS, "rev-parse", "--git-common-dir"], {
       cwd,
       encoding: "utf-8",
       timeout: 3000,
+      env: buildSafeGitEnv(),
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
     if (!out) return null;
@@ -272,10 +710,11 @@ function resolveGitCommonDir(gitBin: string, cwd: string): string | null {
 
 async function resolveGitCommonDirAsync(gitBin: string, cwd: string): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync(gitBin, ["rev-parse", "--git-common-dir"], {
+    const { stdout } = await execFileAsync(gitBin, [...SAFE_GIT_FLAGS, "rev-parse", "--git-common-dir"], {
       cwd,
       encoding: "utf-8",
       timeout: 3000,
+      env: buildSafeGitEnv(),
     });
     const out = stdout.trim();
     if (!out) return null;
@@ -283,6 +722,202 @@ async function resolveGitCommonDirAsync(gitBin: string, cwd: string): Promise<st
   } catch {
     return null;
   }
+}
+
+/**
+ * Resolve the base branch for branch diffs and commit logs.
+ * Local clones of a feature worktree (such as rootless Podman sandboxes) inherit
+ * `refs/remotes/origin/HEAD -> refs/remotes/origin/<featureBranch>`, which would
+ * collapse the branch diff to empty once pushed. Fall back to `origin/main` /
+ * `origin/master` / `origin/develop` (or local `main` / `master`) in that case.
+ */
+export function resolveDefaultBaseBranch(
+  gitExecFn: (args: string[], cwd: string) => string,
+  cwd: string,
+): string {
+  let currentBranch = "";
+  try {
+    currentBranch = gitExecFn(["branch", "--show-current"], cwd).trim();
+  } catch {
+    currentBranch = "";
+  }
+
+  try {
+    const ref = gitExecFn(["symbolic-ref", "refs/remotes/origin/HEAD"], cwd).trim();
+    const branch = ref.replace("refs/remotes/", "");
+    const isSelfFeatureBranch =
+      Boolean(currentBranch) &&
+      branch === `origin/${currentBranch}` &&
+      !DEFAULT_BASE_BRANCH_NAMES.has(currentBranch);
+    if (branch && !isSelfFeatureBranch) {
+      return branch;
+    }
+  } catch {
+    // Fall through to standard default branch refs.
+  }
+
+  for (const name of ["origin/main", "origin/master", "origin/develop", "main", "master"]) {
+    try {
+      gitExecFn(["rev-parse", "--verify", name], cwd);
+      return name;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return "";
+}
+
+/** Resolve the trusted host Podman sandbox base directory (`~/.pi/sandboxes` or `PI_COMS_SANDBOX_DIR`). */
+export function resolveTrustedSandboxBaseDir(opts?: {
+  sandboxBaseDir?: string;
+  env?: Record<string, string | undefined>;
+}): string {
+  if (typeof opts?.sandboxBaseDir === "string" && opts.sandboxBaseDir.trim()) {
+    return path.resolve(opts.sandboxBaseDir.trim());
+  }
+  const env = opts?.env ?? process.env;
+  const fromEnv = (env?.PI_COMS_SANDBOX_DIR || "").trim();
+  if (fromEnv) return path.resolve(fromEnv);
+  return path.join(os.homedir(), ".pi", "sandboxes");
+}
+
+/**
+ * Strictly verify whether `candidateCwd` is a host-created rootless Podman peer sandbox
+ * workspace (`<sandboxBase>/<validContainerName>/workspace`) with host-owned sibling
+ * metadata `<sandboxBase>/<validContainerName>/source.json` (outside the container's `:rw`
+ * mount so the container cannot forge or edit it).
+ *
+ * Returns verified metadata or `null` on any missing/invalid/symlinked/escaped path.
+ */
+export function inspectVerifiedPodmanSandbox(
+  candidateCwd: string,
+  opts?: { sandboxBaseDir?: string; env?: Record<string, string | undefined> },
+): VerifiedPodmanSandbox | null {
+  if (typeof candidateCwd !== "string" || !candidateCwd.trim()) return null;
+
+  const sandboxBase = resolveTrustedSandboxBaseDir(opts);
+  let realSandboxBase: string;
+  try {
+    realSandboxBase = fs.realpathSync(sandboxBase);
+  } catch {
+    return null;
+  }
+
+  const resolvedCandidate = path.resolve(candidateCwd);
+  let candidateLstat: fs.Stats;
+  try {
+    candidateLstat = fs.lstatSync(resolvedCandidate);
+  } catch {
+    return null;
+  }
+  if (candidateLstat.isSymbolicLink() || !candidateLstat.isDirectory()) return null;
+
+  let realCandidate: string;
+  try {
+    realCandidate = fs.realpathSync(resolvedCandidate);
+  } catch {
+    return null;
+  }
+
+  const rel = path.relative(realSandboxBase, realCandidate);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  const parts = rel.split(path.sep);
+  if (parts.length !== 2 || parts[1] !== "workspace") return null;
+
+  const containerName = parts[0];
+  if (!VALID_PEER_CONTAINER_RE.test(containerName)) return null;
+
+  const sandboxDir = path.join(realSandboxBase, containerName);
+  const workspaceDir = path.join(sandboxDir, "workspace");
+  try {
+    const sbStat = fs.lstatSync(sandboxDir);
+    if (sbStat.isSymbolicLink() || !sbStat.isDirectory()) return null;
+    const wsStat = fs.lstatSync(workspaceDir);
+    if (wsStat.isSymbolicLink() || !wsStat.isDirectory()) return null;
+    fs.lstatSync(path.join(workspaceDir, ".git"));
+  } catch {
+    return null;
+  }
+
+  // Host-owned metadata sits outside `<sandboxDir>/workspace` so the container cannot forge it.
+  const metaPath = path.join(sandboxDir, "source.json");
+  let metaLstat: fs.Stats;
+  try {
+    metaLstat = fs.lstatSync(metaPath);
+  } catch {
+    return null;
+  }
+  if (
+    metaLstat.isSymbolicLink() ||
+    !metaLstat.isFile() ||
+    metaLstat.size <= 0 ||
+    metaLstat.size > MAX_SANDBOX_META_BYTES
+  ) {
+    log.warn("podman_sandbox_meta_rejected", {
+      metaPath,
+      isSymlink: metaLstat.isSymbolicLink(),
+      isFile: metaLstat.isFile(),
+      size: metaLstat.size,
+    });
+    return null;
+  }
+
+  let rawMeta = "";
+  let fd: number | null = null;
+  try {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    fd = fs.openSync(metaPath, flags);
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile() || fstat.size <= 0 || fstat.size > MAX_SANDBOX_META_BYTES) {
+      return null;
+    }
+    rawMeta = fs.readFileSync(fd, "utf-8");
+  } catch (err: any) {
+    log.warn("podman_sandbox_meta_open_failed", { metaPath, error: err?.code || err?.message });
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    const value = JSON.parse(rawMeta);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    parsed = value as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const sourceCwd = typeof parsed.sourceCwd === "string" ? parsed.sourceCwd.trim() : "";
+  if (!sourceCwd || !path.isAbsolute(sourceCwd)) return null;
+
+  // Reject recursive/chained sandboxes: `sourceCwd` must point outside the sandbox base.
+  const normalizedSource = normalizeCheckoutPath(sourceCwd);
+  if (
+    normalizedSource === realSandboxBase ||
+    normalizedSource.startsWith(`${realSandboxBase}${path.sep}`)
+  ) {
+    log.warn("podman_sandbox_recursive_source_rejected", { metaPath, sourceCwd });
+    return null;
+  }
+
+  const cname = typeof parsed.cname === "string" && parsed.cname.trim() ? parsed.cname.trim() : undefined;
+  const project = typeof parsed.project === "string" && parsed.project.trim() ? parsed.project.trim() : undefined;
+  // Logical path under the configured sandbox base (preserves Stow/symlinked `~/.pi` prefixes
+  // matching `session.cwd` and Statuspage `?worktree=` URLs while `workspaceDir` stays canonical).
+  const displayWorkspacePath = path.join(sandboxBase, containerName, "workspace");
+
+  return {
+    sandboxDir,
+    workspaceDir: realCandidate,
+    displayWorkspacePath,
+    containerName,
+    sourceCwd,
+    ...(cname ? { cname } : {}),
+    ...(project ? { project } : {}),
+  };
 }
 
 /**
@@ -310,16 +945,71 @@ export interface RepoCheckoutMatcher {
   matchesAsync: (candidateCwd: string) => Promise<boolean>;
 }
 
+export interface RepoCheckoutMatcherOptions {
+  sandboxBaseDir?: string;
+}
+
+/**
+ * Insert or refresh an entry in a bounded insertion-ordered map, evicting the oldest entry
+ * (and invoking `onEvict` when provided) whenever inserting a new key would exceed `maxEntries`.
+ */
+export function setBoundedMapEntry<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  maxEntries: number,
+  onEvict?: (evictedKey: K, evictedValue: V) => void,
+): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      const oldestValue = map.get(oldestKey)!;
+      map.delete(oldestKey);
+      onEvict?.(oldestKey, oldestValue);
+    }
+  }
+  map.set(key, value);
+}
+
+/**
+ * Return watcher map keys belonging strictly to `owner` (prefixed `${owner}:`) whose path
+ * suffix matches `targetPath` either directly or via `normalizeFn`, leaving all other
+ * session-owned keys (including `pid:cwd` keys containing colons) untouched.
+ */
+export function collectOwnerWatcherKeysForPath(
+  keys: Iterable<string>,
+  owner: string,
+  targetPath: string,
+  normalizeFn: (p: string) => string = (p) => path.resolve(p),
+): string[] {
+  const prefix = `${owner}:`;
+  const targetNorm = normalizeFn(targetPath);
+  const matched: string[] = [];
+  for (const key of keys) {
+    if (!key.startsWith(prefix)) continue;
+    const watchedPath = key.slice(prefix.length);
+    if (watchedPath === targetPath || normalizeFn(watchedPath) === targetNorm) {
+      matched.push(key);
+    }
+  }
+  return matched;
+}
+
 /**
  * Non-blocking checkout matcher for `pidiff-server`'s `register` path.
  * Resolves `projectCwd`'s git common dir once asynchronously, deduplicates
- * concurrent in-flight candidate lookups, and revalidates each registration's
- * candidate checkout against Git so a replaced path can never reuse a stale match.
+ * concurrent in-flight candidate lookups, revalidates each registration's
+ * candidate checkout against Git so a replaced path can never reuse a stale match,
+ * and accepts host-verified rootless Podman sandbox clones whose sibling
+ * `source.json` resolves to a valid checkout/worktree of `projectCwd`.
  */
 export function createRepoCheckoutMatcher(
   projectCwd: string,
   getGitBin: () => string = () => "git",
   resolveCommonDir: (gitBin: string, cwd: string) => Promise<string | null> = resolveGitCommonDirAsync,
+  options: RepoCheckoutMatcherOptions = {},
 ): RepoCheckoutMatcher {
   const normalizedProject = projectCwd ? normalizeCheckoutPath(projectCwd) : "";
   const inFlight = new Map<string, Promise<string | null>>();
@@ -354,17 +1044,39 @@ export function createRepoCheckoutMatcher(
     return pending;
   }
 
+  async function matchesDirectCheckoutAsync(targetCwd: string): Promise<boolean> {
+    const normalizedTarget = normalizeCheckoutPath(targetCwd);
+    if (normalizedTarget === normalizedProject) return true;
+    const [projectCommon, targetCommon] = await Promise.all([
+      getProjectCommonDir(),
+      getCandidateCommonDir(normalizedTarget, targetCwd),
+    ]);
+    return projectCommon !== null && targetCommon !== null && projectCommon === targetCommon;
+  }
+
   async function matchesAsync(candidateCwd: string): Promise<boolean> {
     if (!normalizedProject) return true;
     if (!candidateCwd) return false;
-    const normalizedCandidate = normalizeCheckoutPath(candidateCwd);
-    if (normalizedCandidate === normalizedProject) return true;
-    const [projectCommon, candidateCommon] = await Promise.all([
-      getProjectCommonDir(),
-      getCandidateCommonDir(normalizedCandidate, candidateCwd),
-    ]);
-    const same = projectCommon !== null && candidateCommon !== null && projectCommon === candidateCommon;
-    log.debug("repoCheckoutMatcher.matchesAsync", { projectCwd, candidateCwd, same });
+    if (await matchesDirectCheckoutAsync(candidateCwd)) {
+      log.debug("repoCheckoutMatcher.matchesAsync", { projectCwd, candidateCwd, same: true, via: "git-worktree" });
+      return true;
+    }
+
+    const sandbox = inspectVerifiedPodmanSandbox(candidateCwd, { sandboxBaseDir: options.sandboxBaseDir });
+    if (!sandbox) {
+      log.debug("repoCheckoutMatcher.matchesAsync", { projectCwd, candidateCwd, same: false });
+      return false;
+    }
+
+    const same = await matchesDirectCheckoutAsync(sandbox.sourceCwd);
+    log.debug("repoCheckoutMatcher.matchesAsync", {
+      projectCwd,
+      candidateCwd,
+      sourceCwd: sandbox.sourceCwd,
+      containerName: sandbox.containerName,
+      same,
+      via: "podman-sandbox",
+    });
     return same;
   }
 
