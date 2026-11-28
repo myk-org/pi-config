@@ -16,6 +16,7 @@ import { createDaemonServer, resolveUiDir } from "./daemon-shared.ts";
 import {
   batchReadGitObjects,
   buildSafeGitArgs,
+  buildSafeGitArgsAsync,
   buildSafeGitEnv,
   createRepoCheckoutMatcher,
   inspectVerifiedPodmanSandbox,
@@ -123,7 +124,8 @@ function getWorktrees(cwd: string): WorktreeInfo[] {
 
 async function getWorktreesAsync(cwd: string): Promise<WorktreeInfo[]> {
   try {
-    const { stdout } = await execFileAsync(GIT_BIN, buildSafeGitArgs(GIT_BIN, cwd, ["worktree", "list", "--porcelain"]), {
+    const args = await buildSafeGitArgsAsync(GIT_BIN, cwd, ["worktree", "list", "--porcelain"]);
+    const { stdout } = await execFileAsync(GIT_BIN, args, {
       cwd, encoding: "utf-8", timeout: 5000, env: buildSafeGitEnv(), maxBuffer: 1024 * 1024,
     });
     return parseWorktreeList(stdout);
@@ -230,9 +232,9 @@ function getUnstagedFiles(cwd: string): FileContentsData[] {
       for (const entry of entries) {
         let newContents = "";
         if (entry.status !== "deleted") {
-          const safe = readWorkspaceFileSafely(cwd, entry.name);
-          if (safe === null) continue;
-          newContents = safe;
+          // Retain the tracked change row with empty newContents when the path is a symlink,
+          // submodule gitlink, FIFO, or oversized file so changes never vanish from reviews.
+          newContents = readWorkspaceFileSafely(cwd, entry.name) ?? "";
         }
         unstaged.push({
           name: entry.name,
@@ -337,9 +339,15 @@ function resolveClientRepoKey(cwd: string, sandbox: VerifiedPodmanSandbox | null
 
 function findOwningClientForWorktree(worktreePath: string): PiClient | null {
   const target = path.resolve(worktreePath);
+  // First pass: prefer a client whose active session cwd matches the target checkout exactly
+  // (covers both Podman sandbox peers and linked-worktree agents when multiple agents share a repo).
   for (const client of piClients.values() as Iterable<PiClient>) {
     if (path.resolve(client.session.cwd) === target) return client;
-    if (client.ownWorktrees?.some((wt) => path.resolve(wt.path) === target)) {
+  }
+  // Second pass: only fall back to a dedicated Podman sandbox entry in ownWorktrees; unmanaged
+  // native worktrees fall back to the browser's watched session at the caller.
+  for (const client of piClients.values() as Iterable<PiClient>) {
+    if (client.ownWorktrees?.some((wt) => wt.sandbox === "podman" && path.resolve(wt.path) === target)) {
       return client;
     }
   }

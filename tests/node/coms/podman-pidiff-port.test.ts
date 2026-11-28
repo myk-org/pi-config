@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:
 import { createServer, type Server } from "node:http";
 import net from "node:net";
 import { join, resolve } from "node:path";
+import WebSocket, { WebSocketServer } from "ws";
 import {
   CONTAINER_PIDIFF_BRIDGE_DIR,
   CONTAINER_PIDIFF_BRIDGE_SOCK,
@@ -298,6 +299,100 @@ describe("startHostPidiffBridge (#1542)", () => {
       bridge.close();
       await new Promise<void>((r) => server.close(() => r()));
       assert.equal(existsSync(bridge.bridgeDir), false);
+    }
+  });
+
+  it("allows WebSocket upgrade to /ws/pi across the host bridge", async () => {
+    const server = createServer((_req, res) => { res.writeHead(404); res.end(); });
+    const wss = new WebSocketServer({ server, path: "/ws/pi" });
+    wss.on("connection", (ws) => {
+      ws.on("message", (msg) => ws.send(`echo:${msg.toString()}`));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const bridge = await startHostPidiffBridge(addr.port);
+    const proxy = net.createServer((s) => {
+      const u = net.connect(bridge.socketPath);
+      const done = () => { if (!s.destroyed) s.destroy(); if (!u.destroyed) u.destroy(); };
+      s.on("error", done); u.on("error", done); s.on("close", done); u.on("close", done);
+      s.pipe(u); u.pipe(s);
+    });
+    try {
+      await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+      const pAddr = proxy.address();
+      assert.ok(pAddr && typeof pAddr !== "string");
+      const ws = new WebSocket(`ws://127.0.0.1:${pAddr.port}/ws/pi`);
+      const reply = await new Promise<string>((res, rej) => {
+        ws.once("open", () => ws.send("ping"));
+        ws.once("message", (d) => res(d.toString()));
+        ws.once("error", rej);
+      });
+      assert.equal(reply, "echo:ping");
+      ws.close();
+    } finally {
+      await new Promise<void>((r) => proxy.close(() => r()));
+      bridge.close();
+      await new Promise<void>((r) => wss.close(() => r()));
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("rejects /ws/browser upgrades with 403 across the host bridge", async () => {
+    const server = createServer((_req, res) => { res.writeHead(200); res.end("ok"); });
+    const wss = new WebSocketServer({ server, path: "/ws/browser" });
+    let browserConnected = false;
+    wss.on("connection", () => { browserConnected = true; });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const bridge = await startHostPidiffBridge(addr.port);
+    try {
+      const rawResponse = await new Promise<string>((res, rej) => {
+        const sock = net.connect(bridge.socketPath);
+        let out = "";
+        sock.setEncoding("utf8");
+        sock.on("data", (d) => { out += d; });
+        sock.on("end", () => res(out));
+        sock.on("error", rej);
+        sock.write(
+          "GET /ws/browser HTTP/1.1\r\n" +
+          "Host: 127.0.0.1\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+          "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+      });
+      assert.match(rawResponse, /^HTTP\/1\.1 403 Forbidden/);
+      assert.equal(browserConnected, false);
+    } finally {
+      bridge.close();
+      await new Promise<void>((r) => wss.close(() => r()));
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("rejects pipelined /api/health followed by /ws/browser with 403 across the host bridge", async () => {
+    const { server, port } = await startHealthServer("ok");
+    const bridge = await startHostPidiffBridge(port);
+    try {
+      const rawResponse = await new Promise<string>((res, rej) => {
+        const sock = net.connect(bridge.socketPath);
+        let out = "";
+        sock.setEncoding("utf8");
+        sock.on("data", (d) => { out += d; });
+        sock.on("end", () => res(out));
+        sock.on("error", rej);
+        sock.write(
+          "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n" +
+          "GET /ws/browser HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        );
+      });
+      assert.match(rawResponse, /^HTTP\/1\.1 403 Forbidden/);
+    } finally {
+      bridge.close();
+      await new Promise<void>((r) => server.close(() => r()));
     }
   });
 });

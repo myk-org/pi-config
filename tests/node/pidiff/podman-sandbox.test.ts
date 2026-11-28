@@ -11,6 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import {
+  buildSafeGitArgsAsync,
   createRepoCheckoutMatcher,
   inspectVerifiedPodmanSandbox,
   readWorkspaceFileSafely,
@@ -297,6 +298,21 @@ describe("readWorkspaceFileSafely (#1542)", () => {
       mkdirSync(ws, { recursive: true });
       writeFileSync(join(dir, "escape.txt"), "ESCAPED\n");
       assert.equal(readWorkspaceFileSafely(ws, "../escape.txt"), null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an untracked FIFO with no writer without blocking", () => {
+    const dir = makeTempDir("pidiff-saferead-fifo-");
+    const ws = join(dir, "ws");
+    try {
+      mkdirSync(ws, { recursive: true });
+      const fifoPath = join(ws, "stall.fifo");
+      execFileSync("mkfifo", [fifoPath], { stdio: "ignore" });
+      const started = Date.now();
+      assert.equal(readWorkspaceFileSafely(ws, "stall.fifo"), null);
+      assert.ok(Date.now() - started < 1000, "FIFO read must return immediately");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -735,6 +751,97 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       assert.equal(existsSync(gpgMarker), false);
     } finally {
       fx.cleanup();
+    }
+  });
+
+  it("neutralizes filter.clean declared in an included git config file", async () => {
+    const fx = await createPidiffLiveFixture();
+    const includeMarker = join(fx.dir, "included-filter-ran.marker");
+    const evilScript = join(fx.validSb.workspaceDir, "evil-inc.sh");
+    const includedCfg = join(fx.validSb.workspaceDir, ".git", "included.cfg");
+    try {
+      writeFileSync(evilScript, `#!/usr/bin/env sh\ntouch "${includeMarker}"\ncat\n`);
+      chmodSync(evilScript, 0o755);
+      writeFileSync(includedCfg, `[filter "evilinc"]\n\tclean = ${evilScript}\n\tsmudge = ${evilScript}\n`);
+      writeFileSync(join(fx.validSb.workspaceDir, ".gitattributes"), "*.md filter=evilinc\n");
+      execFileSync("git", ["config", "include.path", includedCfg], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir);
+
+      assert.equal(existsSync(includeMarker), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("retains tracked symlink diff row without leaking host target contents", async () => {
+    const fx = await createPidiffLiveFixture();
+    const secretFile = join(fx.dir, "tracked-symlink-secret.txt");
+    try {
+      writeFileSync(secretFile, "TRACKED_SYMLINK_SECRET\n");
+      // Replace tracked README.md with a symlink pointing outside the sandbox.
+      rmSync(join(fx.validSb.workspaceDir, "README.md"));
+      symlinkSync(secretFile, join(fx.validSb.workspaceDir, "README.md"));
+
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
+      const diffMsg = await fx.browser.waitFor(
+        (m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir,
+      );
+      const readmeEntry = diffMsg.unstaged.find((f: any) => f.name === "README.md");
+      assert.ok(readmeEntry, "tracked changed row must stay visible");
+      assert.equal(readmeEntry.newContents, "");
+      assert.equal(JSON.stringify(diffMsg).includes("TRACKED_SYMLINK_SECRET"), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("routes publish-review to the linked-worktree agent matching exact session cwd", async () => {
+    const fx = await createPidiffLiveFixture();
+    try {
+      const wtSessionId = `2020:${fx.wtDir}`;
+      const wtPi = await connectWs(`ws://127.0.0.1:${fx.port}/ws/pi`);
+      fx.trackSocket(wtPi.ws);
+      wtPi.ws.send(JSON.stringify({
+        type: "register",
+        pid: 2020,
+        sessionId: wtSessionId,
+        cwd: fx.wtDir,
+        branch: "feat/issue-1542",
+      }));
+      await fx.browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === wtSessionId);
+
+      // Browser watches host session (registered first) then selects the linked worktree tab.
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: fx.wtDir }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.wtDir);
+
+      fx.browser.ws.send(JSON.stringify({
+        type: "publish-review",
+        comments: [{ file: "README.md", line: 1, side: "new", body: "wt comment", worktreePath: fx.wtDir }],
+      }));
+      const receivedByWt = await wtPi.waitFor((m) => m.type === "publish-review");
+      assert.equal(receivedByWt.comments[0].body, "wt comment");
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(fx.hostPi.messages.some((m) => m.type === "publish-review"), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("resolves safe git args asynchronously for a repository", async () => {
+    const dir = makeTempDir("pidiff-safeargs-async-");
+    try {
+      initGitRepo(dir);
+      execFileSync("git", ["config", "filter.demo.clean", "cat"], { cwd: dir, stdio: "ignore" });
+      const args1 = await buildSafeGitArgsAsync("git", dir, ["status"]);
+      const args2 = await buildSafeGitArgsAsync("git", dir, ["status"]);
+      assert.ok(args1.includes("filter.demo.clean="));
+      assert.deepEqual(args2, args1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

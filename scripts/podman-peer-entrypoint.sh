@@ -49,8 +49,11 @@ if (process.env.PI_PEER_SESSION) args.push("--session", process.env.PI_PEER_SESS
 const bridgeSock = (process.env.PI_PIDIFF_BRIDGE_SOCK || "").trim();
 const bridgePort = Number.parseInt((process.env.PI_PIDIFF_PORT || "").trim(), 10);
 let bridgeServer = null;
+let launched = false;
 
 function launchPi() {
+  if (launched) return;
+  launched = true;
   const child = spawn("pi", args, { stdio: ["pipe", "pipe", "inherit"] });
   child.stdout.on("data", () => {});
   child.on("error", (err) => {
@@ -85,12 +88,17 @@ if (bridgeSock && Number.isInteger(bridgePort) && bridgePort > 0 && bridgePort <
     localSock.pipe(uds);
     uds.pipe(localSock);
   });
-  bridgeServer.once("error", (err) => {
+  const onStartupError = (err) => {
     process.stderr.write(`[entrypoint] warning: pidiff bridge failed: ${err.message}\n`);
     bridgeServer = null;
     launchPi();
-  });
+  };
+  bridgeServer.once("error", onStartupError);
   bridgeServer.listen(bridgePort, "127.0.0.1", () => {
+    bridgeServer.off("error", onStartupError);
+    bridgeServer.on("error", (err) => {
+      process.stderr.write(`[entrypoint] warning: pidiff bridge error: ${err.message}\n`);
+    });
     launchPi();
   });
 } else {

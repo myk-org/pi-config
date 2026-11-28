@@ -787,9 +787,90 @@ export async function resolveHostPidiffPort(sourceCwd, opts = {}) {
   return null;
 }
 
+const MAX_BRIDGE_HEADER_BYTES = 8192;
+const BRIDGE_HEADER_TIMEOUT_MS = 5000;
+const BRIDGE_HEADER_END = Buffer.from("\r\n\r\n");
+const BRIDGE_ALLOWED_REQ_LINE_RE = /^GET (\/api\/health|\/ws\/pi) HTTP\/1\.1$/;
+
 /**
- * Start a host-side Unix-domain-socket bridge dedicated to ONE rootless Podman container,
- * forwarding streams strictly to host `127.0.0.1:<pidiffPort>`.
+ * Validate and sanitize the initial HTTP/1.1 request arriving over a per-container
+ * `pidiff` Unix-domain-socket bridge.
+ *
+ * Only two endpoints are ever permitted from a containerized peer:
+ * - `GET /api/health` (single non-pipelined request with `Connection: close`)
+ * - `GET /ws/pi` (WebSocket upgrade with `Upgrade: websocket` + `Sec-WebSocket-Key`)
+ *
+ * `/ws/browser`, static assets, and all other paths/methods are rejected with 403 so
+ * code inside the container cannot watch host sessions or inject `publish-review` prompts.
+ */
+function inspectPidiffBridgeRequest(buf) {
+  const headerEnd = buf.indexOf(BRIDGE_HEADER_END);
+  if (headerEnd < 0) return { kind: "incomplete" };
+
+  const headerBlock = buf.subarray(0, headerEnd).toString("latin1");
+  const trailing = buf.subarray(headerEnd + 4);
+  const lines = headerBlock.split("\r\n");
+  const reqMatch = BRIDGE_ALLOWED_REQ_LINE_RE.exec(lines[0] || "");
+  if (!reqMatch) {
+    return { kind: "reject", status: 403, reason: "disallowed_request_line" };
+  }
+  const reqPath = reqMatch[1];
+
+  const headers = new Map();
+  const keptLines = [lines[0]];
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    const colon = line.indexOf(":");
+    if (colon <= 0) {
+      return { kind: "reject", status: 400, reason: "malformed_header" };
+    }
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (!name || /[\r\n\x00]/.test(value)) {
+      return { kind: "reject", status: 400, reason: "invalid_header" };
+    }
+    if (name === "transfer-encoding") {
+      return { kind: "reject", status: 400, reason: "unexpected_transfer_encoding" };
+    }
+    if (name === "content-length" && value !== "0") {
+      return { kind: "reject", status: 400, reason: "unexpected_body" };
+    }
+    const prev = headers.get(name);
+    headers.set(name, prev ? `${prev}, ${value}` : value);
+    if (reqPath === "/api/health" && (name === "connection" || name === "upgrade")) {
+      continue;
+    }
+    keptLines.push(line);
+  }
+
+  if (reqPath === "/api/health") {
+    if (trailing.length > 0) {
+      return { kind: "reject", status: 403, reason: "pipelined_request_rejected" };
+    }
+    keptLines.push("Connection: close");
+    return {
+      kind: "health",
+      payload: Buffer.from(`${keptLines.join("\r\n")}\r\n\r\n`, "latin1"),
+    };
+  }
+
+  const upgrade = (headers.get("upgrade") || "").toLowerCase();
+  const connTokens = (headers.get("connection") || "")
+    .toLowerCase()
+    .split(",")
+    .map((t) => t.trim());
+  const wsKey = headers.get("sec-websocket-key") || "";
+  if (upgrade !== "websocket" || !connTokens.includes("upgrade") || !wsKey) {
+    return { kind: "reject", status: 403, reason: "ws_upgrade_required" };
+  }
+
+  return { kind: "ws-pi", payload: buf };
+}
+
+/**
+ * Start a host-side application-aware Unix-domain-socket bridge dedicated to ONE rootless
+ * Podman container, forwarding ONLY `GET /api/health` and `GET /ws/pi` upgrades to host
+ * `127.0.0.1:<pidiffPort>` (rejecting `/ws/browser` and every other path with 403).
  *
  * Rootless Podman's default `pasta` networking does not route `host.containers.internal` to
  * host loopback (`127.0.0.1`) listeners. Mounting a per-container `0700` temp socket directory
@@ -808,22 +889,80 @@ export async function startHostPidiffBridge(pidiffPort, opts = {}) {
   const activeSockets = new Set();
 
   const server = net.createServer((clientSock) => {
-    const upstream = net.connect({ host: "127.0.0.1", port: pidiffPort });
     activeSockets.add(clientSock);
-    activeSockets.add(upstream);
+    let upstream = null;
+    let decided = false;
+    let chunks = [];
+    let totalBytes = 0;
 
     const teardown = () => {
+      clearTimeout(headerTimer);
       activeSockets.delete(clientSock);
-      activeSockets.delete(upstream);
+      if (upstream) activeSockets.delete(upstream);
       if (!clientSock.destroyed) clientSock.destroy();
-      if (!upstream.destroyed) upstream.destroy();
+      if (upstream && !upstream.destroyed) upstream.destroy();
     };
+
+    const rejectWithStatus = (status, reason) => {
+      if (decided) return;
+      decided = true;
+      clearTimeout(headerTimer);
+      log?.warn?.("podman_pidiff_bridge_request_rejected", { pidiffPort, status, reason });
+      const label = status === 400 ? "Bad Request" : status === 408 ? "Request Timeout" : "Forbidden";
+      try {
+        clientSock.end(`HTTP/1.1 ${status} ${label}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      } catch {
+        teardown();
+      }
+    };
+
+    const headerTimer = setTimeout(() => rejectWithStatus(408, "header_timeout"), BRIDGE_HEADER_TIMEOUT_MS);
+    headerTimer.unref?.();
+
     clientSock.on("error", teardown);
-    upstream.on("error", teardown);
     clientSock.on("close", teardown);
-    upstream.on("close", teardown);
-    clientSock.pipe(upstream);
-    upstream.pipe(clientSock);
+
+    const onData = (chunk) => {
+      if (decided) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BRIDGE_HEADER_BYTES) {
+        rejectWithStatus(403, "header_too_large");
+        return;
+      }
+      chunks.push(chunk);
+      const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+      const verdict = inspectPidiffBridgeRequest(combined);
+      if (verdict.kind === "incomplete") return;
+
+      clientSock.off("data", onData);
+      chunks = [];
+      if (verdict.kind === "reject") {
+        rejectWithStatus(verdict.status, verdict.reason);
+        return;
+      }
+
+      decided = true;
+      clearTimeout(headerTimer);
+      upstream = net.connect({ host: "127.0.0.1", port: pidiffPort });
+      activeSockets.add(upstream);
+      upstream.on("error", teardown);
+      upstream.on("close", teardown);
+
+      if (verdict.kind === "health") {
+        // One-shot health request: half-close client write direction so pipelined requests cannot follow.
+        upstream.write(verdict.payload);
+        upstream.end();
+        upstream.pipe(clientSock);
+        return;
+      }
+
+      // Verified WebSocket upgrade to /ws/pi: forward handshake and switch to bidirectional tunnel.
+      upstream.write(verdict.payload);
+      clientSock.pipe(upstream);
+      upstream.pipe(clientSock);
+    };
+
+    clientSock.on("data", onData);
   });
 
   try {
