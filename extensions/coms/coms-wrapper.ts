@@ -114,9 +114,10 @@ async function acquireAutoStartProjectLock(
             log.warn("coms_auto_start_lock_timeout", { project, lockPath });
             return null;
         }
+        // Keep the poll timer ref'd while actively awaited (bounded by `deadline` above) so
+        // the event loop does not exit with an unsettled promise when no other handles exist.
         await new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, AUTO_START_LOCK_POLL_MS);
-            t.unref?.();
+            setTimeout(resolve, AUTO_START_LOCK_POLL_MS);
         });
     }
 }
