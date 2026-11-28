@@ -1872,4 +1872,45 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
     assert.equal(ctrl.getState().diffData.files[0].name, "stow.ts");
     ctrl.dispose();
   });
+
+  it("does not mark an active host worktree tab stale when the owning Podman session canonical sandbox changes", () => {
+    const logicalSandbox = "/home/user/.pi/sandboxes/pi-peer-proj-stow-0003/workspace";
+    const canonicalSandbox = "/home/user/dotfiles/.pi/sandboxes/pi-peer-proj-stow-0003/workspace";
+    const hostWt: Worktree = { path: "/repo/main", branch: "main", head: "aaa1111", isMain: false };
+    const sPodman = makeSession({
+      sessionId: `7:${logicalSandbox}`,
+      cwd: logicalSandbox,
+      canonicalPath: canonicalSandbox,
+      branch: "feat/stow",
+      sandbox: "podman",
+      containerName: "pi-peer-proj-stow-0003",
+      peerName: "peer-stow",
+      worktrees: [
+        {
+          path: logicalSandbox,
+          canonicalPath: canonicalSandbox,
+          branch: "feat/stow",
+          head: "bbb2222",
+          isMain: true,
+          sandbox: "podman",
+          containerName: "pi-peer-proj-stow-0003",
+          peerName: "peer-stow",
+        },
+        hostWt,
+      ],
+    });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [sPodman] });
+    ctrl.switchWorktree(hostWt);
+    ctrl.handleMessage({
+      type: "status_changed",
+      sessionId: sPodman.sessionId,
+      changedWorktrees: [canonicalSandbox],
+    });
+
+    assert.equal(ctrl.getState().stale, false);
+    assert.equal(ctrl.getState().staleWorktrees.has(canonicalSandbox), true);
+    ctrl.dispose();
+  });
 });

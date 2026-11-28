@@ -522,7 +522,7 @@ export function createDiffSessionController(
   }
 
   function getActiveCanonicalPath(): string | undefined {
-    return state.activeWorktree?.canonicalPath || state.activeSession?.canonicalPath;
+    return state.activeWorktree ? state.activeWorktree.canonicalPath : state.activeSession?.canonicalPath;
   }
 
   function applyDeepLinkResolution(
