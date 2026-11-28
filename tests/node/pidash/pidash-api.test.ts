@@ -481,6 +481,16 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(response.statusCode, 200);
     const alpha = response.json().peers.find((p: any) => p.name === "alpha");
     assert.equal(alpha.container, "pi-peer-proj-a-alpha");
+    assert.equal(alpha.sandbox, "podman");
+  });
+
+  it("exposes sandbox off for native host peers on /api/peers", async () => {
+    const router = createPidashApiRouter(seedPeersFixture());
+    const { response } = await invokeRouter(router, { urlPath: "/api/peers?project=*" });
+    assert.equal(response.statusCode, 200);
+    const beta = response.json().peers.find((p: any) => p.name === "beta");
+    assert.equal(beta.container, null);
+    assert.equal(beta.sandbox, "off");
   });
 
   it("returns legacy bare array on /api/peers when format=array is requested", async () => {

@@ -22,6 +22,7 @@ import { elements, installReactDomShim } from "./react-dom-shim.mjs";
 let vite: ViteDevServer;
 let InfoBar: any;
 let ComsPanel: any;
+let SessionSidebar: any;
 
 before(async () => {
   vite = await createViteServer({
@@ -31,6 +32,7 @@ before(async () => {
   });
   ({ InfoBar } = await vite.ssrLoadModule("/src/components/InfoBar.tsx"));
   ({ ComsPanel } = await vite.ssrLoadModule("/src/components/ComsPanel.tsx"));
+  ({ SessionSidebar } = await vite.ssrLoadModule("/src/components/SessionSidebar.tsx"));
 });
 
 after(() => vite.close());
@@ -365,9 +367,150 @@ describe("PiDash container badges", () => {
       });
       const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "coms-peer-container-badge");
       assert.ok(badge, "expected container badge in ComsPanel");
-      assert.match(badge.textContent, /pi-peer-demo-worker/);
+      assert.match(badge.textContent, /🐳 pi-peer-demo-worker/);
+      assert.match(badge.getAttribute("title") ?? "", /^Podman sandbox: pi-peer-demo-worker/);
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("renders host icon badge for native host peers in ComsPanel", async () => {
+    const { container } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    let handler: ((data: any) => void) | null = null;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => ({ ok: false })) as any;
+    try {
+      await act(async () => {
+        root.render(createElement(ComsPanel, {
+          sendCmd: () => {},
+          onMessage: (fn: (data: any) => void) => {
+            handler = fn;
+            return () => {};
+          },
+          notify: () => {},
+          sessions: [],
+        }));
+      });
+      await act(async () => {
+        handler?.({
+          type: "coms-peers",
+          self: { name: "main", project: "demo" },
+          peers: [
+            {
+              name: "native-worker",
+              purpose: "host peer",
+              model: "m",
+              busy: false,
+              queueDepth: 0,
+              contextUsedPct: 10,
+            },
+          ],
+        });
+      });
+      const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "coms-peer-host-badge");
+      assert.ok(badge, "expected host runtime badge in ComsPanel");
+      assert.equal(badge.textContent.trim(), "🖥");
+      assert.equal(badge.getAttribute("title"), "Host process");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("renders whale badge with Podman sandbox title for containerized peer in SessionSidebar", async () => {
+    const { container } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    const podPeer: SessionInfo = {
+      sessionId: "s-pod",
+      pid: 201,
+      cwd: "/tmp/work",
+      branch: "main",
+      model: "test-model",
+      startedAt: "2026-11-28T00:00:00.000Z",
+      lastActivity: 0,
+      active: true,
+      supervisedPeer: true,
+      comsName: "pod-peer",
+      comsProject: "demo",
+      container: true,
+      containerName: "pi-peer-demo-pod-peer",
+    };
+    await act(async () => {
+      root.render(createElement(SessionSidebar, {
+        sessions: [podPeer],
+        activeSessionId: "s-pod",
+        connected: true,
+        onSelect: () => {},
+        collapsed: false,
+        onToggle: () => {},
+      }));
+    });
+    const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge");
+    assert.ok(badge, "expected sandbox runtime badge in SessionSidebar");
+    assert.equal(badge.textContent.trim(), "🐳");
+    assert.equal(badge.getAttribute("title"), "Podman sandbox: pi-peer-demo-pod-peer");
+  });
+
+  it("renders host badge with Host process title for native supervised peer in SessionSidebar", async () => {
+    const { container } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    const hostPeer: SessionInfo = {
+      sessionId: "s-host-peer",
+      pid: 202,
+      cwd: "/tmp/work",
+      branch: "main",
+      model: "test-model",
+      startedAt: "2026-11-28T00:00:00.000Z",
+      lastActivity: 0,
+      active: true,
+      supervisedPeer: true,
+      comsName: "host-peer",
+      comsProject: "demo",
+    };
+    await act(async () => {
+      root.render(createElement(SessionSidebar, {
+        sessions: [hostPeer],
+        activeSessionId: "s-host-peer",
+        connected: true,
+        onSelect: () => {},
+        collapsed: false,
+        onToggle: () => {},
+      }));
+    });
+    const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge");
+    assert.ok(badge, "expected host runtime badge in SessionSidebar");
+    assert.equal(badge.textContent.trim(), "🖥");
+    assert.equal(badge.getAttribute("title"), "Host process");
+  });
+
+  it("omits host runtime badge for regular non-peer host session in SessionSidebar", async () => {
+    const { container } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    const regularSession: SessionInfo = {
+      sessionId: "s-main",
+      pid: 203,
+      cwd: "/tmp/work",
+      branch: "main",
+      model: "test-model",
+      startedAt: "2026-11-28T00:00:00.000Z",
+      lastActivity: 0,
+      active: true,
+    };
+    await act(async () => {
+      root.render(createElement(SessionSidebar, {
+        sessions: [regularSession],
+        activeSessionId: "s-main",
+        connected: true,
+        onSelect: () => {},
+        collapsed: false,
+        onToggle: () => {},
+      }));
+    });
+    const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge");
+    assert.equal(badge, undefined);
   });
 });

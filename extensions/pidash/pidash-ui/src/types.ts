@@ -125,6 +125,7 @@ export interface ComsPeer {
   tasksSummary?: string | null;
   workload?: { agents: number; tasks: number; crons: number } | null;
   container?: string | null;
+  sandbox?: "podman" | "off";
   supervised?: boolean;
 }
 

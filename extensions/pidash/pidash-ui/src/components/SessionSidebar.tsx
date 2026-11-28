@@ -323,6 +323,7 @@ export function SessionSidebar({
     const isWaiting = isSessionWaitingForInput(s, extraAttentionIds);
     const runningAgents = runningAsyncAgentCount(s);
     const isBusy = isSessionBusy(s);
+    const containerName = s.containerName?.trim() || "";
     const rowKey = opts.keyPrefix ? `${opts.keyPrefix}:${s.sessionId}` : s.sessionId;
     const displayLabel = sessionRowDisplayLabel(s, { preferComsName: opts.preferComsName });
     const indentClass = opts.nested
@@ -514,15 +515,27 @@ export function SessionSidebar({
               AFK
             </span>
           )}
-          {(s.container || s.containerName) && (
+          {s.container || containerName ? (
             <Badge
               variant="outline"
+              data-testid="sidebar-peer-runtime-badge"
+              data-runtime={containerName ? "podman" : "container"}
               className="text-[8px] px-1 py-0 h-3 shrink-0"
-              title={s.containerName ? `Container: ${s.containerName}` : "Containerized session"}
+              title={containerName ? `Podman sandbox: ${containerName}` : "Containerized session"}
             >
-              {s.containerName ? "🐳" : "📦"}
+              {containerName ? "🐳" : "📦"}
             </Badge>
-          )}
+          ) : s.supervisedPeer ? (
+            <Badge
+              variant="outline"
+              data-testid="sidebar-peer-runtime-badge"
+              data-runtime="host"
+              className="text-[8px] px-1 py-0 h-3 shrink-0"
+              title="Host process"
+            >
+              🖥
+            </Badge>
+          ) : null}
         </div>
       </div>
     );

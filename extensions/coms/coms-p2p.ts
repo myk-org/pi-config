@@ -16,7 +16,7 @@
  */
 
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { Text, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { applyExtensionDefaults } from "./themeMap.js";
@@ -50,7 +50,7 @@ import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { setLogFilePrefix } from "../shared/file-logger.js";
 import { ComsRegistry, probeAlive, probeStaleSocket, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
-import { isPeerBusy } from "./coms-registry-core.js";
+import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon } from "./coms-registry-core.js";
 import { isUserMessageDuringInbound, computeMixedTurn } from "./mixed-turn.js";
 import { buildQueuePreview, clearLocalQueue, type QueueRecoveryItem, type QueueRecoveryPreview } from "./queue-recovery.js";
 import { collectWorkload, openBlockers, renderWorkloadPart, toDescribeDetail, type ActiveWorkload, type PeerWorkloadCounts, type WorkloadTask } from "./coms-workload.js";
@@ -1895,7 +1895,7 @@ export function createComsPeerRuntime(
 		// pending-reply progress notes in the refresh key so a progress envelope,
 		// busy transition, or workload.agents change re-renders the pool (#924, #1509).
 		const busyKey = [...peerCards.entries()]
-			.map(([k, v]) => `${k}:${v.staleCount}:${isPeerBusy(v) ? 1 : 0}:${v.workload?.agents ?? ""}`)
+			.map(([k, v]) => `${k}:${v.staleCount}:${isPeerBusy(v) ? 1 : 0}:${v.workload?.agents ?? ""}:${isPeerSandboxed(v) ? 1 : 0}`)
 			.sort()
 			.join(",");
 		const progressKey = [...pendingReplies.entries()]
@@ -2265,6 +2265,7 @@ export function createComsPeerRuntime(
 			: workload
 				? workload.tasksSummary
 				: await readTaskSummary(currentCtx?.cwd ?? process.cwd(), currentCtx?.sessionManager?.getSessionId?.());
+		const containerName = (process.env.PI_COMS_CONTAINER_NAME || "").trim() || null;
 		return {
 			name: ident?.name ?? "unknown",
 			purpose: ident?.purpose ?? "",
@@ -2275,6 +2276,7 @@ export function createComsPeerRuntime(
 			busy: snapshot?.busy ?? (processingInbound || isAgentBusy(ctx)),
 			tasks_summary: tasksSummary,
 			workload: workloadCounts,
+			...(containerName ? { container: containerName } : {}),
 		};
 	}
 
@@ -3331,6 +3333,7 @@ Do not respond to this message.`;
 			workload: PeerWorkloadCounts | null;
 			queue_depth: number;
 			busy: boolean;
+			container?: string | null;
 			progress?: string;
 		}
 		const rows: Row[] = [];
@@ -3362,6 +3365,7 @@ Do not respond to this message.`;
 				workload: card.workload ?? null,
 				queue_depth: card.queue_depth ?? 0,
 				busy: card.busy ?? false,
+				container: card.container ?? null,
 				progress: progressByPeer.get(card.name)?.note,
 			});
 		}
@@ -3421,9 +3425,11 @@ Do not respond to this message.`;
 			const filled = Math.max(0, Math.min(15, Math.round((pctNum / 100) * 15)));
 			const empty = 15 - filled;
 			const pctLabel = r.pct == null ? "--%" : `${r.pct}%`;
+			const runtimeIcon = peerRuntimeIcon(r);
+			const iconCol = visibleWidth(runtimeIcon) < 2 ? `${runtimeIcon} ` : runtimeIcon;
 
 			if (r.stale) {
-				const dimRow = `✗ ${sanitizePeerText(r.name, 40).padEnd(12)} ${abbreviateModel(r.model).padEnd(14)} [${"-".repeat(15)}] ${pctLabel.padStart(4)}  —  ${sanitizePeerText(r.purpose, 120)}`;
+				const dimRow = `✗ ${iconCol} ${sanitizePeerText(r.name, 40).padEnd(12)} ${abbreviateModel(r.model).padEnd(14)} [${"-".repeat(15)}] ${pctLabel.padStart(4)}  —  ${sanitizePeerText(r.purpose, 120)}`;
 				out.push(truncateToWidth(" " + theme.fg("dim", dimRow), width));
 				continue;
 			}
@@ -3447,7 +3453,7 @@ Do not respond to this message.`;
 			const queuePart = renderQueuePart(r.queue_depth, theme);
 			const busyPart = isPeerBusy(r) ? " " + theme.fg("warning", "⚙busy") : "";
 			const progressPart = r.progress ? " " + theme.fg("dim", `⏳${r.progress}`) : "";
-			const line = " " + swatch + " " + namePart + " " + modelPart + " " + bar + pctPart + workloadPart + queuePart + busyPart + progressPart + sep + purposePart;
+			const line = " " + swatch + " " + iconCol + " " + namePart + " " + modelPart + " " + bar + pctPart + workloadPart + queuePart + busyPart + progressPart + sep + purposePart;
 			out.push(truncateToWidth(line, width));
 		}
 
@@ -3924,6 +3930,7 @@ Do not respond to this message.`;
 					queue_depth: card.queue_depth ?? 0,
 					busy: isPeerBusy(card),
 					workload: card.workload ?? null,
+					container: card.container ?? null,
 					color: card.color,
 				}));
 

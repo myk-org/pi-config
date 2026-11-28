@@ -87,7 +87,7 @@ describe("registry-wide peer view", () => {
 
   it("shows the live state that makes the list worth watching", () => {
     const table = formatPeerTable([row({ busy: true, queueDepth: 2, contextUsedPct: 41 })]);
-    assert.match(table, /● peer1 · proj-a \(busy queue:2 ctx:41% pid:100\)/);
+    assert.match(table, /● peer1 · proj-a \(busy queue:2 ctx:41% pid:100 🖥\)/);
     assert.match(formatPeerTable([]), /No peers found/);
   });
 });

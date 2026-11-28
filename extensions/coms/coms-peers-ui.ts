@@ -33,6 +33,7 @@ import {
   collectComsActivityEvents,
   formatComsPeersPlainText,
   isPeerBusy,
+  isPeerSandboxed,
   peerOverlayRowId,
   type RegistryRow,
 } from "./coms-peers.js";
@@ -437,6 +438,7 @@ export async function openComsPeersOverlay(
         footerHints,
         listItems: toRows,
         rowParts: (row, theme: Theme) => {
+          const container = row.container?.trim() || "";
           if (row.stopped) {
             const isReviving = isRevivePending(pendingRevives, peerKey(row), now());
             return {
@@ -445,7 +447,9 @@ export async function openComsPeersOverlay(
               idLabel: theme.fg("dim", sanitizePeerText(row.project, 100)),
               rightParts: [
                 isReviving ? theme.fg("warning", "reviving…") : theme.fg("muted", "stopped"),
-                ...(row.container ? [theme.fg("accent", `🐳 ${sanitizePeerText(row.container, 32)}`)] : []),
+                isPeerSandboxed(row)
+                  ? theme.fg("accent", container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳")
+                  : theme.fg("dim", "🖥"),
                 ...(row.piSessionId ? [theme.fg("dim", "session")] : []),
                 ...(typeof row.exitCode === "number" && row.exitCode !== 0
                   ? [theme.fg("error", `exit:${row.exitCode}`)]
@@ -466,7 +470,9 @@ export async function openComsPeersOverlay(
               theme.fg("muted", busy ? "busy" : "idle"),
               ...(row.queueDepth ? [theme.fg("dim", `queue:${row.queueDepth}`)] : []),
               ...(row.contextUsedPct === null ? [] : [theme.fg("dim", `ctx:${Math.round(row.contextUsedPct)}%`)]),
-              ...(row.container ? [theme.fg("accent", `🐳 ${sanitizePeerText(row.container, 32)}`)] : []),
+              isPeerSandboxed(row)
+                ? theme.fg("accent", container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳")
+                : theme.fg("dim", "🖥"),
               ...((row.hostPid ?? row.pid) ? [theme.fg("dim", `pid:${row.hostPid ?? row.pid}`)] : []),
               ...(workload ? [workload] : []),
             ],
@@ -662,7 +668,8 @@ export async function openComsPeersOverlay(
  *  old text pane is gone. */
 function peerHeader(row: Row, deps: ComsPeersOverlayDeps): string {
   const parts = [sanitizePeerText(row.name, 40), sanitizePeerText(row.project, 40), isPeerBusy(row) ? "busy" : "idle"];
-  if (row.container) parts.push(`🐳 ${sanitizePeerText(row.container, 32)}`);
+  const container = row.container?.trim() || "";
+  parts.push(isPeerSandboxed(row) ? (container ? `🐳 ${sanitizePeerText(container, 32)}` : "🐳") : "🖥");
   if (row.contextUsedPct !== null) parts.push(`ctx ${Math.round(row.contextUsedPct)}%`);
   if (row.queueDepth) parts.push(`queue ${row.queueDepth}`);
   const age = deps.heartbeatAgeSeconds?.(row);

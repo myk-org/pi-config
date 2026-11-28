@@ -369,6 +369,8 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
       const container =
         row.container ??
         (typeof sup?.container === "string" && sup.container.trim() ? sup.container.trim() : null);
+      const sandbox: "podman" | "off" =
+        container || row.sandbox === "podman" || sup?.sandbox === "podman" ? "podman" : "off";
       const hostPid =
         container && sup?.container === container && Number.isInteger(sup?.childPid) && (sup.childPid as number) > 0
           ? (sup.childPid as number)
@@ -390,6 +392,7 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
         pid: hostPid ?? row.pid ?? null,
         hostPid,
         container,
+        sandbox,
         ...(parentSessionId ? { parentSessionId } : {}),
         alive: true,
         startedAt: row.startedAt ?? (typeof sup?.startedAt === "string" ? sup.startedAt : null),

@@ -99,6 +99,21 @@ export function isPeerBusy(
   return Boolean(peer.busy) || (typeof agents === "number" && Number.isFinite(agents) && agents > 0);
 }
 
+/** Whether a peer runs inside a rootless Podman sandbox container (#1547). */
+export function isPeerSandboxed(
+  peer: { container?: string | null; sandbox?: string | null } | null | undefined,
+): boolean {
+  if (!peer) return false;
+  return (typeof peer.container === "string" && peer.container.trim().length > 0) || peer.sandbox === "podman";
+}
+
+/** Single-glyph runtime icon for a peer: Podman sandbox (`🐳`) vs native host (`🖥`) (#1547). */
+export function peerRuntimeIcon(
+  peer: { container?: string | null; sandbox?: string | null } | null | undefined,
+): "🐳" | "🖥" {
+  return isPeerSandboxed(peer) ? "🐳" : "🖥";
+}
+
 /** A peer is live only while it keeps writing its heartbeat.
  *
  *  `kill -0` alone is not enough: a crashed peer's pid can be reused by an unrelated process, and a

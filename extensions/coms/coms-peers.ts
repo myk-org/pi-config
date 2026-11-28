@@ -19,12 +19,14 @@ import {
 import {
   isFreshHeartbeat,
   isPeerBusy,
+  isPeerSandboxed,
+  peerRuntimeIcon,
   pickSupervisionRecord,
   type RegistryRow,
   type SupervisionRecord,
 } from "./coms-registry-core.js";
 
-export { isFreshHeartbeat, isPeerBusy, pickSupervisionRecord, type RegistryRow, type SupervisionRecord };
+export { isFreshHeartbeat, isPeerBusy, isPeerSandboxed, peerRuntimeIcon, pickSupervisionRecord, type RegistryRow, type SupervisionRecord };
 
 const log = createLogger("coms-peers");
 
@@ -78,9 +80,12 @@ export function formatPeerTable(rows: RegistryRow[]): string {
       const queue = row.queueDepth ? ` queue:${row.queueDepth}` : "";
       const ctx = row.contextUsedPct === null ? "" : ` ctx:${Math.round(row.contextUsedPct)}%`;
       const pid = row.hostPid ? ` pid:${row.hostPid}` : (row.pid ? ` pid:${row.pid}` : "");
-      const ctr = row.container ? ` 🐳 ${sanitizePeerText(row.container, 48)}` : "";
+      const container = row.container?.trim() || "";
+      const runtime = isPeerSandboxed(row)
+        ? (container ? ` 🐳 ${sanitizePeerText(container, 48)}` : " 🐳")
+        : " 🖥";
       // #1084: peer-supplied text is sanitized before it reaches a terminal.
-      return `● ${sanitizePeerText(row.name, 40)} · ${sanitizePeerText(row.project, 40)} (${state}${queue}${ctx}${pid}${ctr})${formatWorkloadSuffix(row.workload)} — ${sanitizePeerText(row.cwd, 120) || "?"}`;
+      return `● ${sanitizePeerText(row.name, 40)} · ${sanitizePeerText(row.project, 40)} (${state}${queue}${ctx}${pid}${runtime})${formatWorkloadSuffix(row.workload)} — ${sanitizePeerText(row.cwd, 120) || "?"}`;
     });
   const busyCount = rows.filter((row) => isPeerBusy(row)).length;
   const busyHeader = busyCount > 0 ? ` (${busyCount} busy)` : "";
@@ -675,9 +680,13 @@ export function formatComsPeersPlainText(
     if (lines.length > 0) lines.push("");
     lines.push(`Recently stopped supervised peer(s) (${stoppedPeers.length}):`);
     for (const row of stoppedPeers) {
+      const container = row.container?.trim() || "";
+      const runtime = isPeerSandboxed(row)
+        ? (container ? ` 🐳 ${sanitizePeerText(container, 48)}` : " 🐳")
+        : " 🖥";
       const sessionHint = row.piSessionId ? " [session]" : "";
       lines.push(
-        `○ ${sanitizePeerText(row.name, 40)} · ${sanitizePeerText(row.project, 40)} (stopped${sessionHint}) — ${sanitizePeerText(row.cwd, 120) || "?"}`,
+        `○ ${sanitizePeerText(row.name, 40)} · ${sanitizePeerText(row.project, 40)} (stopped${runtime}${sessionHint}) — ${sanitizePeerText(row.cwd, 120) || "?"}`,
       );
     }
   }

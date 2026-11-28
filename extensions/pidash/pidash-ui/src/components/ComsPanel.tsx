@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 import type { ComsPeer, ComsQueueItem, SessionInfo } from "@/types";
 import { createLogger } from "@/lib/create-logger";
 import { CopyButton } from "@/components/CopyButton";
-import { isPeerBusy } from "../../../../coms/coms-registry-core.ts";
+import { isPeerBusy, isPeerSandboxed } from "../../../../coms/coms-registry-core.ts";
 
 const log = createLogger("ComsPanel");
 
@@ -29,8 +29,10 @@ function formatPeerCopyText(p: ComsPeer): string {
   const statusText = busy
     ? (runningAgents > 0 ? `busy (${runningAgents} agent${runningAgents === 1 ? "" : "s"})` : "busy")
     : "idle";
+  const container = p.container?.trim() || "";
   const lines = [`Peer: ${p.name}${p.project ? ` (${p.project})` : ""}`];
   lines.push(`Status: ${statusText} · ctx ${p.contextUsedPct}% · queue ${p.queueDepth}`);
+  lines.push(`Runtime: ${isPeerSandboxed(p) ? (container ? `Podman sandbox (${container})` : "Podman sandbox") : "Host process"}`);
   if (p.model) lines.push(`Model: ${p.model}`);
   if (p.purpose) lines.push(`Purpose: ${p.purpose}`);
   if (p.cwd) lines.push(`CWD: ${p.cwd}`);
@@ -275,6 +277,7 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
           const isConfirmingKill = confirmKillKey === key;
           const isKilling = killingKey === key;
           const busy = isPeerBusy(p);
+          const container = p.container?.trim() || "";
           const runningAgents = typeof p.workload?.agents === "number" && p.workload.agents > 0 ? p.workload.agents : 0;
           const busyLabel = runningAgents > 0 ? `busy (${runningAgents} agent${runningAgents === 1 ? "" : "s"})` : "busy";
           return (
@@ -286,13 +289,23 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span title={busy ? busyLabel : "idle"}>{busy ? "⚙" : "●"}</span>
                   <span className="font-medium text-foreground flex-1 truncate">{p.name}</span>
-                  {p.container && (
+                  {isPeerSandboxed(p) ? (
                     <span
                       data-testid="coms-peer-container-badge"
+                      data-runtime="podman"
                       className="px-1 py-0.2 rounded border border-border text-[9px] text-cyan-700 dark:text-cyan-400 shrink-0 max-w-[10rem] truncate"
-                      title={`Container: ${p.container} — podman exec -it ${p.container} bash`}
+                      title={container ? `Podman sandbox: ${container} — podman exec -it ${container} bash` : "Podman sandbox"}
                     >
-                      🐳 {p.container}
+                      {container ? `🐳 ${container}` : "🐳"}
+                    </span>
+                  ) : (
+                    <span
+                      data-testid="coms-peer-host-badge"
+                      data-runtime="host"
+                      className="px-1 py-0.2 rounded border border-border text-[9px] text-muted-foreground shrink-0"
+                      title="Host process"
+                    >
+                      🖥
                     </span>
                   )}
                   {p.supervised && (
