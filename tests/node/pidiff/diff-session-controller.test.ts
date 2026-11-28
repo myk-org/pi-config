@@ -1393,7 +1393,69 @@ describe("createDiffSessionController — URL deep-link selection (#1501)", () =
 
     assert.equal(ctrl.getState().comments.length, 1);
     assert.equal(ctrl.getState().comments[0].body, "keep me");
+    assert.equal(ctrl.getState().editingCommentIndex, 0);
     assert.equal(ctrl.getState().openForms.length, 0);
+    ctrl.dispose();
+  });
+
+  it("updates stored comment body via saveEditedComment for unavailable files", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const storage = createMemoryStorage();
+    const ctrl = createDiffSessionController({ send: () => true, storage });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    ctrl.saveEditedComment(0, "updated body");
+
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    assert.equal(ctrl.getState().comments[0].body, "updated body");
+    ctrl.dispose();
+  });
+
+  it("retains original comment when cancelEditComment closes the unavailable-file editor", () => {
+    const s1 = makeSession({ sessionId: "s1" });
+    const ctrl = createDiffSessionController({ send: () => true });
+
+    ctrl.handleMessage({ type: "sessions-list", sessions: [s1] });
+    ctrl.submitComment("large.ts", "additions", 1, "original");
+    ctrl.handleMessage({
+      type: "diff_update",
+      mode: "branch",
+      branch: "main",
+      cwd: "/repo/main",
+      committed: [],
+      staged: [],
+      unstaged: [{
+        name: "large.ts",
+        oldContents: "",
+        newContents: "",
+        status: "modified",
+        contentUnavailable: true,
+        unavailableReason: "oversized",
+      }],
+    });
+    ctrl.editComment(0);
+    ctrl.cancelEditComment();
+
+    assert.equal(ctrl.getState().editingCommentIndex, null);
+    assert.equal(ctrl.getState().comments[0].body, "original");
     ctrl.dispose();
   });
 });

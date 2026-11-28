@@ -195,6 +195,7 @@ export function App() {
     staleWorktrees,
     comments,
     openForms,
+    editingCommentIndex,
     refreshButton,
   } = state;
 
@@ -568,46 +569,18 @@ export function App() {
             <div className="p-4 space-y-4">
               {preparedFiles.map(file => (
                 file.contentUnavailable ? (
-                  <div
+                  <UnavailableFileCard
                     key={file.key}
-                    data-diff-file={file.path}
-                    data-pidiff-unavailable={file.unavailableReason || "unavailable"}
-                    className="overflow-hidden rounded-lg border border-neutral-800 bg-card"
-                  >
-                    <div className="flex items-center justify-between px-3 py-2 border-b border-border text-xs font-mono text-foreground">
-                      <span>{file.path}</span>
-                      {file.area && (
-                        <span className={cn(
-                          "rounded px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wider",
-                          file.area === "staged" ? "bg-green-500/15 text-green-400" : "bg-yellow-500/15 text-yellow-400",
-                        )}>
-                          {file.area}
-                        </span>
-                      )}
-                    </div>
-                    <div className="px-4 py-3 text-xs text-muted-foreground">
-                      {file.unavailableReason === "oversized"
-                        ? "Working-tree diff preview unavailable (file exceeds 10 MiB limit)."
-                        : file.unavailableReason === "symlink"
-                          ? "Working-tree diff preview unavailable (symlink target not followed)."
-                          : "Working-tree diff preview unavailable (non-regular file or submodule)."}
-                    </div>
-                    {(commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS).length > 0 && (
-                      <div className="border-t border-border">
-                        {(commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS).map(({ comment, globalIndex }) => (
-                          <InlineComment
-                            key={globalIndex}
-                            comment={comment}
-                            globalIndex={globalIndex}
-                            onEdit={controller.editComment}
-                            onDelete={controller.deleteComment}
-                            onResolve={controller.resolveComment}
-                            onReply={controller.replyToComment}
-                          />
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                    file={file}
+                    comments={commentsByFile.get(file.path) ?? EMPTY_FILE_COMMENTS}
+                    editingCommentIndex={editingCommentIndex}
+                    onEditComment={controller.editComment}
+                    onSaveEditedComment={controller.saveEditedComment}
+                    onCancelEditComment={controller.cancelEditComment}
+                    onDeleteComment={controller.deleteComment}
+                    onResolveComment={controller.resolveComment}
+                    onReplyComment={controller.replyToComment}
+                  />
                 ) : (
                 <FileBlock key={file.key}
                   oldFile={file.oldFile}
@@ -641,6 +614,120 @@ export function App() {
       )}
     </div>
     </WorkerPoolContextProvider>
+  );
+}
+
+// ── UnavailableFileCard ─────────────────────────────────────────────
+
+export function UnavailableFileCard({
+  file,
+  comments,
+  editingCommentIndex,
+  onEditComment,
+  onSaveEditedComment,
+  onCancelEditComment,
+  onDeleteComment,
+  onResolveComment,
+  onReplyComment,
+}: {
+  file: Pick<PreparedDiffFile, "path" | "area" | "unavailableReason">;
+  comments: readonly IndexedFileComment[];
+  editingCommentIndex: number | null;
+  onEditComment: (index: number) => void;
+  onSaveEditedComment: (index: number, body: string) => void;
+  onCancelEditComment: () => void;
+  onDeleteComment: (index: number) => void;
+  onResolveComment: (index: number) => void;
+  onReplyComment: (index: number, body: string) => void;
+}) {
+  return (
+    <div
+      data-diff-file={file.path}
+      data-pidiff-unavailable={file.unavailableReason || "unavailable"}
+      className="overflow-hidden rounded-lg border border-neutral-800 bg-card"
+    >
+      <div className="flex items-center justify-between px-3 py-2 border-b border-border text-xs font-mono text-foreground">
+        <span>{file.path}</span>
+        {file.area && (
+          <span className={cn(
+            "rounded px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wider",
+            file.area === "staged" ? "bg-green-500/15 text-green-400" : "bg-yellow-500/15 text-yellow-400",
+          )}>
+            {file.area}
+          </span>
+        )}
+      </div>
+      <div className="px-4 py-3 text-xs text-muted-foreground">
+        {file.unavailableReason === "oversized"
+          ? "Working-tree diff preview unavailable (file exceeds 10 MiB limit)."
+          : file.unavailableReason === "symlink"
+            ? "Working-tree diff preview unavailable (symlink target not followed)."
+            : "Working-tree diff preview unavailable (non-regular file or submodule)."}
+      </div>
+      {comments.length > 0 && (
+        <div className="border-t border-border">
+          {comments.map(({ comment, globalIndex }) => (
+            editingCommentIndex === globalIndex ? (
+              <InlineCommentEditForm
+                key={globalIndex}
+                initialBody={comment.body}
+                onSave={(body) => onSaveEditedComment(globalIndex, body)}
+                onCancel={onCancelEditComment}
+              />
+            ) : (
+              <InlineComment
+                key={globalIndex}
+                comment={comment}
+                globalIndex={globalIndex}
+                onEdit={onEditComment}
+                onDelete={onDeleteComment}
+                onResolve={onResolveComment}
+                onReply={onReplyComment}
+              />
+            )
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InlineCommentEditForm({
+  initialBody,
+  onSave,
+  onCancel,
+}: {
+  initialBody: string;
+  onSave: (body: string) => void;
+  onCancel: () => void;
+}) {
+  const [text, setText] = useState(initialBody);
+  return (
+    <div data-pidiff-unavailable-edit-form="true" className="max-w-[95%] sm:max-w-[70%] m-5">
+      <div className="bg-card rounded-lg border p-5 shadow-sm">
+        <textarea
+          value={text}
+          onChange={e => setText(e.target.value)}
+          placeholder="Edit comment"
+          className="min-h-[60px] w-full resize-none rounded-md border bg-background p-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+          onKeyDown={e => {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) onSave(text);
+            if (e.key === "Escape") onCancel();
+          }}
+        />
+        <div className="mt-3 flex items-center gap-2">
+          <Button size="sm" className="cursor-pointer" onClick={() => onSave(text)} disabled={!text.trim()}>
+            Save
+          </Button>
+          <button
+            onClick={onCancel}
+            className="cursor-pointer px-3 py-1 text-sm text-muted-foreground transition-colors hover:text-foreground"
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 

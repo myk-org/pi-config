@@ -53,6 +53,7 @@ export interface DiffSessionState {
   staleWorktrees: ReadonlySet<string>;
   comments: ReviewComment[];
   openForms: OpenCommentForm[];
+  editingCommentIndex: number | null;
   refreshButton: RefreshButtonState;
 }
 
@@ -91,6 +92,8 @@ export interface DiffSessionController {
   submitComment: (file: string, side: "deletions" | "additions", lineNumber: number, body: string) => void;
   cancelCommentForm: (file: string, side: "deletions" | "additions", lineNumber: number) => void;
   editComment: (index: number) => void;
+  saveEditedComment: (index: number, body: string) => void;
+  cancelEditComment: () => void;
   deleteComment: (index: number) => void;
   resolveComment: (index: number) => void;
   replyToComment: (index: number, body: string) => void;
@@ -307,6 +310,7 @@ export function createDiffSessionController(
     staleWorktrees: new Set<string>(),
     comments: initialComments,
     openForms: [],
+    editingCommentIndex: null,
     refreshButton: getRefreshButtonState(false, false),
   };
 
@@ -607,6 +611,7 @@ export function createDiffSessionController(
             refreshing: false,
             loading: false,
             staleWorktrees: new Set<string>(),
+            editingCommentIndex: null,
             diffData: { mode: "branch", files: [], branch: "" },
           });
           return;
@@ -802,9 +807,11 @@ export function createDiffSessionController(
   function editComment(index: number): void {
     const target = state.comments[index];
     if (!target) return;
-    // Refuse to delete a pending comment when its diff preview is unavailable so no comment is lost.
+    // For files whose diff preview is unavailable, edit in-place without deleting the stored
+    // comment so the original text stays preserved until the user explicitly saves.
     if (state.diffData.files.some((f) => f.name === target.file && f.contentUnavailable)) {
-      log.debug("editComment skipped for unavailable file", { file: target.file, line: target.line });
+      log.debug("editComment opened in-place editor for unavailable file", { file: target.file, line: target.line });
+      commitState({ editingCommentIndex: index });
       return;
     }
     const nextComments = state.comments.filter((_, i) => i !== index);
@@ -816,21 +823,43 @@ export function createDiffSessionController(
       ? state.openForms
       : [...state.openForms, { file: target.file, side, lineNumber: target.line }];
     writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments, openForms: nextForms });
+    commitState({ comments: nextComments, openForms: nextForms, editingCommentIndex: null });
+  }
+
+  function saveEditedComment(index: number, body: string): void {
+    const trimmed = body.trim();
+    if (!trimmed || index < 0 || index >= state.comments.length) return;
+    const nextComments = state.comments.map((c, i) => (i === index ? { ...c, body: trimmed } : c));
+    writeStoredComments(storage, nextComments);
+    commitState({ comments: nextComments, editingCommentIndex: null });
+  }
+
+  function cancelEditComment(): void {
+    if (state.editingCommentIndex === null) return;
+    commitState({ editingCommentIndex: null });
   }
 
   function deleteComment(index: number): void {
     if (index < 0 || index >= state.comments.length) return;
     const nextComments = state.comments.filter((_, i) => i !== index);
+    const nextEditing =
+      state.editingCommentIndex === null
+        ? null
+        : state.editingCommentIndex === index
+          ? null
+          : state.editingCommentIndex > index
+            ? state.editingCommentIndex - 1
+            : state.editingCommentIndex;
     writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments });
+    commitState({ comments: nextComments, editingCommentIndex: nextEditing });
   }
 
   function resolveComment(index: number): void {
     if (index < 0 || index >= state.comments.length) return;
     const nextComments = state.comments.map((c, i) => (i === index ? { ...c, resolved: true } : c));
+    const nextEditing = state.editingCommentIndex === index ? null : state.editingCommentIndex;
     writeStoredComments(storage, nextComments);
-    commitState({ comments: nextComments });
+    commitState({ comments: nextComments, editingCommentIndex: nextEditing });
   }
 
   function replyToComment(index: number, body: string): void {
@@ -853,7 +882,7 @@ export function createDiffSessionController(
     }
     log.info("publish-review sent", { count: state.comments.length });
     writeStoredComments(storage, []);
-    commitState({ comments: [] });
+    commitState({ comments: [], editingCommentIndex: null });
     return true;
   }
 
@@ -884,6 +913,8 @@ export function createDiffSessionController(
     submitComment,
     cancelCommentForm,
     editComment,
+    saveEditedComment,
+    cancelEditComment,
     deleteComment,
     resolveComment,
     replyToComment,

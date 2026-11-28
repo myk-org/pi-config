@@ -2,16 +2,24 @@
  * Render App and RefreshButton to verify presentation over DiffSessionController.
  * Run with: npx tsx --test tests/node/pidiff/app-render.test.ts
  */
-import { register } from "node:module";
+import { createRequire, register } from "node:module";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import React, { createElement } from "react";
+import React, { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { createLogger } from "../../../extensions/pidiff/pidiff-ui/src/lib/create-logger.ts";
+
+const require = createRequire(import.meta.url);
+const { JSDOM } = require("jsdom") as {
+  JSDOM: new (html: string, opts?: { url?: string }) => {
+    window: Window & { HTMLFormElement: unknown; close: () => void };
+  };
+};
 
 (globalThis as { __PIDIFF_DEBUG?: boolean }).__PIDIFF_DEBUG = true;
 
@@ -212,5 +220,149 @@ describe("Podman sandbox labels in App (#1542)", () => {
     assert.equal(prepared.length, 1);
     assert.equal(prepared[0].contentUnavailable, true);
     assert.equal(prepared[0].unavailableReason, "oversized");
+  });
+
+  it("renders pending comments inside the unavailable-file preview card", async () => {
+    const { UnavailableFileCard } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    const html = renderToString(
+      createElement(UnavailableFileCard, {
+        file: { path: "huge.bin", area: "unstaged", unavailableReason: "oversized" },
+        comments: [
+          {
+            globalIndex: 0,
+            comment: { file: "huge.bin", line: 12, side: "new", body: "Please check binary size" },
+          },
+        ],
+        editingCommentIndex: null,
+        onEditComment: () => {},
+        onSaveEditedComment: () => {},
+        onCancelEditComment: () => {},
+        onDeleteComment: () => {},
+        onResolveComment: () => {},
+        onReplyComment: () => {},
+      }),
+    );
+    assert.match(html, /data-pidiff-unavailable="oversized"/);
+    assert.match(html, /file exceeds 10 MiB limit/);
+    assert.match(html, /Please check binary size/);
+  });
+
+  it("renders inline edit form inside the unavailable-file card when editingCommentIndex matches", async () => {
+    const { UnavailableFileCard } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+    const html = renderToString(
+      createElement(UnavailableFileCard, {
+        file: { path: "huge.bin", area: "unstaged", unavailableReason: "oversized" },
+        comments: [
+          {
+            globalIndex: 0,
+            comment: { file: "huge.bin", line: 12, side: "new", body: "Editable unavailable comment" },
+          },
+        ],
+        editingCommentIndex: 0,
+        onEditComment: () => {},
+        onSaveEditedComment: () => {},
+        onCancelEditComment: () => {},
+        onDeleteComment: () => {},
+        onResolveComment: () => {},
+        onReplyComment: () => {},
+      }),
+    );
+    assert.match(html, /data-pidiff-unavailable-edit-form="true"/);
+    assert.match(html, /Editable unavailable comment/);
+    assert.match(html, /Save/);
+  });
+
+  it("wires UnavailableFileCard inside App when diff_update marks a commented file unavailable", async () => {
+    const prevStorage = globalThis.localStorage;
+    const prevWs = globalThis.WebSocket;
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const prevHtmlFormElement = (globalThis as Record<string, unknown>).HTMLFormElement;
+    const prevActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+    const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+      url: "http://localhost/",
+    });
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    (globalThis as Record<string, unknown>).HTMLFormElement = dom.window.HTMLFormElement;
+    globalThis.window = dom.window as unknown as Window & typeof globalThis;
+    globalThis.document = dom.window.document;
+
+    let lastSocket: { onmessage?: (e: { data: string }) => void; onopen?: () => void } | null = null;
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      onmessage?: (e: { data: string }) => void;
+      onopen?: () => void;
+      constructor() {
+        lastSocket = this;
+      }
+      send() {}
+      close() {}
+    } as unknown as typeof WebSocket;
+    globalThis.localStorage = {
+      getItem: (k: string) => {
+        if (k === "pidiff-session") {
+          return JSON.stringify({ sessionId: "s1", cwd: "/tmp/proj", branch: "main", repo: "proj", worktrees: [] });
+        }
+        if (k === "pidiff-comments") {
+          return JSON.stringify([{ file: "huge.bin", line: 3, side: "new", body: "Pending on unavailable file" }]);
+        }
+        return null;
+      },
+      setItem() {},
+      removeItem() {},
+    } as unknown as Storage;
+
+    const container = dom.window.document.getElementById("root")!;
+    const root = createRoot(container);
+    try {
+      const { App } = await import("../../../extensions/pidiff/pidiff-ui/src/App.tsx");
+      await act(async () => {
+        root.render(createElement(App));
+      });
+      await act(async () => {
+        lastSocket?.onopen?.();
+        lastSocket?.onmessage?.({
+          data: JSON.stringify({
+            type: "sessions-list",
+            sessions: [{ sessionId: "s1", cwd: "/tmp/proj", branch: "main", repo: "proj", worktrees: [] }],
+          }),
+        });
+        lastSocket?.onmessage?.({
+          data: JSON.stringify({
+            type: "diff_update",
+            mode: "branch",
+            branch: "main",
+            cwd: "/tmp/proj",
+            committed: [],
+            staged: [],
+            unstaged: [
+              {
+                name: "huge.bin",
+                oldContents: "",
+                newContents: "",
+                status: "modified",
+                contentUnavailable: true,
+                unavailableReason: "oversized",
+              },
+            ],
+          }),
+        });
+      });
+      const rendered = container.innerHTML;
+      assert.match(rendered, /data-pidiff-unavailable="oversized"/);
+      assert.match(rendered, /Pending on unavailable file/);
+    } finally {
+      await act(async () => { root.unmount(); });
+      dom.window.close();
+      globalThis.window = prevWindow;
+      globalThis.document = prevDocument;
+      if (prevHtmlFormElement === undefined) delete (globalThis as Record<string, unknown>).HTMLFormElement;
+      else (globalThis as Record<string, unknown>).HTMLFormElement = prevHtmlFormElement;
+      if (prevActEnv === undefined) delete (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+      else (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+      globalThis.WebSocket = prevWs;
+      globalThis.localStorage = prevStorage;
+    }
   });
 });
