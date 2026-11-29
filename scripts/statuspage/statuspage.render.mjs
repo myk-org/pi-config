@@ -50,6 +50,8 @@ const source = process.argv[2] ?? fs.readFileSync(0, "utf8");
 new Function(source)();
 process.stdout.write(
   JSON.stringify({
+    page_title: (nodes["page-title"] || {}).innerHTML || "",
+    meta: (nodes.meta || {}).innerHTML || "",
     podman_build: (nodes["podman-build"] || {}).innerHTML || "",
     prs: (nodes.prs || {}).innerHTML || "",
     stage: (nodes.stage || {}).innerHTML || "",

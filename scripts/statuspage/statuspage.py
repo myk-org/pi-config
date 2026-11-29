@@ -29,6 +29,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from html import escape as html_escape
@@ -39,11 +40,15 @@ log = logging.getLogger("statuspage")
 
 OPEN = {"pending", "partial_implementation", "not_implemented", "focus_areas_edited"}
 
-AI_REVIEWER_MODES = frozenset({"auto", "qodo", "coderabbit", "off"})
+AI_REVIEWER_MODES = frozenset({"auto", "qodo", "coderabbit", "both", "off"})
+_QODO_NON_EVIDENCE_STATUSES = frozenset({"", "none", "no_review", "no review", "not_found", "not_run"})
 E2E_GATE_MODES = frozenset({"auto", "required", "advisory", "off"})
 GITHUB_BLOCKING_REVIEW_DECISIONS = frozenset({"CHANGES_REQUESTED", "REVIEW_REQUIRED"})
+GITHUB_ALLOWED_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
+GITHUB_BLOCKING_MERGE_STATES = frozenset({"BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", "DRAFT"})
+GITHUB_MERGE_GATE_CHECKS = frozenset({"can-be-merged", "verified"})
 
-DEFAULT_HUMAN_GATED_CHECKS: tuple[str, ...] = ("can-be-merged", "verified")
+DEFAULT_HUMAN_GATED_CHECKS: tuple[str, ...] = ()
 HUMAN_GATED_WHY: dict[str, str] = {
     "can-be-merged": "the aggregate gate over the required checks — it also needs the maintainer's approval",
     "verified": "a check only the maintainer can start",
@@ -270,8 +275,8 @@ def _load_pi_config_statuspage_settings(repo_path: str | Path) -> dict[str, Any]
     resolved: dict[str, Any] = {}
 
     # Lowest precedence: environment variables (matches project-settings.ts order: P > G > E > D).
-    env_ai = (os.environ.get("PI_STATUSPAGE_AI_REVIEWER") or "").strip().lower()
-    if env_ai in AI_REVIEWER_MODES:
+    env_ai = _normalize_ai_reviewer_mode(os.environ.get("PI_STATUSPAGE_AI_REVIEWER"))
+    if env_ai:
         resolved["ai_reviewer"] = env_ai
     env_e2e = (os.environ.get("PI_STATUSPAGE_E2E_GATE") or "").strip().lower()
     if env_e2e in E2E_GATE_MODES:
@@ -286,9 +291,9 @@ def _load_pi_config_statuspage_settings(repo_path: str | Path) -> dict[str, Any]
         raw = _read_json_object(settings_path)
         if not raw:
             continue
-        ai = raw.get("statuspage_ai_reviewer")
-        if isinstance(ai, str) and ai.strip().lower() in AI_REVIEWER_MODES:
-            resolved["ai_reviewer"] = ai.strip().lower()
+        ai = _normalize_ai_reviewer_mode(raw.get("statuspage_ai_reviewer"))
+        if ai:
+            resolved["ai_reviewer"] = ai
         e2e = raw.get("statuspage_e2e_gate")
         if isinstance(e2e, str) and e2e.strip().lower() in E2E_GATE_MODES:
             resolved["e2e_gate"] = e2e.strip().lower()
@@ -340,8 +345,9 @@ def load_config(repo_path: str | Path, config_path: str | Path | None = None) ->
                 if key in raw:
                     cfg[key] = raw[key]
             # Legacy work-status.json flags map cleanly onto Layer 2 settings when not explicitly overridden.
-            if "ai_reviewer" in raw and str(raw["ai_reviewer"]).strip().lower() in AI_REVIEWER_MODES:
-                cfg["ai_reviewer"] = str(raw["ai_reviewer"]).strip().lower()
+            raw_ai_mode = _normalize_ai_reviewer_mode(raw.get("ai_reviewer"))
+            if raw_ai_mode:
+                cfg["ai_reviewer"] = raw_ai_mode
             elif "qodo_enabled" in raw and "ai_reviewer" not in pi_settings:
                 cfg["ai_reviewer"] = "qodo" if raw["qodo_enabled"] else "off"
 
@@ -368,36 +374,118 @@ def load_config(repo_path: str | Path, config_path: str | Path | None = None) ->
     return cfg
 
 
+def _normalize_ai_reviewer_mode(raw: Any) -> str | None:
+    """Normalize ``statuspage_ai_reviewer`` (``auto|qodo|coderabbit|both|off`` or comma-separated)."""
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if val in AI_REVIEWER_MODES:
+        return val
+    if "," in val:
+        parts = {part.strip() for part in val.split(",") if part.strip()}
+        if parts and parts <= {"qodo", "coderabbit"}:
+            return "both" if parts == {"qodo", "coderabbit"} else next(iter(parts))
+    return None
+
+
+def _review_has_qodo_evidence(review: dict[str, Any] | None) -> bool:
+    """Return True when a ``qodo_review()`` payload shows Qodo activity on the PR."""
+    if not isinstance(review, dict) or not review.get("available"):
+        return False
+    if review.get("approved") or review.get("findings") or review.get("reviewed_sha"):
+        return True
+    status = str(review.get("status") or "").strip().lower()
+    if status and status not in _QODO_NON_EVIDENCE_STATUSES:
+        return True
+    total = review.get("total")
+    if isinstance(total, int) and total > 0:
+        return True
+    unresolved = review.get("unresolved")
+    return isinstance(unresolved, int) and unresolved > 0
+
+
+def _review_has_coderabbit_evidence(review: dict[str, Any] | None) -> bool:
+    """Return True when a ``qodo_review()`` payload contains CodeRabbit comments/reviews."""
+    if not isinstance(review, dict) or not review.get("available"):
+        return False
+    return bool(review.get("coderabbit_comments") or review.get("coderabbit"))
+
+
+def ai_provider_label(providers: Sequence[str]) -> str:
+    """Summarize ordered active providers as ``both`` | ``qodo`` | ``coderabbit`` | ``off``."""
+    active = [p for p in ("qodo", "coderabbit") if p in providers]
+    if len(active) == 2:
+        return "both"
+    return active[0] if active else "off"
+
+
+def recommended_review_command(providers: Sequence[str]) -> str | None:
+    """Return the recommended ``/review-handler`` command for active AI reviewer providers."""
+    has_qodo = "qodo" in providers
+    has_cr = "coderabbit" in providers
+    if has_qodo and has_cr:
+        return "/review-handler --autorabbit --autoqodo"
+    if has_qodo:
+        return "/review-handler --autoqodo"
+    if has_cr:
+        return "/review-handler --autorabbit"
+    return None
+
+
+def detect_ai_reviewers(
+    repo_path: str,
+    checks: list[dict[str, Any]] | None = None,
+    mode: str = "auto",
+    *,
+    skip_qodo: bool = False,
+    review_probe: dict[str, Any] | None = None,
+) -> list[str]:
+    """Detect ALL active AI reviewer providers independently in canonical order ``["qodo", "coderabbit"]``.
+
+    In ``auto`` mode, detection relies strictly on live PR evidence (check runs and PR review/comment
+    data from ``review_probe``) — never on repository config files on disk, which may be stale
+    leftovers from an uninstalled or disabled bot. Explicit ``mode`` overrides (``qodo``,
+    ``coderabbit``, ``both``, ``off``) force the selected provider(s).
+    """
+    _ = repo_path
+    normalized = _normalize_ai_reviewer_mode(mode) or "auto"
+    if normalized == "off":
+        return []
+    if normalized == "qodo":
+        return [] if skip_qodo else ["qodo"]
+    if normalized == "coderabbit":
+        return ["coderabbit"]
+    if normalized == "both":
+        return ["coderabbit"] if skip_qodo else ["qodo", "coderabbit"]
+
+    # "auto": inspect live PR evidence for each provider independently (never mutually exclusive).
+    providers: list[str] = []
+    check_names = [str(c.get("name") or "").lower() for c in (checks or []) if isinstance(c, dict)]
+
+    if not skip_qodo and (
+        any(tok in name for name in check_names for tok in ("qodo", "pr-agent", "codium"))
+        or _review_has_qodo_evidence(review_probe)
+    ):
+        providers.append("qodo")
+
+    if any("coderabbit" in name for name in check_names) or _review_has_coderabbit_evidence(review_probe):
+        providers.append("coderabbit")
+
+    return providers
+
+
 def detect_ai_reviewer_provider(
     repo_path: str,
     checks: list[dict[str, Any]] | None = None,
     mode: str = "auto",
     *,
     skip_qodo: bool = False,
+    review_probe: dict[str, Any] | None = None,
 ) -> str:
-    """Resolve active AI reviewer provider (``qodo`` | ``coderabbit`` | ``off``)."""
-    normalized = (mode or "auto").strip().lower()
-    if normalized == "off" or skip_qodo:
-        return "off"
-    if normalized in ("qodo", "coderabbit"):
-        return normalized
-
-    # "auto": inspect PR check runs first, then repository config files.
-    check_names = [str(c.get("name") or "").lower() for c in (checks or []) if isinstance(c, dict)]
-    if any(tok in name for name in check_names for tok in ("qodo", "pr-agent", "codium")):
-        return "qodo"
-    if any("coderabbit" in name for name in check_names):
-        return "coderabbit"
-
-    if repo_path:
-        root = Path(repo_path)
-        for marker in (".pr_agent.toml", ".qodo.toml", ".qodo"):
-            if (root / marker).exists():
-                return "qodo"
-        for marker in (".coderabbit.yaml", ".coderabbit.yml"):
-            if (root / marker).exists():
-                return "coderabbit"
-    return "off"
+    """Resolve active AI reviewer summary (``qodo`` | ``coderabbit`` | ``both`` | ``off``)."""
+    return ai_provider_label(
+        detect_ai_reviewers(repo_path, checks, mode, skip_qodo=skip_qodo, review_probe=review_probe)
+    )
 
 
 def coderabbit_review(
@@ -464,18 +552,24 @@ def classify_checks(
 ) -> dict[str, Any]:
     """Split a head's checks into required (watched), human-gated, and other.
 
+    Layer 1 GitHub merge gate checks (``can-be-merged``, ``verified``) are never carved out of
+    ``watched`` when present on a PR so any failing, cancelled, pending, queued, or missing state
+    blocks readiness and surfaces in ``watched_failed`` / ``watched_pending``.
+
     When ``watched_checks`` is non-empty, enforces that exact configured list (plus any
-    ``extra_required_checks``) with ``bucket: missing`` for any required check that never reported.
-    When ``watched_checks`` is empty, dynamically watches every non-human-gated check reported on
-    the PR excluding ``ignored_checks``, promotes any ``extra_required_checks`` directly into
-    ``watched`` (even if listed in ``human_gated_checks``), and adds ``bucket: missing`` entries
-    for any ``extra_required_checks`` that did not report.
+    ``extra_required_checks`` and any present ``can-be-merged``/``verified`` checks) with
+    ``bucket: missing`` for any required check that never reported.
+    When ``watched_checks`` is empty, dynamically watches every reported check on the PR excluding
+    ``ignored_checks`` (and any custom non-gate ``human_gated_checks``), promotes any
+    ``extra_required_checks`` directly into ``watched``, and adds ``bucket: missing`` entries for
+    any ``extra_required_checks`` that did not report.
 
     Any required check whose bucket is not ``pass``/``skipping``/``pending``/``missing`` (including
     ``fail`` and ``cancel``) is treated as failed so it blocks readiness.
     """
-    human_keys = {check_key(n): n for n in human_gated_checks}
-    ignored_keys = {check_key(n) for n in ignored_checks}
+    human_keys = {check_key(n): n for n in human_gated_checks if check_key(n).lower() not in GITHUB_MERGE_GATE_CHECKS}
+    ignored_keys = {check_key(n) for n in ignored_checks if check_key(n).lower() not in GITHUB_MERGE_GATE_CHECKS}
+    ignored_exact = {n for n in ignored_checks if check_key(n).lower() not in GITHUB_MERGE_GATE_CHECKS}
     extra_req_keys = {check_key(n) for n in extra_required_checks if check_key(n)}
 
     if watched_checks:
@@ -497,18 +591,28 @@ def classify_checks(
             watched.append({
                 "name": found_check.get("name") or name,
                 "state": found_check.get("state") or "MISSING",
-                "bucket": found_check.get("bucket") or "missing",
+                "bucket": str(found_check.get("bucket") or "missing").strip().lower(),
                 "link": found_check.get("link") or "",
             })
+        for k in list(by_key):
+            if k.lower() in GITHUB_MERGE_GATE_CHECKS:
+                found_gate = by_key.pop(k)
+                watched.append({
+                    "name": found_gate.get("name") or k,
+                    "state": found_gate.get("state") or "MISSING",
+                    "bucket": str(found_gate.get("bucket") or "missing").strip().lower(),
+                    "link": found_gate.get("link") or "",
+                })
         human_gated = []
         for name in human_gated_checks:
-            if check_key(name) in seen_wk:
+            ckey = check_key(name)
+            if ckey in seen_wk or ckey.lower() in GITHUB_MERGE_GATE_CHECKS or ckey not in by_key:
                 continue
-            found_hg = by_key.pop(check_key(name), {})
+            found_hg = by_key.pop(ckey)
             human_gated.append({
                 "name": found_hg.get("name") or name,
                 "state": found_hg.get("state") or "MISSING",
-                "bucket": found_hg.get("bucket") or "missing",
+                "bucket": str(found_hg.get("bucket") or "missing").strip().lower(),
                 "why": HUMAN_GATED_WHY.get(name, "human-gated check"),
                 "note": HUMAN_GATED_NOTE.get(name, "requires maintainer action"),
             })
@@ -519,13 +623,12 @@ def classify_checks(
                 c["name"] for c in watched if c["bucket"] not in PASSING_CHECK_BUCKETS | PENDING_CHECK_BUCKETS
             ],
             "watched_pending": [c["name"] for c in watched if c["bucket"] in PENDING_CHECK_BUCKETS],
-            "watched_total": len(combined_watched),
+            "watched_total": len(watched),
             "human_gated": human_gated,
             "other": other,
         }
 
-    # Dynamic mode: resolve explicitly configured extra_required_checks before human-gated bucketing
-    # so a passing/failing webhook check like `verified` or `can-be-merged` is never marked MISSING.
+    # Dynamic mode: resolve explicitly configured extra_required_checks and merge-gate checks into watched.
     watched = []
     human_gated = []
     other = []
@@ -540,10 +643,10 @@ def classify_checks(
         entry = {
             "name": name,
             "state": check.get("state") or "MISSING",
-            "bucket": check.get("bucket") or "missing",
+            "bucket": str(check.get("bucket") or "missing").strip().lower(),
             "link": check.get("link") or "",
         }
-        if ckey in extra_req_keys:
+        if ckey in extra_req_keys or ckey.lower() in GITHUB_MERGE_GATE_CHECKS:
             watched.append(entry)
             seen_watched_keys.add(ckey)
         elif ckey in human_keys:
@@ -553,7 +656,7 @@ def classify_checks(
                 "why": HUMAN_GATED_WHY.get(canonical, "human-gated check"),
                 "note": HUMAN_GATED_NOTE.get(canonical, "requires maintainer action"),
             })
-        elif ckey in ignored_keys or name in ignored_checks:
+        elif ckey in ignored_keys or name in ignored_exact:
             other.append(entry)
         else:
             watched.append(entry)
@@ -706,6 +809,7 @@ def qodo_review(pr_url: str, *, qodo_dir: Path | None = None) -> dict[str, Any]:
 
     state = data.get("qodo_cli_state") or {}
     findings = data.get("qodo") or []
+    coderabbit_comments = data.get("coderabbit") or []
     threads_open = unresolved_threads(pr_url)
     return {
         "available": True,
@@ -722,6 +826,7 @@ def qodo_review(pr_url: str, *, qodo_dir: Path | None = None) -> dict[str, Any]:
         "threads_total": len(findings),
         "threads_open": threads_open,
         "findings": findings,
+        "coderabbit_comments": coderabbit_comments,
     }
 
 
@@ -1023,6 +1128,27 @@ def e2e_badge(
     }
 
 
+def is_blocking_merge_state(
+    merge_state_status: str | None,
+    *,
+    strict_behind_blocks: bool = False,
+) -> bool:
+    """Return True when GitHub's ``mergeStateStatus`` blocks merge readiness.
+
+    ``CLEAN``, ``HAS_HOOKS``, ``BEHIND`` (when ``not strict_behind_blocks``), and empty ``""``
+    (for legacy unit fixtures without ``mergeStateStatus``) are allowed; ``BLOCKED``, ``DIRTY``,
+    ``UNSTABLE``, ``UNKNOWN``, ``DRAFT``, and any other unrecognized non-empty state fail closed.
+    ``UNSTABLE`` stays blocking even if only a check listed in ``ignored_checks`` failed, because
+    Layer 1 always enforces GitHub's own merge state as a hard floor.
+    """
+    state = str(merge_state_status or "").strip().upper()
+    if not state:
+        return False
+    if state == "BEHIND":
+        return strict_behind_blocks
+    return state not in GITHUB_ALLOWED_MERGE_STATES
+
+
 def ready_for_user(
     *,
     approved: bool = False,
@@ -1030,26 +1156,29 @@ def ready_for_user(
     threads_open: int | None = 0,
     watched_failed: list[str] = (),  # type: ignore[assignment]
     watched_pending: list[str] = (),  # type: ignore[assignment]
+    human_gated: list[dict[str, Any]] = (),  # type: ignore[assignment]
     badge_kind: str = "yes",
     mergeable: str | None = None,
+    merge_state_status: str | None = None,
     behind_main: int | None = None,
     draft: bool = False,
     strict_behind_blocks: bool = False,
     unpushed: bool = False,
     ai_reviewer_active: bool = True,
+    ai_reviewer_states: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     e2e_blocking: bool = True,
     review_decision: str | None = None,
 ) -> bool:
-    """Is every automated gate green so the PR is ready for maintainer action?
+    """Strict 2-layer AND readiness contract: Layer 1 GitHub merge readiness AND Layer 2 active gates.
 
-    Layer 1 (Universal Core): open, not draft, not unpushed, ``MERGEABLE``, zero failing or
-    pending required checks, ``0`` known unresolved review threads (``None`` fails closed),
-    and GitHub ``reviewDecision`` satisfied (not ``CHANGES_REQUESTED`` / ``REVIEW_REQUIRED``).
-    Layer 2 (Composable Gates): when ``ai_reviewer_active`` is True, also requires AI reviewer
-    approval at HEAD; when ``e2e_blocking`` is True, also requires ``badge_kind == "yes"``.
-
-    Human-gated webhook checks (``can-be-merged``, ``verified``) are tracked separately in
-    ``merge_ready`` (unless explicitly promoted into ``statuspage_required_checks``).
+    Layer 1 (Universal GitHub Floor — ALWAYS required on every repo): open, not draft, not unpushed,
+    ``MERGEABLE``, non-blocking ``mergeStateStatus``, zero failing/pending/missing checks (including
+    ``can-be-merged`` / ``verified`` and any ``human_gated`` checks), ``0`` known unresolved review
+    threads (``None`` fails closed), and GitHub ``reviewDecision`` satisfied (not
+    ``CHANGES_REQUESTED`` / ``REVIEW_REQUIRED``).
+    Layer 2 (Composable Gates — strictly AND'ed on top whenever active): when ``ai_reviewer_active``
+    is True (or ``ai_reviewer_states`` is non-empty), requires EVERY active AI reviewer provider
+    approved at HEAD; when ``e2e_blocking`` is True, also requires ``badge_kind == "yes"``.
     """
     if unpushed or draft:
         return False
@@ -1057,14 +1186,23 @@ def ready_for_user(
         return False
     if mergeable != "MERGEABLE":
         return False
+    if is_blocking_merge_state(merge_state_status, strict_behind_blocks=strict_behind_blocks):
+        return False
     if watched_failed or watched_pending:
+        return False
+    if any(str(c.get("bucket") or "").strip().lower() not in PASSING_CHECK_BUCKETS for c in human_gated):
         return False
     if threads_open is None or threads_open != 0:
         return False
     decision = str(review_decision or "").strip().upper()
     if decision in GITHUB_BLOCKING_REVIEW_DECISIONS:
         return False
-    if ai_reviewer_active and not (bool(approved) and reviewed_sha_kind == "at_head"):
+    if ai_reviewer_states:
+        if any(
+            not (bool(st.get("approved")) and st.get("reviewed_sha_kind") == "at_head") for st in ai_reviewer_states
+        ):
+            return False
+    elif ai_reviewer_active and not (bool(approved) and reviewed_sha_kind == "at_head"):
         return False
     if e2e_blocking and badge_kind != "yes":
         return False
@@ -1072,7 +1210,11 @@ def ready_for_user(
 
 
 def is_merge_ready(ready: bool, human_gated: list[dict[str, Any]]) -> bool:
-    """True only when ``ready_for_user`` holds AND every present human-gated check passed."""
+    """Deprecated alias for ``ready_for_user`` (retained for JSON schema compatibility).
+
+    Because Layer 1 ``ready_for_user`` already requires all reported ``human_gated`` checks to
+    pass, ``merge_ready`` in ``status.json`` now always equals ``ready_for_user``.
+    """
     if not ready:
         return False
     return all(str(c.get("bucket") or "").lower() in PASSING_CHECK_BUCKETS for c in human_gated)
@@ -1085,13 +1227,15 @@ def number_badge(
     *,
     e2e_blocking: bool = True,
     review_decision: str | None = None,
+    merge_state_status: str | None = None,
 ) -> str:
     """PR-number pill colour: green only when ready, red only when something broke, else amber."""
     if ready:
         return "yes"
     changes_requested = str(review_decision or "").strip().upper() == "CHANGES_REQUESTED"
     e2e_failed = e2e_blocking and e2e_kind == "no"
-    return "no" if (e2e_failed or watched_failed or changes_requested) else "warn"
+    merge_broken = str(merge_state_status or "").strip().upper() in {"DIRTY", "UNSTABLE"}
+    return "no" if (e2e_failed or watched_failed or changes_requested or merge_broken) else "warn"
 
 
 _CODE_DIFF_CACHE: dict[tuple[str, str, str], bool] = {}
@@ -2100,28 +2244,61 @@ def pr_report(
     gate_text = ((gate or {}).get("output") or {}).get("text") or ""
     gate_conclusion = (gate or {}).get("conclusion") or "missing"
 
-    ai_mode = str(active_cfg.get("ai_reviewer") or "auto").strip().lower()
+    ai_mode = _normalize_ai_reviewer_mode(active_cfg.get("ai_reviewer")) or "auto"
     if active_cfg.get("qodo_enabled") is False and ai_mode == "auto":
         ai_mode = "off"
-    ai_provider = detect_ai_reviewer_provider(repo_path, checks, ai_mode, skip_qodo=skip_qodo)
-    ai_active = ai_provider != "off"
 
-    dedup = None
-    threads_open: int | None
-    if ai_provider == "qodo":
-        review = qodo_review(
+    review_probe: dict[str, Any] | None = None
+    if not skip_qodo and ai_mode in ("auto", "qodo", "both"):
+        review_probe = qodo_review(
             pr_url,
             qodo_dir=(out / "qodo") if out is not None else None,
         )
-        approved, verdict = qodo_verdict(review, head)
-        annotate_reviewed(review, dedup, head)
-        raw_threads = review.get("threads_open")
-        threads_open = raw_threads if isinstance(raw_threads, int) else None
-    elif ai_provider == "coderabbit":
-        threads_open = unresolved_threads(pr_url)
-        review, approved, verdict = coderabbit_review(checks, threads_open, head)
+
+    ai_providers = detect_ai_reviewers(
+        repo_path,
+        checks,
+        ai_mode,
+        skip_qodo=skip_qodo,
+        review_probe=review_probe,
+    )
+    ai_provider = ai_provider_label(ai_providers)
+    qodo_active = "qodo" in ai_providers
+    cr_active = "coderabbit" in ai_providers
+    ai_active = bool(ai_providers)
+
+    dedup = None
+    probe_threads = review_probe.get("threads_open") if isinstance(review_probe, dict) else None
+    if isinstance(probe_threads, int):
+        threads_open: int | None = probe_threads
+    elif isinstance(review_probe, dict) and review_probe.get("available"):
+        threads_open = None
     else:
         threads_open = unresolved_threads(pr_url)
+
+    qodo_data: dict[str, Any] | None = None
+    qodo_ok = False
+    qodo_verdict_str = ""
+    if qodo_active:
+        qodo_data = (
+            review_probe
+            if isinstance(review_probe, dict)
+            else {"available": False, "skipped": skip_qodo, "error": "Qodo unavailable"}
+        )
+        qodo_ok, qodo_verdict_str = qodo_verdict(qodo_data, head)
+        annotate_reviewed(qodo_data, dedup, head)
+
+    cr_data: dict[str, Any] | None = None
+    cr_ok = False
+    cr_verdict_str = ""
+    if cr_active:
+        cr_data, cr_ok, cr_verdict_str = coderabbit_review(checks, threads_open, head)
+
+    if qodo_active and qodo_data is not None:
+        review = qodo_data
+    elif cr_active and cr_data is not None:
+        review = cr_data
+    else:
         review = {
             "available": False,
             "skipped": True,
@@ -2129,7 +2306,6 @@ def pr_report(
             "threads_open": threads_open,
             "error": "AI reviewer inactive",
         }
-        approved, verdict = False, ""
 
     body = pr.get("body") or ""
     issues = sorted(set(re.findall(r"#(\d{2,5})", body)))
@@ -2197,7 +2373,7 @@ def pr_report(
             rules,
             strict_exact_head=e2e_blocking,
         )
-        open_count = int(review.get("open") or 0) if ai_active else 0
+        open_count = int((qodo_data or {}).get("open") or 0) if qodo_active else 0
         premature = bool(open_count > 0 and any(c.get("status") == "pass" for c in local_report["e2e"]))
         badge = e2e_badge(
             local_report,
@@ -2218,20 +2394,76 @@ def pr_report(
     )
 
     mergeable = str(pr.get("mergeable") or "UNKNOWN").upper()
-    if ai_active and approved and mergeable == "UNKNOWN":
-        verdict = f"approved @ {str(review.get('reviewed_sha') or head)[:8]} — mergeability not yet computed"
-        review["qodo_verdict"] = verdict
-    elif ai_active and approved and mergeable != "MERGEABLE":
+    if mergeable == "UNKNOWN":
+        if qodo_active and qodo_ok and qodo_data is not None:
+            qodo_verdict_str = (
+                f"approved @ {str(qodo_data.get('reviewed_sha') or head)[:8]} — mergeability not yet computed"
+            )
+            qodo_data["qodo_verdict"] = qodo_verdict_str
+        if cr_active and cr_ok and cr_data is not None:
+            cr_verdict_str = (
+                f"approved @ {str(cr_data.get('reviewed_sha') or head)[:8]} — mergeability not yet computed"
+            )
+            cr_data["qodo_verdict"] = cr_verdict_str
+    elif mergeable != "MERGEABLE":
         why = f"branch {mergeable.lower()}"
-        reviewed_short = str(review.get("reviewed_sha") or head)[:8]
-        reviewer_label = "CodeRabbit" if ai_provider == "coderabbit" else "Qodo"
-        verdict = (
-            f"not approved — {reviewer_label} approved {reviewed_short}, but {why}; "
-            "resolving the conflict creates a new head, so it must be re-reviewed"
-        )
-        review["qodo_verdict"] = verdict
-        review["approved"] = False
-        approved = False
+        if qodo_active and qodo_ok and qodo_data is not None:
+            reviewed_short = str(qodo_data.get("reviewed_sha") or head)[:8]
+            qodo_verdict_str = (
+                f"not approved — Qodo approved {reviewed_short}, but {why}; "
+                "resolving the conflict creates a new head, so it must be re-reviewed"
+            )
+            qodo_data["qodo_verdict"] = qodo_verdict_str
+            qodo_data["approved"] = False
+            qodo_ok = False
+        if cr_active and cr_ok and cr_data is not None:
+            reviewed_short = str(cr_data.get("reviewed_sha") or head)[:8]
+            cr_verdict_str = (
+                f"not approved — CodeRabbit approved {reviewed_short}, but {why}; "
+                "resolving the conflict creates a new head, so it must be re-reviewed"
+            )
+            cr_data["qodo_verdict"] = cr_verdict_str
+            cr_data["approved"] = False
+            cr_ok = False
+
+    approved = (qodo_ok if qodo_active else True) and (cr_ok if cr_active else True) if ai_active else False
+    if qodo_active and cr_active:
+        verdict = f"Qodo: {qodo_verdict_str}; CodeRabbit: {cr_verdict_str}"
+    elif qodo_active:
+        verdict = qodo_verdict_str
+    elif cr_active:
+        verdict = cr_verdict_str
+    else:
+        verdict = ""
+
+    ai_provider_states: list[dict[str, Any]] = []
+    qodo_state_summary: dict[str, Any] | None = None
+    if qodo_active and qodo_data is not None:
+        qodo_state_summary = {
+            "active": True,
+            "available": bool(qodo_data.get("available")),
+            "approved": qodo_ok,
+            "verdict": qodo_verdict_str,
+            "reviewed_sha": qodo_data.get("reviewed_sha") or "",
+            "reviewed_sha_kind": qodo_data.get("reviewed_sha_kind") or "",
+            "status": qodo_data.get("status") or "",
+            "open": qodo_data.get("open"),
+            "total": qodo_data.get("total"),
+        }
+        ai_provider_states.append(qodo_state_summary)
+    cr_state_summary: dict[str, Any] | None = None
+    if cr_active and cr_data is not None:
+        cr_state_summary = {
+            "active": True,
+            "available": bool(cr_data.get("available")),
+            "approved": cr_ok,
+            "verdict": cr_verdict_str,
+            "reviewed_sha": cr_data.get("reviewed_sha") or "",
+            "reviewed_sha_kind": cr_data.get("reviewed_sha_kind") or "",
+            "status": cr_data.get("status") or "",
+            "open": cr_data.get("open"),
+        }
+        ai_provider_states.append(cr_state_summary)
 
     wt = worktree_state(repo_path, pr.get("headRefName") or "")
     if wt.get("available") and wt.get("state") != "clean":
@@ -2241,19 +2473,26 @@ def pr_report(
         rebase_hint = f"{rebase_hint} · worktree: {detail}" if rebase_hint else f"worktree: {detail}"
 
     review_decision = pr.get("reviewDecision")
+    merge_state_status = pr.get("mergeStateStatus") or ""
+    all_at_head = (
+        all(st.get("reviewed_sha_kind") == "at_head" for st in ai_provider_states) if ai_provider_states else False
+    )
     ready = ready_for_user(
         approved=approved,
-        reviewed_sha_kind=review.get("reviewed_sha_kind") or "",
+        reviewed_sha_kind="at_head" if all_at_head else "",
         threads_open=threads_open,
         watched_failed=classified["watched_failed"],
         watched_pending=classified["watched_pending"],
+        human_gated=classified["human_gated"],
         badge_kind=badge["kind"],
         mergeable=pr.get("mergeable"),
+        merge_state_status=merge_state_status,
         behind_main=behind,
         draft=bool(pr.get("isDraft")),
         strict_behind_blocks=strict_behind,
         unpushed=unpushed,
         ai_reviewer_active=ai_active,
+        ai_reviewer_states=ai_provider_states,
         e2e_blocking=e2e_blocking,
         review_decision=review_decision,
     )
@@ -2264,6 +2503,7 @@ def pr_report(
         classified["watched_failed"],
         e2e_blocking=e2e_blocking,
         review_decision=review_decision,
+        merge_state_status=merge_state_status,
     )
 
     report: dict[str, Any] = {
@@ -2296,12 +2536,16 @@ def pr_report(
         "ai_reviewer": {
             "active": ai_active,
             "provider": ai_provider,
+            "providers": list(ai_providers),
             "approved": approved if ai_active else None,
             "verdict": verdict,
+            "recommended_command": recommended_review_command(ai_providers),
+            "qodo": qodo_state_summary,
+            "coderabbit": cr_state_summary,
         },
         "qodo": review,
-        "qodo_approved": approved if ai_provider == "qodo" else False,
-        "qodo_verdict": verdict,
+        "qodo_approved": qodo_ok if qodo_active else False,
+        "qodo_verdict": qodo_verdict_str if qodo_active else verdict,
         "qodo_dedup": dedup,
         **classified,
         "gate": {"conclusion": gate_conclusion, "text": gate_text.strip()},
@@ -2524,6 +2768,8 @@ def attention_html(entries: list[dict[str, Any]], *, repo: str = "") -> str:
 def static_cards(script: str) -> dict[str, str]:
     """Pre-render dynamic sections with the page's own JS via ``statuspage.render.mjs``."""
     keys = (
+        "page_title",
+        "meta",
         "podman_build",
         "stage",
         "attention",
@@ -2562,20 +2808,43 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
     attention = payload.get("attention") or []
     default_branch = str(payload.get("default_branch") or "main")
 
+    def _ai_approved(pr: dict[str, Any]) -> bool:
+        ai_info = pr.get("ai_reviewer")
+        if isinstance(ai_info, dict):
+            return bool(ai_info.get("approved"))
+        return bool(pr.get("qodo_approved"))
+
     def reason(pr: dict[str, Any]) -> str:
         gaps: list[str] = []
         ai_info = pr.get("ai_reviewer")
         ai_active = bool(ai_info.get("active")) if isinstance(ai_info, dict) else True
         ai_provider = str((ai_info or {}).get("provider") or "qodo") if isinstance(ai_info, dict) else "qodo"
-        ai_approved = bool(ai_info.get("approved")) if isinstance(ai_info, dict) else bool(pr.get("qodo_approved"))
+        ai_approved = _ai_approved(pr)
         if ai_active:
-            if not ai_approved:
+            if isinstance(ai_info, dict) and (ai_info.get("qodo") or ai_info.get("coderabbit")):
+                for pname in ("qodo", "coderabbit"):
+                    pstate = ai_info.get(pname)
+                    if not isinstance(pstate, dict) or not pstate.get("active"):
+                        continue
+                    if not pstate.get("approved"):
+                        gaps.append(f"{pname}: {pstate.get('verdict') or 'not approved'}")
+                    elif pstate.get("reviewed_sha_kind") != "at_head":
+                        gaps.append(f"{pname}: not reviewed at head")
+            elif not ai_approved:
                 gaps.append(f"{ai_provider}: {pr.get('qodo_verdict')}")
             elif (pr.get("qodo") or {}).get("reviewed_sha_kind") != "at_head":
                 gaps.append(f"{ai_provider}: not reviewed at head")
         decision = str(pr.get("review_decision") or "").strip().upper()
         if decision in GITHUB_BLOCKING_REVIEW_DECISIONS:
             gaps.append(f"review: {decision.lower().replace('_', ' ')}")
+        merge_state = str(pr.get("merge_state_status") or "").strip().upper()
+        if is_blocking_merge_state(merge_state, strict_behind_blocks=strict_behind_blocks):
+            gaps.append(f"merge state: {merge_state}")
+        mergeable = str(pr.get("mergeable") or "").strip().upper()
+        if mergeable and mergeable != "MERGEABLE":
+            gaps.append(f"mergeable: {mergeable}")
+        if pr.get("draft"):
+            gaps.append("draft PR")
         if pr.get("threads_open") is None:
             gaps.append("unresolved threads unknown")
         elif pr.get("threads_open"):
@@ -2587,10 +2856,24 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
             gaps.append(f"e2e: {text}")
         if pr.get("behind_main"):
             gaps.append(f"behind {default_branch} by {pr['behind_main']}")
-        if pr.get("watched_failed") or []:
-            gaps.append("failed check(s): " + ", ".join(pr["watched_failed"]))
-        if pr.get("watched_pending") or []:
-            gaps.append("unfinished check(s): " + ", ".join(pr["watched_pending"]))
+        failed_checks = list(pr.get("watched_failed") or [])
+        pending_checks = list(pr.get("watched_pending") or [])
+        for hg in pr.get("human_gated") or []:
+            if not isinstance(hg, dict):
+                continue
+            hg_name = str(hg.get("name") or "")
+            hg_bucket = str(hg.get("bucket") or "missing").strip().lower()
+            if not hg_name or hg_bucket in PASSING_CHECK_BUCKETS:
+                continue
+            if hg_bucket in PENDING_CHECK_BUCKETS:
+                if hg_name not in pending_checks:
+                    pending_checks.append(hg_name)
+            elif hg_name not in failed_checks:
+                failed_checks.append(hg_name)
+        if failed_checks:
+            gaps.append("failed check(s): " + ", ".join(failed_checks))
+        if pending_checks:
+            gaps.append("unfinished check(s): " + ", ".join(pending_checks))
         if pr.get("unpushed"):
             gaps.append("unpushed local commits")
         return "; ".join(gaps) or "ready"
@@ -2600,7 +2883,7 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
 
     behind = [pr for pr in prs if pr.get("behind_main")]
     approved_not_ready = (
-        [pr for pr in prs if pr.get("qodo_approved") and not pr.get("ready_for_user")] if ai_gate_active else []
+        [pr for pr in prs if _ai_approved(pr) and not pr.get("ready_for_user")] if ai_gate_active else []
     )
     failing = [pr for pr in prs if pr.get("watched_failed")]
     ready = [pr for pr in prs if pr.get("ready_for_user")]
@@ -2608,7 +2891,7 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
 
     header_parts = [f"open (yours)={total.get('open', 0)}"]
     if ai_gate_active:
-        header_parts.append(f"approved={total.get('qodo_approved', 0)}")
+        header_parts.append(f"approved={sum(1 for pr in prs if _ai_approved(pr))}")
     header_parts.append(f"ready={total.get('ready_for_user', 0)}")
     header_parts.append(f"failing_check={total.get('failing_check', 0)}")
     lines = [" ".join(header_parts)]
@@ -2637,7 +2920,7 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
         lines.append(f"approved but not ready: #{pr['number']} — {reason(pr)}")
     for pr in prs:
         if ai_gate_active:
-            if not pr.get("qodo_approved"):
+            if not _ai_approved(pr):
                 lines.append(f"blocked: #{pr['number']} — {reason(pr)}")
         elif not pr.get("ready_for_user"):
             lines.append(f"not ready: #{pr['number']} — {reason(pr)}")
@@ -2752,12 +3035,19 @@ def self_check() -> None:
         {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail"},
         {"name": "verified", "state": "QUEUED", "bucket": "pending"},
     ]
-    green = classify_checks(pass_six + gated_fail, watched_checks=sample_watched)
+    # Layer 1: can-be-merged and verified are never carved out when present on a PR.
+    with_gates = classify_checks(pass_six + gated_fail, watched_checks=sample_watched)
+    assert with_gates["watched_total"] == 8
+    assert [c["name"] for c in with_gates["watched"]][1] == "pre-commit.ci - PR"
+    assert with_gates["watched_failed"] == ["can-be-merged"]
+    assert with_gates["watched_pending"] == ["verified"]
+    assert with_gates["human_gated"] == []
+
+    green = classify_checks(pass_six, watched_checks=sample_watched)
     assert green["watched_total"] == 6
-    assert [c["name"] for c in green["watched"]][1] == "pre-commit.ci - PR"
     assert green["watched_failed"] == [] and green["watched_pending"] == []
 
-    # Dynamic mode (watched_checks=[]): watches all non-human-gated, non-ignored checks.
+    # Dynamic mode (watched_checks=[]): watches all non-ignored checks including can-be-merged/verified.
     dyn = classify_checks(
         [
             {"name": "lint", "state": "SUCCESS", "bucket": "pass"},
@@ -2768,8 +3058,9 @@ def self_check() -> None:
         watched_checks=[],
         ignored_checks=["codecov/patch"],
     )
-    assert dyn["watched_total"] == 2
-    assert dyn["watched_failed"] == ["unit"]
+    assert dyn["watched_total"] == 4
+    assert dyn["watched_failed"] == ["unit", "can-be-merged"]
+    assert dyn["watched_pending"] == ["verified"]
     assert [c["name"] for c in dyn["other"]] == ["codecov/patch"]
 
     assert record_reason("", "22c7e82b", None).startswith("no recorded sha")
@@ -2781,14 +3072,15 @@ def self_check() -> None:
         [{**c, "bucket": "fail", "state": "FAILURE"} if c["name"] == "tox" else c for c in pass_six] + gated_fail,
         watched_checks=sample_watched,
     )
-    assert red["watched_failed"] == ["tox"]
+    assert red["watched_failed"] == ["tox", "can-be-merged"]
+    assert red["watched_pending"] == ["verified"]
     missing = classify_checks(
         pass_six[:5] + [{"name": "a-new-check", "state": "SUCCESS", "bucket": "pass"}],
         watched_checks=sample_watched,
     )
     assert missing["watched_pending"] == ["tox"]
     assert [c["name"] for c in missing["other"]] == ["a-new-check"]
-    assert [c["name"] for c in missing["human_gated"]] == ["can-be-merged", "verified"]
+    assert missing["human_gated"] == []
 
     # Custom surface rules override non-runtime prefixes cleanly.
     custom_rules = _merge_surface_rules({
@@ -2880,6 +3172,35 @@ def self_check() -> None:
     assert ok(watched_failed=["tox"]) is False
     assert ok(mergeable="CONFLICTING") is False
     assert ok(mergeable="UNKNOWN") is False
+    for bad_state in ("BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", "DRAFT"):
+        assert ok(merge_state_status=bad_state) is False
+    for good_state in ("CLEAN", "HAS_HOOKS", ""):
+        assert ok(merge_state_status=good_state) is True
+    assert ok(merge_state_status="BEHIND", strict_behind_blocks=False) is True
+    assert ok(merge_state_status="BEHIND", strict_behind_blocks=True) is False
+    assert ok(human_gated=[{"name": "custom-gate", "bucket": "pending"}]) is False
+    assert (
+        ok(
+            ai_reviewer_states=[
+                {"approved": True, "reviewed_sha_kind": "at_head"},
+                {"approved": False, "reviewed_sha_kind": ""},
+            ]
+        )
+        is False
+    )
+    assert (
+        ok(
+            ai_reviewer_states=[
+                {"approved": True, "reviewed_sha_kind": "at_head"},
+                {"approved": True, "reviewed_sha_kind": "at_head"},
+            ]
+        )
+        is True
+    )
+    assert recommended_review_command(["qodo", "coderabbit"]) == "/review-handler --autorabbit --autoqodo"
+    assert recommended_review_command(["qodo"]) == "/review-handler --autoqodo"
+    assert recommended_review_command(["coderabbit"]) == "/review-handler --autorabbit"
+    assert recommended_review_command([]) is None
     assert ok(behind_main=3, strict_behind_blocks=False) is True
     assert ok(behind_main=3, strict_behind_blocks=True) is False
     assert ok(draft=True) is False
@@ -3146,19 +3467,25 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
 
-    ai_mode = str(cfg.get("ai_reviewer") or "auto").strip().lower()
+    ai_mode = _normalize_ai_reviewer_mode(cfg.get("ai_reviewer")) or "auto"
     if cfg.get("qodo_enabled") is False and ai_mode == "auto":
         ai_mode = "off"
-    active_providers = [
-        str((r.get("ai_reviewer") or {}).get("provider") or "off")
-        for r in reports
-        if isinstance(r.get("ai_reviewer"), dict) and (r.get("ai_reviewer") or {}).get("active")
-    ]
-    resolved_ai_provider = (
-        active_providers[0]
-        if active_providers
-        else detect_ai_reviewer_provider(repo_path, None, ai_mode, skip_qodo=args.skip_qodo)
+    active_provider_set: set[str] = set()
+    for r in reports:
+        ai_info = r.get("ai_reviewer")
+        if not isinstance(ai_info, dict) or not ai_info.get("active"):
+            continue
+        for p in ai_info.get("providers") or ():
+            if p in ("qodo", "coderabbit"):
+                active_provider_set.add(p)
+        if not ai_info.get("providers") and ai_info.get("provider") in ("qodo", "coderabbit"):
+            active_provider_set.add(str(ai_info["provider"]))
+    resolved_providers = (
+        [p for p in ("qodo", "coderabbit") if p in active_provider_set]
+        if active_provider_set
+        else detect_ai_reviewers(repo_path, None, ai_mode, skip_qodo=args.skip_qodo)
     )
+    resolved_ai_provider = ai_provider_label(resolved_providers)
     e2e_mode = str(cfg.get("e2e_gate") or "auto").strip().lower()
     if e2e_mode not in E2E_GATE_MODES:
         e2e_mode = "auto"
@@ -3201,11 +3528,14 @@ def main(argv: list[str] | None = None) -> int:
         "gates": {
             "ai_reviewer_mode": ai_mode,
             "ai_reviewer": resolved_ai_provider,
+            "ai_reviewers": resolved_providers,
+            "recommended_command": recommended_review_command(resolved_providers),
             "e2e_mode": e2e_mode,
             "e2e_blocking": e2e_blocking_effective,
             "stage_branch": resolved_stage_branch or "",
             "stage_active": bool(stage_data and stage_data.get("available")),
             "required_checks": list(cfg.get("required_checks") or []),
+            "strict_behind_blocks": bool(cfg.get("strict_behind_blocks")),
         },
         "prs": reports,
         "no_pr": no_pr if not args.only else [],
@@ -3244,7 +3574,8 @@ def main(argv: list[str] | None = None) -> int:
     cards = static_cards(script)
     replacements = {
         "__TITLE__": safe_title,
-        "__HEADING__": safe_heading,
+        "__HEADING__": cards["page_title"] or f"{safe_heading} <span>— CI, reviews</span>",
+        "__META__": cards["meta"],
         "__DATA__": safe_data,
         "__PODMAN_BUILD__": cards["podman_build"],
         "__STAGE__": cards["stage"],

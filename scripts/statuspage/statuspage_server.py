@@ -499,7 +499,8 @@ def _fallback_html(target: RepoTarget | None) -> bytes:
     }
     replacements = {
         "__TITLE__": f"{safe_label} — PR status",
-        "__HEADING__": f"{safe_label} PR status",
+        "__HEADING__": f"{safe_label} PR status <span>— CI, reviews</span>",
+        "__META__": "",
         "__DATA__": json.dumps(empty_payload).replace("</", "<\\/"),
         "__PODMAN_BUILD__": "",
         "__STAGE__": "",
