@@ -400,10 +400,77 @@ def detect_ai_reviewer_provider(
     return "off"
 
 
+def is_coderabbit_rate_limited(check_runs: list[dict[str, Any]]) -> bool:
+    """Return True iff the latest CodeRabbit check-run at HEAD ended neutral due to rate limiting."""
+    candidates: list[dict[str, Any]] = []
+    for run_item in check_runs:
+        if not isinstance(run_item, dict):
+            continue
+        name = str(run_item.get("name") or "")
+        if "coderabbit" not in name.lower():
+            continue
+        app = run_item.get("app")
+        if isinstance(app, dict):
+            slug = str(app.get("slug") or "").strip().lower()
+            if slug and "coderabbit" not in slug:
+                continue
+        candidates.append(run_item)
+    if not candidates:
+        return False
+    latest = max(
+        candidates,
+        key=lambda r: (
+            str(r.get("completed_at") or r.get("started_at") or ""),
+            int(r["id"]) if isinstance(r.get("id"), int) and not isinstance(r.get("id"), bool) else 0,
+        ),
+    )
+    if str(latest.get("conclusion") or "").strip().lower() != "neutral":
+        return False
+    output = latest.get("output")
+    if not isinstance(output, dict):
+        return False
+    blob = " ".join(
+        str(output.get(k) or "") for k in ("title", "summary", "text") if isinstance(output.get(k), str)
+    ).lower()
+    return "rate limit" in blob or "rate-limit" in blob
+
+
+def coderabbit_rate_limit_waiver(
+    *,
+    check_runs: list[dict[str, Any]],
+    qodo_approved: bool,
+    qodo_reviewed_sha_kind: str,
+    threads_open: int | None,
+    merge_state_status: str | None,
+) -> dict[str, Any]:
+    """Evaluate dual-reviewer CodeRabbit rate-limit waiver state.
+
+    Waived (non-blocking amber pill) only when the latest CodeRabbit check-run is rate-limited,
+    Qodo is approved at exact HEAD, ``threads_open == 0``, and GitHub ``merge_state_status``
+    is not ``BLOCKED``.
+    """
+    rate_limited = is_coderabbit_rate_limited(check_runs)
+    merge_state = str(merge_state_status or "").strip().upper()
+    waived = (
+        rate_limited
+        and bool(qodo_approved)
+        and qodo_reviewed_sha_kind == "at_head"
+        and threads_open == 0
+        and merge_state != "BLOCKED"
+    )
+    return {
+        "rate_limited": rate_limited,
+        "waived": waived,
+        "label": "CodeRabbit: rate-limited (Qodo approved)" if waived else "",
+    }
+
+
 def coderabbit_review(
     checks: list[dict[str, Any]],
     threads_open: int | None,
     head: str,
+    *,
+    check_runs: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], bool, str]:
     """Derive CodeRabbit AI review state from PR check runs and unresolved threads."""
     cr_checks = [c for c in checks if isinstance(c, dict) and "coderabbit" in str(c.get("name") or "").lower()]
@@ -423,6 +490,8 @@ def coderabbit_review(
     buckets = [str(c.get("bucket") or "").lower() for c in cr_checks]
     if any(b in ("fail", "cancel") for b in buckets):
         status, approved, verdict = "changes_requested", False, "changes requested"
+    elif is_coderabbit_rate_limited(check_runs or []):
+        status, approved, verdict = "rate_limited", False, "rate-limited"
     elif any(b in ("pending", "missing") for b in buckets):
         status, approved, verdict = "pending", False, "review pending"
     elif threads_open is None:
@@ -1039,6 +1108,7 @@ def ready_for_user(
     ai_reviewer_active: bool = True,
     e2e_blocking: bool = True,
     review_decision: str | None = None,
+    coderabbit_rate_limit_blocked: bool = False,
 ) -> bool:
     """Is every automated gate green so the PR is ready for maintainer action?
 
@@ -1058,6 +1128,8 @@ def ready_for_user(
     if mergeable != "MERGEABLE":
         return False
     if watched_failed or watched_pending:
+        return False
+    if coderabbit_rate_limit_blocked:
         return False
     if threads_open is None or threads_open != 0:
         return False
@@ -2093,8 +2165,9 @@ def pr_report(
     pr_url = pr.get("url") or f"https://github.com/{repo}/pull/{number}"
     checks = gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link"]) or []
     runs = gh_json(["api", f"repos/{repo}/commits/{head}/check-runs"]) or {}
+    check_runs = runs.get("check_runs") or []
     gate = next(
-        (r for r in (runs.get("check_runs") or []) if r.get("name") == "can-be-merged"),
+        (r for r in check_runs if r.get("name") == "can-be-merged"),
         None,
     )
     gate_text = ((gate or {}).get("output") or {}).get("text") or ""
@@ -2119,7 +2192,7 @@ def pr_report(
         threads_open = raw_threads if isinstance(raw_threads, int) else None
     elif ai_provider == "coderabbit":
         threads_open = unresolved_threads(pr_url)
-        review, approved, verdict = coderabbit_review(checks, threads_open, head)
+        review, approved, verdict = coderabbit_review(checks, threads_open, head, check_runs=check_runs)
     else:
         threads_open = unresolved_threads(pr_url)
         review = {
@@ -2240,6 +2313,21 @@ def pr_report(
         )
         rebase_hint = f"{rebase_hint} · worktree: {detail}" if rebase_hint else f"worktree: {detail}"
 
+    cr_rate_limit = (
+        coderabbit_rate_limit_waiver(
+            check_runs=check_runs,
+            qodo_approved=approved if ai_provider == "qodo" else False,
+            qodo_reviewed_sha_kind=(review.get("reviewed_sha_kind") or "") if ai_provider == "qodo" else "",
+            threads_open=threads_open,
+            merge_state_status=pr.get("mergeStateStatus"),
+        )
+        if ai_active
+        else {"rate_limited": False, "waived": False, "label": ""}
+    )
+    if cr_rate_limit["waived"]:
+        classified["watched_failed"] = [n for n in classified["watched_failed"] if "coderabbit" not in n.lower()]
+        classified["watched_pending"] = [n for n in classified["watched_pending"] if "coderabbit" not in n.lower()]
+
     review_decision = pr.get("reviewDecision")
     ready = ready_for_user(
         approved=approved,
@@ -2256,6 +2344,7 @@ def pr_report(
         ai_reviewer_active=ai_active,
         e2e_blocking=e2e_blocking,
         review_decision=review_decision,
+        coderabbit_rate_limit_blocked=bool(cr_rate_limit["rate_limited"] and not cr_rate_limit["waived"]),
     )
     merge_ready = is_merge_ready(ready, classified["human_gated"])
     number_kind = number_badge(
@@ -2303,6 +2392,7 @@ def pr_report(
         "qodo_approved": approved if ai_provider == "qodo" else False,
         "qodo_verdict": verdict,
         "qodo_dedup": dedup,
+        "coderabbit_rate_limit": cr_rate_limit,
         **classified,
         "gate": {"conclusion": gate_conclusion, "text": gate_text.strip()},
         "e2e_visible": e2e_visible,
@@ -2591,6 +2681,9 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
             gaps.append("failed check(s): " + ", ".join(pr["watched_failed"]))
         if pr.get("watched_pending") or []:
             gaps.append("unfinished check(s): " + ", ".join(pr["watched_pending"]))
+        cr_rl = pr.get("coderabbit_rate_limit") or {}
+        if cr_rl.get("rate_limited") and not cr_rl.get("waived") and ai_provider != "coderabbit":
+            gaps.append("coderabbit: rate-limited")
         if pr.get("unpushed"):
             gaps.append("unpushed local commits")
         return "; ".join(gaps) or "ready"
@@ -2883,6 +2976,59 @@ def self_check() -> None:
     assert ok(behind_main=3, strict_behind_blocks=False) is True
     assert ok(behind_main=3, strict_behind_blocks=True) is False
     assert ok(draft=True) is False
+    assert ok(coderabbit_rate_limit_blocked=True) is False
+
+    rl_run = [
+        {
+            "id": 1,
+            "name": "CodeRabbit",
+            "app": {"slug": "coderabbitai"},
+            "conclusion": "neutral",
+            "output": {"title": "Review rate limited", "summary": "Rate limit exceeded."},
+        }
+    ]
+    assert is_coderabbit_rate_limited(rl_run) is True
+    assert coderabbit_rate_limit_waiver(
+        check_runs=rl_run,
+        qodo_approved=True,
+        qodo_reviewed_sha_kind="at_head",
+        threads_open=0,
+        merge_state_status="CLEAN",
+    ) == {
+        "rate_limited": True,
+        "waived": True,
+        "label": "CodeRabbit: rate-limited (Qodo approved)",
+    }
+    assert (
+        coderabbit_rate_limit_waiver(
+            check_runs=rl_run,
+            qodo_approved=True,
+            qodo_reviewed_sha_kind="at_head",
+            threads_open=0,
+            merge_state_status="BLOCKED",
+        )["waived"]
+        is False
+    )
+    assert (
+        coderabbit_rate_limit_waiver(
+            check_runs=rl_run,
+            qodo_approved=True,
+            qodo_reviewed_sha_kind="at_head",
+            threads_open=1,
+            merge_state_status="CLEAN",
+        )["waived"]
+        is False
+    )
+    assert (
+        coderabbit_rate_limit_waiver(
+            check_runs=rl_run,
+            qodo_approved=False,
+            qodo_reviewed_sha_kind="at_head",
+            threads_open=0,
+            merge_state_status="CLEAN",
+        )["waived"]
+        is False
+    )
 
     assert number_badge(True, "yes", []) == "yes"
     assert number_badge(False, "no", []) == "no"

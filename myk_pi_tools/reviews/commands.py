@@ -53,13 +53,25 @@ def reviews_fetch(review_url: str, include_resolved: bool, user: str | None, out
     help="Which reviewer to poll for (default: coderabbit)",
 )
 @click.option("--output-dir", required=True, help="Directory for output JSON file")
-def reviews_poll(review_url: str, source: str, output_dir: str) -> None:
+@click.option(
+    "--exit-on-rate-limit",
+    is_flag=True,
+    default=False,
+    help="Exit 0 with structured rate_limited JSON instead of sleeping when CodeRabbit is rate-limited",
+)
+def reviews_poll(
+    review_url: str,
+    source: str,
+    output_dir: str,
+    exit_on_rate_limit: bool,  # noqa: FBT001
+) -> None:
     """Poll for reviews until new actionable comments appear.
 
     Loops internally until something actionable happens, then returns
     the fetch JSON. Behavior depends on --source:
 
     - coderabbit: Checks approval, handles rate limits, triggers re-review
+      (with --exit-on-rate-limit, exits 0 with rate_limited JSON instead of sleeping)
     - qodo: Fetches and checks for new Qodo comments (no rate limit handling)
 
     REVIEW_URL: Optional specific review URL for context
@@ -67,7 +79,7 @@ def reviews_poll(review_url: str, source: str, output_dir: str) -> None:
     """
     from myk_pi_tools.reviews.poll import run
 
-    exit_code = run(review_url, source=source, output_dir=output_dir)
+    exit_code = run(review_url, source=source, output_dir=output_dir, exit_on_rate_limit=exit_on_rate_limit)
     sys.exit(exit_code)
 
 

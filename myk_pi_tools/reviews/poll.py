@@ -462,13 +462,20 @@ def _emit_approval_if_ready(
     return False, summary_comment
 
 
-def run(review_url: str = "", source: str = "coderabbit", *, output_dir: str) -> int:
+def run(
+    review_url: str = "",
+    source: str = "coderabbit",
+    *,
+    output_dir: str,
+    exit_on_rate_limit: bool = False,
+) -> int:
     """Poll for reviews in a loop until approval or new comments.
 
     Steps (repeated in a loop):
     1. Check if CodeRabbit approved (exit if yes)
     2. Fetch reviews (exit if actionable comments — fix them now, don't wait)
-    3. Check if CodeRabbit is rate limited (wait + trigger if yes)
+    3. Check if CodeRabbit is rate limited (exit with JSON if ``exit_on_rate_limit``
+       and ``source == "coderabbit"`` and fetch succeeded, else wait + trigger)
     4. Check approval again after rate limit trigger
     5. No new comments -> sleep 5 min, loop back to step 1
 
@@ -525,6 +532,41 @@ def run(review_url: str = "", source: str = "coderabbit", *, output_dir: str) ->
         )
 
         if rate_limit_status is not None and rate_limit_status.rate_limited:
+            if exit_on_rate_limit and source == "coderabbit" and fetch_ok:
+                wait_val: int | None = None
+                if rate_limit_status.parsed_wait_seconds is not None:
+                    ref_ts = rate_limit_status.wait_reference_at or rate_limit_status.updated_at
+                    remaining_wait, _, parsed_ok = compute_remaining_wait(
+                        rate_limit_status.parsed_wait_seconds,
+                        ref_ts,
+                    )
+                    if not parsed_ok:
+                        print_stderr("[poll] Warning: Could not parse check-run timestamp. Using full wait time.")
+                    wait_val = remaining_wait
+                log.info(
+                    "[poll] CodeRabbit rate-limited on %s#%d (wait_seconds=%s); exiting (--exit-on-rate-limit).",
+                    owner_repo,
+                    pr_num_int,
+                    wait_val,
+                )
+                print_stderr(
+                    f"[poll] CodeRabbit is rate limited (wait_seconds={wait_val}); exiting (--exit-on-rate-limit)."
+                )
+                print(
+                    json.dumps(
+                        {
+                            "approved": False,
+                            "rate_limited": True,
+                            "source": "coderabbit",
+                            "wait_seconds": wait_val,
+                            "pr_number": pr_num_int,
+                            "owner_repo": owner_repo,
+                        },
+                        separators=(",", ":"),
+                    )
+                )
+                return 0
+
             if rate_limit_status.parsed_wait_seconds is None:
                 print_stderr(
                     "[poll] Warning: Rate limited but could not parse wait time. "

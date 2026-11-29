@@ -603,6 +603,7 @@ function card(pr, daemons) {
   if (aiActive && aiProvider === "coderabbit") {
     aiPill = q.available
       ? (ai.approved ? pill(true, `CodeRabbit clean · ${pr.head_short || ""}`)
+         : q.status === "rate_limited" ? pill(false, "CodeRabbit: rate-limited", "warn")
          : q.status === "pending" ? pill(false, "CodeRabbit: pending", "warn")
          : pill(false, `CodeRabbit: ${ai.verdict || "not approved"}`, "no"))
       : pill(false, "CodeRabbit: not run", "mute");
@@ -617,6 +618,10 @@ function card(pr, daemons) {
          : pill(false, `Qodo: ${pr.qodo_verdict || "not approved"}`, "no"))
       : pill(false, q.skipped ? "Qodo: skipped" : "Qodo: unavailable", "mute");
   }
+  const crRl = pr.coderabbit_rate_limit || {};
+  const crRateLimitPill = (aiProvider !== "coderabbit" && crRl.rate_limited)
+    ? pill(false, crRl.waived ? (crRl.label || "CodeRabbit: rate-limited (Qodo approved)") : "CodeRabbit: rate-limited", "warn")
+    : "";
 
   const decision = String(pr.review_decision || "").toUpperCase();
   const reviewPill =
@@ -716,7 +721,7 @@ function card(pr, daemons) {
           <small>${esc(pr.branch || "")} @ ${esc(pr.head_short || "")}${pr.jira && pr.jira.length ? " · " + esc(pr.jira.join(", ")) : ""}${pr.issues && pr.issues.length ? " · " + esc(pr.issues.join(", ")) : ""}</small>
         </div>
       </div>
-      <div class="head-row pills">${aiPill}${reviewPill}${threadsPill}${rebasePill}${unpushedPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
+      <div class="head-row pills">${aiPill}${crRateLimitPill}${reviewPill}${threadsPill}${rebasePill}${unpushedPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
       ${pr.e2e_note ? `<div class="note" style="margin:0">${esc(pr.e2e_note)}</div>` : ""}
     </summary>
     ${(gatedLine || (dev.available && dev.running && dev.api_url) || aiActive)
