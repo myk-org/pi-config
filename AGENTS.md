@@ -28,7 +28,12 @@
    also expose or update that state on PiDash's loopback-only read-only `/api/*` JSON surface (`scripts/pidash-api.ts`) in the same PR
    so external scripts and dashboards share one authoritative source of truth (never importing `@earendil-works/*` or `typebox` at
    runtime, never leaking secrets or private tool outputs).
-6. Commit as `type(scope): description`.
+6. **Installer & Podman Container Tool Parity (MANDATORY):** whenever a PR adds, changes, or removes any external CLI tool or
+   binary used by `pi-config`, it MUST update BOTH `scripts/install.py` (optional selectable step in interactive mode, included in
+   `--all` — or removed cleanly when dropped) AND `Containerfile.peer` (built once into the cached Podman peer image via
+   `install.py --all`, with matching `PATH`/`ENV` and host auth/config mirroring in `scripts/podman-peer-image.mjs` and
+   `scripts/podman-peer-entrypoint.sh` when applicable — or removed cleanly when dropped) in the same PR.
+7. Commit as `type(scope): description`.
 
 ## Logging Requirements
 
