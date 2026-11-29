@@ -990,7 +990,7 @@ export function registerPidash(
             }
           } catch (err: any) {
             const msg = err instanceof Error ? err.message : String(err);
-            log.warn("qa-list failed", { error: msg });
+            log.error("qa-list failed", err);
             client.send({
               type: "qa-list",
               requestId: parsed.requestId,
@@ -1061,50 +1061,57 @@ export function registerPidash(
                   message: "Tree navigation requires an active command context for this session.",
                 });
               } else {
+                const jumpEpoch = sessionEpoch;
                 const result = await jumpToQaPair(navCtx, targetPair);
-                const message = result.jumped
-                  ? `Jumped to "${targetPair.questionPreview}"`
-                  : result.reason === "busy"
-                    ? "Agent is busy — wait for the current response to finish before jumping."
-                    : result.reason === "unfinished-tool-call"
-                      ? "Cannot jump: this turn ended with an unfinished tool call."
-                      : result.reason === "non-command"
-                        ? "Tree navigation requires an active command context for this session."
-                        : result.reason === "cancelled"
-                          ? "Tree navigation cancelled."
-                          : "Tree navigation failed.";
-                client.send({
-                  type: "qa-jump-result",
-                  requestId: parsed.requestId,
-                  ok: result.jumped,
-                  cancelled: result.cancelled === true,
-                  reason: result.reason,
-                  targetId: result.targetId,
-                  message,
-                });
-                if (result.jumped) {
-                  const refreshCtx = isLiveExtensionCtx(client.lastCtx)
-                    ? client.lastCtx
-                    : isLiveExtensionCtx(navCtx)
-                      ? navCtx
-                      : null;
-                  if (refreshCtx) {
-                    const refreshed = extractQaFromSession(refreshCtx);
+                const liveAfterCtx = isLiveExtensionCtx(client.lastCtx) ? client.lastCtx : null;
+                const afterSid = liveAfterCtx ? resolveSessionId(liveAfterCtx) : null;
+                const sessionChanged =
+                  client.shuttingDown ||
+                  jumpEpoch !== sessionEpoch ||
+                  !isLiveExtensionCtx(navCtx) ||
+                  (readSid !== null && afterSid !== null && afterSid !== readSid);
+                if (sessionChanged) {
+                  log.warn("qa-jump completed after session switch", {
+                    pairId: parsed.pairId,
+                    jumpEpoch,
+                    sessionEpoch,
+                  });
+                  if (!client.shuttingDown) {
                     client.send({
-                      type: "qa-list",
-                      activePairs: refreshed.active.pairs,
-                      allPairs: refreshed.allPairs,
-                      hasOtherBranches: refreshed.hasOtherBranches,
-                      otherBranchPairCount: refreshed.otherBranchPairCount,
-                      canNavigateTree: isLiveExtensionCtx(navCtx),
+                      type: "qa-jump-result",
+                      requestId: parsed.requestId,
+                      ok: false,
+                      reason: "stale-session",
+                      message: "Session changed during tree navigation.",
                     });
                   }
+                } else {
+                  const message = result.jumped
+                    ? `Jumped to "${targetPair.questionPreview}"`
+                    : result.reason === "busy"
+                      ? "Agent is busy — wait for the current response to finish before jumping."
+                      : result.reason === "unfinished-tool-call"
+                        ? "Cannot jump: this turn ended with an unfinished tool call."
+                        : result.reason === "non-command"
+                          ? "Tree navigation requires an active command context for this session."
+                          : result.reason === "cancelled"
+                            ? "Tree navigation cancelled."
+                            : "Tree navigation failed.";
+                  client.send({
+                    type: "qa-jump-result",
+                    requestId: parsed.requestId,
+                    ok: result.jumped,
+                    cancelled: result.cancelled === true,
+                    reason: result.reason,
+                    targetId: result.targetId,
+                    message,
+                  });
                 }
               }
             }
           } catch (err: any) {
             const msg = err instanceof Error ? err.message : String(err);
-            log.warn("qa-jump failed", { error: msg });
+            log.error("qa-jump failed", err);
             client.send({
               type: "qa-jump-result",
               requestId: parsed.requestId,

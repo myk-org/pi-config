@@ -127,7 +127,7 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
 
     const unsub = onMessage((ev: any) => {
       if (ev.type === "qa-list") {
-        if (ev.requestId && listReqRef.current && ev.requestId !== listReqRef.current.requestId) {
+        if (!listReqRef.current || ev.requestId !== listReqRef.current.requestId) {
           return;
         }
         clearListTimer();
@@ -150,7 +150,7 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
         }
       }
       if (ev.type === "qa-jump-result") {
-        if (ev.requestId && jumpReqRef.current && ev.requestId !== jumpReqRef.current.requestId) {
+        if (!jumpReqRef.current || ev.requestId !== jumpReqRef.current.requestId) {
           return;
         }
         clearJumpTimer();
@@ -159,6 +159,9 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
           String(ev.message || (ev.ok ? "Jumped in session tree." : "Tree navigation failed.")),
           ev.ok ? "info" : "error",
         );
+        if (ev.ok) {
+          requestList();
+        }
       }
       if (ev.type === "agent_end" || ev.type === "session_switch" || ev.type === "session_tree") {
         requestList();
