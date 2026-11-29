@@ -540,6 +540,45 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.equal(copyBtn!.hasAttribute("disabled"), false);
   });
 
+  it("renders trust_guard_enabled with both global-only and terminal-only badges and disabled toggle", async () => {
+    const payload = {
+      type: "settings-data",
+      scope: "project" as const,
+      settingsPath: "/repo/.pi/pi-config-settings.json",
+      keys: [
+        {
+          key: "trust_guard_enabled",
+          type: "bool",
+          default: false,
+          stored: undefined,
+          effective: false,
+          source: "D",
+          description: "Opt-in owner-quote Trust Gate",
+          group: "Security",
+          globalOnly: true,
+          terminalOnly: true,
+        },
+      ],
+    };
+    const view = await mountWithPayload(payload);
+    const row = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-terminal-only") === "true" && el.textContent.includes("trust_guard_enabled"),
+    );
+    assert.ok(row);
+    const badge = elements(row!, "span").find(
+      (el) => el.getAttribute("data-testid") === "terminal-only-badge-trust_guard_enabled",
+    );
+    assert.ok(badge);
+    assert.ok(row!.textContent.includes("global-only"));
+    const toggle = elements(row!, "button").find((b) => b.textContent.trim() === "disabled");
+    assert.ok(toggle);
+    assert.equal(toggle!.hasAttribute("disabled"), true);
+    await act(async () => {
+      toggle!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(view.sent.filter((c) => c.command === "settings-set").length, 0);
+  });
+
   it("rolls back optimistic bool draft when settings-error rejects a save", async () => {
     const view = await mountWithPayload(terminalOnlyPayload("project"));
     const dcoToggle = elements(view.container, "button").find((b) => b.textContent.trim() === "disabled");

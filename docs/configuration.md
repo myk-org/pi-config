@@ -753,6 +753,24 @@ export PI_UNTRUSTED_TOOL_FENCING=false
 
 See [Safety Enforcements](safety-enforcements.html#untrusted-tool-result-fencing) for details.
 
+### `trust_guard_enabled`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `trust_guard_enabled` | boolean (`global_only`) | `false` | `PI_TRUST_GUARD_ENABLED` | Enable the opt-in "Because you said" owner-quote Trust Gate for high-risk actions after untrusted tool outputs. | When `false` (default), all Trust Guard hooks are fast no-ops. When `true`, records human user-only messages (`message:<index>`), tracks per-turn taint from untrusted external tools (`isUntrustedTool()` plus external `gh` read commands), and requires a server-verified verbatim user-message quote before high-risk actions (`git push`, `gh pr merge`/`close`, `gh issue close`/`delete`, `gh release`, mutating `gh api`, destructive `rm`/`chmod`/`kill`, `settings_set`, mutating `mcp__*`). Unauthorized actions prompt for exact one-shot confirmation in local interactive TUI terminals and fail closed in headless, cron, supervised COMS peer, subagent, browser-dispatched, and AFK sessions. Global-only and terminal-managed only: project config, PiDash browser WebSockets, and LLM `settings_set` calls cannot set or lower it. |
+
+```json
+{
+  "trust_guard_enabled": true
+}
+```
+
+```bash
+export PI_TRUST_GUARD_ENABLED=true
+```
+
+See [Safety Enforcements](safety-enforcements.html#owner-quote-trust-gate) for details.
+
 ## Inter-Agent Communication Keys
 
 ### `coms_auto_start`

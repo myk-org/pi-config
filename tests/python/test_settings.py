@@ -926,3 +926,29 @@ def test_untrusted_tool_fencing_mistyped_env_warns_and_keeps_default(
     with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
         assert get_setting("untrusted_tool_fencing", cwd=_isolated_settings) is True
     assert any("settings_bool_env_invalid" in rec.message for rec in caplog.records)
+
+
+def test_trust_guard_enabled_default_off_global_only_and_env(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Default off
+    assert get_setting("trust_guard_enabled", cwd=_isolated_settings) is False
+
+    # Project settings cannot enable or lower global_only trust_guard_enabled
+    proj_settings = _isolated_settings / ".pi" / "pi-config-settings.json"
+    proj_settings.parent.mkdir(parents=True, exist_ok=True)
+    proj_settings.write_text(json.dumps({"trust_guard_enabled": True}), encoding="utf-8")
+    assert get_setting("trust_guard_enabled", cwd=_isolated_settings) is False
+
+    # Explicit env enables it and project false cannot lower it
+    proj_settings.write_text(json.dumps({"trust_guard_enabled": False}), encoding="utf-8")
+    monkeypatch.setenv("PI_TRUST_GUARD_ENABLED", "true")
+    assert get_setting("trust_guard_enabled", cwd=_isolated_settings) is True
+
+    # Mistyped env warns and falls back to default False
+    monkeypatch.setenv("PI_TRUST_GUARD_ENABLED", "maybe")
+    with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
+        assert get_setting("trust_guard_enabled", cwd=_isolated_settings) is False
+    assert any("settings_bool_env_invalid" in rec.message for rec in caplog.records)

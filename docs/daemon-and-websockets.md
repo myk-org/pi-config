@@ -74,7 +74,7 @@ In addition to `GET /api/health` and `GET /api/sessions`, `pidash` exposes 15 re
 | `GET /api/trail` | `cwd=<repo>`, `session=<id>` | Trail index status (`indexed`/`stale`/`missing`), file/node counts, and session token savings |
 | `GET /api/skills` | `cwd=<repo>` | Loaded skills plus adopted (`skill-maintenance: auto`) vs unmarked adoptable lists |
 | `GET /api/daemons` | `cwd=<repo>` | Health, ports, and URLs for `pidash`, `pidiff`, `statuspage`, and `pi-sidecar` (when active) |
-| `GET /api/security` | `cwd=<repo>` | Read-only policy posture counts/flags only (`secret_obfuscation`, `untrusted_tool_fencing`, `restricted_folders`, `tool_permissions`, `turn_snapshots`, `advisor`; never secret values or paths) |
+| `GET /api/security` | `cwd=<repo>` | Read-only policy posture counts/flags only (`secret_obfuscation`, `untrusted_tool_fencing`, `trust_guard_enabled`, `restricted_folders`, `tool_permissions`, `turn_snapshots`, `advisor`; never secret values or paths) |
 | `GET /api/version` | — | Installed `pi`, `MIN_PI_VERSION`, `pi-orchestrator-config`, `myk-pi-tools`, and Node versions |
 | `GET /api/status` | `cwd=<repo>`, `project=<slug\|*>` | Combined JSON snapshot aggregating sessions and all 14 domains in one request |
 | `GET /api/podman-build-status` | — | Current rootless Podman peer image pre-warm build status |

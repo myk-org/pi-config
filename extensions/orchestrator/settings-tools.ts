@@ -87,6 +87,7 @@ export const PROTECTED_SETTING_KEYS: ReadonlySet<string> = new Set([
   "allow_push_to_protected_branches",
   "secret_obfuscation",
   "untrusted_tool_fencing",
+  "trust_guard_enabled",
 ]);
 
 /**
@@ -475,6 +476,13 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
       if (def.global_only && scope === "project") {
         log.warn("settings_set_global_only_rejected", { key, scope });
         return errorResult(`Refused: "${key}" is global-only and cannot be modified in project scope. Use scope="global".`);
+      }
+
+      if (key === "trust_guard_enabled") {
+        log.warn("settings_set_trust_guard_rejected", { key, scope, action });
+        return errorResult(
+          `Refused: "trust_guard_enabled" cannot be modified via settings_set. Configure it in the local terminal via /pi-config-settings (Global scope) or PI_TRUST_GUARD_ENABLED.`,
+        );
       }
 
       let validatedValue: unknown;

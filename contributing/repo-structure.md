@@ -64,6 +64,7 @@ pi-config/
 │   │   ├── tool-permissions.ts      # Declarative last-match-wins glob tool_permissions, Pi 1.6 annotations selectors, per-host fetch_content approvals, and HMAC SQLite grants (#1450)
 │   │   ├── secret-obfuscation.ts    # Opt-in reversible secret obfuscation for context/tool_result and tool_call placeholder restoration (#1413)
 │   │   ├── untrusted-content.ts     # Delimiter-neutralized <untrusted_tool_result> data fencing for external web/MCP tool results (#1576)
+│   │   ├── trust-guard.ts           # Opt-in 'Because you said' owner-quote Trust Gate for high-risk actions after untrusted tool outputs (#1584)
 │   │   ├── extended-autocomplete.ts  # Slash command argument completions (agents, branches, PRs, tags)
 │   │   ├── github-autocomplete.ts   # GitHub issue # autocomplete provider
 │   │   ├── git-helpers.ts           # Git, PR, and worktree query utilities

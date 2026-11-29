@@ -142,6 +142,7 @@ export const TERMINAL_ONLY_SETTING_KEYS: ReadonlySet<string> = new Set([
   "restricted_folders",
   "tool_permissions",
   "untrusted_tool_fencing",
+  "trust_guard_enabled",
 ]);
 
 /** Return the schema category label for a setting key. */

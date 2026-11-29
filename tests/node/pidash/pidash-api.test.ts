@@ -1150,6 +1150,12 @@ describe("pidash loopback /api/* surface", () => {
     assert.ok(fencing);
     assert.equal(fencing.terminal_only, true);
     assert.equal(fencing.effective, true);
+
+    const trustGuard = data.settings.find((s: any) => s.key === "trust_guard_enabled");
+    assert.ok(trustGuard);
+    assert.equal(trustGuard.global_only, true);
+    assert.equal(trustGuard.terminal_only, true);
+    assert.equal(trustGuard.effective, false);
   });
 
   it("filters /api/settings by category query parameter", async () => {
@@ -1594,6 +1600,7 @@ describe("pidash loopback /api/* surface", () => {
     const data = response.json();
     assert.equal(data.secret_obfuscation, true);
     assert.equal(data.untrusted_tool_fencing, true);
+    assert.equal(data.trust_guard_enabled, false);
     assert.equal(data.restricted_folders.count, 2);
     assert.equal(data.tool_permissions.ruleCount, 3);
     assert.equal(data.tool_permissions.hostGrantCount, 0);

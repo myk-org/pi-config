@@ -169,6 +169,20 @@ describe("browser-ops settings", () => {
     }
   });
 
+  it("trust_guard_enabled writes are refused from the browser in both project and global scope", () => {
+    const dir = tempProject();
+    try {
+      for (const scope of ["project", "global"] as const) {
+        const res = applySetting(dir, scope, "trust_guard_enabled", true);
+        assert.equal(res.ok, false);
+        assert.match(res.error!, /managed by the terminal settings editor/);
+      }
+      assert.ok(!existsSync(join(dir, ".pi", "pi-config-settings.json")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("marks terminal-only keys with terminalOnly true in buildSettingsPayload", () => {
     const dir = tempProject();
     try {

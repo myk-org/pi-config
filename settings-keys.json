@@ -771,6 +771,14 @@
     "default": true,
     "group": "Security"
   },
+  "trust_guard_enabled": {
+    "description": "Opt-in 'Because you said' owner-quote Trust Gate: require a server-verified verbatim user-message quote (or one-shot local terminal confirmation) before high-risk actions after untrusted tool outputs; fails closed when headless",
+    "type": "bool",
+    "env": "PI_TRUST_GUARD_ENABLED",
+    "default": false,
+    "global_only": true,
+    "group": "Security"
+  },
   "project_tmp_max_size": {
     "description": "Sweep .pi/tmp at session start when it grows above this size. Accepts 2G, 2GB, 2GiB, 2048M, 100M, 1.5G; a bare number is MB (2048 = 2G). '0' disables the sweep. An unparsable value logs a warning and deletes nothing.",
     "type": "string",
