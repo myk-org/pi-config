@@ -136,6 +136,14 @@ export function sanitizeSettingValueForModel(key: string, value: unknown, def?: 
   return value;
 }
 
+/** Security-sensitive settings managed only via the local terminal editor (refused from browser WebSockets). */
+export const TERMINAL_ONLY_SETTING_KEYS: ReadonlySet<string> = new Set([
+  "dangerous_command_allowlist",
+  "restricted_folders",
+  "tool_permissions",
+  "untrusted_tool_fencing",
+]);
+
 /** Return the schema category label for a setting key. */
 export function getCategoryLabelForKey(key: string): string {
   return SETTINGS_KEYS[key]?.group || "Other";
@@ -147,6 +155,7 @@ export interface SettingBreakdown {
   type: string;
   description: string;
   global_only: boolean;
+  terminal_only: boolean;
   env_var: string | null;
   source: SettingSource;
   effective: unknown;
@@ -206,6 +215,7 @@ export function buildSettingBreakdown(
     type: def.type,
     description: def.description,
     global_only: def.global_only === true,
+    terminal_only: TERMINAL_ONLY_SETTING_KEYS.has(key),
     env_var: def.env ?? null,
     source,
     effective: sanitizeSettingValueForModel(key, effectiveRaw, def),

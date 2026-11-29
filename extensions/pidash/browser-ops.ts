@@ -56,9 +56,11 @@ import {
   type SettingSource,
   type SettingsScope,
 } from "../orchestrator/project-settings.js";
+import { TERMINAL_ONLY_SETTING_KEYS } from "../orchestrator/settings-tui-helpers.js";
 
 const log = createLogger("pidash-browser-ops");
 
+export { TERMINAL_ONLY_SETTING_KEYS };
 export type { SettingsScope };
 
 export interface SettingsKeyPayload {
@@ -73,6 +75,7 @@ export interface SettingsKeyPayload {
   max?: number;
   allow_zero?: boolean;
   globalOnly?: boolean;
+  terminalOnly?: boolean;
   /** Value stored in the scope's file (undefined = not set there). */
   stored: unknown;
   /** Scope-aware effective value (Global strictly ignores Project overrides). */
@@ -120,6 +123,7 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
         max: def.max,
         allow_zero: def.allow_zero,
         ...(def.global_only ? { globalOnly: true } : {}),
+        ...(TERMINAL_ONLY_SETTING_KEYS.has(key) ? { terminalOnly: true } : {}),
         stored: key in stored ? stored[key] : undefined,
         effective: resolved?.value,
         source: resolved?.source ?? "D",
@@ -148,12 +152,7 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
  * Returns an error string, or null when the value is valid.
  */
 export function validateSettingValue(key: string, value: unknown, scope?: SettingsScope): string | null {
-  if (
-    key === "dangerous_command_allowlist" ||
-    key === "restricted_folders" ||
-    key === "tool_permissions" ||
-    key === "untrusted_tool_fencing"
-  ) {
+  if (TERMINAL_ONLY_SETTING_KEYS.has(key)) {
     return `${key} is managed by the terminal settings editor only`;
   }
   if (scope === "project" && value !== null && SETTINGS_KEYS[key]?.global_only) {

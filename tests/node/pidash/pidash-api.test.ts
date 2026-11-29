@@ -1128,13 +1128,28 @@ describe("pidash loopback /api/* surface", () => {
     const allowlist = data.settings.find((s: any) => s.key === "dangerous_command_allowlist");
     assert.ok(allowlist);
     assert.equal(allowlist.source, "P");
+    assert.equal(allowlist.terminal_only, true);
     assert.match(allowlist.effective[0], /\[REDACTED\]/);
 
     const dreamHours = data.settings.find((s: any) => s.key === "dream_interval_hours");
     assert.ok(dreamHours);
     assert.equal(dreamHours.effective, 6);
+    assert.equal(dreamHours.terminal_only, false);
     assert.equal(dreamHours.scopes.project, 6);
     assert.equal(dreamHours.scopes.default, 3);
+  });
+
+  it("exposes terminal_only true for untrusted_tool_fencing on /api/settings", async () => {
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/settings?cwd=${encodeURIComponent(tmpRoot)}&category=Security`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    const fencing = data.settings.find((s: any) => s.key === "untrusted_tool_fencing");
+    assert.ok(fencing);
+    assert.equal(fencing.terminal_only, true);
+    assert.equal(fencing.effective, true);
   });
 
   it("filters /api/settings by category query parameter", async () => {
