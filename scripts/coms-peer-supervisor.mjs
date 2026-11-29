@@ -35,6 +35,7 @@ import {
   prepareSandboxWorkspace,
   resolveHostGlobalGitignore,
   resolveHostPidiffPort,
+  resolveHostQodoDir,
   resolvePackageRoot,
   resolveSandboxBaseDir,
   stageHostGlobalGitignoreForPodman,
@@ -307,6 +308,7 @@ async function startPodmanPeer() {
     hostGlobalGitignorePath,
     { logger: log },
   );
+  const hostQodoDir = resolveHostQodoDir(os.homedir(), { logger: log });
 
   let workspacePath;
   let workspaceSourceCwd = cwd;
@@ -406,6 +408,7 @@ async function startPodmanPeer() {
     entrypointPath,
     gitconfigSeedPath,
     hostGlobalGitignorePath: mountableGlobalGitignorePath,
+    hostQodoDir,
     workspacePath,
     comsDir: comsBase,
     cname,
@@ -474,6 +477,7 @@ async function startPodmanPeer() {
     workspacePath,
     pidiffPort: pidiffPort ?? null,
     hostGlobalGitignore: Boolean(mountableGlobalGitignorePath),
+    hostQodo: Boolean(hostQodoDir),
   });
 
   let stopping = false;

@@ -13,6 +13,7 @@ export declare const DEFAULT_PIDIFF_HOST: string;
 export declare const CONTAINER_PIDIFF_BRIDGE_DIR: string;
 export declare const CONTAINER_PIDIFF_BRIDGE_SOCK: string;
 export declare const CONTAINER_GLOBAL_GITIGNORE_PATH: string;
+export declare const CONTAINER_HOST_QODO_DIR: string;
 export declare const MAX_SANDBOX_BACKUPS: number;
 export declare const PROJECT_PI_RESOURCE_DIRS: readonly string[];
 export declare const BUNDLED_CONTAINER_PACKAGES: Set<string>;
@@ -57,6 +58,7 @@ export interface PodmanRunArgsOptions {
   entrypointPath: string;
   gitconfigSeedPath: string;
   hostGlobalGitignorePath?: string | null;
+  hostQodoDir?: string | null;
   workspacePath: string;
   comsDir: string;
   cname: string;
@@ -160,6 +162,11 @@ export declare function setHostGlobalGitignoreOverride(filePath: string | null |
 export declare function resolveHostGlobalGitignore(opts?: ResolveHostGlobalGitignoreOptions): string | null;
 export declare function resolveHostGlobalGitignoreAsync(opts?: ResolveHostGlobalGitignoreOptions): Promise<string | null>;
 export declare function isMountableHostGlobalGitignore(filePath: unknown): filePath is string;
+export declare function isMountableHostQodoDir(dirPath: unknown): dirPath is string;
+export declare function resolveHostQodoDir(
+  homeDir?: string,
+  opts?: { logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void } },
+): string | null;
 export declare function stageHostGlobalGitignoreForPodman(
   sandboxDir: string,
   hostGlobalGitignorePath: string | null | undefined,

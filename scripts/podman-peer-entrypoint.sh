@@ -4,6 +4,13 @@ set -euo pipefail
 PEER_HOME="${PI_PEER_HOME:-/home/peer}"
 GITCONFIG_SEED="${PI_PEER_GITCONFIG_SEED:-/opt/gitconfig.seed}"
 HOST_GITIGNORE="${PI_PEER_GLOBAL_GITIGNORE:-/opt/gitignore.global}"
+HOST_QODO_DIR="${PI_PEER_HOST_QODO_DIR:-/opt/host-qodo}"
+
+# Ensure container-local Qodo CLI bin dir is on PATH (covers cached images before rebuild too)
+case ":${PATH:-}:" in
+  *":$PEER_HOME/.qodo/bin:"*) ;;
+  *) export PATH="$PEER_HOME/.qodo/bin${PATH:+:$PATH}" ;;
+esac
 
 # 1. Seed writable ~/.gitconfig from read-only seed (never mutate a :ro mount)
 if [ -r "$GITCONFIG_SEED" ]; then
@@ -45,10 +52,43 @@ else
   done
 fi
 
+# 2b. Seed writable container-local ~/.qodo from read-only /opt/host-qodo when mounted
+#     so qodo can write lockfiles/checkpoints locally without mutating host ~/.qodo,
+#     and generate a container-local bin/qodo wrapper avoiding hardcoded host home paths.
+if [ -d "$HOST_QODO_DIR" ]; then
+  mkdir -p "$PEER_HOME/.qodo/bin"
+  chmod 700 "$PEER_HOME/.qodo"
+  for qodo_file in auth.key config.json device.id catalog.json public-skills.json cli-managed-skills.json update-base-url; do
+    if [ -f "$HOST_QODO_DIR/$qodo_file" ] && [ -r "$HOST_QODO_DIR/$qodo_file" ]; then
+      rm -f "$PEER_HOME/.qodo/$qodo_file"
+      if [ "$qodo_file" = "auth.key" ]; then
+        (umask 077 && cp -L "$HOST_QODO_DIR/$qodo_file" "$PEER_HOME/.qodo/$qodo_file")
+        chmod 600 "$PEER_HOME/.qodo/$qodo_file"
+      else
+        cp -L "$HOST_QODO_DIR/$qodo_file" "$PEER_HOME/.qodo/$qodo_file"
+        chmod 644 "$PEER_HOME/.qodo/$qodo_file"
+      fi
+    fi
+  done
+  if [ -e "$HOST_QODO_DIR/libexec" ]; then
+    rm -rf "$PEER_HOME/.qodo/libexec"
+    ln -s "$HOST_QODO_DIR/libexec" "$PEER_HOME/.qodo/libexec"
+  fi
+  if [ -f "$HOST_QODO_DIR/bin/qodo.mjs" ] && [ -r "$HOST_QODO_DIR/bin/qodo.mjs" ]; then
+    rm -f "$PEER_HOME/.qodo/bin/qodo.mjs" "$PEER_HOME/.qodo/bin/qodo"
+    ln -s "$HOST_QODO_DIR/bin/qodo.mjs" "$PEER_HOME/.qodo/bin/qodo.mjs"
+    printf '#!/bin/sh\nexec node "$HOME/.qodo/bin/qodo.mjs" "$@"\n' > "$PEER_HOME/.qodo/bin/qodo"
+    chmod 755 "$PEER_HOME/.qodo/bin/qodo"
+  elif [ -f "$HOST_QODO_DIR/bin/qodo" ] && [ -r "$HOST_QODO_DIR/bin/qodo" ]; then
+    rm -f "$PEER_HOME/.qodo/bin/qodo" "$PEER_HOME/.qodo/bin/qodo.mjs"
+    ln -s "$HOST_QODO_DIR/bin/qodo" "$PEER_HOME/.qodo/bin/qodo"
+  fi
+fi
+
 # Warm git index before Pi starts so initial git status reports branch immediately
 git status --porcelain=v1 -b >/dev/null 2>&1 || true
 
-# Allow behavioral unit tests to exercise git setup without invoking gh/pi.
+# Allow behavioral unit tests to exercise git/qodo setup without invoking gh/pi.
 if [ "${PI_PEER_ENTRYPOINT_SETUP_ONLY:-}" = "1" ]; then
   exit 0
 fi

@@ -40,6 +40,7 @@ export const DEFAULT_PIDIFF_HOST = "host.containers.internal";
 export const CONTAINER_PIDIFF_BRIDGE_DIR = "/run/pi-pidiff";
 export const CONTAINER_PIDIFF_BRIDGE_SOCK = `${CONTAINER_PIDIFF_BRIDGE_DIR}/s`;
 export const CONTAINER_GLOBAL_GITIGNORE_PATH = "/opt/gitignore.global";
+export const CONTAINER_HOST_QODO_DIR = "/opt/host-qodo";
 export const MAX_SANDBOX_BACKUPS = 3;
 export const PROJECT_PI_RESOURCE_DIRS = ["skills", "agents", "prompts"];
 export const BUNDLED_CONTAINER_PACKAGES = new Set([
@@ -637,6 +638,64 @@ export function isMountableHostGlobalGitignore(filePath) {
     path.isAbsolute(filePath) &&
     !/[:\r\n\x00-\x1f\x7f]/.test(filePath)
   );
+}
+
+export function isMountableHostQodoDir(dirPath) {
+  return (
+    typeof dirPath === "string" &&
+    dirPath.trim().length > 0 &&
+    path.isAbsolute(dirPath) &&
+    !/[:\r\n\x00-\x1f\x7f]/.test(dirPath)
+  );
+}
+
+/**
+ * Resolve the host user's `~/.qodo` directory for read-only Podman mounting (`/opt/host-qodo:ro`).
+ * Validates the resolved directory exists, is readable/traversable, has no Podman `-v`-breaking
+ * colons or control characters, and contains `bin/qodo.mjs` or `bin/qodo`.
+ */
+export function resolveHostQodoDir(homeDir = os.homedir(), opts = {}) {
+  const log = opts?.logger;
+  if (typeof homeDir !== "string" || !homeDir.trim()) return null;
+  if (/[\r\n\x00-\x1f\x7f]/.test(homeDir)) return null;
+  const candidate = path.join(homeDir, ".qodo");
+  if (!path.isAbsolute(candidate)) return null;
+  let realDir;
+  try {
+    realDir = fs.realpathSync(candidate);
+  } catch {
+    return null;
+  }
+  if (!isMountableHostQodoDir(realDir)) {
+    log?.warn?.("host_qodo_dir_unmountable", { candidate, realDir });
+    return null;
+  }
+  try {
+    const st = fs.statSync(realDir);
+    if (!st.isDirectory()) return null;
+    fs.accessSync(realDir, fs.constants.R_OK | fs.constants.X_OK);
+  } catch {
+    return null;
+  }
+  const hasBinary = ["qodo.mjs", "qodo"].some((name) => {
+    const binPath = path.join(realDir, "bin", name);
+    try {
+      const realBin = fs.realpathSync(binPath);
+      if (!realBin.startsWith(`${realDir}${path.sep}`)) return false;
+      const st = fs.statSync(realBin);
+      if (!st.isFile()) return false;
+      fs.accessSync(realBin, fs.constants.R_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  if (!hasBinary) {
+    log?.debug?.("host_qodo_dir_missing_binary", { realDir });
+    return null;
+  }
+  log?.debug?.("host_qodo_dir_resolved", { realDir });
+  return realDir;
 }
 
 /**
@@ -2773,6 +2832,7 @@ export function buildPodmanRunArgs(opts) {
     }
   }
   const hasHostGlobalGitignore = isMountableHostGlobalGitignore(opts.hostGlobalGitignorePath);
+  const hasHostQodoDir = isMountableHostQodoDir(opts.hostQodoDir);
   const hasValidPidiffPort = Number.isInteger(opts.pidiffPort) && opts.pidiffPort > 0 && opts.pidiffPort <= 65535;
   const hasPidiffBridge =
     hasValidPidiffPort &&
@@ -2784,6 +2844,7 @@ export function buildPodmanRunArgs(opts) {
     "-v", `${opts.entrypointPath}:/opt/entrypoint.sh:ro`,
     "-v", `${opts.gitconfigSeedPath}:/opt/gitconfig.seed:ro`,
     ...(hasHostGlobalGitignore ? ["-v", `${opts.hostGlobalGitignorePath}:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`] : []),
+    ...(hasHostQodoDir ? ["-v", `${opts.hostQodoDir}:${CONTAINER_HOST_QODO_DIR}:ro`] : []),
     "-v", `${opts.workspacePath}:${opts.workspacePath}:rw`,
     "-v", `${projectComsDir}:${projectComsDir}:rw`,
     "-v", `${socketsComsDir}:${socketsComsDir}:rw`,
