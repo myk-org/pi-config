@@ -10,6 +10,10 @@ import {
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import type { RegistryRow } from "../../../extensions/coms/coms-peers.ts";
+import {
+  resolveImageForSpawnAsync as resolveImageForSpawnAsyncTs,
+  startBackgroundPeerImageBuildAsync as startBackgroundPeerImageBuildAsyncTs,
+} from "../../../extensions/coms/podman-peer-helpers.ts";
 import { resolveImageForSpawnAsync } from "../../../scripts/podman-peer-image.mjs";
 
 const tempDirs: string[] = [];
@@ -504,6 +508,32 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     });
 
     assert.equal(res.action, "error");
+    assert.doesNotMatch(res.error ?? "", /sandbox:\s*"off"/);
+    assert.match(res.error ?? "", /coms_peer_sandbox="off"/);
+    assert.match(res.error ?? "", /\/pi-config-settings/);
+  });
+
+  it("directs missing-Podman spawn errors from podman-peer-helpers.ts to /pi-config-settings", async () => {
+    const res = await resolveImageForSpawnAsyncTs({
+      execFile: async () => {
+        throw new Error("ENOENT");
+      },
+    });
+
+    assert.equal(res.action, "error");
+    assert.doesNotMatch(res.error ?? "", /sandbox:\s*"off"/);
+    assert.match(res.error ?? "", /coms_peer_sandbox="off"/);
+    assert.match(res.error ?? "", /\/pi-config-settings/);
+  });
+
+  it("directs missing-Podman prewarm errors from podman-peer-helpers.ts to /pi-config-settings", async () => {
+    const res = await startBackgroundPeerImageBuildAsyncTs({
+      execFile: async () => {
+        throw new Error("ENOENT");
+      },
+    });
+
+    assert.equal(res.status, "error");
     assert.doesNotMatch(res.error ?? "", /sandbox:\s*"off"/);
     assert.match(res.error ?? "", /coms_peer_sandbox="off"/);
     assert.match(res.error ?? "", /\/pi-config-settings/);
