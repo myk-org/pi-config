@@ -52,6 +52,7 @@
   "session_spill_enabled": true,
   "session_spill_threshold_chars": 50000,
   "session_blob_externalize": true,
+  "session_kept_images": 4,
   "pre_compaction_elision": true,
   "pre_compaction_elision_threshold_pct": 70,
   "pre_compaction_elision_keep_turns": 6,

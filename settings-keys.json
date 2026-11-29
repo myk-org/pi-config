@@ -851,6 +851,15 @@
     "default": true,
     "group": "Session"
   },
+  "session_kept_images": {
+    "description": "Maximum number of most recent tool-result images kept in provider context (older tool-result images are replaced with a text placeholder; 0 disables image pruning and keeps all)",
+    "type": "int",
+    "env": "PI_SESSION_KEPT_IMAGES",
+    "default": 4,
+    "min": 0,
+    "max": 32,
+    "group": "Session"
+  },
   "pre_compaction_elision": {
     "description": "Mechanically elide old bulky tool results before LLM compaction when context crosses the high-water threshold (zero LLM cost)",
     "type": "bool",

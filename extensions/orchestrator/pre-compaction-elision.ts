@@ -41,6 +41,23 @@ const defaultLog = createLogger("orchestrator");
 const ELIDED_PREFIX = "[toolResult elided:";
 const CHARS_PER_TOKEN = 4;
 const ESTIMATED_TOKENS_PER_IMAGE = 1000;
+const DEFAULT_KEPT_TOOL_RESULT_IMAGES = 4;
+
+export const PRUNED_IMAGE_PLACEHOLDER =
+  "An earlier image was removed from context. Take a new screenshot or read the file again if you need it.";
+
+export interface PruneToolResultImagesOptions {
+  /** Number of most recent tool-result image blocks to keep (default 4; 0 disables pruning). */
+  keptImages?: number;
+}
+
+export interface PruneToolResultImagesResult {
+  messages: AgentMessage[];
+  changed: boolean;
+  prunedCount: number;
+  totalImages: number;
+  keptCount: number;
+}
 
 export interface ElisionOptions {
   sessionKey?: string;
@@ -299,6 +316,75 @@ export function elideStaleToolResults(
   };
 }
 
+/**
+ * Keep the most recent `keptImages` image blocks across `toolResult` messages and
+ * replace older tool-result image blocks with a short text placeholder.
+ *
+ * Pure and copy-on-write: never mutates the input array or message objects, preserves
+ * user-attached images untouched, and disables pruning when `keptImages <= 0`.
+ */
+export function pruneOldToolResultImages(
+  messages: readonly AgentMessage[],
+  options: PruneToolResultImagesOptions = {},
+): PruneToolResultImagesResult {
+  const rawKept = options.keptImages ?? DEFAULT_KEPT_TOOL_RESULT_IMAGES;
+  const keptImages = Number.isFinite(rawKept) ? Math.floor(rawKept) : DEFAULT_KEPT_TOOL_RESULT_IMAGES;
+
+  let totalImages = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!isToolResultMessage(msg) || !Array.isArray(msg.content)) continue;
+    for (let j = 0; j < msg.content.length; j++) {
+      const block = msg.content[j];
+      if (block && typeof block === "object" && block.type === "image") {
+        totalImages++;
+      }
+    }
+  }
+
+  if (keptImages <= 0 || totalImages <= keptImages) {
+    return {
+      messages: messages as AgentMessage[],
+      changed: false,
+      prunedCount: 0,
+      totalImages,
+      keptCount: totalImages,
+    };
+  }
+
+  const toPrune = totalImages - keptImages;
+  let pruned = 0;
+  const nextMessages: AgentMessage[] = new Array(messages.length);
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (pruned >= toPrune || !isToolResultMessage(msg) || !Array.isArray(msg.content) || msg.content.length === 0) {
+      nextMessages[i] = msg;
+      continue;
+    }
+
+    let nextContent: (TextContent | ImageContent)[] | null = null;
+    for (let j = 0; j < msg.content.length && pruned < toPrune; j++) {
+      const block = msg.content[j];
+      if (block && typeof block === "object" && block.type === "image") {
+        if (!nextContent) nextContent = msg.content.slice();
+        nextContent[j] = { type: "text", text: PRUNED_IMAGE_PLACEHOLDER };
+        pruned++;
+      }
+    }
+
+    nextMessages[i] = nextContent ? { ...msg, content: nextContent } : msg;
+  }
+
+  return {
+    messages: nextMessages,
+    changed: true,
+    prunedCount: pruned,
+    totalImages,
+    keptCount: totalImages - pruned,
+  };
+}
+
 function resolveContextUsagePercent(
   messages: readonly AgentMessage[],
   ctx: any,
@@ -439,57 +525,77 @@ export function registerPreCompactionElision(
   });
 
   // Complementary request-time guard for pre-existing un-edited transcripts or
-  // non-boundary hosts. Never mutates history on ordinary turns below threshold.
+  // non-boundary hosts, plus non-destructive pruning of old tool-result images (#1577).
+  // Never mutates history on ordinary turns below threshold with <= session_kept_images.
   pi.on("context", (event, ctx) => {
-    const cwd = ctx?.cwd || process.cwd();
-    if (!getSetting(cwd, "pre_compaction_elision")) return undefined;
-
     const messages = event?.messages;
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
 
-    const key = sessionKey(ctx);
-    const elidedBlocks = getElidedBlocks(key);
-    const thresholdPct = getSetting(cwd, "pre_compaction_elision_threshold_pct");
-    const usagePct = resolveContextUsagePercent(messages, ctx, elidedBlocks);
-    const crossedThreshold = usagePct !== null && usagePct >= thresholdPct;
+    const cwd = ctx?.cwd || process.cwd();
+    let current: AgentMessage[] = messages;
+    let modified = false;
 
-    // Zero mutation on ordinary turns below the high-water threshold (keeps prompt cache intact).
-    if (!crossedThreshold && elidedBlocks.size === 0) return undefined;
+    if (getSetting(cwd, "pre_compaction_elision")) {
+      const key = sessionKey(ctx);
+      const elidedBlocks = getElidedBlocks(key);
+      const thresholdPct = getSetting(cwd, "pre_compaction_elision_threshold_pct");
+      const usagePct = resolveContextUsagePercent(current, ctx, elidedBlocks);
+      const crossedThreshold = usagePct !== null && usagePct >= thresholdPct;
 
-    const keepTurns = getSetting(cwd, "pre_compaction_elision_keep_turns");
-    const minChars = getSetting(cwd, "pre_compaction_elision_min_chars");
-    const spillLoc = resolveSessionSpillDir({
-      sessionFile: ctx?.sessionManager?.getSessionFile?.(),
-      sessionId: ctx?.sessionManager?.getSessionId?.(),
-      cwd,
-    });
+      // Zero mutation on ordinary turns below the high-water threshold (keeps prompt cache intact).
+      if (crossedThreshold || elidedBlocks.size > 0) {
+        const keepTurns = getSetting(cwd, "pre_compaction_elision_keep_turns");
+        const minChars = getSetting(cwd, "pre_compaction_elision_min_chars");
+        const spillLoc = resolveSessionSpillDir({
+          sessionFile: ctx?.sessionManager?.getSessionFile?.(),
+          sessionId: ctx?.sessionManager?.getSessionId?.(),
+          cwd,
+        });
 
-    const result = elideStaleToolResults(messages, {
-      sessionKey: key,
-      keepTurns,
-      minChars,
-      spillDir: spillLoc.dir,
-      elidedBlocks,
-      allowNewElisions: crossedThreshold,
-      log,
-    });
+        const result = elideStaleToolResults(current, {
+          sessionKey: key,
+          keepTurns,
+          minChars,
+          spillDir: spillLoc.dir,
+          elidedBlocks,
+          allowNewElisions: crossedThreshold,
+          log,
+        });
 
-    if (!result.changed) return undefined;
-
-    if (result.newlyElided > 0) {
-      log.info("pre_compaction_elision_applied", {
-        usagePct: usagePct !== null ? Math.round(usagePct * 10) / 10 : null,
-        thresholdPct,
-        newlyElided: result.newlyElided,
-        replayedElided: result.replayedElided,
-        charsReclaimed: result.charsReclaimed,
-      });
-    } else if (result.replayedElided > 0) {
-      log.debug("pre_compaction_elision_replayed", {
-        replayedElided: result.replayedElided,
-      });
+        if (result.changed) {
+          current = result.messages;
+          modified = true;
+          if (result.newlyElided > 0) {
+            log.info("pre_compaction_elision_applied", {
+              usagePct: usagePct !== null ? Math.round(usagePct * 10) / 10 : null,
+              thresholdPct,
+              newlyElided: result.newlyElided,
+              replayedElided: result.replayedElided,
+              charsReclaimed: result.charsReclaimed,
+            });
+          } else if (result.replayedElided > 0) {
+            log.debug("pre_compaction_elision_replayed", {
+              replayedElided: result.replayedElided,
+            });
+          }
+        }
+      }
     }
 
-    return { messages: result.messages };
+    const keptImages = getSetting(cwd, "session_kept_images");
+    if (keptImages > 0) {
+      const pruned = pruneOldToolResultImages(current, { keptImages });
+      if (pruned.changed) {
+        current = pruned.messages;
+        modified = true;
+        log.info("session_old_tool_result_images_pruned", {
+          keptImages,
+          prunedCount: pruned.prunedCount,
+          totalImages: pruned.totalImages,
+        });
+      }
+    }
+
+    return modified ? { messages: current } : undefined;
   });
 }

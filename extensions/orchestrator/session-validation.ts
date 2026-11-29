@@ -1,5 +1,7 @@
 /**
- * Session start validation — checks for required/optional CLI tools.
+ * Session validation & self-healing — startup tool checks, Pi version floor,
+ * automatic copy-on-write sanitization of malformed assistant content and
+ * interrupted tool calls (`context` hook + `session_start` diagnostics), and `/repair`.
  */
 
 import { execFile } from "node:child_process";
@@ -8,11 +10,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { setUvAvailable, isUvAvailable } from "./bash-policy.js";
 import { checkMinPiVersion, formatMinPiVersionError } from "../shared/pi-version.js";
 export { formatMinPiVersionError };
-import { createLogger } from "../shared/logger.js";
+import { createLogger, type Logger } from "../shared/logger.js";
 import { resolveBinary } from "../shared/resolve-binary.js";
 
 const execFileAsync = promisify(execFile);
@@ -20,15 +24,490 @@ const log = createLogger("session-validation");
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
+export const REDACTED_THINKING_PLACEHOLDER = "[Reasoning redacted]";
+export const INTERRUPTED_TOOL_RESULT_TEXT = "Error: session interrupted \u2014 tool call did not complete";
+
+export interface SanitizeAssistantContentResult<T = AgentMessage> {
+  message: T;
+  changed: boolean;
+  droppedItems: number;
+  repairedTextParts: number;
+  repairedThinkingParts: number;
+}
+
+export interface InterruptedToolCall {
+  assistantIndex: number;
+  callId: string;
+  toolName: string;
+}
+
+export interface RepairInterruptedToolCallsOptions {
+  timestamp?: number;
+}
+
+export interface RepairInterruptedToolCallsResult {
+  messages: AgentMessage[];
+  changed: boolean;
+  repairedCalls: InterruptedToolCall[];
+}
+
+export interface SelfHealSessionMessagesResult {
+  messages: AgentMessage[];
+  changed: boolean;
+  sanitizedAssistants: number;
+  droppedItems: number;
+  repairedTextParts: number;
+  repairedThinkingParts: number;
+  repairedToolCalls: InterruptedToolCall[];
+}
+
+export interface RepairSessionJsonlOptions {
+  nowIso?: string;
+  nowMs?: number;
+  idGen?: () => string;
+}
+
+export interface RepairSessionJsonlResult {
+  changed: boolean;
+  empty: boolean;
+  repairedToolCalls: InterruptedToolCall[];
+  sanitizedAssistants: number;
+  content: string;
+}
+
+/**
+ * Pure copy-on-write sanitizer for a single assistant message's `content` array.
+ * Repairs null/non-object items, non-string `text` parts (`""`), and non-string
+ * `thinking` parts (converting redacted thinking with `thinkingSignature` to
+ * `"[Reasoning redacted]"` or dropping malformed empty thinking parts).
+ */
+export function sanitizeAssistantMessageContent<T = AgentMessage>(
+  message: T,
+): SanitizeAssistantContentResult<T> {
+  const msg = message as any;
+  if (!msg || typeof msg !== "object" || msg.role !== "assistant") {
+    return {
+      message,
+      changed: false,
+      droppedItems: 0,
+      repairedTextParts: 0,
+      repairedThinkingParts: 0,
+    };
+  }
+
+  if (!Array.isArray(msg.content)) {
+    if (typeof msg.content === "string") {
+      const nextContent = msg.content.length > 0 ? [{ type: "text", text: msg.content }] : [];
+      return {
+        message: { ...msg, content: nextContent } as T,
+        changed: true,
+        droppedItems: 0,
+        repairedTextParts: nextContent.length,
+        repairedThinkingParts: 0,
+      };
+    }
+    return {
+      message: { ...msg, content: [] } as T,
+      changed: true,
+      droppedItems: msg.content == null ? 0 : 1,
+      repairedTextParts: 0,
+      repairedThinkingParts: 0,
+    };
+  }
+
+  let changed = false;
+  let droppedItems = 0;
+  let repairedTextParts = 0;
+  let repairedThinkingParts = 0;
+  const nextContent: any[] = [];
+
+  for (let i = 0; i < msg.content.length; i++) {
+    const item = msg.content[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      droppedItems++;
+      changed = true;
+      continue;
+    }
+    if (typeof item.type !== "string" || item.type.length === 0) {
+      droppedItems++;
+      changed = true;
+      continue;
+    }
+
+    if (item.type === "text") {
+      if (typeof item.text !== "string") {
+        nextContent.push({ ...item, text: "" });
+        repairedTextParts++;
+        changed = true;
+      } else {
+        nextContent.push(item);
+      }
+      continue;
+    }
+
+    if (item.type === "thinking") {
+      if (typeof item.thinking !== "string") {
+        if (typeof item.thinkingSignature === "string" && item.thinkingSignature.length > 0) {
+          nextContent.push({ ...item, thinking: REDACTED_THINKING_PLACEHOLDER });
+          repairedThinkingParts++;
+          changed = true;
+        } else {
+          droppedItems++;
+          changed = true;
+        }
+      } else {
+        nextContent.push(item);
+      }
+      continue;
+    }
+
+    nextContent.push(item);
+  }
+
+  if (!changed) {
+    return {
+      message,
+      changed: false,
+      droppedItems: 0,
+      repairedTextParts: 0,
+      repairedThinkingParts: 0,
+    };
+  }
+
+  return {
+    message: { ...msg, content: nextContent } as T,
+    changed: true,
+    droppedItems,
+    repairedTextParts,
+    repairedThinkingParts,
+  };
+}
+
+/**
+ * Find dangling `toolCall` blocks in `messages` that lack a matching `toolResult`.
+ * Shared by automatic context self-healing, session-start diagnostics, and `/repair`.
+ */
+export function findInterruptedToolCalls(
+  messages: readonly (AgentMessage | undefined | null)[],
+): InterruptedToolCall[] {
+  const toolResultIds = new Set<string>();
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i] as any;
+    if (msg && typeof msg === "object" && msg.role === "toolResult" && typeof msg.toolCallId === "string" && msg.toolCallId) {
+      toolResultIds.add(msg.toolCallId);
+    }
+  }
+
+  const interrupted: InterruptedToolCall[] = [];
+  const seenCallIds = new Set<string>();
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i] as any;
+    if (!msg || typeof msg !== "object" || msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    for (let j = 0; j < msg.content.length; j++) {
+      const item = msg.content[j];
+      if (!item || typeof item !== "object" || item.type !== "toolCall") continue;
+      if (typeof item.id !== "string" || !item.id) continue;
+      if (toolResultIds.has(item.id) || seenCallIds.has(item.id)) continue;
+      seenCallIds.add(item.id);
+      const toolName =
+        (typeof item.toolName === "string" && item.toolName) ||
+        (typeof item.name === "string" && item.name) ||
+        "unknown";
+      interrupted.push({ assistantIndex: i, callId: item.id, toolName });
+    }
+  }
+
+  return interrupted;
+}
+
+/** Build a synthetic error `toolResult` message for an interrupted tool call. */
+export function createInterruptedToolResultMessage(
+  callId: string,
+  toolName: string,
+  timestamp = Date.now(),
+): ToolResultMessage {
+  return {
+    role: "toolResult",
+    toolCallId: callId,
+    toolName,
+    content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }],
+    isError: true,
+    timestamp,
+  };
+}
+
+function getAssistantToolCallIds(msg: any): Set<string> {
+  const ids = new Set<string>();
+  if (msg && typeof msg === "object" && msg.role === "assistant" && Array.isArray(msg.content)) {
+    for (const item of msg.content) {
+      if (item && typeof item === "object" && item.type === "toolCall" && typeof item.id === "string" && item.id) {
+        ids.add(item.id);
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * Pure copy-on-write repair that closes dangling `toolCall` entries by inserting
+ * synthetic error `toolResult` messages right after each affected assistant
+ * message's existing `toolResult` run.
+ */
+export function repairInterruptedToolCalls(
+  messages: readonly AgentMessage[],
+  options: RepairInterruptedToolCallsOptions = {},
+): RepairInterruptedToolCallsResult {
+  const interrupted = findInterruptedToolCalls(messages);
+  if (interrupted.length === 0) {
+    return {
+      messages: messages as AgentMessage[],
+      changed: false,
+      repairedCalls: [],
+    };
+  }
+
+  const byAssistantIndex = new Map<number, InterruptedToolCall[]>();
+  for (const call of interrupted) {
+    let group = byAssistantIndex.get(call.assistantIndex);
+    if (!group) {
+      group = [];
+      byAssistantIndex.set(call.assistantIndex, group);
+    }
+    group.push(call);
+  }
+
+  const timestamp = options.timestamp ?? Date.now();
+  const nextMessages: AgentMessage[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    nextMessages.push(messages[i]);
+    const calls = byAssistantIndex.get(i);
+    if (!calls) continue;
+    // Keep already-completed sibling tool results contiguous before synthetic errors.
+    const ownCallIds = getAssistantToolCallIds(messages[i]);
+    while (
+      i + 1 < messages.length &&
+      (messages[i + 1] as any)?.role === "toolResult" &&
+      ownCallIds.has((messages[i + 1] as any).toolCallId)
+    ) {
+      i++;
+      nextMessages.push(messages[i]);
+    }
+    for (const call of calls) {
+      nextMessages.push(createInterruptedToolResultMessage(call.callId, call.toolName, timestamp));
+    }
+  }
+
+  return {
+    messages: nextMessages,
+    changed: true,
+    repairedCalls: interrupted,
+  };
+}
+
+/**
+ * Combined copy-on-write session self-healing pass for provider-bound context:
+ * sanitizes malformed assistant content blocks and closes interrupted tool calls.
+ */
+export function selfHealSessionMessages(
+  messages: readonly AgentMessage[],
+  options: RepairInterruptedToolCallsOptions = {},
+): SelfHealSessionMessagesResult {
+  let sanitizedAssistants = 0;
+  let droppedItems = 0;
+  let repairedTextParts = 0;
+  let repairedThinkingParts = 0;
+  let sanitizedArray: AgentMessage[] | null = null;
+
+  for (let i = 0; i < messages.length; i++) {
+    const res = sanitizeAssistantMessageContent(messages[i]);
+    if (res.changed) {
+      if (!sanitizedArray) sanitizedArray = messages.slice();
+      sanitizedArray[i] = res.message;
+      sanitizedAssistants++;
+      droppedItems += res.droppedItems;
+      repairedTextParts += res.repairedTextParts;
+      repairedThinkingParts += res.repairedThinkingParts;
+    }
+  }
+
+  const afterSanitize: readonly AgentMessage[] = sanitizedArray ?? messages;
+  const repaired = repairInterruptedToolCalls(afterSanitize, options);
+  const changed = sanitizedAssistants > 0 || repaired.changed;
+
+  return {
+    messages: changed ? repaired.messages : (messages as AgentMessage[]),
+    changed,
+    sanitizedAssistants,
+    droppedItems,
+    repairedTextParts,
+    repairedThinkingParts,
+    repairedToolCalls: repaired.repairedCalls,
+  };
+}
+
+/**
+ * Pure JSONL repair helper used by `/repair`: walks the active branch, reuses
+ * `findInterruptedToolCalls` and `sanitizeAssistantMessageContent`, and returns
+ * rewritten JSONL content with synthetic `toolResult` entries and re-parenting.
+ */
+export function repairSessionJsonl(
+  raw: string,
+  options: RepairSessionJsonlOptions = {},
+): RepairSessionJsonlResult {
+  const lines = raw.split("\n").filter((l) => l.trim());
+
+  const entries: any[] = [];
+  const byId = new Map<string, any>();
+  for (const line of lines) {
+    try {
+      const entry = JSON.parse(line);
+      if (entry && typeof entry === "object" && entry.id) {
+        entries.push(entry);
+        byId.set(entry.id, entry);
+      }
+    } catch { /* skip malformed lines */ }
+  }
+
+  const leaf = entries[entries.length - 1];
+  if (!leaf) {
+    return {
+      changed: false,
+      empty: true,
+      repairedToolCalls: [],
+      sanitizedAssistants: 0,
+      content: raw,
+    };
+  }
+
+  // Walk active branch (leaf to root) with cycle protection.
+  const branch: any[] = [];
+  const visited = new Set<string>();
+  let cur = leaf;
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    branch.push(cur);
+    cur = cur.parentId ? byId.get(cur.parentId) : null;
+  }
+  branch.reverse();
+
+  const branchMessages = branch.map((entry) => entry.message);
+  const interrupted = findInterruptedToolCalls(branchMessages);
+
+  const sanitizedById = new Map<string, any>();
+  for (const entry of branch) {
+    if (!entry.message) continue;
+    const sanitized = sanitizeAssistantMessageContent(entry.message);
+    if (sanitized.changed) {
+      sanitizedById.set(entry.id, sanitized.message);
+    }
+  }
+
+  if (interrupted.length === 0 && sanitizedById.size === 0) {
+    return {
+      changed: false,
+      empty: false,
+      repairedToolCalls: [],
+      sanitizedAssistants: 0,
+      content: raw,
+    };
+  }
+
+  // Group orphans by assistant index and locate insertion point after any
+  // contiguous completed sibling toolResults on the active branch.
+  const orphanGroups = new Map<number, InterruptedToolCall[]>();
+  for (const call of interrupted) {
+    let group = orphanGroups.get(call.assistantIndex);
+    if (!group) {
+      group = [];
+      orphanGroups.set(call.assistantIndex, group);
+    }
+    group.push(call);
+  }
+
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const nowMs = options.nowMs ?? Date.now();
+  const idGen = options.idGen ?? (() => crypto.randomBytes(4).toString("hex"));
+
+  const reparentMap = new Map<string, string>();
+  const syntheticsByParent = new Map<string, any[]>();
+
+  for (const [assistantIndex, calls] of orphanGroups) {
+    const ownCallIds = getAssistantToolCallIds(branch[assistantIndex]?.message);
+    let insertIdx = assistantIndex;
+    while (
+      insertIdx + 1 < branch.length &&
+      branch[insertIdx + 1]?.message?.role === "toolResult" &&
+      ownCallIds.has(branch[insertIdx + 1].message.toolCallId)
+    ) {
+      insertIdx++;
+    }
+    const insertParentId: string = branch[insertIdx].id;
+    const nextBranchEntryId: string | null = insertIdx + 1 < branch.length ? branch[insertIdx + 1].id : null;
+
+    const synthetics: any[] = [];
+    let prevId = insertParentId;
+    for (const call of calls) {
+      const synId = idGen();
+      synthetics.push({
+        type: "message",
+        id: synId,
+        parentId: prevId,
+        timestamp: nowIso,
+        message: createInterruptedToolResultMessage(call.callId, call.toolName, nowMs),
+      });
+      prevId = synId;
+    }
+    syntheticsByParent.set(insertParentId, synthetics);
+    if (nextBranchEntryId) {
+      reparentMap.set(nextBranchEntryId, prevId);
+    }
+  }
+
+  const repairedLines: string[] = [];
+  for (const line of lines) {
+    let entry: any;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      repairedLines.push(line);
+      continue;
+    }
+
+    const needsReparent = Boolean(entry?.id && reparentMap.has(entry.id));
+    const sanitizedMsg = entry?.id ? sanitizedById.get(entry.id) : undefined;
+    if (needsReparent || sanitizedMsg) {
+      if (needsReparent) entry.parentId = reparentMap.get(entry.id);
+      if (sanitizedMsg) entry.message = sanitizedMsg;
+      repairedLines.push(JSON.stringify(entry));
+    } else {
+      repairedLines.push(line);
+    }
+
+    if (entry?.id && syntheticsByParent.has(entry.id)) {
+      for (const syn of syntheticsByParent.get(entry.id)!) {
+        repairedLines.push(JSON.stringify(syn));
+      }
+    }
+  }
+
+  return {
+    changed: true,
+    empty: false,
+    repairedToolCalls: interrupted,
+    sanitizedAssistants: sanitizedById.size,
+    content: repairedLines.join("\n") + "\n",
+  };
+}
+
 /** Check whether a CLI command is available on PATH (in-process lookup, zero shell spawns). */
 function hasCmd(cmd: string): boolean {
   return resolveBinary(cmd) !== null;
 }
 
-/** Register the /repair command — fixes orphaned tool calls in session files. */
-function registerRepairCommand(pi: ExtensionAPI): void {
+/** Register the /repair command — fixes orphaned tool calls and malformed assistant messages in session files. */
+function registerRepairCommand(pi: ExtensionAPI, log: Logger): void {
   pi.registerCommand("repair", {
-    description: "Repair session — fix orphaned tool calls that break API requests",
+    description: "Repair session — fix orphaned tool calls and malformed assistant messages that break API requests",
     handler: async (_args, ctx) => {
       const sessionFile = ctx.sessionManager.getSessionFile();
       if (!sessionFile || !fs.existsSync(sessionFile)) {
@@ -37,151 +516,39 @@ function registerRepairCommand(pi: ExtensionAPI): void {
       }
 
       const raw = fs.readFileSync(sessionFile, "utf-8");
-      const lines = raw.split("\n").filter((l) => l.trim());
+      const repaired = repairSessionJsonl(raw);
 
-      // Parse all entries and build index
-      const entries: any[] = [];
-      const byId = new Map<string, any>();
-      for (const line of lines) {
-        try {
-          const entry = JSON.parse(line);
-          if (entry.id) {
-            entries.push(entry);
-            byId.set(entry.id, entry);
-          }
-        } catch { /* skip malformed lines */ }
-      }
-
-      // Walk active branch (leaf to root) to find orphans on the ACTUAL path
-      // The flat file may have toolResults on dead branches that don't help.
-      const leaf = entries[entries.length - 1];
-      if (!leaf) {
+      if (repaired.empty) {
         ctx.ui.notify("Session file is empty", "warning");
         return;
       }
 
-      const branch: any[] = [];
-      let cur = leaf;
-      while (cur) {
-        branch.push(cur);
-        cur = cur.parentId ? byId.get(cur.parentId) : null;
-      }
-      branch.reverse();
-
-      // Collect toolCall IDs and toolResult IDs on the active branch
-      const toolCalls = new Map<string, { parentId: string; toolName: string }>();
-      const toolResults = new Set<string>();
-
-      for (const entry of branch) {
-        const msg = entry.message;
-        if (!msg) continue;
-        if (msg.role === "assistant" && Array.isArray(msg.content)) {
-          for (const item of msg.content) {
-            if (item.type === "toolCall" && item.id) {
-              toolCalls.set(item.id, {
-                parentId: entry.id,
-                toolName: item.toolName || item.name || "unknown",
-              });
-            }
-          }
-        } else if (msg.role === "toolResult" && msg.toolCallId) {
-          toolResults.add(msg.toolCallId);
-        }
-      }
-
-      // Find orphans on the active branch, and the next branch entry after each orphan parent
-      // so we can re-parent it through the synthetic toolResult.
-      const orphanGroups = new Map<string, {
-        calls: { callId: string; toolName: string }[];
-        nextBranchEntryId: string | null;
-      }>();
-      for (const [callId, meta] of toolCalls) {
-        if (!toolResults.has(callId)) {
-          if (!orphanGroups.has(meta.parentId)) {
-            // Find the next entry on the branch after this parent
-            const idx = branch.findIndex((e) => e.id === meta.parentId);
-            const nextEntry = idx >= 0 && idx + 1 < branch.length ? branch[idx + 1] : null;
-            orphanGroups.set(meta.parentId, {
-              calls: [],
-              nextBranchEntryId: nextEntry?.id ?? null,
-            });
-          }
-          orphanGroups.get(meta.parentId)!.calls.push({ callId, toolName: meta.toolName });
-        }
-      }
-
-      if (orphanGroups.size === 0) {
-        ctx.ui.notify("Session is clean \u2014 no orphaned tool calls found", "info");
+      if (!repaired.changed) {
+        ctx.ui.notify("Session is clean \u2014 no orphaned tool calls or malformed assistant messages found", "info");
         return;
       }
 
-      // Build synthetic IDs and re-parent map.
-      // Chain: assistant(parent) -> synthetic_toolResult(s) -> next_entry
-      // The LAST synthetic toolResult becomes the new parent for the next branch entry.
-      const reparentMap = new Map<string, string>(); // entryId -> newParentId
-      const syntheticsByParent = new Map<string, any[]>();
-      let totalFixed = 0;
-      const fixedDetails: string[] = [];
+      fs.writeFileSync(sessionFile, repaired.content);
 
-      for (const [parentId, group] of orphanGroups) {
-        const synthetics: any[] = [];
-        let prevId = parentId;
-        for (const call of group.calls) {
-          const synId = crypto.randomBytes(4).toString("hex");
-          synthetics.push({
-            type: "message",
-            id: synId,
-            parentId: prevId,
-            timestamp: new Date().toISOString(),
-            message: {
-              role: "toolResult",
-              toolCallId: call.callId,
-              toolName: call.toolName,
-              content: [{ type: "text", text: "Error: session interrupted \u2014 tool call did not complete" }],
-              isError: true,
-              timestamp: Date.now(),
-            },
-          });
-          prevId = synId;
-          totalFixed++;
-          fixedDetails.push(`  \u2022 ${call.toolName} (${call.callId})`);
-        }
-        syntheticsByParent.set(parentId, synthetics);
-        // Re-parent the next branch entry to point to the last synthetic
-        if (group.nextBranchEntryId) {
-          reparentMap.set(group.nextBranchEntryId, prevId);
-        }
+      const summaryParts: string[] = [];
+      if (repaired.repairedToolCalls.length > 0) {
+        const count = repaired.repairedToolCalls.length;
+        const details = repaired.repairedToolCalls.map((c) => `  \u2022 ${c.toolName} (${c.callId})`).join("\n");
+        summaryParts.push(`Repaired ${count} orphaned tool call${count > 1 ? "s" : ""}:\n${details}`);
+      }
+      if (repaired.sanitizedAssistants > 0) {
+        const count = repaired.sanitizedAssistants;
+        summaryParts.push(`Sanitized ${count} malformed assistant message${count > 1 ? "s" : ""}`);
       }
 
-      // Rewrite the session file:
-      // 1. Insert synthetics after their parent
-      // 2. Re-parent entries that need it
-      const repairedLines: string[] = [];
-      for (const line of lines) {
-        let entry: any;
-        try { entry = JSON.parse(line); } catch {
-          repairedLines.push(line);
-          continue;
-        }
-        // Re-parent if needed
-        if (entry.id && reparentMap.has(entry.id)) {
-          entry.parentId = reparentMap.get(entry.id);
-          repairedLines.push(JSON.stringify(entry));
-        } else {
-          repairedLines.push(line);
-        }
-        // Insert synthetics after parent
-        if (entry.id && syntheticsByParent.has(entry.id)) {
-          for (const syn of syntheticsByParent.get(entry.id)!) {
-            repairedLines.push(JSON.stringify(syn));
-          }
-        }
-      }
-
-      fs.writeFileSync(sessionFile, repairedLines.join("\n") + "\n");
+      log.info("session_file_repaired", {
+        sessionFile,
+        repairedToolCalls: repaired.repairedToolCalls.length,
+        sanitizedAssistants: repaired.sanitizedAssistants,
+      });
 
       ctx.ui.notify(
-        `\ud83d\udd27 Repaired ${totalFixed} orphaned tool call${totalFixed > 1 ? "s" : ""}:\n${fixedDetails.join("\n")}\nReloading session...`,
+        `\ud83d\udd27 ${summaryParts.join("\n")}\nReloading session...`,
         "info",
       );
 
@@ -347,30 +714,51 @@ async function checkUpgradeChangelog(ctx: any): Promise<void> {
 
 export interface SessionValidationOptions {
   checkPiVersion?: typeof checkMinPiVersion;
+  log?: Logger;
 }
 
 export function registerSessionValidation(
   pi: ExtensionAPI,
   options: SessionValidationOptions = {},
 ): void {
-  registerRepairCommand(pi);
+  const logger = options.log ?? log;
+  registerRepairCommand(pi, logger);
   const checkPiVersion = options.checkPiVersion ?? checkMinPiVersion;
 
-  pi.on("session_start", async (_event, ctx) => {
+  // Copy-on-write self-healing before every provider request: repairs malformed
+  // assistant content blocks and closes interrupted tool calls (#1577).
+  pi.on("context", (event) => {
+    const messages = event?.messages;
+    if (!Array.isArray(messages) || messages.length === 0) return undefined;
+
+    const healed = selfHealSessionMessages(messages);
+    if (!healed.changed) return undefined;
+
+    logger.warn("session_self_healed_context", {
+      sanitizedAssistants: healed.sanitizedAssistants,
+      droppedItems: healed.droppedItems,
+      repairedTextParts: healed.repairedTextParts,
+      repairedThinkingParts: healed.repairedThinkingParts,
+      repairedToolCalls: healed.repairedToolCalls.map((c) => ({ callId: c.callId, toolName: c.toolName })),
+    });
+    return { messages: healed.messages };
+  });
+
+  pi.on("session_start", async (event, ctx) => {
     // Always check uv availability — even in headless mode.
     // Enforcement depends on this being set correctly.
     try {
       const uvInstalled = hasCmd("uv");
       setUvAvailable(uvInstalled);
     } catch (error) {
-      log.warn("uv availability check failed", { operation: "session_start", error: error instanceof Error ? error.message : String(error) });
+      logger.warn("uv availability check failed", { operation: "session_start", error: error instanceof Error ? error.message : String(error) });
     }
 
     // Enforce minimum Pi version in both interactive and headless modes (no pre-floor compat mode).
     const versionCheck = checkPiVersion();
     if (!versionCheck.ok) {
       const errorMessage = formatMinPiVersionError(versionCheck);
-      log.error("pi_version_below_floor", {
+      logger.error("pi_version_below_floor", {
         installed: versionCheck.installed,
         required: versionCheck.required,
         hasUI: ctx.hasUI,
@@ -380,6 +768,38 @@ export function registerSessionValidation(
         return;
       }
       throw new Error(errorMessage);
+    }
+
+    // Inspect active branch on resume/reload/startup/fork for interrupted tool calls
+    // or malformed assistant content so structured diagnostics are logged immediately
+    // (the `context` hook self-heals them transparently on the next provider request).
+    try {
+      const branch = ctx?.sessionManager?.getBranch?.();
+      if (Array.isArray(branch) && branch.length > 0) {
+        const branchMessages: AgentMessage[] = [];
+        for (const entry of branch) {
+          if (entry && typeof entry === "object" && (entry as any).message) {
+            branchMessages.push((entry as any).message);
+          }
+        }
+        if (branchMessages.length > 0) {
+          const healed = selfHealSessionMessages(branchMessages);
+          if (healed.changed) {
+            logger.warn("session_start_self_heal_detected", {
+              reason: (event as any)?.reason ?? "unknown",
+              sanitizedAssistants: healed.sanitizedAssistants,
+              droppedItems: healed.droppedItems,
+              repairedTextParts: healed.repairedTextParts,
+              repairedThinkingParts: healed.repairedThinkingParts,
+              interruptedToolCalls: healed.repairedToolCalls.map((c) => ({ callId: c.callId, toolName: c.toolName })),
+            });
+          }
+        }
+      }
+    } catch (error) {
+      logger.warn("session_start_self_heal_check_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
 
     if (!ctx.hasUI) return;

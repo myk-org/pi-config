@@ -1169,6 +1169,12 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
 |---|---|---|---|---|---|
 | `session_blob_externalize` | boolean | `true` | `PI_SESSION_BLOB_EXTERNALIZE` | Enable content-addressed image externalization for tool results. | Oversized (>512 KiB decoded) or repeated image blocks in a session are deduplicated into `~/.pi/blobs/<sha256>` (with a typed `.ext` sidecar when MIME type is known) and replaced with a hash/path pointer; first-time normal-sized images remain inline so the model can view them. |
 
+### `session_kept_images`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `session_kept_images` | integer `0`-`32` | `4` | `PI_SESSION_KEPT_IMAGES` | Maximum number of most recent `toolResult` image blocks kept in provider-bound context. | Keeps the last N `toolResult` images inline and replaces older tool-result image blocks in the `context` hook with a short text placeholder (`"An earlier image was removed from context. Take a new screenshot or read the file again if you need it."`) without mutating the on-disk session JSONL or touching user-attached images. Setting `0` disables image pruning and keeps all images. |
+
 ### `pre_compaction_elision`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
@@ -1210,6 +1216,7 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
   "session_spill_enabled": true,
   "session_spill_threshold_chars": 50000,
   "session_blob_externalize": true,
+  "session_kept_images": 4,
   "pre_compaction_elision": true,
   "pre_compaction_elision_threshold_pct": 70,
   "pre_compaction_elision_keep_turns": 6,
