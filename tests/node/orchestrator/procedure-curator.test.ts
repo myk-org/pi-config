@@ -549,4 +549,64 @@ describe("registerSkillMaintenance post-task curator hook (#1582)", () => {
     assert.equal(notifications.length, 1);
     assert.match(notifications[0].text, /First workflow step/);
   });
+
+  it("triggers an owner-revised proposal when TaskGet reads an owner-completed task with a completion note", () => {
+    const cwd = tempDir("curator-hook-owner-done-");
+    const { emit, notifications } = createCuratorHarness();
+    const ctx = makeCtx(cwd, notifications);
+
+    emit("session_start", {}, ctx);
+    emit("turn_start", { turnIndex: 1 }, ctx);
+
+    emit(
+      "tool_result",
+      {
+        toolCallId: "get-owner",
+        toolName: "TaskGet",
+        input: { taskId: "5" },
+        content: textContent(
+          [
+            "Task #5: Verify staging deploy in /home/alice/repo",
+            "Status: completed",
+            "Completed by: user",
+            "Completion note: Switched flag order before restarting daemon",
+          ].join("\n"),
+        ),
+        isError: false,
+      },
+      ctx,
+    );
+
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0].text, /Verify staging deploy in ~\/repo/);
+    assert.ok(!notifications[0].text.includes("alice"));
+  });
+
+  it("ignores repeated TaskGet reads of the same already-proposed owner-completed task", () => {
+    const cwd = tempDir("curator-hook-owner-dedup-");
+    const { emit, notifications } = createCuratorHarness();
+    const ctx = makeCtx(cwd, notifications);
+
+    emit("session_start", {}, ctx);
+    emit("turn_start", { turnIndex: 1 }, ctx);
+
+    const payload = {
+      toolName: "TaskGet",
+      input: { taskId: "5" },
+      content: textContent(
+        [
+          "Task #5: Verify staging deploy",
+          "Status: completed",
+          "Completed by: user",
+          "Completion note: Adjusted flag order",
+        ].join("\n"),
+      ),
+      isError: false,
+    };
+
+    emit("tool_result", { toolCallId: "get-1", ...payload }, ctx);
+    emit("tool_result", { toolCallId: "get-2", ...payload }, ctx);
+
+    assert.equal(notifications.length, 1);
+  });
 });

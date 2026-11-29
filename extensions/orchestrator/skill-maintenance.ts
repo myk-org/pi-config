@@ -1303,6 +1303,7 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
   const pendingWrites = new Map<string, { skill: string; file: string; written: boolean }>();
   const knownTaskSubjects = new Map<string, string>();
   const completedTasks = new Map<string, string>();
+  const observedUserCompletedTasks = new Set<string>();
   let workflowRevised = false;
   let provenanceFailed = false;
   let snapshotPrimed = false;
@@ -1379,6 +1380,7 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
     lastLiveSkills = undefined;
     knownTaskSubjects.clear();
     completedTasks.clear();
+    observedUserCompletedTasks.clear();
     workflowRevised = false;
     referencedSkills = new Set();
     referencedBeforeTurn = new Set();
@@ -1504,9 +1506,28 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
         }
       } else if (toolName === "TaskGet") {
         const m = /^Task #(\S+):\s*(.+)$/m.exec(resultText);
-        if (m) rememberTaskSubject(m[1], m[2]);
-        if (/^Completed by:\s*user\b/m.test(resultText) && /^Completion note:\s*\S/m.test(resultText)) {
-          workflowRevised = true;
+        if (m) {
+          const id = m[1];
+          const subject = m[2].trim();
+          rememberTaskSubject(id, subject);
+          if (
+            /^Status:\s*completed\b/m.test(resultText) &&
+            /^Completed by:\s*user\b/m.test(resultText) &&
+            /^Completion note:\s*\S/m.test(resultText) &&
+            !observedUserCompletedTasks.has(id)
+          ) {
+            if (observedUserCompletedTasks.size >= KNOWN_TASK_SUBJECTS_MAX) {
+              const oldest = observedUserCompletedTasks.values().next().value;
+              if (oldest !== undefined) observedUserCompletedTasks.delete(oldest);
+            }
+            observedUserCompletedTasks.add(id);
+            workflowRevised = true;
+            if (subject) {
+              const wasAlreadyCompleted = completedTasks.has(id);
+              completedTasks.set(id, subject);
+              if (!wasAlreadyCompleted) recordedNewCompletion = true;
+            }
+          }
         }
       } else if (toolName === "TaskUpdate") {
         const m = /^Updated task #(\S+)\s+([^\n]*)/.exec(resultText.trim());
@@ -1531,8 +1552,10 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
                 if (!wasAlreadyCompleted) recordedNewCompletion = true;
               }
             } else if (nextStatus === "pending" || nextStatus === "in_progress") {
+              observedUserCompletedTasks.delete(id);
               if (completedTasks.delete(id)) workflowRevised = true;
             } else if (nextStatus === "deleted") {
+              observedUserCompletedTasks.delete(id);
               completedTasks.delete(id);
               knownTaskSubjects.delete(id);
             }
@@ -1574,8 +1597,10 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
                   if (!wasAlreadyCompleted) recordedNewCompletion = true;
                 }
               } else if (req.status === "pending" || req.status === "in_progress") {
+                observedUserCompletedTasks.delete(id);
                 if (completedTasks.delete(id)) workflowRevised = true;
               } else if (req.status === "deleted") {
+                observedUserCompletedTasks.delete(id);
                 completedTasks.delete(id);
                 knownTaskSubjects.delete(id);
               }
