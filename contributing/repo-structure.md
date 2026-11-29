@@ -93,7 +93,7 @@ pi-config/
 │   │   ├── session-validation.ts    # Session start tool checks + upgrade changelog notification
 │   │   ├── nvim.ts                  # Neovim integration (quickfix, /nvim-changed-files)
 │   │   ├── status.ts                # /status command + session_status tool — unified session status snapshot (incl. worktree summary)
-│   │   ├── status-bar.ts            # Ordered status bar slot registry (time, async, crons, dream, git, worktrees, trail, review)
+│   │   ├── status-bar.ts            # Ordered status bar slot registry (afk, time, async, crons, dream, git, worktrees, trail, review, 9b-statuspage) & 2-line TUI extension status footer renderer
 │   │   ├── status-line.ts           # Git status ([wt] tag, 4a-worktrees badge), notifications, container indicator, last-activity timestamp
 │   │   ├── worktree.ts              # /worktree zero-arg TUI overlay + worktree_status tool
 │   │   ├── worktree-helpers.ts      # Pure worktree helpers (COMS peer matching, remove guards, table/status/prune formatting, clipboard)

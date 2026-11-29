@@ -168,7 +168,7 @@ describe("extensions/statuspage", () => {
     assert.equal(res.details.running, true);
     assert.equal(spawnedPort, 47145);
     assert.equal(res.content[0].text.includes("http://127.0.0.1:47145/?repo=acme-app"), true);
-    assert.match(String(statuses.get("8b-statuspage") || ""), /status/);
+    assert.match(String(statuses.get("9b-statuspage") || ""), /status/);
     assert.ok(emitted.some((e) => e.name === "statuspage:info" && (e.data as any)?.port === 47145));
   });
 
@@ -195,7 +195,7 @@ describe("extensions/statuspage", () => {
     await commands.get("statuspage").handler("stop", ctx);
 
     assert.deepEqual(stoppedPids, [99999]);
-    assert.equal(statuses.get("8b-statuspage"), undefined);
+    assert.equal(statuses.get("9b-statuspage"), undefined);
     assert.match(notifications[0].msg, /statuspage stopped/);
     assert.ok(emitted.some((e) => e.name === "statuspage:info" && e.data === null));
   });
@@ -263,12 +263,12 @@ describe("extensions/statuspage", () => {
 
     const { ctx, statuses } = makeFakeCtx(tmpDir);
     await tools.get("daemon_manage").execute("c3", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
-    assert.ok(statuses.get("8b-statuspage"));
+    assert.ok(statuses.get("9b-statuspage"));
 
     healthy = false;
     const failed = await tools.get("daemon_manage").execute("c4", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
     assert.equal(failed.details.ok, false);
-    assert.equal(statuses.get("8b-statuspage"), undefined);
+    assert.equal(statuses.get("9b-statuspage"), undefined);
     assert.equal(emitted[emitted.length - 1]?.data, null);
   });
 
