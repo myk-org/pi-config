@@ -236,6 +236,10 @@ The installer covers:
 - **npm Packages** — agent-browser, trail-code (`@trailhq/trail-code`)
 - **Browser Automation** — agent-browser Chromium (`agent-browser install --with-deps`)
 - **Environment Setup** — gitignore configuration
+- **Language Servers (LSP)** — optional `typescript-language-server`, `basedpyright`, and `gopls` (when `go` is installed)
+- **Workflow CLI Tools** — optional `qodo` (SHA-256 verified official installer into `~/.qodo/bin`), `rtk` (SHA-256 verified release tarball
+  into `~/.local/bin`, `RTK_TELEMETRY_DISABLED=1`), and `gh` (skipped when already installed; clear manual hint when no package manager is
+  available)
 
 For non-interactive (CI) usage:
 
@@ -756,7 +760,8 @@ PI_PIDIFF_ENABLE=false pi
 | `jq` | JSON processing |
 | `rg` (ripgrep) | Fast recursive search |
 | `cr` | CodeRabbit CLI — local AI code reviews |
-| `qodo` | Qodo CLI (npm package `@qodo/command`) — local code reviews (`qodo --version`; exits non-zero when logged out) |
+| `qodo` | Qodo CLI — local code reviews (`/qodo-review`) and structured PR review reads (`qodo --version` exits non-zero when logged out; `~/.qodo/bin/qodo`) |
+| `rtk` | Rust Token Killer — CLI command output compaction (`RTK_TELEMETRY_DISABLED=1`; `~/.local/bin/rtk`) |
 | `curl` | HTTP requests |
 
 #### `myk-pi-tools` subcommands

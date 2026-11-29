@@ -22,14 +22,22 @@ from __future__ import annotations
 import argparse
 import glob
 import hashlib
+import hmac
+import io
 import json
 import logging
 import os
 import platform
+import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -46,6 +54,12 @@ try:
         MYK_PI_TOOLS_INSTALL_CMD,
         PI_CONFIG_NPM,
         PI_VERTEX_NPM,
+        QODO_BIN_DIR_REL,
+        QODO_INSTALLER_SHA256,
+        QODO_INSTALLER_URL,
+        RTK_BIN_DIR_REL,
+        RTK_GITHUB_REPO,
+        RTK_LIBEXEC_DIR_REL,
         TS_LSP_BIN_DIR_REL,
         TS_LSP_INSTALL_CMD,
         TS_LSP_NPM_PACKAGES,
@@ -69,6 +83,16 @@ except ModuleNotFoundError:
     TS_LSP_BIN_DIR_REL = ".pi/lsp/bin"
     TS_LSP_INSTALL_CMD = "npm install --prefix ~/.pi/lsp/ts-lsp typescript@6 typescript-language-server"
     GOPLS_INSTALL_CMD = "go install golang.org/x/tools/gopls@latest"
+    QODO_INSTALLER_URL = (
+        "https://get.qodo.ai/installers/bd546a0fc51ac4bb32486c9f766870ba0dedef27bf0472bb1e15ffdede52acf8/install.sh"
+    )
+    QODO_INSTALLER_SHA256 = (
+        "bd546a0fc51ac4bb32486c9f766870ba0dedef27bf0472bb1e15ffdede52acf8"  # pragma: allowlist secret
+    )
+    QODO_BIN_DIR_REL = ".qodo/bin"
+    RTK_GITHUB_REPO = "rtk-ai/rtk"
+    RTK_BIN_DIR_REL = ".local/bin"
+    RTK_LIBEXEC_DIR_REL = ".local/libexec/pi-config"
 
     def create_logger(name: str = "install") -> logging.Logger:
         return logging.getLogger(name)
@@ -111,7 +135,7 @@ ARCH = platform.machine()
 ARCH_DL = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(ARCH, ARCH)
 OS_LOWER = SYSTEM.lower()
 HOME = Path.home()
-TOTAL_STEPS = 6
+TOTAL_STEPS = 7
 
 
 GREEN = "\033[32m"
@@ -124,6 +148,16 @@ RESET = "\033[0m"
 ALL_MODE = False
 _NPM_GLOBAL_BIN_NOTICE: Path | None = None
 _PATH_NOTICE_DIRS: list[Path] = []
+_RTK_VERSION_RE = re.compile(r"^v?[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SEMVER_RE = re.compile(r"\b\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\b")
+_QODO_STRIPPED_ENV_VARS = frozenset({
+    "QODO_INSTALL_BASE",
+    "QODO_CHANNEL",
+    "QODO_INSTALL_VERSION",
+    "QODO_AUTH_URL",
+    "QODO_VERSION",
+})
 
 
 class _CommandFailedError(RuntimeError):
@@ -132,6 +166,10 @@ class _CommandFailedError(RuntimeError):
     def __init__(self, message: str, output: str = "") -> None:
         super().__init__(message)
         self.output = output
+
+
+class _OptionalToolUnavailableError(RuntimeError):
+    """Raised when an optional workflow CLI download or package source is transiently unavailable."""
 
 
 # ── Data Models ────────────────────────────────────────────────────────────
@@ -222,6 +260,7 @@ def _trusted_home_tool_bin_dirs() -> tuple[Path, ...]:
     return (
         (home / ".local/bin").resolve(),
         (home / ".npm-global/bin").resolve(),
+        (home / QODO_BIN_DIR_REL).resolve(),
         (home / "go/bin").resolve(),
         (home / TS_LSP_BIN_DIR_REL).resolve(),
     )
@@ -741,6 +780,447 @@ def install_trail() -> None:
     log.info("trail installation verified")
 
 
+# ── Workflow CLI Tools (qodo, rtk, gh) ─────────────────────────────────────
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject any redirect away from HTTPS before following it."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if urllib.parse.urlparse(newurl).scheme != "https":
+            raise RuntimeError(f"Refusing non-HTTPS redirect target: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _https_urlopen(req: urllib.request.Request, *, timeout: int) -> Any:
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+    return opener.open(req, timeout=timeout)
+
+
+def _https_get(url: str, *, timeout: int = 60, max_bytes: int = 50 * 1024 * 1024) -> bytes:
+    """Download bounded bytes over HTTPS only, rejecting HTTP downgrades."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise RuntimeError(f"Refusing non-HTTPS download URL: {url!r}")
+    req = urllib.request.Request(url, headers={"User-Agent": "pi-config-installer"})
+    with _https_urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        if urllib.parse.urlparse(final_url).scheme != "https":
+            raise RuntimeError(f"Refusing non-HTTPS redirect target: {final_url!r}")
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise RuntimeError(f"Download exceeded {max_bytes} byte safety limit: {url}")
+    return data
+
+
+def _qodo_home_dir() -> Path:
+    raw = os.environ.get("QODO_HOME", "").strip()
+    if raw:
+        safe_bin = _validate_safe_tool_bin_dir(Path(raw) / "bin")
+        if safe_bin is None:
+            raise RuntimeError(f"Unsafe QODO_HOME path rejected: {raw!r}")
+        return safe_bin.parent
+    return (HOME / ".qodo").resolve()
+
+
+def _find_qodo_bin() -> str | None:
+    found = shutil.which("qodo")
+    if found:
+        return found
+    bin_name = "qodo.cmd" if SYSTEM == "Windows" else "qodo"
+    raw_dirs: list[str | Path] = []
+    env_qodo_home = os.environ.get("QODO_HOME", "").strip()
+    if env_qodo_home:
+        raw_dirs.append(Path(env_qodo_home) / "bin")
+    raw_dirs.append(HOME / QODO_BIN_DIR_REL)
+    raw_dirs.append(HOME / ".local/bin")
+    for raw_dir in raw_dirs:
+        safe_dir = _validate_safe_tool_bin_dir(raw_dir)
+        if safe_dir is None:
+            continue
+        candidate = safe_dir / bin_name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _is_rust_token_killer(candidate: str) -> bool:
+    """Confirm candidate is rtk-ai/rtk (Rust Token Killer), not the unrelated Rust Type Kit."""
+    env = os.environ | {"RTK_TELEMETRY_DISABLED": "1"}
+    try:
+        probe = subprocess.run([candidate, "gain", "--help"], capture_output=True, text=True, timeout=5, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
+
+
+def _find_rtk_bin() -> str | None:
+    candidates: list[str] = []
+    found = shutil.which("rtk")
+    if found:
+        candidates.append(found)
+    safe_dir = _validate_safe_tool_bin_dir(HOME / RTK_BIN_DIR_REL)
+    if safe_dir is not None:
+        local_candidate = safe_dir / "rtk"
+        if local_candidate.is_file() and os.access(local_candidate, os.X_OK):
+            local_str = str(local_candidate)
+            if local_str not in candidates:
+                candidates.append(local_str)
+    for candidate in candidates:
+        if _is_rust_token_killer(candidate):
+            return candidate
+        log.warning("ignoring non-RTK binary path=%s", candidate)
+    return None
+
+
+def _find_gh_bin() -> str | None:
+    found = shutil.which("gh")
+    if found:
+        return found
+    safe_dir = _validate_safe_tool_bin_dir(HOME / ".local/bin")
+    if safe_dir is None:
+        return None
+    candidate = safe_dir / "gh"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def _qodo_install_env(qodo_home: Path) -> dict[str, str]:
+    stripped = sorted(k for k in _QODO_STRIPPED_ENV_VARS if k in os.environ)
+    if stripped:
+        log.warning("stripped inherited qodo override env vars=%s", ",".join(stripped))
+    return {k: v for k, v in os.environ.items() if k not in _QODO_STRIPPED_ENV_VARS} | {
+        "HOME": str(HOME),
+        "QODO_HOME": str(qodo_home),
+    }
+
+
+def _looks_like_network_error(output: str) -> bool:
+    lower = output.lower()
+    return any(
+        token in lower
+        for token in (
+            "could not fetch",
+            "could not resolve",
+            "failed to connect",
+            "connection timed out",
+            "connection refused",
+            "temporary failure in name resolution",
+            "network is unreachable",
+        )
+    )
+
+
+def _is_logged_out_qodo_version(output: str) -> str | None:
+    """Return semver only when non-zero `qodo --version` output identifies Qodo and an auth/login state."""
+    lower = output.lower()
+    if "qodo" not in lower:
+        return None
+    auth_markers = ("not logged in", "logged out", "qodo login", "unauthenticated", "authenticate", "sign in")
+    if not any(marker in lower for marker in auth_markers):
+        return None
+    match = _SEMVER_RE.search(output)
+    return match.group(0) if match else None
+
+
+def install_qodo() -> None:
+    if SYSTEM not in {"Linux", "Darwin"}:
+        raise RuntimeError(f"qodo automatic installation is unsupported on {SYSTEM}")
+    if not shutil.which("node"):
+        raise RuntimeError("node not found on PATH")
+    if not shutil.which("sh"):
+        raise RuntimeError("sh not found on PATH")
+    if not (shutil.which("curl") or shutil.which("wget")):
+        raise RuntimeError("qodo installer requires curl or wget")
+
+    qodo_home = _qodo_home_dir()
+    try:
+        script_bytes = _https_get(QODO_INSTALLER_URL, timeout=60, max_bytes=2 * 1024 * 1024)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise _OptionalToolUnavailableError(f"qodo download unavailable: {exc}") from exc
+
+    actual_sha = hashlib.sha256(script_bytes).hexdigest().lower()
+    if not hmac.compare_digest(actual_sha, QODO_INSTALLER_SHA256):
+        log.error("qodo installer checksum mismatch expected=%s actual=%s", QODO_INSTALLER_SHA256, actual_sha)
+        raise RuntimeError(f"qodo installer SHA-256 mismatch: expected {QODO_INSTALLER_SHA256}, got {actual_sha}")
+
+    env = _qodo_install_env(qodo_home)
+    with tempfile.TemporaryDirectory(prefix="pi-qodo-install-") as tmp_raw:
+        script_path = Path(tmp_raw) / "install.sh"
+        script_path.write_bytes(script_bytes)
+        script_path.chmod(0o700)
+        result = subprocess.run(
+            ["sh", str(script_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=env,
+        )
+    if result.returncode != 0:
+        err_output = result.stderr or result.stdout
+        if _looks_like_network_error(err_output):
+            raise _OptionalToolUnavailableError(f"qodo installer download failed: {err_output.strip()}")
+        raise _CommandFailedError("qodo installer failed", err_output)
+
+    qodo_bin = _find_qodo_bin()
+    if not qodo_bin or not (Path(qodo_bin).is_file() and os.access(qodo_bin, os.X_OK)):
+        raise RuntimeError(f"qodo binary not found in {qodo_home / 'bin'} after installation")
+    probe = subprocess.run([qodo_bin, "--version"], capture_output=True, text=True, timeout=15, env=env)
+    version_out = f"{probe.stdout}\n{probe.stderr}".strip()
+    semver = _SEMVER_RE.search(version_out)
+    if probe.returncode == 0:
+        log.info("qodo installation verified bin=%s version=%s", qodo_bin, semver.group(0) if semver else version_out)
+    elif logged_out_ver := _is_logged_out_qodo_version(version_out):
+        # Fresh unauthenticated installs may exit non-zero on `qodo --version` while identifying Qodo + login state.
+        log.info(
+            "qodo installation verified (unauthenticated; run 'qodo login') bin=%s version=%s",
+            qodo_bin,
+            logged_out_ver,
+        )
+    else:
+        raise _CommandFailedError("qodo --version verification failed", version_out)
+
+    _prepend_to_path(Path(qodo_bin).parent)
+    qodo_bin_dir = qodo_home / "bin"
+    if qodo_bin_dir.is_dir() and qodo_bin_dir != Path(qodo_bin).parent:
+        _prepend_to_path(qodo_bin_dir)
+
+
+def _rtk_targets() -> tuple[str, ...]:
+    arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(ARCH, "")
+    if SYSTEM == "Linux":
+        if arch == "x86_64":
+            return ("x86_64-unknown-linux-musl",)
+        if arch == "aarch64":
+            return ("aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu")
+    elif SYSTEM == "Darwin" and arch in {"x86_64", "aarch64"}:
+        return (f"{arch}-apple-darwin",)
+    return ()
+
+
+def _parse_sha256_checksums(text: str) -> dict[str, str]:
+    checksums: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, filename = parts[0], parts[1].lstrip("*")
+        if _SHA256_HEX_RE.fullmatch(digest):
+            checksums[filename] = digest.lower()
+    return checksums
+
+
+def _resolve_rtk_version() -> str:
+    env_version = os.environ.get("RTK_VERSION", "").strip()
+    if env_version:
+        if not _RTK_VERSION_RE.fullmatch(env_version):
+            raise RuntimeError(f"Invalid RTK_VERSION value: {env_version!r}")
+        return env_version
+
+    latest_url = f"https://github.com/{RTK_GITHUB_REPO}/releases/latest"
+    try:
+        req = urllib.request.Request(latest_url, method="HEAD", headers={"User-Agent": "pi-config-installer"})
+        with _https_urlopen(req, timeout=30) as resp:
+            final_url = resp.geturl()
+            parsed = urllib.parse.urlparse(final_url)
+            if parsed.scheme == "https" and parsed.hostname == "github.com" and "/releases/tag/" in parsed.path:
+                tag = parsed.path.rsplit("/releases/tag/", 1)[1].strip("/")
+                if _RTK_VERSION_RE.fullmatch(tag):
+                    return tag
+    except Exception as exc:
+        log.debug("rtk redirect lookup failed; falling back to GitHub API error=%s", exc)
+
+    api_url = f"https://api.github.com/repos/{RTK_GITHUB_REPO}/releases/latest"
+    try:
+        api_bytes = _https_get(api_url, timeout=30, max_bytes=1024 * 1024)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise _OptionalToolUnavailableError(f"rtk release lookup unavailable: {exc}") from exc
+    payload = json.loads(api_bytes.decode("utf-8"))
+    tag = str(payload.get("tag_name", "")).strip()
+    if not _RTK_VERSION_RE.fullmatch(tag):
+        raise RuntimeError(f"Unable to determine valid rtk release version: {tag!r}")
+    return tag
+
+
+def _write_rtk_launcher(real_bin: Path, wrapper_dest: Path) -> None:
+    """Install an atomic POSIX launcher that enforces RTK_TELEMETRY_DISABLED=1 on every host run."""
+    wrapper_dest.parent.mkdir(parents=True, exist_ok=True)
+    script = f'#!/bin/sh\nexport RTK_TELEMETRY_DISABLED=1\nexec {shlex.quote(str(real_bin))} "$@"\n'
+    fd, tmp_name = tempfile.mkstemp(prefix=".rtk-wrap-", dir=wrapper_dest.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(script)
+        tmp_path.chmod(0o755)
+        probe = subprocess.run([str(tmp_path), "--version"], capture_output=True, text=True, timeout=15)
+        if probe.returncode != 0:
+            raise _CommandFailedError("rtk launcher --version verification failed", probe.stderr or probe.stdout)
+        os.replace(tmp_path, wrapper_dest)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _extract_and_verify_rtk_binary(archive_bytes: bytes, dest: Path, env: dict[str, str]) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+        members = tf.getmembers()
+        rtk_member: tarfile.TarInfo | None = None
+        for member in members:
+            name = member.name
+            parts = Path(name).parts
+            if name.startswith(("/", "\\")) or ".." in parts or member.issym() or member.islnk() or member.isdev():
+                raise RuntimeError(f"rtk archive contains unsafe entry: {name!r}")
+            if member.isfile() and Path(name).name == "rtk" and len(parts) <= 2:
+                rtk_member = member
+        if rtk_member is None:
+            raise RuntimeError("rtk binary not found in release archive")
+        max_bin_bytes = 100 * 1024 * 1024
+        if rtk_member.size > max_bin_bytes:
+            raise RuntimeError("rtk binary exceeds safety size limit")
+        extracted = tf.extractfile(rtk_member)
+        if extracted is None:
+            raise RuntimeError("Failed to read rtk binary from release archive")
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".rtk-", dir=dest.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            written = 0
+            with os.fdopen(fd, "wb") as out:
+                while True:
+                    chunk = extracted.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bin_bytes:
+                        raise RuntimeError("rtk binary exceeds safety size limit")
+                    out.write(chunk)
+            tmp_path.chmod(0o755)
+            probe = subprocess.run([str(tmp_path), "--version"], capture_output=True, text=True, timeout=15, env=env)
+            if probe.returncode != 0:
+                raise _CommandFailedError("rtk --version verification failed", probe.stderr or probe.stdout)
+            os.replace(tmp_path, dest)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
+def install_rtk() -> None:
+    targets = _rtk_targets()
+    if not targets:
+        raise RuntimeError(f"rtk prebuilt binaries are unsupported on {SYSTEM}/{ARCH}")
+
+    version = _resolve_rtk_version()
+    checksums_url = f"https://github.com/{RTK_GITHUB_REPO}/releases/download/{version}/checksums.txt"
+    try:
+        checksums_bytes = _https_get(checksums_url, timeout=30, max_bytes=1024 * 1024)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise _OptionalToolUnavailableError(f"rtk checksums download unavailable: {exc}") from exc
+    checksums = _parse_sha256_checksums(checksums_bytes.decode("utf-8"))
+
+    chosen_target = ""
+    chosen_asset = ""
+    expected_sha = ""
+    for target in targets:
+        asset = f"rtk-{target}.tar.gz"
+        if asset in checksums:
+            chosen_target = target
+            chosen_asset = asset
+            expected_sha = checksums[asset]
+            break
+    if not expected_sha:
+        raise RuntimeError(f"checksum for rtk-{targets[0]}.tar.gz not found in checksums.txt")
+
+    archive_url = f"https://github.com/{RTK_GITHUB_REPO}/releases/download/{version}/{chosen_asset}"
+    try:
+        archive_bytes = _https_get(archive_url, timeout=120, max_bytes=50 * 1024 * 1024)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise _OptionalToolUnavailableError(f"rtk archive download unavailable: {exc}") from exc
+    actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        log.error("rtk checksum mismatch asset=%s expected=%s actual=%s", chosen_asset, expected_sha, actual_sha)
+        raise RuntimeError(f"rtk SHA-256 mismatch for {chosen_asset}: expected {expected_sha}, got {actual_sha}")
+
+    libexec_dir = (HOME / RTK_LIBEXEC_DIR_REL).resolve()
+    real_bin = libexec_dir / "rtk"
+    install_dir = HOME / RTK_BIN_DIR_REL
+    env = os.environ | {"RTK_TELEMETRY_DISABLED": "1"}
+    _extract_and_verify_rtk_binary(archive_bytes, real_bin, env)
+    _write_rtk_launcher(real_bin, install_dir / "rtk")
+    _prepend_to_path(install_dir)
+    log.info("rtk installation verified version=%s target=%s bin=%s", version, chosen_target, install_dir / "rtk")
+
+
+def _gh_manual_hint() -> str:
+    if SYSTEM == "Darwin":
+        return "install manually: brew install gh (or https://cli.github.com)"
+    if SYSTEM == "Linux":
+        return "install manually: dnf/apt install gh (or https://cli.github.com)"
+    return "install manually: https://cli.github.com"
+
+
+def _gh_install_cmd() -> list[str] | None:
+    if SYSTEM == "Darwin":
+        return ["brew", "install", "gh"] if shutil.which("brew") else None
+    if SYSTEM != "Linux":
+        return None
+    if shutil.which("brew"):
+        return ["brew", "install", "gh"]
+    pkg_cmd: list[str] | None = None
+    if shutil.which("dnf"):
+        pkg_cmd = ["dnf", "install", "-y", "gh"]
+    elif shutil.which("apt-get"):
+        pkg_cmd = ["apt-get", "install", "-y", "gh"]
+    if not pkg_cmd:
+        return None
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return pkg_cmd
+    if shutil.which("sudo"):
+        try:
+            probe = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True, timeout=5)
+            if probe.returncode == 0:
+                return ["sudo", "-n", *pkg_cmd]
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return None
+
+
+def install_gh() -> None:
+    cmd = _gh_install_cmd()
+    if not cmd:
+        raise RuntimeError(f"Cannot install gh automatically; {_gh_manual_hint()}")
+    env = os.environ | ({"DEBIAN_FRONTEND": "noninteractive"} if "apt-get" in cmd else {})
+    if "apt-get" in cmd:
+        sudo_prefix = cmd[:2] if cmd[:2] == ["sudo", "-n"] else []
+        update_cmd = [*sudo_prefix, "apt-get", "update"]
+        update_res = subprocess.run(update_cmd, capture_output=True, text=True, timeout=300, env=env)
+        if update_res.returncode != 0:
+            raise _OptionalToolUnavailableError(f"apt-get update failed; {_gh_manual_hint()}")
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
+    if result.returncode != 0:
+        raise _OptionalToolUnavailableError(f"{' '.join(cmd)} failed; {_gh_manual_hint()}")
+    gh_bin = _find_gh_bin()
+    if not gh_bin:
+        raise RuntimeError("gh binary not found on PATH after installation")
+    probe = subprocess.run([gh_bin, "--version"], capture_output=True, text=True, timeout=15)
+    if probe.returncode != 0:
+        raise _CommandFailedError("gh --version verification failed", probe.stderr or probe.stdout)
+    log.info("gh installation verified bin=%s", gh_bin)
+
+
 # ── Prerequisites ──────────────────────────────────────────────────────────
 
 
@@ -1004,7 +1484,57 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
         ],
     )
 
-    return [step1, step2, step3, step4, step5, step6]
+    # ── Step 7: Workflow CLI Tools ───────────────────────────────────────
+    qodo_installed = bool(_find_qodo_bin())
+    if qodo_installed:
+        qodo_disabled = ""
+    elif not has["node"]:
+        qodo_disabled = "requires Node.js"
+    elif SYSTEM not in {"Linux", "Darwin"}:
+        qodo_disabled = f"unsupported OS ({SYSTEM})"
+    elif not (shutil.which("curl") or shutil.which("wget")):
+        qodo_disabled = "requires curl or wget"
+    else:
+        qodo_disabled = ""
+
+    rtk_installed = bool(_find_rtk_bin())
+    rtk_disabled = "" if (rtk_installed or _rtk_targets()) else f"unsupported platform ({SYSTEM}/{ARCH})"
+
+    gh_installed = bool(_find_gh_bin())
+    gh_cmd = None if gh_installed else _gh_install_cmd()
+    gh_disabled = "" if (gh_installed or gh_cmd) else _gh_manual_hint()
+
+    step7 = Step(
+        "🛠️",
+        "Workflow CLI Tools",
+        "Optional CLIs for reviews, output compaction, and GitHub workflows",
+        [
+            Tool(
+                "qodo",
+                "Qodo CLI for /qodo-review and structured PR review reads",
+                installed=qodo_installed,
+                disabled=qodo_disabled,
+                install_fn=install_qodo,
+            ),
+            Tool(
+                "rtk",
+                "Rust Token Killer for command output compaction (RTK_TELEMETRY_DISABLED=1)",
+                installed=rtk_installed,
+                disabled=rtk_disabled,
+                install_fn=install_rtk,
+            ),
+            Tool(
+                "gh",
+                "GitHub CLI for PRs, issues, and CI status checks",
+                installed=gh_installed,
+                disabled=gh_disabled,
+                install_cmd=" ".join(gh_cmd) if gh_cmd else "",
+                install_fn=install_gh if gh_cmd else None,
+            ),
+        ],
+    )
+
+    return [step1, step2, step3, step4, step5, step6, step7]
 
 
 # ── Step UI ────────────────────────────────────────────────────────────────
@@ -1143,6 +1673,9 @@ def install_all(selections: list[Tool]) -> tuple[int, int, list[Tool]]:
             print(f"\r\033[2K  {RED}✗{RESET} {tool.name} — timed out (5m)")
             failed += 1
             failed_tools.append(tool)
+        except _OptionalToolUnavailableError as exc:
+            log.warning("optional tool unavailable tool=%s reason=%s", tool.name, exc)
+            print(f"\r\033[2K  {DIM}⊘ {tool.name} — skipped ({exc}){RESET}")
         except _CommandFailedError as exc:
             print(f"\r\033[2K  {RED}✗{RESET} {tool.name} — failed")
             for line in _meaningful_error_lines(exc.output):
