@@ -1464,7 +1464,7 @@ def worktree_state(repo_path: str, branch: str) -> dict[str, Any]:
     gitdir = run(["git", "-C", wt_path, "rev-parse", "--path-format=absolute", "--git-dir"])
     gd = gitdir[1].strip() if gitdir[0] == 0 else ""
     merging = bool(gd) and Path(gd, "MERGE_HEAD").exists()
-    status = run(["git", "-C", wt_path, "status", "--porcelain"])
+    status = run(["git", "-C", wt_path, "status", "--porcelain", "--untracked-files=all"])
     changed = [ln for ln in status[1].splitlines() if ln.strip()] if status[0] == 0 else []
     return {
         "available": True,
@@ -2832,7 +2832,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
     for wt_path, wt_branch, wt_sha in worktrees:
         if Path(wt_path).resolve() == repo_root:
             continue
-        st_code, st_out, _ = run(["git", "-C", wt_path, "status", "--porcelain"], timeout=15)
+        st_code, st_out, _ = run(["git", "-C", wt_path, "status", "--porcelain", "--untracked-files=all"], timeout=15)
         changed_lines = [ln for ln in st_out.splitlines() if ln.strip()] if st_code == 0 else []
         dirty = bool(changed_lines)
         changed_files = len(changed_lines)

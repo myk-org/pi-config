@@ -1701,6 +1701,41 @@ def test_unlisted_dirty_main_checkout_still_renders_health_card(
     assert '<span class="pill warn" title="5 uncommitted files in worktree">dirty: 5 files</span>' in dom
 
 
+def test_branch_only_worktree_match_renders_inline_dirty_pill_without_health_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _make_payload("acme/no-stage-repo", [])
+    payload["no_pr"] = [
+        {
+            "branch": "fix/issue-1567",
+            "detached": False,
+            "worktree": "/sandbox/workspace",
+            "reason": "no PR yet",
+            "head_short": "deadbeef",
+        }
+    ]
+    payload["worktree_health"] = {
+        "available": True,
+        "dirty_count": 1,
+        "ghost_dir_count": 0,
+        "dirty_worktrees": [
+            {
+                "name": "wt-1567",
+                "path": "/host/repo/.worktrees/wt-1567",
+                "branch": "fix/issue-1567",
+                "changed_files": 3,
+            }
+        ],
+    }
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-branch-match", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert "Worktrees with no PR yet" in dom
+    assert '<span class="pill warn" title="3 uncommitted files in worktree">dirty: 3 files</span>' in dom
+    assert "Worktree health" not in dom
+
+
 def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path: Path) -> None:
     repo_dir = tmp_path / "repo"
     _init_git_repo(repo_dir, with_stage=False)
@@ -1713,9 +1748,13 @@ def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path:
     )
     (wt_dir / "app.py").write_text("print('v2')\n", encoding="utf-8")
     (wt_dir / "extra.txt").write_text("untracked\n", encoding="utf-8")
+    untracked_dir = wt_dir / "nested"
+    untracked_dir.mkdir()
+    (untracked_dir / "a.txt").write_text("a\n", encoding="utf-8")
+    (untracked_dir / "b.txt").write_text("b\n", encoding="utf-8")
 
     members = sp._native_stage_members(str(repo_dir), "")
     matched = [m for m in members if m.get("branch") == "feat/dirty-wt"]
     assert len(matched) == 1
     assert matched[0]["dirty"] is True
-    assert matched[0]["changed_files"] == 2
+    assert matched[0]["changed_files"] == 4
