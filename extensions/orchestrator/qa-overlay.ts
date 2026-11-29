@@ -1,16 +1,22 @@
 /**
- * /qa overlay & configurable shortcut (default Alt+Q) (#1453):
- * - Extracts real human Q&A pairs from `ctx.sessionManager.getBranch()`, excluding automated/background turns
- * - Fullscreen scrollable list -> detail reader with `/` live filter (reusing overlay-dashboard primitives)
+ * /qa overlay & configurable shortcut (default Alt+Q) (#1453, #1597):
+ * - Extracts real human Q&A pairs from Pi's native `SessionManager.getTree()` (`SessionTreeNode` / `SessionEntry`),
+ *   preserving Pi `/tree` labels (`node.label` / `getLabel()`) and distinguishing active-branch vs sibling-branch pairs
+ * - Fullscreen scrollable list -> detail reader with `/` live filter and `b` active/all-branches toggle
+ * - Native `ctx.navigateTree()` jump (`g`) to any selected Q&A entry from `/qa` command context
  * - 1-key quoting into the TUI editor via `ctx.ui.pasteToEditor()`: `r` quotes whole answer, `1`–`9` quotes section/item
- * - 1-line dim "buried answer" widget above editor when >= 1 background turn follows the latest human answer
+ * - 1-line dim "buried answer" widget above editor when >= 1 background turn follows the latest active-branch human answer
  */
 
 import type {
+  CustomEntry,
+  CustomMessageEntry,
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionContext,
   KeybindingsManager,
+  SessionEntry,
+  SessionTreeNode,
   Theme,
 } from "@earendil-works/pi-coding-agent";
 import type { Component, KeyId, TUI } from "@earendil-works/pi-tui";
@@ -72,6 +78,10 @@ export interface QaPair {
   answerTitle: string;
   sections: QaSection[];
   timestamp?: string;
+  /** Resolved Pi `/tree` label on the answer or prompt entry, if any. */
+  label?: string;
+  /** True when this Q&A pair lies on the active branch (`root -> getLeafId()`). */
+  onActiveBranch?: boolean;
 }
 
 export interface QaHistory {
@@ -80,6 +90,55 @@ export interface QaHistory {
   /** Latest human Q&A pair when buried by >= 1 background turn before the next human prompt. */
   buriedLatest: QaPair | null;
   backgroundTurnsAfterLatest: number;
+}
+
+export interface QaTreeHistory {
+  /** Active branch (`root -> getLeafId()`) Q&A history and buried-answer state. */
+  active: QaHistory;
+  /** Deduplicated human Q&A pairs across all branches in the session tree, newest-first. */
+  allPairs: QaPair[];
+  /** True when at least one Q&A pair exists outside the active branch. */
+  hasOtherBranches: boolean;
+  /** Count of Q&A pairs outside the active branch. */
+  otherBranchPairCount: number;
+}
+
+/**
+ * Structural subset of Pi's `SessionEntry` accepted by `extractQaHistory`.
+ * Accepts real typed `SessionEntry` objects directly as well as lightweight test fixtures.
+ */
+export type QaSessionEntryInput =
+  | SessionEntry
+  | (Pick<CustomEntry, "type" | "id" | "customType" | "data"> & { timestamp?: string })
+  | (Pick<CustomMessageEntry, "type" | "id" | "customType"> & {
+      display?: boolean;
+      details?: unknown;
+      content?: unknown;
+      timestamp?: string;
+    })
+  | {
+      type: "message";
+      id: string;
+      timestamp?: string;
+      message: {
+        role: string;
+        content?: unknown;
+        customType?: string;
+        display?: boolean;
+        details?: unknown;
+      };
+    };
+
+export interface ExtractQaHistoryOptions {
+  /** Optional map of entry id -> Pi `/tree` label. */
+  labelsById?: ReadonlyMap<string, string>;
+  /** Optional active-branch membership flag applied to extracted pairs. */
+  onActiveBranch?: boolean;
+}
+
+export interface ExtractQaTreeOptions {
+  /** Optional fallback label resolver (e.g. `sessionManager.getLabel`) when a node omits `label`. */
+  getLabel?: (entryId: string) => string | undefined;
 }
 
 // ── Text & Markdown helpers ─────────────────────────────────────────
@@ -353,178 +412,381 @@ interface PendingHumanTurn {
   hasFinalTextAnswer: boolean;
 }
 
-/**
- * Walk `ctx.sessionManager.getBranch()` and extract pure human Q&A pairs newest-first,
- * along with whether the latest human answer has been buried by >= 1 background turn.
- */
-export function extractQaHistory(entries: readonly unknown[]): QaHistory {
-  const chronological: QaPair[] = [];
-  let owner: "none" | "human" | "background" = "none";
-  const getOwner = (): "none" | "human" | "background" => owner;
-  let pending: PendingHumanTurn | null = null;
-  let latestHumanHasAnswer = false;
-  let backgroundTurnsAfterLatest = 0;
-  let backgroundTurnCountedForTrigger = false;
-  const pendingCronCommands: string[] = [];
+interface QaWalkState {
+  owner: "none" | "human" | "background";
+  pending: PendingHumanTurn | null;
+  latestHumanHasAnswer: boolean;
+  backgroundTurnsAfterLatest: number;
+  backgroundTurnCountedForTrigger: boolean;
+  pendingCronCommands: string[];
+  hasCompletedHumanPair: boolean;
+}
 
-  const finalizePending = (): void => {
-    if (!pending || !pending.answer || !pending.answerEntryId) {
-      pending = null;
-      return;
-    }
-    const questionPreview = cleanPreview(pending.question, MAX_PREVIEW_CHARS);
-    const answerTitle = extractAnswerTitle(pending.answer, questionPreview);
-    chronological.push({
-      id: pending.answerEntryId,
-      promptEntryId: pending.promptEntryId,
-      answerEntryId: pending.answerEntryId,
-      question: pending.question,
-      questionPreview,
-      answer: pending.answer,
-      answerTitle,
-      sections: extractAnswerSections(pending.answer),
-      timestamp: pending.answerTimestamp || pending.promptTimestamp,
-    });
-    pending = null;
+interface QaWalkHooks {
+  labelsById?: ReadonlyMap<string, string>;
+  activeEntryIds?: ReadonlySet<string>;
+  defaultOnActiveBranch?: boolean;
+  onPair: (pair: QaPair) => void;
+}
+
+function createInitialWalkState(): QaWalkState {
+  return {
+    owner: "none",
+    pending: null,
+    latestHumanHasAnswer: false,
+    backgroundTurnsAfterLatest: 0,
+    backgroundTurnCountedForTrigger: false,
+    pendingCronCommands: [],
+    hasCompletedHumanPair: false,
   };
+}
 
-  const enterBackgroundTurn = (): void => {
-    finalizePending();
-    owner = "background";
-    if (latestHumanHasAnswer && chronological.length > 0) {
-      backgroundTurnsAfterLatest += 1;
-      backgroundTurnCountedForTrigger = true;
-    }
+function cloneWalkState(state: QaWalkState): QaWalkState {
+  return {
+    owner: state.owner,
+    pending: state.pending ? { ...state.pending } : null,
+    latestHumanHasAnswer: state.latestHumanHasAnswer,
+    backgroundTurnsAfterLatest: state.backgroundTurnsAfterLatest,
+    backgroundTurnCountedForTrigger: state.backgroundTurnCountedForTrigger,
+    pendingCronCommands: [...state.pendingCronCommands],
+    hasCompletedHumanPair: state.hasCompletedHumanPair,
   };
+}
 
-  const handleCustomKind = (customType: string, display?: boolean, details?: unknown): void => {
-    const kind = classifyCustomMessage(customType, display, details);
-    const isIdleRecoveryAfterAnswer =
-      kind === "mid-turn" &&
-      RECOVERY_CUSTOM_TYPES.has((customType || "").trim()) &&
-      pending?.hasFinalTextAnswer === true;
-    if (kind === "background" || isIdleRecoveryAfterAnswer) {
-      enterBackgroundTurn();
-    }
+function finalizePendingTurn(state: QaWalkState, hooks: QaWalkHooks): void {
+  const pending = state.pending;
+  if (!pending || !pending.answer || !pending.answerEntryId) {
+    state.pending = null;
+    return;
+  }
+  const questionPreview = cleanPreview(pending.question, MAX_PREVIEW_CHARS);
+  const answerTitle = extractAnswerTitle(pending.answer, questionPreview);
+  const label =
+    hooks.labelsById?.get(pending.answerEntryId) ??
+    hooks.labelsById?.get(pending.promptEntryId);
+  const onActiveBranch =
+    hooks.activeEntryIds !== undefined
+      ? hooks.activeEntryIds.has(pending.answerEntryId)
+      : hooks.defaultOnActiveBranch;
+  const pair: QaPair = {
+    id: pending.answerEntryId,
+    promptEntryId: pending.promptEntryId,
+    answerEntryId: pending.answerEntryId,
+    question: pending.question,
+    questionPreview,
+    answer: pending.answer,
+    answerTitle,
+    sections: extractAnswerSections(pending.answer),
+    timestamp: pending.answerTimestamp || pending.promptTimestamp,
+    ...(label ? { label } : {}),
+    ...(onActiveBranch !== undefined ? { onActiveBranch } : {}),
   };
+  state.hasCompletedHumanPair = true;
+  state.pending = null;
+  hooks.onPair(pair);
+}
 
-  for (let i = 0; i < entries.length; i++) {
-    const raw = entries[i];
-    if (!raw || typeof raw !== "object") continue;
-    const entry = raw as {
-      type?: unknown;
-      id?: unknown;
-      timestamp?: unknown;
-      customType?: unknown;
-      display?: unknown;
-      details?: unknown;
-      data?: unknown;
-      message?: {
-        role?: unknown;
-        content?: unknown;
-        customType?: unknown;
-        display?: unknown;
-        details?: unknown;
-      };
-    };
-    const entryId = typeof entry.id === "string" && entry.id ? entry.id : `entry-${i}`;
-    const entryTimestamp = typeof entry.timestamp === "string" ? entry.timestamp : undefined;
+function enterBackgroundTurnState(state: QaWalkState, hooks: QaWalkHooks): void {
+  finalizePendingTurn(state, hooks);
+  state.owner = "background";
+  if (state.latestHumanHasAnswer && state.hasCompletedHumanPair) {
+    state.backgroundTurnsAfterLatest += 1;
+    state.backgroundTurnCountedForTrigger = true;
+  }
+}
 
-    if (entry.type === "custom" && entry.customType === CRON_USER_MESSAGE_ENTRY_TYPE) {
+function handleCustomEntryKind(
+  state: QaWalkState,
+  hooks: QaWalkHooks,
+  customType: string,
+  display?: boolean,
+  details?: unknown,
+): void {
+  const kind = classifyCustomMessage(customType, display, details);
+  const isIdleRecoveryAfterAnswer =
+    kind === "mid-turn" &&
+    RECOVERY_CUSTOM_TYPES.has((customType || "").trim()) &&
+    state.pending?.hasFinalTextAnswer === true;
+  if (kind === "background" || isIdleRecoveryAfterAnswer) {
+    enterBackgroundTurnState(state, hooks);
+  }
+}
+
+function stepQaEntry(
+  state: QaWalkState,
+  entry: QaSessionEntryInput | null | undefined,
+  fallbackId: string,
+  hooks: QaWalkHooks,
+): void {
+  if (!entry || typeof entry !== "object") return;
+  const entryId = typeof entry.id === "string" && entry.id ? entry.id : fallbackId;
+  const entryTimestamp = typeof entry.timestamp === "string" ? entry.timestamp : undefined;
+
+  if (entry.type === "custom") {
+    if (entry.customType === CRON_USER_MESSAGE_ENTRY_TYPE) {
       const cmd =
         entry.data && typeof entry.data === "object"
           ? (entry.data as { command?: unknown }).command
           : undefined;
       if (typeof cmd === "string" && cmd.trim()) {
-        pendingCronCommands.push(cmd.trim());
+        state.pendingCronCommands.push(cmd.trim());
       }
-      continue;
     }
+    return;
+  }
 
-    if (entry.type === "custom_message") {
-      handleCustomKind(
-        typeof entry.customType === "string" ? entry.customType : "",
-        typeof entry.display === "boolean" ? entry.display : undefined,
-        entry.details,
-      );
-      continue;
+  if (entry.type === "custom_message") {
+    handleCustomEntryKind(
+      state,
+      hooks,
+      typeof entry.customType === "string" ? entry.customType : "",
+      typeof entry.display === "boolean" ? entry.display : undefined,
+      entry.details,
+    );
+    return;
+  }
+
+  if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") {
+    return;
+  }
+
+  const msg = entry.message;
+  if (msg.role === "custom") {
+    const customMsg = msg as { customType?: unknown; display?: unknown; details?: unknown };
+    handleCustomEntryKind(
+      state,
+      hooks,
+      typeof customMsg.customType === "string" ? customMsg.customType : "",
+      typeof customMsg.display === "boolean" ? customMsg.display : undefined,
+      customMsg.details,
+    );
+    return;
+  }
+
+  if (msg.role === "user") {
+    const { text, hasImage } = extractTextContent(msg.content);
+    const effectiveText = text || (hasImage ? "[Image]" : "");
+    const cronMatchIdx = effectiveText ? state.pendingCronCommands.indexOf(effectiveText.trim()) : -1;
+    if (cronMatchIdx >= 0) {
+      state.pendingCronCommands.splice(cronMatchIdx, 1);
+      enterBackgroundTurnState(state, hooks);
+      return;
     }
-
-    if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") {
-      continue;
+    if (!effectiveText || (!hasImage && isAutomatedUserMessage(effectiveText))) {
+      enterBackgroundTurnState(state, hooks);
+      return;
     }
+    // Real human prompt starts a new human turn and resets buried state.
+    finalizePendingTurn(state, hooks);
+    state.owner = "human";
+    state.latestHumanHasAnswer = false;
+    state.backgroundTurnsAfterLatest = 0;
+    state.backgroundTurnCountedForTrigger = false;
+    state.pending = {
+      promptEntryId: entryId,
+      question: effectiveText,
+      promptTimestamp: entryTimestamp,
+      hasFinalTextAnswer: false,
+    };
+    return;
+  }
 
-    const role = entry.message.role;
-    if (role === "custom") {
-      handleCustomKind(
-        typeof entry.message.customType === "string" ? entry.message.customType : "",
-        typeof entry.message.display === "boolean" ? entry.message.display : undefined,
-        entry.message.details,
-      );
-      continue;
-    }
-
-    if (role === "user") {
-      const { text, hasImage } = extractTextContent(entry.message.content);
-      const effectiveText = text || (hasImage ? "[Image]" : "");
-      const cronMatchIdx = effectiveText ? pendingCronCommands.indexOf(effectiveText.trim()) : -1;
-      if (cronMatchIdx >= 0) {
-        pendingCronCommands.splice(cronMatchIdx, 1);
-        enterBackgroundTurn();
-        continue;
+  if (msg.role === "assistant") {
+    const { text, hasToolCall } = extractTextContent(msg.content);
+    if (state.owner === "human" && state.pending) {
+      if (text) {
+        state.pending.answer = text;
+        state.pending.answerEntryId = entryId;
+        state.pending.answerTimestamp = entryTimestamp;
+        state.pending.hasFinalTextAnswer = !hasToolCall;
+        state.latestHumanHasAnswer = true;
       }
-      if (!effectiveText || (!hasImage && isAutomatedUserMessage(effectiveText))) {
-        enterBackgroundTurn();
-        continue;
+    } else if (state.owner === "background") {
+      if (
+        state.latestHumanHasAnswer &&
+        state.hasCompletedHumanPair &&
+        !state.backgroundTurnCountedForTrigger
+      ) {
+        state.backgroundTurnsAfterLatest += 1;
+        state.backgroundTurnCountedForTrigger = true;
       }
-      // Real human prompt starts a new human turn and resets buried state.
-      finalizePending();
-      owner = "human";
-      latestHumanHasAnswer = false;
-      backgroundTurnsAfterLatest = 0;
-      backgroundTurnCountedForTrigger = false;
-      pending = {
-        promptEntryId: entryId,
-        question: effectiveText,
-        promptTimestamp: entryTimestamp,
-        hasFinalTextAnswer: false,
-      };
-      continue;
+    }
+  }
+}
+
+/**
+ * Walk a linear list of Pi `SessionEntry` items (e.g. a branch from root to leaf)
+ * and extract pure human Q&A pairs newest-first, along with buried-answer status.
+ */
+export function extractQaHistory(
+  entries: readonly QaSessionEntryInput[],
+  options: ExtractQaHistoryOptions = {},
+): QaHistory {
+  const chronological: QaPair[] = [];
+  const state = createInitialWalkState();
+  const hooks: QaWalkHooks = {
+    labelsById: options.labelsById,
+    defaultOnActiveBranch: options.onActiveBranch,
+    onPair: (pair) => chronological.push(pair),
+  };
+
+  for (let i = 0; i < entries.length; i++) {
+    stepQaEntry(state, entries[i], `entry-${i}`, hooks);
+  }
+  finalizePendingTurn(state, hooks);
+
+  const pairs = chronological.reverse();
+  const buriedLatest =
+    state.latestHumanHasAnswer && pairs.length > 0 && state.backgroundTurnsAfterLatest > 0
+      ? pairs[0]
+      : null;
+  return {
+    pairs,
+    buriedLatest,
+    backgroundTurnsAfterLatest: state.backgroundTurnsAfterLatest,
+  };
+}
+
+/**
+ * Walk Pi's native `SessionTreeNode[]` from `ctx.sessionManager.getTree()`, resolving
+ * Pi `/tree` labels (`node.label`) and extracting both the active branch (`root -> leafId`)
+ * and deduplicated Q&A pairs across all branches in the session tree.
+ */
+export function extractQaTreeHistory(
+  roots: readonly SessionTreeNode[],
+  leafId: string | null = null,
+  options: ExtractQaTreeOptions = {},
+): QaTreeHistory {
+  if (!Array.isArray(roots) || roots.length === 0) {
+    return {
+      active: { pairs: [], buriedLatest: null, backgroundTurnsAfterLatest: 0 },
+      allPairs: [],
+      hasOtherBranches: false,
+      otherBranchPairCount: 0,
+    };
+  }
+
+  // Iterative pass: collect Pi entry labels and parent pointers for active-branch reconstruction.
+  const labelsById = new Map<string, string>();
+  const nodeById = new Map<string, SessionTreeNode>();
+  const parentById = new Map<string, string | null>();
+  const indexStack: Array<{ node: SessionTreeNode; parentId: string | null }> = [];
+  for (let i = roots.length - 1; i >= 0; i--) {
+    if (roots[i]) indexStack.push({ node: roots[i], parentId: null });
+  }
+  while (indexStack.length > 0) {
+    const current = indexStack.pop()!;
+    const entry = current.node.entry;
+    if (!entry || typeof entry.id !== "string") continue;
+    if (nodeById.has(entry.id)) continue;
+    nodeById.set(entry.id, current.node);
+    parentById.set(entry.id, current.parentId);
+
+    const rawLabel =
+      typeof current.node.label === "string" && current.node.label.trim()
+        ? current.node.label.trim()
+        : options.getLabel?.(entry.id)?.trim();
+    if (rawLabel) {
+      labelsById.set(entry.id, rawLabel);
     }
 
-    if (role === "assistant") {
-      const { text, hasToolCall } = extractTextContent(entry.message.content);
-      const currentOwner = getOwner();
-      if (currentOwner === "human" && pending) {
-        if (text) {
-          pending.answer = text;
-          pending.answerEntryId = entryId;
-          pending.answerTimestamp = entryTimestamp;
-          pending.hasFinalTextAnswer = !hasToolCall;
-          latestHumanHasAnswer = true;
-        }
-      } else if (currentOwner === "background") {
-        if (latestHumanHasAnswer && chronological.length > 0 && !backgroundTurnCountedForTrigger) {
-          backgroundTurnsAfterLatest += 1;
-          backgroundTurnCountedForTrigger = true;
-        }
+    const children = current.node.children;
+    if (Array.isArray(children)) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        if (children[i]) indexStack.push({ node: children[i], parentId: entry.id });
       }
     }
   }
 
-  finalizePending();
+  // Reconstruct active branch path from root -> leafId.
+  const activeEntries: SessionEntry[] = [];
+  const activeEntryIds = new Set<string>();
+  if (leafId && nodeById.has(leafId)) {
+    const reversed: SessionEntry[] = [];
+    const seen = new Set<string>();
+    let curId: string | null = leafId;
+    while (curId && !seen.has(curId)) {
+      seen.add(curId);
+      const node = nodeById.get(curId);
+      if (!node) break;
+      reversed.push(node.entry);
+      activeEntryIds.add(curId);
+      curId = parentById.get(curId) ?? null;
+    }
+    reversed.reverse();
+    activeEntries.push(...reversed);
+  }
 
-  const pairs = chronological.reverse();
-  const buriedLatest =
-    latestHumanHasAnswer && pairs.length > 0 && backgroundTurnsAfterLatest > 0 ? pairs[0] : null;
+  const active = extractQaHistory(activeEntries, { labelsById, onActiveBranch: true });
+
+  // Iterative DFS across all branches (clones walk state only at fork points).
+  const recorded = new Map<string, { pair: QaPair; order: number }>();
+  let orderCounter = 0;
+  let fallbackCounter = 0;
+  const hooks: QaWalkHooks = {
+    labelsById,
+    activeEntryIds,
+    onPair: (pair) => {
+      const existing = recorded.get(pair.id);
+      if (!existing || (!existing.pair.onActiveBranch && pair.onActiveBranch)) {
+        recorded.set(pair.id, { pair, order: existing ? existing.order : orderCounter++ });
+      }
+    },
+  };
+
+  const dfsStack: Array<{ node: SessionTreeNode; state: QaWalkState }> = [];
+  for (let i = roots.length - 1; i >= 0; i--) {
+    if (roots[i]) dfsStack.push({ node: roots[i], state: createInitialWalkState() });
+  }
+  while (dfsStack.length > 0) {
+    const { node, state } = dfsStack.pop()!;
+    stepQaEntry(state, node.entry, `tree-entry-${fallbackCounter++}`, hooks);
+
+    const children = Array.isArray(node.children) ? node.children : [];
+    if (children.length === 0) {
+      finalizePendingTurn(state, hooks);
+    } else if (children.length === 1) {
+      dfsStack.push({ node: children[0], state });
+    } else {
+      for (let i = children.length - 1; i >= 0; i--) {
+        const childState = i === 0 ? state : cloneWalkState(state);
+        dfsStack.push({ node: children[i], state: childState });
+      }
+    }
+  }
+
+  let otherBranchPairCount = 0;
+  for (const { pair } of recorded.values()) {
+    if (!pair.onActiveBranch) otherBranchPairCount += 1;
+  }
+  const hasOtherBranches = otherBranchPairCount > 0;
+
+  let allPairs: QaPair[];
+  if (!hasOtherBranches && recorded.size === active.pairs.length) {
+    allPairs = [...active.pairs];
+  } else {
+    allPairs = [...recorded.values()]
+      .sort((a, b) => {
+        const ta = a.pair.timestamp ? Date.parse(a.pair.timestamp) : Number.NaN;
+        const tb = b.pair.timestamp ? Date.parse(b.pair.timestamp) : Number.NaN;
+        const aValid = Number.isFinite(ta);
+        const bValid = Number.isFinite(tb);
+        if (aValid && bValid && ta !== tb) return tb - ta;
+        if (a.order !== b.order) return b.order - a.order;
+        return Number(Boolean(b.pair.onActiveBranch)) - Number(Boolean(a.pair.onActiveBranch));
+      })
+      .map((item) => item.pair);
+  }
+
   return {
-    pairs,
-    buriedLatest,
-    backgroundTurnsAfterLatest,
+    active,
+    allPairs,
+    hasOtherBranches,
+    otherBranchPairCount,
   };
 }
 
-/** Case-insensitive multi-token live filter across both question and answer text. */
+/** Case-insensitive multi-token live filter across question, answer, and Pi `/tree` label text. */
 export function filterQaPairs(pairs: readonly QaPair[], query: string): QaPair[] {
   const tokens = query
     .trim()
@@ -533,7 +795,7 @@ export function filterQaPairs(pairs: readonly QaPair[], query: string): QaPair[]
     .filter(Boolean);
   if (tokens.length === 0) return [...pairs];
   return pairs.filter((pair) => {
-    const haystack = `${pair.question}\n${pair.answer}`.toLowerCase();
+    const haystack = `${pair.question}\n${pair.answer}\n${pair.label ?? ""}`.toLowerCase();
     return tokens.every((tok) => haystack.includes(tok));
   });
 }
@@ -544,7 +806,11 @@ export function formatQaPlainText(pairs: readonly QaPair[]): string {
   const lines = [`Human Q&A (${pairs.length}):`];
   for (let i = 0; i < Math.min(pairs.length, 20); i++) {
     const p = pairs[i];
-    lines.push(`${i + 1}. Q: ${p.questionPreview}`);
+    const tags: string[] = [];
+    if (p.label) tags.push(`[${p.label}]`);
+    if (p.onActiveBranch === false) tags.push("[branch]");
+    const tagPrefix = tags.length > 0 ? `${tags.join(" ")} ` : "";
+    lines.push(`${i + 1}. ${tagPrefix}Q: ${p.questionPreview}`);
     lines.push(`   A: ${p.answerTitle}`);
   }
   if (pairs.length > 20) {
@@ -567,6 +833,12 @@ function formatShortTime(timestamp?: string): string {
 export function buildQaDetailLines(pair: QaPair, theme: Theme): string[] {
   const lines: string[] = [];
   lines.push(theme.fg("accent", theme.bold("Q:")) + " " + theme.fg("text", pair.question));
+  if (pair.label || pair.onActiveBranch === false) {
+    const meta: string[] = [];
+    if (pair.label) meta.push(theme.fg("warning", `[${pair.label}]`));
+    if (pair.onActiveBranch === false) meta.push(theme.fg("dim", "(other branch)"));
+    lines.push(meta.join(" "));
+  }
   lines.push("");
 
   const sectionByLine = new Map<number, QaSection>();
@@ -604,31 +876,60 @@ export function createDetailBodyLinesGetter(pair: QaPair): (theme: Theme) => str
 
 // ── Interactive TUI List Overlay (reuses overlay-dashboard primitives) ──
 
+export type QaBranchScope = "active" | "all";
+
+export interface QaListOverlayOptions {
+  /** Deduplicated pairs across all session branches. Defaults to active pairs. */
+  allBranchPairs?: readonly QaPair[];
+  /** Initial branch view scope (`"active"` by default). */
+  initialScope?: QaBranchScope;
+  /** Whether `ctx.navigateTree()` is available in the calling context. */
+  canNavigateTree?: boolean;
+}
+
 export type QaListResult =
   | { action: "close" }
-  | { action: "open"; pair: QaPair; filterQuery: string }
-  | { action: "quote"; quoteText: string };
+  | { action: "open"; pair: QaPair; filterQuery: string; scope: QaBranchScope }
+  | { action: "quote"; quoteText: string }
+  | { action: "jump"; pair: QaPair };
 
 export class QaListOverlay implements Component {
   private filtering = false;
   private filterQuery: string;
+  private scope: QaBranchScope;
+  private readonly allBranchPairs: readonly QaPair[];
+  private readonly hasOtherBranches: boolean;
+  private readonly otherBranchPairCount: number;
+  private readonly canNavigateTree: boolean;
   private cachedWidth: number | undefined;
   private cachedLines: string[] | undefined;
 
   constructor(
     private tui: TUI,
     private theme: Theme,
-    private allPairs: readonly QaPair[],
+    private activePairs: readonly QaPair[],
     private selection: OverlaySelection<string>,
     private done: (result: QaListResult) => void,
     initialFilterQuery = "",
     private keybindings?: KeybindingsManager,
+    options: QaListOverlayOptions = {},
   ) {
     this.filterQuery = initialFilterQuery;
+    this.allBranchPairs = options.allBranchPairs ?? activePairs;
+    this.otherBranchPairCount = this.allBranchPairs.filter((p) => p.onActiveBranch === false).length;
+    this.hasOtherBranches =
+      this.otherBranchPairCount > 0 || this.allBranchPairs.length > activePairs.length;
+    this.scope =
+      options.initialScope ?? (activePairs.length > 0 ? "active" : "all");
+    this.canNavigateTree = options.canNavigateTree === true;
+  }
+
+  private scopedPairs(): readonly QaPair[] {
+    return this.scope === "all" ? this.allBranchPairs : this.activePairs;
   }
 
   private visiblePairs(): QaPair[] {
-    return filterQaPairs(this.allPairs, this.filterQuery);
+    return filterQaPairs(this.scopedPairs(), this.filterQuery);
   }
 
   private move(delta: number): void {
@@ -664,7 +965,12 @@ export class QaListOverlay implements Component {
         this.filtering = false;
         const focused = items[this.selection.index];
         if (focused) {
-          this.done({ action: "open", pair: focused, filterQuery: this.filterQuery });
+          this.done({
+            action: "open",
+            pair: focused,
+            filterQuery: this.filterQuery,
+            scope: this.scope,
+          });
         } else {
           this.invalidate();
           this.tui.requestRender(true);
@@ -752,7 +1058,12 @@ export class QaListOverlay implements Component {
     ) {
       const focused = items[this.selection.index];
       if (focused) {
-        this.done({ action: "open", pair: focused, filterQuery: this.filterQuery });
+        this.done({
+          action: "open",
+          pair: focused,
+          filterQuery: this.filterQuery,
+          scope: this.scope,
+        });
       }
       return;
     }
@@ -760,6 +1071,22 @@ export class QaListOverlay implements Component {
       this.filtering = true;
       this.invalidate();
       this.tui.requestRender(true);
+      return;
+    }
+    if (matchesOverlayKey(data, "b")) {
+      if (this.hasOtherBranches) {
+        this.scope = this.scope === "active" ? "all" : "active";
+        reconcileSelection(this.selection, this.visiblePairs());
+        this.invalidate();
+        this.tui.requestRender(true);
+      }
+      return;
+    }
+    if (matchesOverlayKey(data, "g")) {
+      const focused = items[this.selection.index];
+      if (focused) {
+        this.done({ action: "jump", pair: focused });
+      }
       return;
     }
     if (matchesOverlayKey(data, "r")) {
@@ -774,6 +1101,7 @@ export class QaListOverlay implements Component {
     if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
 
     const theme = this.theme;
+    const scoped = this.scopedPairs();
     const items = this.visiblePairs();
     reconcileSelection(this.selection, items);
 
@@ -783,9 +1111,16 @@ export class QaListOverlay implements Component {
     const lines: string[] = [];
 
     const headerLeft = theme.fg("accent", theme.bold("Human Q&A"));
-    const countText = this.filterQuery
-      ? `${items.length}/${this.allPairs.length} matching`
-      : `${items.length} ${items.length === 1 ? "answer" : "answers"}`;
+    let countText: string;
+    if (this.filterQuery) {
+      countText = `${items.length}/${scoped.length} matching`;
+    } else if (this.scope === "all" && this.hasOtherBranches) {
+      countText = `${items.length} ${items.length === 1 ? "answer" : "answers"} (all branches)`;
+    } else if (this.hasOtherBranches && this.otherBranchPairCount > 0) {
+      countText = `${items.length} ${items.length === 1 ? "answer" : "answers"} · +${this.otherBranchPairCount} other branch`;
+    } else {
+      countText = `${items.length} ${items.length === 1 ? "answer" : "answers"}`;
+    }
     const headerRight = theme.fg("muted", countText);
     const headerPad = Math.max(
       1,
@@ -799,7 +1134,11 @@ export class QaListOverlay implements Component {
       ? `Filter: /${this.filterQuery}▌`
       : this.filterQuery
         ? `Filter: /${this.filterQuery}`
-        : "Newest First";
+        : this.scope === "all" && this.hasOtherBranches
+          ? "All Branches · Newest First"
+          : this.hasOtherBranches
+            ? "Active Branch · Newest First"
+            : "Newest First";
     lines.push(
       theme.fg("border", "╭") +
         borderSegment(theme, innerWidth, borderTitle) +
@@ -818,11 +1157,21 @@ export class QaListOverlay implements Component {
         theme.fg("border", "╯"),
     );
 
-    const footer = this.filtering
-      ? "Type to filter · ↑↓ select · Enter open · Backspace erase · Esc clear"
-      : this.filterQuery
-        ? "↑↓/jk select · Enter read · r quote · / edit filter · Esc clear filter"
-        : "↑↓/jk select · / filter · Enter read · r quote · Esc close";
+    let footer: string;
+    if (this.filtering) {
+      footer = "Type to filter · ↑↓ select · Enter open · Backspace erase · Esc clear";
+    } else {
+      const parts = ["↑↓/jk select"];
+      parts.push(this.filterQuery ? "/ edit filter" : "/ filter");
+      if (this.hasOtherBranches) {
+        parts.push(this.scope === "all" ? "b active branch" : "b all branches");
+      }
+      parts.push("Enter read");
+      parts.push("r quote");
+      if (this.canNavigateTree) parts.push("g jump");
+      parts.push(this.filterQuery ? "Esc clear filter" : "Esc close");
+      footer = parts.join(" · ");
+    }
     lines.push(truncateToWidth(theme.fg("dim", `  ${footer}`), width));
 
     this.cachedLines = lines;
@@ -835,7 +1184,9 @@ export class QaListOverlay implements Component {
     if (items.length === 0) {
       const msg = this.filterQuery
         ? ` No Q&A pairs matching "${this.filterQuery}".`
-        : " No human Q&A pairs in this session yet.";
+        : this.scope === "active" && this.hasOtherBranches
+          ? " No human Q&A pairs on the active branch (press b for all branches)."
+          : " No human Q&A pairs in this session yet.";
       return [theme.fg("dim", msg)];
     }
 
@@ -855,17 +1206,23 @@ export class QaListOverlay implements Component {
       const idx = start + i;
       const isSelected = idx === this.selection.index;
       const marker = isSelected ? theme.fg("accent", "❯") : " ";
+      const labelBadge = item.label
+        ? `${theme.fg("warning", `[${cleanPreview(item.label, 24)}]`)} `
+        : "";
       const qLabel = isSelected
         ? theme.fg("accent", item.questionPreview)
         : theme.fg("text", item.questionPreview);
       const aHint = theme.fg("dim", `→ ${item.answerTitle}`);
       const rightParts: string[] = [];
+      if (this.scope === "all" && item.onActiveBranch === false) {
+        rightParts.push(theme.fg("dim", "[branch]"));
+      }
       if (item.sections.length > 0) {
         rightParts.push(theme.fg("muted", `1-${item.sections.length}`));
       }
       const time = formatShortTime(item.timestamp);
       if (time) rightParts.push(theme.fg("dim", time));
-      const left = ` ${marker} ${qLabel} ${aHint}`;
+      const left = ` ${marker} ${labelBadge}${qLabel} ${aHint}`;
       const right = rightParts.length > 0 ? `${rightParts.join(dot)} ` : "";
       out.push(splitRow(left, right, width));
     }
@@ -888,18 +1245,86 @@ export class QaListOverlay implements Component {
   }
 }
 
-// ── Overlay opener ──────────────────────────────────────────────────
+// ── Native tree navigation & overlay opener ─────────────────────────
+
+function isCommandContextWithNavigateTree(
+  ctx: ExtensionContext | ExtensionCommandContext,
+): ctx is ExtensionCommandContext {
+  return typeof (ctx as Partial<ExtensionCommandContext>).navigateTree === "function";
+}
+
+export interface JumpToQaPairResult {
+  jumped: boolean;
+  cancelled?: boolean;
+  reason?: "non-command" | "busy" | "cancelled" | "error";
+  targetId?: string;
+}
+
+/**
+ * Jump to a selected Q&A pair in Pi's native session tree via `ctx.navigateTree()`.
+ * Fails gracefully with a user notification if invoked outside a command context or while busy.
+ */
+export async function jumpToQaPair(
+  ctx: ExtensionContext | ExtensionCommandContext,
+  pair: QaPair,
+): Promise<JumpToQaPairResult> {
+  const targetId = pair.answerEntryId || pair.promptEntryId;
+  if (!isCommandContextWithNavigateTree(ctx)) {
+    log.debug("qa_jump_unavailable_non_command", { targetId });
+    try {
+      ctx.ui?.notify?.("Tree navigation requires running /qa as a command.", "info");
+    } catch {}
+    return { jumped: false, reason: "non-command", targetId };
+  }
+
+  if (typeof ctx.isIdle === "function" && !ctx.isIdle()) {
+    log.debug("qa_jump_blocked_busy", { targetId });
+    try {
+      ctx.ui?.notify?.(
+        "Agent is busy — wait for the current response to finish before jumping in the tree.",
+        "warning",
+      );
+    } catch {}
+    return { jumped: false, reason: "busy", targetId };
+  }
+
+  try {
+    const result = await ctx.navigateTree(targetId, { summarize: false });
+    if (result?.cancelled) {
+      log.debug("qa_jump_cancelled", { targetId, pairId: pair.id });
+      try {
+        ctx.ui?.notify?.("Tree navigation cancelled.", "info");
+      } catch {}
+      return { jumped: false, cancelled: true, reason: "cancelled", targetId };
+    }
+    log.info("qa_tree_jumped", { targetId, pairId: pair.id });
+    try {
+      ctx.ui?.notify?.(`Jumped to "${pair.questionPreview}"`, "info");
+    } catch {}
+    return { jumped: true, targetId };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.warn("qa_jump_failed", { targetId, pairId: pair.id, error: message });
+    try {
+      ctx.ui?.notify?.(`Tree navigation failed: ${message}`, "error");
+    } catch {}
+    return { jumped: false, reason: "error", targetId };
+  }
+}
 
 export interface OpenQaOverlayOptions {
-  /** Override extracted pairs (useful in unit tests). */
+  /** Override extracted active-branch pairs (useful in unit tests). */
   pairs?: QaPair[];
+  /** Override extracted all-branch pairs (useful in unit tests). */
+  allPairs?: QaPair[];
   /** Invoked when the overlay is opened (e.g. to dismiss the buried-answer widget). */
   onOpen?: (latestPair: QaPair | undefined) => void;
 }
 
 /**
  * Open the interactive `/qa` list -> detail overlay and paste any quoted prefix into the editor
- * after the overlay closes. Returns the pasted quote prefix or `null` if closed without quoting.
+ * or jump to a selected Q&A entry via `ctx.navigateTree()` after the overlay closes.
+ * Returns the pasted quote prefix or `null` if closed without quoting.
  */
 export async function openQaOverlay(
   ctx: ExtensionContext | ExtensionCommandContext,
@@ -907,10 +1332,19 @@ export async function openQaOverlay(
 ): Promise<string | null> {
   if (!ctx?.hasUI) return null;
 
-  const pairs = options.pairs ?? extractQaHistory(safeGetBranch(ctx)).pairs;
-  options.onOpen?.(pairs[0]);
+  let activePairs: QaPair[];
+  let allPairs: QaPair[];
+  if (options.pairs) {
+    activePairs = options.pairs;
+    allPairs = options.allPairs ?? options.pairs;
+  } else {
+    const treeHistory = extractQaFromSession(ctx);
+    activePairs = treeHistory.active.pairs;
+    allPairs = treeHistory.allPairs;
+  }
+  options.onOpen?.(activePairs[0]);
 
-  if (pairs.length === 0) {
+  if (allPairs.length === 0) {
     try {
       ctx.ui.notify("No human Q&A pairs in this session yet.", "info");
     } catch {}
@@ -918,19 +1352,31 @@ export async function openQaOverlay(
     return null;
   }
 
+  let scope: QaBranchScope = activePairs.length > 0 ? "active" : "all";
+  const initialVisible = scope === "active" ? activePairs : allPairs;
   const selection: OverlaySelection<string> = {
     index: 0,
-    id: pairs[0]?.id,
+    id: initialVisible[0]?.id,
   };
   let filterQuery = "";
   let quoteToPaste: string | null = null;
+  let pairToJump: QaPair | null = null;
+  const canNavigateTree = isCommandContextWithNavigateTree(ctx);
 
-  log.debug("qa_overlay_open", { pairs: pairs.length });
+  log.debug("qa_overlay_open", {
+    activePairs: activePairs.length,
+    allPairs: allPairs.length,
+    canNavigateTree,
+  });
 
   while (true) {
     const listResult = await ctx.ui.custom<QaListResult>(
       (tui, theme, kb, done) =>
-        new QaListOverlay(tui, theme, pairs, selection, done, filterQuery, kb),
+        new QaListOverlay(tui, theme, activePairs, selection, done, filterQuery, kb, {
+          allBranchPairs: allPairs,
+          initialScope: scope,
+          canNavigateTree,
+        }),
       OVERLAY_OPTS,
     );
 
@@ -943,14 +1389,23 @@ export async function openQaOverlay(
       break;
     }
 
+    if (listResult.action === "jump") {
+      pairToJump = listResult.pair;
+      break;
+    }
+
     filterQuery = listResult.filterQuery;
+    scope = listResult.scope;
     const pair = listResult.pair;
     const sections = pair.sections;
-    const detailFooter = sections.length > 0
-      ? `↑↓/jk/PgUp/PgDn scroll · r quote answer · 1-${sections.length} quote section · Esc back`
-      : "↑↓/jk/PgUp/PgDn scroll · r quote answer · Esc back";
+    const detailFooterParts = ["↑↓/jk/PgUp/PgDn scroll", "r quote answer"];
+    if (sections.length > 0) detailFooterParts.push(`1-${sections.length} quote section`);
+    if (canNavigateTree) detailFooterParts.push("g jump");
+    detailFooterParts.push("Esc back");
+    const detailFooter = detailFooterParts.join(" · ");
 
     let detailQuote: string | null = null;
+    let detailJump = false;
     const getBodyLines = createDetailBodyLinesGetter(pair);
     await ctx.ui.custom<null>(
       (tui, theme, _kb, done) =>
@@ -959,14 +1414,26 @@ export async function openQaOverlay(
           theme,
           {
             footerHints: detailFooter,
-            getHeader: (t) =>
-              t.fg("accent", t.bold("Q&A Reader")) +
-              t.fg("dim", ` · ${pair.questionPreview}`),
+            getHeader: (t) => {
+              const labelPart = pair.label ? t.fg("warning", ` · [${pair.label}]`) : "";
+              const branchPart = pair.onActiveBranch === false ? t.fg("dim", " · [branch]") : "";
+              return (
+                t.fg("accent", t.bold("Q&A Reader")) +
+                labelPart +
+                branchPart +
+                t.fg("dim", ` · ${pair.questionPreview}`)
+              );
+            },
             getBodyLines,
             onKey: (key) => {
               if (key === "r") {
                 detailQuote = formatQuotePrefix(pair.answerTitle);
                 log.debug("qa_detail_quote_answer", { pairId: pair.id });
+                return "close";
+              }
+              if (key === "g") {
+                detailJump = true;
+                log.debug("qa_detail_jump", { pairId: pair.id });
                 return "close";
               }
               if (/^[1-9]$/.test(key)) {
@@ -994,6 +1461,15 @@ export async function openQaOverlay(
       quoteToPaste = detailQuote;
       break;
     }
+    if (detailJump) {
+      pairToJump = pair;
+      break;
+    }
+  }
+
+  if (pairToJump !== null) {
+    await jumpToQaPair(ctx, pairToJump);
+    return null;
   }
 
   if (quoteToPaste !== null) {
@@ -1010,11 +1486,55 @@ export async function openQaOverlay(
   return quoteToPaste;
 }
 
-// ── Shortcut config & lifecycle registration ────────────────────────
+// ── SessionManager typed tree/branch accessors & shortcut config ────
 
-function safeGetBranch(ctx: { sessionManager?: { getBranch?: () => unknown[] } } | undefined): unknown[] {
+type QaSessionManagerLike = {
+  getTree?: () => SessionTreeNode[];
+  getLeafId?: () => string | null;
+  getLabel?: (id: string) => string | undefined;
+  getBranch?: () => readonly QaSessionEntryInput[];
+};
+
+function safeGetTree(sm: QaSessionManagerLike | undefined): SessionTreeNode[] | null {
+  if (!sm || typeof sm.getTree !== "function") return null;
   try {
-    const branch = ctx?.sessionManager?.getBranch?.();
+    const tree = sm.getTree();
+    return Array.isArray(tree) ? tree : [];
+  } catch (err: unknown) {
+    log.warn("qa_get_tree_failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+function safeGetLeafId(sm: QaSessionManagerLike | undefined): string | null {
+  if (!sm || typeof sm.getLeafId !== "function") return null;
+  try {
+    const leaf = sm.getLeafId();
+    return typeof leaf === "string" && leaf ? leaf : null;
+  } catch (err: unknown) {
+    log.warn("qa_get_leaf_id_failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+function safeGetLabel(sm: QaSessionManagerLike | undefined, id: string): string | undefined {
+  if (!sm || typeof sm.getLabel !== "function") return undefined;
+  try {
+    const label = sm.getLabel(id);
+    return typeof label === "string" && label.trim() ? label.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeGetBranch(sm: QaSessionManagerLike | undefined): readonly QaSessionEntryInput[] {
+  if (!sm || typeof sm.getBranch !== "function") return [];
+  try {
+    const branch = sm.getBranch();
     return Array.isArray(branch) ? branch : [];
   } catch (err: unknown) {
     log.warn("qa_get_branch_failed", {
@@ -1022,6 +1542,61 @@ function safeGetBranch(ctx: { sessionManager?: { getBranch?: () => unknown[] } }
     });
     return [];
   }
+}
+
+/**
+ * Extract Q&A history from a Pi session context, preferring Pi's native typed
+ * `sessionManager.getTree()` + `getLeafId()` + `SessionTreeNode.label` / `getLabel()`,
+ * with graceful fallback to `getBranch()` for minimal session-manager mocks.
+ */
+export function extractQaFromSession(
+  ctx: { sessionManager?: QaSessionManagerLike } | undefined,
+): QaTreeHistory {
+  const sm = ctx?.sessionManager;
+  if (!sm) {
+    return {
+      active: { pairs: [], buriedLatest: null, backgroundTurnsAfterLatest: 0 },
+      allPairs: [],
+      hasOtherBranches: false,
+      otherBranchPairCount: 0,
+    };
+  }
+
+  const tree = safeGetTree(sm);
+  if (tree !== null) {
+    let leafId: string | null;
+    if (typeof sm.getLeafId === "function") {
+      leafId = safeGetLeafId(sm);
+    } else {
+      const branch = safeGetBranch(sm);
+      const last = branch.at(-1);
+      leafId = last && typeof last.id === "string" ? last.id : null;
+    }
+    const getLabel =
+      typeof sm.getLabel === "function" ? (id: string) => safeGetLabel(sm, id) : undefined;
+    return extractQaTreeHistory(tree, leafId, { getLabel });
+  }
+
+  const branch = safeGetBranch(sm);
+  const labelsById = new Map<string, string>();
+  if (typeof sm.getLabel === "function") {
+    for (const entry of branch) {
+      if (entry && typeof entry.id === "string") {
+        const label = safeGetLabel(sm, entry.id);
+        if (label) labelsById.set(entry.id, label);
+      }
+    }
+  }
+  const active = extractQaHistory(branch, {
+    labelsById: labelsById.size > 0 ? labelsById : undefined,
+    onActiveBranch: true,
+  });
+  return {
+    active,
+    allPairs: [...active.pairs],
+    hasOtherBranches: false,
+    otherBranchPairCount: 0,
+  };
 }
 
 /** Read and validate `qa_overlay_shortcut`. Empty string disables quietly; invalid syntax logs a warning. */
@@ -1132,7 +1707,7 @@ export function registerQaOverlay(
     if (!ctx.hasUI || isBrowserDispatch(ctx)) return;
     const state = getState(ctx);
     if (!state) return;
-    const history = extractQaHistory(safeGetBranch(ctx));
+    const history = extractQaFromSession(ctx).active;
     const buried = history.buriedLatest;
     if (!buried || buried.answerEntryId === state.dismissedAnswerId) {
       clearHint(ctx);
@@ -1195,12 +1770,16 @@ export function registerQaOverlay(
   });
 
   pi.registerCommand("qa", {
-    description: "Open the human Q&A reader overlay with 1-key section quoting",
+    description: "Open the human Q&A reader overlay with labels, branch toggle, tree jump, and 1-key quoting",
     handler: async (_args, ctx) => {
       if (!isLiveExtensionCtx(ctx)) return;
       log.debug("qa_command", { hasUI: !!ctx.hasUI, browser: isBrowserDispatch(ctx) });
       if (!ctx.hasUI || isBrowserDispatch(ctx)) {
-        const pairs = extractQaHistory(safeGetBranch(ctx)).pairs;
+        const treeHistory = extractQaFromSession(ctx);
+        const pairs =
+          treeHistory.active.pairs.length > 0
+            ? treeHistory.active.pairs
+            : treeHistory.allPairs;
         const text = formatQaPlainText(pairs);
         try {
           pi.sendMessage({ customType: "qa-overlay", content: text, display: true }, { triggerTurn: false });
@@ -1298,6 +1877,10 @@ export function registerQaOverlay(
   });
 
   pi.on("agent_end", (_event, ctx) => {
+    syncBuriedHint(ctx);
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
     syncBuriedHint(ctx);
   });
 

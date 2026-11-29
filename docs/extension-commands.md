@@ -24,7 +24,7 @@ the internals that are not visible from usage alone.
 | `/coms` | `coms/coms-wrapper.ts` + `coms-peers-ui.ts` + `coms-p2p.ts` | Zero-arg fullscreen P2P peers overlay (`f` scope toggle, `q` local inbound queue with `Space` multi-select `x` kill, `Space` multi-select `m` message / `x` kill, `X` kill all, `Enter` drilldown) |
 | `/repair` | `session-validation.ts` | Repair session — fix orphaned tool calls and malformed assistant messages that break API requests |
 | `/tasks` | `pitasks/index.ts` + `tasks-ui.ts` | Zero-arg fullscreen task list overlay (`Space` multi-select `s` start / `d` done / `x` delete, `n` add, `e` edit, `f` mine/all, `Enter` detail) |
-| `/qa` | `qa-overlay.ts` | Zero-arg fullscreen human Q&A reader overlay (shortcut `qa_overlay_shortcut`, default `alt+q`): browse newest-first, `/` live filter, `Enter` scrollable reader, `r` quote whole answer, `1`–`9` quote Markdown heading/numbered item via `pasteToEditor()`, plus a 1-line dim buried-answer widget hint; plain-text fallback when headless |
+| `/qa` | `qa-overlay.ts` | Zero-arg fullscreen human Q&A reader overlay backed by Pi's native `SessionManager.getTree()` / `SessionTreeNode` (shortcut `qa_overlay_shortcut`, default `alt+q`): browse newest-first with Pi `/tree` labels, `b` active/all-branches toggle, `/` live filter (matches questions, answers, and labels), `Enter` scrollable reader, `g` jump to selected Q&A entry via `ctx.navigateTree()` (command context), `r` quote whole answer, `1`–`9` quote Markdown heading/numbered item via `pasteToEditor()`, plus a 1-line dim buried-answer widget hint synced on `session_tree`; plain-text fallback when headless |
 
 ## Cron Delivery Internals
 
