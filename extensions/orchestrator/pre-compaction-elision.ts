@@ -49,12 +49,25 @@ export const PRUNED_IMAGE_PLACEHOLDER =
 export interface PruneToolResultImagesOptions {
   /** Number of most recent tool-result image blocks to keep (default 4; 0 disables pruning). */
   keptImages?: number;
+  /**
+   * Optional batch slack for prompt-cache stability: when > 0, new pruning waits until
+   * live unpruned tool-result images reach `keptImages + batchSlack`, then prunes in a
+   * discrete batch back down to `keptImages`.
+   */
+  batchSlack?: number;
+  /**
+   * Optional per-session set of already-pruned image block keys (`toolCallId:blockIndex`)
+   * replayed bit-for-bit on subsequent turns so the cached prefix only shifts on batch steps.
+   */
+  prunedBlocks?: Set<string>;
 }
 
 export interface PruneToolResultImagesResult {
   messages: AgentMessage[];
   changed: boolean;
   prunedCount: number;
+  newlyPruned: number;
+  replayedPruned: number;
   totalImages: number;
   keptCount: number;
 }
@@ -320,6 +333,11 @@ export function elideStaleToolResults(
  * Keep the most recent `keptImages` image blocks across `toolResult` messages and
  * replace older tool-result image blocks with a short text placeholder.
  *
+ * When `batchSlack > 0` (and optional `prunedBlocks` set) is supplied, previously pruned
+ * blocks replay bit-for-bit while new pruning waits until live images reach
+ * `keptImages + batchSlack` before pruning back to `keptImages` in one discrete step
+ * so prompt-cache prefixes stay intact between batch boundaries.
+ *
  * Pure and copy-on-write: never mutates the input array or message objects, preserves
  * user-attached images untouched, and disables pruning when `keptImages <= 0`.
  */
@@ -329,8 +347,14 @@ export function pruneOldToolResultImages(
 ): PruneToolResultImagesResult {
   const rawKept = options.keptImages ?? DEFAULT_KEPT_TOOL_RESULT_IMAGES;
   const keptImages = Number.isFinite(rawKept) ? Math.floor(rawKept) : DEFAULT_KEPT_TOOL_RESULT_IMAGES;
+  const rawSlack = options.batchSlack ?? 0;
+  const batchSlack = Number.isFinite(rawSlack) && rawSlack > 0 ? Math.floor(rawSlack) : 0;
+  const prunedBlocks = options.prunedBlocks;
 
   let totalImages = 0;
+  let liveImages = 0;
+  let existingReplays = 0;
+
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
     if (!isToolResultMessage(msg) || !Array.isArray(msg.content)) continue;
@@ -338,50 +362,83 @@ export function pruneOldToolResultImages(
       const block = msg.content[j];
       if (block && typeof block === "object" && block.type === "image") {
         totalImages++;
+        if (prunedBlocks?.has(makeBlockKey(msg, i, j))) {
+          existingReplays++;
+        } else {
+          liveImages++;
+        }
       }
     }
   }
 
-  if (keptImages <= 0 || totalImages <= keptImages) {
+  if (keptImages <= 0) {
     return {
       messages: messages as AgentMessage[],
       changed: false,
       prunedCount: 0,
+      newlyPruned: 0,
+      replayedPruned: 0,
       totalImages,
       keptCount: totalImages,
     };
   }
 
-  const toPrune = totalImages - keptImages;
-  let pruned = 0;
+  const shouldPruneNew =
+    batchSlack > 0 ? liveImages >= keptImages + batchSlack : liveImages > keptImages;
+  const newToPrune = shouldPruneNew ? liveImages - keptImages : 0;
+
+  if (newToPrune === 0 && existingReplays === 0) {
+    return {
+      messages: messages as AgentMessage[],
+      changed: false,
+      prunedCount: 0,
+      newlyPruned: 0,
+      replayedPruned: 0,
+      totalImages,
+      keptCount: totalImages,
+    };
+  }
+
+  let newlyPruned = 0;
+  let replayedPruned = 0;
   const nextMessages: AgentMessage[] = new Array(messages.length);
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (pruned >= toPrune || !isToolResultMessage(msg) || !Array.isArray(msg.content) || msg.content.length === 0) {
+    if (!isToolResultMessage(msg) || !Array.isArray(msg.content) || msg.content.length === 0) {
       nextMessages[i] = msg;
       continue;
     }
 
     let nextContent: (TextContent | ImageContent)[] | null = null;
-    for (let j = 0; j < msg.content.length && pruned < toPrune; j++) {
+    for (let j = 0; j < msg.content.length; j++) {
       const block = msg.content[j];
-      if (block && typeof block === "object" && block.type === "image") {
+      if (!block || typeof block !== "object" || block.type !== "image") continue;
+      const key = makeBlockKey(msg, i, j);
+      if (prunedBlocks?.has(key)) {
         if (!nextContent) nextContent = msg.content.slice();
         nextContent[j] = { type: "text", text: PRUNED_IMAGE_PLACEHOLDER };
-        pruned++;
+        replayedPruned++;
+      } else if (newlyPruned < newToPrune) {
+        if (!nextContent) nextContent = msg.content.slice();
+        nextContent[j] = { type: "text", text: PRUNED_IMAGE_PLACEHOLDER };
+        prunedBlocks?.add(key);
+        newlyPruned++;
       }
     }
 
     nextMessages[i] = nextContent ? { ...msg, content: nextContent } : msg;
   }
 
+  const prunedCount = newlyPruned + replayedPruned;
   return {
     messages: nextMessages,
-    changed: true,
-    prunedCount: pruned,
+    changed: prunedCount > 0,
+    prunedCount,
+    newlyPruned,
+    replayedPruned,
     totalImages,
-    keptCount: totalImages - pruned,
+    keptCount: totalImages - prunedCount,
   };
 }
 
@@ -418,6 +475,7 @@ export function registerPreCompactionElision(
 ): void {
   const log = options.log ?? defaultLog;
   const elidedBySession = new Map<string, Map<string, string>>();
+  const prunedImagesBySession = new Map<string, Set<string>>();
 
   const sessionKey = (ctx: any): string =>
     ctx?.sessionManager?.getSessionId?.() || "__default__";
@@ -431,20 +489,33 @@ export function registerPreCompactionElision(
     return map;
   };
 
+  const getPrunedImages = (key: string): Set<string> => {
+    let set = prunedImagesBySession.get(key);
+    if (!set) {
+      set = new Set<string>();
+      prunedImagesBySession.set(key, set);
+    }
+    return set;
+  };
+
   pi.on("session_start", (_event, ctx) => {
     const key = sessionKey(ctx);
     elidedBySession.set(key, new Map<string, string>());
+    prunedImagesBySession.set(key, new Set<string>());
     log.debug("pre_compaction_elision_session_reset", { sessionKey: key });
   });
 
   pi.on("session_compact", (_event, ctx) => {
     const key = sessionKey(ctx);
     elidedBySession.set(key, new Map<string, string>());
+    prunedImagesBySession.set(key, new Set<string>());
     log.debug("pre_compaction_elision_cleared_after_compact", { sessionKey: key });
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
-    elidedBySession.delete(sessionKey(ctx));
+    const key = sessionKey(ctx);
+    elidedBySession.delete(key);
+    prunedImagesBySession.delete(key);
   });
 
   // Primary pre-compaction integration: runs at turn_end BEFORE Pi's automatic
@@ -584,15 +655,34 @@ export function registerPreCompactionElision(
 
     const keptImages = getSetting(cwd, "session_kept_images");
     if (keptImages > 0) {
-      const pruned = pruneOldToolResultImages(current, { keptImages });
+      const key = sessionKey(ctx);
+      const prunedBlocks = getPrunedImages(key);
+      // Batch hysteresis: wait until live images exceed keptImages by at least
+      // max(2, keptImages) before shifting the pruning boundary, then replay prior
+      // pruned blocks bit-for-bit so prompt-cache prefixes stay warm across turns.
+      const batchSlack = Math.max(2, keptImages);
+      const pruned = pruneOldToolResultImages(current, {
+        keptImages,
+        batchSlack,
+        prunedBlocks,
+      });
       if (pruned.changed) {
         current = pruned.messages;
         modified = true;
-        log.info("session_old_tool_result_images_pruned", {
-          keptImages,
-          prunedCount: pruned.prunedCount,
-          totalImages: pruned.totalImages,
-        });
+        if (pruned.newlyPruned > 0) {
+          log.info("session_old_tool_result_images_pruned", {
+            keptImages,
+            batchSlack,
+            newlyPruned: pruned.newlyPruned,
+            replayedPruned: pruned.replayedPruned,
+            prunedCount: pruned.prunedCount,
+            totalImages: pruned.totalImages,
+          });
+        } else if (pruned.replayedPruned > 0) {
+          log.debug("session_old_tool_result_images_replayed", {
+            replayedPruned: pruned.replayedPruned,
+          });
+        }
       }
     }
 

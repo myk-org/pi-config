@@ -147,11 +147,23 @@ export function sanitizeAssistantMessageContent<T = AgentMessage>(
 
     if (item.type === "thinking") {
       if (typeof item.thinking !== "string") {
-        if (typeof item.thinkingSignature === "string" && item.thinkingSignature.length > 0) {
-          nextContent.push({ ...item, thinking: REDACTED_THINKING_PLACEHOLDER });
+        const hasSignature =
+          typeof item.thinkingSignature === "string" && item.thinkingSignature.trim().length > 0;
+        if (item.redacted === true && hasSignature) {
+          // Redacted thinking with opaque encrypted payload: keep redacted=true so adapters
+          // emit `redacted_thinking` instead of a modified signed `thinking` block.
+          nextContent.push({ ...item, thinking: REDACTED_THINKING_PLACEHOLDER, redacted: true });
+          repairedThinkingParts++;
+          changed = true;
+        } else if ((item.thinking === undefined || item.thinking === null) && hasSignature) {
+          // Signed omitted-thinking block (e.g. Anthropic omitted thinking or OpenAI Responses
+          // reasoning item): restore empty string without altering the signed representation.
+          nextContent.push({ ...item, thinking: "" });
           repairedThinkingParts++;
           changed = true;
         } else {
+          // Never forward placeholder text alongside an original thinkingSignature; drop
+          // malformed non-string thinking parts that cannot be safely replayed.
           droppedItems++;
           changed = true;
         }
@@ -203,6 +215,9 @@ export function findInterruptedToolCalls(
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i] as any;
     if (!msg || typeof msg !== "object" || msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    // pi-ai's transformMessages drops aborted/errored assistant messages before sending to the
+    // provider, so synthesizing toolResult messages for them would create orphaned tool_results.
+    if (msg.stopReason === "aborted" || msg.stopReason === "error") continue;
     for (let j = 0; j < msg.content.length; j++) {
       const item = msg.content[j];
       if (!item || typeof item !== "object" || item.type !== "toolCall") continue;
