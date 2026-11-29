@@ -25,6 +25,7 @@ import {
   spawnDaemon as spawnDaemonGeneric,
 } from "../shared/daemon-manager.js";
 import { getSetting } from "../orchestrator/project-settings.js";
+import { extractQaFromSession, jumpToQaPair } from "../orchestrator/qa-overlay.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { firstLiveExtensionCtx, isLiveExtensionCtx, resolveSessionStartCtx } from "../shared/live-ctx.js";
 import { markBrowserDispatch } from "../shared/ui-bridge.js";
@@ -932,6 +933,85 @@ export function registerPidash(
         }
 
         // ── #968 part F: MCP management ─────────────────────────────
+        if (parsed.command === "qa-list") {
+          const readCtx = client.lastCtx ?? lastCmdCtx;
+          const navCtx = lastCmdCtx ?? client.lastCtx;
+          const history = extractQaFromSession(readCtx);
+          const canNavigateTree = typeof (navCtx as any)?.navigateTree === "function";
+          log.debug("qa-list from browser", {
+            active: history.active.pairs.length,
+            all: history.allPairs.length,
+            canNavigateTree,
+          });
+          client.send({
+            type: "qa-list",
+            requestId: parsed.requestId,
+            activePairs: history.active.pairs,
+            allPairs: history.allPairs,
+            hasOtherBranches: history.hasOtherBranches,
+            otherBranchPairCount: history.otherBranchPairCount,
+            canNavigateTree,
+          });
+        }
+        if (parsed.command === "qa-jump" && typeof parsed.pairId === "string") {
+          const readCtx = client.lastCtx ?? lastCmdCtx;
+          const navCtx = lastCmdCtx ?? client.lastCtx;
+          const history = extractQaFromSession(readCtx);
+          const targetPair = history.allPairs.find((p) => p.id === parsed.pairId);
+          if (!targetPair) {
+            log.warn("qa-jump pair not found", { pairId: parsed.pairId });
+            client.send({
+              type: "qa-jump-result",
+              requestId: parsed.requestId,
+              ok: false,
+              reason: "not-found",
+              message: "Selected Q&A entry was not found in the current session.",
+            });
+          } else if (!navCtx) {
+            log.warn("qa-jump unavailable — no session context");
+            client.send({
+              type: "qa-jump-result",
+              requestId: parsed.requestId,
+              ok: false,
+              reason: "non-command",
+              message: "Tree navigation is unavailable in this session context.",
+            });
+          } else {
+            const result = await jumpToQaPair(navCtx, targetPair);
+            const message = result.jumped
+              ? `Jumped to "${targetPair.questionPreview}"`
+              : result.reason === "busy"
+                ? "Agent is busy — wait for the current response to finish before jumping."
+                : result.reason === "unfinished-tool-call"
+                  ? "Cannot jump: this turn ended with an unfinished tool call."
+                  : result.reason === "non-command"
+                    ? "Tree navigation requires a command context (run a slash command in TUI first)."
+                    : result.reason === "cancelled"
+                      ? "Tree navigation cancelled."
+                      : "Tree navigation failed.";
+            client.send({
+              type: "qa-jump-result",
+              requestId: parsed.requestId,
+              ok: result.jumped,
+              cancelled: result.cancelled === true,
+              reason: result.reason,
+              targetId: result.targetId,
+              message,
+            });
+            if (result.jumped) {
+              const refreshed = extractQaFromSession(client.lastCtx ?? navCtx);
+              client.send({
+                type: "qa-list",
+                activePairs: refreshed.active.pairs,
+                allPairs: refreshed.allPairs,
+                hasOtherBranches: refreshed.hasOtherBranches,
+                otherBranchPairCount: refreshed.otherBranchPairCount,
+                canNavigateTree: typeof (lastCmdCtx ?? client.lastCtx)?.navigateTree === "function",
+              });
+            }
+          }
+        }
+
         if (parsed.command === "mcp-list") {
           const cwd = client.lastCtx?.cwd || process.cwd();
           const result = await mcpList(cwd);

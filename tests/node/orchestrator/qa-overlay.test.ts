@@ -2033,10 +2033,11 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
     assert.match(notifications[0]?.msg ?? "", /Agent is busy/);
   });
 
-  it("handles jump gracefully in non-command context without navigateTree", async () => {
+  it("ignores g without closing overlay or losing filter when opened outside command context", async () => {
     const { sm } = createBranchedSession();
     const notifications: Array<{ msg: string; level?: string }> = [];
     let renderedFooter = "";
+    let afterGFrame = "";
 
     const ctx = {
       cwd: "/tmp/qa-nav-shortcut",
@@ -2049,11 +2050,22 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
         pasteToEditor() {},
         async custom(factory: any) {
           let resolved: any;
+          let closed = false;
           const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
             resolved = v;
+            closed = true;
           });
           renderedFooter = comp.render(120).at(-1) ?? "";
-          comp.handleInput("g");
+          comp.handleInput("/");
+          comp.handleInput("j");
+          comp.handleInput("w");
+          comp.handleInput("t");
+          comp.handleInput("\x1b"); // clear filter
+          comp.handleInput("b"); // switch to all branches
+          comp.handleInput("g"); // must be a no-op when canNavigateTree is false
+          assert.equal(closed, false);
+          afterGFrame = comp.render(120).join("\n");
+          comp.handleInput("\x1b");
           comp.dispose?.();
           return resolved;
         },
@@ -2062,7 +2074,139 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
 
     await openQaOverlay(ctx);
     assert.doesNotMatch(renderedFooter, /g jump/);
+    assert.match(afterGFrame, /All Branches · Newest First/);
+    assert.equal(notifications.length, 0);
+  });
+
+  it("returns non-command reason when jumpToQaPair is called without navigateTree", async () => {
+    const { sm } = createBranchedSession();
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    const notifications: Array<{ msg: string; level?: string }> = [];
+    const ctx = {
+      cwd: "/tmp/qa-nav-direct-non-cmd",
+      hasUI: true,
+      sessionManager: sm,
+      ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
+    } as unknown as ExtensionCommandContext;
+
+    const res = await jumpToQaPair(ctx, pair);
+    assert.equal(res.jumped, false);
+    assert.equal(res.reason, "non-command");
     assert.ok(notifications.some((n) => /requires running \/qa as a command/.test(n.msg)));
+  });
+
+  it("targets completing toolResult entry when text came with toolCall and no trailing text followed", async () => {
+    const sm = SessionManager.inMemory("/tmp/qa-tool-result-jump");
+    appendUser(sm, "Inspect config", 1_795_788_000_000);
+    const a1 = sm.appendMessage({
+      role: "assistant",
+      content: [
+        { type: "text", text: "Reading config file now." },
+        { type: "toolCall", id: "tc-1", name: "read", arguments: { path: "config.json" } },
+      ],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage,
+      stopReason: "toolUse",
+      timestamp: 1_795_788_005_000,
+    });
+    const tr1 = sm.appendMessage({
+      role: "toolResult",
+      toolCallId: "tc-1",
+      toolName: "read",
+      content: [{ type: "text", text: "{}" }],
+      isError: false,
+      timestamp: 1_795_788_006_000,
+    });
+
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    assert.equal(pair.answerEntryId, a1);
+    assert.equal(pair.jumpTargetEntryId, tr1);
+    assert.equal(pair.hasUnfinishedToolCall, undefined);
+
+    const navTargets: string[] = [];
+    const ctx = {
+      cwd: "/tmp/qa-tool-result-jump",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async (targetId: string) => {
+        navTargets.push(targetId);
+        return { cancelled: false };
+      },
+      ui: { notify() {} },
+    } as unknown as ExtensionCommandContext;
+
+    const res = await jumpToQaPair(ctx, pair);
+    assert.equal(res.jumped, true);
+    assert.deepEqual(navTargets, [tr1]);
+  });
+
+  it("blocks jump when turn ended with an unfinished tool call", async () => {
+    const sm = SessionManager.inMemory("/tmp/qa-unfinished-tc");
+    appendUser(sm, "Run build", 1_795_788_000_000);
+    sm.appendMessage({
+      role: "assistant",
+      content: [
+        { type: "text", text: "Starting build..." },
+        { type: "toolCall", id: "tc-open", name: "bash", arguments: { command: "npm test" } },
+      ],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage,
+      stopReason: "toolUse",
+      timestamp: 1_795_788_005_000,
+    });
+
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    assert.equal(pair.hasUnfinishedToolCall, true);
+    assert.equal(pair.jumpTargetEntryId, undefined);
+
+    let navCalled = false;
+    const notifications: Array<{ msg: string; level?: string }> = [];
+    const ctx = {
+      cwd: "/tmp/qa-unfinished-tc",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async () => {
+        navCalled = true;
+        return { cancelled: false };
+      },
+      ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
+    } as unknown as ExtensionCommandContext;
+
+    const res = await jumpToQaPair(ctx, pair);
+    assert.equal(res.jumped, false);
+    assert.equal(res.reason, "unfinished-tool-call");
+    assert.equal(navCalled, false);
+    assert.ok(notifications.some((n) => n.level === "warning" && /unfinished tool call/.test(n.msg)));
+  });
+
+  it("skips full tree traversal during activeOnly extraction for buried-answer hint", () => {
+    const { sm } = createBranchedSession();
+    let getTreeCalls = 0;
+    let getBranchCalls = 0;
+    const wrappedSm = {
+      getTree: () => {
+        getTreeCalls += 1;
+        return sm.getTree();
+      },
+      getBranch: () => {
+        getBranchCalls += 1;
+        return sm.getBranch();
+      },
+      getLeafId: () => sm.getLeafId(),
+      getLabel: (id: string) => sm.getLabel(id),
+    };
+
+    const result = extractQaFromSession({ sessionManager: wrappedSm }, { activeOnly: true });
+    assert.equal(getBranchCalls, 1);
+    assert.equal(getTreeCalls, 0);
+    assert.equal(result.active.pairs.length, 2);
+    assert.equal(result.hasOtherBranches, false);
   });
 
   it("handles cancelled navigateTree response cleanly", async () => {

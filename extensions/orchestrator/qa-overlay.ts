@@ -72,6 +72,10 @@ export interface QaPair {
   id: string;
   promptEntryId: string;
   answerEntryId: string;
+  /** Safe entry ID for `ctx.navigateTree()` (avoids landing on an assistant message with open tool calls). */
+  jumpTargetEntryId?: string;
+  /** True when the turn ended with unresolved tool calls and has no safe tree-jump target. */
+  hasUnfinishedToolCall?: boolean;
   question: string;
   questionPreview: string;
   answer: string;
@@ -139,6 +143,8 @@ export interface ExtractQaHistoryOptions {
 export interface ExtractQaTreeOptions {
   /** Optional fallback label resolver (e.g. `sessionManager.getLabel`) when a node omits `label`. */
   getLabel?: (entryId: string) => string | undefined;
+  /** When true, only extract the active branch (`root -> leafId`) and skip traversing inactive branches. */
+  activeOnly?: boolean;
 }
 
 // ── Text & Markdown helpers ─────────────────────────────────────────
@@ -375,20 +381,27 @@ export function classifyCustomMessage(
   return "background";
 }
 
-/** Extract plain text (excluding thinking/toolCall blocks) and image/toolCall presence from message content. */
-export function extractTextContent(content: unknown): { text: string; hasImage: boolean; hasToolCall: boolean } {
+/** Extract plain text (excluding thinking/toolCall blocks), toolCall IDs, and image/toolCall presence from message content. */
+export function extractTextContent(content: unknown): {
+  text: string;
+  hasImage: boolean;
+  hasToolCall: boolean;
+  toolCallIds: string[];
+} {
   if (typeof content === "string") {
-    return { text: content.trim(), hasImage: false, hasToolCall: false };
+    return { text: content.trim(), hasImage: false, hasToolCall: false, toolCallIds: [] };
   }
   if (!Array.isArray(content)) {
-    return { text: "", hasImage: false, hasToolCall: false };
+    return { text: "", hasImage: false, hasToolCall: false, toolCallIds: [] };
   }
   const parts: string[] = [];
+  const toolCallIds: string[] = [];
   let hasImage = false;
   let hasToolCall = false;
-  for (const block of content) {
+  for (let i = 0; i < content.length; i++) {
+    const block = content[i];
     if (!block || typeof block !== "object") continue;
-    const typed = block as { type?: unknown; text?: unknown };
+    const typed = block as { type?: unknown; text?: unknown; id?: unknown };
     if (typed.type === "text" && typeof typed.text === "string") {
       const trimmed = typed.text.trim();
       if (trimmed) parts.push(trimmed);
@@ -396,9 +409,10 @@ export function extractTextContent(content: unknown): { text: string; hasImage: 
       hasImage = true;
     } else if (typed.type === "toolCall") {
       hasToolCall = true;
+      toolCallIds.push(typeof typed.id === "string" && typed.id ? typed.id : `__anon_tc_${i}`);
     }
   }
-  return { text: parts.join("\n\n").trim(), hasImage, hasToolCall };
+  return { text: parts.join("\n\n").trim(), hasImage, hasToolCall, toolCallIds };
 }
 
 interface PendingHumanTurn {
@@ -410,6 +424,10 @@ interface PendingHumanTurn {
   answerTimestamp?: string;
   /** True once an assistant message in this turn produced text without tool calls. */
   hasFinalTextAnswer: boolean;
+  /** Tool-call IDs emitted by assistant messages in this turn awaiting a matching `toolResult`. */
+  openToolCallIds: Set<string>;
+  /** Latest entry ID in this turn that has zero open tool calls (safe for `ctx.navigateTree()`). */
+  safeJumpEntryId?: string;
 }
 
 interface QaWalkState {
@@ -444,7 +462,12 @@ function createInitialWalkState(): QaWalkState {
 function cloneWalkState(state: QaWalkState): QaWalkState {
   return {
     owner: state.owner,
-    pending: state.pending ? { ...state.pending } : null,
+    pending: state.pending
+      ? {
+          ...state.pending,
+          openToolCallIds: new Set(state.pending.openToolCallIds),
+        }
+      : null,
     latestHumanHasAnswer: state.latestHumanHasAnswer,
     backgroundTurnsAfterLatest: state.backgroundTurnsAfterLatest,
     backgroundTurnCountedForTrigger: state.backgroundTurnCountedForTrigger,
@@ -468,10 +491,15 @@ function finalizePendingTurn(state: QaWalkState, hooks: QaWalkHooks): void {
     hooks.activeEntryIds !== undefined
       ? hooks.activeEntryIds.has(pending.answerEntryId)
       : hooks.defaultOnActiveBranch;
+  const hasUnfinishedToolCall = pending.openToolCallIds.size > 0 || !pending.safeJumpEntryId;
   const pair: QaPair = {
     id: pending.answerEntryId,
     promptEntryId: pending.promptEntryId,
     answerEntryId: pending.answerEntryId,
+    ...(pending.safeJumpEntryId && !hasUnfinishedToolCall
+      ? { jumpTargetEntryId: pending.safeJumpEntryId }
+      : {}),
+    ...(hasUnfinishedToolCall ? { hasUnfinishedToolCall: true } : {}),
     question: pending.question,
     questionPreview,
     answer: pending.answer,
@@ -587,18 +615,45 @@ function stepQaEntry(
       question: effectiveText,
       promptTimestamp: entryTimestamp,
       hasFinalTextAnswer: false,
+      openToolCallIds: new Set<string>(),
     };
     return;
   }
 
-  if (msg.role === "assistant") {
-    const { text, hasToolCall } = extractTextContent(msg.content);
+  if (msg.role === "toolResult") {
     if (state.owner === "human" && state.pending) {
+      const tcId = (msg as { toolCallId?: unknown }).toolCallId;
+      if (typeof tcId === "string" && state.pending.openToolCallIds.has(tcId)) {
+        state.pending.openToolCallIds.delete(tcId);
+      } else if (state.pending.openToolCallIds.size > 0) {
+        const first = state.pending.openToolCallIds.values().next().value;
+        if (first !== undefined) state.pending.openToolCallIds.delete(first);
+      }
+      if (state.pending.openToolCallIds.size === 0 && state.pending.answerEntryId) {
+        state.pending.safeJumpEntryId = entryId;
+      }
+    }
+    return;
+  }
+
+  if (msg.role === "assistant") {
+    const { text, hasToolCall, toolCallIds } = extractTextContent(msg.content);
+    if (state.owner === "human" && state.pending) {
+      if (hasToolCall) {
+        for (const tcId of toolCallIds) {
+          state.pending.openToolCallIds.add(tcId);
+        }
+        // An assistant message carrying tool calls cannot be a safe jump leaf until its toolResults arrive.
+        state.pending.safeJumpEntryId = undefined;
+      }
       if (text) {
         state.pending.answer = text;
         state.pending.answerEntryId = entryId;
         state.pending.answerTimestamp = entryTimestamp;
         state.pending.hasFinalTextAnswer = !hasToolCall;
+        if (!hasToolCall && state.pending.openToolCallIds.size === 0) {
+          state.pending.safeJumpEntryId = entryId;
+        }
         state.latestHumanHasAnswer = true;
       }
     } else if (state.owner === "background") {
@@ -718,6 +773,15 @@ export function extractQaTreeHistory(
   }
 
   const active = extractQaHistory(activeEntries, { labelsById, onActiveBranch: true });
+
+  if (options.activeOnly) {
+    return {
+      active,
+      allPairs: [...active.pairs],
+      hasOtherBranches: false,
+      otherBranchPairCount: 0,
+    };
+  }
 
   // Iterative DFS across all branches (clones walk state only at fork points).
   const recorded = new Map<string, { pair: QaPair; order: number }>();
@@ -1083,9 +1147,11 @@ export class QaListOverlay implements Component {
       return;
     }
     if (matchesOverlayKey(data, "g")) {
-      const focused = items[this.selection.index];
-      if (focused) {
-        this.done({ action: "jump", pair: focused });
+      if (this.canNavigateTree) {
+        const focused = items[this.selection.index];
+        if (focused) {
+          this.done({ action: "jump", pair: focused });
+        }
       }
       return;
     }
@@ -1256,19 +1322,40 @@ function isCommandContextWithNavigateTree(
 export interface JumpToQaPairResult {
   jumped: boolean;
   cancelled?: boolean;
-  reason?: "non-command" | "busy" | "cancelled" | "error";
+  reason?: "non-command" | "busy" | "unfinished-tool-call" | "cancelled" | "error";
   targetId?: string;
+}
+
+function entryHasAssistantToolCalls(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const typed = entry as { type?: unknown; message?: { role?: unknown; content?: unknown } };
+  if (typed.type !== "message" || typed.message?.role !== "assistant") return false;
+  return extractTextContent(typed.message.content).hasToolCall;
 }
 
 /**
  * Jump to a selected Q&A pair in Pi's native session tree via `ctx.navigateTree()`.
- * Fails gracefully with a user notification if invoked outside a command context or while busy.
+ * Uses the turn's safe leaf entry (`jumpTargetEntryId`) so navigation never lands on
+ * an assistant message with unresolved tool calls. Fails gracefully if invoked outside
+ * a command context, while busy, or on an aborted/unfinished tool-call turn.
  */
 export async function jumpToQaPair(
   ctx: ExtensionContext | ExtensionCommandContext,
   pair: QaPair,
 ): Promise<JumpToQaPairResult> {
-  const targetId = pair.answerEntryId || pair.promptEntryId;
+  if (pair.hasUnfinishedToolCall && !pair.jumpTargetEntryId) {
+    const targetId = pair.answerEntryId || pair.promptEntryId;
+    log.debug("qa_jump_blocked_unfinished_tool_call", { targetId, pairId: pair.id });
+    try {
+      ctx.ui?.notify?.(
+        "Cannot jump: this turn ended with an unfinished tool call.",
+        "warning",
+      );
+    } catch {}
+    return { jumped: false, reason: "unfinished-tool-call", targetId };
+  }
+
+  const targetId = pair.jumpTargetEntryId || pair.answerEntryId || pair.promptEntryId;
   if (!isCommandContextWithNavigateTree(ctx)) {
     log.debug("qa_jump_unavailable_non_command", { targetId });
     try {
@@ -1287,6 +1374,21 @@ export async function jumpToQaPair(
     } catch {}
     return { jumped: false, reason: "busy", targetId };
   }
+
+  // Defense in depth: verify the target entry itself does not leave an orphaned tool call at the leaf.
+  try {
+    const targetEntry = ctx.sessionManager?.getEntry?.(targetId);
+    if (entryHasAssistantToolCalls(targetEntry)) {
+      log.debug("qa_jump_blocked_entry_has_tool_call", { targetId, pairId: pair.id });
+      try {
+        ctx.ui?.notify?.(
+          "Cannot jump: this turn ended with an unfinished tool call.",
+          "warning",
+        );
+      } catch {}
+      return { jumped: false, reason: "unfinished-tool-call", targetId };
+    }
+  } catch {}
 
   try {
     const result = await ctx.navigateTree(targetId, { summarize: false });
@@ -1431,7 +1533,7 @@ export async function openQaOverlay(
                 log.debug("qa_detail_quote_answer", { pairId: pair.id });
                 return "close";
               }
-              if (key === "g") {
+              if (key === "g" && canNavigateTree) {
                 detailJump = true;
                 log.debug("qa_detail_jump", { pairId: pair.id });
                 return "close";
@@ -1548,15 +1650,29 @@ function safeGetBranch(sm: QaSessionManagerLike | undefined): readonly QaSession
  * Extract Q&A history from a Pi session context, preferring Pi's native typed
  * `sessionManager.getTree()` + `getLeafId()` + `SessionTreeNode.label` / `getLabel()`,
  * with graceful fallback to `getBranch()` for minimal session-manager mocks.
+ * Pass `{ activeOnly: true }` (e.g. for buried-answer hint updates) to inspect only
+ * the active branch in O(branch depth) without walking inactive sibling branches.
  */
 export function extractQaFromSession(
   ctx: { sessionManager?: QaSessionManagerLike } | undefined,
+  options: { activeOnly?: boolean } = {},
 ): QaTreeHistory {
   const sm = ctx?.sessionManager;
   if (!sm) {
     return {
       active: { pairs: [], buriedLatest: null, backgroundTurnsAfterLatest: 0 },
       allPairs: [],
+      hasOtherBranches: false,
+      otherBranchPairCount: 0,
+    };
+  }
+
+  if (options.activeOnly && typeof sm.getBranch === "function") {
+    const branch = safeGetBranch(sm);
+    const active = extractQaHistory(branch, { onActiveBranch: true });
+    return {
+      active,
+      allPairs: [...active.pairs],
       hasOtherBranches: false,
       otherBranchPairCount: 0,
     };
@@ -1574,7 +1690,7 @@ export function extractQaFromSession(
     }
     const getLabel =
       typeof sm.getLabel === "function" ? (id: string) => safeGetLabel(sm, id) : undefined;
-    return extractQaTreeHistory(tree, leafId, { getLabel });
+    return extractQaTreeHistory(tree, leafId, { getLabel, activeOnly: options.activeOnly });
   }
 
   const branch = safeGetBranch(sm);
@@ -1707,7 +1823,7 @@ export function registerQaOverlay(
     if (!ctx.hasUI || isBrowserDispatch(ctx)) return;
     const state = getState(ctx);
     if (!state) return;
-    const history = extractQaFromSession(ctx).active;
+    const history = extractQaFromSession(ctx, { activeOnly: true }).active;
     const buried = history.buriedLatest;
     if (!buried || buried.answerEntryId === state.dismissedAnswerId) {
       clearHint(ctx);

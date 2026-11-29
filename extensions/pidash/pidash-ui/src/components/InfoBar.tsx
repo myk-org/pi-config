@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ExternalLink, GitBranch, GitFork, Brain, Bot, Check, ChevronDown, Folder, ListTodo, Radio, Database, Plug, Settings2, Archive } from "lucide-react";
+import { ExternalLink, GitBranch, GitFork, Brain, Bot, Check, ChevronDown, Folder, ListTodo, Radio, Database, Plug, Settings2, Archive, MessageSquareText } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@ui/popover";
 import { cn } from "@/lib/utils";
 import type { SessionInfo, TokenUsage } from "@/types";
@@ -533,6 +533,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           ["coms", Radio, "Coms peers"],
           ["memory", Database, "Memory status"],
           ["mcp", Plug, "MCP servers"],
+          ["qa", MessageSquareText, "Human Q&A reader"],
           ["settings", Settings2, "Settings"],
         ] as Array<[PanelTab, typeof ListTodo, string]>).map(([tab, Icon, title]) => (
           <button
