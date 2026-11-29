@@ -1,5 +1,59 @@
 # Changelog
 
+## [7.0.0] - 2026-11-29
+
+### ⚠️ Breaking Changes
+
+- **Minimum Pi version 1.7.0 & retired `extensions/image-gen/`** — Bumped `MIN_PI_VERSION` to
+  `1.7.0` with fail-closed version checks across all standalone entrypoints and removed pre-1.7.0
+  compatibility shims (#1511); retired the standalone `generate_image` tool (`extensions/image-gen/`)
+  and `image_model` / `PI_IMAGE_MODEL` setting in favor of Pi's native `codemode`
+  `models.generateImages()` API (#1461).
+- **Removed legacy standalone run-in-container stack** — Deleted root `Dockerfile`, `entrypoint.sh`,
+  `init-entrypoint.sh`, `scripts/remap-node-identity.sh`, and `scripts/docker-safe` while keeping
+  the rootless Podman COMS peer sandbox (`Containerfile.peer`) intact (#1530).
+
+### ✨ Features
+
+- **Rootless Podman COMS peer sandboxes** — Added opt-in rootless Podman container sandboxes for
+  supervised COMS peers (`coms_peer_sandbox`, `coms_peer_spawn(sandbox: "podman")`) (#1516),
+  spoof-proof container-local destructive bash relaxation (#1533), read-only mirroring of host
+  skills/agents/prompts/packages (#1538), live `pidiff` workspace support & deep-linking via
+  per-container `0700` Unix sockets (#1543), and `🐳` vs `💻` runtime icons across TUI COMS widget,
+  `/coms`, `GET /api/peers`, and PiDash (#1549).
+- **PiDash loopback `/api/*` surface & UX overhaul** — Added 15 loopback-only read-only
+  `GET /api/*` JSON endpoints (#1521), nested same-project supervised COMS peers under their parent
+  LLM with persisted collapse toggles (#1531), `?session=` & `?peer=&project=` URL deep-linking
+  (#1539), 1-line collapsible `async-agent-result` & `coms-*` custom cards with top-level
+  `custom_message` JSONL replay (#1548), tab title sync + pin/archive/Needs Attention sidebar
+  (#1457), universal Copy buttons & full tool outputs (#1485), and `rootcoz` WCAG AAA dark-theme
+  contrast (#1532).
+- **Auto-AFK prompt timeout & `/afk` template** — Added `auto_afk_minutes` setting with safe
+  discard/deny prompt timeout across `ask_user` & bridged UI prompts, shared AFK state, PiDash AFK
+  badge parity (#1541), and built-in `/afk` prompt template (#1518).
+- **COMS lifecycle & auto-start** — Added `coms_auto_start` (default `true`) for interactive TUI
+  sessions (#1522) and adopted Pi `1.7.0` idle RPC `ctx.shutdown()` for graceful supervised peer
+  teardown (#1524).
+- **TUI productivity & Pi `1.7.0` adoptions** — Added `/qa` overlay & `Alt+Q` 1-key quoting
+  (#1483), compact 1-line TUI message renderers for async & COMS results (#1482), opt-in LSP
+  diagnostics + startup summary (#1462, #1515), `auto_compact_threshold_pct` (#1497), scope-aware
+  `settings_get` / `settings_set` tools & redesigned `/pi-config-settings` sidebar (#1484),
+  `quiet_on_noop` cron mode (#1469), diagnostic `/report` command & skill (#1463), per-turn
+  `/undo`/`/redo` file snapshots (#1459), and domain-scoped `tool_permissions` (#1456).
+
+### 🐛 Bug Fixes & Maintenance
+
+- **PiDiff & PiDash fixes** — Fixed `getLog()` leading-newline hashes breaking `Commits` compare,
+  unclipped `Compare` + `⇄` Swap buttons & smart Base/Head defaults (#1545), connected supervised
+  COMS RPC peers to PiDash (#1472) & PiDiff deep-links (#1520), trimmed trailing blank lines on
+  message cards (#1535), and restored TUI parity across Tasks/Coms/Memory/MCP panels (#1514).
+- **Reliability & safety fixes** — Fixed `renderAfkBadge` detached `theme.fg` crash on `/afk`
+  (#1554), removed `<N> nodes` count from the TUI Trail footer (#1553), cleaned up unregistered
+  `.worktrees/` ghost folders (#1523), counted peers running async subagents as busy (#1525,
+  #1468), recovered `jiti-cli` launcher after `pi update` (#1519), supported Pi `1.7.0`
+  `--agent-dir` (#1506), allowed single-quoted Markdown `~/.pi/agent/` paths in `bash-policy.ts`
+  (#1517), removed 3-in-a-row bash repeat block (#1474), and fixed Linux `install.py` (#1465).
+
 ## [6.2.0] - 2026-11-26
 
 - Added opt-in reversible secret obfuscation (`secret_obfuscation`, `.pi/secrets.jsonc`) and
