@@ -18,7 +18,7 @@ import {
   buildPeerContainerName,
   isValidPeerContainerName,
   validatePodmanMemory,
-} from "../../scripts/podman-peer-image.mjs";
+} from "./podman-peer-helpers.js";
 import {
   formatActivityEventPlain,
   type ActivityCategory,

@@ -4,6 +4,12 @@
  * Plain ESM JavaScript so both TypeScript extensions (`pi-agent-dir.ts`) and
  * standalone Node scripts (`scripts/coms-peer-supervisor.mjs`) share one
  * authoritative implementation with zero drift.
+ *
+ * `/reload` ESM cache invariant (#1568): Node caches `.mjs` modules for the entire
+ * Pi process lifetime across `/reload`. Keep this module's export surface strictly
+ * frozen (`PI_VALUE_TAKING_FLAGS`, `expandTilde`, `normalizeAgentDir`,
+ * `extractAgentDirFromArgv`); never add new exports consumed by `.ts` extensions
+ * here without migrating extension callers to a `.ts` module.
  */
 
 import { homedir } from "node:os";

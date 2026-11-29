@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import * as path from "node:path";
 import { basename, dirname, join, resolve } from "node:path";
-import { isValidPeerContainerName } from "../../scripts/podman-peer-image.mjs";
+import { isValidPeerContainerName } from "../coms/podman-peer-helpers.js";
 import { escapeRegExp, getProjectDataDir, realpathNearestExisting, sanitizeModelId } from "./utils.js";
 import {
   getGlobalSettingsPath,

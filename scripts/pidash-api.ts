@@ -51,7 +51,7 @@ import {
   pickSupervisionRecord,
   readActiveSpawnReservations,
 } from "../extensions/coms/coms-registry-core.ts";
-import { readBuildStatus } from "./podman-peer-image.mjs";
+import { readBuildStatus } from "../extensions/coms/podman-peer-helpers.ts";
 import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type WorktreeEntry } from "../extensions/orchestrator/git-helpers.ts";
 import { TaskStore, resolveStorePath } from "../extensions/pitasks/task-store.ts";
 import { readDurableCronStoreOutcome } from "../extensions/orchestrator/cron-store.ts";

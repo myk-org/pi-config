@@ -4,6 +4,13 @@
  * Plain ESM JavaScript so both TypeScript extensions (`secret-obfuscation.ts`)
  * and standalone Node scripts (`scripts/diagnostic-report-collect.mjs`) consume
  * one authoritative set of credential rules with zero drift.
+ *
+ * `/reload` ESM cache invariant (#1568): Node caches `.mjs` modules for the entire
+ * Pi process lifetime across `/reload`. Keep this module's export surface strictly
+ * frozen (`MIN_SECRET_LENGTH`, `SECRET_ENV_NAME_RE`, `IGNORED_ENV_NAMES`,
+ * `isIgnoredEnvName`, `URL_CREDENTIAL_EXTRACT_RE`, `BUILTIN_CREDENTIAL_RULES`);
+ * never add new exports consumed by `.ts` extensions here without migrating
+ * extension callers to a `.ts` module.
  */
 
 /** Minimum character length required for literal secret matching. */

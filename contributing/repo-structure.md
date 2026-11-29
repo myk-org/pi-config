@@ -118,6 +118,7 @@ pi-config/
 │   │   ├── coms-p2p.ts              # Instantiable P2P peer runtime (`createComsPeerRuntime`, sockets, queue drain, tools incl. `coms_local_queue`, inbound queue overlay)
 │   │   ├── coms-shared.ts           # Shared utilities: flag parser, state persistence, active-tool sync, response formatting, inbound bundling
 │   │   ├── coms-peers.ts            # Peer inventory filtering, stopped supervised peer listing, activity log aggregation, table/detail formatting, spawn/kill planning
+│   │   ├── podman-peer-helpers.ts   # Reload-safe TypeScript Podman peer constants, validators, container naming, build status, and async image-resolution helpers (#1568; parity-tested against scripts/podman-peer-image.mjs)
 │   │   ├── coms-peers-ui.ts         # `/coms` interactive overlay (`r` revive, `1`/`2` Roster & Activity Log, `f` scope, `q` queue, multi-select composer/kill, drilldown)
 │   │   ├── coms-describe.ts         # Socket-based peer workload describe RPC client and validator
 │   │   ├── coms-shutdown-client.mjs # Zero-dependency Node ESM client for authenticated graceful supervised RPC peer `shutdown` envelopes (used by `scripts/coms-peer-supervisor.mjs`; typed via `coms-shutdown-client.d.mts`)
