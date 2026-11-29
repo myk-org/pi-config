@@ -36,6 +36,7 @@ import {
 import { rebuildAndOrganize } from "./situation-report.js";
 import { runPromotionPass } from "./memory-promotion.js";
 import { mergeProvenancePending } from "./memory-provenance.js";
+import { formatLintSummary, loadLastLintSummary, runMemoryLint } from "./memory-lint.js";
 import { getProjectMemoryDir, getProjectDataDir, shouldSkipOneshotShutdownDream } from "./utils.js";
 import { fileLog } from "../shared/file-logger.js";
 
@@ -181,6 +182,17 @@ export function registerDreaming(
     currentDreamId = "";  // Reset until we get the ID from spawnAsyncAgent
     const { agents } = discoverAgents(cwd, "user");
     const topicsDir = path.join(getProjectMemoryDir(cwd), "topics");
+    // Deterministic zero-LLM lint before LLM dreaming (#1579): archive expired/stale
+    // entries and deduplicate normalized duplicates prior to snapshotting topics.
+    try {
+      const lint = runMemoryLint(cwd);
+      if (lint.archived.length > 0 || lint.deduped.length > 0) {
+        fileLog("dreaming", "info", "dreaming", `pre-dream lint: ${formatLintSummary(lint.summary)}`);
+      }
+    } catch (err) {
+      log.warn("dream_pre_lint_failed", { reason: String((err as Error)?.message ?? err).slice(0, 200) });
+      fileLog("dreaming", "warn", "dreaming", "pre-dream lint failed", err);
+    }
     // Snapshot before the dream touches anything: whatever it removes that is learned
     // knowledge rather than re-derivable history is put back below (issue #1010).
     const topicsBeforeDream = snapshotTopicLines(topicsDir);
@@ -365,14 +377,19 @@ export function registerDreaming(
       if (params.action === "status") {
         const autoEnabled = isAutoDreamEnabled(cwd);
         const intervalHours = getEffectiveIntervalHours(cwd);
+        const lastLint = loadLastLintSummary(cwd);
+        const lintLine = lastLint
+          ? `Last memory lint: ${formatLintSummary(lastLint)} (${lastLint.lastRunAt})`
+          : "Last memory lint: not yet run";
         const text = [
           `Auto-dreaming: ${autoEnabled ? "enabled" : "disabled"} (interval: ${intervalHours}h + session end)`,
           `Dream in flight: ${dreamInFlight ? `yes (${currentDreamId || "starting"})` : "no"}`,
+          lintLine,
         ].join("\n");
-        log.debug("memory_dream_tool_status", { enabled: autoEnabled, inFlight: dreamInFlight, intervalHours });
+        log.debug("memory_dream_tool_status", { enabled: autoEnabled, inFlight: dreamInFlight, intervalHours, hasLint: Boolean(lastLint) });
         return {
           content: [{ type: "text" as const, text }],
-          details: { action: "status", enabled: autoEnabled, inFlight: dreamInFlight, currentDreamId: currentDreamId || null, intervalHours },
+          details: { action: "status", enabled: autoEnabled, inFlight: dreamInFlight, currentDreamId: currentDreamId || null, intervalHours, lastLint },
         };
       }
       if (params.action === "run") {

@@ -48,6 +48,7 @@ const EXPECTED_MEMORY_TOOL_PARAMS: Record<string, string[]> = {
     "sourceSession",
     "derivedFrom",
     "informs",
+    "supportQuote",
   ],
   memory_remove: ["text", "category"],
   memory_reflect: ["query"],

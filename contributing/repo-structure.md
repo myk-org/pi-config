@@ -98,7 +98,9 @@ pi-config/
 │   │   ├── worktree.ts              # /worktree zero-arg TUI overlay + worktree_status tool
 │   │   ├── worktree-helpers.ts      # Pure worktree helpers (COMS peer matching, remove guards, table/status/prune formatting, clipboard)
 │   │   ├── memory-scoring.ts          # Stability-based memory scoring engine
-│   │   ├── memory-store.ts            # Deep memory store — owns all topic writes, cache invalidation, score/tombstone updates, and embedding upkeep/pruning
+│   │   ├── memory-store.ts            # Deep memory store — owns all topic writes, cache invalidation, score/tombstone updates, secret rejection, quote provenance persistence, lint repair, and embedding upkeep/pruning
+│   │   ├── memory-lint.ts             # Deterministic zero-LLM memory lint & repair (expiry/stale archival, same-category normalized dedup) run before dreaming (#1579)
+│   │   ├── memory-provenance.ts       # Pending provenance merge, user-message quote verification (`verifySupportQuote`), session user-message tracker, and secret-pattern detection (#1399, #1579)
 │   │   ├── memory-contradiction.ts    # Internal NLP contradiction detection helper (clause-scoped polarity + vector narrowing)
 │   │   ├── memory-tools.ts            # AI-accessible memory tools (search, reinforce, add, remove, edit, reflect, consolidate)
 │   │   ├── memory-embeddings.ts       # Vector embedding support for semantic memory search (fastembed)

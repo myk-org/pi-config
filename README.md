@@ -50,7 +50,7 @@ Single extension that provides:
 | **Pidash dashboard** | Live web dashboard — multi-session monitoring with browser tab title sync, sidebar Needs Attention / Pin / Archived grouping, browser messaging, `1`–`9` keyboard `ask_user` + multi-line answers, one-click bash output copy, model switching, live session name updates, reasoning token display, side panels (Tasks, Worktrees with guarded remove/prune/detail, Coms, Memory, MCP, Settings), and a loopback-only read-only `/api/*` JSON surface for external tools |
 | **Pidiff viewer** | Per-project diff viewer with review comments — branch diffs, file tree, inline comments, git-based ignore rules |
 | **Status Page (`/statuspage`)** | Built-in loopback PR & work Status Page daemon with SSE live updates, multi-repo Hub mode, clickable TUI status link, PiDash deep-link + `/api/daemons` parity, zero-config universal GitHub readiness core, and composable optional gates (`statuspage_ai_reviewer`, `statuspage_e2e_gate`, `statuspage_stage_branch`, `statuspage_required_checks`) |
-| **Dreaming** | Background memory consolidation — extracts memories from sessions, deduplicates, maintains topic-based memory (configured via `dream_auto_enable` and `dream_interval_hours` in `/pi-config-settings`; LLM invokes `memory_dream`) |
+| **Dreaming** | Background memory consolidation — runs a deterministic zero-LLM lint/repair pass (`memory-lint.ts`: expiry, 60-day stale single-evidence archival, normalized same-category dedup) before extracting memories from sessions and maintaining topic files (configured via `dream_auto_enable` and `dream_interval_hours` in `/pi-config-settings`; LLM invokes `memory_dream`) |
 | **Skill self-improvement** | Non-blocking skill maintenance across project, user-global, and symlinked shared skills loaded by Pi: `/adopt-skill` opens a TUI overlay with `Space` multi-select + `a`/`Enter` to mark one or more non-package skills with `skill-maintenance: auto` (brand-new `.pi/skills/<name>/SKILL.md` writes auto-adopt), a failed adopted skill steers the turn to fix it, and skill edits log to `.pi/data/skill-review.jsonl` with a one-line turn summary (see `docs/skill-self-improvement.md`) |
 | **Post-merge PR retrospective** | Opt-in (`pr_retro_on_merge`, default `false`, 0 tokens when off) post-merge retrospective: `$0` collector (`scripts/pr-retro-collect.mjs`) builds a ~3–5 KB PR/CI/session digest with trivial-PR pre-filtering and `.pi/data/pr-retro-state.json` deduplication, triggering a read-only background report to `.pi/data/retros/pr-<N>.md` (never auto-edits tracked files or files issues). Manual `/retro [pr-number]` works anytime |
 | **Memory enforcement** | Code-enforced memory entries — triggers on bash/tool/file events, actions: block, run_after, warn. LLM cannot ignore enforced rules. Dreaming-safe via _(enforced)_ marker |
@@ -584,8 +584,12 @@ cannot ignore it. When you store one, the write response may carry a warning:
 - A trigger without an action — never fires at all; add `block`, `warn`, or
   `run_after <command>` for enforcement to load it.
 
-**Conflict gate** — when a new memory contradicts an existing one, the write is
-refused with an ask-first message instead of stored silently. Complementary
+**Conflict gate, secret rejection & quote provenance** — memory writes reject
+raw credentials, API keys, tokens, URL passwords, and payment card numbers
+without echoing the secret value, verify optional `supportQuote` provenance
+against recent real user messages (warning when saving after untrusted tool
+outputs without user-message support), and refuse entries that contradict an
+existing rule with an ask-first message instead of storing silently. Complementary
 rules coexist: different targets (`deploy production` vs `deploy staging`),
 restatements, coordinated or multi-sentence rules, and quoted examples are not
 conflicts. A genuine same-action polarity flip (`never X` vs `always X`, in any

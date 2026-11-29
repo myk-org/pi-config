@@ -622,6 +622,41 @@ describe("MemoryPanel (#1481)", () => {
     });
     assert.equal(noticesB.length, 0, "stale memory-dream-result does not notify the new session");
   });
+
+  it("renders Lint & Provenance collapsed by default, expands full metrics, and includes Copy button (#1579)", async () => {
+    const view = await mountPanel(MemoryPanel);
+    await view.emit({
+      type: "memory-status",
+      usagePct: 24,
+      topics: [{ name: "lessons", entryCount: 3, hotness: 5, newestEntry: "" }],
+      report: "# Project Memory [24%]",
+      lint: {
+        totalInput: 5,
+        kept: 3,
+        expired: 1,
+        stale: 0,
+        deduped: 1,
+        lastRunAt: "2026-11-29T12:00:00.000Z",
+      },
+      provenance: { verifiedQuotes: 2, unverifiedQuotes: 1, withSourceSession: 3 },
+    });
+
+    const toggle = elements(view.container, "button").find((b) => b.textContent.includes("Lint & Provenance"));
+    assert.ok(toggle, "Lint & Provenance section toggle rendered");
+    assert.equal(toggle.getAttribute("aria-expanded"), "false", "collapsed by default");
+    assert.ok(
+      elements(view.container, "button").find((b) => b.getAttribute("title") === "Copy lint and provenance summary"),
+      "visible Copy button on Lint & Provenance section",
+    );
+
+    await clickEl(toggle);
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.match(view.container.textContent ?? "", /Checked: 5/);
+    assert.match(view.container.textContent ?? "", /Expired: 1/);
+    assert.match(view.container.textContent ?? "", /Deduped: 1/);
+    assert.match(view.container.textContent ?? "", /Verified: 2/);
+    assert.match(view.container.textContent ?? "", /Unverified: 1/);
+  });
 });
 
 describe("ComsPanel (#1481)", () => {

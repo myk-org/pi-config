@@ -50,6 +50,8 @@ import { registerSettingsTui } from "./settings-tui.js";
 import { registerSettingsTools } from "./settings-tools.js";
 import { buildSituationReport } from "./situation-report.js";
 import { listTopics } from "./memory-tree.js";
+import { loadLastLintSummary } from "./memory-lint.js";
+import { summarizeMemoryProvenance } from "./memory-provenance.js";
 import { registerMarkdownTransformer } from "./markdown-transformer.js";
 import { registerTrail } from "./trail.js";
 import { registerReviewLearning } from "./review-learning.js";
@@ -142,10 +144,14 @@ export default function (pi: ExtensionAPI) {
         newestEntry: t.newestEntry,
       }));
       const usageMatch = report.match(/# Project Memory \[([0-9]+)%[^\]]*\]/);
+      const lint = loadLastLintSummary(cwd);
+      const provenance = summarizeMemoryProvenance(cwd);
       pi.events.emit("pidash:memory-status", {
         topics,
         usagePct: usageMatch ? Number(usageMatch[1]) : null,
         report,
+        lint,
+        provenance,
       });
       log.info("pidash_memory_status_sent", { topics: topics.length });
     } catch (e: any) {

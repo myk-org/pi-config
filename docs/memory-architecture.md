@@ -19,7 +19,8 @@ The memory system is local, file-backed, and layered. Topic files are the source
 | Embedding store | Local 384-dim `Float32Array` BLOB vectors for semantic matching | `.pi/data/state.db` (`embedding_meta` + `embeddings` tables) | Lets Pi retrieve related memories even when the wording changes, ~4× smaller than JSON float arrays. Legacy `.pi/memory/embeddings.jsonl` and `embeddings.json` are auto-migrated once on first access. |
 | Situation report | Token-budgeted summary for prompt injection | Built at runtime | Determines what memory the agent actually sees during a turn. |
 | Promotion queue | Candidates for skills, enforcement, or project rules | `.pi/memory/promotions.md` | Captures repeated patterns that may deserve stronger structure. |
-| Provenance pending / sidecar | Source-session metadata waiting to be merged | `.pi/data/state.db` (`kv_state` key `memory-provenance`) + optional dream sidecar `.pi/memory/provenance-pending.jsonl` | Preserves where a memory came from without letting background jobs edit the score store directly. |
+| Provenance pending / sidecar | Source-session and verified user-quote metadata | `.pi/data/state.db` (`kv_state` key `memory-provenance`) + optional dream sidecar `.pi/memory/provenance-pending.jsonl` | Preserves where a memory came from without letting background jobs edit the score store directly. |
+| Zero-LLM lint & archive | Last deterministic lint counts and archived expired/stale entries | `.pi/data/state.db` (`kv_state` key `memory-lint`) + `.pi/memory/archived.jsonl` | Cleans expired, stale single-evidence, and normalized duplicate entries before LLM dreaming without losing archived history. |
 
 ### End-to-end flow
 
@@ -58,7 +59,9 @@ Every layer is a standalone module under `extensions/orchestrator/`:
 | Memory tree | `memory-tree.ts` | Read-only topic-file index, canonical topic names, and hotness scores. |
 | Embeddings | `memory-embeddings.ts` | Local vector model, embedding store, hybrid search. |
 | Memory tools | `memory-tools.ts` | The `memory_*` tools exposed to the agent. |
-| Deep memory store | `memory-store.ts` | Single mutation module owning all topic writes, cache invalidation, score/tombstone updates, embedding upkeep/pruning, and write/edit guardrails (issues #915, #1354). |
+| Deep memory store | `memory-store.ts` | Single mutation module owning all topic writes, cache invalidation, score/tombstone updates, embedding upkeep/pruning, secret rejection, quote provenance persistence, and lint repair application (issues #915, #1354, #1579). |
+| Deterministic memory lint | `memory-lint.ts` | Zero-LLM `repairMemoryEntries` pass (expiry archival, 60-day stale single-evidence archival, same-category normalized deduplication with evidence/provenance merge) executed before LLM dreaming (#1579). |
+| Provenance & secret guard | `memory-provenance.ts` | Pending provenance sidecar merge, user-message `verifySupportQuote` matching, session user-only message tracking, and raw credential/card secret rejection via `extensions/shared/secret-patterns.mjs` (#1399, #1579). |
 | Contradiction engine | `memory-contradiction.ts` | Internal read-only NLP contradiction heuristics (clause-scoped polarity clash + vector narrowing). |
 | Session search | `session-search.ts` | Keyword index over past conversation summaries. |
 | Enforcement rules | `enforcement-rules.ts` | Code-enforced memories (triggers, actions, verifiers). |
@@ -264,19 +267,30 @@ remains available for immediate capture.
 
 ### The write path guards against bad memories
 
-Every producer — `memory_add`, `memory_edit`, `memory_remove`, promotions, dreaming restores, and rebuilds — funnels through `memory-store.ts` (with contradiction heuristics isolated in `memory-contradiction.ts`), which enforces,
+Every producer — `memory_add`, `memory_edit`, `memory_remove`, promotions, dreaming restores, lint repairs, and rebuilds — funnels through `memory-store.ts` (with contradiction heuristics isolated in `memory-contradiction.ts`), which enforces,
 in order:
 
-1. **Grant-phrase guardrail** — text that reads like a one-off permission ("you can merge this PR",
+1. **Secret-pattern guard** (#1579) — rejects any add or edit whose `text`, `derivedFrom`, or
+   `supportQuote` contains raw credentials, API keys, tokens, private keys, URL passwords (reusing
+   `extensions/shared/secret-patterns.mjs`), or Luhn-valid payment card numbers across all scopes,
+   returning a structured `secret_rejected` error without echoing or logging the secret value.
+2. **Grant-phrase guardrail** — text that reads like a one-off permission ("you can merge this PR",
    "go ahead", "just this once") is rejected: one-off grants are session instructions, not memories.
-2. **Task-scope guardrail** (#961) — text that reads like a task-scoped instruction is rejected:
+3. **Task-scope guardrail** (#961) — text that reads like a task-scoped instruction is rejected:
    deliverable asks tied to a completion event ("when done, I want an html report"), version-pinned
    migration steps ("when bumping to 1.4.0, drop the vendor dir"), bounded deliverable references
    ("for this report"), and config-change notes ("every 30min (changed from 1h)"). These belong to
    the current task or the session, not memory. Standing rules ("When done, commit and push
    everything") do not match — the detector is high-precision by design and fuzzy cases are left
    to dreaming review.
-3. **Contradiction gate** — an add that flips permission polarity against an existing entry (one text
+4. **User-message quote provenance** (#1579) — session hooks record recent real user messages
+   (never tool results, assistant messages, or synthetic extension prompts) and track whether an
+   untrusted tool result arrived since the last user message. `verifySupportQuote(quote, userMessages)`
+   checks quotes up to 400 chars ignoring case, accents, whitespace, line breaks, and straight/curly
+   quotes, attaching `supportQuote` and `supportVerified: true` on a match and logging
+   `memory_unverified_quote` (with a write-time warning) when a save occurs after untrusted tool
+   outputs without user-message support or with a non-matching quote.
+5. **Contradiction gate** — an add that flips permission polarity against an existing entry (one text
    forbids what the other permits, on the same action) is refused and the model is told to ask the user.
    The check is **clause-scoped** (#936): a polarity marker only governs its own clause, so
    "never publish with a dead token" does not contradict "always publish to npm" — the polarized
@@ -289,8 +303,23 @@ in order:
    `tool_name` triggers naming a shell command (`curl`, `git`, …) or blocking all of `bash` produce an
    advisory warning at write time (#936): such triggers never fire or are over-broad — the entry is
    still stored, with `bash_contains` suggested instead.
-3. **Dedup** — near-duplicates (vector similarity) and exact matches reinforce the existing entry
+6. **Dedup** — near-duplicates (vector similarity) and exact matches reinforce the existing entry
    instead of creating a second one.
+
+### Zero-LLM deterministic lint runs before dreaming
+
+`memory-lint.ts` runs `repairMemoryEntries()` automatically before background LLM dreaming
+(`dreaming.ts`) and exposes a read-only preview in `memory_consolidate`, status counts in
+`memory_dream(action="status")`, and aggregate lint/provenance telemetry on PiDash's `MemoryPanel`
+and `/api/memory` (#1579):
+
+1. **Explicit expiry archival** — entries past `expires` or `expiresAt` are archived to `.pi/memory/archived.jsonl`.
+2. **Normalized same-category deduplication** — entries whose text matches after case-folding,
+   diacritic stripping, and punctuation/whitespace collapsing merge into the strongest copy
+   (`pinned` > `enforced` > higher `evidenceCount` > newer), summing `evidenceCount`, preserving
+   enforcement fields, and uniting provenance metadata.
+3. **Stale single-evidence archival** — non-pinned, non-enforced entries with `evidenceCount < 2`
+   older than 60 days (configurable) are archived to `.pi/memory/archived.jsonl`.
 
 Entries can carry a `scope` (`session`, `task`, or `project`, the default). Session-scoped entries get an
 expiry safety net, are never injected into the situation report of a later session, and are pruned by the

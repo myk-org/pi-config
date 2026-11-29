@@ -114,6 +114,7 @@ const VERSION_CACHE_TTL_MS = 60_000;
 const VERSION_CMD_TIMEOUT_MS = 1_500;
 const DEFAULT_SIDECAR_PORT = 9100;
 const MEMORY_SCORING_STORE_KEY = "memory-scoring";
+const MEMORY_LINT_STORE_KEY = "memory-lint";
 
 export const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
   "/api/peers",
@@ -786,36 +787,108 @@ export function collectSettings(cwd: string, categoryParam: string | null, onlyO
   };
 }
 
-function readMemoryTopicsReadOnly(mainRoot: string): Array<{ name: string; entries: number; tokens: number; hotness: number }> {
-  const topicsDir = path.join(mainRoot, ".pi", "memory", "topics");
-  let dirents: fs.Dirent[];
-  try {
-    dirents = fs.readdirSync(topicsDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
+interface ReadOnlyMemoryLintSummary {
+  totalInput: number;
+  kept: number;
+  expired: number;
+  stale: number;
+  deduped: number;
+  lastRunAt: string;
+}
 
-  // Strictly read-only score lookup against canonical `memory-scoring` store key
+interface ReadOnlyMemoryProvenanceSummary {
+  verifiedQuotes: number;
+  unverifiedQuotes: number;
+  withSourceSession: number;
+}
+
+function normalizeLintSummaryReadOnly(raw: any): ReadOnlyMemoryLintSummary | null {
+  if (!raw || typeof raw !== "object") return null;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null);
+  const totalInput = num(raw.totalInput);
+  const kept = num(raw.kept);
+  const expired = num(raw.expired);
+  const stale = num(raw.stale);
+  const deduped = num(raw.deduped);
+  const lastRunAt = typeof raw.lastRunAt === "string" && raw.lastRunAt ? raw.lastRunAt : null;
+  if (
+    totalInput === null ||
+    kept === null ||
+    expired === null ||
+    stale === null ||
+    deduped === null ||
+    !lastRunAt
+  ) {
+    return null;
+  }
+  return { totalInput, kept, expired, stale, deduped, lastRunAt };
+}
+
+function readMemoryStateReadOnly(mainRoot: string): {
+  topics: Array<{ name: string; entries: number; tokens: number; hotness: number }>;
+  lastLint: ReadOnlyMemoryLintSummary | null;
+  provenance: ReadOnlyMemoryProvenanceSummary;
+} {
+  const topicsDir = path.join(mainRoot, ".pi", "memory", "topics");
+  const provenance: ReadOnlyMemoryProvenanceSummary = {
+    verifiedQuotes: 0,
+    unverifiedQuotes: 0,
+    withSourceSession: 0,
+  };
+
+  // Strictly read-only score + lint lookup against canonical store keys
   // (never triggers legacy FNV->SHA migration or DB creation).
-  let scoreEntries: Record<string, { score?: number }> = {};
+  let scoreEntries: Record<
+    string,
+    { score?: number; supportVerified?: boolean; sourceSession?: string }
+  > = {};
+  let lastLint: ReadOnlyMemoryLintSummary | null = null;
   const dbPath = path.join(mainRoot, ".pi", "data", "state.db");
   try {
-    const rawScores = withReadOnlySqlite(dbPath, (db) => {
+    const rawState = withReadOnlySqlite(dbPath, (db) => {
       try {
-        const row = db
-          .prepare("SELECT payload FROM kv_state WHERE store_key = ?")
-          .get(MEMORY_SCORING_STORE_KEY) as { payload?: string } | undefined;
-        return row?.payload ? JSON.parse(row.payload) : null;
+        const rows = db
+          .prepare("SELECT store_key, payload FROM kv_state WHERE store_key IN (?, ?)")
+          .all(MEMORY_SCORING_STORE_KEY, MEMORY_LINT_STORE_KEY) as Array<{
+          store_key?: string;
+          payload?: string;
+        }>;
+        let scoresPayload: any = null;
+        let lintPayload: any = null;
+        for (const row of rows) {
+          if (!row?.payload) continue;
+          if (row.store_key === MEMORY_SCORING_STORE_KEY) scoresPayload = JSON.parse(row.payload);
+          else if (row.store_key === MEMORY_LINT_STORE_KEY) lintPayload = JSON.parse(row.payload);
+        }
+        return { scoresPayload, lintPayload };
       } catch (err) {
         if (isMissingSqliteTableError(err)) return null;
         throw err;
       }
     });
-    if (rawScores?.entries && typeof rawScores.entries === "object") {
-      scoreEntries = rawScores.entries as Record<string, { score?: number }>;
+    if (rawState?.scoresPayload?.entries && typeof rawState.scoresPayload.entries === "object") {
+      scoreEntries = rawState.scoresPayload.entries as Record<
+        string,
+        { score?: number; supportVerified?: boolean; sourceSession?: string }
+      >;
+      for (const entry of Object.values(scoreEntries)) {
+        if (entry?.supportVerified === true) provenance.verifiedQuotes++;
+        else if (entry?.supportVerified === false) provenance.unverifiedQuotes++;
+        if (typeof entry?.sourceSession === "string" && entry.sourceSession) {
+          provenance.withSourceSession++;
+        }
+      }
     }
+    lastLint = normalizeLintSummaryReadOnly(rawState?.lintPayload);
   } catch (err: any) {
     log.warn("memory_scores_read_failed", { dbPath, error: String(err?.message ?? err) });
+  }
+
+  let dirents: fs.Dirent[];
+  try {
+    dirents = fs.readdirSync(topicsDir, { withFileTypes: true });
+  } catch {
+    return { topics: [], lastLint, provenance };
   }
 
   const topics: Array<{ name: string; entries: number; tokens: number; hotness: number }> = [];
@@ -848,7 +921,11 @@ function readMemoryTopicsReadOnly(mainRoot: string): Array<{ name: string; entri
     }
   }
 
-  return topics.sort((a, b) => b.hotness - a.hotness || a.name.localeCompare(b.name));
+  return {
+    topics: topics.sort((a, b) => b.hotness - a.hotness || a.name.localeCompare(b.name)),
+    lastLint,
+    provenance,
+  };
 }
 
 export function collectMemory(cwd: string) {
@@ -856,7 +933,14 @@ export function collectMemory(cwd: string) {
   const memoryDir = path.join(mainRoot, ".pi", "memory");
   const memoryExists = fs.existsSync(memoryDir);
 
-  const topics = memoryExists ? readMemoryTopicsReadOnly(mainRoot) : [];
+  const memState = memoryExists
+    ? readMemoryStateReadOnly(mainRoot)
+    : {
+        topics: [],
+        lastLint: null,
+        provenance: { verifiedQuotes: 0, unverifiedQuotes: 0, withSourceSession: 0 },
+      };
+  const { topics, lastLint, provenance } = memState;
   const totalEntries = topics.reduce((sum, t) => sum + t.entries, 0);
   const totalTokens = topics.reduce((sum, t) => sum + t.tokens, 0);
   const tokenBudget = getMemoryTokenBudget(cwd);
@@ -889,6 +973,8 @@ export function collectMemory(cwd: string) {
       intervalHours: Number(getSetting(cwd, "dream_interval_hours")),
     },
     pendingPromotionsCount,
+    lastLint,
+    provenance,
     topics,
   };
 }
