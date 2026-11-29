@@ -2582,7 +2582,10 @@ def pr_report(
             qodo_reviewed_sha_kind=((qodo_data or {}).get("reviewed_sha_kind") or "") if qodo_active else "",
             threads_open=threads_open,
             merge_state_status=pr.get("mergeStateStatus"),
-            required_checks=active_cfg.get("required_checks") or (),
+            required_checks=(
+                *(active_cfg.get("watched_checks") or ()),
+                *(active_cfg.get("required_checks") or ()),
+            ),
         )
         if cr_active
         else {"rate_limited": False, "waived": False, "label": "", "check_name": ""}

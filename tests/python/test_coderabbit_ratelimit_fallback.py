@@ -89,6 +89,7 @@ def _make_dual_reviewer_report(
     check_runs_payload: Any,
     pr_checks: list[dict[str, Any]] | None = None,
     required_checks: list[str] | None = None,
+    watched_checks: list[str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     repo_dir = tmp_path / "dual-repo"
     head = _init_git_repo(repo_dir)
@@ -101,6 +102,8 @@ def _make_dual_reviewer_report(
     cfg["e2e_gate"] = "off"
     if required_checks is not None:
         cfg["required_checks"] = list(required_checks)
+    if watched_checks is not None:
+        cfg["watched_checks"] = list(watched_checks)
 
     checks_list = (
         pr_checks
@@ -567,6 +570,30 @@ def test_statuspage_refuses_waiver_when_coderabbit_in_required_checks(
     )
 
     assert report["coderabbit_rate_limit"]["waived"] is False
+    assert report["ready_for_user"] is False
+
+
+def test_statuspage_refuses_waiver_when_coderabbit_in_watched_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report, _ = _make_dual_reviewer_report(
+        tmp_path,
+        monkeypatch,
+        qodo_approved=True,
+        threads_open=0,
+        merge_state_status="CLEAN",
+        check_runs_payload={"check_runs": _RL_CHECK_RUN},
+        pr_checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "NEUTRAL", "bucket": "pending", "link": ""},
+        ],
+        required_checks=[],
+        watched_checks=["tox", "CodeRabbit"],
+    )
+
+    assert report["coderabbit_rate_limit"]["waived"] is False
+    assert report["watched_pending"] == ["CodeRabbit"]
     assert report["ready_for_user"] is False
 
 
