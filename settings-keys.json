@@ -277,6 +277,20 @@
     "default": {},
     "group": "Provider"
   },
+  "backup_model_failover_enabled": {
+    "description": "Enable opt-in automatic failover to backup_models on pre-stream provider errors (HTTP 429/5xx, rate limits, connection failures before output starts)",
+    "type": "bool",
+    "env": "PI_BACKUP_MODEL_FAILOVER_ENABLED",
+    "default": false,
+    "group": "Provider"
+  },
+  "backup_models": {
+    "description": "Ordered list of backup provider/model-id candidates tried on pre-stream provider errors when backup_model_failover_enabled is true",
+    "type": "string_list",
+    "env": "PI_BACKUP_MODELS",
+    "default": [],
+    "group": "Provider"
+  },
   "sync_agent_max_seconds": {
     "description": "Max seconds for sync subagent execution before requiring async",
     "type": "int",

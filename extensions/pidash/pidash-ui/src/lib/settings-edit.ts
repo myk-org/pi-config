@@ -48,6 +48,20 @@ export function parseTypedSetting(raw: string, def: SettingsKey): { value: unkno
   }
   if (t === "string_list") {
     const list = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    if (def.key === "backup_models") {
+      for (const entry of list) {
+        const slashIdx = entry.indexOf("/");
+        if (
+          /\s/.test(entry)
+          || slashIdx <= 0
+          || slashIdx === entry.length - 1
+          || entry.slice(slashIdx + 1).startsWith("/")
+          || entry.slice(slashIdx + 1).endsWith("/")
+        ) {
+          return { value: null, error: 'entries must be "provider/model-id" (e.g. "anthropic/claude-sonnet-4-5")' };
+        }
+      }
+    }
     return { value: list };
   }
   if (t === "agent_overrides" || t === "lsp_servers" || t === "tool_permissions") {

@@ -81,6 +81,7 @@ type SpecialSettingValueMap = {
   dangerous_command_allowlist: string[];
   restricted_folders: string[];
   statuspage_required_checks: string[];
+  backup_models: string[];
   tool_permissions: ToolPermissions;
   agent_overrides: AgentOverrides;
   lsp_servers: LspServersConfig;
@@ -851,6 +852,32 @@ export function validateSetting(
 
     case "string_list": {
       if (!Array.isArray(value)) return { ok: false, error: `${key} must be an array of strings` };
+      if (key === "backup_models") {
+        if (mode === "lenient") {
+          const list: string[] = [];
+          for (const entry of value) {
+            if (typeof entry !== "string") continue;
+            const parsed = parseAdvisorModelSpec(entry);
+            if (parsed) list.push(`${parsed.provider}/${parsed.model}`);
+          }
+          if (value.length > 0 && list.length === 0) {
+            return { ok: false, error: `${key} has no valid provider/model-id entries` };
+          }
+          return { ok: true, value: list };
+        }
+        const normalized: string[] = [];
+        for (const entry of value) {
+          if (typeof entry !== "string") {
+            return { ok: false, error: `${key} entries must be "provider/model-id" (e.g. "anthropic/claude-sonnet-4-5")` };
+          }
+          const parsed = parseAdvisorModelSpec(entry);
+          if (!parsed) {
+            return { ok: false, error: `${key} entries must be "provider/model-id" (e.g. "anthropic/claude-sonnet-4-5")` };
+          }
+          normalized.push(`${parsed.provider}/${parsed.model}`);
+        }
+        return { ok: true, value: normalized };
+      }
       if (mode === "lenient") {
         const list = value.filter((e): e is string => typeof e === "string" && e.length > 0);
         if (value.length > 0 && list.length === 0) {
@@ -933,14 +960,15 @@ export function parseSettingInput(key: string, rawValue: string): ValidationResu
       try {
         const parsed = JSON.parse(rawValue);
         if (Array.isArray(parsed)) {
+          if (key === "backup_models") return validateSetting(key, parsed);
           const list = parsed.filter((e): e is string => typeof e === "string" && e.length > 0);
-          return { ok: true, value: list };
+          return validateSetting(key, list);
         }
       } catch {
         // Fall through to single-pattern parsing
       }
       const trimmed = rawValue.trim();
-      return { ok: true, value: trimmed !== "" ? [trimmed] : [] };
+      return validateSetting(key, trimmed !== "" ? [trimmed] : []);
     }
 
     case "agent_overrides":
@@ -1008,6 +1036,24 @@ function parseEnvSetting(key: string, def: SettingsKeyDef): unknown | undefined 
     }
     case "string": {
       const res = validateSetting(key, raw);
+      return res.ok ? res.value : undefined;
+    }
+    case "string_list": {
+      const trimmed = raw.trim();
+      if (!trimmed) return undefined;
+      let items: unknown[] | undefined;
+      if (trimmed.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) items = parsed;
+        } catch {
+          // Fall through to comma-separated parsing
+        }
+      }
+      if (!items) {
+        items = trimmed.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+      }
+      const res = validateSetting(key, items, { mode: "lenient" });
       return res.ok ? res.value : undefined;
     }
     default:

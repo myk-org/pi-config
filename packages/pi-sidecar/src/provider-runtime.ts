@@ -27,6 +27,16 @@ import stripJsonComments from "strip-json-comments";
 import { createLogger, logger } from "./logger.js";
 import { readBoundedResponseBytes, sanitizeUrlForLog } from "./http-helpers.js";
 import { createHttpToolExecutor, normalizeHttpToolConfig } from "./http-tool-executor.js";
+import {
+  readSidecarBackupFailoverConfig,
+  selectBackupModel,
+  type BackupFailoverConfig,
+  type BackupModelRegistryLike,
+  type FailedErrorInput,
+  type FailoverContextInfo,
+  type SavedThinkingLevel,
+  type SelectBackupModelResult,
+} from "./backup-failover.js";
 
 const require = createRequire(import.meta.url);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -893,7 +903,8 @@ export function logUnreportedRuntimeDiagnostics(
 export const DEFAULT_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
 
 /** Methods SessionStore calls on a stored session. */
-export type StoredSession = Pick<AgentSession, "prompt" | "subscribe" | "dispose" | "abort">;
+export type StoredSession = Pick<AgentSession, "prompt" | "subscribe" | "dispose" | "abort"> &
+  Partial<Pick<AgentSession, "setModel" | "setThinkingLevel" | "model" | "thinkingLevel" | "messages" | "sessionManager">>;
 
 /**
  * Marker for a model whose prices were fabricated because its source published
@@ -1084,6 +1095,20 @@ export interface CreatedRuntimeSession {
   session: StoredSession;
   pricingKnown: boolean;
   customToolNames: string[];
+  modelRegistry?: BackupModelRegistryLike;
+}
+
+export interface SidecarBackupFailoverInput {
+  currentModel: { provider: string; id: string };
+  context: FailoverContextInfo;
+  failedError: FailedErrorInput;
+  streamedContent: boolean;
+  aborted?: boolean;
+  upstreamContextOverflow?: boolean;
+  triedModels: ReadonlySet<string>;
+  thinkingLevel?: SavedThinkingLevel | string;
+  sessionApiKeyProvider?: string;
+  modelRegistry?: BackupModelRegistryLike;
 }
 
 /**
@@ -1098,6 +1123,8 @@ export interface ProviderRuntime {
   readonly ready: boolean;
   readonly discoveryError: string | null;
   getInternalDiagnostics?(): readonly AgentSessionRuntimeDiagnostic[];
+  getBackupFailoverConfig?(): BackupFailoverConfig;
+  selectBackupModelForSession?(input: SidecarBackupFailoverInput): SelectBackupModelResult;
   getProviders(): Promise<DiscoveredProvider[]>;
   getModels(): Promise<DiscoveredModel[]>;
   refreshModels(): Promise<DiscoveredModel[]>;
@@ -1134,6 +1161,12 @@ export interface PiProviderRuntimeOptions {
     agentDir: string;
     extensionPaths: string[];
   }) => Promise<InternalRuntimeHandle>;
+  /**
+   * Optional explicit backup-model failover configuration (defaults to startup
+   * snapshot from global `pi-config-settings.json` / `<agentDir>/settings.json`
+   * / `PI_BACKUP_MODEL_FAILOVER_ENABLED` + `PI_BACKUP_MODELS`; default OFF).
+   */
+  backupFailoverConfig?: BackupFailoverConfig;
 }
 
 /**
@@ -1205,6 +1238,7 @@ export class PiProviderRuntime implements ProviderRuntime {
   private readonly trustedKeyScopedProviders: ReadonlyMap<string, TrustedProviderSnapshot>;
 
   private readonly createInternalRuntimeOverride?: PiProviderRuntimeOptions["createInternalRuntime"];
+  private readonly backupFailoverConfig: BackupFailoverConfig;
 
   /**
    * Post-startup `models.json` warning state updated by `runRefreshModels()`.
@@ -1219,6 +1253,12 @@ export class PiProviderRuntime implements ProviderRuntime {
     this.trustedKeyScopedProviders = readTrustedKeyScopedProviders(this.agentDir);
     this.legacyAmbientProviders = options?.legacyAmbientProviders ?? new WeakSet<Provider>();
     this.createInternalRuntimeOverride = options?.createInternalRuntime;
+    this.backupFailoverConfig = options?.backupFailoverConfig
+      ? {
+          enabled: options.backupFailoverConfig.enabled === true,
+          backupModels: [...options.backupFailoverConfig.backupModels],
+        }
+      : readSidecarBackupFailoverConfig({ settingsSeed: this.settingsSeed });
     if (options?.modelRuntime) {
       this.modelRuntime = options.modelRuntime;
       this.modelRegistry = new ModelRegistry(options.modelRuntime);
@@ -1230,7 +1270,36 @@ export class PiProviderRuntime implements ProviderRuntime {
       settingsSeedKeys: Object.keys(this.settingsSeed).length,
       trustedKeyScopedProviders: this.trustedKeyScopedProviders.size,
       preconfiguredModelRuntime: Boolean(options?.modelRuntime),
+      backupFailoverEnabled: this.backupFailoverConfig.enabled,
+      backupModelCount: this.backupFailoverConfig.backupModels.length,
     });
+  }
+
+  getBackupFailoverConfig(): BackupFailoverConfig {
+    return {
+      enabled: this.backupFailoverConfig.enabled,
+      backupModels: [...this.backupFailoverConfig.backupModels],
+    };
+  }
+
+  selectBackupModelForSession(input: SidecarBackupFailoverInput): SelectBackupModelResult {
+    return selectBackupModel(
+      this.backupFailoverConfig.backupModels,
+      input.context,
+      input.failedError,
+      {
+        enabled: this.backupFailoverConfig.enabled,
+        modelRegistry: input.modelRegistry ?? this.modelRegistry,
+        currentModel: input.currentModel,
+        triedModels: input.triedModels,
+        thinkingLevel: input.thinkingLevel,
+        streamedContent: input.streamedContent,
+        aborted: input.aborted,
+        upstreamContextOverflow: input.upstreamContextOverflow,
+        restrictToProvider: input.sessionApiKeyProvider,
+        excludedProviders: HEADLESS_EXCLUDED_PROVIDERS,
+      },
+    );
   }
 
   get ready(): boolean {
@@ -1960,6 +2029,7 @@ export class PiProviderRuntime implements ProviderRuntime {
       session,
       pricingKnown: hasKnownPricing(model),
       customToolNames,
+      modelRegistry: apiKey === undefined ? this.modelRegistry : new ModelRegistry(modelRuntime),
     };
   }
 

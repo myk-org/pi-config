@@ -51,6 +51,8 @@ npx pi-sidecar-start
 | `SIDECAR_HOST` | `127.0.0.1` | `127.0.0.1` | Bind address (`DEV_MODE=true` → `0.0.0.0` if host unset) |
 | `SIDECAR_URL` | — | — | Client base URL (Python default `http://127.0.0.1:9100`) |
 | `PI_SIDECAR_LOG_LEVEL` | `info` | `info` | Server / client log level. Case-insensitive (`info` and `INFO` both work); an unrecognised value is reported on stderr and falls back to `info` rather than breaking the client import. |
+| `PI_BACKUP_MODEL_FAILOVER_ENABLED` | `false` | `false` | Opt-in pre-stream backup-model failover (`true`/`1`/`yes`/`on`). Strictly off by default. |
+| `PI_BACKUP_MODELS` | `""` | `""` | Comma-separated or JSON array of ordered `provider/model-id` backup models tried when `PI_BACKUP_MODEL_FAILOVER_ENABLED` is enabled. |
 
 > **Tip:** Point the client at the port you actually started. Dev script uses **9201**; the Node server and Python client default to **9100**.
 
@@ -385,6 +387,16 @@ limits: when the live listing omits them, the sidecar falls back to the
 manifest-declared `contextWindow`/`maxTokens` for that id, and otherwise
 rejects the session with a 400 naming the models.json remedy — limits are
 never fabricated for an unknown model.
+
+### Backup-model failover (opt-in, default off)
+
+Pre-stream backup-model failover is strictly disabled by default (`backup_model_failover_enabled: false`). When enabled in `~/.pi/pi-config-settings.json`, `<agentDir>/settings.json`, or via `PI_BACKUP_MODEL_FAILOVER_ENABLED=true` and `PI_BACKUP_MODELS="provider/model-a,provider/model-b"` (startup snapshot in `PiProviderRuntime`), a transient pre-stream provider error (HTTP 408/429/5xx, rate limit, quota/overload, or connection failure occurring before any assistant output or tool call starts) switches the session to the first eligible backup candidate, clamps thinking level, omits failed-attempt message entries, and retries the turn once per candidate.
+
+Safety guarantees:
+- Never retries mid-stream (once any `text_delta`, `thinking_delta`, `toolcall_*`, or tool execution started).
+- Never fails over on genuine context-window overflow (preserves `context_overflow: true`).
+- Filters out unavailable models, `HEADLESS_EXCLUDED_PROVIDERS` (interactive OAuth-only providers), text-only models when context contains images, and candidates whose `contextWindow` cannot hold the estimated context strictly below 90%.
+- Sessions created with a per-session `api_key` only consider same-provider backup models so tenant credentials never fall back to server ambient credentials on another provider.
 
 ### Watchdog (companion process)
 

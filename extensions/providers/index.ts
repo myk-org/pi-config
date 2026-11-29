@@ -11,6 +11,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { isPiMetaInvocation } from "../orchestrator/utils.js";
+import { registerBackupModelFailover } from "./backup-failover.js";
 import { registerSessionRestore, type SessionRestoreOptions } from "./session-restore.js";
 
 const log = createLogger("providers");
@@ -28,8 +29,11 @@ export default function (
 
   assertMinPiVersionOnLoad("providers");
 
+  const failover = registerBackupModelFailover(pi);
+
   registerSessionRestore(pi, {
     thinkingStatePath: testOptions?.thinkingStatePath,
     argv: testOptions?.argv,
+    onSessionReset: failover.reset,
   });
 }

@@ -37,6 +37,8 @@ export type SessionRestoreOptions = {
   thinkingStatePath?: string;
   /** CLI argv scanned for --model/--provider/--models/--thinking overrides. */
   argv?: string[];
+  /** Optional hook invoked on session_start and session_shutdown to reset sibling extension state. */
+  onSessionReset?: () => void;
 };
 
 export type SessionRestoreHandle = {
@@ -314,6 +316,7 @@ export function registerSessionRestore(
     cancelPendingRestore("session_start");
     suppressedEvents.length = 0;
     activeTransientModels.length = 0;
+    opts.onSessionReset?.();
 
     activeModelKey = modelThinkingKey(ctx?.model);
     preserveCliLevel = hasExplicitThinkingArg(opts.argv ?? process.argv);
@@ -426,6 +429,7 @@ export function registerSessionRestore(
     cancelPendingRestore("session_shutdown");
     suppressedEvents.length = 0;
     activeTransientModels.length = 0;
+    opts.onSessionReset?.();
     log.debug("session-restore shutdown cleanup completed");
   });
 
