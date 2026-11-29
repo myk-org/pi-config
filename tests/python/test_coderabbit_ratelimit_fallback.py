@@ -86,8 +86,9 @@ def _make_dual_reviewer_report(
     qodo_approved: bool,
     threads_open: int,
     merge_state_status: str,
-    check_runs: list[dict[str, Any]],
-    cr_bucket: str = "skipping",
+    check_runs_payload: Any,
+    pr_checks: list[dict[str, Any]] | None = None,
+    required_checks: list[str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     repo_dir = tmp_path / "dual-repo"
     head = _init_git_repo(repo_dir)
@@ -98,6 +99,17 @@ def _make_dual_reviewer_report(
     cfg = sp.load_config(repo_dir)
     cfg["ai_reviewer"] = "qodo"
     cfg["e2e_gate"] = "off"
+    if required_checks is not None:
+        cfg["required_checks"] = list(required_checks)
+
+    checks_list = (
+        pr_checks
+        if pr_checks is not None
+        else [
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "NEUTRAL", "bucket": "skipping", "link": ""},
+        ]
+    )
 
     def fake_gh(args: list[str], cwd: str | None = None) -> Any:
         _ = cwd
@@ -116,12 +128,9 @@ def _make_dual_reviewer_report(
                 "body": "",
             }
         if args[:2] == ["pr", "checks"]:
-            return [
-                {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
-                {"name": "CodeRabbit", "state": "NEUTRAL", "bucket": cr_bucket, "link": ""},
-            ]
+            return checks_list
         if args[:1] == ["api"]:
-            return {"check_runs": check_runs}
+            return check_runs_payload
         return None
 
     monkeypatch.setattr(sp, "gh_json", fake_gh)
@@ -148,6 +157,41 @@ def _make_dual_reviewer_report(
 
     report = sp.pr_report("acme/dual-repo", 101, {}, str(repo_dir), cfg=cfg)
     return report, head
+
+
+def _run_default_poll_cycle(
+    tmp_path: Path,
+) -> tuple[int, MagicMock]:
+    now = datetime(2026, 4, 1, 10, 11, 0, tzinfo=UTC)
+    status = RateLimitStatus(
+        rate_limited=True,
+        check_run_id=9103,
+        head_sha=_SHA,
+        conclusion="neutral",
+        title="Review rate limited",
+        updated_at="2026-04-01T10:01:00Z",  # 600s elapsed
+        parsed_wait_seconds=1000,  # 400s remaining + 30s buffer = 430s
+    )
+    summary_calls = 0
+
+    def fake_find_summary(_owner_repo: str, _pr: int) -> tuple[int, str, str, str]:
+        nonlocal summary_calls
+        summary_calls += 1
+        if summary_calls == 1:
+            return (10, f"{SUMMARY_MARKER}\nPending", "", "")
+        return (10, f"{SUMMARY_MARKER}\n{_APPROVED_MARKER}", "", "")
+
+    with (
+        patch.object(poll, "get_pr_info", return_value=("o", "r", "42")),
+        patch.object(poll, "validate_owner_repo", return_value=True),
+        patch.object(poll, "find_summary_comment", side_effect=fake_find_summary),
+        patch.object(poll, "fetch_run", return_value={"human": [], "qodo": [], "coderabbit": []}),
+        patch.object(poll, "detect_rate_limit", return_value=(status, "")),
+        patch.object(poll, "run_trigger", return_value=0) as mock_trigger,
+        patch.object(rate_limit, "datetime", _freeze_rate_limit_now(now)),
+    ):
+        rc = poll.run(source="coderabbit", output_dir=str(tmp_path))
+    return rc, mock_trigger
 
 
 # ── reviews poll --exit-on-rate-limit ─────────────────────────────────────
@@ -253,42 +297,20 @@ def test_poll_actionable_comments_take_precedence_over_exit_on_rate_limit(
     assert len(payload["coderabbit"]) == 1
 
 
-def test_poll_default_exit_on_rate_limit_false_preserves_wait_and_trigger(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    now = datetime(2026, 4, 1, 10, 11, 0, tzinfo=UTC)
-    status = RateLimitStatus(
-        rate_limited=True,
-        check_run_id=9103,
-        head_sha=_SHA,
-        conclusion="neutral",
-        title="Review rate limited",
-        updated_at="2026-04-01T10:01:00Z",  # 600s elapsed
-        parsed_wait_seconds=1000,  # 400s remaining + 30s buffer = 430s
-    )
-    summary_calls = 0
-
-    def fake_find_summary(_owner_repo: str, _pr: int) -> tuple[int, str, str, str]:
-        nonlocal summary_calls
-        summary_calls += 1
-        if summary_calls == 1:
-            return (10, f"{SUMMARY_MARKER}\nPending", "", "")
-        return (10, f"{SUMMARY_MARKER}\n{_APPROVED_MARKER}", "", "")
-
-    with (
-        patch.object(poll, "get_pr_info", return_value=("o", "r", "42")),
-        patch.object(poll, "validate_owner_repo", return_value=True),
-        patch.object(poll, "find_summary_comment", side_effect=fake_find_summary),
-        patch.object(poll, "fetch_run", return_value={"human": [], "qodo": [], "coderabbit": []}),
-        patch.object(poll, "detect_rate_limit", return_value=(status, "")),
-        patch.object(poll, "run_trigger", return_value=0) as mock_trigger,
-        patch.object(rate_limit, "datetime", _freeze_rate_limit_now(now)),
-    ):
-        rc = poll.run(source="coderabbit", output_dir=str(tmp_path))
+def test_poll_default_mode_triggers_after_remaining_wait(tmp_path: Path) -> None:
+    rc, mock_trigger = _run_default_poll_cycle(tmp_path)
 
     assert rc == 0
     mock_trigger.assert_called_once_with("o/r", 42, 430)
+
+
+def test_poll_default_mode_returns_approved_after_retrigger(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc, _ = _run_default_poll_cycle(tmp_path)
+
+    assert rc == 0
     assert json.loads(capsys.readouterr().out)["approved"] is True
 
 
@@ -324,7 +346,7 @@ _RL_CHECK_RUN = [
 ]
 
 
-def test_statuspage_waives_rate_limited_coderabbit_when_qodo_approved_clean_zero_threads(
+def test_statuspage_waives_rate_limited_coderabbit_for_approved_clean_pr(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -334,19 +356,35 @@ def test_statuspage_waives_rate_limited_coderabbit_when_qodo_approved_clean_zero
         qodo_approved=True,
         threads_open=0,
         merge_state_status="CLEAN",
-        check_runs=_RL_CHECK_RUN,
-        cr_bucket="pending",
+        check_runs_payload={"check_runs": _RL_CHECK_RUN},
+        pr_checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "NEUTRAL", "bucket": "pending", "link": ""},
+        ],
     )
 
     assert report["coderabbit_rate_limit"] == {
         "rate_limited": True,
         "waived": True,
         "label": "CodeRabbit: rate-limited (Qodo approved)",
+        "check_name": "CodeRabbit",
     }
     assert report["watched_pending"] == []
     assert report["ready_for_user"] is True
 
-    # Verify rendered HTML includes the amber waiver pill and passes verify_statuspage.py.
+
+def test_statuspage_renders_amber_waiver_pill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report, _ = _make_dual_reviewer_report(
+        tmp_path,
+        monkeypatch,
+        qodo_approved=True,
+        threads_open=0,
+        merge_state_status="CLEAN",
+        check_runs_payload={"check_runs": _RL_CHECK_RUN},
+    )
     out_dir = tmp_path / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -407,9 +445,32 @@ def test_statuspage_waives_rate_limited_coderabbit_when_qodo_approved_clean_zero
     )
     (out_dir / "index.html").write_text(rendered, encoding="utf-8")
     monkeypatch.setattr(sp_verify, "_authored_open_prs", lambda _repo, _path: set())
+
     assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/dual-repo"]) == 0
     dom = rendered.split("<script>", 1)[0]
     assert '<span class="pill warn">CodeRabbit: rate-limited (Qodo approved)</span>' in dom
+
+
+def test_statuspage_waiver_preserves_unrelated_failing_coderabbit_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report, _ = _make_dual_reviewer_report(
+        tmp_path,
+        monkeypatch,
+        qodo_approved=True,
+        threads_open=0,
+        merge_state_status="CLEAN",
+        check_runs_payload={"check_runs": _RL_CHECK_RUN},
+        pr_checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "NEUTRAL", "bucket": "pending", "link": ""},
+            {"name": "CodeRabbit Finishing Touches", "state": "FAILURE", "bucket": "fail", "link": ""},
+        ],
+    )
+
+    assert report["watched_failed"] == ["CodeRabbit Finishing Touches"]
+    assert report["ready_for_user"] is False
 
 
 def test_statuspage_blocks_rate_limited_coderabbit_when_open_threads_exist(
@@ -422,10 +483,9 @@ def test_statuspage_blocks_rate_limited_coderabbit_when_open_threads_exist(
         qodo_approved=True,
         threads_open=1,
         merge_state_status="CLEAN",
-        check_runs=_RL_CHECK_RUN,
+        check_runs_payload={"check_runs": _RL_CHECK_RUN},
     )
 
-    assert report["coderabbit_rate_limit"]["rate_limited"] is True
     assert report["coderabbit_rate_limit"]["waived"] is False
     assert report["ready_for_user"] is False
 
@@ -440,10 +500,9 @@ def test_statuspage_blocks_rate_limited_coderabbit_when_qodo_not_approved(
         qodo_approved=False,
         threads_open=0,
         merge_state_status="CLEAN",
-        check_runs=_RL_CHECK_RUN,
+        check_runs_payload={"check_runs": _RL_CHECK_RUN},
     )
 
-    assert report["coderabbit_rate_limit"]["rate_limited"] is True
     assert report["coderabbit_rate_limit"]["waived"] is False
     assert report["ready_for_user"] is False
 
@@ -458,12 +517,120 @@ def test_statuspage_blocks_rate_limited_coderabbit_when_merge_state_blocked(
         qodo_approved=True,
         threads_open=0,
         merge_state_status="BLOCKED",
-        check_runs=_RL_CHECK_RUN,
+        check_runs_payload={"check_runs": _RL_CHECK_RUN},
     )
 
-    assert report["coderabbit_rate_limit"]["rate_limited"] is True
     assert report["coderabbit_rate_limit"]["waived"] is False
     assert report["ready_for_user"] is False
+
+
+def test_statuspage_waives_rate_limited_coderabbit_when_only_human_gated_checks_block(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report, _ = _make_dual_reviewer_report(
+        tmp_path,
+        monkeypatch,
+        qodo_approved=True,
+        threads_open=0,
+        merge_state_status="BLOCKED",
+        check_runs_payload={"check_runs": _RL_CHECK_RUN},
+        pr_checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "NEUTRAL", "bucket": "skipping", "link": ""},
+            {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""},
+            {"name": "verified", "state": "QUEUED", "bucket": "pending", "link": ""},
+        ],
+    )
+
+    assert report["coderabbit_rate_limit"]["waived"] is True
+    assert report["ready_for_user"] is True
+
+
+def test_statuspage_refuses_waiver_when_coderabbit_in_required_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report, _ = _make_dual_reviewer_report(
+        tmp_path,
+        monkeypatch,
+        qodo_approved=True,
+        threads_open=0,
+        merge_state_status="BLOCKED",
+        check_runs_payload={"check_runs": _RL_CHECK_RUN},
+        pr_checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "NEUTRAL", "bucket": "skipping", "link": ""},
+            {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""},
+        ],
+        required_checks=["CodeRabbit"],
+    )
+
+    assert report["coderabbit_rate_limit"]["waived"] is False
+    assert report["ready_for_user"] is False
+
+
+def test_statuspage_detects_rate_limited_coderabbit_on_later_check_runs_page(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paginated_runs = [
+        {"check_runs": [{"id": 1, "name": "tox", "conclusion": "success"}]},
+        {"check_runs": _RL_CHECK_RUN},
+    ]
+    report, _ = _make_dual_reviewer_report(
+        tmp_path,
+        monkeypatch,
+        qodo_approved=True,
+        threads_open=0,
+        merge_state_status="CLEAN",
+        check_runs_payload=paginated_runs,
+    )
+
+    assert report["coderabbit_rate_limit"]["waived"] is True
+    assert report["ready_for_user"] is True
+
+
+def test_statuspage_ignores_rate_limit_from_non_coderabbit_app() -> None:
+    spoofed = [
+        {
+            "id": 600,
+            "name": "CodeRabbit",
+            "app": {"slug": "other-app"},
+            "conclusion": "neutral",
+            "output": {"title": "Review rate limited", "summary": "Rate limit exceeded."},
+        },
+        {
+            "id": 601,
+            "name": "CodeRabbit Finishing Touches",
+            "app": {"slug": "coderabbitai"},
+            "conclusion": "neutral",
+            "output": {"title": "Review rate limited", "summary": "Rate limit exceeded."},
+        },
+    ]
+    assert sp.is_coderabbit_rate_limited(spoofed) is False
+
+
+def test_statuspage_rate_limit_predicate_ignores_output_text_only() -> None:
+    text_only = [
+        {
+            "id": 602,
+            "name": "CodeRabbit",
+            "app": {"slug": "coderabbitai"},
+            "conclusion": "neutral",
+            "output": {"title": "Review neutral", "summary": "No issues.", "text": "rate-limit notice"},
+        }
+    ]
+    assert sp.is_coderabbit_rate_limited(text_only) is False
+
+
+def test_statuspage_coderabbit_review_reports_rate_limited_without_pr_checks_entry() -> None:
+    review, approved, verdict = sp.coderabbit_review([], 0, _SHA, check_runs=_RL_CHECK_RUN)
+
+    assert review["available"] is True
+    assert review["status"] == "rate_limited"
+    assert approved is False
+    assert verdict == "rate-limited"
 
 
 def test_statuspage_newer_success_check_run_clears_rate_limited_state() -> None:

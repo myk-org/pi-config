@@ -400,39 +400,88 @@ def detect_ai_reviewer_provider(
     return "off"
 
 
-def is_coderabbit_rate_limited(check_runs: list[dict[str, Any]]) -> bool:
-    """Return True iff the latest CodeRabbit check-run at HEAD ended neutral due to rate limiting."""
-    candidates: list[dict[str, Any]] = []
-    for run_item in check_runs:
-        if not isinstance(run_item, dict):
-            continue
-        name = str(run_item.get("name") or "")
-        if "coderabbit" not in name.lower():
-            continue
-        app = run_item.get("app")
-        if isinstance(app, dict):
-            slug = str(app.get("slug") or "").strip().lower()
-            if slug and "coderabbit" not in slug:
-                continue
-        candidates.append(run_item)
+CODERABBIT_CHECK_NAME = "CodeRabbit"
+CODERABBIT_APP_SLUG = "coderabbitai"
+
+
+def _parse_check_run_ts(ts: Any) -> float:
+    if not isinstance(ts, str) or not ts.strip():
+        return -1.0
+    cleaned = ts.strip()
+    if cleaned.endswith(("Z", "z")):
+        cleaned = f"{cleaned[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return -1.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).timestamp()
+
+
+def _check_run_sort_key(run_item: dict[str, Any]) -> tuple[float, float, float, int]:
+    """Order check runs newest-first; mirrors myk_pi_tools/coderabbit/utils.py:_check_run_sort_key."""
+    completed_ts = _parse_check_run_ts(run_item.get("completed_at"))
+    started_ts = _parse_check_run_ts(run_item.get("started_at"))
+    effective_ts = completed_ts if completed_ts >= 0.0 else started_ts
+    raw_id = run_item.get("id")
+    run_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else 0
+    return (effective_ts, completed_ts, started_ts, run_id)
+
+
+def latest_coderabbit_check_run(check_runs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the newest canonical CodeRabbit check run at HEAD, or None.
+
+    Mirrors ``myk_pi_tools/coderabbit/utils.py:find_coderabbit_check_run`` — requires exact
+    check name ``CodeRabbit`` and app slug ``coderabbitai``.
+    """
+    candidates = [
+        run_item
+        for run_item in check_runs
+        if isinstance(run_item, dict)
+        and run_item.get("name") == CODERABBIT_CHECK_NAME
+        and isinstance(run_item.get("app"), dict)
+        and run_item["app"].get("slug") == CODERABBIT_APP_SLUG
+    ]
     if not candidates:
-        return False
-    latest = max(
-        candidates,
-        key=lambda r: (
-            str(r.get("completed_at") or r.get("started_at") or ""),
-            int(r["id"]) if isinstance(r.get("id"), int) and not isinstance(r.get("id"), bool) else 0,
-        ),
-    )
-    if str(latest.get("conclusion") or "").strip().lower() != "neutral":
+        return None
+    return max(candidates, key=_check_run_sort_key)
+
+
+def is_coderabbit_rate_limited(check_runs: list[dict[str, Any]]) -> bool:
+    """Return True iff the latest canonical CodeRabbit check-run ended neutral with rate-limit output.
+
+    Mirrors ``myk_pi_tools/coderabbit/rate_limit.py:is_rate_limited_check_run`` exactly
+    (neutral conclusion + ``"rate limit"`` in ``output.title`` / ``output.summary``) so the
+    status page and CLI agree on rate-limit detection.
+    """
+    latest = latest_coderabbit_check_run(check_runs)
+    if latest is None or latest.get("conclusion") != "neutral":
         return False
     output = latest.get("output")
     if not isinstance(output, dict):
         return False
-    blob = " ".join(
-        str(output.get(k) or "") for k in ("title", "summary", "text") if isinstance(output.get(k), str)
-    ).lower()
-    return "rate limit" in blob or "rate-limit" in blob
+    title = output.get("title") if isinstance(output.get("title"), str) else ""
+    summary = output.get("summary") if isinstance(output.get("summary"), str) else ""
+    return "rate limit" in f"{title} {summary}".lower()
+
+
+def _fetch_commit_check_runs(repo: str, head: str) -> list[dict[str, Any]]:
+    """Fetch all check runs for ``head`` across pages (100 per page)."""
+    if not head:
+        return []
+    raw = gh_json(["api", "--paginate", "--slurp", f"repos/{repo}/commits/{head}/check-runs?per_page=100"])
+    if isinstance(raw, dict):
+        pages: list[Any] = [raw]
+    elif isinstance(raw, list):
+        pages = raw
+    else:
+        pages = []
+    items: list[dict[str, Any]] = []
+    for page in pages:
+        if isinstance(page, dict) and isinstance(page.get("check_runs"), list):
+            items.extend(r for r in page["check_runs"] if isinstance(r, dict))
+    return items
 
 
 def coderabbit_rate_limit_waiver(
@@ -442,26 +491,38 @@ def coderabbit_rate_limit_waiver(
     qodo_reviewed_sha_kind: str,
     threads_open: int | None,
     merge_state_status: str | None,
+    required_checks: list[str] | tuple[str, ...] = (),
+    human_gated: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
 ) -> dict[str, Any]:
     """Evaluate dual-reviewer CodeRabbit rate-limit waiver state.
 
-    Waived (non-blocking amber pill) only when the latest CodeRabbit check-run is rate-limited,
-    Qodo is approved at exact HEAD, ``threads_open == 0``, and GitHub ``merge_state_status``
-    is not ``BLOCKED``.
+    Waived (non-blocking amber pill) only when:
+    - the latest canonical CodeRabbit check-run at HEAD is rate-limited,
+    - CodeRabbit is not configured in ``required_checks``,
+    - Qodo is approved at exact HEAD,
+    - ``threads_open == 0``, and
+    - GitHub ``merge_state_status`` is not ``BLOCKED`` (unless ``BLOCKED`` is solely explained
+      by unmet human-gated checks in ``human_gated``).
     """
-    rate_limited = is_coderabbit_rate_limited(check_runs)
+    matched_run = latest_coderabbit_check_run(check_runs)
+    rate_limited = is_coderabbit_rate_limited([matched_run] if matched_run is not None else [])
+    cr_required = any(check_key(n).lower() == CODERABBIT_CHECK_NAME.lower() for n in required_checks)
     merge_state = str(merge_state_status or "").strip().upper()
+    unmet_human_gated = any(str(c.get("bucket") or "").lower() not in PASSING_CHECK_BUCKETS for c in human_gated)
+    blocked_by_merge_state = merge_state == "BLOCKED" and not unmet_human_gated
     waived = (
         rate_limited
+        and not cr_required
         and bool(qodo_approved)
         and qodo_reviewed_sha_kind == "at_head"
         and threads_open == 0
-        and merge_state != "BLOCKED"
+        and not blocked_by_merge_state
     )
     return {
         "rate_limited": rate_limited,
         "waived": waived,
         "label": "CodeRabbit: rate-limited (Qodo approved)" if waived else "",
+        "check_name": str(matched_run.get("name") or "") if waived and matched_run is not None else "",
     }
 
 
@@ -475,6 +536,18 @@ def coderabbit_review(
     """Derive CodeRabbit AI review state from PR check runs and unresolved threads."""
     cr_checks = [c for c in checks if isinstance(c, dict) and "coderabbit" in str(c.get("name") or "").lower()]
     if not cr_checks:
+        if is_coderabbit_rate_limited(check_runs or []):
+            review = {
+                "available": True,
+                "provider": "coderabbit",
+                "approved": False,
+                "reviewed_sha": "",
+                "reviewed_sha_kind": "",
+                "threads_open": threads_open,
+                "open": threads_open,
+                "status": "rate_limited",
+            }
+            return review, False, "rate-limited"
         review = {
             "available": False,
             "provider": "coderabbit",
@@ -2164,8 +2237,7 @@ def pr_report(
     head = pr.get("headRefOid") or ""
     pr_url = pr.get("url") or f"https://github.com/{repo}/pull/{number}"
     checks = gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link"]) or []
-    runs = gh_json(["api", f"repos/{repo}/commits/{head}/check-runs"]) or {}
-    check_runs = runs.get("check_runs") or []
+    check_runs = _fetch_commit_check_runs(repo, head)
     gate = next(
         (r for r in check_runs if r.get("name") == "can-be-merged"),
         None,
@@ -2320,13 +2392,16 @@ def pr_report(
             qodo_reviewed_sha_kind=(review.get("reviewed_sha_kind") or "") if ai_provider == "qodo" else "",
             threads_open=threads_open,
             merge_state_status=pr.get("mergeStateStatus"),
+            required_checks=active_cfg.get("required_checks") or (),
+            human_gated=classified["human_gated"],
         )
         if ai_active
-        else {"rate_limited": False, "waived": False, "label": ""}
+        else {"rate_limited": False, "waived": False, "label": "", "check_name": ""}
     )
-    if cr_rate_limit["waived"]:
-        classified["watched_failed"] = [n for n in classified["watched_failed"] if "coderabbit" not in n.lower()]
-        classified["watched_pending"] = [n for n in classified["watched_pending"] if "coderabbit" not in n.lower()]
+    waived_check_name = cr_rate_limit.get("check_name") or ""
+    if cr_rate_limit["waived"] and waived_check_name:
+        classified["watched_failed"] = [n for n in classified["watched_failed"] if n != waived_check_name]
+        classified["watched_pending"] = [n for n in classified["watched_pending"] if n != waived_check_name]
 
     review_decision = pr.get("reviewDecision")
     ready = ready_for_user(
@@ -2998,6 +3073,7 @@ def self_check() -> None:
         "rate_limited": True,
         "waived": True,
         "label": "CodeRabbit: rate-limited (Qodo approved)",
+        "check_name": "CodeRabbit",
     }
     assert (
         coderabbit_rate_limit_waiver(
