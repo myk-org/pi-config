@@ -852,7 +852,7 @@
     "group": "Session"
   },
   "session_kept_images": {
-    "description": "Maximum number of most recent tool-result images kept in provider context (older tool-result images are replaced with a text placeholder; 0 disables image pruning and keeps all)",
+    "description": "Post-batch target count of most recent tool-result images kept in provider context (for prompt-cache stability, pruning triggers in batches once live images reach N + min(4, max(2, N)), allowing up to N + batchSlack - 1 transiently before pruning back to N; 0 disables image pruning and keeps all)",
     "type": "int",
     "env": "PI_SESSION_KEPT_IMAGES",
     "default": 4,

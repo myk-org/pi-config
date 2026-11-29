@@ -42,6 +42,13 @@ const ELIDED_PREFIX = "[toolResult elided:";
 const CHARS_PER_TOKEN = 4;
 const ESTIMATED_TOKENS_PER_IMAGE = 1000;
 const DEFAULT_KEPT_TOOL_RESULT_IMAGES = 4;
+const IMAGE_PRUNE_BATCH_SLACK_MIN = 2;
+const IMAGE_PRUNE_BATCH_SLACK_MAX = 4;
+
+/** Compute bounded discrete batch slack (`min(4, max(2, keptImages))`) for prompt-cache stability. */
+export function resolveImagePruneBatchSlack(keptImages: number): number {
+  return Math.min(IMAGE_PRUNE_BATCH_SLACK_MAX, Math.max(IMAGE_PRUNE_BATCH_SLACK_MIN, Math.floor(keptImages)));
+}
 
 export const PRUNED_IMAGE_PLACEHOLDER =
   "An earlier image was removed from context. Take a new screenshot or read the file again if you need it.";
@@ -475,7 +482,7 @@ export function registerPreCompactionElision(
 ): void {
   const log = options.log ?? defaultLog;
   const elidedBySession = new Map<string, Map<string, string>>();
-  const prunedImagesBySession = new Map<string, Set<string>>();
+  const prunedImagesBySession = new Map<string, { keptImages: number; prunedBlocks: Set<string> }>();
 
   const sessionKey = (ctx: any): string =>
     ctx?.sessionManager?.getSessionId?.() || "__default__";
@@ -489,26 +496,27 @@ export function registerPreCompactionElision(
     return map;
   };
 
-  const getPrunedImages = (key: string): Set<string> => {
-    let set = prunedImagesBySession.get(key);
-    if (!set) {
-      set = new Set<string>();
-      prunedImagesBySession.set(key, set);
+  const getPrunedImages = (key: string, keptImages: number): Set<string> => {
+    const existing = prunedImagesBySession.get(key);
+    if (existing && existing.keptImages === keptImages) {
+      return existing.prunedBlocks;
     }
-    return set;
+    const fresh = new Set<string>();
+    prunedImagesBySession.set(key, { keptImages, prunedBlocks: fresh });
+    return fresh;
   };
 
   pi.on("session_start", (_event, ctx) => {
     const key = sessionKey(ctx);
     elidedBySession.set(key, new Map<string, string>());
-    prunedImagesBySession.set(key, new Set<string>());
+    prunedImagesBySession.delete(key);
     log.debug("pre_compaction_elision_session_reset", { sessionKey: key });
   });
 
   pi.on("session_compact", (_event, ctx) => {
     const key = sessionKey(ctx);
     elidedBySession.set(key, new Map<string, string>());
-    prunedImagesBySession.set(key, new Set<string>());
+    prunedImagesBySession.delete(key);
     log.debug("pre_compaction_elision_cleared_after_compact", { sessionKey: key });
   });
 
@@ -654,13 +662,16 @@ export function registerPreCompactionElision(
     }
 
     const keptImages = getSetting(cwd, "session_kept_images");
-    if (keptImages > 0) {
-      const key = sessionKey(ctx);
-      const prunedBlocks = getPrunedImages(key);
-      // Batch hysteresis: wait until live images exceed keptImages by at least
-      // max(2, keptImages) before shifting the pruning boundary, then replay prior
-      // pruned blocks bit-for-bit so prompt-cache prefixes stay warm across turns.
-      const batchSlack = Math.max(2, keptImages);
+    const key = sessionKey(ctx);
+    if (keptImages <= 0) {
+      prunedImagesBySession.delete(key);
+    } else {
+      const prunedBlocks = getPrunedImages(key, keptImages);
+      // Bounded batch hysteresis: wait until live images reach keptImages + batchSlack
+      // (batchSlack = min(4, max(2, keptImages)), so up to keptImages + batchSlack - 1
+      // images stay live transiently) before pruning back down to keptImages in one step,
+      // then replay prior pruned blocks bit-for-bit to preserve prompt-cache prefixes.
+      const batchSlack = resolveImagePruneBatchSlack(keptImages);
       const pruned = pruneOldToolResultImages(current, {
         keptImages,
         batchSlack,

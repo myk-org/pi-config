@@ -17,6 +17,7 @@ import {
   PRUNED_IMAGE_PLACEHOLDER,
   pruneOldToolResultImages,
   registerPreCompactionElision,
+  resolveImagePruneBatchSlack,
 } from "../../../extensions/orchestrator/pre-compaction-elision.js";
 import {
   createInterruptedToolResultMessage,
@@ -304,6 +305,62 @@ describe("pruneOldToolResultImages (#1577)", () => {
     assert.deepEqual(res3.messages.slice(0, 5), res2.messages);
     assert.equal(res3.messages[5].content[0].type, "image");
     assert.ok(entries.some((e) => e.level === "debug" && e.args[0] === "session_old_tool_result_images_replayed"));
+  });
+
+  it("caps image batch slack at 4 for high session_kept_images limits", () => {
+    assert.equal(resolveImagePruneBatchSlack(1), 2);
+    assert.equal(resolveImagePruneBatchSlack(2), 2);
+    assert.equal(resolveImagePruneBatchSlack(3), 3);
+    assert.equal(resolveImagePruneBatchSlack(4), 4);
+    assert.equal(resolveImagePruneBatchSlack(32), 4);
+  });
+
+  it("restores older pruned images in context hook when session_kept_images increases", () => {
+    const cwd = createTempProject({
+      pre_compaction_elision: false,
+      session_kept_images: 2,
+    });
+    const handlers = new Map<string, Handler[]>();
+    const pi = {
+      on(event: string, handler: Handler) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+    } as any;
+    registerPreCompactionElision(pi);
+
+    const ctx = {
+      cwd,
+      sessionManager: { getSessionId: () => "sess-limit-raise" },
+      getContextUsage: () => ({ percent: 10, tokens: 1000, contextWindow: 10000 }),
+    };
+    const contextHandler = handlers.get("context")![0];
+
+    const messages: any[] = [
+      makeUser("screenshots"),
+      makeToolResult("tc-1", [makeImg("1")]),
+      makeToolResult("tc-2", [makeImg("2")]),
+      makeToolResult("tc-3", [makeImg("3")]),
+      makeToolResult("tc-4", [makeImg("4")]),
+    ];
+
+    // At session_kept_images=2 (batchSlack=2), 4 images triggers batch prune of oldest 2
+    const prunedRes = contextHandler({ type: "context", messages }, ctx);
+    assert.ok(prunedRes?.messages);
+    assert.deepEqual(prunedRes.messages[1].content[0], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER });
+    assert.deepEqual(prunedRes.messages[2].content[0], { type: "text", text: PRUNED_IMAGE_PLACEHOLDER });
+
+    // Raising session_kept_images to 4 clears the stale per-session pruned set so all 4 images return
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ pre_compaction_elision: false, session_kept_images: 4 }),
+      "utf-8",
+    );
+    clearSettingsCache();
+
+    const restoredRes = contextHandler({ type: "context", messages }, ctx);
+    assert.equal(restoredRes, undefined);
   });
 
   it("returns undefined in context hook when session_kept_images is 0", () => {
