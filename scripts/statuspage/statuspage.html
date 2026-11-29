@@ -625,9 +625,11 @@ function card(pr, daemons) {
     : decision === "REVIEW_REQUIRED" ? pill(false, "review: required", "warn")
     : "";
 
-  const threadsPill = (pr.threads_open || 0) > 0
-    ? pill(false, `${pr.threads_open} open thread${pr.threads_open === 1 ? "" : "s"}`, "warn")
-    : "";
+  const threadsPill = pr.threads_open === null
+    ? pill(false, "threads: unknown", "warn")
+    : (pr.threads_open || 0) > 0
+      ? pill(false, `${pr.threads_open} open thread${pr.threads_open === 1 ? "" : "s"}`, "warn")
+      : "";
 
   const rebasePill =
     pr.needs_rebase === true
@@ -683,7 +685,7 @@ function card(pr, daemons) {
               : "—"}</dd>` : ""}
             <dt>Reviewed</dt><dd><code>${esc((q.reviewed_sha || "—").slice(0, 12))}</code>${esc(reviewedKind)}</dd>
             <dt>Head</dt><dd><code>${esc(pr.head_short || "—")}</code></dd>
-            <dt>Threads</dt><dd>${esc(String(pr.threads_open ?? 0))} open</dd>
+            <dt>Threads</dt><dd>${pr.threads_open === null ? "unknown" : `${esc(String(pr.threads_open ?? 0))} open`}</dd>
           </dl>
           ${q.open_titles && q.open_titles.length ? `<div class="note">open: ${q.open_titles.map(esc).join("; ")}</div>` : ""}
           ${dedup ? `<div class="note">verified dedup skip — the delta since <code>${esc(dedupSha)}</code> is content base branch already has: ${dedupPaths.map((p) => `<code>${esc(p)}</code>`).join(", ") || "none"}</div>` : ""}
@@ -693,14 +695,17 @@ function card(pr, daemons) {
           <dl>
             <dt>Decision</dt><dd>${esc(pr.review_decision || "none required")}</dd>
             <dt>Mergeable</dt><dd>${esc(pr.mergeable || "UNKNOWN")}${pr.merge_state_status ? ` (${esc(pr.merge_state_status)})` : ""}</dd>
-            <dt>Threads</dt><dd>${esc(String(pr.threads_open ?? 0))} open</dd>
+            <dt>Threads</dt><dd>${pr.threads_open === null ? "unknown" : `${esc(String(pr.threads_open ?? 0))} open`}</dd>
             <dt>Head</dt><dd><code>${esc(pr.head_short || "—")}</code></dd>
           </dl>
         </div>`;
 
-  const readyTooltip = aiActive
-    ? "ready for you: AI review approved at this head, CI green, mergeable, 0 open threads"
-    : "ready for you: CI green, mergeable, 0 open threads, review satisfied";
+  const awaitingMaintainer = pr.ready_for_user && pr.merge_ready === false;
+  const readyTooltip = awaitingMaintainer
+    ? "ready for your action: automated gates green; awaiting human-gated checks"
+    : aiActive
+      ? "ready for you: AI review approved at this head, CI green, mergeable, 0 open threads"
+      : "ready for you: CI green, mergeable, 0 open threads, review satisfied";
 
   return `<details class="card" data-key="pr-${esc(String(pr.number))}">
     <summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>

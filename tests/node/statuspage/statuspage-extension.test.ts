@@ -199,4 +199,110 @@ describe("extensions/statuspage", () => {
     assert.match(notifications[0].msg, /statuspage stopped/);
     assert.ok(emitted.some((e) => e.name === "statuspage:info" && e.data === null));
   });
+
+  it("falls back to hub root without a guessed slug when registration fails", async () => {
+    const { pi, tools, emitted } = makeFakePi();
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "sp.lock"),
+      probeHealthFn: async (port): Promise<StatuspageHealth | null> => ({
+        ok: true,
+        status: "ok",
+        port,
+        pid: 12345,
+        hub: true,
+        repos: 0,
+      }),
+      registerRepoFn: async () => ({ ok: false }),
+      resolveRepoRootFn: () => "/tmp/unregistered-repo",
+    });
+    registerDaemonManageTool(pi);
+
+    const { ctx } = makeFakeCtx(tmpDir);
+    const res = await tools.get("daemon_manage").execute("c2", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
+
+    assert.equal(res.details.ok, true);
+    assert.equal(res.content[0].text.includes("?repo="), false);
+    assert.ok(emitted.some((e) => e.name === "statuspage:info" && (e.data as any)?.slug === null));
+  });
+
+  it("does not signal a stale lockfile PID when daemon is not healthy", async () => {
+    const { pi, commands } = makeFakePi();
+    const lockfilePath = path.join(tmpDir, "stale.lock");
+    fs.writeFileSync(lockfilePath, JSON.stringify({ pid: 88888, port: 47145, hub: true }), "utf8");
+    const stoppedPids: number[] = [];
+
+    registerStatuspage(pi, {
+      lockfilePath,
+      probeHealthFn: async () => null,
+      stopPidFn: (pid) => {
+        stoppedPids.push(pid);
+        return true;
+      },
+    });
+
+    const { ctx } = makeFakeCtx(tmpDir);
+    await commands.get("statuspage").handler("stop", ctx);
+
+    assert.deepEqual(stoppedPids, []);
+    assert.equal(fs.existsSync(lockfilePath), false);
+  });
+
+  it("clears the TUI status link when daemon readiness fails", async () => {
+    const { pi, tools, emitted } = makeFakePi();
+    let healthy = true;
+
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "sp.lock"),
+      probeHealthFn: async (port) => (healthy ? { ok: true, status: "ok", port, pid: 100, hub: true, repos: 1 } : null),
+      spawnServerFn: () => {},
+      waitReadyFn: async () => false,
+      registerRepoFn: async (port) => ({ ok: true, slug: "demo", url: `http://127.0.0.1:${port}/?repo=demo` }),
+      resolveRepoRootFn: () => "/tmp/demo",
+    });
+    registerDaemonManageTool(pi);
+
+    const { ctx, statuses } = makeFakeCtx(tmpDir);
+    await tools.get("daemon_manage").execute("c3", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
+    assert.ok(statuses.get("8b-statuspage"));
+
+    healthy = false;
+    const failed = await tools.get("daemon_manage").execute("c4", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
+    assert.equal(failed.details.ok, false);
+    assert.equal(statuses.get("8b-statuspage"), undefined);
+    assert.equal(emitted[emitted.length - 1]?.data, null);
+  });
+
+  it("ignores stale overlapping session_start results after a newer session starts", async () => {
+    const { pi, handlers, emitted } = makeFakePi();
+    let resolveOld!: (val: { ok: boolean; slug?: string }) => void;
+
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "sp.lock"),
+      probeHealthFn: async (port) => ({ ok: true, status: "ok", port, pid: 100, hub: true, repos: 1 }),
+      registerRepoFn: async (_port, _root, label) => {
+        if (label === "repo-old") {
+          return new Promise((r) => {
+            resolveOld = r;
+          });
+        }
+        return { ok: true, slug: slugifyRepoLabel(label) };
+      },
+      resolveRepoRootFn: (cwd) => cwd,
+    });
+
+    const onStart = handlers.get("session_start")![0];
+    const first = makeFakeCtx("/tmp/repo-old");
+    const second = makeFakeCtx("/tmp/repo-new");
+    onStart({}, first.ctx);
+    await new Promise((r) => setTimeout(r, 10));
+    onStart({}, second.ctx);
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(resolveOld, "first session should be in-flight during second session_start");
+    resolveOld({ ok: true, slug: "repo-old" });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const infos = emitted.filter((e) => e.name === "statuspage:info").map((e) => (e.data as any)?.slug);
+    assert.deepEqual(infos, ["repo-new"]);
+  });
 });

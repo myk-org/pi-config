@@ -186,4 +186,15 @@ describe("pidash statuspage parity", () => {
     );
     assert.equal(buildStatuspageUrl({ statuspagePort: null, statuspageSlug: null, cwd: "/tmp/demo" }, null), null);
   });
+
+  it("suppresses loopback Status Page URL for non-loopback LAN browser hosts", () => {
+    assert.equal(
+      buildStatuspageUrl({ statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" }, null, "192.168.1.50"),
+      null,
+    );
+    assert.equal(
+      buildStatuspageUrl({ statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" }, null, "localhost"),
+      "http://127.0.0.1:47145/?repo=demo",
+    );
+  });
 });

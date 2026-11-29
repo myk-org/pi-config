@@ -743,11 +743,20 @@ export function deriveStatuspageRepoSlug(
   return leaf.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || null;
 }
 
-/** Build the Status Page deep-link URL targeting the active session's repository. */
+/** True when the browser hostname is local loopback (Status Page is strictly loopback-only). */
+export function isLoopbackBrowserHost(hostname?: string | null): boolean {
+  if (!hostname) return true;
+  const normalized = hostname.trim().toLowerCase();
+  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1" || normalized === "[::1]";
+}
+
+/** Build the Status Page deep-link URL targeting the active session's repository (loopback browsers only). */
 export function buildStatuspageUrl(
   session: { statuspagePort?: number | null; statuspageSlug?: string | null; cwd?: string | null },
   fallbackPort?: number | null,
+  browserHostname?: string | null,
 ): string | null {
+  if (!isLoopbackBrowserHost(browserHostname)) return null;
   const port = session.statuspagePort || fallbackPort || null;
   if (!port) return null;
   const slug = deriveStatuspageRepoSlug(session);

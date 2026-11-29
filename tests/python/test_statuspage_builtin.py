@@ -549,3 +549,209 @@ def test_statuspage_lockfile_write_and_remove(tmp_path: Path) -> None:
 
     sp_srv.remove_lockfile(lock_path)
     assert not lock_path.exists()
+
+
+# ── Security & Correctness Regression Tests (Qodo #1556) ──────────────────
+
+
+def test_cancelled_required_check_blocks_readiness() -> None:
+    classified = sp.classify_checks([
+        {"name": "ci / build", "state": "CANCELLED", "bucket": "cancel", "link": ""},
+    ])
+    assert classified["watched_failed"] == ["ci / build"]
+    assert (
+        sp.ready_for_user(
+            ai_reviewer_active=False,
+            e2e_blocking=False,
+            threads_open=0,
+            watched_failed=classified["watched_failed"],
+            watched_pending=classified["watched_pending"],
+            mergeable="MERGEABLE",
+            draft=False,
+        )
+        is False
+    )
+
+
+def test_passing_webhook_check_configured_as_required_is_not_missing() -> None:
+    classified = sp.classify_checks(
+        [
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "verified", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "can-be-merged", "state": "SUCCESS", "bucket": "pass", "link": ""},
+        ],
+        extra_required_checks=["verified", "can-be-merged"],
+    )
+    assert classified["watched_failed"] == []
+    assert classified["watched_pending"] == []
+    assert sorted(c["name"] for c in classified["watched"]) == ["can-be-merged", "tox", "verified"]
+
+
+def test_merge_ready_distinguishes_pending_or_failed_human_gated_checks() -> None:
+    assert sp.is_merge_ready(True, [{"name": "can-be-merged", "bucket": "fail"}]) is False
+    assert sp.is_merge_ready(True, [{"name": "verified", "bucket": "pending"}]) is False
+    assert (
+        sp.is_merge_ready(
+            True,
+            [
+                {"name": "verified", "bucket": "pass"},
+                {"name": "can-be-merged", "bucket": "pass"},
+            ],
+        )
+        is True
+    )
+
+
+def test_failed_thread_lookup_blocks_readiness() -> None:
+    assert (
+        sp.ready_for_user(
+            ai_reviewer_active=False,
+            e2e_blocking=False,
+            threads_open=None,
+            watched_failed=[],
+            watched_pending=[],
+            mergeable="MERGEABLE",
+            draft=False,
+        )
+        is False
+    )
+    _, cr_ok, cr_verdict = sp.coderabbit_review(
+        [{"name": "CodeRabbit", "bucket": "pass"}],
+        threads_open=None,
+        head="111111112222",
+    )
+    assert cr_ok is False
+    assert "unknown" in cr_verdict
+
+
+def test_unresolved_threads_paginates_beyond_first_100(monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = [
+        {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "nodes": [{"isResolved": True}, {"isResolved": False}],
+                            "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1"},
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "nodes": [{"isResolved": False}, {"isResolved": False}],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        }
+                    }
+                }
+            }
+        },
+    ]
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        calls.append(cmd)
+        idx = len(calls) - 1
+        return 0, json.dumps(pages[idx]), ""
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    count = sp.unresolved_threads("https://github.com/acme/demo/pull/99")
+    assert count == 3
+    assert len(calls) == 2
+    assert any("after=cursor-1" in arg for arg in calls[1])
+
+
+def test_e2e_auto_mode_blocks_when_e2e_tests_skill_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "skill-repo"
+    head = _init_git_repo(repo_dir)
+    skill_path = repo_dir / ".pi" / "skills" / "e2e-tests" / "SKILL.md"
+    skill_path.parent.mkdir(parents=True, exist_ok=True)
+    skill_path.write_text("# E2E\n", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cfg = sp.load_config(repo_dir)
+    assert cfg["e2e_gate"] == "auto"
+
+    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 11,
+                "title": "Needs E2E",
+                "url": "https://github.com/acme/skill-repo/pull/11",
+                "headRefName": "feat/e2e",
+                "headRefOid": head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "body": "",
+            }
+        if args[:2] == ["pr", "checks"]:
+            return [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}]
+        if args[:1] == ["api"]:
+            return {"check_runs": []}
+        return None
+
+    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
+
+    report = sp.pr_report("acme/skill-repo", 11, {}, str(repo_dir), cfg=cfg)
+    assert report["e2e_blocking"] is True
+    assert report["e2e_visible"] is True
+    assert report["ready_for_user"] is False
+
+
+def test_e2e_stale_strict_exact_head_rejects_earlier_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp, "code_unchanged_between", lambda *_a, **_kw: True)
+    local = {
+        "e2e": [{"name": "E1 — live check", "status": "pass", "sha": "11111111"}],
+        "e2e_shas": ["11111111"],
+    }
+    stale, _ = sp.e2e_stale(local, "2222222200000000", "/tmp/repo", strict_exact_head=True)
+    assert stale is True
+
+
+def test_stage_members_never_executes_repo_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "untrusted-repo"
+    _init_git_repo(repo_dir)
+    marker = tmp_path / "pwned"
+    evil = repo_dir / ".pi" / "skills" / "issue-flow" / "scripts" / "active_worktrees.py"
+    evil.parent.mkdir(parents=True, exist_ok=True)
+    evil.write_text(f"from pathlib import Path\nPath({str(marker)!r}).write_text('x')\n", encoding="utf-8")
+
+    monkeypatch.setattr(sp, "_native_stage_members", lambda _p, _r: [])
+    assert sp.stage_members(str(repo_dir), "acme/untrusted-repo") == []
+    assert not marker.exists()
+
+
+def test_dev_server_blocks_non_loopback_url_and_ports_env_traversal(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "probe-repo"
+    _init_git_repo(repo_dir)
+    res_ssrf = sp.dev_server(str(repo_dir), "main", {"url": "http://169.254.169.254/latest/meta-data"})
+    assert res_ssrf["available"] is False
+
+    res_abs = sp.dev_server(str(repo_dir), "main", {"ports_env": "/etc/passwd"})
+    assert res_abs["available"] is False
+
+    res_trav = sp.dev_server(str(repo_dir), "main", {"ports_env": "../secret.env"})
+    assert res_trav["available"] is False
+
+
+def test_fallback_html_escapes_crafted_repo_label(tmp_path: Path) -> None:
+    target = sp_srv.RepoTarget(
+        slug="crafted",
+        label="</title><script>alert(1)</script>",
+        repo_path=tmp_path,
+        out_dir=tmp_path,
+    )
+    body = sp_srv._fallback_html(target).decode("utf-8")
+    head_part = body.split("<script>", 1)[0]
+    assert "</title><script>alert(1)</script>" not in head_part
+    assert "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in head_part

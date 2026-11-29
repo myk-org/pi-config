@@ -327,6 +327,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       waitForDaemon(port, maxWaitSeconds, (msg) => log.debug(msg), async (p) => Boolean(await probeHealth(p))));
 
   let shutDown = false;
+  let sessionGen = 0;
   let activePort: number | null = null;
   let activeSlug: string | null = null;
   let lastCtx: any = null;
@@ -366,25 +367,47 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     return null;
   }
 
-  async function ensureRegistered(port: number, cwd: string): Promise<string | null> {
+  async function ensureRegistered(
+    port: number,
+    cwd: string,
+  ): Promise<{ attempted: boolean; ok: boolean; slug: string | null }> {
     const root = resolveRoot(cwd);
-    if (!root) return null;
+    if (!root) return { attempted: false, ok: true, slug: null };
     const label = path.basename(root);
     const res = await registerRepo(port, root, label);
-    if (res.ok && res.slug) return res.slug;
-    return slugifyRepoLabel(label);
+    if (res.ok && res.slug) {
+      return { attempted: true, ok: true, slug: res.slug };
+    }
+    log.warn("statuspage_repo_register_failed", { port, root, label });
+    return { attempted: true, ok: false, slug: null };
   }
 
-  async function startDaemon(ctx: any, notifyProgress: boolean): Promise<DaemonActionResult> {
+  function clearActiveState(ctx: any): void {
+    activePort = null;
+    activeSlug = null;
+    updateTuiSlot(ctx);
+    emitInfo();
+  }
+
+  async function startDaemon(
+    ctx: any,
+    notifyProgress: boolean,
+    expectedGen?: number,
+  ): Promise<DaemonActionResult> {
     const cwd = ctx?.cwd || process.cwd();
+    const isStale = () => shutDown || (expectedGen !== undefined && expectedGen !== sessionGen);
     const existing = await detectRunning();
+    if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     if (existing) {
+      const reg = await ensureRegistered(existing.health.port, cwd);
+      if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
       activePort = existing.health.port;
-      activeSlug = await ensureRegistered(activePort, cwd);
+      activeSlug = reg.ok ? reg.slug : null;
       updateTuiSlot(ctx);
       emitInfo();
       const url = buildStatuspageRepoUrl(activePort, activeSlug);
-      return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}` };
+      const regNote = reg.attempted && !reg.ok ? " (repo registration failed; showing hub root)" : "";
+      return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}${regNote}` };
     }
 
     const repoRoot = resolveRoot(cwd);
@@ -393,7 +416,9 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     }
     spawnServer(configuredPort, repoRoot, lockfilePath);
     const ready = await waitReady(configuredPort, STARTUP_WAIT_SECONDS);
+    if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     if (!ready) {
+      clearActiveState(ctx);
       return {
         ok: false,
         running: false,
@@ -402,33 +427,40 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       };
     }
 
+    const reg = await ensureRegistered(configuredPort, cwd);
+    if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     activePort = configuredPort;
-    activeSlug = await ensureRegistered(activePort, cwd);
+    activeSlug = reg.ok ? reg.slug : null;
     updateTuiSlot(ctx);
     emitInfo();
     const url = buildStatuspageRepoUrl(activePort, activeSlug);
-    return { ok: true, running: true, port: activePort, text: `statuspage running at ${url}` };
+    const regNote = reg.attempted && !reg.ok ? " (repo registration failed; showing hub root)" : "";
+    return { ok: true, running: true, port: activePort, text: `statuspage running at ${url}${regNote}` };
   }
 
   async function stopDaemon(ctx: any): Promise<DaemonActionResult> {
-    const lock = readStatuspageLockfile(lockfilePath);
     const running = await detectRunning();
-    const pid = lock?.pid ?? running?.health.pid ?? null;
     let stopped = false;
-    if (pid) {
-      stopped = stopPid(pid);
+    if (running) {
+      // Only signal a PID verified against the live healthy statuspage daemon (never a stale lock PID).
+      const verifiedPid =
+        running.health.pid ??
+        (running.lock && running.health.port === running.lock.port && isProcessAlive(running.lock.pid)
+          ? running.lock.pid
+          : null);
+      if (verifiedPid) {
+        stopped = stopPid(verifiedPid);
+      }
     }
     try {
-      if (fs.existsSync(lockfilePath) && (!pid || !isProcessAlive(pid) || stopped)) {
+      // Clean up lockfile whenever no healthy daemon remains (including stale locks from crashed runs).
+      if (fs.existsSync(lockfilePath) && (!running || stopped)) {
         fs.unlinkSync(lockfilePath);
       }
     } catch {
       /* ignore */
     }
-    activePort = null;
-    activeSlug = null;
-    updateTuiSlot(ctx);
-    emitInfo();
+    clearActiveState(ctx);
     if (!running && !stopped) {
       return { ok: true, running: false, port: null, text: "statuspage is not running." };
     }
@@ -499,35 +531,46 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     emitInfo();
   });
 
-  pi.on("session_start", (_event, ctx) => {
+  function syncSession(ctx: any, allowAutoSpawn: boolean): void {
     if (shutDown) return;
+    const gen = ++sessionGen;
     lastCtx = ctx;
     const cwd = ctx?.cwd || process.cwd();
     const isInteractiveTui = ctx?.mode === "tui";
     void (async () => {
       try {
         const running = await detectRunning();
-        if (shutDown) return;
+        if (shutDown || gen !== sessionGen) return;
         if (running) {
+          const reg = await ensureRegistered(running.health.port, cwd);
+          if (shutDown || gen !== sessionGen) return;
           activePort = running.health.port;
-          activeSlug = await ensureRegistered(activePort, cwd);
-          if (shutDown) return;
+          activeSlug = reg.ok ? reg.slug : null;
           updateTuiSlot(ctx);
           emitInfo();
           return;
         }
-        // Only interactive TUI sessions inside a git repo auto-spawn the loopback daemon.
-        if (isInteractiveTui && resolveRoot(cwd)) {
-          await startDaemon(ctx, false);
+        if (allowAutoSpawn && isInteractiveTui && resolveRoot(cwd)) {
+          await startDaemon(ctx, false, gen);
+        } else if (!shutDown && gen === sessionGen) {
+          clearActiveState(ctx);
         }
       } catch (err: any) {
-        log.debug("statuspage_session_start_error", { error: err?.message ?? String(err) });
+        log.debug("statuspage_session_sync_error", { error: err?.message ?? String(err) });
       }
     })();
+  }
+
+  pi.on("session_start", (event, ctx) => {
+    // Allow auto-spawn on initial startup/reload; on resume/fork/new attach & re-register cleanly.
+    const reason = (event as { reason?: string } | null)?.reason;
+    const allowAutoSpawn = !reason || reason === "startup" || reason === "reload";
+    syncSession(ctx, allowAutoSpawn);
   });
 
   pi.on("session_shutdown", () => {
     shutDown = true;
+    sessionGen++;
     if (lastCtx) {
       clearSlot("statuspage", lastCtx);
       lastCtx = null;

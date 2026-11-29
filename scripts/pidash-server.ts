@@ -178,6 +178,10 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     if (parsed.model !== undefined) piClient.session.model = parsed.model;
     if (parsed.contextWindow !== undefined) piClient.session.contextWindow = parsed.contextWindow;
     if (parsed.thinkingLevel !== undefined) piClient.session.thinkingLevel = parsed.thinkingLevel;
+    piClient.session.statuspagePort =
+      typeof parsed.statuspagePort === "number" && parsed.statuspagePort > 0 ? parsed.statuspagePort : null;
+    piClient.session.statuspageSlug =
+      typeof parsed.statuspageSlug === "string" && parsed.statuspageSlug.trim() ? parsed.statuspageSlug.trim() : null;
     updatePidashSession(piClient.session, parsed);
     if (typeof parsed.afkActive !== "boolean") {
       piClient.session.afkActive = false;

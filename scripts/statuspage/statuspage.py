@@ -402,7 +402,7 @@ def detect_ai_reviewer_provider(
 
 def coderabbit_review(
     checks: list[dict[str, Any]],
-    threads_open: int,
+    threads_open: int | None,
     head: str,
 ) -> tuple[dict[str, Any], bool, str]:
     """Derive CodeRabbit AI review state from PR check runs and unresolved threads."""
@@ -421,10 +421,12 @@ def coderabbit_review(
         return review, False, "CodeRabbit not run"
 
     buckets = [str(c.get("bucket") or "").lower() for c in cr_checks]
-    if any(b == "fail" for b in buckets):
+    if any(b in ("fail", "cancel") for b in buckets):
         status, approved, verdict = "changes_requested", False, "changes requested"
     elif any(b in ("pending", "missing") for b in buckets):
         status, approved, verdict = "pending", False, "review pending"
+    elif threads_open is None:
+        status, approved, verdict = "threads_unknown", False, "threads unknown"
     elif threads_open > 0:
         status, approved, verdict = "open_threads", False, f"not approved ({threads_open} open)"
     else:
@@ -448,6 +450,10 @@ def check_key(name: str) -> str:
     return (name or "").split(" - ", 1)[0].strip()
 
 
+PASSING_CHECK_BUCKETS = frozenset({"pass", "skipping"})
+PENDING_CHECK_BUCKETS = frozenset({"pending", "missing"})
+
+
 def classify_checks(
     checks: list[dict[str, Any]],
     *,
@@ -461,11 +467,16 @@ def classify_checks(
     When ``watched_checks`` is non-empty, enforces that exact configured list (plus any
     ``extra_required_checks``) with ``bucket: missing`` for any required check that never reported.
     When ``watched_checks`` is empty, dynamically watches every non-human-gated check reported on
-    the PR excluding ``ignored_checks``, and adds ``bucket: missing`` entries for any
-    ``extra_required_checks`` that did not report.
+    the PR excluding ``ignored_checks``, promotes any ``extra_required_checks`` directly into
+    ``watched`` (even if listed in ``human_gated_checks``), and adds ``bucket: missing`` entries
+    for any ``extra_required_checks`` that did not report.
+
+    Any required check whose bucket is not ``pass``/``skipping``/``pending``/``missing`` (including
+    ``fail`` and ``cancel``) is treated as failed so it blocks readiness.
     """
     human_keys = {check_key(n): n for n in human_gated_checks}
     ignored_keys = {check_key(n) for n in ignored_checks}
+    extra_req_keys = {check_key(n) for n in extra_required_checks if check_key(n)}
 
     if watched_checks:
         combined_watched: list[str] = []
@@ -491,6 +502,8 @@ def classify_checks(
             })
         human_gated = []
         for name in human_gated_checks:
+            if check_key(name) in seen_wk:
+                continue
             found_hg = by_key.pop(check_key(name), {})
             human_gated.append({
                 "name": found_hg.get("name") or name,
@@ -502,14 +515,17 @@ def classify_checks(
         other = list(by_key.values())
         return {
             "watched": watched,
-            "watched_failed": [c["name"] for c in watched if c["bucket"] == "fail"],
-            "watched_pending": [c["name"] for c in watched if c["bucket"] in {"pending", "missing"}],
+            "watched_failed": [
+                c["name"] for c in watched if c["bucket"] not in PASSING_CHECK_BUCKETS | PENDING_CHECK_BUCKETS
+            ],
+            "watched_pending": [c["name"] for c in watched if c["bucket"] in PENDING_CHECK_BUCKETS],
             "watched_total": len(combined_watched),
             "human_gated": human_gated,
             "other": other,
         }
 
-    # Dynamic mode: watch every reported check that is neither human-gated nor ignored.
+    # Dynamic mode: resolve explicitly configured extra_required_checks before human-gated bucketing
+    # so a passing/failing webhook check like `verified` or `can-be-merged` is never marked MISSING.
     watched = []
     human_gated = []
     other = []
@@ -527,7 +543,10 @@ def classify_checks(
             "bucket": check.get("bucket") or "missing",
             "link": check.get("link") or "",
         }
-        if ckey in human_keys:
+        if ckey in extra_req_keys:
+            watched.append(entry)
+            seen_watched_keys.add(ckey)
+        elif ckey in human_keys:
             canonical = human_keys[ckey]
             human_gated.append({
                 **entry,
@@ -553,8 +572,10 @@ def classify_checks(
 
     return {
         "watched": watched,
-        "watched_failed": [c["name"] for c in watched if c["bucket"] == "fail"],
-        "watched_pending": [c["name"] for c in watched if c["bucket"] in {"pending", "missing"}],
+        "watched_failed": [
+            c["name"] for c in watched if c["bucket"] not in PASSING_CHECK_BUCKETS | PENDING_CHECK_BUCKETS
+        ],
+        "watched_pending": [c["name"] for c in watched if c["bucket"] in PENDING_CHECK_BUCKETS],
         "watched_total": len(watched),
         "human_gated": human_gated,
         "other": other,
@@ -607,23 +628,51 @@ def has_runtime_surface(path: str, rules: dict[str, Any] | None = None) -> bool:
 
 
 def unresolved_threads(pr_url: str) -> int | None:
-    """Count unresolved review threads on GitHub — the maintainer's view."""
+    """Count unresolved review threads on GitHub across all pages, or None on lookup failure."""
     m = re.match(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)", pr_url or "")
     if not m:
         return None
     owner, name, number = m.groups()
     query = (
-        f'query{{repository(owner:"{owner}",name:"{name}"){{pullRequest(number:{number})'
-        "{reviewThreads(first:100){nodes{isResolved}}}}}"
+        "query($owner:String!,$name:String!,$number:Int!,$after:String){"
+        "repository(owner:$owner,name:$name){pullRequest(number:$number){"
+        "reviewThreads(first:100,after:$after){nodes{isResolved}pageInfo{hasNextPage endCursor}}}}}"
     )
-    code, out, _ = run(["gh", "api", "graphql", "-f", f"query={query}"], timeout=120)
-    if code != 0:
-        return None
-    try:
-        nodes = json.loads(out)["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
-    except (json.JSONDecodeError, KeyError, TypeError):
-        return None
-    return sum(1 for n in nodes if not n.get("isResolved"))
+    total_unresolved = 0
+    cursor: str | None = None
+    for _ in range(50):
+        cmd = [
+            "gh",
+            "api",
+            "graphql",
+            "-f",
+            f"query={query}",
+            "-F",
+            f"owner={owner}",
+            "-F",
+            f"name={name}",
+            "-F",
+            f"number={number}",
+        ]
+        if cursor is not None:
+            cmd.extend(["-F", f"after={cursor}"])
+        code, out, _ = run(cmd, timeout=120)
+        if code != 0:
+            return None
+        try:
+            threads_obj = json.loads(out)["data"]["repository"]["pullRequest"]["reviewThreads"]
+            nodes = threads_obj["nodes"]
+            page_info = threads_obj.get("pageInfo") or {}
+        except (json.JSONDecodeError, KeyError, TypeError):
+            return None
+        total_unresolved += sum(1 for n in nodes if isinstance(n, dict) and not n.get("isResolved"))
+        if not page_info.get("hasNextPage"):
+            return total_unresolved
+        next_cursor = page_info.get("endCursor")
+        if not isinstance(next_cursor, str) or not next_cursor:
+            return total_unresolved
+        cursor = next_cursor
+    return total_unresolved
 
 
 def qodo_review(pr_url: str, *, qodo_dir: Path | None = None) -> dict[str, Any]:
@@ -978,7 +1027,7 @@ def ready_for_user(
     *,
     approved: bool = False,
     reviewed_sha_kind: str = "",
-    threads_open: int = 0,
+    threads_open: int | None = 0,
     watched_failed: list[str] = (),  # type: ignore[assignment]
     watched_pending: list[str] = (),  # type: ignore[assignment]
     badge_kind: str = "yes",
@@ -991,13 +1040,16 @@ def ready_for_user(
     e2e_blocking: bool = True,
     review_decision: str | None = None,
 ) -> bool:
-    """May the maintainer merge this? Single authoritative 2-layer verdict for the whole page.
+    """Is every automated gate green so the PR is ready for maintainer action?
 
     Layer 1 (Universal Core): open, not draft, not unpushed, ``MERGEABLE``, zero failing or
-    pending required checks, ``0`` unresolved review threads, and GitHub ``reviewDecision``
-    satisfied (not ``CHANGES_REQUESTED`` / ``REVIEW_REQUIRED``).
+    pending required checks, ``0`` known unresolved review threads (``None`` fails closed),
+    and GitHub ``reviewDecision`` satisfied (not ``CHANGES_REQUESTED`` / ``REVIEW_REQUIRED``).
     Layer 2 (Composable Gates): when ``ai_reviewer_active`` is True, also requires AI reviewer
     approval at HEAD; when ``e2e_blocking`` is True, also requires ``badge_kind == "yes"``.
+
+    Human-gated webhook checks (``can-be-merged``, ``verified``) are tracked separately in
+    ``merge_ready`` (unless explicitly promoted into ``statuspage_required_checks``).
     """
     if unpushed or draft:
         return False
@@ -1007,7 +1059,7 @@ def ready_for_user(
         return False
     if watched_failed or watched_pending:
         return False
-    if threads_open != 0:
+    if threads_open is None or threads_open != 0:
         return False
     decision = str(review_decision or "").strip().upper()
     if decision in GITHUB_BLOCKING_REVIEW_DECISIONS:
@@ -1017,6 +1069,13 @@ def ready_for_user(
     if e2e_blocking and badge_kind != "yes":
         return False
     return True
+
+
+def is_merge_ready(ready: bool, human_gated: list[dict[str, Any]]) -> bool:
+    """True only when ``ready_for_user`` holds AND every present human-gated check passed."""
+    if not ready:
+        return False
+    return all(str(c.get("bucket") or "").lower() in PASSING_CHECK_BUCKETS for c in human_gated)
 
 
 def number_badge(
@@ -1135,8 +1194,14 @@ def e2e_stale(
     head: str,
     repo_path: str = "",
     rules: dict[str, Any] | None = None,
+    *,
+    strict_exact_head: bool = False,
 ) -> tuple[bool, str]:
-    """Return ``(is_stale, joined_shas)`` for executed e2e rows."""
+    """Return ``(is_stale, joined_shas)`` for executed e2e rows.
+
+    When ``strict_exact_head`` is True (blocking E2E gate), any executed row whose SHA does not
+    identify the exact current ``head`` is stale so earlier commits cannot satisfy exact-HEAD proof.
+    """
     ran = [c for c in local.get("e2e") or [] if c.get("status") in {"pass", "fail"}]
     shas = local.get("e2e_shas") or []
     stale = False
@@ -1144,10 +1209,11 @@ def e2e_stale(
         row_sha = row.get("sha") or ""
         if sha_matches(row_sha, head):
             continue
-        if repo_path and row_sha and code_unchanged_between(repo_path, row_sha, head, rules):
-            continue
-        if repo_path and row_sha and exemption_covers(local, repo_path, row_sha, head, rules):
-            continue
+        if not strict_exact_head:
+            if repo_path and row_sha and code_unchanged_between(repo_path, row_sha, head, rules):
+                continue
+            if repo_path and row_sha and exemption_covers(local, repo_path, row_sha, head, rules):
+                continue
         stale = True
         break
     return stale, "/".join(shas)
@@ -1863,19 +1929,47 @@ def collect_open_issues(
     return issues
 
 
+LOOPBACK_PROBE_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_probe_url(raw_url: str) -> bool:
+    """Allow dev-server HTTP probes only for explicit loopback http(s) destinations."""
+    try:
+        parsed = urllib.parse.urlparse(raw_url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    return host in LOOPBACK_PROBE_HOSTS
+
+
+class _LoopbackOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects that leave loopback destinations."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        if not _is_loopback_probe_url(newurl):
+            raise urllib.error.URLError("redirect to non-loopback host blocked")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def dev_server(repo_path: str, branch: str, probe_cfg: dict[str, Any] | None) -> dict[str, Any]:
-    """Probe an optional repo-configured dev server (HTTP URL or worktree .ports.env)."""
+    """Probe an optional repo-configured dev server (loopback HTTP URL or contained worktree .ports.env)."""
     if not isinstance(probe_cfg, dict):
         return {"available": False, "reason": "none"}
 
-    # Mode 1: Direct URL probe {url, label?}
+    # Mode 1: Direct URL probe {url, label?} — strictly loopback-only to prevent SSRF from untrusted repos.
     if probe_cfg.get("url"):
-        url = str(probe_cfg["url"])
+        url = str(probe_cfg["url"]).strip()
+        if not _is_loopback_probe_url(url):
+            log.warning("blocked non-loopback dev_server_probe url=%s", url)
+            return {"available": False, "reason": "non-loopback url blocked"}
         label = str(probe_cfg.get("label") or url.replace("http://", "").replace("https://", ""))
         running = False
         try:
+            opener = urllib.request.build_opener(_LoopbackOnlyRedirectHandler)
             req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
+            with opener.open(req, timeout=2.0) as resp:
                 running = 200 <= resp.status < 500
         except (urllib.error.URLError, OSError, ValueError):
             running = False
@@ -1886,16 +1980,25 @@ def dev_server(repo_path: str, branch: str, probe_cfg: dict[str, Any] | None) ->
             "label": label,
         }
 
-    # Mode 2: Per-worktree .ports.env + docker container probe (fully config-driven)
-    ports_rel = str(probe_cfg.get("ports_env") or "")
+    # Mode 2: Per-worktree .ports.env + docker container probe (strictly confined inside worktree root).
+    ports_rel = str(probe_cfg.get("ports_env") or "").strip()
     if not ports_rel or not branch:
         return {"available": False, "reason": "none"}
+    if Path(ports_rel).is_absolute():
+        log.warning("blocked absolute ports_env path=%s", ports_rel)
+        return {"available": False, "reason": "invalid ports_env path"}
 
     wt_branches = _list_worktree_branches(repo_path)
     wt_path = next((p for p, b in wt_branches.items() if b == branch), "")
     if not wt_path:
         return {"available": False, "reason": "no worktree"}
-    ports_file = Path(wt_path) / ports_rel
+    wt_root = Path(wt_path).resolve()
+    try:
+        ports_file = (wt_root / ports_rel).resolve()
+        ports_file.relative_to(wt_root)
+    except (OSError, ValueError):
+        log.warning("blocked ports_env traversal path=%s worktree=%s", ports_rel, wt_root)
+        return {"available": False, "reason": "ports_env outside worktree"}
     if not ports_file.is_file():
         return {"available": False, "reason": f"no {ports_rel}"}
 
@@ -2004,6 +2107,7 @@ def pr_report(
     ai_active = ai_provider != "off"
 
     dedup = None
+    threads_open: int | None
     if ai_provider == "qodo":
         review = qodo_review(
             pr_url,
@@ -2011,14 +2115,13 @@ def pr_report(
         )
         approved, verdict = qodo_verdict(review, head)
         annotate_reviewed(review, dedup, head)
-        threads_open = int(review.get("threads_open") or 0)
+        raw_threads = review.get("threads_open")
+        threads_open = raw_threads if isinstance(raw_threads, int) else None
     elif ai_provider == "coderabbit":
-        threads_raw = unresolved_threads(pr_url)
-        threads_open = int(threads_raw or 0)
+        threads_open = unresolved_threads(pr_url)
         review, approved, verdict = coderabbit_review(checks, threads_open, head)
     else:
-        threads_raw = unresolved_threads(pr_url)
-        threads_open = int(threads_raw or 0)
+        threads_open = unresolved_threads(pr_url)
         review = {
             "available": False,
             "skipped": True,
@@ -2050,7 +2153,12 @@ def pr_report(
     e2e_gate = str(active_cfg.get("e2e_gate") or "auto").strip().lower()
     if e2e_gate not in E2E_GATE_MODES:
         e2e_gate = "auto"
-    e2e_blocking = e2e_gate == "required"
+    if e2e_gate == "required":
+        e2e_blocking = True
+    elif e2e_gate == "auto":
+        e2e_blocking = repo_requires_e2e(repo_path, active_cfg)
+    else:
+        e2e_blocking = False
 
     raw_local = local.get(str(number)) or local.get(number) or {"note": "no local verification recorded"}  # type: ignore[call-overload]
     e2e_problems = invalid_e2e_rows(raw_local) if isinstance(raw_local, dict) else []
@@ -2082,7 +2190,13 @@ def pr_report(
         premature = False
         badge = {"kind": "yes", "text": ""}
     else:
-        stale, ran_sha = e2e_stale(local_report, head, repo_path, rules)
+        stale, ran_sha = e2e_stale(
+            local_report,
+            head,
+            repo_path,
+            rules,
+            strict_exact_head=e2e_blocking,
+        )
         open_count = int(review.get("open") or 0) if ai_active else 0
         premature = bool(open_count > 0 and any(c.get("status") == "pass" for c in local_report["e2e"]))
         badge = e2e_badge(
@@ -2143,6 +2257,7 @@ def pr_report(
         e2e_blocking=e2e_blocking,
         review_decision=review_decision,
     )
+    merge_ready = is_merge_ready(ready, classified["human_gated"])
     number_kind = number_badge(
         ready,
         badge["kind"],
@@ -2199,6 +2314,7 @@ def pr_report(
         "e2e_badge": badge,
         "local": local_report,
         "ready_for_user": ready,
+        "merge_ready": merge_ready,
         "threads_open": threads_open,
         "number_badge": number_kind,
         "unpushed": unpushed,
@@ -2349,22 +2465,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
 
 
 def stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
-    """Collect active/excluded worktrees via repo's ``active_worktrees.py`` if present, else native git+gh."""
-    repo_script = Path(repo_path) / ".pi" / "skills" / "issue-flow" / "scripts" / "active_worktrees.py"
-    if repo_script.is_file():
-        code, out, err = run([sys.executable, str(repo_script), "--json"], timeout=180, cwd=repo_path)
-        if out.find("{") >= 0:
-            try:
-                payload = json.loads(out[out.find("{") :])
-                if code in (0, 4):
-                    return payload.get("all") or payload.get("active") or []
-            except json.JSONDecodeError:
-                pass
-        print(
-            f"statuspage: active_worktrees.py unavailable ({err.strip()[:120]}), "
-            "falling back to built-in worktree scan",
-            file=sys.stderr,
-        )
+    """Collect active/excluded worktrees strictly via native git+gh (never executes repo-supplied scripts)."""
     return _native_stage_members(repo_path, repo)
 
 
@@ -2475,7 +2576,9 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
         decision = str(pr.get("review_decision") or "").strip().upper()
         if decision in GITHUB_BLOCKING_REVIEW_DECISIONS:
             gaps.append(f"review: {decision.lower().replace('_', ' ')}")
-        if pr.get("threads_open"):
+        if pr.get("threads_open") is None:
+            gaps.append("unresolved threads unknown")
+        elif pr.get("threads_open"):
             gaps.append(f"{pr['threads_open']} open thread(s)")
         e2e_blocking = pr.get("e2e_blocking", True)
         badge = pr.get("e2e_badge") or {}
@@ -3059,6 +3162,9 @@ def main(argv: list[str] | None = None) -> int:
     e2e_mode = str(cfg.get("e2e_gate") or "auto").strip().lower()
     if e2e_mode not in E2E_GATE_MODES:
         e2e_mode = "auto"
+    e2e_blocking_effective = (
+        True if e2e_mode == "required" else (repo_requires_e2e(repo_path, cfg) if e2e_mode == "auto" else False)
+    )
 
     attention: list[dict[str, Any]] = []
     if _attention_should_run(cfg.get("attention_enabled", "auto"), out):
@@ -3096,7 +3202,7 @@ def main(argv: list[str] | None = None) -> int:
             "ai_reviewer_mode": ai_mode,
             "ai_reviewer": resolved_ai_provider,
             "e2e_mode": e2e_mode,
-            "e2e_blocking": e2e_mode == "required",
+            "e2e_blocking": e2e_blocking_effective,
             "stage_branch": resolved_stage_branch or "",
             "stage_active": bool(stage_data and stage_data.get("available")),
             "required_checks": list(cfg.get("required_checks") or []),
@@ -3118,7 +3224,9 @@ def main(argv: list[str] | None = None) -> int:
             "qodo_approved": sum(1 for r in reports if r.get("qodo_approved")),
             "failing_check": sum(1 for r in reports if r.get("watched_failed")),
             "ready_for_user": sum(1 for r in reports if r.get("ready_for_user")),
-            "prs_with_open_threads": sum(1 for r in reports if r.get("threads_open")),
+            "prs_with_open_threads": sum(
+                1 for r in reports if isinstance(r.get("threads_open"), int) and r["threads_open"] > 0
+            ),
             "coms_peers": len(coms_peers),
             "open_issues": len(open_issues),
         },

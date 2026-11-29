@@ -42,6 +42,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -474,8 +475,14 @@ def _repo_summary_entry(target: RepoTarget) -> dict[str, Any]:
     }
 
 
+def _sanitize_label(raw: str) -> str:
+    cleaned = "".join(ch for ch in raw if ch >= " " and ch != "\x7f").strip()
+    return cleaned[:128]
+
+
 def _fallback_html(target: RepoTarget | None) -> bytes:
-    label = target.label if target is not None else "Projects"
+    label = _sanitize_label(target.label if target is not None else "Projects") or "Projects"
+    safe_label = html_escape(label, quote=True)
     template = (Path(__file__).parent / "statuspage.html").read_text(encoding="utf-8")
     empty_payload: dict[str, Any] = {
         "generated_at": "",
@@ -492,8 +499,8 @@ def _fallback_html(target: RepoTarget | None) -> bytes:
     }
     html = (
         template
-        .replace("__TITLE__", f"{label} — PR status")
-        .replace("__HEADING__", f"{label} PR status")
+        .replace("__TITLE__", f"{safe_label} — PR status")
+        .replace("__HEADING__", f"{safe_label} PR status")
         .replace("__DATA__", json.dumps(empty_payload).replace("</", "<\\/"))
         .replace("__STAGE__", "")
         .replace("__ATTENTION__", "")
@@ -826,7 +833,11 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             if out_dir is not None and not out_dir.is_absolute():
                 self._send_json(400, {"error": "out_dir must be an absolute path"})
                 return
-            label = str(body.get("label") or "").strip()
+            raw_label = str(body.get("label") or "")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_label) or len(raw_label.strip()) > 128:
+                self._send_json(400, {"error": "invalid label"})
+                return
+            label = _sanitize_label(raw_label)
             try:
                 target, created = self.server.register_repo(repo_path, label=label, out_dir=out_dir)
             except ValueError as exc:

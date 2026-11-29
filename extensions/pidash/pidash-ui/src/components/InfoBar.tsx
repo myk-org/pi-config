@@ -105,7 +105,8 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
     };
   }, [session.statuspagePort, session.cwd]);
 
-  const statuspageUrl = buildStatuspageUrl(session, daemonStatuspagePort);
+  const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
+  const statuspageUrl = buildStatuspageUrl(session, daemonStatuspagePort, browserHostname);
   const filterRef = useRef<HTMLInputElement>(null);
   const thinkingButtonRef = useRef<HTMLButtonElement>(null);
   const thinkingOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);

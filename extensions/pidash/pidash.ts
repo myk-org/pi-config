@@ -1706,6 +1706,8 @@ export function registerPidash(
       });
       const nextSessionFile = switchCtx.sessionManager?.getSessionFile?.() || switchCtx.sessionFile || "";
       lastSessionFile = nextSessionFile;
+      statuspagePort = null;
+      statuspageSlug = null;
       client.send({
         type: "session_switch",
         sessionId,
@@ -1720,11 +1722,14 @@ export function registerPidash(
         // capability the daemon relies on (Qodo 3e547c6d / 24f50129).
         ...modelInfoPayload(switchCtx.model),
         thinkingLevel: (pi as any).getThinkingLevel?.() || "medium",
+        statuspagePort: null,
+        statuspageSlug: null,
         trailTokenSavings,
         afkActive,
         afkReason: afkReason ?? null,
         afkActivatedAt: afkActivatedAt ?? null,
       });
+      try { pi.events.emit("statuspage:request-info", undefined); } catch {}
       log.debug(`session_switch sent: cwd=${switchCtx.cwd}`);
       if (event?.reason === "new") {
         const entries = switchCtx.sessionManager?.getEntries?.() || [];
