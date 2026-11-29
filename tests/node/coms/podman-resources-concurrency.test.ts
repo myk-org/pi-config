@@ -389,6 +389,7 @@ describe("/coms revive forwarding & cross-process spawn cap (#1562)", () => {
     fs.writeFileSync(
       path.join(globalDir, "pi-config-settings.json"),
       JSON.stringify({
+        coms_peer_sandbox: "podman",
         coms_peer_sandbox_cpus: 10,
         coms_peer_sandbox_memory: "16GiB",
         coms_peer_sandbox_pids_limit: 2048,

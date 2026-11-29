@@ -275,6 +275,9 @@ All require active coms (`coms_start`); while inactive every one of them returns
 | `coms_task_get` | Fetch one peer task with status, owner, description, and blocker state | `target`, `task_id` |
 | `coms_task_update` | Update a peer task you created (`createdBy` must match) | `target`, `task_id`, `status` (`pending`/`in_progress`/`completed`/`deleted`), `subject`, `description`, `activeForm`, `owner`, `metadata` (merge; `null` deletes), `addBlocks[]`, `addBlockedBy[]` |
 | `coms_task_delete` | Delete a peer task you created; refused while the task is `in_progress` | `target`, `task_id` |
+| `coms_peer_spawn` | Spawn a supervised `pi --coms` worker peer; runtime isolation is controlled exclusively by global `coms_peer_sandbox` (`"off"` = native, `"podman"` = rootless Podman container; fails closed if Podman is unavailable) and cannot be overridden by the LLM | `cname`, `purpose`, `project`, `cwd` |
+| `coms_peers` | List live peers from the registry (defaults to current project; works when coms is inactive) | `project` (name or `"*"` for all), `name` |
+| `coms_peer_kill` | Stop a running supervised peer by name or all supervised peers in scope | `name`, `project`, `all` |
 
 `coms_send`'s description carries an explicit anti-loop warning: do not call it to reply to an inbound `[from <peer>]` message — the extension auto-captures your final assistant text as the reply.
 

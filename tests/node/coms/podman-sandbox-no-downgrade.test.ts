@@ -72,7 +72,7 @@ function makeStoppedRow(overrides: Partial<RegistryRow>): RegistryRow {
   };
 }
 
-describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
+describe("Podman sandbox sole-authority enforcement (#1569)", () => {
   let comsDir: string;
   let globalDir: string;
   let repoDir: string;
@@ -81,9 +81,9 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
   beforeEach(() => {
     savedEnvSandbox = process.env.PI_COMS_PEER_SANDBOX;
     delete process.env.PI_COMS_PEER_SANDBOX;
-    comsDir = makeTempDir("coms-nodowngrade-dir-");
-    globalDir = makeTempDir("coms-nodowngrade-global-");
-    repoDir = makeTempDir("coms-nodowngrade-repo-");
+    comsDir = makeTempDir("coms-sole-auth-dir-");
+    globalDir = makeTempDir("coms-sole-auth-global-");
+    repoDir = makeTempDir("coms-sole-auth-repo-");
     fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
     setGlobalSettingsPath(path.join(globalDir, "pi-config-settings.json"));
     clearSettingsCache();
@@ -114,76 +114,23 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
     });
   }
 
-  it("refuses sandbox='off' via coms_peer_spawn when global coms_peer_sandbox='podman'", async () => {
-    writeGlobalSettings({ coms_peer_sandbox: "podman" });
+  it("omits sandbox parameter from coms_peer_spawn tool schema", () => {
     const { pi, tools } = makeFakePi();
-    let spawnCount = 0;
-    let resolverCalls = 0;
-
-    registerComs(pi, {
-      comsDir,
-      registerSignalHandlers: false,
-      resolvePodmanImage: async () => {
-        resolverCalls++;
-        return {
-          action: "run",
-          imageTag: "localhost/pi-peer:abc123def456",
-          targetTag: "localhost/pi-peer:abc123def456",
-          usingFallback: false,
-          logPath: "/tmp/podman-build.log",
-        };
-      },
-      spawnProcess: (() => {
-        spawnCount++;
-        return Object.assign(new EventEmitter(), { pid: 10001, unref: () => {} });
-      }) as any,
-    });
-
+    registerComs(pi, { comsDir, registerSignalHandlers: false });
     const spawnTool = tools.get("coms_peer_spawn")!;
-    const res = await spawnTool.execute("tc-1", {
-      cname: "try-downgrade",
-      project: "demo",
-      cwd: repoDir,
-      sandbox: "off",
-    });
+    const propNames = Object.keys(spawnTool.parameters?.properties ?? {}).sort();
 
-    assert.equal(res.isError, true);
-    assert.equal(res.details?.ok, false);
-    assert.equal(res.details?.pid, null);
-    assert.match(res.content[0].text, /sandbox="off" is forbidden/);
-    assert.match(res.content[0].text, /coms_peer_sandbox="podman"/);
-    assert.match(res.content[0].text, /\/pi-config-settings/);
-    assert.equal(spawnCount, 0);
-    assert.equal(resolverCalls, 0);
+    assert.equal("sandbox" in (spawnTool.parameters?.properties ?? {}), false);
+    assert.deepEqual(propNames, ["cname", "cwd", "project", "purpose"]);
   });
 
-  it("refuses sandbox='off' when PI_COMS_PEER_SANDBOX=podman is set in env", async () => {
-    process.env.PI_COMS_PEER_SANDBOX = "podman";
-    clearSettingsCache();
+  it("documents coms_peer_sandbox as sole authority in coms_peer_spawn description", () => {
     const { pi, tools } = makeFakePi();
-    let spawnCount = 0;
+    registerComs(pi, { comsDir, registerSignalHandlers: false });
+    const spawnTool = tools.get("coms_peer_spawn")!;
 
-    registerComs(pi, {
-      comsDir,
-      registerSignalHandlers: false,
-      resolvePodmanImage: okImageResolver(),
-      spawnProcess: (() => {
-        spawnCount++;
-        return Object.assign(new EventEmitter(), { pid: 10002, unref: () => {} });
-      }) as any,
-    });
-
-    const res = await tools.get("coms_peer_spawn")!.execute("tc-2", {
-      cname: "env-downgrade",
-      project: "demo",
-      cwd: repoDir,
-      sandbox: "off",
-    });
-
-    assert.equal(res.isError, true);
-    assert.equal(res.details?.ok, false);
-    assert.match(res.content[0].text, /coms_peer_sandbox="podman"/);
-    assert.equal(spawnCount, 0);
+    assert.match(spawnTool.description ?? "", /controlled exclusively by the global `coms_peer_sandbox` setting/);
+    assert.match(spawnTool.description ?? "", /cannot be overridden/);
   });
 
   it("spawns Podman container when coms_peer_sandbox='podman' with sandbox omitted", async () => {
@@ -201,7 +148,7 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
       }) as any,
     });
 
-    const res = await tools.get("coms_peer_spawn")!.execute("tc-3", {
+    const res = await tools.get("coms_peer_spawn")!.execute("tc-1", {
       cname: "default-pod",
       project: "demo",
       cwd: repoDir,
@@ -214,7 +161,7 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
     assert.equal(spawned[0].args[spawned[0].args.indexOf("--image") + 1], "localhost/pi-peer:abc123def456");
   });
 
-  it("spawns Podman container when coms_peer_sandbox='podman' with explicit sandbox='podman'", async () => {
+  it("ignores caller sandbox='off' when global coms_peer_sandbox='podman'", async () => {
     writeGlobalSettings({ coms_peer_sandbox: "podman" });
     const { pi, tools } = makeFakePi();
     const spawned: Array<{ cmd: string; args: string[] }> = [];
@@ -229,21 +176,23 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
       }) as any,
     });
 
-    const res = await tools.get("coms_peer_spawn")!.execute("tc-4", {
-      cname: "explicit-pod",
+    const res = await tools.get("coms_peer_spawn")!.execute("tc-2", {
+      cname: "override-off",
       project: "demo",
       cwd: repoDir,
-      sandbox: "podman",
+      sandbox: "off",
     });
 
     assert.equal(res.isError, undefined);
     assert.equal(res.details?.ok, true);
     assert.equal(spawned.length, 1);
     assert.equal(spawned[0].args[spawned[0].args.indexOf("--sandbox") + 1], "podman");
+    assert.equal(spawned[0].args[spawned[0].args.indexOf("--image") + 1], "localhost/pi-peer:abc123def456");
   });
 
-  it("allows upgrading to sandbox='podman' when global coms_peer_sandbox='off'", async () => {
-    writeGlobalSettings({ coms_peer_sandbox: "off" });
+  it("ignores caller sandbox='off' when PI_COMS_PEER_SANDBOX=podman is set in env", async () => {
+    process.env.PI_COMS_PEER_SANDBOX = "podman";
+    clearSettingsCache();
     const { pi, tools } = makeFakePi();
     const spawned: Array<{ cmd: string; args: string[] }> = [];
 
@@ -257,11 +206,11 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
       }) as any,
     });
 
-    const res = await tools.get("coms_peer_spawn")!.execute("tc-5", {
-      cname: "upgraded-pod",
+    const res = await tools.get("coms_peer_spawn")!.execute("tc-3", {
+      cname: "env-pod",
       project: "demo",
       cwd: repoDir,
-      sandbox: "podman",
+      sandbox: "off",
     });
 
     assert.equal(res.isError, undefined);
@@ -270,34 +219,46 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
     assert.equal(spawned[0].args[spawned[0].args.indexOf("--sandbox") + 1], "podman");
   });
 
-  it("refuses reviving a previously native peer when global coms_peer_sandbox='podman'", async () => {
-    writeGlobalSettings({ coms_peer_sandbox: "podman" });
-    const { pi } = makeFakePi();
-    let spawnCount = 0;
+  it("ignores caller sandbox='podman' when global coms_peer_sandbox='off'", async () => {
+    writeGlobalSettings({ coms_peer_sandbox: "off" });
+    const { pi, tools } = makeFakePi();
+    const spawned: Array<{ cmd: string; args: string[] }> = [];
+    let resolverCalls = 0;
 
-    const registered = registerComs(pi, {
+    registerComs(pi, {
       comsDir,
       registerSignalHandlers: false,
-      resolvePodmanImage: okImageResolver(),
-      spawnProcess: (() => {
-        spawnCount++;
-        return Object.assign(new EventEmitter(), { pid: 30001, unref: () => {} });
+      resolvePodmanImage: async () => {
+        resolverCalls++;
+        return {
+          action: "run",
+          imageTag: "localhost/pi-peer:abc123def456",
+          targetTag: "localhost/pi-peer:abc123def456",
+          usingFallback: false,
+          logPath: "/tmp/podman-build.log",
+        };
+      },
+      spawnProcess: ((cmd: string, args: readonly string[]) => {
+        spawned.push({ cmd, args: [...args] });
+        return Object.assign(new EventEmitter(), { pid: 20004, unref: () => {} });
       }) as any,
     });
 
-    const outcome = await registered.revivePeer(
-      makeStoppedRow({ name: "old-native", cwd: repoDir, sandbox: "off" }),
-    );
+    const res = await tools.get("coms_peer_spawn")!.execute("tc-4", {
+      cname: "override-podman",
+      project: "demo",
+      cwd: repoDir,
+      sandbox: "podman",
+    });
 
-    assert.equal(outcome.ok, false);
-    assert.equal(spawnCount, 0);
-    if (!outcome.ok) {
-      assert.match(outcome.reason, /Cannot revive native peer "old-native"/);
-      assert.match(outcome.reason, /coms_peer_sandbox="podman"/);
-    }
+    assert.equal(res.isError, undefined);
+    assert.equal(res.details?.ok, true);
+    assert.equal(resolverCalls, 0);
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].args.includes("--sandbox"), false);
   });
 
-  it("allows reviving a previously Podman peer when global coms_peer_sandbox='podman'", async () => {
+  it("revives previously native peer under Podman when coms_peer_sandbox='podman'", async () => {
     writeGlobalSettings({ coms_peer_sandbox: "podman" });
     const { pi } = makeFakePi();
     const spawned: Array<{ cmd: string; args: string[] }> = [];
@@ -306,6 +267,40 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
       comsDir,
       registerSignalHandlers: false,
       resolvePodmanImage: okImageResolver(),
+      spawnProcess: ((cmd: string, args: readonly string[]) => {
+        spawned.push({ cmd, args: [...args] });
+        return Object.assign(new EventEmitter(), { pid: 30001, unref: () => {} });
+      }) as any,
+    });
+
+    const outcome = await registered.revivePeer(
+      makeStoppedRow({ name: "old-native", cwd: repoDir, sandbox: "off" }),
+    );
+
+    assert.equal(outcome.ok, true);
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].args[spawned[0].args.indexOf("--sandbox") + 1], "podman");
+  });
+
+  it("revives previously Podman peer natively when coms_peer_sandbox='off'", async () => {
+    writeGlobalSettings({ coms_peer_sandbox: "off" });
+    const { pi } = makeFakePi();
+    const spawned: Array<{ cmd: string; args: string[] }> = [];
+    let resolverCalls = 0;
+
+    const registered = registerComs(pi, {
+      comsDir,
+      registerSignalHandlers: false,
+      resolvePodmanImage: async () => {
+        resolverCalls++;
+        return {
+          action: "run",
+          imageTag: "localhost/pi-peer:abc123def456",
+          targetTag: "localhost/pi-peer:abc123def456",
+          usingFallback: false,
+          logPath: "/tmp/podman-build.log",
+        };
+      },
       spawnProcess: ((cmd: string, args: readonly string[]) => {
         spawned.push({ cmd, args: [...args] });
         return Object.assign(new EventEmitter(), { pid: 30002, unref: () => {} });
@@ -322,29 +317,7 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
     );
 
     assert.equal(outcome.ok, true);
-    assert.equal(spawned.length, 1);
-    assert.equal(spawned[0].args[spawned[0].args.indexOf("--sandbox") + 1], "podman");
-  });
-
-  it("allows reviving a previously native peer when global coms_peer_sandbox='off'", async () => {
-    writeGlobalSettings({ coms_peer_sandbox: "off" });
-    const { pi } = makeFakePi();
-    const spawned: Array<{ cmd: string; args: string[] }> = [];
-
-    const registered = registerComs(pi, {
-      comsDir,
-      registerSignalHandlers: false,
-      spawnProcess: ((cmd: string, args: readonly string[]) => {
-        spawned.push({ cmd, args: [...args] });
-        return Object.assign(new EventEmitter(), { pid: 30003, unref: () => {} });
-      }) as any,
-    });
-
-    const outcome = await registered.revivePeer(
-      makeStoppedRow({ name: "native-ok", cwd: repoDir, sandbox: "off" }),
-    );
-
-    assert.equal(outcome.ok, true);
+    assert.equal(resolverCalls, 0);
     assert.equal(spawned.length, 1);
     assert.equal(spawned[0].args.includes("--sandbox"), false);
   });
@@ -371,7 +344,7 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
       }) as any,
     });
 
-    const res = await tools.get("coms_peer_spawn")!.execute("tc-6", {
+    const res = await tools.get("coms_peer_spawn")!.execute("tc-5", {
       cname: "no-podman",
       project: "demo",
       cwd: repoDir,
@@ -401,7 +374,7 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
       }) as any,
     });
 
-    const res = await tools.get("coms_peer_spawn")!.execute("tc-7", {
+    const res = await tools.get("coms_peer_spawn")!.execute("tc-6", {
       cname: "crash-podman",
       project: "demo",
       cwd: repoDir,
@@ -440,7 +413,7 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
       }) as any,
     });
 
-    const res = await tools.get("coms_peer_spawn")!.execute("tc-8", {
+    const res = await tools.get("coms_peer_spawn")!.execute("tc-7", {
       cname: "cold-build",
       project: "demo",
       cwd: repoDir,
@@ -450,18 +423,6 @@ describe("Podman sandbox no-downgrade enforcement (#1569)", () => {
     assert.equal(res.details?.building, true);
     assert.equal(spawnCount, 0);
     assert.doesNotMatch(res.content[0].text, /pass sandbox: "off"/);
-    assert.match(res.content[0].text, /forbids sandbox="off"/);
-  });
-
-  it("documents sandbox downgrade block in coms_peer_spawn tool metadata", () => {
-    const { pi, tools } = makeFakePi();
-    registerComs(pi, { comsDir, registerSignalHandlers: false });
-    const spawnTool = tools.get("coms_peer_spawn")!;
-
-    assert.match(spawnTool.description ?? "", /sandbox:'off' is hard-blocked/);
-    assert.match(
-      spawnTool.parameters?.properties?.sandbox?.description ?? "",
-      /sandbox:'off' is hard-blocked/,
-    );
+    assert.match(res.content[0].text, /\/pi-config-settings/);
   });
 });

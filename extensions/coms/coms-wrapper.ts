@@ -1156,24 +1156,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         if (existingLiveRec) {
             return { ok: false, reason: `Supervisor for "${row.name}" is already starting (pid ${existingLiveRec.pid}).` };
         }
-        const targetCwd = row.cwd || liveCtx?.cwd || process.cwd();
-        // Preserve the stopped peer's original sandbox mode explicitly ("off" for native peers,
-        // never undefined which would flip a native peer into a container when global setting changes).
-        const recordedSandbox: "off" | "podman" =
-            row.sandbox === "podman" || Boolean(row.container) ? "podman" : "off";
-        const configuredSandbox = readConfiguredSandbox(targetCwd);
-        if (configuredSandbox === "podman" && recordedSandbox === "off") {
-            log.warn("coms_revive_native_sandbox_blocked", {
-                name: row.name,
-                project: row.project,
-                configuredSandbox,
-                recordedSandbox,
-            });
-            return {
-                ok: false,
-                reason: `Cannot revive native peer "${row.name}" while global setting coms_peer_sandbox="podman" is enabled. Spawn a new Podman peer or change coms_peer_sandbox via /pi-config-settings.`,
-            };
-        }
         const launchToken = Symbol(`revive:${key}`);
         revivingPeers.set(key, { claimedAt: now, token: launchToken });
         const releaseOwnClaim = () => {
@@ -1185,9 +1167,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             cname: row.name,
             purpose: row.purpose,
             project: row.project,
-            cwd: targetCwd,
+            cwd: row.cwd || liveCtx?.cwd || process.cwd(),
             session: row.piSessionId ?? undefined,
-            sandbox: recordedSandbox,
             onSpawnFailure: releaseOwnClaim,
         });
         if (!res.ok) {
@@ -1391,18 +1372,15 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const resolvedCwd = params.cwd ?? (liveCtx?.cwd || process.cwd());
         const trimmedName = (params.cname ?? "").trim();
 
-        const configuredSandbox = readConfiguredSandbox(resolvedCwd);
-        if (configuredSandbox === "podman" && params.sandbox === "off") {
-            log.warn("coms_spawn_sandbox_downgrade_blocked", {
+        // Global `coms_peer_sandbox` setting is the sole authority for peer sandboxing.
+        // Ignore any caller-supplied `sandbox` field so LLMs or legacy callers can never override it.
+        const effectiveSandbox = readConfiguredSandbox(resolvedCwd);
+        if (params.sandbox !== undefined && params.sandbox !== null) {
+            log.warn("coms_spawn_sandbox_override_ignored", {
                 cname: trimmedName || params.cname || null,
-                configuredSandbox,
                 requestedSandbox: params.sandbox,
+                effectiveSandbox,
             });
-            return {
-                ok: false,
-                pid: null,
-                message: 'coms_peer_spawn: sandbox="off" is forbidden when global setting coms_peer_sandbox="podman" is enabled. Only the user can change coms_peer_sandbox via /pi-config-settings.',
-            };
         }
 
         let maxConcurrentPeers = 5;
@@ -1518,13 +1496,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             }
         }
 
-        // Never allow downgrading from global coms_peer_sandbox="podman" to native host execution;
-        // upgrading "off" -> "podman" per spawn remains allowed.
-        const effectiveSandbox: "off" | "podman" =
-            configuredSandbox === "podman" || params.sandbox === "podman"
-                ? "podman"
-                : "off";
-
         let podmanImage: string | undefined;
         let podmanCpus: number | undefined;
         let podmanMemory: string | undefined;
@@ -1551,14 +1522,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 releaseSpawnSlot();
                 trackPodmanBuildProgress(liveCtx, imgRes.targetTag, imgRes.logPath);
                 log.info("coms_peer_spawn_podman_building", { cname: params.cname, targetTag: imgRes.targetTag, logPath: imgRes.logPath });
-                const buildHint = configuredSandbox === "podman"
-                    ? 'Retry coms_peer_spawn once ready (global coms_peer_sandbox="podman" forbids sandbox="off").'
-                    : 'Retry coms_peer_spawn once ready, or pass sandbox: "off" for a native peer.';
                 return {
                     ok: true,
                     pid: null,
                     building: true,
-                    message: `🐳 Building rootless Podman peer image (${imgRes.targetTag}) in background — first build takes ~5–10 min. Monitor: ${imgRes.logPath}. ${buildHint}`,
+                    message: `🐳 Building rootless Podman peer image (${imgRes.targetTag}) in background — first build takes ~5–10 min. Monitor: ${imgRes.logPath}. Retry coms_peer_spawn once ready, or ask the user to change coms_peer_sandbox via /pi-config-settings.`,
                 };
             }
             if (imgRes.action !== "run" || !imgRes.imageTag) {
@@ -1703,15 +1671,12 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             exposure: "codemode",
             namespace: TOOL_NAMESPACES.coms,
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-            description: "Spawn a supervised `pi --coms` peer process (native host process or opt-in rootless Podman container via sandbox:'podman' with configurable coms_peer_sandbox_{cpus,memory,pids_limit}; enforces coms_max_concurrent_peers [default 5, 0 = unlimited]; sandbox:'off' is hard-blocked whenever global coms_peer_sandbox='podman' is active; registers in ~20-30s). Stop it with coms_peer_kill when done.",
+            description: "Spawn a supervised `pi --coms` peer process. Runtime isolation is controlled exclusively by the global `coms_peer_sandbox` setting ('off' default = native host process, 'podman' = isolated rootless Podman container with `coms_peer_sandbox_{cpus,memory,pids_limit}`) and cannot be overridden per spawn. Enforces `coms_max_concurrent_peers` (default 5, 0 = unlimited); registers in ~20-30s. Stop it with coms_peer_kill when done.",
             parameters: Type.Object({
                 cname: Type.String({ description: "Peer name (letters, digits, dot, dash, underscore)" }),
                 purpose: Type.Optional(Type.String({ description: "One-line peer purpose" })),
                 project: Type.Optional(Type.String({ description: "Project namespace (default: this project)" })),
                 cwd: Type.Optional(Type.String({ description: "Working directory (default: this cwd)" })),
-                sandbox: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("podman")], {
-                    description: "Runtime sandbox override: 'off' (native host process) or 'podman' (isolated rootless Podman container). Defaults to coms_peer_sandbox setting (default: 'off'). Upgrading 'off' -> 'podman' is allowed, but sandbox:'off' is hard-blocked whenever global coms_peer_sandbox='podman' is enabled (only the user can change it via /pi-config-settings).",
-                })),
             }),
             async execute(_id: string, params: any) {
                 const res = await spawnSupervisedPeer({

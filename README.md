@@ -145,7 +145,7 @@ and inspect or manage peers and the inbound queue via zero-arg `/coms`:
 | `coms_queue_clear` | Irreversibly clear only an inspect preview |
 | `coms_local_queue` | List or kill messages in THIS session's own inbound coms queue (TUI: `/coms` → `q`) |
 | `coms_start` / `coms_stop` | Start or stop coms for THIS session from a tool call — no slash command, no new process |
-| `coms_peer_spawn` | Start a peer: a supervised `pi --coms` process (native by default, or opt-in rootless Podman container via `sandbox: "podman"` / `coms_peer_sandbox`; enforces `coms_max_concurrent_peers`) |
+| `coms_peer_spawn` | Start a peer: a supervised `pi --coms` process (sandbox runtime controlled exclusively by global `coms_peer_sandbox`: `"off"` native or `"podman"` rootless container; enforces `coms_max_concurrent_peers`) |
 | `coms_peers` | List peers with live state — this session's project by default, `project: "*"` for the machine |
 | `coms_peer_kill` | Stop a peer by `name` (+`project` when ambiguous) or `all: true` — supervised peers only |
 
@@ -550,7 +550,8 @@ Defaults to `false`. Enable when debugging cost spikes from cache invalidation.
 
 Supervised COMS peers run as native host processes by default (`coms_peer_sandbox: "off"`). For container isolation,
 enable opt-in rootless Podman sandboxes by setting `coms_peer_sandbox: "podman"` in global settings
-(`PI_COMS_PEER_SANDBOX=podman`) or passing `sandbox: "podman"` to `coms_peer_spawn`.
+(`PI_COMS_PEER_SANDBOX=podman`). Peer sandboxing is controlled exclusively by the user's global setting and cannot be
+overridden by `coms_peer_spawn`.
 
 - Uses a 3-layer cached Fedora image (`Containerfile.peer`, `scripts/podman-peer-image.mjs`, `scripts/podman-peer-entrypoint.sh`) with per-container workspace clones under `~/.pi/sandboxes/<container>`.
 - Connects directly to host PiDash and PiDiff via `host.containers.internal` and opens interactive shells with `podman exec -it <container> bash`.
