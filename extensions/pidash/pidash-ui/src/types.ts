@@ -117,6 +117,12 @@ export interface TaskItem {
   statusHistory?: Record<string, string>;
 }
 
+export interface PeerSandboxResources {
+  cpus: number;
+  memory: string;
+  pidsLimit: number;
+}
+
 export interface ComsPeer {
   name: string;
   project?: string;
@@ -130,6 +136,7 @@ export interface ComsPeer {
   workload?: { agents: number; tasks: number; crons: number } | null;
   container?: string | null;
   sandbox?: "podman" | "off";
+  resources?: PeerSandboxResources | null;
   supervised?: boolean;
 }
 
@@ -176,8 +183,14 @@ export interface SettingsKey {
   source?: "P" | "G" | "E" | "D";
 }
 
+export interface HostResources {
+  cpus: number;
+  totalMemoryGb: number;
+}
+
 export interface SettingsData {
   scope: "project" | "global";
   keys: SettingsKey[];
+  hostResources?: HostResources;
   error?: string;
 }

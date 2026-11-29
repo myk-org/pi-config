@@ -1,7 +1,13 @@
 export declare const DEFAULT_BASE_IMAGE: string;
 export declare const IMAGE_REPO: string;
 export declare const MIN_PI_VERSION: string;
+export declare const DEFAULT_PODMAN_CPUS: number;
+export declare const MIN_PODMAN_CPUS: number;
+export declare const MAX_PODMAN_CPUS: number;
+export declare const DEFAULT_PODMAN_MEMORY: string;
 export declare const DEFAULT_PIDS_LIMIT: number;
+export declare const MIN_PODMAN_PIDS_LIMIT: number;
+export declare const MAX_PODMAN_PIDS_LIMIT: number;
 export declare const DEFAULT_PIDASH_HOST: string;
 export declare const DEFAULT_PIDIFF_HOST: string;
 export declare const CONTAINER_PIDIFF_BRIDGE_DIR: string;
@@ -107,6 +113,12 @@ export declare function resolveSandboxBaseDir(homeDir?: string, env?: Record<str
 export declare function resolvePackageRoot(moduleUrl?: string): string;
 export declare function isValidPeerContainerName(value: unknown): value is string;
 export declare function validateBaseImage(baseImage: unknown): { ok: true; value: string } | { ok: false; error: string };
+export declare function validatePodmanMemory(raw: unknown): { ok: true; value: string } | { ok: false; error: string };
+export declare function normalizePodmanResources(raw?: {
+  cpus?: number | string | null;
+  memory?: string | null;
+  pidsLimit?: number | string | null;
+}): { cpus: number; memory: string; pidsLimit: number; fallbacks: string[] };
 export declare function parseSemver(raw: unknown): { version: string; major: number; minor: number; patch: number } | null;
 export declare function compareSemver(a: string, b: string): number | null;
 export declare function detectHostPiVersion(opts?: { piVersion?: string; minVersion?: string; execFileSync?: (...args: any[]) => any }): string;

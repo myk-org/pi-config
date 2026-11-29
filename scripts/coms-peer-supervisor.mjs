@@ -12,7 +12,7 @@
  *
  *   node coms-peer-supervisor.mjs <cname> [--project <p>] [--cwd <dir>] [--purpose <text>]
  *     [--session <id|path>] [--agent-dir <dir>] [--sandbox <off|podman>] [--image <tag>]
- *     [--cpus <n>] [--memory <str>]
+ *     [--cpus <n>] [--memory <str>] [--pids-limit <n>]
  *
  * State: ~/.pi/coms/peers/<cname>@<project>.json
  */
@@ -30,6 +30,7 @@ import {
   isPidAlive,
   isSelinuxEnforcing,
   isValidPeerContainerName,
+  normalizePodmanResources,
   prepareSandboxAgentDir,
   prepareSandboxWorkspace,
   resolveHostGitIdentity,
@@ -47,7 +48,7 @@ const createdBy = spawnerSessionId ? "agent" : "user";
 
 const [cname, ...rest] = process.argv.slice(2);
 if (!cname) {
-  process.stderr.write("usage: coms-peer-supervisor.mjs <cname> [--project p] [--cwd d] [--purpose text] [--agent-dir dir] [--sandbox off|podman] [--image tag]\n");
+  process.stderr.write("usage: coms-peer-supervisor.mjs <cname> [--project p] [--cwd d] [--purpose text] [--agent-dir dir] [--sandbox off|podman] [--image tag] [--cpus n] [--memory str] [--pids-limit n]\n");
   process.exit(2);
 }
 const flag = (name, fallback = undefined) => {
@@ -63,6 +64,7 @@ const SUPERVISOR_VALUE_FLAGS = new Set([
   "--image",
   "--cpus",
   "--memory",
+  "--pids-limit",
 ]);
 const project = flag("project", "default");
 const cwd = flag("cwd", process.cwd());
@@ -70,9 +72,13 @@ const purpose = flag("purpose", "");
 const session = flag("session", "");
 const sandbox = flag("sandbox", "off");
 const imageTag = flag("image", "");
-const cpusRaw = flag("cpus", "4");
-const cpus = Math.max(1, Number.parseInt(cpusRaw, 10) || 4);
-const memory = flag("memory", "4g");
+const normalizedResources = normalizePodmanResources({
+  cpus: flag("cpus"),
+  memory: flag("memory"),
+  pidsLimit: flag("pids-limit"),
+});
+const { cpus, memory, pidsLimit } = normalizedResources;
+const podmanResources = { cpus, memory, pidsLimit };
 const rawCliAgentDir = extractAgentDirFromArgv(rest, { valueFlags: SUPERVISOR_VALUE_FLAGS });
 const cliAgentDir = rawCliAgentDir ? normalizeAgentDir(rawCliAgentDir) : undefined;
 
@@ -252,6 +258,14 @@ async function startPodmanPeer() {
     log.error("podman_missing_image_arg", { cname, project });
     process.exit(1);
   }
+  if (normalizedResources.fallbacks.length > 0) {
+    log.warn("podman_resource_fallback_applied", {
+      cname,
+      project,
+      fallbacks: normalizedResources.fallbacks,
+      effective: podmanResources,
+    });
+  }
   const containerName = buildPeerContainerName(project, cname);
   if (!isValidPeerContainerName(containerName)) {
     log.error("podman_invalid_container_name", { containerName, cname, project });
@@ -287,7 +301,7 @@ async function startPodmanPeer() {
     const msg = err?.message ?? String(err);
     log.error("sandbox_workspace_prepare_failed", { containerName, cwd, error: msg });
     writeStateRecord(
-      { childPid: null, cwd, container: containerName, image: imageTag, sandbox: "podman" },
+      { childPid: null, cwd, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
       { failedAt: new Date().toISOString(), failure: msg },
     );
     process.exit(1);
@@ -350,6 +364,7 @@ async function startPodmanPeer() {
     selinuxEnforcing: isSelinuxEnforcing(),
     cpus,
     memory,
+    pidsLimit,
     piConfigDir: pkgRoot,
     agentDir,
     hostAuthJsonPath,
@@ -383,7 +398,7 @@ async function startPodmanPeer() {
     const msg = err?.stderr ? String(err.stderr).trim() : (err?.message ?? String(err));
     log.error("podman_run_failed", { containerName, imageTag, error: msg });
     writeStateRecord(
-      { childPid: null, cwd: workspacePath, container: containerName, image: imageTag, sandbox: "podman" },
+      { childPid: null, cwd: workspacePath, container: containerName, image: imageTag, sandbox: "podman", resources: podmanResources },
       { failedAt: new Date().toISOString(), failure: msg },
     );
     process.exit(1);
@@ -415,6 +430,7 @@ async function startPodmanPeer() {
     containerId,
     image: imageTag,
     sandbox: "podman",
+    resources: podmanResources,
   };
   writeStateRecord(baseFields);
   log.info("podman_peer_started", {
@@ -424,6 +440,7 @@ async function startPodmanPeer() {
     cid: containerId.slice(0, 12),
     hostPid,
     imageTag,
+    resources: podmanResources,
     workspacePath,
     pidiffPort: pidiffPort ?? null,
   });

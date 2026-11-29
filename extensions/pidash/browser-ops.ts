@@ -44,6 +44,7 @@ import {
 import {
   SETTINGS_KEYS,
   clearSettingsCache,
+  getHostResources,
   getSettingsPath,
   loadGlobalSettings,
   loadProjectSettings,
@@ -51,6 +52,7 @@ import {
   resolveSettingForScope,
   updateSetting,
   validateSetting,
+  type HostResources,
   type SettingSource,
   type SettingsScope,
 } from "../orchestrator/project-settings.js";
@@ -83,6 +85,8 @@ export interface SettingsPayload {
   scope: SettingsScope;
   keys: SettingsKeyPayload[];
   error?: string;
+  /** Cached host CPU & RAM capacity for tuning Coms sandbox/concurrency limits (#1562). */
+  hostResources?: HostResources;
   /** Resolved settings file path (project scope) — lets browsers decide
    * whether a broadcast describes THEIR settings file even when their session
    * cwd is a different worktree/subdir of the same repo (Qodo R5). */
@@ -124,7 +128,12 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
     log.debug("settings_payload_built", { scope, keys: keys.length });
     // Resolved file path (project scope only) — identity of the settings
     // file being described, independent of the session's cwd (Qodo R5).
-    return { scope, keys, settingsPath: scope === "project" ? getSettingsPath(cwd) : undefined };
+    return {
+      scope,
+      keys,
+      hostResources: getHostResources(),
+      settingsPath: scope === "project" ? getSettingsPath(cwd) : undefined,
+    };
   } catch (e: any) {
     log.warn("settings_payload_failed", { scope, error: e?.message });
     return { scope, keys: [], error: e?.message };

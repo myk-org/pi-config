@@ -24,7 +24,17 @@ export const DEFAULT_BASE_IMAGE = "registry.fedoraproject.org/fedora:45";
 export const IMAGE_REPO = "localhost/pi-peer";
 /** Kept in sync with `extensions/shared/pi-version.ts`. */
 export const MIN_PI_VERSION = "1.7.0";
+export const DEFAULT_PODMAN_CPUS = 4;
+export const MIN_PODMAN_CPUS = 1;
+export const MAX_PODMAN_CPUS = 128;
+export const DEFAULT_PODMAN_MEMORY = "4g";
 export const DEFAULT_PIDS_LIMIT = 512;
+export const MIN_PODMAN_PIDS_LIMIT = 64;
+export const MAX_PODMAN_PIDS_LIMIT = 8192;
+const PODMAN_MEMORY_SPEC_RE = /^([1-9]\d*)([kmg])$/i;
+const PODMAN_MEMORY_UNIT_BYTES = { k: 1024, m: 1024 ** 2, g: 1024 ** 3 };
+const MIN_PODMAN_MEMORY_BYTES = 128 * 1024 ** 2;
+const MAX_PODMAN_MEMORY_BYTES = 512 * 1024 ** 3;
 export const DEFAULT_PIDASH_HOST = "host.containers.internal";
 export const DEFAULT_PIDIFF_HOST = "host.containers.internal";
 export const CONTAINER_PIDIFF_BRIDGE_DIR = "/run/pi-pidiff";
@@ -2277,14 +2287,88 @@ export function prepareSandboxWorkspace(opts) {
   }
 }
 
+export function validatePodmanMemory(raw) {
+  if (typeof raw !== "string") {
+    return { ok: false, error: 'memory must be a string like "4g" or "8192m" (128m–512g)' };
+  }
+  const trimmed = raw.trim();
+  const match = PODMAN_MEMORY_SPEC_RE.exec(trimmed);
+  if (!match) {
+    return { ok: false, error: `invalid memory "${trimmed}" (expected e.g. "4g" or "8192m", range 128m–512g)` };
+  }
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  const mult = PODMAN_MEMORY_UNIT_BYTES[unit];
+  const bytes = amount * mult;
+  if (!Number.isSafeInteger(amount) || !Number.isFinite(bytes) || bytes < MIN_PODMAN_MEMORY_BYTES || bytes > MAX_PODMAN_MEMORY_BYTES) {
+    return { ok: false, error: `memory "${trimmed}" out of allowed range (128m–512g)` };
+  }
+  return { ok: true, value: `${amount}${unit}` };
+}
+
+function parseBoundedInt(raw, min, max) {
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw >= min && raw <= max ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
+  }
+  return null;
+}
+
+/**
+ * Range-validate Podman container resource limits, safely falling back to defaults
+ * (`cpus: 4`, `memory: "4g"`, `pidsLimit: 512`) on invalid or out-of-range inputs.
+ */
+export function normalizePodmanResources(raw = {}) {
+  const fallbacks = [];
+
+  let cpus = DEFAULT_PODMAN_CPUS;
+  if (raw.cpus !== undefined && raw.cpus !== null && raw.cpus !== "") {
+    const parsed = parseBoundedInt(raw.cpus, MIN_PODMAN_CPUS, MAX_PODMAN_CPUS);
+    if (parsed !== null) {
+      cpus = parsed;
+    } else {
+      fallbacks.push(`cpus=${String(raw.cpus)}->${DEFAULT_PODMAN_CPUS}`);
+    }
+  }
+
+  let memory = DEFAULT_PODMAN_MEMORY;
+  if (raw.memory !== undefined && raw.memory !== null && raw.memory !== "") {
+    const res = validatePodmanMemory(raw.memory);
+    if (res.ok) {
+      memory = res.value;
+    } else {
+      fallbacks.push(`memory=${String(raw.memory)}->${DEFAULT_PODMAN_MEMORY}`);
+    }
+  }
+
+  let pidsLimit = DEFAULT_PIDS_LIMIT;
+  if (raw.pidsLimit !== undefined && raw.pidsLimit !== null && raw.pidsLimit !== "") {
+    const parsed = parseBoundedInt(raw.pidsLimit, MIN_PODMAN_PIDS_LIMIT, MAX_PODMAN_PIDS_LIMIT);
+    if (parsed !== null) {
+      pidsLimit = parsed;
+    } else {
+      fallbacks.push(`pidsLimit=${String(raw.pidsLimit)}->${DEFAULT_PIDS_LIMIT}`);
+    }
+  }
+
+  return { cpus, memory, pidsLimit, fallbacks };
+}
+
 export function buildPodmanRunArgs(opts) {
   const containerName = opts.containerName || buildPeerContainerName(opts.project, opts.cname);
   if (!isValidPeerContainerName(containerName)) {
     throw new Error(`Invalid Podman peer container name: "${containerName}"`);
   }
-  const cpus = opts.cpus ?? 4;
-  const memory = opts.memory ?? "4g";
-  const pidsLimit = opts.pidsLimit ?? DEFAULT_PIDS_LIMIT;
+  const { cpus, memory, pidsLimit } = normalizePodmanResources({
+    cpus: opts.cpus,
+    memory: opts.memory,
+    pidsLimit: opts.pidsLimit,
+  });
   const pidashHost = opts.pidashHost || DEFAULT_PIDASH_HOST;
   const pidiffHost = opts.pidiffHost || DEFAULT_PIDIFF_HOST;
   const uid = opts.uid ?? (typeof process.getuid === "function" ? process.getuid() : 1000);

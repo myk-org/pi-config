@@ -819,3 +819,94 @@ def test_auto_afk_minutes_rejects_invalid_env_values(
 ) -> None:
     monkeypatch.setenv("PI_AUTO_AFK_MINUTES", env_raw)
     assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == 0
+
+
+def test_coms_peer_sandbox_pids_limit_defaults_to_512(_isolated_settings: Path) -> None:
+    assert get_setting("coms_peer_sandbox_pids_limit", cwd=_isolated_settings) == 512
+
+
+def test_coms_peer_sandbox_pids_limit_ignores_project_override(_isolated_settings: Path) -> None:
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir(exist_ok=True)
+    (pi_dir / "pi-config-settings.json").write_text(
+        json.dumps({"coms_peer_sandbox_pids_limit": 2048}),
+        encoding="utf-8",
+    )
+    assert get_setting("coms_peer_sandbox_pids_limit", cwd=_isolated_settings) == 512
+
+
+@pytest.mark.parametrize(("env_raw", "expected"), [("64", 64), ("1024", 1024), ("8192", 8192)])
+def test_coms_peer_sandbox_pids_limit_env_override(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+    expected: int,
+) -> None:
+    monkeypatch.setenv("PI_COMS_PEER_SANDBOX_PIDS_LIMIT", env_raw)
+    assert get_setting("coms_peer_sandbox_pids_limit", cwd=_isolated_settings) == expected
+
+
+@pytest.mark.parametrize("env_raw", ["0", "63", "8193", "abc"])
+def test_coms_peer_sandbox_pids_limit_rejects_invalid_env_values(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+) -> None:
+    monkeypatch.setenv("PI_COMS_PEER_SANDBOX_PIDS_LIMIT", env_raw)
+    assert get_setting("coms_peer_sandbox_pids_limit", cwd=_isolated_settings) == 512
+
+
+def test_coms_max_concurrent_peers_defaults_to_5(_isolated_settings: Path) -> None:
+    assert get_setting("coms_max_concurrent_peers", cwd=_isolated_settings) == 5
+
+
+def test_coms_max_concurrent_peers_ignores_project_override(_isolated_settings: Path) -> None:
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir(exist_ok=True)
+    (pi_dir / "pi-config-settings.json").write_text(
+        json.dumps({"coms_max_concurrent_peers": 20}),
+        encoding="utf-8",
+    )
+    assert get_setting("coms_max_concurrent_peers", cwd=_isolated_settings) == 5
+
+
+@pytest.mark.parametrize(("env_raw", "expected"), [("0", 0), ("1", 1), ("12", 12), ("32", 32)])
+def test_coms_max_concurrent_peers_env_override(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+    expected: int,
+) -> None:
+    monkeypatch.setenv("PI_COMS_MAX_CONCURRENT_PEERS", env_raw)
+    assert get_setting("coms_max_concurrent_peers", cwd=_isolated_settings) == expected
+
+
+@pytest.mark.parametrize("env_raw", ["-1", "33", "abc"])
+def test_coms_max_concurrent_peers_rejects_invalid_env_values(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+) -> None:
+    monkeypatch.setenv("PI_COMS_MAX_CONCURRENT_PEERS", env_raw)
+    assert get_setting("coms_max_concurrent_peers", cwd=_isolated_settings) == 5
+
+
+@pytest.mark.parametrize(("env_raw", "expected"), [("4G", "4g"), ("8192M", "8192m"), ("128m", "128m")])
+def test_coms_peer_sandbox_memory_normalizes_valid_env(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+    expected: str,
+) -> None:
+    monkeypatch.setenv("PI_COMS_PEER_SANDBOX_MEMORY", env_raw)
+    assert get_setting("coms_peer_sandbox_memory", cwd=_isolated_settings) == expected
+
+
+@pytest.mark.parametrize("env_raw", ["banana", "0g", "-4g", "64m", "1024g"])
+def test_coms_peer_sandbox_memory_rejects_invalid_env(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+) -> None:
+    monkeypatch.setenv("PI_COMS_PEER_SANDBOX_MEMORY", env_raw)
+    assert get_setting("coms_peer_sandbox_memory", cwd=_isolated_settings) == "4g"

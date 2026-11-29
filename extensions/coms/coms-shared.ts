@@ -8,7 +8,7 @@ import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { createLogger } from "../shared/logger.js";
 import { resolveStorePath } from "../pitasks/task-store.js";
-import { isPeerBusy } from "./coms-registry-core.js";
+import { isPeerBusy, type PeerSandboxResources } from "./coms-registry-core.js";
 import type { PeerWorkloadCounts } from "./coms-workload.js";
 import { stripOriginMarker } from "./peer-text.js";
 
@@ -565,6 +565,7 @@ export interface PidashRegistryPeerRow {
 	contextUsedPct: number | null;
 	workload?: PeerWorkloadCounts | null;
 	container?: string | null;
+	resources?: PeerSandboxResources | null;
 }
 
 /**
@@ -579,10 +580,14 @@ export function buildPidashComsPeersPayload(args: {
 	self: { name: string; purpose?: string; project?: string; endpoint?: string } | null;
 	scope: "project" | "all";
 	ownProject: string;
+	activeSupervisedPeers?: number;
+	maxConcurrentPeers?: number;
 }): {
 	self: { name: string; purpose: string; project: string } | null;
 	scope: "project" | "all";
 	ownProject: string;
+	activeSupervisedPeers?: number;
+	maxConcurrentPeers?: number;
 	peers: Array<{
 		name: string;
 		project: string;
@@ -596,6 +601,7 @@ export function buildPidashComsPeersPayload(args: {
 		supervised: boolean;
 		workload?: PeerWorkloadCounts | null;
 		container?: string | null;
+		resources?: PeerSandboxResources | null;
 	}>;
 } {
 	const cardByKey = new Map<string, ComsPeerCard>();
@@ -616,6 +622,7 @@ export function buildPidashComsPeersPayload(args: {
 		supervised: boolean;
 		workload?: PeerWorkloadCounts | null;
 		container?: string | null;
+		resources?: PeerSandboxResources | null;
 	}> = [];
 	const seenKeys = new Set<string>();
 	for (const row of args.rows) {
@@ -633,6 +640,7 @@ export function buildPidashComsPeersPayload(args: {
 		const container = row.container || card?.container || null;
 		const workload = card?.workload ?? row.workload ?? null;
 		const rawBusy = card?.busy ?? row.busy ?? false;
+		const resources = row.resources ?? null;
 		peers.push({
 			name: row.name,
 			project: row.project,
@@ -646,6 +654,7 @@ export function buildPidashComsPeersPayload(args: {
 			supervised: args.supervisedKeys.has(key),
 			...(workload ? { workload } : {}),
 			...(container ? { container } : {}),
+			...(resources ? { resources } : {}),
 		});
 	}
 	// Include any local peerCard not yet visible in registry rows.
@@ -677,6 +686,8 @@ export function buildPidashComsPeersPayload(args: {
 			: { name: "", purpose: "", project: args.ownProject },
 		scope: args.scope,
 		ownProject: args.ownProject,
+		...(typeof args.activeSupervisedPeers === "number" ? { activeSupervisedPeers: args.activeSupervisedPeers } : {}),
+		...(typeof args.maxConcurrentPeers === "number" ? { maxConcurrentPeers: args.maxConcurrentPeers } : {}),
 		peers,
 	};
 }

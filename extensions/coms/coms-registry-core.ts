@@ -13,6 +13,13 @@ export interface PeerWorkloadCounts {
   crons: number;
 }
 
+/** Effective container resource limits persisted for a rootless Podman COMS peer (#1562). */
+export interface PeerSandboxResources {
+  cpus: number;
+  memory: string;
+  pidsLimit: number;
+}
+
 export interface RegistryRow {
   /** Project namespace (the registry directory name). */
   project: string;
@@ -49,6 +56,8 @@ export interface RegistryRow {
   hostPid?: number | null;
   /** #1512: recorded sandbox runtime mode (`"off"` | `"podman"`) for stopped-peer revive fidelity. */
   sandbox?: "off" | "podman" | null;
+  /** #1562: effective Podman sandbox container resource limits when known. */
+  resources?: PeerSandboxResources | null;
 }
 
 /** Shape of a supervisor state JSON written to `~/.pi/coms/peers/<cname>@<project>.json`. */
@@ -63,6 +72,7 @@ export interface SupervisionRecord {
   containerId?: string | null;
   image?: string | null;
   sandbox?: string | null;
+  resources?: PeerSandboxResources | null;
   session?: string | null;
   piSessionId?: string | null;
   createdBy?: string | null;
@@ -155,4 +165,112 @@ export function pickSupervisionRecord<
   if (exact) return exact;
   if (live.length === 0) return null;
   return live.sort((a, b) => String(b.startedAt ?? "").localeCompare(String(a.startedAt ?? "")))[0];
+}
+
+/** Validate and extract `{ cpus, memory, pidsLimit }` from a persisted supervision record (#1562). */
+export function parsePeerSandboxResources(raw: unknown): PeerSandboxResources | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const cpus = r.cpus;
+  const memory = typeof r.memory === "string" ? r.memory.trim() : "";
+  const pidsLimit = r.pidsLimit;
+  if (
+    typeof cpus !== "number" ||
+    !Number.isInteger(cpus) ||
+    cpus < 1 ||
+    !memory ||
+    !/^[1-9]\d*[kmg]$/i.test(memory) ||
+    typeof pidsLimit !== "number" ||
+    !Number.isInteger(pidsLimit) ||
+    pidsLimit < 1
+  ) {
+    return null;
+  }
+  return { cpus, memory: memory.toLowerCase(), pidsLimit };
+}
+
+export interface ActiveSupervisedPeer {
+  name: string;
+  project: string;
+  pid: number | null;
+  container: string | null;
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+/**
+ * List currently live supervised COMS peers across all projects (#1562).
+ *
+ * Interactive user TUI sessions never have supervision records in `~/.pi/coms/peers/*.json`,
+ * so counting from verified live supervision records (alive supervisor PID or matching live
+ * registry row) enforces `coms_max_concurrent_peers` without ever counting user TUI sessions.
+ */
+export function listActiveSupervisedPeers(
+  records: readonly SupervisionRecord[],
+  liveRows: readonly Pick<RegistryRow, "project" | "name" | "pid" | "hostPid" | "container" | "piSessionId">[] = [],
+  options: {
+    isSupervisorAlive?: (pid: number) => boolean;
+  } = {},
+): ActiveSupervisedPeer[] {
+  const isSupervisorAlive = options.isSupervisorAlive ?? defaultIsPidAlive;
+  const liveByKey = new Map<string, Pick<RegistryRow, "project" | "name" | "pid" | "hostPid" | "container" | "piSessionId">>();
+  for (const row of liveRows) {
+    liveByKey.set(`${row.project}::${row.name}`, row);
+  }
+
+  const active = new Map<string, ActiveSupervisedPeer>();
+  for (const rec of records) {
+    const name = typeof rec?.cname === "string" ? rec.cname.trim() : "";
+    if (!name) continue;
+    const project = typeof rec.project === "string" && rec.project.trim() ? rec.project.trim() : "default";
+    const key = `${project}::${name}`;
+    if (active.has(key)) continue;
+
+    const retired = Boolean(rec.stoppedAt || rec.exitedAt || rec.failedAt);
+    const recContainer = typeof rec.container === "string" && rec.container.trim() ? rec.container.trim() : null;
+    const liveRow = liveByKey.get(key);
+
+    if (liveRow) {
+      const rowContainer = typeof liveRow.container === "string" && liveRow.container.trim() ? liveRow.container.trim() : null;
+      const matchesInstance =
+        (rowContainer !== null && recContainer === rowContainer) ||
+        (typeof rec.childPid === "number" &&
+          Number.isInteger(rec.childPid) &&
+          rec.childPid > 0 &&
+          (rec.childPid === liveRow.pid || rec.childPid === liveRow.hostPid)) ||
+        (typeof liveRow.piSessionId === "string" &&
+          liveRow.piSessionId.trim().length > 0 &&
+          (rec.piSessionId === liveRow.piSessionId || rec.session === liveRow.piSessionId));
+      if (matchesInstance || (!retired && Number.isInteger(rec.pid) && (rec.pid as number) > 0 && isSupervisorAlive(rec.pid as number))) {
+        active.set(key, {
+          name,
+          project,
+          pid: typeof rec.pid === "number" && Number.isInteger(rec.pid) && rec.pid > 0 ? rec.pid : null,
+          container: rowContainer ?? recContainer,
+        });
+        continue;
+      }
+    }
+
+    if (!retired && typeof rec.pid === "number" && Number.isInteger(rec.pid) && rec.pid > 0 && isSupervisorAlive(rec.pid)) {
+      active.set(key, {
+        name,
+        project,
+        pid: rec.pid,
+        container: recContainer,
+      });
+    }
+  }
+
+  return [...active.values()].sort((a, b) =>
+    a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project),
+  );
 }

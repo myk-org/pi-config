@@ -422,10 +422,30 @@
     "group": "Coms"
   },
   "coms_peer_sandbox_memory": {
-    "description": "Memory limit (--memory, e.g. '4g', '8192m') for rootless Podman COMS peer containers (global settings or PI_COMS_PEER_SANDBOX_MEMORY env only)",
+    "description": "Memory limit (--memory, e.g. '4g', '8192m', range 128m–512g) for rootless Podman COMS peer containers (global settings or PI_COMS_PEER_SANDBOX_MEMORY env only)",
     "type": "string",
     "env": "PI_COMS_PEER_SANDBOX_MEMORY",
     "default": "4g",
+    "global_only": true,
+    "group": "Coms"
+  },
+  "coms_peer_sandbox_pids_limit": {
+    "description": "PID limit (--pids-limit) for rootless Podman COMS peer containers (global settings or PI_COMS_PEER_SANDBOX_PIDS_LIMIT env only)",
+    "type": "int",
+    "env": "PI_COMS_PEER_SANDBOX_PIDS_LIMIT",
+    "default": 512,
+    "min": 64,
+    "max": 8192,
+    "global_only": true,
+    "group": "Coms"
+  },
+  "coms_max_concurrent_peers": {
+    "description": "Maximum concurrently running supervised COMS peers across projects (0 = unlimited; global settings or PI_COMS_MAX_CONCURRENT_PEERS env only)",
+    "type": "int",
+    "env": "PI_COMS_MAX_CONCURRENT_PEERS",
+    "default": 5,
+    "min": 0,
+    "max": 32,
     "global_only": true,
     "group": "Coms"
   },

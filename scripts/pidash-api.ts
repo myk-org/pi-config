@@ -44,7 +44,12 @@ import { fileURLToPath } from "node:url";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
 import { ComsRegistry, isRegistryRowAlive, resolveComsDir } from "../extensions/coms/coms-registry.ts";
-import { isPeerBusy, pickSupervisionRecord } from "../extensions/coms/coms-registry-core.ts";
+import {
+  isPeerBusy,
+  listActiveSupervisedPeers,
+  parsePeerSandboxResources,
+  pickSupervisionRecord,
+} from "../extensions/coms/coms-registry-core.ts";
 import { readBuildStatus } from "./podman-peer-image.mjs";
 import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type WorktreeEntry } from "../extensions/orchestrator/git-helpers.ts";
 import { TaskStore, resolveStorePath } from "../extensions/pitasks/task-store.ts";
@@ -62,6 +67,7 @@ import {
   SETTINGS_KEYS,
   findSettingsFile,
   getCachedSettingsLayers,
+  getHostResources,
   getSetting,
   parseSettingsFile,
   tryResolveMainCheckoutRoot,
@@ -362,8 +368,14 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
     return null;
   };
 
-  const peers = allRows
-    .filter((row) => isRegistryRowAlive(row, now))
+  const liveAllRows = allRows.filter((row) => isRegistryRowAlive(row, now));
+  const activeSupervisedPeers = listActiveSupervisedPeers(supervisionRecords, liveAllRows).length;
+  let maxConcurrentPeers = 5;
+  try {
+    maxConcurrentPeers = Number(getSetting(cwd ?? deps.defaultCwd ?? process.cwd(), "coms_max_concurrent_peers"));
+  } catch { /* default 5 */ }
+
+  const peers = liveAllRows
     .filter((row) => !normalizedProject || row.project === normalizedProject)
     .map((row) => {
       const sup = pickSupervisionRecord(supervisionRecords, row);
@@ -388,6 +400,10 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
         container || row.sandbox === "podman" || (supMatchesRow && sup?.sandbox === "podman")
           ? "podman"
           : "off";
+      const resources =
+        sandbox === "podman" && supMatchesRow
+          ? parsePeerSandboxResources(sup?.resources)
+          : null;
       const hostPid =
         container && sup?.container === container && Number.isInteger(sup?.childPid) && (sup.childPid as number) > 0
           ? (sup.childPid as number)
@@ -410,6 +426,7 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
         hostPid,
         container,
         sandbox,
+        resources,
         ...(parentSessionId ? { parentSessionId } : {}),
         alive: true,
         startedAt: row.startedAt ?? (typeof sup?.startedAt === "string" ? sup.startedAt : null),
@@ -423,6 +440,8 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
     total: peers.length,
     busy,
     idle: peers.length - busy,
+    activeSupervisedPeers,
+    maxConcurrentPeers,
     peers,
   };
 }
@@ -758,6 +777,7 @@ export function collectSettings(cwd: string, categoryParam: string | null, onlyO
     category: categoryFilter,
     onlyOverrides,
     count: settings.length,
+    hostResources: getHostResources(),
     settings,
   };
 }
