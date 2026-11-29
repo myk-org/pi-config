@@ -56,13 +56,13 @@ pi-config/
 │   │   ├── async-wait.ts            # Shared helper for waiting on async result files
 │   │   ├── cron.ts                   # /cron scheduled tasks and session/project scope handling
 │   │   ├── dreaming.ts              # Background memory consolidation (inspired by OpenClaw) + memory_dream tool
-│   │   ├── skill-maintenance.ts     # /adopt-skill + skill_adopt tool, marked-skill write guard, in-turn nudge, provenance + one-line notice
+│   │   ├── skill-maintenance.ts     # /adopt-skill + skill_adopt tool, marked-skill write guard, in-turn nudge, provenance + one-line notice, post-task skill/overlay curator (#1582)
 │   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, git/conflict/trailer/dangerous evaluation
 │   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-policy.ts, restricted-folders.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts
 │   │   ├── enforcement-rules.ts     # Enforcement rules engine — trigger matching + action execution for memory-based enforcement
 │   │   ├── restricted-folders.ts    # Symlink-safe, boundary-safe restricted_folders gate, tiered session/SQLite approval grants, and /forget-approvals (#1416)
 │   │   ├── tool-permissions.ts      # Declarative last-match-wins glob tool_permissions, Pi 1.6 annotations selectors, per-host fetch_content approvals, and HMAC SQLite grants (#1450)
-│   │   ├── secret-obfuscation.ts    # Opt-in reversible secret obfuscation for context/tool_result and tool_call placeholder restoration (#1413)
+│   │   ├── secret-obfuscation.ts    # Opt-in reversible secret obfuscation for context/tool_result (via redaction-spans.ts) and tool_call placeholder restoration (#1413, #1582)
 │   │   ├── untrusted-content.ts     # Delimiter-neutralized <untrusted_tool_result> data fencing for external web/MCP tool results (#1576)
 │   │   ├── extended-autocomplete.ts  # Slash command argument completions (agents, branches, PRs, tags)
 │   │   ├── github-autocomplete.ts   # GitHub issue # autocomplete provider
@@ -174,7 +174,8 @@ pi-config/
 │   │   ├── pi-version.ts            # Shared process-authoritative MIN_PI_VERSION floor check, semver comparison, per-process caching, and assertMinPiVersionOnLoad() guard across all standalone extensions
 │   │   ├── pi-upstream-workarounds.ts # Temporary Pi 1.7.0 workarounds (non-overflow HTTP/quota/TPM compaction guard + codemode unfinished-call warning notice; TODO(pi-upstream) revert tags, #1578)
 │   │   ├── pi-agent-dir-parser.mjs  # Shared value-aware `--agent-dir` argv parser & tilde/path normalizer (consumed by pi-agent-dir.ts and scripts/coms-peer-supervisor.mjs; typed via pi-agent-dir-parser.d.mts)
-│   │   ├── secret-patterns.mjs      # Shared built-in credential regexes & env-var secret filters (consumed by secret-obfuscation.ts and scripts/diagnostic-report-collect.mjs; typed via secret-patterns.d.mts)
+│   │   ├── redaction-spans.ts       # Bounded span-based redaction utilities (`addRedactionSpan`, `collectRegexMatches`, `renderRedactionSpans`, surrogate-pair-safe advance) shared by secret-obfuscation & skill-maintenance (#1582)
+│   │   ├── secret-patterns.mjs      # Shared built-in credential regexes & env-var secret filters (consumed by secret-obfuscation.ts, skill-maintenance.ts, and scripts/diagnostic-report-collect.mjs; typed via secret-patterns.d.mts)
 │   │   ├── tool-namespaces.ts       # Shared Pi 1.6 ToolNamespace definitions (memory, coms, tasks, trail, runtime) and read-only annotation constant
 │   │   ├── compact-message-renderer.ts # Shared compact 1-line / Ctrl+O expandable TUI message renderer primitives (`extractSummaryLine`, `createCompactOneLineComponent`, `createExpandedCustomBox`)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge

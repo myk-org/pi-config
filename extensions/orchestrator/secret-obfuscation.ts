@@ -31,6 +31,14 @@ import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-cod
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
+  addRedactionSpan,
+  collectRegexMatches,
+  DEFAULT_MAX_REDACTION_SPANS,
+  DEFAULT_MAX_REGEX_MATCHES,
+  renderRedactionSpans,
+  type RedactionSpan,
+} from "../shared/redaction-spans.js";
+import {
   BUILTIN_CREDENTIAL_RULES,
   isIgnoredEnvName,
   MIN_SECRET_LENGTH,
@@ -142,27 +150,32 @@ function isPlaceholderToken(value: string): boolean {
   return PLACEHOLDER_EXACT_RE.test(value);
 }
 
-/**
- * Apply `transform` ONLY to text spans outside intact `$$<LABEL>_<HEX>$$` placeholders
- * so later literal or regex passes can never rewrite substrings of emitted placeholders.
- */
-function transformOutsidePlaceholders(text: string, transform: (segment: string) => string): string {
-  if (!text.includes("$$")) return transform(text);
-  PLACEHOLDER_TOKEN_RE.lastIndex = 0;
-  let out = "";
-  let lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = PLACEHOLDER_TOKEN_RE.exec(text)) !== null) {
-    if (m.index > lastIndex) {
-      out += transform(text.slice(lastIndex, m.index));
-    }
-    out += m[0];
-    lastIndex = m.index + m[0].length;
+interface TextInterval {
+  start: number;
+  end: number;
+}
+
+function findIntervalIndex(intervals: readonly TextInterval[], start: number): number {
+  let lo = 0;
+  let hi = intervals.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (intervals[mid].start < start) lo = mid + 1;
+    else hi = mid;
   }
-  if (lastIndex < text.length) {
-    out += transform(text.slice(lastIndex));
-  }
-  return out;
+  return lo;
+}
+
+function overlapsOccupied(intervals: readonly TextInterval[], start: number, end: number): boolean {
+  const idx = findIntervalIndex(intervals, start);
+  if (idx > 0 && intervals[idx - 1].end > start) return true;
+  if (idx < intervals.length && intervals[idx].start < end) return true;
+  return false;
+}
+
+function markOccupied(intervals: TextInterval[], start: number, end: number): void {
+  const idx = findIntervalIndex(intervals, start);
+  intervals.splice(idx, 0, { start, end });
 }
 
 /** Parse `.pi/secrets.jsonc` or `~/.pi/agent/secrets.jsonc`. Fail-soft on missing/malformed files. */
@@ -325,9 +338,8 @@ export class SecretVault {
       }
 
       // Extract passwords embedded in URL credentials across ANY env var.
-      URL_CREDENTIAL_EXTRACT_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = URL_CREDENTIAL_EXTRACT_RE.exec(value)) !== null) {
+      const { matches: urlMatches } = collectRegexMatches(value, URL_CREDENTIAL_EXTRACT_RE);
+      for (const m of urlMatches) {
         const password = m[1];
         if (password && password.length >= MIN_SECRET_LENGTH && !oneWayValues.has(password)) {
           if (this.registerSecret(password, normalizeLabel(name, "URLPASS"))) {
@@ -410,78 +422,162 @@ export class SecretVault {
   }
 
   /**
-   * Obfuscate secrets in `text`, applying one-way replacements first, then reversible
-   * literals + regexes strictly outside already-emitted placeholder spans.
+   * Obfuscate secrets in `text` via bounded span collection and single-pass rendering:
+   * protects existing intact placeholder spans first, then applies one-way replacements,
+   * known reversible literals, built-in credential regexes, and custom reversible regexes
+   * without mutating intermediate text or corrupting placeholder boundaries.
    */
   obfuscateText(text: string): string {
     if (!text) return text;
-    let result = text;
+
+    const occupied: TextInterval[] = [];
+    const spans: RedactionSpan[] = [];
+    let spanCapWarned = false;
+
+    const warnSpanCapOnce = (): void => {
+      if (spanCapWarned) return;
+      spanCapWarned = true;
+      this.log.warn("secret_obfuscation_span_cap_reached", {
+        cap: DEFAULT_MAX_REDACTION_SPANS,
+        textLength: text.length,
+      });
+    };
+
+    const claimSpan = (start: number, end: number, replacement: string): boolean => {
+      if (overlapsOccupied(occupied, start, end)) return false;
+      if (!addRedactionSpan(spans, { start, end, replacement }, DEFAULT_MAX_REDACTION_SPANS, text.length)) {
+        if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
+          warnSpanCapOnce();
+        }
+        return false;
+      }
+      markOccupied(occupied, start, end);
+      return true;
+    };
+
+    const collectLiteral = (needle: string, replacement: string): void => {
+      if (!needle) return;
+      let pos = 0;
+      let iterations = 0;
+      while (pos <= text.length - needle.length) {
+        const idx = text.indexOf(needle, pos);
+        if (idx === -1) break;
+        iterations++;
+        if (iterations > DEFAULT_MAX_REGEX_MATCHES) {
+          this.log.warn("secret_obfuscation_literal_cap_reached", {
+            cap: DEFAULT_MAX_REGEX_MATCHES,
+            needleLength: needle.length,
+          });
+          break;
+        }
+        const end = idx + needle.length;
+        if (claimSpan(idx, end, replacement)) {
+          pos = end;
+        } else if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
+          break;
+        } else {
+          pos = idx + 1;
+        }
+      }
+    };
+
+    // 0. Protect already-emitted intact `$$<LABEL>_<HEX>$$` placeholders from later passes.
+    if (text.includes("$$")) {
+      const { matches } = collectRegexMatches(text, PLACEHOLDER_TOKEN_RE);
+      for (const m of matches) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (end > start && !overlapsOccupied(occupied, start, end)) {
+          markOccupied(occupied, start, end);
+        }
+      }
+    }
 
     // 1. One-way `replace` literals (longest-first; never added to reverse map).
     for (const rule of this.replaceLiterals) {
-      if (result.includes(rule.value)) {
-        result = transformOutsidePlaceholders(result, (seg) =>
-          seg.includes(rule.value) ? seg.split(rule.value).join(rule.replacement) : seg,
-        );
+      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) break;
+      if (text.includes(rule.value)) {
+        collectLiteral(rule.value, rule.replacement);
       }
     }
 
-    // 2. One-way `replace` regexes (never added to reverse map; replacer fn prevents `$` expansion).
+    // 2. One-way `replace` regexes (never added to reverse map).
     for (const rule of this.replaceRegexes) {
-      result = transformOutsidePlaceholders(result, (seg) => {
-        rule.regex.lastIndex = 0;
-        return seg.replace(rule.regex, () => rule.replacement);
-      });
+      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) break;
+      const { matches } = collectRegexMatches(text, rule.regex);
+      for (const m of matches) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (end <= start || overlapsOccupied(occupied, start, end)) continue;
+        if (!claimSpan(start, end, rule.replacement) && spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
+          break;
+        }
+      }
     }
 
-    // 3. Known literal reversible secrets (longest-first, strictly outside existing placeholders).
+    // 3. Known literal reversible secrets (longest-first, strictly outside occupied spans).
     const literals = this.getSortedLiterals();
     for (const secret of literals) {
-      if (result.includes(secret)) {
-        const placeholder = this.secretToPlaceholder.get(secret)!;
-        result = transformOutsidePlaceholders(result, (seg) =>
-          seg.includes(secret) ? seg.split(secret).join(placeholder) : seg,
-        );
+      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) break;
+      if (text.includes(secret)) {
+        collectLiteral(secret, this.secretToPlaceholder.get(secret)!);
       }
     }
 
-    // 4. Built-in credential regexes (dynamically register newly seen secrets outside placeholders).
+    // 4. Built-in credential regexes (dynamically register newly seen secrets outside occupied spans).
     for (const rule of BUILTIN_CREDENTIAL_RULES) {
-      result = transformOutsidePlaceholders(result, (seg) => {
-        rule.regex.lastIndex = 0;
+      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) break;
+      const { matches } = collectRegexMatches(text, rule.regex);
+      for (const m of matches) {
+        let secret: string;
+        let start: number;
+        let end: number;
         if (rule.secretGroup === 2) {
-          return seg.replace(rule.regex, (full, prefix: string, secret: string, suffix?: string) => {
-            if (!secret || secret.length < MIN_SECRET_LENGTH || isPlaceholderToken(secret)) {
-              return full;
-            }
-            const placeholder = this.registerSecret(secret, rule.label);
-            if (!placeholder) return full;
-            return `${prefix}${placeholder}${typeof suffix === "string" ? suffix : ""}`;
-          });
+          if (typeof m[1] !== "string" || typeof m[2] !== "string") continue;
+          secret = m[2];
+          start = m.index + m[1].length;
+          end = start + secret.length;
+        } else {
+          secret = m[0];
+          start = m.index;
+          end = start + secret.length;
         }
-        return seg.replace(rule.regex, (match: string) => {
-          if (!match || match.length < MIN_SECRET_LENGTH || isPlaceholderToken(match)) {
-            return match;
-          }
-          return this.registerSecret(match, rule.label) ?? match;
-        });
-      });
+        if (!secret || secret.length < MIN_SECRET_LENGTH || isPlaceholderToken(secret)) continue;
+        if (overlapsOccupied(occupied, start, end)) continue;
+        if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
+          warnSpanCapOnce();
+          break;
+        }
+        const placeholder = this.registerSecret(secret, rule.label);
+        if (placeholder) {
+          claimSpan(start, end, placeholder);
+        }
+      }
     }
 
-    // 5. Custom reversible regexes from secrets.jsonc (strictly outside placeholders).
+    // 5. Custom reversible regexes from secrets.jsonc (strictly outside occupied spans).
     for (const rule of this.obfuscateRegexes) {
-      result = transformOutsidePlaceholders(result, (seg) => {
-        rule.regex.lastIndex = 0;
-        return seg.replace(rule.regex, (match: string) => {
-          if (!match || match.length < MIN_SECRET_LENGTH || isPlaceholderToken(match)) {
-            return match;
-          }
-          return this.registerSecret(match, rule.label) ?? match;
-        });
-      });
+      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) break;
+      const { matches } = collectRegexMatches(text, rule.regex);
+      for (const m of matches) {
+        const secret = m[0];
+        const start = m.index;
+        const end = start + secret.length;
+        if (!secret || secret.length < MIN_SECRET_LENGTH || isPlaceholderToken(secret)) continue;
+        if (overlapsOccupied(occupied, start, end)) continue;
+        if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
+          warnSpanCapOnce();
+          break;
+        }
+        const placeholder = this.registerSecret(secret, rule.label);
+        if (placeholder) {
+          claimSpan(start, end, placeholder);
+        }
+      }
     }
 
-    return result;
+    if (spans.length === 0) return text;
+    return renderRedactionSpans(text, spans);
   }
 
   /** Reversibly restore placeholders in `text`. One-way replacements and unknown tokens stay untouched. */
