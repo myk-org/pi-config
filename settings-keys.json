@@ -765,7 +765,7 @@
     "group": "Security"
   },
   "untrusted_tool_fencing": {
-    "description": "Wrap external/untrusted tool outputs (web_search, fetch_content, source_check, get_search_content, mcp__*) in delimiter-neutralized <untrusted_tool_result> data fences",
+    "description": "Wrap external/untrusted tool outputs (web_search, fetch_content, source_check, get_search_content, MCP resource tools, mcp__*, and codemode calls invoking them) in delimiter-neutralized <untrusted_tool_result> data fences",
     "type": "bool",
     "env": "PI_UNTRUSTED_TOOL_FENCING",
     "default": true,

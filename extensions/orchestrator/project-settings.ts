@@ -968,6 +968,8 @@ export function parseReviewLoopMaxCycles(raw: unknown): number | undefined {
   return res.ok ? (res.value as number) : undefined;
 }
 
+const warnedInvalidBoolEnvs = new Set<string>();
+
 /** Parse and validate an env var for `key` using the unified schema validator. */
 function parseEnvSetting(key: string, def: SettingsKeyDef): unknown | undefined {
   if (!def.env) return undefined;
@@ -975,8 +977,23 @@ function parseEnvSetting(key: string, def: SettingsKeyDef): unknown | undefined 
   if (raw === undefined || raw === "") return undefined;
 
   switch (def.type) {
-    case "bool":
-      return ["true", "1", "yes", "on"].includes(raw.trim().toLowerCase());
+    case "bool": {
+      const lower = raw.trim().toLowerCase();
+      if (["true", "1", "yes", "on"].includes(lower)) return true;
+      if (["false", "0", "no", "off"].includes(lower)) return false;
+      const warnKey = `${key}=${raw}`;
+      if (!warnedInvalidBoolEnvs.has(warnKey)) {
+        if (warnedInvalidBoolEnvs.size >= 64) warnedInvalidBoolEnvs.clear();
+        warnedInvalidBoolEnvs.add(warnKey);
+        log.warn("settings_bool_env_invalid", {
+          key,
+          env: def.env,
+          value: raw.slice(0, 32),
+          fallback: def.default,
+        });
+      }
+      return undefined;
+    }
     case "bool_enable":
       return !["false", "0", "no", "off"].includes(raw.trim().toLowerCase());
     case "bool_or_string": {
@@ -1195,6 +1212,7 @@ export function onSettingsWritten(listener: (event: SettingsWrittenEvent) => voi
 /** Clear the unified settings cache (shared by getSetting, file-logger, TUI, and browser-ops). */
 export function clearSettingsCache(): void {
   layerCache.clear();
+  warnedInvalidBoolEnvs.clear();
 }
 
 function readCachedLayer(scope: SettingsScope, cwd: string, verifyFresh = false): CachedLayer {

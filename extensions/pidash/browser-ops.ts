@@ -143,11 +143,17 @@ export function buildSettingsPayload(cwd: string, scope: unknown): SettingsPaylo
 /**
  * Validate a browser-supplied value against the unified settings schema.
  * Adds the browser-only security policy blocking `dangerous_command_allowlist`,
- * `restricted_folders`, and `tool_permissions`, and enforces `global_only`.
+ * `restricted_folders`, `tool_permissions`, and `untrusted_tool_fencing`, and
+ * enforces `global_only`.
  * Returns an error string, or null when the value is valid.
  */
 export function validateSettingValue(key: string, value: unknown, scope?: SettingsScope): string | null {
-  if (key === "dangerous_command_allowlist" || key === "restricted_folders" || key === "tool_permissions") {
+  if (
+    key === "dangerous_command_allowlist" ||
+    key === "restricted_folders" ||
+    key === "tool_permissions" ||
+    key === "untrusted_tool_fencing"
+  ) {
     return `${key} is managed by the terminal settings editor only`;
   }
   if (scope === "project" && value !== null && SETTINGS_KEYS[key]?.global_only) {
