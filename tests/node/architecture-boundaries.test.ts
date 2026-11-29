@@ -28,20 +28,44 @@ function createFixtureRoot(files: Record<string, string>): string {
   return dir;
 }
 
-function runCli(
+function createIsolatedScriptCopy(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-arch-isolated-"));
+  tempDirs.push(dir);
+  const relFiles = [
+    "scripts/check-architecture.mjs",
+    "extensions/shared/install-logger.mjs",
+    "extensions/shared/logger-core.mjs",
+  ];
+  for (const rel of relFiles) {
+    const dest = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, rel), dest);
+  }
+  return path.join(dir, "scripts", "check-architecture.mjs");
+}
+
+function runScript(
+  scriptPath: string,
   args: string[],
-  envOverrides?: Record<string, string>,
+  opts?: { cwd?: string; env?: Record<string, string> },
 ): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync(process.execPath, [SCRIPT_PATH, ...args], {
-    cwd: REPO_ROOT,
+  const result = spawnSync(process.execPath, [scriptPath, ...args], {
+    cwd: opts?.cwd ?? REPO_ROOT,
     encoding: "utf8",
-    env: { ...process.env, PI_LOG_CHECK_ARCHITECTURE: "off", ...envOverrides },
+    env: { ...process.env, PI_LOG_CHECK_ARCHITECTURE: "off", ...opts?.env },
   });
   return {
     status: result.status,
     stdout: result.stdout ?? "",
     stderr: result.stderr ?? "",
   };
+}
+
+function runCli(
+  args: string[],
+  envOverrides?: Record<string, string>,
+): { status: number | null; stdout: string; stderr: string } {
+  return runScript(SCRIPT_PATH, args, { cwd: REPO_ROOT, env: envOverrides });
 }
 
 interface LogEntry {
@@ -403,5 +427,54 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     const content = fs.readFileSync(logFile, "utf8");
     assert.match(content, /architecture_check_start/);
     assert.match(content, /architecture_check_passed/);
+  });
+
+  it("resolves TypeScript lazily from --root when invoked from an isolated temp copy", () => {
+    const isolatedScript = createIsolatedScriptCopy();
+    const emptyCwd = createFixtureRoot({});
+    const cli = runScript(isolatedScript, ["--root", REPO_ROOT], {
+      cwd: emptyCwd,
+      env: { NODE_PATH: "" },
+    });
+    assert.equal(cli.status, 0, `expected exit 0, got stderr:\n${cli.stderr}`);
+    assert.equal(cli.stdout.trim(), "Architecture boundaries passed.");
+  });
+
+  it("resolves TypeScript lazily from cwd when --root has no node_modules", () => {
+    const isolatedScript = createIsolatedScriptCopy();
+    const fixtureRoot = createFixtureRoot({
+      "scripts/pidash-api.ts": 'import { Type } from "typebox";\nexport const t = Type;\n',
+    });
+    const cli = runScript(isolatedScript, ["--root", fixtureRoot], {
+      cwd: REPO_ROOT,
+      env: { NODE_PATH: "" },
+    });
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /scripts\/pidash-api\.ts:1:.*pidash-api-no-pi-runtime/);
+  });
+
+  it("prints usage on --help from an isolated temp copy without TypeScript installed", () => {
+    const isolatedScript = createIsolatedScriptCopy();
+    const emptyCwd = createFixtureRoot({});
+    const cli = runScript(isolatedScript, ["--help"], {
+      cwd: emptyCwd,
+      env: { NODE_PATH: "" },
+    });
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.match(cli.stdout, /Usage: node scripts\/check-architecture\.mjs/);
+  });
+
+  it("reports an actionable error when TypeScript cannot be resolved from any search root", () => {
+    const isolatedScript = createIsolatedScriptCopy();
+    const emptyCwd = createFixtureRoot({});
+    const emptyRoot = createFixtureRoot({
+      "extensions/shared/ok.ts": "export const ok = 1;\n",
+    });
+    const cli = runScript(isolatedScript, ["--root", emptyRoot], {
+      cwd: emptyCwd,
+      env: { NODE_PATH: "" },
+    });
+    assert.equal(cli.status, 1);
+    assert.match(cli.stderr, /Cannot resolve "typescript"/);
   });
 });

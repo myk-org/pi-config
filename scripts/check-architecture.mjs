@@ -22,12 +22,57 @@
  */
 
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
 import { createLogger } from "../extensions/shared/install-logger.mjs";
 
 const log = createLogger("check-architecture");
+
+/**
+ * Lazily resolve the `typescript` compiler API without a top-level static
+ * import so the script works when invoked from a published package install
+ * (where devDependencies are absent) against a `--root` checkout that has
+ * `node_modules/typescript`.
+ *
+ * Resolution order:
+ *   1. Relative to this script (`import.meta.url`)
+ *   2. Relative to `<rootDir>/package.json` (when provided)
+ *   3. Relative to `<process.cwd()>/package.json`
+ *
+ * @param {string} [rootDir]
+ * @returns {typeof import("typescript")}
+ */
+export function loadTypeScript(rootDir) {
+  const candidates = [import.meta.url];
+  if (rootDir) {
+    candidates.push(path.join(path.resolve(rootDir), "package.json"));
+  }
+  candidates.push(path.join(process.cwd(), "package.json"));
+
+  const seen = new Set();
+  const searched = [];
+  for (const base of candidates) {
+    if (seen.has(base)) continue;
+    seen.add(base);
+    searched.push(base);
+    try {
+      const req = createRequire(base);
+      const loaded = req("typescript");
+      return loaded?.default ?? loaded;
+    } catch (err) {
+      const code = err && typeof err === "object" ? err.code : undefined;
+      if (code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND") {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw new Error(
+    `Cannot resolve "typescript" (searched: ${searched.join(", ")}). Run "npm install" in the target repository.`,
+  );
+}
 
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".pi"]);
 const SCAN_ROOTS = ["extensions", "scripts", "packages/pi-sidecar/src"];
@@ -96,7 +141,7 @@ function isSourceFile(fileName) {
   return SOURCE_EXTENSIONS.has(path.extname(fileName));
 }
 
-function scriptKindForFile(filePath) {
+function scriptKindForFile(filePath, ts) {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === ".tsx") return ts.ScriptKind.TSX;
   if (ext === ".jsx") return ts.ScriptKind.JSX;
@@ -119,11 +164,11 @@ function collectSourceFiles(dirAbs, results) {
   }
 }
 
-function isStaticStringNode(node) {
+function isStaticStringNode(node, ts) {
   return ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node);
 }
 
-function unwrapExpression(expr) {
+function unwrapExpression(expr, ts) {
   let current = expr;
   while (
     ts.isParenthesizedExpression(current) ||
@@ -137,14 +182,14 @@ function unwrapExpression(expr) {
   return current;
 }
 
-function collectRequireBindings(sf) {
+function collectRequireBindings(sf, ts) {
   const createRequireNames = new Set(["createRequire"]);
   const requireNames = new Set(["require", "_require"]);
 
   function collectImports(node) {
     if (
       ts.isImportDeclaration(node) &&
-      isStaticStringNode(node.moduleSpecifier) &&
+      isStaticStringNode(node.moduleSpecifier, ts) &&
       (node.moduleSpecifier.text === "module" || node.moduleSpecifier.text === "node:module")
     ) {
       const bindings = node.importClause?.namedBindings;
@@ -163,9 +208,9 @@ function collectRequireBindings(sf) {
   collectImports(sf);
 
   function isCreateRequireCall(expr) {
-    const unwrapped = unwrapExpression(expr);
+    const unwrapped = unwrapExpression(expr, ts);
     if (!ts.isCallExpression(unwrapped)) return false;
-    const callee = unwrapExpression(unwrapped.expression);
+    const callee = unwrapExpression(unwrapped.expression, ts);
     if (ts.isIdentifier(callee) && createRequireNames.has(callee.text)) return true;
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === "createRequire") return true;
     return false;
@@ -176,7 +221,7 @@ function collectRequireBindings(sf) {
     changed = false;
     function scanAssignments(node) {
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-        const init = unwrapExpression(node.initializer);
+        const init = unwrapExpression(node.initializer, ts);
         if (
           (isCreateRequireCall(init) || (ts.isIdentifier(init) && requireNames.has(init.text))) &&
           !requireNames.has(node.name.text)
@@ -189,7 +234,7 @@ function collectRequireBindings(sf) {
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
         ts.isIdentifier(node.left)
       ) {
-        const rhs = unwrapExpression(node.right);
+        const rhs = unwrapExpression(node.right, ts);
         if (
           (isCreateRequireCall(rhs) || (ts.isIdentifier(rhs) && requireNames.has(rhs.text))) &&
           !requireNames.has(node.left.text)
@@ -211,17 +256,19 @@ function collectRequireBindings(sf) {
  *
  * @param {string} filePath
  * @param {string} sourceText
+ * @param {typeof import("typescript")} [tsModule]
  * @returns {Array<{ specifier: string, line: number, kind: string, isTypeOnly: boolean }>}
  */
-export function extractSpecifiers(filePath, sourceText) {
+export function extractSpecifiers(filePath, sourceText, tsModule) {
+  const ts = tsModule ?? loadTypeScript(path.dirname(path.resolve(filePath)));
   const sf = ts.createSourceFile(
     filePath,
     sourceText,
     ts.ScriptTarget.Latest,
     true,
-    scriptKindForFile(filePath),
+    scriptKindForFile(filePath, ts),
   );
-  const { requireNames, isCreateRequireCall } = collectRequireBindings(sf);
+  const { requireNames, isCreateRequireCall } = collectRequireBindings(sf, ts);
   const specs = [];
 
   function push(specifierNode, kind, isTypeOnly) {
@@ -235,7 +282,7 @@ export function extractSpecifiers(filePath, sourceText) {
   }
 
   function visit(node) {
-    if (ts.isImportDeclaration(node) && isStaticStringNode(node.moduleSpecifier)) {
+    if (ts.isImportDeclaration(node) && isStaticStringNode(node.moduleSpecifier, ts)) {
       const clause = node.importClause;
       const isTypeOnly = Boolean(
         clause &&
@@ -250,7 +297,7 @@ export function extractSpecifiers(filePath, sourceText) {
     } else if (
       ts.isExportDeclaration(node) &&
       node.moduleSpecifier &&
-      isStaticStringNode(node.moduleSpecifier)
+      isStaticStringNode(node.moduleSpecifier, ts)
     ) {
       const isTypeOnly = Boolean(
         node.isTypeOnly ||
@@ -264,16 +311,16 @@ export function extractSpecifiers(filePath, sourceText) {
       ts.isImportEqualsDeclaration(node) &&
       ts.isExternalModuleReference(node.moduleReference) &&
       node.moduleReference.expression &&
-      isStaticStringNode(node.moduleReference.expression)
+      isStaticStringNode(node.moduleReference.expression, ts)
     ) {
       push(node.moduleReference.expression, "import-equals", Boolean(node.isTypeOnly));
     } else if (ts.isCallExpression(node)) {
       const arg0 = node.arguments[0];
-      if (arg0 && isStaticStringNode(arg0)) {
+      if (arg0 && isStaticStringNode(arg0, ts)) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
           push(arg0, "dynamic-import", false);
         } else {
-          const callee = unwrapExpression(node.expression);
+          const callee = unwrapExpression(node.expression, ts);
           if (
             (ts.isIdentifier(callee) && requireNames.has(callee.text)) ||
             isCreateRequireCall(callee)
@@ -285,7 +332,7 @@ export function extractSpecifiers(filePath, sourceText) {
     } else if (
       ts.isImportTypeNode(node) &&
       ts.isLiteralTypeNode(node.argument) &&
-      isStaticStringNode(node.argument.literal)
+      isStaticStringNode(node.argument.literal, ts)
     ) {
       push(node.argument.literal, "import-type", true);
     }
@@ -364,6 +411,7 @@ function isForbiddenPidashApiRuntimePackage(specifier) {
  */
 export function checkArchitecture(rootDir) {
   const absRoot = path.resolve(rootDir);
+  const ts = loadTypeScript(absRoot);
   const filesAbs = [];
   for (const relRoot of SCAN_ROOTS) {
     collectSourceFiles(path.join(absRoot, relRoot), filesAbs);
@@ -374,7 +422,7 @@ export function checkArchitecture(rootDir) {
     const cached = parsedCache.get(fileAbs);
     if (cached) return cached;
     const sourceText = fs.readFileSync(fileAbs, "utf8");
-    const specs = extractSpecifiers(fileAbs, sourceText);
+    const specs = extractSpecifiers(fileAbs, sourceText, ts);
     parsedCache.set(fileAbs, specs);
     return specs;
   }
