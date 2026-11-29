@@ -216,11 +216,14 @@ export function registerUntrustedContentFencing(
       const untrustedChildren = taintedParents.get(event.toolCallId);
       taintedParents.delete(event.toolCallId);
 
-      if (event.isError || !untrustedChildren || untrustedChildren.size === 0) {
+      if (!untrustedChildren || untrustedChildren.size === 0) {
         return undefined;
       }
       if (parentId) {
         recordTaintedParent(taintedParents, parentId, untrustedChildren);
+      }
+      if (event.isError) {
+        return undefined;
       }
 
       const cwd = ctx?.cwd || process.cwd();
@@ -250,12 +253,12 @@ export function registerUntrustedContentFencing(
       return out;
     }
 
-    if (event.isError) return undefined;
     if (!isUntrustedTool(event.toolName)) return undefined;
 
     if (parentId) {
       recordTaintedParent(taintedParents, parentId, [event.toolName]);
     }
+    if (event.isError) return undefined;
 
     const cwd = ctx?.cwd || process.cwd();
     if (!getSetting(cwd, "untrusted_tool_fencing")) return undefined;
