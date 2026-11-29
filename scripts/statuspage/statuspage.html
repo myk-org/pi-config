@@ -184,6 +184,7 @@
   pre.gate { margin: 6px 0 0; padding: 10px 12px; background: var(--surface-0); border: 1px solid var(--border);
              border-radius: 6px; font-family: var(--mono); font-size: 12px; color: var(--text-2); white-space: pre-wrap; overflow-x: auto; }
   .note { font-size: 12px; color: var(--text-3); margin-top: 8px; }
+  .wt-row .pill { padding: 1px 8px; font-size: 11px; margin-left: 6px; vertical-align: baseline; }
   .table-wrap { overflow-x: auto; }
   table.data { width: 100%; border-collapse: collapse; font-size: 13px; }
   table.data th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
@@ -381,6 +382,78 @@ function fmtElapsed(ms) {
   const min = Math.floor(sec / 60);
   if (min < 60) return `${min}m ${sec % 60}s`;
   return `${Math.floor(min / 60)}h ${min % 60}m`;
+}
+
+function wtRelKey(p) {
+  const n = String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!n) return "";
+  const idx = n.indexOf("/.worktrees/");
+  if (idx >= 0) return n.slice(idx + 1);
+  if (n.startsWith(".worktrees/")) return n;
+  return n;
+}
+
+function worktreeMatches(dw, path, branch) {
+  const dwKey = wtRelKey(dw && dw.path);
+  const targetKey = wtRelKey(path);
+  if (dwKey && targetKey && dwKey === targetKey) return true;
+  const dwBranch = String((dw && dw.branch) || "");
+  const targetBranch = String(branch || "");
+  return Boolean(dwBranch && targetBranch && dwBranch === targetBranch);
+}
+
+function findDirtyWorktree(dirtyList, path, branch) {
+  return (dirtyList || []).find((dw) => worktreeMatches(dw, path, branch)) || null;
+}
+
+function dirtyPill(files) {
+  const n = Number(files) || 0;
+  const label = n > 0 ? `dirty: ${n} file${n === 1 ? "" : "s"}` : "dirty";
+  const tip = n > 0 ? `${n} uncommitted file${n === 1 ? "" : "s"} in worktree` : "Uncommitted changes in worktree";
+  return pill(false, label, "warn", tip);
+}
+
+function prDirtyInfo(pr, dirtyList) {
+  const wt = (pr && pr.worktree) || {};
+  const wtPath = (wt.available && wt.path) ? wt.path : ((pr && pr.worktree_path) || "");
+  const matched = findDirtyWorktree(dirtyList, wtPath, (pr && pr.branch) || "");
+  const wtCount = wt.available ? (Number(wt.changed_count) || 0) : 0;
+  const matchedCount = matched ? (Number(matched.changed_files) || 0) : 0;
+  const isDirty = Boolean(matched) || Boolean(wt.available && (wt.state === "dirty" || wtCount > 0));
+  return { isDirty, count: Math.max(wtCount, matchedCount) };
+}
+
+function rowDirtyInfo(row, dirtyList) {
+  const matched = findDirtyWorktree(dirtyList, (row && row.worktree) || "", (row && row.branch) || "");
+  const rowCount = Number(row && row.changed_files) || 0;
+  const matchedCount = matched ? (Number(matched.changed_files) || 0) : 0;
+  const isDirty = Boolean(matched) || Boolean(row && row.dirty) || rowCount > 0;
+  return { isDirty, count: Math.max(rowCount, matchedCount) };
+}
+
+function unrepresentedWorktreeHealth(health, prs, noPr) {
+  if (!health || !health.available) return null;
+  const dirtyList = health.dirty_worktrees || [];
+  const represented = (dw) =>
+    (prs || []).some((pr) => {
+      if (!pr || pr.error) return false;
+      const wt = pr.worktree || {};
+      const wtPath = (wt.available && wt.path) ? wt.path : (pr.worktree_path || "");
+      return worktreeMatches(dw, wtPath, pr.branch || "");
+    }) ||
+    (noPr || []).some((w) => w && worktreeMatches(dw, w.worktree || "", w.branch || ""));
+  const unrepresentedDirty = dirtyList.filter((dw) => !represented(dw));
+  const ghost = Number(health.ghost_dir_count) || 0;
+  const unrepresentedDirtyCount = dirtyList.length
+    ? unrepresentedDirty.length
+    : (Number(health.dirty_count) || 0);
+  if (unrepresentedDirtyCount <= 0 && ghost <= 0) return null;
+  return {
+    available: true,
+    dirty_count: unrepresentedDirtyCount,
+    ghost_dir_count: ghost,
+    dirty_worktrees: unrepresentedDirty,
+  };
 }
 
 function worktreeHealthPills(health) {
@@ -616,7 +689,7 @@ function isBlockingMergeState(state, strictBehind) {
   return !ALLOWED_MERGE_STATES.has(s);
 }
 
-function card(pr, daemons, strictBehind) {
+function card(pr, daemons, strictBehind, dirtyWorktrees) {
   if (pr.error) {
     return `<details class="card" data-key="pr-${esc(String(pr.number))}"><summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span><span class="num ${esc(pr.number_badge || "warn")}">#${pr.number}</span>
       <div class="title">${esc(pr.error)}</div></summary></details>`;
@@ -739,6 +812,8 @@ function card(pr, daemons, strictBehind) {
   const unpushedPill = pr.unpushed
     ? pill(false, "unpushed: merge is local only", "warn")
     : "";
+  const wtDirty = prDirtyInfo(pr, dirtyWorktrees);
+  const wtDirtyPill = wtDirty.isDirty ? dirtyPill(wtDirty.count) : "";
   const gatedLine = humanGatedLine(pr);
   const e2eVisible = pr.e2e_visible !== false;
   const e2ePill = (e2eVisible && pr.e2e_badge && pr.e2e_badge.text) ? e2eBadge(pr) : "";
@@ -789,7 +864,7 @@ function card(pr, daemons, strictBehind) {
           <small>${esc(pr.branch || "")} @ ${esc(pr.head_short || "")}${pr.jira && pr.jira.length ? " · " + esc(pr.jira.join(", ")) : ""}${pr.issues && pr.issues.length ? " · " + esc(pr.issues.join(", ")) : ""}</small>
         </div>
       </div>
-      <div class="head-row pills">${aiPill}${reviewPill}${mergeStatePill}${threadsPill}${rebasePill}${unpushedPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
+      <div class="head-row pills">${aiPill}${reviewPill}${mergeStatePill}${threadsPill}${rebasePill}${unpushedPill}${wtDirtyPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
       ${pr.e2e_note ? `<div class="note" style="margin:0">${esc(pr.e2e_note)}</div>` : ""}
     </summary>
     ${(gatedLine || (dev.available && dev.running && dev.api_url) || aiActive)
@@ -911,12 +986,13 @@ function render(data) {
       `generated <b>${esc(genLocal(currentData.generated_at))}</b>`;
   }
   const strictBehind = Boolean(gates.strict_behind_blocks);
+  const dirtyWorktrees = (currentData.worktree_health && currentData.worktree_health.dirty_worktrees) || [];
   const group = (title, cls, key, list, empty) =>
     `<details class="group" data-key="${key}" open>` +
     `<summary class="group-head ${cls}" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${title}` +
     `<span class="group-count">${list.length}</span></summary>` +
     (list.length
-      ? list.map((p) => card(p, daemons, strictBehind)).join("")
+      ? list.map((p) => card(p, daemons, strictBehind, dirtyWorktrees)).join("")
       : `<div class="card group-empty"><div class="body"><div class="note">${empty}</div></div></div>`) +
     `</details>`;
 
@@ -944,12 +1020,17 @@ function render(data) {
   const isCleanup = (w) => /due for cleanup/.test(String(w.reason || ""));
   const wtCard = (title, rows) => rows.length
     ? `<div class="card"><div class="body"><h3 style="margin:0 0 8px">${title}</h3>` +
-      rows.map((w) => `<div class="note"><code>${esc(w.branch || "")}</code> · ${esc(w.head_short || "")} · ` +
-        `${esc(w.reason || "no PR")} · <code>${esc((w.worktree || "").replace(/^.*\.worktrees\//, ".worktrees/"))}</code></div>`).join("") +
+      rows.map((w) => {
+        const d = rowDirtyInfo(w, dirtyWorktrees);
+        const badge = d.isDirty ? ` ${dirtyPill(d.count)}` : "";
+        return `<div class="note wt-row"><code>${esc(w.branch || "")}</code> · ${esc(w.head_short || "")} · ` +
+          `${esc(w.reason || "no PR")} · <code>${esc((w.worktree || "").replace(/^.*\.worktrees\//, ".worktrees/"))}</code>${badge}</div>`;
+      }).join("") +
       `</div></div>`
     : "";
+  const unrepresentedHealth = unrepresentedWorktreeHealth(currentData.worktree_health, prs, noPr);
   const wtHealthCard = !(currentData.stage && currentData.stage.available)
-    ? worktreeHealthCard(currentData.worktree_health)
+    ? worktreeHealthCard(unrepresentedHealth)
     : "";
   const noPrEl = document.getElementById("no-pr");
   if (noPrEl) {

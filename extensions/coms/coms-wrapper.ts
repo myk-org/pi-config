@@ -40,7 +40,7 @@ import {
     readBuildStatus,
     resolveImageForSpawnAsync,
     startBackgroundPeerImageBuildAsync,
-} from "../../scripts/podman-peer-image.mjs";
+} from "./podman-peer-helpers.js";
 import {
     activationVerified,
     buildPeerSpawn,
