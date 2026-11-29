@@ -28,6 +28,13 @@ export {
 export { startWatchdog, type WatchdogOptions } from "./watchdog.js";
 export { createHttpToolExecutor, normalizeHttpToolConfig, interpolate, type HttpToolConfig } from "./http-tool-executor.js";
 export { createLogger } from "./logger.js";
+// TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+export {
+  isDefinitelyNonOverflowError,
+  isSafeContextOverflow,
+  isSafeAssistantContextOverflow,
+  isSafeErrorMessageContextOverflow,
+} from "./pi-upstream-workarounds.js";
 
 import { createServer } from "node:http";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";

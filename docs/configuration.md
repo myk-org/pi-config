@@ -1341,6 +1341,15 @@ See [Running Background Agents and Scheduled Tasks](async-agents-and-cron.html) 
 pi --agent-dir /path/to/custom-agent
 ```
 
+## Temporary Pi 1.7.0 Upstream Workarounds
+
+Two narrow, non-configurable runtime guards in `extensions/shared/pi-upstream-workarounds.ts` (mirrored for non-overflow classification in `packages/pi-sidecar/src/pi-upstream-workarounds.ts`) work around Pi `1.7.0` upstream edge cases (issue `#1578`):
+
+- **Non-overflow HTTP / quota / TPM-RPM compaction guard:** Suppresses false context-overflow classification when a provider error is clearly an HTTP `401/402/403/404/408/409/410/429/5xx` API/transport error, quota limit (`insufficient_quota`, `quota_exceeded`, `usage_limit_reached`), or rate-limit / `TPM`/`RPM`/`TPD`/`RPD` error. In the orchestrator, `session_before_compact` cancels spurious `reason: "overflow"` compactions triggered by those errors while preserving real context-overflow, manual, and threshold compactions. In `pi-sidecar`, error classification avoids treating those errors as overflow / HTTP `413`.
+- **Codemode unfinished-call warning notice:** When a `codemode` tool result ends with `(cancelled)` or `(running)` nested tool calls, the orchestrator appends a non-duplicating warning notice reminding the model that nested side effects may have unknown outcomes and to verify external state before repeating non-idempotent actions.
+
+**Revert trigger:** Both workarounds carry `TODO(pi-upstream)` comments referencing `#1578` and are intended to be deleted once `MIN_PI_VERSION` advances past upstream fixes in `@earendil-works/pi-ai` (`NON_OVERFLOW_PATTERNS`) and `@earendil-works/pi-coding-agent` (settling pending codemode calls).
+
 ## Related Pages
 
 - [Installation & Quickstart](quickstart.html)

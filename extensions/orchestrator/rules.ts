@@ -33,6 +33,8 @@ import {
   type LazyRule,
 } from "./rule-placeholders.js";
 import { isComsActive, resolveBridgeSessionKey } from "../shared/session-bridge.js";
+// TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+import { shouldCancelSpuriousOverflowCompaction } from "../shared/pi-upstream-workarounds.js";
 import { JsonlAppendLog } from "./state-jsonl.js";
 import { getProjectDataDir, getProjectMemoryDir } from "./utils.js";
 
@@ -482,6 +484,18 @@ export function registerRules(
   // `convertToLlm` -> `serializeConversation`, preserving Pi's built-in compaction
   // model routing, retry settings, and custom instructions.
   pi.on("session_before_compact", async (event, ctx) => {
+    // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+    // Guard both main sessions and subagents from spurious overflow compaction caused by
+    // definite non-overflow HTTP/quota/TPM-RPM provider errors.
+    const spuriousOverflow = shouldCancelSpuriousOverflowCompaction(event, ctx);
+    if (spuriousOverflow) {
+      log.warn("session_before_compact_non_overflow_cancelled", {
+        reason: (event as any)?.reason,
+        willRetry: Boolean((event as any)?.willRetry),
+        category: spuriousOverflow.category,
+      });
+      return { cancel: true };
+    }
     if (isSubagent) return;
     try {
       const preparation = (event as any)?.preparation;

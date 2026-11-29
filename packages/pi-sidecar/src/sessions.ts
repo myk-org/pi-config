@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { isContextOverflow } from "@earendil-works/pi-ai";
 
 import { createLogger, logger } from "./logger.js";
+// TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+import {
+  isSafeAssistantContextOverflow,
+  isSafeErrorMessageContextOverflow,
+} from "./pi-upstream-workarounds.js";
 import { sanitizeForLog } from "./http-helpers.js";
 import {
   DEFAULT_TOOLS,
@@ -105,6 +111,7 @@ export interface PromptResult {
   usage: PromptUsage;
   error?: string;
   stop_reason: string | null;
+  context_overflow?: boolean;
   replayed?: boolean;
 }
 
@@ -120,6 +127,9 @@ function clonePromptResult(result: PromptResult, replayed?: boolean): PromptResu
   };
   if (result.error !== undefined) {
     cloned.error = result.error;
+  }
+  if (result.context_overflow !== undefined) {
+    cloned.context_overflow = result.context_overflow;
   }
   if (replayed === true) {
     cloned.replayed = true;
@@ -905,6 +915,8 @@ export class SessionStore {
     // duration) so the transcript's final_text matches the returned text.
     let turnMessages: unknown[] | null = null;
     let turnStopReason: string | undefined;
+    let turnContextOverflow: boolean | undefined;
+    let fallbackErrorOverflow = false;
     // Set when the prompt rejected but partial state was still returned. The
     // turn is recorded as `error` (see the catch below), so the response body
     // must report the same value instead of `null`.
@@ -916,6 +928,13 @@ export class SessionStore {
     const errors: string[] = [];
     let errorsDropped = 0;
     const pushError = (rawMessage: string): string => {
+      // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+      if (
+        !fallbackErrorOverflow &&
+        isSafeErrorMessageContextOverflow(rawMessage, entry.transcriptHeader.provider)
+      ) {
+        fallbackErrorOverflow = true;
+      }
       const redacted = redactDiagnostic(rawMessage, entry.redact);
       if (errors.length < MAX_CAPTURED_ERRORS) {
         errors.push(redacted);
@@ -1052,6 +1071,17 @@ export class SessionStore {
           }
         }
         if (finalAssistant?.stopReason === "error" && finalAssistant.errorMessage) {
+          // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+          // Compute guarded context_overflow for PromptResult so callers never confuse
+          // 401-410/429/5xx, quota, or TPM/RPM errors with context-window overflow.
+          const upstreamOverflow = isContextOverflow(finalAssistant);
+          const safeOverflow = isSafeAssistantContextOverflow(finalAssistant);
+          turnContextOverflow = safeOverflow;
+          if (upstreamOverflow && !safeOverflow) {
+            logger.warn(
+              `[sidecar] UPSTREAM_OVERFLOW_MISCLASSIFICATION_OBSERVED: session=${id}, upstream_overflow=true, safe_overflow=false`,
+            );
+          }
           pushError(finalAssistant.errorMessage);
         }
 
@@ -1264,7 +1294,16 @@ export class SessionStore {
     if (errors.length > 0) {
       const errorText = formatErrors();
       logger.error(`[sidecar] Prompt completed with errors: session=${id}, errors=${errorText}`);
-      return { result: { text: responseText, usage, error: errorText, stop_reason: stopReason }, abortState };
+      return {
+        result: {
+          text: responseText,
+          usage,
+          error: errorText,
+          stop_reason: stopReason,
+          context_overflow: turnContextOverflow ?? fallbackErrorOverflow,
+        },
+        abortState,
+      };
     }
 
     // Empty text is valid for tool-only responses — warn but don't error

@@ -18,6 +18,8 @@ import {
   type SessionStore,
 } from "./sessions.js";
 import { createLogger, logger } from "./logger.js";
+// TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+import { isDefinitelyNonOverflowError } from "./pi-upstream-workarounds.js";
 import {
   isAllowedStreamRequest,
   isLoopbackBindHost,
@@ -423,7 +425,8 @@ export function createRequestHandler(
       const status = rawStatus
         ?? (rawMessage.includes("not found for provider") ? 400
         : rawMessage.includes("Model is required") ? 400
-        : rawMessage.includes("Payload too large") ? 413
+        // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+        : !isDefinitelyNonOverflowError(rawMessage) && rawMessage.includes("Payload too large") ? 413
         : rawMessage.includes("Invalid JSON") ? 400
         : rawMessage.includes("is busy") ? 409
         : rawMessage.includes("shutting down") ? 503
