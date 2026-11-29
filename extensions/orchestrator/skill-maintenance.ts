@@ -23,7 +23,7 @@ import {
   renderRedactionSpans,
   type RedactionSpan,
 } from "../shared/redaction-spans.js";
-import { BUILTIN_CREDENTIAL_RULES } from "../shared/secret-patterns.mjs";
+import { BUILTIN_CREDENTIAL_RULES, isIgnoredEnvName } from "../shared/secret-patterns.mjs";
 import { TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { fileLog } from "../shared/file-logger.js";
 import { isBrowserDispatch } from "../shared/live-ctx.js";
@@ -918,11 +918,12 @@ const PROCEDURE_GH_CONTEXT_ISSUE_RE = /\b(?:issue|pr|bug|ticket|closes|fixes|res
 const PROCEDURE_GH_STANDALONE_ISSUE_RE = /(?:^|[\s([,;])(#\d{3,7})\b/g;
 
 const PROCEDURE_SECRET_KEY_PATTERN =
-  "(?:[A-Za-z0-9_-]+[_-])?(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|encryption[_-]?key|master[_-]?key|signing[_-]?key|auth[_-]?key|token|secret|password|passwd|pwd|passphrase|credentials?|oauth)";
+  "(?:[A-Za-z0-9_-]+[_-])?(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|encryption[_-]?key|master[_-]?key|signing[_-]?key|auth[_-]?key|token|secret|password|passwd|pwd|passphrase|credentials?|oauth)(?:[_-][A-Za-z0-9_-]+)?";
 const PROCEDURE_KV_SECRET_RE = new RegExp(
-  `((?<![A-Za-z0-9_-])["']?${PROCEDURE_SECRET_KEY_PATTERN}["']?\\s*[:=]\\s*)(?:"((?:\\\\.|[^"\\\\\\r\\n])+)"|'((?:\\\\.|[^'\\\\\\r\\n])+)'|([^\\s,;'"\`]*[^\\s,;'"\`\\]})]))`,
+  `((?<![A-Za-z0-9_-])["']?(${PROCEDURE_SECRET_KEY_PATTERN})["']?\\s*[:=]\\s*)(?:"((?:\\\\.|[^"\\\\\\r\\n])+)"|'((?:\\\\.|[^'\\\\\\r\\n])+)'|([^\\s,;'"\`]*[^\\s,;'"\`\\]})]))`,
   "gi",
 );
+const PROCEDURE_TRUNCATED_MARKER = "[REDACTED:TRUNCATED]";
 const PROCEDURE_NON_SECRET_VALUES = new Set([
   "true",
   "false",
@@ -990,6 +991,9 @@ function toProcedureSlug(raw: string, fallback = "custom-workflow"): string {
 /**
  * Strip personal home paths, credentials/secrets, inline secret key/value pairs,
  * emails, and ticket/session IDs from procedural text in a single bounded span pass.
+ *
+ * Fails closed on span or regex match-cap exhaustion by truncating the unscanned
+ * tail to `[REDACTED:TRUNCATED]` so sensitive text past the cap cannot survive.
  */
 export function sanitizeProcedureText(text: string, options: SanitizeProcedureOptions = {}): string {
   if (typeof text !== "string" || text.length === 0) return text ?? "";
@@ -997,38 +1001,71 @@ export function sanitizeProcedureText(text: string, options: SanitizeProcedureOp
   const spans: RedactionSpan[] = [];
   const cap = DEFAULT_MAX_REDACTION_SPANS;
   const len = text.length;
+  let effectiveEnd = len;
+  let truncated = false;
+  let spanCapWarned = false;
+
+  const truncateAt = (offset: number): void => {
+    truncated = true;
+    effectiveEnd = Math.min(effectiveEnd, Math.max(0, offset));
+  };
+
+  const currentScanText = (): string => (effectiveEnd < len ? text.slice(0, effectiveEnd) : text);
+
+  const scanMatches = (re: RegExp): RegExpExecArray[] => {
+    if (effectiveEnd === 0) return [];
+    const { matches, truncated: regexTruncated } = collectRegexMatches(currentScanText(), re);
+    if (regexTruncated) {
+      const last = matches[matches.length - 1];
+      truncateAt(last ? last.index + Math.max(1, last[0].length) : 0);
+    }
+    return matches;
+  };
+
+  const pushSpan = (start: number, end: number, replacement: string): boolean => {
+    if (start >= effectiveEnd) return false;
+    if (spans.length >= cap) {
+      if (!spanCapWarned) {
+        spanCapWarned = true;
+        log.warn("procedure_sanitize_span_cap_reached", { cap, textLength: len });
+      }
+      truncateAt(start);
+      return false;
+    }
+    return addRedactionSpan(spans, { start, end, replacement }, cap, len);
+  };
 
   // 1. Built-in credential rules (shared with secret-obfuscation.ts via secret-patterns.mjs).
   for (const rule of BUILTIN_CREDENTIAL_RULES) {
-    if (spans.length >= cap) break;
-    const { matches } = collectRegexMatches(text, rule.regex);
+    if (effectiveEnd === 0) break;
+    const matches = scanMatches(rule.regex);
     const replacement = `[REDACTED:${rule.label}]`;
     for (const m of matches) {
-      if (spans.length >= cap) break;
       if (rule.secretGroup === 2) {
         if (typeof m[1] !== "string" || typeof m[2] !== "string") continue;
         const start = m.index + m[1].length;
         const end = start + m[2].length;
-        addRedactionSpan(spans, { start, end, replacement }, cap, len);
+        if (!pushSpan(start, end, replacement) && spans.length >= cap) break;
       } else {
-        addRedactionSpan(spans, { start: m.index, end: m.index + m[0].length, replacement }, cap, len);
+        if (!pushSpan(m.index, m.index + m[0].length, replacement) && spans.length >= cap) break;
       }
     }
   }
 
-  // 2. Inline key=value / JSON secret values (preserving env var templates like `$MY_TOKEN`).
-  if (spans.length < cap) {
-    const { matches } = collectRegexMatches(text, PROCEDURE_KV_SECRET_RE);
+  // 2. Inline key=value / JSON secret values (including composite names like AWS_ACCESS_KEY_ID).
+  if (effectiveEnd > 0) {
+    const matches = scanMatches(PROCEDURE_KV_SECRET_RE);
     for (const m of matches) {
-      if (spans.length >= cap) break;
       const prefix = m[1];
-      const dbl = m[2];
-      const sgl = m[3];
-      const bare = m[4];
+      const keyName = m[2] ?? "";
+      const dbl = m[3];
+      const sgl = m[4];
+      const bare = m[5];
       const val = dbl ?? sgl ?? bare ?? "";
       const lower = val.toLowerCase();
       if (
         !val ||
+        isIgnoredEnvName(keyName.toUpperCase()) ||
         val.startsWith("$") ||
         val.startsWith("[REDACTED") ||
         PROCEDURE_NON_SECRET_VALUES.has(lower)
@@ -1038,88 +1075,84 @@ export function sanitizeProcedureText(text: string, options: SanitizeProcedureOp
       const quoteOffset = dbl !== undefined || sgl !== undefined ? 1 : 0;
       const start = m.index + prefix.length + quoteOffset;
       const end = start + val.length;
-      addRedactionSpan(spans, { start, end, replacement: "[REDACTED]" }, cap, len);
+      if (!pushSpan(start, end, "[REDACTED]") && spans.length >= cap) break;
     }
   }
 
   // 3. Explicit homeDir and POSIX/Windows user home directories.
   const homeDir = options.homeDir ?? os.homedir();
-  if (spans.length < cap && typeof homeDir === "string" && homeDir.length > 1) {
+  if (effectiveEnd > 0 && typeof homeDir === "string" && homeDir.length > 1) {
     const normalizedHome = homeDir.replace(/[\\/]+$/, "");
     if (normalizedHome.length > 1) {
       const homeRe = new RegExp(
         `${escapeRegExpLiteral(normalizedHome)}(?=[\\\\/]|["'\`\\s,;:\\]})]|$)`,
         "g",
       );
-      const { matches } = collectRegexMatches(text, homeRe);
-      for (const m of matches) {
-        if (spans.length >= cap) break;
-        addRedactionSpan(spans, { start: m.index, end: m.index + m[0].length, replacement: "~" }, cap, len);
+      for (const m of scanMatches(homeRe)) {
+        if (!pushSpan(m.index, m.index + m[0].length, "~") && spans.length >= cap) break;
       }
     }
   }
   for (const re of [PROCEDURE_POSIX_HOME_RE, PROCEDURE_WIN_HOME_RE]) {
-    if (spans.length >= cap) break;
-    const { matches } = collectRegexMatches(text, re);
-    for (const m of matches) {
-      if (spans.length >= cap) break;
-      addRedactionSpan(spans, { start: m.index, end: m.index + m[0].length, replacement: "~" }, cap, len);
+    if (effectiveEnd === 0) break;
+    for (const m of scanMatches(re)) {
+      if (!pushSpan(m.index, m.index + m[0].length, "~") && spans.length >= cap) break;
     }
   }
 
   // 4. Email addresses (excluding URL credentials and SSH git@host:path remotes).
-  if (spans.length < cap) {
-    const { matches } = collectRegexMatches(text, PROCEDURE_EMAIL_RE);
-    for (const m of matches) {
-      if (spans.length >= cap) break;
-      addRedactionSpan(spans, { start: m.index, end: m.index + m[0].length, replacement: "<email>" }, cap, len);
+  if (effectiveEnd > 0) {
+    for (const m of scanMatches(PROCEDURE_EMAIL_RE)) {
+      if (!pushSpan(m.index, m.index + m[0].length, "<email>") && spans.length >= cap) break;
     }
   }
 
   // 5. UUIDs and session IDs (named sess_/session- and 26-char ULIDs).
-  if (spans.length < cap) {
-    const { matches } = collectRegexMatches(text, PROCEDURE_UUID_RE);
-    for (const m of matches) {
-      if (spans.length >= cap) break;
-      addRedactionSpan(spans, { start: m.index, end: m.index + m[0].length, replacement: "<id>" }, cap, len);
+  if (effectiveEnd > 0) {
+    for (const m of scanMatches(PROCEDURE_UUID_RE)) {
+      if (!pushSpan(m.index, m.index + m[0].length, "<id>") && spans.length >= cap) break;
     }
   }
-  if (spans.length < cap) {
-    const { matches } = collectRegexMatches(text, PROCEDURE_SESSION_ID_RE);
-    for (const m of matches) {
-      if (spans.length >= cap) break;
-      addRedactionSpan(spans, { start: m.index, end: m.index + m[0].length, replacement: "<session-id>" }, cap, len);
+  if (effectiveEnd > 0) {
+    for (const m of scanMatches(PROCEDURE_SESSION_ID_RE)) {
+      if (!pushSpan(m.index, m.index + m[0].length, "<session-id>") && spans.length >= cap) break;
     }
   }
-  if (spans.length < cap) {
-    const { matches } = collectRegexMatches(text, PROCEDURE_ULID_RE);
-    for (const m of matches) {
-      if (spans.length >= cap) break;
+  if (effectiveEnd > 0) {
+    for (const m of scanMatches(PROCEDURE_ULID_RE)) {
       const token = m[0];
       if (!/[0-9]/.test(token) || !/[A-Z]/.test(token)) continue;
-      addRedactionSpan(spans, { start: m.index, end: m.index + token.length, replacement: "<session-id>" }, cap, len);
+      if (!pushSpan(m.index, m.index + token.length, "<session-id>") && spans.length >= cap) break;
     }
   }
 
   // 6. Ticket / issue references (Jira/Linear keys and GitHub #N references).
-  if (spans.length < cap) {
-    const { matches } = collectRegexMatches(text, PROCEDURE_TICKET_KEY_RE);
-    for (const m of matches) {
-      if (spans.length >= cap) break;
+  if (effectiveEnd > 0) {
+    for (const m of scanMatches(PROCEDURE_TICKET_KEY_RE)) {
       if (PROCEDURE_NON_TICKET_PREFIXES.has(m[1])) continue;
-      addRedactionSpan(spans, { start: m.index, end: m.index + m[0].length, replacement: "<ticket>" }, cap, len);
+      if (!pushSpan(m.index, m.index + m[0].length, "<ticket>") && spans.length >= cap) break;
     }
   }
   for (const re of [PROCEDURE_GH_CONTEXT_ISSUE_RE, PROCEDURE_GH_STANDALONE_ISSUE_RE]) {
-    if (spans.length >= cap) break;
-    const { matches } = collectRegexMatches(text, re);
-    for (const m of matches) {
-      if (spans.length >= cap) break;
+    if (effectiveEnd === 0) break;
+    for (const m of scanMatches(re)) {
       const ref = m[1];
       if (!ref) continue;
       const start = m.index + m[0].length - ref.length;
-      addRedactionSpan(spans, { start, end: start + ref.length, replacement: "<ticket>" }, cap, len);
+      if (!pushSpan(start, start + ref.length, "<ticket>") && spans.length >= cap) break;
     }
+  }
+
+  if (truncated) {
+    let cutoff = effectiveEnd;
+    for (const s of spans) {
+      if (s.start < cutoff && s.end > cutoff) {
+        cutoff = s.start;
+      }
+    }
+    const keptSpans = spans.filter((s) => s.end <= cutoff);
+    const prefix = cutoff > 0 ? renderRedactionSpans(text.slice(0, cutoff), keptSpans) : "";
+    return `${prefix}${PROCEDURE_TRUNCATED_MARKER}`;
   }
 
   if (spans.length === 0) return text;
@@ -1232,6 +1265,31 @@ function pathFromInput(input: unknown): string | null {
   return null;
 }
 
+function extractToolResultText(event: any): string {
+  const content = event?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block && block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function parseChangedFieldSet(raw: string): Set<string> {
+  const cleaned = raw.replace(/\s*\(warning:[\s\S]*$/, "").trim();
+  return new Set(
+    cleaned
+      .split(/,\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
+
+const KNOWN_TASK_SUBJECTS_MAX = 128;
+
 export function registerSkillMaintenance(pi: ExtensionAPI): void {
   let currentCwd = process.cwd();
   let turnIndex = 0;
@@ -1243,10 +1301,17 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
   let turnSnapshot = new Map<string, string>();
   let recordedChangesThisTurn: SkillChange[] = [];
   const pendingWrites = new Map<string, { skill: string; file: string; written: boolean }>();
-  let completedTaskSteps: string[] = [];
-  let lastProposedTaskCount = 0;
+  const knownTaskSubjects = new Map<string, string>();
+  const completedTasks = new Map<string, string>();
+  let workflowRevised = false;
   let provenanceFailed = false;
   let snapshotPrimed = false;
+
+  const rememberTaskSubject = (id: string, subject: string): void => {
+    const clean = subject.trim();
+    if (!id || !clean) return;
+    setBounded(knownTaskSubjects, id, clean, KNOWN_TASK_SUBJECTS_MAX);
+  };
 
   let lastRawCommands: unknown = null;
   let lastCommandsFingerprint: string | null = null;
@@ -1312,8 +1377,9 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
     lastRawCommands = null;
     lastCommandsFingerprint = null;
     lastLiveSkills = undefined;
-    completedTaskSteps = [];
-    lastProposedTaskCount = 0;
+    knownTaskSubjects.clear();
+    completedTasks.clear();
+    workflowRevised = false;
     referencedSkills = new Set();
     referencedBeforeTurn = new Set();
     invalidateSkillMaintenanceCache(ctx.cwd);
@@ -1419,47 +1485,124 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
       }
     }
 
-    // Track completed multi-step task progress for non-blocking post-task skill/overlay proposals.
+    // Track verified task subjects, revisions, and deduplicated completions for non-blocking post-task proposals.
     const toolName = String((event as any)?.toolName ?? "");
-    if ((event as any)?.isError !== true && (toolName === "TaskUpdate" || toolName === "TaskBulkUpdate")) {
-      const addedSteps: string[] = [];
-      if (toolName === "TaskUpdate" && (input as any)?.status === "completed") {
-        const label =
-          (typeof (input as any)?.subject === "string" && (input as any).subject.trim()) ||
-          (typeof (input as any)?.description === "string" && (input as any).description.trim()) ||
-          `Completed task ${(input as any)?.taskId ?? ""}`.trim();
-        if (label) addedSteps.push(label);
+    if ((event as any)?.isError !== true) {
+      const resultText = extractToolResultText(event);
+      let recordedNewCompletion = false;
+
+      if (toolName === "TaskCreate") {
+        const m = /^Task #(\S+) created successfully:\s*(.+)$/m.exec(resultText);
+        if (m) rememberTaskSubject(m[1], m[2]);
+      } else if (toolName === "TaskBulkCreate") {
+        for (const m of resultText.matchAll(/^#(\S+):\s*(.+)$/gm)) {
+          rememberTaskSubject(m[1], m[2]);
+        }
+      } else if (toolName === "TaskList") {
+        for (const m of resultText.matchAll(/^#(\S+)\s+\[[^\]]+\]\s+\[[^\]]+\]\s+(.+?)(?:\s+\[blocked by [^\]]+\])?$/gm)) {
+          rememberTaskSubject(m[1], m[2]);
+        }
+      } else if (toolName === "TaskGet") {
+        const m = /^Task #(\S+):\s*(.+)$/m.exec(resultText);
+        if (m) rememberTaskSubject(m[1], m[2]);
+        if (/^Completed by:\s*user\b/m.test(resultText) && /^Completion note:\s*\S/m.test(resultText)) {
+          workflowRevised = true;
+        }
+      } else if (toolName === "TaskUpdate") {
+        const m = /^Updated task #(\S+)\s+([^\n]*)/.exec(resultText.trim());
+        if (m) {
+          const id = m[1];
+          const fields = parseChangedFieldSet(m[2]);
+          if (fields.has("subject") || fields.has("description")) {
+            if (knownTaskSubjects.has(id)) workflowRevised = true;
+            if (typeof (input as any)?.subject === "string") rememberTaskSubject(id, (input as any).subject);
+          }
+          if (fields.has("status")) {
+            const nextStatus = (input as any)?.status;
+            if (nextStatus === "completed") {
+              const label =
+                (typeof (input as any)?.subject === "string" && (input as any).subject.trim()) ||
+                knownTaskSubjects.get(id) ||
+                (typeof (input as any)?.description === "string" && (input as any).description.trim()) ||
+                "";
+              if (label) {
+                const wasAlreadyCompleted = completedTasks.has(id);
+                completedTasks.set(id, label);
+                if (!wasAlreadyCompleted) recordedNewCompletion = true;
+              }
+            } else if (nextStatus === "pending" || nextStatus === "in_progress") {
+              if (completedTasks.delete(id)) workflowRevised = true;
+            } else if (nextStatus === "deleted") {
+              completedTasks.delete(id);
+              knownTaskSubjects.delete(id);
+            }
+          }
+        }
       } else if (toolName === "TaskBulkUpdate" && Array.isArray((input as any)?.updates)) {
-        for (const u of (input as any).updates as Array<Record<string, unknown>>) {
-          if (u?.status !== "completed") continue;
-          const label =
-            (typeof u.subject === "string" && u.subject.trim()) ||
-            (typeof u.description === "string" && u.description.trim()) ||
-            `Completed task ${String(u.taskId ?? "")}`.trim();
-          if (label) addedSteps.push(label);
+        if (/^Updated \d+ task\(s\):/.test(resultText.trim())) {
+          const reqById = new Map<string, Record<string, unknown>>();
+          for (const u of (input as any).updates as Array<Record<string, unknown>>) {
+            if (typeof u?.taskId === "string" && u.taskId) reqById.set(u.taskId, u);
+          }
+          for (const m of resultText.matchAll(/^#(\S+):\s*(.+)$/gm)) {
+            const id = m[1];
+            const outcome = m[2].trim();
+            if (
+              outcome === "not found" ||
+              outcome === "no changes" ||
+              outcome.startsWith("only the user may")
+            ) {
+              continue;
+            }
+            const req = reqById.get(id);
+            if (!req) continue;
+            const fields = parseChangedFieldSet(outcome);
+            if (fields.has("subject") || fields.has("description")) {
+              if (knownTaskSubjects.has(id)) workflowRevised = true;
+              if (typeof req.subject === "string") rememberTaskSubject(id, req.subject);
+            }
+            if (fields.has("status")) {
+              if (req.status === "completed") {
+                const label =
+                  (typeof req.subject === "string" && req.subject.trim()) ||
+                  knownTaskSubjects.get(id) ||
+                  (typeof req.description === "string" && req.description.trim()) ||
+                  "";
+                if (label) {
+                  const wasAlreadyCompleted = completedTasks.has(id);
+                  completedTasks.set(id, label);
+                  if (!wasAlreadyCompleted) recordedNewCompletion = true;
+                }
+              } else if (req.status === "pending" || req.status === "in_progress") {
+                if (completedTasks.delete(id)) workflowRevised = true;
+              } else if (req.status === "deleted") {
+                completedTasks.delete(id);
+                knownTaskSubjects.delete(id);
+              }
+            }
+          }
         }
       }
-      if (addedSteps.length > 0) {
-        for (const step of addedSteps) {
-          if (completedTaskSteps.length < 32) completedTaskSteps.push(step);
-        }
-        if (
-          completedTaskSteps.length >= MIN_PROCEDURE_STEPS &&
-          completedTaskSteps.length > lastProposedTaskCount &&
-          recordedChangesThisTurn.length === 0
-        ) {
-          const primarySkill = referencedSkills.values().next().value as string | undefined;
-          const proposal = evaluateProcedureCandidate({
-            title: completedTaskSteps[0],
-            steps: completedTaskSteps,
-            completed: true,
-            usedSkill: primarySkill,
-            loadedSkills: liveSkills,
-          });
-          if (proposal) {
-            lastProposedTaskCount = completedTaskSteps.length;
-            ctx?.ui?.notify?.(formatProcedureProposalNotice(proposal), "info");
-          }
+
+      if (
+        recordedNewCompletion &&
+        recordedChangesThisTurn.length === 0 &&
+        (completedTasks.size >= MIN_PROCEDURE_STEPS || (workflowRevised && completedTasks.size >= 1))
+      ) {
+        const steps = [...completedTasks.values()];
+        const primarySkill = referencedSkills.values().next().value as string | undefined;
+        const proposal = evaluateProcedureCandidate({
+          title: steps[0],
+          steps,
+          completed: true,
+          revised: workflowRevised,
+          usedSkill: primarySkill,
+          loadedSkills: liveSkills,
+        });
+        if (proposal) {
+          completedTasks.clear();
+          workflowRevised = false;
+          ctx?.ui?.notify?.(formatProcedureProposalNotice(proposal), "info");
         }
       }
     }

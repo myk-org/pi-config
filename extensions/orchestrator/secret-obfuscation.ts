@@ -52,7 +52,9 @@ export { MIN_SECRET_LENGTH };
 const defaultLog = createLogger("secret-obfuscation");
 
 const PLACEHOLDER_TOKEN_RE = /\$\$[A-Z0-9]+_[a-f0-9]{10,64}\$\$/g;
+const PLACEHOLDER_AT_RE = /^\$\$[A-Z0-9]+_[a-f0-9]{10,64}\$\$/;
 const PLACEHOLDER_EXACT_RE = /^\$\$[A-Z0-9]+_[a-f0-9]{10,64}\$\$$/;
+const TRUNCATED_REDACTION_MARKER = "[REDACTED:TRUNCATED]";
 
 // ── Process-lifetime dynamic placeholder store (survives /reload & cwd changes) ──
 
@@ -178,6 +180,30 @@ function markOccupied(intervals: TextInterval[], start: number, end: number): vo
   intervals.splice(idx, 0, { start, end });
 }
 
+/**
+ * Scan every intact `$$<LABEL>_<HEX>$$` placeholder in `text` in linear time with no
+ * match-count ceiling so late placeholders are never corrupted by subsequent literal passes.
+ */
+function collectExistingPlaceholderIntervals(text: string): TextInterval[] {
+  const intervals: TextInterval[] = [];
+  if (!text.includes("$$")) return intervals;
+  let pos = 0;
+  while (pos < text.length) {
+    const idx = text.indexOf("$$", pos);
+    if (idx === -1) break;
+    // Max placeholder length: "$$" (2) + label (<=24) + "_" (1) + sha256 hex (<=64) + "$$" (2) = 93
+    const match = PLACEHOLDER_AT_RE.exec(text.slice(idx, idx + 128));
+    if (match) {
+      const end = idx + match[0].length;
+      intervals.push({ start: idx, end });
+      pos = end;
+    } else {
+      pos = idx + 2;
+    }
+  }
+  return intervals;
+}
+
 /** Parse `.pi/secrets.jsonc` or `~/.pi/agent/secrets.jsonc`. Fail-soft on missing/malformed files. */
 export function loadSecretsConfigFile(filePath: string, log: Logger = defaultLog): SecretConfigEntry[] {
   if (!existsSync(filePath)) return [];
@@ -227,7 +253,7 @@ export class SecretVault {
   private readonly placeholderToSecret = new Map<string, string>();
   private readonly replaceLiterals: CompiledReplaceLiteral[] = [];
   private readonly replaceRegexes: CompiledReplaceRegex[] = [];
-  private readonly oneWayReplacements = new Set<string>(["[REDACTED]"]);
+  private readonly oneWayReplacements = new Set<string>(["[REDACTED]", TRUNCATED_REDACTION_MARKER]);
   private readonly obfuscateRegexes: CompiledObfuscateRegex[] = [];
   private readonly dynamicBucket: DynamicMappingBucket | null;
   private sortedLiterals: string[] = [];
@@ -426,13 +452,24 @@ export class SecretVault {
    * protects existing intact placeholder spans first, then applies one-way replacements,
    * known reversible literals, built-in credential regexes, and custom reversible regexes
    * without mutating intermediate text or corrupting placeholder boundaries.
+   *
+   * Fails closed on span or iteration cap exhaustion by truncating the unscanned tail
+   * to `[REDACTED:TRUNCATED]` so secrets past the cap never reach the model.
    */
   obfuscateText(text: string): string {
     if (!text) return text;
 
-    const occupied: TextInterval[] = [];
+    // 0. Protect every intact `$$<LABEL>_<HEX>$$` placeholder in linear time (unbounded count).
+    const occupied = collectExistingPlaceholderIntervals(text);
     const spans: RedactionSpan[] = [];
     let spanCapWarned = false;
+    let effectiveEnd = text.length;
+    let truncated = false;
+
+    const truncateAt = (offset: number): void => {
+      truncated = true;
+      effectiveEnd = Math.min(effectiveEnd, Math.max(0, offset));
+    };
 
     const warnSpanCapOnce = (): void => {
       if (spanCapWarned) return;
@@ -444,69 +481,75 @@ export class SecretVault {
     };
 
     const claimSpan = (start: number, end: number, replacement: string): boolean => {
+      if (start >= effectiveEnd) return false;
       if (overlapsOccupied(occupied, start, end)) return false;
+      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
+        warnSpanCapOnce();
+        truncateAt(start);
+        return false;
+      }
       if (!addRedactionSpan(spans, { start, end, replacement }, DEFAULT_MAX_REDACTION_SPANS, text.length)) {
-        if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
-          warnSpanCapOnce();
-        }
         return false;
       }
       markOccupied(occupied, start, end);
       return true;
     };
 
+    const currentScanText = (): string => (effectiveEnd < text.length ? text.slice(0, effectiveEnd) : text);
+
     const collectLiteral = (needle: string, replacement: string): void => {
-      if (!needle) return;
+      if (!needle || effectiveEnd === 0) return;
+      const scanText = currentScanText();
+      if (!scanText.includes(needle)) return;
       let pos = 0;
       let iterations = 0;
-      while (pos <= text.length - needle.length) {
-        const idx = text.indexOf(needle, pos);
-        if (idx === -1) break;
+      while (pos <= scanText.length - needle.length) {
+        const idx = scanText.indexOf(needle, pos);
+        if (idx === -1 || idx >= effectiveEnd) break;
         iterations++;
         if (iterations > DEFAULT_MAX_REGEX_MATCHES) {
           this.log.warn("secret_obfuscation_literal_cap_reached", {
             cap: DEFAULT_MAX_REGEX_MATCHES,
             needleLength: needle.length,
           });
+          truncateAt(idx);
           break;
         }
         const end = idx + needle.length;
+        if (overlapsOccupied(occupied, idx, end)) {
+          pos = idx + 1;
+          continue;
+        }
+        if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
+          warnSpanCapOnce();
+          truncateAt(idx);
+          break;
+        }
         if (claimSpan(idx, end, replacement)) {
           pos = end;
-        } else if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
-          break;
         } else {
           pos = idx + 1;
         }
       }
     };
 
-    // 0. Protect already-emitted intact `$$<LABEL>_<HEX>$$` placeholders from later passes.
-    if (text.includes("$$")) {
-      const { matches } = collectRegexMatches(text, PLACEHOLDER_TOKEN_RE);
-      for (const m of matches) {
-        const start = m.index;
-        const end = start + m[0].length;
-        if (end > start && !overlapsOccupied(occupied, start, end)) {
-          markOccupied(occupied, start, end);
-        }
-      }
-    }
-
     // 1. One-way `replace` literals (longest-first; never added to reverse map).
     for (const rule of this.replaceLiterals) {
-      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) break;
-      if (text.includes(rule.value)) {
-        collectLiteral(rule.value, rule.replacement);
-      }
+      if (effectiveEnd === 0) break;
+      collectLiteral(rule.value, rule.replacement);
     }
 
     // 2. One-way `replace` regexes (never added to reverse map).
     for (const rule of this.replaceRegexes) {
-      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) break;
-      const { matches } = collectRegexMatches(text, rule.regex);
+      if (effectiveEnd === 0) break;
+      const { matches, truncated: regexTruncated } = collectRegexMatches(currentScanText(), rule.regex);
+      if (regexTruncated) {
+        const last = matches[matches.length - 1];
+        truncateAt(last ? last.index + Math.max(1, last[0].length) : 0);
+      }
       for (const m of matches) {
         const start = m.index;
+        if (start >= effectiveEnd) break;
         const end = start + m[0].length;
         if (end <= start || overlapsOccupied(occupied, start, end)) continue;
         if (!claimSpan(start, end, rule.replacement) && spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
@@ -518,16 +561,18 @@ export class SecretVault {
     // 3. Known literal reversible secrets (longest-first, strictly outside occupied spans).
     const literals = this.getSortedLiterals();
     for (const secret of literals) {
-      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) break;
-      if (text.includes(secret)) {
-        collectLiteral(secret, this.secretToPlaceholder.get(secret)!);
-      }
+      if (effectiveEnd === 0) break;
+      collectLiteral(secret, this.secretToPlaceholder.get(secret)!);
     }
 
     // 4. Built-in credential regexes (dynamically register newly seen secrets outside occupied spans).
     for (const rule of BUILTIN_CREDENTIAL_RULES) {
-      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) break;
-      const { matches } = collectRegexMatches(text, rule.regex);
+      if (effectiveEnd === 0) break;
+      const { matches, truncated: regexTruncated } = collectRegexMatches(currentScanText(), rule.regex);
+      if (regexTruncated) {
+        const last = matches[matches.length - 1];
+        truncateAt(last ? last.index + Math.max(1, last[0].length) : 0);
+      }
       for (const m of matches) {
         let secret: string;
         let start: number;
@@ -542,10 +587,12 @@ export class SecretVault {
           start = m.index;
           end = start + secret.length;
         }
+        if (start >= effectiveEnd) break;
         if (!secret || secret.length < MIN_SECRET_LENGTH || isPlaceholderToken(secret)) continue;
         if (overlapsOccupied(occupied, start, end)) continue;
         if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
           warnSpanCapOnce();
+          truncateAt(start);
           break;
         }
         const placeholder = this.registerSecret(secret, rule.label);
@@ -557,16 +604,22 @@ export class SecretVault {
 
     // 5. Custom reversible regexes from secrets.jsonc (strictly outside occupied spans).
     for (const rule of this.obfuscateRegexes) {
-      if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) break;
-      const { matches } = collectRegexMatches(text, rule.regex);
+      if (effectiveEnd === 0) break;
+      const { matches, truncated: regexTruncated } = collectRegexMatches(currentScanText(), rule.regex);
+      if (regexTruncated) {
+        const last = matches[matches.length - 1];
+        truncateAt(last ? last.index + Math.max(1, last[0].length) : 0);
+      }
       for (const m of matches) {
         const secret = m[0];
         const start = m.index;
+        if (start >= effectiveEnd) break;
         const end = start + secret.length;
         if (!secret || secret.length < MIN_SECRET_LENGTH || isPlaceholderToken(secret)) continue;
         if (overlapsOccupied(occupied, start, end)) continue;
         if (spans.length >= DEFAULT_MAX_REDACTION_SPANS) {
           warnSpanCapOnce();
+          truncateAt(start);
           break;
         }
         const placeholder = this.registerSecret(secret, rule.label);
@@ -574,6 +627,18 @@ export class SecretVault {
           claimSpan(start, end, placeholder);
         }
       }
+    }
+
+    if (truncated) {
+      let cutoff = effectiveEnd;
+      for (const s of spans) {
+        if (s.start < cutoff && s.end > cutoff) {
+          cutoff = s.start;
+        }
+      }
+      const keptSpans = spans.filter((s) => s.end <= cutoff);
+      const prefix = cutoff > 0 ? renderRedactionSpans(text.slice(0, cutoff), keptSpans) : "";
+      return `${prefix}${TRUNCATED_REDACTION_MARKER}`;
     }
 
     if (spans.length === 0) return text;

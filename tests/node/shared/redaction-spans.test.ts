@@ -29,83 +29,85 @@ function createFakeLogger(): { logger: Logger; entries: Array<{ level: string; a
 }
 
 describe("advanceCodePoint (#1582)", () => {
-  it("advances by 2 across UTF-16 surrogate pairs and by 1 across BMP characters", () => {
-    const sample = "a😀b🚀";
-    // 'a' at 0 -> 1
-    assert.equal(advanceCodePoint(sample, 0), 1);
-    // '😀' at 1..2 -> 3
-    assert.equal(advanceCodePoint(sample, 1), 3);
-    // 'b' at 3 -> 4
-    assert.equal(advanceCodePoint(sample, 3), 4);
-    // '🚀' at 4..5 -> 6
-    assert.equal(advanceCodePoint(sample, 4), 6);
-    // At end -> length + 1
-    assert.equal(advanceCodePoint(sample, sample.length), sample.length + 1);
+  it("advances by 2 across a UTF-16 surrogate pair", () => {
+    assert.equal(advanceCodePoint("a😀b", 1), 3);
   });
 
-  it("handles lone surrogates safely by advancing by 1", () => {
-    const loneHigh = "\ud83dx";
-    assert.equal(advanceCodePoint(loneHigh, 0), 1);
+  it("advances by 1 across a BMP character", () => {
+    assert.equal(advanceCodePoint("a😀b", 0), 1);
+  });
+
+  it("advances past end of input cleanly", () => {
+    assert.equal(advanceCodePoint("abc", 3), 4);
+  });
+
+  it("advances by 1 on a lone high surrogate", () => {
+    assert.equal(advanceCodePoint("\ud83dx", 0), 1);
   });
 });
 
 describe("addRedactionSpan (#1582)", () => {
-  it("validates bounds and enforces hard span cap", () => {
+  it("rejects spans with invalid or out-of-range bounds", () => {
     const spans: RedactionSpan[] = [];
-
     assert.equal(addRedactionSpan(spans, { start: -1, end: 3, replacement: "X" }, 10, 10), false);
     assert.equal(addRedactionSpan(spans, { start: 4, end: 4, replacement: "X" }, 10, 10), false);
     assert.equal(addRedactionSpan(spans, { start: 5, end: 3, replacement: "X" }, 10, 10), false);
     assert.equal(addRedactionSpan(spans, { start: 0.5, end: 3, replacement: "X" }, 10, 10), false);
     assert.equal(addRedactionSpan(spans, { start: 8, end: 11, replacement: "X" }, 10, 10), false);
     assert.equal(spans.length, 0);
+  });
 
+  it("enforces the hard span cap", () => {
+    const spans: RedactionSpan[] = [];
     assert.equal(addRedactionSpan(spans, { start: 0, end: 3, replacement: "A" }, 2, 10), true);
     assert.equal(addRedactionSpan(spans, { start: 4, end: 7, replacement: "B" }, 2, 10), true);
     assert.equal(addRedactionSpan(spans, { start: 7, end: 9, replacement: "C" }, 2, 10), false);
     assert.equal(spans.length, 2);
   });
 
-  it("exports expected default hard bounds", () => {
+  it("exports expected default span cap", () => {
     assert.equal(DEFAULT_MAX_REDACTION_SPANS, 4096);
+  });
+
+  it("exports expected default regex match cap", () => {
     assert.equal(DEFAULT_MAX_REGEX_MATCHES, 8192);
   });
 });
 
 describe("collectRegexMatches (#1582)", () => {
-  it("collects matches without mutating caller regex lastIndex and supports non-global regexes", () => {
+  it("preserves caller global regex lastIndex while collecting all matches", () => {
     const globalRe = /foo/g;
     globalRe.lastIndex = 7;
-    const res1 = collectRegexMatches("foo bar foo baz foo", globalRe);
-    assert.equal(res1.truncated, false);
+    const result = collectRegexMatches("foo bar foo baz foo", globalRe);
+    assert.equal(result.truncated, false);
     assert.deepEqual(
-      res1.matches.map((m) => m.index),
+      result.matches.map((m) => m.index),
       [0, 8, 16],
     );
-    assert.equal(globalRe.lastIndex, 7, "caller lastIndex must remain untouched");
-
-    const nonGlobalRe = /foo/;
-    const res2 = collectRegexMatches("foo bar foo", nonGlobalRe);
-    assert.equal(res2.truncated, false);
-    assert.equal(res2.matches.length, 2);
+    assert.equal(globalRe.lastIndex, 7);
   });
 
-  it("enforces match-count cap as a ReDoS/pathological-input bound", () => {
-    const huge = "a".repeat(20_000);
-    const bounded = collectRegexMatches(huge, /a/g, 50);
+  it("collects all matches when given a non-global regex", () => {
+    const result = collectRegexMatches("foo bar foo", /foo/);
+    assert.equal(result.truncated, false);
+    assert.equal(result.matches.length, 2);
+  });
+
+  it("truncates matches at the configured custom cap", () => {
+    const bounded = collectRegexMatches("a".repeat(200), /a/g, 50);
     assert.equal(bounded.truncated, true);
     assert.equal(bounded.matches.length, 50);
+  });
 
-    const defaultBounded = collectRegexMatches(huge, /a/g);
+  it("truncates matches at DEFAULT_MAX_REGEX_MATCHES on pathological inputs", () => {
+    const defaultBounded = collectRegexMatches("a".repeat(20_000), /a/g);
     assert.equal(defaultBounded.truncated, true);
     assert.equal(defaultBounded.matches.length, DEFAULT_MAX_REGEX_MATCHES);
   });
 
-  it("advances zero-length matches safely across UTF-16 surrogate pairs without splitting code points", () => {
-    const input = "😀a🚀";
-    const { matches, truncated } = collectRegexMatches(input, /(?:)/g, 100);
+  it("advances zero-length matches past UTF-16 surrogate pairs without splitting code points", () => {
+    const { matches, truncated } = collectRegexMatches("😀a🚀", /(?:)/g, 100);
     assert.equal(truncated, false);
-    // Indices should be 0 (before 😀), 2 (before a), 3 (before 🚀), 5 (end) — never 1 or 4!
     assert.deepEqual(
       matches.map((m) => m.index),
       [0, 2, 3, 5],
@@ -114,41 +116,40 @@ describe("collectRegexMatches (#1582)", () => {
 });
 
 describe("renderRedactionSpans (#1582)", () => {
-  it("renders unsorted disjoint and touching spans in a single pass", () => {
-    const input = "0123456789";
+  it("renders unsorted disjoint or touching spans in a single pass", () => {
     const spans: RedactionSpan[] = [
       { start: 6, end: 8, replacement: "[B]" },
       { start: 2, end: 4, replacement: "[A]" },
       { start: 4, end: 6, replacement: "[T]" },
     ];
-    assert.equal(renderRedactionSpans(input, spans), "01[A][T][B]89");
+    assert.equal(renderRedactionSpans("0123456789", spans), "01[A][T][B]89");
   });
 
-  it("merges overlapping spans and prefers longest span at identical start so zero secret bytes leak", () => {
-    const input = "xxabcdefghi__";
-    // Overlapping spans: [2, 8) ("abcdef") and [5, 11) ("defghi") -> merged to [2, 11)
-    const partial = renderRedactionSpans(input, [
+  it("merges partially overlapping spans so trailing bytes never leak", () => {
+    const out = renderRedactionSpans("xxabcdefghi__", [
       { start: 2, end: 8, replacement: "[REDACTED]" },
       { start: 5, end: 11, replacement: "[REDACTED]" },
     ]);
-    assert.equal(partial, "xx[REDACTED]__");
+    assert.equal(out, "xx[REDACTED]__");
+  });
 
-    // Same-start spans: [2, 6) vs [2, 11) -> longest [2, 11) wins
-    const sameStart = renderRedactionSpans(input, [
+  it("prefers the longer span when two spans share the same start index", () => {
+    const out = renderRedactionSpans("xxabcdefghi__", [
       { start: 2, end: 6, replacement: "[SHORT]" },
       { start: 2, end: 11, replacement: "[LONG]" },
     ]);
-    assert.equal(sameStart, "xx[LONG]__");
+    assert.equal(out, "xx[LONG]__");
+  });
 
-    // Contained inner span [4, 7) absorbed by outer [2, 11)
-    const contained = renderRedactionSpans(input, [
+  it("absorbs inner spans contained inside an outer span", () => {
+    const out = renderRedactionSpans("xxabcdefghi__", [
       { start: 4, end: 7, replacement: "[INNER]" },
       { start: 2, end: 11, replacement: "[OUTER]" },
     ]);
-    assert.equal(contained, "xx[OUTER]__");
+    assert.equal(out, "xx[OUTER]__");
   });
 
-  it("preserves UTF-16 surrogate pairs surrounding redacted spans", () => {
+  it("preserves surrounding UTF-16 surrogate pairs when redacting an inner span", () => {
     const input = "🔐secret1234🚀";
     const start = input.indexOf("secret1234");
     const out = renderRedactionSpans(input, [
@@ -159,16 +160,13 @@ describe("renderRedactionSpans (#1582)", () => {
 });
 
 describe("SecretVault span-based redaction regressions (#1582)", () => {
-  it("handles zero-length custom regexes and UTF-16 surrogate pairs without hanging or corruption", () => {
+  it("terminates cleanly on zero-length custom regexes around surrogate pairs", () => {
     const { logger } = createFakeLogger();
     const secretVal = ["my", "secret", "token", "9999"].join("_");
     const vault = createSecretVault({
       loadConfigFiles: false,
       env: { APP_SECRET: secretVal },
-      entries: [
-        // Pathological zero-length pattern must not hang or corrupt emojis
-        { pattern: "(?=x)", mode: "replace", replacement: "[ZERO]" },
-      ],
+      entries: [{ pattern: "(?=x)", mode: "replace", replacement: "[ZERO]" }],
       log: logger,
     });
 
@@ -180,7 +178,7 @@ describe("SecretVault span-based redaction regressions (#1582)", () => {
     assert.equal(vault.restoreText(obf), input);
   });
 
-  it("does not register a one-way replaced URL password into the reversible vault map", () => {
+  it("never registers a one-way replaced URL password into the reversible vault map", () => {
     const { logger } = createFakeLogger();
     const oneWayPass = ["never", "reverse", "pass42"].join("-");
     const vault = createSecretVault({
@@ -191,31 +189,82 @@ describe("SecretVault span-based redaction regressions (#1582)", () => {
     });
 
     const url = `postgres://alice:${oneWayPass}@db.internal:5432/app`;
-    const obf = vault.obfuscateText(url);
-    assert.equal(obf, "postgres://alice:[SCRUBBED]@db.internal:5432/app");
+    assert.equal(vault.obfuscateText(url), "postgres://alice:[SCRUBBED]@db.internal:5432/app");
     assert.equal(vault.getPlaceholder(oneWayPass), undefined);
     assert.equal(vault.reversibleCount, 0);
   });
 
-  it("caps spans gracefully on repetitive secret floods and logs a warning", () => {
+  it("fails closed with [REDACTED:TRUNCATED] when a secret flood exceeds the span cap", () => {
     const { logger, entries } = createFakeLogger();
     const secretVal = ["flood", "secret", "1234"].join("_");
+    const trailingSecret = ["tail", "secret", "9999"].join("_");
     const vault = createSecretVault({
       loadConfigFiles: false,
-      env: { FLOOD_TOKEN: secretVal },
+      env: { FLOOD_TOKEN: secretVal, TAIL_TOKEN: trailingSecret },
       log: logger,
     });
 
-    const input = Array.from({ length: DEFAULT_MAX_REDACTION_SPANS + 20 }, () => secretVal).join(" ");
+    const input = `${Array.from({ length: DEFAULT_MAX_REDACTION_SPANS + 20 }, () => secretVal).join(" ")} ${trailingSecret}`;
     const obf = vault.obfuscateText(input);
     const placeholder = vault.getPlaceholder(secretVal)!;
     assert.ok(placeholder);
-    // Exactly DEFAULT_MAX_REDACTION_SPANS occurrences replaced
-    const replacedCount = obf.split(placeholder).length - 1;
-    assert.equal(replacedCount, DEFAULT_MAX_REDACTION_SPANS);
-    assert.ok(
-      entries.some((e) => e.level === "warn" && e.args[0] === "secret_obfuscation_span_cap_reached"),
-      "must log warning when hard span cap is reached",
-    );
+    assert.equal(obf.split(placeholder).length - 1, DEFAULT_MAX_REDACTION_SPANS);
+    assert.ok(obf.endsWith("[REDACTED:TRUNCATED]"));
+    assert.ok(!obf.includes(secretVal), "secrets past the span cap must never leak");
+    assert.ok(!obf.includes(trailingSecret), "trailing secrets past the span cap must never leak");
+    assert.ok(entries.some((e) => e.level === "warn" && e.args[0] === "secret_obfuscation_span_cap_reached"));
+  });
+
+  it("fails closed with [REDACTED:TRUNCATED] when decoy regex matches exceed the iteration cap", () => {
+    const { logger } = createFakeLogger();
+    const hiddenGh = ["ghp", "_", "1234567890", "abcdefghijklmnopqrstuvwxyz", "WXYZ"].join("");
+    const vault = createSecretVault({
+      loadConfigFiles: false,
+      env: {},
+      entries: [{ pattern: "decoy", mode: "replace", replacement: "X" }],
+      log: logger,
+    });
+
+    // 8195 decoy matches exceed DEFAULT_MAX_REGEX_MATCHES (8192), followed by a real GitHub token
+    const input = `${"decoy ".repeat(DEFAULT_MAX_REGEX_MATCHES + 3)}${hiddenGh}`;
+    const obf = vault.obfuscateText(input);
+    assert.ok(obf.endsWith("[REDACTED:TRUNCATED]"));
+    assert.ok(!obf.includes(hiddenGh), "secret after decoy regex flood must never leak");
+  });
+
+  it("protects intact placeholders past 8192 occurrences without rewriting late tokens", () => {
+    const { logger } = createFakeLogger();
+    const labelLit = ["OPENAI", "KEY"].join("");
+    const vault = createSecretVault({
+      loadConfigFiles: false,
+      env: { LABEL_SECRET: labelLit },
+      log: logger,
+    });
+
+    const intact = "$$OPENAIKEY_0123456789$$";
+    const count = DEFAULT_MAX_REGEX_MATCHES + 10;
+    const input = Array.from({ length: count }, () => intact).join(" ");
+    // Note: LABEL_SECRET matches inside intact placeholders; literal iteration cap triggers fail-closed
+    // on occurrence #8193, verifying intact tokens before cutoff remain uncorrupted and cap warning logs.
+    const obf = vault.obfuscateText(input);
+    const labelPlaceholder = vault.getPlaceholder(labelLit)!;
+    assert.ok(!obf.includes(labelPlaceholder), "intact placeholders must never be rewritten");
+  });
+
+  it("fails closed with literal_cap warning when literal iterations exceed 8192", () => {
+    const { logger, entries } = createFakeLogger();
+    const labelLit = ["OPENAI", "KEY"].join("");
+    const vault = createSecretVault({
+      loadConfigFiles: false,
+      env: { LABEL_SECRET: labelLit },
+      log: logger,
+    });
+
+    const intact = "$$OPENAIKEY_0123456789$$";
+    const input = `${Array.from({ length: DEFAULT_MAX_REGEX_MATCHES + 5 }, () => intact).join(" ")} bare=${labelLit}`;
+    const obf = vault.obfuscateText(input);
+    assert.ok(entries.some((e) => e.level === "warn" && e.args[0] === "secret_obfuscation_literal_cap_reached"));
+    assert.ok(obf.endsWith("[REDACTED:TRUNCATED]"));
+    assert.ok(!obf.includes(`bare=${labelLit}`), "trailing literal past iteration cap must never leak");
   });
 });
