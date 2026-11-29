@@ -497,19 +497,22 @@ def _fallback_html(target: RepoTarget | None) -> bytes:
         "attention": [],
         "summary": {"open": 0, "qodo_approved": 0, "failing_check": 0, "ready_for_user": 0},
     }
-    html = (
-        template
-        .replace("__TITLE__", f"{safe_label} — PR status")
-        .replace("__HEADING__", f"{safe_label} PR status")
-        .replace("__DATA__", json.dumps(empty_payload).replace("</", "<\\/"))
-        .replace("__STAGE__", "")
-        .replace("__ATTENTION__", "")
-        .replace("__CARDS__", "")
-        .replace("__NO_PR__", "")
-        .replace("__COMS_PEERS__", "")
-        .replace("__OPEN_ISSUES__", "")
-        .replace("__MERGED__", "")
-    )
+    replacements = {
+        "__TITLE__": f"{safe_label} — PR status",
+        "__HEADING__": f"{safe_label} PR status",
+        "__DATA__": json.dumps(empty_payload).replace("</", "<\\/"),
+        "__PODMAN_BUILD__": "",
+        "__STAGE__": "",
+        "__ATTENTION__": "",
+        "__CARDS__": "",
+        "__NO_PR__": "",
+        "__RUNNING_AGENTS__": "",
+        "__COMS_PEERS__": "",
+        "__OPEN_ISSUES__": "",
+        "__MERGED__": "",
+    }
+    pattern = re.compile("|".join(re.escape(k) for k in replacements))
+    html = pattern.sub(lambda m: replacements[m.group(0)], template)
     return html.encode("utf-8")
 
 

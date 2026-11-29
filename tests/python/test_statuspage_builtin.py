@@ -747,11 +747,13 @@ def test_dev_server_blocks_non_loopback_url_and_ports_env_traversal(tmp_path: Pa
 def test_fallback_html_escapes_crafted_repo_label(tmp_path: Path) -> None:
     target = sp_srv.RepoTarget(
         slug="crafted",
-        label="</title><script>alert(1)</script>",
+        label="__DATA__<img src=x onerror=alert(1)></title><script>alert(1)</script>",
         repo_path=tmp_path,
         out_dir=tmp_path,
     )
     body = sp_srv._fallback_html(target).decode("utf-8")
     head_part = body.split("<script>", 1)[0]
+    assert "<img src=x" not in head_part
     assert "</title><script>alert(1)</script>" not in head_part
-    assert "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in head_part
+    assert '"generated_at"' not in head_part
+    assert "__DATA__&lt;img src=x onerror=alert(1)&gt;" in head_part

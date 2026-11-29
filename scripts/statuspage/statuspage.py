@@ -3236,26 +3236,28 @@ def main(argv: list[str] | None = None) -> int:
 
     display_repo = repo or Path(repo_path).name
     template = (Path(__file__).parent / "statuspage.html").read_text(encoding="utf-8")
-    html = (
-        template
-        .replace("__TITLE__", html_escape(f"{display_repo} — PR status"))
-        .replace("__HEADING__", html_escape(f"{display_repo} PR status"))
-        .replace("__DATA__", json.dumps(payload).replace("</", "<\\/"))
-    )
-    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    safe_title = html_escape(f"{display_repo} — PR status", quote=True)
+    safe_heading = html_escape(f"{display_repo} PR status", quote=True)
+    safe_data = json.dumps(payload).replace("</", "<\\/")
+    script_template = template.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    script = script_template.replace("__DATA__", safe_data, 1)
     cards = static_cards(script)
-    rendered_html = (
-        html
-        .replace("__PODMAN_BUILD__", cards["podman_build"])
-        .replace("__STAGE__", cards["stage"])
-        .replace("__ATTENTION__", cards["attention"] or attention_html(pruned_attention, repo=repo))
-        .replace("__CARDS__", cards["prs"])
-        .replace("__NO_PR__", cards["no_pr"])
-        .replace("__RUNNING_AGENTS__", cards["running_agents"])
-        .replace("__COMS_PEERS__", cards["coms_peers"])
-        .replace("__OPEN_ISSUES__", cards["open_issues"])
-        .replace("__MERGED__", cards["merged"])
-    )
+    replacements = {
+        "__TITLE__": safe_title,
+        "__HEADING__": safe_heading,
+        "__DATA__": safe_data,
+        "__PODMAN_BUILD__": cards["podman_build"],
+        "__STAGE__": cards["stage"],
+        "__ATTENTION__": cards["attention"] or attention_html(pruned_attention, repo=repo),
+        "__CARDS__": cards["prs"],
+        "__NO_PR__": cards["no_pr"],
+        "__RUNNING_AGENTS__": cards["running_agents"],
+        "__COMS_PEERS__": cards["coms_peers"],
+        "__OPEN_ISSUES__": cards["open_issues"],
+        "__MERGED__": cards["merged"],
+    }
+    placeholder_re = re.compile("|".join(re.escape(k) for k in replacements))
+    rendered_html = placeholder_re.sub(lambda m: replacements[m.group(0)], template)
     atomic_write_text(out / "index.html", rendered_html)
 
     print(f"wrote {out / 'index.html'} and {out / 'status.json'} ({len(payload['prs'])} PRs)")
