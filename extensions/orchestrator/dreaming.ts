@@ -186,7 +186,10 @@ export function registerDreaming(
     // entries and deduplicate normalized duplicates prior to snapshotting topics.
     try {
       const lint = runMemoryLint(cwd);
-      if (lint.archived.length > 0 || lint.deduped.length > 0) {
+      if (lint.archiveFailed) {
+        log.error("dream_pre_lint_archive_failed", { reason: lint.archiveError });
+        fileLog("dreaming", "error", "dreaming", `pre-dream lint archive failed: ${lint.archiveError ?? "unknown"}`);
+      } else if (lint.archived.length > 0 || lint.deduped.length > 0) {
         fileLog("dreaming", "info", "dreaming", `pre-dream lint: ${formatLintSummary(lint.summary)}`);
       }
     } catch (err) {

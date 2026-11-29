@@ -31,7 +31,17 @@ import { getProjectMemoryDir } from "./utils.js";
 const log = createLogger("memory");
 
 export const MAX_SUPPORT_QUOTE_CHARS = 400;
+export const MIN_SUPPORT_QUOTE_CHARS = 8;
 const MAX_TRACKED_USER_MESSAGES = 50;
+
+const QUOTE_STOP_WORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "for",
+  "from", "had", "has", "have", "he", "her", "his", "if", "in", "is", "it",
+  "its", "me", "my", "no", "not", "of", "ok", "on", "or", "our", "out",
+  "please", "pls", "she", "so", "that", "the", "their", "them", "then",
+  "there", "these", "they", "this", "to", "us", "was", "we", "were", "what",
+  "when", "who", "will", "with", "yes", "you", "your",
+]);
 
 /** Local metadata/self tools whose outputs are not untrusted external content. */
 const TRUSTED_MEMORY_SELF_TOOLS = new Set([
@@ -185,10 +195,19 @@ export function normalizeQuoteText(text: string): string {
     .trim();
 }
 
+function extractQuoteContentTokens(text: string): Set<string> {
+  const tokens = normalizeQuoteText(text)
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !QUOTE_STOP_WORDS.has(t));
+  return new Set(tokens);
+}
+
 /**
- * Verify that `quote` (max 400 chars) appears in at least one real user message
- * in `userMessages`, ignoring case, accents, whitespace, line breaks, and
- * straight/curly quote differences.
+ * Verify that `quote` (min 8 chars / non-trivial, max 400 chars) appears in at
+ * least one real user message in `userMessages`, ignoring case, accents,
+ * whitespace, line breaks, and straight/curly quote differences.
  */
 export function verifySupportQuote(
   quote: string,
@@ -202,7 +221,10 @@ export function verifySupportQuote(
     return false;
   }
   const normalizedQuote = normalizeQuoteText(trimmed);
-  if (!normalizedQuote) return false;
+  if (normalizedQuote.length < MIN_SUPPORT_QUOTE_CHARS) return false;
+  const words = normalizedQuote.split(/\s+/).filter(Boolean);
+  // Reject trivial one-word quotes unless it's a substantial single token (>=12 chars).
+  if (words.length < 2 && normalizedQuote.length < 12) return false;
 
   for (const msg of userMessages) {
     if (typeof msg !== "string" || !msg) continue;
@@ -211,6 +233,24 @@ export function verifySupportQuote(
     }
   }
   return false;
+}
+
+/**
+ * Check that a verified user quote has meaningful lexical overlap with the
+ * memory text being saved, preventing an unrelated real user quote from
+ * bypassing the unverified-quote check (#1579).
+ */
+export function quoteSupportsMemoryText(quote: string, memoryText: string): boolean {
+  const quoteTokens = extractQuoteContentTokens(quote);
+  const memTokens = extractQuoteContentTokens(memoryText);
+  if (quoteTokens.size === 0 || memTokens.size === 0) return false;
+  let shared = 0;
+  for (const tok of memTokens) {
+    if (quoteTokens.has(tok)) shared++;
+  }
+  if (shared === 0) return false;
+  const required = memTokens.size <= 2 ? 1 : Math.max(1, Math.min(2, Math.ceil(memTokens.size * 0.25)));
+  return shared >= required;
 }
 
 /**
@@ -400,14 +440,36 @@ function readSidecarEntries(cwd: string): {
   return { entries, consumedPaths };
 }
 
-/** Sanitize provenance patches so sidecars cannot smuggle secrets or oversized quotes. */
+/**
+ * Sanitize provenance patches so dream sidecars cannot smuggle secrets,
+ * oversized quotes, or self-asserted `supportVerified: true` flags (#1579).
+ */
 function sanitizePendingItem(item: ProvenancePendingItem): ProvenancePendingItem {
   const clean: ProvenancePendingItem = {
     category: item.category,
     text: item.text,
-    ...(item.sourceSession ? { sourceSession: item.sourceSession } : {}),
-    ...(item.informs?.length ? { informs: item.informs } : {}),
   };
+  if (item.sourceSession) {
+    const secret = detectMemorySecret(item.sourceSession);
+    if (secret.matched) {
+      log.warn("provenance_secret_stripped", { field: "sourceSession", label: secret.label });
+    } else {
+      clean.sourceSession = item.sourceSession;
+    }
+  }
+  if (Array.isArray(item.informs) && item.informs.length > 0) {
+    const safeInforms: string[] = [];
+    for (const inf of item.informs) {
+      if (typeof inf !== "string" || !inf) continue;
+      const secret = detectMemorySecret(inf);
+      if (secret.matched) {
+        log.warn("provenance_secret_stripped", { field: "informs", label: secret.label });
+      } else {
+        safeInforms.push(inf);
+      }
+    }
+    if (safeInforms.length > 0) clean.informs = safeInforms;
+  }
   if (item.derivedFrom) {
     const secret = detectMemorySecret(item.derivedFrom);
     if (secret.matched) {
@@ -423,14 +485,16 @@ function sanitizePendingItem(item: ProvenancePendingItem): ProvenancePendingItem
       log.warn("provenance_secret_stripped", { field: "supportQuote", label: secret.label });
     } else if (trimmed.length <= MAX_SUPPORT_QUOTE_CHARS) {
       clean.supportQuote = trimmed;
-      if (typeof item.supportVerified === "boolean") {
-        clean.supportVerified = item.supportVerified;
-      }
+      // Sidecars cannot self-attest verification: only trusted addMemoryEntry
+      // verification against real user messages may mark supportVerified=true.
+      clean.supportVerified = false;
     } else {
       log.warn("provenance_quote_too_long", { length: trimmed.length, max: MAX_SUPPORT_QUOTE_CHARS });
     }
-  } else if (typeof item.supportVerified === "boolean") {
-    clean.supportVerified = item.supportVerified;
+  } else if (item.supportVerified === false) {
+    clean.supportVerified = false;
+  } else if (item.supportVerified === true) {
+    log.warn("provenance_untrusted_verified_flag_stripped", { category: item.category });
   }
   return clean;
 }

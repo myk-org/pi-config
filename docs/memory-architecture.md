@@ -318,8 +318,10 @@ and `/api/memory` (#1579):
    diacritic stripping, and punctuation/whitespace collapsing merge into the strongest copy
    (`pinned` > `enforced` > higher `evidenceCount` > newer), summing `evidenceCount`, preserving
    enforcement fields, and uniting provenance metadata.
-3. **Stale single-evidence archival** — non-pinned, non-enforced entries with `evidenceCount < 2`
-   older than 60 days (configurable) are archived to `.pi/memory/archived.jsonl`.
+3. **Stale single-evidence archival** — non-pinned, non-enforced **inferred** entries
+   (`cue` in `behavioral`/`structural`/`recurrence`; explicit user-saved entries are preserved) with
+   `evidenceCount < 2` older than 60 days (configurable) are archived with full provenance metadata
+   to `.pi/memory/archived.jsonl` (fail-closed: entries are never deleted if archive persistence fails).
 
 Entries can carry a `scope` (`session`, `task`, or `project`, the default). Session-scoped entries get an
 expiry safety net, are never injected into the situation report of a later session, and are pruned by the

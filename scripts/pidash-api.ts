@@ -857,8 +857,19 @@ function readMemoryStateReadOnly(mainRoot: string): {
         let lintPayload: any = null;
         for (const row of rows) {
           if (!row?.payload) continue;
-          if (row.store_key === MEMORY_SCORING_STORE_KEY) scoresPayload = JSON.parse(row.payload);
-          else if (row.store_key === MEMORY_LINT_STORE_KEY) lintPayload = JSON.parse(row.payload);
+          if (row.store_key === MEMORY_SCORING_STORE_KEY) {
+            try {
+              scoresPayload = JSON.parse(row.payload);
+            } catch (err: any) {
+              log.warn("memory_scores_parse_failed", { dbPath, error: String(err?.message ?? err) });
+            }
+          } else if (row.store_key === MEMORY_LINT_STORE_KEY) {
+            try {
+              lintPayload = JSON.parse(row.payload);
+            } catch (err: any) {
+              log.warn("memory_lint_parse_failed", { dbPath, error: String(err?.message ?? err) });
+            }
+          }
         }
         return { scoresPayload, lintPayload };
       } catch (err) {
