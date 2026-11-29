@@ -12,15 +12,10 @@ import { createLogger, type Logger } from "./logger.js";
 
 const defaultLog = createLogger("pi-upstream-workarounds");
 
+export type NonOverflowCategory = "http_status" | "quota" | "rate_limit";
+
 // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
-/**
- * Patterns matching definite non-overflow provider/transport errors (HTTP
- * 401/402/403/404/408/409/410/429/5xx headers/tails, quota/billing limits,
- * and TPM/RPM/TPD/RPD/rate-limit errors) that upstream `@earendil-works/pi-ai`
- * 1.7.0 `isContextOverflow()` can misclassify when the error body also contains
- * generic phrases like "too many tokens" or "token limit exceeded".
- */
-export const DEFINITELY_NON_OVERFLOW_PATTERNS: readonly RegExp[] = [
+const HTTP_STATUS_NON_OVERFLOW_PATTERNS: readonly RegExp[] = [
   // Leading HTTP status code header (e.g. "429 ...", "503 Service Unavailable", "500: ...", "401 {...}").
   // Negative lookahead avoids matching leading token counts like "500 tokens ...".
   /^\s*(?:40[123489]|410|429|5\d\d)(?=$|[\s:({\[])(?!\s*tokens?\b)/i,
@@ -38,12 +33,16 @@ export const DEFINITELY_NON_OVERFLOW_PATTERNS: readonly RegExp[] = [
   /"(?:code|status)"\s*:\s*"?(?:40[123489]|410|429|5\d\d)"?(?!\d)/i,
   // Standard HTTP status-code + reason-phrase pairs anywhere in an error message.
   /\b(?:401\s+unauthorized|402\s+payment\s+required|403\s+forbidden|404\s+not\s+found|408\s+request\s+timeout|409\s+conflict|410\s+gone|429\s+too\s+many\s+requests|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout|529\s+overloaded)\b/i,
-  // Quota / billing / usage limits.
+];
+
+const QUOTA_NON_OVERFLOW_PATTERNS: readonly RegExp[] = [
   /(?<![a-z0-9])insufficient[\s_-]*quota(?![a-z0-9])/i,
   /(?<![a-z0-9])quota[\s_-]*exceeded(?![a-z0-9])/i,
   /(?<![a-z0-9])usage[\s_-]*limit[\s_-]*reached(?![a-z0-9])/i,
   /\bexceeded\s+(?:your\s+)?(?:current\s+)?quota\b/i,
-  // Rate limiting and TPM / RPM / TPD / RPD ceilings.
+];
+
+const RATE_LIMIT_NON_OVERFLOW_PATTERNS: readonly RegExp[] = [
   /\btokens?\s+per\s+(?:minute|min|day|second|hour)\b/i,
   /\brequests?\s+per\s+(?:minute|min|day|second|hour)\b/i,
   /(?<![a-z0-9])(?:tpm|rpm|tpd|rpd)(?![a-z0-9])/i,
@@ -53,14 +52,39 @@ export const DEFINITELY_NON_OVERFLOW_PATTERNS: readonly RegExp[] = [
   /^(?:throttling error|service unavailable):/i,
 ];
 
+/**
+ * Patterns matching definite non-overflow provider/transport errors (HTTP
+ * 401/402/403/404/408/409/410/429/5xx headers/tails, quota/billing limits,
+ * and TPM/RPM/TPD/RPD/rate-limit errors) that upstream `@earendil-works/pi-ai`
+ * 1.7.0 `isContextOverflow()` can misclassify when the error body also contains
+ * generic phrases like "too many tokens" or "token limit exceeded".
+ */
+export const DEFINITELY_NON_OVERFLOW_PATTERNS: readonly RegExp[] = [
+  ...HTTP_STATUS_NON_OVERFLOW_PATTERNS,
+  ...QUOTA_NON_OVERFLOW_PATTERNS,
+  ...RATE_LIMIT_NON_OVERFLOW_PATTERNS,
+];
+
+// TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+/**
+ * Return the non-sensitive non-overflow error category matched by `message`,
+ * or `null` when `message` does not match a known non-overflow category.
+ */
+export function classifyNonOverflowCategory(message: string): NonOverflowCategory | null {
+  if (typeof message !== "string" || message.trim().length === 0) return null;
+  if (HTTP_STATUS_NON_OVERFLOW_PATTERNS.some((pattern) => pattern.test(message))) return "http_status";
+  if (QUOTA_NON_OVERFLOW_PATTERNS.some((pattern) => pattern.test(message))) return "quota";
+  if (RATE_LIMIT_NON_OVERFLOW_PATTERNS.some((pattern) => pattern.test(message))) return "rate_limit";
+  return null;
+}
+
 // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
 /**
  * Return `true` when `message` clearly represents a non-overflow HTTP status,
  * quota/billing, or rate-limit/TPM/RPM error rather than a context-window overflow.
  */
 export function isDefinitelyNonOverflowError(message: string): boolean {
-  if (typeof message !== "string" || message.trim().length === 0) return false;
-  return DEFINITELY_NON_OVERFLOW_PATTERNS.some((pattern) => pattern.test(message));
+  return classifyNonOverflowCategory(message) !== null;
 }
 
 // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
@@ -105,11 +129,12 @@ export function findLatestOverflowTriggerError(branchEntries: readonly unknown[]
 /**
  * Decide whether a `session_before_compact` event with `reason === "overflow"`
  * was falsely triggered by a definite non-overflow provider error.
+ * Returns only non-sensitive category metadata so callers never log raw error text.
  */
 export function shouldCancelSpuriousOverflowCompaction(
   event: unknown,
   ctx?: unknown,
-): { cancel: true; errorMessage: string } | null {
+): { cancel: true; category: NonOverflowCategory } | null {
   const ev = event as Record<string, unknown> | null | undefined;
   if (!ev || ev.reason !== "overflow") return null;
 
@@ -121,8 +146,9 @@ export function shouldCancelSpuriousOverflowCompaction(
 
   const errorMessage = findLatestOverflowTriggerError(branchEntries);
   if (!errorMessage) return null;
-  if (isSafeContextOverflow(errorMessage, true)) return null;
-  return { cancel: true, errorMessage };
+  const category = classifyNonOverflowCategory(errorMessage);
+  if (!category || isSafeContextOverflow(errorMessage, true)) return null;
+  return { cancel: true, category };
 }
 
 // TODO(pi-upstream): revert once @earendil-works/pi-coding-agent settles pending codemode calls upstream (#1578).
@@ -131,7 +157,6 @@ export const CODEMODE_UNKNOWN_OUTCOME_NOTICE =
 
 const CODEMODE_FAILURE_SUMMARY_UNFINISHED_RE =
   /Tool calls made before the failure[^\n]*\((?:cancelled|running)\)/i;
-const CODEMODE_UNFINISHED_STATUS_RE = /\((?:cancelled|running)\)/i;
 const CODEMODE_UNFINISHED_CALL_STATUSES = new Set(["cancelled", "running"]);
 
 // TODO(pi-upstream): revert once @earendil-works/pi-coding-agent settles pending codemode calls upstream (#1578).
@@ -160,10 +185,8 @@ export function annotateCodemodeUnfinishedCalls(event: unknown): ToolResultEvent
     return typeof status === "string" && CODEMODE_UNFINISHED_CALL_STATUSES.has(status.toLowerCase());
   });
   const textHasFailureSummaryUnfinished = CODEMODE_FAILURE_SUMMARY_UNFINISHED_RE.test(combinedText);
-  const errorWithoutDetailsHasUnfinished =
-    ev.isError === true && detailsCalls === null && CODEMODE_UNFINISHED_STATUS_RE.test(combinedText);
 
-  if (!detailsHasUnfinished && !textHasFailureSummaryUnfinished && !errorWithoutDetailsHasUnfinished) {
+  if (!detailsHasUnfinished && !textHasFailureSummaryUnfinished) {
     return undefined;
   }
 

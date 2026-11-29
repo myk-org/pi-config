@@ -492,7 +492,7 @@ export function registerRules(
       log.warn("session_before_compact_non_overflow_cancelled", {
         reason: (event as any)?.reason,
         willRetry: Boolean((event as any)?.willRetry),
-        errorPreview: spuriousOverflow.errorMessage.slice(0, 160),
+        category: spuriousOverflow.category,
       });
       return { cancel: true };
     }

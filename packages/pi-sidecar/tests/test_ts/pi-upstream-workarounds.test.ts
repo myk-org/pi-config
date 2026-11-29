@@ -4,7 +4,6 @@ import fs from "node:fs";
 import { isContextOverflow, type AssistantMessage } from "@earendil-works/pi-ai";
 
 import {
-  DEFINITELY_NON_OVERFLOW_PATTERNS,
   isDefinitelyNonOverflowError,
   isSafeAssistantContextOverflow,
   isSafeContextOverflow,
@@ -37,8 +36,8 @@ function makeErrorAssistant(errorMessage: string, provider = "openai"): Assistan
 }
 
 describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
-  it("guards HTTP 401-410/429/5xx, quota, and TPM/RPM errors from overflow classification", () => {
-    const nonOverflowErrors = [
+  it("guards HTTP 401-410/429/5xx status errors from overflow classification", () => {
+    const httpErrors = [
       "401 Unauthorized",
       "402 Payment Required",
       "403 Forbidden",
@@ -46,15 +45,38 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
       "408 Request Timeout",
       "409 Conflict",
       "410 Gone",
-      '429 {"error":{"message":"too many tokens in TPM window"}}',
+      '429 {"error":{"message":"too many tokens in window"}}',
       "500 Internal Server Error: token limit exceeded",
       "502 Bad Gateway",
       "503 Service Unavailable: too many tokens",
       "504 Gateway Timeout",
       'anthropic API error (529): {"error":{"message":"token limit exceeded"}}',
+    ];
+
+    for (const err of httpErrors) {
+      assert.equal(isDefinitelyNonOverflowError(err), true, `Expected non-overflow: ${err}`);
+      assert.equal(isSafeContextOverflow(err, true), false, `Expected safe overflow=false: ${err}`);
+      assert.equal(isSafeAssistantContextOverflow(makeErrorAssistant(err)), false, `Expected safe assistant overflow=false: ${err}`);
+    }
+  });
+
+  it("guards quota limit errors from overflow classification", () => {
+    const quotaErrors = [
       "insufficient_quota: token limit exceeded",
       "quota_exceeded",
       "usage_limit_reached",
+      "You exceeded your current quota, please check billing details.",
+    ];
+
+    for (const err of quotaErrors) {
+      assert.equal(isDefinitelyNonOverflowError(err), true, `Expected non-overflow: ${err}`);
+      assert.equal(isSafeContextOverflow(err, true), false, `Expected safe overflow=false: ${err}`);
+      assert.equal(isSafeAssistantContextOverflow(makeErrorAssistant(err)), false, `Expected safe assistant overflow=false: ${err}`);
+    }
+  });
+
+  it("guards TPM/RPM/TPD/RPD rate-limit errors from overflow classification", () => {
+    const rateLimitErrors = [
       "Request exceeds tokens per minute (TPM) limit",
       "Exceeded tokens per day (TPD) limit",
       "RPM limit reached",
@@ -63,11 +85,10 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
       "Too Many Requests",
     ];
 
-    for (const err of nonOverflowErrors) {
+    for (const err of rateLimitErrors) {
       assert.equal(isDefinitelyNonOverflowError(err), true, `Expected non-overflow: ${err}`);
       assert.equal(isSafeContextOverflow(err, true), false, `Expected safe overflow=false: ${err}`);
-      const msg = makeErrorAssistant(err);
-      assert.equal(isSafeAssistantContextOverflow(msg), false, `Expected safe assistant overflow=false: ${err}`);
+      assert.equal(isSafeAssistantContextOverflow(makeErrorAssistant(err)), false, `Expected safe assistant overflow=false: ${err}`);
     }
   });
 
@@ -89,21 +110,61 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
     }
   });
 
-  it("stays in sync with extensions/shared/pi-upstream-workarounds.ts patterns", function () {
+  it("matches extensions/shared/pi-upstream-workarounds.ts behaviour across error corpus", async function () {
     const sharedSrcUrl = new URL("../../../../extensions/shared/pi-upstream-workarounds.ts", import.meta.url);
     if (!fs.existsSync(sharedSrcUrl)) {
       this.skip();
     }
-    const sharedSrc = fs.readFileSync(sharedSrcUrl, "utf8");
-    const sidecarSrc = fs.readFileSync(new URL("../../src/pi-upstream-workarounds.ts", import.meta.url), "utf8");
-
-    const extractBlock = (src: string): string => {
-      const m = src.match(/export const DEFINITELY_NON_OVERFLOW_PATTERNS:\s*readonly RegExp\[\]\s*=\s*\[([\s\S]*?)\];/);
-      assert.ok(m, "DEFINITELY_NON_OVERFLOW_PATTERNS array must be present");
-      return m[1].trim();
+    const shared = (await import(sharedSrcUrl.href)) as {
+      isDefinitelyNonOverflowError: (message: string) => boolean;
+      isSafeContextOverflow: (rawError: string, upstreamIsOverflow: boolean) => boolean;
     };
-    assert.equal(extractBlock(sidecarSrc), extractBlock(sharedSrc));
-    assert.ok(DEFINITELY_NON_OVERFLOW_PATTERNS.length >= 10);
+
+    const corpus = [
+      "401 Unauthorized",
+      "402 Payment Required",
+      "403 Forbidden",
+      "404 Not Found",
+      "408 Request Timeout",
+      "409 Conflict",
+      "410 Gone",
+      '429 {"error":{"message":"too many tokens in TPM window"}}',
+      "500 Internal Server Error",
+      "502 Bad Gateway",
+      "503 Service Unavailable",
+      "504 Gateway Timeout",
+      'anthropic API error (529): {"type":"overloaded_error"}',
+      "insufficient_quota",
+      "quota_exceeded",
+      "usage_limit_reached",
+      "Request exceeds tokens per minute (TPM) limit",
+      "Exceeded tokens per day (TPD) limit",
+      "RPM limit reached",
+      "RPD limit reached",
+      "rate_limit_exceeded",
+      "Too Many Requests",
+      "prompt is too long: 213462 tokens > 200000 maximum",
+      '413 {"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
+      "400 status code (no body)",
+      "Input length (600) exceeds model's maximum context length (512).",
+      "prompt too long; exceeded max context length by 500 tokens",
+      "500 tokens exceed the model's maximum context length",
+      '{"code":"1261","message":"Prompt too long"}',
+      "",
+    ];
+
+    for (const sample of corpus) {
+      assert.equal(
+        isDefinitelyNonOverflowError(sample),
+        shared.isDefinitelyNonOverflowError(sample),
+        `Behavioural mismatch for isDefinitelyNonOverflowError(${JSON.stringify(sample)})`,
+      );
+      assert.equal(
+        isSafeContextOverflow(sample, true),
+        shared.isSafeContextOverflow(sample, true),
+        `Behavioural mismatch for isSafeContextOverflow(${JSON.stringify(sample)}, true)`,
+      );
+    }
   });
 
   it("does not misclassify a 429/5xx/quota error mentioning 'Payload too large' as HTTP 413 in request-handler", async () => {
@@ -146,7 +207,7 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
     assert.equal(genuine413Res.status, 413);
   });
 
-  it("logs NON_OVERFLOW_ERROR_GUARDED in SessionStore when upstream isContextOverflow misclassifies a 429 TPM error", async () => {
+  it("logs UPSTREAM_OVERFLOW_MISCLASSIFICATION_OBSERVED in SessionStore when upstream isContextOverflow misclassifies a 429 TPM error", async () => {
     const warnings: string[] = [];
     const origWarn = logger.warn;
     logger.warn = (...args: unknown[]) => {
@@ -185,8 +246,8 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
       assert.equal(result.stop_reason, "error");
       assert.match(result.error ?? "", /429/);
       assert.ok(
-        warnings.some((w) => w.includes("NON_OVERFLOW_ERROR_GUARDED")),
-        `Expected NON_OVERFLOW_ERROR_GUARDED warning, got: ${JSON.stringify(warnings)}`,
+        warnings.some((w) => w.includes("UPSTREAM_OVERFLOW_MISCLASSIFICATION_OBSERVED")),
+        `Expected UPSTREAM_OVERFLOW_MISCLASSIFICATION_OBSERVED warning, got: ${JSON.stringify(warnings)}`,
       );
       await store.disposeAll();
     } finally {

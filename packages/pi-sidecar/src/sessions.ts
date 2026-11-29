@@ -3,7 +3,7 @@ import { isContextOverflow } from "@earendil-works/pi-ai";
 
 import { createLogger, logger } from "./logger.js";
 // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
-import { isSafeContextOverflow } from "./pi-upstream-workarounds.js";
+import { isSafeAssistantContextOverflow } from "./pi-upstream-workarounds.js";
 import { sanitizeForLog } from "./http-helpers.js";
 import {
   DEFAULT_TOOLS,
@@ -1056,10 +1056,16 @@ export class SessionStore {
         }
         if (finalAssistant?.stopReason === "error" && finalAssistant.errorMessage) {
           // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+          // Sidecar sessions disable SDK compaction (`compaction: { enabled: false }`),
+          // so SessionStore has no overflow-compaction branch to cancel here; the active
+          // non-overflow HTTP status guard lives in request-handler.ts, while this check
+          // records diagnostic visibility when upstream isContextOverflow() misclassifies
+          // a 4xx/5xx/quota/TPM error.
           const upstreamOverflow = isContextOverflow(finalAssistant);
-          if (upstreamOverflow && !isSafeContextOverflow(finalAssistant.errorMessage, upstreamOverflow)) {
+          const safeOverflow = isSafeAssistantContextOverflow(finalAssistant);
+          if (upstreamOverflow && !safeOverflow) {
             logger.warn(
-              `[sidecar] NON_OVERFLOW_ERROR_GUARDED: session=${id}, upstream_overflow=true, safe_overflow=false`,
+              `[sidecar] UPSTREAM_OVERFLOW_MISCLASSIFICATION_OBSERVED: session=${id}, upstream_overflow=true, safe_overflow=false`,
             );
           }
           pushError(finalAssistant.errorMessage);
