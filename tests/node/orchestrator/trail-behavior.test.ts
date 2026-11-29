@@ -625,12 +625,14 @@ describe("Subagent toolset and status footer", () => {
     assert.equal(trail.withTrailTools(undefined, false), undefined);
   });
 
-  it("formats the footer with the trail label and the node count", () => {
-    const text = trail.formatTrailFooter({ state: "ready", nodeCount: 12, tokenSavings: 0 });
-    assert.match(text, /trail/);
-    assert.match(text, /12 nodes/);
-    assert.match(text, /synced/);
-    assert.match(trail.formatTrailFooter({ state: "absent", nodeCount: 0, tokenSavings: 0 }), /trail/);
+  it("formats the footer with the trail label and state without node count", () => {
+    const text = trail.formatTrailFooter({ state: "ready", tokenSavings: 0 });
+    assert.equal(text, "◤ trail · ✓ synced");
+    assert.doesNotMatch(text, /\bnodes\b/);
+    assert.equal(trail.formatTrailFooter({ state: "syncing", tokenSavings: 0 }), "◤ trail · syncing…");
+    assert.equal(trail.formatTrailFooter({ state: "stale", tokenSavings: 0 }), "◤ trail · ⚠ stale");
+    assert.equal(trail.formatTrailFooter({ state: "failed", tokenSavings: 0 }), "◤ trail · failed");
+    assert.equal(trail.formatTrailFooter({ state: "absent", tokenSavings: 0 }), "◤ trail · n/a");
   });
 
   it("parses trail savings", async () => {

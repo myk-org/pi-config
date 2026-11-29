@@ -107,7 +107,7 @@ describe("Trail enablement, trust, and startup", () => {
     try {
       const r = register(); const c = await start(r, ctx(root));
       assert.deepEqual(r.calls, [], "map presence is a filesystem check, never a CLI probe");
-      assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "◤ trail · 7 nodes · ✓ synced" });
+      assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "◤ trail · ✓ synced" });
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
   it("reports a repo with no map as absent without cold-building it", async () => {
@@ -123,7 +123,7 @@ describe("Trail enablement, trust, and startup", () => {
     trail.createTrailIntegration({ enabled: true, worktree: () => "/repo", run: command.run, logger: silentLogger }).register(mock.pi as any);
     const c = ctx(); await mock.handlers.get("session_start")![0]({ reason: "startup" }, c);
     assert.deepEqual(command.calls.map(call => call.args), [["--version"]]);
-    assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "◤ trail · 0 nodes · failed" });
+    assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "◤ trail · failed" });
     assert.equal(mock.tools.size, 0, "no map tools without the binary");
   });
   it("keeps child processes consumer-only while registering query tools and retrieval", async () => {
@@ -192,7 +192,7 @@ describe("Trail enablement, trust, and startup", () => {
     try {
       const r = register(); const c = ctx(root);
       await r.handlers.get("session_start")![0]({ reason }, c);
-      assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "◤ trail · 9 nodes · ✓ synced" });
+      assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "◤ trail · ✓ synced" });
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
@@ -675,20 +675,31 @@ describe("Trail paths and status", () => {
   });
   it("uses the shared trail status slot", async () => {
     const r = register({ executable: async () => false }); const c = await start(r);
-    assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "◤ trail · 0 nodes · failed" });
+    assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "◤ trail · failed" });
   });
   it("formats compact token savings in the Trail footer", () => {
     const theme = { fg: (color: string, value: string) => `<${color}>${value}</${color}>` };
-    assert.equal(trail.formatTrailFooter({ state: "ready", nodeCount: 12, tokenSavings: 1_098_359 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><dim>12 nodes</dim><dim> · </dim><success>✓ synced</success><dim> · </dim><success>~1.1M tok saved</success>");
+    assert.equal(trail.formatTrailFooter({ state: "ready", tokenSavings: 1_098_359 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><success>✓ synced</success><dim> · </dim><success>~1.1M tok saved</success>");
+  });
+  it("omits node counts from the Trail footer across all states", () => {
+    const theme = { fg: (color: string, value: string) => `<${color}>${value}</${color}>` };
+    assert.equal(trail.formatTrailFooter({ state: "ready", tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><success>✓ synced</success>");
+    assert.equal(trail.formatTrailFooter({ state: "syncing", tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><warning>syncing…</warning>");
+    assert.equal(trail.formatTrailFooter({ state: "stale", tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><warning>⚠ stale</warning>");
+    assert.equal(trail.formatTrailFooter({ state: "failed", tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><error>failed</error>");
+    assert.equal(trail.formatTrailFooter({ state: "absent", tokenSavings: 0 }, theme), "<dim>◤ trail · n/a</dim>");
+    for (const state of ["ready", "syncing", "stale", "failed", "absent"] as const) {
+      assert.doesNotMatch(trail.formatTrailFooter({ state, tokenSavings: 500 }, theme), /\bnodes\b/);
+    }
   });
   it("omits read counts from the Trail footer even when reads are recorded", () => {
     const theme = { fg: (color: string, value: string) => `<${color}>${value}</${color}>` };
-    assert.equal(trail.formatTrailFooter({ state: "ready", nodeCount: 12, tokenSavings: 0, trailReads: 3, sourceReads: 9 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><dim>12 nodes</dim><dim> · </dim><success>✓ synced</success>");
-    assert.doesNotMatch(trail.formatTrailFooter({ state: "ready", nodeCount: 12, tokenSavings: 500, trailReads: 3, sourceReads: 9 }, theme), /reads/);
+    assert.equal(trail.formatTrailFooter({ state: "ready", tokenSavings: 0, trailReads: 3, sourceReads: 9 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><success>✓ synced</success>");
+    assert.doesNotMatch(trail.formatTrailFooter({ state: "ready", tokenSavings: 500, trailReads: 3, sourceReads: 9 }, theme), /reads/);
   });
   it("omits token savings from the Trail footer when savings are zero", () => {
     const theme = { fg: (color: string, value: string) => `<${color}>${value}</${color}>` };
-    assert.doesNotMatch(trail.formatTrailFooter({ state: "ready", nodeCount: 12, tokenSavings: 0 }, theme), /tok saved/);
+    assert.doesNotMatch(trail.formatTrailFooter({ state: "ready", tokenSavings: 0 }, theme), /tok saved/);
   });
 });
 
