@@ -2365,7 +2365,7 @@ export function prepareSandboxWorkspace(opts) {
 
   if (!isGit) {
     throw new Error(
-      `Podman peer sandbox requires a Git repository (${resolvedSource} is not a Git work tree). Pass sandbox: "off" for non-Git directories.`,
+      `Podman peer sandbox requires a Git repository (${resolvedSource} is not a Git work tree). Set coms_peer_sandbox="off" via /pi-config-settings for non-Git directories.`,
     );
   }
 
@@ -3107,7 +3107,7 @@ export function startBackgroundPeerImageBuild(opts = {}) {
   const log = opts.logger ?? createPodmanLogger(logPath);
 
   if (!isPodmanAvailable(execFn)) {
-    const error = "podman not found on PATH — install rootless Podman or use sandbox: \"off\"";
+    const error = 'podman not found on PATH — install rootless Podman or set coms_peer_sandbox="off" via /pi-config-settings';
     log.warn("podman_unavailable", { error });
     return { status: "error", targetTag: null, logPath, error };
   }
@@ -3155,7 +3155,7 @@ export async function startBackgroundPeerImageBuildAsync(opts = {}) {
   const log = opts.logger ?? createPodmanLogger(logPath);
 
   if (!(await isPodmanAvailableAsync(execFn))) {
-    const error = "podman not found on PATH — install rootless Podman or use sandbox: \"off\"";
+    const error = 'podman not found on PATH — install rootless Podman or set coms_peer_sandbox="off" via /pi-config-settings';
     log.warn("podman_unavailable", { error });
     return { status: "error", targetTag: null, logPath, error };
   }
@@ -3206,7 +3206,7 @@ export function resolveImageForSpawn(opts = {}) {
       targetTag: null,
       usingFallback: false,
       logPath,
-      error: "podman not found on PATH — install rootless Podman or pass sandbox: \"off\"",
+      error: 'podman not found on PATH — install rootless Podman or set coms_peer_sandbox="off" via /pi-config-settings',
     };
   }
 
@@ -3296,7 +3296,7 @@ export async function resolveImageForSpawnAsync(opts = {}) {
       targetTag: null,
       usingFallback: false,
       logPath,
-      error: "podman not found on PATH — install rootless Podman or pass sandbox: \"off\"",
+      error: 'podman not found on PATH — install rootless Podman or set coms_peer_sandbox="off" via /pi-config-settings',
     };
   }
 

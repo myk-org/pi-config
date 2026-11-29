@@ -257,7 +257,7 @@ The orchestrator auto-activates Pi's built-in `codemode` tool on `session_start`
 
 ### coms_* (21 tools, `coms` namespace)
 
-All require active coms (`coms_start`); while inactive every one of them returns the same "coms not active" text. See [Inter-Agent Communication](inter-agent-communication.html) for the protocol, peer discovery, and queue semantics.
+Messaging, queue, and remote-task tools (`coms_list`, `coms_send`, `coms_get`, `coms_queue_*`, `coms_local_queue`, `coms_tasks_create`, `coms_task_*`) require active coms (`coms_start`) and return `"coms not active"` while inactive. Peer-management tools (`coms_peers`, `coms_peer_spawn`, `coms_peer_kill`) work even when coms is inactive. See [Inter-Agent Communication](inter-agent-communication.html) for the protocol, peer discovery, and queue semantics.
 
 | Tool | Purpose | Key parameters |
 |---|---|---|
@@ -275,6 +275,9 @@ All require active coms (`coms_start`); while inactive every one of them returns
 | `coms_task_get` | Fetch one peer task with status, owner, description, and blocker state | `target`, `task_id` |
 | `coms_task_update` | Update a peer task you created (`createdBy` must match) | `target`, `task_id`, `status` (`pending`/`in_progress`/`completed`/`deleted`), `subject`, `description`, `activeForm`, `owner`, `metadata` (merge; `null` deletes), `addBlocks[]`, `addBlockedBy[]` |
 | `coms_task_delete` | Delete a peer task you created; refused while the task is `in_progress` | `target`, `task_id` |
+| `coms_peer_spawn` | Spawn a supervised `pi --coms` worker peer; runtime isolation is controlled exclusively by global `coms_peer_sandbox` (`"off"` = native, `"podman"` = rootless Podman container; fails closed if Podman is unavailable) and cannot be overridden by the LLM | `cname`, `purpose`, `project`, `cwd` |
+| `coms_peers` | List live peers from the registry (defaults to current project; works when coms is inactive) | `project` (name or `"*"` for all), `name` |
+| `coms_peer_kill` | Stop a running supervised peer by name or all supervised peers in scope | `name`, `project`, `all` |
 
 `coms_send`'s description carries an explicit anti-loop warning: do not call it to reply to an inbound `[from <peer>]` message — the extension auto-captures your final assistant text as the reply.
 

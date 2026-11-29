@@ -218,12 +218,14 @@ A few practical implications are worth remembering:
 
 Supervised peers write launch and shutdown metadata (including `cname`, `project`, `cwd`, `purpose`, `container`, and `piSessionId` when available) to `~/.pi/coms/peers/<name>@<project>.json`. Recently stopped supervised peers remain visible in the `/coms` Roster (`○ stopped`):
 
-- Press `r` on a stopped peer (or a multi-selection containing stopped peers) to respawn it through `scripts/coms-peer-supervisor.mjs` with its prior identity, working directory, purpose, sandbox mode, and `--session` resume when recorded. Pressing `r` on a live peer displays an inline notice without spawning a duplicate.
+- Press `r` on a stopped peer (or a multi-selection containing stopped peers) to respawn it through `scripts/coms-peer-supervisor.mjs` with its prior identity, working directory, purpose, and `--session` resume when recorded, honoring the user's current global `coms_peer_sandbox` setting (`"off"` or `"podman"`). Pressing `r` on a live peer displays an inline notice without spawning a duplicate.
 - Press `2` to switch from `[1] Roster` to `[2] Activity` for a unified chronological stream of peer lifecycle events, COMS message traffic (`history.jsonl`), and delivery errors. Inside Activity view, `f` cycles filters (`All | Errors | Tools | Messages`), `/` searches text inline, `Space` toggles auto-follow (manual scrolling pauses follow), `Enter` jumps straight to that peer's drilldown/detail view, and `1` returns to the Roster.
 
 ### Rootless Podman Peer Sandbox (Opt-In)
 
-Supervised COMS peers run as native host processes by default (`coms_peer_sandbox: "off"`). Set `coms_peer_sandbox: "podman"` in global settings (`PI_COMS_PEER_SANDBOX=podman`) or pass `sandbox: "podman"` to `coms_peer_spawn` to isolate peers inside rootless Podman containers:
+Supervised COMS peers run as native host processes by default (`coms_peer_sandbox: "off"`). Set `coms_peer_sandbox: "podman"` in global settings (`PI_COMS_PEER_SANDBOX=podman`) to isolate peers inside rootless Podman containers:
+
+- **User-settings sole authority & fail-closed enforcement:** `coms_peer_spawn` does not expose a `sandbox` parameter — the user's global `coms_peer_sandbox` setting (`"off"` or `"podman"`, changed only via `/pi-config-settings` or `PI_COMS_PEER_SANDBOX`) is the sole authority for both `coms_peer_spawn` and `/coms` revive (any caller-supplied `sandbox` field is ignored). When `coms_peer_sandbox: "podman"` is active, Podman unavailability or image build errors fail closed with zero silent native fallback.
 
 - **3-layer cached image (`Containerfile.peer` + `scripts/podman-peer-image.mjs`):**
   - **Layer 1:** pinned `BASE_IMAGE` (`registry.fedoraproject.org/fedora:45` by default; floating `:latest` is rejected) plus system deps, Chromium libs, and uid/gid `1000` user `peer`.

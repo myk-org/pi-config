@@ -617,7 +617,7 @@ export async function startBackgroundPeerImageBuildAsync(
   const log = opts.logger ?? createPodmanBuildLogger(logPath);
 
   if (!(await isPodmanAvailableAsync(execFn))) {
-    const error = "podman not found on PATH — install rootless Podman or use sandbox: \"off\"";
+    const error = 'podman not found on PATH — install rootless Podman or set coms_peer_sandbox="off" via /pi-config-settings';
     log.error("podman_unavailable", { error });
     return { status: "error", targetTag: null, logPath, error };
   }
@@ -671,7 +671,7 @@ export async function resolveImageForSpawnAsync(
       targetTag: null,
       usingFallback: false,
       logPath,
-      error: "podman not found on PATH — install rootless Podman or pass sandbox: \"off\"",
+      error: 'podman not found on PATH — install rootless Podman or set coms_peer_sandbox="off" via /pi-config-settings',
     };
   }
 

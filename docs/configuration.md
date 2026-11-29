@@ -855,7 +855,7 @@ Global-only settings (`global_only: true` — project overrides are ignored) con
 
 | Parameter | Type | Default | Environment variable | Description |
 |---|---|---|---|---|
-| `coms_peer_sandbox` | string (`"off"` \| `"podman"`) | `"off"` | `PI_COMS_PEER_SANDBOX` | Default sandbox for `coms_peer_spawn` (`"off"` = native host process, `"podman"` = isolated rootless Podman container). Overridable per spawn via `coms_peer_spawn(..., sandbox)`. |
+| `coms_peer_sandbox` | string (`"off"` \| `"podman"`) | `"off"` | `PI_COMS_PEER_SANDBOX` | Sole runtime sandbox authority for `coms_peer_spawn` and `/coms` revive (`"off"` = native host process, `"podman"` = isolated rootless Podman container). Not overridable by the LLM (`coms_peer_spawn` has no `sandbox` parameter); Podman unavailability fails closed with no native fallback. |
 | `coms_peer_sandbox_cpus` | int (`1`–`128`) | `4` | `PI_COMS_PEER_SANDBOX_CPUS` | `--cpus` limit applied to each Podman peer container. |
 | `coms_peer_sandbox_memory` | string (`128m`–`512g`) | `"4g"` | `PI_COMS_PEER_SANDBOX_MEMORY` | `--memory` limit applied to each Podman peer container (e.g. `"4g"`, `"8192m"`). Invalid values fall back safely to `"4g"`. |
 | `coms_peer_sandbox_pids_limit` | int (`64`–`8192`) | `512` | `PI_COMS_PEER_SANDBOX_PIDS_LIMIT` | `--pids-limit` cap applied to each Podman peer container. |
