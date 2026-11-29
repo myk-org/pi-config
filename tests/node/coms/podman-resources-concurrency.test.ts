@@ -526,6 +526,87 @@ describe("/coms revive forwarding & cross-process spawn cap (#1562)", () => {
     assert.equal(active.length, 0);
     assert.equal(fs.existsSync(supersededSlot), false);
   });
+
+  it("fails closed when cross-process cap lock acquisition times out", async () => {
+    const peersDir = path.join(comsDir, "peers");
+    fs.mkdirSync(peersDir, { recursive: true });
+    // Hold the cap lock with a live owner PID (process.pid) so acquisition times out.
+    fs.writeFileSync(
+      path.join(peersDir, ".spawn-cap.lock"),
+      JSON.stringify({ pid: process.pid, token: "held-by-other" }),
+    );
+
+    let spawnCalled = false;
+    const registered = registerComs(makeFakePi(), {
+      comsDir,
+      registerSignalHandlers: false,
+      spawnCapLockTimeoutMs: 30,
+      spawnProcess: (() => {
+        spawnCalled = true;
+        return Object.assign(new EventEmitter(), { pid: 1, unref: () => {} });
+      }) as any,
+    });
+
+    const outcome = await registered.revivePeer({
+      project: "demo",
+      name: "timeout-peer",
+      pid: null,
+      cwd: repoDir,
+      purpose: "work",
+      endpoint: "",
+      busy: false,
+      queueDepth: null,
+      contextUsedPct: null,
+      startedAt: null,
+      heartbeatAt: null,
+      stopped: true,
+      sandbox: "off",
+    });
+
+    assert.equal(outcome.ok, false);
+    assert.equal(spawnCalled, false);
+    if (!outcome.ok) {
+      assert.match(outcome.reason, /timed out acquiring concurrent peer cap lock/);
+    }
+  });
+
+  it("fails closed when peersDir cannot be created as a directory", async () => {
+    // Make `peers` a regular file so mkdirSync/slot reservation cannot succeed.
+    fs.writeFileSync(path.join(comsDir, "peers"), "not-a-directory");
+
+    let spawnCalled = false;
+    const registered = registerComs(makeFakePi(), {
+      comsDir,
+      registerSignalHandlers: false,
+      spawnCapLockTimeoutMs: 30,
+      spawnProcess: (() => {
+        spawnCalled = true;
+        return Object.assign(new EventEmitter(), { pid: 1, unref: () => {} });
+      }) as any,
+    });
+
+    const outcome = await registered.revivePeer({
+      project: "demo",
+      name: "unwritable-peer",
+      pid: null,
+      cwd: repoDir,
+      purpose: "work",
+      endpoint: "",
+      busy: false,
+      queueDepth: null,
+      contextUsedPct: null,
+      startedAt: null,
+      heartbeatAt: null,
+      stopped: true,
+      sandbox: "off",
+    });
+
+    assert.equal(outcome.ok, false);
+    assert.equal(spawnCalled, false);
+    if (!outcome.ok) {
+      assert.match(outcome.reason, /failed to prepare supervision directory/);
+    }
+  });
 });
 
 describe("Concurrent supervised peer limit enforcement (#1562)", () => {

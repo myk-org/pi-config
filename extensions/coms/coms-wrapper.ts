@@ -326,6 +326,8 @@ export interface RegisterComsOptions {
     reloadQueueTtlMs?: number;
     /** Override per-project auto-start lock acquisition timeout in ms (primarily for isolated tests). */
     autoStartLockTimeoutMs?: number;
+    /** Override cross-process spawn cap lock acquisition timeout in ms (primarily for isolated tests). */
+    spawnCapLockTimeoutMs?: number;
     /** Override child process spawner (primarily for isolated tests). */
     spawnProcess?: typeof spawn;
     /** Override Podman image resolution for spawn (primarily for isolated tests). */
@@ -358,7 +360,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     /** In-flight peer revives keyed by `project::name`, tagged per launch token so an older exit never clears a newer claim. */
     const revivingPeers = new Map<string, { claimedAt: number; token: symbol }>();
     const REVIVE_CLAIM_TTL_MS = 45_000;
-    const SPAWN_CAP_LOCK_TIMEOUT_MS = 3_000;
+    const SPAWN_CAP_LOCK_TIMEOUT_MS = options.spawnCapLockTimeoutMs ?? 3_000;
     const spawnProcessFn = options.spawnProcess ?? spawn;
     const resolvePodmanImageFn = options.resolvePodmanImage ?? resolveImageForSpawnAsync;
 
@@ -1361,27 +1363,13 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const resolvedCwd = params.cwd ?? (liveCtx?.cwd || process.cwd());
         const trimmedName = (params.cname ?? "").trim();
 
-        // Atomically enforce `coms_max_concurrent_peers` (0 = unlimited) across ALL Pi processes
-        // using a machine-wide file lock + cross-process `.slot-*.slot` reservation file in `peersDir`.
-        // Interactive user TUI sessions never have supervision records or spawn slots and are never counted.
-        const peersDir = getRegistry().peersDir();
-        try { mkdirSync(peersDir, { recursive: true, mode: 0o700 }); } catch { /* ignore */ }
-        const capLockPath = path.join(peersDir, ".spawn-cap.lock");
-        const acquireCapLock = async (): Promise<(() => void) | null> => {
-            const deadline = Date.now() + SPAWN_CAP_LOCK_TIMEOUT_MS;
-            while (true) {
-                const release = acquireTokenFileLock(capLockPath, { attempts: 1, uniqueClaim: true });
-                if (release) return release;
-                if (Date.now() >= deadline) {
-                    log.warn("coms_spawn_cap_lock_timeout", { capLockPath });
-                    return null;
-                }
-                await new Promise<void>((resolve) => {
-                    const t = setTimeout(resolve, AUTO_START_LOCK_POLL_MS);
-                    t.unref?.();
-                });
+        let maxConcurrentPeers = 5;
+        try {
+            const configuredMax = Number(getSetting(resolvedCwd, "coms_max_concurrent_peers"));
+            if (Number.isInteger(configuredMax) && configuredMax >= 0) {
+                maxConcurrentPeers = configuredMax;
             }
-        };
+        } catch { /* default 5 */ }
 
         let slotFilePath: string | null = null;
         const releaseSpawnSlot = () => {
@@ -1391,58 +1379,101 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             try { unlinkSync(target); } catch { /* already cleaned up */ }
         };
 
-        const releaseCapLock = await acquireCapLock();
-        try {
-            const now = Date.now();
-            const supervisionRecords = readSupervisionRecords();
-            const liveRegistryRows = getRegistry().readLiveRows(now);
-            const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveRegistryRows);
-            const activeKeySet = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
-            const activeReservations = readActiveSpawnReservations(peersDir, activeKeySet, { prune: true });
-            let maxConcurrentPeers = 5;
+        // Atomically enforce `coms_max_concurrent_peers` (0 = unlimited) across ALL Pi processes
+        // using a machine-wide file lock + cross-process `.slot-*.slot` reservation file in `peersDir`.
+        // Fails closed on lock timeout or reservation write error so concurrent launches can never
+        // bypass the cap. Interactive user TUI sessions never have supervision records or slots.
+        if (maxConcurrentPeers > 0) {
+            const peersDir = getRegistry().peersDir();
             try {
-                maxConcurrentPeers = Number(getSetting(resolvedCwd, "coms_max_concurrent_peers"));
-            } catch { /* default 5 */ }
-            const capCheck = checkConcurrentPeerLimit({
-                maxConcurrentPeers,
-                activeSupervised,
-                inFlightPeers: activeReservations,
-                targetName: trimmedName,
-                targetProject: resolvedProject,
-            });
-            if (!capCheck.allowed) {
-                log.warn("coms_peer_spawn_limit_reached", {
-                    cname: trimmedName || null,
-                    project: resolvedProject,
-                    activeCount: capCheck.activeCount,
-                    maxPeers: capCheck.maxPeers,
-                });
-                return { ok: false, pid: null, message: capCheck.message };
-            }
-
-            const slotToken = randomUUID();
-            const candidateSlotPath = path.join(peersDir, `.slot-${slotToken}.slot`);
-            try {
-                writeFileSync(
-                    candidateSlotPath,
-                    JSON.stringify({
-                        name: trimmedName || `pending-${slotToken.slice(0, 8)}`,
-                        project: resolvedProject,
-                        ownerPid: process.pid,
-                        token: slotToken,
-                        createdAt: new Date(now).toISOString(),
-                    }),
-                    { mode: 0o600 },
-                );
-                slotFilePath = candidateSlotPath;
+                mkdirSync(peersDir, { recursive: true, mode: 0o700 });
             } catch (err: unknown) {
-                log.warn("coms_spawn_slot_write_failed", {
-                    path: candidateSlotPath,
-                    error: err instanceof Error ? err.message : String(err),
-                });
+                const errMsg = err instanceof Error ? err.message : String(err);
+                log.warn("coms_spawn_peers_dir_failed", { peersDir, error: errMsg });
+                return {
+                    ok: false,
+                    pid: null,
+                    message: `Cannot spawn peer "${trimmedName || "peer"}": failed to prepare supervision directory ${peersDir} (${errMsg}). Check permissions and disk space, or set coms_max_concurrent_peers to 0.`,
+                };
             }
-        } finally {
-            releaseCapLock?.();
+            const capLockPath = path.join(peersDir, ".spawn-cap.lock");
+            const acquireCapLock = async (): Promise<(() => void) | null> => {
+                const deadline = Date.now() + Math.max(0, SPAWN_CAP_LOCK_TIMEOUT_MS);
+                while (true) {
+                    const release = acquireTokenFileLock(capLockPath, { attempts: 1, uniqueClaim: true });
+                    if (release) return release;
+                    if (Date.now() >= deadline) {
+                        log.warn("coms_spawn_cap_lock_timeout", { capLockPath });
+                        return null;
+                    }
+                    await new Promise<void>((resolve) => {
+                        setTimeout(resolve, AUTO_START_LOCK_POLL_MS);
+                    });
+                }
+            };
+
+            const releaseCapLock = await acquireCapLock();
+            if (!releaseCapLock) {
+                return {
+                    ok: false,
+                    pid: null,
+                    message: `Cannot spawn peer "${trimmedName || "peer"}": timed out acquiring concurrent peer cap lock (${capLockPath}). Retry shortly or inspect active peers with coms_peers.`,
+                };
+            }
+            try {
+                const now = Date.now();
+                const supervisionRecords = readSupervisionRecords();
+                const liveRegistryRows = getRegistry().readLiveRows(now);
+                const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveRegistryRows);
+                const activeKeySet = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
+                const activeReservations = readActiveSpawnReservations(peersDir, activeKeySet, { prune: true });
+                const capCheck = checkConcurrentPeerLimit({
+                    maxConcurrentPeers,
+                    activeSupervised,
+                    inFlightPeers: activeReservations,
+                    targetName: trimmedName,
+                    targetProject: resolvedProject,
+                });
+                if (!capCheck.allowed) {
+                    log.warn("coms_peer_spawn_limit_reached", {
+                        cname: trimmedName || null,
+                        project: resolvedProject,
+                        activeCount: capCheck.activeCount,
+                        maxPeers: capCheck.maxPeers,
+                    });
+                    return { ok: false, pid: null, message: capCheck.message };
+                }
+
+                const slotToken = randomUUID();
+                const candidateSlotPath = path.join(peersDir, `.slot-${slotToken}.slot`);
+                try {
+                    writeFileSync(
+                        candidateSlotPath,
+                        JSON.stringify({
+                            name: trimmedName || `pending-${slotToken.slice(0, 8)}`,
+                            project: resolvedProject,
+                            ownerPid: process.pid,
+                            token: slotToken,
+                            createdAt: new Date(now).toISOString(),
+                        }),
+                        { mode: 0o600 },
+                    );
+                    slotFilePath = candidateSlotPath;
+                } catch (err: unknown) {
+                    const errMsg = err instanceof Error ? err.message : String(err);
+                    log.warn("coms_spawn_slot_write_failed", {
+                        path: candidateSlotPath,
+                        error: errMsg,
+                    });
+                    return {
+                        ok: false,
+                        pid: null,
+                        message: `Cannot spawn peer "${trimmedName || "peer"}": failed to reserve concurrent peer slot in ${peersDir} (${errMsg}). Check permissions and disk space, or set coms_max_concurrent_peers to 0.`,
+                    };
+                }
+            } finally {
+                releaseCapLock();
+            }
         }
 
         let effectiveSandbox: "off" | "podman" = "off";
