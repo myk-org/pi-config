@@ -28,7 +28,56 @@ import { createLogger, type Logger } from "../shared/logger.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 
 const execFileAsync = promisify(execFile);
-const defaultLog = createLogger("podman-peer");
+const sessionLog = createLogger("podman-peer");
+const LOG_LEVEL_ORDER: Record<string, number> = { off: -1, debug: 0, info: 1, warn: 2, error: 3 };
+
+function formatBuildLogLine(level: "debug" | "info" | "warn" | "error", args: unknown[]): string {
+  const formatted = args
+    .map((value) => {
+      if (typeof value === "string") return value;
+      try { return JSON.stringify(value); } catch { return String(value); }
+    })
+    .join(" ")
+    .replace(/\r\n|\r|\n/g, "\\n");
+  return `${new Date().toISOString()} [${level}] [podman-peer] ${formatted}\n`;
+}
+
+/**
+ * Dual-sink logger for parent-side Podman build events: forwards to the session
+ * `createLogger("podman-peer")` AND appends to the resolved build `logPath`
+ * advertised to users by `coms_peer_spawn` (matching `scripts/podman-peer-image.mjs`).
+ */
+function createPodmanBuildLogger(logPath: string): PodmanImageLogger {
+  const levelName = (process.env.PI_LOG_COMS || process.env.PI_LOG_LEVEL || "info").toLowerCase();
+  const minimum = LOG_LEVEL_ORDER[levelName] ?? LOG_LEVEL_ORDER.info!;
+  const appendToBuildLog = (level: "debug" | "info" | "warn" | "error", args: unknown[]): void => {
+    if (minimum < 0 || (LOG_LEVEL_ORDER[level] ?? 1) < minimum) return;
+    try {
+      fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(logPath, formatBuildLogLine(level, args), { mode: 0o600 });
+    } catch {
+      // Logging must never break build status or spawn control flow.
+    }
+  };
+  return {
+    debug: (...args: unknown[]) => {
+      sessionLog.debug(...args);
+      appendToBuildLog("debug", args);
+    },
+    info: (...args: unknown[]) => {
+      sessionLog.info(...args);
+      appendToBuildLog("info", args);
+    },
+    warn: (...args: unknown[]) => {
+      sessionLog.warn(...args);
+      appendToBuildLog("warn", args);
+    },
+    error: (...args: unknown[]) => {
+      sessionLog.error(...args);
+      appendToBuildLog("error", args);
+    },
+  };
+}
 
 export { MIN_PI_VERSION };
 export const DEFAULT_BASE_IMAGE = "registry.fedoraproject.org/fedora:45";
@@ -565,11 +614,11 @@ export async function startBackgroundPeerImageBuildAsync(
   const logPath = opts.logPath ?? defaults.logPath;
   const execFn = opts.execFile ?? execFileAsync;
   const pidAliveFn = opts.pidAliveFn ?? isPidAlive;
-  const log = opts.logger ?? defaultLog;
+  const log = opts.logger ?? createPodmanBuildLogger(logPath);
 
   if (!(await isPodmanAvailableAsync(execFn))) {
     const error = "podman not found on PATH — install rootless Podman or use sandbox: \"off\"";
-    log.warn("podman_unavailable", { error });
+    log.error("podman_unavailable", { error });
     return { status: "error", targetTag: null, logPath, error };
   }
 
@@ -613,7 +662,7 @@ export async function resolveImageForSpawnAsync(
   const defaults = resolveDefaultBuildPaths(opts.homeDir);
   const logPath = opts.logPath ?? defaults.logPath;
   const execFn = opts.execFile ?? execFileAsync;
-  const log = opts.logger ?? defaultLog;
+  const log = opts.logger ?? createPodmanBuildLogger(logPath);
 
   if (!(await isPodmanAvailableAsync(execFn))) {
     return {

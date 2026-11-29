@@ -360,6 +360,219 @@ describe("Podman TS/MJS parity (#1568)", () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it("filters duplicate or untagged entries in listCachedPeerImageTagsAsync", async () => {
+    const stdout = [
+      "localhost/pi-peer:aaa111222333",
+      "localhost/pi-peer:<none>",
+      "localhost/pi-peer:aaa111222333",
+      "registry.fedoraproject.org/fedora:45",
+      "localhost/pi-peer:bbb444555666",
+      "",
+    ].join("\n");
+    const execFileStub = async () => ({ stdout });
+    const tsTags = await tsHelpers.listCachedPeerImageTagsAsync({ execFile: execFileStub });
+    const mjsTags = await mjsHelpers.listCachedPeerImageTagsAsync({ execFile: execFileStub });
+    assert.deepEqual(tsTags, ["localhost/pi-peer:aaa111222333", "localhost/pi-peer:bbb444555666"]);
+    assert.deepEqual(tsTags, mjsTags);
+  });
+
+  it("selects cached fallback tag in resolveImageForSpawnAsync when target image is missing", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-1568-fallback-"));
+    try {
+      const customLogPath = path.join(tmpHome, "custom-build.log");
+      const execFileStub = async (_cmd: string, args: string[]) => {
+        if (args[0] === "--version") return { stdout: "podman version 5.0.0\n" };
+        if (args[0] === "image" && args[1] === "exists") throw new Error("missing target image");
+        if (args[0] === "images") {
+          return { stdout: "localhost/pi-peer:cached001122\nlocalhost/pi-peer:<none>\n" };
+        }
+        throw new Error(`unexpected podman args: ${args.join(" ")}`);
+      };
+      const res = await tsHelpers.resolveImageForSpawnAsync({
+        homeDir: tmpHome,
+        logPath: customLogPath,
+        piVersion: "1.7.0",
+        containerfileContent: "FROM fedora:45\n",
+        installPyContent: "# install\n",
+        installSourcesContent: "# sources\n",
+        execFile: execFileStub,
+        spawn: (() => ({ pid: 51515, unref() {} })) as any,
+      });
+
+      assert.equal(res.action, "run");
+      assert.equal(res.usingFallback, true);
+      assert.equal(res.imageTag, "localhost/pi-peer:cached001122");
+      assert.match(fs.readFileSync(customLogPath, "utf8"), /podman_spawn_using_cached_fallback/);
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("re-reads host Pi version after clearCachedHostPiVersion resets the cache", async () => {
+    const tmpPkgDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-1568-piver-"));
+    const prevPkgDir = process.env.PI_PACKAGE_DIR;
+    try {
+      const pkgJsonPath = path.join(tmpPkgDir, "package.json");
+      fs.writeFileSync(pkgJsonPath, JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.7.0" }));
+      process.env.PI_PACKAGE_DIR = tmpPkgDir;
+      tsHelpers.clearCachedHostPiVersion();
+
+      const first = await tsHelpers.detectHostPiVersionAsync();
+      assert.equal(first, "1.7.0");
+
+      fs.writeFileSync(pkgJsonPath, JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.8.2" }));
+      const cached = await tsHelpers.detectHostPiVersionAsync();
+      assert.equal(cached, "1.7.0");
+
+      tsHelpers.clearCachedHostPiVersion();
+      const refreshed = await tsHelpers.detectHostPiVersionAsync();
+      assert.equal(refreshed, "1.8.2");
+    } finally {
+      tsHelpers.clearCachedHostPiVersion();
+      if (prevPkgDir === undefined) delete process.env.PI_PACKAGE_DIR;
+      else process.env.PI_PACKAGE_DIR = prevPkgDir;
+      fs.rmSync(tmpPkgDir, { recursive: true, force: true });
+    }
+  });
+
+  it("logs podman_unavailable at error severity when podman is missing", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-1568-nopodman-"));
+    try {
+      const events: Array<{ level: string; args: unknown[] }> = [];
+      const logger = {
+        debug: (...args: unknown[]) => events.push({ level: "debug", args }),
+        info: (...args: unknown[]) => events.push({ level: "info", args }),
+        warn: (...args: unknown[]) => events.push({ level: "warn", args }),
+        error: (...args: unknown[]) => events.push({ level: "error", args }),
+      };
+      const res = await tsHelpers.startBackgroundPeerImageBuildAsync({
+        homeDir: tmpHome,
+        execFile: async () => {
+          throw new Error("ENOENT podman");
+        },
+        logger,
+      });
+
+      assert.equal(res.status, "error");
+      assert.ok(events.some((e) => e.level === "error" && e.args[0] === "podman_unavailable"));
+      assert.ok(!events.some((e) => e.level === "warn" && e.args[0] === "podman_unavailable"));
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("writes podman_background_build_started to the advertised build log file", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-1568-buildlog-"));
+    try {
+      const customLogPath = path.join(tmpHome, "logs", "advertised-build.log");
+      const execFileStub = async (_cmd: string, args: string[]) => {
+        if (args[0] === "--version") return { stdout: "podman version 5.0.0\n" };
+        if (args[0] === "image" && args[1] === "exists") throw new Error("missing");
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      };
+      const res = await tsHelpers.startBackgroundPeerImageBuildAsync({
+        homeDir: tmpHome,
+        logPath: customLogPath,
+        piVersion: "1.7.0",
+        containerfileContent: "FROM fedora:45\n",
+        installPyContent: "# install\n",
+        installSourcesContent: "# sources\n",
+        execFile: execFileStub,
+        spawn: (() => ({ pid: 61616, unref() {} })) as any,
+      });
+
+      assert.equal(res.status, "building");
+      assert.equal(res.logPath, customLogPath);
+      const content = fs.readFileSync(customLogPath, "utf8");
+      assert.match(content, /\[info\] \[podman-peer\] podman_background_build_started/);
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("writes podman_background_build_spawn_failed to the advertised build log file on spawn error", async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-1568-spawnerr-"));
+    try {
+      const customLogPath = path.join(tmpHome, "logs", "spawn-failure.log");
+      const execFileStub = async (_cmd: string, args: string[]) => {
+        if (args[0] === "--version") return { stdout: "podman version 5.0.0\n" };
+        if (args[0] === "image" && args[1] === "exists") throw new Error("missing");
+        throw new Error(`unexpected args: ${args.join(" ")}`);
+      };
+      const res = await tsHelpers.startBackgroundPeerImageBuildAsync({
+        homeDir: tmpHome,
+        logPath: customLogPath,
+        piVersion: "1.7.0",
+        containerfileContent: "FROM fedora:45\n",
+        installPyContent: "# install\n",
+        installSourcesContent: "# sources\n",
+        execFile: execFileStub,
+        spawn: (() => {
+          throw new Error("spawn EAGAIN");
+        }) as any,
+      });
+
+      assert.equal(res.status, "error");
+      assert.equal(res.logPath, customLogPath);
+      const content = fs.readFileSync(customLogPath, "utf8");
+      assert.match(content, /\[error\] \[podman-peer\] podman_background_build_spawn_failed/);
+      assert.match(content, /spawn EAGAIN/);
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("matches semver parsing helpers with scripts/podman-peer-image.mjs", () => {
+    for (const raw of ["1.7.0", "pi 1.8.12", "invalid", null]) {
+      assert.deepEqual(tsHelpers.parseSemver(raw), mjsHelpers.parseSemver(raw));
+    }
+    assert.equal(tsHelpers.compareSemver("1.7.0", "1.7.0"), mjsHelpers.compareSemver("1.7.0", "1.7.0"));
+    assert.equal(tsHelpers.compareSemver("1.8.0", "1.7.0"), mjsHelpers.compareSemver("1.8.0", "1.7.0"));
+    assert.equal(tsHelpers.compareSemver("1.6.9", "1.7.0"), mjsHelpers.compareSemver("1.6.9", "1.7.0"));
+    assert.equal(tsHelpers.sanitizeContainerToken("My__Peer/Name!"), mjsHelpers.sanitizeContainerToken("My__Peer/Name!"));
+    assert.equal(tsHelpers.resolvePackageRoot(), REPO_ROOT);
+  });
+
+  it("matches target image resolution with scripts/podman-peer-image.mjs", async () => {
+    const opts = {
+      piVersion: "1.7.0",
+      containerfileContent: "FROM fedora:45\n",
+      installPyContent: "# install\n",
+      installSourcesContent: "# sources\n",
+    };
+    const tsTarget = await tsHelpers.resolveTargetPeerImageAsync(opts);
+    const mjsTarget = await mjsHelpers.resolveTargetPeerImageAsync(opts);
+    assert.deepEqual(tsTarget, mjsTarget);
+  });
+
+  it("evaluates build lock helpers consistently with scripts/podman-peer-image.mjs", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-1568-lock-"));
+    try {
+      const lockPath = path.join(tmpDir, "build.lock");
+      assert.equal(tsHelpers.isPidAlive(process.pid), true);
+      assert.equal(tsHelpers.isPidAlive(-1), false);
+      assert.equal(tsHelpers.readBuildLock(lockPath), null);
+
+      const payload = { pid: process.pid, targetTag: "localhost/pi-peer:112233445566" };
+      fs.writeFileSync(lockPath, JSON.stringify(payload));
+      assert.deepEqual(tsHelpers.readBuildLock(lockPath), mjsHelpers.readBuildLock(lockPath));
+      assert.deepEqual(tsHelpers.isBuildLockActive(lockPath), mjsHelpers.isBuildLockActive(lockPath));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("checks podman availability helpers consistently with scripts/podman-peer-image.mjs", async () => {
+    const okExec = async () => ({ stdout: "ok" });
+    const failExec = async () => {
+      throw new Error("failed");
+    };
+    assert.equal(await tsHelpers.isPodmanAvailableAsync(okExec), true);
+    assert.equal(await tsHelpers.isPodmanAvailableAsync(failExec), false);
+    assert.equal(await tsHelpers.podmanImageExistsAsync("localhost/pi-peer:abc", okExec), true);
+    assert.equal(await tsHelpers.podmanImageExistsAsync("localhost/pi-peer:abc", failExec), false);
+  });
 });
 
 describe("Plain-Node supervisor compatibility (#1568)", () => {
