@@ -249,7 +249,7 @@
     <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Legend — what the pills mean</summary>
     <div class="body"><div class="legend">
     <span><b>CI:</b> = all checks on the head commit (including <code>can-be-merged</code> and <code>verified</code> when present) — any failing or pending check blocks readiness</span>
-    <span><b>merge:</b> = GitHub <code>mergeStateStatus</code> (<code>BLOCKED</code>, <code>DIRTY</code>, <code>UNSTABLE</code>, <code>UNKNOWN</code>, <code>DRAFT</code> block readiness)</span>
+    <span><b>merge:</b> = GitHub <code>mergeStateStatus</code> (<code>BLOCKED</code>, <code>DIRTY</code>, <code>UNSTABLE</code>, <code>UNKNOWN</code>, <code>DRAFT</code>, strict <code>BEHIND</code>, or any unrecognized state block readiness; <code>UNSTABLE</code> still blocks even when caused by an ignored check)</span>
     <span><b>review:</b> = GitHub review decision (<code>approved</code>, <code>required</code>, <code>changes requested</code>) plus unresolved review threads</span>
     <span><b>rebase:</b> = whether the branch is up to date with the default branch or has conflicts</span>
     <span><b>AI review</b> (when enabled) = completed Qodo or CodeRabbit review at the PR's current head with zero open findings</span>
@@ -608,7 +608,15 @@ function mergedSection(merged, repo) {
   </details>`;
 }
 
-function card(pr, daemons) {
+const ALLOWED_MERGE_STATES = new Set(["CLEAN", "HAS_HOOKS"]);
+function isBlockingMergeState(state, strictBehind) {
+  const s = String(state || "").trim().toUpperCase();
+  if (!s) return false;
+  if (s === "BEHIND") return Boolean(strictBehind);
+  return !ALLOWED_MERGE_STATES.has(s);
+}
+
+function card(pr, daemons, strictBehind) {
   if (pr.error) {
     return `<details class="card" data-key="pr-${esc(String(pr.number))}"><summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span><span class="num ${esc(pr.number_badge || "warn")}">#${pr.number}</span>
       <div class="title">${esc(pr.error)}</div></summary></details>`;
@@ -714,13 +722,15 @@ function card(pr, daemons) {
     ? `<a class="pill info" href="${esc(`${pidiffBase}/?worktree=${encodeURIComponent(diffWorktree)}&branch=${encodeURIComponent(pr.branch)}${diffSession}`)}" target="_blank" rel="noopener" title="${isSandboxDiff ? "Open Podman sandbox diff in pidiff" : "Open local worktree diff in pidiff"}">diff</a>`
     : "";
 
-  const mergeState = String(pr.merge_state_status || "").toUpperCase();
-  const mergeStatePill =
-    mergeState === "DIRTY" || mergeState === "UNSTABLE"
-      ? pill(false, `merge: ${mergeState.toLowerCase()}`, "no", `GitHub mergeStateStatus is ${mergeState} — blocks merge readiness`)
-      : mergeState === "BLOCKED" || mergeState === "UNKNOWN" || mergeState === "DRAFT"
-        ? pill(false, `merge: ${mergeState.toLowerCase()}`, "warn", `GitHub mergeStateStatus is ${mergeState} — blocks merge readiness`)
-        : "";
+  const mergeState = String(pr.merge_state_status || "").trim().toUpperCase();
+  const mergeStatePill = isBlockingMergeState(mergeState, strictBehind)
+    ? pill(
+        false,
+        `merge: ${mergeState.toLowerCase()}`,
+        (mergeState === "DIRTY" || mergeState === "UNSTABLE") ? "no" : "warn",
+        `GitHub mergeStateStatus is ${mergeState} — blocks merge readiness`
+      )
+    : "";
 
   const ciPill = ciBadge(pr);
   const unpushedPill = pr.unpushed
@@ -897,12 +907,13 @@ function render(data) {
       `<b class="ready">${ready}</b> ready for you (${esc(readyCriteria)}) · ` +
       `generated <b>${esc(genLocal(currentData.generated_at))}</b>`;
   }
+  const strictBehind = Boolean(gates.strict_behind_blocks);
   const group = (title, cls, key, list, empty) =>
     `<details class="group" data-key="${key}" open>` +
     `<summary class="group-head ${cls}" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${title}` +
     `<span class="group-count">${list.length}</span></summary>` +
     (list.length
-      ? list.map((p) => card(p, daemons)).join("")
+      ? list.map((p) => card(p, daemons, strictBehind)).join("")
       : `<div class="card group-empty"><div class="body"><div class="note">${empty}</div></div></div>`) +
     `</details>`;
 

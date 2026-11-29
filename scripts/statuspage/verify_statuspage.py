@@ -17,13 +17,18 @@ import sys
 from pathlib import Path
 
 PILL_MAX = 46
-BLOCKING_MERGE_STATES = frozenset({"BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", "DRAFT"})
+ALLOWED_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
 GATE_CHECKS = frozenset({"can-be-merged", "verified"})
 PASSING_BUCKETS = frozenset({"pass", "skipping"})
 
 
-def _has_blocking_merge_state(pr: dict) -> bool:
-    return str(pr.get("merge_state_status") or "").strip().upper() in BLOCKING_MERGE_STATES
+def _has_blocking_merge_state(pr: dict, *, strict_behind_blocks: bool = False) -> bool:
+    state = str(pr.get("merge_state_status") or "").strip().upper()
+    if not state:
+        return False
+    if state == "BEHIND":
+        return strict_behind_blocks
+    return state not in ALLOWED_MERGE_STATES
 
 
 def _has_unpassed_gate_check(pr: dict) -> bool:
@@ -165,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     ready_in_json = [p for p in prs if p.get("ready_for_user")]
     rest_at = dom.find('data-key="group-rest"')
     ready_section_ids = _cards(dom[:rest_at]) if rest_at >= 0 else set()
+    strict_behind = bool(gates.get("strict_behind_blocks"))
     authored_open = _authored_open_prs(repo, args.repo_path)
     has_attention = 'data-key="attention"' in dom
 
@@ -229,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
             not [
                 p
                 for p in prs
-                if _has_blocking_merge_state(p)
+                if _has_blocking_merge_state(p, strict_behind_blocks=strict_behind)
                 and (p.get("ready_for_user") or str(p.get("number")) in ready_section_ids)
             ],
         ),

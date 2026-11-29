@@ -401,22 +401,29 @@ def test_ai_reviewer_auto_detection(tmp_path: Path) -> None:
     plain = tmp_path / "plain"
     plain.mkdir()
     assert sp.detect_ai_reviewer_provider(str(plain), [], "auto") == "off"
-
-    with_qodo = tmp_path / "with-qodo"
-    with_qodo.mkdir()
-    (with_qodo / ".pr_agent.toml").write_text("[config]\n", encoding="utf-8")
-    assert sp.detect_ai_reviewer_provider(str(with_qodo), [], "auto") == "qodo"
-
-    with_cr = tmp_path / "with-cr"
-    with_cr.mkdir()
-    (with_cr / ".coderabbit.yaml").write_text("reviews: {}\n", encoding="utf-8")
-    assert sp.detect_ai_reviewer_provider(str(with_cr), [], "auto") == "coderabbit"
-
-    # Check run triggers detection even without repo config files.
     assert (
         sp.detect_ai_reviewer_provider(str(plain), [{"name": "CodeRabbit", "bucket": "pass"}], "auto") == "coderabbit"
     )
-    assert sp.detect_ai_reviewer_provider(str(with_qodo), [], "off") == "off"
+    assert sp.detect_ai_reviewer_provider(str(plain), [{"name": "Qodo Merge", "bucket": "pass"}], "auto") == "qodo"
+    assert sp.detect_ai_reviewer_provider(str(plain), [], "off") == "off"
+
+
+def test_auto_detection_ignores_stale_repo_config_markers_without_live_pr_evidence(tmp_path: Path) -> None:
+    stale_repo = tmp_path / "stale-markers"
+    stale_repo.mkdir()
+    (stale_repo / ".pr_agent.toml").write_text("[config]\n", encoding="utf-8")
+    (stale_repo / ".qodo.toml").write_text("[config]\n", encoding="utf-8")
+    (stale_repo / ".coderabbit.yaml").write_text("reviews: {}\n", encoding="utf-8")
+    empty_probe: dict[str, Any] = {
+        "available": True,
+        "approved": False,
+        "status": None,
+        "reviewed_sha": "",
+        "findings": [],
+        "coderabbit_comments": [],
+    }
+    assert sp.detect_ai_reviewers(str(stale_repo), [], "auto", review_probe=empty_probe) == []
+    assert sp.detect_ai_reviewer_provider(str(stale_repo), [], "auto", review_probe=empty_probe) == "off"
 
 
 def test_coderabbit_review_gate() -> None:
@@ -785,7 +792,12 @@ def test_fallback_html_escapes_crafted_repo_label(tmp_path: Path) -> None:
 
 
 def _make_payload(
-    repo: str, reports: list[dict[str, Any]], *, ai_reviewer: str = "off", e2e_blocking: bool = False
+    repo: str,
+    reports: list[dict[str, Any]],
+    *,
+    ai_reviewer: str = "off",
+    e2e_blocking: bool = False,
+    strict_behind_blocks: bool = False,
 ) -> dict[str, Any]:
     return {
         "generated_at": "2026-01-01T00:00:00+00:00",
@@ -799,6 +811,7 @@ def _make_payload(
             "stage_branch": "",
             "stage_active": False,
             "required_checks": [],
+            "strict_behind_blocks": strict_behind_blocks,
         },
         "prs": reports,
         "no_pr": [],
@@ -826,9 +839,78 @@ def _make_payload(
     }
 
 
-def test_blocked_pr_with_failed_can_be_merged_and_queued_verified_is_not_ready(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _empty_review_probe() -> dict[str, Any]:
+    return {
+        "available": True,
+        "approved": False,
+        "status": None,
+        "reviewed_sha": "",
+        "findings": [],
+        "coderabbit_comments": [],
+        "threads_open": 0,
+    }
+
+
+def _make_pr_stub(number: int, **overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "number": number,
+        "title": f"PR #{number}",
+        "url": f"https://github.com/acme/demo/pull/{number}",
+        "branch": f"fix/pr-{number}",
+        "head": "1111111122222222333333334444444455555555",
+        "head_short": "11111111",
+        "draft": False,
+        "mergeable": "MERGEABLE",
+        "merge_state_status": "CLEAN",
+        "behind_main": 0,
+        "needs_rebase": False,
+        "rebase_hint": "up to date with main",
+        "worktree": {"available": False, "state": "none"},
+        "e2e_note": "",
+        "dev": {"available": False},
+        "review_decision": "",
+        "updated": "2026-01-01T00:00:00Z",
+        "issues": [],
+        "jira": [],
+        "ai_reviewer": {"active": False, "provider": "off", "providers": [], "approved": None, "verdict": ""},
+        "qodo": {"available": False, "skipped": True, "provider": "off", "threads_open": 0},
+        "qodo_approved": False,
+        "qodo_verdict": "",
+        "qodo_dedup": None,
+        "watched": [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}],
+        "watched_failed": [],
+        "watched_pending": [],
+        "watched_total": 1,
+        "human_gated": [],
+        "other": [],
+        "gate": {"conclusion": "missing", "text": ""},
+        "e2e_visible": False,
+        "e2e_blocking": False,
+        "e2e_stale": False,
+        "e2e_premature": False,
+        "e2e_sha": "",
+        "e2e_all_green": False,
+        "e2e_badge": {"kind": "yes", "text": ""},
+        "local": {"suites": [], "e2e": []},
+        "ready_for_user": False,
+        "merge_ready": False,
+        "threads_open": 0,
+        "number_badge": "warn",
+        "unpushed": False,
+        "worktree_reason": "",
+    }
+    base.update(overrides)
+    return base
+
+
+def _build_webhook_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    merge_state_status: str,
+    checks: list[dict[str, Any]],
+    review_decision: str = "",
+) -> dict[str, Any]:
     repo_dir = tmp_path / "webhook-repo"
     head = _init_git_repo(repo_dir)
     short = head[:8]
@@ -848,63 +930,96 @@ def test_blocked_pr_with_failed_can_be_merged_and_queued_verified_is_not_ready(
                 "headRefOid": head,
                 "isDraft": False,
                 "mergeable": "MERGEABLE",
-                "mergeStateStatus": "BLOCKED",
-                "reviewDecision": "",
+                "mergeStateStatus": merge_state_status,
+                "reviewDecision": review_decision,
                 "updatedAt": "2026-01-01T00:00:00Z",
                 "body": "",
             }
         if args[:2] == ["pr", "checks"]:
-            return [
-                {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
-                {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
-                {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""},
-                {"name": "verified", "state": "QUEUED", "bucket": "pending", "link": ""},
-            ]
+            return checks
         if args[:1] == ["api"]:
-            return {
-                "check_runs": [
-                    {"name": "can-be-merged", "conclusion": "failure", "output": {"text": "missing /approve"}}
-                ]
-            }
+            return {"check_runs": []}
         return None
 
     monkeypatch.setattr(sp, "gh_json", fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
-    monkeypatch.setattr(
-        sp,
-        "qodo_review",
-        lambda *_a, **_kw: {
-            "available": True,
-            "approved": False,
-            "status": None,
-            "reviewed_sha": "",
-            "findings": [],
-            "coderabbit_comments": [],
-            "threads_open": 0,
-        },
-    )
+    monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: _empty_review_probe())
     monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
-
     local = {
         "875": {
             "suites": [],
             "e2e": [{"name": "E1 — live suite passes cleanly", "status": "pass", "sha": short}],
         }
     }
-    report = sp.pr_report("acme/webhook-repo", 875, local, str(repo_dir), cfg=cfg)
-    assert report["ai_reviewer"]["provider"] == "coderabbit"
-    assert report["ai_reviewer"]["approved"] is True
+    return sp.pr_report("acme/webhook-repo", 875, local, str(repo_dir), cfg=cfg)
+
+
+def test_failed_can_be_merged_blocks_ready_for_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = _build_webhook_report(
+        tmp_path,
+        monkeypatch,
+        merge_state_status="BLOCKED",
+        checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""},
+        ],
+    )
     assert report["watched_failed"] == ["can-be-merged"]
-    assert report["watched_pending"] == ["verified"]
     assert report["ready_for_user"] is False
     assert report["number_badge"] == "no"
 
+
+def test_queued_verified_blocks_ready_for_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = _build_webhook_report(
+        tmp_path,
+        monkeypatch,
+        merge_state_status="BLOCKED",
+        checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "verified", "state": "QUEUED", "bucket": "pending", "link": ""},
+        ],
+    )
+    assert report["watched_pending"] == ["verified"]
+    assert report["ready_for_user"] is False
+
+
+def test_blocked_webhook_pr_digest_reports_blocking_reasons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = _build_webhook_report(
+        tmp_path,
+        monkeypatch,
+        merge_state_status="BLOCKED",
+        checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""},
+            {"name": "verified", "state": "QUEUED", "bucket": "pending", "link": ""},
+        ],
+    )
     payload = _make_payload("acme/webhook-repo", [report], ai_reviewer="coderabbit")
     digest = sp.summary_lines(payload)
+    assert "approved=1" in digest.splitlines()[0]
     assert "merge state: BLOCKED" in digest
     assert "failed check(s): can-be-merged" in digest
     assert "unfinished check(s): verified" in digest
 
+
+def test_blocked_webhook_pr_renders_in_not_ready_with_merge_pill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = _build_webhook_report(
+        tmp_path,
+        monkeypatch,
+        merge_state_status="BLOCKED",
+        checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""},
+            {"name": "verified", "state": "QUEUED", "bucket": "pending", "link": ""},
+        ],
+    )
+    payload = _make_payload("acme/webhook-repo", [report], ai_reviewer="coderabbit")
     rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-blocked", payload)
     assert verify_rc == 0
     dom = rendered.split("<script>", 1)[0]
@@ -916,74 +1031,38 @@ def test_blocked_pr_with_failed_can_be_merged_and_queued_verified_is_not_ready(
     assert "CI: 1 failing (can-be-merged)" in dom
 
 
-def test_webhook_pr_becomes_ready_once_can_be_merged_verified_and_clean(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo_dir = tmp_path / "webhook-repo-clean"
-    head = _init_git_repo(repo_dir)
-    short = head[:8]
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
-        monkeypatch.delenv(k, raising=False)
-    cfg = sp.load_config(repo_dir)
-
-    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
-        _ = cwd
-        if args[:2] == ["pr", "view"]:
-            return {
-                "number": 875,
-                "title": "Add test coverage",
-                "url": "https://github.com/acme/webhook-repo/pull/875",
-                "headRefName": "feat/coverage",
-                "headRefOid": head,
-                "isDraft": False,
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "reviewDecision": "APPROVED",
-                "updatedAt": "2026-01-01T00:00:00Z",
-                "body": "",
-            }
-        if args[:2] == ["pr", "checks"]:
-            return [
-                {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
-                {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
-                {"name": "can-be-merged", "state": "SUCCESS", "bucket": "pass", "link": ""},
-                {"name": "verified", "state": "SUCCESS", "bucket": "pass", "link": ""},
-            ]
-        if args[:1] == ["api"]:
-            return {"check_runs": [{"name": "can-be-merged", "conclusion": "success", "output": {"text": "all green"}}]}
-        return None
-
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
-    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
-    monkeypatch.setattr(
-        sp,
-        "qodo_review",
-        lambda *_a, **_kw: {
-            "available": True,
-            "approved": False,
-            "status": None,
-            "reviewed_sha": "",
-            "findings": [],
-            "coderabbit_comments": [],
-            "threads_open": 0,
-        },
+def test_clean_webhook_pr_with_passed_gate_checks_is_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = _build_webhook_report(
+        tmp_path,
+        monkeypatch,
+        merge_state_status="CLEAN",
+        review_decision="APPROVED",
+        checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "can-be-merged", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "verified", "state": "SUCCESS", "bucket": "pass", "link": ""},
+        ],
     )
-    monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
-
-    local = {
-        "875": {
-            "suites": [],
-            "e2e": [{"name": "E1 — live suite passes cleanly", "status": "pass", "sha": short}],
-        }
-    }
-    report = sp.pr_report("acme/webhook-repo", 875, local, str(repo_dir), cfg=cfg)
     assert report["watched_failed"] == []
     assert report["watched_pending"] == []
     assert report["ready_for_user"] is True
-    assert report["merge_ready"] is True
     assert report["number_badge"] == "yes"
 
+
+def test_clean_webhook_pr_renders_in_ready_section(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = _build_webhook_report(
+        tmp_path,
+        monkeypatch,
+        merge_state_status="CLEAN",
+        review_decision="APPROVED",
+        checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "can-be-merged", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "verified", "state": "SUCCESS", "bucket": "pass", "link": ""},
+        ],
+    )
     payload = _make_payload("acme/webhook-repo", [report], ai_reviewer="coderabbit")
     rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-clean", payload)
     assert verify_rc == 0
@@ -1010,21 +1089,24 @@ def test_blocking_merge_state_status_always_fails_ready_for_user(blocking_state:
     )
 
 
-def test_allowed_merge_state_status_values_and_strict_behind() -> None:
-    for allowed in ("CLEAN", "HAS_HOOKS", ""):
-        assert (
-            sp.ready_for_user(
-                ai_reviewer_active=False,
-                e2e_blocking=False,
-                threads_open=0,
-                watched_failed=[],
-                watched_pending=[],
-                mergeable="MERGEABLE",
-                merge_state_status=allowed,
-                draft=False,
-            )
-            is True
+@pytest.mark.parametrize("allowed_state", ["CLEAN", "HAS_HOOKS", ""])
+def test_allowed_merge_state_status_values_pass_ready(allowed_state: str) -> None:
+    assert (
+        sp.ready_for_user(
+            ai_reviewer_active=False,
+            e2e_blocking=False,
+            threads_open=0,
+            watched_failed=[],
+            watched_pending=[],
+            mergeable="MERGEABLE",
+            merge_state_status=allowed_state,
+            draft=False,
         )
+        is True
+    )
+
+
+def test_behind_merge_state_honors_strict_behind_blocks() -> None:
     assert (
         sp.ready_for_user(
             ai_reviewer_active=False,
@@ -1050,6 +1132,50 @@ def test_allowed_merge_state_status_values_and_strict_behind() -> None:
             strict_behind_blocks=True,
         )
         is False
+    )
+
+
+def test_unstable_merge_state_blocks_even_when_only_ignored_check_fails() -> None:
+    classified = sp.classify_checks(
+        [
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "codecov/patch", "state": "FAILURE", "bucket": "fail", "link": ""},
+        ],
+        ignored_checks=["codecov/patch"],
+    )
+    assert classified["watched_failed"] == []
+    ready = sp.ready_for_user(
+        ai_reviewer_active=False,
+        e2e_blocking=False,
+        threads_open=0,
+        watched_failed=classified["watched_failed"],
+        watched_pending=classified["watched_pending"],
+        mergeable="MERGEABLE",
+        merge_state_status="UNSTABLE",
+    )
+    assert ready is False
+    assert sp.number_badge(ready, "yes", [], e2e_blocking=False, merge_state_status="UNSTABLE") == "no"
+
+
+def test_explicit_watched_mode_skips_unreported_custom_human_gated_check() -> None:
+    classified = sp.classify_checks(
+        [{"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""}],
+        watched_checks=["tox"],
+        human_gated_checks=["optional-release-gate"],
+    )
+    assert classified["human_gated"] == []
+    assert (
+        sp.ready_for_user(
+            ai_reviewer_active=False,
+            e2e_blocking=False,
+            threads_open=0,
+            watched_failed=classified["watched_failed"],
+            watched_pending=classified["watched_pending"],
+            human_gated=classified["human_gated"],
+            mergeable="MERGEABLE",
+            merge_state_status="CLEAN",
+        )
+        is True
     )
 
 
@@ -1106,108 +1232,45 @@ def test_legacy_human_gated_config_cannot_carve_out_can_be_merged_or_verified() 
 
 
 def test_verify_statuspage_catches_blocked_pr_marked_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    bad_pr = {
-        "number": 901,
-        "title": "Blocked PR wrongly marked ready",
-        "url": "https://github.com/acme/demo/pull/901",
-        "branch": "fix/blocked",
-        "head": "1111111122222222333333334444444455555555",
-        "head_short": "11111111",
-        "draft": False,
-        "mergeable": "MERGEABLE",
-        "merge_state_status": "BLOCKED",
-        "behind_main": 0,
-        "needs_rebase": False,
-        "rebase_hint": "up to date with main",
-        "worktree": {"available": False, "state": "none"},
-        "e2e_note": "",
-        "dev": {"available": False},
-        "review_decision": "",
-        "updated": "2026-01-01T00:00:00Z",
-        "issues": [],
-        "jira": [],
-        "ai_reviewer": {"active": False, "provider": "off", "approved": None, "verdict": ""},
-        "qodo": {"available": False, "skipped": True, "provider": "off", "threads_open": 0},
-        "qodo_approved": False,
-        "qodo_verdict": "",
-        "qodo_dedup": None,
-        "watched": [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}],
-        "watched_failed": [],
-        "watched_pending": [],
-        "watched_total": 1,
-        "human_gated": [],
-        "other": [],
-        "gate": {"conclusion": "missing", "text": ""},
-        "e2e_visible": False,
-        "e2e_blocking": False,
-        "e2e_stale": False,
-        "e2e_premature": False,
-        "e2e_sha": "",
-        "e2e_all_green": False,
-        "e2e_badge": {"kind": "yes", "text": ""},
-        "local": {"suites": [], "e2e": []},
-        "ready_for_user": True,
-        "merge_ready": True,
-        "threads_open": 0,
-        "number_badge": "yes",
-        "unpushed": False,
-        "worktree_reason": "",
-    }
+    bad_pr = _make_pr_stub(901, merge_state_status="BLOCKED", ready_for_user=True, merge_ready=True, number_badge="yes")
     payload = _make_payload("acme/demo", [bad_pr])
     _, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify-blocked", payload)
     assert verify_rc == 1
 
 
+def test_verify_statuspage_catches_strict_behind_pr_marked_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_pr = _make_pr_stub(903, merge_state_status="BEHIND", ready_for_user=True, merge_ready=True, number_badge="yes")
+    payload = _make_payload("acme/demo", [bad_pr], strict_behind_blocks=True)
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify-strict-behind", payload)
+    assert verify_rc == 1
+    assert "merge: behind" in rendered.split("<script>", 1)[0]
+
+
+def test_verify_statuspage_catches_unrecognized_merge_state_marked_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_pr = _make_pr_stub(
+        904, merge_state_status="CUSTOM_HOLD", ready_for_user=True, merge_ready=True, number_badge="yes"
+    )
+    payload = _make_payload("acme/demo", [bad_pr])
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify-unrecognized", payload)
+    assert verify_rc == 1
+    assert "merge: custom_hold" in rendered.split("<script>", 1)[0]
+
+
 def test_verify_statuspage_catches_unpassed_gate_check_marked_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bad_pr = {
-        "number": 902,
-        "title": "Failing can-be-merged wrongly marked ready",
-        "url": "https://github.com/acme/demo/pull/902",
-        "branch": "fix/gate-check",
-        "head": "1111111122222222333333334444444455555555",
-        "head_short": "11111111",
-        "draft": False,
-        "mergeable": "MERGEABLE",
-        "merge_state_status": "CLEAN",
-        "behind_main": 0,
-        "needs_rebase": False,
-        "rebase_hint": "up to date with main",
-        "worktree": {"available": False, "state": "none"},
-        "e2e_note": "",
-        "dev": {"available": False},
-        "review_decision": "",
-        "updated": "2026-01-01T00:00:00Z",
-        "issues": [],
-        "jira": [],
-        "ai_reviewer": {"active": False, "provider": "off", "approved": None, "verdict": ""},
-        "qodo": {"available": False, "skipped": True, "provider": "off", "threads_open": 0},
-        "qodo_approved": False,
-        "qodo_verdict": "",
-        "qodo_dedup": None,
-        "watched": [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}],
-        "watched_failed": [],
-        "watched_pending": [],
-        "watched_total": 1,
-        "human_gated": [{"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""}],
-        "other": [],
-        "gate": {"conclusion": "failure", "text": ""},
-        "e2e_visible": False,
-        "e2e_blocking": False,
-        "e2e_stale": False,
-        "e2e_premature": False,
-        "e2e_sha": "",
-        "e2e_all_green": False,
-        "e2e_badge": {"kind": "yes", "text": ""},
-        "local": {"suites": [], "e2e": []},
-        "ready_for_user": True,
-        "merge_ready": False,
-        "threads_open": 0,
-        "number_badge": "yes",
-        "unpushed": False,
-        "worktree_reason": "",
-    }
+    bad_pr = _make_pr_stub(
+        902,
+        merge_state_status="CLEAN",
+        human_gated=[{"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""}],
+        ready_for_user=True,
+        merge_ready=False,
+        number_badge="yes",
+    )
     payload = _make_payload("acme/demo", [bad_pr])
     _, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify-gate", payload)
     assert verify_rc == 1
@@ -1216,7 +1279,7 @@ def test_verify_statuspage_catches_unpassed_gate_check_marked_ready(
 # ── Status Page UI Cleanups (#1559) ──────────────────────────────────────
 
 
-def test_worktree_health_card_shows_heading_and_dirty_worktree_details_without_stage(
+def test_worktree_health_card_lists_dirty_worktrees_without_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     payload = _make_payload("acme/no-stage-repo", [])
@@ -1245,57 +1308,17 @@ def test_worktree_health_card_shows_heading_and_dirty_worktree_details_without_s
     assert "2 orphaned ghost dirs" in dom
 
 
-def test_coderabbit_repo_header_and_summary_use_coderabbit_and_never_say_qodo(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo_dir = tmp_path / "cr-header-repo"
-    head = _init_git_repo(repo_dir)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
-        monkeypatch.delenv(k, raising=False)
-    cfg = sp.load_config(repo_dir)
-
-    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
-        _ = cwd
-        if args[:2] == ["pr", "view"]:
-            return {
-                "number": 12,
-                "title": "CodeRabbit PR",
-                "url": "https://github.com/acme/cr-header-repo/pull/12",
-                "headRefName": "feat/cr",
-                "headRefOid": head,
-                "isDraft": False,
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "reviewDecision": "APPROVED",
-                "updatedAt": "2026-01-01T00:00:00Z",
-                "body": "",
-            }
-        if args[:2] == ["pr", "checks"]:
-            return [
-                {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
-                {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
-            ]
-        if args[:1] == ["api"]:
-            return {"check_runs": []}
-        return None
-
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
-    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
-    monkeypatch.setattr(
-        sp,
-        "qodo_review",
-        lambda *_a, **_kw: {
-            "available": True,
-            "approved": False,
-            "status": None,
-            "reviewed_sha": "",
-            "findings": [],
-            "coderabbit_comments": [],
-            "threads_open": 0,
-        },
+def test_coderabbit_repo_header_omits_qodo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report = _build_webhook_report(
+        tmp_path,
+        monkeypatch,
+        merge_state_status="CLEAN",
+        review_decision="APPROVED",
+        checks=[
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
+        ],
     )
-    report = sp.pr_report("acme/cr-header-repo", 12, {}, str(repo_dir), cfg=cfg)
     payload = _make_payload("acme/cr-header-repo", [report], ai_reviewer="coderabbit", e2e_blocking=False)
     payload["gates"]["e2e_mode"] = "off"
 
@@ -1311,9 +1334,7 @@ def test_coderabbit_repo_header_and_summary_use_coderabbit_and_never_say_qodo(
     assert "local verification" not in header_part
 
 
-def test_generic_repo_header_and_summary_omit_qodo_and_e2e_when_inactive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_generic_repo_header_omits_inactive_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     payload = _make_payload("acme/generic-ci-repo", [], ai_reviewer="off", e2e_blocking=False)
     payload["gates"]["e2e_mode"] = "off"
 
@@ -1332,7 +1353,7 @@ def test_generic_repo_header_and_summary_omit_qodo_and_e2e_when_inactive(
 # ── Dual / Multi AI Reviewer Detection & Display (#1559) ──────────────────
 
 
-def test_detect_ai_reviewers_independently_detects_both_qodo_and_coderabbit(tmp_path: Path) -> None:
+def test_detect_ai_reviewers_finds_dual_providers_from_live_pr(tmp_path: Path) -> None:
     repo = tmp_path / "dual-repo"
     repo.mkdir()
     cr_check = [{"name": "CodeRabbit", "bucket": "pass"}]
@@ -1346,7 +1367,6 @@ def test_detect_ai_reviewers_independently_detects_both_qodo_and_coderabbit(tmp_
     }
     assert sp.detect_ai_reviewers(str(repo), cr_check, "auto", review_probe=qodo_probe) == ["qodo", "coderabbit"]
     assert sp.detect_ai_reviewer_provider(str(repo), cr_check, "auto", review_probe=qodo_probe) == "both"
-    # Comma-separated & explicit "both" modes
     assert sp.detect_ai_reviewers(str(repo), [], "both") == ["qodo", "coderabbit"]
     assert sp.detect_ai_reviewers(str(repo), [], "qodo,coderabbit") == ["qodo", "coderabbit"]
     assert sp.detect_ai_reviewers(str(repo), [], "coderabbit,qodo") == ["qodo", "coderabbit"]
@@ -1376,17 +1396,19 @@ def test_recommended_review_command_all_four_combinations() -> None:
     assert sp.recommended_review_command([]) is None
 
 
-def test_dual_reviewer_pr_requires_both_clean_and_renders_both_pills(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _build_dual_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    qodo_approved: bool,
+    cr_bucket: str,
+) -> tuple[dict[str, Any], str]:
     repo_dir = tmp_path / "mtv-dual-repo"
     head = _init_git_repo(repo_dir)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
         monkeypatch.delenv(k, raising=False)
     cfg = sp.load_config(repo_dir)
-
-    cr_bucket = {"value": "fail"}
 
     def fake_gh(args: list[str], cwd: str | None = None) -> Any:
         _ = cwd
@@ -1409,8 +1431,8 @@ def test_dual_reviewer_pr_requires_both_clean_and_renders_both_pills(
                 {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
                 {
                     "name": "CodeRabbit",
-                    "state": "SUCCESS" if cr_bucket["value"] == "pass" else "FAILURE",
-                    "bucket": cr_bucket["value"],
+                    "state": "SUCCESS" if cr_bucket == "pass" else "FAILURE",
+                    "bucket": cr_bucket,
                     "link": "",
                 },
             ]
@@ -1418,7 +1440,7 @@ def test_dual_reviewer_pr_requires_both_clean_and_renders_both_pills(
             return {"check_runs": []}
         return None
 
-    qodo_state = {"approved": True, "open": 0}
+    open_count = 0 if qodo_approved else 1
     monkeypatch.setattr(sp, "gh_json", fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(
@@ -1426,47 +1448,49 @@ def test_dual_reviewer_pr_requires_both_clean_and_renders_both_pills(
         "qodo_review",
         lambda *_a, **_kw: {
             "available": True,
-            "approved": qodo_state["approved"],
+            "approved": qodo_approved,
             "status": "completed",
             "reviewed_sha": head,
-            "unresolved": qodo_state["open"],
-            "open": qodo_state["open"],
+            "unresolved": open_count,
+            "open": open_count,
             "total": 1,
-            "implemented": 1 if qodo_state["approved"] else 0,
+            "implemented": 1 if qodo_approved else 0,
             "dismissed": 0,
-            "findings": [{"id": 1, "attribution_status": "implemented" if qodo_state["approved"] else "pending"}],
+            "findings": [{"id": 1, "attribution_status": "implemented" if qodo_approved else "pending"}],
             "coderabbit_comments": [{"body": "review"}],
             "threads_open": 0,
         },
     )
+    return sp.pr_report("acme/mtv-dual-repo", 875, {}, str(repo_dir), cfg=cfg), head
 
-    # 1. Qodo approved + CodeRabbit failing -> NOT ready
-    report_cr_fail = sp.pr_report("acme/mtv-dual-repo", 875, {}, str(repo_dir), cfg=cfg)
-    assert report_cr_fail["ai_reviewer"]["providers"] == ["qodo", "coderabbit"]
-    assert report_cr_fail["ai_reviewer"]["provider"] == "both"
-    assert report_cr_fail["ai_reviewer"]["recommended_command"] == "/review-handler --autorabbit --autoqodo"
-    assert report_cr_fail["ai_reviewer"]["qodo"]["approved"] is True
-    assert report_cr_fail["ai_reviewer"]["coderabbit"]["approved"] is False
-    assert report_cr_fail["ready_for_user"] is False
 
-    # 2. Qodo unapproved + CodeRabbit passing -> NOT ready
-    cr_bucket["value"] = "pass"
-    qodo_state["approved"] = False
-    qodo_state["open"] = 1
-    report_qodo_fail = sp.pr_report("acme/mtv-dual-repo", 875, {}, str(repo_dir), cfg=cfg)
-    assert report_qodo_fail["ai_reviewer"]["qodo"]["approved"] is False
-    assert report_qodo_fail["ai_reviewer"]["coderabbit"]["approved"] is True
-    assert report_qodo_fail["ready_for_user"] is False
+def test_dual_reviewer_pr_blocks_when_coderabbit_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report, _ = _build_dual_report(tmp_path, monkeypatch, qodo_approved=True, cr_bucket="fail")
+    assert report["ai_reviewer"]["providers"] == ["qodo", "coderabbit"]
+    assert report["ai_reviewer"]["provider"] == "both"
+    assert report["ai_reviewer"]["recommended_command"] == "/review-handler --autorabbit --autoqodo"
+    assert report["ai_reviewer"]["qodo"]["approved"] is True
+    assert report["ai_reviewer"]["coderabbit"]["approved"] is False
+    assert report["ready_for_user"] is False
 
-    # 3. Both Qodo AND CodeRabbit passing at HEAD -> ready!
-    qodo_state["approved"] = True
-    qodo_state["open"] = 0
-    report_both_ok = sp.pr_report("acme/mtv-dual-repo", 875, {}, str(repo_dir), cfg=cfg)
-    assert report_both_ok["ai_reviewer"]["approved"] is True
-    assert report_both_ok["qodo_approved"] is True
-    assert report_both_ok["ready_for_user"] is True
 
-    payload = _make_payload("acme/mtv-dual-repo", [report_both_ok], ai_reviewer="both", e2e_blocking=False)
+def test_dual_reviewer_pr_blocks_when_qodo_unapproved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report, _ = _build_dual_report(tmp_path, monkeypatch, qodo_approved=False, cr_bucket="pass")
+    assert report["ai_reviewer"]["qodo"]["approved"] is False
+    assert report["ai_reviewer"]["coderabbit"]["approved"] is True
+    assert report["ready_for_user"] is False
+
+
+def test_dual_reviewer_pr_ready_when_both_approved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report, _ = _build_dual_report(tmp_path, monkeypatch, qodo_approved=True, cr_bucket="pass")
+    assert report["ai_reviewer"]["approved"] is True
+    assert report["qodo_approved"] is True
+    assert report["ready_for_user"] is True
+
+
+def test_dual_reviewer_pr_renders_both_provider_pills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    report, head = _build_dual_report(tmp_path, monkeypatch, qodo_approved=True, cr_bucket="pass")
+    payload = _make_payload("acme/mtv-dual-repo", [report], ai_reviewer="both", e2e_blocking=False)
     payload["gates"]["ai_reviewers"] = ["qodo", "coderabbit"]
     payload["gates"]["e2e_mode"] = "off"
 

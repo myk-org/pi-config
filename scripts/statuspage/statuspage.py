@@ -440,7 +440,14 @@ def detect_ai_reviewers(
     skip_qodo: bool = False,
     review_probe: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Detect ALL active AI reviewer providers independently in canonical order ``["qodo", "coderabbit"]``."""
+    """Detect ALL active AI reviewer providers independently in canonical order ``["qodo", "coderabbit"]``.
+
+    In ``auto`` mode, detection relies strictly on live PR evidence (check runs and PR review/comment
+    data from ``review_probe``) — never on repository config files on disk, which may be stale
+    leftovers from an uninstalled or disabled bot. Explicit ``mode`` overrides (``qodo``,
+    ``coderabbit``, ``both``, ``off``) force the selected provider(s).
+    """
+    _ = repo_path
     normalized = _normalize_ai_reviewer_mode(mode) or "auto"
     if normalized == "off":
         return []
@@ -451,30 +458,17 @@ def detect_ai_reviewers(
     if normalized == "both":
         return ["coderabbit"] if skip_qodo else ["qodo", "coderabbit"]
 
-    # "auto": inspect each provider independently (never mutually exclusive).
+    # "auto": inspect live PR evidence for each provider independently (never mutually exclusive).
     providers: list[str] = []
     check_names = [str(c.get("name") or "").lower() for c in (checks or []) if isinstance(c, dict)]
-    root = Path(repo_path) if repo_path else None
 
-    qodo_detected = False
-    if not skip_qodo:
-        if any(tok in name for name in check_names for tok in ("qodo", "pr-agent", "codium")):
-            qodo_detected = True
-        elif root is not None and any((root / marker).exists() for marker in (".pr_agent.toml", ".qodo.toml", ".qodo")):
-            qodo_detected = True
-        elif _review_has_qodo_evidence(review_probe):
-            qodo_detected = True
-    if qodo_detected:
+    if not skip_qodo and (
+        any(tok in name for name in check_names for tok in ("qodo", "pr-agent", "codium"))
+        or _review_has_qodo_evidence(review_probe)
+    ):
         providers.append("qodo")
 
-    cr_detected = False
-    if any("coderabbit" in name for name in check_names):
-        cr_detected = True
-    elif root is not None and any((root / marker).exists() for marker in (".coderabbit.yaml", ".coderabbit.yml")):
-        cr_detected = True
-    elif _review_has_coderabbit_evidence(review_probe):
-        cr_detected = True
-    if cr_detected:
+    if any("coderabbit" in name for name in check_names) or _review_has_coderabbit_evidence(review_probe):
         providers.append("coderabbit")
 
     return providers
@@ -612,9 +606,9 @@ def classify_checks(
         human_gated = []
         for name in human_gated_checks:
             ckey = check_key(name)
-            if ckey in seen_wk or ckey.lower() in GITHUB_MERGE_GATE_CHECKS:
+            if ckey in seen_wk or ckey.lower() in GITHUB_MERGE_GATE_CHECKS or ckey not in by_key:
                 continue
-            found_hg = by_key.pop(ckey, {})
+            found_hg = by_key.pop(ckey)
             human_gated.append({
                 "name": found_hg.get("name") or name,
                 "state": found_hg.get("state") or "MISSING",
@@ -1144,6 +1138,8 @@ def is_blocking_merge_state(
     ``CLEAN``, ``HAS_HOOKS``, ``BEHIND`` (when ``not strict_behind_blocks``), and empty ``""``
     (for legacy unit fixtures without ``mergeStateStatus``) are allowed; ``BLOCKED``, ``DIRTY``,
     ``UNSTABLE``, ``UNKNOWN``, ``DRAFT``, and any other unrecognized non-empty state fail closed.
+    ``UNSTABLE`` stays blocking even if only a check listed in ``ignored_checks`` failed, because
+    Layer 1 always enforces GitHub's own merge state as a hard floor.
     """
     state = str(merge_state_status or "").strip().upper()
     if not state:
@@ -1214,7 +1210,11 @@ def ready_for_user(
 
 
 def is_merge_ready(ready: bool, human_gated: list[dict[str, Any]]) -> bool:
-    """True only when ``ready_for_user`` holds AND every present human-gated check passed."""
+    """Deprecated alias for ``ready_for_user`` (retained for JSON schema compatibility).
+
+    Because Layer 1 ``ready_for_user`` already requires all reported ``human_gated`` checks to
+    pass, ``merge_ready`` in ``status.json`` now always equals ``ready_for_user``.
+    """
     if not ready:
         return False
     return all(str(c.get("bucket") or "").lower() in PASSING_CHECK_BUCKETS for c in human_gated)
@@ -2891,7 +2891,7 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
 
     header_parts = [f"open (yours)={total.get('open', 0)}"]
     if ai_gate_active:
-        header_parts.append(f"approved={total.get('qodo_approved', 0)}")
+        header_parts.append(f"approved={sum(1 for pr in prs if _ai_approved(pr))}")
     header_parts.append(f"ready={total.get('ready_for_user', 0)}")
     header_parts.append(f"failing_check={total.get('failing_check', 0)}")
     lines = [" ".join(header_parts)]
@@ -3535,6 +3535,7 @@ def main(argv: list[str] | None = None) -> int:
             "stage_branch": resolved_stage_branch or "",
             "stage_active": bool(stage_data and stage_data.get("available")),
             "required_checks": list(cfg.get("required_checks") or []),
+            "strict_behind_blocks": bool(cfg.get("strict_behind_blocks")),
         },
         "prs": reports,
         "no_pr": no_pr if not args.only else [],
