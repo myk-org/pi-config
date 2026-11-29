@@ -1,0 +1,1154 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  :root {
+    --surface-0: #0d1117; --surface-1: #141a21; --surface-2: #1b232c;
+    --border: #26303a; --border-strong: #33414e;
+    --text-1: #e6edf3; --text-2: #9aa8b6; --text-3: #6b7a89;
+    --ok: #3fb950; --ok-soft: #17331f; --warn: #d29922; --warn-soft: #2e2410;
+    --bad: #f85149; --bad-soft: #331917; --info: #58a6ff; --info-soft: #10243a;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px 28px 64px; background: var(--surface-0); color: var(--text-1);
+    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  body.has-sidebar { padding: 0; }
+  .app-shell { display: flex; min-height: 100vh; }
+  .repo-sidebar {
+    width: 248px; flex: 0 0 248px; background: var(--surface-1);
+    border-right: 1px solid var(--border); padding: 18px 12px;
+    display: flex; flex-direction: column; gap: 10px;
+    position: sticky; top: 0; height: 100vh; overflow-y: auto;
+  }
+  .repo-sidebar.collapsed { width: 52px; flex: 0 0 52px; padding: 14px 8px; }
+  .repo-sidebar.collapsed .sb-title,
+  .repo-sidebar.collapsed .repo-name,
+  .repo-sidebar.collapsed .tab-badges { display: none; }
+  .sb-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 2px 6px 10px; border-bottom: 1px solid var(--border);
+  }
+  .sb-title {
+    font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--text-3);
+  }
+  .sb-toggle {
+    background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text-2);
+    border-radius: 6px; padding: 2px 7px; font: 600 12px var(--mono); cursor: pointer;
+  }
+  .sb-toggle:hover { color: var(--text-1); border-color: var(--info); }
+  .repo-tabs { display: flex; flex-direction: column; gap: 6px; }
+  .repo-item { display: flex; align-items: center; gap: 4px; }
+  .repo-tab {
+    flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px;
+    padding: 8px 10px; border-radius: 8px; border: 1px solid transparent;
+    background: transparent; color: var(--text-2); text-align: left;
+    font: 550 13px var(--mono); cursor: pointer; text-decoration: none;
+  }
+  .repo-tab:hover { color: var(--text-1); background: var(--surface-2); border-color: var(--border); }
+  .repo-tab.active { color: var(--text-1); background: var(--info-soft); border-color: #1b3a5c; }
+  .repo-tab.idle { opacity: 0.72; }
+  .repo-tab.idle.active { opacity: 1; }
+  .repo-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; background: var(--text-3); }
+  .repo-dot.ready { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+  .repo-dot.fail { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
+  .repo-dot.open { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+  .repo-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tab-badges { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+  .tab-count {
+    font-size: 11px; color: var(--text-2); padding: 1px 6px;
+    border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border);
+  }
+  .tab-count.ready { color: var(--ok); background: var(--ok-soft); border-color: #1f4d2b; }
+  .tab-count.warn { color: var(--warn); background: var(--warn-soft); border-color: #4a3a12; }
+  .wrap { flex: 1 1 auto; min-width: 0; max-width: 1240px; margin: 0 auto; }
+  body.has-sidebar .wrap { padding: 28px 28px 64px; }
+  @media (max-width: 900px) {
+    .app-shell { flex-direction: column; }
+    .repo-sidebar { width: 100%; flex: 0 0 auto; height: auto; position: static; border-right: none; border-bottom: 1px solid var(--border); }
+    .repo-tabs { flex-direction: row; flex-wrap: wrap; }
+  }
+
+  header { display: flex; flex-wrap: wrap; gap: 16px; align-items: baseline; justify-content: space-between; margin-bottom: 26px; }
+  h1 { font-size: 21px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+  h1 span { color: var(--text-3); font-weight: 400; }
+  .meta { color: var(--text-2); font-size: 13px; }
+  .meta b { color: var(--text-1); font-weight: 500; }
+  .live { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-2); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+  .dot.stale { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 18px; margin: 0; padding: 14px 16px;
+            background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; font-size: 13px; color: var(--text-2); }
+  .legend b { color: var(--text-1); font-weight: 500; }
+
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 18px;
+          overflow: hidden; overflow-x: hidden; }
+  /* grid children default to min-width:auto, so one long token could widen the whole card */
+  .grid > * { min-width: 0; }
+  .head { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; }
+  /* Two lines, always: number = title on the first, every status on the second. */
+  .head-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; width: 100%; }
+  .head-row.pills { gap: 8px; align-items: flex-start; }
+  /* the whole card width is the click target; the chevron lives in the reserved right gutter */
+  summary.head { cursor: pointer; position: relative; padding-right: 46px; list-style: none; }
+  summary.head::-webkit-details-marker { display: none; }
+  /* ONE collapse affordance on this page: same glyph, size, gutter and rotation for every panel —
+     card, section and legend. A second mechanism rendered a differently sized mark on the other
+     side of some heads, which reads as two different controls that do two different things. */
+  .toggle-zone { position: absolute; top: 0; right: 0; width: 46px; height: 100%; }
+  summary.head::after, summary.group-head::after, summary.legend-head::after {
+    content: "\25B8"; position: absolute; right: 18px; top: 17px; color: var(--text-3);
+    font-size: 13px; transition: transform 0.15s ease; }
+  summary.group-head, summary.legend-head { position: relative; padding-right: 46px; list-style: none; }
+  summary.group-head::-webkit-details-marker, summary.legend-head::-webkit-details-marker { display: none; }
+  summary.group-head::after { top: 1px; }
+  summary.legend-head::after { top: 12px; }
+  details.group[open] > summary.group-head::after,
+  details.legend-card[open] > summary.legend-head::after { transform: rotate(90deg); }
+  details.card[open] > summary.head { border-bottom: 1px solid var(--border); }
+  details.card[open] > summary.head::after { transform: rotate(90deg); }
+  .eq { color: var(--text-3); font: 600 13px/1 var(--mono); }
+  .num { font: 600 13px/1 var(--mono); color: var(--text-2); background: var(--surface-2);
+         border: 1px solid var(--border-strong); border-radius: 6px; padding: 6px 9px; }
+  /* The number badge is the one-glance answer: green = ready for the maintainer, red = something
+     broke (e2e or a required check), amber = not ready yet but nothing is broken. */
+  .num.yes  { color: var(--ok); background: var(--ok-soft); border-color: #1f4d2b; }
+  .num.warn { color: var(--warn); background: var(--warn-soft); border-color: #4d3d12; }
+  .num.no   { color: var(--bad); background: var(--bad-soft); border-color: #54201f; }
+  /* flex-basis lives on the ROW, not the title: in the column `.head` it would become 380px of
+     height, which is the empty half-card the attention panel showed. */
+  .title { font-weight: 550; font-size: 15px; }
+  .head-row .title { flex: 1 1 380px; min-width: 240px; }
+  /* Links inside panels: the page's own info colour, never the browser default blue. */
+  #attention a, #open-issues a, #merged a, #coms-peers a, #running-agents a, #stage a { color: var(--info); text-decoration: none; font-weight: 500; }
+  #attention a:hover, #open-issues a:hover, #merged a:hover, #coms-peers a:hover, #running-agents a:hover, #stage a:hover { text-decoration: underline; }
+  .title a { color: var(--text-1); text-decoration: none; }
+  .title a:hover { color: var(--info); }
+  .title small { display: block; color: var(--text-3); font-weight: 400; font-size: 12px; margin-top: 3px; font-family: var(--mono); }
+
+  .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500;
+          padding: 4px 10px; border-radius: 999px; border: 1px solid transparent; white-space: nowrap; }
+  a.pill { text-decoration: none; }
+  a.pill:hover { filter: brightness(1.15); }
+  .pill.yes { color: var(--ok); background: var(--ok-soft); border-color: #1f4d2b; }
+  .pill.no  { color: var(--bad); background: var(--bad-soft); border-color: #542321; }
+  .pill.warn{ color: var(--warn); background: var(--warn-soft); border-color: #4a3a12; }
+  .pill.queued{ color: var(--warn); background: var(--warn-soft); border-color: #4a3a12; }
+  .pill.info{ color: var(--info); background: var(--info-soft); border-color: #1b3a5c; }
+  .pill.mute{ color: var(--text-2); background: var(--surface-2); border-color: var(--border-strong); }
+
+  .caption { padding: 8px 18px; font-size: 12px; color: var(--text-3); border-bottom: 1px solid var(--border); }
+
+  .body { padding: 4px 18px 18px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; padding-top: 14px; }
+  h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-3); margin: 0 0 9px; font-weight: 600; }
+
+  dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; font-size: 13px; }
+  dt { color: var(--text-3); }
+  dd { margin: 0; color: var(--text-1); }
+  code { font-family: var(--mono); font-size: 12px; color: var(--text-1); background: var(--surface-2);
+         border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; }
+
+  ul.checks { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+  ul.checks li { display: flex; gap: 9px; align-items: baseline; padding: 3px 0; color: var(--text-2); }
+  ul.checks li .mark { font-family: var(--mono); font-size: 11px; width: 14px; text-align: center; }
+  ul.checks li.pass .mark { color: var(--ok); }
+  ul.checks li.fail .mark { color: var(--bad); }
+  ul.checks li.fail { color: var(--text-1); }
+  ul.checks li.pending .mark { color: var(--warn); }
+  ul.checks li.mute, ul.checks li.mute .mark { color: var(--text-3); }
+  ul.checks li small { color: var(--text-3); }
+  .caption .human-gated { color: var(--text-3); margin-bottom: 5px; }
+
+  /* One collapsible check per row: name at the left, result pill + sha at the right, the detail
+     on its own full-width line underneath. */
+  details.check { border-bottom: 1px solid var(--surface-2); }
+  details.check > summary { display: flex; gap: 12px; align-items: baseline; padding: 6px 0; cursor: pointer;
+                            list-style: none; font-size: 13px; color: var(--text-2); }
+  details.check > summary::-webkit-details-marker { display: none; }
+  details.check > summary .name { flex: 1 1 auto; min-width: 0; color: var(--text-1); overflow-wrap: anywhere; }
+  details.check > summary .result { flex: 0 0 auto; display: flex; gap: 8px; align-items: baseline; white-space: nowrap; }
+  details.check > summary .result code.sha { background: none; border: none; padding: 0;
+                                             font-size: 11px; color: var(--text-3); word-break: break-all; }
+  details.check > .detail { padding: 4px 0 10px; font-size: 12px; color: var(--text-2);
+                            white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+  details.check .detail code { word-break: break-all; }
+
+  pre.gate { margin: 6px 0 0; padding: 10px 12px; background: var(--surface-0); border: 1px solid var(--border);
+             border-radius: 6px; font-family: var(--mono); font-size: 12px; color: var(--text-2); white-space: pre-wrap; overflow-x: auto; }
+  .note { font-size: 12px; color: var(--text-3); margin-top: 8px; }
+  .table-wrap { overflow-x: auto; }
+  table.data { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.data th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
+                  color: var(--text-3); padding: 6px 10px; border-bottom: 1px solid var(--border); }
+  table.data td { padding: 7px 10px; border-bottom: 1px solid var(--surface-2); vertical-align: top; color: var(--text-2); }
+  table.data tr:last-child td { border-bottom: none; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+
+  /* Two groups, one question each: what can I merge, and what still needs work. */
+  .group { margin-top: 26px; }
+  .group:first-child { margin-top: 0; }
+  .group > .group-head { cursor: pointer; user-select: none; }
+  .legend-card > .legend-head { cursor: pointer; user-select: none; list-style: none;
+                                padding: 14px 46px 14px 16px; font: 600 13px var(--mono); color: var(--text-2); }
+  .legend-card > .legend-head::-webkit-details-marker { display: none; }
+  .legend-card > .legend-head:hover { color: var(--text-1); }
+  .legend-card[open] > .legend-head { border-bottom: 1px solid var(--border); }
+  .legend-card .body { padding: 12px 16px; }
+  .group > .group-head::-webkit-details-marker { display: none; }
+  .group > .group-head:hover { color: var(--text-2); }
+  .group[open] > .group-head { margin-bottom: 10px; }
+  .group-head { display: flex; align-items: center; gap: 9px; margin: 0;
+                font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: .09em;
+                color: var(--text-3); }
+  .group-head.grp-ready { color: var(--ok); }
+  .group-count { padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border-strong);
+                 font-size: 11px; letter-spacing: 0; color: var(--text-2); }
+  .group-empty { margin-bottom: 18px; }
+  .group-empty .body { padding: 10px 14px; }
+  footer { color: var(--text-3); font-size: 12px; margin-top: 30px; border-top: 1px solid var(--border); padding-top: 14px; }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --surface-0: #f6f8fa; --surface-1: #ffffff; --surface-2: #f0f3f6;
+      --border: #d8dee4; --border-strong: #c6cfd8;
+      --text-1: #1f2328; --text-2: #57606a; --text-3: #6e7781;
+      --ok-soft: #dafbe1; --warn-soft: #fff8c5; --bad-soft: #ffebe9; --info-soft: #ddf4ff;
+      --info: #0969da;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+<aside id="repo-sidebar" class="repo-sidebar" style="display:none" aria-label="Projects">
+  <div class="sb-head">
+    <span class="sb-title">Projects</span>
+    <button type="button" id="sidebar-toggle" class="sb-toggle" title="Collapse or expand projects sidebar">«</button>
+  </div>
+  <nav id="repo-tabs" class="repo-tabs" aria-label="Repositories"></nav>
+</aside>
+<div class="wrap">
+
+  <header>
+    <div>
+      <h1 id="page-title">__HEADING__ <span>— CI, reviews, local runtime</span></h1>
+      <div class="meta-row" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px"><div class="meta" id="meta"></div><button id="refresh" title="Regenerate now" style="margin-left:2px;padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button><a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a></div>
+      <div id="stale" style="display:none;margin:10px 0;padding:10px 12px;border:1px solid #7d2b26;border-radius:6px;background:#3a1715;color:#ffb4ab;font-weight:600"></div>
+    </div>
+    <div class="live"><span class="dot" id="dot"></span><span id="live">live</span></div>
+  </header>
+
+  <details class="card legend-card" data-key="legend">
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Legend — what the pills mean</summary>
+    <div class="body"><div class="legend">
+    <span><b>CI:</b> = required checks on the head commit — human-gated checks (<code>can-be-merged</code>, <code>verified</code>) are never counted as failures</span>
+    <span><b>review:</b> = GitHub review decision (<code>approved</code>, <code>required</code>, <code>changes requested</code>) plus unresolved review threads</span>
+    <span><b>rebase:</b> = whether the branch is up to date with the default branch or has conflicts</span>
+    <span><b>AI review</b> (when enabled) = completed Qodo or CodeRabbit review at the PR's current head with zero open findings</span>
+    <span><b>e2e</b> (when enabled) = local verification recorded in <code>local-checks.json</code> — green when every check passed at the current head, amber when stale/partial, red on failure</span>
+    </div></div>
+  </details>
+
+  <div id="podman-build">__PODMAN_BUILD__</div>
+  <div id="stage">__STAGE__</div>
+  <div id="attention">__ATTENTION__</div>
+  <div id="prs">__CARDS__</div>
+  <div id="no-pr" style="margin-top:14px">__NO_PR__</div>
+  <div id="running-agents" style="margin-top:14px">__RUNNING_AGENTS__</div>
+  <div id="coms-peers" style="margin-top:14px">__COMS_PEERS__</div>
+  <div id="open-issues" style="margin-top:14px">__OPEN_ISSUES__</div>
+  <div id="merged" style="margin-top:14px">__MERGED__</div>
+
+  <footer>
+    Generated by <code>statuspage.py</code> · served by <code>statuspage_server.py</code> (SSE live updates, on-demand <code>POST /refresh</code>).
+  </footer>
+</div>
+</div>
+
+<script>
+const INITIAL = __DATA__;
+let currentData = INITIAL;
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+// A pill is a badge, never a paragraph: cap the label and keep the full text in the tooltip.
+// Cut at the first separator that fits (em dash, then middot), and hard-slice if neither does.
+const PILL_MAX = 46;
+function pill(ok, text, kind, title) {
+  const cls = kind || (ok ? "yes" : "no");
+  let short = String(text ?? "");
+  if (short.length > PILL_MAX) {
+    const parts = short.split(/ — | · /).map((s) => s.trim()).filter(Boolean);
+    short = parts.find((s) => s.length <= PILL_MAX) || `${String(parts[0] || short).slice(0, PILL_MAX - 1)}…`;
+  }
+  const tip = title || (short !== String(text ?? "") ? String(text ?? "") : "");
+  return `<span class="pill ${cls}"${tip ? ` title="${esc(tip)}"` : ""}>${esc(short)}</span>`;
+}
+
+const CHECK_ORDER = { fail: 0, pending: 1, missing: 1, pass: 2 };
+const CHECK_MARK = { pass: "✓", fail: "✕", pending: "•", missing: "·" };
+
+function checkRows(checks, muted) {
+  if (!checks || !checks.length) return `<div class="note">none</div>`;
+  const rank = (c) => (muted ? 0 : CHECK_ORDER[c.bucket] ?? 3);
+  const rows = [...checks].sort((a, b) => rank(a) - rank(b) || (muted ? 0 : String(a.name || "").localeCompare(String(b.name || ""))));
+  return `<ul class="checks">${rows.map((c) => {
+    const cls = muted ? "mute" : (c.bucket === "pass" ? "pass" : c.bucket === "fail" ? "fail" : "pending");
+    const why = c.why ? ` <small>— ${esc(c.why)}</small>` : "";
+    return `<li class="${cls}"><span class="mark">${CHECK_MARK[c.bucket] || "·"}</span><span>${esc(c.name || "")}${why}</span></li>`;
+  }).join("")}</ul>`;
+}
+
+function ciBadge(pr) {
+  const failed = pr.watched_failed || [];
+  const pending = pr.watched_pending || [];
+  const total = pr.watched_total ?? 0;
+  if (failed.length) return pill(false, `CI: ${failed.length} failing (${failed.join(", ")})`);
+  if (pending.length) return pill(false, `CI: ${pending.length} pending`, "warn");
+  if (total === 0) return pill(false, "CI: no checks", "mute");
+  return pill(true, `CI: ${total}/${total} green`);
+}
+
+function humanGatedLine(pr) {
+  const gated = pr.human_gated || [];
+  if (!gated.length) return "";
+  return `human-gated: ${gated.map((c) => `${c.name} (${c.note || "maintainer action"})`).join(" · ")} — not counted as CI`;
+}
+
+const E2E_LABEL = { pending: "queued" };
+const E2E_KIND = { pass: "yes", fail: "no", pending: "queued", blocked: "no" };
+
+function e2eBadge(pr) {
+  const badge = pr.e2e_badge || {};
+  return pill(badge.kind === "yes", badge.text || "e2e: not recorded", badge.kind || "mute");
+}
+
+function checkList(list, o) {
+  const opt = o || {};
+  return list.map((c) => {
+    const kind = (opt.kind && opt.kind(c)) || E2E_KIND[c.status] || "mute";
+    const label = (opt.label && opt.label(c)) || E2E_LABEL[c.status] || c.status || "unknown";
+    const sha = opt.showSha && c.sha ? `<code class="sha">${esc(c.sha)}</code>` : "";
+    return `<details class="check"${c.status === "fail" ? " open" : ""}>
+      <summary><span class="name">${esc(c.name || "")}</span><span class="result">${pill(c.status === "pass", label, kind)}${sha}</span></summary>
+      <div class="detail">${esc(c.detail || "")}</div>
+    </details>`;
+  }).join("");
+}
+
+function localChecks(pr) {
+  const local = pr.local;
+  const suites = (local && local.suites) || [];
+  const e2e = (local && local.e2e) || [];
+  const queued = e2e.filter((c) => c.status === "pending").length;
+  const blocked = e2e.filter((c) => c.status === "blocked").length;
+  const passed = e2e.filter((c) => c.status === "pass").length;
+  const failed = e2e.filter((c) => c.status === "fail").length;
+  const stale = !!pr.e2e_stale;
+  const premature = !!pr.e2e_premature;
+  const openFindings = (pr.qodo && pr.qodo.open) ?? 0;
+  const rows = (list, o) => list.length ? checkList(list, o) : `<div class="note">none recorded</div>`;
+  return `<div class="note" style="margin:0 0 10px">${e2eBadge(pr)}
+      <span style="margin-left:6px">${
+        e2e.length ? `${passed} passed · ${failed} failed · ${queued} queued · ${blocked} blocked` : "no e2e recorded"
+      }</span></div>
+    <h3>Unit & integration suites</h3>${rows(suites)}
+    <h3 style="margin-top:16px">Local-server e2e</h3>${rows(e2e, { showSha: true })}
+    ${stale ? `<div class="note">These checks ran at ${esc(pr.e2e_sha || "unknown")}; the head is ${esc(pr.head_short || "?")}. A fix since then invalidates both the review and the run — re-review, then re-run.</div>` : ""}
+    ${premature ? `<div class="note">These checks ran while ${openFindings} review finding(s) were open. A fix will change the head and void both the review and this run — the rows are provisional until the review is clean, then they must be re-run.</div>` : ""}
+    ${local && local.note ? `<div class="note">${esc(local.note)}</div>` : ""}`;
+}
+
+const STAGE_KIND = { pass: "yes", fail: "no", pending: "queued", blocked: "no", stale: "warn" };
+
+function fmtElapsed(ms) {
+  const sec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ${sec % 60}s`;
+  return `${Math.floor(min / 60)}h ${min % 60}m`;
+}
+
+function worktreeHealthPills(health) {
+  if (!health || !health.available) return "";
+  const dirty = Number(health.dirty_count) || 0;
+  const ghost = Number(health.ghost_dir_count) || 0;
+  let out = "";
+  if (dirty > 0) {
+    const names = (health.dirty_worktrees || [])
+      .map((w) => `${w.name || w.branch || "?"} (${w.changed_files || 0})`)
+      .join(", ");
+    out += pill(false, `${dirty} dirty wt`, "warn", names ? `Dirty worktrees: ${names}` : "");
+  }
+  if (ghost > 0) {
+    out += pill(false, `${ghost} ghost dir${ghost === 1 ? "" : "s"}`, "warn", `${ghost} orphaned ghost dir(s) under .worktrees`);
+  }
+  return out;
+}
+
+function podmanBuildBanner(pb) {
+  if (!pb || (pb.state !== "building" && pb.state !== "error")) return "";
+  const isErr = pb.state === "error";
+  const badge = isErr
+    ? pill(false, "podman: image build failed", "no")
+    : pill(false, "podman: building image", "warn");
+  const detailParts = [];
+  if (pb.target_tag) detailParts.push(`<code>${esc(pb.target_tag)}</code>`);
+  if (isErr && pb.error) detailParts.push(`<span style="color:var(--bad)">${esc(String(pb.error).slice(0, 140))}</span>`);
+  if (pb.log_path) detailParts.push(`<span class="note" style="margin:0">log: <code>${esc(pb.log_path)}</code></span>`);
+  return `<div class="card" style="padding:10px 16px;margin-bottom:14px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">${badge}${detailParts.join(" · ")}</div>`;
+}
+
+function runningAgentsSection(agents) {
+  if (!agents || !agents.length) return "";
+  const rows = agents.map((a) => {
+    const st = a.status || "running";
+    const statusPill = pill(false, st, st === "queued" || st === "pending" ? "queued" : "info");
+    const tool = a.current_tool ? `<code>${esc(a.current_tool)}</code>` : `<span class="note">—</span>`;
+    return `<tr>
+      <td><b>${esc(a.name || "?")}</b></td>
+      <td><code>${esc(a.agent || "—")}</code></td>
+      <td>${statusPill}</td>
+      <td><code>${esc(fmtElapsed(a.elapsed_ms))}</code></td>
+      <td>${tool}</td>
+    </tr>`;
+  }).join("");
+  return `<details class="card legend-card" data-key="running-agents">
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Running agents — ${agents.length}</summary>
+    <div class="body"><div class="table-wrap"><table class="data">
+      <thead><tr><th>Name</th><th>Agent</th><th>Status</th><th>Elapsed</th><th>Current tool</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div></div>
+  </details>`;
+}
+
+function stageSection(stage, worktreeHealth) {
+  if (!stage || !stage.available) return "";
+  const branchName = stage.branch || "stage";
+  const branchTitle = branchName === "stage" ? "Stage branch" : `Integration branch (${branchName})`;
+  const merge = stage.merge || {};
+  const checks = stage.checks || {};
+  const suites = checks.suites || [];
+  const staleReason = checks.stale_reason || "";
+  const mergePill = merge.clean
+    ? pill(true, `merge onto ${(stage.base && stage.base.ref) || "origin/main"}: clean`)
+    : pill(false, `merge: ${(merge.conflicts || []).length || 1} conflict(s)`, "no");
+  const pos = stage.position || {};
+  const prChips = (stage.prs || []).map((p) =>
+    pill(p.in_stage === true, `#${p.number} ${p.in_stage === true ? "in" : "not in"}`, p.in_stage === true ? "yes" : "warn")
+  ).join("");
+  const wtPills = worktreeHealthPills(worktreeHealth);
+  const suiteHtml = suites.length
+    ? checkList(suites, { kind: (c) => STAGE_KIND[c.status] || "mute" })
+    : `<div class="note">${esc(staleReason || "no stage suites recorded")}</div>`;
+  return `<details class="card legend-card" data-key="stage">
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${esc(branchTitle)} · ${esc(stage.head_short || "?")} (${esc(pos.line || "?/?")} vs ${esc((stage.base && stage.base.ref) || "origin/main")})</summary>
+    <div class="body">
+      <div class="chip-row">${mergePill}${pill(!!stage.checked_out_stage, `checked out: ${stage.checked_out || "?"}`, stage.checked_out_stage ? "yes" : "mute")}${wtPills}${prChips}</div>
+      <div class="note">${esc(stage.head_line || "")}</div>
+      ${staleReason ? `<div class="note">${esc(staleReason)}</div>` : ""}
+      <h3 style="margin-top:14px">Stage suites</h3>
+      ${suiteHtml}
+    </div>
+  </details>`;
+}
+
+function attentionSection(entries, repo) {
+  const rows = (entries || []).filter((e) => e && typeof e === "object" && String(e.needs ?? "").trim());
+  if (!rows.length) return "";
+  const items = rows.map((e) => {
+    const number = e.issue;
+    const numText = esc(number ?? "");
+    const title = esc(e.title ?? "");
+    const why = esc(e.why ?? "");
+    const needs = esc(e.needs ?? "");
+    const kind = esc(e.kind || "decision");
+    const link = repo && number
+      ? `<a href="https://github.com/${esc(repo)}/issues/${numText}">#${numText}</a>`
+      : `#${numText}`;
+    return `<li style="margin:0 0 10px"><div><b>${link}</b> ${title} ` +
+      `<code style="background:none;border:none;color:#8b949e">[${kind}]</code></div>` +
+      `<div style="color:#8b949e;margin:2px 0 0 0">${why}</div>` +
+      `<div style="color:#d29922;margin:2px 0 0 0"><b>Needs:</b> ${needs}</div></li>`;
+  }).join("");
+  return `<details class="card" data-key="attention" open>` +
+    `<summary class="head" title="click to expand or collapse">` +
+    `<span class="toggle-zone" aria-hidden="true"></span><div class="head-row">` +
+    `<span class="title">Needs your attention — ${rows.length}</span>` +
+    `<span class="muted">issues waiting on a decision, not on a pull request</span></div></summary>` +
+    `<div style="padding:12px 16px"><ul style="margin:0;padding-left:18px">${items}</ul></div>` +
+    `</details>`;
+}
+
+function comsPeersSection(peers, daemons) {
+  if (!peers || !peers.length) return "";
+  const busy = peers.filter((p) => p.busy).length;
+  const pidash = daemons && daemons.pidash;
+  const pidashUrl = ((pidash && pidash.running && (pidash.url || (pidash.port ? `http://127.0.0.1:${pidash.port}` : ""))) || "").replace(/\/+$/, "");
+  const rows = peers.map((p) => {
+    const statePill = p.busy ? pill(true, "busy", "info") : pill(false, "idle", "mute");
+    const prCell = p.pr ? `<code>#${esc(String(p.pr))}</code>` : `<span class="note">—</span>`;
+    const ctx = (p.context_used_pct !== null && p.context_used_pct !== undefined) ? `${Math.round(p.context_used_pct)}%` : "—";
+    const wl = p.workload || {};
+    const qInfo = `q:${p.queue_depth || 0} t:${wl.tasks || 0}`;
+    const containerBadge = p.container
+      ? ` <span title="Podman sandbox: ${esc(p.container)}">🐳</span>`
+      : ` <span title="Host process">💻</span>`;
+    let peerHref = "";
+    if (pidashUrl) {
+      const qs = [];
+      if (p.session_id) qs.push(`session=${encodeURIComponent(p.session_id)}`);
+      if (p.name) qs.push(`peer=${encodeURIComponent(p.name)}`);
+      if (p.project) qs.push(`project=${encodeURIComponent(p.project)}`);
+      peerHref = qs.length ? `${pidashUrl}/?${qs.join("&")}` : pidashUrl;
+    }
+    const peerLabel = peerHref
+      ? `<b><a href="${esc(peerHref)}" target="_blank" rel="noopener" title="Open in PiDash">${esc(p.name || "?")}</a></b>`
+      : `<b>${esc(p.name || "?")}</b>`;
+    return `<tr>
+      <td>${peerLabel}${containerBadge}</td>
+      <td>${statePill}</td>
+      <td>${prCell}</td>
+      <td><code>${esc(p.model || "—")}</code></td>
+      <td>${esc(ctx)}</td>
+      <td><code>${esc(qInfo)}</code></td>
+      <td>${esc(p.purpose || p.branch || "—")}</td>
+    </tr>`;
+  }).join("");
+  return `<details class="card legend-card" data-key="coms-peers">
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>COMS peers — ${peers.length} live (${busy} busy, ${peers.length - busy} idle)</summary>
+    <div class="body"><div class="table-wrap"><table class="data">
+      <thead><tr><th>Peer</th><th>State</th><th>PR</th><th>Model</th><th>Ctx</th><th>Work</th><th>Purpose / Branch</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div></div>
+  </details>`;
+}
+
+function openIssuesSection(issues) {
+  if (!issues || !issues.length) return "";
+  const rows = issues.map((iss) => {
+    const numLink = iss.url
+      ? `<a href="${esc(iss.url)}" target="_blank" rel="noopener">#${esc(String(iss.number))}</a>`
+      : `#${esc(String(iss.number))}`;
+    const statusPill = iss.pr
+      ? pill(true, `PR #${iss.pr.number}`, "info")
+      : iss.peer
+        ? pill(false, `${iss.peer_sandbox ? "🐳" : "💻"} peer: ${iss.peer}`, "warn")
+        : pill(false, "open", "mute");
+    const labels = (iss.labels || []).map((l) => `<code>${esc(l.name || l)}</code>`).join(" ");
+    return `<tr>
+      <td><b>${numLink}</b></td>
+      <td>${esc(iss.title || "")} ${labels}</td>
+      <td>${statusPill}</td>
+    </tr>`;
+  }).join("");
+  return `<details class="card legend-card" data-key="open-issues">
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Open issues — ${issues.length}</summary>
+    <div class="body"><div class="table-wrap"><table class="data">
+      <thead><tr><th>#</th><th>Title</th><th>Status</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div></div>
+  </details>`;
+}
+
+function mergedSection(merged, repo) {
+  if (!merged || !merged.length) return "";
+  const rows = merged.map((pr) => {
+    const url = pr.url || (repo ? `https://github.com/${repo}/pull/${pr.number}` : "");
+    const link = url
+      ? `<a href="${esc(url)}" target="_blank" rel="noopener">#${esc(String(pr.number))}</a>`
+      : `#${esc(String(pr.number))}`;
+    return `<tr>
+      <td><b>${link}</b></td>
+      <td>${esc(pr.title || "")}</td>
+      <td><code>${esc(String(pr.mergedAt || "").replace("T", " ").slice(0, 16))}</code></td>
+    </tr>`;
+  }).join("");
+  return `<details class="card legend-card" data-key="merged">
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Recently merged — ${merged.length}</summary>
+    <div class="body"><div class="table-wrap"><table class="data">
+      <thead><tr><th>PR</th><th>Title</th><th>Merged</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div></div>
+  </details>`;
+}
+
+function card(pr, daemons) {
+  if (pr.error) {
+    return `<details class="card" data-key="pr-${esc(String(pr.number))}"><summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span><span class="num ${esc(pr.number_badge || "warn")}">#${pr.number}</span>
+      <div class="title">${esc(pr.error)}</div></summary></details>`;
+  }
+  const ai = pr.ai_reviewer || { active: true, provider: "qodo", approved: !!pr.qodo_approved, verdict: pr.qodo_verdict || "" };
+  const aiActive = ai.active !== false;
+  const aiProvider = ai.provider || "qodo";
+  const q = pr.qodo || {};
+  const reviewedShort = (q.reviewed_sha || "").slice(0, 8);
+  const headStr = String(pr.head || "");
+  const offHead = q.available && reviewedShort && !headStr.startsWith((q.reviewed_sha || "").slice(0, 12));
+  const dedup = pr.qodo_dedup || null;
+  const dedupSha = dedup ? (dedup.reviewed_sha || "").slice(0, 8) : "";
+  const dedupPaths = dedup ? dedup.delta_paths || [] : [];
+  const reviewedKind =
+    q.reviewed_sha_kind === "by_content" ? ` (by content, +${dedupPaths.length} delta)`
+    : q.reviewed_sha_kind === "at_head" ? " (at head)"
+    : "";
+
+  let aiPill = "";
+  if (aiActive && aiProvider === "coderabbit") {
+    aiPill = q.available
+      ? (ai.approved ? pill(true, `CodeRabbit clean · ${pr.head_short || ""}`)
+         : q.status === "pending" ? pill(false, "CodeRabbit: pending", "warn")
+         : pill(false, `CodeRabbit: ${ai.verdict || "not approved"}`, "no"))
+      : pill(false, "CodeRabbit: not run", "mute");
+  } else if (aiActive) {
+    aiPill = q.available
+      ? (dedup
+         ? (pr.qodo_approved ? pill(true, `Qodo clean @ ${dedupSha} (+${dedupPaths.length})`)
+            : pill(false, `Qodo: ${pr.qodo_verdict || "not approved"}`, "no"))
+         : pr.qodo_approved ? pill(true, `Qodo clean · head ${pr.head_short || ""}`)
+         : offHead ? pill(false, `Qodo off head · ${reviewedShort}`, "warn")
+         : /NOT on latest main/.test(pr.qodo_verdict || "") ? pill(false, `Qodo: ${pr.qodo_verdict}`, "warn")
+         : pill(false, `Qodo: ${pr.qodo_verdict || "not approved"}`, "no"))
+      : pill(false, q.skipped ? "Qodo: skipped" : "Qodo: unavailable", "mute");
+  }
+
+  const decision = String(pr.review_decision || "").toUpperCase();
+  const reviewPill =
+    decision === "APPROVED" ? pill(true, "review: approved")
+    : decision === "CHANGES_REQUESTED" ? pill(false, "review: changes requested", "no")
+    : decision === "REVIEW_REQUIRED" ? pill(false, "review: required", "warn")
+    : "";
+
+  const threadsPill = (pr.threads_open || 0) > 0
+    ? pill(false, `${pr.threads_open} open thread${pr.threads_open === 1 ? "" : "s"}`, "warn")
+    : "";
+
+  const rebasePill =
+    pr.needs_rebase === true
+      ? pill(false, `rebase: ${pr.rebase_hint || "needed"}`, "warn")
+      : pr.behind_main === 0
+        ? pill(true, "rebase: up to date")
+        : pill(false, `rebase: ${pr.rebase_hint || "unknown"}`, "mute");
+
+  const dev = pr.dev || {};
+  const devPill = !dev.available
+    ? ""
+    : dev.running
+      ? '<a class="pill yes" href="' + esc(dev.ui_url || "#") + '" target="_blank" rel="noopener">dev: '
+        + esc(String(dev.label || String(dev.ui_url || "").replace(/^https?:\/\//, ""))) + '</a>'
+      : pill(false, `dev: ${dev.label || dev.container || "?"} stopped`, "mute");
+
+  const peerPill = pr.peer
+    ? pill(!!pr.peer_busy, `${pr.peer_sandbox ? "🐳" : "💻"} peer: ${pr.peer}`, pr.peer_busy ? "info" : "mute")
+    : "";
+
+  const pidiff = daemons && daemons.pidiff;
+  const pidiffBase = (pidiff && pidiff.running && (pidiff.url || (pidiff.port ? `http://127.0.0.1:${pidiff.port}` : "")))
+    ? String(pidiff.url || `http://127.0.0.1:${pidiff.port}`).replace(/\/+$/, "")
+    : "";
+  const wt = pr.worktree || {};
+  const hostWtPath = (wt.available && wt.path) ? wt.path : (pr.worktree_path || "");
+  const isSandboxDiff = !!(pr.peer_sandbox && pr.peer_cwd);
+  const diffWorktree = isSandboxDiff ? pr.peer_cwd : hostWtPath;
+  const diffSession = (pr.peer_sandbox && pr.peer_session_id)
+    ? `&session=${encodeURIComponent(pr.peer_session_id)}`
+    : "";
+  const diffPill = (pidiffBase && diffWorktree && pr.branch)
+    ? `<a class="pill info" href="${esc(`${pidiffBase}/?worktree=${encodeURIComponent(diffWorktree)}&branch=${encodeURIComponent(pr.branch)}${diffSession}`)}" target="_blank" rel="noopener" title="${isSandboxDiff ? "Open Podman sandbox diff in pidiff" : "Open local worktree diff in pidiff"}">diff</a>`
+    : "";
+
+  const ciPill = ciBadge(pr);
+  const unpushedPill = pr.unpushed
+    ? pill(false, "unpushed: merge is local only", "warn")
+    : "";
+  const gatedLine = humanGatedLine(pr);
+  const e2eVisible = pr.e2e_visible !== false;
+  const e2ePill = (e2eVisible && pr.e2e_badge && pr.e2e_badge.text) ? e2eBadge(pr) : "";
+  const hasLocalBlock = e2eVisible || Boolean(pr.local && pr.local.suites && pr.local.suites.length);
+  const gateText = (pr.gate && pr.gate.text) ? pr.gate.text : "(no can-be-merged text)";
+
+  const reviewColumn = aiActive
+    ? `<div>
+          <h3>${aiProvider === "coderabbit" ? "CodeRabbit" : "Qodo"}</h3>
+          <dl>
+            <dt>Verdict</dt><dd>${esc(ai.verdict || pr.qodo_verdict || "—")}</dd>
+            ${aiProvider === "qodo" ? `<dt>Findings</dt><dd>${q.available
+              ? `${q.open ?? "?"} open / ${q.total ?? "?"} total (${q.implemented ?? "?"} fixed, ${q.dismissed ?? "?"} dismissed)`
+              : "—"}</dd>` : ""}
+            <dt>Reviewed</dt><dd><code>${esc((q.reviewed_sha || "—").slice(0, 12))}</code>${esc(reviewedKind)}</dd>
+            <dt>Head</dt><dd><code>${esc(pr.head_short || "—")}</code></dd>
+            <dt>Threads</dt><dd>${esc(String(pr.threads_open ?? 0))} open</dd>
+          </dl>
+          ${q.open_titles && q.open_titles.length ? `<div class="note">open: ${q.open_titles.map(esc).join("; ")}</div>` : ""}
+          ${dedup ? `<div class="note">verified dedup skip — the delta since <code>${esc(dedupSha)}</code> is content base branch already has: ${dedupPaths.map((p) => `<code>${esc(p)}</code>`).join(", ") || "none"}</div>` : ""}
+        </div>`
+    : `<div>
+          <h3>GitHub review</h3>
+          <dl>
+            <dt>Decision</dt><dd>${esc(pr.review_decision || "none required")}</dd>
+            <dt>Mergeable</dt><dd>${esc(pr.mergeable || "UNKNOWN")}${pr.merge_state_status ? ` (${esc(pr.merge_state_status)})` : ""}</dd>
+            <dt>Threads</dt><dd>${esc(String(pr.threads_open ?? 0))} open</dd>
+            <dt>Head</dt><dd><code>${esc(pr.head_short || "—")}</code></dd>
+          </dl>
+        </div>`;
+
+  const readyTooltip = aiActive
+    ? "ready for you: AI review approved at this head, CI green, mergeable, 0 open threads"
+    : "ready for you: CI green, mergeable, 0 open threads, review satisfied";
+
+  return `<details class="card" data-key="pr-${esc(String(pr.number))}">
+    <summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>
+      <div class="head-row">
+        <span class="num ${esc(pr.number_badge || "warn")}" title="${esc(pr.number_badge === "yes" ? readyTooltip : pr.number_badge === "no" ? "not ready: required check, review, or e2e failed" : "not ready yet: waiting on checks or review")}">#${pr.number}</span>
+        <span class="eq">=</span>
+        <div class="title"><a href="${esc(pr.url || "#")}" target="_blank" rel="noopener">${esc(pr.title || "")}</a>
+          <small>${esc(pr.branch || "")} @ ${esc(pr.head_short || "")}${pr.jira && pr.jira.length ? " · " + esc(pr.jira.join(", ")) : ""}${pr.issues && pr.issues.length ? " · " + esc(pr.issues.join(", ")) : ""}</small>
+        </div>
+      </div>
+      <div class="head-row pills">${aiPill}${reviewPill}${threadsPill}${rebasePill}${unpushedPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
+      ${pr.e2e_note ? `<div class="note" style="margin:0">${esc(pr.e2e_note)}</div>` : ""}
+    </summary>
+    ${(gatedLine || (dev.available && dev.running && dev.api_url) || aiActive)
+      ? `<div class="caption">${gatedLine ? `<div class="human-gated">${esc(gatedLine)}</div>` : ""}${dev.available && dev.running && dev.api_url ? '<div class="note">dev API <code>' + esc(dev.api_url) + '</code>' + (dev.sidecar_port ? ' · sidecar <code>' + esc(String(dev.sidecar_port)) + '</code>' : '') + (dev.container ? ' · container <code>' + esc(dev.container) + '</code>' : '') + '</div>' : ""}${aiActive ? "AI review approval = completed review at this head, 0 open findings. It is not the GitHub approval and it does not mean mergeable." : ""}</div>`
+      : ""}
+    <div class="body">
+      <div class="grid">
+        ${reviewColumn}
+        <div>
+          <h3>Required checks</h3>
+          ${checkRows(pr.watched, false)}
+          ${(pr.human_gated || []).length ? `<h3 style="margin-top:16px">Human-gated</h3>${checkRows(pr.human_gated, true)}` : ""}
+          ${(pr.other || []).length ? `<h3 style="margin-top:16px">Other</h3>${checkRows(pr.other, true)}` : ""}
+        </div>
+      </div>
+      ${hasLocalBlock ? `<h3 style="margin-top:18px">Local verification</h3>${localChecks(pr)}` : ""}
+      ${pr.gate && pr.gate.text ? `<h3 style="margin-top:18px">Merge gate (can-be-merged — needs the maintainer)</h3><pre class="gate">${esc(gateText)}</pre>` : ""}
+    </div>
+  </details>`;
+}
+
+function genLocal(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return String(iso);
+  const opts = { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+                 second: "2-digit", hour12: false, timeZoneName: "short" };
+  const parts = new Intl.DateTimeFormat(undefined, opts).formatToParts(d);
+  const get = (t) => (parts.find((p) => p.type === t) || {}).value || "";
+  return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")} ${get("timeZoneName")}`;
+}
+
+function render(data) {
+  currentData = data || {};
+  const prs = currentData.prs || [];
+  const s = currentData.summary || {};
+  const gates = currentData.gates || {};
+  const aiGate = gates.ai_reviewer || (prs.some((p) => (p.ai_reviewer || {}).active !== false) ? "qodo" : "off");
+  const aiActive = aiGate !== "off";
+  const e2eBlocking = Boolean(gates.e2e_blocking);
+  const repoLabel = currentData.repo || "Repository";
+  const h1 = document.getElementById("page-title");
+  if (h1) {
+    const subtitle = aiActive
+      ? `— CI, ${aiGate === "coderabbit" ? "CodeRabbit" : "Qodo"}, local verification`
+      : "— CI, reviews, local runtime";
+    h1.innerHTML = `${esc(repoLabel)} PR status <span>${esc(subtitle)}</span>`;
+  }
+  if (typeof document !== "undefined") document.title = `${repoLabel} — PR status`;
+
+  const daemons = currentData.daemons || null;
+  const pidashLink = document.getElementById("pidash-link");
+  if (pidashLink) {
+    const pd = daemons && daemons.pidash;
+    const pdUrl = pd && pd.running && (pd.url || (pd.port ? `http://127.0.0.1:${pd.port}` : ""));
+    if (pdUrl) {
+      pidashLink.href = pdUrl;
+      pidashLink.style.display = "inline-block";
+    } else {
+      pidashLink.style.display = "none";
+    }
+  }
+
+  const approved = s.qodo_approved ?? prs.filter((p) => p.qodo_approved).length;
+  const failing = s.failing_check ?? prs.filter((p) => (p.watched_failed || []).length).length;
+  const ready = s.ready_for_user ?? prs.filter((p) => p.ready_for_user).length;
+  const metaEl = document.getElementById("meta");
+  if (metaEl) {
+    const readyCriteria = aiActive
+      ? (e2eBlocking ? `${aiGate === "coderabbit" ? "CodeRabbit" : "Qodo"}-approved + e2e green + CI green` : `${aiGate === "coderabbit" ? "CodeRabbit" : "Qodo"}-approved + CI green`)
+      : (e2eBlocking ? "CI green + e2e green + mergeable" : "CI green + mergeable + 0 open threads");
+    const approvedBit = aiActive && aiGate === "qodo" ? `<b>${approved}</b> Qodo-approved · ` : "";
+    metaEl.innerHTML =
+      `<b>${prs.length}</b> open PR(s) · ${approvedBit}<b>${failing}</b> with a failing required check · ` +
+      `<b class="ready">${ready}</b> ready for you (${esc(readyCriteria)}) · ` +
+      `generated <b>${esc(genLocal(currentData.generated_at))}</b>`;
+  }
+  const group = (title, cls, key, list, empty) =>
+    `<details class="group" data-key="${key}" open>` +
+    `<summary class="group-head ${cls}" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${title}` +
+    `<span class="group-count">${list.length}</span></summary>` +
+    (list.length
+      ? list.map((p) => card(p, daemons)).join("")
+      : `<div class="card group-empty"><div class="body"><div class="note">${empty}</div></div></div>`) +
+    `</details>`;
+
+  rendering = true;
+  const pbEl = document.getElementById("podman-build");
+  if (pbEl) pbEl.innerHTML = podmanBuildBanner(currentData.podman_build);
+
+  const stageEl = document.getElementById("stage");
+  if (stageEl) stageEl.innerHTML = stageSection(currentData.stage, currentData.worktree_health);
+
+  const attentionEl = document.getElementById("attention");
+  if (attentionEl) attentionEl.innerHTML = attentionSection(currentData.attention || [], currentData.repo || "");
+
+  const prsEl = document.getElementById("prs");
+  if (prsEl) {
+    prsEl.innerHTML =
+      group("Ready for you", "grp-ready", "group-ready", prs.filter((p) => p.ready_for_user),
+            prs.length ? "nothing is ready to merge yet — every PR below still has an open item"
+                       : "no open pull requests") +
+      group("Not ready", "", "group-rest", prs.filter((p) => !p.ready_for_user),
+            prs.length ? "every open PR is ready for you" : "no open pull requests");
+  }
+
+  const noPr = currentData.no_pr || [];
+  const isCleanup = (w) => /due for cleanup/.test(String(w.reason || ""));
+  const wtCard = (title, rows) => rows.length
+    ? `<div class="card"><div class="body"><h3 style="margin:0 0 8px">${title}</h3>` +
+      rows.map((w) => `<div class="note"><code>${esc(w.branch || "")}</code> · ${esc(w.head_short || "")} · ` +
+        `${esc(w.reason || "no PR")} · <code>${esc((w.worktree || "").replace(/^.*\.worktrees\//, ".worktrees/"))}</code></div>`).join("") +
+      `</div></div>`
+    : "";
+  const wtHealthOnly = !(currentData.stage && currentData.stage.available)
+    ? worktreeHealthPills(currentData.worktree_health)
+    : "";
+  const wtHealthCard = wtHealthOnly
+    ? `<div class="card"><div class="body"><div class="chip-row" style="margin-top:0">${wtHealthOnly}</div></div></div>`
+    : "";
+  const noPrEl = document.getElementById("no-pr");
+  if (noPrEl) {
+    noPrEl.innerHTML =
+      wtHealthCard +
+      wtCard("Worktrees to remove — PR already merged", noPr.filter(isCleanup)) +
+      wtCard("Worktrees with no PR yet", noPr.filter((w) => !isCleanup(w)));
+  }
+
+  const agentsEl = document.getElementById("running-agents");
+  if (agentsEl) agentsEl.innerHTML = runningAgentsSection(currentData.running_agents || []);
+
+  const peersEl = document.getElementById("coms-peers");
+  if (peersEl) peersEl.innerHTML = comsPeersSection(currentData.coms_peers || [], daemons);
+
+  const issuesEl = document.getElementById("open-issues");
+  if (issuesEl) issuesEl.innerHTML = openIssuesSection(currentData.open_issues || []);
+
+  const mergedEl = document.getElementById("merged");
+  if (mergedEl) mergedEl.innerHTML = mergedSection(currentData.merged || [], currentData.repo || "");
+
+  rendering = false;
+  applyOpenState();
+}
+
+let lastGenerated = null;
+let activeRepoSlug = null;
+let multiRepoMode = false;
+let hubMode = false;
+let activeEventSource = null;
+const ACTIVE_REPO_KEY = "work-status-active-repo";
+const SIDEBAR_COLLAPSED_KEY = "work-status-sidebar-collapsed";
+
+function endpointFor(name) {
+  if (activeRepoSlug) return `/r/${encodeURIComponent(activeRepoSlug)}/${name}`;
+  return `./${name}`;
+}
+
+function setLive(ok, label) {
+  const dot = document.getElementById("dot");
+  const live = document.getElementById("live");
+  if (dot) dot.className = ok ? "dot" : "dot stale";
+  if (live) live.textContent = label;
+}
+
+function setStale(message) {
+  const el = document.getElementById("stale");
+  if (!el) return;
+  el.style.display = message ? "block" : "none";
+  el.textContent = message;
+}
+
+function checkAge(iso) {
+  if (!iso) return;
+  const age = (Date.now() - new Date(iso).getTime()) / 60000;
+  if (age > 15) {
+    setStale("This report was generated " + Math.round(age) + " minutes ago and has not been refreshed since. "
+            + "Every verdict below may be wrong — regenerate before trusting it.");
+  }
+}
+
+async function fetchStatus(force) {
+  try {
+    const res = await fetch(endpointFor("status.json") + "?ts=" + Date.now(), { cache: "no-store" });
+    if (!res.ok) throw new Error(res.status);
+    const data = await res.json();
+    if (force || data.generated_at !== lastGenerated) {
+      lastGenerated = data.generated_at;
+      render(data);
+    }
+    setStale("");
+    checkAge(data.generated_at);
+  } catch (e) {
+    setLive(false, "status.json unreachable");
+    setStale("status.json could not be fetched, so every verdict below is the one from " +
+             (lastGenerated ? genLocal(lastGenerated) : "the file on disk") + " — NOT the current state.");
+  }
+}
+
+function connectEvents() {
+  const loc = (typeof window !== "undefined" && window.location) || { protocol: "file:" };
+  if (loc.protocol === "file:" || typeof EventSource === "undefined") {
+    setLive(false, "snapshot mode (file)");
+    return;
+  }
+  if (activeEventSource) {
+    try { activeEventSource.close(); } catch (_e) {}
+    activeEventSource = null;
+  }
+  const url = multiRepoMode ? "/events" : endpointFor("events");
+  const es = new EventSource(url);
+  activeEventSource = es;
+  es.onopen = () => {
+    setLive(true, "live · change-watched (SSE)");
+  };
+  es.addEventListener("update", (ev) => {
+    let evSlug = null;
+    try {
+      const parsed = JSON.parse(ev.data || "{}");
+      if (parsed && parsed.slug) evSlug = parsed.slug;
+    } catch (_e) {}
+    if (!evSlug || !activeRepoSlug || evSlug === activeRepoSlug) {
+      fetchStatus(true);
+    }
+    if (multiRepoMode) loadRepoTabs();
+  });
+  es.addEventListener("repos", () => {
+    loadRepoTabs();
+  });
+  es.onerror = () => {
+    if (es.readyState === EventSource.CLOSED) {
+      setLive(false, "live stream closed");
+      setStale("Live event stream closed. Showing snapshot from " +
+               (lastGenerated ? genLocal(lastGenerated) : "disk") +
+               " — restart statuspage_server.py or click refresh now.");
+    } else {
+      setLive(false, "SSE reconnecting…");
+    }
+  };
+}
+
+function readStorage(key) {
+  try { return localStorage.getItem(key); } catch (_e) { return null; }
+}
+function writeStorage(key, value) {
+  try { localStorage.setItem(key, value); } catch (_e) {}
+}
+
+function applySidebarCollapsed() {
+  const sb = document.getElementById("repo-sidebar");
+  const btn = document.getElementById("sidebar-toggle");
+  if (!sb) return;
+  const collapsed = readStorage(SIDEBAR_COLLAPSED_KEY) === "1";
+  sb.classList.toggle("collapsed", collapsed);
+  if (btn) btn.textContent = collapsed ? "»" : "«";
+}
+
+async function loadRepoTabs() {
+  const loc = (typeof window !== "undefined" && window.location) || { protocol: "file:", pathname: "/", search: "" };
+  if (loc.protocol === "file:") return;
+  try {
+    const res = await fetch("/repos.json?ts=" + Date.now(), { cache: "no-store" });
+    if (!res.ok) return;
+    const payload = await res.json();
+    const repos = (payload && payload.repos) || [];
+    const sidebar = document.getElementById("repo-sidebar");
+    const nav = document.getElementById("repo-tabs");
+    hubMode = Boolean(payload && payload.hub);
+    const showSidebar = Boolean(nav && sidebar && (hubMode || (payload.multi && repos.length > 1)));
+    if (!showSidebar) {
+      if (sidebar) sidebar.style.display = "none";
+      if (document.body) document.body.classList.remove("has-sidebar");
+      multiRepoMode = false;
+      return;
+    }
+    const wasMulti = multiRepoMode;
+    multiRepoMode = true;
+    const slugs = new Set(repos.map((r) => r.slug));
+    if (!activeRepoSlug || !slugs.has(activeRepoSlug)) {
+      const m = String(loc.pathname || "").match(/^\/r\/([^/]+)/);
+      const q = typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "").get("repo") : null;
+      const saved = readStorage(ACTIVE_REPO_KEY);
+      const candidate = (m && decodeURIComponent(m[1])) || q || saved;
+      const picked = (candidate && slugs.has(candidate)) ? candidate : (repos[0] ? repos[0].slug : null);
+      const changed = picked !== activeRepoSlug;
+      activeRepoSlug = picked;
+      if (changed && activeRepoSlug) {
+        lastGenerated = null;
+        await fetchStatus(true);
+      }
+    }
+    if (!wasMulti) connectEvents();
+    sidebar.style.display = "flex";
+    if (document.body) document.body.classList.add("has-sidebar");
+    applySidebarCollapsed();
+    if (!repos.length) {
+      nav.innerHTML = `<div class="note" style="padding:8px 6px">No projects registered yet.</div>`;
+      return;
+    }
+    nav.innerHTML = repos.map((r) => {
+      const active = r.slug === activeRepoSlug ? " active" : "";
+      const s = r.summary || {};
+      const open = Number(s.open ?? 0);
+      const ready = Number(s.ready_for_user ?? 0);
+      const notReady = Math.max(0, open - ready);
+      const idleCls = open === 0 ? " idle" : "";
+      const dotCls = ready > 0 ? "ready" : open > 0 ? "open" : "";
+      const badges = [];
+      if (ready > 0) badges.push(`<span class="tab-count ready" title="${ready} ready for you">${ready}</span>`);
+      if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
+      if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
+      const tip = `${r.label || r.name || r.slug} — ${ready} ready for you, ${notReady} not ready (${r.path || ""})`;
+      return `<div class="repo-item">` +
+             `<button type="button" class="repo-tab${active}${idleCls}" data-repo-slug="${esc(r.slug)}" title="${esc(tip)}">` +
+             `<span class="repo-dot ${dotCls}" aria-hidden="true"></span>` +
+             `<span class="repo-name">${esc(r.label || r.name || r.slug)}</span>` +
+             `<span class="tab-badges">${badges.join("")}</span>` +
+             `</button></div>`;
+    }).join("");
+  } catch (_e) {
+    /* single-repo or static server without /repos.json */
+  }
+}
+
+async function switchRepo(slug) {
+  if (!slug || slug === activeRepoSlug) return;
+  activeRepoSlug = slug;
+  writeStorage(ACTIVE_REPO_KEY, slug);
+  try {
+    if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+      const nextUrl = `/?repo=${encodeURIComponent(slug)}`;
+      history.replaceState(null, "", nextUrl);
+    }
+  } catch (_e) {}
+  lastGenerated = null;
+  await fetchStatus(true);
+  await loadRepoTabs();
+}
+
+// Guarded: SSR pre-renderer runs under node where document is stubbed.
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("click", async (event) => {
+    const toggleBtn = event.target instanceof Element ? event.target.closest("#sidebar-toggle") : null;
+    if (toggleBtn) {
+      const next = readStorage(SIDEBAR_COLLAPSED_KEY) === "1" ? "0" : "1";
+      writeStorage(SIDEBAR_COLLAPSED_KEY, next);
+      applySidebarCollapsed();
+      return;
+    }
+    const tab = event.target instanceof Element ? event.target.closest(".repo-tab[data-repo-slug]") : null;
+    if (tab) {
+      await switchRepo(tab.getAttribute("data-repo-slug"));
+      return;
+    }
+    if (!event.target || event.target.id !== "refresh") return;
+    const button = event.target;
+    button.disabled = true;
+    const was = button.textContent;
+    button.textContent = "regenerating…";
+    try {
+      const res = await fetch(endpointFor("refresh"), { method: "POST" });
+      const data = await res.json();
+      if (!res.ok || data.ok === false) throw new Error(data.detail || res.status);
+      lastGenerated = data.generated_at;
+      render(data);
+      setStale("");
+      if (multiRepoMode) loadRepoTabs();
+    } catch (err) {
+      setStale("refresh failed: " + err.message);
+    } finally {
+      button.disabled = false;
+      button.textContent = was;
+    }
+  });
+}
+
+// Open/closed panel state persisted in localStorage, namespaced by repo (`<repo>:<data-key>`)
+// when data.repo is set, with fallback read from legacy un-namespaced keys so existing browser
+// state is never lost.
+const OPEN_KEY = "work-status-open";
+function repoPrefix() {
+  const repo = (currentData && currentData.repo) || (INITIAL && INITIAL.repo) || "";
+  return repo ? `${repo}:` : "";
+}
+function readOpenState() {
+  try {
+    const raw = localStorage.getItem(OPEN_KEY);
+    return raw ? JSON.parse(raw) || {} : {};
+  } catch (e) {
+    return {};
+  }
+}
+function writeOpenState(state) {
+  try {
+    localStorage.setItem(OPEN_KEY, JSON.stringify(state));
+  } catch (e) {
+    /* storage unavailable — the page still works, it just forgets */
+  }
+}
+function applyOpenState() {
+  const state = readOpenState();
+  const prefix = repoPrefix();
+  document.querySelectorAll("details[data-key]").forEach((el) => {
+    const key = el.getAttribute("data-key");
+    const namespaced = prefix ? `${prefix}${key}` : key;
+    if (Object.prototype.hasOwnProperty.call(state, namespaced)) {
+      el.open = !!state[namespaced];
+    } else if (prefix && Object.prototype.hasOwnProperty.call(state, key)) {
+      el.open = !!state[key];
+    }
+  });
+}
+
+let rendering = false;
+function savePanel(el) {
+  if (!el || el.tagName !== "DETAILS" || !el.hasAttribute("data-key") || !el.isConnected) return;
+  const state = readOpenState();
+  const key = el.getAttribute("data-key");
+  const storageKey = repoPrefix() ? `${repoPrefix()}${key}` : key;
+  state[storageKey] = el.open;
+  writeOpenState(state);
+}
+document.addEventListener("toggle", (event) => {
+  if (rendering) return;
+  savePanel(event.target);
+}, true);
+document.addEventListener("click", (event) => {
+  const summary = event.target instanceof Element ? event.target.closest("summary") : null;
+  const panel = summary ? summary.parentElement : null;
+  if (!panel || panel.tagName !== "DETAILS" || !panel.hasAttribute("data-key")) return;
+  queueMicrotask(() => savePanel(panel));
+}, true);
+
+render(INITIAL);
+lastGenerated = (INITIAL || {}).generated_at || null;
+connectEvents();
+loadRepoTabs();
+setInterval(() => checkAge(lastGenerated), 60000);
+</script>
+</body>
+</html>

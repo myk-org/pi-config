@@ -727,6 +727,35 @@ export {
   trimMessageDisplayText,
 } from "../../../../shared/pidash-transcript-reducer.ts";
 
+/** Derive the Status Page repo slug from an explicit slug or the session's workspace path. */
+export function deriveStatuspageRepoSlug(
+  session: { statuspageSlug?: string | null; cwd?: string | null },
+): string | null {
+  if (session.statuspageSlug && session.statuspageSlug.trim()) {
+    return session.statuspageSlug.trim();
+  }
+  const cwd = (session.cwd || "").replace(/[/\\]+$/, "");
+  if (!cwd) return null;
+  const wtMarker = cwd.indexOf("/.worktrees/");
+  const basePath = wtMarker > 0 ? cwd.slice(0, wtMarker) : cwd;
+  const leaf = basePath.split(/[\/\\]/).filter(Boolean).pop() || "";
+  if (!leaf) return null;
+  return leaf.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || null;
+}
+
+/** Build the Status Page deep-link URL targeting the active session's repository. */
+export function buildStatuspageUrl(
+  session: { statuspagePort?: number | null; statuspageSlug?: string | null; cwd?: string | null },
+  fallbackPort?: number | null,
+): string | null {
+  const port = session.statuspagePort || fallbackPort || null;
+  if (!port) return null;
+  const slug = deriveStatuspageRepoSlug(session);
+  return slug
+    ? `http://127.0.0.1:${port}/?repo=${encodeURIComponent(slug)}`
+    : `http://127.0.0.1:${port}/`;
+}
+
 /**
  * Resolve which prompt message owns global 1-9 hotkeys:
  * inspects only the newest unanswered prompt in the unfiltered transcript

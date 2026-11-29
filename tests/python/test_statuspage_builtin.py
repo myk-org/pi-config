@@ -1,0 +1,551 @@
+"""Tests for the built-in 2-layer Status Page generator, verifier, and loopback SSE server."""
+
+from __future__ import annotations
+
+import http.client
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+STATUSPAGE_DIR = REPO_ROOT / "scripts" / "statuspage"
+
+
+def _load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sp = _load_module("builtin_statuspage", STATUSPAGE_DIR / "statuspage.py")
+sp_srv = _load_module("builtin_statuspage_server", STATUSPAGE_DIR / "statuspage_server.py")
+sp_verify = _load_module("builtin_verify_statuspage", STATUSPAGE_DIR / "verify_statuspage.py")
+
+
+def _init_git_repo(root: Path, *, with_stage: bool = False, stage_name: str = "stage") -> str:
+    """Create a minimal local git repo with origin/main and optional integration branch."""
+    root.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test Bot",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test Bot",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+    def git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(root), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        return proc.stdout.strip()
+
+    git("init", "-b", "main")
+    (root / "app.py").write_text("print('v1')\n", encoding="utf-8")
+    git("add", "app.py")
+    git("commit", "-m", "initial commit")
+    head = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", head)
+    if with_stage:
+        git("branch", stage_name, head)
+    return head
+
+
+def _render_and_verify(
+    monkeypatch: pytest.MonkeyPatch,
+    out_dir: Path,
+    payload: dict[str, Any],
+) -> tuple[str, int]:
+    """Write status.json + pre-rendered index.html and run verify_statuspage.py."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "status.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    template = (STATUSPAGE_DIR / "statuspage.html").read_text(encoding="utf-8")
+    html = (
+        template
+        .replace("__TITLE__", f"{payload['repo']} — PR status")
+        .replace("__HEADING__", f"{payload['repo']} PR status")
+        .replace("__DATA__", json.dumps(payload).replace("</", "<\\/"))
+    )
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    cards = sp.static_cards(script)
+    rendered = (
+        html
+        .replace("__PODMAN_BUILD__", cards["podman_build"])
+        .replace("__STAGE__", cards["stage"])
+        .replace("__ATTENTION__", cards["attention"])
+        .replace("__CARDS__", cards["prs"])
+        .replace("__NO_PR__", cards["no_pr"])
+        .replace("__RUNNING_AGENTS__", cards["running_agents"])
+        .replace("__COMS_PEERS__", cards["coms_peers"])
+        .replace("__OPEN_ISSUES__", cards["open_issues"])
+        .replace("__MERGED__", cards["merged"])
+    )
+    (out_dir / "index.html").write_text(rendered, encoding="utf-8")
+    monkeypatch.setattr(sp_verify, "_authored_open_prs", lambda _repo, _path: set())
+    rc = sp_verify.main(["--out", str(out_dir), "--repo", str(payload["repo"])])
+    return rendered, rc
+
+
+# ── Layer 1: Generic GitHub Repo (zero config) ────────────────────────────
+
+
+def test_generic_repo_pr_ready_without_qodo_stage_or_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo_dir = tmp_path / "plain-repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
+        monkeypatch.delenv(k, raising=False)
+
+    cfg = sp.load_config(repo_dir)
+    assert cfg["ai_reviewer"] == "auto"
+    assert cfg["e2e_gate"] == "auto"
+    assert cfg["stage_branch"] == "auto"
+
+    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 42,
+                "title": "Add widget helper",
+                "url": "https://github.com/acme/plain-repo/pull/42",
+                "headRefName": "feat/widget",
+                "headRefOid": head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "body": "",
+            }
+        if args[:2] == ["pr", "checks"]:
+            return [{"name": "ci / test", "state": "SUCCESS", "bucket": "pass", "link": ""}]
+        if args[:1] == ["api"]:
+            return {"check_runs": []}
+        return None
+
+    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: pytest.fail("qodo_review must not be called for a generic repo"),
+    )
+
+    report = sp.pr_report("acme/plain-repo", 42, {}, str(repo_dir), cfg=cfg)
+    assert report["ai_reviewer"]["active"] is False
+    assert report["ai_reviewer"]["provider"] == "off"
+    assert report["e2e_visible"] is False
+    assert report["e2e_blocking"] is False
+    assert report["ready_for_user"] is True
+    assert report["number_badge"] == "yes"
+    assert report["merge_state_status"] == "CLEAN"
+
+    payload = {
+        "generated_at": "2026-01-01T00:00:00+00:00",
+        "repo": "acme/plain-repo",
+        "default_branch": "main",
+        "gates": {
+            "ai_reviewer_mode": "auto",
+            "ai_reviewer": "off",
+            "e2e_mode": "auto",
+            "e2e_blocking": False,
+            "stage_branch": "",
+            "stage_active": False,
+            "required_checks": [],
+        },
+        "prs": [report],
+        "no_pr": [],
+        "scratch": [],
+        "merged": [],
+        "coms_peers": [],
+        "running_agents": [],
+        "worktree_health": {},
+        "podman_build": None,
+        "daemons": None,
+        "open_issues": [],
+        "stage": None,
+        "attention": [],
+        "summary": {
+            "open": 1,
+            "qodo_approved": 0,
+            "failing_check": 0,
+            "ready_for_user": 1,
+            "prs_with_open_threads": 0,
+            "coms_peers": 0,
+            "open_issues": 0,
+        },
+    }
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert "Qodo:" not in dom
+    assert "Qodo clean" not in dom
+    assert "e2e: none recorded" not in dom
+    assert "review: approved" in dom
+    assert "Stage branch" not in dom
+
+
+def test_generic_repo_review_required_blocks_ready() -> None:
+    assert (
+        sp.ready_for_user(
+            ai_reviewer_active=False,
+            e2e_blocking=False,
+            threads_open=0,
+            watched_failed=[],
+            watched_pending=[],
+            mergeable="MERGEABLE",
+            draft=False,
+            review_decision="REVIEW_REQUIRED",
+        )
+        is False
+    )
+
+
+def test_generic_repo_changes_requested_blocks_ready_and_turns_badge_red() -> None:
+    ready = sp.ready_for_user(
+        ai_reviewer_active=False,
+        e2e_blocking=False,
+        threads_open=0,
+        watched_failed=[],
+        watched_pending=[],
+        mergeable="MERGEABLE",
+        draft=False,
+        review_decision="CHANGES_REQUESTED",
+    )
+    assert ready is False
+    assert sp.number_badge(ready, "yes", [], e2e_blocking=False, review_decision="CHANGES_REQUESTED") == "no"
+
+
+def test_generic_repo_open_threads_block_ready() -> None:
+    assert (
+        sp.ready_for_user(
+            ai_reviewer_active=False,
+            e2e_blocking=False,
+            threads_open=2,
+            watched_failed=[],
+            watched_pending=[],
+            mergeable="MERGEABLE",
+            draft=False,
+            review_decision="APPROVED",
+        )
+        is False
+    )
+
+
+# ── Layer 2: Composable Optional Gates ────────────────────────────────────
+
+
+def test_strict_gated_repo_enforces_qodo_exact_head_e2e_and_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "strict-repo"
+    head = _init_git_repo(repo_dir, with_stage=True)
+    short = head[:8]
+    (repo_dir / ".pi").mkdir(parents=True, exist_ok=True)
+    (repo_dir / ".pi" / "pi-config-settings.json").write_text(
+        json.dumps({
+            "statuspage_ai_reviewer": "qodo",
+            "statuspage_e2e_gate": "required",
+            "statuspage_stage_branch": "stage",
+            "statuspage_required_checks": ["tox"],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cfg = sp.load_config(repo_dir)
+    assert cfg["ai_reviewer"] == "qodo"
+    assert cfg["e2e_gate"] == "required"
+    assert cfg["stage_branch"] == "stage"
+    assert cfg["required_checks"] == ["tox"]
+
+    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 7,
+                "title": "Strict gated change",
+                "url": "https://github.com/acme/strict-repo/pull/7",
+                "headRefName": "feat/strict",
+                "headRefOid": head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BLOCKED",
+                "reviewDecision": "",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "body": "",
+            }
+        if args[:2] == ["pr", "checks"]:
+            return [
+                {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+                {"name": "verified", "state": "PENDING", "bucket": "pending", "link": ""},
+                {"name": "can-be-merged", "state": "PENDING", "bucket": "pending", "link": ""},
+            ]
+        if args[:1] == ["api"]:
+            return {"check_runs": [{"name": "can-be-merged", "conclusion": "failure", "output": {"text": "waiting"}}]}
+        return None
+
+    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": True,
+            "reviewed_sha": head,
+            "threads_open": 0,
+            "open": 0,
+            "total": 1,
+            "implemented": 1,
+            "dismissed": 0,
+            "status": "completed",
+        },
+    )
+    monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
+
+    # Exact-HEAD passing E2E → ready!
+    local_pass = {
+        "7": {
+            "suites": [{"name": "pytest", "status": "pass", "sha": short}],
+            "e2e": [{"name": "E1 — live endpoint returns healthy payload", "status": "pass", "sha": short}],
+        }
+    }
+    report_ready = sp.pr_report("acme/strict-repo", 7, local_pass, str(repo_dir), cfg=cfg)
+    assert report_ready["qodo_approved"] is True
+    assert report_ready["e2e_visible"] is True
+    assert report_ready["e2e_blocking"] is True
+    assert report_ready["e2e_stale"] is False
+    assert report_ready["ready_for_user"] is True
+
+    # Stale E2E (ran at an older SHA) → demoted to warn and NOT ready!
+    old_sha = "deadbeef" if short != "deadbeef" else "cafebabe"
+    local_stale = {
+        "7": {
+            "suites": [],
+            "e2e": [{"name": "E1 — live endpoint returns healthy payload", "status": "pass", "sha": old_sha}],
+        }
+    }
+    monkeypatch.setattr(sp, "code_unchanged_between", lambda *_a, **_kw: False)
+    report_stale = sp.pr_report("acme/strict-repo", 7, local_stale, str(repo_dir), cfg=cfg)
+    assert report_stale["e2e_stale"] is True
+    assert "stale" in report_stale["e2e_badge"]["text"]
+    assert report_stale["ready_for_user"] is False
+
+    stage_data = sp.collect_stage(str(repo_dir), tmp_path / "out", [report_ready], stage_branch="stage")
+    assert stage_data["available"] is True
+    assert stage_data["branch"] == "stage"
+
+    payload = {
+        "generated_at": "2026-01-01T00:00:00+00:00",
+        "repo": "acme/strict-repo",
+        "default_branch": "main",
+        "gates": {
+            "ai_reviewer_mode": "qodo",
+            "ai_reviewer": "qodo",
+            "e2e_mode": "required",
+            "e2e_blocking": True,
+            "stage_branch": "stage",
+            "stage_active": True,
+            "required_checks": ["tox"],
+        },
+        "prs": [report_ready, {**report_stale, "number": 8}],
+        "no_pr": [],
+        "scratch": [],
+        "merged": [],
+        "coms_peers": [],
+        "running_agents": [],
+        "worktree_health": {},
+        "podman_build": None,
+        "daemons": None,
+        "open_issues": [],
+        "stage": stage_data,
+        "attention": [],
+        "summary": {
+            "open": 2,
+            "qodo_approved": 2,
+            "failing_check": 0,
+            "ready_for_user": 1,
+            "prs_with_open_threads": 0,
+            "coms_peers": 0,
+            "open_issues": 0,
+        },
+    }
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-strict", payload)
+    assert verify_rc == 0
+    assert "Qodo clean" in rendered
+    assert "Stage branch" in rendered
+
+
+def test_ai_reviewer_auto_detection(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert sp.detect_ai_reviewer_provider(str(plain), [], "auto") == "off"
+
+    with_qodo = tmp_path / "with-qodo"
+    with_qodo.mkdir()
+    (with_qodo / ".pr_agent.toml").write_text("[config]\n", encoding="utf-8")
+    assert sp.detect_ai_reviewer_provider(str(with_qodo), [], "auto") == "qodo"
+
+    with_cr = tmp_path / "with-cr"
+    with_cr.mkdir()
+    (with_cr / ".coderabbit.yaml").write_text("reviews: {}\n", encoding="utf-8")
+    assert sp.detect_ai_reviewer_provider(str(with_cr), [], "auto") == "coderabbit"
+
+    # Check run triggers detection even without repo config files.
+    assert (
+        sp.detect_ai_reviewer_provider(str(plain), [{"name": "CodeRabbit", "bucket": "pass"}], "auto") == "coderabbit"
+    )
+    assert sp.detect_ai_reviewer_provider(str(with_qodo), [], "off") == "off"
+
+
+def test_coderabbit_review_gate() -> None:
+    review_ok, ok, _ = sp.coderabbit_review(
+        [{"name": "CodeRabbit", "bucket": "pass"}],
+        threads_open=0,
+        head="111111112222",
+    )
+    assert ok is True
+    assert review_ok["reviewed_sha_kind"] == "at_head"
+
+    _, fail_ok, fail_verdict = sp.coderabbit_review(
+        [{"name": "CodeRabbit", "bucket": "fail"}],
+        threads_open=0,
+        head="111111112222",
+    )
+    assert fail_ok is False
+    assert "changes requested" in fail_verdict
+
+
+def test_custom_required_checks_marks_missing_as_pending() -> None:
+    classified = sp.classify_checks(
+        [{"name": "unit-tests", "state": "SUCCESS", "bucket": "pass", "link": ""}],
+        extra_required_checks=["security-scan"],
+    )
+    assert classified["watched_pending"] == ["security-scan"]
+    assert classified["watched_total"] == 2
+
+
+def test_custom_stage_branch_and_off_setting(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "custom-stage"
+    _init_git_repo(repo_dir, with_stage=True, stage_name="integration")
+    out = tmp_path / "out"
+    out.mkdir()
+
+    assert sp._resolve_stage_branch("off", str(repo_dir), out) is None
+    assert sp._resolve_stage_branch("integration", str(repo_dir), out) == "integration"
+    stage_data = sp.collect_stage(str(repo_dir), out, [], stage_branch="integration")
+    assert stage_data["available"] is True
+    assert stage_data["branch"] == "integration"
+
+
+# ── Loopback Server Security, Health, Hub & Lockfile ──────────────────────
+
+
+def test_statuspage_server_health_security_and_hub_registration(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "demo-repo"
+    _init_git_repo(repo_dir)
+    registry_path = tmp_path / "repos.json"
+    stop_event = threading.Event()
+    server = sp_srv.StatusPageHTTPServer(
+        ("127.0.0.1", 0),
+        sp_srv.StatusPageHandler,
+        targets=[],
+        multi_repo=True,
+        stop_event=stop_event,
+        hub_mode=True,
+        registry_path=registry_path,
+    )
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. GET /api/health succeeds on loopback with service="statuspage"
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/health", headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 200
+        assert body["status"] == "ok"
+        assert body["service"] == "statuspage"
+        assert body["port"] == port
+        assert body["hub"] is True
+
+        # 2. DNS-rebinding Host header rejected with 403
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/health", headers={"Host": f"attacker.example:{port}"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+
+        # 3. Cross-origin Origin header rejected with 403
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/repos",
+            body=json.dumps({"repo_path": str(repo_dir)}),
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Origin": "https://evil.example",
+                "Content-Type": "application/json",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+
+        # 4. Valid loopback POST /api/repos registers repo & DELETE removes it
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/repos",
+            body=json.dumps({"repo_path": str(repo_dir), "refresh": False}),
+            headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        reg_body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 201
+        assert reg_body["ok"] is True
+        assert reg_body["repo"]["slug"] == "demo-repo"
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("DELETE", "/api/repos/demo-repo", headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        del_body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 200
+        assert del_body["removed"] == "demo-repo"
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_lockfile_write_and_remove(tmp_path: Path) -> None:
+    lock_path = tmp_path / "statuspage-server.lock"
+    sp_srv.write_lockfile(lock_path, 47145, hub=True)
+    assert lock_path.is_file()
+    data = json.loads(lock_path.read_text(encoding="utf-8"))
+    assert data["port"] == 47145
+    assert data["pid"] == os.getpid()
+    assert data["hub"] is True
+    assert data["url"] == "http://127.0.0.1:47145"
+
+    sp_srv.remove_lockfile(lock_path)
+    assert not lock_path.exists()

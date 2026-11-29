@@ -1,0 +1,536 @@
+/**
+ * Built-in loopback PR & work Status Page daemon adapter.
+ *
+ * Thin lifecycle wrapper over `scripts/statuspage/statuspage_server.py` (loopback HTTP+SSE hub):
+ * - Lockfile discovery & health probing (`~/.pi/statuspage-server.lock` + `GET /api/health`)
+ * - `/statuspage [start|stop|restart|status]` command & `daemon_manage(name="statuspage")` integration
+ * - Clickable OSC 8 TUI status bar link (`8b-statuspage` slot via `status-bar.ts`)
+ * - Event publication (`statuspage:info`) so PiDash can render a direct repo deep-link
+ */
+
+import { execFileSync, spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { hyperlink } from "@earendil-works/pi-tui";
+import {
+  registerDaemonCommand,
+  waitForDaemon,
+  type DaemonAction,
+  type DaemonActionResult,
+} from "../shared/daemon-manager.js";
+import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { createLogger } from "../shared/logger.js";
+import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
+import { getSetting } from "../orchestrator/project-settings.js";
+import { clearSlot, setSlot } from "../orchestrator/status-bar.js";
+import { resolveRepoRoot } from "../orchestrator/utils.js";
+
+const log = createLogger("statuspage");
+
+export const DEFAULT_STATUSPAGE_PORT = 47145;
+const HEALTH_PROBE_TIMEOUT_MS = 1000;
+const REGISTER_TIMEOUT_MS = 3000;
+const STARTUP_WAIT_SECONDS = 15;
+
+export interface StatuspageLockInfo {
+  pid: number;
+  port: number;
+  url: string;
+  hub: boolean;
+  startedAt?: string;
+}
+
+export interface StatuspageHealth {
+  ok: boolean;
+  status: string;
+  port: number;
+  pid: number | null;
+  hub: boolean;
+  repos: number;
+}
+
+export interface StatuspageInfoEvent {
+  port: number;
+  url: string;
+  slug: string | null;
+}
+
+export interface StatuspageRegisterOptions {
+  homeDir?: string;
+  lockfilePath?: string;
+  probeHealthFn?: (port: number) => Promise<StatuspageHealth | null>;
+  spawnServerFn?: (port: number, repoRoot: string | null, lockfilePath: string) => void;
+  stopPidFn?: (pid: number) => boolean;
+  registerRepoFn?: (port: number, repoRoot: string, label: string) => Promise<{ ok: boolean; slug?: string; url?: string }>;
+  waitReadyFn?: (port: number, maxWaitSeconds: number) => Promise<boolean>;
+  resolveRepoRootFn?: (cwd: string) => string | null;
+  sleepFn?: (ms: number) => Promise<void>;
+}
+
+/** Resolve path to `~/.pi/statuspage-server.lock`. */
+export function resolveStatuspageLockfilePath(homeDir?: string): string {
+  const base = homeDir || process.env.HOME || os.homedir();
+  return path.join(base, ".pi", "statuspage-server.lock");
+}
+
+/** Resolve path to `scripts/statuspage/statuspage_server.py`. */
+export function resolveStatuspageServerScript(): string {
+  return path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "..",
+    "scripts",
+    "statuspage",
+    "statuspage_server.py",
+  );
+}
+
+/** Match `statuspage_server.py` slug normalization for repo deep-links. */
+export function slugifyRepoLabel(label: string): string {
+  return label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "repo";
+}
+
+/** Build a loopback Status Page URL, optionally deep-linking to a repository slug. */
+export function buildStatuspageRepoUrl(port: number, slug?: string | null): string {
+  const base = `http://127.0.0.1:${port}`;
+  if (slug && slug.trim()) {
+    return `${base}/?repo=${encodeURIComponent(slug.trim())}`;
+  }
+  return base;
+}
+
+/** Read and validate `statuspage-server.lock`. Returns null when absent or malformed. */
+export function readStatuspageLockfile(lockfilePath: string): StatuspageLockInfo | null {
+  try {
+    const st = fs.lstatSync(lockfilePath);
+    if (!st.isFile() || st.size > 4096) return null;
+    const raw = JSON.parse(fs.readFileSync(lockfilePath, "utf8"));
+    if (!raw || typeof raw !== "object") return null;
+    const pid = Number(raw.pid);
+    const port = Number(raw.port);
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    return {
+      pid,
+      port,
+      url: typeof raw.url === "string" && raw.url ? raw.url : `http://127.0.0.1:${port}`,
+      hub: Boolean(raw.hub),
+      startedAt: typeof raw.startedAt === "string" ? raw.startedAt : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** True when PID is alive on the local host. */
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
+  }
+}
+
+/** Probe `GET /api/health` on 127.0.0.1:<port> and verify it belongs to statuspage. */
+export function probeStatuspageHealth(port: number, host = "127.0.0.1"): Promise<StatuspageHealth | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: StatuspageHealth | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const req = http.request(
+      { hostname: host, port, path: "/api/health", method: "GET", timeout: HEALTH_PROBE_TIMEOUT_MS },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (body.length < 16_384) body += chunk;
+        });
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(body);
+            if (
+              res.statusCode === 200 &&
+              parsed &&
+              typeof parsed === "object" &&
+              parsed.service === "statuspage" &&
+              parsed.status === "ok"
+            ) {
+              finish({
+                ok: true,
+                status: parsed.status,
+                port: Number.isInteger(parsed.port) ? parsed.port : port,
+                pid: Number.isInteger(parsed.pid) ? parsed.pid : null,
+                hub: Boolean(parsed.hub),
+                repos: typeof parsed.repos === "number" ? parsed.repos : 0,
+              });
+              return;
+            }
+          } catch {
+            /* invalid JSON */
+          }
+          finish(null);
+        });
+      },
+    );
+    req.on("error", () => finish(null));
+    req.on("timeout", () => {
+      req.destroy();
+      finish(null);
+    });
+    req.end();
+  });
+}
+
+/** Register a git repository with a running Status Page hub via `POST /api/repos`. */
+export function registerRepoWithStatuspage(
+  port: number,
+  repoPath: string,
+  label: string,
+): Promise<{ ok: boolean; slug?: string; url?: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: { ok: boolean; slug?: string; url?: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const payload = JSON.stringify({ repo_path: repoPath, label });
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/api/repos",
+        method: "POST",
+        timeout: REGISTER_TIMEOUT_MS,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+        },
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (body.length < 16_384) body += chunk;
+        });
+        res.on("end", () => {
+          try {
+            const parsed = JSON.parse(body);
+            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300 && parsed?.ok) {
+              const slug = typeof parsed?.repo?.slug === "string" ? parsed.repo.slug : slugifyRepoLabel(label);
+              const url = typeof parsed?.url === "string" ? parsed.url : buildStatuspageRepoUrl(port, slug);
+              finish({ ok: true, slug, url });
+              return;
+            }
+          } catch {
+            /* ignore */
+          }
+          finish({ ok: false });
+        });
+      },
+    );
+    req.on("error", () => finish({ ok: false }));
+    req.on("timeout", () => {
+      req.destroy();
+      finish({ ok: false });
+    });
+    req.write(payload);
+    req.end();
+  });
+}
+
+function defaultResolveRepoRoot(cwd: string): string | null {
+  try {
+    execFileSync("git", ["rev-parse", "--git-dir"], { cwd, stdio: "ignore", timeout: 2000 });
+    return resolveRepoRoot(cwd);
+  } catch {
+    return null;
+  }
+}
+
+function defaultSpawnServer(port: number, repoRoot: string | null, lockfilePath: string): void {
+  const serverScript = resolveStatuspageServerScript();
+  const logFile = path.join(path.dirname(lockfilePath), "statuspage-server.log");
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  const args = [serverScript, "--hub", "--port", String(port), "--lockfile", lockfilePath];
+  if (repoRoot) {
+    args.push("--repo-dir", repoRoot);
+  }
+  const outFd = fs.openSync(logFile, "a");
+  try {
+    const child = spawn("python3", args, {
+      detached: true,
+      stdio: ["ignore", outFd, outFd],
+      env: { ...process.env },
+    });
+    child.unref();
+    log.info("spawned statuspage daemon port=%d pid=%d repo=%s", port, child.pid ?? 0, repoRoot ?? "none");
+  } catch (err: any) {
+    log.error("statuspage spawn failed", { error: err?.message ?? String(err), port });
+  } finally {
+    try {
+      fs.closeSync(outFd);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function defaultStopPid(pid: number): boolean {
+  if (!isProcessAlive(pid)) return false;
+  try {
+    process.kill(pid, "SIGTERM");
+    log.info("sent SIGTERM to statuspage daemon pid=%d", pid);
+    return true;
+  } catch (err: any) {
+    log.warn("failed to stop statuspage daemon pid=%d error=%s", pid, err?.message ?? String(err));
+    return false;
+  }
+}
+
+/** Register the built-in Status Page extension (`/statuspage`, `daemon_manage`, TUI link, PiDash event). */
+export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOptions = {}): void {
+  if (process.env.PI_SUBAGENT_CHILD === "1") return;
+  if (shouldSkipOneshotRegister(log)) return;
+
+  const projectCwd = process.cwd();
+  const enabled = Boolean(getSetting(projectCwd, "statuspage_enable"));
+  if (!enabled) {
+    registerDaemonCommand(pi, "statuspage", false, "statuspage_enable");
+    return;
+  }
+
+  const configuredPort = Number(getSetting(projectCwd, "statuspage_port")) || DEFAULT_STATUSPAGE_PORT;
+  const lockfilePath = opts.lockfilePath ?? resolveStatuspageLockfilePath(opts.homeDir);
+  const probeHealth = opts.probeHealthFn ?? ((p: number) => probeStatuspageHealth(p));
+  const spawnServer = opts.spawnServerFn ?? defaultSpawnServer;
+  const stopPid = opts.stopPidFn ?? defaultStopPid;
+  const registerRepo = opts.registerRepoFn ?? registerRepoWithStatuspage;
+  const resolveRoot = opts.resolveRepoRootFn ?? defaultResolveRepoRoot;
+  const sleep = opts.sleepFn ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const waitReady =
+    opts.waitReadyFn ??
+    ((port: number, maxWaitSeconds: number) =>
+      waitForDaemon(port, maxWaitSeconds, (msg) => log.debug(msg), async (p) => Boolean(await probeHealth(p))));
+
+  let shutDown = false;
+  let activePort: number | null = null;
+  let activeSlug: string | null = null;
+  let lastCtx: any = null;
+
+  function emitInfo(): void {
+    try {
+      const payload: StatuspageInfoEvent | null = activePort
+        ? { port: activePort, url: buildStatuspageRepoUrl(activePort, activeSlug), slug: activeSlug }
+        : null;
+      pi.events?.emit?.("statuspage:info", payload);
+    } catch (err: any) {
+      log.debug("statuspage_info_emit_failed", { error: err?.message ?? String(err) });
+    }
+  }
+
+  function updateTuiSlot(ctx: any): void {
+    if (!ctx?.hasUI || !isLiveExtensionCtx(ctx)) return;
+    if (activePort) {
+      const url = buildStatuspageRepoUrl(activePort, activeSlug);
+      const label = hyperlink("status", url);
+      setSlot("statuspage", ctx.ui.theme.fg("accent", label), ctx);
+    } else {
+      clearSlot("statuspage", ctx);
+    }
+  }
+
+  async function detectRunning(): Promise<{ health: StatuspageHealth; lock: StatuspageLockInfo | null } | null> {
+    const lock = readStatuspageLockfile(lockfilePath);
+    if (lock) {
+      const health = await probeHealth(lock.port);
+      if (health?.ok) return { health, lock };
+    }
+    if (!lock || lock.port !== configuredPort) {
+      const health = await probeHealth(configuredPort);
+      if (health?.ok) return { health, lock: null };
+    }
+    return null;
+  }
+
+  async function ensureRegistered(port: number, cwd: string): Promise<string | null> {
+    const root = resolveRoot(cwd);
+    if (!root) return null;
+    const label = path.basename(root);
+    const res = await registerRepo(port, root, label);
+    if (res.ok && res.slug) return res.slug;
+    return slugifyRepoLabel(label);
+  }
+
+  async function startDaemon(ctx: any, notifyProgress: boolean): Promise<DaemonActionResult> {
+    const cwd = ctx?.cwd || process.cwd();
+    const existing = await detectRunning();
+    if (existing) {
+      activePort = existing.health.port;
+      activeSlug = await ensureRegistered(activePort, cwd);
+      updateTuiSlot(ctx);
+      emitInfo();
+      const url = buildStatuspageRepoUrl(activePort, activeSlug);
+      return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}` };
+    }
+
+    const repoRoot = resolveRoot(cwd);
+    if (notifyProgress && ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+      ctx.ui.notify(`Starting statuspage on 127.0.0.1:${configuredPort}…`, "info");
+    }
+    spawnServer(configuredPort, repoRoot, lockfilePath);
+    const ready = await waitReady(configuredPort, STARTUP_WAIT_SECONDS);
+    if (!ready) {
+      return {
+        ok: false,
+        running: false,
+        port: null,
+        text: `statuspage failed to start on port ${configuredPort} — check ~/.pi/statuspage-server.log`,
+      };
+    }
+
+    activePort = configuredPort;
+    activeSlug = await ensureRegistered(activePort, cwd);
+    updateTuiSlot(ctx);
+    emitInfo();
+    const url = buildStatuspageRepoUrl(activePort, activeSlug);
+    return { ok: true, running: true, port: activePort, text: `statuspage running at ${url}` };
+  }
+
+  async function stopDaemon(ctx: any): Promise<DaemonActionResult> {
+    const lock = readStatuspageLockfile(lockfilePath);
+    const running = await detectRunning();
+    const pid = lock?.pid ?? running?.health.pid ?? null;
+    let stopped = false;
+    if (pid) {
+      stopped = stopPid(pid);
+    }
+    try {
+      if (fs.existsSync(lockfilePath) && (!pid || !isProcessAlive(pid) || stopped)) {
+        fs.unlinkSync(lockfilePath);
+      }
+    } catch {
+      /* ignore */
+    }
+    activePort = null;
+    activeSlug = null;
+    updateTuiSlot(ctx);
+    emitInfo();
+    if (!running && !stopped) {
+      return { ok: true, running: false, port: null, text: "statuspage is not running." };
+    }
+    return { ok: true, running: false, port: null, text: "statuspage stopped." };
+  }
+
+  async function statusDaemon(ctx: any): Promise<DaemonActionResult> {
+    const cwd = ctx?.cwd || process.cwd();
+    const running = await detectRunning();
+    if (!running) {
+      activePort = null;
+      activeSlug = null;
+      updateTuiSlot(ctx);
+      emitInfo();
+      return { ok: true, running: false, port: null, text: "statuspage: stopped (run /statuspage start to launch)" };
+    }
+    activePort = running.health.port;
+    if (!activeSlug) {
+      const root = resolveRoot(cwd);
+      activeSlug = root ? slugifyRepoLabel(path.basename(root)) : null;
+    }
+    updateTuiSlot(ctx);
+    emitInfo();
+    const url = buildStatuspageRepoUrl(activePort, activeSlug);
+    return {
+      ok: true,
+      running: true,
+      port: activePort,
+      text: `statuspage: running at ${url} (${running.health.repos} repo${running.health.repos === 1 ? "" : "s"})`,
+    };
+  }
+
+  async function executeAction(
+    action: DaemonAction,
+    ctx: any,
+    actionOpts?: { notifyProgress?: boolean },
+  ): Promise<DaemonActionResult> {
+    const notifyProgress = actionOpts?.notifyProgress ?? false;
+    if (action === "start") return startDaemon(ctx, notifyProgress);
+    if (action === "stop") return stopDaemon(ctx);
+    if (action === "restart") {
+      await stopDaemon(ctx);
+      await sleep(300);
+      return startDaemon(ctx, notifyProgress);
+    }
+    return statusDaemon(ctx);
+  }
+
+  registerDaemonCommand(
+    pi,
+    "statuspage",
+    true,
+    "statuspage_enable",
+    async (args, ctx) => {
+      const sub = (args || "").trim().toLowerCase();
+      const action: DaemonAction =
+        sub === "stop" || sub === "restart" || sub === "status" || sub === "start" ? sub : "start";
+      const res = await executeAction(action, ctx, { notifyProgress: true });
+      if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+        ctx.ui.notify(res.text, res.ok ? "info" : "error");
+      }
+    },
+    executeAction,
+  );
+
+  // Allow pidash to query current statuspage info whenever it connects after us.
+  pi.events?.on?.("statuspage:request-info", () => {
+    emitInfo();
+  });
+
+  pi.on("session_start", (_event, ctx) => {
+    if (shutDown) return;
+    lastCtx = ctx;
+    const cwd = ctx?.cwd || process.cwd();
+    const isInteractiveTui = ctx?.mode === "tui";
+    void (async () => {
+      try {
+        const running = await detectRunning();
+        if (shutDown) return;
+        if (running) {
+          activePort = running.health.port;
+          activeSlug = await ensureRegistered(activePort, cwd);
+          if (shutDown) return;
+          updateTuiSlot(ctx);
+          emitInfo();
+          return;
+        }
+        // Only interactive TUI sessions inside a git repo auto-spawn the loopback daemon.
+        if (isInteractiveTui && resolveRoot(cwd)) {
+          await startDaemon(ctx, false);
+        }
+      } catch (err: any) {
+        log.debug("statuspage_session_start_error", { error: err?.message ?? String(err) });
+      }
+    })();
+  });
+
+  pi.on("session_shutdown", () => {
+    shutDown = true;
+    if (lastCtx) {
+      clearSlot("statuspage", lastCtx);
+      lastCtx = null;
+    }
+  });
+}

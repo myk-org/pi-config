@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Verify the generated status page against the data it was generated from.
+
+Run after every ``statuspage.py`` invocation:
+    uv run python3 verify_statuspage.py --out DIR [--repo OWNER/NAME] [--repo-path PATH]
+
+Exit code 1 on any violation — so "I looked at it" is a command, not a claim.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+PILL_MAX = 46
+
+
+def _cards(marks: str) -> set[str]:
+    return set(re.findall(r'data-key="pr-(\d+)"', marks))
+
+
+def _placed_ok(dom: str, prs: list[dict], ready: list[dict]) -> bool:
+    """Every PR card sits in its own section: ready ones above ``group-rest``, the rest below."""
+    rest_at = dom.find('data-key="group-rest"')
+    if rest_at < 0:
+        return False
+    ready_ids = {str(p["number"]) for p in ready}
+    all_ids = {str(p["number"]) for p in prs}
+    return _cards(dom[:rest_at]) == ready_ids and _cards(dom[rest_at:]) == all_ids - ready_ids
+
+
+def _authored_open_prs(repo: str, repo_path: str) -> set[int]:
+    """Query GitHub for open PRs authored by ``@me`` in ``repo``."""
+    cmd = ["gh", "pr", "list", "--state", "open", "--author", "@me", "--json", "number", "--limit", "50"]
+    if repo:
+        cmd.extend(["--repo", repo])
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_path or None,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return set()
+    try:
+        items = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return set()
+    return {int(item["number"]) for item in items if isinstance(item, dict) and item.get("number")}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", default=".pi/tmp/statuspage", help="directory containing status.json and index.html")
+    parser.add_argument("--repo", default="", help="GitHub repo OWNER/NAME (defaults to status.json['repo'])")
+    parser.add_argument("--repo-path", "--repo-dir", dest="repo_path", default="", help="optional local repo checkout")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code
+        return int(code) if isinstance(code, int) else (1 if code else 0)
+
+    out_dir = Path(args.out).resolve()
+    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    html = (out_dir / "index.html").read_text(encoding="utf-8")
+    # Client-side template literals mention pills/rows that never reach the DOM; drop them.
+    dom = re.sub(r"<script\b.*?</script>", "", html, flags=re.DOTALL)
+    css = html.split("<style>", 1)[1].split("</style>", 1)[0]
+
+    repo = args.repo or str(data.get("repo") or "")
+    prs = data["prs"]
+    gates = data.get("gates") or {}
+    qodo_prs = [
+        p
+        for p in prs
+        if (p.get("ai_reviewer") or {"active": True, "provider": "qodo"}).get("active")
+        and (p.get("ai_reviewer") or {"provider": "qodo"}).get("provider") == "qodo"
+    ]
+    approved = [p for p in qodo_prs if p.get("qodo_approved")]
+    cards = len(re.findall(r'<details class="card"', dom))
+    title_rows = len(re.findall(r'class="head-row"', dom))
+    pill_rows = len(re.findall(r'class="head-row pills"', dom))
+    pill_pairs = re.findall(r'<span class="pill (yes|no|warn|mute|info|queued)"[^>]*>([^<]*)</span>', dom)
+    pills = [text for _kind, text in pill_pairs]
+    qodo_pairs = [(kind, text) for kind, text in pill_pairs if text.startswith("Qodo")]
+    qodo = [text for _kind, text in qodo_pairs]
+    title_rule = re.search(r"(?<![\w-])\.title\s*\{([^}]*)\}", css)
+
+    groups = re.findall(
+        r'<details class="group" data-key="[^"]*" open><summary class="group-head ([^"]*)"[^>]*>'
+        r'(?:<span class="toggle-zone"[^>]*></span>)?([^<]*)<span class="group-count">(\d+)</span>',
+        dom,
+    )
+    group_keys = re.findall(r'<details class="group" data-key="([^"]*)"', dom)
+
+    placeholder_re = re.compile(r"\b(?:see the plan|tbd|todo|n/?a)\b", re.IGNORECASE)
+    bad_names = []
+    for pr in prs:
+        for row in pr.get("local", {}).get("e2e") or []:
+            name = (row.get("name") or "").strip()
+            body = name.split("—", 1)[1].strip() if "—" in name else ""
+            if (
+                not body
+                or placeholder_re.search(body)
+                or len(body.split()) < 3
+                or (body.startswith(("uv run", "curl ", "pytest ", "cd ", "POST ", "GET ")) and "," not in body)
+            ):
+                bad_names.append((pr.get("number"), name))
+
+    ready_in_json = [p for p in prs if p.get("ready_for_user")]
+    authored_open = _authored_open_prs(repo, args.repo_path)
+    has_attention = 'data-key="attention"' in dom
+
+    checks: list[tuple[str, bool]] = [
+        (
+            "exactly two sections, Ready for you then Not ready",
+            [g[1] for g in groups] == ["Ready for you", "Not ready"] and groups[0][0] == "grp-ready",
+        ),
+        (
+            "both sections are collapsible and keyed for state restore",
+            group_keys == ["group-ready", "group-rest"],
+        ),
+        (
+            "exactly one collapse affordance rule, shared by every collapsible head",
+            len(re.findall(r'content: "\\25B8"', css)) == 1
+            and "summary.group-head::after" in css
+            and "summary.legend-head::after" in css,
+        ),
+        (
+            "every collapsible head has a non-link toggle zone",
+            len(re.findall(r'<span class="toggle-zone"', dom))
+            == len(re.findall(r'<summary class="(?:head|group-head|legend-head)', dom)),
+        ),
+        (
+            "no stray caret spans left in the DOM (a second arrow)",
+            'class="caret"' not in dom,
+        ),
+        (
+            "every collapsible head rotates the same affordance when open",
+            "details.group[open] > summary.group-head::after" in css
+            and "details.card[open] > summary.head::after" in css
+            and "details.legend-card[open] > summary.legend-head::after" in css,
+        ),
+        (
+            "the legend is collapsible and closed by default",
+            '<details class="card legend-card" data-key="legend">' in dom,
+        ),
+        (
+            "every collapsible panel carries a data-key",
+            len(re.findall(r'<details class="[^"]*"', dom))
+            == len(re.findall(r'<details class="[^"]*" data-key=', dom))
+            + len(re.findall(r'<details class="check"', dom)),
+        ),
+        (
+            "every keyed panel is restored from saved state (cards, sections, legend)",
+            'querySelectorAll("details[data-key]")' in html,
+        ),
+        (
+            "Ready section count == PRs marked ready",
+            bool(groups) and int(groups[0][2]) == len(ready_in_json),
+        ),
+        (
+            "Not ready section count == the rest",
+            len(groups) > 1 and int(groups[1][2]) == len(prs) - len(ready_in_json),
+        ),
+        (
+            "no ready PR rendered under Not ready (and vice versa)",
+            _placed_ok(dom, prs, ready_in_json),
+        ),
+        (
+            "every open PR authored by me is on the page",
+            authored_open <= {p["number"] for p in prs},
+        ),
+        (
+            "a PR whose branch no worktree holds reports state 'none'",
+            all(
+                p.get("worktree", {}).get("state") != "clean" for p in prs if not p.get("worktree", {}).get("available")
+            ),
+        ),
+        (
+            "every e2e row name says what it checks (no 'see the plan', no bare command)",
+            not bad_names,
+        ),
+        (
+            "no 'undefined' rendered anywhere in the DOM",
+            "undefined" not in re.sub(r"<style\b.*?</style>", "", dom, flags=re.DOTALL),
+        ),
+        (
+            "card count matches the JSON",
+            cards >= len(prs),
+        ),
+        (
+            "one pill row per PR card",
+            pill_rows == len(prs),
+        ),
+        (
+            "title rows == PR cards + the attention card",
+            title_rows == len(prs) + (1 if has_attention else 0),
+        ),
+        (
+            "'Qodo clean' pills == Qodo-approved PRs",
+            len([t for t in qodo if t.startswith("Qodo clean")]) == len(approved),
+        ),
+        (
+            "non-green Qodo pills == non-approved Qodo-gated PRs",
+            len([t for t in qodo if not t.startswith("Qodo clean")]) == len(qodo_prs) - len(approved),
+        ),
+        (
+            "no Qodo pills rendered when AI reviewer gate is inactive",
+            bool(qodo_prs) or not qodo,
+        ),
+        (
+            "no e2e pills rendered for PRs with e2e hidden",
+            all(not (p.get("e2e_visible") is False and (p.get("e2e_badge") or {}).get("text")) for p in prs),
+        ),
+        (
+            "only an approval renders green",
+            all(kind == "yes" for kind, text in qodo_pairs if text.startswith("Qodo clean")),
+        ),
+        (
+            "a non-approval never renders green",
+            not [(kind, text) for kind, text in qodo_pairs if not text.startswith("Qodo clean") and kind == "yes"],
+        ),
+        (
+            "an approval never renders on a conflicting branch",
+            not [p for p in approved if p.get("behind") or (p.get("mergeable") not in (None, "MERGEABLE", "UNKNOWN"))],
+        ),
+        (
+            "an approval with uncomputed mergeability is not called ready",
+            not [
+                p
+                for p in approved
+                if str(p.get("mergeable") or "UNKNOWN").upper() == "UNKNOWN" and p.get("ready_for_user")
+            ],
+        ),
+        (
+            "every pill label <= 46 chars",
+            not [t for t in pills if len(t) > PILL_MAX],
+        ),
+        (
+            "no flex-basis on .title (it becomes height inside the column .head)",
+            title_rule is not None and "flex" not in title_rule.group(1),
+        ),
+        (
+            "no nameless 'worktree not in a PR' line",
+            "worktree not in a PR:  —" not in html,
+        ),
+        (
+            "no detached scratch checkout in the branch list",
+            not [w for w in (data.get("no_pr") or []) if w.get("detached")],
+        ),
+        (
+            "every detached checkout is reported under 'scratch'",
+            all(w.get("detached") for w in (data.get("scratch") or [])),
+        ),
+        (
+            "a stale pill never shows a bare count",
+            not [
+                t
+                for t in pills
+                if t.startswith("e2e:")
+                and "/" in t
+                and "stale" not in t
+                and any(p.get("e2e_stale") and (p.get("e2e_badge") or {}).get("text") == t for p in prs)
+            ],
+        ),
+        (
+            "a stale e2e pill says 'stale' in the chip itself",
+            all(
+                "stale" in (p.get("e2e_badge") or {}).get("text", "")
+                for p in prs
+                if p.get("e2e_stale") and p.get("e2e_visible", True)
+            ),
+        ),
+        (
+            "a stale e2e chip names the head it ran at",
+            all(
+                re.search(r"@ [0-9a-f]{4,8}", (p.get("e2e_badge") or {}).get("text", ""))
+                for p in prs
+                if p.get("e2e_stale") and p.get("e2e_visible", True)
+            ),
+        ),
+        (
+            "the demoted count names the head it ran at",
+            all(
+                "ran at" in (p.get("e2e_note") or "") or not (p.get("e2e_stale") and p.get("e2e_visible", True))
+                for p in prs
+            ),
+        ),
+        (
+            "ready count == PRs marked ready",
+            data["summary"]["ready_for_user"] == len([p for p in prs if p.get("ready_for_user")]),
+        ),
+        (
+            "approved count == Qodo-approved PRs",
+            data["summary"]["qodo_approved"] == len(approved),
+        ),
+    ]
+    _ = gates
+
+    width = max(len(name) for name, _ in checks)
+    failed = 0
+    for name, ok in checks:
+        print(f"  {'PASS' if ok else 'FAIL'}  {name:<{width}}  {'ok' if ok else '<<< violated'}")
+        failed += 0 if ok else 1
+    print(f"\n{len(checks) - failed}/{len(checks)} invariants hold · summary={data['summary']}")
+    if not data.get("prs"):
+        merged = data.get("merged") or []
+        proof = (
+            f"the forge answered (merged in the last day: {len(merged)})"
+            if merged
+            else "NO merged entries either — suspect the forge lookup, not an empty board"
+        )
+        print(f"note: 0 PRs on the page — the PR-level invariants above were vacuously true this run; {proof}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

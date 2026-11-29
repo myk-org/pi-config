@@ -354,6 +354,8 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
 }
 
 let diffPort: number | null = null;
+let statuspagePort: number | null = null;
+let statuspageSlug: string | null = null;
 let isStreaming = false;
 
 export const TUI_PERIODIC_STATUS_INTERVAL_MS = 10_000;
@@ -1202,6 +1204,8 @@ export function registerPidash(
         sessionFile: currentSessionFile,
         thinkingLevel: thinking,
         diffPort,
+        statuspagePort,
+        statuspageSlug,
         name: (pi as any).getSessionName?.() || undefined,
         comsName: comsIdentity.comsName,
         comsPurpose: comsIdentity.comsPurpose,
@@ -1408,6 +1412,20 @@ export function registerPidash(
         client.send({ type: "update_info", diffPort: port });
       }
     });
+
+    // Track built-in statuspage daemon port & active repo slug (#1550)
+    pi.events.on("statuspage:info", (info: unknown) => {
+      if (info && typeof info === "object") {
+        const rec = info as { port?: unknown; slug?: unknown };
+        statuspagePort = typeof rec.port === "number" && rec.port > 0 ? rec.port : null;
+        statuspageSlug = typeof rec.slug === "string" && rec.slug.trim() ? rec.slug.trim() : null;
+      } else {
+        statuspagePort = null;
+        statuspageSlug = null;
+      }
+      client.send({ type: "update_info", statuspagePort, statuspageSlug });
+    });
+    try { pi.events.emit("statuspage:request-info", undefined); } catch {}
   }
 
   /** Register pi.events.on() listeners for pidash-specific events. */

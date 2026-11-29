@@ -190,6 +190,60 @@
     "min": 1,
     "group": "Dashboard"
   },
+  "statuspage_enable": {
+    "description": "Enable built-in loopback PR & work Status Page daemon",
+    "type": "bool_enable",
+    "env": "PI_STATUSPAGE_ENABLE",
+    "default": true,
+    "group": "Dashboard"
+  },
+  "statuspage_port": {
+    "description": "Port for built-in Status Page server",
+    "type": "port",
+    "env": "PI_STATUSPAGE_PORT",
+    "default": 47145,
+    "min": 1,
+    "group": "Dashboard"
+  },
+  "statuspage_ai_reviewer": {
+    "description": "AI reviewer readiness gate on Status Page: auto (detect repo/PR), qodo, coderabbit, or off",
+    "type": "string",
+    "enum": [
+      "auto",
+      "qodo",
+      "coderabbit",
+      "off"
+    ],
+    "env": "PI_STATUSPAGE_AI_REVIEWER",
+    "default": "auto",
+    "group": "Dashboard"
+  },
+  "statuspage_e2e_gate": {
+    "description": "Local E2E readiness gate on Status Page (.pi/tmp/statuspage/local-checks.json): auto, required, advisory, or off",
+    "type": "string",
+    "enum": [
+      "auto",
+      "required",
+      "advisory",
+      "off"
+    ],
+    "env": "PI_STATUSPAGE_E2E_GATE",
+    "default": "auto",
+    "group": "Dashboard"
+  },
+  "statuspage_stage_branch": {
+    "description": "Local integration branch tracked on Status Page: auto (tracks stage when present), off, or a custom branch name",
+    "type": "string",
+    "env": "PI_STATUSPAGE_STAGE_BRANCH",
+    "default": "auto",
+    "group": "Dashboard"
+  },
+  "statuspage_required_checks": {
+    "description": "Extra required CI check names enforced by Status Page in addition to detected checks",
+    "type": "string_list",
+    "default": [],
+    "group": "Dashboard"
+  },
   "internal_operations_provider": {
     "description": "Provider for internal ops like dreaming (empty = use session model)",
     "type": "string",

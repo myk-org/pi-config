@@ -139,6 +139,13 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
     if (parsed.gitChanges !== undefined) piClient.session.gitChanges = parsed.gitChanges;
     if (parsed.contextWindow !== undefined) piClient.session.contextWindow = parsed.contextWindow;
     if (parsed.diffPort !== undefined) piClient.session.diffPort = parsed.diffPort;
+    if (parsed.statuspagePort !== undefined) piClient.session.statuspagePort = parsed.statuspagePort;
+    if (parsed.statuspageSlug !== undefined) {
+      piClient.session.statuspageSlug =
+        typeof parsed.statuspageSlug === "string" && parsed.statuspageSlug.trim()
+          ? parsed.statuspageSlug.trim()
+          : null;
+    }
     if (parsed.thinkingLevel !== undefined) piClient.session.thinkingLevel = parsed.thinkingLevel;
     if (parsed.comsName !== undefined) {
       if (piClient.session.supervisedPeer !== true || parsed.comsName) {
