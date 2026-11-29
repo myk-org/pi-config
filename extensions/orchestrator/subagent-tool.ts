@@ -1872,8 +1872,8 @@ export function registerSubagentTool(
                   type: "text",
                   text:
                     `Blocked: project-local agents (${projAgents.map((a) => a.name).join(", ")}) require interactive TUI confirmation, ` +
-                    `which is unavailable in this headless/non-TUI session. Pass confirmProjectAgents: false only if explicitly authorized, ` +
-                    `or use built-in/user agents (agentScope: "user").`,
+                    `which is unavailable in this headless/non-TUI session. Use built-in/user agents (agentScope: "user") ` +
+                    `or run from an interactive TUI session.`,
                 },
               ],
               details: mkd(

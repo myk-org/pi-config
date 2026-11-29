@@ -320,6 +320,7 @@ describe("subagent, settings_set, and ask_user fail closed in headless/non-TUI s
       );
       assert.equal(rpcRes.isError, true);
       assert.match(rpcRes.content[0].text, /project-local agents.*headless\/non-TUI/i);
+      assert.doesNotMatch(rpcRes.content[0].text, /confirmProjectAgents/i);
       assert.equal(rpc.getPromptCalls(), 0);
       assert.equal(spawns, 0);
 
