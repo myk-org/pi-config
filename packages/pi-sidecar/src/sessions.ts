@@ -1382,18 +1382,21 @@ export class SessionStore {
       prevPricingKnown: boolean;
       prevModelObj: unknown;
       prevThinkingLevel: unknown;
+      prevFailoverActiveSinceMs: number | undefined;
     }> => {
       const prevProvider = entry.activeProvider;
       const prevModel = entry.activeModel;
       const prevPricingKnown = entry.pricingKnown;
       const prevModelObj = entry.session.model ?? entry.modelRegistry?.find?.(prevProvider, prevModel);
       const prevThinkingLevel = entry.session.thinkingLevel ?? "off";
+      const prevFailoverActiveSinceMs = entry.failoverActiveSinceMs;
       const base = {
         prevProvider,
         prevModel,
         prevPricingKnown,
         prevModelObj,
         prevThinkingLevel,
+        prevFailoverActiveSinceMs,
       };
       if (!failoverActive || !failoverConfig || streamedAnyOutput || entry.abortState.requested) {
         return { ...base, switched: false, abortedAfterSwitch: false };
@@ -1480,6 +1483,7 @@ export class SessionStore {
       prevPricingKnown: boolean;
       prevModelObj: unknown;
       prevThinkingLevel: unknown;
+      prevFailoverActiveSinceMs: number | undefined;
       backupSpec?: string;
     }, reason: string): Promise<void> => {
       if (!state.prevModelObj || typeof entry.session.setModel !== "function") {
@@ -1501,12 +1505,7 @@ export class SessionStore {
         entry.activeProvider = state.prevProvider;
         entry.activeModel = state.prevModel;
         entry.pricingKnown = state.prevPricingKnown;
-        if (
-          state.prevProvider === entry.transcriptHeader.provider
-          && state.prevModel === entry.transcriptHeader.model
-        ) {
-          entry.failoverActiveSinceMs = undefined;
-        }
+        entry.failoverActiveSinceMs = state.prevFailoverActiveSinceMs;
         logger.debug(
           `[sidecar] backup_model_failover_rolled_back: session=${id}, reason=${reason}, restored=${state.prevProvider}/${state.prevModel}`,
         );

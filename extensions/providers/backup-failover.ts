@@ -1039,15 +1039,13 @@ export function registerBackupModelFailover(
       const selectedSpec = event?.model?.provider && event?.model?.id
         ? `${String(event.model.provider)}/${String(event.model.id)}`
         : undefined;
-      if (selectedSpec !== activeFailover.backupSpec) {
-        log.debug("backup_model_failover_return_cleared", {
-          reason: "user_model_select",
-          source: event?.source,
-          selectedModel: selectedSpec,
-          previousBackup: activeFailover.backupSpec,
-        });
-        activeFailover = undefined;
-      }
+      log.debug("backup_model_failover_return_cleared", {
+        reason: "user_model_select",
+        source: event?.source,
+        selectedModel: selectedSpec,
+        previousBackup: activeFailover.backupSpec,
+      });
+      activeFailover = undefined;
     },
   };
 }

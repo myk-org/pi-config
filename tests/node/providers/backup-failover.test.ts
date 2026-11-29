@@ -1103,6 +1103,59 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
     assert.equal(fake.setModelCalls.length, 1);
   });
 
+  it("cancels pending auto-return when user explicitly re-selects the active backup model", async () => {
+    let clockMs = 1_000_000;
+    const ctx: any = {
+      cwd: "/tmp/proj",
+      model: primary,
+      modelRegistry: makeRegistry([primary, backup2]),
+      hasUI: false,
+      getContextUsage: () => ({ tokens: 2000 }),
+    };
+    const fake = createFakePi({
+      initialThinking: "high",
+      onSetModel: async (model) => {
+        ctx.model = model;
+        return true;
+      },
+    });
+
+    const handle = registerBackupModelFailover(fake.pi, {
+      getConfig: () => ({
+        enabled: true,
+        backupModels: ["openai/gpt-4o"],
+        cooldownMinutes: 5,
+      }),
+      now: () => clockMs,
+    });
+
+    await fake.emitAsync("before_agent_start", { prompt: "first" }, ctx);
+    await fake.emitAsync(
+      "agent_before_settle",
+      makeBeforeSettleEvent({
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        stopReason: "error",
+        errorMessage: "503 Service Unavailable",
+        content: [],
+        usage: { output: 0 },
+      }),
+      ctx,
+    );
+    await fake.emitAsync("agent_settled", { aborted: false }, ctx);
+    assert.equal(ctx.model.id, "gpt-4o");
+
+    // User explicitly selects the active backup model itself -> cancels pending auto-return.
+    handle.onModelSelect({ model: backup2, source: "set" });
+
+    clockMs += 10 * 60_000;
+    await fake.emitAsync("before_agent_start", { prompt: "keep explicit backup" }, ctx);
+
+    assert.equal(ctx.model.id, "gpt-4o");
+    assert.equal(fake.setModelCalls.length, 1);
+  });
+
   it("skips auto-return when context grew beyond primary 90% window", async () => {
     let clockMs = 1_000_000;
     const spy = createSpyLogger();

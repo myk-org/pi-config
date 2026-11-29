@@ -184,7 +184,7 @@ pi-config/
 │       ├── session-restore.ts      # Unified session_start / model_select / thinking_level_select / session_shutdown restore lifecycle (#1360)
 │       ├── restore-default-model.ts # Cold-start restore of saved default (provider-agnostic) after auth-race fallback (#753)
 │       ├── last-thinking-level.ts  # Per-model thinking-level persistence, locking, clamping, and policy helpers
-│       └── backup-failover.ts      # Opt-in pre-stream backup-model failover with availability, image-capability, <90% context-fit & thinking clamping (#1580)
+│       └── backup-failover.ts      # Opt-in pre-stream backup-model failover with availability, image-capability, <90% context-fit, thinking clamping & cooldown auto-return (#1580)
 ├── templates/                       # Immutable prompt templates (source files for /create-* commands)
 │   └── coms-feature-manager-prompt.md  # Coms feature manager template
 ├── prompts/                         # Prompt templates (slash commands)
@@ -270,7 +270,7 @@ pi-config/
 │       │   ├── server.ts            # CLI entry point
 │       │   ├── sessions.ts          # SessionStore — active sessions, SSE streaming, redaction holdback, abort, transcripts
 │       │   ├── provider-runtime.ts  # ProviderRuntime seam + PiProviderRuntime (extension resolution, snapshots, SDK runtime, discovery, session creation, backup failover)
-│       │   ├── backup-failover.ts   # Opt-in pre-stream backup-model failover mirrored for sidecar rootDir (#1580)
+│       │   ├── backup-failover.ts   # Opt-in pre-stream backup-model failover & cooldown auto-return mirrored for sidecar rootDir (#1580)
 │       │   ├── http-tool-executor.ts # HTTP-backed custom tool execution
 │       │   ├── watchdog.ts          # Health-check poller for companion backend
 │       │   ├── pi-version.ts        # Pi SDK version floor assertion
@@ -283,7 +283,7 @@ pi-config/
 │       │   ├── clean-dist.mjs       # Portable postbuild: strip dist/.gitignore + Python artifacts
 │       │   └── enforce-protobufjs-floor.mjs # Postinstall protobufjs version fix
 │       ├── tests/                   # Sidecar tests
-│       │   ├── test_ts/             # TypeScript unit tests (node:test)
+│       │   ├── test_ts/             # TypeScript unit tests (node:test, incl. backup-failover.test.ts)
 │       │   ├── test_python/         # Python client tests (pytest)
 │       │   └── e2e/                 # End-to-end live battery (opt-in: pytest -m e2e)
 │       ├── examples/               # Usage examples (Python + TypeScript)
