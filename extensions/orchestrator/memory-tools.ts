@@ -32,8 +32,19 @@ import {
 import { vectorSearch, embedMissing } from "./memory-embeddings.js";
 import { maybePromoteAfterReinforce } from "./memory-promotion.js";
 import { addMemoryEntry, editMemoryEntry, formatNotFoundWithCandidates, removeMemoryEntry } from "./memory-store.js";
+import {
+  clearProvenanceSessionState,
+  getProvenanceSessionSnapshot,
+  recordToolResultForProvenance,
+  recordUserMessage,
+} from "./memory-provenance.js";
+import { formatLintSummary, loadLastLintSummary, previewMemoryLint } from "./memory-lint.js";
 
 const CATEGORY_DESC = "preference|lesson|pattern|decision|done|mistake";
+
+function getSessionKey(ctx: any): string | undefined {
+  return ctx?.sessionManager?.getSessionId?.() || undefined;
+}
 
 // ── Shared search & formatting helpers ──────────────────────────────
 
@@ -72,6 +83,8 @@ function formatProvenance(scored: ScoredEntry | undefined): string {
   if (scored?.sourceSession) provParts.push(`session: ${scored.sourceSession}`);
   if (scored?.derivedFrom) provParts.push(`from: ${scored.derivedFrom}`);
   if (scored?.informs?.length) provParts.push(`informs: ${scored.informs.join(", ")}`);
+  if (scored?.supportVerified === true) provParts.push("quote: verified");
+  else if (scored?.supportVerified === false) provParts.push("quote: unverified");
   return provParts.length ? ` [${provParts.join("; ")}]` : "";
 }
 
@@ -317,19 +330,39 @@ function registerMemoryAdd(pi: ExtensionAPI): void {
       informs: Type.Optional(
         Type.Array(Type.String(), { description: "Targets informed (e.g. git, pr-review)" }),
       ),
+      supportQuote: Type.Optional(
+        Type.String({ description: "User quote (<=400 chars)" }),
+      ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      // Unified write path (issue #915, #1354): validation, grant-phrase guardrail,
-      // contradiction gate, dedup, topic cap, scope — all in memory-store.ts.
-      // Session-scoped writes carry the current session id when the caller
-      // did not supply one, so scope eligibility can be evaluated later.
-      if (params.scope === "session" && !params.sourceSession) {
-        const sid = (ctx as any).sessionManager?.getSessionId?.();
-        if (sid) params.sourceSession = sid;
-      }
-      const result = await addMemoryEntry(ctx.cwd, params);
-      log.info("memory_add", params.category, params.text.slice(0, 60), result.status);
-      return { content: [{ type: "text", text: result.message }], details: undefined };
+      // Unified write path (issue #915, #1354, #1579): validation, secret guard,
+      // grant-phrase guardrail, contradiction gate, quote provenance, dedup,
+      // topic cap, scope — all in memory-store.ts.
+      const sessionId = getSessionKey(ctx);
+      const input = {
+        ...params,
+        ...(params.scope === "session" && !params.sourceSession && sessionId
+          ? { sourceSession: sessionId }
+          : {}),
+        provenanceContext: getProvenanceSessionSnapshot(sessionId),
+      };
+      const result = await addMemoryEntry(ctx.cwd, input);
+      log.info(
+        "memory_add",
+        params.category,
+        result.errorCode === "secret_rejected" ? "[redacted-secret]" : params.text.slice(0, 60),
+        result.status,
+      );
+      const details =
+        result.errorCode || result.supportVerified !== undefined
+          ? {
+              status: result.status,
+              ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+              ...(result.secretLabel ? { secretLabel: result.secretLabel } : {}),
+              ...(result.supportVerified !== undefined ? { supportVerified: result.supportVerified } : {}),
+            }
+          : undefined;
+      return { content: [{ type: "text", text: result.message }], details };
     },
   });
 }
@@ -525,10 +558,18 @@ function registerMemoryConsolidate(pi: ExtensionAPI): void {
         byCategory[entry.category].push(`${entry.pinned ? "(pinned) " : ""}${entry.text}`);
       }
 
-      // Build consolidation prompt for the AI
+      // Build consolidation prompt for the AI (with read-only zero-LLM lint preview, #1579)
+      const lintPreview = previewMemoryLint(cwd);
+      const lastLint = loadLastLintSummary(cwd);
+
       let report = `## Memory Consolidation Report\n\n`;
       report += `**Total entries:** ${topicEntries.length}\n`;
-      report += `**Categories:** ${Object.keys(byCategory).join(", ")}\n\n`;
+      report += `**Categories:** ${Object.keys(byCategory).join(", ")}\n`;
+      report += `**Zero-LLM lint preview:** ${formatLintSummary(lintPreview.summary)}\n`;
+      if (lastLint) {
+        report += `**Last pre-dream lint:** ${formatLintSummary(lastLint)} (${lastLint.lastRunAt})\n`;
+      }
+      report += `\n`;
 
       for (const [cat, entries] of Object.entries(byCategory)) {
         report += `### ${cat} (${entries.length})\n`;
@@ -552,7 +593,10 @@ function registerMemoryConsolidate(pi: ExtensionAPI): void {
       report += `5. **NEVER touch pinned entries** — they are user-explicit and permanent.\n\n`;
       report += `*Take actions using memory_edit and memory_remove. Write promotions.md for graduation candidates.*`;
 
-      return { content: [{ type: "text", text: report }], details: undefined };
+      return {
+        content: [{ type: "text", text: report }],
+        details: { lintPreview: lintPreview.summary, lastLint },
+      };
     },
   });
 }
@@ -566,6 +610,30 @@ export function registerMemoryTools(pi: ExtensionAPI): void {
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
   const state = { embeddingsMigrated: false };
+
+  // Track recent real user-authored messages (never tool results or assistant
+  // messages) and untrusted tool outputs for quote provenance verification (#1579).
+  if (typeof pi.on === "function") {
+    pi.on("session_start", (_event, ctx) => {
+      clearProvenanceSessionState(getSessionKey(ctx));
+    });
+    pi.on("session_shutdown", (_event, ctx) => {
+      clearProvenanceSessionState(getSessionKey(ctx));
+    });
+    pi.on("input", (event, ctx) => {
+      if ((event as any)?.source === "extension") return;
+      const text = typeof (event as any)?.text === "string" ? (event as any).text : "";
+      if (text.trim()) {
+        recordUserMessage(getSessionKey(ctx), text);
+      }
+    });
+    pi.on("tool_result", (event, ctx) => {
+      const toolName = typeof (event as any)?.toolName === "string" ? (event as any).toolName : "";
+      if (toolName) {
+        recordToolResultForProvenance(getSessionKey(ctx), toolName);
+      }
+    });
+  }
 
   registerMemorySearch(pi, state);
   registerMemoryReinforce(pi);

@@ -33,13 +33,18 @@ import {
 import { dirname, join } from "node:path";
 import { getProjectMemoryDir } from "./utils.js";
 import {
+  type CueType,
   type EnforcementAction,
   type EnforcementTrigger,
+  type LifecycleState,
   type MemoryCategory,
   type MemoryScope,
   type ScoredEntry,
+  type UserState,
   VALID_CATEGORIES,
   PINNED_SCORE,
+  calculateStability,
+  lifecycleFromScore,
   entryHash,
   hasEnforcementFields,
   loadScores,
@@ -51,6 +56,14 @@ import {
   hasDurabilityMarker,
   rebuild,
 } from "./memory-scoring.js";
+import {
+  MAX_SUPPORT_QUOTE_CHARS,
+  type ProvenanceSessionSnapshot,
+  detectMemorySecret,
+  findMatchingUserQuote,
+  quoteSupportsMemoryText,
+  verifySupportQuote,
+} from "./memory-provenance.js";
 import {
   ALL_TOPIC_NAMES,
   CATEGORY_TO_TOPIC,
@@ -178,6 +191,10 @@ export interface AddMemoryInput {
   sourceSession?: string;
   derivedFrom?: string;
   informs?: string[];
+  /** Optional verbatim user-message quote supporting this memory (max 400 chars, #1579). */
+  supportQuote?: string;
+  /** Session user-message & untrusted-tool context for quote provenance verification (#1579). */
+  provenanceContext?: ProvenanceSessionSnapshot;
 }
 
 export type AddMemoryStatus =
@@ -185,9 +202,20 @@ export type AddMemoryStatus =
   | "reinforced" // exact or near-duplicate match — existing entry reinforced
   | "rejected"; // validation, guardrail, conflict, or capacity rejection
 
+export type MemoryRejectionCode =
+  | "secret_rejected"
+  | "validation"
+  | "guardrail"
+  | "conflict"
+  | "capacity";
+
 export interface AddMemoryResult {
   status: AddMemoryStatus;
   message: string;
+  errorCode?: MemoryRejectionCode;
+  secretLabel?: string;
+  supportQuote?: string;
+  supportVerified?: boolean;
 }
 
 export interface EditMemoryInput {
@@ -209,6 +237,8 @@ export type EditMemoryStatus =
 export interface EditMemoryResult {
   status: EditMemoryStatus;
   message: string;
+  errorCode?: MemoryRejectionCode;
+  secretLabel?: string;
 }
 
 export type RemoveMemoryResult =
@@ -345,6 +375,8 @@ export interface EntryProvenancePatch {
   sourceSession?: string;
   derivedFrom?: string;
   informs?: string[];
+  supportQuote?: string;
+  supportVerified?: boolean;
 }
 
 export type TopicRestoreReport = {
@@ -424,6 +456,117 @@ function toolNameTriggerWarning(trigger: string | undefined, action: string | un
     return advise(`warning: trigger "tool_name ${tool}" with action ${action ?? "(none)"} applies to EVERY bash call — usually over-broad; prefer a bash_contains pattern targeting the specific command`);
   }
   return null;
+}
+
+/**
+ * Reject memory writes containing raw credentials, API keys, tokens, private keys,
+ * URL passwords, or payment card numbers (#1579). Never echoes or logs the secret value.
+ */
+function checkSecretFields(
+  category: string,
+  fields: ReadonlyArray<{ field: string; value?: string }>,
+): { errorCode: "secret_rejected"; secretLabel: string; message: string } | null {
+  for (const { field, value } of fields) {
+    if (!value) continue;
+    const hit = detectMemorySecret(value);
+    if (hit.matched && hit.label) {
+      log.warn("memory_secret_rejected", { category, field, label: hit.label });
+      return {
+        errorCode: "secret_rejected",
+        secretLabel: hit.label,
+        message:
+          `Rejected [secret_rejected]: ${field} contains a sensitive credential or secret (${hit.label}). ` +
+          `Never store raw credentials, API keys, tokens, or payment card numbers in project memory.`,
+      };
+    }
+  }
+  return null;
+}
+
+interface ResolvedQuoteProvenance {
+  supportQuote?: string;
+  supportVerified?: boolean;
+  warning?: string;
+}
+
+/**
+ * Resolve and verify `supportQuote` against recent real user messages in session state (#1579).
+ * Logs `memory_unverified_quote` when an explicit quote does not match or when saving after
+ * untrusted tool outputs without user-message support.
+ */
+function resolveQuoteProvenance(
+  category: string,
+  text: string,
+  input: Pick<AddMemoryInput, "supportQuote" | "provenanceContext">,
+): ResolvedQuoteProvenance {
+  const ctx = input.provenanceContext;
+  const rawQuote = typeof input.supportQuote === "string" ? input.supportQuote.trim() : "";
+
+  if (rawQuote) {
+    if (rawQuote.length > MAX_SUPPORT_QUOTE_CHARS) {
+      log.warn("memory_unverified_quote", {
+        category,
+        text: text.slice(0, 80),
+        reason: "quote_too_long",
+        length: rawQuote.length,
+        sawUntrustedToolOutput: ctx?.sawUntrustedToolOutput ?? false,
+        lastUntrustedTool: ctx?.lastUntrustedTool,
+      });
+      return {
+        supportVerified: false,
+        warning: `warning: supportQuote exceeds ${MAX_SUPPORT_QUOTE_CHARS} chars and could not be verified`,
+      };
+    }
+    if (ctx && verifySupportQuote(rawQuote, ctx.userMessages) && quoteSupportsMemoryText(rawQuote, text)) {
+      return {
+        supportQuote: rawQuote,
+        supportVerified: true,
+      };
+    }
+    const reason =
+      ctx && verifySupportQuote(rawQuote, ctx.userMessages)
+        ? "quote_unrelated_to_memory"
+        : "quote_not_in_user_messages";
+    log.warn("memory_unverified_quote", {
+      category,
+      text: text.slice(0, 80),
+      reason,
+      sawUntrustedToolOutput: ctx?.sawUntrustedToolOutput ?? false,
+      lastUntrustedTool: ctx?.lastUntrustedTool,
+    });
+    return {
+      supportVerified: false,
+      warning:
+        reason === "quote_unrelated_to_memory"
+          ? "warning: supportQuote does not relate to the memory text being saved"
+          : "warning: supportQuote could not be verified against recent user messages",
+    };
+  }
+
+  if (!ctx) return {};
+
+  const autoQuote = findMatchingUserQuote(text, ctx.userMessages);
+  if (autoQuote) {
+    return {
+      supportQuote: autoQuote,
+      supportVerified: true,
+    };
+  }
+
+  if (ctx.sawUntrustedToolOutput) {
+    log.warn("memory_unverified_quote", {
+      category,
+      text: text.slice(0, 80),
+      reason: "after_untrusted_tool_output",
+      lastUntrustedTool: ctx.lastUntrustedTool,
+    });
+    return {
+      supportVerified: false,
+      warning: `warning: saved after untrusted tool output (${ctx.lastUntrustedTool ?? "tool"}) without matching user-message quote`,
+    };
+  }
+
+  return {};
 }
 
 /** Shared text guardrails for both addMemoryEntry and editMemoryEntry:
@@ -610,6 +753,7 @@ function reinforceOnDedup(
   cwd: string,
   existingLine: string,
   input: AddMemoryInput,
+  quoteProv?: ResolvedQuoteProvenance,
 ): { found: boolean; merged: boolean } {
   const hash = entryHash(existingLine);
   let found = false;
@@ -644,6 +788,17 @@ function reinforceOnDedup(
       }
       existing.expiresAt = new Date(Date.now() + SESSION_SCOPE_TTL_MS).toISOString();
       log.info("memory_scope_rebound", existingLine.slice(0, 60), input.sourceSession);
+    }
+
+    // Merge quote provenance on dedup reinforcement: a verified quote upgrades
+    // an unverified or absent quote; never downgrade an already-verified quote.
+    if (quoteProv) {
+      if (quoteProv.supportVerified === true && quoteProv.supportQuote) {
+        existing.supportQuote = quoteProv.supportQuote;
+        existing.supportVerified = true;
+      } else if (quoteProv.supportVerified === false && existing.supportVerified === undefined) {
+        existing.supportVerified = false;
+      }
     }
 
     // Merge enforcement fields when supplied
@@ -745,6 +900,25 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
     };
   }
 
+  // 1a. Secret guard (#1579): reject raw credentials/API keys/card numbers across
+  // all persisted string fields and all scopes without leaking the secret value.
+  const secretRejection = checkSecretFields(category, [
+    { field: "text", value: text },
+    { field: "trigger", value: input.trigger },
+    { field: "action", value: input.action },
+    { field: "verifier", value: input.verifier },
+    { field: "sourceSession", value: input.sourceSession },
+    { field: "derivedFrom", value: input.derivedFrom },
+    { field: "supportQuote", value: input.supportQuote },
+    ...(input.informs ?? []).map((value) => ({ field: "informs", value })),
+  ]);
+  if (secretRejection) {
+    return {
+      status: "rejected",
+      ...secretRejection,
+    };
+  }
+
   // 1b–2b. Shared text guardrails: marker-shape, grant-phrase, task-scope
   const guardrailErr = checkTextGuardrails(text, category, {
     isSessionScoped: input.scope === "session",
@@ -752,6 +926,9 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
   if (guardrailErr) {
     return { status: "rejected", message: guardrailErr };
   }
+
+  // Resolve user-message quote provenance (#1579) once after validation/guardrails.
+  const quoteProv = resolveQuoteProvenance(category, text, input);
 
   // Embed missing topic entries ONCE before contradiction detection so both
   // findContradictionWithVector() and Step 4a share a single vectorSearch() pass.
@@ -850,16 +1027,19 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
     for (const vm of sameCategoryMatches) {
       if (vm.similarity < nearDupThreshold) continue;
       const existingLine = `- [${vm.category}] ${vm.text}`;
-      const { found, merged } = reinforceOnDedup(cwd, existingLine, input);
+      const { found, merged } = reinforceOnDedup(cwd, existingLine, input, quoteProv);
       if (found) {
         const enforcementNote = merged ? " (enforcement fields merged)" : "";
         const reinforcedWarning = reinforcedTriggerWarning(cwd, existingLine, input, triggerWarning);
         if (reinforcedWarning) log.warn(`memory-store: ${reinforcedWarning}`);
+        const warnings = [reinforcedWarning, quoteProv.warning].filter(Boolean).join(" — ");
         return {
           status: "reinforced",
           message:
             `Near-duplicate found (similarity: ${vm.similarity.toFixed(3)}) — reinforced instead: ` +
-            `[${vm.category}] ${vm.text}${enforcementNote}${reinforcedWarning ? ` — ${reinforcedWarning}` : ""}`,
+            `[${vm.category}] ${vm.text}${enforcementNote}${warnings ? ` — ${warnings}` : ""}`,
+          ...(quoteProv.supportQuote ? { supportQuote: quoteProv.supportQuote } : {}),
+          ...(quoteProv.supportVerified !== undefined ? { supportVerified: quoteProv.supportVerified } : {}),
         };
       }
     }
@@ -870,13 +1050,16 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
   // 4b. Exact match check
   for (const te of topicEntries) {
     if (te.text !== text || te.category !== category) continue;
-    const { merged } = reinforceOnDedup(cwd, canonicalLine, input);
+    const { merged } = reinforceOnDedup(cwd, canonicalLine, input, quoteProv);
     const enforcementNote = merged ? " (enforcement fields merged)" : "";
     const reinforcedWarning = reinforcedTriggerWarning(cwd, canonicalLine, input, triggerWarning);
     if (reinforcedWarning) log.warn(`memory-store: ${reinforcedWarning}`);
+    const warnings = [reinforcedWarning, quoteProv.warning].filter(Boolean).join(" — ");
     return {
       status: "reinforced",
-      message: `Already exists — reinforced instead: [${category}] ${text}${enforcementNote}${reinforcedWarning ? ` — ${reinforcedWarning}` : ""}`,
+      message: `Already exists — reinforced instead: [${category}] ${text}${enforcementNote}${warnings ? ` — ${warnings}` : ""}`,
+      ...(quoteProv.supportQuote ? { supportQuote: quoteProv.supportQuote } : {}),
+      ...(quoteProv.supportVerified !== undefined ? { supportVerified: quoteProv.supportVerified } : {}),
     };
   }
 
@@ -938,6 +1121,8 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
     if (input.sourceSession) entry.sourceSession = input.sourceSession;
     if (input.derivedFrom) entry.derivedFrom = input.derivedFrom;
     if (input.informs && input.informs.length > 0) entry.informs = input.informs;
+    if (quoteProv.supportQuote) entry.supportQuote = quoteProv.supportQuote;
+    if (quoteProv.supportVerified !== undefined) entry.supportVerified = quoteProv.supportVerified;
 
     scores.entries[hash] = entry;
   });
@@ -949,9 +1134,12 @@ export async function addMemoryEntry(cwd: string, input: AddMemoryInput): Promis
   if (triggerWarning) log.warn(`memory-store: ${triggerWarning}`);
   const pin = isPinned ? " (pinned)" : "";
   const scope = input.scope && input.scope !== "project" ? ` (scope: ${input.scope})` : "";
+  const warnings = [triggerWarning, quoteProv.warning].filter(Boolean).join(" — ");
   return {
     status: "added",
-    message: `Added: [${category}] ${text}${pin}${scope}${triggerWarning ? ` — ${triggerWarning}` : ""}`,
+    message: `Added: [${category}] ${text}${pin}${scope}${warnings ? ` — ${warnings}` : ""}`,
+    ...(quoteProv.supportQuote ? { supportQuote: quoteProv.supportQuote } : {}),
+    ...(quoteProv.supportVerified !== undefined ? { supportVerified: quoteProv.supportVerified } : {}),
   };
 }
 
@@ -1026,6 +1214,21 @@ export async function editMemoryEntry(cwd: string, input: EditMemoryInput): Prom
     return {
       status: "rejected",
       message: "newText must be a single line (no newlines).",
+    };
+  }
+
+  // Secret guard (#1579): reject raw credentials/API keys/card numbers across
+  // all persisted string fields before any file read/write.
+  const secretRejection = checkSecretFields(category, [
+    { field: "newText", value: newText },
+    { field: "sourceSession", value: input.sourceSession },
+    { field: "derivedFrom", value: input.derivedFrom },
+    ...(input.informs ?? []).map((value) => ({ field: "informs", value })),
+  ]);
+  if (secretRejection) {
+    return {
+      status: "rejected",
+      ...secretRejection,
     };
   }
 
@@ -1232,6 +1435,11 @@ export async function editMemoryEntry(cwd: string, input: EditMemoryInput): Prom
     const target = scores.entries[newHash];
     if (target) {
       if (!target.id && wasId) target.id = wasId;
+      // Editing memory text invalidates any prior quote verification tied to old text (#1579).
+      if (newText !== text) {
+        delete target.supportQuote;
+        delete target.supportVerified;
+      }
       if (input.sourceSession !== undefined) target.sourceSession = input.sourceSession;
       if (input.derivedFrom !== undefined) target.derivedFrom = input.derivedFrom;
       if (input.informs !== undefined) target.informs = input.informs;
@@ -1342,6 +1550,16 @@ export function applyEntryProvenance(
       if (item.sourceSession) entry.sourceSession = item.sourceSession;
       if (item.derivedFrom) entry.derivedFrom = item.derivedFrom;
       if (item.informs?.length) entry.informs = item.informs;
+      // Never let a pending provenance patch overwrite an already-verified user quote
+      // or self-attest supportVerified=true (only trusted addMemoryEntry may verify).
+      if (entry.supportVerified !== true) {
+        if (item.supportQuote) {
+          entry.supportQuote = item.supportQuote;
+          entry.supportVerified = false;
+        } else if (item.supportVerified === false) {
+          entry.supportVerified = false;
+        }
+      }
       updated += 1;
     }
     if (updated === 0) return SKIP_MUTATE;
@@ -1513,4 +1731,366 @@ export function rebuildMemoryStore(cwd: string): void {
       log.debug("memory_rebuild_prune_embeddings_failed", { reason: String((err as Error)?.message ?? err).slice(0, 120) });
     }
   }
+}
+
+// ── Zero-LLM Lint Repair Application (#1579) ──────────────────────────────
+
+const ARCHIVE_FILE = "archived.jsonl";
+
+export interface MemoryLintArchivedItem {
+  category: MemoryCategory;
+  text: string;
+  reason: "expired" | "stale";
+  pinned?: boolean;
+  enforced?: boolean;
+  id?: string;
+  scope?: MemoryScope;
+  cue?: CueType;
+  userState?: UserState;
+  score?: number;
+  lifecycle?: LifecycleState;
+  evidenceCount?: number;
+  firstSeen?: string;
+  lastReinforced?: string;
+  expires?: string;
+  expiresAt?: string;
+  sourceSession?: string;
+  sourceSessions?: string[];
+  derivedFrom?: string;
+  informs?: string[];
+  supportQuote?: string;
+  supportVerified?: boolean;
+  trigger?: EnforcementTrigger;
+  action?: EnforcementAction;
+  actionCommand?: string;
+  verifier?: string;
+  /** Internal topic-file coordinates for unambiguous removal (stripped before archive write). */
+  sourceFile?: string;
+  lineIndex?: number;
+}
+
+export interface MemoryLintDuplicateRemoval {
+  category: MemoryCategory;
+  text: string;
+  sourceFile?: string;
+  lineIndex?: number;
+}
+
+export interface MemoryLintMergedWinner {
+  category: MemoryCategory;
+  text: string;
+  pinned?: boolean;
+  enforced?: boolean;
+  id?: string;
+  scope?: MemoryScope;
+  expiresAt?: string;
+  evidenceCount: number;
+  firstSeen?: string;
+  lastReinforced?: string;
+  sourceSession?: string;
+  sourceSessions?: string[];
+  derivedFrom?: string;
+  informs?: string[];
+  supportQuote?: string;
+  supportVerified?: boolean;
+  trigger?: EnforcementTrigger;
+  action?: EnforcementAction;
+  actionCommand?: string;
+  verifier?: string;
+}
+
+export interface MemoryLintRepairPlan {
+  archived: readonly MemoryLintArchivedItem[];
+  removedDuplicates: readonly MemoryLintDuplicateRemoval[];
+  mergedWinners: readonly MemoryLintMergedWinner[];
+  keptKeys: ReadonlySet<string>;
+}
+
+export interface MemoryLintRepairApplyResult {
+  removedLines: number;
+  updatedWinners: number;
+  archiveFailed: boolean;
+  archiveError?: string;
+}
+
+/**
+ * Apply a deterministic zero-LLM lint repair plan through the unified store
+ * write path: appends archived entries to `.pi/memory/archived.jsonl`, removes
+ * archived/duplicate topic lines by exact line index (when available), updates
+ * merged winner scores/provenance/scope, and removes embeddings for dropped
+ * entries. If archive persistence fails, archived entries are NOT deleted.
+ */
+export function applyMemoryLintRepair(
+  cwd: string,
+  plan: MemoryLintRepairPlan,
+): MemoryLintRepairApplyResult {
+  const memDir = getProjectMemoryDir(cwd);
+  const topicsDir = join(memDir, "topics");
+  const nowIso = new Date().toISOString();
+
+  // 1. Append archived entries to .pi/memory/archived.jsonl (lossless audit trail).
+  //    Fail-closed: never delete archived entries if archive persistence fails (#1579).
+  let archiveFailed = false;
+  let archiveError: string | undefined;
+  if (plan.archived.length > 0) {
+    try {
+      const archivePath = join(memDir, ARCHIVE_FILE);
+      mkdirSync(dirname(archivePath), { recursive: true });
+      const rows = plan.archived
+        .map((item) => {
+          const { sourceFile: _sf, lineIndex: _li, ...persisted } = item;
+          return JSON.stringify({ ...persisted, archivedAt: nowIso });
+        })
+        .join("\n") + "\n";
+      appendFileSync(archivePath, rows, "utf-8");
+    } catch (err) {
+      archiveFailed = true;
+      archiveError = String((err as Error)?.message ?? err).slice(0, 200);
+      log.error("memory_lint_archive_write_failed", { reason: archiveError });
+    }
+  }
+
+  const effectiveArchived = archiveFailed ? [] : plan.archived;
+
+  // 2. Build exact line-index removal sets (per topic file) plus fallback
+  //    category+text multisets for callers without line coordinates so exact-text
+  //    dedup ALWAYS removes the selected loser rather than an earlier pinned line.
+  const lineIndexRemovalsByTopic = new Map<string, Set<number>>();
+  const fallbackRemovalsByTopic = new Map<string, Map<string, number>>();
+  const addRemoval = (item: { category: MemoryCategory; text: string; sourceFile?: string; lineIndex?: number }) => {
+    const topicName = item.sourceFile
+      ? item.sourceFile.replace(/\.md$/, "")
+      : CATEGORY_TO_TOPIC[item.category];
+    if (!topicName) return;
+    if (typeof item.lineIndex === "number" && Number.isInteger(item.lineIndex) && item.lineIndex >= 0) {
+      let set = lineIndexRemovalsByTopic.get(topicName);
+      if (!set) {
+        set = new Set<number>();
+        lineIndexRemovalsByTopic.set(topicName, set);
+      }
+      set.add(item.lineIndex);
+      return;
+    }
+    let map = fallbackRemovalsByTopic.get(topicName);
+    if (!map) {
+      map = new Map<string, number>();
+      fallbackRemovalsByTopic.set(topicName, map);
+    }
+    const key = `${item.category}\0${item.text}`;
+    map.set(key, (map.get(key) ?? 0) + 1);
+  };
+  for (const item of effectiveArchived) addRemoval(item);
+  for (const dup of plan.removedDuplicates) addRemoval(dup);
+
+  // Also track merged winners that absorbed enforcement from a duplicate loser.
+  const enforceUpgradeByTopic = new Map<string, Map<string, MemoryLintMergedWinner>>();
+  for (const w of plan.mergedWinners) {
+    if (!w.enforced) continue;
+    const topicName = CATEGORY_TO_TOPIC[w.category];
+    if (!topicName) continue;
+    let map = enforceUpgradeByTopic.get(topicName);
+    if (!map) {
+      map = new Map<string, MemoryLintMergedWinner>();
+      enforceUpgradeByTopic.set(topicName, map);
+    }
+    map.set(`${w.category}\0${w.text}`, w);
+  }
+
+  let removedLines = 0;
+  const affectedTopics = new Set([
+    ...lineIndexRemovalsByTopic.keys(),
+    ...fallbackRemovalsByTopic.keys(),
+    ...enforceUpgradeByTopic.keys(),
+  ]);
+  for (const topicName of affectedTopics) {
+    const topicPath = join(topicsDir, `${topicName}.md`);
+    if (!existsSync(topicPath)) continue;
+    const removeIndices = lineIndexRemovalsByTopic.get(topicName);
+    const removeCounts = fallbackRemovalsByTopic.get(topicName);
+    const enforceUpgrades = enforceUpgradeByTopic.get(topicName);
+    const lines = readFileSync(topicPath, "utf-8").split("\n");
+    const keptLines: string[] = [];
+    const removedForTopic: Array<{ category: string; text: string }> = [];
+    let modified = false;
+
+    for (let idx = 0; idx < lines.length; idx++) {
+      const line = lines[idx]!;
+      const parsed = parseTopicLine(line);
+      if (!parsed) {
+        keptLines.push(line);
+        continue;
+      }
+      if (removeIndices?.has(idx)) {
+        removedLines++;
+        modified = true;
+        removedForTopic.push({ category: parsed.category, text: parsed.text });
+        continue;
+      }
+      const key = `${parsed.category}\0${parsed.text}`;
+      const remaining = removeCounts?.get(key) ?? 0;
+      if (remaining > 0) {
+        removeCounts!.set(key, remaining - 1);
+        removedLines++;
+        modified = true;
+        removedForTopic.push({ category: parsed.category, text: parsed.text });
+        continue;
+      }
+      const upgrade = enforceUpgrades?.get(key);
+      if (upgrade && !line.includes("*(enforced)*")) {
+        keptLines.push(
+          formatTopicLine(
+            {
+              category: parsed.category,
+              text: parsed.text,
+              pinned: parsed.pinned || Boolean(upgrade.pinned),
+              ...(parsed.id || upgrade.id ? { id: parsed.id ?? upgrade.id } : {}),
+            },
+            true,
+          ),
+        );
+        modified = true;
+        continue;
+      }
+      keptLines.push(line);
+    }
+
+    if (modified) {
+      const cleaned = keptLines.join("\n").replace(/\n{3,}/g, "\n\n");
+      writeTopicFile(topicPath, cleaned);
+      for (const r of removedForTopic) {
+        recordMemoryMutation(cwd, { op: "remove", category: r.category, oldText: r.text });
+      }
+    }
+  }
+
+  // 3. Locked score update: persist merged winners (with reconciled scope/expiry)
+  //    and drop removed hashes that do not belong to any surviving kept entry.
+  const keptHashes = new Set<string>();
+  for (const key of plan.keptKeys) {
+    const sep = key.indexOf("\0");
+    if (sep < 0) continue;
+    keptHashes.add(entryHash(`- [${key.slice(0, sep)}] ${key.slice(sep + 1)}`));
+  }
+  if (archiveFailed) {
+    for (const a of plan.archived) {
+      keptHashes.add(entryHash(`- [${a.category}] ${a.text}`));
+    }
+  }
+
+  let updatedWinners = 0;
+  const nowMs = Date.now();
+  mutateScores(cwd, (scores) => {
+    let changed = false;
+
+    for (const w of plan.mergedWinners) {
+      const hash = entryHash(`- [${w.category}] ${w.text}`);
+      const existing = scores.entries[hash];
+      const userState = w.pinned || existing?.userState === "pinned" ? "pinned" : (existing?.userState ?? "auto");
+      const cue = existing?.cue ?? (userState === "pinned" ? "explicit" : "behavioral");
+      const lastReinforced = w.lastReinforced ?? existing?.lastReinforced ?? nowIso;
+      const firstSeen = w.firstSeen ?? existing?.firstSeen ?? lastReinforced;
+      const updated: ScoredEntry = {
+        ...(existing ?? {
+          class: w.category,
+          score: 1.0,
+          evidenceCount: w.evidenceCount,
+          cue,
+          firstSeen,
+          lastReinforced,
+          userState,
+          lifecycle: "active",
+          id: w.id ?? newEntryId(),
+        }),
+        class: w.category,
+        evidenceCount: w.evidenceCount,
+        firstSeen,
+        lastReinforced,
+        userState,
+      };
+      if (w.id && !updated.id) updated.id = w.id;
+      if (w.sourceSession) updated.sourceSession = w.sourceSession;
+      if (w.sourceSessions?.length) updated.sourceSessions = w.sourceSessions;
+      if (w.derivedFrom) updated.derivedFrom = w.derivedFrom;
+      if (w.informs?.length) updated.informs = w.informs;
+      if (w.supportQuote) updated.supportQuote = w.supportQuote;
+      if (typeof w.supportVerified === "boolean") updated.supportVerified = w.supportVerified;
+      if (w.trigger && !updated.trigger) updated.trigger = w.trigger;
+      if (w.action && !updated.action) updated.action = w.action;
+      if (w.actionCommand && !updated.actionCommand) updated.actionCommand = w.actionCommand;
+      if (w.verifier && !updated.verifier) updated.verifier = w.verifier;
+
+      // Reconcile scope & expiry: a project-scoped merge clears narrower scope/expiresAt (#1579).
+      if (!w.scope || w.scope === "project") {
+        delete updated.scope;
+        delete updated.expiresAt;
+      } else {
+        updated.scope = w.scope;
+        if (w.expiresAt) updated.expiresAt = w.expiresAt;
+      }
+
+      const lastMs = Date.parse(updated.lastReinforced);
+      updated.score = calculateStability(
+        updated.cue,
+        updated.evidenceCount,
+        Number.isNaN(lastMs) ? nowMs : lastMs,
+        nowMs,
+        updated.class,
+        updated.userState,
+      );
+      updated.lifecycle = lifecycleFromScore(updated.score, updated.userState, updated);
+      scores.entries[hash] = updated;
+      updatedWinners++;
+      changed = true;
+    }
+
+    const dropCandidates = [
+      ...effectiveArchived.map((a) => entryHash(`- [${a.category}] ${a.text}`)),
+      ...plan.removedDuplicates.map((d) => entryHash(`- [${d.category}] ${d.text}`)),
+    ];
+    for (const hash of dropCandidates) {
+      if (keptHashes.has(hash)) continue;
+      if (hash in scores.entries) {
+        delete scores.entries[hash];
+        changed = true;
+      }
+    }
+
+    if (!changed) return SKIP_MUTATE;
+  });
+
+  // 4. Remove embeddings for dropped entries that are not kept
+  const embedDrops: Array<{ text: string; category: string }> = [];
+  const effectiveKeptKeys = new Set(plan.keptKeys);
+  if (archiveFailed) {
+    for (const a of plan.archived) {
+      effectiveKeptKeys.add(`${a.category}\0${a.text}`);
+    }
+  }
+  for (const a of effectiveArchived) {
+    if (!effectiveKeptKeys.has(`${a.category}\0${a.text}`)) {
+      embedDrops.push({ text: a.text, category: a.category });
+    }
+  }
+  for (const d of plan.removedDuplicates) {
+    if (!effectiveKeptKeys.has(`${d.category}\0${d.text}`)) {
+      embedDrops.push({ text: d.text, category: d.category });
+    }
+  }
+  if (embedDrops.length > 0) {
+    removeEmbeddings(cwd, embedDrops);
+  }
+
+  log.info("memory_lint_repair_applied", {
+    archived: effectiveArchived.length,
+    removedDuplicates: plan.removedDuplicates.length,
+    removedLines,
+    updatedWinners,
+    archiveFailed,
+  });
+  return {
+    removedLines,
+    updatedWinners,
+    archiveFailed,
+    ...(archiveError ? { archiveError } : {}),
+  };
 }
