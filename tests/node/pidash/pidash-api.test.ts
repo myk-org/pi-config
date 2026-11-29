@@ -1578,6 +1578,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(response.statusCode, 200);
     const data = response.json();
     assert.equal(data.secret_obfuscation, true);
+    assert.equal(data.untrusted_tool_fencing, true);
     assert.equal(data.restricted_folders.count, 2);
     assert.equal(data.tool_permissions.ruleCount, 3);
     assert.equal(data.tool_permissions.hostGrantCount, 0);

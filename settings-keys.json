@@ -764,6 +764,13 @@
     "default": false,
     "group": "Security"
   },
+  "untrusted_tool_fencing": {
+    "description": "Wrap external/untrusted tool outputs (web_search, fetch_content, source_check, get_search_content, mcp__*) in delimiter-neutralized <untrusted_tool_result> data fences",
+    "type": "bool",
+    "env": "PI_UNTRUSTED_TOOL_FENCING",
+    "default": true,
+    "group": "Security"
+  },
   "project_tmp_max_size": {
     "description": "Sweep .pi/tmp at session start when it grows above this size. Accepts 2G, 2GB, 2GiB, 2048M, 100M, 1.5G; a bare number is MB (2048 = 2G). '0' disables the sweep. An unparsable value logs a warning and deletes nothing.",
     "type": "string",
