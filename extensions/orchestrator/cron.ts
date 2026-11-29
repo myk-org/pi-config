@@ -11,7 +11,7 @@ import { formatCronSchedule, formatCronStatusSlot, cronStateLabel, toCronStatusT
 import { parseModelOverride } from "./parse-model-override.js";
 import { openCronStatusOverlay } from "./cron-status-ui.js";
 import { setSlot } from "./status-bar.js";
-import { isBrowserDispatch } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isBrowserDispatch } from "../shared/live-ctx.js";
 import { acquireLeaderLock, applyCronRunOutcomeUpdate, durableCronSupported, isCronNoopOutput, isLeaderLockCurrent, mutateDurableCronStore, readDurableCronStore, readDurableCronStoreOutcome, recordDurableCronRunOutcome, refreshLeaderLock, releaseLeaderLock, setDurableCronPaused, validateDurableCronTask, type CronLockOwner, type CronRunOutcome, type CronScope, type DurableCronTask } from "./cron-store.js";
 
 export { isCronNoopOutput, type CronRunOutcome } from "./cron-store.js";
@@ -811,7 +811,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
     handler: async (_args, commandCtx) => {
       ctx = commandCtx;
       log.debug("cron_command_open", { hasUI: !!ctx?.hasUI, browser: isBrowserDispatch(ctx), count: tasks.size });
-      if (!ctx.hasUI || isBrowserDispatch(ctx)) {
+      if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
         ctx.ui?.notify(formatCronPlainText(), "info");
         return;
       }

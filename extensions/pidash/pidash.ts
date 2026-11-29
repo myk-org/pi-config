@@ -518,6 +518,24 @@ export function resolveComsRegistrationIdentity(opts: {
 }
 
 /**
+ * Defense-in-depth gate for forwarding `pidash:ui-request` prompts to the
+ * pidash daemon (and onward to browser/Discord). Only real interactive TUI
+ * sessions may emit blocking UI prompts; supervised COMS RPC peers, generic
+ * headless RPC/print/json/sdk sessions, subagent children, and `hasUI: false`
+ * contexts never forward UI requests.
+ */
+export function shouldForwardPidashUiRequest(
+  ctx: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.PI_COMS_SUPERVISED_PEER === "1" || env.PI_SUBAGENT_CHILD === "1") return false;
+  if (!isLiveExtensionCtx(ctx)) return false;
+  const { mode, hasUI } = ctx as { mode?: unknown; hasUI?: unknown };
+  if (hasUI === false) return false;
+  return mode === "tui";
+}
+
+/**
  * True when a session context should connect to the pidash daemon:
  * - Interactive TUI sessions (`ctx.mode === "tui"`)
  * - Supervised headless COMS peers (`ctx.mode === "rpc"` with `PI_COMS_SUPERVISED_PEER === "1"`)
@@ -1430,10 +1448,20 @@ export function registerPidash(
 
   /** Register pi.events.on() listeners for pidash-specific events. */
   function setupPidashEventListeners(): void {
-    // Forward ask_user requests to the daemon for browser display
+    // Forward ask_user requests to the daemon for browser display ONLY from interactive TUI sessions
     pi.events.on("pidash:ui-request", (data: unknown) => {
       if (client.shuttingDown) return;
       const req = data as { id?: string; method?: string } | null;
+      if (!shouldForwardPidashUiRequest(client.lastCtx, registrationEnv)) {
+        log.warn("pidash_ui_request_dropped_non_tui", {
+          id: req?.id ?? null,
+          method: req?.method ?? null,
+          supervisedPeer: registrationEnv.PI_COMS_SUPERVISED_PEER === "1",
+          subagentChild: registrationEnv.PI_SUBAGENT_CHILD === "1",
+          hasLastCtx: Boolean(client.lastCtx),
+        });
+        return;
+      }
       let serialized: string | undefined;
       try { serialized = JSON.stringify(data); } catch {}
       if (typeof serialized !== "string") return;

@@ -1382,7 +1382,7 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
 
     const ctx = {
       cwd,
-      mode: "interactive",
+      mode: "tui",
       hasUI: true,
       sessionManager: sm,
       ui: {

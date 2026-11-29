@@ -20,7 +20,7 @@ import type { ExtensionAPI, ToolAnnotations } from "@earendil-works/pi-coding-ag
 import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
-import { isBrowserDispatch } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isBrowserDispatch } from "../shared/live-ctx.js";
 import { resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import {
   activateAfk,
@@ -496,11 +496,9 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
       // over unauthenticated dashboard WebSockets, and fail closed in headless/subagent/non-TUI contexts.
       const mode = (ctx as any).mode;
       const isLocalTui =
-        Boolean(ctx.hasUI) &&
+        hasInteractiveTui(ctx) &&
         typeof ctx.ui?.select === "function" &&
-        process.env.PI_SUBAGENT_CHILD !== "1" &&
-        !isBrowserDispatch(ctx) &&
-        (mode === undefined || mode === "tui");
+        !isBrowserDispatch(ctx);
       if (!isLocalTui) {
         log.warn("settings_set_local_tui_required", {
           key,
@@ -510,6 +508,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
           mode: mode ?? null,
           browserDispatch: isBrowserDispatch(ctx),
           subagent: process.env.PI_SUBAGENT_CHILD === "1",
+          supervisedComsPeer: process.env.PI_COMS_SUPERVISED_PEER === "1",
         });
         return errorResult(
           `Refused: settings_set requires a local interactive terminal UI (TUI) for explicit user approval (headless, browser-dispatched, and subagent sessions cannot modify settings).`,

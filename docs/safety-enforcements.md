@@ -338,8 +338,7 @@ to a wildcard family is a deliberate human edit.
   A rogue agent can't self-approve `rm -rf` with the obvious one-liners;
   note that no text-based guard can stop a *determined* same-user agent, so
   the warn logging and tracked-file checks below are the audit trail.
-- **Works headless.** The check needs no UI, so a pre-approved command stops
-  hard-blocking `-p`/RPC sessions; unapproved ones still block.
+- **Works headless (fail-closed, zero Discord/UI prompts).** Allowlist checks need no UI, so a pre-approved command runs in `-p`/RPC/supervised-peer sessions without blocking. Unapproved dangerous commands, restricted-folder accesses, `tool_permissions` `ask` rules, and project-local agent confirmations check `hasInteractiveTui(ctx)` (`ctx.hasUI` with `ctx.mode === "tui"`, excluding `rpc`/`print`/`json`/`sdk`, `PI_COMS_SUPERVISED_PEER=1`, and `PI_SUBAGENT_CHILD=1`) and fail closed immediately with an actionable error instead of emitting `pidash:ui-request` or forwarding approval prompts to Discord. Interactive TUI sessions keep all confirmation prompts unchanged.
 - **Auditable.** Allowlisted hits log the matched pattern and an entry hash
   prefix — command text (which may contain credentials) stays out of global
   log files.
