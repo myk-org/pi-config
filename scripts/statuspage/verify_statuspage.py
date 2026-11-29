@@ -17,6 +17,53 @@ import sys
 from pathlib import Path
 
 PILL_MAX = 46
+ALLOWED_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
+GATE_CHECKS = frozenset({"can-be-merged", "verified"})
+PASSING_BUCKETS = frozenset({"pass", "skipping"})
+
+
+def _has_blocking_merge_state(pr: dict, *, strict_behind_blocks: bool = False) -> bool:
+    state = str(pr.get("merge_state_status") or "").strip().upper()
+    if not state:
+        return False
+    if state == "BEHIND":
+        return strict_behind_blocks
+    return state not in ALLOWED_MERGE_STATES
+
+
+def _has_unpassed_gate_check(pr: dict) -> bool:
+    for group_key in ("watched", "human_gated", "other"):
+        for check in pr.get(group_key) or []:
+            if not isinstance(check, dict):
+                continue
+            name = str(check.get("name") or "").split(" - ", 1)[0].strip().lower()
+            bucket = str(check.get("bucket") or "missing").strip().lower()
+            if name in GATE_CHECKS and bucket not in PASSING_BUCKETS:
+                return True
+    return False
+
+
+def _pr_has_provider(pr: dict, target: str) -> bool:
+    ai = pr.get("ai_reviewer")
+    if ai is None:
+        return target == "qodo"
+    if not isinstance(ai, dict) or not ai.get("active"):
+        return False
+    providers = ai.get("providers")
+    if isinstance(providers, list):
+        return target in providers
+    prov = str(ai.get("provider") or "")
+    return prov == target or prov == "both"
+
+
+def _pr_coderabbit_approved(pr: dict) -> bool:
+    ai = pr.get("ai_reviewer")
+    if not isinstance(ai, dict) or not ai.get("active"):
+        return False
+    cr_info = ai.get("coderabbit")
+    if isinstance(cr_info, dict):
+        return bool(cr_info.get("approved"))
+    return ai.get("provider") == "coderabbit" and bool(ai.get("approved"))
 
 
 def _cards(marks: str) -> set[str]:
@@ -84,13 +131,10 @@ def main(argv: list[str] | None = None) -> int:
     repo = args.repo or str(data.get("repo") or "")
     prs = data["prs"]
     gates = data.get("gates") or {}
-    qodo_prs = [
-        p
-        for p in prs
-        if (p.get("ai_reviewer") or {"active": True, "provider": "qodo"}).get("active")
-        and (p.get("ai_reviewer") or {"provider": "qodo"}).get("provider") == "qodo"
-    ]
+    qodo_prs = [p for p in prs if _pr_has_provider(p, "qodo")]
     approved = [p for p in qodo_prs if p.get("qodo_approved")]
+    cr_prs = [p for p in prs if _pr_has_provider(p, "coderabbit")]
+    cr_approved = [p for p in cr_prs if _pr_coderabbit_approved(p)]
     cards = len(re.findall(r'<details class="card"', dom))
     title_rows = len(re.findall(r'class="head-row"', dom))
     pill_rows = len(re.findall(r'class="head-row pills"', dom))
@@ -98,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
     pills = [text for _kind, text in pill_pairs]
     qodo_pairs = [(kind, text) for kind, text in pill_pairs if text.startswith("Qodo")]
     qodo = [text for _kind, text in qodo_pairs]
+    cr_pairs = [(kind, text) for kind, text in pill_pairs if text.startswith("CodeRabbit")]
+    cr_pills = [text for _kind, text in cr_pairs]
     title_rule = re.search(r"(?<![\w-])\.title\s*\{([^}]*)\}", css)
 
     groups = re.findall(
@@ -122,6 +168,9 @@ def main(argv: list[str] | None = None) -> int:
                 bad_names.append((pr.get("number"), name))
 
     ready_in_json = [p for p in prs if p.get("ready_for_user")]
+    rest_at = dom.find('data-key="group-rest"')
+    ready_section_ids = _cards(dom[:rest_at]) if rest_at >= 0 else set()
+    strict_behind = bool(gates.get("strict_behind_blocks"))
     authored_open = _authored_open_prs(repo, args.repo_path)
     has_attention = 'data-key="attention"' in dom
 
@@ -182,6 +231,24 @@ def main(argv: list[str] | None = None) -> int:
             _placed_ok(dom, prs, ready_in_json),
         ),
         (
+            "no PR with blocking mergeStateStatus is marked ready or rendered in Ready for you",
+            not [
+                p
+                for p in prs
+                if _has_blocking_merge_state(p, strict_behind_blocks=strict_behind)
+                and (p.get("ready_for_user") or str(p.get("number")) in ready_section_ids)
+            ],
+        ),
+        (
+            "no PR with failing/pending can-be-merged or verified is marked ready or rendered in Ready for you",
+            not [
+                p
+                for p in prs
+                if _has_unpassed_gate_check(p)
+                and (p.get("ready_for_user") or str(p.get("number")) in ready_section_ids)
+            ],
+        ),
+        (
             "every open PR authored by me is on the page",
             authored_open <= {p["number"] for p in prs},
         ),
@@ -222,6 +289,18 @@ def main(argv: list[str] | None = None) -> int:
         (
             "no Qodo pills rendered when AI reviewer gate is inactive",
             bool(qodo_prs) or not qodo,
+        ),
+        (
+            "'CodeRabbit clean' pills == CodeRabbit-approved PRs",
+            len([t for t in cr_pills if t.startswith("CodeRabbit clean")]) == len(cr_approved),
+        ),
+        (
+            "non-green CodeRabbit pills == non-approved CodeRabbit-gated PRs",
+            len([t for t in cr_pills if not t.startswith("CodeRabbit clean")]) == len(cr_prs) - len(cr_approved),
+        ),
+        (
+            "no CodeRabbit pills rendered when CodeRabbit gate is inactive",
+            bool(cr_prs) or not cr_pills,
         ),
         (
             "no e2e pills rendered for PRs with e2e hidden",

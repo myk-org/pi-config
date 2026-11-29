@@ -97,7 +97,7 @@ def _make_dual_reviewer_report(
         monkeypatch.delenv(key, raising=False)
 
     cfg = sp.load_config(repo_dir)
-    cfg["ai_reviewer"] = "qodo"
+    cfg["ai_reviewer"] = "both"
     cfg["e2e_gate"] = "off"
     if required_checks is not None:
         cfg["required_checks"] = list(required_checks)
@@ -392,8 +392,9 @@ def test_statuspage_renders_amber_waiver_pill(
         "repo": "acme/dual-repo",
         "default_branch": "main",
         "gates": {
-            "ai_reviewer_mode": "qodo",
-            "ai_reviewer": "qodo",
+            "ai_reviewer_mode": "both",
+            "ai_reviewer": "both",
+            "ai_reviewers": ["qodo", "coderabbit"],
             "e2e_mode": "off",
             "e2e_blocking": False,
             "stage_branch": "",
@@ -524,7 +525,7 @@ def test_statuspage_blocks_rate_limited_coderabbit_when_merge_state_blocked(
     assert report["ready_for_user"] is False
 
 
-def test_statuspage_waives_rate_limited_coderabbit_when_only_human_gated_checks_block(
+def test_statuspage_refuses_waiver_when_human_gated_checks_block_layer1(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -543,8 +544,8 @@ def test_statuspage_waives_rate_limited_coderabbit_when_only_human_gated_checks_
         ],
     )
 
-    assert report["coderabbit_rate_limit"]["waived"] is True
-    assert report["ready_for_user"] is True
+    assert report["coderabbit_rate_limit"]["waived"] is False
+    assert report["ready_for_user"] is False
 
 
 def test_statuspage_refuses_waiver_when_coderabbit_in_required_checks(
@@ -556,12 +557,11 @@ def test_statuspage_refuses_waiver_when_coderabbit_in_required_checks(
         monkeypatch,
         qodo_approved=True,
         threads_open=0,
-        merge_state_status="BLOCKED",
+        merge_state_status="CLEAN",
         check_runs_payload={"check_runs": _RL_CHECK_RUN},
         pr_checks=[
             {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
             {"name": "CodeRabbit", "state": "NEUTRAL", "bucket": "skipping", "link": ""},
-            {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""},
         ],
         required_checks=["CodeRabbit"],
     )
