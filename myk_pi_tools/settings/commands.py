@@ -293,21 +293,21 @@ BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
 BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
 REVIEW_LOOP_MAX_CYCLES_RE = re.compile(r"^(?:[1-9]|10)$")
-PODMAN_MEMORY_RE = re.compile(r"^([1-9]\d*)([kmg])$", re.IGNORECASE)
+PODMAN_MEMORY_RE = re.compile(r"^([1-9]\d*)(k|kb|kib|m|mb|mib|g|gb|gib)$", re.IGNORECASE)
 _PODMAN_MEMORY_MULTIPLIERS = {"k": 1024, "m": 1024**2, "g": 1024**3}
 _MIN_PODMAN_MEMORY_BYTES = 128 * 1024**2
 _MAX_PODMAN_MEMORY_BYTES = 512 * 1024**3
 
 
 def _parse_podman_memory(raw: Any) -> str | None:
-    """Parse Podman --memory size (e.g. '4g', '8192m') within [128m, 512g]."""
+    """Parse Podman --memory size (e.g. '4g', '4gb', '4GiB', '8192m') within [128m, 512g]."""
     if not isinstance(raw, str):
         return None
     match = PODMAN_MEMORY_RE.match(raw.strip())
     if not match:
         return None
     amount = int(match.group(1), 10)
-    unit = match.group(2).lower()
+    unit = match.group(2)[0].lower()
     total_bytes = amount * _PODMAN_MEMORY_MULTIPLIERS[unit]
     if not (_MIN_PODMAN_MEMORY_BYTES <= total_bytes <= _MAX_PODMAN_MEMORY_BYTES):
         return None

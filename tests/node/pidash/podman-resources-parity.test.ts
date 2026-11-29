@@ -166,6 +166,38 @@ describe("PiDash /api/peers & /api/settings resource parity (#1562)", () => {
     assert.equal(tuiPeer?.resources, null);
   });
 
+  it("excludes reused non-supervisor PIDs from activeSupervisedPeers on collectPeers", () => {
+    const peersDir = path.join(comsDir, "peers");
+    fs.mkdirSync(peersDir, { recursive: true });
+    // Write a stale non-retired record pointing to process.pid (tsx, NOT coms-peer-supervisor.mjs)
+    // with no matching live registry row.
+    fs.writeFileSync(
+      path.join(peersDir, "stale-reused@demo.json"),
+      JSON.stringify({
+        cname: "stale-reused",
+        project: "demo",
+        pid: process.pid,
+        childPid: 999998,
+        startedAt: new Date().toISOString(),
+      }),
+    );
+
+    const res = collectPeers(
+      {
+        getPort: () => 19190,
+        getPiClients: () => new Map(),
+        getBrowserCount: () => 0,
+        getAsyncAgents: () => [],
+        comsDir,
+        defaultCwd: repoDir,
+      },
+      "demo",
+      repoDir,
+    );
+
+    assert.equal(res.activeSupervisedPeers, 0);
+  });
+
   it("includes cached hostResources on collectSettings", () => {
     setHostResourcesForTests({ cpus: 22, totalMemoryGb: 62 });
     const res = collectSettings(repoDir, "Coms", null);

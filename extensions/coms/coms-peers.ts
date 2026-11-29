@@ -28,13 +28,16 @@ import {
   isFreshHeartbeat,
   isPeerBusy,
   isPeerSandboxed,
+  isSupervisorProcess,
   listActiveSupervisedPeers,
   parsePeerSandboxResources,
   peerRuntimeIcon,
   pickSupervisionRecord,
+  readActiveSpawnReservations,
   type ActiveSupervisedPeer,
   type PeerSandboxResources,
   type RegistryRow,
+  type SpawnSlotReservation,
   type SupervisionRecord,
 } from "./coms-registry-core.js";
 
@@ -42,13 +45,16 @@ export {
   isFreshHeartbeat,
   isPeerBusy,
   isPeerSandboxed,
+  isSupervisorProcess,
   listActiveSupervisedPeers,
   parsePeerSandboxResources,
   peerRuntimeIcon,
   pickSupervisionRecord,
+  readActiveSpawnReservations,
   type ActiveSupervisedPeer,
   type PeerSandboxResources,
   type RegistryRow,
+  type SpawnSlotReservation,
   type SupervisionRecord,
 };
 
@@ -587,6 +593,7 @@ export function listStoppedSupervisedPeers(
         workload: null,
         container: typeof record.container === "string" && record.container.trim() ? record.container.trim() : null,
         sandbox: record.sandbox === "podman" || (typeof record.container === "string" && record.container.trim().length > 0) ? "podman" : "off",
+        resources: parsePeerSandboxResources(record.resources),
       },
     });
   }

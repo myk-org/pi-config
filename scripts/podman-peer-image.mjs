@@ -31,7 +31,7 @@ export const DEFAULT_PODMAN_MEMORY = "4g";
 export const DEFAULT_PIDS_LIMIT = 512;
 export const MIN_PODMAN_PIDS_LIMIT = 64;
 export const MAX_PODMAN_PIDS_LIMIT = 8192;
-const PODMAN_MEMORY_SPEC_RE = /^([1-9]\d*)([kmg])$/i;
+const PODMAN_MEMORY_SPEC_RE = /^([1-9]\d*)(k|kb|kib|m|mb|mib|g|gb|gib)$/i;
 const PODMAN_MEMORY_UNIT_BYTES = { k: 1024, m: 1024 ** 2, g: 1024 ** 3 };
 const MIN_PODMAN_MEMORY_BYTES = 128 * 1024 ** 2;
 const MAX_PODMAN_MEMORY_BYTES = 512 * 1024 ** 3;
@@ -2297,7 +2297,7 @@ export function validatePodmanMemory(raw) {
     return { ok: false, error: `invalid memory "${trimmed}" (expected e.g. "4g" or "8192m", range 128m–512g)` };
   }
   const amount = Number(match[1]);
-  const unit = match[2].toLowerCase();
+  const unit = match[2][0].toLowerCase();
   const mult = PODMAN_MEMORY_UNIT_BYTES[unit];
   const bytes = amount * mult;
   if (!Number.isSafeInteger(amount) || !Number.isFinite(bytes) || bytes < MIN_PODMAN_MEMORY_BYTES || bytes > MAX_PODMAN_MEMORY_BYTES) {
@@ -2357,6 +2357,22 @@ export function normalizePodmanResources(raw = {}) {
   }
 
   return { cpus, memory, pidsLimit, fallbacks };
+}
+
+/**
+ * Extract and normalize `--cpus`, `--memory`, and `--pids-limit` from supervisor CLI args.
+ * Exported so `coms-peer-supervisor.mjs` and unit tests exercise the exact same parser.
+ */
+export function parseSupervisorPodmanFlags(argv = []) {
+  const flag = (name) => {
+    const idx = argv.indexOf(`--${name}`);
+    return idx >= 0 && argv[idx + 1] ? argv[idx + 1] : undefined;
+  };
+  return normalizePodmanResources({
+    cpus: flag("cpus"),
+    memory: flag("memory"),
+    pidsLimit: flag("pids-limit"),
+  });
 }
 
 export function buildPodmanRunArgs(opts) {

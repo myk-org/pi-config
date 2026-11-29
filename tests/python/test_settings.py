@@ -891,7 +891,10 @@ def test_coms_max_concurrent_peers_rejects_invalid_env_values(
     assert get_setting("coms_max_concurrent_peers", cwd=_isolated_settings) == 5
 
 
-@pytest.mark.parametrize(("env_raw", "expected"), [("4G", "4g"), ("8192M", "8192m"), ("128m", "128m")])
+@pytest.mark.parametrize(
+    ("env_raw", "expected"),
+    [("4G", "4g"), ("4gb", "4g"), ("4GiB", "4g"), ("8192M", "8192m"), ("512MiB", "512m"), ("128m", "128m")],
+)
 def test_coms_peer_sandbox_memory_normalizes_valid_env(
     _isolated_settings: Path,
     monkeypatch: pytest.MonkeyPatch,

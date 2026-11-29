@@ -119,6 +119,12 @@ export declare function normalizePodmanResources(raw?: {
   memory?: string | null;
   pidsLimit?: number | string | null;
 }): { cpus: number; memory: string; pidsLimit: number; fallbacks: string[] };
+export declare function parseSupervisorPodmanFlags(argv?: readonly string[]): {
+  cpus: number;
+  memory: string;
+  pidsLimit: number;
+  fallbacks: string[];
+};
 export declare function parseSemver(raw: unknown): { version: string; major: number; minor: number; patch: number } | null;
 export declare function compareSemver(a: string, b: string): number | null;
 export declare function detectHostPiVersion(opts?: { piVersion?: string; minVersion?: string; execFileSync?: (...args: any[]) => any }): string;

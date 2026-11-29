@@ -30,7 +30,7 @@ import {
   isPidAlive,
   isSelinuxEnforcing,
   isValidPeerContainerName,
-  normalizePodmanResources,
+  parseSupervisorPodmanFlags,
   prepareSandboxAgentDir,
   prepareSandboxWorkspace,
   resolveHostGitIdentity,
@@ -72,11 +72,7 @@ const purpose = flag("purpose", "");
 const session = flag("session", "");
 const sandbox = flag("sandbox", "off");
 const imageTag = flag("image", "");
-const normalizedResources = normalizePodmanResources({
-  cpus: flag("cpus"),
-  memory: flag("memory"),
-  pidsLimit: flag("pids-limit"),
-});
+const normalizedResources = parseSupervisorPodmanFlags(rest);
 const { cpus, memory, pidsLimit } = normalizedResources;
 const podmanResources = { cpus, memory, pidsLimit };
 const rawCliAgentDir = extractAgentDirFromArgv(rest, { valueFlags: SUPERVISOR_VALUE_FLAGS });
@@ -173,6 +169,35 @@ function cleanupOwnRegistryEntry() {
 
 /** Set once: later records (stop/exit) must not rewrite the peer's real start time. */
 const startedAt = new Date().toISOString();
+const supervisorSlotPath = path.join(peersDir, `.slot-sup-${process.pid}.slot`);
+let supervisorSlotWritten = false;
+
+function writeSupervisorStartupSlot() {
+  try {
+    fs.writeFileSync(
+      supervisorSlotPath,
+      JSON.stringify({
+        name: cname,
+        project,
+        ownerPid: process.pid,
+        token: `sup-${process.pid}`,
+        createdAt: startedAt,
+      }),
+      { mode: 0o600 },
+    );
+    supervisorSlotWritten = true;
+  } catch (error) {
+    log.debug("startup_slot_write_failed", { supervisorSlotPath, error: error?.message ?? String(error) });
+  }
+}
+
+function clearSupervisorStartupSlot() {
+  if (!supervisorSlotWritten) return;
+  supervisorSlotWritten = false;
+  try { fs.unlinkSync(supervisorSlotPath); } catch { /* already gone */ }
+}
+
+process.on("exit", clearSupervisorStartupSlot);
 
 function writeStateRecord(baseFields, extra = {}) {
   const state = {
@@ -190,6 +215,7 @@ function writeStateRecord(baseFields, extra = {}) {
   };
   try {
     fs.writeFileSync(statePath, JSON.stringify(state, null, 2), { mode: 0o600 });
+    clearSupervisorStartupSlot();
   } catch (error) {
     log.warn("state_write_failed", { statePath, error: error?.message ?? String(error) });
   }
@@ -281,6 +307,11 @@ async function startPodmanPeer() {
   // Ensure minimal COMS subdirectories exist before bind-mounting into container.
   fs.mkdirSync(path.join(comsBase, "projects", project, "agents"), { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(comsBase, "sockets"), { recursive: true, mode: 0o700 });
+
+  // Write a provisional startup slot (`.slot-sup-<pid>.slot`, NOT `statePath`) BEFORE slow
+  // workspace cloning/staging so cross-process `coms_max_concurrent_peers` checks immediately
+  // count this supervisor while preserving `statePath`'s post-`podman run` contract (#1562).
+  writeSupervisorStartupSlot();
 
   let workspacePath;
   let workspaceSourceCwd = cwd;
@@ -668,6 +699,9 @@ function startNativePeer() {
   const args = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project];
   if (purpose) args.push("--purpose", purpose);
   if (session) args.push("--session", session);
+
+  // Provisional startup slot before child spawn completes so cross-process cap checks count it immediately.
+  writeSupervisorStartupSlot();
 
   let child;
   try {

@@ -49,6 +49,7 @@ import {
   listActiveSupervisedPeers,
   parsePeerSandboxResources,
   pickSupervisionRecord,
+  readActiveSpawnReservations,
 } from "../extensions/coms/coms-registry-core.ts";
 import { readBuildStatus } from "./podman-peer-image.mjs";
 import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type WorktreeEntry } from "../extensions/orchestrator/git-helpers.ts";
@@ -369,7 +370,10 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
   };
 
   const liveAllRows = allRows.filter((row) => isRegistryRowAlive(row, now));
-  const activeSupervisedPeers = listActiveSupervisedPeers(supervisionRecords, liveAllRows).length;
+  const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveAllRows);
+  const activeSupervisedKeys = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
+  const activeSpawnSlots = readActiveSpawnReservations(reg.peersDir(), activeSupervisedKeys);
+  const activeSupervisedPeers = activeSupervised.length + activeSpawnSlots.length;
   let maxConcurrentPeers = 5;
   try {
     maxConcurrentPeers = Number(getSetting(cwd ?? deps.defaultCwd ?? process.cwd(), "coms_max_concurrent_peers"));

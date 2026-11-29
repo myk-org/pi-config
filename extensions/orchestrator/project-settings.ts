@@ -1015,7 +1015,7 @@ function parseEnvSetting(key: string, def: SettingsKeyDef): unknown | undefined 
   }
 }
 
-const PODMAN_MEMORY_SPEC_RE = /^([1-9]\d*)([kmg])$/i;
+const PODMAN_MEMORY_SPEC_RE = /^([1-9]\d*)(k|kb|kib|m|mb|mib|g|gb|gib)$/i;
 const PODMAN_MEMORY_UNIT_BYTES: Record<string, number> = {
   k: 1024,
   m: 1024 ** 2,
@@ -1025,16 +1025,16 @@ const MIN_PODMAN_MEMORY_BYTES = 128 * 1024 ** 2; // 128 MiB
 const MAX_PODMAN_MEMORY_BYTES = 512 * 1024 ** 3; // 512 GiB
 
 /**
- * Parse and range-validate a Podman `--memory` size string (e.g. `"4g"`, `"8192m"`).
- * Accepts integer quantities with `k`/`m`/`g` suffix in `[128m, 512g]` and returns
- * normalized lowercase form, or `null` when malformed or out of bounds.
+ * Parse and range-validate a Podman `--memory` size string (e.g. `"4g"`, `"4gb"`, `"4GiB"`, `"8192m"`).
+ * Accepts integer quantities with `k`/`kb`/`kib`/`m`/`mb`/`mib`/`g`/`gb`/`gib` suffix in `[128m, 512g]`
+ * and returns canonical lowercase form (`<n><k|m|g>`), or `null` when malformed or out of bounds.
  */
 export function parsePodmanMemorySpec(raw: string): string | null {
   const trimmed = raw.trim();
   const match = PODMAN_MEMORY_SPEC_RE.exec(trimmed);
   if (!match) return null;
   const amount = Number(match[1]);
-  const unit = match[2].toLowerCase();
+  const unit = match[2][0].toLowerCase();
   const mult = PODMAN_MEMORY_UNIT_BYTES[unit];
   if (!Number.isSafeInteger(amount) || !mult) return null;
   const bytes = amount * mult;
