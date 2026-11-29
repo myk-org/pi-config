@@ -3,7 +3,10 @@ import { isContextOverflow } from "@earendil-works/pi-ai";
 
 import { createLogger, logger } from "./logger.js";
 // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
-import { isSafeAssistantContextOverflow } from "./pi-upstream-workarounds.js";
+import {
+  isSafeAssistantContextOverflow,
+  isSafeErrorMessageContextOverflow,
+} from "./pi-upstream-workarounds.js";
 import { sanitizeForLog } from "./http-helpers.js";
 import {
   DEFAULT_TOOLS,
@@ -912,7 +915,8 @@ export class SessionStore {
     // duration) so the transcript's final_text matches the returned text.
     let turnMessages: unknown[] | null = null;
     let turnStopReason: string | undefined;
-    let turnContextOverflow = false;
+    let turnContextOverflow: boolean | undefined;
+    let fallbackErrorOverflow = false;
     // Set when the prompt rejected but partial state was still returned. The
     // turn is recorded as `error` (see the catch below), so the response body
     // must report the same value instead of `null`.
@@ -924,6 +928,13 @@ export class SessionStore {
     const errors: string[] = [];
     let errorsDropped = 0;
     const pushError = (rawMessage: string): string => {
+      // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+      if (
+        !fallbackErrorOverflow &&
+        isSafeErrorMessageContextOverflow(rawMessage, entry.transcriptHeader.provider)
+      ) {
+        fallbackErrorOverflow = true;
+      }
       const redacted = redactDiagnostic(rawMessage, entry.redact);
       if (errors.length < MAX_CAPTURED_ERRORS) {
         errors.push(redacted);
@@ -1289,7 +1300,7 @@ export class SessionStore {
           usage,
           error: errorText,
           stop_reason: stopReason,
-          context_overflow: turnContextOverflow,
+          context_overflow: turnContextOverflow ?? fallbackErrorOverflow,
         },
         abortState,
       };

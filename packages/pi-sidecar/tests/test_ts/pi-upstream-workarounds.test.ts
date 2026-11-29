@@ -291,4 +291,144 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
     assert.match(result.error ?? "", /prompt is too long/);
     await store.disposeAll();
   });
+
+  it("sets context_overflow true when an overflow error event occurs without agent_end", async () => {
+    const listeners = new Set<(event: any) => void>();
+    const runtime = new InMemoryProviderRuntime({
+      sessionFactory: async () => ({
+        session: {
+          subscribe: (fn: (event: any) => void) => {
+            listeners.add(fn);
+            return () => { listeners.delete(fn); };
+          },
+          prompt: async () => {
+            for (const fn of listeners) {
+              fn({ type: "error", error: "prompt is too long: 213462 tokens > 200000 maximum" });
+            }
+          },
+          abort: async () => {},
+          dispose: () => {},
+        },
+        pricingKnown: true,
+        customToolNames: [],
+      }),
+    });
+    const store = new SessionStore({ runtime });
+    const id = await store.create({
+      provider: "google",
+      model: "gemini-2.5-flash",
+      systemPrompt: "test",
+      cwd: process.cwd(),
+    });
+    const result = await store.prompt(id, "hello");
+    assert.equal(result.context_overflow, true);
+    assert.match(result.error ?? "", /prompt is too long/);
+    await store.disposeAll();
+  });
+
+  it("sets context_overflow false when a 429 TPM error event occurs without agent_end", async () => {
+    const listeners = new Set<(event: any) => void>();
+    const runtime = new InMemoryProviderRuntime({
+      sessionFactory: async () => ({
+        session: {
+          subscribe: (fn: (event: any) => void) => {
+            listeners.add(fn);
+            return () => { listeners.delete(fn); };
+          },
+          prompt: async () => {
+            for (const fn of listeners) {
+              fn({ type: "error", error: '429 {"error":{"message":"too many tokens in TPM window"}}' });
+            }
+          },
+          abort: async () => {},
+          dispose: () => {},
+        },
+        pricingKnown: true,
+        customToolNames: [],
+      }),
+    });
+    const store = new SessionStore({ runtime });
+    const id = await store.create({
+      provider: "google",
+      model: "gemini-2.5-flash",
+      systemPrompt: "test",
+      cwd: process.cwd(),
+    });
+    const result = await store.prompt(id, "hello");
+    assert.equal(result.context_overflow, false);
+    assert.match(result.error ?? "", /429/);
+    await store.disposeAll();
+  });
+
+  it("sets context_overflow true when a prompt rejects with an overflow error after partial output", async () => {
+    const listeners = new Set<(event: any) => void>();
+    const runtime = new InMemoryProviderRuntime({
+      sessionFactory: async () => ({
+        session: {
+          subscribe: (fn: (event: any) => void) => {
+            listeners.add(fn);
+            return () => { listeners.delete(fn); };
+          },
+          prompt: async () => {
+            for (const fn of listeners) {
+              fn({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial" } });
+            }
+            throw new Error("prompt is too long: 213462 tokens > 200000 maximum");
+          },
+          abort: async () => {},
+          dispose: () => {},
+        },
+        pricingKnown: true,
+        customToolNames: [],
+      }),
+    });
+    const store = new SessionStore({ runtime });
+    const id = await store.create({
+      provider: "google",
+      model: "gemini-2.5-flash",
+      systemPrompt: "test",
+      cwd: process.cwd(),
+    });
+    const result = await store.prompt(id, "hello");
+    assert.equal(result.text, "partial");
+    assert.equal(result.stop_reason, "error");
+    assert.equal(result.context_overflow, true);
+    await store.disposeAll();
+  });
+
+  it("preserves final assistant non-overflow classification over earlier overflow error events", async () => {
+    const listeners = new Set<(event: any) => void>();
+    const runtime = new InMemoryProviderRuntime({
+      sessionFactory: async () => ({
+        session: {
+          subscribe: (fn: (event: any) => void) => {
+            listeners.add(fn);
+            return () => { listeners.delete(fn); };
+          },
+          prompt: async () => {
+            const finalErr = makeErrorAssistant('429 {"error":{"message":"too many tokens in TPM window"}}');
+            for (const fn of listeners) {
+              fn({ type: "error", error: "prompt is too long: 213462 tokens > 200000 maximum" });
+              fn({ type: "agent_end", messages: [finalErr] });
+            }
+          },
+          abort: async () => {},
+          dispose: () => {},
+        },
+        pricingKnown: true,
+        customToolNames: [],
+      }),
+    });
+    const store = new SessionStore({ runtime });
+    const id = await store.create({
+      provider: "google",
+      model: "gemini-2.5-flash",
+      systemPrompt: "test",
+      cwd: process.cwd(),
+    });
+    const result = await store.prompt(id, "hello");
+    assert.equal(result.stop_reason, "error");
+    assert.equal(result.context_overflow, false);
+    await store.disposeAll();
+  });
 });

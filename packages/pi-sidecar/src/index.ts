@@ -33,6 +33,7 @@ export {
   isDefinitelyNonOverflowError,
   isSafeContextOverflow,
   isSafeAssistantContextOverflow,
+  isSafeErrorMessageContextOverflow,
 } from "./pi-upstream-workarounds.js";
 
 import { createServer } from "node:http";
