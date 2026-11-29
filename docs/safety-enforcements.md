@@ -149,6 +149,15 @@ Supervised COMS peers running inside a verified rootless Podman container
 (`coms_peer_sandbox: "podman"`) run headlessly against a disposable workspace
 clone, so container-local cleanup commands no longer hard-block on missing UI.
 
+- **No sandbox downgrade (`coms_peer_sandbox: "podman"`):** when global
+  `coms_peer_sandbox: "podman"` is enabled, `coms_peer_spawn(..., sandbox: "off")`
+  and `/coms` revive of previously native (`off`) stopped peers are hard-blocked
+  with zero child process spawned (`coms_spawn_sandbox_downgrade_blocked` /
+  `coms_revive_native_sandbox_blocked`), and Podman unavailability or image
+  resolution failures fail closed with zero silent native host fallback.
+  Upgrading a single spawn from `"off"` to `"podman"` remains allowed; only the
+  user can change `coms_peer_sandbox` via `/pi-config-settings`.
+
 - **Spoof-proof activation:** relaxation activates **only** when **both**
   `inContainer === true` (detected at startup from `/run/.containerenv` or
   `/.dockerenv`, never spoofable by setting env vars on the host) **and**
