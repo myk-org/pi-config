@@ -53,6 +53,7 @@ npx pi-sidecar-start
 | `PI_SIDECAR_LOG_LEVEL` | `info` | `info` | Server / client log level. Case-insensitive (`info` and `INFO` both work); an unrecognised value is reported on stderr and falls back to `info` rather than breaking the client import. |
 | `PI_BACKUP_MODEL_FAILOVER_ENABLED` | `false` | `false` | Opt-in pre-stream backup-model failover (`true`/`1`/`yes`/`on`). Strictly off by default. |
 | `PI_BACKUP_MODELS` | `""` | `""` | Comma-separated or JSON array of ordered `provider/model-id` backup models tried when `PI_BACKUP_MODEL_FAILOVER_ENABLED` is enabled. |
+| `PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES` | `10` | `10` | Minutes on a backup model before auto-returning to the original primary model on the next turn (`0` = sticky, `1`–`1440`). |
 
 > **Tip:** Point the client at the port you actually started. Dev script uses **9201**; the Node server and Python client default to **9100**.
 
@@ -399,6 +400,7 @@ Safety guarantees:
 - Server-credential sessions fail closed unless `POST /sessions` supplies an explicit per-session `backup_models` allowlist (intersected with deployment `backup_models`) so multi-tenant callers never bypass model grants.
 - Sessions created with a per-session `api_key` only consider same-provider backup models so tenant credentials never fall back to server ambient credentials on another provider.
 - When failover switches models, the `PromptResult` includes `provider` and `model` for accurate usage attribution.
+- After `backup_model_failover_cooldown_minutes` (default `10`, `0` = sticky), the next prompt automatically probes context fit/availability on the original primary model and returns to it cleanly (re-entering cooldown if the primary is still unavailable or fails again).
 
 ### Watchdog (companion process)
 

@@ -33,6 +33,12 @@ import {
 
 const defaultLog = createLogger("providers");
 
+/** Default cooldown (minutes) before auto-returning from a backup model to primary (`0` = sticky). */
+export const DEFAULT_FAILOVER_COOLDOWN_MINUTES = 10;
+
+/** Max allowed failover cooldown (minutes = 24 hours). */
+export const MAX_FAILOVER_COOLDOWN_MINUTES = 1440;
+
 /** Candidate context-fit ceiling: estimated context tokens must be strictly `< 90%` of candidate `contextWindow`. */
 export const DEFAULT_MAX_CONTEXT_FIT_RATIO = 0.9;
 
@@ -587,6 +593,8 @@ export function selectBackupModel(
 export interface BackupFailoverConfig {
   enabled: boolean;
   backupModels: string[];
+  /** Minutes on backup before auto-returning to primary (`0` = sticky, default `10`). */
+  cooldownMinutes?: number;
 }
 
 export interface RegisterBackupFailoverOptions {
@@ -594,19 +602,39 @@ export interface RegisterBackupFailoverOptions {
   getConfig?: (cwd: string) => BackupFailoverConfig;
   /** Override logger (tests). */
   log?: Logger;
+  /** Override wall-clock provider (tests). Defaults to `Date.now`. */
+  now?: () => number;
+}
+
+export interface BackupFailoverHandle {
+  /** Reset per-run and per-session failover state (called on session_start / session_shutdown). */
+  reset: () => void;
+  /** Observe model_select events to clear sticky/cooldown return state on explicit user model switches. */
+  onModelSelect: (event: { model?: { provider?: unknown; id?: unknown }; source?: unknown }) => void;
+}
+
+function normalizeCooldownMinutes(raw: unknown): number {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= MAX_FAILOVER_COOLDOWN_MINUTES) {
+    return raw;
+  }
+  return DEFAULT_FAILOVER_COOLDOWN_MINUTES;
 }
 
 function readFailoverConfig(cwd: string): BackupFailoverConfig {
   const enabled = getSetting(cwd, "backup_model_failover_enabled") === true;
-  if (!enabled) return { enabled: false, backupModels: [] };
+  if (!enabled) return { enabled: false, backupModels: [], cooldownMinutes: DEFAULT_FAILOVER_COOLDOWN_MINUTES };
   const rawModels = getSetting(cwd, "backup_models");
   const backupModels = Array.isArray(rawModels) ? rawModels : [];
-  return { enabled, backupModels };
+  const cooldownMinutes = normalizeCooldownMinutes(getSetting(cwd, "backup_model_failover_cooldown_minutes"));
+  return { enabled, backupModels, cooldownMinutes };
 }
 
-export interface BackupFailoverHandle {
-  /** Reset per-run failover state (called on session_start / session_shutdown). */
-  reset: () => void;
+interface ActiveFailoverState {
+  primaryModel: BackupModelCandidate;
+  primarySpec: string;
+  primaryThinkingLevel: SavedThinkingLevel;
+  backupSpec: string;
+  switchedAtMs: number;
 }
 
 /**
@@ -621,19 +649,206 @@ export function registerBackupModelFailover(
 ): BackupFailoverHandle {
   const log = opts.log ?? defaultLog;
   const getConfig = opts.getConfig ?? readFailoverConfig;
+  const now = opts.now ?? Date.now;
 
   let runHadOutputOrToolEffect = false;
   const triedModels = new Set<string>();
+  let activeFailover: ActiveFailoverState | undefined;
+  let internalModelSwitchInFlight = false;
 
   const resetRunState = () => {
     runHadOutputOrToolEffect = false;
     triedModels.clear();
   };
 
+  const resetSessionState = () => {
+    resetRunState();
+    activeFailover = undefined;
+    internalModelSwitchInFlight = false;
+  };
+
+  const applyThinkingWithoutSave = (
+    model: BackupModelCandidate,
+    level: SavedThinkingLevel,
+    logEventOnFailure: string,
+    targetSpec: string,
+  ) => {
+    const targetKey = modelThinkingKey(model);
+    try {
+      pi.events?.emit?.("providers:suppress-thinking-save", {
+        model: targetKey,
+        level,
+      });
+      pi.setThinkingLevel(level as ThinkingLevel);
+    } catch (err) {
+      pi.events?.emit?.("providers:unsuppress-thinking-save", {
+        model: targetKey,
+        level,
+      });
+      log.warn(logEventOnFailure, {
+        to: targetSpec,
+        thinkingLevel: level,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   log.debug("backup-failover: registering lifecycle handlers");
 
-  pi.on("before_agent_start", () => {
+  pi.on("before_agent_start", async (event, ctx) => {
     resetRunState();
+
+    if (!activeFailover) return;
+
+    const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
+    const config = getConfig(cwd);
+    if (!config.enabled) return;
+
+    const cooldownMinutes = normalizeCooldownMinutes(config.cooldownMinutes);
+    if (cooldownMinutes <= 0) return;
+
+    const currentSpec = ctx?.model?.provider && ctx?.model?.id
+      ? `${String(ctx.model.provider)}/${ctx.model.id}`
+      : undefined;
+    if (currentSpec !== activeFailover.backupSpec) {
+      log.debug("backup_model_failover_return_cleared", {
+        reason: "model_changed_externally",
+        expectedBackup: activeFailover.backupSpec,
+        currentModel: currentSpec,
+      });
+      activeFailover = undefined;
+      return;
+    }
+
+    const elapsedMs = now() - activeFailover.switchedAtMs;
+    const cooldownMs = cooldownMinutes * 60_000;
+    if (elapsedMs < cooldownMs) return;
+
+    const { primaryModel, primarySpec, primaryThinkingLevel, backupSpec } = activeFailover;
+    const resolvedPrimary = resolveAvailableCandidate(
+      ctx?.modelRegistry,
+      primaryModel.provider,
+      primaryModel.id,
+    );
+    if (!resolvedPrimary) {
+      log.warn("backup_model_failover_return_skipped", {
+        from: backupSpec,
+        to: primarySpec,
+        reason: "primary_unavailable",
+      });
+      activeFailover.switchedAtMs = now();
+      return;
+    }
+
+    const usageTokens = typeof ctx?.getContextUsage === "function"
+      ? ctx.getContextUsage()?.tokens
+      : undefined;
+    const eventPrompt = typeof (event as { prompt?: unknown })?.prompt === "string"
+      ? (event as { prompt: string }).prompt
+      : undefined;
+    const eventImagesList = Array.isArray((event as { images?: unknown })?.images)
+      ? ((event as { images: unknown[] }).images)
+      : [];
+    const eventImages = eventImagesList.length > 0;
+    const pendingPromptTokens = (eventPrompt ? Math.ceil(eventPrompt.length / CHARS_PER_TOKEN) : 0)
+      + eventImagesList.length * IMAGE_TOKEN_ESTIMATE;
+    const branchEntries = typeof (ctx as any)?.sessionManager?.getBranch === "function"
+      ? ((ctx as any).sessionManager.getBranch() as Array<{ type?: string; message?: unknown }>)
+      : [];
+    const branchMessages = branchEntries
+      .filter((entry) => entry?.type === "message" && entry.message)
+      .map((entry) => entry.message);
+    const returnContext: FailoverContextInfo = {
+      messages: branchMessages,
+      estimatedTokens: typeof usageTokens === "number" && Number.isFinite(usageTokens) && usageTokens > 0
+        ? usageTokens + pendingPromptTokens
+        : undefined,
+      hasImages: eventImages || undefined,
+      systemPrompt: typeof ctx?.getSystemPrompt === "function" ? ctx.getSystemPrompt() : undefined,
+      promptText: eventPrompt,
+    };
+
+    const hasImages = contextHasImages(returnContext);
+    if (hasImages && !(Array.isArray(resolvedPrimary.input) && resolvedPrimary.input.includes("image"))) {
+      log.warn("backup_model_failover_return_skipped", {
+        from: backupSpec,
+        to: primarySpec,
+        reason: "no_image_support",
+      });
+      activeFailover.switchedAtMs = now();
+      return;
+    }
+
+    const estimatedTokens = typeof returnContext.estimatedTokens === "number"
+      ? returnContext.estimatedTokens
+      : estimateContextTokens(returnContext) + eventImagesList.length * IMAGE_TOKEN_ESTIMATE;
+    const contextWindow = resolvedPrimary.contextWindow;
+    if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+      log.warn("backup_model_failover_return_skipped", {
+        from: backupSpec,
+        to: primarySpec,
+        reason: "unknown_context_window",
+        estimatedTokens,
+      });
+      activeFailover.switchedAtMs = now();
+      return;
+    }
+    if (estimatedTokens >= contextWindow * DEFAULT_MAX_CONTEXT_FIT_RATIO) {
+      log.warn("backup_model_failover_return_skipped", {
+        from: backupSpec,
+        to: primarySpec,
+        reason: "context_too_large",
+        estimatedTokens,
+        contextWindow,
+      });
+      activeFailover.switchedAtMs = now();
+      return;
+    }
+
+    let restored = false;
+    internalModelSwitchInFlight = true;
+    try {
+      restored = await pi.setModel(resolvedPrimary as unknown as Model<any>);
+    } catch (err) {
+      log.warn("backup_model_failover_return_skipped", {
+        from: backupSpec,
+        to: primarySpec,
+        reason: "set_model_failed",
+        error: err instanceof Error ? err.message : String(err),
+      });
+      restored = false;
+    } finally {
+      internalModelSwitchInFlight = false;
+    }
+
+    if (!restored) {
+      activeFailover.switchedAtMs = now();
+      return;
+    }
+
+    const clampedThinking = clampBackupThinkingLevel(resolvedPrimary, primaryThinkingLevel);
+    applyThinkingWithoutSave(
+      resolvedPrimary,
+      clampedThinking,
+      "backup_model_failover_return_thinking_clamp_failed",
+      primarySpec,
+    );
+
+    activeFailover = undefined;
+    log.info("backup_model_failover_returned_to_primary", {
+      from: backupSpec,
+      to: primarySpec,
+      thinkingLevel: clampedThinking,
+      cooldownMinutes,
+      elapsedMs,
+    });
+
+    if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
+      ctx.ui.notify(
+        `Backup-model cooldown (${cooldownMinutes}m) elapsed — returning to primary model ${primarySpec} (thinking: ${clampedThinking})`,
+        "info",
+      );
+    }
   });
 
   pi.on("message_update", (event) => {
@@ -690,6 +905,19 @@ export function registerBackupModelFailover(
       : typeof failedMsg.provider === "string" && typeof failedMsg.model === "string"
         ? { provider: failedMsg.provider, id: failedMsg.model }
         : undefined;
+    // Snapshot the failing model metadata BEFORE pi.setModel() mutates ctx.model.
+    const primaryModelSnapshot: BackupModelCandidate | undefined = ctx?.model
+      ? {
+          id: ctx.model.id,
+          provider: String(ctx.model.provider),
+          contextWindow: (ctx.model as BackupModelCandidate).contextWindow,
+          input: (ctx.model as BackupModelCandidate).input,
+          reasoning: (ctx.model as BackupModelCandidate).reasoning,
+          thinkingLevelMap: (ctx.model as BackupModelCandidate).thinkingLevelMap,
+        }
+      : currentModel
+        ? { provider: currentModel.provider, id: currentModel.id }
+        : undefined;
 
     if (currentModel?.provider && currentModel?.id) {
       triedModels.add(`${currentModel.provider}/${currentModel.id}`);
@@ -738,6 +966,7 @@ export function registerBackupModelFailover(
       triedModels.add(selection.spec);
 
       let switched = false;
+      internalModelSwitchInFlight = true;
       try {
         switched = await pi.setModel(selection.model as unknown as Model<any>);
       } catch (err) {
@@ -748,6 +977,8 @@ export function registerBackupModelFailover(
           error: err instanceof Error ? err.message : String(err),
         });
         switched = false;
+      } finally {
+        internalModelSwitchInFlight = false;
       }
 
       if (!switched) {
@@ -755,26 +986,32 @@ export function registerBackupModelFailover(
       }
 
       // Apply clamped thinking level without overwriting the user's saved per-model preference.
-      const backupModelKey = modelThinkingKey(selection.model);
-      try {
-        pi.events?.emit?.("providers:suppress-thinking-save", {
-          model: backupModelKey,
-          level: selection.thinkingLevel,
-        });
-        pi.setThinkingLevel(selection.thinkingLevel as ThinkingLevel);
-      } catch (err) {
-        pi.events?.emit?.("providers:unsuppress-thinking-save", {
-          model: backupModelKey,
-          level: selection.thinkingLevel,
-        });
-        log.warn("backup_model_failover_thinking_clamp_failed", {
-          to: selection.spec,
-          thinkingLevel: selection.thinkingLevel,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      applyThinkingWithoutSave(
+        selection.model,
+        selection.thinkingLevel,
+        "backup_model_failover_thinking_clamp_failed",
+        selection.spec,
+      );
+
+      // Record original primary model so cooldown auto-return restores the user's
+      // true primary even across chained backup1 -> backup2 failovers.
+      const prevSpec = currentModel ? `${currentModel.provider}/${currentModel.id}` : "primary model";
+      if (activeFailover) {
+        activeFailover = {
+          ...activeFailover,
+          backupSpec: selection.spec,
+          switchedAtMs: now(),
+        };
+      } else if (primaryModelSnapshot && currentModel) {
+        activeFailover = {
+          primaryModel: primaryModelSnapshot,
+          primarySpec: `${currentModel.provider}/${currentModel.id}`,
+          primaryThinkingLevel: isThinkingLevel(requestedThinking) ? requestedThinking : "off",
+          backupSpec: selection.spec,
+          switchedAtMs: now(),
+        };
       }
 
-      const prevSpec = currentModel ? `${currentModel.provider}/${currentModel.id}` : "primary model";
       if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
         ctx.ui.notify(
           `Primary model ${prevSpec} failed before streaming — failing over to ${selection.spec} (thinking: ${selection.thinkingLevel})`,
@@ -795,5 +1032,22 @@ export function registerBackupModelFailover(
     resetRunState();
   });
 
-  return { reset: resetRunState };
+  return {
+    reset: resetSessionState,
+    onModelSelect: (event) => {
+      if (internalModelSwitchInFlight || !activeFailover) return;
+      const selectedSpec = event?.model?.provider && event?.model?.id
+        ? `${String(event.model.provider)}/${String(event.model.id)}`
+        : undefined;
+      if (selectedSpec !== activeFailover.backupSpec) {
+        log.debug("backup_model_failover_return_cleared", {
+          reason: "user_model_select",
+          source: event?.source,
+          selectedModel: selectedSpec,
+          previousBackup: activeFailover.backupSpec,
+        });
+        activeFailover = undefined;
+      }
+    },
+  };
 }

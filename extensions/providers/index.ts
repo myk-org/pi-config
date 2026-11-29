@@ -35,5 +35,6 @@ export default function (
     thinkingStatePath: testOptions?.thinkingStatePath,
     argv: testOptions?.argv,
     onSessionReset: failover.reset,
+    onModelSelect: failover.onModelSelect,
   });
 }

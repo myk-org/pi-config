@@ -31,6 +31,12 @@ export const THINKING_LEVELS = [
 
 export type SavedThinkingLevel = (typeof THINKING_LEVELS)[number];
 
+/** Default cooldown (minutes) before auto-returning from a backup model to primary (`0` = sticky). */
+export const DEFAULT_FAILOVER_COOLDOWN_MINUTES = 10;
+
+/** Max allowed failover cooldown (minutes = 24 hours). */
+export const MAX_FAILOVER_COOLDOWN_MINUTES = 1440;
+
 /** Candidate context-fit ceiling: estimated context tokens must be strictly `< 90%` of candidate `contextWindow`. */
 export const DEFAULT_MAX_CONTEXT_FIT_RATIO = 0.9;
 
@@ -116,6 +122,8 @@ export interface BackupFailoverSkippedCandidate {
 export interface BackupFailoverConfig {
   enabled: boolean;
   backupModels: string[];
+  /** Minutes on backup before auto-returning to primary (`0` = sticky, default `10`). */
+  cooldownMinutes?: number;
 }
 
 export interface SelectBackupModelOptions {
@@ -605,14 +613,64 @@ function readJsonObject(filePath: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
+function parseCooldownMinutesValue(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    if (Number.isInteger(raw) && raw >= 0 && raw <= MAX_FAILOVER_COOLDOWN_MINUTES) {
+      return raw;
+    }
+    return undefined;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return undefined;
+    const n = Number.parseInt(trimmed, 10);
+    if (Number.isInteger(n) && n >= 0 && n <= MAX_FAILOVER_COOLDOWN_MINUTES) {
+      return n;
+    }
+  }
+  return undefined;
+}
+
+/** Normalize a cooldown setting value (defaults to `10`, valid integers `0..1440`). */
+export function normalizeCooldownMinutes(raw: unknown): number {
+  return parseCooldownMinutesValue(raw) ?? DEFAULT_FAILOVER_COOLDOWN_MINUTES;
+}
+
+/**
+ * Verify whether returning to `primary` is safe for the current `context`
+ * (image capability when context contains images, known positive contextWindow,
+ * and estimated tokens strictly below `maxContextRatio`, default 90%).
+ */
+export function canReturnToPrimaryModel(
+  primary: BackupModelCandidate | undefined,
+  context: FailoverContextInfo | null | undefined,
+  maxContextRatio = DEFAULT_MAX_CONTEXT_FIT_RATIO,
+): { ok: true; estimatedTokens: number; contextWindow: number } | { ok: false; reason: string } {
+  if (!primary) return { ok: false, reason: "primary_unavailable" };
+  const hasImages = contextHasImages(context);
+  if (hasImages && !(Array.isArray(primary.input) && primary.input.includes("image"))) {
+    return { ok: false, reason: "no_image_support" };
+  }
+  const estimatedTokens = estimateContextTokens(context);
+  const contextWindow = primary.contextWindow;
+  if (typeof contextWindow !== "number" || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+    return { ok: false, reason: "unknown_context_window" };
+  }
+  if (estimatedTokens >= contextWindow * maxContextRatio) {
+    return { ok: false, reason: "context_too_large" };
+  }
+  return { ok: true, estimatedTokens, contextWindow };
+}
+
 /**
  * Resolve startup backup-model failover configuration for `pi-sidecar`.
  *
  * Precedence (per key):
  * 1. Global `~/.pi/pi-config-settings.json` (or `globalSettingsPath`)
  * 2. Deployment `<agentDir>/settings.json` (`settingsSeed`)
- * 3. Environment variables (`PI_BACKUP_MODEL_FAILOVER_ENABLED`, `PI_BACKUP_MODELS`)
- * 4. Defaults: `{ enabled: false, backupModels: [] }` (strictly opt-in).
+ * 3. Environment variables (`PI_BACKUP_MODEL_FAILOVER_ENABLED`, `PI_BACKUP_MODELS`,
+ *    `PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES`)
+ * 4. Defaults: `{ enabled: false, backupModels: [], cooldownMinutes: 10 }` (strictly opt-in).
  */
 export function readSidecarBackupFailoverConfig(opts?: {
   settingsSeed?: Record<string, unknown>;
@@ -644,8 +702,20 @@ export function readSidecarBackupFailoverConfig(opts?: {
     backupModels = parseEnvBackupModels(env.PI_BACKUP_MODELS);
   }
 
+  let cooldownMinutes: number | undefined;
+  if (globalRaw && "backup_model_failover_cooldown_minutes" in globalRaw) {
+    cooldownMinutes = parseCooldownMinutesValue(globalRaw.backup_model_failover_cooldown_minutes);
+  }
+  if (cooldownMinutes === undefined && seedRaw && "backup_model_failover_cooldown_minutes" in seedRaw) {
+    cooldownMinutes = parseCooldownMinutesValue(seedRaw.backup_model_failover_cooldown_minutes);
+  }
+  if (cooldownMinutes === undefined && typeof env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES === "string") {
+    cooldownMinutes = parseCooldownMinutesValue(env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES);
+  }
+
   return {
     enabled: enabled === true,
     backupModels: backupModels ?? [],
+    cooldownMinutes: cooldownMinutes ?? DEFAULT_FAILOVER_COOLDOWN_MINUTES,
   };
 }

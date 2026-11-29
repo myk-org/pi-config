@@ -120,11 +120,13 @@ describe("backup-model failover settings schema (#1580)", () => {
   let tmpDir: string;
   const prevEnabled = process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED;
   const prevModels = process.env.PI_BACKUP_MODELS;
+  const prevCooldown = process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES;
 
   beforeEach(() => {
     tmpDir = makeTempDir("pi-backup-failover-settings-");
     delete process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED;
     delete process.env.PI_BACKUP_MODELS;
+    delete process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES;
     clearSettingsCache();
   });
 
@@ -133,6 +135,8 @@ describe("backup-model failover settings schema (#1580)", () => {
     else process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED = prevEnabled;
     if (prevModels === undefined) delete process.env.PI_BACKUP_MODELS;
     else process.env.PI_BACKUP_MODELS = prevModels;
+    if (prevCooldown === undefined) delete process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES;
+    else process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES = prevCooldown;
     clearSettingsCache();
     rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -151,6 +155,39 @@ describe("backup-model failover settings schema (#1580)", () => {
     assert.equal(SETTINGS_KEYS.backup_models?.env, "PI_BACKUP_MODELS");
     assert.equal(SETTINGS_KEYS.backup_models?.group, "Provider");
     assert.deepEqual(getSetting(tmpDir, "backup_models"), []);
+  });
+
+  it("declares backup_model_failover_cooldown_minutes with default 10 under Provider", () => {
+    const def = SETTINGS_KEYS.backup_model_failover_cooldown_minutes;
+    assert.equal(def?.type, "int");
+    assert.equal(def?.default, 10);
+    assert.equal(def?.min, 0);
+    assert.equal(def?.max, 1440);
+    assert.equal(def?.env, "PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES");
+    assert.equal(def?.group, "Provider");
+    assert.equal(getSetting(tmpDir, "backup_model_failover_cooldown_minutes"), 10);
+  });
+
+  it("validates backup_model_failover_cooldown_minutes within integer range 0..1440", () => {
+    assert.deepEqual(validateSetting("backup_model_failover_cooldown_minutes", 0), { ok: true, value: 0 });
+    assert.deepEqual(validateSetting("backup_model_failover_cooldown_minutes", 10), { ok: true, value: 10 });
+    assert.deepEqual(validateSetting("backup_model_failover_cooldown_minutes", 1440), { ok: true, value: 1440 });
+    assert.deepEqual(parseSettingInput("backup_model_failover_cooldown_minutes", "15"), { ok: true, value: 15 });
+
+    for (const bad of [-1, 1441, 2.5, "abc"]) {
+      assert.equal(validateSetting("backup_model_failover_cooldown_minutes", bad).ok, false);
+    }
+    assert.equal(parseSettingInput("backup_model_failover_cooldown_minutes", "abc").ok, false);
+  });
+
+  it("reads PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES from environment", () => {
+    process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES = "25";
+    clearSettingsCache();
+    assert.equal(getSetting(tmpDir, "backup_model_failover_cooldown_minutes"), 25);
+
+    process.env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES = "0";
+    clearSettingsCache();
+    assert.equal(getSetting(tmpDir, "backup_model_failover_cooldown_minutes"), 0);
   });
 
   it("validates backup_models entries strictly as provider/model-id", () => {
@@ -205,6 +242,7 @@ describe("backup-model failover settings schema (#1580)", () => {
       JSON.stringify({
         backup_model_failover_enabled: true,
         backup_models: ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
+        backup_model_failover_cooldown_minutes: 15,
       }),
     );
     clearSettingsCache();
@@ -212,6 +250,7 @@ describe("backup-model failover settings schema (#1580)", () => {
     const apiResult = collectSettings(tmpDir, "Provider", null);
     const enabledItem = apiResult.settings.find((s) => s.key === "backup_model_failover_enabled");
     const modelsItem = apiResult.settings.find((s) => s.key === "backup_models");
+    const cooldownItem = apiResult.settings.find((s) => s.key === "backup_model_failover_cooldown_minutes");
 
     assert.ok(enabledItem, "backup_model_failover_enabled must be in /api/settings");
     assert.equal(enabledItem.effective, true);
@@ -219,6 +258,9 @@ describe("backup-model failover settings schema (#1580)", () => {
     assert.ok(modelsItem, "backup_models must be in /api/settings");
     assert.deepEqual(modelsItem.effective, ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"]);
     assert.deepEqual(modelsItem.scopes.default, []);
+    assert.ok(cooldownItem, "backup_model_failover_cooldown_minutes must be in /api/settings");
+    assert.equal(cooldownItem.effective, 15);
+    assert.equal(cooldownItem.scopes.default, 10);
   });
 
   it("validates backup_models format in PiDash SettingsPanel parser", () => {
@@ -849,5 +891,276 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
     );
     assert.equal(second, undefined);
     assert.equal(fake.setModelCalls.length, 1);
+  });
+
+  it("auto-returns to original primary model on next turn after cooldown elapses", async () => {
+    let clockMs = 1_000_000;
+    const notifications: Array<{ msg: string; level: string }> = [];
+    const spy = createSpyLogger();
+    const ctx: any = {
+      cwd: "/tmp/proj",
+      model: primary,
+      modelRegistry: makeRegistry([primary, backup2]),
+      hasUI: true,
+      ui: { notify: (msg: string, level: string) => notifications.push({ msg, level }) },
+      getContextUsage: () => ({ tokens: 2000 }),
+    };
+    const fake = createFakePi({
+      initialThinking: "high",
+      onSetModel: async (model) => {
+        ctx.model = model;
+        return true;
+      },
+    });
+
+    registerBackupModelFailover(fake.pi, {
+      getConfig: () => ({
+        enabled: true,
+        backupModels: ["openai/gpt-4o"],
+        cooldownMinutes: 10,
+      }),
+      log: spy.logger,
+      now: () => clockMs,
+    });
+
+    await fake.emitAsync("before_agent_start", { prompt: "first" }, ctx);
+    await fake.emitAsync(
+      "agent_before_settle",
+      makeBeforeSettleEvent({
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        stopReason: "error",
+        errorMessage: "503 Service Unavailable",
+        content: [],
+        usage: { output: 0 },
+      }),
+      ctx,
+    );
+    await fake.emitAsync("agent_settled", { aborted: false }, ctx);
+    assert.equal(ctx.model.id, "gpt-4o");
+    assert.equal(fake.level(), "off");
+
+    // Advance clock past 10m cooldown.
+    clockMs += 10 * 60_000;
+    await fake.emitAsync("before_agent_start", { prompt: "next" }, ctx);
+
+    assert.equal(ctx.model.provider, "anthropic");
+    assert.equal(ctx.model.id, "claude-opus-4-6");
+    assert.equal(fake.level(), "high");
+    assert.ok(spy.entries.some((e) => e.message === "backup_model_failover_returned_to_primary"));
+    assert.ok(notifications.some((n) => n.level === "info" && /anthropic\/claude-opus-4-6/.test(n.msg)));
+  });
+
+  it("stays on backup model before cooldown elapses", async () => {
+    let clockMs = 1_000_000;
+    const ctx: any = {
+      cwd: "/tmp/proj",
+      model: primary,
+      modelRegistry: makeRegistry([primary, backup2]),
+      hasUI: false,
+      getContextUsage: () => ({ tokens: 2000 }),
+    };
+    const fake = createFakePi({
+      initialThinking: "high",
+      onSetModel: async (model) => {
+        ctx.model = model;
+        return true;
+      },
+    });
+
+    registerBackupModelFailover(fake.pi, {
+      getConfig: () => ({
+        enabled: true,
+        backupModels: ["openai/gpt-4o"],
+        cooldownMinutes: 10,
+      }),
+      now: () => clockMs,
+    });
+
+    await fake.emitAsync("before_agent_start", { prompt: "first" }, ctx);
+    await fake.emitAsync(
+      "agent_before_settle",
+      makeBeforeSettleEvent({
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        stopReason: "error",
+        errorMessage: "429 Too Many Requests",
+        content: [],
+        usage: { output: 0 },
+      }),
+      ctx,
+    );
+    await fake.emitAsync("agent_settled", { aborted: false }, ctx);
+
+    clockMs += 9 * 60_000;
+    await fake.emitAsync("before_agent_start", { prompt: "still cooling" }, ctx);
+
+    assert.equal(ctx.model.id, "gpt-4o");
+    assert.equal(fake.setModelCalls.length, 1);
+  });
+
+  it("stays sticky on backup model when cooldownMinutes is 0", async () => {
+    let clockMs = 1_000_000;
+    const ctx: any = {
+      cwd: "/tmp/proj",
+      model: primary,
+      modelRegistry: makeRegistry([primary, backup2]),
+      hasUI: false,
+      getContextUsage: () => ({ tokens: 2000 }),
+    };
+    const fake = createFakePi({
+      initialThinking: "high",
+      onSetModel: async (model) => {
+        ctx.model = model;
+        return true;
+      },
+    });
+
+    registerBackupModelFailover(fake.pi, {
+      getConfig: () => ({
+        enabled: true,
+        backupModels: ["openai/gpt-4o"],
+        cooldownMinutes: 0,
+      }),
+      now: () => clockMs,
+    });
+
+    await fake.emitAsync("before_agent_start", { prompt: "first" }, ctx);
+    await fake.emitAsync(
+      "agent_before_settle",
+      makeBeforeSettleEvent({
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        stopReason: "error",
+        errorMessage: "503 Service Unavailable",
+        content: [],
+        usage: { output: 0 },
+      }),
+      ctx,
+    );
+    await fake.emitAsync("agent_settled", { aborted: false }, ctx);
+
+    clockMs += 24 * 60 * 60_000;
+    await fake.emitAsync("before_agent_start", { prompt: "later" }, ctx);
+
+    assert.equal(ctx.model.id, "gpt-4o");
+    assert.equal(fake.setModelCalls.length, 1);
+  });
+
+  it("cancels pending auto-return when user switches models manually", async () => {
+    let clockMs = 1_000_000;
+    const ctx: any = {
+      cwd: "/tmp/proj",
+      model: primary,
+      modelRegistry: makeRegistry([primary, backup1, backup2]),
+      hasUI: false,
+      getContextUsage: () => ({ tokens: 2000 }),
+    };
+    const fake = createFakePi({
+      initialThinking: "high",
+      onSetModel: async (model) => {
+        ctx.model = model;
+        return true;
+      },
+    });
+
+    const handle = registerBackupModelFailover(fake.pi, {
+      getConfig: () => ({
+        enabled: true,
+        backupModels: ["openai/gpt-4o"],
+        cooldownMinutes: 5,
+      }),
+      now: () => clockMs,
+    });
+
+    await fake.emitAsync("before_agent_start", { prompt: "first" }, ctx);
+    await fake.emitAsync(
+      "agent_before_settle",
+      makeBeforeSettleEvent({
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        stopReason: "error",
+        errorMessage: "503 Service Unavailable",
+        content: [],
+        usage: { output: 0 },
+      }),
+      ctx,
+    );
+    await fake.emitAsync("agent_settled", { aborted: false }, ctx);
+
+    // User manually picks backup1.
+    ctx.model = backup1;
+    handle.onModelSelect({ model: backup1, source: "cycle" });
+
+    clockMs += 10 * 60_000;
+    await fake.emitAsync("before_agent_start", { prompt: "manual choice kept" }, ctx);
+
+    assert.equal(ctx.model.id, "gemini-2.5-pro");
+    assert.equal(fake.setModelCalls.length, 1);
+  });
+
+  it("skips auto-return when context grew beyond primary 90% window", async () => {
+    let clockMs = 1_000_000;
+    const spy = createSpyLogger();
+    const smallPrimary = fakeModel({
+      provider: "anthropic",
+      id: "claude-small",
+      contextWindow: 10_000,
+      input: ["text"],
+      reasoning: true,
+    });
+    let currentTokens = 2000;
+    const ctx: any = {
+      cwd: "/tmp/proj",
+      model: smallPrimary,
+      modelRegistry: makeRegistry([smallPrimary, backup2]),
+      hasUI: false,
+      getContextUsage: () => ({ tokens: currentTokens }),
+    };
+    const fake = createFakePi({
+      initialThinking: "high",
+      onSetModel: async (model) => {
+        ctx.model = model;
+        return true;
+      },
+    });
+
+    registerBackupModelFailover(fake.pi, {
+      getConfig: () => ({
+        enabled: true,
+        backupModels: ["openai/gpt-4o"],
+        cooldownMinutes: 5,
+      }),
+      log: spy.logger,
+      now: () => clockMs,
+    });
+
+    await fake.emitAsync("before_agent_start", { prompt: "first" }, ctx);
+    await fake.emitAsync(
+      "agent_before_settle",
+      makeBeforeSettleEvent({
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-small",
+        stopReason: "error",
+        errorMessage: "503 Service Unavailable",
+        content: [],
+        usage: { output: 0 },
+      }),
+      ctx,
+    );
+    await fake.emitAsync("agent_settled", { aborted: false }, ctx);
+
+    currentTokens = 9500; // >= 90% of 10_000
+    clockMs += 5 * 60_000;
+    await fake.emitAsync("before_agent_start", { prompt: "too large for primary" }, ctx);
+
+    assert.equal(ctx.model.id, "gpt-4o");
+    assert.equal(fake.setModelCalls.length, 1);
+    assert.ok(spy.entries.some((e) => e.message === "backup_model_failover_return_skipped"));
   });
 });

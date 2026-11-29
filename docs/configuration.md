@@ -371,6 +371,22 @@ export PI_BACKUP_MODEL_FAILOVER_ENABLED=true
 export PI_BACKUP_MODELS="anthropic/claude-sonnet-4-5,google/gemini-2.5-pro"
 ```
 
+### `backup_model_failover_cooldown_minutes`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `backup_model_failover_cooldown_minutes` | int | `10` | `PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES` | Minutes to stay on a backup model after failover before automatically returning to the original primary model on the next turn (`0`–`1440`). | When `> 0`, once the cooldown elapses after switching to a backup model, the next turn checks availability, image capability, and `< 90%` context-window fit on the original primary model and switches back (restoring clamped thinking level and notifying interactive TUI sessions). Set to `0` to stay on the backup model (sticky) for the rest of the session. Explicit manual model switches cancel pending auto-return. |
+
+```json
+{
+  "backup_model_failover_cooldown_minutes": 10
+}
+```
+
+```bash
+export PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES=10
+```
+
 ## Dashboard & UI Keys
 
 ### `pidash_enable`

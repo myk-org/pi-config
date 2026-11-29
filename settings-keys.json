@@ -291,6 +291,15 @@
     "default": [],
     "group": "Provider"
   },
+  "backup_model_failover_cooldown_minutes": {
+    "description": "Minutes on a backup model before automatically returning to the original primary model on the next turn (0 = stay on backup / sticky, 1-1440 = auto-return after cooldown)",
+    "type": "int",
+    "env": "PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES",
+    "default": 10,
+    "min": 0,
+    "max": 1440,
+    "group": "Provider"
+  },
   "sync_agent_max_seconds": {
     "description": "Max seconds for sync subagent execution before requiring async",
     "type": "int",

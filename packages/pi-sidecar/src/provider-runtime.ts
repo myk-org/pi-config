@@ -28,10 +28,12 @@ import { createLogger, logger } from "./logger.js";
 import { readBoundedResponseBytes, sanitizeUrlForLog } from "./http-helpers.js";
 import { createHttpToolExecutor, normalizeHttpToolConfig } from "./http-tool-executor.js";
 import {
+  normalizeCooldownMinutes,
   parseProviderModelSpec,
   readSidecarBackupFailoverConfig,
   selectBackupModel,
   type BackupFailoverConfig,
+  type BackupModelCandidate,
   type BackupModelRegistryLike,
   type FailedErrorInput,
   type FailoverContextInfo,
@@ -1104,6 +1106,8 @@ export interface CreatedRuntimeSession {
   pricingKnown: boolean;
   customToolNames: string[];
   modelRegistry?: BackupModelRegistryLike;
+  /** Original resolved primary model (used for cooldown auto-return after backup failover). */
+  primaryModel?: BackupModelCandidate;
 }
 
 export interface SidecarBackupFailoverInput {
@@ -1267,6 +1271,7 @@ export class PiProviderRuntime implements ProviderRuntime {
       ? {
           enabled: options.backupFailoverConfig.enabled === true,
           backupModels: [...options.backupFailoverConfig.backupModels],
+          cooldownMinutes: normalizeCooldownMinutes(options.backupFailoverConfig.cooldownMinutes),
         }
       : readSidecarBackupFailoverConfig({ settingsSeed: this.settingsSeed });
     if (options?.modelRuntime) {
@@ -1289,6 +1294,7 @@ export class PiProviderRuntime implements ProviderRuntime {
     return {
       enabled: this.backupFailoverConfig.enabled,
       backupModels: [...this.backupFailoverConfig.backupModels],
+      cooldownMinutes: normalizeCooldownMinutes(this.backupFailoverConfig.cooldownMinutes),
     };
   }
 
@@ -2068,6 +2074,7 @@ export class PiProviderRuntime implements ProviderRuntime {
       pricingKnown: hasKnownPricing(model),
       customToolNames,
       modelRegistry: apiKey === undefined ? this.modelRegistry : new ModelRegistry(modelRuntime),
+      primaryModel: model,
     };
   }
 
