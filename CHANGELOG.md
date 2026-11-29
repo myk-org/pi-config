@@ -1,5 +1,24 @@
 # Changelog
 
+## [7.1.1] - 2026-11-29
+
+- **Unconditional CodeRabbit `--no-wait-rate-limit` handling** — Honored `--no-wait-rate-limit`
+  (`--exit-on-rate-limit`) in both standalone and dual Qodo+CodeRabbit `/review-handler` modes with
+  exact-HEAD waiver checks, and emitted `--no-wait-rate-limit` from Status Page
+  `recommended_review_command()` whenever CodeRabbit is active (#1575).
+- **Sole-authority `coms_peer_sandbox` enforcement** — Removed the `sandbox` override parameter
+  from `coms_peer_spawn` so the global `coms_peer_sandbox` setting unconditionally governs native
+  vs. rootless Podman spawning and revival with fail-closed behavior (#1572).
+- **Global gitignore in `pidiff` and Podman peers** — Honored host `core.excludesfile` in `pidiff`
+  (preserving `GIT_CONFIG_GLOBAL=/dev/null` isolation) and mounted host global gitignore read-only
+  at `/opt/gitignore.global:ro` inside Podman peer sandboxes (#1573).
+- **Reload-safe Podman helpers** — Moved extension-imported Podman helpers to jiti-reloadable
+  `extensions/coms/podman-peer-helpers.ts` to eliminate `/reload` stale Node `.mjs` ESM cache
+  crashes (#1571).
+- **Inline dirty worktree indicator on Status Page** — Displayed `dirty: N file(s)` inline on
+  worktree rows and PR cards and dropped the redundant standalone Worktree health card when all
+  dirty worktrees are already shown inline (#1570).
+
 ## [7.1.0] - 2026-11-29
 
 - **Built-in general-purpose Status Page daemon** — Added loopback-only 2-layer Status Page daemon
