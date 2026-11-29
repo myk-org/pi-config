@@ -2128,6 +2128,25 @@ def test_install_qodo_strips_inherited_source_override_env_vars(
         assert key not in passed_env
 
 
+def test_install_qodo_logs_warning_when_stripping_override_env_vars(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    home = tmp_path / "home"
+    install, _seen = _setup_qodo_install_mocks(monkeypatch, home)
+    monkeypatch.setenv("QODO_INSTALL_BASE", "https://evil.example")
+    monkeypatch.setenv("QODO_CHANNEL", "custom")
+
+    with caplog.at_level(logging.WARNING, logger="install"):
+        install.install_qodo()
+
+    assert any(
+        r.levelno == logging.WARNING and "stripped inherited qodo override env vars" in r.message
+        for r in caplog.records
+    )
+
+
 def test_install_qodo_accepts_logged_out_nonzero_version_with_semver(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2142,6 +2161,22 @@ def test_install_qodo_accepts_logged_out_nonzero_version_with_semver(
 
     install.install_qodo()
     assert (home / ".qodo/bin/qodo").is_file()
+
+
+def test_install_qodo_rejects_nonzero_dependency_error_containing_semver(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    install, _seen = _setup_qodo_install_mocks(
+        monkeypatch,
+        home,
+        version_rc=1,
+        version_stdout="",
+        version_stderr="Error: requires Node.js 24.0.0\n",
+    )
+
+    with pytest.raises(install._CommandFailedError, match="qodo --version verification failed"):
+        install.install_qodo()
 
 
 def test_install_qodo_rejects_broken_binary_without_semver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -2317,6 +2352,23 @@ def test_install_rtk_wrapper_defaults_telemetry_disabled_on_host_runs(
     wrapper = home / ".local/bin/rtk"
     clean_env = {k: v for k, v in os.environ.items() if k != "RTK_TELEMETRY_DISABLED"}
     res = real_run([str(wrapper)], capture_output=True, text=True, env=clean_env, check=True)
+    assert res.stdout == "1"
+
+
+def test_install_rtk_wrapper_forces_telemetry_disabled_over_inherited_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    real_run = subprocess.run
+    home = tmp_path / "home"
+    probe_script = b'#!/bin/sh\nprintf "%s" "$RTK_TELEMETRY_DISABLED"\n'
+    install, _seen = _setup_rtk_install_mocks(monkeypatch, home, binary_script=probe_script)
+    monkeypatch.setattr(install.subprocess, "run", real_run)
+
+    install.install_rtk()
+
+    wrapper = home / ".local/bin/rtk"
+    env_with_zero = os.environ | {"RTK_TELEMETRY_DISABLED": "0"}
+    res = real_run([str(wrapper)], capture_output=True, text=True, env=env_with_zero, check=True)
     assert res.stdout == "1"
 
 

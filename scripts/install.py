@@ -920,6 +920,18 @@ def _looks_like_network_error(output: str) -> bool:
     )
 
 
+def _is_logged_out_qodo_version(output: str) -> str | None:
+    """Return semver only when non-zero `qodo --version` output identifies Qodo and an auth/login state."""
+    lower = output.lower()
+    if "qodo" not in lower:
+        return None
+    auth_markers = ("not logged in", "logged out", "qodo login", "unauthenticated", "authenticate", "sign in")
+    if not any(marker in lower for marker in auth_markers):
+        return None
+    match = _SEMVER_RE.search(output)
+    return match.group(0) if match else None
+
+
 def install_qodo() -> None:
     if SYSTEM not in {"Linux", "Darwin"}:
         raise RuntimeError(f"qodo automatic installation is unsupported on {SYSTEM}")
@@ -968,12 +980,12 @@ def install_qodo() -> None:
     semver = _SEMVER_RE.search(version_out)
     if probe.returncode == 0:
         log.info("qodo installation verified bin=%s version=%s", qodo_bin, semver.group(0) if semver else version_out)
-    elif semver:
-        # Fresh unauthenticated installs may exit non-zero on `qodo --version` while still printing semver.
+    elif logged_out_ver := _is_logged_out_qodo_version(version_out):
+        # Fresh unauthenticated installs may exit non-zero on `qodo --version` while identifying Qodo + login state.
         log.info(
             "qodo installation verified (unauthenticated; run 'qodo login') bin=%s version=%s",
             qodo_bin,
-            semver.group(0),
+            logged_out_ver,
         )
     else:
         raise _CommandFailedError("qodo --version verification failed", version_out)
@@ -1044,13 +1056,9 @@ def _resolve_rtk_version() -> str:
 
 
 def _write_rtk_launcher(real_bin: Path, wrapper_dest: Path) -> None:
-    """Install an atomic POSIX launcher that defaults RTK_TELEMETRY_DISABLED=1 on every host run."""
+    """Install an atomic POSIX launcher that enforces RTK_TELEMETRY_DISABLED=1 on every host run."""
     wrapper_dest.parent.mkdir(parents=True, exist_ok=True)
-    script = (
-        "#!/bin/sh\n"
-        'export RTK_TELEMETRY_DISABLED="${RTK_TELEMETRY_DISABLED:-1}"\n'
-        f'exec {shlex.quote(str(real_bin))} "$@"\n'
-    )
+    script = f'#!/bin/sh\nexport RTK_TELEMETRY_DISABLED=1\nexec {shlex.quote(str(real_bin))} "$@"\n'
     fd, tmp_name = tempfile.mkstemp(prefix=".rtk-wrap-", dir=wrapper_dest.parent)
     tmp_path = Path(tmp_name)
     try:
