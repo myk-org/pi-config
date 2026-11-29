@@ -151,13 +151,20 @@ export interface ResolveHostGlobalGitignoreOptions {
   env?: Record<string, string | undefined>;
   homeDir?: string;
   execFileSync?: (...args: any[]) => any;
+  execFile?: (...args: any[]) => Promise<any>;
   bypassCache?: boolean;
   logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void };
 }
 export declare function resetHostGlobalGitignoreCache(): void;
 export declare function setHostGlobalGitignoreOverride(filePath: string | null | undefined): void;
 export declare function resolveHostGlobalGitignore(opts?: ResolveHostGlobalGitignoreOptions): string | null;
+export declare function resolveHostGlobalGitignoreAsync(opts?: ResolveHostGlobalGitignoreOptions): Promise<string | null>;
 export declare function isMountableHostGlobalGitignore(filePath: unknown): filePath is string;
+export declare function stageHostGlobalGitignoreForPodman(
+  sandboxDir: string,
+  hostGlobalGitignorePath: string | null | undefined,
+  opts?: { logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void } },
+): string | null;
 export declare function formatGitconfigSeed(
   identity: { name?: string; email?: string } | null | undefined,
   opts?: { hostGlobalGitignorePath?: string | null },

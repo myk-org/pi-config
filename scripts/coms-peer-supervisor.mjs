@@ -37,6 +37,7 @@ import {
   resolveHostPidiffPort,
   resolvePackageRoot,
   resolveSandboxBaseDir,
+  stageHostGlobalGitignoreForPodman,
   startHostPidiffBridge,
   writeGitconfigSeed,
 } from "./podman-peer-image.mjs";
@@ -301,6 +302,11 @@ async function startPodmanPeer() {
   writeSupervisorStartupSlot();
 
   const hostGlobalGitignorePath = resolveHostGlobalGitignore({ logger: log });
+  const mountableGlobalGitignorePath = stageHostGlobalGitignoreForPodman(
+    sandboxDir,
+    hostGlobalGitignorePath,
+    { logger: log },
+  );
 
   let workspacePath;
   let workspaceSourceCwd = cwd;
@@ -344,7 +350,9 @@ async function startPodmanPeer() {
     piConfigDir: pkgRoot,
     logger: log,
   });
-  const gitconfigSeedPath = writeGitconfigSeed(sandboxDir, cwd, { hostGlobalGitignorePath });
+  const gitconfigSeedPath = writeGitconfigSeed(sandboxDir, cwd, {
+    hostGlobalGitignorePath: mountableGlobalGitignorePath,
+  });
 
   // Stop any previous container with the same verified identity-hashed container name.
   try {
@@ -397,7 +405,7 @@ async function startPodmanPeer() {
     hostPackageMounts,
     entrypointPath,
     gitconfigSeedPath,
-    hostGlobalGitignorePath,
+    hostGlobalGitignorePath: mountableGlobalGitignorePath,
     workspacePath,
     comsDir: comsBase,
     cname,
@@ -465,7 +473,7 @@ async function startPodmanPeer() {
     resources: podmanResources,
     workspacePath,
     pidiffPort: pidiffPort ?? null,
-    hostGlobalGitignore: Boolean(hostGlobalGitignorePath),
+    hostGlobalGitignore: Boolean(mountableGlobalGitignorePath),
   });
 
   let stopping = false;

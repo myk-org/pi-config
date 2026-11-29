@@ -16,12 +16,14 @@ import { parseGitIgnoredWatchFilter, type GitIgnoredWatchFilter } from "./pidiff
 import {
   resetHostGlobalGitignoreCache,
   resolveHostGlobalGitignore,
+  resolveHostGlobalGitignoreAsync,
   setHostGlobalGitignoreOverride,
 } from "./podman-peer-image.mjs";
 
 export {
   resetHostGlobalGitignoreCache,
   resolveHostGlobalGitignore,
+  resolveHostGlobalGitignoreAsync,
   setHostGlobalGitignoreOverride,
 };
 
@@ -305,11 +307,7 @@ export async function collectRepoDriverDisableFlagsAsync(gitBin: string, cwd: st
   return flags;
 }
 
-function buildGlobalGitignoreFlags(gitBin: string, globalGitignorePath?: string | null): string[] {
-  const resolved =
-    globalGitignorePath !== undefined
-      ? globalGitignorePath
-      : resolveHostGlobalGitignore({ gitBin, logger: log });
+function formatGlobalGitignoreFlags(resolved: string | null | undefined): string[] {
   if (
     typeof resolved !== "string" ||
     !resolved ||
@@ -319,6 +317,25 @@ function buildGlobalGitignoreFlags(gitBin: string, globalGitignorePath?: string 
     return [];
   }
   return ["-c", `core.excludesFile=${resolved}`];
+}
+
+function buildGlobalGitignoreFlags(gitBin: string, globalGitignorePath?: string | null): string[] {
+  const resolved =
+    globalGitignorePath !== undefined
+      ? globalGitignorePath
+      : resolveHostGlobalGitignore({ gitBin, logger: log });
+  return formatGlobalGitignoreFlags(resolved);
+}
+
+async function buildGlobalGitignoreFlagsAsync(
+  gitBin: string,
+  globalGitignorePath?: string | null,
+): Promise<string[]> {
+  const resolved =
+    globalGitignorePath !== undefined
+      ? globalGitignorePath
+      : await resolveHostGlobalGitignoreAsync({ gitBin, logger: log });
+  return formatGlobalGitignoreFlags(resolved);
 }
 
 /** Build full hardened git argv neutralizing both static and repo-declared driver commands. */
@@ -343,10 +360,13 @@ export async function buildSafeGitArgsAsync(
   args: readonly string[],
   opts?: { globalGitignorePath?: string | null },
 ): Promise<string[]> {
-  const driverFlags = await collectRepoDriverDisableFlagsAsync(gitBin, cwd);
+  const [globalGitignoreFlags, driverFlags] = await Promise.all([
+    buildGlobalGitignoreFlagsAsync(gitBin, opts?.globalGitignorePath),
+    collectRepoDriverDisableFlagsAsync(gitBin, cwd),
+  ]);
   return [
     ...SAFE_GIT_FLAGS,
-    ...buildGlobalGitignoreFlags(gitBin, opts?.globalGitignorePath),
+    ...globalGitignoreFlags,
     ...driverFlags,
     ...args,
   ];

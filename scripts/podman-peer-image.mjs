@@ -407,10 +407,12 @@ export function resolveHostGitIdentity(cwd, execFn = execFileSync) {
 }
 
 const hostGlobalGitignoreCache = new Map();
+const hostGlobalGitignoreInFlight = new Map();
 let hostGlobalGitignoreOverride = undefined;
 
 export function resetHostGlobalGitignoreCache() {
   hostGlobalGitignoreCache.clear();
+  hostGlobalGitignoreInFlight.clear();
   hostGlobalGitignoreOverride = undefined;
 }
 
@@ -442,13 +444,59 @@ function validateRegularReadableFile(candidatePath, log) {
   }
 }
 
+async function validateRegularReadableFileAsync(candidatePath, log) {
+  if (typeof candidatePath !== "string" || !candidatePath.trim()) return null;
+  if (/[\r\n\x00-\x1f\x7f]/.test(candidatePath)) return null;
+  if (!path.isAbsolute(candidatePath)) return null;
+  let realPath;
+  try {
+    realPath = await fs.promises.realpath(candidatePath);
+  } catch {
+    return null;
+  }
+  if (/[\r\n\x00-\x1f\x7f]/.test(realPath)) return null;
+  try {
+    const st = await fs.promises.stat(realPath);
+    if (!st.isFile()) {
+      log?.warn?.("host_global_gitignore_not_regular_file", { candidatePath, realPath });
+      return null;
+    }
+    await fs.promises.access(realPath, fs.constants.R_OK);
+    return realPath;
+  } catch {
+    return null;
+  }
+}
+
+function buildGlobalGitignoreLookupContext(opts = {}) {
+  const gitBin = typeof opts.gitBin === "string" && opts.gitBin.trim() ? opts.gitBin.trim() : "git";
+  const baseEnv = opts.env ?? process.env;
+  const homeDir =
+    typeof opts.homeDir === "string" && opts.homeDir.trim()
+      ? opts.homeDir.trim()
+      : (typeof baseEnv.HOME === "string" && baseEnv.HOME.trim() ? baseEnv.HOME.trim() : os.homedir());
+
+  const lookupEnv = { ...baseEnv, GIT_CONFIG_NOSYSTEM: "1" };
+  if (opts.homeDir !== undefined && opts.env === undefined) {
+    lookupEnv.HOME = homeDir;
+    delete lookupEnv.XDG_CONFIG_HOME;
+    delete lookupEnv.GIT_CONFIG_GLOBAL;
+  }
+  const xdgHome = typeof lookupEnv.XDG_CONFIG_HOME === "string" ? lookupEnv.XDG_CONFIG_HOME.trim() : "";
+  const fallbackPath = xdgHome
+    ? path.join(xdgHome, "git", "ignore")
+    : path.join(homeDir, ".config", "git", "ignore");
+
+  return { gitBin, homeDir, lookupEnv, fallbackPath };
+}
+
 /**
  * Resolve the host user's global gitignore file safely via `git config --global --path --get core.excludesfile`
  * (falling back to `$XDG_CONFIG_HOME/git/ignore` or `<homeDir>/.config/git/ignore`), verifying it resolves to
  * an existing, readable regular file (not a directory, FIFO, socket, or broken symlink).
  */
 export function resolveHostGlobalGitignore(opts = {}) {
-  const gitBin = typeof opts.gitBin === "string" && opts.gitBin.trim() ? opts.gitBin.trim() : "git";
+  const { gitBin, homeDir, lookupEnv, fallbackPath } = buildGlobalGitignoreLookupContext(opts);
   const useCache =
     !opts.bypassCache &&
     opts.env === undefined &&
@@ -466,18 +514,6 @@ export function resolveHostGlobalGitignore(opts = {}) {
 
   const log = opts.logger;
   const execFn = opts.execFileSync ?? execFileSync;
-  const baseEnv = opts.env ?? process.env;
-  const homeDir =
-    typeof opts.homeDir === "string" && opts.homeDir.trim()
-      ? opts.homeDir.trim()
-      : (typeof baseEnv.HOME === "string" && baseEnv.HOME.trim() ? baseEnv.HOME.trim() : os.homedir());
-
-  const lookupEnv = { ...baseEnv, GIT_CONFIG_NOSYSTEM: "1" };
-  if (opts.homeDir !== undefined && opts.env === undefined) {
-    lookupEnv.HOME = homeDir;
-    delete lookupEnv.XDG_CONFIG_HOME;
-    delete lookupEnv.GIT_CONFIG_GLOBAL;
-  }
 
   let configured = false;
   let candidate = "";
@@ -505,11 +541,7 @@ export function resolveHostGlobalGitignore(opts = {}) {
     // Explicit `core.excludesfile = ""` disables Git's default XDG fallback.
     resolved = candidate ? validateRegularReadableFile(candidate, log) : null;
   } else {
-    const xdgHome = typeof lookupEnv.XDG_CONFIG_HOME === "string" ? lookupEnv.XDG_CONFIG_HOME.trim() : "";
-    const fallback = xdgHome
-      ? path.join(xdgHome, "git", "ignore")
-      : path.join(homeDir, ".config", "git", "ignore");
-    resolved = validateRegularReadableFile(fallback, log);
+    resolved = validateRegularReadableFile(fallbackPath, log);
   }
 
   if (useCache) {
@@ -519,6 +551,81 @@ export function resolveHostGlobalGitignore(opts = {}) {
   return resolved;
 }
 
+/**
+ * Async non-blocking counterpart to `resolveHostGlobalGitignore` so daemon refresh paths
+ * never stall the Node event loop on a cold cache.
+ */
+export async function resolveHostGlobalGitignoreAsync(opts = {}) {
+  const { gitBin, homeDir, lookupEnv, fallbackPath } = buildGlobalGitignoreLookupContext(opts);
+  const useCache =
+    !opts.bypassCache &&
+    opts.env === undefined &&
+    opts.homeDir === undefined &&
+    opts.execFile === undefined;
+
+  if (useCache) {
+    if (hostGlobalGitignoreOverride !== undefined) {
+      return hostGlobalGitignoreOverride;
+    }
+    if (hostGlobalGitignoreCache.has(gitBin)) {
+      return hostGlobalGitignoreCache.get(gitBin);
+    }
+    const pending = hostGlobalGitignoreInFlight.get(gitBin);
+    if (pending) {
+      return pending;
+    }
+  }
+
+  const log = opts.logger;
+  const execFn = opts.execFile ?? execFileAsync;
+
+  const lookupPromise = (async () => {
+    let configured = false;
+    let candidate = "";
+    try {
+      const res = await execFn(
+        gitBin,
+        [...SAFE_GIT_INSPECT_FLAGS, "config", "--global", "--path", "--get", "core.excludesfile"],
+        {
+          encoding: "utf8",
+          timeout: 3000,
+          env: lookupEnv,
+        },
+      );
+      const out = String(typeof res === "string" ? res : (res?.stdout ?? "")).trim();
+      configured = true;
+      candidate = out ? expandHomePath(out, homeDir) : "";
+    } catch {
+      configured = false;
+    }
+
+    let resolved = null;
+    if (configured) {
+      resolved = candidate ? await validateRegularReadableFileAsync(candidate, log) : null;
+    } else {
+      resolved = await validateRegularReadableFileAsync(fallbackPath, log);
+    }
+
+    if (useCache && hostGlobalGitignoreOverride === undefined) {
+      hostGlobalGitignoreCache.set(gitBin, resolved);
+    }
+    log?.debug?.("host_global_gitignore_resolved_async", { gitBin, configured, resolved });
+    return resolved;
+  })();
+
+  if (useCache) {
+    hostGlobalGitignoreInFlight.set(gitBin, lookupPromise);
+    try {
+      return await lookupPromise;
+    } finally {
+      if (hostGlobalGitignoreInFlight.get(gitBin) === lookupPromise) {
+        hostGlobalGitignoreInFlight.delete(gitBin);
+      }
+    }
+  }
+  return lookupPromise;
+}
+
 export function isMountableHostGlobalGitignore(filePath) {
   return (
     typeof filePath === "string" &&
@@ -526,6 +633,48 @@ export function isMountableHostGlobalGitignore(filePath) {
     path.isAbsolute(filePath) &&
     !/[:\r\n\x00-\x1f\x7f]/.test(filePath)
   );
+}
+
+/**
+ * Prepare a Podman `-v`-safe host path for the host's global gitignore file.
+ * Paths without colons or control characters are returned directly for live `:ro` mounting;
+ * valid regular files whose host path contains `:` (which Podman `-v` splits on) are copied
+ * into `<sandboxDir>/gitignore.global.seed` so the container receives the exact same patterns.
+ */
+export function stageHostGlobalGitignoreForPodman(sandboxDir, hostGlobalGitignorePath, opts = {}) {
+  if (!hostGlobalGitignorePath) return null;
+  if (isMountableHostGlobalGitignore(hostGlobalGitignorePath)) {
+    return hostGlobalGitignorePath;
+  }
+  const log = opts.logger;
+  const validated = validateRegularReadableFile(hostGlobalGitignorePath, log);
+  if (!validated) return null;
+
+  const stagedPath = path.join(sandboxDir, "gitignore.global.seed");
+  if (!isMountableHostGlobalGitignore(stagedPath)) {
+    log?.warn?.("host_global_gitignore_stage_path_unmountable", { stagedPath });
+    return null;
+  }
+  try {
+    fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
+    try {
+      const existing = fs.lstatSync(stagedPath);
+      if (existing.isDirectory() || existing.isSymbolicLink()) {
+        fs.rmSync(stagedPath, { recursive: true, force: true });
+      }
+    } catch { /* destination does not exist */ }
+    fs.copyFileSync(validated, stagedPath);
+    fs.chmodSync(stagedPath, 0o600);
+    log?.debug?.("host_global_gitignore_staged_copy", { source: validated, stagedPath });
+    return stagedPath;
+  } catch (err) {
+    log?.warn?.("host_global_gitignore_stage_failed", {
+      source: validated,
+      stagedPath,
+      error: err?.message ?? String(err),
+    });
+    return null;
+  }
 }
 
 export function formatGitconfigSeed(identity, opts = {}) {

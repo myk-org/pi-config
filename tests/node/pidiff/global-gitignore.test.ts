@@ -15,6 +15,7 @@ import {
   readGitIgnoredDirs,
   resetHostGlobalGitignoreCache,
   resolveHostGlobalGitignore,
+  resolveHostGlobalGitignoreAsync,
   setHostGlobalGitignoreOverride,
 } from "../../../scripts/pidiff-git-diff.ts";
 import { isGitIgnoredRelPath } from "../../../scripts/pidiff-git-ignore.ts";
@@ -155,6 +156,68 @@ describe("resolveHostGlobalGitignore (#1566)", () => {
     assert.equal(resolveHostGlobalGitignore(), "/tmp/hermetic-override-ignore");
     setHostGlobalGitignoreOverride(null);
     assert.equal(resolveHostGlobalGitignore(), null);
+  });
+
+  it("resolves configured core.excludesfile asynchronously without blocking on a cold cache", async () => {
+    const tmp = makeTempDir("pidiff-gi-async-cfg-");
+    try {
+      const ignoreFile = join(tmp, "async-global-ignore");
+      writeFileSync(ignoreFile, ".pi/\n");
+      writeFileSync(join(tmp, ".gitconfig"), `[core]\n\texcludesfile = ${ignoreFile}\n`);
+      const resolved = await resolveHostGlobalGitignoreAsync({ env: createIsolatedEnv(tmp) });
+      assert.equal(resolved, realpathSync(ignoreFile));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("returns null asynchronously when configured core.excludesfile points to a directory", async () => {
+    const tmp = makeTempDir("pidiff-gi-async-dir-");
+    try {
+      const dirTarget = join(tmp, "dir-target");
+      mkdirSync(dirTarget, { recursive: true });
+      writeFileSync(join(tmp, ".gitconfig"), `[core]\n\texcludesfile = ${dirTarget}\n`);
+      const resolved = await resolveHostGlobalGitignoreAsync({ env: createIsolatedEnv(tmp) });
+      assert.equal(resolved, null);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves uncached global gitignore asynchronously inside buildSafeGitArgsAsync", async () => {
+    const tmp = makeTempDir("pidiff-args-async-cold-");
+    const prevHome = process.env.HOME;
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    const prevGitGlobal = process.env.GIT_CONFIG_GLOBAL;
+    try {
+      const repo = join(tmp, "repo");
+      const fakeHome = join(tmp, "home");
+      const ignoreFile = join(fakeHome, "custom-global-ignore");
+      initGitRepo(repo);
+      mkdirSync(fakeHome, { recursive: true });
+      writeFileSync(ignoreFile, ".pi/\n");
+      writeFileSync(join(fakeHome, ".gitconfig"), `[core]\n\texcludesfile = ${ignoreFile}\n`);
+
+      process.env.HOME = fakeHome;
+      delete process.env.XDG_CONFIG_HOME;
+      delete process.env.GIT_CONFIG_GLOBAL;
+      resetHostGlobalGitignoreCache();
+
+      const args = await buildSafeGitArgsAsync("git", repo, ["status", "--porcelain"]);
+      const expected = realpathSync(ignoreFile);
+      const idx = args.indexOf(`core.excludesFile=${expected}`);
+      assert.ok(idx > 0);
+      assert.equal(args[idx - 1], "-c");
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevXdg;
+      if (prevGitGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = prevGitGlobal;
+      resetHostGlobalGitignoreCache();
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 

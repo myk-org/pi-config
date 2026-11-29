@@ -6,7 +6,7 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -16,6 +16,7 @@ import {
   prepareSandboxWorkspace,
   resetHostGlobalGitignoreCache,
   setHostGlobalGitignoreOverride,
+  stageHostGlobalGitignoreForPodman,
   writeGitconfigSeed,
 } from "../../../scripts/podman-peer-image.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -231,18 +232,167 @@ describe("prepareSandboxWorkspace global gitignore inspection (#1566)", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+  it("stages colon-containing host global gitignore into sandboxDir for read-only Podman mounting", () => {
+    if (process.platform === "win32") return;
+    const tmp = makeTempDir("podman-gi-colon-");
+    try {
+      const hostIgnore = join(tmp, "git:ignore.global");
+      const sandboxDir = join(tmp, "sandbox");
+      writeFileSync(hostIgnore, ".pi/\n.dev/\n");
+      const staged = stageHostGlobalGitignoreForPodman(sandboxDir, hostIgnore);
+      assert.equal(staged, join(sandboxDir, "gitignore.global.seed"));
+      assert.equal(readFileSync(staged!, "utf8"), ".pi/\n.dev/\n");
+
+      const argv = buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostGlobalGitignorePath: staged });
+      assert.ok(argv.includes(`${staged}:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`));
+
+      const seedPath = writeGitconfigSeed(sandboxDir, tmp, {
+        identity: { name: "Alice", email: "alice@example.com" },
+        hostGlobalGitignorePath: staged,
+      });
+      assert.ok(
+        readFileSync(seedPath, "utf8").includes(`[core]\n\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}\n`),
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("podman-peer-entrypoint.sh global gitignore handling (#1566)", () => {
-  it("preserves /opt/gitignore.global when mounted instead of overwriting core.excludesfile", () => {
-    const src = readFileSync(join(REPO_ROOT, "scripts", "podman-peer-entrypoint.sh"), "utf8");
-    assert.ok(src.includes("if [ -r /opt/gitignore.global ]; then"));
-    assert.ok(src.includes("git config --global core.excludesfile /opt/gitignore.global"));
+  const entrypointPath = join(REPO_ROOT, "scripts", "podman-peer-entrypoint.sh");
+
+  function runEntrypointGitSetup(opts: {
+    repoDir: string;
+    peerHome: string;
+    seedPath: string;
+    hostGitignorePath: string;
+  }): void {
+    execFileSync("bash", [entrypointPath], {
+      cwd: opts.repoDir,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        HOME: opts.peerHome,
+        PI_PEER_HOME: opts.peerHome,
+        PI_PEER_GITCONFIG_SEED: opts.seedPath,
+        PI_PEER_GLOBAL_GITIGNORE: opts.hostGitignorePath,
+        PI_PEER_ENTRYPOINT_SETUP_ONLY: "1",
+      },
+    });
+  }
+
+  it("keeps core.excludesfile pointed at mounted host global gitignore without creating fallback file", () => {
+    const tmp = makeTempDir("podman-ep-mounted-");
+    try {
+      const repoDir = join(tmp, "repo");
+      const peerHome = join(tmp, "peer-home");
+      const hostIgnore = join(tmp, "gitignore.global");
+      const seedPath = join(tmp, "gitconfig.seed");
+      initTempGitRepo(repoDir);
+      mkdirSync(peerHome, { recursive: true });
+      writeFileSync(hostIgnore, ".pi/\n.worktrees/\n.dev/\n");
+      writeFileSync(seedPath, `[core]\n\texcludesFile = ${hostIgnore}\n[safe]\n\tdirectory = *\n`);
+
+      runEntrypointGitSetup({ repoDir, peerHome, seedPath, hostGitignorePath: hostIgnore });
+
+      const env = { PATH: process.env.PATH, HOME: peerHome };
+      const configured = execFileSync("git", ["config", "--global", "--get", "core.excludesfile"], {
+        cwd: repoDir,
+        encoding: "utf8",
+        env,
+      }).trim();
+      assert.equal(configured, hostIgnore);
+      assert.equal(existsSync(join(peerHome, ".config", "git", "ignore")), false);
+
+      mkdirSync(join(repoDir, ".dev"), { recursive: true });
+      writeFileSync(join(repoDir, ".dev", "scratch.txt"), "x\n");
+      mkdirSync(join(repoDir, ".pi"), { recursive: true });
+      writeFileSync(join(repoDir, ".pi", "state.json"), "{}\n");
+      const status = execFileSync("git", ["status", "--porcelain"], {
+        cwd: repoDir,
+        encoding: "utf8",
+        env,
+      }).trim();
+      assert.equal(status, "");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
-  it("retains fallback container gitignore seeding when /opt/gitignore.global is absent", () => {
-    const src = readFileSync(join(REPO_ROOT, "scripts", "podman-peer-entrypoint.sh"), "utf8");
-    assert.ok(src.includes('GITIGNORE_PATH="/home/peer/.config/git/ignore"'));
-    assert.ok(src.includes('for entry in ".pi/" ".worktrees/"; do'));
+  it("preserves .pi/ plus .worktrees/ ignores via info/exclude when mounted host file omits them", () => {
+    const tmp = makeTempDir("podman-ep-defaults-");
+    try {
+      const repoDir = join(tmp, "repo");
+      const peerHome = join(tmp, "peer-home");
+      const hostIgnore = join(tmp, "gitignore.global");
+      const seedPath = join(tmp, "gitconfig.seed");
+      initTempGitRepo(repoDir);
+      mkdirSync(peerHome, { recursive: true });
+      writeFileSync(hostIgnore, ".dev/\n");
+      writeFileSync(seedPath, `[core]\n\texcludesFile = ${hostIgnore}\n[safe]\n\tdirectory = *\n`);
+
+      runEntrypointGitSetup({ repoDir, peerHome, seedPath, hostGitignorePath: hostIgnore });
+
+      mkdirSync(join(repoDir, ".dev"), { recursive: true });
+      writeFileSync(join(repoDir, ".dev", "notes.md"), "ok\n");
+      mkdirSync(join(repoDir, ".pi"), { recursive: true });
+      writeFileSync(join(repoDir, ".pi", "session.json"), "{}\n");
+      mkdirSync(join(repoDir, ".worktrees", "wt1"), { recursive: true });
+      writeFileSync(join(repoDir, ".worktrees", "wt1", "file.txt"), "wt\n");
+
+      const status = execFileSync("git", ["status", "--porcelain"], {
+        cwd: repoDir,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, HOME: peerHome },
+      }).trim();
+      assert.equal(status, "");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("creates writable fallback ~/.config/git/ignore when mounted host global gitignore is absent", () => {
+    const tmp = makeTempDir("podman-ep-fallback-");
+    try {
+      const repoDir = join(tmp, "repo");
+      const peerHome = join(tmp, "peer-home");
+      const seedPath = join(tmp, "gitconfig.seed");
+      initTempGitRepo(repoDir);
+      mkdirSync(peerHome, { recursive: true });
+      writeFileSync(seedPath, "[safe]\n\tdirectory = *\n");
+
+      runEntrypointGitSetup({
+        repoDir,
+        peerHome,
+        seedPath,
+        hostGitignorePath: join(tmp, "nonexistent-gitignore"),
+      });
+
+      const fallbackFile = join(peerHome, ".config", "git", "ignore");
+      const env = { PATH: process.env.PATH, HOME: peerHome };
+      const configured = execFileSync("git", ["config", "--global", "--get", "core.excludesfile"], {
+        cwd: repoDir,
+        encoding: "utf8",
+        env,
+      }).trim();
+      assert.equal(configured, fallbackFile);
+      const lines = readFileSync(fallbackFile, "utf8").split("\n").filter(Boolean);
+      assert.ok(lines.includes(".pi/"));
+      assert.ok(lines.includes(".worktrees/"));
+
+      mkdirSync(join(repoDir, ".pi"), { recursive: true });
+      writeFileSync(join(repoDir, ".pi", "state.json"), "{}\n");
+      mkdirSync(join(repoDir, ".worktrees", "wt1"), { recursive: true });
+      writeFileSync(join(repoDir, ".worktrees", "wt1", "file.txt"), "wt\n");
+      const status = execFileSync("git", ["status", "--porcelain"], {
+        cwd: repoDir,
+        encoding: "utf8",
+        env,
+      }).trim();
+      assert.equal(status, "");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
