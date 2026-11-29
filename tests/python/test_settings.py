@@ -946,3 +946,16 @@ def test_backup_models_env_override_falls_back_when_invalid(
 ) -> None:
     monkeypatch.setenv("PI_BACKUP_MODELS", env_raw)
     assert get_setting("backup_models", cwd=_isolated_settings) == []
+
+
+@pytest.mark.parametrize("env_raw", ["tru", "enabled", "yep", "2"])
+def test_untrusted_tool_fencing_mistyped_env_warns_and_keeps_default(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env_raw: str,
+) -> None:
+    monkeypatch.setenv("PI_UNTRUSTED_TOOL_FENCING", env_raw)
+    with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
+        assert get_setting("untrusted_tool_fencing", cwd=_isolated_settings) is True
+    assert any("settings_bool_env_invalid" in rec.message for rec in caplog.records)

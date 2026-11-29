@@ -1675,6 +1675,7 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string) {
   return {
     cwd,
     secret_obfuscation: Boolean(getSetting(cwd, "secret_obfuscation")),
+    untrusted_tool_fencing: Boolean(getSetting(cwd, "untrusted_tool_fencing")),
     restricted_folders: {
       count: restrictedFolderSet.size,
       persistentApprovalCount: folderApprovals,

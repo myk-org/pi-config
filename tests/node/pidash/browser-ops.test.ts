@@ -5,7 +5,7 @@ import { readFileSync, rmSync, writeFileSync, mkdirSync, existsSync } from "node
 import { execFileSync } from "node:child_process";
 
 import { join } from "node:path";
-import { applySetting, buildSettingsPayload, mcpList, validateSettingValue } from "../../../extensions/pidash/browser-ops.ts";
+import { applySetting, buildSettingsPayload, mcpList, TERMINAL_ONLY_SETTING_KEYS, validateSettingValue } from "../../../extensions/pidash/browser-ops.ts";
 import { SETTINGS_KEYS } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -152,6 +152,34 @@ describe("browser-ops settings", () => {
       assert.equal(res.ok, false);
       assert.match(res.error!, /managed by the terminal settings editor/);
       assert.ok(!existsSync(join(dir, ".pi", "pi-config-settings.json")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("untrusted_tool_fencing writes are refused from the browser", () => {
+    const dir = tempProject();
+    try {
+      const res = applySetting(dir, "project", "untrusted_tool_fencing", false);
+      assert.equal(res.ok, false);
+      assert.match(res.error!, /managed by the terminal settings editor/);
+      assert.ok(!existsSync(join(dir, ".pi", "pi-config-settings.json")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("marks terminal-only keys with terminalOnly true in buildSettingsPayload", () => {
+    const dir = tempProject();
+    try {
+      const payload = buildSettingsPayload(dir, "project");
+      for (const entry of payload.keys) {
+        if (TERMINAL_ONLY_SETTING_KEYS.has(entry.key)) {
+          assert.equal(entry.terminalOnly, true, `expected ${entry.key} to have terminalOnly: true`);
+        } else {
+          assert.equal(entry.terminalOnly, undefined, `expected ${entry.key} to omit terminalOnly`);
+        }
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

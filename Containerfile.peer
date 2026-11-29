@@ -84,11 +84,12 @@ USER peer
 WORKDIR /home/peer
 
 ENV HOME=/home/peer \
+    QODO_HOME=/home/peer/.qodo \
     NPM_CONFIG_PREFIX=/home/peer/.npm-global \
     GOPATH=/home/peer/go \
     UV_PYTHON_DOWNLOADS=automatic \
     GOTOOLCHAIN=auto \
-    PATH=/home/peer/.npm-global/bin:/home/peer/.local/bin:/home/peer/.pi/lsp/bin:/home/peer/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    PATH=/home/peer/.qodo/bin:/home/peer/.npm-global/bin:/home/peer/.local/bin:/home/peer/.pi/lsp/bin:/home/peer/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # Layer 2: full pi-config toolchain via scripts/install.py --all.
 # Runs BEFORE declaring ARG PI_VERSION so host `pi update` never invalidates this layer.
