@@ -502,6 +502,7 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
 
   it("directs missing-Podman errors to /pi-config-settings instead of removed sandbox param", async () => {
     const res = await resolveImageForSpawnAsync({
+      homeDir: makeTempDir("pi-1569-spawn-mjs-"),
       execFile: async () => {
         throw new Error("ENOENT");
       },
@@ -515,6 +516,7 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
 
   it("directs missing-Podman spawn errors from podman-peer-helpers.ts to /pi-config-settings", async () => {
     const res = await resolveImageForSpawnAsyncTs({
+      homeDir: makeTempDir("pi-1569-spawn-ts-"),
       execFile: async () => {
         throw new Error("ENOENT");
       },
@@ -528,6 +530,7 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
 
   it("directs missing-Podman prewarm errors from podman-peer-helpers.ts to /pi-config-settings", async () => {
     const res = await startBackgroundPeerImageBuildAsyncTs({
+      homeDir: makeTempDir("pi-1569-prewarm-"),
       execFile: async () => {
         throw new Error("ENOENT");
       },
