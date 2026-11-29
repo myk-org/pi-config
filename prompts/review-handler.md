@@ -201,7 +201,8 @@ with `"rate_limited": true`). Check `"approved"` and `"rate_limited"` in the ret
        - **All five hold:** if the CodeRabbit worker is still running, call `asyncKill` on it; then exit cleanly noting CodeRabbit was rate-limited at `headRefOid` and waived
          after Qodo approved at exact HEAD (displaying the two summary tables below).
        - **Fresh `reviews fetch` found actionable CodeRabbit findings (including review-body findings):** process ALL of them through Phases 2–8, commit & push, and re-spawn
-         `--source qodo` (re-spawn `--source coderabbit` only if it was NOT retired by `"rate_limited": true`) to re-verify at the new HEAD.
+         `--source qodo` to re-verify at the new HEAD; if a `--source coderabbit` worker is still active, call `asyncKill` on it and disregard any pending pre-push result
+         before spawning a fresh `--source coderabbit` replacement for the new HEAD (never re-spawn a CodeRabbit worker that was retired by `"rate_limited": true`).
        - **Exact-HEAD Qodo proof is missing/stale (`qodo_cli_state == null` or `commit_sha != headRefOid`):** re-spawn `--source qodo` to wait for exact-HEAD Qodo approval
          (do NOT re-spawn a retired CodeRabbit worker).
        - **Any other check fails (`coderabbit check` does NOT confirm `rate_limited: true` at `head_sha == headRefOid`, `mergeStateStatus == "BLOCKED"`, or unresolved threads
