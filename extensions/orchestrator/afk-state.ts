@@ -129,8 +129,8 @@ export function isManualAfkCommand(text: string): boolean {
 }
 
 function renderAfkBadge(ctx: any): string {
-  const fg = ctx?.ui?.theme?.fg;
-  return typeof fg === "function" ? fg("warning", "AFK") : "AFK";
+  const theme = ctx?.ui?.theme;
+  return typeof theme?.fg === "function" ? theme.fg("warning", "AFK") : "AFK";
 }
 
 function emitPidashAfkState(pi: ExtensionAPI | undefined, state: SessionAfkState): void {
