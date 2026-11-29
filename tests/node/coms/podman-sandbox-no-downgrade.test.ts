@@ -425,4 +425,73 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     assert.doesNotMatch(res.content[0].text, /pass sandbox: "off"/);
     assert.match(res.content[0].text, /\/pi-config-settings/);
   });
+
+  it("honors coms_peer_sandbox flipped to podman while awaiting cap lock", async () => {
+    writeGlobalSettings({ coms_peer_sandbox: "off", coms_max_concurrent_peers: 2 });
+    const peersDir = path.join(comsDir, "peers");
+    fs.mkdirSync(peersDir, { recursive: true });
+    const lockPath = path.join(peersDir, ".spawn-cap.lock");
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "contender" }));
+
+    const { pi, tools } = makeFakePi();
+    const spawned: Array<{ cmd: string; args: string[] }> = [];
+
+    registerComs(pi, {
+      comsDir,
+      registerSignalHandlers: false,
+      spawnCapLockTimeoutMs: 2_000,
+      resolvePodmanImage: okImageResolver(),
+      spawnProcess: ((cmd: string, args: readonly string[]) => {
+        spawned.push({ cmd, args: [...args] });
+        return Object.assign(new EventEmitter(), { pid: 50001, unref: () => {} });
+      }) as any,
+    });
+
+    const spawnPromise = tools.get("coms_peer_spawn")!.execute("tc-8", {
+      cname: "lock-race-peer",
+      project: "demo",
+      cwd: repoDir,
+    });
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 40));
+    writeGlobalSettings({ coms_peer_sandbox: "podman", coms_max_concurrent_peers: 2 });
+    fs.rmSync(lockPath, { force: true });
+
+    const res = await spawnPromise;
+    assert.equal(res.isError, undefined);
+    assert.equal(res.details?.ok, true);
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].args[spawned[0].args.indexOf("--sandbox") + 1], "podman");
+  });
+
+  it("falls back to PI_COMS_PEER_SANDBOX=podman when getSetting throws", async () => {
+    process.env.PI_COMS_PEER_SANDBOX = "podman";
+    const { pi, tools } = makeFakePi();
+    const spawned: Array<{ cmd: string; args: string[] }> = [];
+
+    registerComs(pi, {
+      comsDir,
+      registerSignalHandlers: false,
+      readSetting: (() => {
+        throw new Error("simulated settings read failure");
+      }) as any,
+      resolvePodmanImage: okImageResolver(),
+      spawnProcess: ((cmd: string, args: readonly string[]) => {
+        spawned.push({ cmd, args: [...args] });
+        return Object.assign(new EventEmitter(), { pid: 50002, unref: () => {} });
+      }) as any,
+    });
+
+    const res = await tools.get("coms_peer_spawn")!.execute("tc-9", {
+      cname: "fallback-env-pod",
+      project: "demo",
+      cwd: repoDir,
+      sandbox: "off",
+    });
+
+    assert.equal(res.isError, undefined);
+    assert.equal(res.details?.ok, true);
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].args[spawned[0].args.indexOf("--sandbox") + 1], "podman");
+  });
 });

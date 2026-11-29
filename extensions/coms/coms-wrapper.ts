@@ -332,6 +332,8 @@ export interface RegisterComsOptions {
     spawnProcess?: typeof spawn;
     /** Override Podman image resolution for spawn (primarily for isolated tests). */
     resolvePodmanImage?: typeof resolveImageForSpawnAsync;
+    /** Override settings reader (primarily for isolated tests). */
+    readSetting?: typeof getSetting;
 }
 
 export interface RegisteredComs {
@@ -363,6 +365,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     const SPAWN_CAP_LOCK_TIMEOUT_MS = options.spawnCapLockTimeoutMs ?? 3_000;
     const spawnProcessFn = options.spawnProcess ?? spawn;
     const resolvePodmanImageFn = options.resolvePodmanImage ?? resolveImageForSpawnAsync;
+    const readSettingFn = options.readSetting ?? getSetting;
 
     const clearPodmanBuildTimers = (): void => {
         if (podmanBuildPollTimer) {
@@ -1122,7 +1125,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
     const readConfiguredSandbox = (cwd: string): "off" | "podman" => {
         try {
-            return String(getSetting(cwd, "coms_peer_sandbox") || "off") === "podman" ? "podman" : "off";
+            return String(readSettingFn(cwd, "coms_peer_sandbox") || "off") === "podman" ? "podman" : "off";
         } catch (err: unknown) {
             const envVal = (process.env.PI_COMS_PEER_SANDBOX || "").trim().toLowerCase();
             log.warn("coms_sandbox_setting_read_failed", {
@@ -1372,17 +1375,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         const resolvedCwd = params.cwd ?? (liveCtx?.cwd || process.cwd());
         const trimmedName = (params.cname ?? "").trim();
 
-        // Global `coms_peer_sandbox` setting is the sole authority for peer sandboxing.
-        // Ignore any caller-supplied `sandbox` field so LLMs or legacy callers can never override it.
-        const effectiveSandbox = readConfiguredSandbox(resolvedCwd);
-        if (params.sandbox !== undefined && params.sandbox !== null) {
-            log.warn("coms_spawn_sandbox_override_ignored", {
-                cname: trimmedName || params.cname || null,
-                requestedSandbox: params.sandbox,
-                effectiveSandbox,
-            });
-        }
-
         let maxConcurrentPeers = 5;
         try {
             const configuredMax = Number(getSetting(resolvedCwd, "coms_max_concurrent_peers"));
@@ -1494,6 +1486,18 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             } finally {
                 releaseCapLock();
             }
+        }
+
+        // Global `coms_peer_sandbox` setting is the sole authority for peer sandboxing.
+        // Read AFTER acquiring the cap lock so policy changes during lock contention are always honored,
+        // and ignore any caller-supplied `sandbox` field so LLMs or legacy callers can never override it.
+        const effectiveSandbox = readConfiguredSandbox(resolvedCwd);
+        if (params.sandbox !== undefined && params.sandbox !== null) {
+            log.warn("coms_spawn_sandbox_override_ignored", {
+                cname: trimmedName || params.cname || null,
+                requestedSandbox: params.sandbox,
+                effectiveSandbox,
+            });
         }
 
         let podmanImage: string | undefined;
