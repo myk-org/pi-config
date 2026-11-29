@@ -248,7 +248,8 @@
   <details class="card legend-card" data-key="legend">
     <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Legend — what the pills mean</summary>
     <div class="body"><div class="legend">
-    <span><b>CI:</b> = required checks on the head commit — human-gated checks (<code>can-be-merged</code>, <code>verified</code>) are never counted as failures</span>
+    <span><b>CI:</b> = all checks on the head commit (including <code>can-be-merged</code> and <code>verified</code> when present) — any failing or pending check blocks readiness</span>
+    <span><b>merge:</b> = GitHub <code>mergeStateStatus</code> (<code>BLOCKED</code>, <code>DIRTY</code>, <code>UNSTABLE</code>, <code>UNKNOWN</code>, <code>DRAFT</code> block readiness)</span>
     <span><b>review:</b> = GitHub review decision (<code>approved</code>, <code>required</code>, <code>changes requested</code>) plus unresolved review threads</span>
     <span><b>rebase:</b> = whether the branch is up to date with the default branch or has conflicts</span>
     <span><b>AI review</b> (when enabled) = completed Qodo or CodeRabbit review at the PR's current head with zero open findings</span>
@@ -309,8 +310,15 @@ function ciBadge(pr) {
   const failed = pr.watched_failed || [];
   const pending = pr.watched_pending || [];
   const total = pr.watched_total ?? 0;
-  if (failed.length) return pill(false, `CI: ${failed.length} failing (${failed.join(", ")})`);
-  if (pending.length) return pill(false, `CI: ${pending.length} pending`, "warn");
+  if (failed.length) {
+    const tip = pending.length
+      ? `failed: ${failed.join(", ")}; pending: ${pending.join(", ")}`
+      : `failed: ${failed.join(", ")}`;
+    return pill(false, `CI: ${failed.length} failing (${failed.join(", ")})`, "no", tip);
+  }
+  if (pending.length) {
+    return pill(false, `CI: ${pending.length} pending (${pending.join(", ")})`, "warn", `pending: ${pending.join(", ")}`);
+  }
   if (total === 0) return pill(false, "CI: no checks", "mute");
   return pill(true, `CI: ${total}/${total} green`);
 }
@@ -318,7 +326,7 @@ function ciBadge(pr) {
 function humanGatedLine(pr) {
   const gated = pr.human_gated || [];
   if (!gated.length) return "";
-  return `human-gated: ${gated.map((c) => `${c.name} (${c.note || "maintainer action"})`).join(" · ")} — not counted as CI`;
+  return `human-gated: ${gated.map((c) => `${c.name} (${c.bucket || c.note || "maintainer action"})`).join(" · ")}`;
 }
 
 const E2E_LABEL = { pending: "queued" };
@@ -665,6 +673,14 @@ function card(pr, daemons) {
     ? `<a class="pill info" href="${esc(`${pidiffBase}/?worktree=${encodeURIComponent(diffWorktree)}&branch=${encodeURIComponent(pr.branch)}${diffSession}`)}" target="_blank" rel="noopener" title="${isSandboxDiff ? "Open Podman sandbox diff in pidiff" : "Open local worktree diff in pidiff"}">diff</a>`
     : "";
 
+  const mergeState = String(pr.merge_state_status || "").toUpperCase();
+  const mergeStatePill =
+    mergeState === "DIRTY" || mergeState === "UNSTABLE"
+      ? pill(false, `merge: ${mergeState.toLowerCase()}`, "no", `GitHub mergeStateStatus is ${mergeState} — blocks merge readiness`)
+      : mergeState === "BLOCKED" || mergeState === "UNKNOWN" || mergeState === "DRAFT"
+        ? pill(false, `merge: ${mergeState.toLowerCase()}`, "warn", `GitHub mergeStateStatus is ${mergeState} — blocks merge readiness`)
+        : "";
+
   const ciPill = ciBadge(pr);
   const unpushedPill = pr.unpushed
     ? pill(false, "unpushed: merge is local only", "warn")
@@ -685,6 +701,7 @@ function card(pr, daemons) {
               : "—"}</dd>` : ""}
             <dt>Reviewed</dt><dd><code>${esc((q.reviewed_sha || "—").slice(0, 12))}</code>${esc(reviewedKind)}</dd>
             <dt>Head</dt><dd><code>${esc(pr.head_short || "—")}</code></dd>
+            <dt>Mergeable</dt><dd>${esc(pr.mergeable || "UNKNOWN")}${pr.merge_state_status ? ` (${esc(pr.merge_state_status)})` : ""}</dd>
             <dt>Threads</dt><dd>${pr.threads_open === null ? "unknown" : `${esc(String(pr.threads_open ?? 0))} open`}</dd>
           </dl>
           ${q.open_titles && q.open_titles.length ? `<div class="note">open: ${q.open_titles.map(esc).join("; ")}</div>` : ""}
@@ -700,23 +717,20 @@ function card(pr, daemons) {
           </dl>
         </div>`;
 
-  const awaitingMaintainer = pr.ready_for_user && pr.merge_ready === false;
-  const readyTooltip = awaitingMaintainer
-    ? "ready for your action: automated gates green; awaiting human-gated checks"
-    : aiActive
-      ? "ready for you: AI review approved at this head, CI green, mergeable, 0 open threads"
-      : "ready for you: CI green, mergeable, 0 open threads, review satisfied";
+  const readyTooltip = aiActive
+    ? "ready for you: GitHub mergeable & checks green, AI review approved at this head, 0 open threads"
+    : "ready for you: GitHub mergeable, checks green, review satisfied, 0 open threads";
 
   return `<details class="card" data-key="pr-${esc(String(pr.number))}">
     <summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>
       <div class="head-row">
-        <span class="num ${esc(pr.number_badge || "warn")}" title="${esc(pr.number_badge === "yes" ? readyTooltip : pr.number_badge === "no" ? "not ready: required check, review, or e2e failed" : "not ready yet: waiting on checks or review")}">#${pr.number}</span>
+        <span class="num ${esc(pr.number_badge || "warn")}" title="${esc(pr.number_badge === "yes" ? readyTooltip : pr.number_badge === "no" ? "not ready: required check, merge state, review, or e2e failed" : "not ready yet: waiting on checks, merge gate, or review")}">#${pr.number}</span>
         <span class="eq">=</span>
         <div class="title"><a href="${esc(pr.url || "#")}" target="_blank" rel="noopener">${esc(pr.title || "")}</a>
           <small>${esc(pr.branch || "")} @ ${esc(pr.head_short || "")}${pr.jira && pr.jira.length ? " · " + esc(pr.jira.join(", ")) : ""}${pr.issues && pr.issues.length ? " · " + esc(pr.issues.join(", ")) : ""}</small>
         </div>
       </div>
-      <div class="head-row pills">${aiPill}${reviewPill}${threadsPill}${rebasePill}${unpushedPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
+      <div class="head-row pills">${aiPill}${reviewPill}${mergeStatePill}${threadsPill}${rebasePill}${unpushedPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
       ${pr.e2e_note ? `<div class="note" style="margin:0">${esc(pr.e2e_note)}</div>` : ""}
     </summary>
     ${(gatedLine || (dev.available && dev.running && dev.api_url) || aiActive)
@@ -733,7 +747,7 @@ function card(pr, daemons) {
         </div>
       </div>
       ${hasLocalBlock ? `<h3 style="margin-top:18px">Local verification</h3>${localChecks(pr)}` : ""}
-      ${pr.gate && pr.gate.text ? `<h3 style="margin-top:18px">Merge gate (can-be-merged — needs the maintainer)</h3><pre class="gate">${esc(gateText)}</pre>` : ""}
+      ${pr.gate && pr.gate.text ? `<h3 style="margin-top:18px">Merge gate (can-be-merged)</h3><pre class="gate">${esc(gateText)}</pre>` : ""}
     </div>
   </details>`;
 }
@@ -786,8 +800,8 @@ function render(data) {
   const metaEl = document.getElementById("meta");
   if (metaEl) {
     const readyCriteria = aiActive
-      ? (e2eBlocking ? `${aiGate === "coderabbit" ? "CodeRabbit" : "Qodo"}-approved + e2e green + CI green` : `${aiGate === "coderabbit" ? "CodeRabbit" : "Qodo"}-approved + CI green`)
-      : (e2eBlocking ? "CI green + e2e green + mergeable" : "CI green + mergeable + 0 open threads");
+      ? (e2eBlocking ? `GitHub merge-ready + ${aiGate === "coderabbit" ? "CodeRabbit" : "Qodo"}-approved + e2e green` : `GitHub merge-ready + ${aiGate === "coderabbit" ? "CodeRabbit" : "Qodo"}-approved`)
+      : (e2eBlocking ? "GitHub merge-ready + e2e green" : "GitHub merge-ready + 0 open threads");
     const approvedBit = aiActive && aiGate === "qodo" ? `<b>${approved}</b> Qodo-approved · ` : "";
     metaEl.innerHTML =
       `<b>${prs.length}</b> open PR(s) · ${approvedBit}<b>${failing}</b> with a failing required check · ` +

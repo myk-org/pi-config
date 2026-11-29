@@ -42,8 +42,11 @@ OPEN = {"pending", "partial_implementation", "not_implemented", "focus_areas_edi
 AI_REVIEWER_MODES = frozenset({"auto", "qodo", "coderabbit", "off"})
 E2E_GATE_MODES = frozenset({"auto", "required", "advisory", "off"})
 GITHUB_BLOCKING_REVIEW_DECISIONS = frozenset({"CHANGES_REQUESTED", "REVIEW_REQUIRED"})
+GITHUB_ALLOWED_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
+GITHUB_BLOCKING_MERGE_STATES = frozenset({"BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", "DRAFT"})
+GITHUB_MERGE_GATE_CHECKS = frozenset({"can-be-merged", "verified"})
 
-DEFAULT_HUMAN_GATED_CHECKS: tuple[str, ...] = ("can-be-merged", "verified")
+DEFAULT_HUMAN_GATED_CHECKS: tuple[str, ...] = ()
 HUMAN_GATED_WHY: dict[str, str] = {
     "can-be-merged": "the aggregate gate over the required checks — it also needs the maintainer's approval",
     "verified": "a check only the maintainer can start",
@@ -464,18 +467,24 @@ def classify_checks(
 ) -> dict[str, Any]:
     """Split a head's checks into required (watched), human-gated, and other.
 
+    Layer 1 GitHub merge gate checks (``can-be-merged``, ``verified``) are never carved out of
+    ``watched`` when present on a PR so any failing, cancelled, pending, queued, or missing state
+    blocks readiness and surfaces in ``watched_failed`` / ``watched_pending``.
+
     When ``watched_checks`` is non-empty, enforces that exact configured list (plus any
-    ``extra_required_checks``) with ``bucket: missing`` for any required check that never reported.
-    When ``watched_checks`` is empty, dynamically watches every non-human-gated check reported on
-    the PR excluding ``ignored_checks``, promotes any ``extra_required_checks`` directly into
-    ``watched`` (even if listed in ``human_gated_checks``), and adds ``bucket: missing`` entries
-    for any ``extra_required_checks`` that did not report.
+    ``extra_required_checks`` and any present ``can-be-merged``/``verified`` checks) with
+    ``bucket: missing`` for any required check that never reported.
+    When ``watched_checks`` is empty, dynamically watches every reported check on the PR excluding
+    ``ignored_checks`` (and any custom non-gate ``human_gated_checks``), promotes any
+    ``extra_required_checks`` directly into ``watched``, and adds ``bucket: missing`` entries for
+    any ``extra_required_checks`` that did not report.
 
     Any required check whose bucket is not ``pass``/``skipping``/``pending``/``missing`` (including
     ``fail`` and ``cancel``) is treated as failed so it blocks readiness.
     """
-    human_keys = {check_key(n): n for n in human_gated_checks}
-    ignored_keys = {check_key(n) for n in ignored_checks}
+    human_keys = {check_key(n): n for n in human_gated_checks if check_key(n).lower() not in GITHUB_MERGE_GATE_CHECKS}
+    ignored_keys = {check_key(n) for n in ignored_checks if check_key(n).lower() not in GITHUB_MERGE_GATE_CHECKS}
+    ignored_exact = {n for n in ignored_checks if check_key(n).lower() not in GITHUB_MERGE_GATE_CHECKS}
     extra_req_keys = {check_key(n) for n in extra_required_checks if check_key(n)}
 
     if watched_checks:
@@ -497,18 +506,28 @@ def classify_checks(
             watched.append({
                 "name": found_check.get("name") or name,
                 "state": found_check.get("state") or "MISSING",
-                "bucket": found_check.get("bucket") or "missing",
+                "bucket": str(found_check.get("bucket") or "missing").strip().lower(),
                 "link": found_check.get("link") or "",
             })
+        for k in list(by_key):
+            if k.lower() in GITHUB_MERGE_GATE_CHECKS:
+                found_gate = by_key.pop(k)
+                watched.append({
+                    "name": found_gate.get("name") or k,
+                    "state": found_gate.get("state") or "MISSING",
+                    "bucket": str(found_gate.get("bucket") or "missing").strip().lower(),
+                    "link": found_gate.get("link") or "",
+                })
         human_gated = []
         for name in human_gated_checks:
-            if check_key(name) in seen_wk:
+            ckey = check_key(name)
+            if ckey in seen_wk or ckey.lower() in GITHUB_MERGE_GATE_CHECKS:
                 continue
-            found_hg = by_key.pop(check_key(name), {})
+            found_hg = by_key.pop(ckey, {})
             human_gated.append({
                 "name": found_hg.get("name") or name,
                 "state": found_hg.get("state") or "MISSING",
-                "bucket": found_hg.get("bucket") or "missing",
+                "bucket": str(found_hg.get("bucket") or "missing").strip().lower(),
                 "why": HUMAN_GATED_WHY.get(name, "human-gated check"),
                 "note": HUMAN_GATED_NOTE.get(name, "requires maintainer action"),
             })
@@ -519,13 +538,12 @@ def classify_checks(
                 c["name"] for c in watched if c["bucket"] not in PASSING_CHECK_BUCKETS | PENDING_CHECK_BUCKETS
             ],
             "watched_pending": [c["name"] for c in watched if c["bucket"] in PENDING_CHECK_BUCKETS],
-            "watched_total": len(combined_watched),
+            "watched_total": len(watched),
             "human_gated": human_gated,
             "other": other,
         }
 
-    # Dynamic mode: resolve explicitly configured extra_required_checks before human-gated bucketing
-    # so a passing/failing webhook check like `verified` or `can-be-merged` is never marked MISSING.
+    # Dynamic mode: resolve explicitly configured extra_required_checks and merge-gate checks into watched.
     watched = []
     human_gated = []
     other = []
@@ -540,10 +558,10 @@ def classify_checks(
         entry = {
             "name": name,
             "state": check.get("state") or "MISSING",
-            "bucket": check.get("bucket") or "missing",
+            "bucket": str(check.get("bucket") or "missing").strip().lower(),
             "link": check.get("link") or "",
         }
-        if ckey in extra_req_keys:
+        if ckey in extra_req_keys or ckey.lower() in GITHUB_MERGE_GATE_CHECKS:
             watched.append(entry)
             seen_watched_keys.add(ckey)
         elif ckey in human_keys:
@@ -553,7 +571,7 @@ def classify_checks(
                 "why": HUMAN_GATED_WHY.get(canonical, "human-gated check"),
                 "note": HUMAN_GATED_NOTE.get(canonical, "requires maintainer action"),
             })
-        elif ckey in ignored_keys or name in ignored_checks:
+        elif ckey in ignored_keys or name in ignored_exact:
             other.append(entry)
         else:
             watched.append(entry)
@@ -1023,6 +1041,25 @@ def e2e_badge(
     }
 
 
+def is_blocking_merge_state(
+    merge_state_status: str | None,
+    *,
+    strict_behind_blocks: bool = False,
+) -> bool:
+    """Return True when GitHub's ``mergeStateStatus`` blocks merge readiness.
+
+    ``CLEAN``, ``HAS_HOOKS``, ``BEHIND`` (when ``not strict_behind_blocks``), and empty ``""``
+    (for legacy unit fixtures without ``mergeStateStatus``) are allowed; ``BLOCKED``, ``DIRTY``,
+    ``UNSTABLE``, ``UNKNOWN``, ``DRAFT``, and any other unrecognized non-empty state fail closed.
+    """
+    state = str(merge_state_status or "").strip().upper()
+    if not state:
+        return False
+    if state == "BEHIND":
+        return strict_behind_blocks
+    return state not in GITHUB_ALLOWED_MERGE_STATES
+
+
 def ready_for_user(
     *,
     approved: bool = False,
@@ -1030,8 +1067,10 @@ def ready_for_user(
     threads_open: int | None = 0,
     watched_failed: list[str] = (),  # type: ignore[assignment]
     watched_pending: list[str] = (),  # type: ignore[assignment]
+    human_gated: list[dict[str, Any]] = (),  # type: ignore[assignment]
     badge_kind: str = "yes",
     mergeable: str | None = None,
+    merge_state_status: str | None = None,
     behind_main: int | None = None,
     draft: bool = False,
     strict_behind_blocks: bool = False,
@@ -1040,16 +1079,16 @@ def ready_for_user(
     e2e_blocking: bool = True,
     review_decision: str | None = None,
 ) -> bool:
-    """Is every automated gate green so the PR is ready for maintainer action?
+    """Strict 2-layer AND readiness contract: Layer 1 GitHub merge readiness AND Layer 2 active gates.
 
-    Layer 1 (Universal Core): open, not draft, not unpushed, ``MERGEABLE``, zero failing or
-    pending required checks, ``0`` known unresolved review threads (``None`` fails closed),
-    and GitHub ``reviewDecision`` satisfied (not ``CHANGES_REQUESTED`` / ``REVIEW_REQUIRED``).
-    Layer 2 (Composable Gates): when ``ai_reviewer_active`` is True, also requires AI reviewer
-    approval at HEAD; when ``e2e_blocking`` is True, also requires ``badge_kind == "yes"``.
-
-    Human-gated webhook checks (``can-be-merged``, ``verified``) are tracked separately in
-    ``merge_ready`` (unless explicitly promoted into ``statuspage_required_checks``).
+    Layer 1 (Universal GitHub Floor — ALWAYS required on every repo): open, not draft, not unpushed,
+    ``MERGEABLE``, non-blocking ``mergeStateStatus``, zero failing/pending/missing checks (including
+    ``can-be-merged`` / ``verified`` and any ``human_gated`` checks), ``0`` known unresolved review
+    threads (``None`` fails closed), and GitHub ``reviewDecision`` satisfied (not
+    ``CHANGES_REQUESTED`` / ``REVIEW_REQUIRED``).
+    Layer 2 (Composable Gates — strictly AND'ed on top whenever active): when ``ai_reviewer_active``
+    is True, also requires AI reviewer approval at HEAD; when ``e2e_blocking`` is True, also
+    requires ``badge_kind == "yes"``.
     """
     if unpushed or draft:
         return False
@@ -1057,7 +1096,11 @@ def ready_for_user(
         return False
     if mergeable != "MERGEABLE":
         return False
+    if is_blocking_merge_state(merge_state_status, strict_behind_blocks=strict_behind_blocks):
+        return False
     if watched_failed or watched_pending:
+        return False
+    if any(str(c.get("bucket") or "").strip().lower() not in PASSING_CHECK_BUCKETS for c in human_gated):
         return False
     if threads_open is None or threads_open != 0:
         return False
@@ -1085,13 +1128,15 @@ def number_badge(
     *,
     e2e_blocking: bool = True,
     review_decision: str | None = None,
+    merge_state_status: str | None = None,
 ) -> str:
     """PR-number pill colour: green only when ready, red only when something broke, else amber."""
     if ready:
         return "yes"
     changes_requested = str(review_decision or "").strip().upper() == "CHANGES_REQUESTED"
     e2e_failed = e2e_blocking and e2e_kind == "no"
-    return "no" if (e2e_failed or watched_failed or changes_requested) else "warn"
+    merge_broken = str(merge_state_status or "").strip().upper() in {"DIRTY", "UNSTABLE"}
+    return "no" if (e2e_failed or watched_failed or changes_requested or merge_broken) else "warn"
 
 
 _CODE_DIFF_CACHE: dict[tuple[str, str, str], bool] = {}
@@ -2241,14 +2286,17 @@ def pr_report(
         rebase_hint = f"{rebase_hint} · worktree: {detail}" if rebase_hint else f"worktree: {detail}"
 
     review_decision = pr.get("reviewDecision")
+    merge_state_status = pr.get("mergeStateStatus") or ""
     ready = ready_for_user(
         approved=approved,
         reviewed_sha_kind=review.get("reviewed_sha_kind") or "",
         threads_open=threads_open,
         watched_failed=classified["watched_failed"],
         watched_pending=classified["watched_pending"],
+        human_gated=classified["human_gated"],
         badge_kind=badge["kind"],
         mergeable=pr.get("mergeable"),
+        merge_state_status=merge_state_status,
         behind_main=behind,
         draft=bool(pr.get("isDraft")),
         strict_behind_blocks=strict_behind,
@@ -2264,6 +2312,7 @@ def pr_report(
         classified["watched_failed"],
         e2e_blocking=e2e_blocking,
         review_decision=review_decision,
+        merge_state_status=merge_state_status,
     )
 
     report: dict[str, Any] = {
@@ -2562,12 +2611,18 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
     attention = payload.get("attention") or []
     default_branch = str(payload.get("default_branch") or "main")
 
+    def _ai_approved(pr: dict[str, Any]) -> bool:
+        ai_info = pr.get("ai_reviewer")
+        if isinstance(ai_info, dict):
+            return bool(ai_info.get("approved"))
+        return bool(pr.get("qodo_approved"))
+
     def reason(pr: dict[str, Any]) -> str:
         gaps: list[str] = []
         ai_info = pr.get("ai_reviewer")
         ai_active = bool(ai_info.get("active")) if isinstance(ai_info, dict) else True
         ai_provider = str((ai_info or {}).get("provider") or "qodo") if isinstance(ai_info, dict) else "qodo"
-        ai_approved = bool(ai_info.get("approved")) if isinstance(ai_info, dict) else bool(pr.get("qodo_approved"))
+        ai_approved = _ai_approved(pr)
         if ai_active:
             if not ai_approved:
                 gaps.append(f"{ai_provider}: {pr.get('qodo_verdict')}")
@@ -2576,6 +2631,14 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
         decision = str(pr.get("review_decision") or "").strip().upper()
         if decision in GITHUB_BLOCKING_REVIEW_DECISIONS:
             gaps.append(f"review: {decision.lower().replace('_', ' ')}")
+        merge_state = str(pr.get("merge_state_status") or "").strip().upper()
+        if is_blocking_merge_state(merge_state, strict_behind_blocks=strict_behind_blocks):
+            gaps.append(f"merge state: {merge_state}")
+        mergeable = str(pr.get("mergeable") or "").strip().upper()
+        if mergeable and mergeable != "MERGEABLE":
+            gaps.append(f"mergeable: {mergeable}")
+        if pr.get("draft"):
+            gaps.append("draft PR")
         if pr.get("threads_open") is None:
             gaps.append("unresolved threads unknown")
         elif pr.get("threads_open"):
@@ -2587,10 +2650,24 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
             gaps.append(f"e2e: {text}")
         if pr.get("behind_main"):
             gaps.append(f"behind {default_branch} by {pr['behind_main']}")
-        if pr.get("watched_failed") or []:
-            gaps.append("failed check(s): " + ", ".join(pr["watched_failed"]))
-        if pr.get("watched_pending") or []:
-            gaps.append("unfinished check(s): " + ", ".join(pr["watched_pending"]))
+        failed_checks = list(pr.get("watched_failed") or [])
+        pending_checks = list(pr.get("watched_pending") or [])
+        for hg in pr.get("human_gated") or []:
+            if not isinstance(hg, dict):
+                continue
+            hg_name = str(hg.get("name") or "")
+            hg_bucket = str(hg.get("bucket") or "missing").strip().lower()
+            if not hg_name or hg_bucket in PASSING_CHECK_BUCKETS:
+                continue
+            if hg_bucket in PENDING_CHECK_BUCKETS:
+                if hg_name not in pending_checks:
+                    pending_checks.append(hg_name)
+            elif hg_name not in failed_checks:
+                failed_checks.append(hg_name)
+        if failed_checks:
+            gaps.append("failed check(s): " + ", ".join(failed_checks))
+        if pending_checks:
+            gaps.append("unfinished check(s): " + ", ".join(pending_checks))
         if pr.get("unpushed"):
             gaps.append("unpushed local commits")
         return "; ".join(gaps) or "ready"
@@ -2600,7 +2677,7 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
 
     behind = [pr for pr in prs if pr.get("behind_main")]
     approved_not_ready = (
-        [pr for pr in prs if pr.get("qodo_approved") and not pr.get("ready_for_user")] if ai_gate_active else []
+        [pr for pr in prs if _ai_approved(pr) and not pr.get("ready_for_user")] if ai_gate_active else []
     )
     failing = [pr for pr in prs if pr.get("watched_failed")]
     ready = [pr for pr in prs if pr.get("ready_for_user")]
@@ -2637,7 +2714,7 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
         lines.append(f"approved but not ready: #{pr['number']} — {reason(pr)}")
     for pr in prs:
         if ai_gate_active:
-            if not pr.get("qodo_approved"):
+            if not _ai_approved(pr):
                 lines.append(f"blocked: #{pr['number']} — {reason(pr)}")
         elif not pr.get("ready_for_user"):
             lines.append(f"not ready: #{pr['number']} — {reason(pr)}")
@@ -2752,12 +2829,19 @@ def self_check() -> None:
         {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail"},
         {"name": "verified", "state": "QUEUED", "bucket": "pending"},
     ]
-    green = classify_checks(pass_six + gated_fail, watched_checks=sample_watched)
+    # Layer 1: can-be-merged and verified are never carved out when present on a PR.
+    with_gates = classify_checks(pass_six + gated_fail, watched_checks=sample_watched)
+    assert with_gates["watched_total"] == 8
+    assert [c["name"] for c in with_gates["watched"]][1] == "pre-commit.ci - PR"
+    assert with_gates["watched_failed"] == ["can-be-merged"]
+    assert with_gates["watched_pending"] == ["verified"]
+    assert with_gates["human_gated"] == []
+
+    green = classify_checks(pass_six, watched_checks=sample_watched)
     assert green["watched_total"] == 6
-    assert [c["name"] for c in green["watched"]][1] == "pre-commit.ci - PR"
     assert green["watched_failed"] == [] and green["watched_pending"] == []
 
-    # Dynamic mode (watched_checks=[]): watches all non-human-gated, non-ignored checks.
+    # Dynamic mode (watched_checks=[]): watches all non-ignored checks including can-be-merged/verified.
     dyn = classify_checks(
         [
             {"name": "lint", "state": "SUCCESS", "bucket": "pass"},
@@ -2768,8 +2852,9 @@ def self_check() -> None:
         watched_checks=[],
         ignored_checks=["codecov/patch"],
     )
-    assert dyn["watched_total"] == 2
-    assert dyn["watched_failed"] == ["unit"]
+    assert dyn["watched_total"] == 4
+    assert dyn["watched_failed"] == ["unit", "can-be-merged"]
+    assert dyn["watched_pending"] == ["verified"]
     assert [c["name"] for c in dyn["other"]] == ["codecov/patch"]
 
     assert record_reason("", "22c7e82b", None).startswith("no recorded sha")
@@ -2781,14 +2866,15 @@ def self_check() -> None:
         [{**c, "bucket": "fail", "state": "FAILURE"} if c["name"] == "tox" else c for c in pass_six] + gated_fail,
         watched_checks=sample_watched,
     )
-    assert red["watched_failed"] == ["tox"]
+    assert red["watched_failed"] == ["tox", "can-be-merged"]
+    assert red["watched_pending"] == ["verified"]
     missing = classify_checks(
         pass_six[:5] + [{"name": "a-new-check", "state": "SUCCESS", "bucket": "pass"}],
         watched_checks=sample_watched,
     )
     assert missing["watched_pending"] == ["tox"]
     assert [c["name"] for c in missing["other"]] == ["a-new-check"]
-    assert [c["name"] for c in missing["human_gated"]] == ["can-be-merged", "verified"]
+    assert missing["human_gated"] == []
 
     # Custom surface rules override non-runtime prefixes cleanly.
     custom_rules = _merge_surface_rules({
@@ -2880,6 +2966,13 @@ def self_check() -> None:
     assert ok(watched_failed=["tox"]) is False
     assert ok(mergeable="CONFLICTING") is False
     assert ok(mergeable="UNKNOWN") is False
+    for bad_state in ("BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", "DRAFT"):
+        assert ok(merge_state_status=bad_state) is False
+    for good_state in ("CLEAN", "HAS_HOOKS", ""):
+        assert ok(merge_state_status=good_state) is True
+    assert ok(merge_state_status="BEHIND", strict_behind_blocks=False) is True
+    assert ok(merge_state_status="BEHIND", strict_behind_blocks=True) is False
+    assert ok(human_gated=[{"name": "custom-gate", "bucket": "pending"}]) is False
     assert ok(behind_main=3, strict_behind_blocks=False) is True
     assert ok(behind_main=3, strict_behind_blocks=True) is False
     assert ok(draft=True) is False

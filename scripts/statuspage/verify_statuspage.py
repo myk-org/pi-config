@@ -17,6 +17,25 @@ import sys
 from pathlib import Path
 
 PILL_MAX = 46
+BLOCKING_MERGE_STATES = frozenset({"BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", "DRAFT"})
+GATE_CHECKS = frozenset({"can-be-merged", "verified"})
+PASSING_BUCKETS = frozenset({"pass", "skipping"})
+
+
+def _has_blocking_merge_state(pr: dict) -> bool:
+    return str(pr.get("merge_state_status") or "").strip().upper() in BLOCKING_MERGE_STATES
+
+
+def _has_unpassed_gate_check(pr: dict) -> bool:
+    for group_key in ("watched", "human_gated", "other"):
+        for check in pr.get(group_key) or []:
+            if not isinstance(check, dict):
+                continue
+            name = str(check.get("name") or "").split(" - ", 1)[0].strip().lower()
+            bucket = str(check.get("bucket") or "missing").strip().lower()
+            if name in GATE_CHECKS and bucket not in PASSING_BUCKETS:
+                return True
+    return False
 
 
 def _cards(marks: str) -> set[str]:
@@ -122,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
                 bad_names.append((pr.get("number"), name))
 
     ready_in_json = [p for p in prs if p.get("ready_for_user")]
+    rest_at = dom.find('data-key="group-rest"')
+    ready_section_ids = _cards(dom[:rest_at]) if rest_at >= 0 else set()
     authored_open = _authored_open_prs(repo, args.repo_path)
     has_attention = 'data-key="attention"' in dom
 
@@ -180,6 +201,24 @@ def main(argv: list[str] | None = None) -> int:
         (
             "no ready PR rendered under Not ready (and vice versa)",
             _placed_ok(dom, prs, ready_in_json),
+        ),
+        (
+            "no PR with blocking mergeStateStatus is marked ready or rendered in Ready for you",
+            not [
+                p
+                for p in prs
+                if _has_blocking_merge_state(p)
+                and (p.get("ready_for_user") or str(p.get("number")) in ready_section_ids)
+            ],
+        ),
+        (
+            "no PR with failing/pending can-be-merged or verified is marked ready or rendered in Ready for you",
+            not [
+                p
+                for p in prs
+                if _has_unpassed_gate_check(p)
+                and (p.get("ready_for_user") or str(p.get("number")) in ready_section_ids)
+            ],
         ),
         (
             "every open PR authored by me is on the page",

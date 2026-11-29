@@ -282,7 +282,7 @@ def test_strict_gated_repo_enforces_qodo_exact_head_e2e_and_stage(
                 "headRefOid": head,
                 "isDraft": False,
                 "mergeable": "MERGEABLE",
-                "mergeStateStatus": "BLOCKED",
+                "mergeStateStatus": "CLEAN",
                 "reviewDecision": "",
                 "updatedAt": "2026-01-01T00:00:00Z",
                 "body": "",
@@ -290,11 +290,11 @@ def test_strict_gated_repo_enforces_qodo_exact_head_e2e_and_stage(
         if args[:2] == ["pr", "checks"]:
             return [
                 {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
-                {"name": "verified", "state": "PENDING", "bucket": "pending", "link": ""},
-                {"name": "can-be-merged", "state": "PENDING", "bucket": "pending", "link": ""},
+                {"name": "verified", "state": "SUCCESS", "bucket": "pass", "link": ""},
+                {"name": "can-be-merged", "state": "SUCCESS", "bucket": "pass", "link": ""},
             ]
         if args[:1] == ["api"]:
-            return {"check_runs": [{"name": "can-be-merged", "conclusion": "failure", "output": {"text": "waiting"}}]}
+            return {"check_runs": [{"name": "can-be-merged", "conclusion": "success", "output": {"text": "ready"}}]}
         return None
 
     monkeypatch.setattr(sp, "gh_json", fake_gh)
@@ -757,3 +757,409 @@ def test_fallback_html_escapes_crafted_repo_label(tmp_path: Path) -> None:
     assert "</title><script>alert(1)</script>" not in head_part
     assert '"generated_at"' not in head_part
     assert "__DATA__&lt;img src=x onerror=alert(1)&gt;" in head_part
+
+
+# ── Layer 1 GitHub Merge Readiness & Strict 2-Layer AND Contract (#1559) ──
+
+
+def _make_payload(
+    repo: str, reports: list[dict[str, Any]], *, ai_reviewer: str = "off", e2e_blocking: bool = False
+) -> dict[str, Any]:
+    return {
+        "generated_at": "2026-01-01T00:00:00+00:00",
+        "repo": repo,
+        "default_branch": "main",
+        "gates": {
+            "ai_reviewer_mode": ai_reviewer,
+            "ai_reviewer": ai_reviewer,
+            "e2e_mode": "required" if e2e_blocking else "auto",
+            "e2e_blocking": e2e_blocking,
+            "stage_branch": "",
+            "stage_active": False,
+            "required_checks": [],
+        },
+        "prs": reports,
+        "no_pr": [],
+        "scratch": [],
+        "merged": [],
+        "coms_peers": [],
+        "running_agents": [],
+        "worktree_health": {},
+        "podman_build": None,
+        "daemons": None,
+        "open_issues": [],
+        "stage": None,
+        "attention": [],
+        "summary": {
+            "open": len(reports),
+            "qodo_approved": sum(1 for r in reports if r.get("qodo_approved")),
+            "failing_check": sum(1 for r in reports if r.get("watched_failed")),
+            "ready_for_user": sum(1 for r in reports if r.get("ready_for_user")),
+            "prs_with_open_threads": sum(
+                1 for r in reports if isinstance(r.get("threads_open"), int) and r["threads_open"] > 0
+            ),
+            "coms_peers": 0,
+            "open_issues": 0,
+        },
+    }
+
+
+def test_blocked_pr_with_failed_can_be_merged_and_queued_verified_is_not_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "webhook-repo"
+    head = _init_git_repo(repo_dir)
+    short = head[:8]
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = sp.load_config(repo_dir)
+
+    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 875,
+                "title": "Add test coverage",
+                "url": "https://github.com/acme/webhook-repo/pull/875",
+                "headRefName": "feat/coverage",
+                "headRefOid": head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BLOCKED",
+                "reviewDecision": "",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "body": "",
+            }
+        if args[:2] == ["pr", "checks"]:
+            return [
+                {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+                {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
+                {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""},
+                {"name": "verified", "state": "QUEUED", "bucket": "pending", "link": ""},
+            ]
+        if args[:1] == ["api"]:
+            return {
+                "check_runs": [
+                    {"name": "can-be-merged", "conclusion": "failure", "output": {"text": "missing /approve"}}
+                ]
+            }
+        return None
+
+    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
+
+    local = {
+        "875": {
+            "suites": [],
+            "e2e": [{"name": "E1 — live suite passes cleanly", "status": "pass", "sha": short}],
+        }
+    }
+    report = sp.pr_report("acme/webhook-repo", 875, local, str(repo_dir), cfg=cfg)
+    assert report["ai_reviewer"]["provider"] == "coderabbit"
+    assert report["ai_reviewer"]["approved"] is True
+    assert report["watched_failed"] == ["can-be-merged"]
+    assert report["watched_pending"] == ["verified"]
+    assert report["ready_for_user"] is False
+    assert report["number_badge"] == "no"
+
+    payload = _make_payload("acme/webhook-repo", [report], ai_reviewer="coderabbit")
+    digest = sp.summary_lines(payload)
+    assert "merge state: BLOCKED" in digest
+    assert "failed check(s): can-be-merged" in digest
+    assert "unfinished check(s): verified" in digest
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-blocked", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    rest_at = dom.find('data-key="group-rest"')
+    assert rest_at > 0
+    assert 'data-key="pr-875"' not in dom[:rest_at]
+    assert 'data-key="pr-875"' in dom[rest_at:]
+    assert "merge: blocked" in dom
+    assert "CI: 1 failing (can-be-merged)" in dom
+
+
+def test_webhook_pr_becomes_ready_once_can_be_merged_verified_and_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "webhook-repo-clean"
+    head = _init_git_repo(repo_dir)
+    short = head[:8]
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = sp.load_config(repo_dir)
+
+    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 875,
+                "title": "Add test coverage",
+                "url": "https://github.com/acme/webhook-repo/pull/875",
+                "headRefName": "feat/coverage",
+                "headRefOid": head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "body": "",
+            }
+        if args[:2] == ["pr", "checks"]:
+            return [
+                {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+                {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
+                {"name": "can-be-merged", "state": "SUCCESS", "bucket": "pass", "link": ""},
+                {"name": "verified", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            ]
+        if args[:1] == ["api"]:
+            return {"check_runs": [{"name": "can-be-merged", "conclusion": "success", "output": {"text": "all green"}}]}
+        return None
+
+    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
+
+    local = {
+        "875": {
+            "suites": [],
+            "e2e": [{"name": "E1 — live suite passes cleanly", "status": "pass", "sha": short}],
+        }
+    }
+    report = sp.pr_report("acme/webhook-repo", 875, local, str(repo_dir), cfg=cfg)
+    assert report["watched_failed"] == []
+    assert report["watched_pending"] == []
+    assert report["ready_for_user"] is True
+    assert report["merge_ready"] is True
+    assert report["number_badge"] == "yes"
+
+    payload = _make_payload("acme/webhook-repo", [report], ai_reviewer="coderabbit")
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-clean", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    rest_at = dom.find('data-key="group-rest"')
+    assert 'data-key="pr-875"' in dom[:rest_at]
+    assert "merge: blocked" not in dom
+
+
+@pytest.mark.parametrize("blocking_state", ["BLOCKED", "DIRTY", "UNSTABLE", "UNKNOWN", "DRAFT"])
+def test_blocking_merge_state_status_always_fails_ready_for_user(blocking_state: str) -> None:
+    assert (
+        sp.ready_for_user(
+            ai_reviewer_active=False,
+            e2e_blocking=False,
+            threads_open=0,
+            watched_failed=[],
+            watched_pending=[],
+            mergeable="MERGEABLE",
+            merge_state_status=blocking_state,
+            draft=False,
+        )
+        is False
+    )
+
+
+def test_allowed_merge_state_status_values_and_strict_behind() -> None:
+    for allowed in ("CLEAN", "HAS_HOOKS", ""):
+        assert (
+            sp.ready_for_user(
+                ai_reviewer_active=False,
+                e2e_blocking=False,
+                threads_open=0,
+                watched_failed=[],
+                watched_pending=[],
+                mergeable="MERGEABLE",
+                merge_state_status=allowed,
+                draft=False,
+            )
+            is True
+        )
+    assert (
+        sp.ready_for_user(
+            ai_reviewer_active=False,
+            e2e_blocking=False,
+            threads_open=0,
+            watched_failed=[],
+            watched_pending=[],
+            mergeable="MERGEABLE",
+            merge_state_status="BEHIND",
+            strict_behind_blocks=False,
+        )
+        is True
+    )
+    assert (
+        sp.ready_for_user(
+            ai_reviewer_active=False,
+            e2e_blocking=False,
+            threads_open=0,
+            watched_failed=[],
+            watched_pending=[],
+            mergeable="MERGEABLE",
+            merge_state_status="BEHIND",
+            strict_behind_blocks=True,
+        )
+        is False
+    )
+
+
+def test_clean_github_pr_still_blocked_when_active_qodo_gate_missing_or_unapproved() -> None:
+    assert (
+        sp.ready_for_user(
+            approved=False,
+            reviewed_sha_kind="",
+            ai_reviewer_active=True,
+            e2e_blocking=False,
+            threads_open=0,
+            watched_failed=[],
+            watched_pending=[],
+            mergeable="MERGEABLE",
+            merge_state_status="CLEAN",
+            review_decision="APPROVED",
+        )
+        is False
+    )
+
+
+def test_clean_github_pr_still_blocked_when_active_e2e_gate_missing_or_failed() -> None:
+    for bad_badge in ("mute", "warn", "no"):
+        assert (
+            sp.ready_for_user(
+                approved=True,
+                reviewed_sha_kind="at_head",
+                ai_reviewer_active=True,
+                e2e_blocking=True,
+                badge_kind=bad_badge,
+                threads_open=0,
+                watched_failed=[],
+                watched_pending=[],
+                mergeable="MERGEABLE",
+                merge_state_status="CLEAN",
+                review_decision="APPROVED",
+            )
+            is False
+        )
+
+
+def test_legacy_human_gated_config_cannot_carve_out_can_be_merged_or_verified() -> None:
+    classified = sp.classify_checks(
+        [
+            {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            {"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""},
+            {"name": "verified", "state": "QUEUED", "bucket": "pending", "link": ""},
+        ],
+        human_gated_checks=("can-be-merged", "verified"),
+    )
+    assert classified["watched_failed"] == ["can-be-merged"]
+    assert classified["watched_pending"] == ["verified"]
+    assert classified["human_gated"] == []
+
+
+def test_verify_statuspage_catches_blocked_pr_marked_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bad_pr = {
+        "number": 901,
+        "title": "Blocked PR wrongly marked ready",
+        "url": "https://github.com/acme/demo/pull/901",
+        "branch": "fix/blocked",
+        "head": "1111111122222222333333334444444455555555",
+        "head_short": "11111111",
+        "draft": False,
+        "mergeable": "MERGEABLE",
+        "merge_state_status": "BLOCKED",
+        "behind_main": 0,
+        "needs_rebase": False,
+        "rebase_hint": "up to date with main",
+        "worktree": {"available": False, "state": "none"},
+        "e2e_note": "",
+        "dev": {"available": False},
+        "review_decision": "",
+        "updated": "2026-01-01T00:00:00Z",
+        "issues": [],
+        "jira": [],
+        "ai_reviewer": {"active": False, "provider": "off", "approved": None, "verdict": ""},
+        "qodo": {"available": False, "skipped": True, "provider": "off", "threads_open": 0},
+        "qodo_approved": False,
+        "qodo_verdict": "",
+        "qodo_dedup": None,
+        "watched": [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}],
+        "watched_failed": [],
+        "watched_pending": [],
+        "watched_total": 1,
+        "human_gated": [],
+        "other": [],
+        "gate": {"conclusion": "missing", "text": ""},
+        "e2e_visible": False,
+        "e2e_blocking": False,
+        "e2e_stale": False,
+        "e2e_premature": False,
+        "e2e_sha": "",
+        "e2e_all_green": False,
+        "e2e_badge": {"kind": "yes", "text": ""},
+        "local": {"suites": [], "e2e": []},
+        "ready_for_user": True,
+        "merge_ready": True,
+        "threads_open": 0,
+        "number_badge": "yes",
+        "unpushed": False,
+        "worktree_reason": "",
+    }
+    payload = _make_payload("acme/demo", [bad_pr])
+    _, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify-blocked", payload)
+    assert verify_rc == 1
+
+
+def test_verify_statuspage_catches_unpassed_gate_check_marked_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_pr = {
+        "number": 902,
+        "title": "Failing can-be-merged wrongly marked ready",
+        "url": "https://github.com/acme/demo/pull/902",
+        "branch": "fix/gate-check",
+        "head": "1111111122222222333333334444444455555555",
+        "head_short": "11111111",
+        "draft": False,
+        "mergeable": "MERGEABLE",
+        "merge_state_status": "CLEAN",
+        "behind_main": 0,
+        "needs_rebase": False,
+        "rebase_hint": "up to date with main",
+        "worktree": {"available": False, "state": "none"},
+        "e2e_note": "",
+        "dev": {"available": False},
+        "review_decision": "",
+        "updated": "2026-01-01T00:00:00Z",
+        "issues": [],
+        "jira": [],
+        "ai_reviewer": {"active": False, "provider": "off", "approved": None, "verdict": ""},
+        "qodo": {"available": False, "skipped": True, "provider": "off", "threads_open": 0},
+        "qodo_approved": False,
+        "qodo_verdict": "",
+        "qodo_dedup": None,
+        "watched": [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}],
+        "watched_failed": [],
+        "watched_pending": [],
+        "watched_total": 1,
+        "human_gated": [{"name": "can-be-merged", "state": "FAILURE", "bucket": "fail", "link": ""}],
+        "other": [],
+        "gate": {"conclusion": "failure", "text": ""},
+        "e2e_visible": False,
+        "e2e_blocking": False,
+        "e2e_stale": False,
+        "e2e_premature": False,
+        "e2e_sha": "",
+        "e2e_all_green": False,
+        "e2e_badge": {"kind": "yes", "text": ""},
+        "local": {"suites": [], "e2e": []},
+        "ready_for_user": True,
+        "merge_ready": False,
+        "threads_open": 0,
+        "number_badge": "yes",
+        "unpushed": False,
+        "worktree_reason": "",
+    }
+    payload = _make_payload("acme/demo", [bad_pr])
+    _, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify-gate", payload)
+    assert verify_rc == 1
