@@ -12,6 +12,7 @@ export declare const DEFAULT_PIDASH_HOST: string;
 export declare const DEFAULT_PIDIFF_HOST: string;
 export declare const CONTAINER_PIDIFF_BRIDGE_DIR: string;
 export declare const CONTAINER_PIDIFF_BRIDGE_SOCK: string;
+export declare const CONTAINER_GLOBAL_GITIGNORE_PATH: string;
 export declare const MAX_SANDBOX_BACKUPS: number;
 export declare const PROJECT_PI_RESOURCE_DIRS: readonly string[];
 export declare const BUNDLED_CONTAINER_PACKAGES: Set<string>;
@@ -55,6 +56,7 @@ export interface PodmanRunArgsOptions {
   hostPackageMounts?: Array<{ hostPath: string; containerPath: string }>;
   entrypointPath: string;
   gitconfigSeedPath: string;
+  hostGlobalGitignorePath?: string | null;
   workspacePath: string;
   comsDir: string;
   cname: string;
@@ -144,6 +146,31 @@ export declare function buildPeerContainerName(project: string, cname: string): 
 export declare function isSelinuxEnforcing(readFileFn?: (p: string, enc: BufferEncoding) => string): boolean;
 export declare function rewriteRemoteToHttps(remoteUrl: unknown): string | null;
 export declare function resolveHostGitIdentity(cwd: string, execFn?: (...args: any[]) => any): { name: string; email: string };
+export interface ResolveHostGlobalGitignoreOptions {
+  gitBin?: string;
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+  execFileSync?: (...args: any[]) => any;
+  bypassCache?: boolean;
+  logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void };
+}
+export declare function resetHostGlobalGitignoreCache(): void;
+export declare function setHostGlobalGitignoreOverride(filePath: string | null | undefined): void;
+export declare function resolveHostGlobalGitignore(opts?: ResolveHostGlobalGitignoreOptions): string | null;
+export declare function isMountableHostGlobalGitignore(filePath: unknown): filePath is string;
+export declare function formatGitconfigSeed(
+  identity: { name?: string; email?: string } | null | undefined,
+  opts?: { hostGlobalGitignorePath?: string | null },
+): string;
+export declare function writeGitconfigSeed(
+  sandboxDir: string,
+  sourceCwd: string,
+  opts?: {
+    identity?: { name?: string; email?: string };
+    hostGlobalGitignorePath?: string | null;
+    execFileSync?: (...args: any[]) => any;
+  },
+): string;
 export declare function resolveHostOriginHttpsUrl(cwd: string, execFn?: (...args: any[]) => any): string | null;
 export interface SyncHostTreeResult {
   synced: boolean;
@@ -242,6 +269,7 @@ export declare function prepareSandboxWorkspace(opts: {
   cname: string;
   homeDir?: string;
   hostAgentDir?: string;
+  hostGlobalGitignorePath?: string | null;
   allowedExternalRoots?: string[];
   maxBackups?: number;
   execFileSync?: (...args: any[]) => any;

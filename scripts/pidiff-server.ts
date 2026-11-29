@@ -26,11 +26,13 @@ import {
   parseDiffEntries,
   parseWorktreeList,
   readChangedFiles,
+  readGitIgnoredDirs,
   readGitLog,
   readWorkspaceFileSafely,
   readWorkspaceFileSafelyDetailed,
   resolveDefaultBaseBranch,
   resolveGitCommonDir,
+  resolveHostGlobalGitignore,
   resolveRequestDiffsParams,
   setBoundedMapEntry,
   type FileContentsData,
@@ -38,7 +40,7 @@ import {
   type VerifiedPodmanSandbox,
   type WorktreeInfo,
 } from "./pidiff-git-diff.ts";
-import { isGitIgnoredRelPath, parseGitIgnoredWatchFilter, type GitIgnoredWatchFilter } from "./pidiff-git-ignore.ts";
+import { isGitIgnoredRelPath, type GitIgnoredWatchFilter } from "./pidiff-git-ignore.ts";
 import { registerServerPidFile } from "../extensions/pidiff/lockfile.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 
@@ -921,44 +923,13 @@ const MAX_CHOKIDAR_RETRIES = 10;
 /** Gitignored paths for chokidar: whole top-level dirs plus nested prefixes. */
 function getGitIgnoredDirs(worktreePath: string): GitIgnoredWatchFilter {
   try {
-    const raw = execFileSync(GIT_BIN, buildSafeGitArgs(GIT_BIN, worktreePath, ["ls-files", "-oi", "--directory", "--exclude-standard"]), {
-      cwd: worktreePath, encoding: "utf-8", timeout: 5000, env: buildSafeGitEnv(),
-      stdio: ["ignore", "pipe", "ignore"], maxBuffer: 5 * 1024 * 1024,
-    }).trim();
-    const filter = parseGitIgnoredWatchFilter(raw);
+    const filter = readGitIgnoredDirs(GIT_BIN, worktreePath);
     slog.info("gitignored watch filter", { worktreePath, topLevel: [...filter.topLevel].join(",") || "(none)", nested: filter.nested.length });
     return filter;
   } catch (e: any) {
     slog.error("getGitIgnoredDirs failed", { worktreePath, err: e.message });
     return { topLevel: new Set(), nested: [] };
   }
-}
-
-/** Get the global gitignore file path (cached once per server lifetime). */
-let cachedGlobalGitignore: string | null | undefined;
-function getGlobalGitignore(): string | null {
-  if (cachedGlobalGitignore !== undefined) return cachedGlobalGitignore;
-  try {
-    const result = execFileSync(GIT_BIN, ["config", "--global", "core.excludesfile"], {
-      encoding: "utf-8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    if (result) {
-      if (result.startsWith("~")) {
-        const home = process.env.HOME;
-        if (!home) {
-          log("getGlobalGitignore: HOME unset, skipping tilde expansion");
-          cachedGlobalGitignore = null;
-          return null;
-        }
-        cachedGlobalGitignore = path.join(home, result.slice(1));
-        return cachedGlobalGitignore;
-      }
-      cachedGlobalGitignore = result;
-      return cachedGlobalGitignore;
-    }
-  } catch { log("getGlobalGitignore: no global core.excludesfile configured"); }
-  cachedGlobalGitignore = null;
-  return null;
 }
 
 function startWatching(sessionId: string, worktreePath: string) {
@@ -1019,7 +990,7 @@ function startWatching(sessionId: string, worktreePath: string) {
   // and won't release watchers for newly-ignored dirs (they just get filtered).
   // A pidiff restart is needed for full gitignore changes to take effect.
   const gitignoreFiles = [path.join(worktreePath, ".gitignore")];
-  const globalGitignore = getGlobalGitignore();
+  const globalGitignore = resolveHostGlobalGitignore({ gitBin: GIT_BIN, logger: slog });
   if (globalGitignore) gitignoreFiles.push(globalGitignore);
 
   try {

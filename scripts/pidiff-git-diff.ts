@@ -12,6 +12,18 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { createLogger } from "../extensions/shared/logger.ts";
+import { parseGitIgnoredWatchFilter, type GitIgnoredWatchFilter } from "./pidiff-git-ignore.ts";
+import {
+  resetHostGlobalGitignoreCache,
+  resolveHostGlobalGitignore,
+  setHostGlobalGitignoreOverride,
+} from "./podman-peer-image.mjs";
+
+export {
+  resetHostGlobalGitignoreCache,
+  resolveHostGlobalGitignore,
+  setHostGlobalGitignoreOverride,
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -293,15 +305,72 @@ export async function collectRepoDriverDisableFlagsAsync(gitBin: string, cwd: st
   return flags;
 }
 
+function buildGlobalGitignoreFlags(gitBin: string, globalGitignorePath?: string | null): string[] {
+  const resolved =
+    globalGitignorePath !== undefined
+      ? globalGitignorePath
+      : resolveHostGlobalGitignore({ gitBin, logger: log });
+  if (
+    typeof resolved !== "string" ||
+    !resolved ||
+    !path.isAbsolute(resolved) ||
+    /[\r\n\x00-\x1f\x7f]/.test(resolved)
+  ) {
+    return [];
+  }
+  return ["-c", `core.excludesFile=${resolved}`];
+}
+
 /** Build full hardened git argv neutralizing both static and repo-declared driver commands. */
-export function buildSafeGitArgs(gitBin: string, cwd: string, args: readonly string[]): string[] {
-  return [...SAFE_GIT_FLAGS, ...collectRepoDriverDisableFlags(gitBin, cwd), ...args];
+export function buildSafeGitArgs(
+  gitBin: string,
+  cwd: string,
+  args: readonly string[],
+  opts?: { globalGitignorePath?: string | null },
+): string[] {
+  return [
+    ...SAFE_GIT_FLAGS,
+    ...buildGlobalGitignoreFlags(gitBin, opts?.globalGitignorePath),
+    ...collectRepoDriverDisableFlags(gitBin, cwd),
+    ...args,
+  ];
 }
 
 /** Async non-blocking variant of `buildSafeGitArgs`. */
-export async function buildSafeGitArgsAsync(gitBin: string, cwd: string, args: readonly string[]): Promise<string[]> {
+export async function buildSafeGitArgsAsync(
+  gitBin: string,
+  cwd: string,
+  args: readonly string[],
+  opts?: { globalGitignorePath?: string | null },
+): Promise<string[]> {
   const driverFlags = await collectRepoDriverDisableFlagsAsync(gitBin, cwd);
-  return [...SAFE_GIT_FLAGS, ...driverFlags, ...args];
+  return [
+    ...SAFE_GIT_FLAGS,
+    ...buildGlobalGitignoreFlags(gitBin, opts?.globalGitignorePath),
+    ...driverFlags,
+    ...args,
+  ];
+}
+
+/** Read gitignored directories/prefixes for chokidar watch filtering, honoring host `core.excludesFile`. */
+export function readGitIgnoredDirs(
+  gitBin: string,
+  worktreePath: string,
+  opts?: { globalGitignorePath?: string | null; env?: NodeJS.ProcessEnv },
+): GitIgnoredWatchFilter {
+  const raw = execFileSync(
+    gitBin,
+    buildSafeGitArgs(gitBin, worktreePath, ["ls-files", "-oi", "--directory", "--exclude-standard"], opts),
+    {
+      cwd: worktreePath,
+      encoding: "utf-8",
+      timeout: 5000,
+      env: buildSafeGitEnv(opts?.env),
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 5 * 1024 * 1024,
+    },
+  ).trim();
+  return parseGitIgnoredWatchFilter(raw);
 }
 
 const MAX_WORKSPACE_READ_BYTES = 10 * 1024 * 1024;

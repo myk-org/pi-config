@@ -39,6 +39,7 @@ export const DEFAULT_PIDASH_HOST = "host.containers.internal";
 export const DEFAULT_PIDIFF_HOST = "host.containers.internal";
 export const CONTAINER_PIDIFF_BRIDGE_DIR = "/run/pi-pidiff";
 export const CONTAINER_PIDIFF_BRIDGE_SOCK = `${CONTAINER_PIDIFF_BRIDGE_DIR}/s`;
+export const CONTAINER_GLOBAL_GITIGNORE_PATH = "/opt/gitignore.global";
 export const MAX_SANDBOX_BACKUPS = 3;
 export const PROJECT_PI_RESOURCE_DIRS = ["skills", "agents", "prompts"];
 export const BUNDLED_CONTAINER_PACKAGES = new Set([
@@ -403,6 +404,152 @@ export function resolveHostGitIdentity(cwd, execFn = execFileSync) {
     }
   };
   return { name: readKey("user.name"), email: readKey("user.email") };
+}
+
+const hostGlobalGitignoreCache = new Map();
+let hostGlobalGitignoreOverride = undefined;
+
+export function resetHostGlobalGitignoreCache() {
+  hostGlobalGitignoreCache.clear();
+  hostGlobalGitignoreOverride = undefined;
+}
+
+export function setHostGlobalGitignoreOverride(filePath) {
+  hostGlobalGitignoreOverride = filePath;
+}
+
+function validateRegularReadableFile(candidatePath, log) {
+  if (typeof candidatePath !== "string" || !candidatePath.trim()) return null;
+  if (/[\r\n\x00-\x1f\x7f]/.test(candidatePath)) return null;
+  if (!path.isAbsolute(candidatePath)) return null;
+  let realPath;
+  try {
+    realPath = fs.realpathSync(candidatePath);
+  } catch {
+    return null;
+  }
+  if (/[\r\n\x00-\x1f\x7f]/.test(realPath)) return null;
+  try {
+    const st = fs.statSync(realPath);
+    if (!st.isFile()) {
+      log?.warn?.("host_global_gitignore_not_regular_file", { candidatePath, realPath });
+      return null;
+    }
+    fs.accessSync(realPath, fs.constants.R_OK);
+    return realPath;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the host user's global gitignore file safely via `git config --global --path --get core.excludesfile`
+ * (falling back to `$XDG_CONFIG_HOME/git/ignore` or `<homeDir>/.config/git/ignore`), verifying it resolves to
+ * an existing, readable regular file (not a directory, FIFO, socket, or broken symlink).
+ */
+export function resolveHostGlobalGitignore(opts = {}) {
+  const gitBin = typeof opts.gitBin === "string" && opts.gitBin.trim() ? opts.gitBin.trim() : "git";
+  const useCache =
+    !opts.bypassCache &&
+    opts.env === undefined &&
+    opts.homeDir === undefined &&
+    opts.execFileSync === undefined;
+
+  if (useCache) {
+    if (hostGlobalGitignoreOverride !== undefined) {
+      return hostGlobalGitignoreOverride;
+    }
+    if (hostGlobalGitignoreCache.has(gitBin)) {
+      return hostGlobalGitignoreCache.get(gitBin);
+    }
+  }
+
+  const log = opts.logger;
+  const execFn = opts.execFileSync ?? execFileSync;
+  const baseEnv = opts.env ?? process.env;
+  const homeDir =
+    typeof opts.homeDir === "string" && opts.homeDir.trim()
+      ? opts.homeDir.trim()
+      : (typeof baseEnv.HOME === "string" && baseEnv.HOME.trim() ? baseEnv.HOME.trim() : os.homedir());
+
+  const lookupEnv = { ...baseEnv, GIT_CONFIG_NOSYSTEM: "1" };
+  if (opts.homeDir !== undefined && opts.env === undefined) {
+    lookupEnv.HOME = homeDir;
+    delete lookupEnv.XDG_CONFIG_HOME;
+    delete lookupEnv.GIT_CONFIG_GLOBAL;
+  }
+
+  let configured = false;
+  let candidate = "";
+  try {
+    const out = String(
+      execFn(
+        gitBin,
+        [...SAFE_GIT_INSPECT_FLAGS, "config", "--global", "--path", "--get", "core.excludesfile"],
+        {
+          encoding: "utf8",
+          timeout: 3000,
+          env: lookupEnv,
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      ),
+    ).trim();
+    configured = true;
+    candidate = out ? expandHomePath(out, homeDir) : "";
+  } catch {
+    configured = false;
+  }
+
+  let resolved = null;
+  if (configured) {
+    // Explicit `core.excludesfile = ""` disables Git's default XDG fallback.
+    resolved = candidate ? validateRegularReadableFile(candidate, log) : null;
+  } else {
+    const xdgHome = typeof lookupEnv.XDG_CONFIG_HOME === "string" ? lookupEnv.XDG_CONFIG_HOME.trim() : "";
+    const fallback = xdgHome
+      ? path.join(xdgHome, "git", "ignore")
+      : path.join(homeDir, ".config", "git", "ignore");
+    resolved = validateRegularReadableFile(fallback, log);
+  }
+
+  if (useCache) {
+    hostGlobalGitignoreCache.set(gitBin, resolved);
+  }
+  log?.debug?.("host_global_gitignore_resolved", { gitBin, configured, resolved });
+  return resolved;
+}
+
+export function isMountableHostGlobalGitignore(filePath) {
+  return (
+    typeof filePath === "string" &&
+    filePath.trim().length > 0 &&
+    path.isAbsolute(filePath) &&
+    !/[:\r\n\x00-\x1f\x7f]/.test(filePath)
+  );
+}
+
+export function formatGitconfigSeed(identity, opts = {}) {
+  const lines = [];
+  if (identity?.name || identity?.email) {
+    lines.push("[user]");
+    if (identity.name) lines.push(`\tname = ${identity.name}`);
+    if (identity.email) lines.push(`\temail = ${identity.email}`);
+  }
+  if (isMountableHostGlobalGitignore(opts.hostGlobalGitignorePath)) {
+    lines.push("[core]", `\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}`);
+  }
+  lines.push("[safe]", "\tdirectory = *");
+  return `${lines.join("\n")}\n`;
+}
+
+export function writeGitconfigSeed(sandboxDir, sourceCwd, opts = {}) {
+  const seedPath = path.join(sandboxDir, "gitconfig.seed");
+  const identity = opts.identity ?? resolveHostGitIdentity(sourceCwd, opts.execFileSync ?? execFileSync);
+  const content = formatGitconfigSeed(identity, {
+    hostGlobalGitignorePath: opts.hostGlobalGitignorePath,
+  });
+  fs.writeFileSync(seedPath, content, { mode: 0o600 });
+  return seedPath;
 }
 
 export function resolveHostOriginHttpsUrl(cwd, execFn = execFileSync) {
@@ -2154,10 +2301,34 @@ export function prepareSandboxWorkspace(opts) {
       let hasUnsavedWork = false;
       if (hasExistingClone) {
         try {
-          const safeGitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1" };
+          const hostGlobalGitignore =
+            opts.hostGlobalGitignorePath !== undefined
+              ? opts.hostGlobalGitignorePath
+              : resolveHostGlobalGitignore({
+                  ...(opts.execFileSync ? { execFileSync: opts.execFileSync } : {}),
+                  ...(opts.homeDir !== undefined ? { homeDir: opts.homeDir } : {}),
+                  logger: log,
+                });
+          const safeGitEnv = {
+            ...process.env,
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_GLOBAL: "/dev/null",
+          };
+          const statusArgs = [
+            ...SAFE_GIT_INSPECT_FLAGS,
+            ...(typeof hostGlobalGitignore === "string" &&
+            hostGlobalGitignore &&
+            path.isAbsolute(hostGlobalGitignore) &&
+            !/[\r\n\x00-\x1f\x7f]/.test(hostGlobalGitignore)
+              ? ["-c", `core.excludesFile=${hostGlobalGitignore}`]
+              : []),
+            "status",
+            "--porcelain",
+            "--ignored=matching",
+          ];
           const dirty = String(execFn(
             "git",
-            [...SAFE_GIT_INSPECT_FLAGS, "status", "--porcelain", "--ignored=matching"],
+            statusArgs,
             {
               cwd: workspaceDir,
               encoding: "utf8",
@@ -2448,6 +2619,7 @@ export function buildPodmanRunArgs(opts) {
       args.push("-v", `${mount.hostPath}:${mount.containerPath}:ro`);
     }
   }
+  const hasHostGlobalGitignore = isMountableHostGlobalGitignore(opts.hostGlobalGitignorePath);
   const hasValidPidiffPort = Number.isInteger(opts.pidiffPort) && opts.pidiffPort > 0 && opts.pidiffPort <= 65535;
   const hasPidiffBridge =
     hasValidPidiffPort &&
@@ -2458,6 +2630,7 @@ export function buildPodmanRunArgs(opts) {
   args.push(
     "-v", `${opts.entrypointPath}:/opt/entrypoint.sh:ro`,
     "-v", `${opts.gitconfigSeedPath}:/opt/gitconfig.seed:ro`,
+    ...(hasHostGlobalGitignore ? ["-v", `${opts.hostGlobalGitignorePath}:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`] : []),
     "-v", `${opts.workspacePath}:${opts.workspacePath}:rw`,
     "-v", `${projectComsDir}:${projectComsDir}:rw`,
     "-v", `${socketsComsDir}:${socketsComsDir}:rw`,

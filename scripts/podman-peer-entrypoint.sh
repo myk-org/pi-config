@@ -8,19 +8,27 @@ if [ -r /opt/gitconfig.seed ]; then
 fi
 # Ensure safe.directory=* so bind-mounted repos never fail git status/branch checks
 git config --global --get-all safe.directory 2>/dev/null | grep -qxF '*' || git config --global --add safe.directory '*'
+
+# 2. Configure global gitignore: keep the read-only mounted host global gitignore when
+#    present, otherwise ensure a writable default containing .pi/ and .worktrees/.
+if [ -r /opt/gitignore.global ]; then
+  if ! git config --global --get core.excludesfile >/dev/null 2>&1; then
+    git config --global core.excludesfile /opt/gitignore.global
+  fi
+else
+  GITIGNORE_PATH="/home/peer/.config/git/ignore"
+  mkdir -p "$(dirname "$GITIGNORE_PATH")"
+  touch "$GITIGNORE_PATH"
+  git config --global core.excludesfile "$GITIGNORE_PATH"
+  for entry in ".pi/" ".worktrees/"; do
+    if ! grep -qxF "$entry" "$GITIGNORE_PATH"; then
+      printf '%s\n' "$entry" >> "$GITIGNORE_PATH"
+    fi
+  done
+fi
+
 # Warm git index before Pi starts so initial git status reports branch immediately
 git status --porcelain=v1 -b >/dev/null 2>&1 || true
-
-# 2. Ensure writable global gitignore with exact line entries (.pi/ and .worktrees/)
-GITIGNORE_PATH="/home/peer/.config/git/ignore"
-mkdir -p "$(dirname "$GITIGNORE_PATH")"
-touch "$GITIGNORE_PATH"
-git config --global core.excludesfile "$GITIGNORE_PATH"
-for entry in ".pi/" ".worktrees/"; do
-  if ! grep -qxF "$entry" "$GITIGNORE_PATH"; then
-    printf '%s\n' "$entry" >> "$GITIGNORE_PATH"
-  fi
-done
 
 # 3. Configure git HTTPS auth via gh if a GitHub token is provided (zero ~/.ssh, never print token)
 if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then

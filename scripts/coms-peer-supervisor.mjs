@@ -33,11 +33,12 @@ import {
   parseSupervisorPodmanFlags,
   prepareSandboxAgentDir,
   prepareSandboxWorkspace,
-  resolveHostGitIdentity,
+  resolveHostGlobalGitignore,
   resolveHostPidiffPort,
   resolvePackageRoot,
   resolveSandboxBaseDir,
   startHostPidiffBridge,
+  writeGitconfigSeed,
 } from "./podman-peer-image.mjs";
 
 // Provenance, read before the env is scrubbed below: a supervisor started from an agent's bash
@@ -265,20 +266,6 @@ function resolveHostAgentDir() {
   return path.join(os.homedir(), ".pi", "agent");
 }
 
-function writeGitconfigSeed(sandboxDir, sourceCwd) {
-  const seedPath = path.join(sandboxDir, "gitconfig.seed");
-  const identity = resolveHostGitIdentity(sourceCwd);
-  const lines = [];
-  if (identity.name || identity.email) {
-    lines.push("[user]");
-    if (identity.name) lines.push(`\tname = ${identity.name}`);
-    if (identity.email) lines.push(`\temail = ${identity.email}`);
-  }
-  lines.push("[safe]", "\tdirectory = *");
-  fs.writeFileSync(seedPath, `${lines.join("\n")}\n`, { mode: 0o600 });
-  return seedPath;
-}
-
 async function startPodmanPeer() {
   if (!imageTag) {
     log.error("podman_missing_image_arg", { cname, project });
@@ -313,6 +300,8 @@ async function startPodmanPeer() {
   // count this supervisor while preserving `statePath`'s post-`podman run` contract (#1562).
   writeSupervisorStartupSlot();
 
+  const hostGlobalGitignorePath = resolveHostGlobalGitignore({ logger: log });
+
   let workspacePath;
   let workspaceSourceCwd = cwd;
   try {
@@ -322,6 +311,7 @@ async function startPodmanPeer() {
       project,
       cname,
       hostAgentDir,
+      hostGlobalGitignorePath,
       logger: log,
     });
     workspacePath = ws.workspaceDir;
@@ -354,7 +344,7 @@ async function startPodmanPeer() {
     piConfigDir: pkgRoot,
     logger: log,
   });
-  const gitconfigSeedPath = writeGitconfigSeed(sandboxDir, cwd);
+  const gitconfigSeedPath = writeGitconfigSeed(sandboxDir, cwd, { hostGlobalGitignorePath });
 
   // Stop any previous container with the same verified identity-hashed container name.
   try {
@@ -407,6 +397,7 @@ async function startPodmanPeer() {
     hostPackageMounts,
     entrypointPath,
     gitconfigSeedPath,
+    hostGlobalGitignorePath,
     workspacePath,
     comsDir: comsBase,
     cname,
@@ -474,6 +465,7 @@ async function startPodmanPeer() {
     resources: podmanResources,
     workspacePath,
     pidiffPort: pidiffPort ?? null,
+    hostGlobalGitignore: Boolean(hostGlobalGitignorePath),
   });
 
   let stopping = false;
