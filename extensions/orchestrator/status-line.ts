@@ -17,7 +17,7 @@ import {
   type WorktreeEntry,
 } from "./git-helpers.js";
 import { ICON_SEP, ICON_CONTAINER, ICON_GIT_CLEAN, ICON_GIT_DIRTY } from "./icons.js";
-import { clearSlot, setSlot } from "./status-bar.js";
+import { clearSlot, clearTwoLineFooter, installTwoLineFooter, setSlot } from "./status-bar.js";
 import { clockHHMM } from "./utils.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
@@ -110,6 +110,7 @@ export function registerStatusLine(
   // ── Git branch status line ─────────────────────────────────────────────
 
   let lastCtx: any = null;
+  let lastFooterCtx: any = null;
   let lastBranch: string | null = null;
   let shutDown = false;
   let branchUpdateSeq = 0;
@@ -205,6 +206,9 @@ export function registerStatusLine(
 
   pi.on("session_start", (event, ctx) => {
     clearDebounce();
+    if (!shutDown && installTwoLineFooter(pi, ctx)) {
+      lastFooterCtx = ctx;
+    }
     void updateBranch(event, ctx);
   });
   pi.on("agent_end", (event, ctx) => {
@@ -291,6 +295,10 @@ export function registerStatusLine(
     shutDown = true;
     branchUpdateSeq++;
     lastCtx = null;
+    if (lastFooterCtx) {
+      clearTwoLineFooter(lastFooterCtx);
+      lastFooterCtx = null;
+    }
     clearDebounce();
     clearInterval(gitPoller);
     clearInterval(timePoller);

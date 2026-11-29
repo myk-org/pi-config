@@ -80,7 +80,7 @@ To check the health and port of your active diff server at any time, run:
 
 The `statuspage` extension runs a loopback-only SSE HTTP hub (`http://127.0.0.1:<statuspage_port>`, default `47145`) that renders a live `Ready for you` / `Not ready` board for open pull requests, worktrees, COMS peers, running async agents, open issues, and recently merged PRs.
 
-- **Navigation links:** When running, the TUI footer displays a clickable `status` link (`8b-statuspage` slot) and PiDash's info bar displays a `status` link next to `diff` deep-linking directly to `/?repo=<slug>`.
+- **Navigation links:** When running, the TUI footer displays a clickable `status` link (`9b-statuspage` slot, ordered right after `pi-diff` and `pi-dash` on Line 2 of the 2-line extension status footer) and PiDash's info bar displays a `status` link next to `diff` deep-linking directly to `/?repo=<slug>`.
 - **2-layer readiness model:** Works out of the box on any GitHub repository (mergeability, required CI checks, GitHub review decision, unresolved threads) while hiding inactive optional gate pills. Repositories using stricter workflows can configure `statuspage_ai_reviewer` (`auto` | `qodo` | `coderabbit` | `off`), `statuspage_e2e_gate` (`auto` | `required` | `advisory` | `off`), `statuspage_stage_branch` (`auto` | `off` | `<branch>`), and `statuspage_required_checks` in `pi-config-settings.json`.
 - **Commands & tool parity:** Use `/statuspage [start|stop|restart|status]` or `daemon_manage(name="statuspage", action=...)`.
 

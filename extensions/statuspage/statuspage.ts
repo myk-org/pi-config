@@ -4,7 +4,7 @@
  * Thin lifecycle wrapper over `scripts/statuspage/statuspage_server.py` (loopback HTTP+SSE hub):
  * - Lockfile discovery & health probing (`~/.pi/statuspage-server.lock` + `GET /api/health`)
  * - `/statuspage [start|stop|restart|status]` command & `daemon_manage(name="statuspage")` integration
- * - Clickable OSC 8 TUI status bar link (`8b-statuspage` slot via `status-bar.ts`)
+ * - Clickable OSC 8 TUI status bar link (`9b-statuspage` slot via `status-bar.ts`)
  * - Event publication (`statuspage:info`) so PiDash can render a direct repo deep-link
  */
 
