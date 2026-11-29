@@ -6,7 +6,7 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   buildSafeGitArgs,
@@ -215,6 +215,61 @@ describe("resolveHostGlobalGitignore (#1566)", () => {
       else process.env.XDG_CONFIG_HOME = prevXdg;
       if (prevGitGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
       else process.env.GIT_CONFIG_GLOBAL = prevGitGlobal;
+      resetHostGlobalGitignoreCache();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores stale async lookup completions after resetHostGlobalGitignoreCache", async () => {
+    if (process.platform === "win32") return;
+    const tmp = makeTempDir("pidiff-gi-async-race-");
+    try {
+      const oldIgnore = join(tmp, "old.ignore");
+      const newIgnore = join(tmp, "new.ignore");
+      const modeFile = join(tmp, "mode");
+      const startedFile = join(tmp, "started");
+      const releaseFile = join(tmp, "release");
+      const fakeGit = join(tmp, "fake-git.sh");
+      writeFileSync(oldIgnore, ".old/\n");
+      writeFileSync(newIgnore, ".new/\n");
+      writeFileSync(modeFile, "wait");
+      writeFileSync(
+        fakeGit,
+        [
+          "#!/usr/bin/env bash",
+          `MODE=$(cat "${modeFile}")`,
+          'if [ "$MODE" = "wait" ]; then',
+          `  touch "${startedFile}"`,
+          `  while [ ! -f "${releaseFile}" ]; do sleep 0.01; done`,
+          `  printf '%s\\n' "${oldIgnore}"`,
+          "else",
+          `  printf '%s\\n' "${newIgnore}"`,
+          "fi",
+        ].join("\n") + "\n",
+      );
+      chmodSync(fakeGit, 0o755);
+
+      const staleLookup = resolveHostGlobalGitignoreAsync({ gitBin: fakeGit });
+      const deadline = Date.now() + 2000;
+      while (!existsSync(startedFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(existsSync(startedFile), true, "expected stale lookup to start");
+
+      writeFileSync(modeFile, "fast");
+      resetHostGlobalGitignoreCache();
+
+      const freshResult = await resolveHostGlobalGitignoreAsync({ gitBin: fakeGit });
+      assert.equal(freshResult, realpathSync(newIgnore));
+
+      writeFileSync(releaseFile, "go");
+      await staleLookup;
+
+      // Remove fake-git to prove the subsequent call hits the cache with the newer result.
+      rmSync(fakeGit, { force: true });
+      const cachedAfterStale = await resolveHostGlobalGitignoreAsync({ gitBin: fakeGit });
+      assert.equal(cachedAfterStale, realpathSync(newIgnore));
+    } finally {
       resetHostGlobalGitignoreCache();
       rmSync(tmp, { recursive: true, force: true });
     }

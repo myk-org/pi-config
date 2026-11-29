@@ -408,15 +408,18 @@ export function resolveHostGitIdentity(cwd, execFn = execFileSync) {
 
 const hostGlobalGitignoreCache = new Map();
 const hostGlobalGitignoreInFlight = new Map();
+let hostGlobalGitignoreCacheGen = 0;
 let hostGlobalGitignoreOverride = undefined;
 
 export function resetHostGlobalGitignoreCache() {
+  hostGlobalGitignoreCacheGen += 1;
   hostGlobalGitignoreCache.clear();
   hostGlobalGitignoreInFlight.clear();
   hostGlobalGitignoreOverride = undefined;
 }
 
 export function setHostGlobalGitignoreOverride(filePath) {
+  hostGlobalGitignoreCacheGen += 1;
   hostGlobalGitignoreOverride = filePath;
 }
 
@@ -578,6 +581,7 @@ export async function resolveHostGlobalGitignoreAsync(opts = {}) {
 
   const log = opts.logger;
   const execFn = opts.execFile ?? execFileAsync;
+  const generation = hostGlobalGitignoreCacheGen;
 
   const lookupPromise = (async () => {
     let configured = false;
@@ -606,7 +610,7 @@ export async function resolveHostGlobalGitignoreAsync(opts = {}) {
       resolved = await validateRegularReadableFileAsync(fallbackPath, log);
     }
 
-    if (useCache && hostGlobalGitignoreOverride === undefined) {
+    if (useCache && generation === hostGlobalGitignoreCacheGen && hostGlobalGitignoreOverride === undefined) {
       hostGlobalGitignoreCache.set(gitBin, resolved);
     }
     log?.debug?.("host_global_gitignore_resolved_async", { gitBin, configured, resolved });
