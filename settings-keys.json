@@ -206,12 +206,13 @@
     "group": "Dashboard"
   },
   "statuspage_ai_reviewer": {
-    "description": "AI reviewer readiness gate on Status Page: auto (detect repo/PR), qodo, coderabbit, or off",
+    "description": "AI reviewer readiness gate on Status Page: auto (detect repo/PR), qodo, coderabbit, both, or off",
     "type": "string",
     "enum": [
       "auto",
       "qodo",
       "coderabbit",
+      "both",
       "off"
     ],
     "env": "PI_STATUSPAGE_AI_REVIEWER",

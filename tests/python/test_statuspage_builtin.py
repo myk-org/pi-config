@@ -140,12 +140,22 @@ def test_generic_repo_pr_ready_without_qodo_stage_or_e2e(tmp_path: Path, monkeyp
     monkeypatch.setattr(
         sp,
         "qodo_review",
-        lambda *_a, **_kw: pytest.fail("qodo_review must not be called for a generic repo"),
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": False,
+            "status": None,
+            "reviewed_sha": "",
+            "findings": [],
+            "coderabbit_comments": [],
+            "threads_open": 0,
+        },
     )
 
     report = sp.pr_report("acme/plain-repo", 42, {}, str(repo_dir), cfg=cfg)
     assert report["ai_reviewer"]["active"] is False
     assert report["ai_reviewer"]["provider"] == "off"
+    assert report["ai_reviewer"]["providers"] == []
+    assert report["ai_reviewer"]["recommended_command"] is None
     assert report["e2e_visible"] is False
     assert report["e2e_blocking"] is False
     assert report["ready_for_user"] is True
@@ -699,6 +709,19 @@ def test_e2e_auto_mode_blocks_when_e2e_tests_skill_present(tmp_path: Path, monke
 
     monkeypatch.setattr(sp, "gh_json", fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": False,
+            "status": None,
+            "reviewed_sha": "",
+            "findings": [],
+            "coderabbit_comments": [],
+            "threads_open": 0,
+        },
+    )
     monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
 
     report = sp.pr_report("acme/skill-repo", 11, {}, str(repo_dir), cfg=cfg)
@@ -847,6 +870,19 @@ def test_blocked_pr_with_failed_can_be_merged_and_queued_verified_is_not_ready(
 
     monkeypatch.setattr(sp, "gh_json", fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": False,
+            "status": None,
+            "reviewed_sha": "",
+            "findings": [],
+            "coderabbit_comments": [],
+            "threads_open": 0,
+        },
+    )
     monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
 
     local = {
@@ -920,6 +956,19 @@ def test_webhook_pr_becomes_ready_once_can_be_merged_verified_and_clean(
 
     monkeypatch.setattr(sp, "gh_json", fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": False,
+            "status": None,
+            "reviewed_sha": "",
+            "findings": [],
+            "coderabbit_comments": [],
+            "threads_open": 0,
+        },
+    )
     monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
 
     local = {
@@ -1233,6 +1282,19 @@ def test_coderabbit_repo_header_and_summary_use_coderabbit_and_never_say_qodo(
 
     monkeypatch.setattr(sp, "gh_json", fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": False,
+            "status": None,
+            "reviewed_sha": "",
+            "findings": [],
+            "coderabbit_comments": [],
+            "threads_open": 0,
+        },
+    )
     report = sp.pr_report("acme/cr-header-repo", 12, {}, str(repo_dir), cfg=cfg)
     payload = _make_payload("acme/cr-header-repo", [report], ai_reviewer="coderabbit", e2e_blocking=False)
     payload["gates"]["e2e_mode"] = "off"
@@ -1265,3 +1327,156 @@ def test_generic_repo_header_and_summary_omit_qodo_and_e2e_when_inactive(
     assert "CodeRabbit" not in header_part
     assert "e2e green" not in header_part
     assert "local verification" not in header_part
+
+
+# ── Dual / Multi AI Reviewer Detection & Display (#1559) ──────────────────
+
+
+def test_detect_ai_reviewers_independently_detects_both_qodo_and_coderabbit(tmp_path: Path) -> None:
+    repo = tmp_path / "dual-repo"
+    repo.mkdir()
+    cr_check = [{"name": "CodeRabbit", "bucket": "pass"}]
+    qodo_probe = {
+        "available": True,
+        "approved": True,
+        "status": "completed",
+        "reviewed_sha": "abc12345",
+        "findings": [],
+        "coderabbit_comments": [],
+    }
+    assert sp.detect_ai_reviewers(str(repo), cr_check, "auto", review_probe=qodo_probe) == ["qodo", "coderabbit"]
+    assert sp.detect_ai_reviewer_provider(str(repo), cr_check, "auto", review_probe=qodo_probe) == "both"
+    # Comma-separated & explicit "both" modes
+    assert sp.detect_ai_reviewers(str(repo), [], "both") == ["qodo", "coderabbit"]
+    assert sp.detect_ai_reviewers(str(repo), [], "qodo,coderabbit") == ["qodo", "coderabbit"]
+    assert sp.detect_ai_reviewers(str(repo), [], "coderabbit,qodo") == ["qodo", "coderabbit"]
+
+
+def test_detect_ai_reviewers_coderabbit_only_does_not_activate_qodo(tmp_path: Path) -> None:
+    repo = tmp_path / "cr-only"
+    repo.mkdir()
+    cr_check = [{"name": "CodeRabbit", "bucket": "pass"}]
+    empty_probe = {
+        "available": True,
+        "approved": False,
+        "status": None,
+        "reviewed_sha": "",
+        "findings": [],
+        "coderabbit_comments": [{"body": "nit"}],
+    }
+    providers = sp.detect_ai_reviewers(str(repo), cr_check, "auto", review_probe=empty_probe)
+    assert providers == ["coderabbit"]
+    assert sp.recommended_review_command(providers) == "/review-handler --autorabbit"
+
+
+def test_recommended_review_command_all_four_combinations() -> None:
+    assert sp.recommended_review_command(["qodo", "coderabbit"]) == "/review-handler --autorabbit --autoqodo"
+    assert sp.recommended_review_command(["qodo"]) == "/review-handler --autoqodo"
+    assert sp.recommended_review_command(["coderabbit"]) == "/review-handler --autorabbit"
+    assert sp.recommended_review_command([]) is None
+
+
+def test_dual_reviewer_pr_requires_both_clean_and_renders_both_pills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "mtv-dual-repo"
+    head = _init_git_repo(repo_dir)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = sp.load_config(repo_dir)
+
+    cr_bucket = {"value": "fail"}
+
+    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 875,
+                "title": "Dual AI reviewed PR",
+                "url": "https://github.com/acme/mtv-dual-repo/pull/875",
+                "headRefName": "feat/dual",
+                "headRefOid": head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "body": "",
+            }
+        if args[:2] == ["pr", "checks"]:
+            return [
+                {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+                {
+                    "name": "CodeRabbit",
+                    "state": "SUCCESS" if cr_bucket["value"] == "pass" else "FAILURE",
+                    "bucket": cr_bucket["value"],
+                    "link": "",
+                },
+            ]
+        if args[:1] == ["api"]:
+            return {"check_runs": []}
+        return None
+
+    qodo_state = {"approved": True, "open": 0}
+    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    monkeypatch.setattr(
+        sp,
+        "qodo_review",
+        lambda *_a, **_kw: {
+            "available": True,
+            "approved": qodo_state["approved"],
+            "status": "completed",
+            "reviewed_sha": head,
+            "unresolved": qodo_state["open"],
+            "open": qodo_state["open"],
+            "total": 1,
+            "implemented": 1 if qodo_state["approved"] else 0,
+            "dismissed": 0,
+            "findings": [{"id": 1, "attribution_status": "implemented" if qodo_state["approved"] else "pending"}],
+            "coderabbit_comments": [{"body": "review"}],
+            "threads_open": 0,
+        },
+    )
+
+    # 1. Qodo approved + CodeRabbit failing -> NOT ready
+    report_cr_fail = sp.pr_report("acme/mtv-dual-repo", 875, {}, str(repo_dir), cfg=cfg)
+    assert report_cr_fail["ai_reviewer"]["providers"] == ["qodo", "coderabbit"]
+    assert report_cr_fail["ai_reviewer"]["provider"] == "both"
+    assert report_cr_fail["ai_reviewer"]["recommended_command"] == "/review-handler --autorabbit --autoqodo"
+    assert report_cr_fail["ai_reviewer"]["qodo"]["approved"] is True
+    assert report_cr_fail["ai_reviewer"]["coderabbit"]["approved"] is False
+    assert report_cr_fail["ready_for_user"] is False
+
+    # 2. Qodo unapproved + CodeRabbit passing -> NOT ready
+    cr_bucket["value"] = "pass"
+    qodo_state["approved"] = False
+    qodo_state["open"] = 1
+    report_qodo_fail = sp.pr_report("acme/mtv-dual-repo", 875, {}, str(repo_dir), cfg=cfg)
+    assert report_qodo_fail["ai_reviewer"]["qodo"]["approved"] is False
+    assert report_qodo_fail["ai_reviewer"]["coderabbit"]["approved"] is True
+    assert report_qodo_fail["ready_for_user"] is False
+
+    # 3. Both Qodo AND CodeRabbit passing at HEAD -> ready!
+    qodo_state["approved"] = True
+    qodo_state["open"] = 0
+    report_both_ok = sp.pr_report("acme/mtv-dual-repo", 875, {}, str(repo_dir), cfg=cfg)
+    assert report_both_ok["ai_reviewer"]["approved"] is True
+    assert report_both_ok["qodo_approved"] is True
+    assert report_both_ok["ready_for_user"] is True
+
+    payload = _make_payload("acme/mtv-dual-repo", [report_both_ok], ai_reviewer="both", e2e_blocking=False)
+    payload["gates"]["ai_reviewers"] = ["qodo", "coderabbit"]
+    payload["gates"]["e2e_mode"] = "off"
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-dual", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    header_part = dom.split('<details class="card legend-card"', 1)[0]
+    assert "— CI, Qodo + CodeRabbit</span>" in header_part
+    assert "<b>1</b> Qodo-approved · <b>1</b> CodeRabbit-approved" in header_part
+    assert "GitHub merge-ready + Qodo + CodeRabbit" in header_part
+    assert f"Qodo clean · head {head[:8]}" in dom
+    assert f"CodeRabbit clean · {head[:8]}" in dom
+    assert "/review-handler --autorabbit --autoqodo" in dom

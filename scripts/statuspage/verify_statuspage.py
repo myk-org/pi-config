@@ -38,6 +38,29 @@ def _has_unpassed_gate_check(pr: dict) -> bool:
     return False
 
 
+def _pr_has_provider(pr: dict, target: str) -> bool:
+    ai = pr.get("ai_reviewer")
+    if ai is None:
+        return target == "qodo"
+    if not isinstance(ai, dict) or not ai.get("active"):
+        return False
+    providers = ai.get("providers")
+    if isinstance(providers, list):
+        return target in providers
+    prov = str(ai.get("provider") or "")
+    return prov == target or prov == "both"
+
+
+def _pr_coderabbit_approved(pr: dict) -> bool:
+    ai = pr.get("ai_reviewer")
+    if not isinstance(ai, dict) or not ai.get("active"):
+        return False
+    cr_info = ai.get("coderabbit")
+    if isinstance(cr_info, dict):
+        return bool(cr_info.get("approved"))
+    return ai.get("provider") == "coderabbit" and bool(ai.get("approved"))
+
+
 def _cards(marks: str) -> set[str]:
     return set(re.findall(r'data-key="pr-(\d+)"', marks))
 
@@ -103,13 +126,10 @@ def main(argv: list[str] | None = None) -> int:
     repo = args.repo or str(data.get("repo") or "")
     prs = data["prs"]
     gates = data.get("gates") or {}
-    qodo_prs = [
-        p
-        for p in prs
-        if (p.get("ai_reviewer") or {"active": True, "provider": "qodo"}).get("active")
-        and (p.get("ai_reviewer") or {"provider": "qodo"}).get("provider") == "qodo"
-    ]
+    qodo_prs = [p for p in prs if _pr_has_provider(p, "qodo")]
     approved = [p for p in qodo_prs if p.get("qodo_approved")]
+    cr_prs = [p for p in prs if _pr_has_provider(p, "coderabbit")]
+    cr_approved = [p for p in cr_prs if _pr_coderabbit_approved(p)]
     cards = len(re.findall(r'<details class="card"', dom))
     title_rows = len(re.findall(r'class="head-row"', dom))
     pill_rows = len(re.findall(r'class="head-row pills"', dom))
@@ -117,6 +137,8 @@ def main(argv: list[str] | None = None) -> int:
     pills = [text for _kind, text in pill_pairs]
     qodo_pairs = [(kind, text) for kind, text in pill_pairs if text.startswith("Qodo")]
     qodo = [text for _kind, text in qodo_pairs]
+    cr_pairs = [(kind, text) for kind, text in pill_pairs if text.startswith("CodeRabbit")]
+    cr_pills = [text for _kind, text in cr_pairs]
     title_rule = re.search(r"(?<![\w-])\.title\s*\{([^}]*)\}", css)
 
     groups = re.findall(
@@ -261,6 +283,18 @@ def main(argv: list[str] | None = None) -> int:
         (
             "no Qodo pills rendered when AI reviewer gate is inactive",
             bool(qodo_prs) or not qodo,
+        ),
+        (
+            "'CodeRabbit clean' pills == CodeRabbit-approved PRs",
+            len([t for t in cr_pills if t.startswith("CodeRabbit clean")]) == len(cr_approved),
+        ),
+        (
+            "non-green CodeRabbit pills == non-approved CodeRabbit-gated PRs",
+            len([t for t in cr_pills if not t.startswith("CodeRabbit clean")]) == len(cr_prs) - len(cr_approved),
+        ),
+        (
+            "no CodeRabbit pills rendered when CodeRabbit gate is inactive",
+            bool(cr_prs) or not cr_pills,
         ),
         (
             "no e2e pills rendered for PRs with e2e hidden",

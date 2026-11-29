@@ -613,39 +613,59 @@ function card(pr, daemons) {
     return `<details class="card" data-key="pr-${esc(String(pr.number))}"><summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span><span class="num ${esc(pr.number_badge || "warn")}">#${pr.number}</span>
       <div class="title">${esc(pr.error)}</div></summary></details>`;
   }
-  const ai = pr.ai_reviewer || { active: true, provider: "qodo", approved: !!pr.qodo_approved, verdict: pr.qodo_verdict || "" };
+  const ai = pr.ai_reviewer || { active: true, provider: "qodo", providers: ["qodo"], approved: !!pr.qodo_approved, verdict: pr.qodo_verdict || "" };
   const aiActive = ai.active !== false;
-  const aiProvider = ai.provider || "qodo";
+  const aiProviders = Array.isArray(ai.providers)
+    ? ai.providers.filter((p) => p === "qodo" || p === "coderabbit")
+    : !aiActive
+      ? []
+      : ai.provider === "both"
+        ? ["qodo", "coderabbit"]
+        : (ai.provider === "qodo" || ai.provider === "coderabbit")
+          ? [ai.provider]
+          : [];
+  const hasQodo = aiActive && aiProviders.includes("qodo");
+  const hasCodeRabbit = aiActive && aiProviders.includes("coderabbit");
   const q = pr.qodo || {};
-  const reviewedShort = (q.reviewed_sha || "").slice(0, 8);
+  const qInfo = ai.qodo || q;
+  const crInfo = ai.coderabbit || (ai.provider === "coderabbit" ? q : null) || {};
+  const reviewedShort = (qInfo.reviewed_sha || q.reviewed_sha || "").slice(0, 8);
   const headStr = String(pr.head || "");
-  const offHead = q.available && reviewedShort && !headStr.startsWith((q.reviewed_sha || "").slice(0, 12));
+  const qReviewedFull = qInfo.reviewed_sha || q.reviewed_sha || "";
+  const offHead = qInfo.available && reviewedShort && !headStr.startsWith(qReviewedFull.slice(0, 12));
   const dedup = pr.qodo_dedup || null;
   const dedupSha = dedup ? (dedup.reviewed_sha || "").slice(0, 8) : "";
   const dedupPaths = dedup ? dedup.delta_paths || [] : [];
+  const qReviewedKind = qInfo.reviewed_sha_kind || q.reviewed_sha_kind || "";
   const reviewedKind =
-    q.reviewed_sha_kind === "by_content" ? ` (by content, +${dedupPaths.length} delta)`
-    : q.reviewed_sha_kind === "at_head" ? " (at head)"
+    qReviewedKind === "by_content" ? ` (by content, +${dedupPaths.length} delta)`
+    : qReviewedKind === "at_head" ? " (at head)"
     : "";
 
-  let aiPill = "";
-  if (aiActive && aiProvider === "coderabbit") {
-    aiPill = q.available
-      ? (ai.approved ? pill(true, `CodeRabbit clean · ${pr.head_short || ""}`)
-         : q.status === "pending" ? pill(false, "CodeRabbit: pending", "warn")
-         : pill(false, `CodeRabbit: ${ai.verdict || "not approved"}`, "no"))
-      : pill(false, "CodeRabbit: not run", "mute");
-  } else if (aiActive) {
-    aiPill = q.available
+  let qodoPill = "";
+  if (hasQodo) {
+    const qVerdict = qInfo.verdict || pr.qodo_verdict || "not approved";
+    qodoPill = qInfo.available
       ? (dedup
          ? (pr.qodo_approved ? pill(true, `Qodo clean @ ${dedupSha} (+${dedupPaths.length})`)
-            : pill(false, `Qodo: ${pr.qodo_verdict || "not approved"}`, "no"))
+            : pill(false, `Qodo: ${qVerdict}`, "no"))
          : pr.qodo_approved ? pill(true, `Qodo clean · head ${pr.head_short || ""}`)
          : offHead ? pill(false, `Qodo off head · ${reviewedShort}`, "warn")
-         : /NOT on latest main/.test(pr.qodo_verdict || "") ? pill(false, `Qodo: ${pr.qodo_verdict}`, "warn")
-         : pill(false, `Qodo: ${pr.qodo_verdict || "not approved"}`, "no"))
+         : /NOT on latest main/.test(qVerdict) ? pill(false, `Qodo: ${qVerdict}`, "warn")
+         : pill(false, `Qodo: ${qVerdict}`, "no"))
       : pill(false, q.skipped ? "Qodo: skipped" : "Qodo: unavailable", "mute");
   }
+  let crPill = "";
+  if (hasCodeRabbit) {
+    const crApproved = Boolean(ai.coderabbit ? ai.coderabbit.approved : ai.approved);
+    const crVerdict = crInfo.verdict || ai.verdict || "not approved";
+    crPill = crInfo.available
+      ? (crApproved ? pill(true, `CodeRabbit clean · ${pr.head_short || ""}`)
+         : crInfo.status === "pending" ? pill(false, "CodeRabbit: pending", "warn")
+         : pill(false, `CodeRabbit: ${crVerdict}`, "no"))
+      : pill(false, "CodeRabbit: not run", "mute");
+  }
+  const aiPill = qodoPill + crPill;
 
   const decision = String(pr.review_decision || "").toUpperCase();
   const reviewPill =
@@ -712,18 +732,23 @@ function card(pr, daemons) {
   const hasLocalBlock = e2eVisible || Boolean(pr.local && pr.local.suites && pr.local.suites.length);
   const gateText = (pr.gate && pr.gate.text) ? pr.gate.text : "(no can-be-merged text)";
 
+  const aiTitle = hasQodo && hasCodeRabbit ? "Qodo + CodeRabbit" : (hasCodeRabbit ? "CodeRabbit" : "Qodo");
   const reviewColumn = aiActive
     ? `<div>
-          <h3>${aiProvider === "coderabbit" ? "CodeRabbit" : "Qodo"}</h3>
+          <h3>${aiTitle}</h3>
           <dl>
-            <dt>Verdict</dt><dd>${esc(ai.verdict || pr.qodo_verdict || "—")}</dd>
-            ${aiProvider === "qodo" ? `<dt>Findings</dt><dd>${q.available
+            ${hasQodo && hasCodeRabbit
+              ? `<dt>Qodo</dt><dd>${esc(qInfo.verdict || pr.qodo_verdict || "—")}</dd>
+                 <dt>CodeRabbit</dt><dd>${esc(crInfo.verdict || "—")}</dd>`
+              : `<dt>Verdict</dt><dd>${esc(ai.verdict || pr.qodo_verdict || "—")}</dd>`}
+            ${hasQodo ? `<dt>Findings</dt><dd>${q.available
               ? `${q.open ?? "?"} open / ${q.total ?? "?"} total (${q.implemented ?? "?"} fixed, ${q.dismissed ?? "?"} dismissed)`
               : "—"}</dd>` : ""}
-            <dt>Reviewed</dt><dd><code>${esc((q.reviewed_sha || "—").slice(0, 12))}</code>${esc(reviewedKind)}</dd>
+            <dt>Reviewed</dt><dd><code>${esc((qReviewedFull || (crInfo.reviewed_sha || "—")).slice(0, 12))}</code>${esc(reviewedKind)}</dd>
             <dt>Head</dt><dd><code>${esc(pr.head_short || "—")}</code></dd>
             <dt>Mergeable</dt><dd>${esc(pr.mergeable || "UNKNOWN")}${pr.merge_state_status ? ` (${esc(pr.merge_state_status)})` : ""}</dd>
             <dt>Threads</dt><dd>${pr.threads_open === null ? "unknown" : `${esc(String(pr.threads_open ?? 0))} open`}</dd>
+            ${ai.recommended_command ? `<dt>Command</dt><dd><code>${esc(ai.recommended_command)}</code></dd>` : ""}
           </dl>
           ${q.open_titles && q.open_titles.length ? `<div class="note">open: ${q.open_titles.map(esc).join("; ")}</div>` : ""}
           ${dedup ? `<div class="note">verified dedup skip — the delta since <code>${esc(dedupSha)}</code> is content base branch already has: ${dedupPaths.map((p) => `<code>${esc(p)}</code>`).join(", ") || "none"}</div>` : ""}
@@ -784,17 +809,43 @@ function genLocal(iso) {
   return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")} ${get("timeZoneName")}`;
 }
 
+function resolveGateProviders(gates, prs) {
+  if (Array.isArray(gates.ai_reviewers)) {
+    return ["qodo", "coderabbit"].filter((p) => gates.ai_reviewers.includes(p));
+  }
+  const g = String(gates.ai_reviewer || "").toLowerCase();
+  if (g === "both") return ["qodo", "coderabbit"];
+  if (g === "qodo" || g === "coderabbit") return [g];
+  if (g === "off") return [];
+  const found = new Set();
+  for (const p of prs) {
+    const ai = p.ai_reviewer;
+    if (!ai) { found.add("qodo"); continue; }
+    if (!ai.active) continue;
+    if (Array.isArray(ai.providers) && ai.providers.length) {
+      for (const item of ai.providers) {
+        if (item === "qodo" || item === "coderabbit") found.add(item);
+      }
+    } else if (ai.provider === "both") {
+      found.add("qodo");
+      found.add("coderabbit");
+    } else if (ai.provider === "qodo" || ai.provider === "coderabbit") {
+      found.add(ai.provider);
+    }
+  }
+  return ["qodo", "coderabbit"].filter((p) => found.has(p));
+}
+
 function render(data) {
   currentData = data || {};
   const prs = currentData.prs || [];
   const s = currentData.summary || {};
   const gates = currentData.gates || {};
-  const detectedAi = (prs.find((p) => p.ai_reviewer && p.ai_reviewer.active && p.ai_reviewer.provider && p.ai_reviewer.provider !== "off") || {}).ai_reviewer;
-  const aiGate = String(
-    gates.ai_reviewer || (detectedAi ? detectedAi.provider : (prs.some((p) => !p.ai_reviewer) ? "qodo" : "off"))
-  ).toLowerCase();
-  const aiActive = aiGate !== "off";
-  const aiLabel = aiGate === "coderabbit" ? "CodeRabbit" : "Qodo";
+  const gateProviders = resolveGateProviders(gates, prs);
+  const hasGateQodo = gateProviders.includes("qodo");
+  const hasGateCr = gateProviders.includes("coderabbit");
+  const aiActive = gateProviders.length > 0;
+  const aiLabel = hasGateQodo && hasGateCr ? "Qodo + CodeRabbit" : (hasGateCr ? "CodeRabbit" : hasGateQodo ? "Qodo" : "");
   const e2eMode = String(gates.e2e_mode || "auto").toLowerCase();
   const e2eBlocking = e2eMode === "off" ? false : Boolean(gates.e2e_blocking);
   const e2eVisibleAny = e2eMode !== "off" && (e2eBlocking || prs.some((p) => p.e2e_visible));
@@ -821,17 +872,26 @@ function render(data) {
     }
   }
 
-  const approved = aiGate === "coderabbit"
-    ? prs.filter((p) => p.ai_reviewer && p.ai_reviewer.provider === "coderabbit" && p.ai_reviewer.approved).length
-    : (s.qodo_approved ?? prs.filter((p) => p.qodo_approved).length);
+  const qodoApproved = s.qodo_approved ?? prs.filter((p) => p.qodo_approved).length;
+  const crApproved = prs.filter((p) => {
+    const ai = p.ai_reviewer;
+    if (!ai || !ai.active) return false;
+    if (ai.coderabbit) return Boolean(ai.coderabbit.approved);
+    return ai.provider === "coderabbit" && Boolean(ai.approved);
+  }).length;
   const failing = s.failing_check ?? prs.filter((p) => (p.watched_failed || []).length).length;
   const ready = s.ready_for_user ?? prs.filter((p) => p.ready_for_user).length;
   const metaEl = document.getElementById("meta");
   if (metaEl) {
-    const readyCriteria = aiActive
-      ? (e2eBlocking ? `GitHub merge-ready + ${aiLabel}-approved + e2e green` : `GitHub merge-ready + ${aiLabel}-approved`)
-      : (e2eBlocking ? "GitHub merge-ready + e2e green" : "GitHub merge-ready + 0 open threads");
-    const approvedBit = aiActive ? `<b>${approved}</b> ${esc(aiLabel)}-approved · ` : "";
+    const readyCriteria = hasGateQodo && hasGateCr
+      ? (e2eBlocking ? "GitHub merge-ready + Qodo + CodeRabbit + e2e green" : "GitHub merge-ready + Qodo + CodeRabbit")
+      : aiActive
+        ? (e2eBlocking ? `GitHub merge-ready + ${aiLabel}-approved + e2e green` : `GitHub merge-ready + ${aiLabel}-approved`)
+        : (e2eBlocking ? "GitHub merge-ready + e2e green" : "GitHub merge-ready + 0 open threads");
+    const approvedBits = [];
+    if (hasGateQodo) approvedBits.push(`<b>${qodoApproved}</b> Qodo-approved`);
+    if (hasGateCr) approvedBits.push(`<b>${crApproved}</b> CodeRabbit-approved`);
+    const approvedBit = approvedBits.length ? `${approvedBits.join(" · ")} · ` : "";
     metaEl.innerHTML =
       `<b>${prs.length}</b> open PR(s) · ${approvedBit}<b>${failing}</b> with a failing required check · ` +
       `<b class="ready">${ready}</b> ready for you (${esc(readyCriteria)}) · ` +
