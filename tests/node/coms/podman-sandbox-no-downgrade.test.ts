@@ -10,6 +10,7 @@ import {
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import type { RegistryRow } from "../../../extensions/coms/coms-peers.ts";
+import { resolveImageForSpawnAsync } from "../../../scripts/podman-peer-image.mjs";
 
 const tempDirs: string[] = [];
 
@@ -493,5 +494,18 @@ describe("Podman sandbox sole-authority enforcement (#1569)", () => {
     assert.equal(res.details?.ok, true);
     assert.equal(spawned.length, 1);
     assert.equal(spawned[0].args[spawned[0].args.indexOf("--sandbox") + 1], "podman");
+  });
+
+  it("directs missing-Podman errors to /pi-config-settings instead of removed sandbox param", async () => {
+    const res = await resolveImageForSpawnAsync({
+      execFile: async () => {
+        throw new Error("ENOENT");
+      },
+    });
+
+    assert.equal(res.action, "error");
+    assert.doesNotMatch(res.error ?? "", /sandbox:\s*"off"/);
+    assert.match(res.error ?? "", /coms_peer_sandbox="off"/);
+    assert.match(res.error ?? "", /\/pi-config-settings/);
   });
 });

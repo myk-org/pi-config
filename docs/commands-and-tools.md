@@ -257,7 +257,7 @@ The orchestrator auto-activates Pi's built-in `codemode` tool on `session_start`
 
 ### coms_* (21 tools, `coms` namespace)
 
-All require active coms (`coms_start`); while inactive every one of them returns the same "coms not active" text. See [Inter-Agent Communication](inter-agent-communication.html) for the protocol, peer discovery, and queue semantics.
+Messaging, queue, and remote-task tools (`coms_list`, `coms_send`, `coms_get`, `coms_queue_*`, `coms_local_queue`, `coms_tasks_create`, `coms_task_*`) require active coms (`coms_start`) and return `"coms not active"` while inactive. Peer-management tools (`coms_peers`, `coms_peer_spawn`, `coms_peer_kill`) work even when coms is inactive. See [Inter-Agent Communication](inter-agent-communication.html) for the protocol, peer discovery, and queue semantics.
 
 | Tool | Purpose | Key parameters |
 |---|---|---|
