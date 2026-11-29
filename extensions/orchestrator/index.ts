@@ -76,6 +76,8 @@ import { migrateMcpConfig } from "../shared/mcp-config-migration.js";
 import { setGlobalSessionId } from "../shared/file-logger.js";
 import { registerDaemonManageTool } from "../shared/daemon-manager.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
+// TODO(pi-upstream): revert once @earendil-works/pi-coding-agent settles pending codemode calls upstream (#1578).
+import { registerCodemodeUnfinishedCallGuard } from "../shared/pi-upstream-workarounds.js";
 import { registerCodemodeActivation } from "./codemode-activation.js";
 
 const IN_CONTAINER = isRunningInContainer();
@@ -246,6 +248,9 @@ export default function (pi: ExtensionAPI) {
   registerSettingsTui(pi);
   registerSettingsTools(pi);
   registerMarkdownTransformer(pi);
+  // TODO(pi-upstream): revert once @earendil-works/pi-coding-agent settles pending codemode calls upstream (#1578).
+  // Warn when a codemode script fails/returns with cancelled or still-running nested calls.
+  registerCodemodeUnfinishedCallGuard(pi);
   // Register session spill LAST among tool_result hooks so enforcement, trail,
   // review-learning, pr-retro, and skill-maintenance inspect full outputs first (#1420).
   registerSessionSpill(pi);

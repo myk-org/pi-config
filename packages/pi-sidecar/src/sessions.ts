@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { isContextOverflow } from "@earendil-works/pi-ai";
 
 import { createLogger, logger } from "./logger.js";
+// TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+import { isSafeContextOverflow } from "./pi-upstream-workarounds.js";
 import { sanitizeForLog } from "./http-helpers.js";
 import {
   DEFAULT_TOOLS,
@@ -1052,6 +1055,13 @@ export class SessionStore {
           }
         }
         if (finalAssistant?.stopReason === "error" && finalAssistant.errorMessage) {
+          // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
+          const upstreamOverflow = isContextOverflow(finalAssistant);
+          if (upstreamOverflow && !isSafeContextOverflow(finalAssistant.errorMessage, upstreamOverflow)) {
+            logger.warn(
+              `[sidecar] NON_OVERFLOW_ERROR_GUARDED: session=${id}, upstream_overflow=true, safe_overflow=false`,
+            );
+          }
           pushError(finalAssistant.errorMessage);
         }
 
