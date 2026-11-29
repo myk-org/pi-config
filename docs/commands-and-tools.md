@@ -137,7 +137,7 @@ Re-apply working-tree file changes from the most recently undone turn snapshot (
 
 ### /repair
 
-Repair the current session file by fixing orphaned tool calls — assistant `toolCall` entries on the active branch that never received a matching `toolResult`. Those orphans make the provider reject the next request with an API error.
+Repair the current session file on disk by fixing orphaned tool calls (assistant `toolCall` entries on the active branch that never received a matching `toolResult`) and malformed assistant `text`/`thinking` content blocks. Provider-bound requests are also self-healed automatically in memory via the `context` hook; `/repair` persists those fixes to the JSONL file.
 
 - **Arguments:** none
 - **What it does:**
