@@ -424,11 +424,11 @@ def recommended_review_command(providers: Sequence[str]) -> str | None:
     has_qodo = "qodo" in providers
     has_cr = "coderabbit" in providers
     if has_qodo and has_cr:
-        return "/review-handler --autorabbit --autoqodo"
+        return "/review-handler --autorabbit --autoqodo --no-wait-rate-limit"
     if has_qodo:
         return "/review-handler --autoqodo"
     if has_cr:
-        return "/review-handler --autorabbit"
+        return "/review-handler --autorabbit --no-wait-rate-limit"
     return None
 
 
@@ -3393,9 +3393,12 @@ def self_check() -> None:
         )
         is True
     )
-    assert recommended_review_command(["qodo", "coderabbit"]) == "/review-handler --autorabbit --autoqodo"
+    assert (
+        recommended_review_command(["qodo", "coderabbit"])
+        == "/review-handler --autorabbit --autoqodo --no-wait-rate-limit"
+    )
     assert recommended_review_command(["qodo"]) == "/review-handler --autoqodo"
-    assert recommended_review_command(["coderabbit"]) == "/review-handler --autorabbit"
+    assert recommended_review_command(["coderabbit"]) == "/review-handler --autorabbit --no-wait-rate-limit"
     assert recommended_review_command([]) is None
     assert ok(behind_main=3, strict_behind_blocks=False) is True
     assert ok(behind_main=3, strict_behind_blocks=True) is False

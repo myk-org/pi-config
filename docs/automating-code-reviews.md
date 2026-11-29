@@ -29,6 +29,7 @@ Run this inside Pi to start the automatic loop for the current PR. It watches bo
    | Auto-fix CodeRabbit without waiting out rate limits | `/review-handler --autorabbit --no-wait-rate-limit` |
    | Auto-fix Qodo comments | `/review-handler --autoqodo` |
    | Auto-fix both AI reviewers | `/review-handler --autorabbit --autoqodo` |
+   | Auto-fix both AI reviewers without waiting out CodeRabbit rate limits | `/review-handler --autorabbit --autoqodo --no-wait-rate-limit` |
    | Review all sources manually | `/review-handler` |
 
 2. **Start with the simplest working flow**
@@ -142,7 +143,7 @@ Matched findings get the reply and status `addressed` (override with `--set skip
 
 > **Note:** `reviews status` requires `--output-dir`; without `--pr` it auto-detects the PR from the current branch and otherwise lists the PRs in the local reviews database.
 
-> **Warning:** `--autorabbit` and `--autoqodo` are slash-command flags for `/review-handler`. They are not CLI flags for `myk-pi-tools reviews ...`.
+> **Warning:** `--autorabbit`, `--autoqodo`, and `--no-wait-rate-limit` are slash-command flags for `/review-handler`. They are not CLI flags for `myk-pi-tools reviews ...`.
 
 ### Ask Qodo follow-up questions
 
@@ -179,7 +180,8 @@ Then run `/review-handler` from each worktree independently. This avoids cross-c
 
 Auto mode exits only on these conditions (`prompts/review-handler.md`, Phase 9c):
 
-1. Every auto-approved reviewer returns `"approved": true` from `reviews poll` (in dual-mode `--autorabbit --autoqodo`, once Qodo approves at exact HEAD with `0` open threads and GitHub is not `BLOCKED` on CodeRabbit, a rate-limited CodeRabbit worker is killed and waived).
+1. Every auto-approved reviewer returns `"approved": true` from `reviews poll` (in dual-mode `--autorabbit --autoqodo`, once Qodo approves at exact HEAD with `0` open
+   threads and GitHub is not `BLOCKED` on CodeRabbit, a rate-limited CodeRabbit worker either already exited early via `--no-wait-rate-limit` or is killed and waived).
 2. Standalone `--autorabbit --no-wait-rate-limit` receives `"rate_limited": true` from `reviews poll --source coderabbit --exit-on-rate-limit`.
 3. You explicitly stop it — `Ctrl+C`, or sending `stop`, `exit`, `done`, or `quit`.
 
@@ -193,7 +195,11 @@ A failing command, a reviewer that stays quiet, or "all comments addressed" are 
   ```bash
   /coderabbit-rate-limit
   ```
-  This waits out the cooldown and re-triggers the review on the current PR. If you do not want to wait out the cooldown in standalone mode, pass `--no-wait-rate-limit` to `/review-handler --autorabbit` (or `--exit-on-rate-limit` to `myk-pi-tools reviews poll --source coderabbit`). When running both `--autorabbit --autoqodo`, a rate-limited CodeRabbit worker is automatically waived once Qodo approves at exact HEAD with zero open threads and GitHub is not `BLOCKED`.
+  This waits out the cooldown and re-triggers the review on the current PR. If you do not want to wait out the cooldown, pass `--no-wait-rate-limit` to `/review-handler
+  --autorabbit` or `/review-handler --autorabbit --autoqodo` (which passes `--exit-on-rate-limit` to `myk-pi-tools reviews poll --source coderabbit`). In standalone mode, it
+  exits cleanly when rate-limited; in dual mode, CodeRabbit exits early while `--source qodo` continues and exits cleanly once Qodo approves at exact HEAD with zero open
+  threads and GitHub is not `BLOCKED` (if you omit `--no-wait-rate-limit` in dual mode, a sleeping rate-limited CodeRabbit worker is still waived and killed once those same
+  checks pass).
 
 - **CodeRabbit pauses after too many reviewed commits:** add this to `.coderabbit.yaml`:
   ```yaml
