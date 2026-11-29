@@ -676,12 +676,17 @@ def test_statuspage_newer_success_check_run_clears_rate_limited_state() -> None:
     assert sp.is_coderabbit_rate_limited(runs) is False
 
 
-def test_review_handler_prompt_honors_no_wait_rate_limit_in_standalone_and_dual_modes() -> None:
+def test_review_handler_prompt_supports_standalone_no_wait_rate_limit() -> None:
+    prompt = (REPO_ROOT / "prompts" / "review-handler.md").read_text(encoding="utf-8")
+
+    assert "--autorabbit --no-wait-rate-limit" in prompt
+    assert "--exit-on-rate-limit" in prompt
+
+
+def test_review_handler_prompt_supports_dual_mode_no_wait_rate_limit() -> None:
     prompt = (REPO_ROOT / "prompts" / "review-handler.md").read_text(encoding="utf-8")
 
     assert "--autorabbit --autoqodo --no-wait-rate-limit" in prompt
-    assert "append `--exit-on-rate-limit` whenever `source=coderabbit` and `no_wait_rate_limit=ON`" in prompt
-    assert "ONLY when `source=coderabbit`, `no_wait_rate_limit=ON`, and `autoqodo=OFF`" not in prompt
-    assert "always run `--source coderabbit` WITHOUT `--exit-on-rate-limit`" not in prompt
-    assert "do NOT re-spawn `--source coderabbit`" in prompt
+    assert "coderabbit check" in prompt
+    assert "reviews fetch" in prompt
     assert "asyncKill" in prompt

@@ -181,31 +181,33 @@ with `"rate_limited": true`). Check `"approved"` and `"rate_limited"` in the ret
 
 - **`"rate_limited": true` (from `--source coderabbit --exit-on-rate-limit` when `no_wait_rate_limit` is ON):**
   - **Standalone (`autoqodo` is OFF):** exit cleanly, noting CodeRabbit was rate-limited (include `wait_seconds` if present) and skipped per `--no-wait-rate-limit`.
-  - **Dual mode (`autoqodo` is ON):** record CodeRabbit as rate-limited (do NOT re-spawn `--source coderabbit`) and keep waiting for the `--source qodo` worker (if Qodo
-    already returned `"approved": true`, run the dual-mode exit verification immediately). Once `--source qodo` returns `"approved": true`, verify exact-HEAD Qodo approval
-    (`qodo_cli_state.approved == true` and `qodo_cli_state.commit_sha == headRefOid` from fresh `gh pr view <pr_number> --json headRefOid,mergeStateStatus`), fresh GraphQL
-    unresolved-thread count across ALL reviewers == `0`, and GitHub `mergeStateStatus != "BLOCKED"`. If all hold, exit cleanly noting CodeRabbit exited on rate limit
-    (include `wait_seconds` if present) and Qodo approved at exact HEAD, displaying the two exit summary tables below; if any check fails (for example,
-    `mergeStateStatus == "BLOCKED"` on CodeRabbit, unresolved threads > `0`, or exact-HEAD Qodo evidence is missing), report clearly and do NOT falsely waive.
+  - **Dual mode (`autoqodo` is ON):** record CodeRabbit as retired due to rate limit (do NOT re-spawn `--source coderabbit`) and keep waiting for the `--source qodo` worker
+    (if Qodo already returned `"approved": true`, run the dual-mode waiver verification immediately).
 
-- **`"approved": true` → EXIT loop (or apply dual-mode rate-limit handling when both reviewers are active).**
-  - **Dual-mode (`--autorabbit --autoqodo`) rate-limit early-exit / fallback waiver:**
-    - If `--no-wait-rate-limit` is ON and `--source coderabbit` already exited early with `"rate_limited": true`, verify exact-HEAD Qodo approval (`qodo_cli_state.approved
-      == true` and `qodo_cli_state.commit_sha == headRefOid` from fresh `gh pr view <pr_number> --json headRefOid,mergeStateStatus`), fresh GraphQL unresolved-thread count
-      across ALL reviewers == `0`, and GitHub `mergeStateStatus != "BLOCKED"`; if all hold, exit cleanly noting CodeRabbit exited on rate limit and Qodo approved at exact
-      HEAD (otherwise report clearly and do NOT falsely waive).
-    - If `--source qodo` returns `"approved": true` while `--source coderabbit` is still running (including fallback dual mode without `--no-wait-rate-limit`, where
-      `--source coderabbit` runs without `--exit-on-rate-limit` and sleeps across cooldowns):
-      1. Read the current PR head SHA and merge state freshly (`gh pr view <pr_number> --json headRefOid,mergeStateStatus`), check exact-HEAD Qodo evidence
-         (`qodo_cli_state.approved == true` AND `qodo_cli_state.commit_sha == headRefOid` — do NOT treat timestamp-only sticky-comment fallback approval with
-         `qodo_cli_state == null` as exact-HEAD proof), run a fresh GitHub GraphQL unresolved-thread count across ALL reviewers (human, Qodo, and CodeRabbit), and run
-         `uvx myk-pi-tools@latest coderabbit check <owner/repo> <pr_number>` (~1s).
-      2. Verify ALL four hold: (a) explicit Qodo reviewed SHA matches the freshly read `headRefOid` (`qodo_cli_state.approved == true` and `qodo_cli_state.commit_sha ==
-         headRefOid`), (b) the fresh unresolved-thread count across every reviewer (human, Qodo, CodeRabbit) is known and strictly `0`, (c) `coderabbit check` reports
-         `rate_limited: true`, and (d) GitHub branch protection is NOT `BLOCKED` on the `CodeRabbit` check-run (`mergeStateStatus != "BLOCKED"`).
-      3. If ALL four hold: call `asyncKill` on the sleeping CodeRabbit worker and exit cleanly, noting in the summary that CodeRabbit was rate-limited and waived after Qodo
-         approved at exact HEAD. If ANY check fails or cannot be confirmed (for example, human threads remain open or exact-SHA evidence is unavailable), do NOT waive — keep
-         waiting for the CodeRabbit worker.
+- **`"approved": true` → EXIT loop (or apply dual-mode rate-limit verification when both reviewers are active).**
+  - **Dual-mode (`--autorabbit --autoqodo`) rate-limit early-exit / fallback waiver:** whenever `--source qodo` returns `"approved": true` and either `--source coderabbit`
+    already exited early with `"rate_limited": true` (with `--no-wait-rate-limit`) OR `--source coderabbit` is still running (including fallback dual mode without
+    `--no-wait-rate-limit`):
+    1. **Run fresh checks at current HEAD:** read PR head SHA and merge state freshly (`gh pr view <pr_number> --json headRefOid,mergeStateStatus`), run a fresh review fetch
+       (`uvx myk-pi-tools@latest reviews fetch --output-dir ${PROJECT_TMP_DIR}`) to inspect ALL actionable CodeRabbit items including review-body findings (never rely on
+       GraphQL threads alone), run a fresh GitHub GraphQL unresolved-thread count across ALL reviewers (human, Qodo, and CodeRabbit), and run `uvx myk-pi-tools@latest
+       coderabbit check <owner/repo> <pr_number>` (~1s) to inspect the canonical `CodeRabbit` check-run at current `headRefOid`.
+    2. **Verify ALL five hold:** (a) explicit exact-HEAD Qodo approval (`qodo_cli_state.approved == true` AND `qodo_cli_state.commit_sha == headRefOid` — do NOT treat
+       timestamp-only sticky-comment fallback approval with `qodo_cli_state == null` as exact-HEAD proof), (b) fresh `reviews fetch` reports `0` actionable CodeRabbit
+       findings (including review-body findings), (c) fresh unresolved-thread count across every reviewer (human, Qodo, CodeRabbit) is known and strictly `0`, (d) `coderabbit
+       check` confirms `rate_limited: true` at exact current HEAD (`head_sha == headRefOid`), and (e) GitHub branch protection is NOT `BLOCKED` on the `CodeRabbit` check-run
+       (`mergeStateStatus != "BLOCKED"`).
+    3. **Act on the result (never leave the loop stuck):**
+       - **All five hold:** if the CodeRabbit worker is still running, call `asyncKill` on it; then exit cleanly noting CodeRabbit was rate-limited at `headRefOid` and waived
+         after Qodo approved at exact HEAD (displaying the two summary tables below).
+       - **Fresh `reviews fetch` found actionable CodeRabbit findings (including review-body findings):** process ALL of them through Phases 2–8, commit & push, and re-spawn
+         `--source qodo` (re-spawn `--source coderabbit` only if it was NOT retired by `"rate_limited": true`) to re-verify at the new HEAD.
+       - **Exact-HEAD Qodo proof is missing/stale (`qodo_cli_state == null` or `commit_sha != headRefOid`):** re-spawn `--source qodo` to wait for exact-HEAD Qodo approval
+         (do NOT re-spawn a retired CodeRabbit worker).
+       - **Any other check fails (`coderabbit check` does NOT confirm `rate_limited: true` at `head_sha == headRefOid`, `mergeStateStatus == "BLOCKED"`, or unresolved threads
+         remain open):** if `--source coderabbit` is still running, do NOT waive — keep waiting for the CodeRabbit worker. If `--source coderabbit` already exited early with
+         `"rate_limited": true` (no active worker remains and it must NOT be re-spawned), do NOT falsely waive — retry fresh verification once after 5 min if transient or
+         inconclusive, otherwise exit with an explicit **non-waived failure** clearly reporting every unmet condition and the two exit summary tables below.
   - Check `qodo_cli_state` vs top-level aggregate `approved`: ONLY when `qodo_cli_state.approved` is `true` AND `qodo_cli_state.review_complete` is `false` AND
     `qodo_cli_state.status` != `completed` (e.g. `skipped`), state plainly that Qodo approved on a clean findings catalog at head while its review run was
     skipped/incomplete (`status: completed` is never skipped). If `qodo_cli_state.approved` is `false` or Qodo is still reviewing, another reviewer approved — do NOT
@@ -225,11 +227,11 @@ with `"rate_limited": true`). Check `"approved"` and `"rate_limited"` in the ret
 
 #### 9c: Exit Conditions (MANDATORY)
 
-Exit ONLY when: (1) `reviews poll` returns `"approved": true` (including dual-mode `--autorabbit --autoqodo` — both when `--no-wait-rate-limit` caused `--source coderabbit
---exit-on-rate-limit` to exit early with `"rate_limited": true` and when waiving a still-running rate-limited CodeRabbit worker per 9a+9b — once Qodo approves with exact-HEAD
-SHA match, known `0` unresolved threads across all reviewers, and non-`BLOCKED` GitHub state), OR (2) standalone `--autorabbit --no-wait-rate-limit` (when `--autoqodo` is
-OFF) receives `"rate_limited": true` from `reviews poll --source coderabbit --exit-on-rate-limit`, OR (3) user explicitly sends `"stop"`, `"exit"`, `"done"`, or `"quit"`
-(or `Ctrl+C`).
+Exit ONLY when: (1) `reviews poll` returns `"approved": true` (including dual-mode `--autorabbit --autoqodo` waiving a rate-limited CodeRabbit worker — whether
+early-exited via `--no-wait-rate-limit` or still running — once ALL five verification checks in 9a+9b hold at exact current `headRefOid`), OR (2) standalone `--autorabbit
+--no-wait-rate-limit` (when `--autoqodo` is OFF) receives `"rate_limited": true` from `reviews poll --source coderabbit --exit-on-rate-limit`, OR (3) dual-mode
+`--autorabbit --autoqodo --no-wait-rate-limit` reaches an explicit non-waived failure after CodeRabbit retired on rate limit and a non-recoverable waiver check in 9a+9b
+fails (without re-spawning CodeRabbit), OR (4) user explicitly sends `"stop"`, `"exit"`, `"done"`, or `"quit"` (or `Ctrl+C`).
 **FORBIDDEN:** calling `AskUserQuestion`/asking to continue, exiting on "no new comments"/"loop seems complete"/command or API errors (log error, wait 5 min, retry 9a).
 Emit concise `[auto]` progress lines (`Cycle {N} complete...`, `Checking...`, `Found {N} new comments...`, `No new comments...`, `CodeRabbit rate-limited...`, `🎉 {source}
 approved...`).

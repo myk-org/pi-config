@@ -180,10 +180,13 @@ Then run `/review-handler` from each worktree independently. This avoids cross-c
 
 Auto mode exits only on these conditions (`prompts/review-handler.md`, Phase 9c):
 
-1. Every auto-approved reviewer returns `"approved": true` from `reviews poll` (in dual-mode `--autorabbit --autoqodo`, once Qodo approves at exact HEAD with `0` open
-   threads and GitHub is not `BLOCKED` on CodeRabbit, a rate-limited CodeRabbit worker either already exited early via `--no-wait-rate-limit` or is killed and waived).
+1. Every auto-approved reviewer returns `"approved": true` from `reviews poll` (in dual-mode `--autorabbit --autoqodo`, once Qodo approves at exact HEAD, a fresh review
+   fetch has `0` actionable CodeRabbit findings, unresolved threads == `0`, `coderabbit check` confirms rate-limited at exact HEAD, and GitHub is not `BLOCKED`, a
+   rate-limited CodeRabbit worker either already exited early via `--no-wait-rate-limit` or is killed and waived).
 2. Standalone `--autorabbit --no-wait-rate-limit` receives `"rate_limited": true` from `reviews poll --source coderabbit --exit-on-rate-limit`.
-3. You explicitly stop it — `Ctrl+C`, or sending `stop`, `exit`, `done`, or `quit`.
+3. Dual-mode `--autorabbit --autoqodo --no-wait-rate-limit` exits with an explicit non-waived failure when CodeRabbit retired on rate limit and a non-recoverable waiver
+   check fails at current HEAD.
+4. You explicitly stop it — `Ctrl+C`, or sending `stop`, `exit`, `done`, or `quit`.
 
 A failing command, a reviewer that stays quiet, or "all comments addressed" are **not** exit conditions. The handler logs the error, waits five minutes, and retries.
 
