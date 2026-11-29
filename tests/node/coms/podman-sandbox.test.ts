@@ -174,6 +174,12 @@ describe("Containerfile.peer 3-layer structure", () => {
   it("scopes UV_TOOL_BIN_DIR to the Layer 2 install.py RUN invocation", () => {
     assert.match(instructions, /UV_TOOL_BIN_DIR=\/home\/peer\/\.local\/bin uv run \/tmp\/install\.py --all/);
   });
+
+  it("exposes ~/.qodo/bin and ~/.local/bin on PATH and sets RTK_TELEMETRY_DISABLED=1", () => {
+    assert.match(instructions, /RTK_TELEMETRY_DISABLED=1/);
+    assert.match(instructions, /PATH=[^\n]*\/home\/peer\/\.local\/bin/);
+    assert.match(instructions, /PATH=[^\n]*\/home\/peer\/\.qodo\/bin/);
+  });
 });
 
 describe("Peer image validation", () => {
