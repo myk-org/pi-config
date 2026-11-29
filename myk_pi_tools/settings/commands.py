@@ -566,12 +566,18 @@ def _load_settings_file(path: Path) -> dict[str, Any]:
     return _coerce_settings_dict(raw) if raw is not None else {}
 
 
-def _parse_bool_env(name: str) -> bool | None:
-    """Parse bool env: true/1/yes/on → True; any other set value → False; unset → None."""
+def _parse_bool_env(name: str, default: bool = False) -> bool | None:
+    """Parse bool env: true/1/yes/on → True; false/0/no/off → False; invalid → warn and None."""
     val = os.environ.get(name)
     if val is None or val == "":
         return None
-    return val.lower() in BOOL_TRUE
+    lower = val.strip().lower()
+    if lower in BOOL_TRUE:
+        return True
+    if lower in BOOL_FALSE:
+        return False
+    log.warning("settings_bool_env_invalid env=%s value=%r fallback=%s", name, val[:32], default)
+    return None
 
 
 def _parse_enable_env(name: str) -> bool | None:
@@ -651,7 +657,7 @@ def _resolve_env_or_default(key: str, meta: dict[str, Any]) -> SettingValue:
 
     if typ == "bool":
         if env_name is not None:
-            env_bool = _parse_bool_env(env_name)
+            env_bool = _parse_bool_env(env_name, default=bool(default))
             if env_bool is not None:
                 return env_bool
         return default

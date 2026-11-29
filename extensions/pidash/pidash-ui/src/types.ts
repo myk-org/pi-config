@@ -195,6 +195,7 @@ export interface SettingsKey {
   max?: number;
   allow_zero?: boolean;
   globalOnly?: boolean;
+  terminalOnly?: boolean;
   stored: unknown;
   effective?: unknown;
   source?: "P" | "G" | "E" | "D";

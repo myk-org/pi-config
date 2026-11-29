@@ -19,6 +19,7 @@ import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { getSetting } from "./project-settings.js";
+import { measureUnfencedTextLength } from "./untrusted-content.js";
 import { getProjectTmpDir } from "./utils.js";
 
 const defaultLog = createLogger("orchestrator");
@@ -587,7 +588,7 @@ export function processToolResultSpill(
       opts.spillEnabled &&
       block.type === "text" &&
       typeof block.text === "string" &&
-      block.text.length > opts.thresholdChars &&
+      measureUnfencedTextLength(block.text) > opts.thresholdChars &&
       !lookupTrustedSpill(sessionKey, event.toolCallId, i, block.text, opts.spillDir)
     ) {
       try {

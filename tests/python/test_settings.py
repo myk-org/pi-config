@@ -913,3 +913,16 @@ def test_coms_peer_sandbox_memory_rejects_invalid_env(
 ) -> None:
     monkeypatch.setenv("PI_COMS_PEER_SANDBOX_MEMORY", env_raw)
     assert get_setting("coms_peer_sandbox_memory", cwd=_isolated_settings) == "4g"
+
+
+@pytest.mark.parametrize("env_raw", ["tru", "enabled", "yep", "2"])
+def test_untrusted_tool_fencing_mistyped_env_warns_and_keeps_default(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env_raw: str,
+) -> None:
+    monkeypatch.setenv("PI_UNTRUSTED_TOOL_FENCING", env_raw)
+    with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
+        assert get_setting("untrusted_tool_fencing", cwd=_isolated_settings) is True
+    assert any("settings_bool_env_invalid" in rec.message for rec in caplog.records)

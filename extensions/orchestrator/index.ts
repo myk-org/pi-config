@@ -57,6 +57,7 @@ import { registerTrail } from "./trail.js";
 import { registerReviewLearning } from "./review-learning.js";
 import { registerPrRetro } from "./pr-retro.js";
 import { registerSecretObfuscation } from "./secret-obfuscation.js";
+import { registerUntrustedContentFencing } from "./untrusted-content.js";
 import { registerSessionSpill } from "./session-spill.js";
 import { registerPreCompactionElision } from "./pre-compaction-elision.js";
 import { registerAutoCompact } from "./auto-compact.js";
@@ -254,6 +255,9 @@ export default function (pi: ExtensionAPI) {
   registerSettingsTui(pi);
   registerSettingsTools(pi);
   registerMarkdownTransformer(pi);
+  // Delimiter-neutralized data fences for external/untrusted tool results (#1576).
+  // Registered BEFORE registerSessionSpill so spilled previews remain fenced.
+  registerUntrustedContentFencing(pi);
   // TODO(pi-upstream): revert once @earendil-works/pi-coding-agent settles pending codemode calls upstream (#1578).
   // Warn when a codemode script fails/returns with cancelled or still-running nested calls.
   registerCodemodeUnfinishedCallGuard(pi);

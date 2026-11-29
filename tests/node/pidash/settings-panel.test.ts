@@ -386,4 +386,256 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       );
     });
   });
+
+  function terminalOnlyPayload(scope: "project" | "global") {
+    return {
+      type: "settings-data",
+      scope,
+      settingsPath: scope === "project" ? "/repo/.pi/pi-config-settings.json" : "/home/.pi/pi-config-settings.json",
+      keys: [
+        {
+          key: "untrusted_tool_fencing",
+          type: "bool",
+          default: true,
+          stored: true,
+          effective: true,
+          source: scope === "project" ? "P" : "G",
+          description: "Wrap untrusted tool results in data fences",
+          group: "Security",
+          terminalOnly: true,
+        },
+        {
+          key: "restricted_folders",
+          type: "string_list",
+          default: [],
+          stored: ["/etc/secret"],
+          effective: ["/etc/secret"],
+          source: scope === "project" ? "P" : "G",
+          description: "Restricted folders requiring terminal approval",
+          group: "Security",
+          terminalOnly: true,
+        },
+        {
+          key: "dco",
+          type: "bool",
+          default: false,
+          effective: false,
+          source: "D",
+          description: "Auto-inject --signoff flag",
+          group: "Security",
+        },
+        {
+          key: "advisor_model",
+          type: "string",
+          default: "",
+          stored: "initial-model",
+          effective: "initial-model",
+          source: scope === "project" ? "P" : "G",
+          description: "Advisor model override",
+          group: "Security",
+        },
+      ],
+    };
+  }
+
+  async function mountWithPayload(payload: any) {
+    const { container } = installReactDomShim();
+    const sent: Array<{ command: string; extra?: Record<string, unknown> }> = [];
+    const notices: Array<{ msg: string; level?: string }> = [];
+    let listener: ((ev: any) => void) | null = null;
+    const root = createRoot(container);
+    mounted.push(root);
+    await act(async () => {
+      root.render(
+        createElement(SettingsPanel, {
+          cwd: "/repo",
+          sendCmd: (command: string, extra?: Record<string, unknown>) => sent.push({ command, extra }),
+          onMessage: (handler: (ev: any) => void) => {
+            listener = handler;
+            return () => { listener = null; };
+          },
+          notify: (msg: string, level?: string) => notices.push({ msg, level }),
+        }),
+      );
+    });
+    const emit = async (ev: any) => act(async () => { listener?.(ev); });
+    await emit(payload);
+    return { container, sent, notices, emit };
+  }
+
+  it("marks terminalOnly rows as disabled in Project scope", async () => {
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const terminalRows = elements(view.container, "div").filter(
+      (el) => el.getAttribute("data-terminal-only") === "true",
+    );
+    assert.equal(terminalRows.length, 2);
+    const badge = elements(view.container, "span").find(
+      (el) => el.getAttribute("data-testid") === "terminal-only-badge-untrusted_tool_fencing",
+    );
+    assert.ok(badge);
+    assert.equal(badge!.textContent.trim(), "terminal-only");
+  });
+
+  it("keeps terminalOnly rows disabled in Global scope", async () => {
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const globalBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Global");
+    assert.ok(globalBtn);
+    await act(async () => {
+      globalBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await view.emit(terminalOnlyPayload("global"));
+    const terminalRows = elements(view.container, "div").filter(
+      (el) => el.getAttribute("data-terminal-only") === "true",
+    );
+    assert.equal(terminalRows.length, 2);
+  });
+
+  it("disables terminalOnly bool toggle without sending settings-set", async () => {
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const fencingRow = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-terminal-only") === "true" && el.textContent.includes("untrusted_tool_fencing"),
+    );
+    assert.ok(fencingRow);
+    const toggleBtn = elements(fencingRow!, "button").find((b) => b.textContent.trim() === "enabled");
+    assert.ok(toggleBtn);
+    assert.equal(toggleBtn!.hasAttribute("disabled"), true);
+    assert.equal(toggleBtn!.getAttribute("aria-disabled"), "true");
+
+    await act(async () => {
+      toggleBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(view.sent.filter((c) => c.command === "settings-set").length, 0);
+    assert.equal(toggleBtn!.textContent.trim(), "enabled");
+  });
+
+  it("disables terminalOnly text input without sending settings-set", async () => {
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const restrictedRow = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-terminal-only") === "true" && el.textContent.includes("restricted_folders"),
+    );
+    assert.ok(restrictedRow);
+    const input = elements(restrictedRow!, "input")[0];
+    assert.ok(input);
+    assert.equal(input.hasAttribute("disabled"), true);
+    assert.equal(input.getAttribute("aria-disabled"), "true");
+    assert.equal(view.sent.filter((c) => c.command === "settings-set").length, 0);
+  });
+
+  it("hides clear action on stored terminalOnly rows", async () => {
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const fencingRow = elements(view.container, "div").find(
+      (el) => el.getAttribute("data-terminal-only") === "true" && el.textContent.includes("untrusted_tool_fencing"),
+    );
+    assert.ok(fencingRow);
+    const clearBtn = elements(fencingRow!, "button").find((b) => b.textContent.trim() === "clear");
+    assert.equal(clearBtn, undefined);
+  });
+
+  it("keeps Copy button enabled on terminalOnly rows", async () => {
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const copyBtn = elements(view.container, "button").find(
+      (b) => b.getAttribute("aria-label") === "Copy untrusted_tool_fencing value",
+    );
+    assert.ok(copyBtn);
+    assert.equal(copyBtn!.hasAttribute("disabled"), false);
+  });
+
+  it("rolls back optimistic bool draft when settings-error rejects a save", async () => {
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const dcoToggle = elements(view.container, "button").find((b) => b.textContent.trim() === "disabled");
+    assert.ok(dcoToggle);
+
+    await act(async () => {
+      dcoToggle!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(dcoToggle!.textContent.trim(), "enabled");
+    assert.equal(view.sent.at(-1)?.command, "settings-set");
+
+    await view.emit({
+      type: "settings-error",
+      scope: "project",
+      key: "dco",
+      error: "write refused",
+    });
+
+    assert.equal(dcoToggle!.textContent.trim(), "disabled");
+    assert.ok(view.notices.some((n) => n.level === "error" && n.msg.includes("Failed to save dco")));
+  });
+
+  it("rolls back text input draft when settings-error rejects a save", async () => {
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const modelInput = elements(view.container, "input").find(
+      (el) => !el.hasAttribute("disabled") && el.getAttribute("aria-label") !== "Search all settings",
+    ) as HTMLInputElement | undefined;
+    assert.ok(modelInput);
+    assert.equal(modelInput!.value, "initial-model");
+
+    await act(async () => {
+      (modelInput as any).value = "rejected-model";
+      const reactPropsKey = Object.keys(modelInput!).find((k) => k.startsWith("__reactProps$"));
+      if (reactPropsKey && typeof (modelInput as any)[reactPropsKey]?.onChange === "function") {
+        (modelInput as any)[reactPropsKey].onChange({ target: modelInput, currentTarget: modelInput });
+      } else {
+        modelInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    assert.equal(modelInput!.value, "rejected-model");
+
+    const saveBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Save");
+    assert.ok(saveBtn);
+    await act(async () => {
+      saveBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    await view.emit({
+      type: "settings-error",
+      scope: "project",
+      key: "advisor_model",
+      error: "write refused",
+    });
+
+    assert.equal(modelInput!.value, "initial-model");
+    assert.ok(view.notices.some((n) => n.level === "error" && n.msg.includes("Failed to save advisor_model")));
+  });
+
+  it("preserves newer unsaved text edits when an earlier pending save fails", async () => {
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const modelInput = elements(view.container, "input").find(
+      (el) => !el.hasAttribute("disabled") && el.getAttribute("aria-label") !== "Search all settings",
+    ) as HTMLInputElement | undefined;
+    assert.ok(modelInput);
+
+    const setInput = async (val: string) => {
+      await act(async () => {
+        (modelInput as any).value = val;
+        const reactPropsKey = Object.keys(modelInput!).find((k) => k.startsWith("__reactProps$"));
+        if (reactPropsKey && typeof (modelInput as any)[reactPropsKey]?.onChange === "function") {
+          (modelInput as any)[reactPropsKey].onChange({ target: modelInput, currentTarget: modelInput });
+        } else {
+          modelInput!.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      });
+    };
+
+    await setInput("first-rejected");
+    const saveBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Save");
+    assert.ok(saveBtn);
+    await act(async () => {
+      saveBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    // User types a newer edit before the server error for the earlier save arrives.
+    await setInput("newer-unsaved-edit");
+    assert.equal(modelInput!.value, "newer-unsaved-edit");
+
+    await view.emit({
+      type: "settings-error",
+      scope: "project",
+      key: "advisor_model",
+      error: "write refused",
+    });
+
+    assert.equal(modelInput!.value, "newer-unsaved-edit");
+    assert.ok(view.notices.some((n) => n.level === "error" && n.msg.includes("Failed to save advisor_model")));
+  });
 });
