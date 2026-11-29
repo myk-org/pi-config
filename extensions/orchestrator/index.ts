@@ -50,6 +50,8 @@ import { registerSettingsTui } from "./settings-tui.js";
 import { registerSettingsTools } from "./settings-tools.js";
 import { buildSituationReport } from "./situation-report.js";
 import { listTopics } from "./memory-tree.js";
+import { loadLastLintSummary } from "./memory-lint.js";
+import { summarizeMemoryProvenance } from "./memory-provenance.js";
 import { registerMarkdownTransformer } from "./markdown-transformer.js";
 import { registerTrail } from "./trail.js";
 import { registerReviewLearning } from "./review-learning.js";
@@ -77,6 +79,8 @@ import { migrateMcpConfig } from "../shared/mcp-config-migration.js";
 import { setGlobalSessionId } from "../shared/file-logger.js";
 import { registerDaemonManageTool } from "../shared/daemon-manager.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
+// TODO(pi-upstream): revert once @earendil-works/pi-coding-agent settles pending codemode calls upstream (#1578).
+import { registerCodemodeUnfinishedCallGuard } from "../shared/pi-upstream-workarounds.js";
 import { registerCodemodeActivation } from "./codemode-activation.js";
 
 const IN_CONTAINER = isRunningInContainer();
@@ -143,10 +147,14 @@ export default function (pi: ExtensionAPI) {
         newestEntry: t.newestEntry,
       }));
       const usageMatch = report.match(/# Project Memory \[([0-9]+)%[^\]]*\]/);
+      const lint = loadLastLintSummary(cwd);
+      const provenance = summarizeMemoryProvenance(cwd);
       pi.events.emit("pidash:memory-status", {
         topics,
         usagePct: usageMatch ? Number(usageMatch[1]) : null,
         report,
+        lint,
+        provenance,
       });
       log.info("pidash_memory_status_sent", { topics: topics.length });
     } catch (e: any) {
@@ -250,6 +258,9 @@ export default function (pi: ExtensionAPI) {
   // Delimiter-neutralized data fences for external/untrusted tool results (#1576).
   // Registered BEFORE registerSessionSpill so spilled previews remain fenced.
   registerUntrustedContentFencing(pi);
+  // TODO(pi-upstream): revert once @earendil-works/pi-coding-agent settles pending codemode calls upstream (#1578).
+  // Warn when a codemode script fails/returns with cancelled or still-running nested calls.
+  registerCodemodeUnfinishedCallGuard(pi);
   // Register session spill LAST among tool_result hooks so enforcement, trail,
   // review-learning, pr-retro, and skill-maintenance inspect full outputs first (#1420).
   registerSessionSpill(pi);

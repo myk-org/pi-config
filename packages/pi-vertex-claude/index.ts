@@ -322,16 +322,26 @@ export function convertMessages(messages: Message[], model: Model<Api>): any[] {
 			for (const block of msg.content) {
 				if (block.type === "text" && block.text.trim()) {
 					blocks.push({ type: "text", text: sanitizeSurrogates(block.text) });
-				} else if (block.type === "thinking" && block.thinking.trim()) {
-					// If thinking signature is missing/empty, convert to plain text
-					if ((block as ThinkingContent).thinkingSignature?.trim()) {
-						blocks.push({
-							type: "thinking" as any,
-							thinking: sanitizeSurrogates(block.thinking),
-							signature: (block as ThinkingContent).thinkingSignature!,
-						});
-					} else {
-						blocks.push({ type: "text", text: sanitizeSurrogates(block.thinking) });
+				} else if (block.type === "thinking") {
+					const thinkingBlock = block as ThinkingContent;
+					if (thinkingBlock.redacted) {
+						if (thinkingBlock.thinkingSignature?.trim()) {
+							blocks.push({
+								type: "redacted_thinking" as any,
+								data: thinkingBlock.thinkingSignature,
+							});
+						}
+					} else if (block.thinking.trim()) {
+						// If thinking signature is missing/empty, convert to plain text
+						if (thinkingBlock.thinkingSignature?.trim()) {
+							blocks.push({
+								type: "thinking" as any,
+								thinking: sanitizeSurrogates(block.thinking),
+								signature: thinkingBlock.thinkingSignature,
+							});
+						} else {
+							blocks.push({ type: "text", text: sanitizeSurrogates(block.thinking) });
+						}
 					}
 				} else if (block.type === "toolCall") {
 					blocks.push({

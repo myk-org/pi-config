@@ -149,10 +149,27 @@ export interface ComsQueueItem {
   receivedAt?: number;
 }
 
+export interface MemoryLintSummary {
+  totalInput: number;
+  kept: number;
+  expired: number;
+  stale: number;
+  deduped: number;
+  lastRunAt: string;
+}
+
+export interface MemoryProvenanceSummary {
+  verifiedQuotes: number;
+  unverifiedQuotes: number;
+  withSourceSession: number;
+}
+
 export interface MemoryStatus {
   topics: Array<{ name: string; entryCount: number; hotness: number; newestEntry: string }>;
   usagePct: number | null;
   report: string;
+  lint?: MemoryLintSummary | null;
+  provenance?: MemoryProvenanceSummary | null;
   error?: string;
 }
 

@@ -41,6 +41,43 @@ const defaultLog = createLogger("orchestrator");
 const ELIDED_PREFIX = "[toolResult elided:";
 const CHARS_PER_TOKEN = 4;
 const ESTIMATED_TOKENS_PER_IMAGE = 1000;
+const DEFAULT_KEPT_TOOL_RESULT_IMAGES = 4;
+const IMAGE_PRUNE_BATCH_SLACK_MIN = 2;
+const IMAGE_PRUNE_BATCH_SLACK_MAX = 4;
+
+/** Compute bounded discrete batch slack (`min(4, max(2, keptImages))`) for prompt-cache stability. */
+export function resolveImagePruneBatchSlack(keptImages: number): number {
+  return Math.min(IMAGE_PRUNE_BATCH_SLACK_MAX, Math.max(IMAGE_PRUNE_BATCH_SLACK_MIN, Math.floor(keptImages)));
+}
+
+export const PRUNED_IMAGE_PLACEHOLDER =
+  "An earlier image was removed from context. Take a new screenshot or read the file again if you need it.";
+
+export interface PruneToolResultImagesOptions {
+  /** Number of most recent tool-result image blocks to keep (default 4; 0 disables pruning). */
+  keptImages?: number;
+  /**
+   * Optional batch slack for prompt-cache stability: when > 0, new pruning waits until
+   * live unpruned tool-result images reach `keptImages + batchSlack`, then prunes in a
+   * discrete batch back down to `keptImages`.
+   */
+  batchSlack?: number;
+  /**
+   * Optional per-session set of already-pruned image block keys (`toolCallId:blockIndex`)
+   * replayed bit-for-bit on subsequent turns so the cached prefix only shifts on batch steps.
+   */
+  prunedBlocks?: Set<string>;
+}
+
+export interface PruneToolResultImagesResult {
+  messages: AgentMessage[];
+  changed: boolean;
+  prunedCount: number;
+  newlyPruned: number;
+  replayedPruned: number;
+  totalImages: number;
+  keptCount: number;
+}
 
 export interface ElisionOptions {
   sessionKey?: string;
@@ -299,6 +336,119 @@ export function elideStaleToolResults(
   };
 }
 
+/**
+ * Keep the most recent `keptImages` image blocks across `toolResult` messages and
+ * replace older tool-result image blocks with a short text placeholder.
+ *
+ * When `batchSlack > 0` (and optional `prunedBlocks` set) is supplied, previously pruned
+ * blocks replay bit-for-bit while new pruning waits until live images reach
+ * `keptImages + batchSlack` before pruning back to `keptImages` in one discrete step
+ * so prompt-cache prefixes stay intact between batch boundaries.
+ *
+ * Pure and copy-on-write: never mutates the input array or message objects, preserves
+ * user-attached images untouched, and disables pruning when `keptImages <= 0`.
+ */
+export function pruneOldToolResultImages(
+  messages: readonly AgentMessage[],
+  options: PruneToolResultImagesOptions = {},
+): PruneToolResultImagesResult {
+  const rawKept = options.keptImages ?? DEFAULT_KEPT_TOOL_RESULT_IMAGES;
+  const keptImages = Number.isFinite(rawKept) ? Math.floor(rawKept) : DEFAULT_KEPT_TOOL_RESULT_IMAGES;
+  const rawSlack = options.batchSlack ?? 0;
+  const batchSlack = Number.isFinite(rawSlack) && rawSlack > 0 ? Math.floor(rawSlack) : 0;
+  const prunedBlocks = options.prunedBlocks;
+
+  let totalImages = 0;
+  let liveImages = 0;
+  let existingReplays = 0;
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!isToolResultMessage(msg) || !Array.isArray(msg.content)) continue;
+    for (let j = 0; j < msg.content.length; j++) {
+      const block = msg.content[j];
+      if (block && typeof block === "object" && block.type === "image") {
+        totalImages++;
+        if (prunedBlocks?.has(makeBlockKey(msg, i, j))) {
+          existingReplays++;
+        } else {
+          liveImages++;
+        }
+      }
+    }
+  }
+
+  if (keptImages <= 0) {
+    return {
+      messages: messages as AgentMessage[],
+      changed: false,
+      prunedCount: 0,
+      newlyPruned: 0,
+      replayedPruned: 0,
+      totalImages,
+      keptCount: totalImages,
+    };
+  }
+
+  const shouldPruneNew =
+    batchSlack > 0 ? liveImages >= keptImages + batchSlack : liveImages > keptImages;
+  const newToPrune = shouldPruneNew ? liveImages - keptImages : 0;
+
+  if (newToPrune === 0 && existingReplays === 0) {
+    return {
+      messages: messages as AgentMessage[],
+      changed: false,
+      prunedCount: 0,
+      newlyPruned: 0,
+      replayedPruned: 0,
+      totalImages,
+      keptCount: totalImages,
+    };
+  }
+
+  let newlyPruned = 0;
+  let replayedPruned = 0;
+  const nextMessages: AgentMessage[] = new Array(messages.length);
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!isToolResultMessage(msg) || !Array.isArray(msg.content) || msg.content.length === 0) {
+      nextMessages[i] = msg;
+      continue;
+    }
+
+    let nextContent: (TextContent | ImageContent)[] | null = null;
+    for (let j = 0; j < msg.content.length; j++) {
+      const block = msg.content[j];
+      if (!block || typeof block !== "object" || block.type !== "image") continue;
+      const key = makeBlockKey(msg, i, j);
+      if (prunedBlocks?.has(key)) {
+        if (!nextContent) nextContent = msg.content.slice();
+        nextContent[j] = { type: "text", text: PRUNED_IMAGE_PLACEHOLDER };
+        replayedPruned++;
+      } else if (newlyPruned < newToPrune) {
+        if (!nextContent) nextContent = msg.content.slice();
+        nextContent[j] = { type: "text", text: PRUNED_IMAGE_PLACEHOLDER };
+        prunedBlocks?.add(key);
+        newlyPruned++;
+      }
+    }
+
+    nextMessages[i] = nextContent ? { ...msg, content: nextContent } : msg;
+  }
+
+  const prunedCount = newlyPruned + replayedPruned;
+  return {
+    messages: nextMessages,
+    changed: prunedCount > 0,
+    prunedCount,
+    newlyPruned,
+    replayedPruned,
+    totalImages,
+    keptCount: totalImages - prunedCount,
+  };
+}
+
 function resolveContextUsagePercent(
   messages: readonly AgentMessage[],
   ctx: any,
@@ -332,6 +482,7 @@ export function registerPreCompactionElision(
 ): void {
   const log = options.log ?? defaultLog;
   const elidedBySession = new Map<string, Map<string, string>>();
+  const prunedImagesBySession = new Map<string, { keptImages: number; prunedBlocks: Set<string> }>();
 
   const sessionKey = (ctx: any): string =>
     ctx?.sessionManager?.getSessionId?.() || "__default__";
@@ -345,20 +496,34 @@ export function registerPreCompactionElision(
     return map;
   };
 
+  const getPrunedImages = (key: string, keptImages: number): Set<string> => {
+    const existing = prunedImagesBySession.get(key);
+    if (existing && existing.keptImages === keptImages) {
+      return existing.prunedBlocks;
+    }
+    const fresh = new Set<string>();
+    prunedImagesBySession.set(key, { keptImages, prunedBlocks: fresh });
+    return fresh;
+  };
+
   pi.on("session_start", (_event, ctx) => {
     const key = sessionKey(ctx);
     elidedBySession.set(key, new Map<string, string>());
+    prunedImagesBySession.delete(key);
     log.debug("pre_compaction_elision_session_reset", { sessionKey: key });
   });
 
   pi.on("session_compact", (_event, ctx) => {
     const key = sessionKey(ctx);
     elidedBySession.set(key, new Map<string, string>());
+    prunedImagesBySession.delete(key);
     log.debug("pre_compaction_elision_cleared_after_compact", { sessionKey: key });
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
-    elidedBySession.delete(sessionKey(ctx));
+    const key = sessionKey(ctx);
+    elidedBySession.delete(key);
+    prunedImagesBySession.delete(key);
   });
 
   // Primary pre-compaction integration: runs at turn_end BEFORE Pi's automatic
@@ -439,57 +604,99 @@ export function registerPreCompactionElision(
   });
 
   // Complementary request-time guard for pre-existing un-edited transcripts or
-  // non-boundary hosts. Never mutates history on ordinary turns below threshold.
+  // non-boundary hosts, plus non-destructive pruning of old tool-result images (#1577).
+  // Never mutates history on ordinary turns below threshold with <= session_kept_images.
   pi.on("context", (event, ctx) => {
-    const cwd = ctx?.cwd || process.cwd();
-    if (!getSetting(cwd, "pre_compaction_elision")) return undefined;
-
     const messages = event?.messages;
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
 
-    const key = sessionKey(ctx);
-    const elidedBlocks = getElidedBlocks(key);
-    const thresholdPct = getSetting(cwd, "pre_compaction_elision_threshold_pct");
-    const usagePct = resolveContextUsagePercent(messages, ctx, elidedBlocks);
-    const crossedThreshold = usagePct !== null && usagePct >= thresholdPct;
+    const cwd = ctx?.cwd || process.cwd();
+    let current: AgentMessage[] = messages;
+    let modified = false;
 
-    // Zero mutation on ordinary turns below the high-water threshold (keeps prompt cache intact).
-    if (!crossedThreshold && elidedBlocks.size === 0) return undefined;
+    if (getSetting(cwd, "pre_compaction_elision")) {
+      const key = sessionKey(ctx);
+      const elidedBlocks = getElidedBlocks(key);
+      const thresholdPct = getSetting(cwd, "pre_compaction_elision_threshold_pct");
+      const usagePct = resolveContextUsagePercent(current, ctx, elidedBlocks);
+      const crossedThreshold = usagePct !== null && usagePct >= thresholdPct;
 
-    const keepTurns = getSetting(cwd, "pre_compaction_elision_keep_turns");
-    const minChars = getSetting(cwd, "pre_compaction_elision_min_chars");
-    const spillLoc = resolveSessionSpillDir({
-      sessionFile: ctx?.sessionManager?.getSessionFile?.(),
-      sessionId: ctx?.sessionManager?.getSessionId?.(),
-      cwd,
-    });
+      // Zero mutation on ordinary turns below the high-water threshold (keeps prompt cache intact).
+      if (crossedThreshold || elidedBlocks.size > 0) {
+        const keepTurns = getSetting(cwd, "pre_compaction_elision_keep_turns");
+        const minChars = getSetting(cwd, "pre_compaction_elision_min_chars");
+        const spillLoc = resolveSessionSpillDir({
+          sessionFile: ctx?.sessionManager?.getSessionFile?.(),
+          sessionId: ctx?.sessionManager?.getSessionId?.(),
+          cwd,
+        });
 
-    const result = elideStaleToolResults(messages, {
-      sessionKey: key,
-      keepTurns,
-      minChars,
-      spillDir: spillLoc.dir,
-      elidedBlocks,
-      allowNewElisions: crossedThreshold,
-      log,
-    });
+        const result = elideStaleToolResults(current, {
+          sessionKey: key,
+          keepTurns,
+          minChars,
+          spillDir: spillLoc.dir,
+          elidedBlocks,
+          allowNewElisions: crossedThreshold,
+          log,
+        });
 
-    if (!result.changed) return undefined;
-
-    if (result.newlyElided > 0) {
-      log.info("pre_compaction_elision_applied", {
-        usagePct: usagePct !== null ? Math.round(usagePct * 10) / 10 : null,
-        thresholdPct,
-        newlyElided: result.newlyElided,
-        replayedElided: result.replayedElided,
-        charsReclaimed: result.charsReclaimed,
-      });
-    } else if (result.replayedElided > 0) {
-      log.debug("pre_compaction_elision_replayed", {
-        replayedElided: result.replayedElided,
-      });
+        if (result.changed) {
+          current = result.messages;
+          modified = true;
+          if (result.newlyElided > 0) {
+            log.info("pre_compaction_elision_applied", {
+              usagePct: usagePct !== null ? Math.round(usagePct * 10) / 10 : null,
+              thresholdPct,
+              newlyElided: result.newlyElided,
+              replayedElided: result.replayedElided,
+              charsReclaimed: result.charsReclaimed,
+            });
+          } else if (result.replayedElided > 0) {
+            log.debug("pre_compaction_elision_replayed", {
+              replayedElided: result.replayedElided,
+            });
+          }
+        }
+      }
     }
 
-    return { messages: result.messages };
+    const keptImages = getSetting(cwd, "session_kept_images");
+    const key = sessionKey(ctx);
+    if (keptImages <= 0) {
+      prunedImagesBySession.delete(key);
+    } else {
+      const prunedBlocks = getPrunedImages(key, keptImages);
+      // Bounded batch hysteresis: wait until live images reach keptImages + batchSlack
+      // (batchSlack = min(4, max(2, keptImages)), so up to keptImages + batchSlack - 1
+      // images stay live transiently) before pruning back down to keptImages in one step,
+      // then replay prior pruned blocks bit-for-bit to preserve prompt-cache prefixes.
+      const batchSlack = resolveImagePruneBatchSlack(keptImages);
+      const pruned = pruneOldToolResultImages(current, {
+        keptImages,
+        batchSlack,
+        prunedBlocks,
+      });
+      if (pruned.changed) {
+        current = pruned.messages;
+        modified = true;
+        if (pruned.newlyPruned > 0) {
+          log.info("session_old_tool_result_images_pruned", {
+            keptImages,
+            batchSlack,
+            newlyPruned: pruned.newlyPruned,
+            replayedPruned: pruned.replayedPruned,
+            prunedCount: pruned.prunedCount,
+            totalImages: pruned.totalImages,
+          });
+        } else if (pruned.replayedPruned > 0) {
+          log.debug("session_old_tool_result_images_replayed", {
+            replayedPruned: pruned.replayedPruned,
+          });
+        }
+      }
+    }
+
+    return modified ? { messages: current } : undefined;
   });
 }

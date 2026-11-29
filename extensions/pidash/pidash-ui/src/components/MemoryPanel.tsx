@@ -20,6 +20,7 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
   const [refreshing, setRefreshing] = useState(false);
   const [dreaming, setDreaming] = useState(false);
   const [reportOpen, setReportOpen] = useState(true);
+  const [lintOpen, setLintOpen] = useState(false);
   const pendingDreamReqRef = useRef<string | null>(null);
   const dreamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -90,6 +91,24 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
       .map((t) => `${t.name} — ${t.entryCount} entries (hotness ${t.hotness})`)
       .join("\n");
   }, [status?.topics]);
+
+  const lintCopyText = useMemo(() => {
+    const lines: string[] = [];
+    if (status?.lint) {
+      const l = status.lint;
+      lines.push(
+        `Last lint: ${l.lastRunAt}`,
+        `Checked: ${l.totalInput}, Kept: ${l.kept}, Expired: ${l.expired}, Stale: ${l.stale}, Deduped: ${l.deduped}`,
+      );
+    }
+    if (status?.provenance) {
+      const p = status.provenance;
+      lines.push(
+        `Verified quotes: ${p.verifiedQuotes}, Unverified quotes: ${p.unverifiedQuotes}, With session: ${p.withSourceSession}`,
+      );
+    }
+    return lines.join("\n");
+  }, [status?.lint, status?.provenance]);
 
   const header = (
     <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -193,6 +212,48 @@ export function MemoryPanel({ sendCmd, onMessage, notify }: Props) {
           ))}
         </div>
       </div>
+
+      {(status.lint || status.provenance) && (
+        <div className="min-w-0">
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <button
+              type="button"
+              aria-expanded={lintOpen}
+              onClick={() => setLintOpen((v) => !v)}
+              className="flex items-center gap-1 text-[11px] font-medium text-foreground hover:underline min-w-0"
+            >
+              {lintOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
+              <span className="truncate">Lint &amp; Provenance</span>
+            </button>
+            {lintCopyText && (
+              <CopyButton
+                text={lintCopyText}
+                title="Copy lint and provenance summary"
+                onCopied={() => notify?.("Copied lint and provenance summary")}
+              />
+            )}
+          </div>
+          {lintOpen && (
+            <div className="text-[10px] text-muted-foreground space-y-1 p-2 rounded-md bg-card border border-border">
+              {status.lint ? (
+                <>
+                  <div>Last run: {status.lint.lastRunAt}</div>
+                  <div>
+                    Checked: {status.lint.totalInput} · Kept: {status.lint.kept} · Expired: {status.lint.expired} · Stale: {status.lint.stale} · Deduped: {status.lint.deduped}
+                  </div>
+                </>
+              ) : (
+                <div>Last lint: not yet run</div>
+              )}
+              {status.provenance && (
+                <div>
+                  Quotes — Verified: {status.provenance.verifiedQuotes} · Unverified: {status.provenance.unverifiedQuotes} · With session: {status.provenance.withSourceSession}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {status.report && (
         <div className="min-w-0">

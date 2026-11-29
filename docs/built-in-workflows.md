@@ -280,7 +280,7 @@ These are also shipped as prompt templates in `prompts/`, and are registered by 
 | `/afk [instructions]` | Signals AFK mode: instructs the agent not to call `ask_user`, not to wait on routine work, to defer approval-gated or destructive/external actions instead of bypassing them, and to list any questions or pending approvals for when you return. |
 | `/scout-and-plan <task>` | Scout pass plus a plan, with no code changes. Use this when you want to review the approach before applying it. |
 | `/qodo-review [--autofix] [--fast\|--deep] [--ticket <url>] [path ...]` | Reviews local changes with Qodo before committing or opening a PR. |
-| `/review-handler [--autorabbit] [--autoqodo]` | Processes every outstanding review source (human, Qodo, CodeRabbit) for the current PR. |
+| `/review-handler [--autorabbit] [--autoqodo] [--no-wait-rate-limit]` | Processes every outstanding review source (human, Qodo, CodeRabbit) for the current PR. |
 | `/review-handler-status` | Shows live status of the `/review-handler` agents. |
 | `/coderabbit-rate-limit [PR number]` | Waits out a CodeRabbit rate limit and re-triggers the review. |
 | `/create-coms-feature-manager` | Generates a coms feature-manager prompt customized for the current project. |

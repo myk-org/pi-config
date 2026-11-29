@@ -858,6 +858,15 @@
     "default": true,
     "group": "Session"
   },
+  "session_kept_images": {
+    "description": "Post-batch target count of most recent tool-result images kept in provider context (for prompt-cache stability, pruning triggers in batches once live images reach N + min(4, max(2, N)), allowing up to N + batchSlack - 1 transiently before pruning back to N; 0 disables image pruning and keeps all)",
+    "type": "int",
+    "env": "PI_SESSION_KEPT_IMAGES",
+    "default": 4,
+    "min": 0,
+    "max": 32,
+    "group": "Session"
+  },
   "pre_compaction_elision": {
     "description": "Mechanically elide old bulky tool results before LLM compaction when context crosses the high-water threshold (zero LLM cost)",
     "type": "bool",

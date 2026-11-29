@@ -1386,13 +1386,16 @@ def test_detect_ai_reviewers_coderabbit_only_does_not_activate_qodo(tmp_path: Pa
     }
     providers = sp.detect_ai_reviewers(str(repo), cr_check, "auto", review_probe=empty_probe)
     assert providers == ["coderabbit"]
-    assert sp.recommended_review_command(providers) == "/review-handler --autorabbit"
+    assert sp.recommended_review_command(providers) == "/review-handler --autorabbit --no-wait-rate-limit"
 
 
 def test_recommended_review_command_all_four_combinations() -> None:
-    assert sp.recommended_review_command(["qodo", "coderabbit"]) == "/review-handler --autorabbit --autoqodo"
+    assert (
+        sp.recommended_review_command(["qodo", "coderabbit"])
+        == "/review-handler --autorabbit --autoqodo --no-wait-rate-limit"
+    )
     assert sp.recommended_review_command(["qodo"]) == "/review-handler --autoqodo"
-    assert sp.recommended_review_command(["coderabbit"]) == "/review-handler --autorabbit"
+    assert sp.recommended_review_command(["coderabbit"]) == "/review-handler --autorabbit --no-wait-rate-limit"
     assert sp.recommended_review_command([]) is None
 
 
@@ -1468,7 +1471,9 @@ def test_dual_reviewer_pr_blocks_when_coderabbit_fails(tmp_path: Path, monkeypat
     report, _ = _build_dual_report(tmp_path, monkeypatch, qodo_approved=True, cr_bucket="fail")
     assert report["ai_reviewer"]["providers"] == ["qodo", "coderabbit"]
     assert report["ai_reviewer"]["provider"] == "both"
-    assert report["ai_reviewer"]["recommended_command"] == "/review-handler --autorabbit --autoqodo"
+    assert (
+        report["ai_reviewer"]["recommended_command"] == "/review-handler --autorabbit --autoqodo --no-wait-rate-limit"
+    )
     assert report["ai_reviewer"]["qodo"]["approved"] is True
     assert report["ai_reviewer"]["coderabbit"]["approved"] is False
     assert report["ready_for_user"] is False
@@ -1503,7 +1508,7 @@ def test_dual_reviewer_pr_renders_both_provider_pills(tmp_path: Path, monkeypatc
     assert "GitHub merge-ready + Qodo + CodeRabbit" in header_part
     assert f"Qodo clean · head {head[:8]}" in dom
     assert f"CodeRabbit clean · {head[:8]}" in dom
-    assert "/review-handler --autorabbit --autoqodo" in dom
+    assert "/review-handler --autorabbit --autoqodo --no-wait-rate-limit" in dom
 
 
 # ── Inline Worktree Dirty Pills & Redundant Health Card Removal (#1567) ───

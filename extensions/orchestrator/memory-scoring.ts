@@ -89,6 +89,10 @@ export interface ScoredEntry {
   derivedFrom?: string;
   /** Free-text targets this memory informs (e.g. pr-review, git, skill name) */
   informs?: string[];
+  /** Verbatim user-message quote supporting this memory (max 400 chars, #1579) */
+  supportQuote?: string;
+  /** True when supportQuote matched a real user message in the session; false when unverified (#1579) */
+  supportVerified?: boolean;
 
   /** Stable identity for this entry — survives text edits (issue #915).
    *  Enforced entries carry their id as a `{#id}` marker on the topic line

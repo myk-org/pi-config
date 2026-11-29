@@ -22,7 +22,7 @@ the internals that are not visible from usage alone.
 | `/pi-config-settings` | `settings-tui.ts` + `settings-tui-helpers.ts` | Zero-arg interactive settings editor overlay (`Tab` switches Project/Global scope) |
 | `/nvim-changed-files` | `nvim.ts` | Send changed files to nvim quickfix |
 | `/coms` | `coms/coms-wrapper.ts` + `coms-peers-ui.ts` + `coms-p2p.ts` | Zero-arg fullscreen P2P peers overlay (`f` scope toggle, `q` local inbound queue with `Space` multi-select `x` kill, `Space` multi-select `m` message / `x` kill, `X` kill all, `Enter` drilldown) |
-| `/repair` | `session-validation.ts` | Repair session — fix orphaned tool calls that break API requests |
+| `/repair` | `session-validation.ts` | Repair session — fix orphaned tool calls and malformed assistant messages that break API requests |
 | `/tasks` | `pitasks/index.ts` + `tasks-ui.ts` | Zero-arg fullscreen task list overlay (`Space` multi-select `s` start / `d` done / `x` delete, `n` add, `e` edit, `f` mine/all, `Enter` detail) |
 | `/qa` | `qa-overlay.ts` | Zero-arg fullscreen human Q&A reader overlay (shortcut `qa_overlay_shortcut`, default `alt+q`): browse newest-first, `/` live filter, `Enter` scrollable reader, `r` quote whole answer, `1`–`9` quote Markdown heading/numbered item via `pasteToEditor()`, plus a 1-line dim buried-answer widget hint; plain-text fallback when headless |
 
