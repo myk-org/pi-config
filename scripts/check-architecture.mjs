@@ -36,18 +36,19 @@ const log = createLogger("check-architecture");
  * `node_modules/typescript`.
  *
  * Resolution order:
- *   1. Relative to this script (`import.meta.url`)
- *   2. Relative to `<rootDir>/package.json` (when provided)
+ *   1. Relative to `<rootDir>/package.json` (when provided — prefers the target checkout's compiler)
+ *   2. Relative to this script (`import.meta.url`)
  *   3. Relative to `<process.cwd()>/package.json`
  *
  * @param {string} [rootDir]
  * @returns {typeof import("typescript")}
  */
 export function loadTypeScript(rootDir) {
-  const candidates = [import.meta.url];
+  const candidates = [];
   if (rootDir) {
     candidates.push(path.join(path.resolve(rootDir), "package.json"));
   }
+  candidates.push(import.meta.url);
   candidates.push(path.join(process.cwd(), "package.json"));
 
   const seen = new Set();
@@ -59,7 +60,10 @@ export function loadTypeScript(rootDir) {
     try {
       const req = createRequire(base);
       const loaded = req("typescript");
-      return loaded?.default ?? loaded;
+      const resolved = loaded?.default ?? loaded;
+      if (resolved && typeof resolved.createSourceFile === "function") {
+        return resolved;
+      }
     } catch (err) {
       const code = err && typeof err === "object" ? err.code : undefined;
       if (code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND") {
@@ -173,7 +177,7 @@ function unwrapExpression(expr, ts) {
   while (
     ts.isParenthesizedExpression(current) ||
     ts.isAsExpression(current) ||
-    ts.isSatisfiesExpression(current) ||
+    (typeof ts.isSatisfiesExpression === "function" && ts.isSatisfiesExpression(current)) ||
     ts.isNonNullExpression(current) ||
     ts.isTypeAssertionExpression(current)
   ) {

@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 
 import {
   checkArchitecture,
+  extractSpecifiers,
   HIGHER_EXTENSION_DIRS,
+  loadTypeScript,
   runArchitectureCli,
 } from "../../scripts/check-architecture.mjs";
 
@@ -476,5 +478,31 @@ describe("AST architecture boundary gate (scripts/check-architecture.mjs, #1581)
     });
     assert.equal(cli.status, 1);
     assert.match(cli.stderr, /Cannot resolve "typescript"/);
+  });
+
+  it("prefers TypeScript installed in --root over the script directory", () => {
+    const sentinelRoot = createFixtureRoot({
+      "node_modules/typescript/package.json": JSON.stringify({ name: "typescript", main: "index.js" }),
+      "node_modules/typescript/index.js":
+        'module.exports = { __sentinel: "from-root", createSourceFile() {} };\n',
+    });
+    const resolved = loadTypeScript(sentinelRoot) as unknown as { __sentinel?: string };
+    assert.equal(resolved.__sentinel, "from-root");
+  });
+
+  it("handles TypeScript compilers without isSatisfiesExpression", () => {
+    const realTs = loadTypeScript(REPO_ROOT);
+    const legacyTs = new Proxy(realTs, {
+      get(target, prop, receiver) {
+        if (prop === "isSatisfiesExpression") return undefined;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const specs = extractSpecifiers(
+      "scripts/pidash-api.ts",
+      'import { createRequire } from "node:module";\nconst load = (createRequire(import.meta.url));\nexport const t = load("typebox");\n',
+      legacyTs,
+    );
+    assert.ok(specs.some((s) => s.specifier === "typebox" && s.kind === "require"));
   });
 });
