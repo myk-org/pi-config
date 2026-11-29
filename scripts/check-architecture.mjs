@@ -123,6 +123,89 @@ function isStaticStringNode(node) {
   return ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node);
 }
 
+function unwrapExpression(expr) {
+  let current = expr;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isSatisfiesExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isTypeAssertionExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function collectRequireBindings(sf) {
+  const createRequireNames = new Set(["createRequire"]);
+  const requireNames = new Set(["require", "_require"]);
+
+  function collectImports(node) {
+    if (
+      ts.isImportDeclaration(node) &&
+      isStaticStringNode(node.moduleSpecifier) &&
+      (node.moduleSpecifier.text === "module" || node.moduleSpecifier.text === "node:module")
+    ) {
+      const bindings = node.importClause?.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) {
+          const imported = el.propertyName ? el.propertyName.text : el.name.text;
+          if (imported === "createRequire") {
+            createRequireNames.add(el.name.text);
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, collectImports);
+  }
+
+  collectImports(sf);
+
+  function isCreateRequireCall(expr) {
+    const unwrapped = unwrapExpression(expr);
+    if (!ts.isCallExpression(unwrapped)) return false;
+    const callee = unwrapExpression(unwrapped.expression);
+    if (ts.isIdentifier(callee) && createRequireNames.has(callee.text)) return true;
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === "createRequire") return true;
+    return false;
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    function scanAssignments(node) {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        const init = unwrapExpression(node.initializer);
+        if (
+          (isCreateRequireCall(init) || (ts.isIdentifier(init) && requireNames.has(init.text))) &&
+          !requireNames.has(node.name.text)
+        ) {
+          requireNames.add(node.name.text);
+          changed = true;
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(node.left)
+      ) {
+        const rhs = unwrapExpression(node.right);
+        if (
+          (isCreateRequireCall(rhs) || (ts.isIdentifier(rhs) && requireNames.has(rhs.text))) &&
+          !requireNames.has(node.left.text)
+        ) {
+          requireNames.add(node.left.text);
+          changed = true;
+        }
+      }
+      ts.forEachChild(node, scanAssignments);
+    }
+    scanAssignments(sf);
+  }
+
+  return { requireNames, isCreateRequireCall };
+}
+
 /**
  * Extract all module specifiers from a TS/JS file using `ts.createSourceFile`.
  *
@@ -138,6 +221,7 @@ export function extractSpecifiers(filePath, sourceText) {
     true,
     scriptKindForFile(filePath),
   );
+  const { requireNames, isCreateRequireCall } = collectRequireBindings(sf);
   const specs = [];
 
   function push(specifierNode, kind, isTypeOnly) {
@@ -188,11 +272,14 @@ export function extractSpecifiers(filePath, sourceText) {
       if (arg0 && isStaticStringNode(arg0)) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
           push(arg0, "dynamic-import", false);
-        } else if (
-          ts.isIdentifier(node.expression) &&
-          (node.expression.text === "require" || node.expression.text === "_require")
-        ) {
-          push(arg0, "require", false);
+        } else {
+          const callee = unwrapExpression(node.expression);
+          if (
+            (ts.isIdentifier(callee) && requireNames.has(callee.text)) ||
+            isCreateRequireCall(callee)
+          ) {
+            push(arg0, "require", false);
+          }
         }
       }
     } else if (
@@ -462,36 +549,51 @@ function isDirectExecution() {
   }
 }
 
-if (isDirectExecution()) {
+/**
+ * Execute the CLI workflow and return the process exit code (0 on pass, 1 on failure).
+ *
+ * @param {string[]} argv
+ * @param {{ logger?: { debug: Function, info: Function, warn: Function, error: Function }, stdout?: { write: (chunk: string) => unknown }, stderr?: { write: (chunk: string) => unknown } }} [deps]
+ * @returns {number}
+ */
+export function runArchitectureCli(argv, deps = {}) {
+  const logger = deps.logger ?? log;
+  const stdout = deps.stdout ?? process.stdout;
+  const stderr = deps.stderr ?? process.stderr;
+
   try {
-    const { root, help } = parseCliArgs(process.argv.slice(2));
+    const { root, help } = parseCliArgs(argv);
     if (help) {
-      process.stdout.write("Usage: node scripts/check-architecture.mjs [--root <dir>]\n");
-      process.exit(0);
+      stdout.write("Usage: node scripts/check-architecture.mjs [--root <dir>]\n");
+      return 0;
     }
     if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
       throw new Error(`Root directory does not exist: ${root}`);
     }
-    log.debug("architecture_check_start", { root });
+    logger.debug("architecture_check_start", { root });
     const result = checkArchitecture(root);
     if (result.ok) {
-      log.info("architecture_check_passed", { root, filesScanned: result.filesScanned });
-      process.stdout.write("Architecture boundaries passed.\n");
-      process.exit(0);
+      logger.info("architecture_check_passed", { root, filesScanned: result.filesScanned });
+      stdout.write("Architecture boundaries passed.\n");
+      return 0;
     }
-    log.warn("architecture_check_failed", {
+    logger.error("architecture_check_failed", {
       root,
       filesScanned: result.filesScanned,
       violationCount: result.violations.length,
     });
     for (const v of result.violations) {
-      process.stderr.write(`${v.file}:${v.line}: [${v.rule}] ${v.reason}\n`);
+      stderr.write(`${v.file}:${v.line}: [${v.rule}] ${v.reason}\n`);
     }
-    process.exit(1);
+    return 1;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    log.error("architecture_check_error", { error: message });
-    process.stderr.write(`check-architecture error: ${message}\n`);
-    process.exit(1);
+    logger.error("architecture_check_error", { error: message });
+    stderr.write(`check-architecture error: ${message}\n`);
+    return 1;
   }
+}
+
+if (isDirectExecution()) {
+  process.exit(runArchitectureCli(process.argv.slice(2)));
 }

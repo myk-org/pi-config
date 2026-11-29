@@ -11,7 +11,8 @@ ci:
   autofix_prs: false
   autoupdate_commit_msg: "ci: [pre-commit.ci] pre-commit autoupdate"
   # pre-commit.ci runs offline without `npm install`, so hooks that depend on
-  # local `node_modules/` are skipped there (they still run locally via `prek`).
+  # local `node_modules/` are skipped there; they run locally via `prek` and on
+  # every PR via the required `tox` CI check-run (`tox.toml [env.node]`).
   skip: [node-tests, sidecar-tests, tsc-typecheck, check-arch]
 
 repos:
