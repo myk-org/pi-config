@@ -1347,12 +1347,37 @@ export class SessionStore {
       }
     });
 
+    let turnProvider = entry.activeProvider;
+    let turnModel = entry.activeModel;
+
     const trySelectAndSwitchBackup = async (
       failedErr: FailedErrorInput,
       upstreamOverflow: boolean,
-    ): Promise<boolean> => {
+    ): Promise<{
+      switched: boolean;
+      abortedAfterSwitch: boolean;
+      backupSpec?: string;
+      backupThinkingLevel?: string;
+      prevProvider: string;
+      prevModel: string;
+      prevPricingKnown: boolean;
+      prevModelObj: unknown;
+      prevThinkingLevel: unknown;
+    }> => {
+      const prevProvider = entry.activeProvider;
+      const prevModel = entry.activeModel;
+      const prevPricingKnown = entry.pricingKnown;
+      const prevModelObj = entry.session.model ?? entry.modelRegistry?.find?.(prevProvider, prevModel);
+      const prevThinkingLevel = entry.session.thinkingLevel ?? "off";
+      const base = {
+        prevProvider,
+        prevModel,
+        prevPricingKnown,
+        prevModelObj,
+        prevThinkingLevel,
+      };
       if (!failoverActive || !failoverConfig || streamedAnyOutput || entry.abortState.requested) {
-        return false;
+        return { ...base, switched: false, abortedAfterSwitch: false };
       }
       const rawMessages = Array.isArray(entry.session.messages) ? entry.session.messages : [];
       // Exclude all messages appended by the failed attempt (both user prompt and
@@ -1365,7 +1390,9 @@ export class SessionStore {
       };
       const maxTries = failoverConfig.backupModels.length;
       for (let i = 0; i < maxTries; i++) {
-        if (entry.abortState.requested) return false;
+        if (entry.abortState.requested) {
+          return { ...base, switched: false, abortedAfterSwitch: false };
+        }
         const selection = this.runtime.selectBackupModelForSession!({
           currentModel: { provider: entry.activeProvider, id: entry.activeModel },
           context: contextInfo,
@@ -1379,7 +1406,7 @@ export class SessionStore {
           sessionBackupModels: entry.sessionBackupModels,
           modelRegistry: entry.modelRegistry,
         } satisfies SidecarBackupFailoverInput);
-        if (!selection.ok) return false;
+        if (!selection.ok) return { ...base, switched: false, abortedAfterSwitch: false };
         triedModels.add(selection.spec);
         try {
           await entry.session.setModel!(selection.model as any);
@@ -1389,9 +1416,11 @@ export class SessionStore {
           );
           continue;
         }
-        if (entry.abortState.requested) {
-          return false;
-        }
+        // SDK session is now on selection.model — update metadata and clamp
+        // thinking level immediately so state never drifts from the live SDK model.
+        entry.activeProvider = selection.model.provider;
+        entry.activeModel = selection.model.id;
+        entry.pricingKnown = hasKnownPricing(selection.model);
         try {
           entry.session.setThinkingLevel?.(selection.thinkingLevel as any);
         } catch (err) {
@@ -1399,16 +1428,68 @@ export class SessionStore {
             `[sidecar] backup_model_failover_thinking_clamp_failed: session=${id}, to=${selection.spec}, thinking=${selection.thinkingLevel}, error=${redactDiagnostic(err instanceof Error ? err.message : String(err), entry.redact)}`,
           );
         }
-        entry.activeProvider = selection.model.provider;
-        entry.activeModel = selection.model.id;
-        entry.pricingKnown = hasKnownPricing(selection.model);
-        return true;
+        if (entry.abortState.requested) {
+          return {
+            ...base,
+            switched: true,
+            abortedAfterSwitch: true,
+            backupSpec: selection.spec,
+            backupThinkingLevel: selection.thinkingLevel,
+          };
+        }
+        return {
+          ...base,
+          switched: true,
+          abortedAfterSwitch: false,
+          backupSpec: selection.spec,
+          backupThinkingLevel: selection.thinkingLevel,
+        };
       }
-      return false;
+      return { ...base, switched: false, abortedAfterSwitch: false };
+    };
+
+    const rollbackSwitchedModel = async (state: {
+      prevProvider: string;
+      prevModel: string;
+      prevPricingKnown: boolean;
+      prevModelObj: unknown;
+      prevThinkingLevel: unknown;
+      backupSpec?: string;
+    }, reason: string): Promise<void> => {
+      if (!state.prevModelObj || typeof entry.session.setModel !== "function") {
+        // Cannot revert SDK session — keep entry metadata aligned with the live backup model.
+        logger.warn(
+          `[sidecar] backup_model_failover_rollback_unavailable: session=${id}, reason=${reason}, active=${entry.activeProvider}/${entry.activeModel}`,
+        );
+        return;
+      }
+      try {
+        await entry.session.setModel(state.prevModelObj as any);
+        try {
+          entry.session.setThinkingLevel?.(state.prevThinkingLevel as any);
+        } catch (err) {
+          logger.warn(
+            `[sidecar] backup_model_failover_rollback_thinking_failed: session=${id}, reason=${reason}, error=${redactDiagnostic(err instanceof Error ? err.message : String(err), entry.redact)}`,
+          );
+        }
+        entry.activeProvider = state.prevProvider;
+        entry.activeModel = state.prevModel;
+        entry.pricingKnown = state.prevPricingKnown;
+        logger.debug(
+          `[sidecar] backup_model_failover_rolled_back: session=${id}, reason=${reason}, restored=${state.prevProvider}/${state.prevModel}`,
+        );
+      } catch (err) {
+        // Revert failed — retain accurate backup metadata matching the live SDK model.
+        logger.warn(
+          `[sidecar] backup_model_failover_rollback_failed: session=${id}, reason=${reason}, active=${entry.activeProvider}/${entry.activeModel}, error=${redactDiagnostic(err instanceof Error ? err.message : String(err), entry.redact)}`,
+        );
+      }
     };
 
     try {
       while (true) {
+        turnProvider = entry.activeProvider;
+        turnModel = entry.activeModel;
         const cleanupSnapshot = failoverActive
           ? snapshotCleanupLeaf(entry.session)
           : { hasSessionManager: false, leafId: null };
@@ -1439,27 +1520,24 @@ export class SessionStore {
             if (!canOmitFailedAttemptEntries(entry.session, cleanupSnapshot, sawSessionMutation)) {
               logger.warn(`[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: session=${id}, reason=precheck_failed`);
             } else {
-              const prevProvider = entry.activeProvider;
-              const prevModel = entry.activeModel;
-              const prevPricingKnown = entry.pricingKnown;
-              const switched = await trySelectAndSwitchBackup(candidateErr, upstreamOverflow);
-              if (entry.abortState.requested) {
-                entry.activeProvider = prevProvider;
-                entry.activeModel = prevModel;
-                entry.pricingKnown = prevPricingKnown;
+              const switchOutcome = await trySelectAndSwitchBackup(candidateErr, upstreamOverflow);
+              if (switchOutcome.abortedAfterSwitch || (entry.abortState.requested && switchOutcome.switched)) {
+                await rollbackSwitchedModel(switchOutcome, "aborted_during_switch");
                 turnStopReason = "aborted";
                 break;
               }
-              if (switched) {
+              if (entry.abortState.requested) {
+                turnStopReason = "aborted";
+                break;
+              }
+              if (switchOutcome.switched) {
                 const cleaned = omitFailedAttemptEntries(
                   entry.session,
                   cleanupSnapshot,
                   sawSessionMutation,
                 );
                 if (entry.abortState.requested) {
-                  entry.activeProvider = prevProvider;
-                  entry.activeModel = prevModel;
-                  entry.pricingKnown = prevPricingKnown;
+                  await rollbackSwitchedModel(switchOutcome, "aborted_after_cleanup");
                   turnStopReason = "aborted";
                   break;
                 }
@@ -1486,9 +1564,7 @@ export class SessionStore {
                   streamedAnyOutput = false;
                   continue;
                 }
-                entry.activeProvider = prevProvider;
-                entry.activeModel = prevModel;
-                entry.pricingKnown = prevPricingKnown;
+                await rollbackSwitchedModel(switchOutcome, "cleanup_failed");
               }
             }
           }
@@ -1665,10 +1741,10 @@ export class SessionStore {
     // contradict its own transcript.
     const stopReason = turnRejected ? "error" : turnStopReason ?? null;
     const modelSwitched =
-      entry.activeProvider !== entry.transcriptHeader.provider
-      || entry.activeModel !== entry.transcriptHeader.model;
+      turnProvider !== entry.transcriptHeader.provider
+      || turnModel !== entry.transcriptHeader.model;
     const modelAttribution = modelSwitched
-      ? { provider: entry.activeProvider, model: entry.activeModel }
+      ? { provider: turnProvider, model: turnModel }
       : {};
 
     // If we got errors from the AI, surface them

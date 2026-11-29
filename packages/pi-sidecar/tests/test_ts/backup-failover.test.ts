@@ -1074,4 +1074,323 @@ describe("pi-sidecar backup-failover (#1580)", () => {
       await store.disposeAll();
     }
   });
+
+  it("SessionStore restores SDK model on cleanup failure so subsequent prompt uses original model", async () => {
+    const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6", reasoning: true });
+    const backup = makeModel({ provider: "openai", id: "gpt-4o", reasoning: false });
+    let sdkModel: any = primary;
+    let sdkThinking = "high";
+    let attempt = 0;
+
+    const store = new SessionStore({
+      runtime: makeFakeRuntime({
+        config: { enabled: true, backupModels: ["openai/gpt-4o"] },
+        availableModels: [primary, backup],
+        sessionFactory: () => {
+          const listeners: Array<(e: any) => void> = [];
+          return {
+            get model() {
+              return sdkModel;
+            },
+            get thinkingLevel() {
+              return sdkThinking as any;
+            },
+            sessionManager: {
+              getLeafId: () => null,
+              getBranch: () => [{ id: "m1", type: "message" }],
+              appendContextEdit: () => {
+                throw new Error("cleanup write error");
+              },
+            } as any,
+            subscribe: (fn) => {
+              listeners.push(fn);
+              return () => {};
+            },
+            setModel: async (m: any) => {
+              sdkModel = m;
+            },
+            setThinkingLevel: (lvl: any) => {
+              sdkThinking = String(lvl);
+            },
+            prompt: async () => {
+              attempt++;
+              if (attempt === 1) {
+                for (const fn of listeners) {
+                  fn({
+                    type: "agent_end",
+                    messages: [
+                      {
+                        role: "assistant",
+                        stopReason: "error",
+                        errorMessage: "503 Service Unavailable",
+                        content: [],
+                        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                      },
+                    ],
+                  });
+                }
+                return;
+              }
+              for (const fn of listeners) {
+                fn({
+                  type: "agent_end",
+                  messages: [
+                    {
+                      role: "assistant",
+                      stopReason: "stop",
+                      content: [{ type: "text", text: `ran-on:${sdkModel.provider}/${sdkModel.id}` }],
+                      usage: { input: 5, output: 2, cacheRead: 0, cacheWrite: 0 },
+                    },
+                  ],
+                });
+              }
+            },
+            dispose: () => {},
+            abort: async () => {},
+          };
+        },
+      }),
+    });
+
+    try {
+      const sid = await store.create({
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        systemPrompt: "You are helpful.",
+        cwd: process.cwd(),
+        backupModels: ["openai/gpt-4o"],
+      });
+      const first = await store.prompt(sid, "turn 1");
+      assert.equal(first.stop_reason, "error");
+      assert.equal(sdkModel.provider, "anthropic");
+      assert.equal(sdkModel.id, "claude-opus-4-6");
+      assert.equal(sdkThinking, "high");
+
+      const second = await store.prompt(sid, "turn 2");
+      assert.equal(second.text, "ran-on:anthropic/claude-opus-4-6");
+      assert.equal(second.provider, undefined);
+      assert.equal(second.model, undefined);
+    } finally {
+      await store.disposeAll();
+    }
+  });
+
+  it("SessionStore restores SDK model on abort during setModel so subsequent prompt uses original model", async () => {
+    const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6", reasoning: true });
+    const backup = makeModel({ provider: "openai", id: "gpt-4o", reasoning: false });
+    let sdkModel: any = primary;
+    let sdkThinking = "high";
+    let attempt = 0;
+    let releaseSetModel!: () => void;
+    let setModelStarted!: () => void;
+    const setModelGate = new Promise<void>((resolve) => {
+      releaseSetModel = resolve;
+    });
+    const startedPromise = new Promise<void>((resolve) => {
+      setModelStarted = resolve;
+    });
+
+    const store = new SessionStore({
+      runtime: makeFakeRuntime({
+        config: { enabled: true, backupModels: ["openai/gpt-4o"] },
+        availableModels: [primary, backup],
+        sessionFactory: () => {
+          const listeners: Array<(e: any) => void> = [];
+          return {
+            get model() {
+              return sdkModel;
+            },
+            get thinkingLevel() {
+              return sdkThinking as any;
+            },
+            sessionManager: {
+              getLeafId: () => null,
+              getBranch: () => [{ id: "m1", type: "message" }],
+              appendContextEdit: () => "edit",
+            } as any,
+            subscribe: (fn) => {
+              listeners.push(fn);
+              return () => {};
+            },
+            setModel: async (m: any) => {
+              if (m.provider === "openai") {
+                setModelStarted();
+                await setModelGate;
+              }
+              sdkModel = m;
+            },
+            setThinkingLevel: (lvl: any) => {
+              sdkThinking = String(lvl);
+            },
+            prompt: async () => {
+              attempt++;
+              if (attempt === 1) {
+                for (const fn of listeners) {
+                  fn({
+                    type: "agent_end",
+                    messages: [
+                      {
+                        role: "assistant",
+                        stopReason: "error",
+                        errorMessage: "503 Service Unavailable",
+                        content: [],
+                        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                      },
+                    ],
+                  });
+                }
+                return;
+              }
+              for (const fn of listeners) {
+                fn({
+                  type: "agent_end",
+                  messages: [
+                    {
+                      role: "assistant",
+                      stopReason: "stop",
+                      content: [{ type: "text", text: `ran-on:${sdkModel.provider}/${sdkModel.id}` }],
+                      usage: { input: 5, output: 2, cacheRead: 0, cacheWrite: 0 },
+                    },
+                  ],
+                });
+              }
+            },
+            dispose: () => {},
+            abort: async () => {},
+          };
+        },
+      }),
+    });
+
+    try {
+      const sid = await store.create({
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        systemPrompt: "You are helpful.",
+        cwd: process.cwd(),
+        backupModels: ["openai/gpt-4o"],
+      });
+      const firstPromise = store.prompt(sid, "turn 1");
+      await startedPromise;
+      await store.abort(sid);
+      releaseSetModel();
+      const first = await firstPromise;
+      assert.equal(first.stop_reason, "aborted");
+      assert.equal(sdkModel.provider, "anthropic");
+      assert.equal(sdkThinking, "high");
+
+      const second = await store.prompt(sid, "turn 2");
+      assert.equal(second.text, "ran-on:anthropic/claude-opus-4-6");
+      assert.equal(second.provider, undefined);
+      assert.equal(second.model, undefined);
+    } finally {
+      await store.disposeAll();
+    }
+  });
+
+  it("SessionStore retains backup model attribution on subsequent prompt when rollback fails", async () => {
+    const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6", reasoning: true });
+    const backup = makeModel({ provider: "openai", id: "gpt-4o", reasoning: false });
+    let sdkModel: any = primary;
+    let sdkThinking = "high";
+    let attempt = 0;
+
+    const store = new SessionStore({
+      runtime: makeFakeRuntime({
+        config: { enabled: true, backupModels: ["openai/gpt-4o"] },
+        availableModels: [primary, backup],
+        sessionFactory: () => {
+          const listeners: Array<(e: any) => void> = [];
+          return {
+            get model() {
+              return sdkModel;
+            },
+            get thinkingLevel() {
+              return sdkThinking as any;
+            },
+            sessionManager: {
+              getLeafId: () => null,
+              getBranch: () => [{ id: "m1", type: "message" }],
+              appendContextEdit: () => {
+                throw new Error("cleanup write error");
+              },
+            } as any,
+            subscribe: (fn) => {
+              listeners.push(fn);
+              return () => {};
+            },
+            setModel: async (m: any) => {
+              if (m.provider === "anthropic") {
+                throw new Error("rollback rejected");
+              }
+              sdkModel = m;
+            },
+            setThinkingLevel: (lvl: any) => {
+              sdkThinking = String(lvl);
+            },
+            prompt: async () => {
+              attempt++;
+              if (attempt === 1) {
+                for (const fn of listeners) {
+                  fn({
+                    type: "agent_end",
+                    messages: [
+                      {
+                        role: "assistant",
+                        stopReason: "error",
+                        errorMessage: "503 Service Unavailable",
+                        content: [],
+                        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                      },
+                    ],
+                  });
+                }
+                return;
+              }
+              for (const fn of listeners) {
+                fn({
+                  type: "agent_end",
+                  messages: [
+                    {
+                      role: "assistant",
+                      stopReason: "stop",
+                      content: [{ type: "text", text: `ran-on:${sdkModel.provider}/${sdkModel.id}` }],
+                      usage: { input: 5, output: 2, cacheRead: 0, cacheWrite: 0 },
+                    },
+                  ],
+                });
+              }
+            },
+            dispose: () => {},
+            abort: async () => {},
+          };
+        },
+      }),
+    });
+
+    try {
+      const sid = await store.create({
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        systemPrompt: "You are helpful.",
+        cwd: process.cwd(),
+        backupModels: ["openai/gpt-4o"],
+      });
+      const first = await store.prompt(sid, "turn 1");
+      assert.equal(first.stop_reason, "error");
+      // First attempt ran on primary (not backup), so no switched attribution on turn 1.
+      assert.equal(first.provider, undefined);
+      assert.equal(first.model, undefined);
+      // Rollback failed, so SDK and metadata remain consistently on openai/gpt-4o with clamped thinking.
+      assert.equal(sdkModel.provider, "openai");
+      assert.equal(sdkThinking, "off");
+
+      const second = await store.prompt(sid, "turn 2");
+      assert.equal(second.text, "ran-on:openai/gpt-4o");
+      assert.equal(second.provider, "openai");
+      assert.equal(second.model, "gpt-4o");
+    } finally {
+      await store.disposeAll();
+    }
+  });
 });
