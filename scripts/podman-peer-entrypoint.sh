@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Enforce RTK telemetry opt-out inside containerized peers (covers cached images too)
+export RTK_TELEMETRY_DISABLED=1
+
+# Reap any background child jobs if signaled during container setup before `exec node`
+_cleanup_setup() {
+  local sig="${1:-TERM}"
+  local code="${2:-143}"
+  local pid
+  trap - TERM INT
+  while IFS= read -r pid; do
+    [ -n "$pid" ] && kill "-$sig" "$pid" 2>/dev/null || true
+  done < <(jobs -p 2>/dev/null || true)
+  exit "$code"
+}
+trap '_cleanup_setup TERM 143' TERM
+trap '_cleanup_setup INT 130' INT
+
 PEER_HOME="${PI_PEER_HOME:-/home/peer}"
 GITCONFIG_SEED="${PI_PEER_GITCONFIG_SEED:-/opt/gitconfig.seed}"
 HOST_GITIGNORE="${PI_PEER_GLOBAL_GITIGNORE:-/opt/gitignore.global}"
@@ -120,8 +137,11 @@ fi
 #    No socat: PI_PIDASH_HOST reaches host.containers.internal directly, and when PI_PIDIFF_BRIDGE_SOCK
 #    is mounted from the host supervisor, a lightweight Node loopback TCP→UDS proxy forwards
 #    127.0.0.1:$PI_PIDIFF_PORT inside the container to the host's 127.0.0.1-only pidiff-server.
+#    Pi is spawned in its own process group (`detached: true`) so SIGTERM/SIGINT and exit teardown
+#    reap detached child/grandchild process groups cleanly (escalating to SIGKILL after grace window).
 exec node -e '
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
 const net = require("node:net");
 const cname = process.env.PI_PEER_CNAME;
 const project = process.env.PI_PEER_PROJECT || "default";
@@ -133,38 +153,207 @@ const args = ["--mode", "rpc", "--coms", "--cname", cname, "--project", project]
 if (process.env.PI_PEER_PURPOSE) args.push("--purpose", process.env.PI_PEER_PURPOSE);
 if (process.env.PI_PEER_SESSION) args.push("--session", process.env.PI_PEER_SESSION);
 
+const rawGrace = Number.parseInt((process.env.PI_PEER_REAP_GRACE_MS || "").trim(), 10);
+const REAP_GRACE_MS = Number.isInteger(rawGrace) && rawGrace >= 50 && rawGrace <= 15000 ? rawGrace : 3000;
+const REAP_POLL_MS = 25;
+
 const bridgeSock = (process.env.PI_PIDIFF_BRIDGE_SOCK || "").trim();
 const bridgePort = Number.parseInt((process.env.PI_PIDIFF_PORT || "").trim(), 10);
 let bridgeServer = null;
 let launched = false;
+let child = null;
+let childPid = 0;
+let shutdownSignal = null;
+let shutdownDeadline = 0;
+let exiting = false;
+let escalationTimer = null;
+const trackedDescendants = new Set();
+
+function collectDescendantPids(rootPids) {
+  const childrenByParent = new Map();
+  let entries;
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return [];
+  }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (pid <= 1 || pid === process.pid) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeIdx = stat.lastIndexOf(")");
+      if (closeIdx === -1) continue;
+      const rest = stat.slice(closeIdx + 2).split(" ");
+      const ppid = Number(rest[1]);
+      if (Number.isInteger(ppid) && ppid > 0) {
+        let list = childrenByParent.get(ppid);
+        if (!list) {
+          list = [];
+          childrenByParent.set(ppid, list);
+        }
+        list.push(pid);
+      }
+    } catch {}
+  }
+  const result = [];
+  const seen = new Set(rootPids);
+  const stack = [];
+  for (const root of rootPids) {
+    if (root <= 1) continue;
+    const kids = childrenByParent.get(root);
+    if (kids) stack.push(...kids);
+  }
+  while (stack.length > 0) {
+    const p = stack.pop();
+    if (seen.has(p) || p <= 1 || p === process.pid) continue;
+    seen.add(p);
+    result.push(p);
+    const kids = childrenByParent.get(p);
+    if (kids) stack.push(...kids);
+  }
+  return result;
+}
+
+function refreshDescendants() {
+  const roots = [];
+  if (childPid > 1) roots.push(childPid);
+  for (const p of trackedDescendants) roots.push(p);
+  for (const p of collectDescendantPids(roots)) {
+    trackedDescendants.add(p);
+  }
+}
+
+function isPidAlive(pid) {
+  if (pid <= 1 || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeIdx = stat.lastIndexOf(")");
+    if (closeIdx !== -1 && stat.slice(closeIdx + 2, closeIdx + 3) === "Z") return false;
+  } catch {}
+  return true;
+}
+
+function isPgrpAlive(pgid) {
+  if (pgid <= 1 || pgid === process.pid) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+}
+
+function anySurvivorsAlive() {
+  if (isPgrpAlive(childPid)) return true;
+  for (const p of trackedDescendants) {
+    if (isPidAlive(p)) return true;
+  }
+  return false;
+}
+
+function signalTree(sig) {
+  if (childPid > 1 && childPid !== process.pid) {
+    try { process.kill(-childPid, sig); } catch {}
+  }
+  for (const p of trackedDescendants) {
+    if (p > 1 && p !== process.pid) {
+      try { process.kill(p, sig); } catch {}
+    }
+  }
+  if (child && child.exitCode === null && child.signalCode === null) {
+    try { child.kill(sig); } catch {}
+  }
+}
+
+function reapRemainingAndExit(exitCode) {
+  if (exiting) return;
+  exiting = true;
+  if (escalationTimer) {
+    clearTimeout(escalationTimer);
+    escalationTimer = null;
+  }
+  if (bridgeServer) {
+    try { bridgeServer.close(); } catch {}
+    bridgeServer = null;
+  }
+  refreshDescendants();
+  if (!anySurvivorsAlive()) {
+    process.exit(exitCode);
+    return;
+  }
+  const now = Date.now();
+  const deadline = shutdownDeadline > 0 ? Math.min(shutdownDeadline, now + REAP_GRACE_MS) : now + REAP_GRACE_MS;
+  if (now >= deadline) {
+    signalTree("SIGKILL");
+    setTimeout(() => process.exit(exitCode), REAP_POLL_MS);
+    return;
+  }
+  signalTree("SIGTERM");
+  const poll = () => {
+    refreshDescendants();
+    if (!anySurvivorsAlive()) {
+      process.exit(exitCode);
+      return;
+    }
+    if (Date.now() >= deadline) {
+      signalTree("SIGKILL");
+      setTimeout(() => process.exit(exitCode), REAP_POLL_MS);
+      return;
+    }
+    setTimeout(poll, REAP_POLL_MS);
+  };
+  setTimeout(poll, REAP_POLL_MS);
+}
+
+for (const sig of ["SIGTERM", "SIGINT"]) {
+  process.on(sig, () => {
+    if (shutdownSignal) return;
+    shutdownSignal = sig;
+    shutdownDeadline = Date.now() + REAP_GRACE_MS;
+    if (!child) {
+      if (bridgeServer) { try { bridgeServer.close(); } catch {} }
+      process.exit(sig === "SIGINT" ? 130 : 143);
+      return;
+    }
+    refreshDescendants();
+    // Close stdin first so Pi runs its graceful EOF shutdown sequence before receiving signal.
+    try { child.stdin.end(); } catch {}
+    signalTree(sig);
+    escalationTimer = setTimeout(() => {
+      escalationTimer = null;
+      refreshDescendants();
+      signalTree("SIGKILL");
+    }, REAP_GRACE_MS);
+  });
+}
 
 function launchPi(bridgeFailed = false) {
-  if (launched) return;
+  if (launched || shutdownSignal) return;
   launched = true;
-  const childEnv = { ...process.env };
+  const childEnv = { ...process.env, RTK_TELEMETRY_DISABLED: "1" };
   if (bridgeFailed) {
     // Strip broken bridge endpoint vars so Pi does not target an occupied or unbound local port.
     delete childEnv.PI_PIDIFF_PORT;
     delete childEnv.PI_PIDIFF_HOST;
     delete childEnv.PI_PIDIFF_BRIDGE_SOCK;
   }
-  const child = spawn("pi", args, { stdio: ["pipe", "pipe", "inherit"], env: childEnv });
+  child = spawn("pi", args, { stdio: ["pipe", "pipe", "inherit"], env: childEnv, detached: true });
+  childPid = typeof child.pid === "number" ? child.pid : 0;
   child.stdout.on("data", () => {});
   child.on("error", (err) => {
     process.stderr.write(`[entrypoint] failed to spawn pi: ${err.message}\n`);
-    if (bridgeServer) { try { bridgeServer.close(); } catch {} }
-    process.exit(1);
+    reapRemainingAndExit(1);
   });
-  for (const sig of ["SIGTERM", "SIGINT"]) {
-    process.on(sig, () => {
-      // Close stdin first so Pi runs its graceful EOF shutdown sequence before receiving signal.
-      try { child.stdin.end(); } catch {}
-      try { child.kill(sig); } catch {}
-    });
-  }
   child.on("exit", (code, signal) => {
-    if (bridgeServer) { try { bridgeServer.close(); } catch {} }
-    process.exit(code ?? (signal ? 128 : 0));
+    const exitCode = code ?? (signal ? 128 : 0);
+    reapRemainingAndExit(exitCode);
   });
 }
 

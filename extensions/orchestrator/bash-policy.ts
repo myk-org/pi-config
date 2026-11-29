@@ -844,11 +844,34 @@ export function segmentRunsGit(segment: string): boolean {
 }
 
 /**
+ * Advance past an `rtk` prefix token at `startIndex`, its own flags, and an
+ * optional transparent passthrough subcommand (`proxy` or `bypass`, plus its
+ * flags) so `rtk proxy <cmd>` and `rtk bypass <cmd>` unwrap identically to
+ * `rtk <cmd>` (issue #1583).
+ */
+function skipRtkPrefix(words: string[], startIndex: number): number {
+  let k = startIndex + 1;
+  let sawEndOfOpts = false;
+  while (k < words.length && words[k].startsWith("-") && words[k] !== "-") {
+    if (words[k] === "--") { sawEndOfOpts = true; k += 1; break; }
+    k += WRAPPER_VALUE_OPTIONS.has(words[k]) ? 2 : 1;
+  }
+  if (!sawEndOfOpts && k < words.length && (words[k] === "proxy" || words[k] === "bypass")) {
+    k += 1;
+    while (k < words.length && words[k].startsWith("-") && words[k] !== "-") {
+      if (words[k] === "--") { k += 1; break; }
+      k += 1;
+    }
+  }
+  return Math.min(k, words.length);
+}
+
+/**
  * The index of the word that runs the segment's command: skips control keywords,
  * inline assignments, and TRANSPARENT prefixes whose own options sit before the
- * command they run (`rtk -v git add`). Every consumer that needs "what does this
- * segment actually run" goes through here, so a prefix is never handled in one
- * parser and forgotten in another (Qodo, PR #996).
+ * command they run (`rtk -v git add`, `rtk proxy git add`). Every consumer that
+ * needs "what does this segment actually run" goes through here, so a prefix is
+ * never handled in one parser and forgotten in another (Qodo, PR #996).
  */
 export function skipToCommandWord(words: string[]): number {
   let k = 0;
@@ -856,13 +879,11 @@ export function skipToCommandWord(words: string[]): number {
     // `function NAME { ... }` puts the name between the keyword and the body.
     if (words[k] === "function") { k += 2; continue; }
     if (SEGMENT_SKIP.has(words[k]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k])) { k += 1; continue; }
-    // rtk runs exactly the command after it, so the next word decides. It is not
-    // an executor: `rtk grep git add f` runs grep, it does not stage.
+    // rtk (and `rtk proxy` / `rtk bypass`) runs exactly the command after it, so
+    // the next word decides. It is not an executor: `rtk grep git add f` runs
+    // grep, it does not stage.
     if (words[k] === "rtk") {
-      k += 1;
-      while (k < words.length && words[k].startsWith("-") && words[k] !== "-") {
-        k += WRAPPER_VALUE_OPTIONS.has(words[k]) ? 2 : 1;
-      }
+      k = skipRtkPrefix(words, k);
       continue;
     }
     break;
@@ -1150,7 +1171,7 @@ export function isConflictResolutionCommand(command: string): boolean {
 // ── Noexec Syntax-Check Exemption ──────────────────────────────────────────
 
 const NOEXEC_WRAPPERS_RE =
-  /^(?:(?:[0-9]*>{1,2}|&>)\S*\s+)*(?:\s*(?:[A-Za-z_]\w*=\S*|(?:then|do|else|elif)\b|sudo(?:\s+-\S+(?:\s+\S+)?)*|rtk(?:\s+-\S+)*|(?:command|builtin|exec)\b|env(?:\s+(?:-\S+(?:\s+\S+)?|\S+=\S*))*|timeout\s+(?:-\S+(?:\s+\S+)?\s+)*\S+|nice(?:\s+(?:-\S+(?:\s+\S+)?))*|nohup\b)\s+)*/i;
+  /^(?:(?:[0-9]*>{1,2}|&>)\S*\s+)*(?:\s*(?:[A-Za-z_]\w*=\S*|(?:then|do|else|elif)\b|sudo(?:\s+-\S+(?:\s+\S+)?)*|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:proxy|bypass)(?:\s+-\S+)*)?|(?:command|builtin|exec)\b|env(?:\s+(?:-\S+(?:\s+\S+)?|\S+=\S*))*|timeout\s+(?:-\S+(?:\s+\S+)?\s+)*\S+|nice(?:\s+(?:-\S+(?:\s+\S+)?))*|nohup\b)\s+)*/i;
 const NOEXEC_SHELL_RE = /^(?:\S*\/)?(?:ba|da|z|k|c|tc|fi)?sh\b/i;
 const NOEXEC_DISALLOWED_CHARS_RE = /[$`'"\\]|<(?=\()|>(?=\()/;
 const NOEXEC_C_FLAG_RE = /^-[a-zA-Z]*c[a-zA-Z]*$/;
@@ -1322,7 +1343,7 @@ export const DANGEROUS_RULES: readonly DangerousRule[] = [
     // their option VALUES (`sudo -u root`, `env -u HOME`, `nice -n 10`,
     // `timeout -s KILL 5` — the duration is consumed too) — a flag with a
     // separate value argument must not shield the shell that follows it.
-    pattern: /^(?:(?:[0-9]*>{1,2}|&>)\S*\s+)*(?:\s*(?:[A-Za-z_]\w*=\S*|(?:then|do|else|elif)\b|sudo(?:\s+-\S+(?:\s+\S+)?)*|rtk(?:\s+-\S+)*|(?:command|builtin|exec)\b|env(?:\s+(?:-\S+(?:\s+\S+)?|\S+=\S*))*|timeout\s+(?:-\S+(?:\s+\S+)?\s+)*\S+|nice(?:\s+(?:-\S+(?:\s+\S+)?))*|nohup\b|xargs(?:\s+-\S+)*)\s+)*(?:\S*\/)?(?:ba|da|z|k|c|tc|fi)?sh(?:\s|$)/i,
+    pattern: /^(?:(?:[0-9]*>{1,2}|&>)\S*\s+)*(?:\s*(?:[A-Za-z_]\w*=\S*|(?:then|do|else|elif)\b|sudo(?:\s+-\S+(?:\s+\S+)?)*|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:proxy|bypass)(?:\s+-\S+)*)?|(?:command|builtin|exec)\b|env(?:\s+(?:-\S+(?:\s+\S+)?|\S+=\S*))*|timeout\s+(?:-\S+(?:\s+\S+)?\s+)*\S+|nice(?:\s+(?:-\S+(?:\s+\S+)?))*|nohup\b|xargs(?:\s+-\S+)*)\s+)*(?:\S*\/)?(?:ba|da|z|k|c|tc|fi)?sh(?:\s|$)/i,
     label: "bare shell invocation",
     explanation: {
       why: "shell invocation — a shell runs a script whose effects the command line does not bound",
@@ -1927,6 +1948,10 @@ const SHELL_WORDS = new Set(["bash", "sh", "zsh", "dash", "ksh", "eval"]);
 export function runsNestedShell(tokens: string[]): boolean {
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
+    if (tok === "rtk") {
+      i = skipRtkPrefix(tokens, i) - 1;
+      continue;
+    }
     if (WRAPPER_WORDS.has(tok) || tok === "env" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
     if (tok.startsWith("-")) {
       // env's own options sit between `env` and the command it runs.
@@ -2013,6 +2038,10 @@ function scanGitOverrides(command: string, targets: GitOverrideTargets): string 
       // `rtk -v GIT_AUTHOR_EMAIL=x git commit` the assignment follows rtk's
       // option, so stepping only over the wrapper word hid it (Qodo, PR #996).
       while (i < tokens.length && WRAPPER_WORDS.has(tokens[i])) {
+        if (tokens[i] === "rtk") {
+          i = skipRtkPrefix(tokens, i);
+          continue;
+        }
         i++;
         while (i < tokens.length && tokens[i].startsWith("-") && tokens[i] !== "-") {
           i += WRAPPER_VALUE_OPTIONS.has(tokens[i]) ? 2 : 1;
@@ -2797,7 +2826,7 @@ const READ_ONLY_WRAPPER_PREFIX_RE =
   // "value" is a split command line (`env -S find ls -delete` runs find), so
   // an env -S statement never gets a read-only pass — it falls through to
   // the DANGEROUS pattern check instead.
-  /^\s*(?:\S+=\S*\s+|rtk(?:\s+-\S+)*\s+|(?:command|builtin|exec)\s+|env(?:\s+(?:-(?:u|C|P)(?:\s+\S+)?|-i|--ignore-environment|--unset(?:\s+\S+)?|--chdir[= ]\S*|\S+=\S*))*\s+|timeout\s+(?:-\S+\s+)*\S+\s+|nice(?:\s+(?:-n\s+\S+|--adjustment[= ]\S*))*\s+|nohup\s+)+/;
+  /^\s*(?:\S+=\S*\s+|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:proxy|bypass)(?:\s+-\S+)*)?\s+|(?:command|builtin|exec)\s+|env(?:\s+(?:-(?:u|C|P)(?:\s+\S+)?|-i|--ignore-environment|--unset(?:\s+\S+)?|--chdir[= ]\S*|\S+=\S*))*\s+|timeout\s+(?:-\S+\s+)*\S+\s+|nice(?:\s+(?:-n\s+\S+|--adjustment[= ]\S*))*\s+|nohup\s+)+/;
 
 /**
  * Split a command into individual statements for the dangerous-command
@@ -3401,7 +3430,7 @@ function parseRmPathTokens(stmt: string): RmPathToken[] | null {
 // the command itself (`env -- rm -rf x` left `-rf x` with no command token,
 // evading the gate — Qodo PR #964).
 const RM_LEADING_WRAPPERS_RE =
-  /^\s*(?:\S+=\S*\s+|sudo(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?))*\s+|rtk(?:\s+(?:--\S+|-(?!-)\S+))*\s+|(?:command|builtin|exec)\s+|env(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?|\S+=\S*))*\s+|timeout\s+(?:(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?)\s+)*\S+\s+|nice(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?))*\s+|nohup\s+)+/;
+  /^\s*(?:\S+=\S*\s+|sudo(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?))*\s+|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:proxy|bypass)(?:\s+(?:--\S+|--|-(?!-)\S+))*)?\s+|(?:command|builtin|exec)\s+|env(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?|\S+=\S*))*\s+|timeout\s+(?:(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?)\s+)*\S+\s+|nice(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?))*\s+|nohup\s+)+/;
 
 /**
  * First non-absolute target of a direct (optionally wrapped) recursive rm
@@ -3664,7 +3693,7 @@ const GIT_BOUNDARY_SRC =
 const GIT_WRAPPER_SRC = /(?:sudo|env|timeout|nice|nohup|xargs|time)(?:\s+(?!git\b)\S+)*\s+/.source;
 const GIT_ASSIGN_SRC = /[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+/.source;
 const GIT_WRAP_SRC = /(?:command|builtin|exec)\s+/.source;
-const GIT_RTK_SRC = /rtk(?:\s+-\S+)*\s+/.source;
+const GIT_RTK_SRC = /rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:proxy|bypass)(?:\s+-\S+)*)?\s+/.source;
 const GIT_PREFIX_SRC = `(?:${GIT_WRAPPER_SRC}|${GIT_ASSIGN_SRC}|${GIT_WRAP_SRC}|${GIT_RTK_SRC})*`;
 const GIT_EXE_SRC = /(?:\S*\/)?git\b/.source;
 // Global options may precede the subcommand (`git -C <path> commit`). Short options
@@ -4944,9 +4973,22 @@ function skipPipeSegmentPrefixes(tokens: PipeSegmentToken[]): { idx: number; abo
 		}
 		if (tok.value === "rtk") {
 			idx++;
+			let sawEndOfOpts = false;
 			while (idx < tokens.length && tokens[idx]!.value.startsWith("-") && tokens[idx]!.value !== "-") {
-				if (tokens[idx]!.value === "--") { idx++; break; }
+				if (tokens[idx]!.value === "--") { sawEndOfOpts = true; idx++; break; }
 				idx += WRAPPER_VALUE_OPTIONS.has(tokens[idx]!.value) ? 2 : 1;
+			}
+			if (
+				!sawEndOfOpts &&
+				idx < tokens.length &&
+				tokens[idx]!.unquoted &&
+				(tokens[idx]!.value === "proxy" || tokens[idx]!.value === "bypass")
+			) {
+				idx++;
+				while (idx < tokens.length && tokens[idx]!.value.startsWith("-") && tokens[idx]!.value !== "-") {
+					if (tokens[idx]!.value === "--") { idx++; break; }
+					idx++;
+				}
 			}
 			continue;
 		}
@@ -6461,9 +6503,22 @@ function stripSandboxWrappers(rawWords: SandboxShellWord[]): StrippedSandboxCmd 
 
     if (v === "rtk") {
       i += 1;
-      while (i < words.length && !words[i]!.quoted && words[i]!.value.startsWith("-")) {
-        if (words[i]!.value === "--") { i += 1; break; }
+      let sawEndOfOpts = false;
+      while (i < words.length && !words[i]!.quoted && words[i]!.value.startsWith("-") && words[i]!.value !== "-") {
+        if (words[i]!.value === "--") { sawEndOfOpts = true; i += 1; break; }
         i += 1;
+      }
+      if (
+        !sawEndOfOpts &&
+        i < words.length &&
+        !words[i]!.quoted &&
+        (words[i]!.value === "proxy" || words[i]!.value === "bypass")
+      ) {
+        i += 1;
+        while (i < words.length && !words[i]!.quoted && words[i]!.value.startsWith("-") && words[i]!.value !== "-") {
+          if (words[i]!.value === "--") { i += 1; break; }
+          i += 1;
+        }
       }
       continue;
     }

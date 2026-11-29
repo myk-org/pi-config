@@ -1359,6 +1359,19 @@ See [Running Background Agents and Scheduled Tasks](async-agents-and-cron.html) 
 pi --agent-dir /path/to/custom-agent
 ```
 
+### `RTK_TELEMETRY_DISABLED` & `rtk proxy <command>`
+
+When optional `rtk` output compaction is installed (via `uv run scripts/install.py` or inside `Containerfile.peer`), `pi-config` enforces `RTK_TELEMETRY_DISABLED=1` in the host `rtk` launcher, `Containerfile.peer`, and `scripts/podman-peer-entrypoint.sh`.
+
+- **Raw output escape hatch:** Prefix a command with `rtk proxy <command>` (or its newer alias `rtk bypass <command>`) whenever exact unfiltered stdout is needed (for example, strict machine-readable output such as `rtk proxy git status --porcelain`).
+- **Transparent safety enforcement:** `extensions/orchestrator/bash-policy.ts` unwraps `rtk proxy <command>` and `rtk bypass <command>` transparently just like `rtk <command>` — read-only commands still receive a read-only pass, and dangerous, git-guard, or protected-target commands cannot bypass enforcement behind `rtk proxy`.
+
+### `PI_PEER_REAP_GRACE_MS`
+
+| Parameter | Type | Default | Description | Effect |
+|---|---|---|---|---|
+| `PI_PEER_REAP_GRACE_MS` | int (`50`–`15000`) | `3000` | Process-group reaping grace window (ms) in `scripts/podman-peer-entrypoint.sh`. | Controls how long the Podman peer entrypoint waits after forwarding `SIGTERM`/`SIGINT` (or after `pi` exits with surviving process-group children) before escalating to `SIGKILL` for detached child/grandchild processes. |
+
 ## Temporary Pi 1.7.0 Upstream Workarounds
 
 Two narrow, non-configurable runtime guards in `extensions/shared/pi-upstream-workarounds.ts` (mirrored for non-overflow classification in `packages/pi-sidecar/src/pi-upstream-workarounds.ts`) work around Pi `1.7.0` upstream edge cases (issue `#1578`):
