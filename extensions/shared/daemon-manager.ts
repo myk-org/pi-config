@@ -273,7 +273,7 @@ export function registerDaemonCommand(
   });
 }
 
-/** Register the `daemon_manage` LLM tool wired to all registered daemon extensions (pidash, pidiff). */
+/** Register the `daemon_manage` LLM tool wired to all registered daemon extensions (pidash, pidiff, statuspage). */
 export function registerDaemonManageTool(pi: ExtensionAPI): void {
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
@@ -298,10 +298,10 @@ export function registerDaemonManageTool(pi: ExtensionAPI): void {
     namespace: TOOL_NAMESPACES.runtime,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     description:
-      "Inspect or control local pi-config background daemons (pidash web dashboard or pidiff diff viewer): status, start, stop, or restart (equivalent to /pidash and /pidiff).",
+      "Inspect or control local pi-config background daemons (pidash web dashboard, pidiff diff viewer, or statuspage PR dashboard): status, start, stop, or restart (equivalent to /pidash, /pidiff, and /statuspage).",
     parameters: Type.Object({
-      name: Type.Union([Type.Literal("pidash"), Type.Literal("pidiff")], {
-        description: "Daemon name: 'pidash' (web dashboard) or 'pidiff' (diff viewer).",
+      name: Type.Union([Type.Literal("pidash"), Type.Literal("pidiff"), Type.Literal("statuspage")], {
+        description: "Daemon name: 'pidash' (web dashboard), 'pidiff' (diff viewer), or 'statuspage' (PR & work status page).",
       }),
       action: Type.Union(
         [Type.Literal("status"), Type.Literal("start"), Type.Literal("stop"), Type.Literal("restart")],

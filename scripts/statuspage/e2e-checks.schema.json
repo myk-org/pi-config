@@ -1,0 +1,110 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "statuspage/e2e-checks.schema.json",
+  "title": "Per-PR local verification record (.pi/tmp/statuspage/local-checks.json)",
+  "description": "One object per PR number. `e2e` rows are what the status page renders; a row must be identifiable by a human, so `name` is '<ID> — <what the row checks>' and `status` is one of five tokens. The verdict never carries text: a reason belongs in `detail`.",
+  "type": "object",
+  "additionalProperties": {
+    "type": "object",
+    "required": [
+      "suites",
+      "e2e"
+    ],
+    "properties": {
+      "suites": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "name",
+            "status"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 3
+            },
+            "status": {
+              "enum": [
+                "pass",
+                "fail",
+                "blocked",
+                "not-run",
+                "out-of-scope"
+              ],
+              "description": "`blocked` is accepted for historical rows, while new out-of-scope items should use `out-of-scope` with a tracking issue in `detail`."
+            },
+            "sha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}$"
+            },
+            "detail": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "e2e": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "name",
+            "status"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Z][0-9]+[a-z]? — .{8,}$",
+              "description": "Row id, an em dash, then what the user does or what is checked (>= 8 chars). A bare id, a verdict, or an empty name is invalid: the reader cannot tell what passed."
+            },
+            "status": {
+              "enum": [
+                "pass",
+                "fail",
+                "blocked",
+                "not-run",
+                "out-of-scope"
+              ],
+              "description": "Exactly one token. Put details in `detail` (and `out-of-scope` must reference its tracking issue there)."
+            },
+            "sha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}$",
+              "description": "The head the row actually ran against; the page compares it to the PR head and renders 'stale' on a mismatch."
+            },
+            "detail": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "e2e_not_required": {
+        "type": "string",
+        "minLength": 20,
+        "description": "Set only for a diff with no product surface (tests-only/docs-only): the reason AND the files it covers."
+      },
+      "e2e_exemption": {
+        "type": "object"
+      },
+      "e2e_plan": {
+        "type": "string"
+      },
+      "e2e_plan_rev": {
+        "type": "string"
+      },
+      "e2e_plan_gate": {
+        "type": "string"
+      },
+      "e2e_head": {
+        "type": "string"
+      },
+      "qodo": {
+        "type": "object"
+      },
+      "totals": {
+        "type": "object"
+      }
+    }
+  }
+}

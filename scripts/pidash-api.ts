@@ -140,6 +140,7 @@ export interface PidashApiDeps {
   homeDir?: string;
   packageRoot?: string;
   sidecarPort?: number;
+  statuspagePort?: number;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   probeLocalHttp?: (port: number, urlPath: string, timeoutMs: number) => Promise<{ ok: boolean; status: number; body: any } | null>;
@@ -1342,9 +1343,43 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     deps.sidecarPort ??
     (parsePositiveInt(env.SIDECAR_PORT ?? null) ?? DEFAULT_SIDECAR_PORT);
 
-  const [pidiffProbe, sidecarProbe] = await Promise.all([
+  const homeDir = deps.homeDir ?? os.homedir();
+  const statuspageLockRaw = readRegularSmallTextFile(path.join(homeDir, ".pi", "statuspage-server.lock"), 4096);
+  let statuspagePort: number | null = deps.statuspagePort ?? null;
+  let statuspagePid: number | null = null;
+  if (statuspageLockRaw) {
+    try {
+      const parsed = JSON.parse(statuspageLockRaw);
+      if (parsed && typeof parsed === "object") {
+        const lockPort = Number((parsed as { port?: unknown }).port);
+        const lockPid = Number((parsed as { pid?: unknown }).pid);
+        if (statuspagePort === null && Number.isInteger(lockPort) && lockPort > 0 && lockPort <= 65535) {
+          statuspagePort = lockPort;
+        }
+        if (Number.isInteger(lockPid) && lockPid > 0) {
+          statuspagePid = lockPid;
+        }
+      }
+    } catch {
+      /* ignore corrupt lockfile */
+    }
+  }
+  if (statuspagePort === null) {
+    const envSpPort = parsePositiveInt(env.PI_STATUSPAGE_PORT ?? null);
+    if (envSpPort !== null) {
+      statuspagePort = envSpPort;
+    } else {
+      const settingSpPort = getSetting(cwd, "statuspage_port");
+      if (typeof settingSpPort === "number" && Number.isInteger(settingSpPort) && settingSpPort > 0 && settingSpPort <= 65535) {
+        statuspagePort = settingSpPort;
+      }
+    }
+  }
+
+  const [pidiffProbe, sidecarProbe, statuspageProbe] = await Promise.all([
     pidiffPort !== null ? probe(pidiffPort, "/api/health", HEALTH_PROBE_TIMEOUT_MS) : Promise.resolve(null),
     probe(sidecarPort, "/health", HEALTH_PROBE_TIMEOUT_MS),
+    statuspagePort !== null ? probe(statuspagePort, "/api/health", HEALTH_PROBE_TIMEOUT_MS) : Promise.resolve(null),
   ]);
 
   const pidiffRunning = Boolean(pidiffProbe?.ok && pidiffProbe.body && typeof pidiffProbe.body === "object");
@@ -1357,6 +1392,26 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
   const sidecarBody = sidecarProbe?.body && typeof sidecarProbe.body === "object" ? sidecarProbe.body : null;
   const sidecarRunning = Boolean(sidecarProbe && sidecarBody && typeof sidecarBody.status === "string");
 
+  const statuspageBody =
+    statuspageProbe?.ok && statuspageProbe.body && typeof statuspageProbe.body === "object"
+      ? statuspageProbe.body
+      : null;
+  const statuspageRunning = Boolean(
+    statuspageBody && statuspageBody.service === "statuspage" && statuspageBody.status === "ok",
+  );
+  const resolvedSpPort =
+    statuspageRunning && Number.isInteger(statuspageBody.port)
+      ? (statuspageBody.port as number)
+      : statuspageRunning
+        ? statuspagePort
+        : null;
+  const resolvedSpPid =
+    statuspageRunning && Number.isInteger(statuspageBody.pid)
+      ? (statuspageBody.pid as number)
+      : statuspageRunning
+        ? statuspagePid
+        : null;
+
   return {
     cwd,
     pidash,
@@ -1366,6 +1421,16 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       status: pidiffStatus,
       port: pidiffRunning ? pidiffPort : null,
       pid: pidiffRunning ? pidiffPid : null,
+    },
+    statuspage: {
+      running: statuspageRunning,
+      healthy: statuspageRunning,
+      status: statuspageRunning ? "ok" : "stopped",
+      port: resolvedSpPort,
+      pid: resolvedSpPid,
+      url: resolvedSpPort ? `http://127.0.0.1:${resolvedSpPort}` : null,
+      hub: statuspageRunning ? Boolean(statuspageBody?.hub) : false,
+      repos: statuspageRunning && typeof statuspageBody?.repos === "number" ? (statuspageBody.repos as number) : 0,
     },
     piSidecar: {
       running: sidecarRunning,

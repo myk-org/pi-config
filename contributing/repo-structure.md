@@ -150,6 +150,9 @@ pi-config/
 │   │   └── pidiff-ui/               # React diff viewer UI (@pierre/diffs + @pierre/trees; deep DiffSessionController in src/lib/diff-session-controller.ts)
 │   ├── openai-compatible-discovery/ # Config-gated /v1/models discovery on configured providers
 │   │   └── index.ts                 # Augments the source provider in Pi's ordinary model picker
+│   ├── statuspage/                  # Built-in loopback PR & work Status Page extension (standalone)
+│   │   ├── index.ts                 # Entry point
+│   │   └── statuspage.ts            # Daemon lifecycle, /statuspage command, TUI status link, PiDash info publisher
 │   ├── reload-flag/                 # Agent-triggered extension reload (deploy → flag → ctx.reload → done marker)
 │   │   └── index.ts                 # Watches .pi/run/reload.flag; nonce handshake via reload.pending/reload.done
 │   ├── shared/                      # Shared extension utilities
@@ -157,7 +160,7 @@ pi-config/
 │   │   ├── provider-stream-log.ts   # Shared provider_stream_event hook (#848; gated on log_providers=debug)
 │   │   ├── resolve-binary.ts        # In-process PATH binary resolution
 │   │   ├── openai-compatible-discovery.ts # Discovery config, requests, header resolution, cache, diagnostics
-│   │   ├── daemon-manager.ts        # Deep shared daemon client & lifecycle manager (spawn, health, WebSocket, heartbeat, reconnect, shutdown, /start|stop|restart|status, daemon_manage tool) — shared by pidash and pidiff
+│   │   ├── daemon-manager.ts        # Deep shared daemon client & lifecycle manager (spawn, health, WebSocket, heartbeat, reconnect, shutdown, /start|stop|restart|status, daemon_manage tool) — shared by pidash, pidiff, and statuspage
 │   │   ├── ui-bridge.ts            # #968 bidirectional prompt bridging (select/confirm/input in TUI + browser, first answer wins)
 │   │   ├── pidash-transcript-reducer.ts # Pure browser-safe transcript reducer shared by pidash daemon and pidash-ui (#1398)
 │   │   ├── live-ctx.ts              # isLiveExtensionCtx / resolveSessionStartCtx / firstLiveExtensionCtx
@@ -240,6 +243,13 @@ pi-config/
 │   ├── pidiff-server.ts             # Pidiff per-project server (diff hub with review comments, one per project cwd)
 │   ├── pidiff-git-diff.ts           # Batched git cat-file blob reader, diff status parser, and worktree list parser
 │   ├── pidiff-git-ignore.ts         # Chokidar gitignore filter (top-level dirs vs nested prefixes)
+│   ├── statuspage/                  # Built-in general-purpose 2-layer Status Page (Python stdlib + Node SSR)
+│   │   ├── statuspage.py            # 2-layer PR & work status generator (Universal Core + composable gates)
+│   │   ├── statuspage_server.py     # Loopback-only SSE + multi-repo Hub HTTP server with /api/health & lockfile
+│   │   ├── statuspage.html          # Adaptive status page template & client-side SSE renderer
+│   │   ├── statuspage.render.mjs    # ESM Node SSR pre-renderer
+│   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
+│   │   └── e2e-checks.schema.json   # Local E2E check record schema
 │   ├── serve-ui.ts                  # Shared static UI serving + auto-build for daemon servers
 │   ├── pr-retro-collect.mjs         # Deterministic $0 PR + session + check-config telemetry collector (issue #1343)
 │   ├── diagnostic-report-collect.mjs # Deterministic $0 runtime snapshot & redacted session warn/error log collector (issue #1446)

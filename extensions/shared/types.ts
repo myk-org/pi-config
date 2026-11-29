@@ -24,6 +24,8 @@ export interface SessionInfo {
   contextWindow?: number;
   thinkingLevel?: string;
   diffPort?: number | null;
+  statuspagePort?: number | null;
+  statuspageSlug?: string | null;
   /** Activity is distinct from transport streaming and queued browser prompts. */
   activity?: "working" | "waiting_for_input" | "idle";
   activitySequence?: number;

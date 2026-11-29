@@ -1166,6 +1166,8 @@ function registeredSession(parsed: any): SessionInfo {
     ...(typeof parsed.containerName === "string" && parsed.containerName.trim() ? { containerName: parsed.containerName.trim() } : {}),
     contextWindow: parsed.contextWindow || 0,
     diffPort: parsed.diffPort || null,
+    statuspagePort: parsed.statuspagePort || null,
+    statuspageSlug: typeof parsed.statuspageSlug === "string" && parsed.statuspageSlug.trim() ? parsed.statuspageSlug.trim() : null,
     thinkingLevel: parsed.thinkingLevel || "medium",
     name: parsed.name || undefined,
     comsName: parsed.comsName || undefined,

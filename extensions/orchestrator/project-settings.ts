@@ -80,6 +80,7 @@ type SpecialSettingValueMap = {
   commit_trailer: boolean | string;
   dangerous_command_allowlist: string[];
   restricted_folders: string[];
+  statuspage_required_checks: string[];
   tool_permissions: ToolPermissions;
   agent_overrides: AgentOverrides;
   lsp_servers: LspServersConfig;

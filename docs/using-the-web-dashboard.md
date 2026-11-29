@@ -43,16 +43,16 @@ Open a specific session or supervised COMS peer directly via URL query parameter
 
 Deep-link targets override `localStorage` on initial load, retry automatically as late-arriving WebSocket sessions (`session_added` / `session_updated`) appear (including promoting a provisional inactive `?peer=` match when an active match arrives during the settling window), auto-expand collapsed sidebar groups/parents/Coms/Archived sections, cancel immediately if you manually select another session, and fall back gracefully to normal `localStorage` session restore when no target matches.
 
-### Dashboard vs. Diff Viewer
+### Dashboard vs. Diff Viewer vs. Status Page
 
-The project uses two distinct web interfaces depending on what you need to accomplish:
+The project uses three distinct web interfaces depending on what you need to accomplish:
 
-| Feature | `/pidash` (Web Dashboard) | `/pidiff` (Diff Viewer) |
-|---------|---------------------------|-------------------------|
-| **Scope** | Global (sees all active sessions) | Local (tied to the current project) |
-| **Port Mapping** | Fixed (`19190` by default) | Dynamic (allocates a random free port) |
-| **Primary Use** | Session switching, model/thinking config, background task monitoring | Visualizing git diffs, publishing inline code review comments |
-| **Commands** | `/pidash start`, `/pidash stop`, `/pidash restart`, `/pidash status` | `/pidiff start`, `/pidiff stop`, `/pidiff restart`, `/pidiff status` |
+| Feature | `/pidash` (Web Dashboard) | `/pidiff` (Diff Viewer) | `/statuspage` (PR Status Page) |
+|---------|---------------------------|-------------------------|--------------------------------|
+| **Scope** | Global (sees all active sessions) | Local (tied to the current project) | Multi-repo Hub (or single-repo) |
+| **Port Mapping** | Fixed (`19190` by default) | Dynamic (allocates a random free port) | Fixed (`47145` by default) |
+| **Primary Use** | Session switching, model/thinking config, background task monitoring | Visualizing git diffs, publishing inline code review comments | Live PR readiness (`Ready for you` / `Not ready`), CI, worktrees, peers, issues |
+| **Commands** | `/pidash start`, `/pidash stop`, `/pidash restart`, `/pidash status` | `/pidiff start`, `/pidiff stop`, `/pidiff restart`, `/pidiff status` | `/statuspage`, `/statuspage start`, `/statuspage stop`, `/statuspage restart`, `/statuspage status` |
 
 ### Using the Project Diff Viewer
 
@@ -75,6 +75,14 @@ To check the health and port of your active diff server at any time, run:
 ```
 
 > **Tip:** If you need to forcefully reset the project diff viewer, run `/pidiff restart`. This kills the local server and allocates a new random port.
+
+### Built-in Status Page (`/statuspage`)
+
+The `statuspage` extension runs a loopback-only SSE HTTP hub (`http://127.0.0.1:<statuspage_port>`, default `47145`) that renders a live `Ready for you` / `Not ready` board for open pull requests, worktrees, COMS peers, running async agents, open issues, and recently merged PRs.
+
+- **Navigation links:** When running, the TUI footer displays a clickable `status` link (`8b-statuspage` slot) and PiDash's info bar displays a `status` link next to `diff` deep-linking directly to `/?repo=<slug>`.
+- **2-layer readiness model:** Works out of the box on any GitHub repository (mergeability, required CI checks, GitHub review decision, unresolved threads) while hiding inactive optional gate pills. Repositories using stricter workflows can configure `statuspage_ai_reviewer` (`auto` | `qodo` | `coderabbit` | `off`), `statuspage_e2e_gate` (`auto` | `required` | `advisory` | `off`), `statuspage_stage_branch` (`auto` | `off` | `<branch>`), and `statuspage_required_checks` in `pi-config-settings.json`.
+- **Commands & tool parity:** Use `/statuspage [start|stop|restart|status]` or `daemon_manage(name="statuspage", action=...)`.
 
 ### Optional: Automated Visual Smoke Triage with models.classify()
 

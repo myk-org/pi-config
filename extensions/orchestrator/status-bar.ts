@@ -21,15 +21,16 @@ const log = createLogger("status-bar");
 
 /** Slot sort-keys — alphabetical order determines left-to-right position in the bar. */
 const SLOTS = {
-  afk:       "0-afk",
-  time:      "1-time",
-  async:     "2-async",
-  crons:     "3-crons",
-  dream:     "3b-dream",
-  git:       "4-git",
-  worktrees: "4a-worktrees",
-  trail:     "4b-trail",
-  review:    "5-review",
+  afk:        "0-afk",
+  time:       "1-time",
+  async:      "2-async",
+  crons:      "3-crons",
+  dream:      "3b-dream",
+  git:        "4-git",
+  worktrees:  "4a-worktrees",
+  trail:      "4b-trail",
+  review:     "5-review",
+  statuspage: "8b-statuspage",
 } as const;
 
 export type StatusBarSlot = keyof typeof SLOTS;

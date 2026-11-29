@@ -10,6 +10,7 @@ Two complementary servers handle real-time UI and IPC. They share the same WebSo
 |-----------|-------|------|----------------|
 | **pidash** | Shared across all `pi` sessions on the machine | Fixed (default `19190`, overridable) | Global web dashboard — sessions, prompts, async status |
 | **pidiff** | One instance per project working directory | Free port chosen at start | Project diff viewer with review comments |
+| **statuspage** | Shared multi-repo Hub (or single-repo) | Fixed (default `47145`, overridable) | Loopback SSE PR & work Status Page with 2-layer readiness gates |
 
 | Layer | Role | Typical state |
 |-------|------|----------------|
@@ -35,7 +36,9 @@ Two complementary servers handle real-time UI and IPC. They share the same WebSo
 
 **pidiff** binds a free local port for the current project and records that port (and PID when known) under the project’s `.pi/run/` directory as `pidiff.port` / `pidiff.pid` (with `.pi/tmp` read as a legacy fallback). That avoids collisions when several projects run diffs at once. A concurrent-spawn guard uses a separate `pidiff.spawning` lock, cleared after `pidiff_stale_lock_timeout_ms` (default `60000`). Linked worktrees belonging to the same git repository and host-verified rootless Podman sandbox clones (`~/.pi/sandboxes/<container>/workspace` whose host-owned sibling `source.json` outside the `:rw` mount resolves to a checkout of the same repository) can register against the main checkout's running `pidiff` hub; unrelated repositories and symlink/traversal escapes remain rejected. Active Podman sandbox workspaces appear alongside linked worktrees with a `🐳` badge and peer/branch label, diff both uncommitted changes and branch commits against the default base branch, and honor `?session=...&worktree=...&branch=...` deep-link query parameters on load (before falling back to `localStorage`). In the UI, Refresh reloads in place and is disabled while the WebSocket is down; nested `.gitignore` files do not skip top-level directories (handled by `scripts/pidiff-git-diff.ts` and `scripts/pidiff-git-ignore.ts`).
 
-> **Note:** Toggle either server with `pidash_enable` / `pidiff_enable` (or their env vars). See [Configuration & Settings](configuration.html).
+**statuspage** listens strictly on `127.0.0.1` (`statuspage_port`, default `47145`, env `PI_STATUSPAGE_PORT`), writes `~/.pi/statuspage-server.lock`, enforces loopback client, `Host` (anti-DNS-rebinding), and `Origin` checks (HTTP `403` otherwise), and serves `GET /api/health`, `GET /repos.json`, `GET /events` (SSE), `POST /refresh`, and `POST /api/repos` in Hub mode. Logs live under `~/.pi/statuspage-server.log`.
+
+> **Note:** Toggle any daemon with `pidash_enable`, `pidiff_enable`, or `statuspage_enable` (or their env vars). See [Configuration & Settings](configuration.html).
 
 ### Health checks, heartbeats, and reconnect
 
@@ -70,7 +73,7 @@ In addition to `GET /api/health` and `GET /api/sessions`, `pidash` exposes 15 re
 | `GET /api/review` | `cwd=<repo>` | Review loop state (`enabled`, `status` `clean`/`findings`/`needed`, `lastReviewedSha`, `cycle`, `findingsCount`) |
 | `GET /api/trail` | `cwd=<repo>`, `session=<id>` | Trail index status (`indexed`/`stale`/`missing`), file/node counts, and session token savings |
 | `GET /api/skills` | `cwd=<repo>` | Loaded skills plus adopted (`skill-maintenance: auto`) vs unmarked adoptable lists |
-| `GET /api/daemons` | `cwd=<repo>` | Health and ports for `pidash`, `pidiff`, and `pi-sidecar` (when active) |
+| `GET /api/daemons` | `cwd=<repo>` | Health, ports, and URLs for `pidash`, `pidiff`, `statuspage`, and `pi-sidecar` (when active) |
 | `GET /api/security` | `cwd=<repo>` | Read-only policy posture counts/flags only (`secret_obfuscation`, `restricted_folders`, `tool_permissions`, `turn_snapshots`, `advisor`; never secret values or paths) |
 | `GET /api/version` | — | Installed `pi`, `MIN_PI_VERSION`, `pi-orchestrator-config`, `myk-pi-tools`, and Node versions |
 | `GET /api/status` | `cwd=<repo>`, `project=<slug\|*>` | Combined JSON snapshot aggregating sessions and all 14 domains in one request |

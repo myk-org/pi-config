@@ -7,6 +7,8 @@ import type { PanelTab } from "@/components/SidePanel";
 import { formatCompactTotal, formatExactTotal } from "@/lib/format-total";
 import { createLogger } from "@/lib/create-logger";
 import { supportsReasoning, THINKING_LEVELS } from "@/lib/model-capabilities";
+import { buildStatuspageUrl, deriveStatuspageRepoSlug } from "@/lib/pidash-ux-helpers";
+export { buildStatuspageUrl, deriveStatuspageRepoSlug };
 
 const log = createLogger("InfoBar");
 
@@ -54,6 +56,8 @@ export function buildPidiffUrl(
   return `http://localhost:${session.diffPort}/${parts.length ? `?${parts.join("&")}` : ""}`;
 }
 
+
+
 export function InfoBar({ session, model, tokens, send, onMessage, activePanel, onOpenPanel, onCompact }: Props) {
   const inactive = !session.active;
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -76,6 +80,33 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
     tasks: Array<{ id: string; description: string; schedule: string; lastRun?: number; nextRun?: number; leader?: boolean; paused?: boolean }>;
   }>({ count: 0, tasks: [] });
   const [podmanBuild, setPodmanBuild] = useState<{ state: string; targetTag?: string | null; logPath?: string } | null>(null);
+  const [daemonStatuspagePort, setDaemonStatuspagePort] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (session.statuspagePort) return;
+    let cancelled = false;
+    const query = session.cwd ? `?cwd=${encodeURIComponent(session.cwd)}` : "";
+    fetch(`/api/daemons${query}`, { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        const sp = data?.statuspage;
+        if (sp?.running && typeof sp.port === "number" && sp.port > 0) {
+          setDaemonStatuspagePort(sp.port);
+        } else {
+          setDaemonStatuspagePort(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDaemonStatuspagePort(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session.statuspagePort, session.cwd]);
+
+  const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
+  const statuspageUrl = buildStatuspageUrl(session, daemonStatuspagePort, browserHostname);
   const filterRef = useRef<HTMLInputElement>(null);
   const thinkingButtonRef = useRef<HTMLButtonElement>(null);
   const thinkingOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -638,6 +669,23 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
             title="Open the pidiff diff viewer for this session's working tree"
           >
             diff <ExternalLink className="h-3 w-3" />
+          </a>
+        )}
+
+        {/* Built-in Status Page — mount only when statuspage daemon is running (#1550). */}
+        {statuspageUrl && (
+          <a
+            data-testid="pidash-statuspage-link"
+            href={statuspageUrl}
+            target="_blank"
+            rel="noreferrer"
+            className={cn(
+              "flex items-center gap-0.5 text-primary hover:underline shrink-0",
+              !session.diffPort && "border-l border-border pl-2.5",
+            )}
+            title="Open the built-in PR & work Status Page for this repository"
+          >
+            status <ExternalLink className="h-3 w-3" />
           </a>
         )}
 

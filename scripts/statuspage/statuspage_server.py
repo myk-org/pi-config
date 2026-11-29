@@ -1,0 +1,1207 @@
+#!/usr/bin/env python3
+"""Localhost status-page server with POST /refresh, SSE /events, local watcher, and multi-repo mode.
+
+Single-repo mode preserves root paths 1:1:
+  GET  /               (index.html)
+  GET  /index.html
+  GET  /status.json
+  POST /refresh
+  GET  /last-refresh
+  GET  /events         (SSE)
+  GET  /repos.json     ({"multi": false, ...})
+
+Multi-repo mode (pass ``--repo-dir PATH`` or ``--repo-dir NAME=PATH`` 2+ times):
+  GET  / , /index.html          (unified repo-switcher view)
+  GET  /repos.json              (all configured repos + summary counts)
+  GET  /events                  (global SSE across all repos)
+  GET  /r/<slug>/index.html
+  GET  /r/<slug>/status.json
+  POST /r/<slug>/refresh
+  GET  /r/<slug>/last-refresh
+  GET  /r/<slug>/events         (per-repo SSE)
+
+Every HTTP response (HTML, JSON, errors, SSE) carries:
+  Cache-Control: no-store, max-age=0
+  Pragma: no-cache
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import mimetypes
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from html import escape as html_escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import unquote, urlsplit
+from urllib.request import Request, urlopen
+
+log = logging.getLogger("statuspage_server")
+
+SCRIPT = Path(__file__).with_name("statuspage.py")
+DEFAULT_REGISTRY_PATH = Path.home() / ".pi" / "statuspage" / "repos.json"
+DEFAULT_LOCKFILE_PATH = Path.home() / ".pi" / "statuspage-server.lock"
+LOOPBACK_HOST_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$", re.IGNORECASE)
+LOOPBACK_ORIGIN_RE = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$", re.IGNORECASE)
+MAX_BODY_BYTES = 64 * 1024
+KEEPALIVE_INTERVAL_SECONDS = 25.0
+SSE_POLL_INTERVAL_SECONDS = 0.5
+GENERATE_TIMEOUT_SECONDS = 900
+
+# Exposed lock for single-repo callers/tests; each RepoTarget also carries its own lock.
+_GENERATE_LOCK = threading.Lock()
+
+
+@dataclass
+class RepoTarget:
+    slug: str
+    label: str
+    repo_path: Path
+    out_dir: Path
+    config_path: Path | None = None
+    skip_qodo: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    last_lock: threading.Lock = field(default_factory=threading.Lock)
+    last_refresh: dict[str, Any] = field(default_factory=lambda: {"at": "", "ok": None, "detail": "", "digest": ""})
+
+    def get_last_refresh(self) -> dict[str, Any]:
+        with self.last_lock:
+            return dict(self.last_refresh)
+
+    def set_last_refresh(self, *, at: str, ok: bool, detail: str, digest: str) -> None:
+        with self.last_lock:
+            self.last_refresh["at"] = at
+            self.last_refresh["ok"] = ok
+            self.last_refresh["detail"] = detail
+            self.last_refresh["digest"] = digest
+
+
+def _slugify(name: str, used: set[str]) -> str:
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip().lower()).strip("-") or "repo"
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def _parse_repo_spec(spec: str) -> tuple[str, Path]:
+    raw = spec.strip()
+    if "=" in raw and not Path(raw).exists():
+        label, path_part = raw.split("=", 1)
+        resolved = Path(path_part.strip()).resolve()
+        return label.strip() or resolved.name, resolved
+    resolved = Path(raw).resolve()
+    return resolved.name, resolved
+
+
+def _coms_slugs(repo_dir: Path) -> list[str]:
+    resolved = str(repo_dir.resolve())
+    regex_slug = re.sub(r"[^A-Za-z0-9]+", "__", resolved).strip("_")
+    slash_slug = resolved.lstrip("/").replace("/", "__")
+    slugs: list[str] = []
+    for slug in (regex_slug, slash_slug):
+        if slug and slug not in slugs:
+            slugs.append(slug)
+    return slugs
+
+
+def _resolve_git_dir(repo_dir: Path) -> Path | None:
+    dot_git = repo_dir / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            first_line = dot_git.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if first_line.startswith("gitdir:"):
+            raw = first_line.removeprefix("gitdir:").strip()
+            candidate = Path(raw)
+            return candidate if candidate.is_absolute() else (repo_dir / candidate).resolve()
+    return None
+
+
+def _stat_entry(key: str, path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (key, st.st_mtime_ns, st.st_size)
+
+
+def compute_local_fingerprint(
+    repo_dir: Path,
+    out_dir: Path,
+    *,
+    coms_root: Path | None = None,
+) -> tuple[tuple[str, int, int], ...]:
+    """Stat-only fingerprint of local git refs, worktrees, COMS agents, and status inputs."""
+    entries: list[tuple[str, int, int]] = []
+
+    git_dir = _resolve_git_dir(repo_dir)
+    if git_dir is not None:
+        for fixed_name in ("HEAD", "packed-refs"):
+            item = _stat_entry(f"git:{fixed_name}", git_dir / fixed_name)
+            if item is not None:
+                entries.append(item)
+
+        refs_heads = git_dir / "refs" / "heads"
+        if refs_heads.is_dir():
+            for walk_root, _dirs, files in os.walk(refs_heads):
+                root_path = Path(walk_root)
+                for fname in files:
+                    fpath = root_path / fname
+                    try:
+                        rel = fpath.relative_to(refs_heads).as_posix()
+                    except ValueError:
+                        rel = fname
+                    item = _stat_entry(f"ref:{rel}", fpath)
+                    if item is not None:
+                        entries.append(item)
+
+        worktrees_dir = git_dir / "worktrees"
+        if worktrees_dir.is_dir():
+            try:
+                wt_children = list(worktrees_dir.iterdir())
+            except OSError:
+                wt_children = []
+            for wt_dir in wt_children:
+                if not wt_dir.is_dir():
+                    continue
+                item = _stat_entry(f"wt:{wt_dir.name}/HEAD", wt_dir / "HEAD")
+                if item is not None:
+                    entries.append(item)
+
+    base_coms = coms_root if coms_root is not None else (Path.home() / ".pi" / "coms" / "projects")
+    for slug in _coms_slugs(repo_dir):
+        agents_dir = base_coms / slug / "agents"
+        if agents_dir.is_dir():
+            try:
+                agent_files = list(agents_dir.glob("*.json"))
+            except OSError:
+                agent_files = []
+            for agent_file in agent_files:
+                item = _stat_entry(f"coms:{slug}/{agent_file.name}", agent_file)
+                if item is not None:
+                    entries.append(item)
+
+    for fname in ("local-checks.json", "attention.json", "stage-checks.json"):
+        item = _stat_entry(f"out:{fname}", out_dir / fname)
+        if item is not None:
+            entries.append(item)
+
+    entries.sort()
+    return tuple(entries)
+
+
+def regenerate_target(target: RepoTarget, *, use_global_lock: bool = False) -> tuple[int, str, str]:
+    """Run ``statuspage.py`` for ``target``, serialized behind its lock."""
+    lock = _GENERATE_LOCK if use_global_lock else target.lock
+    with lock:
+        cmd = [
+            sys.executable,
+            str(SCRIPT),
+            "--repo-path",
+            str(target.repo_path),
+            "--out",
+            str(target.out_dir),
+        ]
+        if target.config_path is not None:
+            cmd.extend(["--config", str(target.config_path)])
+        if target.skip_qodo:
+            cmd.append("--skip-qodo")
+
+        digest = ""
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=GENERATE_TIMEOUT_SECONDS,
+                check=False,
+            )
+            stdout_text = (proc.stdout or "").strip()
+            lines = stdout_text.splitlines()
+            if proc.returncode == 0:
+                detail = lines[0] if lines else ""
+                digest = stdout_text
+            else:
+                detail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+            code = proc.returncode
+        except (OSError, subprocess.SubprocessError) as exc:
+            code = 1
+            detail = f"generator error: {exc}"
+
+        finished_at = datetime.now(UTC).isoformat(timespec="seconds")
+        target.set_last_refresh(at=finished_at, ok=(code == 0), detail=detail, digest=digest)
+        return code, detail, finished_at
+
+
+def _is_loopback_client(addr: str) -> bool:
+    return addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not isinstance(host, str):
+        return False
+    return bool(LOOPBACK_HOST_RE.match(host.strip()))
+
+
+def _is_loopback_origin(origin: str | None) -> bool:
+    if not origin:
+        return True
+    return bool(LOOPBACK_ORIGIN_RE.match(origin.strip()))
+
+
+def write_lockfile(path: Path, port: int, *, hub: bool) -> None:
+    """Atomically write ``~/.pi/statuspage-server.lock`` with owner-only permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "pid": os.getpid(),
+        "port": int(port),
+        "url": f"http://127.0.0.1:{int(port)}",
+        "hub": bool(hub),
+        "startedAt": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    tmp = path.with_suffix(".lock.tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    log.info("wrote statuspage lockfile path=%s port=%d pid=%d", path, port, os.getpid())
+
+
+def remove_lockfile(path: Path) -> None:
+    """Remove lockfile only if it still belongs to this process."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("pid") not in (None, os.getpid()):
+            return
+    except (OSError, json.JSONDecodeError):
+        pass
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _load_registry(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    raw_repos = data.get("repos") if isinstance(data, dict) else data
+    if not isinstance(raw_repos, list):
+        return []
+    entries: list[dict[str, str]] = []
+    for item in raw_repos:
+        if not isinstance(item, dict):
+            continue
+        repo_path = str(item.get("repo_path") or "").strip()
+        if not repo_path:
+            continue
+        entries.append({
+            "repo_path": repo_path,
+            "label": str(item.get("label") or "").strip(),
+            "out_dir": str(item.get("out_dir") or "").strip(),
+        })
+    return entries
+
+
+def _save_registry(path: Path, targets: list[RepoTarget]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    payload = {
+        "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "repos": [
+            {
+                "slug": t.slug,
+                "label": t.label,
+                "repo_path": str(t.repo_path),
+                "out_dir": str(t.out_dir),
+            }
+            for t in targets
+        ],
+    }
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def watch_targets(
+    targets_source: list[RepoTarget] | Callable[[], list[RepoTarget]],
+    *,
+    watch_interval: float,
+    debounce: float,
+    stop_event: threading.Event,
+    single_repo: bool,
+) -> None:
+    """Trigger debounced regeneration for each target only when its local fingerprint changes."""
+    get_targets = targets_source if callable(targets_source) else (lambda: targets_source)
+    initial = get_targets()
+    last_fps = {t.slug: compute_local_fingerprint(t.repo_path, t.out_dir) for t in initial}
+    pending_fps = dict(last_fps)
+    pending_since: dict[str, float | None] = {t.slug: None for t in initial}
+    first_dirty_at: dict[str, float | None] = {t.slug: None for t in initial}
+    max_debounce_wait = max(debounce * 3.0, 10.0)
+
+    while not stop_event.is_set():
+        any_pending = any(v is not None for v in pending_since.values())
+        wait_s = max(0.1, min(watch_interval, debounce)) if (any_pending and debounce > 0) else watch_interval
+        if wait_s > 0 and stop_event.wait(wait_s):
+            return
+
+        targets = get_targets()
+        active_slugs = {t.slug for t in targets}
+        for stale in list(last_fps):
+            if stale not in active_slugs:
+                last_fps.pop(stale, None)
+                pending_fps.pop(stale, None)
+                pending_since.pop(stale, None)
+                first_dirty_at.pop(stale, None)
+
+        now = time.monotonic()
+        for target in targets:
+            slug = target.slug
+            current_fp = compute_local_fingerprint(target.repo_path, target.out_dir)
+            if slug not in last_fps:
+                last_fps[slug] = current_fp
+                pending_fps[slug] = current_fp
+                pending_since[slug] = None
+                first_dirty_at[slug] = None
+                continue
+            if current_fp != pending_fps[slug]:
+                pending_fps[slug] = current_fp
+                pending_since[slug] = now
+                dirty_start = first_dirty_at[slug]
+                if dirty_start is None:
+                    dirty_start = now
+                    first_dirty_at[slug] = dirty_start
+                if debounce > 0 and (now - dirty_start) < max_debounce_wait:
+                    continue
+
+            ps = pending_since[slug]
+            fd = first_dirty_at[slug]
+            if ps is not None and (
+                debounce <= 0 or (now - ps) >= debounce or (fd is not None and (now - fd) >= max_debounce_wait)
+            ):
+                pending_since[slug] = None
+                first_dirty_at[slug] = None
+                if pending_fps[slug] != last_fps[slug]:
+                    regenerate_target(target, use_global_lock=single_repo)
+                    refreshed_fp = compute_local_fingerprint(target.repo_path, target.out_dir)
+                    last_fps[slug] = refreshed_fp
+                    pending_fps[slug] = refreshed_fp
+
+
+def _read_status_snapshot(
+    status_path: Path,
+    last_stat: tuple[int, int, int] | None,
+) -> tuple[tuple[int, int, int] | None, str | None, str]:
+    """Check ``status.json`` by stat first; hash and parse ``generated_at`` only when stat changes."""
+    try:
+        st = status_path.stat()
+    except OSError:
+        return None, None, ""
+    stat_key = (st.st_ino, st.st_mtime_ns, st.st_size)
+    if stat_key == last_stat:
+        return stat_key, None, ""
+    try:
+        raw = status_path.read_bytes()
+    except OSError:
+        return last_stat, None, ""
+    digest = hashlib.sha256(raw).hexdigest()
+    generated_at = ""
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+        if isinstance(parsed, dict):
+            generated_at = str(parsed.get("generated_at") or "")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    return stat_key, digest, generated_at
+
+
+def _repo_summary_entry(target: RepoTarget) -> dict[str, Any]:
+    name = target.label
+    summary: dict[str, Any] = {}
+    generated_at = ""
+    status_path = target.out_dir / "status.json"
+    if status_path.is_file():
+        try:
+            data = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                name = str(data.get("repo") or name)
+                raw_summary = data.get("summary")
+                summary = raw_summary if isinstance(raw_summary, dict) else {}
+                generated_at = str(data.get("generated_at") or "")
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        "slug": target.slug,
+        "label": target.label,
+        "name": name,
+        "path": str(target.repo_path),
+        "generated_at": generated_at,
+        "summary": summary,
+        "index_url": f"/r/{target.slug}/index.html",
+        "status_url": f"/r/{target.slug}/status.json",
+        "refresh_url": f"/r/{target.slug}/refresh",
+        "events_url": f"/r/{target.slug}/events",
+        "last_refresh_url": f"/r/{target.slug}/last-refresh",
+    }
+
+
+def _sanitize_label(raw: str) -> str:
+    cleaned = "".join(ch for ch in raw if ch >= " " and ch != "\x7f").strip()
+    return cleaned[:128]
+
+
+def _fallback_html(target: RepoTarget | None) -> bytes:
+    label = _sanitize_label(target.label if target is not None else "Projects") or "Projects"
+    safe_label = html_escape(label, quote=True)
+    template = (Path(__file__).parent / "statuspage.html").read_text(encoding="utf-8")
+    empty_payload: dict[str, Any] = {
+        "generated_at": "",
+        "repo": label,
+        "prs": [],
+        "no_pr": [],
+        "scratch": [],
+        "merged": [],
+        "coms_peers": [],
+        "open_issues": [],
+        "stage": None,
+        "attention": [],
+        "summary": {"open": 0, "qodo_approved": 0, "failing_check": 0, "ready_for_user": 0},
+    }
+    replacements = {
+        "__TITLE__": f"{safe_label} — PR status",
+        "__HEADING__": f"{safe_label} PR status",
+        "__DATA__": json.dumps(empty_payload).replace("</", "<\\/"),
+        "__PODMAN_BUILD__": "",
+        "__STAGE__": "",
+        "__ATTENTION__": "",
+        "__CARDS__": "",
+        "__NO_PR__": "",
+        "__RUNNING_AGENTS__": "",
+        "__COMS_PEERS__": "",
+        "__OPEN_ISSUES__": "",
+        "__MERGED__": "",
+    }
+    pattern = re.compile("|".join(re.escape(k) for k in replacements))
+    html = pattern.sub(lambda m: replacements[m.group(0)], template)
+    return html.encode("utf-8")
+
+
+class StatusPageHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        *,
+        targets: list[RepoTarget],
+        multi_repo: bool,
+        stop_event: threading.Event,
+        hub_mode: bool = False,
+        registry_path: Path | None = None,
+        default_skip_qodo: bool = False,
+    ) -> None:
+        self.targets_lock = threading.RLock()
+        self.targets = list(targets)
+        self.targets_by_slug = {t.slug: t for t in self.targets}
+        self.multi_repo = multi_repo or hub_mode
+        self.hub_mode = hub_mode
+        self.registry_path = registry_path
+        self.default_skip_qodo = default_skip_qodo
+        self.repos_version = 0
+        self.stop_event = stop_event
+        self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
+        super().__init__(server_address, handler_cls)
+
+    def snapshot_targets(self) -> list[RepoTarget]:
+        with self.targets_lock:
+            return list(self.targets)
+
+    def get_target(self, slug: str) -> RepoTarget | None:
+        with self.targets_lock:
+            return self.targets_by_slug.get(slug)
+
+    def register_repo(
+        self,
+        repo_path: Path,
+        *,
+        label: str = "",
+        out_dir: Path | None = None,
+        config_path: Path | None = None,
+        skip_qodo: bool | None = None,
+    ) -> tuple[RepoTarget, bool]:
+        resolved_repo = repo_path.resolve()
+        if not resolved_repo.is_dir() or _resolve_git_dir(resolved_repo) is None:
+            raise ValueError(f"not a git repository: {resolved_repo}")
+        resolved_out = (
+            out_dir.resolve() if out_dir is not None else (resolved_repo / ".pi" / "tmp" / "statuspage").resolve()
+        )
+        resolved_out.mkdir(parents=True, exist_ok=True)
+        with self.targets_lock:
+            for existing in self.targets:
+                if existing.repo_path == resolved_repo:
+                    changed = False
+                    if label and label != existing.label:
+                        existing.label = label
+                        changed = True
+                    if out_dir is not None and resolved_out != existing.out_dir:
+                        existing.out_dir = resolved_out
+                        changed = True
+                    if changed:
+                        self.repos_version += 1
+                        if self.registry_path is not None:
+                            _save_registry(self.registry_path, self.targets)
+                    return existing, False
+            used = set(self.targets_by_slug.keys())
+            effective_label = label.strip() or resolved_repo.name
+            slug = _slugify(effective_label, used)
+            target = RepoTarget(
+                slug=slug,
+                label=effective_label,
+                repo_path=resolved_repo,
+                out_dir=resolved_out,
+                config_path=config_path,
+                skip_qodo=self.default_skip_qodo if skip_qodo is None else bool(skip_qodo),
+            )
+            self.targets.append(target)
+            self.targets_by_slug[slug] = target
+            if len(self.targets) > 1 or self.hub_mode:
+                self.multi_repo = True
+            if not self.out_dir:
+                self.out_dir = str(target.out_dir)
+            self.repos_version += 1
+            if self.registry_path is not None:
+                _save_registry(self.registry_path, self.targets)
+            return target, True
+
+    def unregister_repo(self, slug: str) -> bool:
+        with self.targets_lock:
+            target = self.targets_by_slug.pop(slug, None)
+            if target is None:
+                return False
+            self.targets = [t for t in self.targets if t.slug != slug]
+            self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
+            self.repos_version += 1
+            if self.registry_path is not None:
+                _save_registry(self.registry_path, self.targets)
+            return True
+
+
+class StatusPageHandler(BaseHTTPRequestHandler):
+    server: StatusPageHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Silence per-request access logs."""
+
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        super().end_headers()
+
+    def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(status, "application/json; charset=utf-8", body)
+
+    def _reject_unless_loopback(self) -> bool:
+        """Enforce loopback client, Host (anti-DNS-rebinding), and Origin headers. Returns True if rejected."""
+        client_ip = self.client_address[0] if self.client_address else ""
+        if not _is_loopback_client(client_ip):
+            log.warning("rejected non-loopback client ip=%s", client_ip)
+            self._send_json(403, {"error": "loopback only"})
+            return True
+        host = self.headers.get("Host")
+        if host is not None and not _is_loopback_host(host):
+            log.warning("rejected non-loopback Host header host=%s", host)
+            self._send_json(403, {"error": "forbidden host"})
+            return True
+        origin = self.headers.get("Origin")
+        if origin and not _is_loopback_origin(origin):
+            log.warning("rejected non-loopback Origin header origin=%s", origin)
+            self._send_json(403, {"error": "forbidden origin"})
+            return True
+        return False
+
+    def _serve_file(self, out_dir: Path, rel_path: str, *, fallback_target: RepoTarget | None = None) -> None:
+        clean_rel = rel_path.lstrip("/") or "index.html"
+        try:
+            root = out_dir.resolve()
+            candidate = (root / clean_rel).resolve()
+            candidate.relative_to(root)
+        except ValueError:
+            self._send_json(403, {"error": "forbidden"})
+            return
+
+        if not candidate.is_file():
+            if clean_rel == "index.html" and fallback_target is not None:
+                self._send_bytes(200, "text/html; charset=utf-8", _fallback_html(fallback_target))
+                return
+            self._send_json(404, {"error": f"not found: {clean_rel}"})
+            return
+
+        ctype, _ = mimetypes.guess_type(str(candidate))
+        if not ctype:
+            ctype = "application/octet-stream"
+        if ctype.startswith(("text/", "application/json", "application/javascript")):
+            ctype = f"{ctype}; charset=utf-8"
+        try:
+            data = candidate.read_bytes()
+        except OSError as exc:
+            self._send_json(500, {"error": str(exc)})
+            return
+        self._send_bytes(200, ctype, data)
+
+    def _handle_refresh(self, target: RepoTarget) -> None:
+        code, detail, finished_at = regenerate_target(target, use_global_lock=not self.server.multi_repo)
+        if code != 0:
+            self._send_json(500, {"ok": False, "generated_at": finished_at, "detail": detail})
+            return
+        status_path = target.out_dir / "status.json"
+        try:
+            payload = json.loads(status_path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise TypeError("status.json root is not an object")
+        except (OSError, json.JSONDecodeError, TypeError) as exc:
+            self._send_json(500, {"ok": False, "generated_at": finished_at, "detail": f"status.json unreadable: {exc}"})
+            return
+        payload["refresh"] = {"ok": True, "finished_at": finished_at, "detail": detail}
+        self._send_json(200, payload)
+
+    def _handle_sse(self, single_slug: str | None = None) -> None:
+        stop_event = self.server.stop_event
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        def current_targets() -> list[RepoTarget]:
+            if single_slug is not None:
+                t = self.server.get_target(single_slug)
+                return [t] if t is not None else []
+            return self.server.snapshot_targets()
+
+        state: dict[str, tuple[tuple[int, int, int] | None, str]] = {}
+        for target in current_targets():
+            st, digest, _ = _read_status_snapshot(target.out_dir / "status.json", None)
+            state[target.slug] = (st, digest or "")
+        last_repos_version = self.server.repos_version
+
+        last_keepalive = time.monotonic()
+        try:
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+
+            while not stop_event.wait(SSE_POLL_INTERVAL_SECONDS):
+                sent_update = False
+                if single_slug is None and self.server.repos_version != last_repos_version:
+                    last_repos_version = self.server.repos_version
+                    frame = f"event: repos\ndata: {json.dumps({'version': last_repos_version})}\n\n".encode()
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                    sent_update = True
+                    last_keepalive = time.monotonic()
+
+                watched = current_targets()
+                for target in watched:
+                    prev_stat, prev_hash = state.get(target.slug, (None, ""))
+                    stat_key, digest, generated_at = _read_status_snapshot(target.out_dir / "status.json", prev_stat)
+                    if digest is not None and digest != prev_hash:
+                        state[target.slug] = (stat_key, digest)
+                        event_payload: dict[str, Any] = {"generated_at": generated_at}
+                        if single_slug is None and (self.server.multi_repo or self.server.hub_mode or len(watched) > 1):
+                            event_payload["slug"] = target.slug
+                        frame = f"event: update\ndata: {json.dumps(event_payload, ensure_ascii=False)}\n\n".encode()
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                        sent_update = True
+                        last_keepalive = time.monotonic()
+                    else:
+                        state[target.slug] = (stat_key, prev_hash)
+
+                if not sent_update:
+                    now = time.monotonic()
+                    if (now - last_keepalive) >= KEEPALIVE_INTERVAL_SECONDS:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last_keepalive = now
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+    def _resolve_prefixed(self, path: str) -> tuple[RepoTarget | None, str] | None:
+        """Parse ``/r/<slug>/...`` routes. Returns ``None`` if path does not start with ``/r/``."""
+        if not path.startswith("/r/"):
+            return None
+        rest = path[3:]
+        if "/" in rest:
+            raw_slug, sub = rest.split("/", 1)
+        else:
+            raw_slug, sub = rest, ""
+        slug = unquote(raw_slug)
+        target = self.server.get_target(slug)
+        return target, "/" + sub
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send_json(400, {"error": "invalid Content-Length"})
+            return None
+        if length < 0 or length > MAX_BODY_BYTES:
+            self._send_json(413, {"error": "payload too large"})
+            return None
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"error": "invalid JSON body"})
+            return None
+        if not isinstance(parsed, dict):
+            self._send_json(400, {"error": "JSON body must be an object"})
+            return None
+        return parsed
+
+    def do_DELETE(self) -> None:
+        if self._reject_unless_loopback():
+            return
+        route = urlsplit(self.path).path.rstrip("/")
+        if route.startswith("/api/repos/"):
+            slug = unquote(route[len("/api/repos/") :]).strip()
+            if not slug or "/" in slug:
+                self._send_json(400, {"error": "invalid slug"})
+                return
+            removed = self.server.unregister_repo(slug)
+            if not removed:
+                self._send_json(404, {"error": f"unknown repo: {slug}"})
+                return
+            self._send_json(200, {"ok": True, "removed": slug})
+            return
+        self._send_json(404, {"error": "only DELETE /api/repos/<slug> is supported"})
+
+    def do_POST(self) -> None:
+        if self._reject_unless_loopback():
+            return
+        route = urlsplit(self.path).path.rstrip("/")
+        if route == "/api/repos":
+            body = self._read_json_body()
+            if body is None:
+                return
+            raw_repo = str(body.get("repo_path") or "").strip()
+            if not raw_repo:
+                self._send_json(400, {"error": "repo_path is required"})
+                return
+            repo_path = Path(raw_repo)
+            if not repo_path.is_absolute():
+                self._send_json(400, {"error": "repo_path must be an absolute path"})
+                return
+            raw_out = str(body.get("out_dir") or "").strip()
+            out_dir = Path(raw_out) if raw_out else None
+            if out_dir is not None and not out_dir.is_absolute():
+                self._send_json(400, {"error": "out_dir must be an absolute path"})
+                return
+            raw_label = str(body.get("label") or "")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_label) or len(raw_label.strip()) > 128:
+                self._send_json(400, {"error": "invalid label"})
+                return
+            label = _sanitize_label(raw_label)
+            try:
+                target, created = self.server.register_repo(repo_path, label=label, out_dir=out_dir)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            should_refresh = body.get("refresh")
+            if should_refresh is True or (
+                should_refresh is not False and not (target.out_dir / "status.json").is_file()
+            ):
+                threading.Thread(
+                    target=regenerate_target,
+                    args=(target,),
+                    kwargs={"use_global_lock": False},
+                    daemon=True,
+                ).start()
+            port = self.server.server_port
+            self._send_json(
+                201 if created else 200,
+                {
+                    "ok": True,
+                    "created": created,
+                    "repo": _repo_summary_entry(target),
+                    "url": f"http://127.0.0.1:{port}/?repo={target.slug}",
+                },
+            )
+            return
+
+        prefixed = self._resolve_prefixed(route)
+        if prefixed is not None:
+            prefixed_target, sub = prefixed
+            if prefixed_target is None:
+                self._send_json(404, {"error": "unknown repo"})
+                return
+            if sub.rstrip("/") == "/refresh":
+                self._handle_refresh(prefixed_target)
+                return
+            self._send_json(404, {"error": "only POST /r/<slug>/refresh is supported"})
+            return
+
+        targets = self.server.snapshot_targets()
+        if route == "/refresh" and targets:
+            self._handle_refresh(targets[0])
+            return
+        self._send_json(404, {"error": "only POST /refresh or POST /api/repos is supported"})
+
+    def do_GET(self) -> None:
+        if self._reject_unless_loopback():
+            return
+        raw_path = urlsplit(self.path).path
+        route = raw_path.rstrip("/")
+
+        if route == "/api/health":
+            targets = self.server.snapshot_targets()
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "service": "statuspage",
+                    "port": self.server.server_port,
+                    "pid": os.getpid(),
+                    "hub": bool(self.server.hub_mode),
+                    "multi": bool(self.server.multi_repo or self.server.hub_mode),
+                    "repos": len(targets),
+                },
+            )
+            return
+
+        if route == "/repos.json":
+            targets = self.server.snapshot_targets()
+            self._send_json(
+                200,
+                {
+                    "multi": bool(self.server.multi_repo or self.server.hub_mode),
+                    "hub": bool(self.server.hub_mode),
+                    "repos": [_repo_summary_entry(t) for t in targets],
+                },
+            )
+            return
+
+        prefixed = self._resolve_prefixed(raw_path)
+        if prefixed is not None:
+            target, sub = prefixed
+            if target is None:
+                self._send_json(404, {"error": "unknown repo"})
+                return
+            sub_clean = sub.rstrip("/")
+            if sub_clean == "/last-refresh":
+                self._send_json(200, target.get_last_refresh())
+                return
+            if sub_clean == "/events":
+                self._handle_sse(target.slug)
+                return
+            self._serve_file(target.out_dir, sub_clean or "/index.html", fallback_target=target)
+            return
+
+        targets = self.server.snapshot_targets()
+        if route == "/events":
+            if self.server.multi_repo or self.server.hub_mode:
+                self._handle_sse(None)
+            else:
+                self._handle_sse(targets[0].slug if targets else None)
+            return
+        if not targets:
+            if route in ("", "/index.html"):
+                self._send_bytes(200, "text/html; charset=utf-8", _fallback_html(None))
+                return
+            self._send_json(404, {"error": "no repositories registered yet"})
+            return
+
+        primary = targets[0]
+        if route == "/last-refresh":
+            self._send_json(200, primary.get_last_refresh())
+            return
+        if route in ("", "/index.html"):
+            self._serve_file(primary.out_dir, "index.html", fallback_target=primary)
+            return
+        self._serve_file(primary.out_dir, route, fallback_target=primary)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=47145, help="Port on 127.0.0.1 (default: 47145)")
+    parser.add_argument("--out", "--out-dir", dest="out", default="", help="Output directory (single-repo mode)")
+    parser.add_argument(
+        "--repo-dir",
+        "--repo-path",
+        dest="repo_dirs",
+        action="append",
+        help="Git repo checkout path or NAME=PATH (repeatable for multi-repo switcher mode)",
+    )
+    parser.add_argument(
+        "--hub",
+        action="store_true",
+        help="Run as shared dynamic hub with sidebar and persistent registry (~/.pi/statuspage/repos.json)",
+    )
+    parser.add_argument(
+        "--registry",
+        default="",
+        help="Persistent JSON registry path for dynamic hub repos (implies --hub)",
+    )
+    parser.add_argument(
+        "--register",
+        dest="register_dirs",
+        action="append",
+        help="Register repo path (or NAME=PATH) into an already-running hub on --port (or start hub if not running)",
+    )
+    parser.add_argument("--config", default="", help="Optional work-status.json config path (single-repo mode)")
+    parser.add_argument("--skip-qodo", action="store_true", help="Pass --skip-qodo when regenerating")
+    parser.add_argument(
+        "--watch-interval",
+        type=float,
+        default=5.0,
+        help="Local change fingerprint interval in seconds (default: 5.0)",
+    )
+    parser.add_argument(
+        "--debounce",
+        type=float,
+        default=2.0,
+        help="Quiet window in seconds before regenerating after a local change (default: 2.0)",
+    )
+    parser.add_argument(
+        "--lockfile",
+        default="",
+        help="Lockfile path (default: ~/.pi/statuspage-server.lock)",
+    )
+    parser.add_argument("--no-lockfile", action="store_true", help="Do not write a server lockfile")
+    parser.add_argument("--no-watch", action="store_true", help="Disable background local-change watcher")
+    return parser
+
+
+def _try_register_remote(port: int, specs: list[str]) -> tuple[bool, list[str]]:
+    """If a hub is already running on ``port``, register ``specs`` via POST /api/repos."""
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with urlopen(f"{base}/repos.json", timeout=1.5) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(info, dict) or not info.get("hub"):
+            return False, []
+    except (OSError, URLError, json.JSONDecodeError, ValueError):
+        return False, []
+
+    lines: list[str] = []
+    for spec in specs:
+        label, repo_path = _parse_repo_spec(spec)
+        body = json.dumps({"repo_path": str(repo_path), "label": label}).encode("utf-8")
+        req = Request(
+            f"{base}/api/repos",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(req, timeout=5.0) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+            slug = (res.get("repo") or {}).get("slug") or label
+            url = res.get("url") or f"{base}/?repo={slug}"
+            action = "registered" if res.get("created") else "already registered"
+            lines.append(f"statuspage hub: {action} {slug} -> {url}")
+        except (HTTPError, URLError, OSError, json.JSONDecodeError) as exc:
+            lines.append(f"statuspage hub: failed to register {repo_path}: {exc}")
+            return True, lines
+    return True, lines
+
+
+def build_targets(args: argparse.Namespace) -> tuple[list[RepoTarget], bool]:
+    hub_mode = bool(
+        getattr(args, "hub", False) or getattr(args, "registry", "") or getattr(args, "register_dirs", None)
+    )
+    raw_dirs = list(args.repo_dirs or []) + list(getattr(args, "register_dirs", None) or [])
+    if not raw_dirs and not hub_mode:
+        raw_dirs = ["."]
+    multi_repo = len(raw_dirs) > 1 or hub_mode
+    used_slugs: set[str] = set()
+    seen_paths: set[Path] = set()
+    targets: list[RepoTarget] = []
+
+    if hub_mode:
+        reg_path = (
+            Path(args.registry).expanduser().resolve() if getattr(args, "registry", "") else DEFAULT_REGISTRY_PATH
+        )
+        for saved in _load_registry(reg_path):
+            saved_path = Path(saved["repo_path"]).resolve()
+            if saved_path in seen_paths or not saved_path.is_dir() or _resolve_git_dir(saved_path) is None:
+                continue
+            seen_paths.add(saved_path)
+            label = saved.get("label") or saved_path.name
+            slug = _slugify(label, used_slugs)
+            out_dir = (
+                Path(saved["out_dir"]).resolve()
+                if saved.get("out_dir")
+                else (saved_path / ".pi" / "tmp" / "statuspage").resolve()
+            )
+            out_dir.mkdir(parents=True, exist_ok=True)
+            targets.append(
+                RepoTarget(
+                    slug=slug,
+                    label=label,
+                    repo_path=saved_path,
+                    out_dir=out_dir,
+                    config_path=None,
+                    skip_qodo=bool(args.skip_qodo),
+                )
+            )
+
+    for spec in raw_dirs:
+        label, repo_path = _parse_repo_spec(spec)
+        if repo_path in seen_paths:
+            continue
+        seen_paths.add(repo_path)
+        slug = _slugify(label, used_slugs)
+        if not multi_repo and args.out:
+            raw_out = Path(args.out)
+            out_dir = raw_out.resolve() if raw_out.is_absolute() else (Path.cwd() / raw_out).resolve()
+        else:
+            out_dir = (repo_path / ".pi" / "tmp" / "statuspage").resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = Path(args.config).resolve() if (not multi_repo and args.config) else None
+        targets.append(
+            RepoTarget(
+                slug=slug,
+                label=label,
+                repo_path=repo_path,
+                out_dir=out_dir,
+                config_path=cfg_path,
+                skip_qodo=bool(args.skip_qodo),
+            )
+        )
+    return targets, multi_repo
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code
+        return int(code) if isinstance(code, int) else (1 if code else 0)
+
+    if args.register_dirs:
+        handled, lines = _try_register_remote(args.port, list(args.register_dirs))
+        if handled:
+            for line in lines:
+                print(line, flush=True)
+            return 0 if all("failed to register" not in line for line in lines) else 1
+
+    hub_mode = bool(args.hub or args.registry or args.register_dirs)
+    registry_path = (
+        Path(args.registry).expanduser().resolve() if args.registry else (DEFAULT_REGISTRY_PATH if hub_mode else None)
+    )
+    targets, multi_repo = build_targets(args)
+    if registry_path is not None:
+        _save_registry(registry_path, targets)
+    stop_event = threading.Event()
+    server = StatusPageHTTPServer(
+        ("127.0.0.1", args.port),
+        StatusPageHandler,
+        targets=targets,
+        multi_repo=multi_repo,
+        stop_event=stop_event,
+        hub_mode=hub_mode,
+        registry_path=registry_path,
+        default_skip_qodo=bool(args.skip_qodo),
+    )
+
+    def _request_shutdown(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _request_shutdown)
+        signal.signal(signal.SIGINT, _request_shutdown)
+
+    if not args.no_watch:
+        watch_interval = max(0.2, float(args.watch_interval))
+        debounce = max(0.0, float(args.debounce))
+        watcher = threading.Thread(
+            target=watch_targets,
+            args=(server.snapshot_targets,),
+            kwargs={
+                "watch_interval": watch_interval,
+                "debounce": debounce,
+                "stop_event": stop_event,
+                "single_repo": not multi_repo,
+            },
+            name="statuspage-watcher",
+            daemon=True,
+        )
+        watcher.start()
+
+    bound_port = server.server_port
+    lockfile_path: Path | None = None
+    if not args.no_lockfile:
+        lockfile_path = Path(args.lockfile).expanduser().resolve() if args.lockfile else DEFAULT_LOCKFILE_PATH
+        try:
+            write_lockfile(lockfile_path, bound_port, hub=hub_mode)
+        except OSError as exc:
+            log.warning("failed to write lockfile path=%s error=%s", lockfile_path, exc)
+            lockfile_path = None
+    if hub_mode:
+        slugs = ", ".join(t.slug for t in targets) or "empty"
+        mode_desc = f"hub ({slugs})"
+    elif multi_repo:
+        mode_desc = f"multi-repo ({', '.join(t.slug for t in targets)})"
+    else:
+        mode_desc = str(targets[0].out_dir) if targets else "empty"
+    print(
+        f"statuspage: http://127.0.0.1:{bound_port}/index.html "
+        f"[{mode_desc}] (GET /api/health, POST /refresh, POST /api/repos, GET /events, GET /last-refresh)",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_event.set()
+        if lockfile_path is not None:
+            remove_lockfile(lockfile_path)
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
