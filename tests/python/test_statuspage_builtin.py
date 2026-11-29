@@ -1504,3 +1504,218 @@ def test_dual_reviewer_pr_renders_both_provider_pills(tmp_path: Path, monkeypatc
     assert f"Qodo clean · head {head[:8]}" in dom
     assert f"CodeRabbit clean · {head[:8]}" in dom
     assert "/review-handler --autorabbit --autoqodo" in dom
+
+
+# ── Inline Worktree Dirty Pills & Redundant Health Card Removal (#1567) ───
+
+
+def test_dirty_linked_worktree_renders_inline_on_no_pr_row_without_health_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _make_payload("acme/no-stage-repo", [])
+    payload["no_pr"] = [
+        {
+            "branch": "fix/issue-1567",
+            "detached": False,
+            "worktree": "/repo/.worktrees/wt-1567",
+            "reason": "no PR yet",
+            "head_short": "deadbeef",
+        }
+    ]
+    payload["worktree_health"] = {
+        "available": True,
+        "dirty_count": 1,
+        "ghost_dir_count": 0,
+        "dirty_worktrees": [
+            {
+                "name": "wt-1567",
+                "path": "/repo/.worktrees/wt-1567",
+                "branch": "fix/issue-1567",
+                "changed_files": 45,
+            }
+        ],
+    }
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-inline-nopr", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert "Worktrees with no PR yet" in dom
+    assert '<span class="pill warn" title="45 uncommitted files in worktree">dirty: 45 files</span>' in dom
+    assert "Worktree health" not in dom
+
+
+def test_dirty_cleanup_worktree_renders_singular_inline_pill_without_health_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _make_payload("acme/no-stage-repo", [])
+    payload["no_pr"] = [
+        {
+            "branch": "fix/merged-pr",
+            "detached": False,
+            "worktree": "/repo/.worktrees/wt-merged",
+            "reason": "PR #99 is MERGED — worktree due for cleanup",
+            "head_short": "cafebabe",
+            "dirty": True,
+            "changed_files": 1,
+        }
+    ]
+    payload["worktree_health"] = {
+        "available": True,
+        "dirty_count": 1,
+        "ghost_dir_count": 0,
+        "dirty_worktrees": [
+            {
+                "name": "wt-merged",
+                "path": "/repo/.worktrees/wt-merged",
+                "branch": "fix/merged-pr",
+                "changed_files": 1,
+            }
+        ],
+    }
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-inline-cleanup", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert "Worktrees to remove — PR already merged" in dom
+    assert '<span class="pill warn" title="1 uncommitted file in worktree">dirty: 1 file</span>' in dom
+    assert "Worktree health" not in dom
+
+
+def test_dirty_pr_worktree_renders_inline_pill_on_pr_card_without_health_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pr = _make_pr_stub(
+        1567,
+        branch="fix/issue-1567",
+        worktree={
+            "available": True,
+            "path": "/repo/.worktrees/wt-1567",
+            "merging": False,
+            "changed_count": 4,
+            "state": "dirty",
+        },
+    )
+    payload = _make_payload("acme/no-stage-repo", [pr])
+    payload["worktree_health"] = {
+        "available": True,
+        "dirty_count": 1,
+        "ghost_dir_count": 0,
+        "dirty_worktrees": [
+            {
+                "name": "wt-1567",
+                "path": "/repo/.worktrees/wt-1567",
+                "branch": "fix/issue-1567",
+                "changed_files": 4,
+            }
+        ],
+    }
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-inline-pr", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert '<span class="pill warn" title="4 uncommitted files in worktree">dirty: 4 files</span>' in dom
+    assert "Worktree health" not in dom
+
+
+def test_ghost_dirs_still_render_health_card_without_duplicating_inline_dirty_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _make_payload("acme/no-stage-repo", [])
+    payload["no_pr"] = [
+        {
+            "branch": "fix/issue-1567",
+            "detached": False,
+            "worktree": "/repo/.worktrees/wt-1567",
+            "reason": "no PR yet",
+            "head_short": "deadbeef",
+        }
+    ]
+    payload["worktree_health"] = {
+        "available": True,
+        "dirty_count": 1,
+        "ghost_dir_count": 2,
+        "dirty_worktrees": [
+            {
+                "name": "wt-1567",
+                "path": "/repo/.worktrees/wt-1567",
+                "branch": "fix/issue-1567",
+                "changed_files": 5,
+            }
+        ],
+    }
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-ghost-only", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert '<h3 style="margin:0 0 8px">Worktree health</h3>' in dom
+    health_card = dom.split('<h3 style="margin:0 0 8px">Worktree health</h3>', 1)[1].split("</div></div>", 1)[0]
+    assert "2 ghost dirs" in health_card
+    assert "2 orphaned ghost dirs" in health_card
+    assert "1 dirty wt" not in health_card
+    assert "wt-1567" not in health_card
+    assert '<span class="pill warn" title="5 uncommitted files in worktree">dirty: 5 files</span>' in dom
+
+
+def test_unlisted_dirty_main_checkout_still_renders_health_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _make_payload("acme/no-stage-repo", [])
+    payload["no_pr"] = [
+        {
+            "branch": "fix/issue-1567",
+            "detached": False,
+            "worktree": "/repo/.worktrees/wt-1567",
+            "reason": "no PR yet",
+            "head_short": "deadbeef",
+        }
+    ]
+    payload["worktree_health"] = {
+        "available": True,
+        "dirty_count": 2,
+        "ghost_dir_count": 0,
+        "dirty_worktrees": [
+            {
+                "name": "wt-1567",
+                "path": "/repo/.worktrees/wt-1567",
+                "branch": "fix/issue-1567",
+                "changed_files": 5,
+            },
+            {
+                "name": "no-stage-repo",
+                "path": "/repo",
+                "branch": "main",
+                "changed_files": 2,
+            },
+        ],
+    }
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-main-dirty", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert '<h3 style="margin:0 0 8px">Worktree health</h3>' in dom
+    health_card = dom.split('<h3 style="margin:0 0 8px">Worktree health</h3>', 1)[1].split("</div></div>", 1)[0]
+    assert "1 dirty wt" in health_card
+    assert "no-stage-repo" in health_card
+    assert "2 uncommitted files" in health_card
+    assert "wt-1567" not in health_card
+    assert '<span class="pill warn" title="5 uncommitted files in worktree">dirty: 5 files</span>' in dom
+
+
+def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir, with_stage=False)
+    wt_dir = repo_dir / ".worktrees" / "wt-dirty"
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "worktree", "add", "-b", "feat/dirty-wt", str(wt_dir), "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (wt_dir / "app.py").write_text("print('v2')\n", encoding="utf-8")
+    (wt_dir / "extra.txt").write_text("untracked\n", encoding="utf-8")
+
+    members = sp._native_stage_members(str(repo_dir), "")
+    matched = [m for m in members if m.get("branch") == "feat/dirty-wt"]
+    assert len(matched) == 1
+    assert matched[0]["dirty"] is True
+    assert matched[0]["changed_files"] == 2

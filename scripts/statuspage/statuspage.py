@@ -2833,7 +2833,9 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
         if Path(wt_path).resolve() == repo_root:
             continue
         st_code, st_out, _ = run(["git", "-C", wt_path, "status", "--porcelain"], timeout=15)
-        dirty = bool(st_code == 0 and st_out.strip())
+        changed_lines = [ln for ln in st_out.splitlines() if ln.strip()] if st_code == 0 else []
+        dirty = bool(changed_lines)
+        changed_files = len(changed_lines)
         if not wt_branch:
             members.append({
                 "worktree": wt_path,
@@ -2845,6 +2847,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
                 "pr_head": None,
                 "reason": "excluded: detached head",
                 "dirty": dirty,
+                "changed_files": changed_files,
             })
             continue
         if ".worktrees" not in Path(wt_path).parts:
@@ -2858,6 +2861,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
                 "pr_head": None,
                 "reason": "excluded: not under .worktrees/",
                 "dirty": dirty,
+                "changed_files": changed_files,
             })
             continue
         rc_rem, rem_out, _ = run(["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", f"origin/{wt_branch}"])
@@ -2887,6 +2891,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
             "pr_head": pr.get("headRefOid") if pr else None,
             "reason": reason,
             "dirty": dirty,
+            "changed_files": changed_files,
         })
     return members
 
@@ -3596,6 +3601,8 @@ def main(argv: list[str] | None = None) -> int:
                 "worktree": m.get("worktree") or "",
                 "reason": reason_text,
                 "head_short": (m.get("local_sha") or "")[:8],
+                "dirty": bool(m.get("dirty")),
+                "changed_files": int(m.get("changed_files") or 0),
             }
 
         prs = sorted({m["pr"] for m in members if m.get("pr") and (m.get("pr_state") or "").upper() == "OPEN"})
@@ -3693,6 +3700,8 @@ def main(argv: list[str] | None = None) -> int:
                         f"({r.get('state') or 'merged or closed'}) — worktree due for cleanup"
                     ),
                     "head_short": str((by_pr.get(r.get("number")) or {}).get("local_sha") or "")[:8],
+                    "dirty": bool((by_pr.get(r.get("number")) or {}).get("dirty")),
+                    "changed_files": int((by_pr.get(r.get("number")) or {}).get("changed_files") or 0),
                 }
                 for r in gone
                 if (by_pr.get(r.get("number")) or {}).get("branch")
