@@ -55,7 +55,15 @@ fi
 # 2b. Seed writable container-local ~/.qodo from read-only /opt/host-qodo when mounted
 #     so qodo can write lockfiles/checkpoints locally without mutating host ~/.qodo,
 #     and generate a container-local bin/qodo wrapper avoiding hardcoded host home paths.
+is_safe_qodo_rel_path() {
+  case "${1:-}" in
+    ""|/*|*\\*|.|..|*/.|*/..|./*|../*|*/./*|*/../*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 if [ -d "$HOST_QODO_DIR" ]; then
+  export QODO_HOME="${QODO_HOME:-$PEER_HOME/.qodo}"
   mkdir -p "$PEER_HOME/.qodo/bin"
   chmod 700 "$PEER_HOME/.qodo"
   for qodo_file in auth.key config.json device.id catalog.json public-skills.json cli-managed-skills.json update-base-url; do
@@ -74,14 +82,22 @@ if [ -d "$HOST_QODO_DIR" ]; then
     rm -rf "$PEER_HOME/.qodo/libexec"
     ln -s "$HOST_QODO_DIR/libexec" "$PEER_HOME/.qodo/libexec"
   fi
-  if [ -f "$HOST_QODO_DIR/bin/qodo.mjs" ] && [ -r "$HOST_QODO_DIR/bin/qodo.mjs" ]; then
+  QODO_MJS_REL="bin/qodo.mjs"
+  if is_safe_qodo_rel_path "${PI_PEER_HOST_QODO_MJS_REL:-}"; then
+    QODO_MJS_REL="$PI_PEER_HOST_QODO_MJS_REL"
+  fi
+  QODO_BIN_REL="bin/qodo"
+  if is_safe_qodo_rel_path "${PI_PEER_HOST_QODO_BIN_REL:-}"; then
+    QODO_BIN_REL="$PI_PEER_HOST_QODO_BIN_REL"
+  fi
+  if [ -f "$HOST_QODO_DIR/$QODO_MJS_REL" ] && [ -r "$HOST_QODO_DIR/$QODO_MJS_REL" ]; then
     rm -f "$PEER_HOME/.qodo/bin/qodo.mjs" "$PEER_HOME/.qodo/bin/qodo"
-    ln -s "$HOST_QODO_DIR/bin/qodo.mjs" "$PEER_HOME/.qodo/bin/qodo.mjs"
-    printf '#!/bin/sh\nexec node "$HOME/.qodo/bin/qodo.mjs" "$@"\n' > "$PEER_HOME/.qodo/bin/qodo"
+    ln -s "$HOST_QODO_DIR/$QODO_MJS_REL" "$PEER_HOME/.qodo/bin/qodo.mjs"
+    printf '#!/bin/sh\nexport QODO_HOME="${QODO_HOME:-$HOME/.qodo}"\nexec node "$HOME/.qodo/bin/qodo.mjs" "$@"\n' > "$PEER_HOME/.qodo/bin/qodo"
     chmod 755 "$PEER_HOME/.qodo/bin/qodo"
-  elif [ -f "$HOST_QODO_DIR/bin/qodo" ] && [ -r "$HOST_QODO_DIR/bin/qodo" ]; then
+  elif [ -f "$HOST_QODO_DIR/$QODO_BIN_REL" ] && [ -r "$HOST_QODO_DIR/$QODO_BIN_REL" ]; then
     rm -f "$PEER_HOME/.qodo/bin/qodo" "$PEER_HOME/.qodo/bin/qodo.mjs"
-    ln -s "$HOST_QODO_DIR/bin/qodo" "$PEER_HOME/.qodo/bin/qodo"
+    ln -s "$HOST_QODO_DIR/$QODO_BIN_REL" "$PEER_HOME/.qodo/bin/qodo"
   fi
 fi
 

@@ -649,6 +649,49 @@ export function isMountableHostQodoDir(dirPath) {
   );
 }
 
+function isSafeRelativeContainerPath(relPath) {
+  return (
+    typeof relPath === "string" &&
+    relPath.length > 0 &&
+    !relPath.startsWith("/") &&
+    !relPath.includes("\\") &&
+    !relPath.split("/").some((seg) => seg === "" || seg === "." || seg === "..") &&
+    !/[\r\n\x00-\x1f\x7f]/.test(relPath)
+  );
+}
+
+/**
+ * Resolve the container-relative launcher path (`bin/qodo.mjs` preferred over `bin/qodo`)
+ * inside a host `~/.qodo` directory. Resolving symlinks to a directory-relative POSIX path
+ * ensures in-tree absolute host symlinks remain valid after mounting at `/opt/host-qodo`.
+ */
+export function resolveHostQodoLauncher(hostQodoDir) {
+  if (!isMountableHostQodoDir(hostQodoDir)) return null;
+  let realDir;
+  try {
+    realDir = fs.realpathSync(hostQodoDir);
+  } catch {
+    return null;
+  }
+  if (!isMountableHostQodoDir(realDir)) return null;
+  for (const [name, kind] of [["qodo.mjs", "mjs"], ["qodo", "bin"]]) {
+    const binPath = path.join(realDir, "bin", name);
+    try {
+      const realBin = fs.realpathSync(binPath);
+      if (!realBin.startsWith(`${realDir}${path.sep}`)) continue;
+      const st = fs.statSync(realBin);
+      if (!st.isFile()) continue;
+      fs.accessSync(realBin, fs.constants.R_OK);
+      const relPath = path.relative(realDir, realBin).split(path.sep).join("/");
+      if (!isSafeRelativeContainerPath(relPath)) continue;
+      return { kind, relPath };
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 /**
  * Resolve the host user's `~/.qodo` directory for read-only Podman mounting (`/opt/host-qodo:ro`).
  * Validates the resolved directory exists, is readable/traversable, has no Podman `-v`-breaking
@@ -677,20 +720,7 @@ export function resolveHostQodoDir(homeDir = os.homedir(), opts = {}) {
   } catch {
     return null;
   }
-  const hasBinary = ["qodo.mjs", "qodo"].some((name) => {
-    const binPath = path.join(realDir, "bin", name);
-    try {
-      const realBin = fs.realpathSync(binPath);
-      if (!realBin.startsWith(`${realDir}${path.sep}`)) return false;
-      const st = fs.statSync(realBin);
-      if (!st.isFile()) return false;
-      fs.accessSync(realBin, fs.constants.R_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  });
-  if (!hasBinary) {
+  if (!resolveHostQodoLauncher(realDir)) {
     log?.debug?.("host_qodo_dir_missing_binary", { realDir });
     return null;
   }
@@ -2871,6 +2901,17 @@ export function buildPodmanRunArgs(opts) {
   }
   if (hasPidiffBridge) {
     envFlags.push("-e", `PI_PIDIFF_BRIDGE_SOCK=${CONTAINER_PIDIFF_BRIDGE_SOCK}`);
+  }
+  if (
+    hasHostQodoDir &&
+    opts.hostQodoLauncher &&
+    isSafeRelativeContainerPath(opts.hostQodoLauncher.relPath)
+  ) {
+    if (opts.hostQodoLauncher.kind === "mjs") {
+      envFlags.push("-e", `PI_PEER_HOST_QODO_MJS_REL=${opts.hostQodoLauncher.relPath}`);
+    } else if (opts.hostQodoLauncher.kind === "bin") {
+      envFlags.push("-e", `PI_PEER_HOST_QODO_BIN_REL=${opts.hostQodoLauncher.relPath}`);
+    }
   }
   if (opts.purpose) {
     envFlags.push("-e", `PI_PEER_PURPOSE=${opts.purpose}`);

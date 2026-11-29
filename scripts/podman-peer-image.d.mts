@@ -59,6 +59,7 @@ export interface PodmanRunArgsOptions {
   gitconfigSeedPath: string;
   hostGlobalGitignorePath?: string | null;
   hostQodoDir?: string | null;
+  hostQodoLauncher?: HostQodoLauncher | null;
   workspacePath: string;
   comsDir: string;
   cname: string;
@@ -161,8 +162,13 @@ export declare function resetHostGlobalGitignoreCache(): void;
 export declare function setHostGlobalGitignoreOverride(filePath: string | null | undefined): void;
 export declare function resolveHostGlobalGitignore(opts?: ResolveHostGlobalGitignoreOptions): string | null;
 export declare function resolveHostGlobalGitignoreAsync(opts?: ResolveHostGlobalGitignoreOptions): Promise<string | null>;
+export interface HostQodoLauncher {
+  kind: "mjs" | "bin";
+  relPath: string;
+}
 export declare function isMountableHostGlobalGitignore(filePath: unknown): filePath is string;
 export declare function isMountableHostQodoDir(dirPath: unknown): dirPath is string;
+export declare function resolveHostQodoLauncher(hostQodoDir: string | null | undefined): HostQodoLauncher | null;
 export declare function resolveHostQodoDir(
   homeDir?: string,
   opts?: { logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void } },
