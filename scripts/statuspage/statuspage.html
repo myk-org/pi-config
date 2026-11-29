@@ -238,8 +238,8 @@
 
   <header>
     <div>
-      <h1 id="page-title">__HEADING__ <span>— CI, reviews, local runtime</span></h1>
-      <div class="meta-row" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px"><div class="meta" id="meta"></div><button id="refresh" title="Regenerate now" style="margin-left:2px;padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button><a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a></div>
+      <h1 id="page-title">__HEADING__</h1>
+      <div class="meta-row" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px"><div class="meta" id="meta">__META__</div><button id="refresh" title="Regenerate now" style="margin-left:2px;padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button><a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a></div>
       <div id="stale" style="display:none;margin:10px 0;padding:10px 12px;border:1px solid #7d2b26;border-radius:6px;background:#3a1715;color:#ffb4ab;font-weight:600"></div>
     </div>
     <div class="live"><span class="dot" id="dot"></span><span id="live">live</span></div>
@@ -398,6 +398,27 @@ function worktreeHealthPills(health) {
     out += pill(false, `${ghost} ghost dir${ghost === 1 ? "" : "s"}`, "warn", `${ghost} orphaned ghost dir(s) under .worktrees`);
   }
   return out;
+}
+
+function worktreeHealthCard(health) {
+  const pills = worktreeHealthPills(health);
+  if (!pills) return "";
+  const dirtyRows = (health.dirty_worktrees || []).map((w) => {
+    const label = w.name || w.branch || "?";
+    const branchBit = w.branch && w.branch !== label ? ` (${esc(w.branch)})` : "";
+    const files = Number(w.changed_files) || 0;
+    const filesText = `${files} uncommitted file${files === 1 ? "" : "s"}`;
+    const pathBit = w.path
+      ? ` · <code>${esc(String(w.path).replace(/^.*\.worktrees\//, ".worktrees/"))}</code>`
+      : "";
+    return `<div class="note"><code>${esc(label)}</code>${branchBit} · ${filesText}${pathBit}</div>`;
+  }).join("");
+  const ghost = Number(health.ghost_dir_count) || 0;
+  const ghostRow = ghost > 0
+    ? `<div class="note">${ghost} orphaned ghost dir${ghost === 1 ? "" : "s"} under <code>.worktrees/</code></div>`
+    : "";
+  return `<div class="card"><div class="body"><h3 style="margin:0 0 8px">Worktree health</h3>` +
+    `<div class="chip-row" style="margin-top:0">${pills}</div>${dirtyRows}${ghostRow}</div></div>`;
 }
 
 function podmanBuildBanner(pb) {
@@ -768,15 +789,21 @@ function render(data) {
   const prs = currentData.prs || [];
   const s = currentData.summary || {};
   const gates = currentData.gates || {};
-  const aiGate = gates.ai_reviewer || (prs.some((p) => (p.ai_reviewer || {}).active !== false) ? "qodo" : "off");
+  const detectedAi = (prs.find((p) => p.ai_reviewer && p.ai_reviewer.active && p.ai_reviewer.provider && p.ai_reviewer.provider !== "off") || {}).ai_reviewer;
+  const aiGate = String(
+    gates.ai_reviewer || (detectedAi ? detectedAi.provider : (prs.some((p) => !p.ai_reviewer) ? "qodo" : "off"))
+  ).toLowerCase();
   const aiActive = aiGate !== "off";
-  const e2eBlocking = Boolean(gates.e2e_blocking);
+  const aiLabel = aiGate === "coderabbit" ? "CodeRabbit" : "Qodo";
+  const e2eMode = String(gates.e2e_mode || "auto").toLowerCase();
+  const e2eBlocking = e2eMode === "off" ? false : Boolean(gates.e2e_blocking);
+  const e2eVisibleAny = e2eMode !== "off" && (e2eBlocking || prs.some((p) => p.e2e_visible));
   const repoLabel = currentData.repo || "Repository";
   const h1 = document.getElementById("page-title");
   if (h1) {
-    const subtitle = aiActive
-      ? `— CI, ${aiGate === "coderabbit" ? "CodeRabbit" : "Qodo"}, local verification`
-      : "— CI, reviews, local runtime";
+    const subtitleParts = ["CI", aiActive ? aiLabel : "reviews"];
+    if (e2eVisibleAny) subtitleParts.push("local verification");
+    const subtitle = `— ${subtitleParts.join(", ")}`;
     h1.innerHTML = `${esc(repoLabel)} PR status <span>${esc(subtitle)}</span>`;
   }
   if (typeof document !== "undefined") document.title = `${repoLabel} — PR status`;
@@ -794,15 +821,17 @@ function render(data) {
     }
   }
 
-  const approved = s.qodo_approved ?? prs.filter((p) => p.qodo_approved).length;
+  const approved = aiGate === "coderabbit"
+    ? prs.filter((p) => p.ai_reviewer && p.ai_reviewer.provider === "coderabbit" && p.ai_reviewer.approved).length
+    : (s.qodo_approved ?? prs.filter((p) => p.qodo_approved).length);
   const failing = s.failing_check ?? prs.filter((p) => (p.watched_failed || []).length).length;
   const ready = s.ready_for_user ?? prs.filter((p) => p.ready_for_user).length;
   const metaEl = document.getElementById("meta");
   if (metaEl) {
     const readyCriteria = aiActive
-      ? (e2eBlocking ? `GitHub merge-ready + ${aiGate === "coderabbit" ? "CodeRabbit" : "Qodo"}-approved + e2e green` : `GitHub merge-ready + ${aiGate === "coderabbit" ? "CodeRabbit" : "Qodo"}-approved`)
+      ? (e2eBlocking ? `GitHub merge-ready + ${aiLabel}-approved + e2e green` : `GitHub merge-ready + ${aiLabel}-approved`)
       : (e2eBlocking ? "GitHub merge-ready + e2e green" : "GitHub merge-ready + 0 open threads");
-    const approvedBit = aiActive && aiGate === "qodo" ? `<b>${approved}</b> Qodo-approved · ` : "";
+    const approvedBit = aiActive ? `<b>${approved}</b> ${esc(aiLabel)}-approved · ` : "";
     metaEl.innerHTML =
       `<b>${prs.length}</b> open PR(s) · ${approvedBit}<b>${failing}</b> with a failing required check · ` +
       `<b class="ready">${ready}</b> ready for you (${esc(readyCriteria)}) · ` +
@@ -845,11 +874,8 @@ function render(data) {
         `${esc(w.reason || "no PR")} · <code>${esc((w.worktree || "").replace(/^.*\.worktrees\//, ".worktrees/"))}</code></div>`).join("") +
       `</div></div>`
     : "";
-  const wtHealthOnly = !(currentData.stage && currentData.stage.available)
-    ? worktreeHealthPills(currentData.worktree_health)
-    : "";
-  const wtHealthCard = wtHealthOnly
-    ? `<div class="card"><div class="body"><div class="chip-row" style="margin-top:0">${wtHealthOnly}</div></div></div>`
+  const wtHealthCard = !(currentData.stage && currentData.stage.available)
+    ? worktreeHealthCard(currentData.worktree_health)
     : "";
   const noPrEl = document.getElementById("no-pr");
   if (noPrEl) {

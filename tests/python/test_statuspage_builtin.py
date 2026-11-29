@@ -73,16 +73,15 @@ def _render_and_verify(
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "status.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     template = (STATUSPAGE_DIR / "statuspage.html").read_text(encoding="utf-8")
-    html = (
-        template
-        .replace("__TITLE__", f"{payload['repo']} — PR status")
-        .replace("__HEADING__", f"{payload['repo']} PR status")
-        .replace("__DATA__", json.dumps(payload).replace("</", "<\\/"))
-    )
-    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    safe_data = json.dumps(payload).replace("</", "<\\/")
+    script = template.split("<script>", 1)[1].rsplit("</script>", 1)[0].replace("__DATA__", safe_data, 1)
     cards = sp.static_cards(script)
     rendered = (
-        html
+        template
+        .replace("__TITLE__", f"{payload['repo']} — PR status")
+        .replace("__HEADING__", cards["page_title"] or f"{payload['repo']} PR status")
+        .replace("__META__", cards["meta"])
+        .replace("__DATA__", safe_data)
         .replace("__PODMAN_BUILD__", cards["podman_build"])
         .replace("__STAGE__", cards["stage"])
         .replace("__ATTENTION__", cards["attention"])
@@ -1163,3 +1162,106 @@ def test_verify_statuspage_catches_unpassed_gate_check_marked_ready(
     payload = _make_payload("acme/demo", [bad_pr])
     _, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-verify-gate", payload)
     assert verify_rc == 1
+
+
+# ── Status Page UI Cleanups (#1559) ──────────────────────────────────────
+
+
+def test_worktree_health_card_shows_heading_and_dirty_worktree_details_without_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _make_payload("acme/no-stage-repo", [])
+    payload["worktree_health"] = {
+        "available": True,
+        "dirty_count": 1,
+        "ghost_dir_count": 2,
+        "dirty_worktrees": [
+            {
+                "name": "wt-feat-1559",
+                "path": "/repo/.worktrees/wt-feat-1559",
+                "branch": "fix/issue-1559",
+                "changed_files": 3,
+            }
+        ],
+    }
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-wt-health", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert '<h3 style="margin:0 0 8px">Worktree health</h3>' in dom
+    assert "1 dirty wt" in dom
+    assert "2 ghost dirs" in dom
+    assert "wt-feat-1559" in dom
+    assert "fix/issue-1559" in dom
+    assert "3 uncommitted files" in dom
+    assert "2 orphaned ghost dirs" in dom
+
+
+def test_coderabbit_repo_header_and_summary_use_coderabbit_and_never_say_qodo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_dir = tmp_path / "cr-header-repo"
+    head = _init_git_repo(repo_dir)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for k in ("PI_STATUSPAGE_AI_REVIEWER", "PI_STATUSPAGE_E2E_GATE", "PI_STATUSPAGE_STAGE_BRANCH"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = sp.load_config(repo_dir)
+
+    def fake_gh(args: list[str], cwd: str | None = None) -> Any:
+        _ = cwd
+        if args[:2] == ["pr", "view"]:
+            return {
+                "number": 12,
+                "title": "CodeRabbit PR",
+                "url": "https://github.com/acme/cr-header-repo/pull/12",
+                "headRefName": "feat/cr",
+                "headRefOid": head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-01-01T00:00:00Z",
+                "body": "",
+            }
+        if args[:2] == ["pr", "checks"]:
+            return [
+                {"name": "tox", "state": "SUCCESS", "bucket": "pass", "link": ""},
+                {"name": "CodeRabbit", "state": "SUCCESS", "bucket": "pass", "link": ""},
+            ]
+        if args[:1] == ["api"]:
+            return {"check_runs": []}
+        return None
+
+    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
+    report = sp.pr_report("acme/cr-header-repo", 12, {}, str(repo_dir), cfg=cfg)
+    payload = _make_payload("acme/cr-header-repo", [report], ai_reviewer="coderabbit", e2e_blocking=False)
+    payload["gates"]["e2e_mode"] = "off"
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-cr-header", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    header_part = dom.split('<details class="card legend-card"', 1)[0]
+    assert "— CI, CodeRabbit</span>" in header_part
+    assert "<b>1</b> CodeRabbit-approved" in header_part
+    assert "GitHub merge-ready + CodeRabbit-approved" in header_part
+    assert "Qodo" not in header_part
+    assert "e2e green" not in header_part
+    assert "local verification" not in header_part
+
+
+def test_generic_repo_header_and_summary_omit_qodo_and_e2e_when_inactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _make_payload("acme/generic-ci-repo", [], ai_reviewer="off", e2e_blocking=False)
+    payload["gates"]["e2e_mode"] = "off"
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-generic-header", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    header_part = dom.split('<details class="card legend-card"', 1)[0]
+    assert "— CI, reviews</span>" in header_part
+    assert "GitHub merge-ready + 0 open threads" in header_part
+    assert "Qodo" not in header_part
+    assert "CodeRabbit" not in header_part
+    assert "e2e green" not in header_part
+    assert "local verification" not in header_part

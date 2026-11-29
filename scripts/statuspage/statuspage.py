@@ -2573,6 +2573,8 @@ def attention_html(entries: list[dict[str, Any]], *, repo: str = "") -> str:
 def static_cards(script: str) -> dict[str, str]:
     """Pre-render dynamic sections with the page's own JS via ``statuspage.render.mjs``."""
     keys = (
+        "page_title",
+        "meta",
         "podman_build",
         "stage",
         "attention",
@@ -3337,7 +3339,8 @@ def main(argv: list[str] | None = None) -> int:
     cards = static_cards(script)
     replacements = {
         "__TITLE__": safe_title,
-        "__HEADING__": safe_heading,
+        "__HEADING__": cards["page_title"] or f"{safe_heading} <span>— CI, reviews</span>",
+        "__META__": cards["meta"],
         "__DATA__": safe_data,
         "__PODMAN_BUILD__": cards["podman_build"],
         "__STAGE__": cards["stage"],
