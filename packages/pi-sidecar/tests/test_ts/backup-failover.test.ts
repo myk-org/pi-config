@@ -1,17 +1,6 @@
 /**
  * Unit & integration tests for pi-sidecar opt-in pre-stream backup-model failover (#1580).
  *
- * Covers:
- * - Strict default-off behavior (zero retries, zero setModel calls when disabled).
- * - Parity with `extensions/providers/backup-failover.ts` across error classification,
- *   context-fit (<90%), image-capability filtering, and thinking-level clamping.
- * - `readSidecarBackupFailoverConfig` precedence (global pi-config-settings.json >
- *   settingsSeed > env vars > default OFF).
- * - `SessionStore` + `PiProviderRuntime` pre-stream failover (both `agent_end` error
- *   and pre-stream rejected prompt), mid-stream no-retry safety, context-overflow
- *   non-failover, failed-attempt context omission, HEADLESS_EXCLUDED_PROVIDERS
- *   filtering, and per-session `api_key` provider isolation.
- *
  * Run: npx tsx --test packages/pi-sidecar/tests/test_ts/backup-failover.test.ts
  */
 import assert from "node:assert/strict";
@@ -22,10 +11,12 @@ import { describe, it } from "node:test";
 
 import {
   HEADLESS_EXCLUDED_PROVIDERS,
+  PiProviderRuntime,
   SessionStore,
   clampBackupThinkingLevel,
   isGenuineContextOverflowError,
   isTransientPreStreamError,
+  parseProviderModelSpec,
   readSidecarBackupFailoverConfig,
   selectBackupModel,
   type BackupFailoverConfig,
@@ -35,6 +26,8 @@ import {
   type SidecarBackupFailoverInput,
   type StoredSession,
 } from "../../src/sessions.js";
+import { createRequestHandler } from "../../src/request-handler.js";
+import { invoke } from "./helpers/invoke-handler.js";
 import * as extFailover from "../../../../extensions/providers/backup-failover.js";
 
 function makeModel(overrides: Partial<BackupModelCandidate> & { provider: string; id: string }): BackupModelCandidate {
@@ -51,28 +44,21 @@ function makeFakeRuntime(opts: {
   availableModels: BackupModelCandidate[];
   sessionFactory: (provider: string, model: string) => StoredSession;
 }): ProviderRuntime {
+  const realRuntime = new PiProviderRuntime({
+    backupFailoverConfig: opts.config,
+  });
+  const registry = {
+    getAvailable: () => opts.availableModels,
+    find: (p: string, id: string) => opts.availableModels.find((m) => m.provider === p && m.id === id),
+  };
   return {
     ready: true,
     discoveryError: null,
-    getBackupFailoverConfig: () => ({
-      enabled: opts.config.enabled,
-      backupModels: [...opts.config.backupModels],
-    }),
+    getBackupFailoverConfig: () => realRuntime.getBackupFailoverConfig(),
     selectBackupModelForSession: (input: SidecarBackupFailoverInput) =>
-      selectBackupModel(opts.config.backupModels, input.context, input.failedError, {
-        enabled: opts.config.enabled,
-        modelRegistry: {
-          getAvailable: () => opts.availableModels,
-          find: (p, id) => opts.availableModels.find((m) => m.provider === p && m.id === id),
-        },
-        currentModel: input.currentModel,
-        triedModels: input.triedModels,
-        thinkingLevel: input.thinkingLevel,
-        streamedContent: input.streamedContent,
-        aborted: input.aborted,
-        upstreamContextOverflow: input.upstreamContextOverflow,
-        restrictToProvider: input.sessionApiKeyProvider,
-        excludedProviders: HEADLESS_EXCLUDED_PROVIDERS,
+      realRuntime.selectBackupModelForSession({
+        ...input,
+        modelRegistry: input.modelRegistry ?? registry,
       }),
     async getProviders() {
       return [];
@@ -101,9 +87,12 @@ function makeFakeRuntime(opts: {
         session: opts.sessionFactory(options.provider, options.model),
         pricingKnown: true,
         customToolNames: [],
+        modelRegistry: registry,
       };
     },
-    async dispose() {},
+    async dispose() {
+      await realRuntime.dispose();
+    },
   };
 }
 
@@ -122,12 +111,11 @@ describe("pi-sidecar backup-failover (#1580)", () => {
     }
   });
 
-  it("reads config with precedence: global pi-config-settings.json > settingsSeed > env > default", () => {
+  it("reads config with precedence global pi-config-settings > settingsSeed > env > default", () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-sidecar-failover-"));
     try {
       const globalFile = join(dir, "pi-config-settings.json");
 
-      // Env only
       const fromEnv = readSidecarBackupFailoverConfig({
         globalSettingsPath: globalFile,
         settingsSeed: {},
@@ -141,7 +129,6 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         backupModels: ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
       });
 
-      // settingsSeed overrides env
       const fromSeed = readSidecarBackupFailoverConfig({
         globalSettingsPath: globalFile,
         settingsSeed: {
@@ -158,7 +145,6 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         backupModels: ["google/gemini-2.5-pro"],
       });
 
-      // Global pi-config-settings.json overrides settingsSeed & env
       writeFileSync(
         globalFile,
         JSON.stringify({
@@ -180,14 +166,14 @@ describe("pi-sidecar backup-failover (#1580)", () => {
     }
   });
 
-  it("matches extensions/providers/backup-failover.ts across error corpus and clamping", () => {
+  it("matches extensions/providers/backup-failover.ts across error corpus", () => {
     const corpus = [
       "HTTP 429 Too Many Requests",
       "503 Service Unavailable",
       "502 Bad Gateway",
       "anthropic API error (529): overloaded_error",
       "fetch failed: ECONNRESET",
-      "429 {\"error\":{\"message\":\"too many tokens in TPM window\"}}",
+      '429 {"error":{"message":"too many tokens in TPM window"}}',
       "prompt is too long: 213462 tokens > 200000 maximum",
       "context_length_exceeded",
       "400 Bad Request",
@@ -206,7 +192,9 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         `overflow parity mismatch for: ${msg}`,
       );
     }
+  });
 
+  it("matches extensions/providers/backup-failover.ts for thinking-level clamping", () => {
     const nonReasoning = makeModel({ provider: "openai", id: "gpt-4o", reasoning: false });
     const limitedReasoning = makeModel({
       provider: "google",
@@ -226,7 +214,160 @@ describe("pi-sidecar backup-failover (#1580)", () => {
     }
   });
 
-  it("SessionStore default-off does NOT retry or switch model on pre-stream 429", async () => {
+  it("PiProviderRuntime.getBackupFailoverConfig returns defensive copy of disabled config", async () => {
+    const runtime = new PiProviderRuntime({
+      backupFailoverConfig: { enabled: false, backupModels: ["openai/gpt-4o"] },
+    });
+    try {
+      const cfg = runtime.getBackupFailoverConfig();
+      assert.deepEqual(cfg, { enabled: false, backupModels: ["openai/gpt-4o"] });
+      cfg.backupModels.push("google/gemini-2.5-pro");
+      assert.deepEqual(runtime.getBackupFailoverConfig().backupModels, ["openai/gpt-4o"]);
+
+      const res = runtime.selectBackupModelForSession({
+        currentModel: { provider: "anthropic", id: "claude-opus-4-6" },
+        context: { promptText: "hi" },
+        failedError: "HTTP 429 Too Many Requests",
+        streamedContent: false,
+        triedModels: new Set(["anthropic/claude-opus-4-6"]),
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.reason, "disabled");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("PiProviderRuntime.selectBackupModelForSession fails closed when server-credential session lacks backup_models allowlist", async () => {
+    const backup = makeModel({ provider: "openai", id: "gpt-4o" });
+    const runtime = new PiProviderRuntime({
+      backupFailoverConfig: { enabled: true, backupModels: ["openai/gpt-4o"] },
+    });
+    try {
+      const res = runtime.selectBackupModelForSession({
+        currentModel: { provider: "anthropic", id: "claude-opus-4-6" },
+        context: { promptText: "hi" },
+        failedError: "503 Service Unavailable",
+        streamedContent: false,
+        triedModels: new Set(["anthropic/claude-opus-4-6"]),
+        modelRegistry: { getAvailable: () => [backup] },
+      });
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.reason, "session_backup_not_authorized");
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("PiProviderRuntime.selectBackupModelForSession enforces HEADLESS_EXCLUDED_PROVIDERS alongside session allowlist", async () => {
+    const copilot = makeModel({ provider: "github-copilot", id: "gpt-4o" });
+    const disallowed = makeModel({ provider: "google", id: "gemini-2.5-pro" });
+    const allowed = makeModel({ provider: "openai", id: "gpt-4o" });
+    const runtime = new PiProviderRuntime({
+      backupFailoverConfig: {
+        enabled: true,
+        backupModels: ["github-copilot/gpt-4o", "google/gemini-2.5-pro", "openai/gpt-4o"],
+      },
+    });
+    try {
+      const res = runtime.selectBackupModelForSession({
+        currentModel: { provider: "anthropic", id: "claude-opus-4-6" },
+        context: { promptText: "hi" },
+        failedError: "503 Service Unavailable",
+        streamedContent: false,
+        triedModels: new Set(["anthropic/claude-opus-4-6"]),
+        sessionBackupModels: ["github-copilot/gpt-4o", "openai/gpt-4o"],
+        modelRegistry: { getAvailable: () => [copilot, disallowed, allowed] },
+      });
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.spec, "openai/gpt-4o");
+        assert.equal(res.skipped[0]?.reason, "excluded_provider");
+      }
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("PiProviderRuntime.selectBackupModelForSession restricts per-session api_key to same provider", async () => {
+    const cross = makeModel({ provider: "google", id: "gemini-2.5-pro" });
+    const same = makeModel({ provider: "openai", id: "gpt-4o-mini" });
+    const runtime = new PiProviderRuntime({
+      backupFailoverConfig: {
+        enabled: true,
+        backupModels: ["google/gemini-2.5-pro", "openai/gpt-4o-mini"],
+      },
+    });
+    try {
+      const res = runtime.selectBackupModelForSession({
+        currentModel: { provider: "openai", id: "gpt-4o" },
+        context: { promptText: "hi" },
+        failedError: "429 Too Many Requests",
+        streamedContent: false,
+        triedModels: new Set(["openai/gpt-4o"]),
+        sessionApiKeyProvider: "openai", // pragma: allowlist secret — provider identifier, not a secret
+        modelRegistry: { getAvailable: () => [cross, same] },
+      });
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.spec, "openai/gpt-4o-mini");
+        assert.equal(res.skipped[0]?.reason, "provider_restricted");
+      }
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("POST /sessions rejects invalid backup_models entries with HTTP 400", async () => {
+    const store = new SessionStore({
+      runtime: makeFakeRuntime({
+        config: { enabled: false, backupModels: [] },
+        availableModels: [makeModel({ provider: "openai", id: "gpt-4o" })],
+        sessionFactory: () => ({
+          subscribe: () => () => {},
+          prompt: async () => {},
+          dispose: () => {},
+          abort: async () => {},
+        }),
+      }),
+    });
+    const handler = createRequestHandler({
+      store,
+      isDraining: () => false,
+      getTrustBindHost: () => "127.0.0.1",
+      beginRequest: () => {},
+      endRequest: () => {},
+    });
+    try {
+      const bad = await invoke(handler, {
+        method: "POST",
+        url: "/sessions",
+        body: {
+          provider: "openai",
+          model: "gpt-4o",
+          system_prompt: "hi",
+          backup_models: ["missing-slash"],
+        },
+      });
+      assert.equal(bad.status, 400);
+
+      const good = await invoke(handler, {
+        method: "POST",
+        url: "/sessions",
+        body: {
+          provider: "openai",
+          model: "gpt-4o",
+          system_prompt: "hi",
+          backup_models: ["openai/gpt-4o-mini"],
+        },
+      });
+      assert.equal(good.status, 201);
+    } finally {
+      await store.disposeAll();
+    }
+  });
+
+  it("SessionStore default-off does not retry on pre-stream 429", async () => {
     const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6" });
     const backup = makeModel({ provider: "google", id: "gemini-2.5-pro" });
     let promptCalls = 0;
@@ -276,18 +417,48 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         model: "claude-opus-4-6",
         systemPrompt: "You are helpful.",
         cwd: process.cwd(),
+        backupModels: ["google/gemini-2.5-pro"],
       });
       const result = await store.prompt(sid, "hello");
       assert.equal(promptCalls, 1);
       assert.equal(setModelCalls, 0);
       assert.equal(result.stop_reason, "error");
+      assert.equal(result.provider, undefined);
+      assert.equal(result.model, undefined);
       assert.match(result.error ?? "", /429/);
     } finally {
       await store.disposeAll();
     }
   });
 
-  it("SessionStore fails over pre-stream on 503, clamps thinking, omits failed entries, and returns backup response", async () => {
+  it("SessionStore throws httpError when prompt rejects with undefined while failover is disabled", async () => {
+    const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6" });
+    const store = new SessionStore({
+      runtime: makeFakeRuntime({
+        config: { enabled: false, backupModels: [] },
+        availableModels: [primary],
+        sessionFactory: () => ({
+          subscribe: () => () => {},
+          prompt: () => Promise.reject(undefined),
+          dispose: () => {},
+          abort: async () => {},
+        }),
+      }),
+    });
+    try {
+      const sid = await store.create({
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        systemPrompt: "You are helpful.",
+        cwd: process.cwd(),
+      });
+      await assert.rejects(() => store.prompt(sid, "hello"));
+    } finally {
+      await store.disposeAll();
+    }
+  });
+
+  it("SessionStore switches to authorized backup on pre-stream 503 with clamped thinking", async () => {
     const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6", reasoning: true });
     const copilot = makeModel({ provider: "github-copilot", id: "gpt-4o", reasoning: false });
     const backup = makeModel({ provider: "openai", id: "gpt-4o", reasoning: false, contextWindow: 128_000 });
@@ -296,13 +467,12 @@ describe("pi-sidecar backup-failover (#1580)", () => {
     const thinkingLevels: string[] = [];
     const omittedEntryIds: string[] = [];
     let current = "anthropic/claude-opus-4-6";
-    let branchEntries: Array<{ id: string; type: string }> = [];
+    const branchEntries: Array<{ id: string; type: string }> = [];
 
     const store = new SessionStore({
       runtime: makeFakeRuntime({
         config: {
           enabled: true,
-          // github-copilot must be skipped via HEADLESS_EXCLUDED_PROVIDERS -> selects openai/gpt-4o
           backupModels: ["github-copilot/gpt-4o", "openai/gpt-4o"],
         },
         availableModels: [primary, copilot, backup],
@@ -383,20 +553,23 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         model: "claude-opus-4-6",
         systemPrompt: "You are helpful.",
         cwd: process.cwd(),
+        backupModels: ["github-copilot/gpt-4o", "openai/gpt-4o"],
       });
       const result = await store.prompt(sid, "hello");
       assert.deepEqual(switchedModels, ["openai/gpt-4o"]);
-      assert.deepEqual(thinkingLevels, ["off"]); // non-reasoning backup clamped to off
+      assert.deepEqual(thinkingLevels, ["off"]);
       assert.deepEqual(omittedEntryIds, ["msg-user-1", "msg-err-1"]);
       assert.equal(result.error, undefined);
       assert.equal(result.stop_reason, "stop");
       assert.equal(result.text, "backup ok");
+      assert.equal(result.provider, "openai");
+      assert.equal(result.model, "gpt-4o");
     } finally {
       await store.disposeAll();
     }
   });
 
-  it("SessionStore recovers when session.prompt rejects pre-stream with a connection error", async () => {
+  it("SessionStore recovers when prompt rejects pre-stream with connection error", async () => {
     const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6" });
     const backup = makeModel({ provider: "google", id: "gemini-2.5-pro" });
     let current = "anthropic/claude-opus-4-6";
@@ -450,16 +623,250 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         model: "claude-opus-4-6",
         systemPrompt: "You are helpful.",
         cwd: process.cwd(),
+        backupModels: ["google/gemini-2.5-pro"],
       });
       const result = await store.prompt(sid, "hello");
       assert.equal(result.error, undefined);
       assert.equal(result.text, "recovered");
+      assert.equal(result.provider, "google");
+      assert.equal(result.model, "gemini-2.5-pro");
     } finally {
       await store.disposeAll();
     }
   });
 
-  it("SessionStore NEVER retries mid-stream once text_delta was emitted", async () => {
+  it("SessionStore does not count the failed attempt user prompt twice at the 90% threshold", async () => {
+    const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6", contextWindow: 200_000 });
+    // 10_000 token window -> 90% ceiling is 9_000 tokens.
+    // A 24_000-char prompt is ~6_000 tokens: fits once (<9_000), fails if double-counted (12_000 >= 9_000).
+    const backupTight = makeModel({ provider: "openai", id: "gpt-4o-tight", contextWindow: 10_000, reasoning: false });
+    const largePrompt = "x".repeat(24_000);
+    let current = "anthropic/claude-opus-4-6";
+    const messages: any[] = [];
+    const branchEntries: Array<{ id: string; type: string }> = [];
+
+    const store = new SessionStore({
+      runtime: makeFakeRuntime({
+        config: { enabled: true, backupModels: ["openai/gpt-4o-tight"] },
+        availableModels: [primary, backupTight],
+        sessionFactory: () => {
+          const listeners: Array<(e: any) => void> = [];
+          return {
+            messages,
+            sessionManager: {
+              getLeafId: () => (branchEntries.length > 0 ? branchEntries[branchEntries.length - 1].id : null),
+              getBranch: () => branchEntries,
+              appendContextEdit: () => "edit",
+            } as any,
+            subscribe: (fn) => {
+              listeners.push(fn);
+              return () => {};
+            },
+            setModel: async (m: any) => {
+              current = `${m.provider}/${m.id}`;
+            },
+            prompt: async (msg: string) => {
+              if (current === "anthropic/claude-opus-4-6") {
+                messages.push({ role: "user", content: msg });
+                branchEntries.push({ id: "u1", type: "message" }, { id: "a1", type: "message" });
+                for (const fn of listeners) {
+                  fn({
+                    type: "agent_end",
+                    messages: [
+                      {
+                        role: "assistant",
+                        stopReason: "error",
+                        errorMessage: "429 Too Many Requests",
+                        content: [],
+                        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                      },
+                    ],
+                  });
+                }
+                return;
+              }
+              for (const fn of listeners) {
+                fn({
+                  type: "agent_end",
+                  messages: [
+                    {
+                      role: "assistant",
+                      stopReason: "stop",
+                      content: [{ type: "text", text: "fit once ok" }],
+                      usage: { input: 6000, output: 3, cacheRead: 0, cacheWrite: 0 },
+                    },
+                  ],
+                });
+              }
+            },
+            dispose: () => {},
+            abort: async () => {},
+          };
+        },
+      }),
+    });
+
+    try {
+      const sid = await store.create({
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        systemPrompt: "short",
+        cwd: process.cwd(),
+        backupModels: ["openai/gpt-4o-tight"],
+      });
+      const result = await store.prompt(sid, largePrompt);
+      assert.equal(result.error, undefined);
+      assert.equal(result.text, "fit once ok");
+      assert.equal(result.model, "gpt-4o-tight");
+    } finally {
+      await store.disposeAll();
+    }
+  });
+
+  it("SessionStore refuses replay when failed-attempt cleanup fails", async () => {
+    const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6" });
+    const backup = makeModel({ provider: "openai", id: "gpt-4o" });
+    let promptCalls = 0;
+
+    const store = new SessionStore({
+      runtime: makeFakeRuntime({
+        config: { enabled: true, backupModels: ["openai/gpt-4o"] },
+        availableModels: [primary, backup],
+        sessionFactory: () => {
+          const listeners: Array<(e: any) => void> = [];
+          return {
+            sessionManager: {
+              getLeafId: () => null,
+              getBranch: () => [{ id: "m1", type: "message" }],
+              appendContextEdit: () => {
+                throw new Error("disk full");
+              },
+            } as any,
+            subscribe: (fn) => {
+              listeners.push(fn);
+              return () => {};
+            },
+            setModel: async () => {},
+            prompt: async () => {
+              promptCalls++;
+              for (const fn of listeners) {
+                fn({
+                  type: "agent_end",
+                  messages: [
+                    {
+                      role: "assistant",
+                      stopReason: "error",
+                      errorMessage: "503 Service Unavailable",
+                      content: [],
+                      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                    },
+                  ],
+                });
+              }
+            },
+            dispose: () => {},
+            abort: async () => {},
+          };
+        },
+      }),
+    });
+
+    try {
+      const sid = await store.create({
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        systemPrompt: "You are helpful.",
+        cwd: process.cwd(),
+        backupModels: ["openai/gpt-4o"],
+      });
+      const result = await store.prompt(sid, "hello");
+      assert.equal(promptCalls, 1);
+      assert.equal(result.stop_reason, "error");
+      assert.equal(result.provider, undefined);
+      assert.equal(result.model, undefined);
+    } finally {
+      await store.disposeAll();
+    }
+  });
+
+  it("SessionStore does not replay backup turn when abort arrives during setModel", async () => {
+    const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6" });
+    const backup = makeModel({ provider: "openai", id: "gpt-4o" });
+    let promptCalls = 0;
+    let releaseSetModel!: () => void;
+    let setModelStarted!: () => void;
+    const setModelGate = new Promise<void>((resolve) => {
+      releaseSetModel = resolve;
+    });
+    const startedPromise = new Promise<void>((resolve) => {
+      setModelStarted = resolve;
+    });
+
+    const store = new SessionStore({
+      runtime: makeFakeRuntime({
+        config: { enabled: true, backupModels: ["openai/gpt-4o"] },
+        availableModels: [primary, backup],
+        sessionFactory: () => {
+          const listeners: Array<(e: any) => void> = [];
+          return {
+            sessionManager: {
+              getLeafId: () => null,
+              getBranch: () => [{ id: "m1", type: "message" }],
+              appendContextEdit: () => "edit",
+            } as any,
+            subscribe: (fn) => {
+              listeners.push(fn);
+              return () => {};
+            },
+            setModel: async () => {
+              setModelStarted();
+              await setModelGate;
+            },
+            prompt: async () => {
+              promptCalls++;
+              for (const fn of listeners) {
+                fn({
+                  type: "agent_end",
+                  messages: [
+                    {
+                      role: "assistant",
+                      stopReason: "error",
+                      errorMessage: "503 Service Unavailable",
+                      content: [],
+                      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                    },
+                  ],
+                });
+              }
+            },
+            dispose: () => {},
+            abort: async () => {},
+          };
+        },
+      }),
+    });
+
+    try {
+      const sid = await store.create({
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        systemPrompt: "You are helpful.",
+        cwd: process.cwd(),
+        backupModels: ["openai/gpt-4o"],
+      });
+      const promptPromise = store.prompt(sid, "hello");
+      await startedPromise;
+      await store.abort(sid);
+      releaseSetModel();
+      const result = await promptPromise;
+      assert.equal(promptCalls, 1);
+      assert.equal(result.stop_reason, "aborted");
+    } finally {
+      await store.disposeAll();
+    }
+  });
+
+  it("SessionStore never retries mid-stream once text_delta was emitted", async () => {
     const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6" });
     const backup = makeModel({ provider: "google", id: "gemini-2.5-pro" });
     let setModelCalls = 0;
@@ -511,6 +918,7 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         model: "claude-opus-4-6",
         systemPrompt: "You are helpful.",
         cwd: process.cwd(),
+        backupModels: ["google/gemini-2.5-pro"],
       });
       const result = await store.prompt(sid, "hello");
       assert.equal(setModelCalls, 0);
@@ -521,7 +929,7 @@ describe("pi-sidecar backup-failover (#1580)", () => {
     }
   });
 
-  it("SessionStore NEVER fails over on genuine context overflow and preserves context_overflow: true", async () => {
+  it("SessionStore preserves context_overflow true without failing over on genuine overflow", async () => {
     const primary = makeModel({ provider: "anthropic", id: "claude-opus-4-6" });
     const backup = makeModel({ provider: "google", id: "gemini-2.5-pro" });
     let setModelCalls = 0;
@@ -569,6 +977,7 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         model: "claude-opus-4-6",
         systemPrompt: "You are helpful.",
         cwd: process.cwd(),
+        backupModels: ["google/gemini-2.5-pro"],
       });
       const result = await store.prompt(sid, "hello");
       assert.equal(setModelCalls, 0);
@@ -585,6 +994,7 @@ describe("pi-sidecar backup-failover (#1580)", () => {
     const sameProvider = makeModel({ provider: "openai", id: "gpt-4o-mini" });
     const switched: string[] = [];
     let current = "openai/gpt-4o";
+    const branchEntries: Array<{ id: string; type: string }> = [];
 
     const store = new SessionStore({
       runtime: makeFakeRuntime({
@@ -593,6 +1003,11 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         sessionFactory: () => {
           const listeners: Array<(e: any) => void> = [];
           return {
+            sessionManager: {
+              getLeafId: () => (branchEntries.length > 0 ? branchEntries[branchEntries.length - 1].id : null),
+              getBranch: () => branchEntries,
+              appendContextEdit: () => "edit",
+            } as any,
             subscribe: (fn) => {
               listeners.push(fn);
               return () => {};
@@ -603,6 +1018,7 @@ describe("pi-sidecar backup-failover (#1580)", () => {
             },
             prompt: async () => {
               if (current === "openai/gpt-4o") {
+                branchEntries.push({ id: "u1", type: "message" }, { id: "a1", type: "message" });
                 for (const fn of listeners) {
                   fn({
                     type: "agent_end",
@@ -652,6 +1068,8 @@ describe("pi-sidecar backup-failover (#1580)", () => {
       assert.deepEqual(switched, ["openai/gpt-4o-mini"]);
       assert.equal(result.error, undefined);
       assert.equal(result.text, "same-provider backup ok");
+      assert.equal(result.provider, "openai");
+      assert.equal(result.model, "gpt-4o-mini");
     } finally {
       await store.disposeAll();
     }

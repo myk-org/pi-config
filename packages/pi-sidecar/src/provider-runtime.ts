@@ -28,6 +28,7 @@ import { createLogger, logger } from "./logger.js";
 import { readBoundedResponseBytes, sanitizeUrlForLog } from "./http-helpers.js";
 import { createHttpToolExecutor, normalizeHttpToolConfig } from "./http-tool-executor.js";
 import {
+  parseProviderModelSpec,
   readSidecarBackupFailoverConfig,
   selectBackupModel,
   type BackupFailoverConfig,
@@ -1048,6 +1049,13 @@ export interface CreateSessionOptions {
   apiKey?: string;
   tools?: string[];
   customTools?: CustomToolConfig[];
+  /**
+   * Optional per-session allowlist of authorized backup `provider/model-id`
+   * candidates. Required for server-credential sessions (`apiKey` unset) so
+   * multi-tenant callers (e.g. RootCoz) never bypass server model grants;
+   * intersected with deployment `backup_models`.
+   */
+  backupModels?: string[];
 }
 
 export interface ProviderStatus {
@@ -1108,6 +1116,8 @@ export interface SidecarBackupFailoverInput {
   triedModels: ReadonlySet<string>;
   thinkingLevel?: SavedThinkingLevel | string;
   sessionApiKeyProvider?: string;
+  /** Caller-authorized per-session backup allowlist (`provider/model-id` specs). */
+  sessionBackupModels?: readonly string[];
   modelRegistry?: BackupModelRegistryLike;
 }
 
@@ -1283,8 +1293,36 @@ export class PiProviderRuntime implements ProviderRuntime {
   }
 
   selectBackupModelForSession(input: SidecarBackupFailoverInput): SelectBackupModelResult {
+    if (!this.backupFailoverConfig.enabled) {
+      return { ok: false, reason: "disabled", skipped: [] };
+    }
+
+    // Fail closed for server-credential sessions unless the caller explicitly
+    // passed an authorized per-session `backup_models` allowlist (prevents
+    // multi-tenant callers from bypassing server model grants).
+    if (!input.sessionApiKeyProvider && input.sessionBackupModels === undefined) {
+      runtimeLog.info("backup_model_failover_skipped", {
+        from: `${input.currentModel.provider}/${input.currentModel.id}`,
+        reason: "session_backup_not_authorized",
+      });
+      return { ok: false, reason: "session_backup_not_authorized", skipped: [] };
+    }
+
+    let candidates = this.backupFailoverConfig.backupModels;
+    if (input.sessionBackupModels !== undefined) {
+      const allowed = new Set<string>();
+      for (const raw of input.sessionBackupModels) {
+        const parsed = parseProviderModelSpec(raw);
+        if (parsed) allowed.add(`${parsed.provider}/${parsed.model}`);
+      }
+      candidates = candidates.filter((spec) => {
+        const parsed = parseProviderModelSpec(spec);
+        return parsed !== null && allowed.has(`${parsed.provider}/${parsed.model}`);
+      });
+    }
+
     return selectBackupModel(
-      this.backupFailoverConfig.backupModels,
+      candidates,
       input.context,
       input.failedError,
       {

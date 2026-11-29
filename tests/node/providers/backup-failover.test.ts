@@ -1,14 +1,6 @@
 /**
  * Tests for opt-in pre-stream backup-model automatic failover (#1580).
  *
- * Covers:
- * - Settings schema defaults (strictly OFF by default), validation, env parsing,
- *   PiDash /api/settings exposure, and SettingsPanel parseTypedSetting validation.
- * - `selectBackupModel()` ordering, pre-stream transient error classification,
- *   context-window (<90%) & image-capability filtering, thinking-level clamping,
- *   mid-stream non-retry safety, context-overflow non-failover, and structured logs.
- * - `registerBackupModelFailover()` lifecycle integration on a fake Pi runtime.
- *
  * Run: npx tsx --test tests/node/providers/backup-failover.test.ts
  */
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -124,7 +116,7 @@ function createFakePi(opts: {
   };
 }
 
-describe("backup-model failover settings schema & PiDash parity (#1580)", () => {
+describe("backup-model failover settings schema (#1580)", () => {
   let tmpDir: string;
   const prevEnabled = process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED;
   const prevModels = process.env.PI_BACKUP_MODELS;
@@ -145,18 +137,19 @@ describe("backup-model failover settings schema & PiDash parity (#1580)", () => 
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("declares backup_model_failover_enabled (default false) and backup_models ([]) under Provider", () => {
+  it("declares backup_model_failover_enabled with default false under Provider", () => {
     assert.equal(SETTINGS_KEYS.backup_model_failover_enabled?.type, "bool");
     assert.equal(SETTINGS_KEYS.backup_model_failover_enabled?.default, false);
     assert.equal(SETTINGS_KEYS.backup_model_failover_enabled?.env, "PI_BACKUP_MODEL_FAILOVER_ENABLED");
     assert.equal(SETTINGS_KEYS.backup_model_failover_enabled?.group, "Provider");
+    assert.equal(getSetting(tmpDir, "backup_model_failover_enabled"), false);
+  });
 
+  it("declares backup_models with empty default list under Provider", () => {
     assert.equal(SETTINGS_KEYS.backup_models?.type, "string_list");
     assert.deepEqual(SETTINGS_KEYS.backup_models?.default, []);
     assert.equal(SETTINGS_KEYS.backup_models?.env, "PI_BACKUP_MODELS");
     assert.equal(SETTINGS_KEYS.backup_models?.group, "Provider");
-
-    assert.equal(getSetting(tmpDir, "backup_model_failover_enabled"), false);
     assert.deepEqual(getSetting(tmpDir, "backup_models"), []);
   });
 
@@ -180,19 +173,21 @@ describe("backup-model failover settings schema & PiDash parity (#1580)", () => 
       );
     }
 
-    // Lenient mode (file reads) drops malformed entries while keeping valid ones.
     assert.deepEqual(
       validateSetting("backup_models", ["invalid", "google/gemini-2.5-pro"], { mode: "lenient" }),
       { ok: true, value: ["google/gemini-2.5-pro"] },
     );
   });
 
-  it("supports PI_BACKUP_MODEL_FAILOVER_ENABLED and PI_BACKUP_MODELS env vars", () => {
+  it("reads PI_BACKUP_MODEL_FAILOVER_ENABLED from environment", () => {
     process.env.PI_BACKUP_MODEL_FAILOVER_ENABLED = "true";
+    clearSettingsCache();
+    assert.equal(getSetting(tmpDir, "backup_model_failover_enabled"), true);
+  });
+
+  it("reads PI_BACKUP_MODELS comma list or JSON array from environment", () => {
     process.env.PI_BACKUP_MODELS = "anthropic/claude-sonnet-4-5, openai/gpt-4o";
     clearSettingsCache();
-
-    assert.equal(getSetting(tmpDir, "backup_model_failover_enabled"), true);
     assert.deepEqual(getSetting(tmpDir, "backup_models"), [
       "anthropic/claude-sonnet-4-5",
       "openai/gpt-4o",
@@ -203,7 +198,7 @@ describe("backup-model failover settings schema & PiDash parity (#1580)", () => 
     assert.deepEqual(getSetting(tmpDir, "backup_models"), ["google/gemini-2.5-flash"]);
   });
 
-  it("exposes both keys in PiDash /api/settings and validates backup_models in SettingsPanel helper", () => {
+  it("exposes backup failover keys in PiDash /api/settings", () => {
     mkdirSync(join(tmpDir, ".pi"), { recursive: true });
     writeFileSync(
       join(tmpDir, ".pi", "pi-config-settings.json"),
@@ -224,8 +219,9 @@ describe("backup-model failover settings schema & PiDash parity (#1580)", () => 
     assert.ok(modelsItem, "backup_models must be in /api/settings");
     assert.deepEqual(modelsItem.effective, ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"]);
     assert.deepEqual(modelsItem.scopes.default, []);
+  });
 
-    // PiDash SettingsPanel parseTypedSetting validation.
+  it("validates backup_models format in PiDash SettingsPanel parser", () => {
     const validParsed = parseTypedSetting("anthropic/claude-sonnet-4-5, openai/gpt-4o", {
       key: "backup_models",
       description: "",
@@ -279,7 +275,7 @@ describe("selectBackupModel() core behavior (#1580)", () => {
     thinkingLevelMap: { off: "off", low: "low", medium: "medium", high: null as any },
   });
 
-  it("is a strict no-op when backup_model_failover_enabled is false (default off)", () => {
+  it("is a strict no-op when backup_model_failover_enabled is false", () => {
     const spy = createSpyLogger();
     const res = selectBackupModel(
       ["google/gemini-2.5-pro"],
@@ -331,7 +327,7 @@ describe("selectBackupModel() core behavior (#1580)", () => {
     assert.ok(spy.entries.some((e) => e.message === "backup_model_failover_skipped"));
   });
 
-  it("never fails over on genuine context-window overflow, but DOES fail over on misclassified 429/5xx TPM errors", () => {
+  it("skips failover on genuine context-window overflow errors", () => {
     for (const overflowErr of [
       "prompt is too long: 213462 tokens > 200000 maximum",
       "maximum context length is 128000 tokens",
@@ -352,8 +348,9 @@ describe("selectBackupModel() core behavior (#1580)", () => {
       assert.equal(res.ok, false, `must not fail over on overflow: ${overflowErr}`);
       if (!res.ok) assert.equal(res.reason, "context_overflow");
     }
+  });
 
-    // #1578 false-positive guard: upstream flags 429 TPM as overflow, but it's a rate limit!
+  it("recovers when upstream misclassifies a 429 TPM rate-limit error as overflow", () => {
     const misclassified = selectBackupModel(
       ["google/gemini-2.5-pro"],
       { estimatedTokens: 1000 },
@@ -369,7 +366,7 @@ describe("selectBackupModel() core behavior (#1580)", () => {
     if (misclassified.ok) assert.equal(misclassified.spec, "google/gemini-2.5-pro");
   });
 
-  it("classifies transient pre-stream provider/transport errors vs non-transient client/auth errors", () => {
+  it("classifies transient pre-stream errors separately from client/auth errors", () => {
     for (const transient of [
       "HTTP 429 Too Many Requests",
       "500 Internal Server Error",
@@ -398,15 +395,15 @@ describe("selectBackupModel() core behavior (#1580)", () => {
     }
   });
 
-  it("selects backup candidates in configured order, skipping unavailable, already-tried, text-only (with images), and >=90% context-window models", () => {
+  it("filters candidates by validity, availability, image support in configured order", () => {
     const spy = createSpyLogger();
     const res = selectBackupModel(
       [
         "bad-spec",
-        "anthropic/claude-opus-4-6", // current failing model -> already_tried
-        "missing/model-x", // not in registry -> unavailable
-        "openai/gpt-4o-mini", // text-only -> no_image_support
-        "google/gemini-2.5-pro", // vision + 200k window -> selected!
+        "anthropic/claude-opus-4-6",
+        "missing/model-x",
+        "openai/gpt-4o-mini",
+        "google/gemini-2.5-pro",
       ],
       {
         messages: [
@@ -433,7 +430,7 @@ describe("selectBackupModel() core behavior (#1580)", () => {
     assert.equal(res.ok, true);
     if (res.ok) {
       assert.equal(res.spec, "google/gemini-2.5-pro");
-      assert.equal(res.thinkingLevel, "high"); // clamped from xhigh to high!
+      assert.equal(res.thinkingLevel, "high");
       assert.equal(res.hasImages, true);
       assert.deepEqual(
         res.skipped.map((s) => `${s.spec}:${s.reason}`),
@@ -448,9 +445,9 @@ describe("selectBackupModel() core behavior (#1580)", () => {
     assert.ok(spy.entries.some((e) => e.message === "backup_model_failover_selected"));
   });
 
-  it("enforces strictly < 90% context-window threshold (exact 90% is rejected)", () => {
+  it("enforces strictly below 90% context-window threshold", () => {
     assert.equal(DEFAULT_MAX_CONTEXT_FIT_RATIO, 0.9);
-    const exact90 = Math.floor(16_000 * 0.9); // 14,400 tokens
+    const exact90 = Math.floor(16_000 * 0.9);
 
     const resAt90 = selectBackupModel(
       ["openai/gpt-4o-mini", "google/gemini-2.5-pro"],
@@ -482,11 +479,11 @@ describe("selectBackupModel() core behavior (#1580)", () => {
     assert.equal(resBelow90.ok, true);
     if (resBelow90.ok) {
       assert.equal(resBelow90.spec, "openai/gpt-4o-mini");
-      assert.equal(resBelow90.thinkingLevel, "off"); // non-reasoning model forced to off
+      assert.equal(resBelow90.thinkingLevel, "off");
     }
   });
 
-  it("clamps thinking level safely for reasoning and non-reasoning backup models", () => {
+  it("clamps thinking level safely for non-reasoning or limited-reasoning backup models", () => {
     assert.equal(clampBackupThinkingLevel(backupSmallText, "high"), "off");
     assert.equal(clampBackupThinkingLevel(backupLargeVision, "max"), "high");
     assert.equal(clampBackupThinkingLevel(backupReasoningNoHigh, "high"), "medium");
@@ -511,7 +508,7 @@ describe("selectBackupModel() core behavior (#1580)", () => {
     assert.ok(spy.entries.some((e) => e.level === "warn" && e.message === "backup_model_failover_exhausted"));
   });
 
-  it("helper checks: parseProviderModelSpec, assistantMessageHasOutput, contextHasImages, estimateContextTokens", () => {
+  it("detects images, assistant output, token estimates accurately in helper utilities", () => {
     assert.deepEqual(parseProviderModelSpec("openai/gpt-4o"), { provider: "openai", model: "gpt-4o" });
     assert.equal(parseProviderModelSpec("invalid"), null);
 
@@ -572,7 +569,7 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
     };
   }
 
-  it("does nothing when backup_model_failover_enabled is false (default off)", async () => {
+  it("does nothing when backup_model_failover_enabled is false", async () => {
     const fake = createFakePi();
     const notifications: string[] = [];
     registerBackupModelFailover(fake.pi, {
@@ -607,9 +604,8 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
     assert.equal(notifications.length, 0);
   });
 
-  it("fails over pre-stream, omits failed assistant entry, clamps thinking, suppresses thinking save, and notifies UI", async () => {
+  it("switches model, clamps thinking, omits failed assistant entry on pre-stream error", async () => {
     const fake = createFakePi({ initialThinking: "max" });
-    const notifications: Array<{ msg: string; level: string }> = [];
     const spy = createSpyLogger();
 
     registerBackupModelFailover(fake.pi, {
@@ -621,13 +617,11 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
       cwd: "/tmp/proj",
       model: primary,
       modelRegistry: makeRegistry([primary, backup1, backup2]),
-      hasUI: true,
-      ui: { notify: (msg: string, level: string) => notifications.push({ msg, level }) },
+      hasUI: false,
       getContextUsage: () => ({ tokens: 5000 }),
     };
 
     await fake.emitAsync("before_agent_start", {}, ctx);
-    await fake.emitAsync("turn_start", { turnIndex: 0 }, ctx);
 
     const result = await fake.emitAsync(
       "agent_before_settle",
@@ -644,21 +638,55 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
     );
 
     assert.deepEqual(fake.setModelCalls, [{ provider: "google", id: "gemini-2.5-pro" }]);
-    assert.equal(fake.level(), "high"); // max clamped to high
+    assert.equal(fake.level(), "high");
     assert.ok(
       fake.emittedBusEvents.some((e) => e.name === "providers:suppress-thinking-save"),
       "must suppress thinking preference persistence during failover",
     );
-    assert.equal(notifications.length, 1);
-    assert.equal(notifications[0].level, "warning");
-    assert.match(notifications[0].msg, /google\/gemini-2\.5-pro/);
     assert.deepEqual(result, {
       entries: [{ type: "context_edit", targetId: "entry-failed-assistant", replacement: null }],
       continue: true,
     });
   });
 
-  it("does NOT fail over if content already streamed via message_update", async () => {
+  it("emits a warning UI notification in interactive TUI sessions on failover", async () => {
+    const fake = createFakePi({ initialThinking: "max" });
+    const notifications: Array<{ msg: string; level: string }> = [];
+
+    registerBackupModelFailover(fake.pi, {
+      getConfig: () => ({ enabled: true, backupModels: ["google/gemini-2.5-pro"] }),
+    });
+
+    const ctx = {
+      cwd: "/tmp/proj",
+      model: primary,
+      modelRegistry: makeRegistry([primary, backup1]),
+      hasUI: true,
+      ui: { notify: (msg: string, level: string) => notifications.push({ msg, level }) },
+      getContextUsage: () => ({ tokens: 5000 }),
+    };
+
+    await fake.emitAsync("before_agent_start", {}, ctx);
+    await fake.emitAsync(
+      "agent_before_settle",
+      makeBeforeSettleEvent({
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        stopReason: "error",
+        errorMessage: "503 Service Unavailable",
+        content: [],
+        usage: { output: 0 },
+      }),
+      ctx,
+    );
+
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].level, "warning");
+    assert.match(notifications[0].msg, /google\/gemini-2\.5-pro/);
+  });
+
+  it("blocks failover if content already streamed via message_update", async () => {
     const fake = createFakePi();
     registerBackupModelFailover(fake.pi, {
       getConfig: () => ({ enabled: true, backupModels: ["google/gemini-2.5-pro"] }),
@@ -673,7 +701,6 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
     };
 
     await fake.emitAsync("before_agent_start", {}, ctx);
-    await fake.emitAsync("turn_start", { turnIndex: 0 }, ctx);
     await fake.emitAsync("message_update", { assistantMessageEvent: { type: "text_delta", delta: "partial" } }, ctx);
 
     const result = await fake.emitAsync(
@@ -694,7 +721,45 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
     assert.equal(fake.setModelCalls.length, 0);
   });
 
-  it("falls through to the next backup if pi.setModel returns false, and stops once exhausted", async () => {
+  it("blocks failover on a later turn within the same run after earlier tool execution or output", async () => {
+    const fake = createFakePi();
+    registerBackupModelFailover(fake.pi, {
+      getConfig: () => ({ enabled: true, backupModels: ["google/gemini-2.5-pro"] }),
+    });
+
+    const ctx = {
+      cwd: "/tmp/proj",
+      model: primary,
+      modelRegistry: makeRegistry([primary, backup1]),
+      hasUI: false,
+      getContextUsage: () => ({ tokens: 5000 }),
+    };
+
+    // Turn 0 ran a tool, then turn 1 failed before emitting content.
+    await fake.emitAsync("before_agent_start", {}, ctx);
+    await fake.emitAsync("tool_execution_start", { toolCallId: "tc-1", toolName: "bash", args: {} }, ctx);
+    await fake.emitAsync("turn_start", { turnIndex: 1 }, ctx);
+    await fake.emitAsync("message_start", { message: { role: "assistant" } }, ctx);
+
+    const result = await fake.emitAsync(
+      "agent_before_settle",
+      makeBeforeSettleEvent({
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        stopReason: "error",
+        errorMessage: "503 Service Unavailable",
+        content: [],
+        usage: { output: 0 },
+      }),
+      ctx,
+    );
+
+    assert.equal(result, undefined);
+    assert.equal(fake.setModelCalls.length, 0);
+  });
+
+  it("falls through to the next backup when pi.setModel returns false", async () => {
     const fake = createFakePi({
       initialThinking: "high",
       onSetModel: async (model) => model.provider !== "google",
@@ -732,10 +797,42 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
       { provider: "google", id: "gemini-2.5-pro" },
       { provider: "openai", id: "gpt-4o" },
     ]);
-    assert.equal(fake.level(), "off"); // openai/gpt-4o is non-reasoning -> clamped to off
+    assert.equal(fake.level(), "off");
+    assert.equal(first?.continue, true);
+  });
+
+  it("stops retrying once all backup candidates are exhausted in a run", async () => {
+    const fake = createFakePi({ initialThinking: "high" });
+
+    registerBackupModelFailover(fake.pi, {
+      getConfig: () => ({ enabled: true, backupModels: ["openai/gpt-4o"] }),
+    });
+
+    const ctx = {
+      cwd: "/tmp/proj",
+      model: primary,
+      modelRegistry: makeRegistry([primary, backup2]),
+      hasUI: false,
+      getContextUsage: () => ({ tokens: 2000 }),
+    };
+
+    await fake.emitAsync("before_agent_start", {}, ctx);
+
+    const first = await fake.emitAsync(
+      "agent_before_settle",
+      makeBeforeSettleEvent({
+        role: "assistant",
+        provider: "anthropic",
+        model: "claude-opus-4-6",
+        stopReason: "error",
+        errorMessage: "429 Too Many Requests",
+        content: [],
+        usage: { output: 0 },
+      }),
+      ctx,
+    );
     assert.equal(first?.continue, true);
 
-    // If openai/gpt-4o also fails pre-stream in the same run, all candidates are exhausted -> undefined.
     ctx.model = backup2;
     const second = await fake.emitAsync(
       "agent_before_settle",
@@ -751,6 +848,6 @@ describe("registerBackupModelFailover() lifecycle integration (#1580)", () => {
       ctx,
     );
     assert.equal(second, undefined);
-    assert.equal(fake.setModelCalls.length, 2);
+    assert.equal(fake.setModelCalls.length, 1);
   });
 });

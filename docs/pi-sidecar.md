@@ -396,7 +396,9 @@ Safety guarantees:
 - Never retries mid-stream (once any `text_delta`, `thinking_delta`, `toolcall_*`, or tool execution started).
 - Never fails over on genuine context-window overflow (preserves `context_overflow: true`).
 - Filters out unavailable models, `HEADLESS_EXCLUDED_PROVIDERS` (interactive OAuth-only providers), text-only models when context contains images, and candidates whose `contextWindow` cannot hold the estimated context strictly below 90%.
+- Server-credential sessions fail closed unless `POST /sessions` supplies an explicit per-session `backup_models` allowlist (intersected with deployment `backup_models`) so multi-tenant callers never bypass model grants.
 - Sessions created with a per-session `api_key` only consider same-provider backup models so tenant credentials never fall back to server ambient credentials on another provider.
+- When failover switches models, the `PromptResult` includes `provider` and `model` for accurate usage attribution.
 
 ### Watchdog (companion process)
 

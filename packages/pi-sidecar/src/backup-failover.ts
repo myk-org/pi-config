@@ -149,6 +149,7 @@ export type SelectBackupModelResult =
       reason:
         | "disabled"
         | "no_candidates"
+        | "session_backup_not_authorized"
         | "mid_stream"
         | "aborted"
         | "context_overflow"

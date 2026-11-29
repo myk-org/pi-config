@@ -31,6 +31,7 @@ import {
 } from "./provider-runtime.js";
 import {
   assistantMessageHasOutput,
+  parseProviderModelSpec,
   type BackupModelRegistryLike,
   type FailedErrorInput,
   type FailoverContextInfo,
@@ -148,6 +149,9 @@ export interface PromptResult {
   stop_reason: string | null;
   context_overflow?: boolean;
   replayed?: boolean;
+  /** Populated when backup-model failover switched the active model for accurate usage attribution. */
+  provider?: string;
+  model?: string;
 }
 
 type RequestCacheEntry =
@@ -166,6 +170,12 @@ function clonePromptResult(result: PromptResult, replayed?: boolean): PromptResu
   if (result.context_overflow !== undefined) {
     cloned.context_overflow = result.context_overflow;
   }
+  if (result.provider !== undefined) {
+    cloned.provider = result.provider;
+  }
+  if (result.model !== undefined) {
+    cloned.model = result.model;
+  }
   if (replayed === true) {
     cloned.replayed = true;
   }
@@ -178,6 +188,12 @@ function estimateRequestCacheBytes(message: string, result?: PromptResult): numb
     bytes += Buffer.byteLength(result.text, "utf8");
     if (result.error) {
       bytes += Buffer.byteLength(result.error, "utf8");
+    }
+    if (result.provider) {
+      bytes += Buffer.byteLength(result.provider, "utf8");
+    }
+    if (result.model) {
+      bytes += Buffer.byteLength(result.model, "utf8");
     }
   }
   return bytes;
@@ -236,26 +252,112 @@ const SIDECAR_STREAMED_CONTENT_EVENT_TYPES = new Set([
   "toolcall_end",
 ]);
 
-function omitFailedAttemptEntries(session: StoredSession, leafBeforeAttempt: string | null): void {
+type CleanupLeafSnapshot = {
+  hasSessionManager: boolean;
+  leafId: string | null;
+};
+
+function snapshotCleanupLeaf(session: StoredSession): CleanupLeafSnapshot {
+  const sm = session.sessionManager as { getLeafId?: () => string | null } | undefined;
+  if (!sm) return { hasSessionManager: false, leafId: null };
+  if (typeof sm.getLeafId !== "function") return { hasSessionManager: true, leafId: null };
+  try {
+    return { hasSessionManager: true, leafId: sm.getLeafId() ?? null };
+  } catch {
+    return { hasSessionManager: true, leafId: null };
+  }
+}
+
+function canOmitFailedAttemptEntries(
+  session: StoredSession,
+  snapshot: CleanupLeafSnapshot,
+  sawSessionMutation: boolean,
+): boolean {
   const sm = session.sessionManager as
-    | { getBranch?: () => Array<{ id?: string; type?: string }>; appendContextEdit?: (id: string, replacement: null) => unknown }
+    | {
+        getLeafId?: () => string | null;
+        getBranch?: () => Array<{ id?: string; type?: string }>;
+        appendContextEdit?: (id: string, replacement: null) => unknown;
+      }
     | undefined;
-  if (!sm || typeof sm.getBranch !== "function" || typeof sm.appendContextEdit !== "function") return;
+  if (!sm) return !sawSessionMutation;
+  if (
+    typeof sm.getLeafId !== "function"
+    || typeof sm.getBranch !== "function"
+    || typeof sm.appendContextEdit !== "function"
+  ) {
+    return false;
+  }
+  try {
+    const branch = sm.getBranch();
+    if (snapshot.leafId !== null && branch.findIndex((e) => e?.id === snapshot.leafId) < 0) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Omit message entries appended during a failed pre-stream attempt so replaying
+ * the prompt on a backup model does not duplicate the user prompt or leave the
+ * failed assistant error in model context. Fails closed (`false`) whenever
+ * cleanup is incomplete or required session-manager methods are missing after
+ * session state mutated.
+ */
+function omitFailedAttemptEntries(
+  session: StoredSession,
+  snapshot: CleanupLeafSnapshot,
+  sawSessionMutation: boolean,
+): boolean {
+  const sm = session.sessionManager as
+    | {
+        getLeafId?: () => string | null;
+        getBranch?: () => Array<{ id?: string; type?: string }>;
+        appendContextEdit?: (id: string, replacement: null) => unknown;
+      }
+    | undefined;
+  if (!sm) {
+    if (sawSessionMutation) {
+      logger.warn("[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: reason=missing_session_manager");
+      return false;
+    }
+    return true;
+  }
+  if (
+    typeof sm.getLeafId !== "function"
+    || typeof sm.getBranch !== "function"
+    || typeof sm.appendContextEdit !== "function"
+  ) {
+    logger.warn("[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: reason=incomplete_session_manager");
+    return false;
+  }
   try {
     const branch = sm.getBranch();
     let startIdx = 0;
-    if (leafBeforeAttempt !== null) {
-      const idx = branch.findIndex((e) => e?.id === leafBeforeAttempt);
-      startIdx = idx >= 0 ? idx + 1 : branch.length;
+    if (snapshot.leafId !== null) {
+      const idx = branch.findIndex((e) => e?.id === snapshot.leafId);
+      if (idx < 0) {
+        logger.warn("[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: reason=snapshot_leaf_missing");
+        return false;
+      }
+      startIdx = idx + 1;
     }
     for (let i = startIdx; i < branch.length; i++) {
       const bEntry = branch[i];
-      if (bEntry?.type === "message" && typeof bEntry.id === "string") {
+      if (bEntry?.type === "message") {
+        if (typeof bEntry.id !== "string" || bEntry.id.length === 0) {
+          logger.warn("[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: reason=missing_entry_id");
+          return false;
+        }
         sm.appendContextEdit(bEntry.id, null);
       }
     }
+    return true;
   } catch (err) {
     logger.warn(`[sidecar] BACKUP_FAILOVER_OMIT_FAILED: error=${err instanceof Error ? err.message : String(err)}`);
+    return false;
   }
 }
 
@@ -504,6 +606,8 @@ interface SessionEntry {
   systemPrompt: string;
   /** Non-undefined when the session was created with a per-session `api_key`. */
   sessionApiKeyProvider?: string;
+  /** Optional caller-authorized per-session backup allowlist (`provider/model-id`). */
+  sessionBackupModels?: string[];
   /** Optional session-scoped model registry for backup failover candidate lookup. */
   modelRegistry?: BackupModelRegistryLike;
   /** SSE feed hub for this entry (#1019) — dies with the session. */
@@ -744,6 +848,14 @@ export class SessionStore {
         createdAt: new Date().toISOString(),
         redact,
       };
+      let normalizedSessionBackupModels: string[] | undefined;
+      if (options.backupModels !== undefined) {
+        normalizedSessionBackupModels = [];
+        for (const raw of options.backupModels) {
+          const parsed = parseProviderModelSpec(raw);
+          if (parsed) normalizedSessionBackupModels.push(`${parsed.provider}/${parsed.model}`);
+        }
+      }
       const newEntry: SessionEntry = {
         session: created.session,
         lastActivity: Date.now(),
@@ -755,6 +867,7 @@ export class SessionStore {
         activeModel: options.model,
         systemPrompt: options.systemPrompt,
         sessionApiKeyProvider: apiKey !== undefined ? options.provider : undefined,
+        sessionBackupModels: normalizedSessionBackupModels,
         modelRegistry: created.modelRegistry,
         turnCount: 0,
         transcriptHeader,
@@ -1082,6 +1195,10 @@ export class SessionStore {
     const triedModels = new Set<string>([`${entry.activeProvider}/${entry.activeModel}`]);
     let streamedAnyOutput = false;
     let lastFailedRawError: FailedErrorInput = undefined;
+    let attemptSawAgentEnd = false;
+    const priorMessageCountBeforeTurn = Array.isArray(entry.session.messages)
+      ? entry.session.messages.length
+      : 0;
 
     const unsubscribe = entry.session.subscribe((event) => {
       // Pi SDK event types don't export the error variant — cast is necessary
@@ -1133,6 +1250,7 @@ export class SessionStore {
         }
       }
       if (event.type === "agent_end" && event.messages) {
+        attemptSawAgentEnd = true;
         for (const msg of event.messages) {
           if (msg.role === "assistant" && msg.usage) {
             usage.input_tokens += msg.usage.input || 0;
@@ -1237,7 +1355,9 @@ export class SessionStore {
         return false;
       }
       const rawMessages = Array.isArray(entry.session.messages) ? entry.session.messages : [];
-      const priorMessages = rawMessages.filter((m: any) => !(m?.role === "assistant" && m?.stopReason === "error"));
+      // Exclude all messages appended by the failed attempt (both user prompt and
+      // failed assistant error) so `promptText` is counted exactly once.
+      const priorMessages = rawMessages.slice(0, priorMessageCountBeforeTurn);
       const contextInfo: FailoverContextInfo = {
         messages: priorMessages,
         systemPrompt: entry.systemPrompt,
@@ -1245,6 +1365,7 @@ export class SessionStore {
       };
       const maxTries = failoverConfig.backupModels.length;
       for (let i = 0; i < maxTries; i++) {
+        if (entry.abortState.requested) return false;
         const selection = this.runtime.selectBackupModelForSession!({
           currentModel: { provider: entry.activeProvider, id: entry.activeModel },
           context: contextInfo,
@@ -1255,6 +1376,7 @@ export class SessionStore {
           triedModels,
           thinkingLevel: entry.session.thinkingLevel ?? "off",
           sessionApiKeyProvider: entry.sessionApiKeyProvider,
+          sessionBackupModels: entry.sessionBackupModels,
           modelRegistry: entry.modelRegistry,
         } satisfies SidecarBackupFailoverInput);
         if (!selection.ok) return false;
@@ -1266,6 +1388,9 @@ export class SessionStore {
             `[sidecar] backup_model_failover_skipped: session=${id}, candidate=${selection.spec}, reason=set_model_failed, error=${redactDiagnostic(err instanceof Error ? err.message : String(err), entry.redact)}`,
           );
           continue;
+        }
+        if (entry.abortState.requested) {
+          return false;
         }
         try {
           entry.session.setThinkingLevel?.(selection.thinkingLevel as any);
@@ -1284,54 +1409,92 @@ export class SessionStore {
 
     try {
       while (true) {
-        const leafBeforeAttempt = failoverActive
-          ? (entry.session.sessionManager?.getLeafId?.() ?? null)
-          : null;
+        const cleanupSnapshot = failoverActive
+          ? snapshotCleanupLeaf(entry.session)
+          : { hasSessionManager: false, leafId: null };
+        const msgCountBeforeAttempt = Array.isArray(entry.session.messages)
+          ? entry.session.messages.length
+          : 0;
+        attemptSawAgentEnd = false;
+        let attemptRejected = false;
         let attemptError: any = undefined;
         try {
           await entry.session.prompt(message);
         } catch (err: any) {
+          attemptRejected = true;
           attemptError = err;
         }
 
         if (failoverActive) {
           const abortedNow = entry.abortState.requested || turnStopReason === "aborted";
-          const candidateErr: FailedErrorInput = attemptError !== undefined
+          const candidateErr: FailedErrorInput = attemptRejected
             ? attemptError
             : (turnStopReason === "error" || errors.length > 0
               ? (lastFailedRawError ?? errors[errors.length - 1])
               : undefined);
           const upstreamOverflow = turnContextOverflow === true || fallbackErrorOverflow;
+          const sawSessionMutation = attemptSawAgentEnd
+            || (Array.isArray(entry.session.messages) && entry.session.messages.length > msgCountBeforeAttempt);
           if (!abortedNow && candidateErr !== undefined && !streamedAnyOutput) {
-            const switched = await trySelectAndSwitchBackup(candidateErr, upstreamOverflow);
-            if (switched) {
-              omitFailedAttemptEntries(entry.session, leafBeforeAttempt);
-              errors.length = 0;
-              errorsDropped = 0;
-              turnRejected = false;
-              turnStopReason = undefined;
-              turnContextOverflow = undefined;
-              fallbackErrorOverflow = false;
-              turnWasRecorded = false;
-              turnMessages = null;
-              lastFailedRawError = undefined;
-              responseText = "";
-              textDeltaCount = 0;
-              assistantMessageCount = 0;
-              messageBoundaries.length = 0;
-              usage.input_tokens = 0;
-              usage.output_tokens = 0;
-              usage.cache_read_tokens = 0;
-              usage.cache_write_tokens = 0;
-              usage.cost_usd = null;
-              usage.cost_partial = false;
-              streamedAnyOutput = false;
-              continue;
+            if (!canOmitFailedAttemptEntries(entry.session, cleanupSnapshot, sawSessionMutation)) {
+              logger.warn(`[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: session=${id}, reason=precheck_failed`);
+            } else {
+              const prevProvider = entry.activeProvider;
+              const prevModel = entry.activeModel;
+              const prevPricingKnown = entry.pricingKnown;
+              const switched = await trySelectAndSwitchBackup(candidateErr, upstreamOverflow);
+              if (entry.abortState.requested) {
+                entry.activeProvider = prevProvider;
+                entry.activeModel = prevModel;
+                entry.pricingKnown = prevPricingKnown;
+                turnStopReason = "aborted";
+                break;
+              }
+              if (switched) {
+                const cleaned = omitFailedAttemptEntries(
+                  entry.session,
+                  cleanupSnapshot,
+                  sawSessionMutation,
+                );
+                if (entry.abortState.requested) {
+                  entry.activeProvider = prevProvider;
+                  entry.activeModel = prevModel;
+                  entry.pricingKnown = prevPricingKnown;
+                  turnStopReason = "aborted";
+                  break;
+                }
+                if (cleaned) {
+                  errors.length = 0;
+                  errorsDropped = 0;
+                  turnRejected = false;
+                  turnStopReason = undefined;
+                  turnContextOverflow = undefined;
+                  fallbackErrorOverflow = false;
+                  turnWasRecorded = false;
+                  turnMessages = null;
+                  lastFailedRawError = undefined;
+                  responseText = "";
+                  textDeltaCount = 0;
+                  assistantMessageCount = 0;
+                  messageBoundaries.length = 0;
+                  usage.input_tokens = 0;
+                  usage.output_tokens = 0;
+                  usage.cache_read_tokens = 0;
+                  usage.cache_write_tokens = 0;
+                  usage.cost_usd = null;
+                  usage.cost_partial = false;
+                  streamedAnyOutput = false;
+                  continue;
+                }
+                entry.activeProvider = prevProvider;
+                entry.activeModel = prevModel;
+                entry.pricingKnown = prevPricingKnown;
+              }
             }
           }
         }
 
-        if (attemptError !== undefined) {
+        if (attemptRejected) {
           const err = attemptError;
           logger.error(`[sidecar] Prompt failed: session=${id}, error=${redactDiagnostic(err?.message || String(err), entry.redact)}, stack=${redactDiagnostic(err instanceof Error ? err.stack ?? err.message : String(err), entry.redact)}`);
           // Transcript fallback (#923 review): a prompt that rejects without an
@@ -1501,6 +1664,12 @@ export class SessionStore {
     // A rejected turn was recorded as `error`; null would make the body
     // contradict its own transcript.
     const stopReason = turnRejected ? "error" : turnStopReason ?? null;
+    const modelSwitched =
+      entry.activeProvider !== entry.transcriptHeader.provider
+      || entry.activeModel !== entry.transcriptHeader.model;
+    const modelAttribution = modelSwitched
+      ? { provider: entry.activeProvider, model: entry.activeModel }
+      : {};
 
     // If we got errors from the AI, surface them
     if (errors.length > 0) {
@@ -1513,6 +1682,7 @@ export class SessionStore {
           error: errorText,
           stop_reason: stopReason,
           context_overflow: turnContextOverflow ?? fallbackErrorOverflow,
+          ...modelAttribution,
         },
         abortState,
       };
@@ -1523,7 +1693,10 @@ export class SessionStore {
       logger.warn(`[sidecar] AI returned empty text: session=${id}, tokens_in=${usage.input_tokens}, tokens_out=${usage.output_tokens}`);
     }
 
-    return { result: { text: responseText, usage, stop_reason: stopReason }, abortState };
+    return {
+      result: { text: responseText, usage, stop_reason: stopReason, ...modelAttribution },
+      abortState,
+    };
   }
 
   async abort(id: string): Promise<void> {

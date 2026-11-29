@@ -622,11 +622,11 @@ export function registerBackupModelFailover(
   const log = opts.log ?? defaultLog;
   const getConfig = opts.getConfig ?? readFailoverConfig;
 
-  let streamedContent = false;
+  let runHadOutputOrToolEffect = false;
   const triedModels = new Set<string>();
 
   const resetRunState = () => {
-    streamedContent = false;
+    runHadOutputOrToolEffect = false;
     triedModels.clear();
   };
 
@@ -636,28 +636,21 @@ export function registerBackupModelFailover(
     resetRunState();
   });
 
-  pi.on("turn_start", () => {
-    streamedContent = false;
-  });
-
-  pi.on("message_start", (event) => {
-    const msg = event?.message as Record<string, unknown> | undefined;
-    if (msg?.role === "assistant") {
-      streamedContent = false;
-    }
-  });
-
   pi.on("message_update", (event) => {
     const evType = (event as { assistantMessageEvent?: { type?: unknown } })?.assistantMessageEvent?.type;
     if (typeof evType === "string" && STREAMED_CONTENT_EVENT_TYPES.has(evType)) {
-      streamedContent = true;
+      runHadOutputOrToolEffect = true;
     }
+  });
+
+  pi.on("tool_execution_start", () => {
+    runHadOutputOrToolEffect = true;
   });
 
   pi.on("message_end", (event) => {
     const msg = event?.message as Record<string, unknown> | undefined;
     if (msg?.role === "assistant" && assistantMessageHasOutput(msg)) {
-      streamedContent = true;
+      runHadOutputOrToolEffect = true;
     }
   });
 
@@ -691,7 +684,7 @@ export function registerBackupModelFailover(
       return undefined;
     }
 
-    const hadOutput = streamedContent || assistantMessageHasOutput(failedMsg);
+    const hadOutput = runHadOutputOrToolEffect || assistantMessageHasOutput(failedMsg);
     const currentModel = ctx?.model
       ? { provider: String(ctx.model.provider), id: ctx.model.id }
       : typeof failedMsg.provider === "string" && typeof failedMsg.model === "string"
@@ -789,7 +782,6 @@ export function registerBackupModelFailover(
         );
       }
 
-      streamedContent = false;
       return {
         entries: [{ type: "context_edit", targetId: lastEntryId, replacement: null }],
         continue: true,
