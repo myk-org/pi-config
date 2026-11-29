@@ -735,6 +735,24 @@ export PI_SECRET_OBFUSCATION=true
 
 See [Safety Enforcements](safety-enforcements.html) for details.
 
+### `untrusted_tool_fencing`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `untrusted_tool_fencing` | boolean | `true` | `PI_UNTRUSTED_TOOL_FENCING` | Wrap external/untrusted tool outputs in delimiter-neutralized `<untrusted_tool_result>` data fences. | When `true`, wraps non-empty text blocks from `web_search`, `fetch_content`, `source_check`, `get_search_content`, built-in MCP resource tools (`list_mcp_resources`, `read_mcp_resource`, `list_mcp_resource_templates`), external `mcp__*` tools, and `codemode` calls that invoke them in `<untrusted_tool_result source="...">` fences after neutralizing case-insensitive `untrusted_tool_result` tokens. Runs before session spill without letting fence overhead trigger spurious spills; leaves workspace tools, local `codemode` runs, internal `pi-config` tools, tool errors, non-text blocks (images), and `structuredContent` untouched. Terminal-managed only (refused via PiDash browser WebSocket), and unrecognized `PI_UNTRUSTED_TOOL_FENCING` values warn and fall back to `true`. |
+
+```json
+{
+  "untrusted_tool_fencing": true
+}
+```
+
+```bash
+export PI_UNTRUSTED_TOOL_FENCING=false
+```
+
+See [Safety Enforcements](safety-enforcements.html#untrusted-tool-result-fencing) for details.
+
 ## Inter-Agent Communication Keys
 
 ### `coms_auto_start`

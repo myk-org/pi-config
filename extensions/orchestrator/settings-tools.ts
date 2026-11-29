@@ -86,6 +86,7 @@ export const PROTECTED_SETTING_KEYS: ReadonlySet<string> = new Set([
   "orchestrator_edit_write_block",
   "allow_push_to_protected_branches",
   "secret_obfuscation",
+  "untrusted_tool_fencing",
 ]);
 
 /**

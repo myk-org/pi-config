@@ -68,13 +68,13 @@ In addition to `GET /api/health` and `GET /api/sessions`, `pidash` exposes 15 re
 | `GET /api/agents` | `session=<id>` | Live running async/sync subagents tracked on `/ws/async` (`id`, `name`, `agent`, `mode`, `status`, `elapsedMs`, `currentTool`, `cwd`, `taskId`) |
 | `GET /api/crons` | `cwd=<repo>` | Active and paused durable scheduled crons (`id`, `description`, `intervalSeconds`, `persist`, `paused`, `quietOnNoop`, `lastOutcome`, `lastRunAt`) |
 | `GET /api/lsp` | `cwd=<repo>` | `enabled`, installed/missing language servers on `PATH`, and active broker sockets per worktree (strictly read-only; zero server spawning) |
-| `GET /api/settings` | `cwd=<repo>`, `category=<cat>`, `only_overrides=true` | Per-scope `effective`/`project`/`global`/`env`/`default`/`source`/`global_only` breakdown with secret keys masked and inline credentials redacted |
+| `GET /api/settings` | `cwd=<repo>`, `category=<cat>`, `only_overrides=true` | Per-scope `effective`/`project`/`global`/`env`/`default`/`source`/`global_only`/`terminal_only` breakdown with secret keys masked and inline credentials redacted |
 | `GET /api/memory` | `cwd=<repo>` | Topic count, token budget `%`, last dream watermark timestamp, auto-dream config, and pending promotions count |
 | `GET /api/review` | `cwd=<repo>` | Review loop state (`enabled`, `status` `clean`/`findings`/`needed`, `lastReviewedSha`, `cycle`, `findingsCount`) |
 | `GET /api/trail` | `cwd=<repo>`, `session=<id>` | Trail index status (`indexed`/`stale`/`missing`), file/node counts, and session token savings |
 | `GET /api/skills` | `cwd=<repo>` | Loaded skills plus adopted (`skill-maintenance: auto`) vs unmarked adoptable lists |
 | `GET /api/daemons` | `cwd=<repo>` | Health, ports, and URLs for `pidash`, `pidiff`, `statuspage`, and `pi-sidecar` (when active) |
-| `GET /api/security` | `cwd=<repo>` | Read-only policy posture counts/flags only (`secret_obfuscation`, `restricted_folders`, `tool_permissions`, `turn_snapshots`, `advisor`; never secret values or paths) |
+| `GET /api/security` | `cwd=<repo>` | Read-only policy posture counts/flags only (`secret_obfuscation`, `untrusted_tool_fencing`, `restricted_folders`, `tool_permissions`, `turn_snapshots`, `advisor`; never secret values or paths) |
 | `GET /api/version` | — | Installed `pi`, `MIN_PI_VERSION`, `pi-orchestrator-config`, `myk-pi-tools`, and Node versions |
 | `GET /api/status` | `cwd=<repo>`, `project=<slug\|*>` | Combined JSON snapshot aggregating sessions and all 14 domains in one request |
 | `GET /api/podman-build-status` | — | Current rootless Podman peer image pre-warm build status |

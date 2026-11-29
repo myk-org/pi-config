@@ -61,7 +61,14 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
   // settings-error = failed). Success is only announced after the ack — a
   // toast fired at send time would claim success for writes that fail
   // server-side (Qodo R1).
-  const pendingOpRef = useRef<{ key: string; kind: "save" | "clear"; scope: string; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const pendingOpRef = useRef<{
+    key: string;
+    kind: "save" | "clear";
+    scope: string;
+    timer: ReturnType<typeof setTimeout>;
+    hasSubmittedDraft: boolean;
+    submittedDraft?: unknown;
+  } | null>(null);
   // This panel's resolved project settings file path, learned from the first
   // settings-data it accepts — the durable identity of "my settings file"
   // across worktrees/subdirs of one repo (Qodo R5).
@@ -91,18 +98,29 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
       log.info("setting saved", { key: pending.key, kind: pending.kind, scope });
       notify(`${pending.kind === "clear" ? "Cleared" : "Saved"} ${pending.key} (${scope})`);
     } else {
+      // Roll back the optimistic draft ONLY if it still equals the submitted value,
+      // preserving any newer edits the user typed while the save was in flight.
+      if (pending.hasSubmittedDraft) {
+        setDraft((d) => {
+          if (!(pending.key in d)) return d;
+          if (!Object.is(d[pending.key], pending.submittedDraft)) return d;
+          const next = { ...d };
+          delete next[pending.key];
+          return next;
+        });
+      }
       log.warn("setting write failed", { key: pending.key, kind: pending.kind, error: errorText });
       notify(`Failed to ${pending.kind} ${pending.key}${errorText ? `: ${errorText}` : ""}`, "error");
     }
   };
 
-  const armPending = (key: string, kind: "save" | "clear") => {
+  const armPending = (key: string, kind: "save" | "clear", submittedDraft?: unknown, hasSubmittedDraft = false) => {
     if (pendingOpRef.current) clearTimeout(pendingOpRef.current.timer);
     const timer = setTimeout(() => {
       log.warn("setting write timed out — no server ack", { key, kind });
       settlePending(false, "no response from server");
     }, 10000);
-    pendingOpRef.current = { key, kind, scope, timer };
+    pendingOpRef.current = { key, kind, scope, timer, hasSubmittedDraft, submittedDraft };
     setSavingKey(key);
   };
 
@@ -171,8 +189,11 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
       if (ev.type === "settings-error") {
         if (ev.scope !== undefined && ev.scope !== scope) return; // other scope's panel handles it
         log.warn("settings error from server", { key: ev.key, error: ev.error });
-        if (pendingOpRef.current) settlePending(false, ev.error);
-        else notify(`Settings error (${ev.key}): ${ev.error}`, "error");
+        if (pendingOpRef.current && (ev.key === undefined || pendingOpRef.current.key === ev.key)) {
+          settlePending(false, ev.error);
+        } else {
+          notify(`Settings error (${ev.key}): ${ev.error}`, "error");
+        }
       }
     });
   }, [sendCmd, onMessage, scope, notify, cwd]);
@@ -245,7 +266,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
       value = parsed.value;
     }
     setSavingKey(def.key);
-    armPending(def.key, "save");
+    armPending(def.key, "save", raw, true);
     sendCmd("settings-set", { scope, key: def.key, value });
   };
 
@@ -434,7 +455,14 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                   : def.default === true;
             const boolEffective = typeof draftVal === "boolean" ? draftVal : effectiveBoolBase;
             const badge = sourceBadgeMeta(def.source ?? (isSet ? (scope === "project" ? "P" : "G") : "D"));
-            const globalOnlyBlocked = Boolean(def.globalOnly && scope === "project");
+            const terminalOnlyBlocked = Boolean(def.terminalOnly);
+            const globalOnlyBlocked = Boolean(def.globalOnly && scope === "project" && !terminalOnlyBlocked);
+            const editBlocked = terminalOnlyBlocked || globalOnlyBlocked;
+            const blockedTitle = terminalOnlyBlocked
+              ? "Terminal-only setting — edit via /pi-config-settings in the local terminal"
+              : globalOnlyBlocked
+                ? "Global-only setting — switch to Global scope to edit"
+                : undefined;
             const placeholderVal =
               storedStr ||
               (scope === "project" && def.effective !== undefined ? displayValue(def.effective) : displayValue(def.default)) ||
@@ -444,6 +472,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
               <div
                 key={def.key}
                 data-global-only-blocked={globalOnlyBlocked ? "true" : undefined}
+                data-terminal-only={terminalOnlyBlocked ? "true" : undefined}
                 onClick={
                   globalOnlyBlocked
                     ? () => {
@@ -454,12 +483,12 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                 }
                 className={cn(
                   "rounded-md border p-2 space-y-1.5 min-w-0",
-                  globalOnlyBlocked
+                  editBlocked
                     ? "border-border/60 bg-muted/20 cursor-not-allowed"
                     : "border-border bg-background",
                 )}
               >
-                <div className={cn("flex items-start justify-between gap-1.5 min-w-0", globalOnlyBlocked && "opacity-70")}>
+                <div className={cn("flex items-start justify-between gap-1.5 min-w-0", editBlocked && "opacity-70")}>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                       <span
@@ -474,7 +503,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                       <span
                         className={cn(
                           "text-xs font-mono font-medium break-all",
-                          globalOnlyBlocked ? "text-muted-foreground" : "text-foreground",
+                          editBlocked ? "text-muted-foreground" : "text-foreground",
                         )}
                       >
                         {def.key}
@@ -487,6 +516,15 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                       {def.globalOnly && (
                         <span className="text-[9px] px-1 py-0 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30 shrink-0">
                           global-only
+                        </span>
+                      )}
+                      {def.terminalOnly && (
+                        <span
+                          data-testid={`terminal-only-badge-${def.key}`}
+                          title="Managed via local terminal /pi-config-settings only"
+                          className="text-[9px] px-1 py-0 rounded bg-amber-500/15 text-amber-400 border border-amber-500/30 shrink-0"
+                        >
+                          terminal-only
                         </span>
                       )}
                     </div>
@@ -509,22 +547,28 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         boolEffective
                           ? "bg-green-500/20 text-green-400 border-green-500/40"
                           : "bg-muted/40 text-muted-foreground border-border",
-                        globalOnlyBlocked && "opacity-50 cursor-not-allowed",
+                        editBlocked && "opacity-50 cursor-not-allowed",
                       )}
                       onClick={(e) => {
+                        if (terminalOnlyBlocked) {
+                          e.stopPropagation();
+                          log.debug("terminal_only bool blocked in browser", { key: def.key });
+                          return;
+                        }
                         if (globalOnlyBlocked) {
                           e.stopPropagation();
                           log.debug("global_only bool blocked in project scope", { key: def.key });
                           setGlobalOnlyHintKey(def.key);
                           return;
                         }
-                        setDraftValue(def.key, !boolEffective);
-                        armPending(def.key, "save");
-                        sendCmd("settings-set", { scope, key: def.key, value: !boolEffective });
+                        const nextBool = !boolEffective;
+                        setDraftValue(def.key, nextBool);
+                        armPending(def.key, "save", nextBool, true);
+                        sendCmd("settings-set", { scope, key: def.key, value: nextBool });
                       }}
-                      disabled={savingKey === def.key}
-                      aria-disabled={globalOnlyBlocked || savingKey === def.key}
-                      title={globalOnlyBlocked ? "Global-only setting — switch to Global scope to edit" : undefined}
+                      disabled={terminalOnlyBlocked || savingKey === def.key}
+                      aria-disabled={editBlocked || savingKey === def.key}
+                      title={blockedTitle}
                     >
                       {boolEffective ? "enabled" : "disabled"}
                     </button>
@@ -533,11 +577,12 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                       className={cn(
                         "flex-1 min-w-0 px-2 py-1 text-[11px] rounded bg-background border outline-none font-mono",
                         errors[def.key] ? "border-red-500" : dirty ? "border-primary" : "border-border",
-                        globalOnlyBlocked && "opacity-50 cursor-not-allowed text-muted-foreground",
+                        editBlocked && "opacity-50 cursor-not-allowed text-muted-foreground",
                       )}
                       placeholder={placeholderVal}
                       value={def.key in draft ? displayValue(draftVal) : storedStr}
                       onClick={(e) => {
+                        if (terminalOnlyBlocked) return;
                         if (globalOnlyBlocked) {
                           e.stopPropagation();
                           log.debug("global_only input clicked in project scope", { key: def.key });
@@ -545,6 +590,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         }
                       }}
                       onChange={(e) => {
+                        if (terminalOnlyBlocked) return;
                         if (globalOnlyBlocked) {
                           setGlobalOnlyHintKey(def.key);
                           return;
@@ -552,6 +598,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         setDraftValue(def.key, e.target.value);
                       }}
                       onKeyDown={(e) => {
+                        if (terminalOnlyBlocked) return;
                         if (globalOnlyBlocked) {
                           if (e.key !== "Tab" && e.key !== "Escape") {
                             log.debug("global_only input keydown blocked in project scope", { key: def.key });
@@ -561,9 +608,10 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                         }
                         if (e.key === "Enter") save(def);
                       }}
-                      readOnly={globalOnlyBlocked}
-                      aria-disabled={globalOnlyBlocked}
-                      title={globalOnlyBlocked ? "Global-only setting — switch to Global scope to edit" : undefined}
+                      disabled={terminalOnlyBlocked}
+                      readOnly={editBlocked}
+                      aria-disabled={editBlocked}
+                      title={blockedTitle}
                     />
                   )}
                   <button
@@ -610,7 +658,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                 {!isBool && (dirty || errors[def.key]) && (
                   <div className="flex items-center gap-2 justify-end flex-wrap">
                     {errors[def.key] && <span className="text-[10px] text-red-400 break-words">{errors[def.key]}</span>}
-                    {dirty && !errors[def.key] && !globalOnlyBlocked && (
+                    {dirty && !errors[def.key] && !editBlocked && (
                       <button
                         type="button"
                         className="px-1.5 py-0.5 text-[10px] rounded bg-primary text-primary-foreground"
@@ -632,7 +680,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                   </div>
                 )}
 
-                {isSet && !dirty && !globalOnlyBlocked && (
+                {isSet && !dirty && !editBlocked && (
                   <div className="text-right">
                     <button
                       type="button"
