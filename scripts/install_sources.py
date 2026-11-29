@@ -29,6 +29,7 @@ QODO_INSTALLER_SHA256 = "bd546a0fc51ac4bb32486c9f766870ba0dedef27bf0472bb1e15ffd
 QODO_BIN_DIR_REL = ".qodo/bin"
 RTK_GITHUB_REPO = "rtk-ai/rtk"
 RTK_BIN_DIR_REL = ".local/bin"
+RTK_LIBEXEC_DIR_REL = ".local/libexec/pi-config"
 # Live npm install tree (pi unpacks packages here — not a git clone).
 PI_NPM_PKG_DIR = "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config"
 # Explicit paths — directory globs like extensions/pidash/ pack nested

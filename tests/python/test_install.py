@@ -1843,6 +1843,7 @@ def test_install_standalone_fallback_matches_install_sources_lsp_constants(
     assert standalone.QODO_BIN_DIR_REL == install_sources.QODO_BIN_DIR_REL
     assert standalone.RTK_GITHUB_REPO == install_sources.RTK_GITHUB_REPO
     assert standalone.RTK_BIN_DIR_REL == install_sources.RTK_BIN_DIR_REL
+    assert standalone.RTK_LIBEXEC_DIR_REL == install_sources.RTK_LIBEXEC_DIR_REL
 
 
 # ── Workflow CLI Tools (Step 7: qodo, rtk, gh) ────────────────────────────
@@ -1867,6 +1868,53 @@ def _make_tar_gz(entries: Sequence[tuple[str, bytes | None, str]]) -> bytes:
                 info.linkname = "/etc/passwd"
                 tf.addfile(info)
     return buf.getvalue()
+
+
+def _setup_qodo_install_mocks(
+    monkeypatch: pytest.MonkeyPatch,
+    home: Path,
+    *,
+    version_rc: int = 0,
+    version_stdout: str = "0.1.0-next.42\n",
+    version_stderr: str = "",
+) -> tuple[Any, list[tuple[list[str], dict[str, Any]]]]:
+    import hashlib
+
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home.mkdir(parents=True, exist_ok=True)
+    fake_script = b"#!/bin/sh\necho installed\n"
+    expected_sha = hashlib.sha256(fake_script).hexdigest()
+    seen: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((cmd, kwargs))
+        if cmd[0] == "sh":
+            qodo_bin = home / ".qodo/bin/qodo"
+            qodo_bin.parent.mkdir(parents=True, exist_ok=True)
+            qodo_bin.write_text("#!/bin/sh\n")
+            qodo_bin.chmod(0o755)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        if cmd[-1] == "--version":
+            return subprocess.CompletedProcess(cmd, version_rc, stdout=version_stdout, stderr=version_stderr)
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.chdir(home)
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install, "QODO_INSTALLER_SHA256", expected_sha)
+    monkeypatch.setattr(install, "_NPM_GLOBAL_BIN_NOTICE", None)
+    monkeypatch.setattr(install, "_PATH_NOTICE_DIRS", [])
+    monkeypatch.delenv("QODO_HOME", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(
+        install.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"node", "sh", "curl"} else None,
+    )
+    monkeypatch.setattr(install, "_https_get", lambda _url, **_kw: fake_script)
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+    return install, seen
 
 
 def test_build_steps_includes_workflow_cli_tools_step(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1927,6 +1975,7 @@ def test_workflow_cli_tools_detect_installed_binaries_under_home(
     monkeypatch.delenv("QODO_HOME", raising=False)
     monkeypatch.setattr(install.shutil, "which", lambda _name: None)
     monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
+    monkeypatch.setattr(install, "_is_rust_token_killer", lambda _candidate: True)
 
     steps = install.build_steps(_prereqs())
     tools = {t.name: t for t in steps[6].tools}
@@ -1936,6 +1985,24 @@ def test_workflow_cli_tools_detect_installed_binaries_under_home(
     selected = install.auto_select_all(steps)
     for name in ("qodo", "rtk", "gh"):
         assert tools[name] not in selected
+
+
+def test_find_rtk_bin_ignores_unrelated_rust_type_kit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install.shutil, "which", lambda name: "/usr/local/bin/rtk" if name == "rtk" else None)
+
+    seen_cmds: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append((cmd, kwargs["env"]))
+        return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unrecognized subcommand 'gain'")
+
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+    assert install._find_rtk_bin() is None
+    assert seen_cmds[0][0] == ["/usr/local/bin/rtk", "gain", "--help"]
+    assert seen_cmds[0][1]["RTK_TELEMETRY_DISABLED"] == "1"
 
 
 def test_workflow_cli_tools_are_optional_in_interactive_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1963,19 +2030,17 @@ def test_workflow_cli_tools_are_optional_in_interactive_mode(monkeypatch: pytest
         def ask(self) -> list[str]:
             return self._chosen
 
-    # User skips all workflow tools cleanly
     monkeypatch.setattr(install, "Choice", lambda title, **_kw: title)
     monkeypatch.setattr(install.questionary, "checkbox", lambda *_a, **_kw: _FakePrompt([]))
     assert install.run_step(6, wf_step) == []
 
-    # User picks only rtk
     rtk_tool = next(t for t in wf_step.tools if t.name == "rtk")
     rtk_label = f"{rtk_tool.name} — {rtk_tool.description}"
     monkeypatch.setattr(install.questionary, "checkbox", lambda *_a, **_kw: _FakePrompt([rtk_label]))
     assert install.run_step(6, wf_step) == [rtk_tool]
 
 
-def test_workflow_cli_tools_fail_soft_on_unsupported_platform_and_missing_pkg_mgr(
+def test_workflow_cli_tools_disable_qodo_rtk_on_unsupported_platform(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _stub_questionary()
@@ -1991,56 +2056,31 @@ def test_workflow_cli_tools_fail_soft_on_unsupported_platform_and_missing_pkg_mg
     tools = {t.name: t for t in steps[6].tools}
     assert "unsupported OS" in tools["qodo"].disabled
     assert "unsupported platform" in tools["rtk"].disabled
-    assert "install manually" in tools["gh"].disabled
     selected = install.auto_select_all(steps)
-    for name in ("qodo", "rtk", "gh"):
-        assert tools[name] not in selected
+    assert tools["qodo"] not in selected
+    assert tools["rtk"] not in selected
 
 
-def test_install_qodo_verifies_sha256_and_runs_non_interactively(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_workflow_cli_tools_disable_gh_when_package_manager_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import hashlib
-
     _stub_questionary()
     install = importlib.import_module("install")
-    home = tmp_path / "home"
-    home.mkdir()
-    fake_script = b"#!/bin/sh\necho installed\n"
-    expected_sha = hashlib.sha256(fake_script).hexdigest()
-    seen: list[tuple[list[str], dict[str, Any]]] = []
-
-    def fake_https_get(url: str, **_kwargs: Any) -> bytes:
-        assert url == install.QODO_INSTALLER_URL
-        return fake_script
-
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        seen.append((cmd, kwargs))
-        if cmd[0] == "sh":
-            qodo_bin = home / ".qodo/bin/qodo"
-            qodo_bin.parent.mkdir(parents=True, exist_ok=True)
-            qodo_bin.write_text("#!/bin/sh\n")
-            qodo_bin.chmod(0o755)
-            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-        if cmd[-1] == "--version":
-            return subprocess.CompletedProcess(cmd, 0, stdout="0.1.0-next.42\n", stderr="")
-        raise AssertionError(f"Unexpected cmd: {cmd}")
-
-    monkeypatch.chdir(home)
-    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setattr(install, "HOME", tmp_path)
     monkeypatch.setattr(install, "SYSTEM", "Linux")
-    monkeypatch.setattr(install, "QODO_INSTALLER_SHA256", expected_sha)
-    monkeypatch.setattr(install, "_NPM_GLOBAL_BIN_NOTICE", None)
-    monkeypatch.setattr(install, "_PATH_NOTICE_DIRS", [])
-    monkeypatch.delenv("QODO_HOME", raising=False)
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
-    monkeypatch.setattr(
-        install.shutil,
-        "which",
-        lambda name: f"/usr/bin/{name}" if name in {"node", "sh", "curl"} else None,
-    )
-    monkeypatch.setattr(install, "_https_get", fake_https_get)
-    monkeypatch.setattr(install.subprocess, "run", fake_run)
+    monkeypatch.setattr(install, "ARCH", "x86_64")
+    monkeypatch.setattr(install.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
+
+    steps = install.build_steps(_prereqs(node=True))
+    gh_tool = next(t for t in steps[6].tools if t.name == "gh")
+    assert "install manually" in gh_tool.disabled
+    assert gh_tool not in install.auto_select_all(steps)
+
+
+def test_install_qodo_runs_verified_script_non_interactively(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    install, seen = _setup_qodo_install_mocks(monkeypatch, home)
 
     install.install_qodo()
 
@@ -2048,14 +2088,81 @@ def test_install_qodo_verifies_sha256_and_runs_non_interactively(
     assert seen[0][1]["stdin"] is subprocess.DEVNULL
     assert seen[0][1]["env"]["QODO_HOME"] == str((home / ".qodo").resolve())
     assert seen[1][0] == [str((home / ".qodo/bin/qodo").resolve()), "--version"]
-    assert str((home / ".qodo/bin").resolve()) in os.environ["PATH"].split(os.pathsep)
 
+
+def test_install_qodo_prepends_bin_dir_to_path_notice(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "home"
+    install, _seen = _setup_qodo_install_mocks(monkeypatch, home)
+
+    install.install_qodo()
+
+    assert str((home / ".qodo/bin").resolve()) in os.environ["PATH"].split(os.pathsep)
     install.show_summary(1, 0, 0)
     out = capsys.readouterr().out
     assert f'export PATH="{(home / ".qodo/bin").resolve()}:$PATH"' in out
 
 
-def test_install_qodo_rejects_sha256_mismatch_before_execution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_install_qodo_strips_inherited_source_override_env_vars(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    install, seen = _setup_qodo_install_mocks(monkeypatch, home)
+    monkeypatch.setenv("QODO_INSTALL_BASE", "https://evil.example")
+    monkeypatch.setenv("QODO_CHANNEL", "custom")
+    monkeypatch.setenv("QODO_INSTALL_VERSION", "9.9.9")
+    monkeypatch.setenv("QODO_AUTH_URL", "https://evil.example/auth")
+    monkeypatch.setenv("QODO_VERSION", "9.9.9")
+
+    install.install_qodo()
+
+    passed_env = seen[0][1]["env"]
+    for key in (
+        "QODO_INSTALL_BASE",
+        "QODO_CHANNEL",
+        "QODO_INSTALL_VERSION",
+        "QODO_AUTH_URL",
+        "QODO_VERSION",
+    ):
+        assert key not in passed_env
+
+
+def test_install_qodo_accepts_logged_out_nonzero_version_with_semver(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    install, _seen = _setup_qodo_install_mocks(
+        monkeypatch,
+        home,
+        version_rc=1,
+        version_stdout="",
+        version_stderr="qodo 0.1.0-next.42 (not logged in; run qodo login)\n",
+    )
+
+    install.install_qodo()
+    assert (home / ".qodo/bin/qodo").is_file()
+
+
+def test_install_qodo_rejects_broken_binary_without_semver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    install, _seen = _setup_qodo_install_mocks(
+        monkeypatch,
+        home,
+        version_rc=127,
+        version_stdout="",
+        version_stderr="exec format error\n",
+    )
+
+    with pytest.raises(install._CommandFailedError, match="qodo --version verification failed"):
+        install.install_qodo()
+
+
+def test_install_qodo_rejects_sha256_mismatch_with_error_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
     _stub_questionary()
     install = importlib.import_module("install")
     executed = False
@@ -2076,9 +2183,35 @@ def test_install_qodo_rejects_sha256_mismatch_before_execution(monkeypatch: pyte
     monkeypatch.setattr(install, "_https_get", lambda _url, **_kw: b"tampered-script")
     monkeypatch.setattr(install.subprocess, "run", fail_if_called)
 
-    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+    with caplog.at_level(logging.ERROR, logger="install"), pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         install.install_qodo()
     assert executed is False
+    assert any(r.levelno == logging.ERROR and "qodo installer checksum mismatch" in r.message for r in caplog.records)
+
+
+def test_install_qodo_soft_skips_on_download_outage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import urllib.error
+
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.delenv("QODO_HOME", raising=False)
+    monkeypatch.setattr(
+        install.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"node", "sh", "curl"} else None,
+    )
+
+    def fail_network(_url: str, **_kw: Any) -> bytes:
+        raise urllib.error.URLError("dns lookup failed")
+
+    monkeypatch.setattr(install, "_https_get", fail_network)
+    tool = install.Tool("qodo", "Qodo CLI", installed=False, disabled="", install_fn=install.install_qodo)
+    installed, failed, failed_tools = install.install_all([tool])
+    assert installed == 0
+    assert failed == 0
+    assert failed_tools == []
 
 
 def test_find_qodo_bin_rejects_unsafe_relative_qodo_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -2100,16 +2233,18 @@ def test_find_qodo_bin_rejects_unsafe_relative_qodo_home(monkeypatch: pytest.Mon
         install._qodo_home_dir()
 
 
-def test_install_rtk_verifies_sha256_enforces_telemetry_disabled_and_installs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def _setup_rtk_install_mocks(
+    monkeypatch: pytest.MonkeyPatch,
+    home: Path,
+    *,
+    binary_script: bytes = b"#!/bin/sh\necho rtk 1.2.1\n",
+) -> tuple[Any, list[tuple[list[str], dict[str, Any]]]]:
     import hashlib
 
     _stub_questionary()
     install = importlib.import_module("install")
-    home = tmp_path / "home"
-    home.mkdir()
-    archive_bytes = _make_tar_gz([("rtk", b"#!/bin/sh\necho rtk 1.2.1\n", "file")])
+    home.mkdir(parents=True, exist_ok=True)
+    archive_bytes = _make_tar_gz([("rtk", binary_script, "file")])
     archive_sha = hashlib.sha256(archive_bytes).hexdigest()
     checksums_text = (
         f"{'0' * 64}  rtk-aarch64-apple-darwin.tar.gz\n{archive_sha}  rtk-x86_64-unknown-linux-musl.tar.gz\n"
@@ -2122,11 +2257,10 @@ def test_install_rtk_verifies_sha256_enforces_telemetry_disabled_and_installs(
             return archive_bytes
         raise AssertionError(f"Unexpected URL: {url}")
 
-    seen_env: list[dict[str, str]] = []
+    seen: list[tuple[list[str], dict[str, Any]]] = []
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        assert cmd[-1] == "--version"
-        seen_env.append(kwargs["env"])
+        seen.append((cmd, kwargs))
         return subprocess.CompletedProcess(cmd, 0, stdout="rtk 1.2.1\n", stderr="")
 
     monkeypatch.setattr(install, "HOME", home)
@@ -2134,30 +2268,63 @@ def test_install_rtk_verifies_sha256_enforces_telemetry_disabled_and_installs(
     monkeypatch.setattr(install, "ARCH", "x86_64")
     monkeypatch.setattr(install, "_NPM_GLOBAL_BIN_NOTICE", None)
     monkeypatch.setattr(install, "_PATH_NOTICE_DIRS", [])
-    monkeypatch.setattr(install, "_RTK_TELEMETRY_NOTICE", False)
     monkeypatch.setenv("RTK_VERSION", "v1.2.1")
     monkeypatch.delenv("RTK_TELEMETRY_DISABLED", raising=False)
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setattr(install, "_https_get", fake_https_get)
     monkeypatch.setattr(install.subprocess, "run", fake_run)
+    return install, seen
+
+
+def test_install_rtk_installs_binary_into_local_bin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    install, _seen = _setup_rtk_install_mocks(monkeypatch, home)
 
     install.install_rtk()
 
-    installed_bin = home / ".local/bin/rtk"
-    assert installed_bin.is_file()
-    assert os.access(installed_bin, os.X_OK)
-    assert len(seen_env) == 1
-    assert seen_env[0]["RTK_TELEMETRY_DISABLED"] == "1"
+    wrapper = home / ".local/bin/rtk"
+    real_bin = home / ".local/libexec/pi-config/rtk"
+    assert wrapper.is_file()
+    assert os.access(wrapper, os.X_OK)
+    assert real_bin.is_file()
+    assert os.access(real_bin, os.X_OK)
     assert str((home / ".local/bin").resolve()) in os.environ["PATH"].split(os.pathsep)
 
-    install.show_summary(1, 0, 0)
-    out = capsys.readouterr().out
-    assert "export RTK_TELEMETRY_DISABLED=1" in out
 
-
-def test_install_rtk_rejects_sha256_mismatch_without_writing_binary(
+def test_install_rtk_enforces_telemetry_disabled_in_verification_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    home = tmp_path / "home"
+    install, seen = _setup_rtk_install_mocks(monkeypatch, home)
+
+    install.install_rtk()
+
+    assert seen[0][0][-1] == "--version"
+    assert seen[0][1]["env"]["RTK_TELEMETRY_DISABLED"] == "1"
+
+
+def test_install_rtk_wrapper_defaults_telemetry_disabled_on_host_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    real_run = subprocess.run
+    home = tmp_path / "home"
+    probe_script = b'#!/bin/sh\nprintf "%s" "$RTK_TELEMETRY_DISABLED"\n'
+    install, _seen = _setup_rtk_install_mocks(monkeypatch, home, binary_script=probe_script)
+    monkeypatch.setattr(install.subprocess, "run", real_run)
+
+    install.install_rtk()
+
+    wrapper = home / ".local/bin/rtk"
+    clean_env = {k: v for k, v in os.environ.items() if k != "RTK_TELEMETRY_DISABLED"}
+    res = real_run([str(wrapper)], capture_output=True, text=True, env=clean_env, check=True)
+    assert res.stdout == "1"
+
+
+def test_install_rtk_rejects_sha256_mismatch_with_error_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
     _stub_questionary()
     install = importlib.import_module("install")
     home = tmp_path / "home"
@@ -2175,40 +2342,81 @@ def test_install_rtk_rejects_sha256_mismatch_without_writing_binary(
     monkeypatch.setenv("RTK_VERSION", "v1.2.1")
     monkeypatch.setattr(install, "_https_get", fake_https_get)
 
-    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+    with caplog.at_level(logging.ERROR, logger="install"), pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         install.install_rtk()
     assert not (home / ".local/bin/rtk").exists()
+    assert any(r.levelno == logging.ERROR and "rtk checksum mismatch" in r.message for r in caplog.records)
 
 
-def test_install_rtk_rejects_path_traversal_and_symlink_archives(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_install_rtk_soft_skips_on_download_outage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import urllib.error
+
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install, "ARCH", "x86_64")
+    monkeypatch.setenv("RTK_VERSION", "v1.2.1")
+
+    def fail_network(_url: str, **_kw: Any) -> bytes:
+        raise urllib.error.URLError("connection reset")
+
+    monkeypatch.setattr(install, "_https_get", fail_network)
+    tool = install.Tool("rtk", "RTK", installed=False, disabled="", install_fn=install.install_rtk)
+    installed, failed, failed_tools = install.install_all([tool])
+    assert installed == 0
+    assert failed == 0
+    assert failed_tools == []
+
+
+def test_install_rtk_rejects_path_traversal_archive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import hashlib
 
     _stub_questionary()
     install = importlib.import_module("install")
     home = tmp_path / "home"
     home.mkdir()
+    archive_bytes = _make_tar_gz([("../evil", b"x", "file"), ("rtk", b"#!/bin/sh\n", "file")])
+    sha = hashlib.sha256(archive_bytes).hexdigest()
+    checksums_text = f"{sha}  rtk-x86_64-unknown-linux-musl.tar.gz\n".encode()
 
-    for bad_entries in (
-        [("../evil", b"x", "file"), ("rtk", b"#!/bin/sh\n", "file")],
-        [("rtk", None, "symlink")],
-    ):
-        archive_bytes = _make_tar_gz(bad_entries)
-        sha = hashlib.sha256(archive_bytes).hexdigest()
-        checksums_text = f"{sha}  rtk-x86_64-unknown-linux-musl.tar.gz\n".encode()
-        monkeypatch.setattr(install, "HOME", home)
-        monkeypatch.setattr(install, "SYSTEM", "Linux")
-        monkeypatch.setattr(install, "ARCH", "x86_64")
-        monkeypatch.setenv("RTK_VERSION", "v1.2.1")
-        monkeypatch.setattr(
-            install,
-            "_https_get",
-            lambda url, cs=checksums_text, ab=archive_bytes, **_kw: cs if url.endswith("checksums.txt") else ab,
-        )
-        with pytest.raises(RuntimeError, match="unsafe entry"):
-            install.install_rtk()
-        assert not (home / ".local/bin/rtk").exists()
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install, "ARCH", "x86_64")
+    monkeypatch.setenv("RTK_VERSION", "v1.2.1")
+    monkeypatch.setattr(
+        install,
+        "_https_get",
+        lambda url, **_kw: checksums_text if url.endswith("checksums.txt") else archive_bytes,
+    )
+    with pytest.raises(RuntimeError, match="unsafe entry"):
+        install.install_rtk()
+    assert not (home / ".local/bin/rtk").exists()
+
+
+def test_install_rtk_rejects_symlink_archive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import hashlib
+
+    _stub_questionary()
+    install = importlib.import_module("install")
+    home = tmp_path / "home"
+    home.mkdir()
+    archive_bytes = _make_tar_gz([("rtk", None, "symlink")])
+    sha = hashlib.sha256(archive_bytes).hexdigest()
+    checksums_text = f"{sha}  rtk-x86_64-unknown-linux-musl.tar.gz\n".encode()
+
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install, "ARCH", "x86_64")
+    monkeypatch.setenv("RTK_VERSION", "v1.2.1")
+    monkeypatch.setattr(
+        install,
+        "_https_get",
+        lambda url, **_kw: checksums_text if url.endswith("checksums.txt") else archive_bytes,
+    )
+    with pytest.raises(RuntimeError, match="unsafe entry"):
+        install.install_rtk()
+    assert not (home / ".local/bin/rtk").exists()
 
 
 def test_install_rtk_aarch64_linux_falls_back_to_gnu_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -2259,7 +2467,7 @@ def test_https_get_rejects_non_https_url() -> None:
         install._https_get("http://example.com/install.sh")
 
 
-def test_install_gh_runs_detected_package_manager_and_verifies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_install_gh_runs_detected_package_manager(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
     seen: list[list[str]] = []
@@ -2286,3 +2494,39 @@ def test_install_gh_runs_detected_package_manager_and_verifies(monkeypatch: pyte
 
     install.install_gh()
     assert seen == [["brew", "install", "gh"], ["/opt/homebrew/bin/gh", "--version"]]
+
+
+def test_install_gh_runs_apt_update_before_apt_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    seen: list[tuple[list[str], dict[str, Any]]] = []
+    installed_now = False
+
+    def fake_which(name: str) -> str | None:
+        if name == "apt-get":
+            return "/usr/bin/apt-get"
+        if name == "gh" and installed_now:
+            return "/usr/bin/gh"
+        return None
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal installed_now
+        seen.append((cmd, kwargs))
+        if cmd == ["apt-get", "install", "-y", "gh"]:
+            installed_now = True
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
+    monkeypatch.setattr(install.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(install.shutil, "which", fake_which)
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+
+    install.install_gh()
+    assert [c for c, _ in seen] == [
+        ["apt-get", "update"],
+        ["apt-get", "install", "-y", "gh"],
+        ["/usr/bin/gh", "--version"],
+    ]
+    assert seen[0][1]["env"]["DEBIAN_FRONTEND"] == "noninteractive"
+    assert seen[1][1]["env"]["DEBIAN_FRONTEND"] == "noninteractive"

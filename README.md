@@ -759,7 +759,7 @@ PI_PIDIFF_ENABLE=false pi
 | `jq` | JSON processing |
 | `rg` (ripgrep) | Fast recursive search |
 | `cr` | CodeRabbit CLI — local AI code reviews |
-| `qodo` | Qodo CLI — local code reviews (`/qodo-review`) and structured PR review reads (`qodo --version`; `~/.qodo/bin/qodo`) |
+| `qodo` | Qodo CLI — local code reviews (`/qodo-review`) and structured PR review reads (`qodo --version` exits non-zero when logged out; `~/.qodo/bin/qodo`) |
 | `rtk` | Rust Token Killer — CLI command output compaction (`RTK_TELEMETRY_DISABLED=1`; `~/.local/bin/rtk`) |
 | `curl` | HTTP requests |
 
