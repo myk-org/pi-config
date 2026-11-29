@@ -43,6 +43,7 @@ import {
   type CategoryDef,
   computeSidebarWindow,
   filterSettingsAcrossCategories,
+  formatHostResourcesHint,
   formatValue,
   getCategoryLabelForKey,
   isSecretNoChange,
@@ -50,6 +51,7 @@ import {
   registerSettingsTuiCommand,
   resolveModelKeySubmenu,
   resolveSecretPrefill,
+  shouldShowHostResourcesHint,
   sourceGlyph,
   type ModelSelectItem,
 } from "./settings-tui-helpers.js";
@@ -979,6 +981,11 @@ export class SettingsOverlay implements Component {
       lines.push(truncateToWidth(`${searchPrefix}${placeholder}`, rightWidth));
     }
     lines.push(theme.fg("border", "─".repeat(rightWidth)));
+
+    const activeCategoryLabel = this.categories[this.categoryIndex]?.label;
+    if (shouldShowHostResourcesHint(activeCategoryLabel, this.currentItems.map((i) => i.id), isSearchMode)) {
+      lines.push(truncateToWidth(`  ${theme.fg("dim", formatHostResourcesHint())}`, rightWidth));
+    }
 
     if (isSearchMode && this.currentItems.length === 0) {
       lines.push(truncateToWidth(theme.fg("dim", `  No matching settings for "${this.searchQuery}"`), rightWidth));

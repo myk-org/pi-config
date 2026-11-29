@@ -10,7 +10,15 @@ import { formatWorkloadSuffix, type PeerWorkloadCounts } from "./coms-workload.j
 import { sanitizePeerText } from "./peer-text.js";
 import { createLogger } from "../shared/logger.js";
 import type { HistoryRecord } from "./coms-history.js";
-import { buildPeerContainerName, isValidPeerContainerName } from "../../scripts/podman-peer-image.mjs";
+import {
+  MAX_PODMAN_CPUS,
+  MAX_PODMAN_PIDS_LIMIT,
+  MIN_PODMAN_CPUS,
+  MIN_PODMAN_PIDS_LIMIT,
+  buildPeerContainerName,
+  isValidPeerContainerName,
+  validatePodmanMemory,
+} from "../../scripts/podman-peer-image.mjs";
 import {
   formatActivityEventPlain,
   type ActivityCategory,
@@ -20,13 +28,35 @@ import {
   isFreshHeartbeat,
   isPeerBusy,
   isPeerSandboxed,
+  isSupervisorProcess,
+  listActiveSupervisedPeers,
+  parsePeerSandboxResources,
   peerRuntimeIcon,
   pickSupervisionRecord,
+  readActiveSpawnReservations,
+  type ActiveSupervisedPeer,
+  type PeerSandboxResources,
   type RegistryRow,
+  type SpawnSlotReservation,
   type SupervisionRecord,
 } from "./coms-registry-core.js";
 
-export { isFreshHeartbeat, isPeerBusy, isPeerSandboxed, peerRuntimeIcon, pickSupervisionRecord, type RegistryRow, type SupervisionRecord };
+export {
+  isFreshHeartbeat,
+  isPeerBusy,
+  isPeerSandboxed,
+  isSupervisorProcess,
+  listActiveSupervisedPeers,
+  parsePeerSandboxResources,
+  peerRuntimeIcon,
+  pickSupervisionRecord,
+  readActiveSpawnReservations,
+  type ActiveSupervisedPeer,
+  type PeerSandboxResources,
+  type RegistryRow,
+  type SpawnSlotReservation,
+  type SupervisionRecord,
+};
 
 const log = createLogger("coms-peers");
 
@@ -115,6 +145,9 @@ export function formatPeerDetailLines(row: RegistryRow, options: PeerDetailOptio
     `state     ${isPeerBusy(row) ? "busy" : "idle"}${row.queueDepth ? ` · queue ${row.queueDepth}` : ""}`,
     `created   ${origin.by === "unknown" ? "unknown (no record)" : sanitizePeerText(origin.by, 40)} · via ${sanitizePeerText(origin.via, 40)}`,
     ...(row.container ? [`container ${sanitizePeerText(row.container, 64)}`] : []),
+    ...(row.resources
+      ? [`resources ${row.resources.cpus} CPUs · ${sanitizePeerText(row.resources.memory, 16)} RAM · ${row.resources.pidsLimit} PIDs`]
+      : []),
     `pid       ${row.hostPid ?? row.pid ?? "?"}`,
     `socket    ${sanitizePeerText(row.endpoint, 80) || "?"}`,
     `heartbeat ${age === null || age === undefined ? "unknown" : `${age}s ago`} (last keep-alive)`,
@@ -338,6 +371,7 @@ export function buildPeerSpawn(
     image?: string | null;
     cpus?: number | null;
     memory?: string | null;
+    pidsLimit?: number | null;
   },
   logger?: { warn: (msg: string, data?: unknown) => void },
 ): { ok: true; command: string[] } | { ok: false; message: string } {
@@ -377,15 +411,76 @@ export function buildPeerSpawn(
       return refuse("invalid_image", "coms peer spawn: podman sandbox requires a valid image tag");
     }
     command.push("--sandbox", "podman", "--image", image);
-    if (typeof args.cpus === "number" && Number.isInteger(args.cpus) && args.cpus > 0) {
+    if (
+      typeof args.cpus === "number" &&
+      Number.isInteger(args.cpus) &&
+      args.cpus >= MIN_PODMAN_CPUS &&
+      args.cpus <= MAX_PODMAN_CPUS
+    ) {
       command.push("--cpus", String(args.cpus));
     }
-    const memory = (args.memory ?? "").trim();
-    if (memory && !/[\x00-\x1f\s]/.test(memory)) {
-      command.push("--memory", memory);
+    const memRaw = (args.memory ?? "").trim();
+    if (memRaw) {
+      const memCheck = validatePodmanMemory(memRaw);
+      if (memCheck.ok) {
+        command.push("--memory", memCheck.value);
+      }
+    }
+    if (
+      typeof args.pidsLimit === "number" &&
+      Number.isInteger(args.pidsLimit) &&
+      args.pidsLimit >= MIN_PODMAN_PIDS_LIMIT &&
+      args.pidsLimit <= MAX_PODMAN_PIDS_LIMIT
+    ) {
+      command.push("--pids-limit", String(args.pidsLimit));
     }
   }
   return { ok: true, command };
+}
+
+/**
+ * Enforce `coms_max_concurrent_peers` (`0` = unlimited) before spawning or reviving a supervised peer (#1562).
+ * Counts only currently active supervised peers (plus any in-flight spawns not yet recorded), never
+ * interactive user TUI sessions.
+ */
+export function checkConcurrentPeerLimit(args: {
+  maxConcurrentPeers: number;
+  activeSupervised: readonly Pick<ActiveSupervisedPeer, "name" | "project">[];
+  inFlightPeers?: readonly { name: string; project: string }[];
+  targetName?: string | null;
+  targetProject?: string | null;
+}): { allowed: true; activeCount: number; maxPeers: number } | { allowed: false; activeCount: number; maxPeers: number; message: string } {
+  const maxPeers = Number.isInteger(args.maxConcurrentPeers) && args.maxConcurrentPeers >= 0
+    ? args.maxConcurrentPeers
+    : 5;
+  const combined = new Map<string, { name: string; project: string }>();
+  for (const peer of args.activeSupervised) {
+    combined.set(`${peer.project}::${peer.name}`, { name: peer.name, project: peer.project });
+  }
+  for (const peer of args.inFlightPeers ?? []) {
+    const key = `${peer.project}::${peer.name}`;
+    if (!combined.has(key)) combined.set(key, { name: peer.name, project: peer.project });
+  }
+  const activeCount = combined.size;
+  if (maxPeers === 0 || activeCount < maxPeers) {
+    return { allowed: true, activeCount, maxPeers };
+  }
+  const target = sanitizePeerText((args.targetName ?? "").trim() || "peer", 48);
+  const targetProject = (args.targetProject ?? "").trim();
+  const activeLabels = [...combined.values()]
+    .sort((a, b) => (a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project)))
+    .map((p) => {
+      const safeName = sanitizePeerText(p.name, 40);
+      if (targetProject && p.project === targetProject) return safeName;
+      return `${safeName}·${sanitizePeerText(p.project, 40)}`;
+    })
+    .join(", ");
+  return {
+    allowed: false,
+    activeCount,
+    maxPeers,
+    message: `Cannot spawn peer "${target}": concurrent supervised peer limit reached (${activeCount}/${maxPeers} active: ${activeLabels}). Stop a peer with coms_peer_kill or raise coms_max_concurrent_peers (set to 0 for unlimited).`,
+  };
 }
 
 /** What a kill request may touch.
@@ -498,6 +593,7 @@ export function listStoppedSupervisedPeers(
         workload: null,
         container: typeof record.container === "string" && record.container.trim() ? record.container.trim() : null,
         sandbox: record.sandbox === "podman" || (typeof record.container === "string" && record.container.trim().length > 0) ? "podman" : "off",
+        resources: parsePeerSandboxResources(record.resources),
       },
     });
   }

@@ -36,7 +36,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { cpus as osCpus, homedir, tmpdir, totalmem as osTotalmem } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import stripJsonComments from "strip-json-comments";
@@ -833,6 +833,16 @@ export function validateSetting(
         }
         return { ok: true, value: `${parsed.provider}/${parsed.model}` };
       }
+      if (key === "coms_peer_sandbox_memory") {
+        const parsed = parsePodmanMemorySpec(trimmed);
+        if (!parsed) {
+          return {
+            ok: false,
+            error: `${key} must be a memory size like "4g" or "8192m" (128m–512g)`,
+          };
+        }
+        return { ok: true, value: parsed };
+      }
       if (Array.isArray(def.enum) && def.enum.length > 0 && !def.enum.includes(trimmed)) {
         return { ok: false, error: `${key} must be one of: ${def.enum.join(", ")}` };
       }
@@ -1003,6 +1013,78 @@ function parseEnvSetting(key: string, def: SettingsKeyDef): unknown | undefined 
     default:
       return undefined;
   }
+}
+
+const PODMAN_MEMORY_SPEC_RE = /^([1-9]\d*)(k|kb|kib|m|mb|mib|g|gb|gib)$/i;
+const PODMAN_MEMORY_UNIT_BYTES: Record<string, number> = {
+  k: 1024,
+  m: 1024 ** 2,
+  g: 1024 ** 3,
+};
+const MIN_PODMAN_MEMORY_BYTES = 128 * 1024 ** 2; // 128 MiB
+const MAX_PODMAN_MEMORY_BYTES = 512 * 1024 ** 3; // 512 GiB
+
+/**
+ * Parse and range-validate a Podman `--memory` size string (e.g. `"4g"`, `"4gb"`, `"4GiB"`, `"8192m"`).
+ * Accepts integer quantities with `k`/`kb`/`kib`/`m`/`mb`/`mib`/`g`/`gb`/`gib` suffix in `[128m, 512g]`
+ * and returns canonical lowercase form (`<n><k|m|g>`), or `null` when malformed or out of bounds.
+ */
+export function parsePodmanMemorySpec(raw: string): string | null {
+  const trimmed = raw.trim();
+  const match = PODMAN_MEMORY_SPEC_RE.exec(trimmed);
+  if (!match) return null;
+  const amount = Number(match[1]);
+  const unit = match[2][0].toLowerCase();
+  const mult = PODMAN_MEMORY_UNIT_BYTES[unit];
+  if (!Number.isSafeInteger(amount) || !mult) return null;
+  const bytes = amount * mult;
+  if (!Number.isFinite(bytes) || bytes < MIN_PODMAN_MEMORY_BYTES || bytes > MAX_PODMAN_MEMORY_BYTES) {
+    return null;
+  }
+  return `${amount}${unit}`;
+}
+
+export interface HostResources {
+  cpus: number;
+  totalMemoryGb: number;
+}
+
+function detectHostResources(): HostResources {
+  const cpuList = osCpus();
+  const cpus = Array.isArray(cpuList) && cpuList.length > 0 ? cpuList.length : 1;
+  const totalBytes = osTotalmem();
+  const totalMemoryGb = Number.isFinite(totalBytes) && totalBytes > 0
+    ? Math.max(1, Math.round(totalBytes / 1024 ** 3))
+    : 1;
+  return { cpus, totalMemoryGb };
+}
+
+let cachedHostResources: HostResources = detectHostResources();
+let hostResourcesOverride: HostResources | null = null;
+
+/** Cached host CPU count & total RAM in GiB (computed once at module load). */
+export function getHostResources(): HostResources {
+  const src = hostResourcesOverride ?? cachedHostResources;
+  return { cpus: src.cpus, totalMemoryGb: src.totalMemoryGb };
+}
+
+/** Concise one-line host hardware hint for Settings TUI and PiDash `SettingsPanel`. */
+export function formatHostResourcesHint(resources: HostResources = getHostResources()): string {
+  const cpuLabel = resources.cpus === 1 ? "CPU" : "CPUs";
+  return `Host: ${resources.cpus} ${cpuLabel} · ${resources.totalMemoryGb} GiB RAM`;
+}
+
+/** Test-only hook to override or clear cached host hardware resources. */
+export function setHostResourcesForTests(override: HostResources | null): void {
+  hostResourcesOverride = override
+    ? { cpus: override.cpus, totalMemoryGb: override.totalMemoryGb }
+    : null;
+}
+
+/** Test-only hook to re-detect host hardware resources and clear any override. */
+export function resetHostResourcesCacheForTests(): void {
+  hostResourcesOverride = null;
+  cachedHostResources = detectHostResources();
 }
 
 /**

@@ -293,6 +293,25 @@ BOOL_TRUE = frozenset({"true", "1", "yes", "on"})
 BOOL_FALSE = frozenset({"false", "0", "no", "off"})
 
 REVIEW_LOOP_MAX_CYCLES_RE = re.compile(r"^(?:[1-9]|10)$")
+PODMAN_MEMORY_RE = re.compile(r"^([1-9]\d*)(k|kb|kib|m|mb|mib|g|gb|gib)$", re.IGNORECASE)
+_PODMAN_MEMORY_MULTIPLIERS = {"k": 1024, "m": 1024**2, "g": 1024**3}
+_MIN_PODMAN_MEMORY_BYTES = 128 * 1024**2
+_MAX_PODMAN_MEMORY_BYTES = 512 * 1024**3
+
+
+def _parse_podman_memory(raw: Any) -> str | None:
+    """Parse Podman --memory size (e.g. '4g', '4gb', '4GiB', '8192m') within [128m, 512g]."""
+    if not isinstance(raw, str):
+        return None
+    match = PODMAN_MEMORY_RE.match(raw.strip())
+    if not match:
+        return None
+    amount = int(match.group(1), 10)
+    unit = match.group(2)[0].lower()
+    total_bytes = amount * _PODMAN_MEMORY_MULTIPLIERS[unit]
+    if not (_MIN_PODMAN_MEMORY_BYTES <= total_bytes <= _MAX_PODMAN_MEMORY_BYTES):
+        return None
+    return f"{amount}{unit}"
 
 
 def _resolve_repo_root(cwd: Path | None = None) -> Path:
@@ -480,7 +499,13 @@ def _coerce_file_value(key: str, meta: dict[str, Any], raw: dict[str, Any]) -> A
         return None
     if typ == "string":
         if isinstance(value, str):
-            return value.strip()
+            trimmed = value.strip()
+            if key == "coms_peer_sandbox_memory":
+                return _parse_podman_memory(trimmed)
+            enum_vals = meta.get("enum")
+            if isinstance(enum_vals, list) and enum_vals and trimmed not in enum_vals:
+                return None
+            return trimmed
         return None
     if typ == "agent_overrides":
         return _parse_agent_overrides(value)
@@ -607,7 +632,7 @@ def _parse_review_loop_max_cycles_env(name: str) -> int | None:
     return _parse_review_loop_max_cycles(val)
 
 
-def _resolve_env_or_default(meta: dict[str, Any]) -> SettingValue:
+def _resolve_env_or_default(key: str, meta: dict[str, Any]) -> SettingValue:
     """Resolve env → default for one key using JSON type metadata."""
     typ = meta["type"]
     default: SettingValue = meta["default"]
@@ -674,7 +699,14 @@ def _resolve_env_or_default(meta: dict[str, Any]) -> SettingValue:
         if env_name is not None:
             env = os.environ.get(env_name)
             if env is not None and env != "":
-                return env.strip()
+                trimmed = env.strip()
+                if key == "coms_peer_sandbox_memory":
+                    parsed_mem = _parse_podman_memory(trimmed)
+                    return parsed_mem if parsed_mem is not None else default
+                enum_vals = meta.get("enum")
+                if isinstance(enum_vals, list) and enum_vals and trimmed not in enum_vals:
+                    return default
+                return trimmed
         return default
 
     if typ in ("agent_overrides", "lsp_servers", "tool_permissions"):
@@ -733,7 +765,7 @@ def _resolve_key(key: str, ctx: _SettingsContext) -> SettingValue:
         else:
             return value
 
-    return _resolve_env_or_default(meta)
+    return _resolve_env_or_default(key, meta)
 
 
 def get_setting(key: str, cwd: Path | None = None) -> SettingValue:

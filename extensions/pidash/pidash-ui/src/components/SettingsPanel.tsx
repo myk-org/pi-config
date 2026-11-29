@@ -24,6 +24,12 @@ interface Props {
 type Draft = Record<string, unknown>;
 
 const ALL_CATEGORY_ID = "__all__";
+const HOST_RESOURCES_HINT_KEYS = new Set([
+  "coms_peer_sandbox_cpus",
+  "coms_peer_sandbox_memory",
+  "coms_peer_sandbox_pids_limit",
+  "coms_max_concurrent_peers",
+]);
 
 function sourceBadgeMeta(source: SettingsKey["source"]): { label: string; className: string; title: string } {
   switch (source) {
@@ -393,6 +399,18 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
               {visibleKeys.length} {visibleKeys.length === 1 ? "key" : "keys"} · {scope === "project" ? "Project" : "Global"}
             </span>
           </div>
+
+          {data?.hostResources &&
+            ((!isSearching && activeCategory === "Coms") ||
+              (isSearching && visibleKeys.some((k) => HOST_RESOURCES_HINT_KEYS.has(k.key)))) && (
+              <div
+                data-testid="settings-host-resources-hint"
+                className="px-2 py-1 rounded border border-border/70 bg-muted/30 text-[10px] text-muted-foreground"
+              >
+                Host: {data.hostResources.cpus} {data.hostResources.cpus === 1 ? "CPU" : "CPUs"} ·{" "}
+                {data.hostResources.totalMemoryGb} GiB RAM
+              </div>
+            )}
 
           {visibleKeys.length === 0 && (
             <div className="text-xs text-muted-foreground py-6 text-center">No matching settings</div>

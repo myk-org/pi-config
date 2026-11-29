@@ -926,6 +926,8 @@ describe("buildSettingItems integration", () => {
           testVal = def.enum[0];
         } else if (key === "advisor_model") {
           testVal = "google/gemini-2.5-flash";
+        } else if (key === "coms_peer_sandbox_memory") {
+          testVal = "8g";
         } else if (def.type === "int") {
           const min = def.min ?? 1;
           const max = def.max ?? min + 10;

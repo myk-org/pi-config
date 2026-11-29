@@ -9,11 +9,14 @@ import {
   EMPTY_VALUE_SENTINEL,
   SETTINGS_KEYS,
   cloneDefaultValue,
+  formatHostResourcesHint,
   getCachedSettingsLayers,
   getFilePathForScope,
+  getHostResources,
   getSettingEnvValue,
   parseSettingInput,
   readSettingsFile,
+  type HostResources,
   type SettingSource,
   type SettingsKeyDef,
 } from "./project-settings.js";
@@ -21,7 +24,25 @@ import { createLogger } from "../shared/logger.js";
 
 const log = createLogger("settings_tui");
 
-export { EMPTY_VALUE_SENTINEL };
+export { EMPTY_VALUE_SENTINEL, formatHostResourcesHint, getHostResources, type HostResources };
+
+/** Coms resource/concurrency keys that benefit from displaying host CPU/RAM capacity (#1562). */
+export const HOST_RESOURCES_HINT_KEYS: ReadonlySet<string> = new Set([
+  "coms_peer_sandbox_cpus",
+  "coms_peer_sandbox_memory",
+  "coms_peer_sandbox_pids_limit",
+  "coms_max_concurrent_peers",
+]);
+
+/** Whether the Settings UI should render the cached host hardware hint (`Host: N CPUs · M GiB RAM`). */
+export function shouldShowHostResourcesHint(
+  categoryLabel: string | undefined,
+  visibleKeyIds: readonly string[],
+  isSearchMode: boolean,
+): boolean {
+  if (!isSearchMode) return categoryLabel === "Coms";
+  return visibleKeyIds.some((id) => HOST_RESOURCES_HINT_KEYS.has(id));
+}
 
 // ── Category grouping ───────────────────────────────────────────────
 

@@ -46,6 +46,8 @@
   "coms_peer_sandbox": "off",
   "coms_peer_sandbox_cpus": 4,
   "coms_peer_sandbox_memory": "4g",
+  "coms_peer_sandbox_pids_limit": 512,
+  "coms_max_concurrent_peers": 5,
   "coms_peer_sandbox_base_image": "registry.fedoraproject.org/fedora:45",
   "session_spill_enabled": true,
   "session_spill_threshold_chars": 50000,

@@ -30,7 +30,8 @@ import {
     registerWidgetShortcut,
 } from "../shared/widget-visibility.js";
 import { Type } from "typebox";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { getSetting } from "../orchestrator/project-settings.js";
@@ -42,21 +43,26 @@ import {
 } from "../../scripts/podman-peer-image.mjs";
 import {
     activationVerified,
+    buildPeerSpawn,
+    checkConcurrentPeerLimit,
     collectComsActivityEvents,
     filterRegistry,
     formatPeerTable,
+    isSupervisorProcess,
+    listActiveSupervisedPeers,
     listStoppedSupervisedPeers,
+    parsePeerSandboxResources,
     pickSupervisionRecord,
-    buildPeerSpawn,
     planActiveClaim,
     planPeerKills,
+    readActiveSpawnReservations,
     resolveKillScope,
     resolvePeerScope,
     supervisedPeerKeys,
     type KillPlanEntry,
     type RegistryRow,
 } from "./coms-peers.js";
-import { openComsPeersOverlay } from "./coms-peers-ui.js";
+import { openComsPeersOverlay, type RevivePeerOutcome } from "./coms-peers-ui.js";
 import { createTailHistoryReader } from "./coms-history.js";
 import { requestDescribe } from "./coms-describe.js";
 
@@ -197,27 +203,10 @@ export interface ExecutePeerKillDeps {
 
 /**
  * Verify that `pid` is actually a live `coms-peer-supervisor.mjs` process before signalling it.
- * Guards against PID reuse on crashed supervisors (so an unrelated host process is never
- * signalled and container-removal fallback is never suppressed).
+ * Delegates to the shared implementation in `coms-registry-core.ts`.
  */
 export function defaultIsSupervisorProcess(pid: number): boolean {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try {
-        const procPath = `/proc/${pid}/cmdline`;
-        if (existsSync(procPath)) {
-            const cmdline = readFileSync(procPath, "utf8").replace(/\0/g, " ");
-            return cmdline.includes("coms-peer-supervisor.mjs");
-        }
-    } catch {
-        return false;
-    }
-    // On non-Linux hosts without /proc, check process existence conservatively.
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch {
-        return false;
-    }
+    return isSupervisorProcess(pid);
 }
 
 /**
@@ -237,17 +226,19 @@ export function attachSupervisionMeta(rows: RegistryRow[], records: any[]): Regi
                 : null;
         const isPodmanRecord = (record as any).sandbox === "podman" || Boolean(recContainer);
 
-        // Attach hostPid ONLY when the peer itself reported the matching container identity
-        // (via PI_COMS_CONTAINER_NAME) — never let a stale Podman record override a native peer.
-        if (
-            isPodmanRecord &&
-            recContainer &&
-            peerContainer === recContainer &&
-            !row.hostPid &&
-            Number.isInteger((record as any).childPid) &&
-            (record as any).childPid > 0
-        ) {
-            row.hostPid = (record as any).childPid;
+        // Attach hostPid & resource limits ONLY when the peer itself reported the matching
+        // container identity (via PI_COMS_CONTAINER_NAME) — never let a stale Podman record
+        // override a native peer.
+        if (isPodmanRecord && recContainer && peerContainer === recContainer) {
+            if (
+                !row.hostPid &&
+                Number.isInteger((record as any).childPid) &&
+                (record as any).childPid > 0
+            ) {
+                row.hostPid = (record as any).childPid;
+            }
+            const resources = parsePeerSandboxResources((record as any).resources);
+            if (resources) row.resources = resources;
         }
     }
     return rows;
@@ -335,11 +326,18 @@ export interface RegisterComsOptions {
     reloadQueueTtlMs?: number;
     /** Override per-project auto-start lock acquisition timeout in ms (primarily for isolated tests). */
     autoStartLockTimeoutMs?: number;
+    /** Override cross-process spawn cap lock acquisition timeout in ms (primarily for isolated tests). */
+    spawnCapLockTimeoutMs?: number;
+    /** Override child process spawner (primarily for isolated tests). */
+    spawnProcess?: typeof spawn;
+    /** Override Podman image resolution for spawn (primarily for isolated tests). */
+    resolvePodmanImage?: typeof resolveImageForSpawnAsync;
 }
 
 export interface RegisteredComs {
     runtime: ComsPeerRuntime;
     getRegistry: (cwdOverride?: string) => ComsRegistry;
+    revivePeer: (row: RegistryRow) => Promise<RevivePeerOutcome>;
 }
 
 export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}): RegisteredComs {
@@ -362,6 +360,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     /** In-flight peer revives keyed by `project::name`, tagged per launch token so an older exit never clears a newer claim. */
     const revivingPeers = new Map<string, { claimedAt: number; token: symbol }>();
     const REVIVE_CLAIM_TTL_MS = 45_000;
+    const SPAWN_CAP_LOCK_TIMEOUT_MS = options.spawnCapLockTimeoutMs ?? 3_000;
+    const spawnProcessFn = options.spawnProcess ?? spawn;
+    const resolvePodmanImageFn = options.resolvePodmanImage ?? resolveImageForSpawnAsync;
 
     const clearPodmanBuildTimers = (): void => {
         if (podmanBuildPollTimer) {
@@ -516,6 +517,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const records = readSupervisionRecords();
             const supervisedKeys = supervisedPeerKeys(records);
             const allLiveRows = attachCreatedBy(getRegistry().readLiveRows(), records);
+            const activeSupervised = listActiveSupervisedPeers(records, allLiveRows);
+            const activeKeySet = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
+            const pendingSlots = readActiveSpawnReservations(getRegistry().peersDir(), activeKeySet);
+            const activeSupervisedPeers = activeSupervised.length + pendingSlots.length;
+            let maxConcurrentPeers = 5;
+            try {
+                maxConcurrentPeers = Number(getSetting(liveCtx?.cwd || process.cwd(), "coms_max_concurrent_peers"));
+            } catch { /* default 5 */ }
             const selfInfo = runtime.getSelf();
             const selfObj = selfInfo
                 ? {
@@ -532,6 +541,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 self: selfObj,
                 scope: "all",
                 ownProject: ownProj,
+                activeSupervisedPeers,
+                maxConcurrentPeers,
             });
             const scopedPeers = scopeOverride === "project"
                 ? allPayload.peers.filter((p) => p.project === ownProj)
@@ -1109,6 +1120,63 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         }
     };
 
+    const revivePeer = async (row: RegistryRow): Promise<RevivePeerOutcome> => {
+        const key = `${row.project}::${row.name}`;
+        const now = Date.now();
+        const liveAll = getRegistry().readLiveRows(now);
+        if (liveAll.some((live) => live.project === row.project && live.name === row.name)) {
+            revivingPeers.delete(key);
+            return { ok: false, reason: `Peer "${row.name}" is already running.` };
+        }
+        const claim = revivingPeers.get(key);
+        if (claim !== undefined && now - claim.claimedAt < REVIVE_CLAIM_TTL_MS) {
+            log.debug("coms_peer_revive_already_claimed", { name: row.name, project: row.project });
+            return { ok: false, reason: `Peer "${row.name}" is already reviving.` };
+        }
+        // Check whether a live supervisor record without exit already owns this project::name.
+        const existingLiveRec = readSupervisionRecords().find((rec) => {
+            if (rec?.cname !== row.name || (rec?.project ?? "default") !== row.project) return false;
+            if (rec.stoppedAt || rec.exitedAt || rec.failedAt) return false;
+            return isSupervisorProcess(rec.pid ?? 0);
+        });
+        if (existingLiveRec) {
+            return { ok: false, reason: `Supervisor for "${row.name}" is already starting (pid ${existingLiveRec.pid}).` };
+        }
+        const launchToken = Symbol(`revive:${key}`);
+        revivingPeers.set(key, { claimedAt: now, token: launchToken });
+        const releaseOwnClaim = () => {
+            if (revivingPeers.get(key)?.token === launchToken) {
+                revivingPeers.delete(key);
+            }
+        };
+        // Preserve the stopped peer's original sandbox mode explicitly ("off" for native peers,
+        // never undefined which would flip a native peer into a container when global setting changes).
+        const recordedSandbox: "off" | "podman" =
+            row.sandbox === "podman" || Boolean(row.container) ? "podman" : "off";
+        const res = await spawnSupervisedPeer({
+            cname: row.name,
+            purpose: row.purpose,
+            project: row.project,
+            cwd: row.cwd || liveCtx?.cwd || process.cwd(),
+            session: row.piSessionId ?? undefined,
+            sandbox: recordedSandbox,
+            onSpawnFailure: releaseOwnClaim,
+        });
+        if (!res.ok) {
+            releaseOwnClaim();
+            return { ok: false, reason: res.message };
+        }
+        if (res.building) {
+            releaseOwnClaim();
+            return { ok: false, reason: res.message };
+        }
+        return {
+            ok: true,
+            pid: res.pid,
+            message: `Reviving "${row.name}" (pid ${res.pid ?? "?"})${row.piSessionId ? " · session resumed" : ""} — registers in ~20-30s`,
+        };
+    };
+
     const comsCmdHandler = async (_args: string, ctx: any) => {
         log.debug("coms_command_open", { hasUI: !!ctx?.hasUI, browser: isBrowserDispatch(ctx), active });
         if (!ctx?.hasUI || isBrowserDispatch(ctx)) {
@@ -1127,63 +1195,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     project: scope === "all" ? undefined : ownProject(),
                 });
             },
-            revivePeer: async (row) => {
-                const key = `${row.project}::${row.name}`;
-                const now = Date.now();
-                const liveAll = getRegistry().readLiveRows(now);
-                if (liveAll.some((live) => live.project === row.project && live.name === row.name)) {
-                    revivingPeers.delete(key);
-                    return { ok: false, reason: `Peer "${row.name}" is already running.` };
-                }
-                const claim = revivingPeers.get(key);
-                if (claim !== undefined && now - claim.claimedAt < REVIVE_CLAIM_TTL_MS) {
-                    log.debug("coms_peer_revive_already_claimed", { name: row.name, project: row.project });
-                    return { ok: false, reason: `Peer "${row.name}" is already reviving.` };
-                }
-                // Check whether a live supervisor record without exit already owns this project::name.
-                const existingLiveRec = readSupervisionRecords().find((rec) => {
-                    if (rec?.cname !== row.name || (rec?.project ?? "default") !== row.project) return false;
-                    if (rec.stoppedAt || rec.exitedAt || rec.failedAt) return false;
-                    if (!Number.isInteger(rec.pid) || (rec.pid ?? 0) <= 0) return false;
-                    try { process.kill(rec.pid, 0); return true; } catch { return false; }
-                });
-                if (existingLiveRec) {
-                    return { ok: false, reason: `Supervisor for "${row.name}" is already starting (pid ${existingLiveRec.pid}).` };
-                }
-                const launchToken = Symbol(`revive:${key}`);
-                revivingPeers.set(key, { claimedAt: now, token: launchToken });
-                const releaseOwnClaim = () => {
-                    if (revivingPeers.get(key)?.token === launchToken) {
-                        revivingPeers.delete(key);
-                    }
-                };
-                // Preserve the stopped peer's original sandbox mode explicitly ("off" for native peers,
-                // never undefined which would flip a native peer into a container when global setting changes).
-                const recordedSandbox: "off" | "podman" =
-                    row.sandbox === "podman" || Boolean(row.container) ? "podman" : "off";
-                const res = await spawnSupervisedPeer({
-                    cname: row.name,
-                    purpose: row.purpose,
-                    project: row.project,
-                    cwd: row.cwd || liveCtx?.cwd || process.cwd(),
-                    session: row.piSessionId ?? undefined,
-                    sandbox: recordedSandbox,
-                    onSpawnFailure: releaseOwnClaim,
-                });
-                if (!res.ok) {
-                    releaseOwnClaim();
-                    return { ok: false, reason: res.message };
-                }
-                if (res.building) {
-                    releaseOwnClaim();
-                    return { ok: false, reason: res.message };
-                }
-                return {
-                    ok: true,
-                    pid: res.pid,
-                    message: `Reviving "${row.name}" (pid ${res.pid ?? "?"})${row.piSessionId ? " · session resumed" : ""} — registers in ~20-30s`,
-                };
-            },
+            revivePeer,
             listActivityEvents: (scope) => {
                 const allLive = attachCreatedBy(getRegistry().readLiveRows());
                 const allRecords = readSupervisionRecords();
@@ -1349,6 +1361,121 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         ].map(candidate => path.resolve(candidate)).find(candidate => existsSync(candidate)) ?? "";
         const resolvedProject = params.project ?? ownProject();
         const resolvedCwd = params.cwd ?? (liveCtx?.cwd || process.cwd());
+        const trimmedName = (params.cname ?? "").trim();
+
+        let maxConcurrentPeers = 5;
+        try {
+            const configuredMax = Number(getSetting(resolvedCwd, "coms_max_concurrent_peers"));
+            if (Number.isInteger(configuredMax) && configuredMax >= 0) {
+                maxConcurrentPeers = configuredMax;
+            }
+        } catch { /* default 5 */ }
+
+        let slotFilePath: string | null = null;
+        const releaseSpawnSlot = () => {
+            if (!slotFilePath) return;
+            const target = slotFilePath;
+            slotFilePath = null;
+            try { unlinkSync(target); } catch { /* already cleaned up */ }
+        };
+
+        // Atomically enforce `coms_max_concurrent_peers` (0 = unlimited) across ALL Pi processes
+        // using a machine-wide file lock + cross-process `.slot-*.slot` reservation file in `peersDir`.
+        // Fails closed on lock timeout or reservation write error so concurrent launches can never
+        // bypass the cap. Interactive user TUI sessions never have supervision records or slots.
+        if (maxConcurrentPeers > 0) {
+            const peersDir = getRegistry().peersDir();
+            try {
+                mkdirSync(peersDir, { recursive: true, mode: 0o700 });
+            } catch (err: unknown) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                log.warn("coms_spawn_peers_dir_failed", { peersDir, error: errMsg });
+                return {
+                    ok: false,
+                    pid: null,
+                    message: `Cannot spawn peer "${trimmedName || "peer"}": failed to prepare supervision directory ${peersDir} (${errMsg}). Check permissions and disk space, or set coms_max_concurrent_peers to 0.`,
+                };
+            }
+            const capLockPath = path.join(peersDir, ".spawn-cap.lock");
+            const acquireCapLock = async (): Promise<(() => void) | null> => {
+                const deadline = Date.now() + Math.max(0, SPAWN_CAP_LOCK_TIMEOUT_MS);
+                while (true) {
+                    const release = acquireTokenFileLock(capLockPath, { attempts: 1, uniqueClaim: true });
+                    if (release) return release;
+                    if (Date.now() >= deadline) {
+                        log.warn("coms_spawn_cap_lock_timeout", { capLockPath });
+                        return null;
+                    }
+                    await new Promise<void>((resolve) => {
+                        setTimeout(resolve, AUTO_START_LOCK_POLL_MS);
+                    });
+                }
+            };
+
+            const releaseCapLock = await acquireCapLock();
+            if (!releaseCapLock) {
+                return {
+                    ok: false,
+                    pid: null,
+                    message: `Cannot spawn peer "${trimmedName || "peer"}": timed out acquiring concurrent peer cap lock (${capLockPath}). Retry shortly or inspect active peers with coms_peers.`,
+                };
+            }
+            try {
+                const now = Date.now();
+                const supervisionRecords = readSupervisionRecords();
+                const liveRegistryRows = getRegistry().readLiveRows(now);
+                const activeSupervised = listActiveSupervisedPeers(supervisionRecords, liveRegistryRows);
+                const activeKeySet = new Set(activeSupervised.map((p) => `${p.project}::${p.name}`));
+                const activeReservations = readActiveSpawnReservations(peersDir, activeKeySet, { prune: true });
+                const capCheck = checkConcurrentPeerLimit({
+                    maxConcurrentPeers,
+                    activeSupervised,
+                    inFlightPeers: activeReservations,
+                    targetName: trimmedName,
+                    targetProject: resolvedProject,
+                });
+                if (!capCheck.allowed) {
+                    log.warn("coms_peer_spawn_limit_reached", {
+                        cname: trimmedName || null,
+                        project: resolvedProject,
+                        activeCount: capCheck.activeCount,
+                        maxPeers: capCheck.maxPeers,
+                    });
+                    return { ok: false, pid: null, message: capCheck.message };
+                }
+
+                const slotToken = randomUUID();
+                const candidateSlotPath = path.join(peersDir, `.slot-${slotToken}.slot`);
+                try {
+                    writeFileSync(
+                        candidateSlotPath,
+                        JSON.stringify({
+                            name: trimmedName || `pending-${slotToken.slice(0, 8)}`,
+                            project: resolvedProject,
+                            ownerPid: process.pid,
+                            token: slotToken,
+                            createdAt: new Date(now).toISOString(),
+                        }),
+                        { mode: 0o600 },
+                    );
+                    slotFilePath = candidateSlotPath;
+                } catch (err: unknown) {
+                    const errMsg = err instanceof Error ? err.message : String(err);
+                    log.warn("coms_spawn_slot_write_failed", {
+                        path: candidateSlotPath,
+                        error: errMsg,
+                    });
+                    return {
+                        ok: false,
+                        pid: null,
+                        message: `Cannot spawn peer "${trimmedName || "peer"}": failed to reserve concurrent peer slot in ${peersDir} (${errMsg}). Check permissions and disk space, or set coms_max_concurrent_peers to 0.`,
+                    };
+                }
+            } finally {
+                releaseCapLock();
+            }
+        }
+
         let effectiveSandbox: "off" | "podman" = "off";
         if (params.sandbox === "off" || params.sandbox === "podman") {
             effectiveSandbox = params.sandbox;
@@ -1362,16 +1489,19 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         let podmanImage: string | undefined;
         let podmanCpus: number | undefined;
         let podmanMemory: string | undefined;
+        let podmanPidsLimit: number | undefined;
         let fallbackNote = "";
 
         if (effectiveSandbox === "podman") {
             const baseImage = String(getSetting(resolvedCwd, "coms_peer_sandbox_base_image") || "");
-            const imgRes = await resolveImageForSpawnAsync({ baseImage: baseImage || undefined });
+            const imgRes = await resolvePodmanImageFn({ baseImage: baseImage || undefined });
             if (imgRes.action === "error") {
+                releaseSpawnSlot();
                 log.warn("coms_peer_spawn_podman_error", { cname: params.cname, error: imgRes.error });
                 return { ok: false, pid: null, message: `coms peer spawn (podman): ${imgRes.error}` };
             }
             if (imgRes.action === "building") {
+                releaseSpawnSlot();
                 trackPodmanBuildProgress(liveCtx, imgRes.targetTag, imgRes.logPath);
                 log.info("coms_peer_spawn_podman_building", { cname: params.cname, targetTag: imgRes.targetTag, logPath: imgRes.logPath });
                 return {
@@ -1384,6 +1514,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             podmanImage = imgRes.imageTag ?? undefined;
             podmanCpus = Number(getSetting(resolvedCwd, "coms_peer_sandbox_cpus")) || 4;
             podmanMemory = String(getSetting(resolvedCwd, "coms_peer_sandbox_memory") || "4g");
+            podmanPidsLimit = Number(getSetting(resolvedCwd, "coms_peer_sandbox_pids_limit")) || 512;
             if (imgRes.usingFallback) {
                 trackPodmanBuildProgress(liveCtx, imgRes.targetTag, imgRes.logPath);
                 fallbackNote = ` (booted immediately on cached ${imgRes.imageTag} while ${imgRes.targetTag} builds in background)`;
@@ -1401,9 +1532,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 image: podmanImage,
                 cpus: podmanCpus,
                 memory: podmanMemory,
+                pidsLimit: podmanPidsLimit,
             } : {}),
         }, log);
         if (!plan.ok) {
+            releaseSpawnSlot();
             log.warn("coms_peer_spawn_rejected", { message: plan.message });
             return { ok: false, pid: null, message: plan.message };
         }
@@ -1414,12 +1547,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             // Propagate spawning session's PiDash sessionId (`${pid}:${cwd}`) so PiDash can
             // nest same-project supervised peers directly beneath their parent LLM (#1527).
             env.PI_COMS_PARENT_SESSION_ID = `${process.pid}:${process.cwd()}`;
-            const child = spawn(plan.command[0]!, plan.command.slice(1), { detached: true, stdio: "ignore", env });
+            const child = spawnProcessFn(plan.command[0]!, plan.command.slice(1), { detached: true, stdio: "ignore", env });
             child.on("error", (error: unknown) => {
+                releaseSpawnSlot();
                 params.onSpawnFailure?.();
                 log.error("coms_peer_spawn_async_error", { cname: params.cname, error: error instanceof Error ? error.message : String(error) });
             });
             child.on("exit", () => {
+                releaseSpawnSlot();
                 params.onSpawnFailure?.();
             });
             child.unref();
@@ -1436,6 +1571,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 message: `Started supervisor for peer "${params.cname}"${sandboxLabel} (pid ${child.pid ?? "?"})${fallbackNote}. The peer registers in ~20-30s — check coms_peers; if it never appears, read ~/.pi/logs/coms-peers/${params.cname}@${resolvedProject}.log`,
             };
         } catch (error: unknown) {
+            releaseSpawnSlot();
             const message = error instanceof Error ? error.message : String(error);
             log.error("coms_peer_spawn_failed", { cname: params.cname, error: message });
             return { ok: false, pid: null, message: `coms peer spawn failed: ${message}` };
@@ -1469,6 +1605,11 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
             if (liveRow) persistPeerSessionForRevive(liveRow);
             if (executePeerKillEntry(entry)) {
+                for (const slot of readActiveSpawnReservations(getRegistry().peersDir())) {
+                    if (slot.name === entry.name && slot.project === entry.project && slot.filePath) {
+                        try { unlinkSync(slot.filePath); } catch { /* ignore */ }
+                    }
+                }
                 killed.push(entry.container ? `${entry.name}·${entry.project} (${entry.container})` : `${entry.name}·${entry.project}`);
                 log.info("coms_peer_kill", {
                     name: entry.name,
@@ -1507,7 +1648,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             exposure: "codemode",
             namespace: TOOL_NAMESPACES.coms,
             annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-            description: "Spawn a supervised `pi --coms` peer process (native host process or opt-in rootless Podman container via sandbox:'podman'; registers in ~20-30s). Stop it with coms_peer_kill when done.",
+            description: "Spawn a supervised `pi --coms` peer process (native host process or opt-in rootless Podman container via sandbox:'podman' with configurable coms_peer_sandbox_{cpus,memory,pids_limit}; enforces coms_max_concurrent_peers [default 5, 0 = unlimited]; registers in ~20-30s). Stop it with coms_peer_kill when done.",
             parameters: Type.Object({
                 cname: Type.String({ description: "Peer name (letters, digits, dot, dash, underscore)" }),
                 purpose: Type.Optional(Type.String({ description: "One-line peer purpose" })),
@@ -1568,5 +1709,5 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     // Single pidash command registration for /coms.
     ensurePidashRegistration();
 
-    return { runtime, getRegistry };
+    return { runtime, getRegistry, revivePeer };
 }

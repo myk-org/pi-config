@@ -33,6 +33,9 @@ function formatPeerCopyText(p: ComsPeer): string {
   const lines = [`Peer: ${p.name}${p.project ? ` (${p.project})` : ""}`];
   lines.push(`Status: ${statusText} · ctx ${p.contextUsedPct}% · queue ${p.queueDepth}`);
   lines.push(`Runtime: ${isPeerSandboxed(p) ? (container ? `Podman sandbox (${container})` : "Podman sandbox") : "Host process"}`);
+  if (p.resources) {
+    lines.push(`Resources: ${p.resources.cpus} CPUs · ${p.resources.memory} RAM · ${p.resources.pidsLimit} PIDs`);
+  }
   if (p.model) lines.push(`Model: ${p.model}`);
   if (p.purpose) lines.push(`Purpose: ${p.purpose}`);
   if (p.cwd) lines.push(`CWD: ${p.cwd}`);
@@ -50,6 +53,8 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
   const [rawPeers, setRawPeers] = useState<ComsPeer[]>([]);
   const [ownProject, setOwnProject] = useState<string>("");
   const [self, setSelf] = useState<{ name?: string; purpose?: string; project?: string } | null>(null);
+  const [activeSupervisedPeers, setActiveSupervisedPeers] = useState<number | null>(null);
+  const [maxConcurrentPeers, setMaxConcurrentPeers] = useState<number | null>(null);
   const [buildStatus, setBuildStatus] = useState<{ state: string; targetTag?: string | null; logPath?: string } | null>(null);
   const [confirmKillKey, setConfirmKillKey] = useState<string | null>(null);
   const [killingKey, setKillingKey] = useState<string | null>(null);
@@ -106,6 +111,12 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
         setRawPeers(nextSource);
         if (nextOwnProject) setOwnProject(nextOwnProject);
         setSelf(ev.self || null);
+        if (typeof ev.activeSupervisedPeers === "number") {
+          setActiveSupervisedPeers(ev.activeSupervisedPeers);
+        }
+        if (typeof ev.maxConcurrentPeers === "number") {
+          setMaxConcurrentPeers(ev.maxConcurrentPeers);
+        }
       }
       if (ev.type === "podman-build-status") {
         if (ev.state === "building" || ev.state === "ready") {
@@ -208,6 +219,20 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
               · {busyCount} busy / {peers.length}
             </span>
           )}
+          {typeof maxConcurrentPeers === "number" && maxConcurrentPeers > 0 && typeof activeSupervisedPeers === "number" && (
+            <span
+              data-testid="coms-panel-supervised-cap"
+              title={`Active supervised peers across projects (${activeSupervisedPeers} / ${maxConcurrentPeers} cap; tune coms_max_concurrent_peers in Settings)`}
+              className={cn(
+                "px-1.5 py-0.2 rounded border text-[10px] font-normal shrink-0",
+                activeSupervisedPeers >= maxConcurrentPeers
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                  : "border-border bg-muted/40 text-muted-foreground",
+              )}
+            >
+              cap {activeSupervisedPeers}/{maxConcurrentPeers}
+            </span>
+          )}
         </div>
         <button
           type="button"
@@ -278,6 +303,12 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
           const isKilling = killingKey === key;
           const busy = isPeerBusy(p);
           const container = p.container?.trim() || "";
+          const resourcesSummary = p.resources
+            ? `${p.resources.cpus} CPUs · ${p.resources.memory} RAM · ${p.resources.pidsLimit} PIDs`
+            : "";
+          const containerTooltip = container
+            ? `Podman sandbox: ${container}${resourcesSummary ? ` (${resourcesSummary})` : ""} — podman exec -it ${container} bash`
+            : `Podman sandbox${resourcesSummary ? ` (${resourcesSummary})` : ""}`;
           const runningAgents = typeof p.workload?.agents === "number" && p.workload.agents > 0 ? p.workload.agents : 0;
           const busyLabel = runningAgents > 0 ? `busy (${runningAgents} agent${runningAgents === 1 ? "" : "s"})` : "busy";
           return (
@@ -294,7 +325,7 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
                       data-testid="coms-peer-container-badge"
                       data-runtime="podman"
                       className="px-1 py-0.2 rounded border border-border text-[9px] text-cyan-700 dark:text-cyan-400 shrink-0 max-w-[10rem] truncate"
-                      title={container ? `Podman sandbox: ${container} — podman exec -it ${container} bash` : "Podman sandbox"}
+                      title={containerTooltip}
                     >
                       {container ? `🐳 ${container}` : "🐳"}
                     </span>
@@ -326,6 +357,15 @@ export function ComsPanel({ sendCmd, onMessage, notify, sessions = [], onWatch }
                   ctx {p.contextUsedPct}%
                   {p.queueDepth > 0 && (
                     <span className="text-yellow-600 dark:text-yellow-400"> · queue {p.queueDepth}</span>
+                  )}
+                  {p.resources && (
+                    <span
+                      data-testid="coms-peer-resources"
+                      className="text-muted-foreground/90"
+                      title={`Sandbox limits: ${resourcesSummary}`}
+                    >
+                      {" "}· {p.resources.cpus}c / {p.resources.memory} / {p.resources.pidsLimit}p
+                    </span>
                   )}
                   {!peerSession && <span className="opacity-80"> · no local session</span>}
                 </div>
