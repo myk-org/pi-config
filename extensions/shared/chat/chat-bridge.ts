@@ -425,19 +425,29 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
           });
       } else {
         const chunks = chunkText(body, caps.maxMessageLength);
-        const onDeliveryError = (error: unknown) => {
-          log.error("question delivery failed", { sessionId, promptId: prompt.id, error: String(error) });
+        const dropPendingOnFailure = (reason: string) => {
+          log.error("question delivery failed", { sessionId, promptId: prompt.id, error: reason });
           if (pendingFor(state, sessionId)?.id === prompt.id) setPending(state, sessionId, null);
         };
         if (chunks.length === 1) {
-          Promise.resolve(adapter.sendText(target, chunks[0])).catch(onDeliveryError);
+          Promise.resolve(adapter.sendText(target, chunks[0]))
+            .then((sentId) => {
+              if (sentId === null) dropPendingOnFailure("adapter returned null");
+            })
+            .catch((error: unknown) => dropPendingOnFailure(String(error)));
         } else if (chunks.length > 1) {
           void (async () => {
-            for (const chunk of chunks) await queued(target.channelId, () => adapter.sendText(target, chunk));
-          })().catch(onDeliveryError);
+            for (const chunk of chunks) {
+              const sentId = await queued(target.channelId, () => adapter.sendText(target, chunk));
+              if (sentId === null) {
+                dropPendingOnFailure("adapter returned null");
+                return;
+              }
+            }
+          })().catch((error: unknown) => dropPendingOnFailure(String(error)));
         }
       }
-      log.info("prompt forwarded to chat", { platform: adapter.platform, sessionId, method, titleChars: rawTitle.length });
+      log.info("prompt forwarded to chat", { platform: adapter.platform, sessionId, method });
       return prompt;
     },
 

@@ -503,6 +503,43 @@ describe("question delivery is owned by the host", () => {
     const combined = mem.sent.map((m) => m.text).join("\n");
     assert.ok(combined.includes("target"), "end of long command must survive chunked delivery");
   });
+
+  it("aborts remaining fallback chunks and clears the pending prompt when adapter.sendText returns null (#1601)", async () => {
+    const sent: string[] = [];
+    const adapter: ChatAdapter = {
+      platform: "flaky",
+      capabilities: { ...DEFAULT_CAPABILITIES, maxMessageLength: 180 },
+      log,
+      async sendText(_target, text) {
+        sent.push(text);
+        return null; // simulate failed delivery of the command-bearing chunk
+      },
+      async editText() {
+        return false;
+      },
+    };
+    const states = new Map<string, ChatRuntimeState>();
+    const state = initialChatRuntime("s1", { channelId: "chan" });
+    states.set("user1", state);
+    const bridge = createChatBridge({
+      adapter,
+      users: () => states.entries(),
+      sendToSession: () => true,
+      streamEditIntervalMs: 0,
+    });
+
+    const longCmd = `rm -rf /srv/${"dir/".repeat(60)}tail`;
+    bridge.askUser("s1", {
+      id: "ask-fail-chunk",
+      method: "select",
+      title: `pi-config (#8)\n\n\`\`\`sh\n${longCmd}\n\`\`\``,
+      options: ["Yes — run once", "No"],
+    }, state);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(sent.length, 1, "must stop after the first failed chunk instead of posting answer options");
+    assert.deepEqual(state.pendingPrompts, {}, "failed delivery must clear the pending prompt");
+  });
 });
 
 describe("failed question delivery", () => {
