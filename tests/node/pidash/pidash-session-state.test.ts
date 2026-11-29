@@ -6,6 +6,7 @@ import {
   createPidashSessionState,
   dismissPendingUiRequest,
   forwardBrowserUiResponse,
+  handlePidashBrowserMessage,
   isInteractiveUiRequest,
   processPiPendingUiEvent,
   recordPendingUiRequest,
@@ -402,5 +403,56 @@ describe("pidash server pending UI wiring (#1331)", () => {
     });
 
     assert.equal(response, null);
+  });
+});
+
+describe("pidash Q&A disconnected command handling (#1597)", () => {
+  it("returns qa-list error frame immediately when watched session is disconnected", () => {
+    const sentToBrowser: string[] = [];
+    const ws = { send: (data: string) => sentToBrowser.push(data) };
+    const piClients = new Map();
+
+    const forwarded = handlePidashBrowserMessage({
+      ws,
+      parsed: { type: "pidash-command", command: "qa-list", sessionId: "offline-sess", requestId: "req-1" },
+      piClients,
+      watchedSessionId: "offline-sess",
+      remoteAddress: "127.0.0.1",
+    });
+
+    assert.equal(forwarded, false);
+    assert.equal(sentToBrowser.length, 1);
+    const frame = JSON.parse(sentToBrowser[0]);
+    assert.equal(frame.type, "qa-list");
+    assert.equal(frame.requestId, "req-1");
+    assert.match(frame.error, /disconnected/i);
+  });
+
+  it("returns qa-jump-result error frame immediately when watched session is disconnected", () => {
+    const sentToBrowser: string[] = [];
+    const ws = { send: (data: string) => sentToBrowser.push(data) };
+    const piClients = new Map();
+
+    const forwarded = handlePidashBrowserMessage({
+      ws,
+      parsed: {
+        type: "pidash-command",
+        command: "qa-jump",
+        sessionId: "offline-sess",
+        pairId: "a1",
+        requestId: "req-2",
+      },
+      piClients,
+      watchedSessionId: "offline-sess",
+      remoteAddress: "127.0.0.1",
+    });
+
+    assert.equal(forwarded, false);
+    assert.equal(sentToBrowser.length, 1);
+    const frame = JSON.parse(sentToBrowser[0]);
+    assert.equal(frame.type, "qa-jump-result");
+    assert.equal(frame.requestId, "req-2");
+    assert.equal(frame.ok, false);
+    assert.equal(frame.reason, "disconnected");
   });
 });

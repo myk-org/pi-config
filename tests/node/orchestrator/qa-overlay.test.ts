@@ -2143,6 +2143,54 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
     assert.deepEqual(navTargets, [tr1]);
   });
 
+  it("does not clear an open tool call when a toolResult carries a different toolCallId", async () => {
+    const sm = SessionManager.inMemory("/tmp/qa-mismatched-tc");
+    appendUser(sm, "Inspect config", 1_795_788_000_000);
+    sm.appendMessage({
+      role: "assistant",
+      content: [
+        { type: "text", text: "Reading config..." },
+        { type: "toolCall", id: "tc-real", name: "read", arguments: { path: "config.json" } },
+      ],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage,
+      stopReason: "toolUse",
+      timestamp: 1_795_788_005_000,
+    });
+    sm.appendMessage({
+      role: "toolResult",
+      toolCallId: "tc-unrelated",
+      toolName: "read",
+      content: [{ type: "text", text: "wrong result" }],
+      isError: false,
+      timestamp: 1_795_788_006_000,
+    });
+
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    assert.equal(pair.hasUnfinishedToolCall, true);
+    assert.equal(pair.jumpTargetEntryId, undefined);
+
+    let navCalled = false;
+    const ctx = {
+      cwd: "/tmp/qa-mismatched-tc",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async () => {
+        navCalled = true;
+        return { cancelled: false };
+      },
+      ui: { notify() {} },
+    } as unknown as ExtensionCommandContext;
+
+    const res = await jumpToQaPair(ctx, pair);
+    assert.equal(res.jumped, false);
+    assert.equal(res.reason, "unfinished-tool-call");
+    assert.equal(navCalled, false);
+  });
+
   it("blocks jump when turn ended with an unfinished tool call", async () => {
     const sm = SessionManager.inMemory("/tmp/qa-unfinished-tc");
     appendUser(sm, "Run build", 1_795_788_000_000);

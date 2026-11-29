@@ -1,10 +1,19 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, GitBranch, CornerDownRight, RefreshCw, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { createLogger } from "@/lib/create-logger";
 import { CopyButton } from "@/components/CopyButton";
 
 const log = createLogger("QaPanel");
+
+const QA_LIST_TIMEOUT_MS = 10_000;
+const QA_JUMP_TIMEOUT_MS = 15_000;
+
+let qaReqSeq = 0;
+function nextQaRequestId(prefix: string): string {
+  qaReqSeq += 1;
+  return `${prefix}-${Date.now()}-${qaReqSeq}`;
+}
 
 interface QaSectionItem {
   index: number;
@@ -52,7 +61,7 @@ function formatShortTime(ts?: string): string {
  * #1597 — PiDash parity for /qa human Q&A reader:
  * active-branch / all-branches toggle, Pi /tree label badges, [branch] markers,
  * live filter, collapsible-by-default untruncated Q&A cards with Copy buttons,
- * and native ctx.navigateTree() jump.
+ * bounded request timeouts, session_tree sync, and native ctx.navigateTree() jump.
  */
 export function QaPanel({ sendCmd, onMessage, notify }: Props) {
   const [activePairs, setActivePairs] = useState<QaPairItem[] | null>(null);
@@ -64,22 +73,73 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
   const [query, setQuery] = useState("");
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [jumpingId, setJumpingId] = useState<string | null>(null);
 
+  const listReqRef = useRef<{ requestId: string; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const jumpReqRef = useRef<{ requestId: string; timer: ReturnType<typeof setTimeout> } | null>(null);
+
+  const clearListTimer = useCallback(() => {
+    if (listReqRef.current) {
+      clearTimeout(listReqRef.current.timer);
+      listReqRef.current = null;
+    }
+  }, []);
+
+  const clearJumpTimer = useCallback(() => {
+    if (jumpReqRef.current) {
+      clearTimeout(jumpReqRef.current.timer);
+      jumpReqRef.current = null;
+    }
+  }, []);
+
+  const requestList = useCallback(() => {
+    clearListTimer();
+    const requestId = nextQaRequestId("qa-list");
+    const timer = setTimeout(() => {
+      if (listReqRef.current?.requestId !== requestId) return;
+      listReqRef.current = null;
+      setRefreshing(false);
+      setActivePairs((prev) => prev ?? []);
+      setError("Timed out loading Q&A history — no response from session.");
+      log.warn("qa_list_timeout", { requestId });
+    }, QA_LIST_TIMEOUT_MS);
+    listReqRef.current = { requestId, timer };
+    setRefreshing(true);
+    setError(null);
+    log.debug("qa_list_request", { requestId });
+    sendCmd("qa-list", { requestId });
+  }, [sendCmd, clearListTimer]);
+
   useEffect(() => {
+    clearListTimer();
+    clearJumpTimer();
     setActivePairs(null);
     setAllPairs([]);
     setHasOtherBranches(false);
     setOtherBranchPairCount(0);
+    setCanNavigateTree(false);
     setScope("active");
     setExpandedIds(new Set());
     setJumpingId(null);
-    sendCmd("qa-list");
-    return onMessage((ev: any) => {
+    setError(null);
+    requestList();
+
+    const unsub = onMessage((ev: any) => {
       if (ev.type === "qa-list") {
+        if (ev.requestId && listReqRef.current && ev.requestId !== listReqRef.current.requestId) {
+          return;
+        }
+        clearListTimer();
+        setRefreshing(false);
+        if (typeof ev.error === "string" && ev.error) {
+          setError(ev.error);
+          setActivePairs((prev) => prev ?? []);
+          return;
+        }
         const nextActive: QaPairItem[] = Array.isArray(ev.activePairs) ? ev.activePairs : [];
         const nextAll: QaPairItem[] = Array.isArray(ev.allPairs) ? ev.allPairs : nextActive;
-        setRefreshing(false);
+        setError(null);
         setActivePairs(nextActive);
         setAllPairs(nextAll);
         setHasOtherBranches(Boolean(ev.hasOtherBranches));
@@ -90,23 +150,43 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
         }
       }
       if (ev.type === "qa-jump-result") {
+        if (ev.requestId && jumpReqRef.current && ev.requestId !== jumpReqRef.current.requestId) {
+          return;
+        }
+        clearJumpTimer();
         setJumpingId(null);
         notify(
           String(ev.message || (ev.ok ? "Jumped in session tree." : "Tree navigation failed.")),
           ev.ok ? "info" : "error",
         );
       }
-      if (ev.type === "agent_end" || ev.type === "session_switch") {
-        sendCmd("qa-list");
+      if (ev.type === "agent_end" || ev.type === "session_switch" || ev.type === "session_tree") {
+        requestList();
       }
     });
-  }, [sendCmd, onMessage, notify]);
 
-  const refresh = () => {
-    setRefreshing(true);
-    log.debug("qa_list_refresh");
-    sendCmd("qa-list");
-  };
+    // Re-sync when returning to the browser tab so silent terminal /tree label edits appear immediately.
+    const handleFocus = () => {
+      if (!listReqRef.current) {
+        requestList();
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible" && !listReqRef.current) {
+        requestList();
+      }
+    };
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      unsub();
+      clearListTimer();
+      clearJumpTimer();
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [requestList, onMessage, notify, clearListTimer, clearJumpTimer]);
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -118,9 +198,19 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
   };
 
   const handleJump = (pair: QaPairItem) => {
+    clearJumpTimer();
+    const requestId = nextQaRequestId("qa-jump");
+    const timer = setTimeout(() => {
+      if (jumpReqRef.current?.requestId !== requestId) return;
+      jumpReqRef.current = null;
+      setJumpingId(null);
+      notify("Timed out jumping in session tree — no response from session.", "error");
+      log.warn("qa_jump_timeout", { pairId: pair.id, requestId });
+    }, QA_JUMP_TIMEOUT_MS);
+    jumpReqRef.current = { requestId, timer };
     setJumpingId(pair.id);
-    log.debug("qa_jump_click", { pairId: pair.id });
-    sendCmd("qa-jump", { pairId: pair.id });
+    log.debug("qa_jump_click", { pairId: pair.id, requestId });
+    sendCmd("qa-jump", { pairId: pair.id, requestId });
   };
 
   const scopedPairs = useMemo(
@@ -161,7 +251,7 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
           <button
             type="button"
             className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted"
-            onClick={refresh}
+            onClick={requestList}
             title="Refresh Q&A history"
           >
             <RefreshCw className={cn("h-2.5 w-2.5", refreshing && "animate-spin")} />
@@ -181,11 +271,18 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
         />
       </div>
 
-      {activePairs === null && (
+      {error && (
+        <div className="text-xs text-red-400 p-2 rounded bg-red-500/10 border border-red-500/30 flex items-start justify-between gap-2 min-w-0">
+          <span className="break-words min-w-0">{error}</span>
+          <CopyButton text={error} title="Copy Q&A error" onCopied={() => notify("Copied Q&A error")} />
+        </div>
+      )}
+
+      {activePairs === null && !error && (
         <div className="text-xs text-muted-foreground py-4 text-center">Loading…</div>
       )}
 
-      {activePairs !== null && visiblePairs.length === 0 && (
+      {activePairs !== null && !error && visiblePairs.length === 0 && (
         <div className="text-xs text-muted-foreground py-2">
           {query.trim()
             ? `No Q&A pairs matching "${query.trim()}".`

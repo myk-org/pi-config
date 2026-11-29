@@ -623,14 +623,11 @@ function stepQaEntry(
   if (msg.role === "toolResult") {
     if (state.owner === "human" && state.pending) {
       const tcId = (msg as { toolCallId?: unknown }).toolCallId;
-      if (typeof tcId === "string" && state.pending.openToolCallIds.has(tcId)) {
+      if (typeof tcId === "string" && tcId && state.pending.openToolCallIds.has(tcId)) {
         state.pending.openToolCallIds.delete(tcId);
-      } else if (state.pending.openToolCallIds.size > 0) {
-        const first = state.pending.openToolCallIds.values().next().value;
-        if (first !== undefined) state.pending.openToolCallIds.delete(first);
-      }
-      if (state.pending.openToolCallIds.size === 0 && state.pending.answerEntryId) {
-        state.pending.safeJumpEntryId = entryId;
+        if (state.pending.openToolCallIds.size === 0 && state.pending.answerEntryId) {
+          state.pending.safeJumpEntryId = entryId;
+        }
       }
     }
     return;

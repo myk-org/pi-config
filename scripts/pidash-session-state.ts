@@ -275,11 +275,21 @@ export function handlePidashBrowserMessage(opts: {
           JSON.stringify(
             isWorktreeCommand(parsed.command)
               ? buildWorktreeCommandErrorFrame(parsed, peerAuth.reason, piClient?.session.cwd ?? "")
-              : { type: "notification", level: "warning", message: peerAuth.reason },
+              : isQaCommand(parsed.command)
+                ? buildQaCommandErrorFrame(parsed, peerAuth.reason)
+                : { type: "notification", level: "warning", message: peerAuth.reason },
           ),
         );
       } catch {}
       return false;
+    }
+    if (isQaCommand(parsed.command)) {
+      if (!piClient || !piClient.ws || !piClient.session.active) {
+        try {
+          ws.send(JSON.stringify(buildQaCommandErrorFrame(parsed, "Watched Pi session is disconnected.")));
+        } catch {}
+        return false;
+      }
     }
     if (isWorktreeCommand(parsed.command)) {
       const auth = authorizeWorktreeBrowserCommand({
@@ -316,6 +326,33 @@ export function handlePidashBrowserMessage(opts: {
   }
 
   return false;
+}
+
+export function isQaCommand(command: unknown): boolean {
+  return command === "qa-list" || command === "qa-jump";
+}
+
+export function buildQaCommandErrorFrame(parsed: any, message: string): Record<string, unknown> {
+  const requestId = typeof parsed?.requestId === "string" ? parsed.requestId : undefined;
+  if (parsed?.command === "qa-jump") {
+    return {
+      type: "qa-jump-result",
+      requestId,
+      ok: false,
+      reason: "disconnected",
+      message,
+    };
+  }
+  return {
+    type: "qa-list",
+    requestId,
+    activePairs: [],
+    allPairs: [],
+    hasOtherBranches: false,
+    otherBranchPairCount: 0,
+    canNavigateTree: false,
+    error: message,
+  };
 }
 
 export function isWorktreeCommand(command: unknown): boolean {
