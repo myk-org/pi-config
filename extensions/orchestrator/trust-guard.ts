@@ -179,13 +179,33 @@ const MCP_MUTATING_VERBS: ReadonlySet<string> = new Set([
   "export",
 ]);
 
-const EXTERNAL_EFFECT_SUBAGENTS: ReadonlySet<string> = new Set([
-  "git-expert",
-  "github-expert",
-  "docker-expert",
-  "kubernetes-expert",
-  "jenkins-expert",
-  "conflict-resolver",
+const READ_ONLY_SUBAGENTS: ReadonlySet<string> = new Set([
+  "scout",
+  "planner",
+  "code-reviewer-quality",
+  "code-reviewer-guidelines",
+  "code-reviewer-security",
+  "code-reviewer-docs",
+  "code-reviewer-spec",
+  "issue-reviewer-spec",
+  "issue-reviewer-feasibility",
+  "issue-reviewer-scope",
+  "reviewer",
+  "security-auditor",
+]);
+
+const COMS_DELEGATION_TOOLS: ReadonlySet<string> = new Set([
+  "coms_send",
+  "coms_tasks_create",
+  "coms_task_update",
+  "coms_queue_edit",
+  "coms_peer_spawn",
+]);
+
+const UNTRUSTED_PEER_READ_TOOLS: ReadonlySet<string> = new Set([
+  "coms_get",
+  "coms_task_get",
+  "coms_task_list",
 ]);
 
 const GIT_FLAGS_WITH_VALUE: ReadonlySet<string> = new Set([
@@ -775,7 +795,8 @@ function detectUntrustedBashSource(command: string): string | null {
 /**
  * Determine whether a `tool_result` introduces untrusted external content into the turn.
  * Reuses `isUntrustedTool()` (`web_search`, `fetch_content`, `source_check`,
- * `get_search_content`, MCP resource tools, `mcp__*`) and also detects external GitHub
+ * `get_search_content`, MCP resource tools, `mcp__*`), taints on peer-reply reads
+ * (`coms_get`, `coms_task_get`, `coms_task_list`), and detects external GitHub
  * PR/issue/API reads and `curl`/`wget` fetches via `bash`.
  */
 export function isUntrustedToolResult(
@@ -783,6 +804,9 @@ export function isUntrustedToolResult(
   input?: Record<string, unknown>,
 ): boolean {
   if (isUntrustedTool(toolName)) return true;
+  if (typeof toolName === "string" && UNTRUSTED_PEER_READ_TOOLS.has(toolName.trim())) {
+    return true;
+  }
   if (toolName === "bash" && typeof input?.command === "string") {
     return detectUntrustedBashSource(input.command) !== null;
   }
@@ -1267,12 +1291,13 @@ const DELEGATION_PURE_READONLY_RE =
 function classifyDelegatedWorkItems(
   toolName: string,
   items: Array<{ agent?: string; text: string }>,
+  alwaysGate: boolean,
 ): HighRiskAction[] {
   const actions: HighRiskAction[] = [];
   for (const item of items) {
     const agent = (item.agent ?? "").trim();
     const text = item.text.trim();
-    const isExternalAgent = agent.length > 0 && EXTERNAL_EFFECT_SUBAGENTS.has(agent);
+    const isReadOnlyAgent = agent.length > 0 && READ_ONLY_SUBAGENTS.has(agent);
     const mentionsHighRisk = DELEGATION_HIGH_RISK_TEXT_RE.test(text);
     const looksPureReadOnly =
       !mentionsHighRisk &&
@@ -1281,7 +1306,7 @@ function classifyDelegatedWorkItems(
         text,
       );
 
-    if (!mentionsHighRisk && (!isExternalAgent || looksPureReadOnly)) {
+    if (!alwaysGate && isReadOnlyAgent && looksPureReadOnly) {
       continue;
     }
 
@@ -1361,12 +1386,15 @@ export function classifyHighRiskActions(
         }
       }
     }
-    return classifyDelegatedWorkItems(trimmed, items);
+    return classifyDelegatedWorkItems(trimmed, items, false);
   }
 
-  if (trimmed === "coms_send" || trimmed === "coms_tasks_create") {
+  if (COMS_DELEGATION_TOOLS.has(trimmed)) {
     const parts: string[] = [];
     if (typeof safeArgs.prompt === "string") parts.push(safeArgs.prompt);
+    if (typeof safeArgs.purpose === "string") parts.push(safeArgs.purpose);
+    if (typeof safeArgs.subject === "string") parts.push(safeArgs.subject);
+    if (typeof safeArgs.description === "string") parts.push(safeArgs.description);
     if (Array.isArray(safeArgs.tasks)) {
       for (const t of safeArgs.tasks) {
         if (t && typeof t === "object") {
@@ -1375,8 +1403,14 @@ export function classifyHighRiskActions(
         }
       }
     }
-    const target = typeof safeArgs.target === "string" ? safeArgs.target : undefined;
-    return classifyDelegatedWorkItems(trimmed, [{ agent: target, text: parts.join("\n") }]);
+    const target =
+      typeof safeArgs.target === "string"
+        ? safeArgs.target
+        : typeof safeArgs.cname === "string"
+          ? safeArgs.cname
+          : undefined;
+    // Always gate outbound COMS peer messages/tasks/spawns on tainted turns regardless of phrasing.
+    return classifyDelegatedWorkItems(trimmed, [{ agent: target, text: parts.join("\n") }], true);
   }
 
   if (trimmed.startsWith(MCP_TOOL_PREFIX)) {
@@ -2201,6 +2235,13 @@ export function registerTrustGuard(
     let sourceLabel: string | null = null;
     if (isUntrustedTool(toolName)) {
       sourceLabel = toolName;
+    } else if (UNTRUSTED_PEER_READ_TOOLS.has(toolName.trim())) {
+      sourceLabel = toolName.trim();
+    } else if (toolName === "subagent") {
+      const agent = typeof toolInput?.agent === "string" ? toolInput.agent.trim() : "";
+      if (!agent || !READ_ONLY_SUBAGENTS.has(agent)) {
+        sourceLabel = agent ? `subagent:${agent}` : "subagent";
+      }
     } else if (toolName === "bash" && typeof toolInput?.command === "string") {
       sourceLabel = detectUntrustedBashSource(toolInput.command);
     }
