@@ -177,10 +177,14 @@ Polls for new review activity until actionable feedback or approval is detected.
 | `review_url` | String | `""` | Optional PR review URL or discussion URL for context. |
 | `--source` | String | `coderabbit` | Reviewer source to poll: `coderabbit` or `qodo`. |
 | `--output-dir` | String | `(required)` | Directory for the review JSON file. |
+| `--exit-on-rate-limit` | Flag | `false` | For `coderabbit`, exit `0` with `{"approved":false,"rate_limited":true,...}` JSON instead of sleeping when rate-limited (actionable comments still take precedence). |
 
 ```bash
 # Poll CodeRabbit
 myk-pi-tools reviews poll --output-dir .pi/tmp/
+
+# Poll CodeRabbit and exit immediately if rate-limited
+myk-pi-tools reviews poll --source coderabbit --exit-on-rate-limit --output-dir .pi/tmp/
 
 # Poll Qodo
 myk-pi-tools reviews poll --source qodo --output-dir .pi/tmp/
@@ -190,10 +194,11 @@ myk-pi-tools reviews poll --source qodo --output-dir .pi/tmp/
 
 - Loops until one of these conditions is met:
   - approval is detected, or
-  - actionable comments are available.
+  - actionable comments are available, or
+  - `--exit-on-rate-limit` is set and `coderabbit` is rate-limited (with zero actionable comments).
 - Updates `<output-dir>/pr-<number>-reviews.json`.
-- Prints a JSON object to stdout with review data and an `approved` flag when it returns.
-- For `coderabbit`, handles rate-limit and paused-review recovery internally.
+- Prints a JSON object to stdout with review data and an `approved` flag when it returns (or `{"approved":false,"rate_limited":true,"source":"coderabbit","wait_seconds":...,"pr_number":...,"owner_repo":...}` on `--exit-on-rate-limit`).
+- For `coderabbit`, handles rate-limit and paused-review recovery internally unless `--exit-on-rate-limit` is set.
 - For `qodo`, retries stuck reviews and may request sticky-comment re-evaluation before returning.
 
 ### `reviews post`

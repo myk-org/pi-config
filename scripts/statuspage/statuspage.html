@@ -663,12 +663,15 @@ function card(pr, daemons, strictBehind) {
          : pill(false, `Qodo: ${qVerdict}`, "no"))
       : pill(false, q.skipped ? "Qodo: skipped" : "Qodo: unavailable", "mute");
   }
+  const crRl = pr.coderabbit_rate_limit || {};
+  const crRlLabel = crRl.waived ? (crRl.label || "CodeRabbit: rate-limited (Qodo approved)") : "CodeRabbit: rate-limited";
   let crPill = "";
   if (hasCodeRabbit) {
     const crApproved = Boolean(ai.coderabbit ? ai.coderabbit.approved : ai.approved);
     const crVerdict = crInfo.verdict || ai.verdict || "not approved";
     crPill = crInfo.available
       ? (crApproved ? pill(true, `CodeRabbit clean · ${pr.head_short || ""}`)
+         : crInfo.status === "rate_limited" ? pill(false, crRlLabel, "warn")
          : crInfo.status === "pending" ? pill(false, "CodeRabbit: pending", "warn")
          : pill(false, `CodeRabbit: ${crVerdict}`, "no"))
       : pill(false, "CodeRabbit: not run", "mute");
