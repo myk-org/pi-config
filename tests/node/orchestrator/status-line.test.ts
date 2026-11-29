@@ -102,6 +102,7 @@ function makeHarness(opts: {
 			setStatus: (key: string, text: string | undefined) => {
 				statuses.push({ key, text });
 			},
+			setFooter: () => {},
 		},
 	});
 
@@ -350,6 +351,7 @@ describe("status-line (#1203)", () => {
 				ui: {
 					theme: { fg: (_c: string, t: string) => t },
 					setStatus: (key: string, text: string | undefined) => statuses.push({ key, text }),
+					setFooter: () => {},
 				},
 			};
 			for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
@@ -415,6 +417,7 @@ describe("status-line (#1203)", () => {
 				ui: {
 					theme: { fg: (_c: string, t: string) => t },
 					setStatus: (key: string, text: string | undefined) => ctx1Statuses.push({ key, text }),
+					setFooter: () => {},
 				},
 			};
 			const ctx2 = {
@@ -423,6 +426,7 @@ describe("status-line (#1203)", () => {
 				ui: {
 					theme: { fg: (_c: string, t: string) => t },
 					setStatus: (key: string, text: string | undefined) => ctx2Statuses.push({ key, text }),
+					setFooter: () => {},
 				},
 			};
 

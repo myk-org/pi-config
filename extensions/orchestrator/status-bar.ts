@@ -96,12 +96,34 @@ export function formatCwdForFooter(cwd: string, home?: string): string {
   return relativeToHome === "" ? "~" : `~${sep}${relativeToHome}`;
 }
 
+function appendTrailingWithoutClipping(
+  baseLine: string,
+  trailingTexts: readonly string[],
+  width: number,
+  ellipsis: string,
+): string {
+  if (trailingTexts.length === 0) return baseLine;
+  const baseWidth = visibleWidth(baseLine);
+  const trailingJoined = trailingTexts.join(" ");
+  if (baseWidth + 1 + visibleWidth(trailingJoined) <= width) {
+    return `${baseLine} ${trailingJoined}`;
+  }
+  const remaining = width - baseWidth - 1;
+  const ellipsisWidth = visibleWidth(ellipsis);
+  if (remaining <= ellipsisWidth) {
+    return baseLine;
+  }
+  const clippedTrailing = truncateToWidth(trailingJoined, remaining, ellipsis);
+  return clippedTrailing ? `${baseLine} ${clippedTrailing}` : baseLine;
+}
+
 /**
- * Partition extension status slots into up to 2 terminal lines:
+ * Partition extension status slots into 2 primary terminal lines:
  * - Line 1: workspace & activity slots (`0-afk`..`7-podman-peer`), sorted by key.
- * - Line 2: daemon links (`8-diff`, `9-pidash`, `9b-statuspage`), `coms`, unknown/third-party slots,
- *   plus any narrow-terminal overflow from Line 1 placed after Line 2's own items so daemon links stay unclipped.
- * Empty lines collapse completely (0 blank lines).
+ * - Line 2: priority daemon links (`8-diff`, `9-pidash`, `9b-statuspage`, `coms`), unknown/third-party slots,
+ *   plus any narrow-terminal overflow from Line 1 placed after priority links so daemon links stay unclipped.
+ * When terminal width is narrower than the priority links alone (<22 cols), priority links wrap at item
+ * boundaries instead of cutting through or hiding a clickable link. Empty lines collapse completely.
  */
 export function formatExtensionStatusLines(
   statuses: ReadonlyMap<string, string>,
@@ -147,25 +169,51 @@ export function formatExtensionStatusLines(
     }
   }
 
-  const line2Texts: string[] = [];
+  const priorityTexts: string[] = [];
   for (const key of LINE2_PRIORITY_KEYS) {
     const text = line2Priority.get(key);
-    if (text !== undefined) line2Texts.push(text);
+    if (text !== undefined) priorityTexts.push(text);
   }
-  for (const [, text] of line2Other) {
-    line2Texts.push(text);
-  }
-  for (const item of overflowFromLine1) {
-    line2Texts.push(item);
-  }
+  const trailingTexts: string[] = [
+    ...line2Other.map(([, text]) => text),
+    ...overflowFromLine1,
+  ];
 
   const lines: string[] = [];
   if (keptLine1.length > 0) {
     lines.push(truncateToWidth(keptLine1.join(" "), width, ellipsis));
   }
-  if (line2Texts.length > 0) {
-    lines.push(truncateToWidth(line2Texts.join(" "), width, ellipsis));
+
+  if (priorityTexts.length > 0) {
+    const priorityRows: string[][] = [];
+    let currentRow: string[] = [];
+    let rowWidth = 0;
+    for (const item of priorityTexts) {
+      const itemWidth = visibleWidth(item);
+      const nextWidth = currentRow.length === 0 ? itemWidth : rowWidth + 1 + itemWidth;
+      if (currentRow.length === 0 || nextWidth <= width) {
+        currentRow.push(item);
+        rowWidth = nextWidth;
+      } else {
+        priorityRows.push(currentRow);
+        currentRow = [item];
+        rowWidth = itemWidth;
+      }
+    }
+    if (currentRow.length > 0) priorityRows.push(currentRow);
+
+    for (let r = 0; r < priorityRows.length; r++) {
+      const rowJoined = truncateToWidth(priorityRows[r].join(" "), width, ellipsis);
+      if (r === priorityRows.length - 1) {
+        lines.push(appendTrailingWithoutClipping(rowJoined, trailingTexts, width, ellipsis));
+      } else {
+        lines.push(rowJoined);
+      }
+    }
+  } else if (trailingTexts.length > 0) {
+    lines.push(truncateToWidth(trailingTexts.join(" "), width, ellipsis));
   }
+
   return lines;
 }
 
@@ -227,6 +275,7 @@ function scanSessionUsage(entries: readonly any[]): {
 export function createTwoLineFooterFactory(
   pi: Partial<Pick<ExtensionAPI, "getSettings" | "getThinkingLevel">>,
   ctx: any,
+  onDispose?: () => void,
 ): (tui: TUI, theme: Theme, footerData: ReadonlyFooterDataProvider) => Component & { dispose(): void } {
   return (tui, theme, footerData) => {
     let disposed = false;
@@ -274,6 +323,7 @@ export function createTwoLineFooterFactory(
         if (disposed) return;
         disposed = true;
         unsub();
+        onDispose?.();
       },
       invalidate() {
         cachedUsage = null;
@@ -413,51 +463,71 @@ export function createTwoLineFooterFactory(
   };
 }
 
+export interface TwoLineFooterHandle {
+  /** True while this extension's footer has not been disposed/replaced by another footer. */
+  isOwned(): boolean;
+  /** Restore Pi's built-in footer only if this extension still owns the active footer. */
+  clear(): void;
+}
+
 /**
  * Install the 2-line extension-status footer when running in an interactive TUI session.
  * Skips subagents, oneshot invocations, non-TUI modes (`rpc`/`json`/`print`), and stale contexts.
+ * Returns an ownership handle so shutdown only restores Pi's built-in footer when no other
+ * extension has replaced our footer in the meantime.
  */
 export function installTwoLineFooter(
   pi: Partial<Pick<ExtensionAPI, "getSettings" | "getThinkingLevel">>,
   ctx: any,
   opts?: { argv?: string[]; env?: NodeJS.ProcessEnv },
-): boolean {
+): TwoLineFooterHandle | null {
   const env = opts?.env ?? process.env;
   if (env.PI_SUBAGENT_CHILD === "1") {
     log.debug("footer_install_skipped_subagent");
-    return false;
+    return null;
   }
   if (isPiOneshotInvocation(opts?.argv)) {
     log.debug("footer_install_skipped_oneshot");
-    return false;
+    return null;
   }
   if (!ctx?.hasUI || !isLiveExtensionCtx(ctx)) {
     log.debug("footer_install_skipped_no_ui");
-    return false;
+    return null;
   }
   if (ctx.mode && ctx.mode !== "tui") {
     log.debug("footer_install_skipped_non_tui", { mode: ctx.mode });
-    return false;
+    return null;
   }
+  let owned = true;
   try {
-    if (typeof ctx.ui?.setFooter !== "function") {
-      log.debug("footer_install_skipped_no_setFooter");
-      return false;
-    }
-    ctx.ui.setFooter(createTwoLineFooterFactory(pi, ctx));
+    ctx.ui.setFooter(
+      createTwoLineFooterFactory(pi, ctx, () => {
+        owned = false;
+      }),
+    );
     log.info("two_line_footer_installed");
-    return true;
   } catch (e: unknown) {
+    owned = false;
     log.warn("two_line_footer_install_failed", { error: String(e) });
-    return false;
+    return null;
   }
+  return {
+    isOwned: () => owned,
+    clear: () => {
+      if (!owned) {
+        log.debug("two_line_footer_clear_skipped_not_owned");
+        return;
+      }
+      owned = false;
+      clearTwoLineFooter(ctx);
+    },
+  };
 }
 
 /** Restore Pi's built-in footer on shutdown without throwing on stale contexts. */
 export function clearTwoLineFooter(ctx: any): void {
   if (!isLiveExtensionCtx(ctx)) return;
   try {
-    if (typeof ctx.ui?.setFooter !== "function") return;
     ctx.ui.setFooter(undefined);
     log.debug("two_line_footer_cleared");
   } catch (e: unknown) {

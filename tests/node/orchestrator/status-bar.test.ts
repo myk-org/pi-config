@@ -245,6 +245,39 @@ describe("status-bar", () => {
     assert.ok(plainLine2.includes("dirty ~4 +2 -1 ?3 #1557 [wt]"));
   });
 
+  it("wraps priority daemon links intact when terminal width is below 22 columns", () => {
+    const diffUrl = "http://localhost:51234";
+    const dashUrl = "http://localhost:19190";
+    const statusUrl = "http://127.0.0.1:47145/?repo=pi-config";
+    const statuses = new Map<string, string>([
+      ["8-diff", hyperlink("pi-diff", diffUrl)],
+      ["9-pidash", hyperlink("pi-dash", dashUrl)],
+      ["9b-statuspage", hyperlink("status", statusUrl)],
+    ]);
+    const lines = formatExtensionStatusLines(statuses, 20, "...");
+    assert.equal(lines.length, 2);
+    assert.ok(visibleWidth(lines[0]) <= 20);
+    assert.ok(visibleWidth(lines[1]) <= 20);
+    assert.equal(stripTerminalSequences(lines[0]), "pi-diff pi-dash");
+    assert.equal(stripTerminalSequences(lines[1]), "status");
+    assert.equal(getOsc8LinkAtColumn(lines[0], 0), diffUrl);
+    assert.equal(getOsc8LinkAtColumn(lines[0], 8), dashUrl);
+    assert.equal(getOsc8LinkAtColumn(lines[1], 0), statusUrl);
+  });
+
+  it("omits trailing overflow when remaining width cannot fit ellipsis without clipping links", () => {
+    const statuses = new Map<string, string>([
+      ["8-diff", "pi-diff"],
+      ["9-pidash", "pi-dash"],
+      ["9b-statuspage", "status"],
+      ["z-custom", "extra-plugin-status"],
+    ]);
+    // "pi-diff pi-dash status" is 22 cols; width 24 leaves only 1 col after space (< ellipsis width 3).
+    const lines = formatExtensionStatusLines(statuses, 24, "...");
+    assert.equal(lines.length, 1);
+    assert.equal(stripTerminalSequences(lines[0]), "pi-diff pi-dash status");
+  });
+
   it("preserves OSC 8 hyperlinks across both status lines", () => {
     const prUrl = "https://github.com/myk-org/pi-config/pull/1557";
     const diffUrl = "http://localhost:51234";
@@ -412,14 +445,14 @@ describe("status-bar", () => {
   it("skips installing footer when hasUI is false", () => {
     let calls = 0;
     const ctx = makeFooterCtx({ hasUI: false, setFooter: () => { calls++; } });
-    assert.equal(installTwoLineFooter({}, ctx, { argv: ["node", "pi"], env: {} }), false);
+    assert.equal(installTwoLineFooter({}, ctx, { argv: ["node", "pi"], env: {} }), null);
     assert.equal(calls, 0);
   });
 
   it("skips installing footer in rpc mode", () => {
     let calls = 0;
     const ctx = makeFooterCtx({ hasUI: true, mode: "rpc", setFooter: () => { calls++; } });
-    assert.equal(installTwoLineFooter({}, ctx, { argv: ["node", "pi"], env: {} }), false);
+    assert.equal(installTwoLineFooter({}, ctx, { argv: ["node", "pi"], env: {} }), null);
     assert.equal(calls, 0);
   });
 
@@ -428,7 +461,7 @@ describe("status-bar", () => {
     const ctx = makeFooterCtx({ hasUI: true, mode: "tui", setFooter: () => { calls++; } });
     assert.equal(
       installTwoLineFooter({}, ctx, { argv: ["node", "pi"], env: { PI_SUBAGENT_CHILD: "1" } }),
-      false,
+      null,
     );
     assert.equal(calls, 0);
   });
@@ -438,9 +471,52 @@ describe("status-bar", () => {
     const ctx = makeFooterCtx({ hasUI: true, mode: "tui", setFooter: () => { calls++; } });
     assert.equal(
       installTwoLineFooter({}, ctx, { argv: ["node", "pi", "-p", "hi"], env: {} }),
-      false,
+      null,
     );
     assert.equal(calls, 0);
+  });
+
+  it("preserves replacement footer installed by another extension on session_shutdown", () => {
+    const handlers = new Map<string, Array<(event: any, ctx: any) => void>>();
+    const pi = {
+      on(event: string, fn: (event: any, ctx: any) => void) {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+      events: { on() {}, emit() {} },
+    };
+    const fd = makeFooterData();
+    let activeComponent: { dispose?: () => void; label?: string } | undefined;
+    const setFooterCalls: Array<string> = [];
+
+    const setFooter = (factory: any) => {
+      activeComponent?.dispose?.();
+      if (factory) {
+        activeComponent = factory({ requestRender() {} }, makePlainTheme(), fd.provider);
+        setFooterCalls.push(activeComponent?.label ?? "two-line");
+      } else {
+        activeComponent = undefined;
+        setFooterCalls.push("default");
+      }
+    };
+
+    withSubagentChildEnv(undefined, () => {
+      registerStatusLine(pi as any, false, () => {}, {
+        runGitAsync: async () => ({ stdout: "", code: 128 }),
+        hasLinkedWorktreesHint: () => false,
+      });
+    });
+
+    const ctx = makeFooterCtx({ setFooter });
+    for (const fn of handlers.get("session_start") ?? []) fn({ reason: "startup" }, ctx);
+
+    // Another extension installs its own replacement footer (Pi disposes ours first).
+    ctx.ui.setFooter(() => ({ label: "other-extension", invalidate() {}, render: () => ["other"], dispose() {} }) as any);
+    for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+
+    assert.deepEqual(setFooterCalls, ["two-line", "other-extension"]);
+    assert.equal(activeComponent?.label, "other-extension");
   });
 
   it("installs footer on session_start across reload transitions", () => {
