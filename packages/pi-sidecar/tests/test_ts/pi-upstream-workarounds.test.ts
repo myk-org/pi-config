@@ -207,7 +207,7 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
     assert.equal(genuine413Res.status, 413);
   });
 
-  it("logs UPSTREAM_OVERFLOW_MISCLASSIFICATION_OBSERVED in SessionStore when upstream isContextOverflow misclassifies a 429 TPM error", async () => {
+  it("sets context_overflow false in SessionStore when upstream isContextOverflow misclassifies a 429 TPM error", async () => {
     const warnings: string[] = [];
     const origWarn = logger.warn;
     logger.warn = (...args: unknown[]) => {
@@ -244,6 +244,7 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
       });
       const result = await store.prompt(id, "hello");
       assert.equal(result.stop_reason, "error");
+      assert.equal(result.context_overflow, false);
       assert.match(result.error ?? "", /429/);
       assert.ok(
         warnings.some((w) => w.includes("UPSTREAM_OVERFLOW_MISCLASSIFICATION_OBSERVED")),
@@ -253,5 +254,41 @@ describe("pi-sidecar pi-upstream-workarounds (#1578)", () => {
     } finally {
       logger.warn = origWarn;
     }
+  });
+
+  it("sets context_overflow true in SessionStore for a genuine context overflow error", async () => {
+    const listeners = new Set<(event: any) => void>();
+    const runtime = new InMemoryProviderRuntime({
+      sessionFactory: async () => ({
+        session: {
+          subscribe: (fn: (event: any) => void) => {
+            listeners.add(fn);
+            return () => { listeners.delete(fn); };
+          },
+          prompt: async () => {
+            const errMsg = makeErrorAssistant("prompt is too long: 213462 tokens > 200000 maximum", "anthropic");
+            for (const fn of listeners) {
+              fn({ type: "agent_end", messages: [errMsg] });
+            }
+          },
+          abort: async () => {},
+          dispose: () => {},
+        },
+        pricingKnown: true,
+        customToolNames: [],
+      }),
+    });
+    const store = new SessionStore({ runtime });
+    const id = await store.create({
+      provider: "google",
+      model: "gemini-2.5-flash",
+      systemPrompt: "test",
+      cwd: process.cwd(),
+    });
+    const result = await store.prompt(id, "hello");
+    assert.equal(result.stop_reason, "error");
+    assert.equal(result.context_overflow, true);
+    assert.match(result.error ?? "", /prompt is too long/);
+    await store.disposeAll();
   });
 });

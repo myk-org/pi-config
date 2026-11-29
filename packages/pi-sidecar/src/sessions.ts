@@ -108,6 +108,7 @@ export interface PromptResult {
   usage: PromptUsage;
   error?: string;
   stop_reason: string | null;
+  context_overflow?: boolean;
   replayed?: boolean;
 }
 
@@ -123,6 +124,9 @@ function clonePromptResult(result: PromptResult, replayed?: boolean): PromptResu
   };
   if (result.error !== undefined) {
     cloned.error = result.error;
+  }
+  if (result.context_overflow !== undefined) {
+    cloned.context_overflow = result.context_overflow;
   }
   if (replayed === true) {
     cloned.replayed = true;
@@ -908,6 +912,7 @@ export class SessionStore {
     // duration) so the transcript's final_text matches the returned text.
     let turnMessages: unknown[] | null = null;
     let turnStopReason: string | undefined;
+    let turnContextOverflow = false;
     // Set when the prompt rejected but partial state was still returned. The
     // turn is recorded as `error` (see the catch below), so the response body
     // must report the same value instead of `null`.
@@ -1056,13 +1061,11 @@ export class SessionStore {
         }
         if (finalAssistant?.stopReason === "error" && finalAssistant.errorMessage) {
           // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
-          // Sidecar sessions disable SDK compaction (`compaction: { enabled: false }`),
-          // so SessionStore has no overflow-compaction branch to cancel here; the active
-          // non-overflow HTTP status guard lives in request-handler.ts, while this check
-          // records diagnostic visibility when upstream isContextOverflow() misclassifies
-          // a 4xx/5xx/quota/TPM error.
+          // Compute guarded context_overflow for PromptResult so callers never confuse
+          // 401-410/429/5xx, quota, or TPM/RPM errors with context-window overflow.
           const upstreamOverflow = isContextOverflow(finalAssistant);
           const safeOverflow = isSafeAssistantContextOverflow(finalAssistant);
+          turnContextOverflow = safeOverflow;
           if (upstreamOverflow && !safeOverflow) {
             logger.warn(
               `[sidecar] UPSTREAM_OVERFLOW_MISCLASSIFICATION_OBSERVED: session=${id}, upstream_overflow=true, safe_overflow=false`,
@@ -1280,7 +1283,16 @@ export class SessionStore {
     if (errors.length > 0) {
       const errorText = formatErrors();
       logger.error(`[sidecar] Prompt completed with errors: session=${id}, errors=${errorText}`);
-      return { result: { text: responseText, usage, error: errorText, stop_reason: stopReason }, abortState };
+      return {
+        result: {
+          text: responseText,
+          usage,
+          error: errorText,
+          stop_reason: stopReason,
+          context_overflow: turnContextOverflow,
+        },
+        abortState,
+      };
     }
 
     // Empty text is valid for tool-only responses — warn but don't error
