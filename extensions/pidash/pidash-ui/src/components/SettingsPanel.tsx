@@ -61,7 +61,14 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
   // settings-error = failed). Success is only announced after the ack — a
   // toast fired at send time would claim success for writes that fail
   // server-side (Qodo R1).
-  const pendingOpRef = useRef<{ key: string; kind: "save" | "clear"; scope: string; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const pendingOpRef = useRef<{
+    key: string;
+    kind: "save" | "clear";
+    scope: string;
+    timer: ReturnType<typeof setTimeout>;
+    hasSubmittedDraft: boolean;
+    submittedDraft?: unknown;
+  } | null>(null);
   // This panel's resolved project settings file path, learned from the first
   // settings-data it accepts — the durable identity of "my settings file"
   // across worktrees/subdirs of one repo (Qodo R5).
@@ -91,26 +98,29 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
       log.info("setting saved", { key: pending.key, kind: pending.kind, scope });
       notify(`${pending.kind === "clear" ? "Cleared" : "Saved"} ${pending.key} (${scope})`);
     } else {
-      // Roll back any optimistic draft so a rejected/timed-out save never leaves
-      // the control visually stuck at the rejected value.
-      setDraft((d) => {
-        if (!(pending.key in d)) return d;
-        const next = { ...d };
-        delete next[pending.key];
-        return next;
-      });
+      // Roll back the optimistic draft ONLY if it still equals the submitted value,
+      // preserving any newer edits the user typed while the save was in flight.
+      if (pending.hasSubmittedDraft) {
+        setDraft((d) => {
+          if (!(pending.key in d)) return d;
+          if (!Object.is(d[pending.key], pending.submittedDraft)) return d;
+          const next = { ...d };
+          delete next[pending.key];
+          return next;
+        });
+      }
       log.warn("setting write failed", { key: pending.key, kind: pending.kind, error: errorText });
       notify(`Failed to ${pending.kind} ${pending.key}${errorText ? `: ${errorText}` : ""}`, "error");
     }
   };
 
-  const armPending = (key: string, kind: "save" | "clear") => {
+  const armPending = (key: string, kind: "save" | "clear", submittedDraft?: unknown, hasSubmittedDraft = false) => {
     if (pendingOpRef.current) clearTimeout(pendingOpRef.current.timer);
     const timer = setTimeout(() => {
       log.warn("setting write timed out — no server ack", { key, kind });
       settlePending(false, "no response from server");
     }, 10000);
-    pendingOpRef.current = { key, kind, scope, timer };
+    pendingOpRef.current = { key, kind, scope, timer, hasSubmittedDraft, submittedDraft };
     setSavingKey(key);
   };
 
@@ -182,14 +192,6 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
         if (pendingOpRef.current && (ev.key === undefined || pendingOpRef.current.key === ev.key)) {
           settlePending(false, ev.error);
         } else {
-          if (typeof ev.key === "string") {
-            setDraft((d) => {
-              if (!(ev.key in d)) return d;
-              const next = { ...d };
-              delete next[ev.key];
-              return next;
-            });
-          }
           notify(`Settings error (${ev.key}): ${ev.error}`, "error");
         }
       }
@@ -264,7 +266,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
       value = parsed.value;
     }
     setSavingKey(def.key);
-    armPending(def.key, "save");
+    armPending(def.key, "save", raw, true);
     sendCmd("settings-set", { scope, key: def.key, value });
   };
 
@@ -559,9 +561,10 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                           setGlobalOnlyHintKey(def.key);
                           return;
                         }
-                        setDraftValue(def.key, !boolEffective);
-                        armPending(def.key, "save");
-                        sendCmd("settings-set", { scope, key: def.key, value: !boolEffective });
+                        const nextBool = !boolEffective;
+                        setDraftValue(def.key, nextBool);
+                        armPending(def.key, "save", nextBool, true);
+                        sendCmd("settings-set", { scope, key: def.key, value: nextBool });
                       }}
                       disabled={terminalOnlyBlocked || savingKey === def.key}
                       aria-disabled={editBlocked || savingKey === def.key}

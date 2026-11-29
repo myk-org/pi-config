@@ -597,4 +597,45 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.equal(modelInput!.value, "initial-model");
     assert.ok(view.notices.some((n) => n.level === "error" && n.msg.includes("Failed to save advisor_model")));
   });
+
+  it("preserves newer unsaved text edits when an earlier pending save fails", async () => {
+    const view = await mountWithPayload(terminalOnlyPayload("project"));
+    const modelInput = elements(view.container, "input").find(
+      (el) => !el.hasAttribute("disabled") && el.getAttribute("aria-label") !== "Search all settings",
+    ) as HTMLInputElement | undefined;
+    assert.ok(modelInput);
+
+    const setInput = async (val: string) => {
+      await act(async () => {
+        (modelInput as any).value = val;
+        const reactPropsKey = Object.keys(modelInput!).find((k) => k.startsWith("__reactProps$"));
+        if (reactPropsKey && typeof (modelInput as any)[reactPropsKey]?.onChange === "function") {
+          (modelInput as any)[reactPropsKey].onChange({ target: modelInput, currentTarget: modelInput });
+        } else {
+          modelInput!.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      });
+    };
+
+    await setInput("first-rejected");
+    const saveBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Save");
+    assert.ok(saveBtn);
+    await act(async () => {
+      saveBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    // User types a newer edit before the server error for the earlier save arrives.
+    await setInput("newer-unsaved-edit");
+    assert.equal(modelInput!.value, "newer-unsaved-edit");
+
+    await view.emit({
+      type: "settings-error",
+      scope: "project",
+      key: "advisor_model",
+      error: "write refused",
+    });
+
+    assert.equal(modelInput!.value, "newer-unsaved-edit");
+    assert.ok(view.notices.some((n) => n.level === "error" && n.msg.includes("Failed to save advisor_model")));
+  });
 });
