@@ -1,5 +1,32 @@
 # Changelog
 
+## [7.1.0] - 2026-11-29
+
+- **Built-in general-purpose Status Page daemon** — Added loopback-only 2-layer Status Page daemon
+  (`scripts/statuspage/`, `extensions/statuspage/`, `/statuspage`, `daemon_manage(name="statuspage")`)
+  with Universal GitHub + pi-config Core, composable optional gates, TUI OSC 8 status link, PiDash
+  `InfoBar` deep-link, and `/api/daemons` + `/api/status` parity (#1556).
+- **2-line TUI extension status footer** — Added a 2-line `ctx.ui.setFooter()` layout grouping
+  workspace/activity on Line 1 and clickable daemon links (`pi-diff · pi-dash · status · coms`) +
+  overflow on Line 2 without `...` clipping, placing `9b-statuspage` immediately after `pi-dash`
+  (#1558).
+- **Status Page Layer 1 GitHub merge readiness & dual AI reviewer live detection** — Enforced
+  fail-closed `mergeStateStatus` + `can-be-merged`/`verified` gating strictly AND'ed with active
+  Layer 2 gates, live-PR-only dual Qodo + CodeRabbit detection (ignoring stale disk config
+  markers), `Worktree health` card with visible dirty worktree details, and dynamic header/summary
+  text (#1560).
+- **Dual-mode CodeRabbit rate-limit waiver** — Added `--no-wait-rate-limit` and automatic dual-mode
+  waiver in `/review-handler` Phase 9 (`asyncKill` sleeping rate-limited CodeRabbit worker once
+  Qodo approves at HEAD with `0` open threads and non-`BLOCKED` state) plus amber
+  `CodeRabbit: rate-limited (Qodo approved)` pill on Status Page (#1563).
+- **Configurable Podman sandbox resources & max concurrent peers** — Added
+  `coms_peer_sandbox_pids_limit` (default `512`), code-enforced `coms_max_concurrent_peers`
+  (default `5`, `0` = unlimited, atomic lock + slot reservations excluding interactive TUI
+  sessions), hardened `coms_peer_sandbox_memory` validation, startup-cached
+  `Host: <cpus> CPUs · <ram> GiB RAM` display in `/pi-config-settings` TUI & PiDash `SettingsPanel`
+  (`GET /api/settings`), and peer resource/cap exposure on `GET /api/peers` & PiDash `ComsPanel`
+  (#1564).
+
 ## [7.0.0] - 2026-11-29
 
 ### ⚠️ Breaking Changes
