@@ -679,28 +679,27 @@ describe("Trail paths and status", () => {
   });
   it("formats compact token savings in the Trail footer", () => {
     const theme = { fg: (color: string, value: string) => `<${color}>${value}</${color}>` };
-    assert.equal(trail.formatTrailFooter({ state: "ready", nodeCount: 12, tokenSavings: 1_098_359 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><success>✓ synced</success><dim> · </dim><success>~1.1M tok saved</success>");
+    assert.equal(trail.formatTrailFooter({ state: "ready", tokenSavings: 1_098_359 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><success>✓ synced</success><dim> · </dim><success>~1.1M tok saved</success>");
   });
   it("omits node counts from the Trail footer across all states", () => {
     const theme = { fg: (color: string, value: string) => `<${color}>${value}</${color}>` };
-    assert.equal(trail.formatTrailFooter({ state: "ready", nodeCount: 10_640, tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><success>✓ synced</success>");
     assert.equal(trail.formatTrailFooter({ state: "ready", tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><success>✓ synced</success>");
-    assert.equal(trail.formatTrailFooter({ state: "syncing", nodeCount: 42, tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><warning>syncing…</warning>");
-    assert.equal(trail.formatTrailFooter({ state: "stale", nodeCount: 42, tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><warning>⚠ stale</warning>");
-    assert.equal(trail.formatTrailFooter({ state: "failed", nodeCount: 0, tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><error>failed</error>");
-    assert.equal(trail.formatTrailFooter({ state: "absent", nodeCount: 0, tokenSavings: 0 }, theme), "<dim>◤ trail · n/a</dim>");
+    assert.equal(trail.formatTrailFooter({ state: "syncing", tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><warning>syncing…</warning>");
+    assert.equal(trail.formatTrailFooter({ state: "stale", tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><warning>⚠ stale</warning>");
+    assert.equal(trail.formatTrailFooter({ state: "failed", tokenSavings: 0 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><error>failed</error>");
+    assert.equal(trail.formatTrailFooter({ state: "absent", tokenSavings: 0 }, theme), "<dim>◤ trail · n/a</dim>");
     for (const state of ["ready", "syncing", "stale", "failed", "absent"] as const) {
-      assert.doesNotMatch(trail.formatTrailFooter({ state, nodeCount: 10_640, tokenSavings: 500 }, theme), /\bnodes\b/);
+      assert.doesNotMatch(trail.formatTrailFooter({ state, tokenSavings: 500 }, theme), /\bnodes\b/);
     }
   });
   it("omits read counts from the Trail footer even when reads are recorded", () => {
     const theme = { fg: (color: string, value: string) => `<${color}>${value}</${color}>` };
-    assert.equal(trail.formatTrailFooter({ state: "ready", nodeCount: 12, tokenSavings: 0, trailReads: 3, sourceReads: 9 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><success>✓ synced</success>");
-    assert.doesNotMatch(trail.formatTrailFooter({ state: "ready", nodeCount: 12, tokenSavings: 500, trailReads: 3, sourceReads: 9 }, theme), /reads/);
+    assert.equal(trail.formatTrailFooter({ state: "ready", tokenSavings: 0, trailReads: 3, sourceReads: 9 }, theme), "<dim>◤ </dim><accent>trail</accent><dim> · </dim><success>✓ synced</success>");
+    assert.doesNotMatch(trail.formatTrailFooter({ state: "ready", tokenSavings: 500, trailReads: 3, sourceReads: 9 }, theme), /reads/);
   });
   it("omits token savings from the Trail footer when savings are zero", () => {
     const theme = { fg: (color: string, value: string) => `<${color}>${value}</${color}>` };
-    assert.doesNotMatch(trail.formatTrailFooter({ state: "ready", nodeCount: 12, tokenSavings: 0 }, theme), /tok saved/);
+    assert.doesNotMatch(trail.formatTrailFooter({ state: "ready", tokenSavings: 0 }, theme), /tok saved/);
   });
 });
 

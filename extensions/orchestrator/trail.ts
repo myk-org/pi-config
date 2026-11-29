@@ -212,7 +212,7 @@ export function trailNodes(root: string, logger: Logger = log): number {
 }
 
 /** Trail's statusline shape, adapted to Pi's theme API. */
-export function formatTrailFooter({ state, tokenSavings }: { state: TrailState; nodeCount?: number; tokenSavings: number; trailReads?: number; sourceReads?: number }, theme?: StatusTheme): string {
+export function formatTrailFooter({ state, tokenSavings }: { state: TrailState; tokenSavings: number; trailReads?: number; sourceReads?: number }, theme?: StatusTheme): string {
   const fg = (color: string, value: string) => theme?.fg(color, value) ?? value;
   // "absent" is deliberately dim, not error-red: the cwd is not a git worktree,
   // so no graph is possible. Reporting that as "failed" made an ordinary
