@@ -7555,6 +7555,14 @@ function evaluatePodmanSandboxRelaxation(
   return { kind: "passthrough", exemptStatements, rules: [...exemptRules] };
 }
 
+/** Wrap command text in a Markdown shell code fence wide enough to avoid inner-backtick breakout. */
+function fenceShellBlock(text: string): string {
+  const runs = text.match(/`+/g);
+  const maxRun = runs ? Math.max(...runs.map((r) => r.length)) : 0;
+  const fence = "`".repeat(Math.max(3, maxRun + 1));
+  return `${fence}sh\n${text}\n${fence}`;
+}
+
 /** Dangerous command evaluation + interactive UI / allowlist / session-grant loop. */
 async function checkDangerousCommands(
   command: string,
@@ -7759,7 +7767,8 @@ async function checkDangerousCommands(
         : []),
       "No",
     ];
-    const promptTitle = `⚠️ Dangerous statement${remaining.length > 1 ? "s" : ""} (of the full command):\n\n${list}${scopeNote}\n\nWhat each answer grants:\n${grants}\n\nAllow?`;
+    const commandBlock = fenceShellBlock(remaining.join("\n"));
+    const promptTitle = `⚠️ Dangerous statement${remaining.length > 1 ? "s" : ""} (of the full command):\n\n${commandBlock}\n\n${list}${scopeNote}\n\nWhat each answer grants:\n${grants}\n\nAllow?`;
     const ok = await ui.select(promptTitle, options);
     if (ok === "No" || ok === undefined) {
       return {

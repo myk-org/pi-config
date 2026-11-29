@@ -406,7 +406,8 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
         createdAt: Date.now(),
       };
       setPending(state, sessionId, prompt);
-      const body = renderPrompt(prompt, String(event.title || "The agent is asking").slice(0, 500));
+      const rawTitle = String(event.title || "The agent is asking");
+      const body = renderPrompt(prompt, rawTitle);
       // The host must own delivery: it attaches native controls (buttons, select
       // menus, modals) to the SAME message. Declaring the hook and then ignoring
       // it is how users ended up with "reply with a number" and nothing to tap.
@@ -423,9 +424,20 @@ export function createChatBridge(host: ChatBridgeHost): ChatBridge {
             if (pendingFor(state, sessionId)?.id === prompt.id) setPending(state, sessionId, null);
           });
       } else {
-        void adapter.sendText(target, body);
+        const chunks = chunkText(body, caps.maxMessageLength);
+        const onDeliveryError = (error: unknown) => {
+          log.error("question delivery failed", { sessionId, promptId: prompt.id, error: String(error) });
+          if (pendingFor(state, sessionId)?.id === prompt.id) setPending(state, sessionId, null);
+        };
+        if (chunks.length === 1) {
+          Promise.resolve(adapter.sendText(target, chunks[0])).catch(onDeliveryError);
+        } else if (chunks.length > 1) {
+          void (async () => {
+            for (const chunk of chunks) await queued(target.channelId, () => adapter.sendText(target, chunk));
+          })().catch(onDeliveryError);
+        }
       }
-      log.info("prompt forwarded to chat", { platform: adapter.platform, sessionId, method });
+      log.info("prompt forwarded to chat", { platform: adapter.platform, sessionId, method, titleChars: rawTitle.length });
       return prompt;
     },
 

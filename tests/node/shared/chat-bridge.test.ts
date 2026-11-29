@@ -431,6 +431,78 @@ describe("question delivery is owned by the host", () => {
     bridge.askUser("s1", { id: "ask-2", method: "confirm", title: "Sure?" }, state);
     assert.equal(sent.length, 1, "a host without controls still gets the question");
   });
+
+  it("preserves >500-char multi-line dangerous-command prompts verbatim without truncation (#1601)", async () => {
+    const mem = memoryAdapter();
+    const states = new Map<string, ChatRuntimeState>();
+    const state = initialChatRuntime("s1", { channelId: "chan" });
+    states.set("user1", state);
+    const rendered: Array<{ body: string }> = [];
+    const bridge = createChatBridge({
+      adapter: mem.adapter,
+      users: () => states.entries(),
+      sendToSession: () => true,
+      streamEditIntervalMs: 0,
+      renderPrompt: (_target, _prompt, body) => {
+        rendered.push({ body });
+      },
+    });
+
+    const longCmd = `sudo rm -rf /srv/releases/${"archive-".repeat(80)}tail`;
+    const fullTitle = [
+      "pi-config (#1601)",
+      "⚠️ Dangerous statement (of the full command):",
+      "",
+      "```sh",
+      longCmd,
+      "```",
+      "",
+      "What each answer grants:",
+      "  • run once — this command, now, nothing else",
+      "",
+      "Allow?",
+    ].join("\n");
+    assert.ok(fullTitle.length > 700);
+
+    bridge.askUser("s1", {
+      id: "ask-long",
+      method: "select",
+      title: fullTitle,
+      options: ["Yes — run once", "No"],
+    }, state);
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(rendered.length, 1);
+    assert.equal(rendered[0].body.split("\n")[0], "**pi-config (#1601)**");
+    assert.ok(rendered[0].body.includes(longCmd), "full command over 500 chars must not be truncated");
+    assert.ok(rendered[0].body.includes("What each answer grants:"), "trailing explanation must remain intact");
+  });
+
+  it("chunks oversized fallback prompts to adapter maxMessageLength when host has no renderer (#1601)", async () => {
+    const mem = memoryAdapter({ maxMessageLength: 200 });
+    const states = new Map<string, ChatRuntimeState>();
+    const state = initialChatRuntime("s1", { channelId: "chan" });
+    states.set("user1", state);
+    const bridge = createChatBridge({
+      adapter: mem.adapter,
+      users: () => states.entries(),
+      sendToSession: () => true,
+      streamEditIntervalMs: 0,
+    });
+
+    const longCmd = `rm -rf /tmp/${"subdir/".repeat(45)}target`;
+    bridge.askUser("s1", {
+      id: "ask-chunked",
+      method: "confirm",
+      title: `pi-config (#7)\n\n\`\`\`sh\n${longCmd}\n\`\`\``,
+    }, state);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(mem.sent.length >= 2, `expected multi-chunk delivery, got ${mem.sent.length}`);
+    assert.ok(mem.sent.every((m) => m.text.length <= 200), "every chunk must respect adapter maxMessageLength");
+    const combined = mem.sent.map((m) => m.text).join("\n");
+    assert.ok(combined.includes("target"), "end of long command must survive chunked delivery");
+  });
 });
 
 describe("failed question delivery", () => {

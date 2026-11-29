@@ -391,8 +391,8 @@ export function promptHeader(args: {
   const pid = args.sessionId?.includes(":") ? args.sessionId.split(":")[0] : args.sessionId;
   const name = args.name.trim() || "pi";
   const who = pid ? `${name} (#${pid})` : name;
-  const question = (args.title ?? "").trim() || "The agent is asking";
-  return `${who} — ${question}`;
+  const question = (args.title ?? "").replace(/\r\n?/g, "\n").trim() || "The agent is asking";
+  return question.includes("\n") ? `${who}\n${question}` : `${who} — ${question}`;
 }
 
 export type InboundSource = "thread" | "watch" | "target" | "active" | "none";

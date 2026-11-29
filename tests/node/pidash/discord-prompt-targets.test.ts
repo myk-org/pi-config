@@ -356,6 +356,18 @@ describe("promptHeader", () => {
     assert.equal(promptHeader({ name: "x", cwd: null, title: "   " }), "x — The agent is asking");
     assert.equal(promptHeader({ name: "x", cwd: null, title: undefined }), "x — The agent is asking");
   });
+
+  it("separates multi-line prompt bodies onto a new line so markdown headers and code fences render cleanly (#1601)", () => {
+    const body = "⚠️ Dangerous statement (of the full command):\n\n```sh\nrm -rf /var/tmp/old\n```\n\nAllow?";
+    const header = promptHeader({ name: "pi-config", cwd: "/home/u/git/pi-config", title: body, sessionId: "1234:/home/u/git/pi-config" });
+    assert.equal(header, `pi-config (#1234)\n${body}`);
+    assert.ok(!header.startsWith("pi-config (#1234) — "), "multi-line body must start on its own line");
+  });
+
+  it("normalizes CRLF in multi-line titles (#1601)", () => {
+    const header = promptHeader({ name: "pi-config", cwd: null, title: "Line 1\r\nLine 2", sessionId: "9:/repo" });
+    assert.equal(header, "pi-config (#9)\nLine 1\nLine 2");
+  });
 });
 
 describe("eviction and reuse are logged", () => {
