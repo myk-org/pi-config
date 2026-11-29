@@ -8,11 +8,13 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import {
   DANGEROUS,
   clearAllDangerousSessionApprovals,
   clearBranchCache,
   clearTrackedSettingsCache,
+  commitMessageFiles,
   dangerousPatternLabel,
   evaluateBashPolicy,
   gitIdentityOverride,
@@ -55,10 +57,26 @@ function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (err: unknown) {
     return (err as NodeJS.ErrnoException)?.code === "EPERM";
   }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeIdx = stat.lastIndexOf(")");
+    if (closeIdx !== -1 && stat.slice(closeIdx + 2, closeIdx + 3) === "Z") return false;
+  } catch {
+    // non-Linux or exited between signal and stat read
+  }
+  return true;
+}
+
+async function waitForPidDead(pid: number, timeoutMs = 2000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return !isPidAlive(pid);
 }
 
 async function waitForFile(filePath: string, timeoutMs = 8000): Promise<string> {
@@ -110,6 +128,38 @@ function hasRtkInstalled(): boolean {
   return res.status === 0;
 }
 
+function extractEntrypointHelper(fnName: string): (raw: unknown) => number {
+  const src = readFileSync(ENTRYPOINT_PATH, "utf8");
+  const re = new RegExp(`function ${fnName}\\([^)]*\\)\\s*\\{[\\s\\S]*?\\n\\}`);
+  const match = re.exec(src);
+  assert.ok(match, `expected helper ${fnName} in scripts/podman-peer-entrypoint.sh`);
+  return vm.runInNewContext(`(${match[0]})`) as (raw: unknown) => number;
+}
+
+function makeSandboxWorkspace(): { workspace: string; comsDir: string } {
+  const dir = makeTempDir("rtk-policy-");
+  const workspace = join(dir, "sandboxes", VALID_CONTAINER, "workspace");
+  const comsDir = join(dir, "coms");
+  mkdirSync(join(workspace, "build"), { recursive: true });
+  mkdirSync(comsDir, { recursive: true });
+  return { workspace, comsDir };
+}
+
+function makeEntrypointTestEnv(dir: string, binDir: string, peerHome: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH || ""}`,
+    HOME: peerHome,
+    PI_PEER_HOME: peerHome,
+    PI_PEER_GITCONFIG_SEED: join(dir, "nonexistent-gitconfig"),
+    PI_PEER_GLOBAL_GITIGNORE: join(dir, "nonexistent-gitignore"),
+    PI_PEER_HOST_QODO_DIR: join(dir, "nonexistent-qodo"),
+    PI_PEER_CNAME: "reap-test-peer",
+    PI_PEER_PROJECT: "testproj",
+    ...extra,
+  };
+}
+
 afterEach(() => {
   clearAllDangerousSessionApprovals();
   clearBranchCache();
@@ -123,16 +173,19 @@ describe("bash-policy transparent unwrapping of rtk proxy / rtk bypass (#1583)",
     assert.equal(skipToCommandWord(["rtk", "-v", "proxy", "--skip-env", "--", "git", "push"]), 5);
     assert.equal(skipToCommandWord(["rtk", "bypass", "git", "commit", "-m", "msg"]), 2);
     assert.equal(skipToCommandWord(["rtk", "proxy", "grep", "git", "add", "f"]), 2);
-    // `--` before `proxy` ends rtk's own option block so `proxy` is the command word
     assert.equal(skipToCommandWord(["rtk", "--", "proxy", "git", "add"]), 2);
+    assert.equal(skipToCommandWord(["rtk", "--", "git", "commit", "-m", "x"]), 2);
   });
 
-  it("isReadOnlyStatement allows read-only commands behind rtk proxy / bypass and blocks dangerous payloads", () => {
+  it("isReadOnlyStatement allows read-only commands behind rtk proxy or rtk bypass", () => {
     assert.equal(isReadOnlyStatement("rtk proxy ls -la"), true);
     assert.equal(isReadOnlyStatement('rtk proxy grep -rn "foo" src/'), true);
     assert.equal(isReadOnlyStatement("rtk -v proxy --skip-env -- cat package.json"), true);
     assert.equal(isReadOnlyStatement("rtk bypass head -n 20 README.md"), true);
+    assert.equal(isReadOnlyStatement("rtk -- ls -la"), true);
+  });
 
+  it("isReadOnlyStatement rejects dangerous payloads behind rtk proxy", () => {
     assert.equal(isReadOnlyStatement("rtk proxy rm -rf /tmp/foo"), false);
     assert.equal(isReadOnlyStatement("rtk proxy grep $(rm -rf /) file"), false);
     assert.equal(isReadOnlyStatement("rtk proxy sudo ls"), false);
@@ -140,31 +193,41 @@ describe("bash-policy transparent unwrapping of rtk proxy / rtk bypass (#1583)",
     assert.equal(isReadOnlyStatement("rtk proxy"), false);
   });
 
-  it("DANGEROUS bare shell invocation and isNoexecSyntaxCheck unwrap rtk proxy / bypass", () => {
+  it("DANGEROUS bare shell invocation catches shells behind rtk proxy, rtk bypass, or standalone --", () => {
     assert.equal(bareShellPattern.test("rtk proxy bash"), true);
     assert.equal(bareShellPattern.test("rtk -v proxy --skip-env -- sh -c 'echo hi'"), true);
     assert.equal(bareShellPattern.test("rtk bypass zsh"), true);
     assert.equal(bareShellPattern.test("sudo rtk proxy bash"), true);
+    assert.equal(bareShellPattern.test("rtk -- bash"), true);
+    assert.equal(bareShellPattern.test("rtk -v -- sh -c 'echo hi'"), true);
     assert.equal(bareShellPattern.test("rtk proxy grep -i dash"), false);
+  });
 
+  it("isNoexecSyntaxCheck unwraps rtk proxy, rtk bypass, and standalone --", () => {
     assert.equal(isNoexecSyntaxCheck("rtk proxy bash -n scripts/podman-peer-entrypoint.sh"), true);
     assert.equal(isNoexecSyntaxCheck("rtk bypass sh -n script.sh"), true);
+    assert.equal(isNoexecSyntaxCheck("rtk -- bash -n script.sh"), true);
     assert.equal(isNoexecSyntaxCheck("rtk proxy bash -c 'echo hi'"), false);
   });
 
-  it("relativeRecursiveRmTarget catches relative recursive rm behind rtk proxy / bypass", () => {
+  it("relativeRecursiveRmTarget catches relative recursive rm behind rtk proxy, rtk bypass, or standalone --", () => {
     assert.equal(relativeRecursiveRmTarget("rtk proxy rm -rf rel"), "rel");
     assert.equal(relativeRecursiveRmTarget("rtk -v proxy -- rm -rf build"), "build");
     assert.equal(relativeRecursiveRmTarget("rtk bypass rm -rf dist/"), "dist/");
+    assert.equal(relativeRecursiveRmTarget("rtk -- rm -rf rel"), "rel");
     assert.equal(relativeRecursiveRmTarget("rtk proxy rm -rf /abs/path"), null);
   });
 
-  it("git guards detect commits, pushes, bulk/force adds, overrides, and conflict commands behind rtk proxy / bypass", () => {
+  it("git commit/push guards detect invocations behind rtk proxy, rtk bypass, or standalone --", () => {
     assert.equal(isRealGitCommitOrPush("rtk proxy git commit -m x"), true);
     assert.equal(isRealGitCommitOrPush("rtk -v proxy --skip-env -- git push origin main"), true);
     assert.equal(isRealGitCommitOrPush("rtk bypass git push"), true);
+    assert.equal(isRealGitCommitOrPush("rtk -- git commit -m x"), true);
+    assert.equal(isRealGitCommitOrPush("rtk -v -- git push origin main"), true);
     assert.equal(isRealGitCommitOrPush("rtk proxy git status --porcelain"), false);
+  });
 
+  it("git add, branch, identity, conflict, and nested-shell guards unwrap rtk proxy", () => {
     assert.equal(hasGitAddBulk("rtk proxy git add ."), true);
     assert.equal(hasGitAddForce("rtk proxy git add -f x.txt"), true);
     assert.equal(pushTargetsProtectedBranch("rtk proxy git push origin main", ["main"]), "main");
@@ -173,72 +236,85 @@ describe("bash-policy transparent unwrapping of rtk proxy / rtk bypass (#1583)",
     assert.equal(gitIdentityOverride("rtk -v proxy --skip-env -- GIT_AUTHOR_NAME=x git commit -m m"), "GIT_AUTHOR_NAME");
     assert.equal(isConflictResolutionCommand("rtk proxy git add conflicted.txt"), true);
     assert.equal(isConflictResolutionCommand("rtk proxy grep git add README.md"), false);
-
     assert.equal(runsNestedShell(["rtk", "proxy", "bash", "-c", "git commit"]), true);
     assert.equal(runsNestedShell(["rtk", "bypass", "sh", "-c", "git commit"]), true);
     assert.equal(runsNestedShell(["proxy", "bash", "-c", "git commit"]), false);
   });
 
-  it("evaluateBashPolicy blocks dangerous commands behind rtk proxy and permits read-only / container-local commands", async () => {
-    const dir = makeTempDir("rtk-policy-");
-    const workspace = join(dir, "sandboxes", VALID_CONTAINER, "workspace");
-    const comsDir = join(dir, "coms");
-    mkdirSync(join(workspace, "build"), { recursive: true });
-    mkdirSync(comsDir, { recursive: true });
+  it("commitMessageFiles resolves relative -F paths against git -C behind rtk proxy or rtk bypass", () => {
+    assert.deepEqual(
+      commitMessageFiles('rtk proxy git -C "/tmp/other-repo" commit -F msg.txt', "/tmp/session"),
+      ["/tmp/other-repo/msg.txt"],
+    );
+    assert.deepEqual(
+      commitMessageFiles('rtk -v bypass --skip-env -- git -C "/tmp/other-repo" commit -F sub/msg.txt', "/tmp/session"),
+      ["/tmp/other-repo/sub/msg.txt"],
+    );
+  });
+});
 
-    // Read-only through rtk proxy is allowed on host
-    const roDecision = await evaluateBashPolicy({
-      command: "rtk proxy ls -la",
-      cwd: workspace,
-    });
-    assert.equal(roDecision.action, "allow");
+describe("evaluateBashPolicy with rtk proxy (#1583)", () => {
+  it("allows read-only commands behind rtk proxy on host", async () => {
+    const { workspace } = makeSandboxWorkspace();
+    const decision = await evaluateBashPolicy({ command: "rtk proxy ls -la", cwd: workspace });
+    assert.equal(decision.action, "allow");
+  });
 
-    // Dangerous rm through rtk proxy is NOT silently allowed on host
-    const hostDanger = await evaluateBashPolicy({
-      command: "rtk proxy rm -rf build",
-      cwd: workspace,
-    });
-    assert.notEqual(hostDanger.action, "allow");
+  it("blocks relative recursive rm behind rtk proxy on host", async () => {
+    const { workspace } = makeSandboxWorkspace();
+    const decision = await evaluateBashPolicy({ command: "rtk proxy rm -rf build", cwd: workspace });
+    assert.notEqual(decision.action, "allow");
+  });
 
-    // Inside verified Podman peer sandbox: container-local rm through rtk proxy is allowed,
-    // while protected targets (/home/peer, $PI_COMS_DIR) and sudo remain blocked.
-    const sandboxLocal = await evaluateBashPolicy({
+  it("allows container-local rm behind rtk proxy inside verified Podman sandbox", async () => {
+    const { workspace, comsDir } = makeSandboxWorkspace();
+    const decision = await evaluateBashPolicy({
       command: "rtk proxy rm -rf build",
       cwd: workspace,
       inContainer: true,
       comsContainerName: VALID_CONTAINER,
       comsDir,
     });
-    assert.equal(sandboxLocal.action, "allow");
+    assert.equal(decision.action, "allow");
+  });
 
-    const sandboxProtected = await evaluateBashPolicy({
+  it("blocks protected /home/peer rm behind rtk proxy inside verified Podman sandbox", async () => {
+    const { workspace, comsDir } = makeSandboxWorkspace();
+    const decision = await evaluateBashPolicy({
       command: "rtk proxy rm -rf /home/peer",
       cwd: workspace,
       inContainer: true,
       comsContainerName: VALID_CONTAINER,
       comsDir,
     });
-    assert.notEqual(sandboxProtected.action, "allow");
+    assert.notEqual(decision.action, "allow");
+  });
 
-    const sandboxSudo = await evaluateBashPolicy({
+  it("blocks sudo behind rtk proxy inside verified Podman sandbox", async () => {
+    const { workspace, comsDir } = makeSandboxWorkspace();
+    const decision = await evaluateBashPolicy({
       command: "rtk proxy sudo rm -rf build",
       cwd: workspace,
       inContainer: true,
       comsContainerName: VALID_CONTAINER,
       comsDir,
     });
-    assert.notEqual(sandboxSudo.action, "allow");
+    assert.notEqual(decision.action, "allow");
   });
 });
 
 describe("Podman peer Containerfile & installer RTK hardening (#1583)", () => {
-  it("Containerfile.peer enforces RTK_TELEMETRY_DISABLED=1 and invokes install.py --all", () => {
+  it("Containerfile.peer enforces RTK_TELEMETRY_DISABLED=1 in runtime ENV", () => {
     const cf = readFileSync(CONTAINERFILE_PATH, "utf8");
     assert.match(cf, /RTK_TELEMETRY_DISABLED=1/);
+  });
+
+  it("Containerfile.peer installs workflow CLIs via install.py --all", () => {
+    const cf = readFileSync(CONTAINERFILE_PATH, "utf8");
     assert.match(cf, /uv run \/tmp\/install\.py --all/);
   });
 
-  it("scripts/install.py verifies SHA-256 checksums for arch-aware rtk binaries and enforces RTK_TELEMETRY_DISABLED=1", () => {
+  it("scripts/install.py verifies SHA-256 checksums for arch-aware rtk binaries", () => {
     const src = readFileSync(INSTALL_PY_PATH, "utf8");
     assert.match(src, /checksums\.txt/);
     assert.match(src, /sha256/i);
@@ -247,19 +323,172 @@ describe("Podman peer Containerfile & installer RTK hardening (#1583)", () => {
     assert.match(src, /export RTK_TELEMETRY_DISABLED=1/);
   });
 
-  it("podman-peer-entrypoint.sh passes bash -n and exports RTK_TELEMETRY_DISABLED=1", () => {
+  it("podman-peer-entrypoint.sh passes bash -n syntax validation", () => {
     const syntax = spawnSync("bash", ["-n", ENTRYPOINT_PATH], { encoding: "utf8", timeout: 5000 });
     assert.equal(syntax.status, 0, syntax.stderr);
+  });
 
-    const src = readFileSync(ENTRYPOINT_PATH, "utf8");
-    assert.match(src, /^export RTK_TELEMETRY_DISABLED=1$/m);
-    assert.match(src, /trap '.*' TERM/);
-    assert.match(src, /trap '.*' INT/);
+  it("parseReapGraceMs clamps PI_PEER_REAP_GRACE_MS to 50..15000 and falls back to 3000", () => {
+    const parseReapGraceMs = extractEntrypointHelper("parseReapGraceMs");
+    assert.equal(parseReapGraceMs(undefined), 3000);
+    assert.equal(parseReapGraceMs(""), 3000);
+    assert.equal(parseReapGraceMs("abc"), 3000);
+    assert.equal(parseReapGraceMs("50ms"), 3000);
+    assert.equal(parseReapGraceMs("-10"), 3000);
+    assert.equal(parseReapGraceMs("49"), 3000);
+    assert.equal(parseReapGraceMs("50"), 50);
+    assert.equal(parseReapGraceMs("200"), 200);
+    assert.equal(parseReapGraceMs("15000"), 15000);
+    assert.equal(parseReapGraceMs("15001"), 3000);
+  });
+
+  it("parseScanIntervalMs clamps PI_PEER_DESCENDANT_SCAN_MS to 25..5000 and falls back to 500", () => {
+    const parseScanIntervalMs = extractEntrypointHelper("parseScanIntervalMs");
+    assert.equal(parseScanIntervalMs(undefined), 500);
+    assert.equal(parseScanIntervalMs("24"), 500);
+    assert.equal(parseScanIntervalMs("25"), 25);
+    assert.equal(parseScanIntervalMs("5000"), 5000);
+    assert.equal(parseScanIntervalMs("5001"), 500);
   });
 });
 
-describe("podman-peer-entrypoint.sh behavioral orphan-process reaping (#1583)", () => {
-  it("enforces RTK_TELEMETRY_DISABLED=1 and reaps normal, SIGTERM-ignoring, and setsid grandchildren on SIGTERM", async () => {
+describe("podman-peer-entrypoint.sh behavioral telemetry & reaping (#1583)", () => {
+  it("overrides inherited RTK_TELEMETRY_DISABLED=0 to 1 for spawned pi", async () => {
+    const dir = makeTempDir("podman-rtk-env-");
+    const peerHome = join(dir, "home");
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "workspace");
+    const outFile = join(dir, "telemetry.txt");
+    mkdirSync(peerHome, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    const stubPi = join(binDir, "pi");
+    writeFileSync(
+      stubPi,
+      `#!/usr/bin/env bash
+printf '%s' "\${RTK_TELEMETRY_DISABLED:-}" > "${outFile}"
+exit 0
+`,
+    );
+    chmodSync(stubPi, 0o755);
+
+    const res = spawnSync("bash", [ENTRYPOINT_PATH], {
+      cwd: workDir,
+      encoding: "utf8",
+      timeout: 8000,
+      env: makeEntrypointTestEnv(dir, binDir, peerHome, { RTK_TELEMETRY_DISABLED: "0" }),
+    });
+    try {
+      assert.equal(res.status, 0);
+      assert.equal(readFileSync(outFile, "utf8"), "1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("traps SIGTERM during bash setup phase, kills active setup job, and exits 143", async () => {
+    const dir = makeTempDir("podman-setup-term-");
+    const peerHome = join(dir, "home");
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "workspace");
+    const pidFile = join(dir, "git-setup.pid");
+    mkdirSync(peerHome, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    // Stub git handles config commands normally, then blocks on `git status` during setup.
+    const stubGit = join(binDir, "git");
+    writeFileSync(
+      stubGit,
+      `#!/usr/bin/env bash
+if [ "\${1:-}" = "status" ]; then
+  printf '%s\n' "$$" > "${pidFile}.tmp"
+  mv "${pidFile}.tmp" "${pidFile}"
+  exec sleep 60
+fi
+exit 0
+`,
+    );
+    chmodSync(stubGit, 0o755);
+
+    const trackedPids: number[] = [];
+    const entry = spawn("bash", [ENTRYPOINT_PATH], {
+      cwd: workDir,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: makeEntrypointTestEnv(dir, binDir, peerHome, { PI_PEER_ENTRYPOINT_SETUP_ONLY: "1" }),
+    });
+
+    try {
+      const setupJobPid = Number.parseInt(await waitForFile(pidFile, 8000), 10);
+      assert.ok(Number.isInteger(setupJobPid) && setupJobPid > 1);
+      trackedPids.push(setupJobPid);
+      assert.equal(isPidAlive(setupJobPid), true);
+
+      entry.kill("SIGTERM");
+      const result = await waitForExit(entry, 8000);
+      assert.equal(result.code, 143);
+      assert.equal(await waitForPidDead(setupJobPid, 2000), true, "setup job must be killed on SIGTERM");
+    } finally {
+      if (entry.exitCode === null && entry.signalCode === null) {
+        try { entry.kill("SIGKILL"); } catch { /* already gone */ }
+      }
+      forceKillPids(trackedPids);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("traps SIGINT during bash setup phase, kills active setup job, and exits 130", async () => {
+    const dir = makeTempDir("podman-setup-int-");
+    const peerHome = join(dir, "home");
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "workspace");
+    const pidFile = join(dir, "git-setup.pid");
+    mkdirSync(peerHome, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    const stubGit = join(binDir, "git");
+    writeFileSync(
+      stubGit,
+      `#!/usr/bin/env bash
+if [ "\${1:-}" = "status" ]; then
+  printf '%s\n' "$$" > "${pidFile}.tmp"
+  mv "${pidFile}.tmp" "${pidFile}"
+  exec sleep 60
+fi
+exit 0
+`,
+    );
+    chmodSync(stubGit, 0o755);
+
+    const trackedPids: number[] = [];
+    const entry = spawn("bash", [ENTRYPOINT_PATH], {
+      cwd: workDir,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: makeEntrypointTestEnv(dir, binDir, peerHome, { PI_PEER_ENTRYPOINT_SETUP_ONLY: "1" }),
+    });
+
+    try {
+      const setupJobPid = Number.parseInt(await waitForFile(pidFile, 8000), 10);
+      assert.ok(Number.isInteger(setupJobPid) && setupJobPid > 1);
+      trackedPids.push(setupJobPid);
+      assert.equal(isPidAlive(setupJobPid), true);
+
+      entry.kill("SIGINT");
+      const result = await waitForExit(entry, 8000);
+      assert.equal(result.code, 130);
+      assert.equal(await waitForPidDead(setupJobPid, 2000), true, "setup job must be killed on SIGINT");
+    } finally {
+      if (entry.exitCode === null && entry.signalCode === null) {
+        try { entry.kill("SIGKILL"); } catch { /* already gone */ }
+      }
+      forceKillPids(trackedPids);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reaps normal, SIGTERM-ignoring, and setsid grandchildren on SIGTERM", async () => {
     const dir = makeTempDir("podman-reap-term-");
     const peerHome = join(dir, "home");
     const binDir = join(dir, "bin");
@@ -274,28 +503,23 @@ describe("podman-peer-entrypoint.sh behavioral orphan-process reaping (#1583)", 
       stubPi,
       `#!/usr/bin/env bash
 set -euo pipefail
-# 1. Normal background child in pi's process group
 sleep 60 &
 NORMAL_PID=$!
 
-# 2. SIGTERM-ignoring grandchild in pi's process group (requires SIGKILL escalation)
 bash -c 'trap "" TERM; exec sleep 60' &
 STUBBORN_PID=$!
 
-# 3. Detached setsid grandchild in a separate process group/session (when setsid exists)
 SETSID_PID=0
 if command -v setsid >/dev/null 2>&1; then
   setsid bash -c 'trap "" TERM; exec sleep 60' >/dev/null 2>&1 &
   SETSID_PID=$!
 fi
 
-# Give subshells a moment to install traps
 sleep 0.1
-printf '{"piPid":%s,"normalPid":%s,"stubbornPid":%s,"setsidPid":%s,"rtkTelemetry":"%s"}\n' \
-  "$$" "$NORMAL_PID" "$STUBBORN_PID" "$SETSID_PID" "\${RTK_TELEMETRY_DISABLED:-}" > "${readyFile}.tmp"
+printf '{"piPid":%s,"normalPid":%s,"stubbornPid":%s,"setsidPid":%s}\n' \
+  "$$" "$NORMAL_PID" "$STUBBORN_PID" "$SETSID_PID" > "${readyFile}.tmp"
 mv "${readyFile}.tmp" "${readyFile}"
 
-# Stub pi itself ignores SIGTERM briefly to exercise full escalation + reaping path
 trap '' TERM
 while true; do sleep 1; done
 `,
@@ -306,35 +530,22 @@ while true; do sleep 1; done
     const entry = spawn("bash", [ENTRYPOINT_PATH], {
       cwd: workDir,
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        PATH: `${binDir}:${process.env.PATH || ""}`,
-        HOME: peerHome,
-        PI_PEER_HOME: peerHome,
-        PI_PEER_GITCONFIG_SEED: join(dir, "nonexistent-gitconfig"),
-        PI_PEER_GLOBAL_GITIGNORE: join(dir, "nonexistent-gitignore"),
-        PI_PEER_HOST_QODO_DIR: join(dir, "nonexistent-qodo"),
-        PI_PEER_CNAME: "reap-term-peer",
-        PI_PEER_PROJECT: "testproj",
+      env: makeEntrypointTestEnv(dir, binDir, peerHome, {
         PI_PEER_REAP_GRACE_MS: "200",
-        // Deliberately pass 0 to confirm entrypoint overrides it to 1
-        RTK_TELEMETRY_DISABLED: "0",
-      },
+        PI_PEER_DESCENDANT_SCAN_MS: "50",
+      }),
     });
 
     try {
-      const raw = await waitForFile(readyFile, 8000);
-      const info = JSON.parse(raw) as {
+      const info = JSON.parse(await waitForFile(readyFile, 8000)) as {
         piPid: number;
         normalPid: number;
         stubbornPid: number;
         setsidPid: number;
-        rtkTelemetry: string;
       };
       trackedPids.push(info.piPid, info.normalPid, info.stubbornPid);
       if (info.setsidPid > 1) trackedPids.push(info.setsidPid);
 
-      assert.equal(info.rtkTelemetry, "1", "entrypoint must enforce RTK_TELEMETRY_DISABLED=1");
       assert.equal(isPidAlive(info.normalPid), true, "normal child should be alive before SIGTERM");
       assert.equal(isPidAlive(info.stubbornPid), true, "stubborn grandchild should be alive before SIGTERM");
       if (info.setsidPid > 1) {
@@ -345,22 +556,15 @@ while true; do sleep 1; done
       const result = await waitForExit(entry, 8000);
       assert.ok(result.code !== null || result.signal !== null, "entrypoint must exit after SIGTERM");
 
-      // Small settle window for kernel process-table cleanup after SIGKILL
-      await new Promise((r) => setTimeout(r, 80));
-
-      assert.equal(isPidAlive(info.piPid), false, "stub pi must be reaped");
-      assert.equal(isPidAlive(info.normalPid), false, "normal background child must be reaped");
-      assert.equal(isPidAlive(info.stubbornPid), false, "SIGTERM-ignoring grandchild must be reaped via SIGKILL");
+      assert.equal(await waitForPidDead(info.piPid, 2000), true, "stub pi must be reaped");
+      assert.equal(await waitForPidDead(info.normalPid, 2000), true, "normal background child must be reaped");
+      assert.equal(await waitForPidDead(info.stubbornPid, 2000), true, "SIGTERM-ignoring grandchild must be reaped via SIGKILL");
       if (info.setsidPid > 1) {
-        assert.equal(isPidAlive(info.setsidPid), false, "setsid-detached grandchild must be reaped");
+        assert.equal(await waitForPidDead(info.setsidPid, 2000), true, "setsid-detached grandchild must be reaped");
       }
     } finally {
       if (entry.exitCode === null && entry.signalCode === null) {
-        try {
-          entry.kill("SIGKILL");
-        } catch {
-          // already gone
-        }
+        try { entry.kill("SIGKILL"); } catch { /* already gone */ }
       }
       forceKillPids(trackedPids);
       rmSync(dir, { recursive: true, force: true });
@@ -382,7 +586,6 @@ while true; do sleep 1; done
       stubPi,
       `#!/usr/bin/env bash
 set -euo pipefail
-# Leave a SIGTERM-ignoring background child behind when pi itself exits 0
 bash -c 'trap "" TERM; exec sleep 60' >/dev/null 2>&1 &
 ORPHAN_PID=$!
 sleep 0.1
@@ -397,38 +600,76 @@ exit 0
     const entry = spawn("bash", [ENTRYPOINT_PATH], {
       cwd: workDir,
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        PATH: `${binDir}:${process.env.PATH || ""}`,
-        HOME: peerHome,
-        PI_PEER_HOME: peerHome,
-        PI_PEER_GITCONFIG_SEED: join(dir, "nonexistent-gitconfig"),
-        PI_PEER_GLOBAL_GITIGNORE: join(dir, "nonexistent-gitignore"),
-        PI_PEER_HOST_QODO_DIR: join(dir, "nonexistent-qodo"),
-        PI_PEER_CNAME: "reap-exit-peer",
-        PI_PEER_PROJECT: "testproj",
-        PI_PEER_REAP_GRACE_MS: "200",
-      },
+      env: makeEntrypointTestEnv(dir, binDir, peerHome, { PI_PEER_REAP_GRACE_MS: "200" }),
     });
 
     try {
-      const rawPid = await waitForFile(pidFile, 8000);
-      const orphanPid = Number.parseInt(rawPid, 10);
+      const orphanPid = Number.parseInt(await waitForFile(pidFile, 8000), 10);
       assert.ok(Number.isInteger(orphanPid) && orphanPid > 1);
       trackedPids.push(orphanPid);
 
       const result = await waitForExit(entry, 8000);
       assert.equal(result.code, 0, "entrypoint must preserve pi clean exit code 0");
-
-      await new Promise((r) => setTimeout(r, 80));
-      assert.equal(isPidAlive(orphanPid), false, "orphaned process-group grandchild must be reaped after pi exits");
+      assert.equal(await waitForPidDead(orphanPid, 2000), true, "orphaned process-group grandchild must be reaped after pi exits");
     } finally {
       if (entry.exitCode === null && entry.signalCode === null) {
-        try {
-          entry.kill("SIGKILL");
-        } catch {
-          // already gone
-        }
+        try { entry.kill("SIGKILL"); } catch { /* already gone */ }
+      }
+      forceKillPids(trackedPids);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reaps previously scanned setsid-detached grandchildren when pi exits cleanly with code 0", async () => {
+    const hasSetsid = spawnSync("which", ["setsid"], { encoding: "utf8" }).status === 0;
+    if (!hasSetsid || !existsSync("/proc")) return;
+
+    const dir = makeTempDir("podman-reap-setsid-exit-");
+    const peerHome = join(dir, "home");
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "workspace");
+    const pidFile = join(dir, "setsid-orphan.pid");
+    mkdirSync(peerHome, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    const stubPi = join(binDir, "pi");
+    writeFileSync(
+      stubPi,
+      `#!/usr/bin/env bash
+set -euo pipefail
+setsid bash -c 'trap "" TERM; exec sleep 60' >/dev/null 2>&1 &
+SETSID_PID=$!
+printf '%s\n' "$SETSID_PID" > "${pidFile}.tmp"
+mv "${pidFile}.tmp" "${pidFile}"
+# Stay alive past at least two periodic /proc descendant scans before exiting cleanly
+sleep 0.25
+exit 0
+`,
+    );
+    chmodSync(stubPi, 0o755);
+
+    const trackedPids: number[] = [];
+    const entry = spawn("bash", [ENTRYPOINT_PATH], {
+      cwd: workDir,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: makeEntrypointTestEnv(dir, binDir, peerHome, {
+        PI_PEER_REAP_GRACE_MS: "200",
+        PI_PEER_DESCENDANT_SCAN_MS: "50",
+      }),
+    });
+
+    try {
+      const setsidPid = Number.parseInt(await waitForFile(pidFile, 8000), 10);
+      assert.ok(Number.isInteger(setsidPid) && setsidPid > 1);
+      trackedPids.push(setsidPid);
+
+      const result = await waitForExit(entry, 8000);
+      assert.equal(result.code, 0, "entrypoint must preserve pi clean exit code 0");
+      assert.equal(await waitForPidDead(setsidPid, 2000), true, "setsid-detached grandchild must be reaped on clean pi exit");
+    } finally {
+      if (entry.exitCode === null && entry.signalCode === null) {
+        try { entry.kill("SIGKILL"); } catch { /* already gone */ }
       }
       forceKillPids(trackedPids);
       rmSync(dir, { recursive: true, force: true });
@@ -439,9 +680,8 @@ exit 0
 describe("live rtk rewrite & proxy safety (conditional on rtk on PATH) (#1583)", () => {
   const rtkPresent = hasRtkInstalled();
 
-  it("rtk rewrite preserves --porcelain semantics and never corrupts shell redirects within 2s", { skip: !rtkPresent }, () => {
+  it("rtk rewrite preserves --porcelain semantics within 2s", { skip: !rtkPresent }, () => {
     const rtkEnv = { ...process.env, RTK_TELEMETRY_DISABLED: "1" };
-
     const porcelain = spawnSync("rtk", ["rewrite", "git status --porcelain"], {
       encoding: "utf8",
       timeout: 2000,
@@ -452,14 +692,16 @@ describe("live rtk rewrite & proxy safety (conditional on rtk on PATH) (#1583)",
     if (porcelain.status === 0 || porcelain.status === 3) {
       assert.match(porcelain.stdout.trim(), /--porcelain/, "rewritten git status must preserve --porcelain flag");
     }
+  });
 
+  it("rtk rewrite never corrupts shell redirects within 2s", { skip: !rtkPresent }, () => {
+    const rtkEnv = { ...process.env, RTK_TELEMETRY_DISABLED: "1" };
     const redirect = spawnSync("rtk", ["rewrite", "cat a > b"], {
       encoding: "utf8",
       timeout: 2000,
       env: rtkEnv,
     });
     assert.equal(redirect.error, undefined, "rtk rewrite on redirect must complete within 2s timeout");
-    // Exit 1 with empty stdout means rtk left the shell redirect untouched.
     if (redirect.status === 1) {
       assert.equal(redirect.stdout.trim(), "");
     } else {

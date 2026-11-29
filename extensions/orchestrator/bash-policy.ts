@@ -1171,7 +1171,7 @@ export function isConflictResolutionCommand(command: string): boolean {
 // ── Noexec Syntax-Check Exemption ──────────────────────────────────────────
 
 const NOEXEC_WRAPPERS_RE =
-  /^(?:(?:[0-9]*>{1,2}|&>)\S*\s+)*(?:\s*(?:[A-Za-z_]\w*=\S*|(?:then|do|else|elif)\b|sudo(?:\s+-\S+(?:\s+\S+)?)*|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:proxy|bypass)(?:\s+-\S+)*)?|(?:command|builtin|exec)\b|env(?:\s+(?:-\S+(?:\s+\S+)?|\S+=\S*))*|timeout\s+(?:-\S+(?:\s+\S+)?\s+)*\S+|nice(?:\s+(?:-\S+(?:\s+\S+)?))*|nohup\b)\s+)*/i;
+  /^(?:(?:[0-9]*>{1,2}|&>)\S*\s+)*(?:\s*(?:[A-Za-z_]\w*=\S*|(?:then|do|else|elif)\b|sudo(?:\s+-\S+(?:\s+\S+)?)*|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:--|(?:proxy|bypass)(?:\s+-\S+)*))?|(?:command|builtin|exec)\b|env(?:\s+(?:-\S+(?:\s+\S+)?|\S+=\S*))*|timeout\s+(?:-\S+(?:\s+\S+)?\s+)*\S+|nice(?:\s+(?:-\S+(?:\s+\S+)?))*|nohup\b)\s+)*/i;
 const NOEXEC_SHELL_RE = /^(?:\S*\/)?(?:ba|da|z|k|c|tc|fi)?sh\b/i;
 const NOEXEC_DISALLOWED_CHARS_RE = /[$`'"\\]|<(?=\()|>(?=\()/;
 const NOEXEC_C_FLAG_RE = /^-[a-zA-Z]*c[a-zA-Z]*$/;
@@ -1343,7 +1343,7 @@ export const DANGEROUS_RULES: readonly DangerousRule[] = [
     // their option VALUES (`sudo -u root`, `env -u HOME`, `nice -n 10`,
     // `timeout -s KILL 5` — the duration is consumed too) — a flag with a
     // separate value argument must not shield the shell that follows it.
-    pattern: /^(?:(?:[0-9]*>{1,2}|&>)\S*\s+)*(?:\s*(?:[A-Za-z_]\w*=\S*|(?:then|do|else|elif)\b|sudo(?:\s+-\S+(?:\s+\S+)?)*|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:proxy|bypass)(?:\s+-\S+)*)?|(?:command|builtin|exec)\b|env(?:\s+(?:-\S+(?:\s+\S+)?|\S+=\S*))*|timeout\s+(?:-\S+(?:\s+\S+)?\s+)*\S+|nice(?:\s+(?:-\S+(?:\s+\S+)?))*|nohup\b|xargs(?:\s+-\S+)*)\s+)*(?:\S*\/)?(?:ba|da|z|k|c|tc|fi)?sh(?:\s|$)/i,
+    pattern: /^(?:(?:[0-9]*>{1,2}|&>)\S*\s+)*(?:\s*(?:[A-Za-z_]\w*=\S*|(?:then|do|else|elif)\b|sudo(?:\s+-\S+(?:\s+\S+)?)*|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:--|(?:proxy|bypass)(?:\s+-\S+)*))?|(?:command|builtin|exec)\b|env(?:\s+(?:-\S+(?:\s+\S+)?|\S+=\S*))*|timeout\s+(?:-\S+(?:\s+\S+)?\s+)*\S+|nice(?:\s+(?:-\S+(?:\s+\S+)?))*|nohup\b|xargs(?:\s+-\S+)*)\s+)*(?:\S*\/)?(?:ba|da|z|k|c|tc|fi)?sh(?:\s|$)/i,
     label: "bare shell invocation",
     explanation: {
       why: "shell invocation — a shell runs a script whose effects the command line does not bound",
@@ -2826,7 +2826,7 @@ const READ_ONLY_WRAPPER_PREFIX_RE =
   // "value" is a split command line (`env -S find ls -delete` runs find), so
   // an env -S statement never gets a read-only pass — it falls through to
   // the DANGEROUS pattern check instead.
-  /^\s*(?:\S+=\S*\s+|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:proxy|bypass)(?:\s+-\S+)*)?\s+|(?:command|builtin|exec)\s+|env(?:\s+(?:-(?:u|C|P)(?:\s+\S+)?|-i|--ignore-environment|--unset(?:\s+\S+)?|--chdir[= ]\S*|\S+=\S*))*\s+|timeout\s+(?:-\S+\s+)*\S+\s+|nice(?:\s+(?:-n\s+\S+|--adjustment[= ]\S*))*\s+|nohup\s+)+/;
+  /^\s*(?:\S+=\S*\s+|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:--|(?:proxy|bypass)(?:\s+-\S+)*))?\s+|(?:command|builtin|exec)\s+|env(?:\s+(?:-(?:u|C|P)(?:\s+\S+)?|-i|--ignore-environment|--unset(?:\s+\S+)?|--chdir[= ]\S*|\S+=\S*))*\s+|timeout\s+(?:-\S+\s+)*\S+\s+|nice(?:\s+(?:-n\s+\S+|--adjustment[= ]\S*))*\s+|nohup\s+)+/;
 
 /**
  * Split a command into individual statements for the dangerous-command
@@ -3430,7 +3430,7 @@ function parseRmPathTokens(stmt: string): RmPathToken[] | null {
 // the command itself (`env -- rm -rf x` left `-rf x` with no command token,
 // evading the gate — Qodo PR #964).
 const RM_LEADING_WRAPPERS_RE =
-  /^\s*(?:\S+=\S*\s+|sudo(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?))*\s+|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:proxy|bypass)(?:\s+(?:--\S+|--|-(?!-)\S+))*)?\s+|(?:command|builtin|exec)\s+|env(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?|\S+=\S*))*\s+|timeout\s+(?:(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?)\s+)*\S+\s+|nice(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?))*\s+|nohup\s+)+/;
+  /^\s*(?:\S+=\S*\s+|sudo(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?))*\s+|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:--|(?:proxy|bypass)(?:\s+(?:--\S+|--|-(?!-)\S+))*))?\s+|(?:command|builtin|exec)\s+|env(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?|\S+=\S*))*\s+|timeout\s+(?:(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?)\s+)*\S+\s+|nice(?:\s+(?:--\S+|--|-(?!-)\S+(?:\s+\S+)?))*\s+|nohup\s+)+/;
 
 /**
  * First non-absolute target of a direct (optionally wrapped) recursive rm
@@ -3693,7 +3693,7 @@ const GIT_BOUNDARY_SRC =
 const GIT_WRAPPER_SRC = /(?:sudo|env|timeout|nice|nohup|xargs|time)(?:\s+(?!git\b)\S+)*\s+/.source;
 const GIT_ASSIGN_SRC = /[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+/.source;
 const GIT_WRAP_SRC = /(?:command|builtin|exec)\s+/.source;
-const GIT_RTK_SRC = /rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:proxy|bypass)(?:\s+-\S+)*)?\s+/.source;
+const GIT_RTK_SRC = /rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:--|(?:proxy|bypass)(?:\s+-\S+)*))?\s+/.source;
 const GIT_PREFIX_SRC = `(?:${GIT_WRAPPER_SRC}|${GIT_ASSIGN_SRC}|${GIT_WRAP_SRC}|${GIT_RTK_SRC})*`;
 const GIT_EXE_SRC = /(?:\S*\/)?git\b/.source;
 // Global options may precede the subcommand (`git -C <path> commit`). Short options
@@ -4294,10 +4294,11 @@ function segmentDirShifts(segment: string): { envDirs: string[]; gitDirs: string
     }
     if (WRAPPER_WORDS.has(tok)) {
       i++;
+      let sawEndOfOpts = false;
       while (i < words.length) {
         const cur = unq(words[i]!);
         if (!cur.startsWith("-") || cur === "-") break;
-        if (cur === "--") { i++; break; }
+        if (cur === "--") { sawEndOfOpts = true; i++; break; }
         const optName = cur.split("=")[0]!;
         const takesValue =
           WRAPPER_VALUE_OPTIONS.has(optName) ||
@@ -4307,6 +4308,18 @@ function segmentDirShifts(segment: string): { envDirs: string[]; gitDirs: string
           i += 2;
         } else {
           i++;
+        }
+      }
+      if (tok === "rtk" && !sawEndOfOpts && i < words.length) {
+        const sub = unq(words[i]!);
+        if (sub === "proxy" || sub === "bypass") {
+          i++;
+          while (i < words.length) {
+            const cur = unq(words[i]!);
+            if (!cur.startsWith("-") || cur === "-") break;
+            if (cur === "--") { i++; break; }
+            i++;
+          }
         }
       }
       if (tok === "timeout" && i < words.length && !unq(words[i]!).startsWith("-")) i++;
