@@ -915,6 +915,64 @@ def test_coms_peer_sandbox_memory_rejects_invalid_env(
     assert get_setting("coms_peer_sandbox_memory", cwd=_isolated_settings) == "4g"
 
 
+def test_backup_models_default_is_empty(_isolated_settings: Path) -> None:
+    assert get_setting("backup_model_failover_enabled", cwd=_isolated_settings) is False
+    assert get_setting("backup_models", cwd=_isolated_settings) == []
+
+
+@pytest.mark.parametrize(
+    ("env_raw", "expected"),
+    [
+        ("anthropic/claude-sonnet-4-5, openai/gpt-4o", ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"]),
+        ('["google/gemini-2.5-pro", " openai/gpt-4o "]', ["google/gemini-2.5-pro", "openai/gpt-4o"]),
+        ("invalid-entry, google/gemini-2.5-flash", ["google/gemini-2.5-flash"]),
+    ],
+)
+def test_backup_models_env_override_parses_valid_specs(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+    expected: list[str],
+) -> None:
+    monkeypatch.setenv("PI_BACKUP_MODELS", env_raw)
+    assert get_setting("backup_models", cwd=_isolated_settings) == expected
+
+
+@pytest.mark.parametrize("env_raw", ["invalid-only", '["bad", "no-slash"]', "   "])
+def test_backup_models_env_override_falls_back_when_invalid(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+) -> None:
+    monkeypatch.setenv("PI_BACKUP_MODELS", env_raw)
+    assert get_setting("backup_models", cwd=_isolated_settings) == []
+
+
+def test_backup_model_failover_cooldown_minutes_default_is_ten(_isolated_settings: Path) -> None:
+    assert get_setting("backup_model_failover_cooldown_minutes", cwd=_isolated_settings) == 10
+
+
+@pytest.mark.parametrize(("env_raw", "expected"), [("0", 0), ("5", 5), ("10", 10), ("1440", 1440)])
+def test_backup_model_failover_cooldown_minutes_env_override(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+    expected: int,
+) -> None:
+    monkeypatch.setenv("PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES", env_raw)
+    assert get_setting("backup_model_failover_cooldown_minutes", cwd=_isolated_settings) == expected
+
+
+@pytest.mark.parametrize("env_raw", ["-1", "1441", "2.5", "abc"])
+def test_backup_model_failover_cooldown_minutes_rejects_invalid_env(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env_raw: str,
+) -> None:
+    monkeypatch.setenv("PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES", env_raw)
+    assert get_setting("backup_model_failover_cooldown_minutes", cwd=_isolated_settings) == 10
+
+
 @pytest.mark.parametrize("env_raw", ["tru", "enabled", "yep", "2"])
 def test_untrusted_tool_fencing_mistyped_env_warns_and_keeps_default(
     _isolated_settings: Path,

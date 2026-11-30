@@ -11,7 +11,7 @@ import { TaskWidget } from "./task-widget.js";
 import { registerTaskTools } from "./task-tools.js";
 import { createLogger } from "../shared/logger.js";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
-import { isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
 	TOGGLE_ALL_WIDGETS_EVENT,
 	cycleWidgetMode,
@@ -1029,7 +1029,7 @@ export default function (pi: ExtensionAPI) {
 				log.debug("/tasks handler called", { hasUI: !!ctx?.hasUI, browser: isBrowserDispatch(ctx) });
 				// The fullscreen overlay needs a real terminal. No UI, or a command dispatched
 				// from the pidash browser (whose user cannot see the terminal), gets plain text.
-				if (!ctx.hasUI || isBrowserDispatch(ctx)) {
+				if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
 					const allTasks = taskStore.list();
 					const tasks = selectTaskRows(allTasks);
 					log.debug("tasks_list_plain_text", { hasUI: !!ctx.hasUI, browser: isBrowserDispatch(ctx), count: tasks.length });

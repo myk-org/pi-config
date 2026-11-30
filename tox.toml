@@ -26,10 +26,12 @@ commands_pre = [
   ["sh", "-c", "test -d extensions/pidash/pidash-ui/node_modules || npm --prefix extensions/pidash/pidash-ui install --no-audit --no-fund --legacy-peer-deps"],
   ["sh", "-c", "node -e 'Array.from(new Intl.Segmenter().segment(\"hi 👋\"))' 2>/dev/null && exit 0; ICU_DAT=$(node -p \"'icudt' + process.versions.icu.split('.')[0] + (require('node:os').endianness() === 'LE' ? 'l' : 'b') + '.dat'\"); test -f \"{env_dir}/icu/node_modules/full-icu/$ICU_DAT\" && exit 0; rm -rf \"{env_dir}/icu\" && mkdir -p \"{env_dir}/icu\" && node -e 'require(\"node:fs\").writeFileSync(process.argv[1], JSON.stringify(Object.create(null)))' \"{env_dir}/icu/package.json\" && npm --prefix \"{env_dir}/icu\" install --no-audit --no-fund full-icu && test -f \"{env_dir}/icu/node_modules/full-icu/$ICU_DAT\""],
 ]
-# Runs repo TypeScript typecheck plus the root Node, pi-docsite browser-asset
-# (jsdom), and pi-sidecar TypeScript test suites. Uses `node --import tsx` with
-# bounded concurrency to avoid tsx wrapper / container worker contention.
+# Runs repo AST architecture boundary check, TypeScript typecheck, plus the
+# root Node, pi-docsite browser-asset (jsdom), and pi-sidecar TypeScript test
+# suites. Uses `node --import tsx` with bounded concurrency to avoid tsx wrapper
+# / container worker contention.
 commands = [
+  ["npm", "run", "check:arch"],
   ["npm", "run", "typecheck"],
   ["sh", "-c", "if ! node -e 'Array.from(new Intl.Segmenter().segment(\"hi 👋\"))' 2>/dev/null; then ICU_DAT=$(node -p \"'icudt' + process.versions.icu.split('.')[0] + (require('node:os').endianness() === 'LE' ? 'l' : 'b') + '.dat'\"); test -f \"{env_dir}/icu/node_modules/full-icu/$ICU_DAT\" && export NODE_ICU_DATA=\"{env_dir}/icu/node_modules/full-icu\"; fi; node --import tsx --test --test-concurrency=4 'tests/node/**/*.test.ts'"],
   ["node", "--import", "tsx", "--test", "--test-concurrency=4", "packages/pi-docsite/tests/js/**/*.test.ts"],

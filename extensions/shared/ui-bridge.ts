@@ -217,9 +217,9 @@ function requestId(method: string): string {
   return `${method}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-import { isBrowserDispatch, markBrowserDispatch } from "./live-ctx.js";
+import { hasInteractiveTui, isBrowserDispatch, markBrowserDispatch } from "./live-ctx.js";
 
-export { isBrowserDispatch, markBrowserDispatch };
+export { hasInteractiveTui, isBrowserDispatch, markBrowserDispatch };
 
 export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
   /**
@@ -235,8 +235,22 @@ export function createBridgedUi(pi: ExtensionAPI): BridgedUi {
     message?: string,
     opts?: { blockedKind?: BridgedBlockedKind },
   ): Promise<T | undefined> {
-    if (!ctx?.hasUI) {
-      log.debug("bridged prompt skipped — no UI", { method });
+    if (!hasInteractiveTui(ctx)) {
+      let hasUI = false;
+      let mode: string | null = null;
+      try {
+        hasUI = Boolean(ctx?.hasUI);
+        mode = typeof ctx?.mode === "string" ? ctx.mode : null;
+      } catch {
+        // stale ctx
+      }
+      log.info("bridged_prompt_skipped_non_tui", {
+        method,
+        hasUI,
+        mode,
+        supervisedComsPeer: process.env.PI_COMS_SUPERVISED_PEER === "1",
+        subagentChild: process.env.PI_SUBAGENT_CHILD === "1",
+      });
       return undefined;
     }
 

@@ -1,13 +1,31 @@
 /** #968 B — ui-bridge race semantics: browser/TUI first-answer-wins, dismiss, confirm mapping. */
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { Container } from "@earendil-works/pi-tui";
-import { createBridgedUi, isBrowserDispatch, markBrowserDispatch } from "../../../extensions/shared/ui-bridge.ts";
+import {
+  createBridgedUi,
+  hasInteractiveTui,
+  isBrowserDispatch,
+  markBrowserDispatch,
+} from "../../../extensions/shared/ui-bridge.ts";
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.ts";
 import { clearSettingsCache, getGlobalSettingsPath, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+
+const ambientSupervised = process.env.PI_COMS_SUPERVISED_PEER;
+const ambientSubagentChild = process.env.PI_SUBAGENT_CHILD;
+before(() => {
+  delete process.env.PI_COMS_SUPERVISED_PEER;
+  delete process.env.PI_SUBAGENT_CHILD;
+});
+after(() => {
+  if (ambientSupervised === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+  else process.env.PI_COMS_SUPERVISED_PEER = ambientSupervised;
+  if (ambientSubagentChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+  else process.env.PI_SUBAGENT_CHILD = ambientSubagentChild;
+});
 
 type Handler = (data: unknown) => void;
 
@@ -718,5 +736,81 @@ describe("ui-bridge blockedKind (OSC 7501)", () => {
       ["Name"],
       ["Token", undefined, { blockedKind: "auth" }],
     ]);
+  });
+});
+
+describe("hasInteractiveTui and ui-bridge non-TUI fail-closed (#1600)", () => {
+  it("returns true for interactive TUI contexts and false for all headless/non-TUI modes", () => {
+    assert.equal(hasInteractiveTui({ hasUI: true, mode: "tui" }, {}), true);
+    assert.equal(hasInteractiveTui({ hasUI: true }, {}), true);
+    assert.equal(hasInteractiveTui({ hasUI: false, mode: "tui" }, {}), false);
+    assert.equal(hasInteractiveTui(null, {}), false);
+    assert.equal(hasInteractiveTui(undefined, {}), false);
+
+    for (const mode of ["rpc", "print", "json", "sdk", ""]) {
+      assert.equal(hasInteractiveTui({ hasUI: true, mode }, {}), false, `mode=${mode} must be rejected`);
+    }
+    assert.equal(hasInteractiveTui({ hasUI: true, mode: "tui" }, { PI_COMS_SUPERVISED_PEER: "1" }), false);
+    assert.equal(hasInteractiveTui({ hasUI: true }, { PI_COMS_SUPERVISED_PEER: "1" }), false);
+    assert.equal(hasInteractiveTui({ hasUI: true, mode: "tui" }, { PI_SUBAGENT_CHILD: "1" }), false);
+    assert.equal(hasInteractiveTui({ hasUI: true }, { PI_SUBAGENT_CHILD: "1" }), false);
+
+    const staleCtx = {
+      get hasUI() { throw new Error("Context is stale after reload"); },
+      get mode() { throw new Error("Context is stale after reload"); },
+    };
+    assert.equal(hasInteractiveTui(staleCtx, {}), false);
+  });
+
+  it("refuses to emit pidash:ui-request or invoke ctx.ui.* in non-TUI modes (rpc/print/json/sdk)", async () => {
+    for (const mode of ["rpc", "print", "json", "sdk"]) {
+      const pi = fakePi();
+      let uiCalled = false;
+      const ctx = {
+        hasUI: true,
+        mode,
+        ui: {
+          custom: () => { uiCalled = true; return Promise.resolve("Yes"); },
+          select: () => { uiCalled = true; return Promise.resolve("Yes"); },
+          confirm: () => { uiCalled = true; return Promise.resolve(true); },
+          input: () => { uiCalled = true; return Promise.resolve("x"); },
+        },
+      };
+      const bridged = createBridgedUi(pi as any);
+      assert.equal(await bridged.select(ctx, "Allow?", ["Yes", "No"]), undefined);
+      assert.equal(await bridged.confirm(ctx, "Proceed?"), false);
+      assert.equal(await bridged.input(ctx, "Enter value"), undefined);
+      assert.equal(uiCalled, false, `mode=${mode} must never call ctx.ui.*`);
+      assert.equal(
+        pi.emitted.filter((e) => e.channel === "pidash:ui-request").length,
+        0,
+        `mode=${mode} must never emit pidash:ui-request`,
+      );
+    }
+  });
+
+  it("refuses to emit pidash:ui-request or invoke ctx.ui.* when PI_COMS_SUPERVISED_PEER=1", async () => {
+    const prev = process.env.PI_COMS_SUPERVISED_PEER;
+    process.env.PI_COMS_SUPERVISED_PEER = "1";
+    try {
+      const pi = fakePi();
+      let uiCalled = false;
+      const ctx = {
+        hasUI: true,
+        mode: "tui",
+        ui: {
+          custom: () => { uiCalled = true; return Promise.resolve("Yes"); },
+          confirm: () => { uiCalled = true; return Promise.resolve(true); },
+        },
+      };
+      const bridged = createBridgedUi(pi as any);
+      assert.equal(await bridged.select(ctx, "Allow?", ["Yes", "No"]), undefined);
+      assert.equal(await bridged.confirm(ctx, "Proceed?"), false);
+      assert.equal(uiCalled, false);
+      assert.equal(pi.emitted.filter((e) => e.channel === "pidash:ui-request").length, 0);
+    } finally {
+      if (prev === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+      else process.env.PI_COMS_SUPERVISED_PEER = prev;
+    }
   });
 });

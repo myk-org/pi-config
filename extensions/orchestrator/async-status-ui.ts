@@ -8,6 +8,7 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { parseAsyncOutputLine } from "./async-status-parse.js";
 import {
   openListDetailOverlay,
@@ -513,7 +514,7 @@ export async function openAsyncStatusOverlay(
       : collectAsyncActivityEvents(jobs);
   };
 
-  if (!ctx.hasUI) {
+  if (!hasInteractiveTui(ctx)) {
     const jobs = deps.listJobs();
     const events = getEvents();
     const text = formatAsyncStatusPlainText(

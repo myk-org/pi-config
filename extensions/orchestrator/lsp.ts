@@ -28,7 +28,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
-import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
   loadGlobalSettings,
@@ -464,10 +464,9 @@ export function isInteractiveTuiForLspPrompt(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   if (isSubagent) return false;
-  if (env.PI_COMS_SUPERVISED_PEER === "1") return false;
-  if (ctx?.hasUI !== true || typeof ctx?.ui?.select !== "function") return false;
-  const mode = ctx?.mode;
-  return mode === undefined || mode === "tui";
+  const effectiveEnv =
+    env.PI_SUBAGENT_CHILD === "1" ? { ...env, PI_SUBAGENT_CHILD: undefined } : env;
+  return hasInteractiveTui(ctx, effectiveEnv) && typeof ctx?.ui?.select === "function";
 }
 
 // ── Startup summary entry (issue #1492) ──────────────────────────────
