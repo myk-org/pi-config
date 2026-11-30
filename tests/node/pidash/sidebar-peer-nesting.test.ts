@@ -1076,7 +1076,6 @@ describe("parentSessionId propagation & disconnect preservation (#1527)", () => 
       getAsyncAgents: () => [],
       defaultCwd: process.cwd(),
       probeLocalHttp: async () => null,
-      pingLspBroker: async () => null,
     });
     let statusCode = 0;
     let body = "";

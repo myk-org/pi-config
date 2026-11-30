@@ -252,7 +252,6 @@ describe("left category sidebar and cross-category search (#1473)", () => {
     assert.match(rendered, /Git/);
     assert.match(rendered, /Subagent/);
     assert.match(rendered, /Session/);
-    assert.match(rendered, /LSP/);
   });
 
   it("scrolls sidebar window to expose tail categories on short terminals", () => {
@@ -311,7 +310,7 @@ describe("left category sidebar and cross-category search (#1473)", () => {
     assert.match(rendered, /Search: "turn_snapshots"/);
   });
 
-  it("surfaces real LSP keys across categories when typing lsp", () => {
+  it("surfaces real Coms sandbox keys across categories when typing sandbox", () => {
     const overlay = new SettingsOverlay(
       makeFakeTui(30),
       stubTheme,
@@ -321,10 +320,10 @@ describe("left category sidebar and cross-category search (#1473)", () => {
       () => {},
       () => {},
     );
-    for (const ch of "lsp") overlay.handleInput(ch);
+    for (const ch of "sandbox") overlay.handleInput(ch);
     const rendered = stripAnsi(overlay.render(120).join("\n"));
-    assert.match(rendered, /lsp_enabled \[LSP\]/);
-    assert.match(rendered, /lsp_servers \[LSP\]/);
+    assert.match(rendered, /coms_peer_sandbox \[Coms\]/);
+    assert.match(rendered, /coms_peer_sandbox_cpus \[Coms\]/);
   });
 
   it("matches real Trail category keys via cross-category search helper", () => {
@@ -378,8 +377,8 @@ describe("left category sidebar and cross-category search (#1473)", () => {
     assert.equal(closed, true);
   });
 
-  it("blocks writing real global_only lsp_enabled key to project scope in updateSetting", () => {
-    const res = updateSetting(projectDir, "project", "lsp_enabled", true);
+  it("blocks writing real global_only coms_peer_sandbox key to project scope in updateSetting", () => {
+    const res = updateSetting(projectDir, "project", "coms_peer_sandbox", "podman");
     assert.equal(res.ok, false);
     if (!res.ok) assert.match(res.error, /global-only/);
   });
