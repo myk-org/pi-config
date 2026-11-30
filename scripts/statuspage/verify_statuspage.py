@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 PILL_MAX = 46
 ALLOWED_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
@@ -116,6 +117,30 @@ def _shared_theme_tokens_ok(html: str, css: str) -> bool:
             return False
     effective = _resolve_effective_dark_tokens(css)
     return all(effective.get(token) == expected for token, expected in _EXPECTED_DARK_TOKENS.items())
+
+
+def _statuspage_favicon_ok(dom: str, html: str, *, expect_ready: bool) -> bool:
+    """Verify inline SVG favicon link exists, matches dark theme, and toggles the green dot cleanly."""
+    if "__FAVICON__" in html:
+        return False
+    link_match = re.search(r"<link\b[^>]*\bid=\"statuspage-favicon\"[^>]*>", dom, flags=re.IGNORECASE)
+    if not link_match:
+        return False
+    tag = link_match.group(0)
+    if not re.search(r'\brel="icon"', tag, flags=re.IGNORECASE):
+        return False
+    if not re.search(r'\btype="image/svg\+xml"', tag, flags=re.IGNORECASE):
+        return False
+    href_match = re.search(r'\bhref="(data:image/svg\+xml,[^"]+)"', tag)
+    if not href_match:
+        return False
+    svg = unquote(href_match.group(1).removeprefix("data:image/svg+xml,"))
+    if 'viewBox="0 0 32 32"' not in svg or "#0d1117" not in svg or "#30363d" not in svg:
+        return False
+    has_green_dot = "#3fb950" in svg
+    if has_green_dot != expect_ready:
+        return False
+    return "updateFavicon" in html and "computeHasReadyPr" in html and "STATUSPAGE_FAVICON_READY_DOT" in html
 
 
 def _has_blocking_merge_state(pr: dict, *, strict_behind_blocks: bool = False) -> bool:
@@ -487,6 +512,10 @@ def main(argv: list[str] | None = None) -> int:
         (
             "shared dark theme tokens are inlined and match extensions/shared/ui/theme-tokens.css",
             _shared_theme_tokens_ok(html, css),
+        ),
+        (
+            "inline SVG favicon is present and toggles the #3fb950 green dot cleanly with ready >= 1",
+            _statuspage_favicon_ok(dom, html, expect_ready=len(ready_in_json) >= 1),
         ),
     ]
     _ = gates

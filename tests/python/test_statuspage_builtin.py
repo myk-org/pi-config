@@ -6,9 +6,11 @@ import http.client
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +81,11 @@ def _render_and_verify(
     rendered = (
         template
         .replace("__TITLE__", f"{payload['repo']} — PR status")
+        .replace(
+            "__FAVICON__",
+            cards["favicon"]
+            or sp.statuspage_favicon_data_uri(int((payload.get("summary") or {}).get("ready_for_user") or 0) >= 1),
+        )
         .replace("__SHARED_THEME_CSS__", sp.load_shared_theme_css())
         .replace("__HEADING__", cards["page_title"] or f"{payload['repo']} PR status")
         .replace("__META__", cards["meta"])
@@ -1874,3 +1881,167 @@ def test_shared_theme_tokens_parity_across_all_three_uis() -> None:
     assert '@import "../../../shared/ui/theme-tokens.css";' in pidiff_css
     assert "__SHARED_THEME_CSS__" in status_html
     assert 'data-theme="dark"' in status_html
+
+
+# ── SVG Favicons & Status Page Live Ready Green Dot (#1621) ───────────────
+
+
+def test_statuspage_favicon_ssr_toggles_green_dot_with_ready_prs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Generated HTML includes inline SVG favicon with #3fb950 green dot iff ready_for_user >= 1."""
+    empty_payload = _make_payload("acme/favicon-none", [])
+    rendered_none, rc_none = _render_and_verify(monkeypatch, tmp_path / "out-fav-none", empty_payload)
+    assert rc_none == 0
+    assert "__FAVICON__" not in rendered_none
+    m_none = re.search(
+        r'<link id="statuspage-favicon" rel="icon" type="image/svg\+xml" href="data:image/svg\+xml,([^"]+)">',
+        rendered_none,
+    )
+    assert m_none is not None
+    svg_none = urllib.parse.unquote(m_none.group(1))
+    assert 'viewBox="0 0 32 32"' in svg_none
+    assert "#0d1117" in svg_none
+    assert "#30363d" in svg_none
+    assert "#3fb950" not in svg_none
+
+    ready_pr = _make_pr_stub(42, ready_for_user=True)
+    ready_payload = _make_payload("acme/favicon-ready", [ready_pr])
+    rendered_ready, rc_ready = _render_and_verify(monkeypatch, tmp_path / "out-fav-ready", ready_payload)
+    assert rc_ready == 0
+    m_ready = re.search(
+        r'<link id="statuspage-favicon" rel="icon" type="image/svg\+xml" href="data:image/svg\+xml,([^"]+)">',
+        rendered_ready,
+    )
+    assert m_ready is not None
+    svg_ready = urllib.parse.unquote(m_ready.group(1))
+    assert 'viewBox="0 0 32 32"' in svg_ready
+    assert "#3fb950" in svg_ready
+
+
+def test_verify_statuspage_catches_favicon_violations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """verify_statuspage.py fails when the favicon link is missing, unreplaced, or has wrong green-dot state."""
+    ready_pr = _make_pr_stub(7, ready_for_user=True)
+    out_dir = tmp_path / "out-fav-verify"
+    rendered, rc = _render_and_verify(monkeypatch, out_dir, _make_payload("acme/fav-verify", [ready_pr]))
+    assert rc == 0
+
+    # Missing green dot on a ready page fails
+    no_dot_uri = sp.statuspage_favicon_data_uri(False)
+    wrong_href = re.sub(
+        r'(<link id="statuspage-favicon" rel="icon" type="image/svg\+xml" href=")[^"]+(")',
+        rf"\g<1>{no_dot_uri}\g<2>",
+        rendered,
+        count=1,
+    )
+    (out_dir / "index.html").write_text(wrong_href, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/fav-verify"]) == 1
+
+    # Missing link element fails
+    removed_link = re.sub(r'<link id="statuspage-favicon"[^>]*>', "", rendered, count=1)
+    (out_dir / "index.html").write_text(removed_link, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/fav-verify"]) == 1
+
+    # Unreplaced placeholder fails
+    unreplaced = re.sub(
+        r'(<link id="statuspage-favicon" rel="icon" type="image/svg\+xml" href=")[^"]+(")',
+        r"\g<1>__FAVICON__\g<2>",
+        rendered,
+        count=1,
+    )
+    (out_dir / "index.html").write_text(unreplaced, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/fav-verify"]) == 1
+
+    # False positive green dot on a 0-ready page fails
+    out_zero = tmp_path / "out-fav-zero"
+    rendered_zero, rc_zero = _render_and_verify(monkeypatch, out_zero, _make_payload("acme/fav-zero", []))
+    assert rc_zero == 0
+    dot_uri = sp.statuspage_favicon_data_uri(True)
+    false_dot = re.sub(
+        r'(<link id="statuspage-favicon" rel="icon" type="image/svg\+xml" href=")[^"]+(")',
+        rf"\g<1>{dot_uri}\g<2>",
+        rendered_zero,
+        count=1,
+    )
+    (out_zero / "index.html").write_text(false_dot, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_zero), "--repo", "acme/fav-zero"]) == 1
+
+
+def test_statuspage_server_fallback_html_and_favicon_ico(tmp_path: Path) -> None:
+    """Status Page server returns 200 image/svg+xml for /favicon.ico (never 404/HTML) and reflects hub ready state."""
+    fallback = sp_srv._fallback_html(None).decode("utf-8")
+    assert "__FAVICON__" not in fallback
+    assert '<link id="statuspage-favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,' in fallback
+
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    _init_git_repo(repo_a)
+    _init_git_repo(repo_b)
+    out_a = tmp_path / "out-a"
+    out_b = tmp_path / "out-b"
+    out_a.mkdir()
+    out_b.mkdir()
+
+    stop_event = threading.Event()
+    server = sp_srv.StatusPageHTTPServer(
+        ("127.0.0.1", 0),
+        sp_srv.StatusPageHandler,
+        targets=[],
+        multi_repo=True,
+        stop_event=stop_event,
+        hub_mode=True,
+        registry_path=tmp_path / "repos.json",
+    )
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def get_favicon(path: str = "/favicon.ico") -> tuple[int, str, str]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8")
+        ctype = resp.getheader("Content-Type", "")
+        conn.close()
+        return resp.status, ctype, body
+
+    try:
+        # Empty hub still serves clean SVG (never 404 or HTML)
+        status, ctype, body = get_favicon("/favicon.ico")
+        assert status == 200
+        assert ctype.startswith("image/svg+xml")
+        assert "<svg " in body and "#3fb950" not in body
+
+        # Register two repos with 0 ready PRs
+        (out_a / "status.json").write_text(json.dumps({"repo": "acme/a", "summary": {"ready_for_user": 0}}))
+        (out_b / "status.json").write_text(json.dumps({"repo": "acme/b", "summary": {"ready_for_user": 0}}))
+        target_a, _ = server.register_repo(repo_a, label="a", out_dir=out_a)
+        server.register_repo(repo_b, label="b", out_dir=out_b)
+
+        status, ctype, body = get_favicon("/favicon.ico")
+        assert status == 200
+        assert ctype.startswith("image/svg+xml")
+        assert "#3fb950" not in body
+
+        # Repo B becomes ready -> both root and prefixed /favicon.ico include #3fb950 green dot
+        (out_b / "status.json").write_text(json.dumps({"repo": "acme/b", "summary": {"ready_for_user": 1}}))
+        status, ctype, body = get_favicon("/favicon.ico")
+        assert status == 200
+        assert ctype.startswith("image/svg+xml")
+        assert "#3fb950" in body
+
+        status_r, ctype_r, body_r = get_favicon(f"/r/{target_a.slug}/favicon.ico")
+        assert status_r == 200
+        assert ctype_r.startswith("image/svg+xml")
+        assert "#3fb950" in body_r
+
+        # Repo B drops back to 0 -> green dot disappears
+        (out_b / "status.json").write_text(json.dumps({"repo": "acme/b", "summary": {"ready_for_user": 0}}))
+        status, _ctype, body = get_favicon("/favicon.ico")
+        assert status == 200
+        assert "#3fb950" not in body
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

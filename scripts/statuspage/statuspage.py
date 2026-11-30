@@ -59,6 +59,34 @@ def load_shared_theme_css() -> str:
     return css
 
 
+STATUSPAGE_FAVICON_BASE_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect x="1" y="1" width="30" height="30" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="2"/>'
+    '<line x1="10.5" y1="12.5" x2="10.5" y2="20.5" stroke="#e6edf3" stroke-width="2.4" stroke-linecap="round"/>'
+    '<circle cx="10.5" cy="10" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/>'
+    '<circle cx="10.5" cy="22.5" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/>'
+    '<path d="M20.5 19.5v-5.5a3.5 3.5 0 0 0-3.5-3.5h-2.2" '
+    'fill="none" stroke="#388bfd" stroke-width="2.4" stroke-linecap="round"/>'
+    '<circle cx="20.5" cy="22.5" r="2.7" fill="none" stroke="#388bfd" stroke-width="2.2"/>'
+    "</svg>"
+)
+STATUSPAGE_FAVICON_READY_DOT = (
+    '<circle cx="25" cy="7" r="6" fill="#0d1117"/><circle cx="25" cy="7" r="4.5" fill="#3fb950"/>'
+)
+
+
+def statuspage_favicon_svg(has_ready: bool = False) -> str:
+    """Return the Status Page SVG favicon, with a top-right green ready badge when ``has_ready``."""
+    if not has_ready:
+        return STATUSPAGE_FAVICON_BASE_SVG
+    return STATUSPAGE_FAVICON_BASE_SVG.replace("</svg>", f"{STATUSPAGE_FAVICON_READY_DOT}</svg>")
+
+
+def statuspage_favicon_data_uri(has_ready: bool = False) -> str:
+    """Return an inline ``data:image/svg+xml,...`` URI for the Status Page favicon."""
+    return "data:image/svg+xml," + urllib.parse.quote(statuspage_favicon_svg(has_ready), safe="-_.!~*'()")
+
+
 OPEN = {"pending", "partial_implementation", "not_implemented", "focus_areas_edited"}
 
 AI_REVIEWER_MODES = frozenset({"auto", "qodo", "coderabbit", "both", "off"})
@@ -2988,6 +3016,7 @@ def static_cards(script: str) -> dict[str, str]:
         "open_issues",
         "merged",
         "no_pr",
+        "favicon",
     )
     empty = {k: "" for k in keys}
     shim = Path(__file__).parent / "statuspage.render.mjs"
@@ -3860,8 +3889,10 @@ def main(argv: list[str] | None = None) -> int:
     script_template = template.split("<script>", 1)[1].rsplit("</script>", 1)[0]
     script = script_template.replace("__DATA__", safe_data, 1)
     cards = static_cards(script)
+    has_ready = int((payload.get("summary") or {}).get("ready_for_user") or 0) >= 1
     replacements = {
         "__TITLE__": safe_title,
+        "__FAVICON__": cards["favicon"] or statuspage_favicon_data_uri(has_ready),
         "__SHARED_THEME_CSS__": load_shared_theme_css(),
         "__HEADING__": cards["page_title"] or f"{safe_heading} <span>— CI, reviews</span>",
         "__META__": cards["meta"],

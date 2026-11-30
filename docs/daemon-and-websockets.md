@@ -38,7 +38,7 @@ Two complementary servers handle real-time UI and IPC. They share the same WebSo
 
 **statuspage** listens strictly on `127.0.0.1` (`statuspage_port`, default `47145`, env `PI_STATUSPAGE_PORT`), writes `~/.pi/statuspage-server.lock`, enforces loopback client, `Host` (anti-DNS-rebinding), and `Origin` checks (HTTP `403` otherwise), and serves `GET /api/health`, `GET /repos.json`, `GET /events` (SSE), `POST /refresh`, and `POST /api/repos` in Hub mode. Logs live under `~/.pi/statuspage-server.log`.
 
-All three first-party web UIs (`pidash`, `pidiff`, and `statuspage`) share one canonical dark palette from `extensions/shared/ui/theme-tokens.css` (imported by `pidash-ui` and `pidiff-ui`, and inlined into self-contained `statuspage` HTML via `__SHARED_THEME_CSS__`).
+All three first-party web UIs (`pidash`, `pidiff`, and `statuspage`) share one canonical dark palette from `extensions/shared/ui/theme-tokens.css` (imported by `pidash-ui` and `pidiff-ui`, and inlined into self-contained `statuspage` HTML via `__SHARED_THEME_CSS__`). Each UI ships a cohesive dark-theme SVG favicon (`extensions/pidash/pidash-ui/public/favicon.svg`, `extensions/pidiff/pidiff-ui/public/favicon.svg`, and an inline SVG data URI on `statuspage` that dynamically shows a `#3fb950` top-right green dot whenever any repo in the hub — or the current repo in single-repo mode — has `ready_for_user >= 1`), and all three servers answer `GET /favicon.ico` cleanly (`200 image/svg+xml` or `204`, never `404` or SPA HTML fallback).
 
 > **Note:** Toggle any daemon with `pidash_enable`, `pidiff_enable`, or `statuspage_enable` (or their env vars). See [Configuration & Settings](configuration.html).
 
