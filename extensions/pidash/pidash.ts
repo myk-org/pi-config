@@ -27,7 +27,7 @@ import {
 import { getSetting } from "../orchestrator/project-settings.js";
 import { extractQaFromSession, jumpToQaPair } from "../orchestrator/qa-overlay.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { firstLiveExtensionCtx, isLiveExtensionCtx, resolveSessionStartCtx } from "../shared/live-ctx.js";
+import { firstLiveExtensionCtx, isHeadlessChildSession, isLiveExtensionCtx, resolveSessionStartCtx } from "../shared/live-ctx.js";
 import { markBrowserDispatch } from "../shared/ui-bridge.js";
 import { createLogger } from "../shared/logger.js";
 import { extractToolContentText } from "../shared/pidash-transcript-reducer.js";
@@ -528,7 +528,7 @@ export function shouldForwardPidashUiRequest(
   ctx: unknown,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  if (env.PI_COMS_SUPERVISED_PEER === "1" || env.PI_SUBAGENT_CHILD === "1") return false;
+  if (isHeadlessChildSession(env)) return false;
   if (!isLiveExtensionCtx(ctx)) return false;
   const { mode, hasUI } = ctx as { mode?: unknown; hasUI?: unknown };
   if (hasUI === false) return false;

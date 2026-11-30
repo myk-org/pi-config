@@ -33,8 +33,14 @@ import {
   parseSupervisorPodmanFlags,
   prepareSandboxAgentDir,
   prepareSandboxWorkspace,
+  prepareWorkspaceProjectDataMountpoint,
+  prepareWorkspaceProjectMemoryMountpoint,
+  resolveHostGlobalDataDir,
   resolveHostGlobalGitignore,
+  resolveHostGlobalMemoryDir,
   resolveHostPidiffPort,
+  resolveHostProjectDataDir,
+  resolveHostProjectMemoryDir,
   resolveHostQodoDir,
   resolveHostQodoLauncher,
   resolvePackageRoot,
@@ -347,6 +353,7 @@ async function startPodmanPeer() {
     hostAgentsDir,
     hostPromptsDir,
     hostPackageMounts,
+    hostGlobalPiMounts,
   } = prepareSandboxAgentDir({
     sandboxDir,
     hostAgentDir,
@@ -357,6 +364,32 @@ async function startPodmanPeer() {
   const gitconfigSeedPath = writeGitconfigSeed(sandboxDir, cwd, {
     hostGlobalGitignorePath: mountableGlobalGitignorePath,
   });
+  const hostGlobalMemoryDir = resolveHostGlobalMemoryDir(os.homedir(), {
+    createIfMissing: true,
+    logger: log,
+  });
+  const hostGlobalDataDir = resolveHostGlobalDataDir(os.homedir(), {
+    createIfMissing: true,
+    logger: log,
+  });
+  let hostProjectMemoryDir = resolveHostProjectMemoryDir(workspaceSourceCwd, {
+    workspaceDir: workspacePath,
+    homeDir: os.homedir(),
+    createIfMissing: true,
+    logger: log,
+  });
+  if (hostProjectMemoryDir && !prepareWorkspaceProjectMemoryMountpoint(workspacePath)) {
+    hostProjectMemoryDir = null;
+  }
+  let hostProjectDataDir = resolveHostProjectDataDir(workspaceSourceCwd, {
+    workspaceDir: workspacePath,
+    homeDir: os.homedir(),
+    createIfMissing: true,
+    logger: log,
+  });
+  if (hostProjectDataDir && !prepareWorkspaceProjectDataMountpoint(workspacePath)) {
+    hostProjectDataDir = null;
+  }
 
   // Stop any previous container with the same verified identity-hashed container name.
   try {
@@ -407,6 +440,11 @@ async function startPodmanPeer() {
     hostAgentsDir,
     hostPromptsDir,
     hostPackageMounts,
+    hostGlobalPiMounts,
+    hostGlobalMemoryDir,
+    hostGlobalDataDir,
+    hostProjectMemoryDir,
+    hostProjectDataDir,
     entrypointPath,
     gitconfigSeedPath,
     hostGlobalGitignorePath: mountableGlobalGitignorePath,

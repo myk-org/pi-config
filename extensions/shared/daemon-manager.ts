@@ -20,7 +20,7 @@ import { Type } from "typebox";
 import { createLogger, type Logger } from "./logger.js";
 import { TOOL_NAMESPACES } from "./tool-namespaces.js";
 import { findJitiPath } from "./find-jiti.js";
-import { isLiveExtensionCtx } from "./live-ctx.js";
+import { isHeadlessChildSession, isLiveExtensionCtx } from "./live-ctx.js";
 import { buildUiDist } from "../../scripts/serve-ui.ts";
 
 const log = createLogger("daemon-manager");
@@ -312,6 +312,19 @@ export function registerDaemonManageTool(pi: ExtensionAPI): void {
       ),
     }),
     async execute(_callId, params, _signal, _onUpdate, ctx) {
+      if (isHeadlessChildSession() && params.action !== "status") {
+        log.warn("daemon_manage_supervised_peer_blocked", { name: params.name, action: params.action });
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Refused: daemon_manage action "${params.action}" for "${params.name}" is blocked inside supervised COMS peers and subagent children. Only read-only "status" is permitted; ask the host orchestrator to control daemons.`,
+            },
+          ],
+          details: { ok: false, blocked: true, name: params.name, action: params.action },
+          isError: true,
+        };
+      }
       let executor = busHandlers.get(params.name) ?? localDaemonHandlers.get(pi)?.get(params.name);
       if (!executor) {
         try { pi.events?.emit?.(DAEMON_REQUEST_EVENT, undefined); } catch {}

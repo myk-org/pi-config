@@ -80,14 +80,22 @@ export function resolveSafeProjectDir(projectsDir: string, project: string): str
 	return path.dirname(resolved) === root ? resolved : null;
 }
 
-/** Resolve the effective COMS root directory for `cwd` via project settings, falling back to `~/.pi/coms`. */
+/** Resolve the effective COMS root directory for `cwd` via project settings, `PI_COMS_DIR`, or `~/.pi/coms`. */
 export function resolveComsDir(cwd = process.cwd()): string {
+	const envComsDir = (process.env.PI_COMS_DIR || "").trim();
+	// Inside a Podman peer container, the supervisor bind-mounts only the resolved
+	// `PI_COMS_DIR` subtree, so container-injected `PI_COMS_DIR` is authoritative over
+	// any mirrored host `coms_dir` setting (including `""` or `~/` paths).
+	if (process.env.PI_COMS_CONTAINER_NAME && envComsDir) {
+		return envComsDir;
+	}
 	try {
 		const configured = getSetting(cwd, "coms_dir");
-		if (typeof configured === "string" && configured.trim()) return configured;
+		if (typeof configured === "string" && configured.trim()) return configured.trim();
 	} catch {
-		/* fall back to default */
+		/* fall back to env/default */
 	}
+	if (envComsDir) return envComsDir;
 	return path.join(os.homedir(), ".pi", "coms");
 }
 

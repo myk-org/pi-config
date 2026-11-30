@@ -22,7 +22,7 @@ import {
   type DaemonAction,
   type DaemonActionResult,
 } from "../shared/daemon-manager.js";
-import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { getSetting } from "../orchestrator/project-settings.js";
@@ -306,6 +306,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
   if (shouldSkipOneshotRegister(log)) return;
 
+  const supervisedPeer = isHeadlessChildSession();
   const projectCwd = process.cwd();
   const enabled = Boolean(getSetting(projectCwd, "statuspage_enable"));
   if (!enabled) {
@@ -498,6 +499,12 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     ctx: any,
     actionOpts?: { notifyProgress?: boolean },
   ): Promise<DaemonActionResult> {
+    if (supervisedPeer && action !== "status") {
+      return {
+        ok: false,
+        text: `Refused: statuspage "${action}" is blocked inside supervised COMS peers. Only read-only "status" is permitted.`,
+      };
+    }
     const notifyProgress = actionOpts?.notifyProgress ?? false;
     if (action === "start") return startDaemon(ctx, notifyProgress);
     if (action === "stop") return stopDaemon(ctx);
@@ -525,6 +532,13 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     },
     executeAction,
   );
+
+  // Supervised COMS peers expose ONLY the read-only `status` executor for `daemon_manage` —
+  // never auto-spawn, register repos, or probe statuspage on session startup.
+  if (supervisedPeer) {
+    log.debug("statuspage_supervised_peer_readonly_only");
+    return;
+  }
 
   // Allow pidash to query current statuspage info whenever it connects after us.
   pi.events?.on?.("statuspage:request-info", () => {

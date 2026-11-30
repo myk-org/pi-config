@@ -24,6 +24,8 @@
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import {
+  accessSync,
+  constants as fsConstants,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -393,6 +395,23 @@ export interface FindSettingsOptions {
   scope?: SettingsScope;
 }
 
+/** True when `target` is read-only (e.g. a `:ro` Podman bind mount or `0o444`/`0o555` mode). */
+function isReadOnlyTarget(target: string): boolean {
+  try {
+    const st = lstatSync(target);
+    if ((st.mode & 0o222) === 0) return true;
+  } catch {
+    return false;
+  }
+  try {
+    accessSync(target, fsConstants.W_OK);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "EROFS" || code === "EACCES" || code === "EPERM";
+  }
+}
+
 /** ONE-TIME migration away from the legacy `.jsonc` file (issue #1086). */
 export function migrateLegacySettingsFile(dir: string, options: FindSettingsOptions = {}): void {
   if (!migrationAllowed(dir)) return;
@@ -415,6 +434,10 @@ export function migrateLegacySettingsFile(dir: string, options: FindSettingsOpti
   const target = join(dir, SETTINGS_FILENAMES[0]);
   if (existsSync(target)) {
     warnLegacyOnce("ignored", "settings_legacy_jsonc_ignored", legacy);
+    return;
+  }
+  if (isReadOnlyTarget(dir) || isReadOnlyTarget(legacy)) {
+    warnLegacyOnce("readonly", "settings_legacy_jsonc_readonly_skipped", legacy);
     return;
   }
 
@@ -469,6 +492,22 @@ export function findSettingsFile(dir: string, options: FindSettingsOptions = {})
   for (const name of SETTINGS_FILENAMES) {
     const file = join(dir, name);
     if (existsSync(file)) return file;
+  }
+  if (options.scope === "global") {
+    const legacy = join(dir, LEGACY_SETTINGS_FILENAME);
+    try {
+      const st = lstatSync(legacy);
+      if (
+        !st.isSymbolicLink() &&
+        st.isFile() &&
+        (isReadOnlyTarget(dir) || isReadOnlyTarget(legacy)) &&
+        readLegacySettings(legacy) !== null
+      ) {
+        return legacy;
+      }
+    } catch {
+      /* absent */
+    }
   }
   return null;
 }
