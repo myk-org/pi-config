@@ -17,14 +17,13 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hyperlink } from "@earendil-works/pi-tui";
 import {
-  isHeadlessChildSession,
   registerDaemonCommand,
   subscribeDaemonSettingsChanged,
   waitForDaemon,
   type DaemonAction,
   type DaemonActionResult,
 } from "../shared/daemon-manager.js";
-import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
   DEFAULT_BIND_ADDRESS,
   isLoopbackBindAddress,
@@ -330,6 +329,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
   if (shouldSkipOneshotRegister(log)) return;
 
+  const supervisedPeer = isHeadlessChildSession();
   const projectCwd = process.cwd();
   const getSpCwd = (ctx?: any): string => (typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : projectCwd);
   const isStatuspageEnabled = (ctx?: any): boolean => Boolean(getSetting(getSpCwd(ctx), "statuspage_enable"));
@@ -550,6 +550,12 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     ctx: any,
     actionOpts?: { notifyProgress?: boolean },
   ): Promise<DaemonActionResult> {
+    if (supervisedPeer && action !== "status") {
+      return {
+        ok: false,
+        text: `Refused: statuspage "${action}" is blocked inside supervised COMS peers. Only read-only "status" is permitted.`,
+      };
+    }
     const notifyProgress = actionOpts?.notifyProgress ?? false;
     if (action === "start") return startDaemon(ctx, notifyProgress);
     if (action === "stop") return stopDaemon(ctx);
@@ -578,6 +584,13 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     executeAction,
   );
 
+  // Supervised COMS peers expose ONLY the read-only `status` executor for `daemon_manage` —
+  // never auto-spawn, register repos, or probe statuspage on session startup.
+  if (supervisedPeer) {
+    log.debug("statuspage_supervised_peer_readonly_only");
+    return;
+  }
+
   // Allow pidash to query current statuspage info whenever it connects after us.
   pi.events?.on?.("statuspage:request-info", () => {
     emitInfo();
@@ -588,7 +601,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     new Set(["statuspage_bind", "statuspage_port", "statuspage_enable", "statuspage_auto_start"]),
     async ({ key, cwd }) => {
       const ctx = lastCtx;
-      if (isHeadlessChildSession(ctx)) return;
+      if (isHeadlessChildSession() || (ctx != null && !hasInteractiveTui(ctx))) return;
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
 
       if (key === "statuspage_enable") {

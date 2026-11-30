@@ -8,12 +8,14 @@
  */
 
 import type {
+  AsyncAgentStreamSnapshot,
   ChatMessage,
   CompactCustomSummary,
   CompactCustomType,
   MessageRole,
   SessionCommandInfo,
   TokenUsage,
+  ToolPartialCursor,
 } from "./types.ts";
 
 export const ASYNC_AGENT_TEXT_MAX = 32_768;
@@ -533,6 +535,162 @@ function appendFullOutputErrorNotice(text: string, details: any): string {
   return `${text}${text ? "\n" : ""}⚠️ Full output not saved: ${fullOutputError}`;
 }
 
+const ASYNC_TOOL_END_MAX_CHARS = 1000;
+const ASYNC_TRACKED_TOOL_CALLS_MAX = 64;
+export const ASYNC_TOOL_PARTIAL_TAIL_MAX = 1024;
+const ASYNC_STREAM_SNAPSHOT_PARTIALS_MAX = 16;
+
+interface AsyncAgentStreamState {
+  mode: "idle" | "text" | "thinking" | "tool_update" | "block";
+  activeToolCallId: string;
+  toolPartials: Map<string, ToolPartialCursor>;
+}
+
+const asyncAgentStreamStates = new WeakMap<object, AsyncAgentStreamState>();
+
+const ASYNC_STREAM_MODES = new Set<AsyncAgentStreamState["mode"]>([
+  "idle",
+  "text",
+  "thinking",
+  "tool_update",
+  "block",
+]);
+
+/** Build a bounded tail cursor from a cumulative `tool_execution_update` payload. */
+export function toToolPartialCursor(current: string): ToolPartialCursor {
+  return {
+    len: current.length,
+    tail: current.length > ASYNC_TOOL_PARTIAL_TAIL_MAX
+      ? current.slice(-ASYNC_TOOL_PARTIAL_TAIL_MAX)
+      : current,
+  };
+}
+
+function getAsyncStreamState(tracked: object): AsyncAgentStreamState {
+  let state = asyncAgentStreamStates.get(tracked);
+  if (!state) {
+    state = { mode: "idle", activeToolCallId: "", toolPartials: new Map() };
+    asyncAgentStreamStates.set(tracked, state);
+  }
+  return state;
+}
+
+/** Serialize bounded per-tool async stream state for session_snapshot and daemon reconciliation. */
+export function snapshotAsyncAgentStreamState(tracked: object): AsyncAgentStreamSnapshot | undefined {
+  const st = asyncAgentStreamStates.get(tracked);
+  if (!st || (st.mode === "idle" && st.toolPartials.size === 0)) return undefined;
+  const entries = Array.from(st.toolPartials.entries()).slice(-ASYNC_STREAM_SNAPSHOT_PARTIALS_MAX);
+  const toolPartials: Record<string, ToolPartialCursor> = {};
+  for (const [k, cursor] of entries) {
+    const tail = cursor.tail.length > ASYNC_TOOL_PARTIAL_TAIL_MAX
+      ? cursor.tail.slice(-ASYNC_TOOL_PARTIAL_TAIL_MAX)
+      : cursor.tail;
+    toolPartials[k] = {
+      len: Math.max(tail.length, cursor.len),
+      tail,
+    };
+  }
+  return {
+    mode: st.mode,
+    activeToolCallId: st.activeToolCallId,
+    toolPartials,
+  };
+}
+
+/** Restore bounded per-tool async stream state onto a hydrated or reconciled tracked object. */
+export function restoreAsyncAgentStreamState(
+  tracked: object,
+  snapshot: AsyncAgentStreamSnapshot | undefined,
+): void {
+  if (!snapshot || typeof snapshot !== "object") return;
+  const mode = ASYNC_STREAM_MODES.has(snapshot.mode) ? snapshot.mode : "idle";
+  const activeToolCallId = typeof snapshot.activeToolCallId === "string" ? snapshot.activeToolCallId : "";
+  const toolPartials = new Map<string, ToolPartialCursor>();
+  if (snapshot.toolPartials && typeof snapshot.toolPartials === "object") {
+    for (const [k, raw] of Object.entries(snapshot.toolPartials)) {
+      if (toolPartials.size >= ASYNC_STREAM_SNAPSHOT_PARTIALS_MAX) break;
+      if (!raw || typeof raw !== "object") continue;
+      const rec = raw as { len?: unknown; tail?: unknown };
+      if (typeof rec.tail !== "string") continue;
+      const tail = rec.tail.length > ASYNC_TOOL_PARTIAL_TAIL_MAX
+        ? rec.tail.slice(-ASYNC_TOOL_PARTIAL_TAIL_MAX)
+        : rec.tail;
+      const len = typeof rec.len === "number" && Number.isInteger(rec.len) && rec.len >= tail.length
+        ? rec.len
+        : tail.length;
+      toolPartials.set(k, { len, tail });
+    }
+  }
+  asyncAgentStreamStates.set(tracked, { mode, activeToolCallId, toolPartials });
+}
+
+/** Bound tool output while preserving both opening context and final error/summary lines. */
+export function boundToolEndText(text: string, maxChars = ASYNC_TOOL_END_MAX_CHARS): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 40) return text.slice(0, maxChars);
+  const estMarker = `\n… (${text.length} chars omitted) …\n`;
+  const budget = Math.max(0, maxChars - estMarker.length);
+  const headLen = Math.floor(budget / 2);
+  const tailLen = budget - headLen;
+  const omitted = Math.max(1, text.length - headLen - tailLen);
+  const marker = `\n… (${omitted} chars omitted) …\n`;
+  return `${text.slice(0, headLen)}${marker}${text.slice(text.length - tailLen)}`;
+}
+
+const MIN_INLINE_OVERLAP = 8;
+
+/**
+ * Compute only the newly appended suffix between consecutive `tool_execution_update`
+ * payloads. Handles cumulative full-buffer snapshots, identical repeats, rolling tail
+ * buffers of any overlap length (suffix/prefix overlap), and disjoint replacements.
+ */
+export function computeIncrementalDelta(
+  prev: string | ToolPartialCursor | undefined,
+  current: string,
+): { delta: string; replaced: boolean } {
+  if (!current) return { delta: "", replaced: false };
+  if (!prev) return { delta: current, replaced: false };
+  const prevLen = typeof prev === "string" ? prev.length : prev.len;
+  const prevTail = typeof prev === "string" ? prev : prev.tail;
+  if (!prevTail) return { delta: current, replaced: false };
+
+  // Fast exact cumulative check (handles both identical repeats and cumulative growth,
+  // including repetitive text, using only a bounded tail + prior length).
+  if (current.length >= prevLen && prevLen >= prevTail.length) {
+    const tailStart = prevLen - prevTail.length;
+    if (current.slice(tailStart, prevLen) === prevTail) {
+      return { delta: current.slice(prevLen), replaced: false };
+    }
+  }
+
+  // Fast path for long rolling-tail buffers sharing >= 64 chars.
+  if (prevTail.length >= 64) {
+    const anchor = prevTail.slice(-64);
+    const idx = current.lastIndexOf(anchor);
+    if (idx >= 0) {
+      const overlapLen = idx + anchor.length;
+      const matches = overlapLen >= prevTail.length
+        ? current.slice(overlapLen - prevTail.length, overlapLen) === prevTail
+        : prevTail.endsWith(current.slice(0, overlapLen));
+      if (matches) {
+        return { delta: current.slice(overlapLen), replaced: false };
+      }
+    }
+  }
+
+  // Fallback for shorter overlaps (< 64 chars) on both short and long previous buffers.
+  // Require either a line boundary or >= MIN_INLINE_OVERLAP chars to avoid false 1-char matches.
+  const maxShort = Math.min(63, prevTail.length, current.length);
+  for (let k = maxShort; k >= 1; k--) {
+    const candidate = current.slice(0, k);
+    if ((k >= MIN_INLINE_OVERLAP || candidate.endsWith("\n")) && prevTail.endsWith(candidate)) {
+      return { delta: current.slice(k), replaced: false };
+    }
+  }
+
+  return { delta: current, replaced: true };
+}
+
 /**
  * Append one inner `async_agent_event` payload onto an accumulated text buffer.
  * Shared by both the transcript reducer and the daemon's `asyncAgents` registry
@@ -544,27 +702,79 @@ export function appendAsyncAgentEventText(
   maxChars = ASYNC_AGENT_TEXT_MAX,
 ): boolean {
   if (!inner || typeof inner !== "object") return false;
+  const st = getAsyncStreamState(tracked);
   let changed = false;
 
   if (inner.type === "message_update" && inner.assistantMessageEvent) {
     const ae = inner.assistantMessageEvent;
-    if (ae.type === "text_delta" && ae.delta) {
-      tracked.text += ae.delta;
+    if (ae.type === "text_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
+      if (
+        (st.mode === "thinking" || st.mode === "tool_update" || st.mode === "block") &&
+        tracked.text &&
+        !tracked.text.endsWith("\n") &&
+        !ae.delta.startsWith("\n")
+      ) {
+        tracked.text += `\n${ae.delta}`;
+      } else {
+        tracked.text += ae.delta;
+      }
+      st.mode = "text";
+      changed = true;
+    } else if (ae.type === "thinking_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
+      if (st.mode === "thinking") {
+        tracked.text += ae.delta;
+      } else {
+        const prefix = tracked.text ? (tracked.text.endsWith("\n") ? "" : "\n") : "";
+        tracked.text += `${prefix}💭 Thinking:\n${ae.delta}`;
+        st.mode = "thinking";
+      }
       changed = true;
     }
   }
 
   if (inner.type === "tool_execution_start") {
+    const callKey = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : "__default__";
+    st.toolPartials.delete(callKey);
+    st.mode = "block";
+    st.activeToolCallId = "";
     const name = inner.toolName || "tool";
-    const preview = formatToolCallSummary(formatToolCallDetail(name, inner.args), 100);
+    const preview = formatToolCallSummary(formatToolCallDetail(name, inner.args), 120);
     const detail = preview ? ` ${preview}` : "";
     tracked.text += `\n🔧 ${name}${detail}`;
     changed = true;
   }
 
+  if (inner.type === "tool_execution_update") {
+    const callKey = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : "__default__";
+    const current = extractToolContentText(inner.partialResult?.content);
+    if (current) {
+      const prev = st.toolPartials.get(callKey);
+      const { delta, replaced } = computeIncrementalDelta(prev, current);
+      if (st.toolPartials.has(callKey)) {
+        st.toolPartials.delete(callKey);
+      } else if (st.toolPartials.size >= ASYNC_TRACKED_TOOL_CALLS_MAX) {
+        const oldest = st.toolPartials.keys().next();
+        if (!oldest.done) st.toolPartials.delete(oldest.value);
+      }
+      st.toolPartials.set(callKey, toToolPartialCursor(current));
+      if (delta) {
+        const sameStream = st.mode === "tool_update" && st.activeToolCallId === callKey && !replaced;
+        const prefix = !sameStream && tracked.text && !tracked.text.endsWith("\n") ? "\n" : "";
+        tracked.text += `${prefix}${delta}`;
+        st.mode = "tool_update";
+        st.activeToolCallId = callKey;
+        changed = true;
+      }
+    }
+  }
+
   if (inner.type === "tool_execution_end") {
+    const callKey = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : "__default__";
+    st.toolPartials.delete(callKey);
+    st.mode = "block";
+    st.activeToolCallId = "";
     const extracted = extractToolContentText(inner.result?.content);
-    const rawResult = extracted ? extracted.slice(0, 200) : "";
+    const rawResult = extracted ? boundToolEndText(extracted, ASYNC_TOOL_END_MAX_CHARS) : "";
     const result = appendFullOutputErrorNotice(rawResult, inner.result?.details);
     if (result) {
       tracked.text += `\n${inner.isError ? "✗" : "✓"} ${result}`;

@@ -25,6 +25,7 @@ import { existsSync, readFileSync } from "node:fs";
 import type { Api, AssistantMessage, Context, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 import { resolveStorePath } from "../pitasks/task-store.js";
+import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import {
@@ -230,7 +231,7 @@ export function isAdvisorEligible(
   }
   const isHeadless =
     isPiOneshotInvocation() ||
-    process.env.PI_COMS_SUPERVISED_PEER === "1" ||
+    isHeadlessChildSession() ||
     ctx?.hasUI === false ||
     (ctx?.mode !== undefined && ctx.mode !== "tui");
   if (isHeadless) {

@@ -38,6 +38,8 @@ Two complementary servers handle real-time UI and IPC. They share the same WebSo
 
 **statuspage** listens on `statuspage_bind` (default `127.0.0.1`, global-only, env `PI_STATUSPAGE_BIND`, CLI `--bind`) and `statuspage_port` (default `47145`, env `PI_STATUSPAGE_PORT`), writes `~/.pi/statuspage-server.lock`, and serves `GET /api/health`, `GET /repos.json`, `GET /status.json`, `GET /events` (SSE), `POST /refresh`, and `POST /api/repos` in Hub mode. When bound to loopback, all requests enforce loopback client, `Host`, and `Origin` checks; when configured non-loopback, read-only `GET` routes accept clients reaching that bind (with same-origin check on `Origin`), while all mutating `POST`/`DELETE` endpoints (`/refresh`, `/register`, `/unregister`, `/api/repos`) remain strictly loopback-only (`127.0.0.1` / `::1`). Logs live under `~/.pi/statuspage-server.log`.
 
+All three first-party web UIs (`pidash`, `pidiff`, and `statuspage`) share one canonical dark palette from `extensions/shared/ui/theme-tokens.css` (imported by `pidash-ui` and `pidiff-ui`, and inlined into self-contained `statuspage` HTML via `__SHARED_THEME_CSS__`).
+
 > **Note:** Toggle any daemon with `pidash_enable`, `pidiff_enable`, or `statuspage_enable` (or their env vars). See [Configuration & Settings](configuration.html).
 
 ### Health checks, heartbeats, and reconnect
@@ -65,7 +67,7 @@ In addition to `GET /api/health` and `GET /api/sessions`, `pidash` exposes 14 re
 | `GET /api/peers` | `project=<slug\|*>`, `format=array` | Live COMS peer counts (`total`, `busy`, `idle`) and per-peer metadata (`name`, `project`, `busy`, `contextUsedPct`, `queueDepth`, `workload`, `cwd`, `model`, `purpose`, `pid`, `hostPid`, `container`, `sandbox`, `alive`, `startedAt`, `heartbeatAt`). Pass `format=array` for the legacy bare-array shape. |
 | `GET /api/worktrees` | `cwd=<repo>` | Git worktree count, `ghostDirCount`, and per-worktree branch/head/dirty/changedFiles/main/active COMS peers |
 | `GET /api/tasks` | `cwd=<repo>`, `session=<id>`, `assignee=<user\|llm\|all>` | Open/pending/in-progress/completed/`userPending` (`[you]`) task counts and summary rows |
-| `GET /api/agents` | `session=<id>` | Live running async/sync subagents tracked on `/ws/async` (`id`, `name`, `agent`, `mode`, `status`, `elapsedMs`, `currentTool`, `cwd`, `taskId`) |
+| `GET /api/agents` | `session=<id>` | Live running async/sync subagents tracked on `/ws/async` (`id`, `name`, `agent`, `mode`, `status`, `elapsedMs`, `currentTool`, `cwd`, `taskId`) plus live read-only attached `subagentSessions` (`subagentChild`, `subagentAgent`, `subagentName`, `parentSessionId`) |
 | `GET /api/crons` | `cwd=<repo>` | Active and paused durable scheduled crons (`id`, `description`, `intervalSeconds`, `persist`, `paused`, `quietOnNoop`, `lastOutcome`, `lastRunAt`) |
 | `GET /api/settings` | `cwd=<repo>`, `category=<cat>`, `only_overrides=true` | Per-scope `effective`/`project`/`global`/`env`/`default`/`source`/`global_only`/`terminal_only` breakdown with secret keys masked and inline credentials redacted |
 | `GET /api/memory` | `cwd=<repo>` | Topic count, token budget `%`, last dream watermark timestamp, auto-dream config, and pending promotions count |
@@ -75,7 +77,7 @@ In addition to `GET /api/health` and `GET /api/sessions`, `pidash` exposes 14 re
 | `GET /api/daemons` | `cwd=<repo>` | Health, ports, effective `bind` addresses, and URLs for `pidash`, `pidiff`, `statuspage`, and `pi-sidecar` (when active) |
 | `GET /api/security` | `cwd=<repo>` | Read-only policy posture counts/flags only (`secret_obfuscation`, `untrusted_tool_fencing`, `restricted_folders`, `tool_permissions`, `turn_snapshots`, `advisor`; never secret values or paths) |
 | `GET /api/version` | — | Installed `pi`, `MIN_PI_VERSION`, `pi-orchestrator-config`, `myk-pi-tools`, and Node versions |
-| `GET /api/status` | `cwd=<repo>`, `project=<slug\|*>` | Combined JSON snapshot aggregating sessions and all 14 domains in one request |
+| `GET /api/status` | `cwd=<repo>`, `project=<slug\|*>` | Combined JSON snapshot aggregating sessions (including live `subagentChild` metadata and count) and all 13 domains in one request |
 | `GET /api/podman-build-status` | — | Current rootless Podman peer image pre-warm build status |
 
 **Security guarantees:**
@@ -95,7 +97,7 @@ Side-panel parity commands (`tasks-list`, `worktrees-list`, `worktrees-detail`, 
 - **Files appear under `.pi/tmp/`:** Expect job folders, result JSON, and debug logs there, plus pidiff lockfiles under `.pi/run/`. They are project-scoped working state, not source code — keep `.pi/` out of git (the installer can configure this; see [Installation & Quickstart](quickstart.html)).
 - **Graceful degradation:** If a daemon cannot start (port busy, slow first compile, firewall), the terminal session keeps working; real-time dashboard features simply stay disconnected until `/pidash start` or `/pidiff start` succeeds.
 
-> **Note:** Interactive TUI sessions connect to and auto-spawn `pidash` and `pidiff`. Supervised headless COMS RPC peers (`PI_COMS_SUPERVISED_PEER=1`) attach (without auto-spawning) to an already-running `pidash` daemon for Coms sidebar visibility on a slower 60s git-status cadence (skipping periodic worktree scans), with snapshot watching and browser control restricted to localhost clients, and also attach (without auto-spawning) to the repository's running `pidiff` server via the shared repo root lockfile so PiDash exposes a direct `diff` deep-link to each peer's worktree and branch. Unsupervised RPC (`pi-sidecar`), `print`/`json`, and subagent child (`PI_SUBAGENT_CHILD=1`) sessions do not connect to either daemon.
+> **Note:** Interactive TUI sessions connect to and auto-spawn `pidash` and `pidiff`. Supervised headless COMS RPC peers (`PI_COMS_SUPERVISED_PEER=1`) attach (without auto-spawning) to an already-running `pidash` daemon for Coms sidebar visibility on a slower 60s git-status cadence (skipping periodic worktree scans), with snapshot watching and browser control restricted to localhost clients, and also attach (without auto-spawning) to the repository's running `pidiff` server via the shared repo root lockfile so PiDash exposes a direct `diff` deep-link to each peer's worktree and branch. Live subagent children (`PI_SUBAGENT_CHILD=1`, except internal `fireAndForget` dreaming workers which set `PI_PIDASH_DISABLE=1`) attach read-only (without auto-spawning) to an already-running `pidash` daemon, register with `subagentChild`, `subagentAgent`, `subagentName`, and `parentSessionId` so they nest under their spawning main session or supervised peer, never forward UI/Discord prompts or accept browser mutations, and auto-remove on disconnect without entering Archived; subagent children never connect to `pidiff`. Unsupervised RPC (`pi-sidecar`) and non-subagent `print`/`json` sessions do not connect to either daemon.
 
 ## Related Pages
 

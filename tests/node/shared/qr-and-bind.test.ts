@@ -720,11 +720,11 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
     const { pi } = makeEventPi();
     let applied = 0;
 
-    assert.equal(isHeadlessChildSession(undefined, { PI_SUBAGENT_CHILD: "1" }), true);
-    assert.equal(isHeadlessChildSession(undefined, { PI_COMS_SUPERVISED_PEER: "1" }), true);
-    assert.equal(isHeadlessChildSession({ hasUI: false, mode: "rpc" }, {}), true);
+    assert.equal(isHeadlessChildSession({ PI_SUBAGENT_CHILD: "1" }), true);
+    assert.equal(isHeadlessChildSession({ PI_COMS_SUPERVISED_PEER: "1" }), true);
+    assert.equal(isHeadlessChildSession({}), false);
 
-    const unsub = subscribeDaemonSettingsChanged(
+    const unsubEnv = subscribeDaemonSettingsChanged(
       pi,
       new Set(["pidash_bind"]),
       () => { applied++; },
@@ -734,11 +734,22 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
         env: { PI_COMS_SUPERVISED_PEER: "1" },
       },
     );
+    const unsubRpcCtx = subscribeDaemonSettingsChanged(
+      pi,
+      new Set(["pidash_bind"]),
+      () => { applied++; },
+      {
+        debounceMs: 0,
+        getCtx: () => ({ hasUI: false, mode: "rpc" }),
+        env: {},
+      },
+    );
 
     pi.events.emit("pi-config:settings-changed", { key: "pidash_bind", cwd: "/tmp" });
     pi.events.emit("orchestrator:settings-changed", { key: "pidash_bind", cwd: "/tmp" });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(applied, 0);
-    unsub();
+    unsubEnv();
+    unsubRpcCtx();
   });
 });

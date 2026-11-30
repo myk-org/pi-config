@@ -18,7 +18,6 @@ import {
   createDaemonClient,
   ensureUiBuilt,
   getGitBranch,
-  isHeadlessChildSession,
   spawnDaemon,
   subscribeDaemonSettingsChanged,
 } from "../shared/daemon-manager.js";
@@ -30,7 +29,7 @@ import {
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { markHumanRelayedPrompt, resolveBridgeSessionKey } from "../shared/session-bridge.js";
-import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
@@ -413,7 +412,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     new Set(["pidiff_bind", "pidiff_enable"]),
     async ({ key, cwd }) => {
       const ctx = client.lastCtx;
-      if (isHeadlessChildSession(ctx, registrationEnv)) return;
+      if (isHeadlessChildSession(registrationEnv) || (ctx != null && !hasInteractiveTui(ctx, registrationEnv))) return;
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
 
       if (key === "pidiff_enable") {

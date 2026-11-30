@@ -2,7 +2,7 @@
  * Async agent infrastructure — background agent spawning, polling, result watching.
  */
 
-import { parseAsyncOutputLine } from "./async-status-parse.js";
+import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
 import { isProcessAlive, signalAndReportSurvivors } from "./async-kill-signal.js";
 import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
@@ -696,7 +696,7 @@ export function registerAsyncAgents(
     discoverAgents?: (cwd: string, scope: "both") => Pick<AgentDiscoveryResult, "agents">;
   } = {},
 ): {
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] };
   reviveAsyncJob: (jobRef: AsyncStatusJobView | string) => Promise<ReviveJobResult>;
   /** The full job record: callers read `taskStorePath` and the delivery flags off it. */
@@ -810,7 +810,11 @@ export function registerAsyncAgents(
       return fragment;
     }
   }
-  function readPartialWorkerOutput(job: Pick<AsyncJob, "id" | "workerDir">, budget: number): string {
+  function readPartialWorkerOutput(
+    job: Pick<AsyncJob, "id" | "workerDir">,
+    budget: number,
+    opts?: { includeLiveProgress?: boolean },
+  ): string {
     const outputPath = path.join(job.workerDir, "output.log");
     try {
       if (!fs.existsSync(outputPath)) {
@@ -837,12 +841,16 @@ export function registerAsyncAgents(
         // land on a record boundary. Unparseable lines are recovered leniently below instead.
         log.debug("kill_output_tail_read", { job: job.id, size, read: MAX_TAIL_BYTES });
       }
-      // Concatenate each parsed value VERBATIM. parseAsyncOutputLine returns text deltas
-      // unchanged and prefixes tool events with a newline, so appending preserves both the
-      // fragment boundaries of a streamed word ("Hel" + "lo") and the event boundaries.
-      // Splitting each value into lines and rejoining with "\n" turned "Hel" "lo" into
-      // "Hel\nlo" — corrupting the recovered text of every killed agent.
+      // Concatenate each parsed chunk VERBATIM via the stateful stream parser so inline
+      // deltas ("Hel" + "lo") stay joined and tool/agent transitions break onto clean lines.
+      // Thinking and intermediate tool stdout are excluded by default so killed-worker
+      // recoveries delivered to the orchestrator LLM are not displaced by internal progress.
       let text = "";
+      const includeLive = opts?.includeLiveProgress === true;
+      const streamParser = createAsyncStreamParser({
+        includeThinking: includeLive,
+        includeToolUpdates: includeLive,
+      });
       // Truncated-record recovery runs on any line that fails to parse, but recoverTruncatedDelta
       // decides on what the line CONTAINS: a partial assistant event keeps its type markers,
       // while stderr and complete-but-rejected events never qualify. `usedTailRead && i === 0`
@@ -852,8 +860,10 @@ export function registerAsyncAgents(
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         if (!line.trim()) continue;
-        const parsed = parseAsyncOutputLine(line)
-          ?? recoverTruncatedDelta(line, usedTailRead && i === 0);
+        const chunk = streamParser.parseLine(line);
+        const parsed = chunk !== null
+          ? formatStreamChunkText(chunk, text)
+          : recoverTruncatedDelta(line, usedTailRead && i === 0);
         if (parsed === null) continue;
         text += parsed;
       }
@@ -1606,7 +1616,7 @@ export function registerAsyncAgents(
     task: string,
     cwd: string,
     agents: AgentConfig[],
-    options?: { fireAndForget?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState },
+    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState },
   ): { id: string; error?: string; model?: string } {
     const agent = agents.find(a => a.name === agentName);
     if (!agent) return { id: "", error: `Unknown agent: "${agentName}"` };
@@ -1701,6 +1711,9 @@ export function registerAsyncAgents(
       parentModelId: options?.parentModelId,
       parentProvider: options?.parentProvider,
       parentSessionId,
+      displayName: options?.name,
+      parentPidashSessionId: `${process.pid}:${process.cwd()}`,
+      disablePidash: options?.disablePidash === true,
       explicit: options?.explicit,
       extraEnv,
       onWarn: (msg) => log.warn("agent conditional evaluation:", msg),
@@ -2313,6 +2326,10 @@ export function registerAsyncAgents(
       reviveJob: (job) => reviveAsyncJob(job),
       formatDuration,
       readLiveStatus: (workerDir) => readAsyncStatus(workerDir),
+      readJobOutput: (id) =>
+        listSyncAgentRunsWithFinished().find((r) => r.id === id)?.outputTail
+        ?? asyncState.jobs.get(id)?.output
+        ?? recentFinishedJobs.get(id)?.output,
     });
   }
 
@@ -2367,7 +2384,7 @@ export function registerAsyncAgents(
         const job = matches[0];
         const budget = Math.max(200, Math.min(20000, params.max_chars ?? 4000));
         let tail = job.workerDir
-          ? readPartialWorkerOutput({ id: job.id, workerDir: job.workerDir }, budget)
+          ? readPartialWorkerOutput({ id: job.id, workerDir: job.workerDir }, budget, { includeLiveProgress: true })
           : "";
         if (!tail) {
           const memOutput = (

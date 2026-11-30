@@ -42,9 +42,9 @@ Open the async overlay:
 /async
 ```
 
-This shows queued and running jobs, elapsed time, and live output. Press `Enter` to inspect a job, press `x` to kill the focused job, press `Space` to multi-select rows and `x` again to kill the whole selection, or press `X` to immediately kill every running and queued job (no confirmation prompt).
+This shows queued and running jobs, elapsed time, and live output. Press `Enter` to open the live detail stream (concatenating assistant tokens inline, showing muted `💭 Thinking:` blocks, deduplicated live tool stdout progress, rich tool arguments such as file paths/patterns/queries/commands, and bounded 1000-character tool results via low-latency `fs.watch` + 150ms fallback polling while auto-following the bottom without yanking your viewport if you scroll up). Press `x` to kill the focused job, press `Space` to multi-select rows and `x` again to kill the whole selection, or press `X` to immediately kill every running and queued job (no confirmation prompt).
 
-Sync subagents run in the foreground of your turn, but they are real child processes, so they appear here too with a `sync` marker, their elapsed time and the tool they are running. `x` on a sync row aborts that process: the same SIGTERM → SIGKILL (after 5s) escalation the async kill uses. A sync agent's *result* still arrives in the orchestrator's turn, not as a follow-up message — the row is visibility plus an abort handle, nothing more. The footer counts both: `⏳ agents: 3 (2 async, 1 sync)`, and stays `⏳ async: N` when only async jobs run.
+Sync subagents run in the foreground of your turn, but they are real child processes, so they appear here too with a `sync` marker, their elapsed time, the tool they are running, and their live streamed output when you press `Enter`. `x` on a sync row aborts that process: the same SIGTERM → SIGKILL (after 5s) escalation the async kill uses. A sync agent's *result* still arrives in the orchestrator's turn, not as a follow-up message — the row is visibility plus an abort handle, nothing more. The footer counts both: `⏳ agents: 3 (2 async, 1 sync)`, and stays `⏳ async: N` when only async jobs run.
 
 3. Stop async work when needed.
 

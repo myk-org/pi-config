@@ -12,6 +12,8 @@ import {
   applyTranscriptEvent,
   ASYNC_AGENT_TEXT_MAX,
   extractToolContentText,
+  restoreAsyncAgentStreamState,
+  snapshotAsyncAgentStreamState,
   type TranscriptAddOptions,
   type TranscriptRefs,
   type TranscriptSink,
@@ -95,10 +97,10 @@ export function buildSessionNotification(
  * 0.0.0.0 without browser authentication.
  */
 export function authorizeSupervisedPeerBrowserAccess(opts: {
-  targetSession: Pick<SessionInfo, "supervisedPeer"> | null | undefined;
+  targetSession: Pick<SessionInfo, "supervisedPeer" | "localhostOnly"> | null | undefined;
   remoteAddress: string | undefined | null;
 }): { allowed: true } | { allowed: false; reason: string } {
-  if (opts.targetSession?.supervisedPeer !== true) {
+  if (opts.targetSession?.supervisedPeer !== true && opts.targetSession?.localhostOnly !== true) {
     return { allowed: true };
   }
   if (!isLoopbackAddress(opts.remoteAddress)) {
@@ -115,7 +117,7 @@ export function authorizeSupervisedPeerBrowserAccess(opts: {
  * live events or broadcasts originating from `session`.
  */
 export function shouldDeliverSupervisedPeerBroadcast(opts: {
-  session: Pick<SessionInfo, "supervisedPeer"> | null | undefined;
+  session: Pick<SessionInfo, "supervisedPeer" | "localhostOnly"> | null | undefined;
   remoteAddress: string | undefined | null;
 }): boolean {
   return authorizeSupervisedPeerBrowserAccess({
@@ -191,6 +193,8 @@ export function handlePidashBrowserWatch(opts: {
   return watchId;
 }
 
+export const SUBAGENT_READ_ONLY_REASON = "Subagent sessions are read-only.";
+
 export function handlePidashBrowserMessage(opts: {
   ws: { send: (data: string) => void };
   parsed: any;
@@ -203,6 +207,13 @@ export function handlePidashBrowserMessage(opts: {
 
   if (parsed.type === "prompt" && (parsed.text || parsed.images) && parsed.sessionId) {
     const piClient = piClients.get(parsed.sessionId);
+    if (piClient?.session?.subagentChild === true) {
+      log.warn("subagent_child_prompt_rejected", { sessionId: parsed.sessionId });
+      try {
+        ws.send(JSON.stringify({ type: "notification", level: "warning", message: SUBAGENT_READ_ONLY_REASON }));
+      } catch {}
+      return false;
+    }
     const peerAuth = authorizeSupervisedPeerBrowserAccess({
       targetSession: piClient?.session,
       remoteAddress,
@@ -232,6 +243,10 @@ export function handlePidashBrowserMessage(opts: {
   if (parsed.type === "extension_ui_response" && parsed.id) {
     if (!parsed.sessionId) return false;
     const piClient = piClients.get(parsed.sessionId);
+    if (piClient?.session?.subagentChild === true) {
+      log.warn("subagent_child_ui_response_rejected", { sessionId: parsed.sessionId, id: parsed.id });
+      return false;
+    }
     const peerAuth = authorizeSupervisedPeerBrowserAccess({
       targetSession: piClient?.session,
       remoteAddress,
@@ -259,6 +274,19 @@ export function handlePidashBrowserMessage(opts: {
   if (parsed.type === "pidash-command") {
     if (!parsed.sessionId) return false;
     const piClient = piClients.get(parsed.sessionId);
+    if (piClient?.session?.subagentChild === true) {
+      log.debug("subagent_child_command_rejected", { sessionId: parsed.sessionId, command: parsed.command });
+      try {
+        if (isWorktreeCommand(parsed.command)) {
+          ws.send(JSON.stringify(buildWorktreeCommandErrorFrame(parsed, SUBAGENT_READ_ONLY_REASON, piClient.session.cwd ?? "")));
+        } else if (isQaCommand(parsed.command)) {
+          ws.send(JSON.stringify(buildQaCommandErrorFrame(parsed, SUBAGENT_READ_ONLY_REASON)));
+        } else if (parsed.command !== "list-commands") {
+          ws.send(JSON.stringify({ type: "notification", level: "warning", message: SUBAGENT_READ_ONLY_REASON }));
+        }
+      } catch {}
+      return false;
+    }
     const peerAuth = authorizeSupervisedPeerBrowserAccess({
       targetSession: piClient?.session,
       remoteAddress,
@@ -885,14 +913,17 @@ export function reconcileActiveAsyncAgents(
     });
 
     const tracked = state.asyncMsgs.get(agent.id);
-    if (tracked && agent.text) {
-      tracked.text = agent.text;
-      const body = tracked.text.trim();
-      if (body) {
-        patchViewMessage(state, tracked.msgId, (m) => {
-          const header = m.text.split("\n")[0];
-          return { ...m, text: `${header}\n${body}` };
-        });
+    if (tracked) {
+      restoreAsyncAgentStreamState(tracked, snapshotAsyncAgentStreamState(agent));
+      if (agent.text) {
+        tracked.text = agent.text;
+        const body = tracked.text.trim();
+        if (body) {
+          patchViewMessage(state, tracked.msgId, (m) => {
+            const header = m.text.split("\n")[0];
+            return { ...m, text: `${header}\n${body}` };
+          });
+        }
       }
     }
     reconciled++;
@@ -1065,9 +1096,10 @@ export function createAsyncAgentRegistry(
 
 export function buildSessionSnapshot(client: PiClient): SessionSnapshotPayload {
   const state = client.viewState;
-  const asyncMsgs: Record<string, { msgId: string; text: string }> = {};
+  const asyncMsgs: SessionSnapshotPayload["live"]["asyncMsgs"] = {};
   for (const [id, entry] of state.asyncMsgs.entries()) {
-    asyncMsgs[id] = { ...entry };
+    const streamState = snapshotAsyncAgentStreamState(entry);
+    asyncMsgs[id] = streamState ? { ...entry, streamState } : { ...entry };
   }
 
   const pendingUiRequests: PendingUiRequestPayload[] = [];
@@ -1225,10 +1257,18 @@ function registeredSession(parsed: any): SessionInfo {
     statuspageSlug: typeof parsed.statuspageSlug === "string" && parsed.statuspageSlug.trim() ? parsed.statuspageSlug.trim() : null,
     thinkingLevel: parsed.thinkingLevel || "medium",
     name: parsed.name || undefined,
-    comsName: parsed.comsName || undefined,
-    comsPurpose: parsed.comsPurpose || undefined,
-    comsProject: parsed.comsProject || undefined,
-    ...(parsed.supervisedPeer === true ? { supervisedPeer: true } : {}),
+    comsName: parsed.subagentChild === true ? undefined : (parsed.comsName || undefined),
+    comsPurpose: parsed.subagentChild === true ? undefined : (parsed.comsPurpose || undefined),
+    comsProject: parsed.subagentChild === true ? undefined : (parsed.comsProject || undefined),
+    ...(parsed.supervisedPeer === true && parsed.subagentChild !== true ? { supervisedPeer: true } : {}),
+    ...(parsed.localhostOnly === true ? { localhostOnly: true } : {}),
+    ...(parsed.subagentChild === true ? { subagentChild: true } : {}),
+    ...(typeof parsed.subagentAgent === "string" && parsed.subagentAgent.trim()
+      ? { subagentAgent: parsed.subagentAgent.trim() }
+      : {}),
+    ...(typeof parsed.subagentName === "string" && parsed.subagentName.trim()
+      ? { subagentName: parsed.subagentName.trim() }
+      : {}),
     ...(typeof parsed.parentSessionId === "string" && parsed.parentSessionId.trim()
       ? { parentSessionId: parsed.parentSessionId.trim() }
       : {}),
@@ -1291,10 +1331,52 @@ export function registerPidashSession(
 ): PiClient {
   const session = registeredSession(parsed);
   const currentPiSessionId = normalizePiSessionId(parsed?.piSessionId);
+  // Fallback parent resolution & localhost-only inheritance for subagent children (#1610):
+  // - If parentSessionId wasn't provided or doesn't match a live session, match __PI_PARENT_SESSION_ID.
+  // - If any ancestor session is a supervisedPeer or localhostOnly, inherit localhostOnly=true
+  //   so LAN browsers can never watch a supervised peer's subagent transcript.
+  if (session.subagentChild === true) {
+    const parentPiSid = normalizePiSessionId(parsed?.parentPiSessionId);
+    if (parentPiSid && (!session.parentSessionId || !sessions.has(session.parentSessionId))) {
+      for (const candidate of sessions.values()) {
+        if (candidate.session.subagentChild === true) continue;
+        if (candidate.currentPiSessionId === parentPiSid) {
+          session.parentSessionId = candidate.session.sessionId;
+          break;
+        }
+      }
+    }
+    if (session.localhostOnly !== true && session.parentSessionId) {
+      const visited = new Set<string>([session.sessionId]);
+      let ancestorId: string | undefined = session.parentSessionId;
+      while (ancestorId && !visited.has(ancestorId)) {
+        visited.add(ancestorId);
+        const ancestor: SessionInfo | undefined = sessions.get(ancestorId)?.session;
+        if (!ancestor) break;
+        if (ancestor.supervisedPeer === true || ancestor.localhostOnly === true) {
+          session.localhostOnly = true;
+          break;
+        }
+        ancestorId = ancestor.parentSessionId;
+      }
+    }
+  }
   const existing = sessions.get(session.sessionId);
   let client: PiClient;
   if (existing) {
-    if (!session.supervisedPeer && existing.session.supervisedPeer && parsed.supervisedPeer !== false) {
+    if (!session.subagentChild && existing.session.subagentChild && parsed.subagentChild !== false) {
+      session.subagentChild = true;
+    }
+    if (!session.localhostOnly && existing.session.localhostOnly && parsed.localhostOnly !== false) {
+      session.localhostOnly = true;
+    }
+    if (!session.subagentAgent && existing.session.subagentAgent) {
+      session.subagentAgent = existing.session.subagentAgent;
+    }
+    if (!session.subagentName && existing.session.subagentName) {
+      session.subagentName = existing.session.subagentName;
+    }
+    if (!session.supervisedPeer && !session.subagentChild && existing.session.supervisedPeer && parsed.supervisedPeer !== false) {
       session.supervisedPeer = true;
     }
     const preserveSupervisedComs = session.supervisedPeer === true;
@@ -1381,6 +1463,7 @@ export function disconnectPidashSession(
   ws: any,
   source: "close" | "error",
   broadcast: (event: object) => void,
+  sessions?: Map<string, PiClient>,
 ): void {
   if (client.ws !== ws) {
     log.debug(`stale connection ${source} ignored: session=${client.session.sessionId}`);
@@ -1401,6 +1484,12 @@ export function disconnectPidashSession(
   dismissAllViewAsks(client.viewState);
   clearPendingUiRequests(client);
   client.ws = null;
+  if (client.session.subagentChild === true) {
+    sessions?.delete(client.session.sessionId);
+    log.info(`subagent session disconnected and removed: session=${client.session.sessionId} source=${source}`);
+    broadcast({ type: "session_removed", sessionId: client.session.sessionId });
+    return;
+  }
   log.info(`session disconnected: session=${client.session.sessionId} source=${source}`);
   broadcast({ type: "session_updated", session: client.session });
 }
@@ -1413,6 +1502,6 @@ export function createPidashSessionState(
   return {
     sessions,
     register: (ws: any, parsed: any) => registerPidashSession(sessions, ws, parsed, broadcast),
-    disconnect: (client: PiClient, ws: any, source: "close" | "error") => disconnectPidashSession(client, ws, source, broadcast),
+    disconnect: (client: PiClient, ws: any, source: "close" | "error") => disconnectPidashSession(client, ws, source, broadcast, sessions),
   };
 }

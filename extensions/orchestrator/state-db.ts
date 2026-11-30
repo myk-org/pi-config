@@ -46,15 +46,32 @@ export function getProjectStateDbPath(cwd: string): string {
   return join(getProjectDataDir(cwd), STATE_DB_FILENAME);
 }
 
-/** Per-worktree state DB under `<worktree-root>/.pi/data/state.db`.
- *  Preserves worktree isolation for per-branch state like `pi-config-review-state`. */
+/** Per-worktree state DB under `<worktree-root>/.pi/data/state.db`
+ *  (or container-local `<worktree-root>/.pi/run/state.db` inside a containerized
+ *  supervised Podman peer where `<worktree-root>/.pi/data` is bind-mounted `:rw`
+ *  from the main checkout's shared project SQLite store).
+ *  Preserves worktree/peer isolation for per-branch state like `pi-config-review-state`. */
 export function getWorktreeStateDbPath(cwd: string): string {
-  const dir = join(resolveWorktreeRoot(cwd), ".pi", "data");
+  const subdir =
+    process.env.PI_COMS_SUPERVISED_PEER === "1" && Boolean(process.env.PI_COMS_CONTAINER_NAME)
+      ? "run"
+      : "data";
+  const dir = join(resolveWorktreeRoot(cwd), ".pi", subdir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return join(dir, STATE_DB_FILENAME);
 }
 
 // ── Schema Initialization ──────────────────────────────────────────────────
+
+const REQUIRED_SCHEMA_TABLES = [
+  "schema_version",
+  "kv_state",
+  "migrated_stores",
+  "embedding_meta",
+  "embeddings",
+  "restricted_folder_approvals",
+  "tool_host_approvals",
+] as const;
 
 function readSchemaVersion(db: DatabaseSync): number {
   try {
@@ -67,19 +84,32 @@ function readSchemaVersion(db: DatabaseSync): number {
   }
 }
 
+function hasAllRequiredTables(db: DatabaseSync): boolean {
+  try {
+    const rows = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<{ name?: string }>;
+    const names = new Set(rows.map((r) => r.name));
+    return REQUIRED_SCHEMA_TABLES.every((t) => names.has(t));
+  } catch {
+    return false;
+  }
+}
+
 function initSchema(db: DatabaseSync, dbPath: string): void {
   // Fast read-only check avoids taking a write lock on every process open
-  // once the database is already at CURRENT_SCHEMA_VERSION.
-  if (readSchemaVersion(db) >= CURRENT_SCHEMA_VERSION) return;
+  // once the database is at CURRENT_SCHEMA_VERSION with every core table present.
+  if (readSchemaVersion(db) >= CURRENT_SCHEMA_VERSION && hasAllRequiredTables(db)) return;
 
-  let schemaAction: "none" | "initialized" | "upgraded" = "none";
+  let schemaAction: "none" | "initialized" | "upgraded" | "repaired" = "none";
   let prevVersion = 0;
   const addedColumns: string[] = [];
 
   db.exec("BEGIN IMMEDIATE");
   try {
     prevVersion = readSchemaVersion(db);
-    if (prevVersion < CURRENT_SCHEMA_VERSION) {
+    const missingTables = !hasAllRequiredTables(db);
+    if (prevVersion < CURRENT_SCHEMA_VERSION || missingTables) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS schema_version (
           version INTEGER PRIMARY KEY,
@@ -164,7 +194,12 @@ function initSchema(db: DatabaseSync, dbPath: string): void {
       db.prepare(
         "INSERT OR REPLACE INTO schema_version (version, applied_at) VALUES (?, ?)",
       ).run(CURRENT_SCHEMA_VERSION, new Date().toISOString());
-      schemaAction = prevVersion > 0 || addedColumns.length > 0 ? "upgraded" : "initialized";
+      schemaAction =
+        prevVersion >= CURRENT_SCHEMA_VERSION && missingTables
+          ? "repaired"
+          : prevVersion > 0 || addedColumns.length > 0
+            ? "upgraded"
+            : "initialized";
     }
     db.exec("COMMIT");
   } catch (err) {
@@ -177,7 +212,12 @@ function initSchema(db: DatabaseSync, dbPath: string): void {
     throw err;
   }
 
-  if (schemaAction === "upgraded") {
+  if (schemaAction === "repaired") {
+    log.info("state_db_schema_repaired", {
+      path: dbPath,
+      version: CURRENT_SCHEMA_VERSION,
+    });
+  } else if (schemaAction === "upgraded") {
     log.info("state_db_schema_upgraded", {
       path: dbPath,
       fromVersion: prevVersion,

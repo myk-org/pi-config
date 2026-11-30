@@ -23,6 +23,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import type { AgentConfig } from "./agents.js";
@@ -364,8 +365,11 @@ export function registerPrRetro(
   spawnAsyncAgent: SpawnRetroAgentFn,
   opts: RegisterPrRetroOptions = {},
 ): void {
-  if (process.env.PI_SUBAGENT_CHILD === "1") {
-    log.debug("skip_register_subagent_child");
+  if (isHeadlessChildSession()) {
+    log.debug("skip_register_non_orchestrator", {
+      subagent: process.env.PI_SUBAGENT_CHILD === "1",
+      supervisedPeer: process.env.PI_COMS_SUPERVISED_PEER === "1",
+    });
     return;
   }
   if (isPiOneshotInvocation(opts.argv)) {

@@ -132,7 +132,7 @@ pi-config/
 │   │   └── themeMap.ts              # Theme utilities (forked from disler/pi-vs-claude-code)
 │   ├── pidash/                      # Live web dashboard extension (standalone)
 │   │   ├── index.ts                 # Entry point
-│   │   ├── pidash.ts                # Dashboard logic (connects to pidash daemon, forwards provider response info)
+│   │   ├── pidash.ts                # Dashboard logic (connects to pidash daemon, read-only attach for live subagent children, forwards provider response info)
 │   │   ├── browser-ops.ts           # #968/#1427 browser operations — settings read/write (project-settings), pi mcp CLI, and worktrees list/detail/prune/guarded-remove (reusing orchestrator/worktree.ts)
 │   │   ├── discord-bot.ts           # Thin Discord.js transport adapter wired to discord-session-routing + shared chat bridge
 │   │   ├── discord-session-routing.ts # Deep Discord session-routing module (inbound/interaction routing, prompt targets, watch switching, reactions, state hydration, unified session RPC)
@@ -180,7 +180,7 @@ pi-config/
 │   │   ├── qr-unicode.ts            # Shared zero-dep QR Code Byte-mode encoder (ECC Level L, Versions 1–6, GF(256) 0x11d RS, BCH(15,5), 8-mask) & Unicode half-block ANSI renderer (#1614)
 │   │   ├── lan-host.ts              # Shared daemon bind-address validator (`parseBindAddress`), LAN IPv4 discovery (`resolveLanIpv4`), and reachable-URL builder (`resolveReachableUrl`) used by daemon servers, Discord bot, and footer QR tooltips (#1614)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge
-│   │   └── ui/                      # Shared UI components and browser helpers (cn, createBrowserLogger, useSharedWebSocket) used by pidash-ui and pidiff-ui
+│   │   └── ui/                      # Shared UI components, canonical dark theme CSS (`theme-tokens.css` shared by pidash-ui, pidiff-ui, and statuspage), and browser helpers (cn, createBrowserLogger, useSharedWebSocket)
 │   └── providers/                  # Default model restore, thinking-level persistence & opt-in backup-model failover extension
 │       ├── index.ts                # Extension entry — delegates to registerSessionRestore & registerBackupModelFailover (skips meta invocations)
 │       ├── session-restore.ts      # Unified session_start / model_select / thinking_level_select / session_shutdown restore lifecycle (#1360)
@@ -255,7 +255,7 @@ pi-config/
 │   ├── statuspage/                  # Built-in general-purpose 2-layer Status Page (Python stdlib + Node SSR)
 │   │   ├── statuspage.py            # 2-layer PR & work status generator (Universal Core + composable gates)
 │   │   ├── statuspage_server.py     # Loopback-only SSE + multi-repo Hub HTTP server with /api/health & lockfile
-│   │   ├── statuspage.html          # Adaptive status page template & client-side SSE renderer
+│   │   ├── statuspage.html          # Adaptive status page template & client-side SSE renderer (inlines `extensions/shared/ui/theme-tokens.css` via `__SHARED_THEME_CSS__`)
 │   │   ├── statuspage.render.mjs    # ESM Node SSR pre-renderer
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema

@@ -7929,12 +7929,12 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
   // and ordinary file commands (e.g. `grep kv_state src/`, `ls state.db`, `rm harmless `).
   if (getSetting(input.cwd, "review_loop_enforcement")) {
     const stateDbPathRe =
-      /(?:^|[\s"'`=:(/<>|;&])\.pi\/data\/state\.d(?:b(?:-wal|-shm)?|[?*[{][^\s"'`;|&)]*)(?=$|[\s"'`;|&){*?[\]\\])/i;
+      /(?:^|[\s"'`=:(/<>|;&])\.pi\/(?:data|run)\/state\.d(?:b(?:-wal|-shm)?|[?*[{][^\s"'`;|&)]*)(?=$|[\s"'`;|&){*?[\]\\])/i;
     const piDirTargetRe =
       /(?:^|[\s"'`=:(/<>|;&])\.pi(?:\/(?:data|run))?\/?(?=$|[\s"'`;|&)])/i;
     const piProtectedFileRe =
-      /(?:^|[\s"'`=:(/<>|;&])\.pi\/(?:data\/(?:state\.[^\s"'`;|&)]*|[^\s"'`;|&)]*[*?[{][^\s"'`;|&)]*)|run\/(?:review-tracked[^\s"'`;|&)]*|[^\s"'`;|&)]*[*?[{][^\s"'`;|&)]*))(?=$|[\s"'`;|&){*?[\]\\])/i;
-    const adjacentRedirectRe = /(?:>>?|>\|)\s*["']?[^\s"'`;|&)]*\.pi\/(?:data\/state\.d|run\/review-tracked)/i;
+      /(?:^|[\s"'`=:(/<>|;&])\.pi\/(?:data\/(?:state\.[^\s"'`;|&)]*|[^\s"'`;|&)]*[*?[{][^\s"'`;|&)]*)|run\/(?:review-tracked[^\s"'`;|&)]*|state\.[^\s"'`;|&)]*|[^\s"'`;|&)]*[*?[{][^\s"'`;|&)]*))(?=$|[\s"'`;|&){*?[\]\\])/i;
+    const adjacentRedirectRe = /(?:>>?|>\|)\s*["']?[^\s"'`;|&)]*\.pi\/(?:(?:data|run)\/state\.d|run\/review-tracked)/i;
     const sqliteInvokeRe = /\b(?:node:sqlite|databasesync|sqlite3|better-sqlite3)\b/i;
     const fileMutateCmds = new Set(["rm", "unlink", "mv", "cp", "truncate", "dd", "shred", "install", "ln"]);
 
@@ -8014,7 +8014,7 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
       sqliteInvokeRe.test(text) &&
       (/\bkv_state\b/i.test(text) ||
         stateDbPathRe.test(text) ||
-        (/\.pi\/data\b/i.test(text) && !/\b(?:pr-)?reviews\.db\b/i.test(text)));
+        (/\.pi\/(?:data|run)\b/i.test(text) && !/\b(?:pr-)?reviews\.db\b/i.test(text)));
 
     const inspectScriptForTamper = (script: string, parentVars: Map<string, string>, depth = 0): boolean => {
       if (depth > 3) return false;
@@ -8038,7 +8038,7 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
             bashWritesToPath(
               normalizedSeg,
               maskedSeg,
-              "\\.pi/(?:data/state\\.d(?:b(?:-wal|-shm)?|[?*[{][^\\s\"'`;|&)]*)|run/review-tracked)",
+              "\\.pi/(?:(?:data|run)/state\\.d(?:b(?:-wal|-shm)?|[?*[{][^\\s\"'`;|&)]*)|run/review-tracked)",
             )) ||
           hasSqliteTamperInText(normalizedSeg)
         ) {
@@ -8162,7 +8162,7 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
     const settingsPathRe =
       /(?:^|[\s"'`=:(/<>|;&,])(?:~\/|\/[^\s"'`;|&)]*\/|\.?\/)?\.pi\/(?:pi-config-settings[^\s"'`;|&)]*|pi-config-[^\s"'`;|&)]*[*?[{][^\s"'`;|&)]*|\*[^\s"'`;|&)]*settings[^\s"'`;|&)]*)/i;
     const stateDbUncondRe =
-      /(?:^|[\s"'`=:(/<>|;&,])(?:~\/|\/[^\s"'`;|&)]*\/|\.?\/)?\.pi\/data\/state\.d(?:b(?:-wal|-shm)?|[?*[{][^\s"'`;|&)]*)/i;
+      /(?:^|[\s"'`=:(/<>|;&,])(?:~\/|\/[^\s"'`;|&)]*\/|\.?\/)?\.pi\/(?:data|run)\/state\.d(?:b(?:-wal|-shm)?|[?*[{][^\s"'`;|&)]*)/i;
     const sqliteEngineRe = /\b(?:node:sqlite|databasesync|sqlite3|better-sqlite3)\b/i;
     const scriptWriteRe = /\b(?:writeFileSync|writeFile|createWriteStream|open\s*\(|Path\s*\(|dump\s*\(|unlinkSync|rmSync|renameSync|truncateSync|shutil|os\.remove|os\.replace)\b/i;
     const fileMutateOps = new Set(["rm", "unlink", "mv", "cp", "truncate", "dd", "shred", "install", "ln", "sed", "perl", "ruby"]);
@@ -8739,7 +8739,7 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
         (isWriteScript || sqliteEngineRe.test(defrag) || /\bsqlite\b/i.test(defrag)) &&
         (mentionsStateDbLocal ||
           (/\.pi\b/i.test(defrag) && /(?:state\.db|restricted_folder_approvals)/i.test(defrag)) ||
-          (/join\s*\([^)]*\.pi/i.test(defrag) && /\bdata\b/i.test(defrag)))
+          (/join\s*\([^)]*\.pi/i.test(defrag) && /\b(?:data|run)\b/i.test(defrag)))
       );
     };
 
@@ -8809,7 +8809,7 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
             posArgs.forEach((val, idx) => {
               vars.set(String(idx + 1), val);
               if (/\.pi\b|pi-config|settings\.json/i.test(val)) sawPiFragmentVar = true;
-              if (/\.pi\/data|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(val)) sawStateDbFragmentVar = true;
+              if (/\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(val)) sawStateDbFragmentVar = true;
             });
             if (posArgs.length > 0) {
               vars.set("@", posArgs.join(" "));
@@ -8829,7 +8829,7 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
           const val = collapseFragments(expandShellVars(stripOuterQuotesSimple(am[2]!), vars));
           vars.set(am[1]!, val);
           if (/\.pi\b|pi-config|settings\.json/i.test(val)) sawPiFragmentVar = true;
-          if (/\.pi\/data|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(val)) sawStateDbFragmentVar = true;
+          if (/\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(val)) sawStateDbFragmentVar = true;
         }
 
         const expandedSeg = expandShellVars(seg.text, vars);
@@ -8887,15 +8887,15 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
           sqliteEngineRe.test(defragSeg) &&
           !isVerifiablyReadOnlySqliteSeg(expandedTokens, cmdIdx, maskedSeg) &&
           (mentionsStateDb ||
-            (/\.pi\/data\b/i.test(defragSeg) && !/\b(?:pr-)?reviews\.db\b/i.test(defragSeg)) ||
+            (/\.pi\/(?:data|run)\b/i.test(defragSeg) && !/\b(?:pr-)?reviews\.db\b/i.test(defragSeg)) ||
             (sawStateDbFragmentVar && unresolvedVarOrPositionalRe.test(expandedSeg)))
         ) {
           return "state_db";
         }
         if (
           mentionsStateDb &&
-          (bashWritesToPath(defragSeg, maskedSeg, "\\.pi/data/state\\.d(?:b(?:-wal|-shm)?|[?*[{][^\\s\"'`;|&)]*)") ||
-            /(?:>>?|>\|)\s*["']?[^\s"'`;|&)]*\.pi\/data\/state\.d/i.test(maskedSeg))
+          (bashWritesToPath(defragSeg, maskedSeg, "\\.pi/(?:data|run)/state\\.d(?:b(?:-wal|-shm)?|[?*[{][^\\s\"'`;|&)]*)") ||
+            /(?:>>?|>\|)\s*["']?[^\s"'`;|&)]*\.pi\/(?:data|run)\/state\.d/i.test(maskedSeg))
         ) {
           return "state_db";
         }

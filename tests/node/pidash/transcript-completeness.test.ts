@@ -17,9 +17,12 @@ import type { Root } from "../../../extensions/pidash/pidash-ui/node_modules/rea
 import {
   appendAsyncAgentEventText,
   applyTranscriptEvent,
+  ASYNC_TOOL_PARTIAL_TAIL_MAX,
   extractToolContentText,
   formatToolCallDetail,
   formatToolCallSummary as reducerFormatToolCallSummary,
+  restoreAsyncAgentStreamState,
+  snapshotAsyncAgentStreamState,
   type TranscriptRefs,
   type TranscriptSink,
 } from "../../../extensions/shared/pidash-transcript-reducer.ts";
@@ -438,6 +441,177 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
     });
     assert.equal(changed, true);
     assert.equal(tracked.text, "\n🔧 read src/index.ts (offset: 1, limit: 20)");
+  });
+
+  it("streams thinking_delta inline with a single-newline transition to text_delta (#1611)", () => {
+    const tracked = { text: "" };
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "message_update",
+        assistantMessageEvent: { type: "thinking_delta", delta: "Check " },
+      }),
+      true,
+    );
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "message_update",
+        assistantMessageEvent: { type: "thinking_delta", delta: "files." },
+      }),
+      true,
+    );
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Done." },
+      }),
+      true,
+    );
+    assert.equal(tracked.text, "💭 Thinking:\nCheck files.\nDone.");
+  });
+
+  it("deduplicates cumulative tool_execution_update snapshots in appendAsyncAgentEventText (#1611)", () => {
+    const tracked = { text: "" };
+    appendAsyncAgentEventText(tracked, {
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "npm test" },
+    });
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "step 1\n" }] },
+      }),
+      true,
+    );
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "step 1\n" }] },
+      }),
+      false,
+    );
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "step 1\nstep 2\n" }] },
+      }),
+      true,
+    );
+    assert.equal(tracked.text.match(/step 1/g)?.length, 1);
+    assert.ok(tracked.text.includes("step 2"));
+  });
+
+  it("deduplicates cumulative tool_execution_update after snapshot hydration/reconciliation (#1611)", () => {
+    const live = { text: "" };
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "npm test" },
+    });
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_update",
+      toolCallId: "c1",
+      partialResult: { content: [{ type: "text", text: "step 1\n" }] },
+    });
+
+    const hydrated = { text: live.text };
+    restoreAsyncAgentStreamState(hydrated, snapshotAsyncAgentStreamState(live));
+
+    assert.equal(
+      appendAsyncAgentEventText(hydrated, {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "step 1\nstep 2\n" }] },
+      }),
+      true,
+    );
+    assert.equal(hydrated.text, "\n🔧 bash npm test\nstep 1\nstep 2\n");
+  });
+
+  it("preserves interleaved tool_execution_update opening text after hydration when it matches another tool header (#1611)", () => {
+    const live = { text: "" };
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "run-first" },
+    });
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_start",
+      toolCallId: "c2",
+      toolName: "bash",
+      args: { command: "echo abcdefgh" },
+    });
+
+    const hydrated = { text: live.text };
+    restoreAsyncAgentStreamState(hydrated, snapshotAsyncAgentStreamState(live));
+
+    assert.equal(
+      appendAsyncAgentEventText(hydrated, {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "abcdefghXYZ" }] },
+      }),
+      true,
+    );
+    assert.ok(hydrated.text.endsWith("\nabcdefghXYZ"), `expected full interleaved delta, got: ${hydrated.text}`);
+  });
+
+  it("bounds serialized toolPartials in snapshotAsyncAgentStreamState while still deduplicating large repetitive updates (#1611)", () => {
+    const live = { text: "" };
+    const largeRepetitive = "ok\n".repeat(20_000); // 60,000 chars
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_start",
+      toolCallId: "c-big",
+      toolName: "bash",
+      args: { command: "long-test" },
+    });
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_update",
+      toolCallId: "c-big",
+      partialResult: { content: [{ type: "text", text: largeRepetitive }] },
+    });
+
+    const snap = snapshotAsyncAgentStreamState(live);
+    assert.ok(snap);
+    assert.equal(snap.toolPartials["c-big"]?.len, largeRepetitive.length);
+    assert.ok(
+      (snap.toolPartials["c-big"]?.tail.length ?? 0) <= ASYNC_TOOL_PARTIAL_TAIL_MAX,
+      "snapshot partial tail must stay bounded regardless of raw tool output size",
+    );
+
+    const hydrated = { text: live.text };
+    restoreAsyncAgentStreamState(hydrated, snap);
+    assert.equal(
+      appendAsyncAgentEventText(hydrated, {
+        type: "tool_execution_update",
+        toolCallId: "c-big",
+        partialResult: { content: [{ type: "text", text: `${largeRepetitive}final-line\n` }] },
+      }),
+      true,
+    );
+    assert.ok(hydrated.text.endsWith("final-line\n"));
+    assert.ok(!hydrated.text.endsWith("ok\nfinal-line\nfinal-line\n"));
+  });
+
+  it("retains up to 1000 chars of tool_execution_end output in appendAsyncAgentEventText (#1611)", () => {
+    const tracked = { text: "" };
+    const medium = "R".repeat(500);
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "tool_execution_end",
+        toolCallId: "c1",
+        isError: false,
+        result: { content: [{ type: "text", text: medium }] },
+      }),
+      true,
+    );
+    assert.ok(tracked.text.includes(`✓ ${medium}`));
   });
 });
 

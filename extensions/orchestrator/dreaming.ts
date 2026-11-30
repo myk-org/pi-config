@@ -11,6 +11,7 @@
  * and controlled programmatically via the `memory_dream` tool.
  */
 
+import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 
@@ -130,6 +131,7 @@ export function registerDreaming(
     agents: any[],
     options?: {
       fireAndForget?: boolean;
+      disablePidash?: boolean;
       name?: string;
       parentModelId?: string;
       parentProvider?: string;
@@ -137,8 +139,8 @@ export function registerDreaming(
     },
   ) => { id: string; error?: string },
 ): void {
-  // Only the orchestrator (top-level pi) runs dreaming — skip in subagent children
-  if (process.env.PI_SUBAGENT_CHILD === "1") return;
+  // Only the orchestrator (top-level pi) runs dreaming — skip in subagent children and supervised COMS peers
+  if (isHeadlessChildSession()) return;
 
   let dreamTimer: ReturnType<typeof setInterval> | null = null;
   let enabledOverride: boolean | null = null;
@@ -208,6 +210,7 @@ export function registerDreaming(
       agents,
       {
         fireAndForget: true,
+        disablePidash: true,
         name: "Dream",
         parentModelId: dreamModelId,
         parentProvider: dreamProvider,

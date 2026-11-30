@@ -42,7 +42,484 @@ export const CONTAINER_PIDIFF_BRIDGE_SOCK = `${CONTAINER_PIDIFF_BRIDGE_DIR}/s`;
 export const CONTAINER_GLOBAL_GITIGNORE_PATH = "/opt/gitignore.global";
 export const CONTAINER_HOST_QODO_DIR = "/opt/host-qodo";
 export const MAX_SANDBOX_BACKUPS = 3;
-export const PROJECT_PI_RESOURCE_DIRS = ["skills", "agents", "prompts"];
+export const PROJECT_PI_RESOURCE_DIRS = ["skills", "agents", "prompts", "rules"];
+
+/** Global `~/.pi/` dynamic, runtime, cache, log, and secret directories never mirrored into Podman peers. */
+export const GLOBAL_PI_EXCLUDED_DIRS = new Set([
+  "logs",
+  "run",
+  "tmp",
+  "cache",
+  "sessions",
+  "tasks",
+  "coms",
+  "coms-net",
+  "sandboxes",
+  "statuspage",
+  "pidiff-ports",
+  "blobs",
+  "cron",
+  "data",
+  "cli-model-cache",
+  "cli-sessions",
+  "cli-specialist-plugin",
+  "web-search-cache",
+  "pinfo",
+  "memory",
+  "lsp",
+  "pi-config",
+  ".git",
+]);
+
+/** Project `<repo>/.pi/` dynamic, runtime, log, package-install, and cache directories never synced into Podman workspaces. */
+export const PROJECT_PI_EXCLUDED_DIRS = new Set([
+  "cron",
+  "data",
+  "git",
+  "memory",
+  "npm",
+  "run",
+  "tasks",
+  "tmp",
+  "logs",
+  "cache",
+  ".git",
+]);
+
+/** Nested runtime/cache directories skipped inside skill/agent/prompt bundles (preserving legitimate skill data dirs). */
+const RESOURCE_BUNDLE_EXCLUDED_DIRS = new Set([
+  ".git",
+  "cache",
+  "logs",
+  "tmp",
+  "run",
+  "sessions",
+  "sandboxes",
+  "coms",
+  "coms-net",
+  "statuspage",
+  "pidiff-ports",
+  "web-search-cache",
+  "cli-model-cache",
+  "cli-sessions",
+  "cli-specialist-plugin",
+]);
+
+/** Skill/agent/prompt directories whose bundled lockfiles/databases/templates (e.g. `uv.lock`, `reference.db`) must stay intact. */
+const RESOURCE_BUNDLE_DIR_NAMES = new Set(["skills", "agents", "prompts"]);
+
+const EXCLUDED_DYNAMIC_FILE_RE =
+  /(?:^\.env$|\.env$|\.log$|\.lock$|\.db$|\.sqlite[^/]*$|\.bak(?:\.|$))/i;
+
+const SECRET_OR_BACKUP_RESOURCE_FILE_RE = /(?:^\.env$|^discord\.env$|^discord-state\.json$|^\.approval-hmac-key$|\.bak\.[^/]+$)/i;
+
+const HOST_SECRET_HOME_SEGMENTS = new Set([
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker",
+  ".password-store",
+  ".pki",
+  ".vault-token",
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+  ".git-credentials",
+]);
+
+const HOST_SECRET_SUBPATHS = [
+  [".config", "gh"],
+  [".config", "gcloud"],
+  [".config", "hub"],
+  [".config", "op"],
+  [".config", "1Password"],
+  [".local", "share", "keyrings"],
+];
+
+const SYSTEM_FORBIDDEN_ROOTS = ["/etc", "/proc", "/sys", "/dev", "/root", "/var", "/run", "/boot"];
+
+function isSecretOrBackupResourceFileName(name) {
+  if (typeof name !== "string" || !name) return true;
+  return SECRET_OR_BACKUP_RESOURCE_FILE_RE.test(name);
+}
+
+function hasGitMetadataSegment(resolvedTarget) {
+  return resolvedTarget.split(path.sep).includes(".git");
+}
+
+function isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir, realRoots = []) {
+  if (hasGitMetadataSegment(resolvedTarget)) return true;
+  const baseName = path.basename(resolvedTarget);
+  if (
+    isSecretOrBackupResourceFileName(baseName) ||
+    baseName === "auth.json" ||
+    baseName === "pi-config-last-version" ||
+    HOST_SECRET_HOME_SEGMENTS.has(baseName)
+  ) {
+    return true;
+  }
+  if (realHostPiDir && isWithinRoot(resolvedTarget, realHostPiDir)) {
+    const relFromPi = path.relative(realHostPiDir, resolvedTarget);
+    if (relFromPi && !relFromPi.startsWith("..")) {
+      const firstPiSeg = relFromPi.split(path.sep)[0];
+      if (GLOBAL_PI_EXCLUDED_DIRS.has(firstPiSeg)) return true;
+    }
+  }
+  const isUnderUserHome = Boolean(realHome && isWithinRoot(resolvedTarget, realHome));
+  if (isUnderUserHome) {
+    const relFromHome = path.relative(realHome, resolvedTarget);
+    if (relFromHome && !relFromHome.startsWith("..")) {
+      const parts = relFromHome.split(path.sep);
+      if (HOST_SECRET_HOME_SEGMENTS.has(parts[0])) return true;
+      for (const secretParts of HOST_SECRET_SUBPATHS) {
+        if (
+          parts.length >= secretParts.length &&
+          secretParts.every((seg, idx) => parts[idx] === seg)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  const isUnderProjectRoot =
+    Array.isArray(realRoots) && realRoots.some((root) => root && isWithinRoot(resolvedTarget, root));
+  // Skip system-root rejection for paths inside the user's real home (e.g. `/var/home/<user>` on
+  // Fedora Silverblue/Atomic) or inside an approved project root.
+  if (!isUnderUserHome && !isUnderProjectRoot) {
+    for (const sysRoot of SYSTEM_FORBIDDEN_ROOTS) {
+      if (isWithinRoot(resolvedTarget, sysRoot)) return true;
+    }
+  }
+  return false;
+}
+
+const GLOBAL_PI_EXCLUDED_FILES = new Set([
+  ".env",
+  "discord.env",
+  "discord-state.json",
+  "pi-config-last-version",
+  ".approval-hmac-key",
+]);
+
+const PROJECT_PI_EXCLUDED_FILES = new Set([
+  ".env",
+  ".approval-hmac-key",
+]);
+
+/** Static global `~/.pi/` and `~/.pi/agent/` files mirrored read-only into Podman peers when present. */
+export const GLOBAL_PI_STATIC_FILE_MOUNTS = [
+  { relSource: "pi-config-settings.json", stageName: "pi-config-settings.json", containerPath: "/home/peer/.pi/pi-config-settings.json", base: "pi" },
+  { relSource: "pi-config-settings.jsonc", stageName: "pi-config-settings.jsonc", containerPath: "/home/peer/.pi/pi-config-settings.jsonc", base: "pi" },
+  { relSource: "web-search.json", stageName: "web-search.json", containerPath: "/home/peer/.pi/web-search.json", base: "pi" },
+  { relSource: "mcp.json", stageName: "agent-mcp.json", containerPath: "/home/peer/.pi/agent/mcp.json", base: "agent", agentPlaceholder: "mcp.json" },
+  { relSource: "secrets.jsonc", stageName: "agent-secrets.jsonc", containerPath: "/home/peer/.pi/agent/secrets.jsonc", base: "agent", agentPlaceholder: "secrets.jsonc" },
+];
+
+/** Static global `~/.pi/` and `~/.pi/agent/` directories mirrored read-only into Podman peers when present. */
+export const GLOBAL_PI_STATIC_DIR_MOUNTS = [
+  { relSource: "skills", stageName: "host-pi-skills", containerPath: "/home/peer/.pi/skills", base: "pi" },
+  { relSource: "rules", stageName: "host-rules", containerPath: "/home/peer/.pi/agent/rules", base: "agent", agentPlaceholderDir: "rules" },
+];
+
+const ALLOWED_GLOBAL_PI_CONTAINER_PATHS = new Set([
+  ...GLOBAL_PI_STATIC_FILE_MOUNTS.map((m) => m.containerPath),
+  ...GLOBAL_PI_STATIC_DIR_MOUNTS.map((m) => m.containerPath),
+]);
+const ALLOWED_AGENT_EXT_CONFIG_CONTAINER_RE = /^\/home\/peer\/\.pi\/agent\/extensions\/([^/]+\.jsonc?)$/i;
+
+export function isExcludedGlobalPiFileName(name) {
+  if (typeof name !== "string" || !name) return true;
+  if (GLOBAL_PI_EXCLUDED_FILES.has(name)) return true;
+  return EXCLUDED_DYNAMIC_FILE_RE.test(name);
+}
+
+export function isExcludedProjectPiFileName(name) {
+  if (typeof name !== "string" || !name) return true;
+  if (PROJECT_PI_EXCLUDED_FILES.has(name)) return true;
+  return EXCLUDED_DYNAMIC_FILE_RE.test(name);
+}
+
+export function isExcludedProjectPiDirName(name) {
+  if (typeof name !== "string" || !name) return true;
+  if (PROJECT_PI_EXCLUDED_DIRS.has(name)) return true;
+  if (name.startsWith(".")) return true;
+  if (/\.bak(?:\.|$)/i.test(name)) return true;
+  return false;
+}
+
+export function isMountableHostMemoryDir(dirPath) {
+  return (
+    typeof dirPath === "string" &&
+    dirPath.trim().length > 0 &&
+    path.isAbsolute(dirPath) &&
+    !dirPath.includes("..") &&
+    !/[:\x00-\x1f\x7f]/.test(dirPath)
+  );
+}
+
+function isSafeSharedPiTargetDir(resolvedDir, realHome, realHostPiDir, allowedPiSubdir, realProjectRoots = []) {
+  if (hasGitMetadataSegment(resolvedDir)) return false;
+  if (realHostPiDir && isWithinRoot(resolvedDir, realHostPiDir)) {
+    const relFromPi = path.relative(realHostPiDir, resolvedDir);
+    if (!relFromPi || relFromPi.startsWith("..")) return false;
+    const firstPiSeg = relFromPi.split(path.sep)[0];
+    // Strictly permit ONLY `~/.pi/<allowedPiSubdir>` inside `~/.pi/` — blocks `~/.pi` itself,
+    // `~/.pi/agent` (which holds `auth.json` and `.approval-hmac-key`), and all other subdirs.
+    if (firstPiSeg !== allowedPiSubdir) return false;
+  }
+  const isUnderUserHome = Boolean(realHome && isWithinRoot(resolvedDir, realHome));
+  if (isUnderUserHome) {
+    const relFromHome = path.relative(realHome, resolvedDir);
+    if (relFromHome && !relFromHome.startsWith("..")) {
+      const parts = relFromHome.split(path.sep);
+      if (HOST_SECRET_HOME_SEGMENTS.has(parts[0])) return false;
+      for (const secretParts of HOST_SECRET_SUBPATHS) {
+        if (
+          parts.length >= secretParts.length &&
+          secretParts.every((seg, idx) => parts[idx] === seg)
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  const isUnderProjectRoot =
+    Array.isArray(realProjectRoots) &&
+    realProjectRoots.some((root) => root && isWithinRoot(resolvedDir, root));
+  if (!isUnderUserHome && !isUnderProjectRoot) {
+    for (const sysRoot of SYSTEM_FORBIDDEN_ROOTS) {
+      if (isWithinRoot(resolvedDir, sysRoot)) return false;
+    }
+  }
+  return true;
+}
+
+function resolveHostGlobalSharedPiDir(subdir, homeDir, opts = {}, allowSymlink = true) {
+  const log = opts.logger ?? createPodmanLogger();
+  const hostPiDir = opts.hostPiDir ?? path.join(homeDir, ".pi");
+  const candidate = path.join(hostPiDir, subdir);
+  const realHome = safeRealPath(homeDir);
+  const realHostPiDir = safeRealPath(hostPiDir);
+
+  let lstat = null;
+  try {
+    lstat = fs.lstatSync(candidate);
+  } catch {
+    lstat = null;
+  }
+  if (!lstat) {
+    if (opts.createIfMissing !== true) return null;
+    if (!allowSymlink) {
+      try {
+        if (fs.lstatSync(hostPiDir).isSymbolicLink()) return null;
+      } catch (err) {
+        if (err?.code !== "ENOENT") return null;
+      }
+    }
+    const candidateRealParent = path.join(realHostPiDir, subdir);
+    if (!isSafeSharedPiTargetDir(candidateRealParent, realHome, realHostPiDir, subdir)) {
+      log.warn(`sandbox_global_${subdir}_target_rejected`, { candidate, target: candidateRealParent });
+      return null;
+    }
+    try {
+      fs.mkdirSync(candidate, { recursive: true, mode: 0o700 });
+      lstat = fs.lstatSync(candidate);
+    } catch (err) {
+      log.warn(`sandbox_global_${subdir}_mkdir_failed`, { candidate, error: err?.message ?? String(err) });
+      return null;
+    }
+  }
+
+  if (!allowSymlink && lstat.isSymbolicLink()) {
+    log.warn(`sandbox_global_${subdir}_symlink_rejected`, { candidate });
+    return null;
+  }
+
+  let st;
+  try {
+    st = fs.statSync(candidate);
+  } catch {
+    return null;
+  }
+  if (!st.isDirectory()) return null;
+
+  const resolved = safeRealPath(candidate);
+  if (!isMountableHostMemoryDir(resolved) || !isSafeSharedPiTargetDir(resolved, realHome, realHostPiDir, subdir)) {
+    log.warn(`sandbox_global_${subdir}_target_rejected`, { candidate, target: resolved });
+    return null;
+  }
+  return resolved;
+}
+
+function resolveHostProjectSharedPiDir(subdir, sourceCwd, opts = {}, allowSymlink = true) {
+  if (typeof sourceCwd !== "string" || !sourceCwd.trim()) return null;
+  const log = opts.logger ?? createPodmanLogger();
+  const execFn = opts.execFileSync ?? execFileSync;
+  const homeDir = opts.homeDir ?? os.homedir();
+  const realHome = safeRealPath(homeDir);
+  const realHostPiDir = safeRealPath(path.join(homeDir, ".pi"));
+  const relPiSubdir = `.pi/${subdir}`;
+
+  const roots = resolveProjectPiSourceRoots(sourceCwd, execFn);
+  const mainRepoRoot = roots[0];
+  if (!mainRepoRoot) return null;
+  const realProjectRoots = roots.map((r) => safeRealPath(r));
+
+  // Never bind-mount over a git-tracked `.pi/<subdir>` path (either in main repo or sandbox workspace).
+  if (listTrackedPathsUnder(mainRepoRoot, relPiSubdir, execFn).size > 0) {
+    log.debug(`sandbox_project_${subdir}_tracked_skipped`, { repo: mainRepoRoot });
+    return null;
+  }
+  if (opts.workspaceDir && listTrackedPathsUnder(opts.workspaceDir, relPiSubdir, execFn).size > 0) {
+    log.debug(`sandbox_project_${subdir}_tracked_skipped`, { workspaceDir: opts.workspaceDir });
+    return null;
+  }
+
+  const mainPiDir = path.join(mainRepoRoot, ".pi");
+  const candidate = path.join(mainPiDir, subdir);
+
+  let lstat = null;
+  try {
+    lstat = fs.lstatSync(candidate);
+  } catch {
+    lstat = null;
+  }
+  if (!lstat) {
+    if (opts.createIfMissing !== true) return null;
+    try {
+      const piLstat = fs.lstatSync(mainPiDir);
+      if (piLstat.isSymbolicLink() || !piLstat.isDirectory()) return null;
+    } catch (err) {
+      if (err?.code !== "ENOENT") return null;
+    }
+    try {
+      fs.mkdirSync(candidate, { recursive: true, mode: 0o700 });
+      lstat = fs.lstatSync(candidate);
+    } catch (err) {
+      log.warn(`sandbox_project_${subdir}_mkdir_failed`, { candidate, error: err?.message ?? String(err) });
+      return null;
+    }
+  }
+
+  if (!allowSymlink && lstat.isSymbolicLink()) {
+    log.warn(`sandbox_project_${subdir}_symlink_rejected`, { candidate });
+    return null;
+  }
+
+  let st;
+  try {
+    st = fs.statSync(candidate);
+  } catch {
+    return null;
+  }
+  if (!st.isDirectory()) return null;
+
+  const resolved = safeRealPath(candidate);
+  if (
+    !isMountableHostMemoryDir(resolved) ||
+    !isSafeSharedPiTargetDir(resolved, realHome, realHostPiDir, subdir, realProjectRoots)
+  ) {
+    log.warn(`sandbox_project_${subdir}_target_rejected`, { candidate, target: resolved });
+    return null;
+  }
+  if (opts.workspaceDir) {
+    const workspaceSubdir = path.resolve(path.join(opts.workspaceDir, ".pi", subdir));
+    if (path.resolve(resolved) === workspaceSubdir) return null;
+  }
+  return resolved;
+}
+
+function prepareWorkspaceProjectSharedMountpoint(workspaceDir, subdir, opts = {}) {
+  const execFn = opts.execFileSync ?? execFileSync;
+  const log = opts.logger ?? createPodmanLogger();
+  if (listTrackedPathsUnder(workspaceDir, `.pi/${subdir}`, execFn).size > 0) return false;
+  const workspacePiDir = path.join(workspaceDir, ".pi");
+  try {
+    const piStat = fs.lstatSync(workspacePiDir);
+    if (!piStat.isDirectory() || piStat.isSymbolicLink()) return false;
+  } catch (err) {
+    if (err?.code !== "ENOENT") return false;
+    fs.mkdirSync(workspacePiDir, { recursive: true, mode: 0o700 });
+  }
+  const mountpoint = path.join(workspacePiDir, subdir);
+  try {
+    const st = fs.lstatSync(mountpoint);
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      // Preserve peer-created colliding files or symlinks rather than deleting them on respawn.
+      log.warn(`sandbox_project_${subdir}_mountpoint_collision`, { mountpoint });
+      return false;
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") return false;
+    fs.mkdirSync(mountpoint, { recursive: true, mode: 0o700 });
+  }
+  ensureWorkspacePiExcluded(workspaceDir);
+  return true;
+}
+
+/**
+ * Resolve host global `~/.pi/memory` for direct `:rw` Podman bind-mounting into `/home/peer/.pi/memory`.
+ * Validates against colons/control chars and host secret/system targets; returns `null` when absent
+ * (unless `opts.createIfMissing === true`) or unsafe.
+ */
+export function resolveHostGlobalMemoryDir(homeDir = os.homedir(), opts = {}) {
+  return resolveHostGlobalSharedPiDir("memory", homeDir, opts, true);
+}
+
+/**
+ * Resolve host global `~/.pi/data` (SQLite WAL memory/embeddings/scoring store) for direct `:rw`
+ * Podman bind-mounting into `/home/peer/.pi/data`. Rejects symlinks, colons, control chars, and
+ * secret/system targets; returns `null` when absent (unless `opts.createIfMissing === true`) or unsafe.
+ */
+export function resolveHostGlobalDataDir(homeDir = os.homedir(), opts = {}) {
+  return resolveHostGlobalSharedPiDir("data", homeDir, opts, false);
+}
+
+/**
+ * Resolve host main-repository `<main-repo-root>/.pi/memory` for direct `:rw` Podman bind-mounting
+ * into `<workspace>/.pi/memory`. Resolves linked worktrees back to the main repository root via
+ * `resolveProjectPiSourceRoots`, skips git-tracked `.pi/memory` paths, and validates safety.
+ */
+export function resolveHostProjectMemoryDir(sourceCwd, opts = {}) {
+  return resolveHostProjectSharedPiDir("memory", sourceCwd, opts, true);
+}
+
+/**
+ * Resolve host main-repository `<main-repo-root>/.pi/data` (SQLite WAL store) for direct `:rw`
+ * Podman bind-mounting into `<workspace>/.pi/data`. Resolves linked worktrees back to the main
+ * repository root via `resolveProjectPiSourceRoots`, skips git-tracked `.pi/data`, and rejects symlinks.
+ */
+export function resolveHostProjectDataDir(sourceCwd, opts = {}) {
+  return resolveHostProjectSharedPiDir("data", sourceCwd, opts, false);
+}
+
+/**
+ * Ensure the untracked `<workspaceDir>/.pi/memory` bind-mountpoint directory exists cleanly
+ * without dirtying tracked Git paths, and add `.pi/` to `.git/info/exclude`.
+ */
+export function prepareWorkspaceProjectMemoryMountpoint(workspaceDir, opts = {}) {
+  return prepareWorkspaceProjectSharedMountpoint(workspaceDir, "memory", opts);
+}
+
+/**
+ * Ensure the untracked `<workspaceDir>/.pi/data` bind-mountpoint directory exists cleanly
+ * without dirtying tracked Git paths, and add `.pi/` to `.git/info/exclude`.
+ */
+export function prepareWorkspaceProjectDataMountpoint(workspaceDir, opts = {}) {
+  return prepareWorkspaceProjectSharedMountpoint(workspaceDir, "data", opts);
+}
+
+export function isAllowedGlobalPiContainerMountPath(containerPath) {
+  if (typeof containerPath !== "string" || !containerPath) return false;
+  if (containerPath.includes("..") || /[:\x00-\x1f\x7f]/.test(containerPath)) return false;
+  if (ALLOWED_GLOBAL_PI_CONTAINER_PATHS.has(containerPath)) return true;
+  const extMatch = containerPath.match(ALLOWED_AGENT_EXT_CONFIG_CONTAINER_RE);
+  if (extMatch) {
+    return !isExcludedGlobalPiFileName(extMatch[1]);
+  }
+  return false;
+}
 export const BUNDLED_CONTAINER_PACKAGES = new Set([
   "pi-orchestrator-config",
   "@myk-org/pi-vertex-claude",
@@ -841,7 +1318,17 @@ function copyFilePreservingExec(srcFile, dstFile, stat) {
   } catch { /* best-effort */ }
 }
 
-function copyDirDereferencedInner(srcDir, dstDir, ancestors, depth, skipNames, validateRealTarget, stats, log) {
+function copyDirDereferencedInner(
+  srcDir,
+  dstDir,
+  ancestors,
+  depth,
+  skipNames,
+  validateRealTarget,
+  shouldSkipEntry,
+  stats,
+  log,
+) {
   if (depth > MAX_COPY_DEPTH) {
     log.warn("sandbox_host_tree_max_depth", { srcDir, depth });
     stats.skipped += 1;
@@ -870,6 +1357,11 @@ function copyDirDereferencedInner(srcDir, dstDir, ancestors, depth, skipNames, v
         path: entrySrc,
         error: err?.code || err?.message || String(err),
       });
+      stats.skipped += 1;
+      continue;
+    }
+
+    if (shouldSkipEntry && shouldSkipEntry(entry.name, entryStat.isDirectory())) {
       stats.skipped += 1;
       continue;
     }
@@ -907,7 +1399,17 @@ function copyDirDereferencedInner(srcDir, dstDir, ancestors, depth, skipNames, v
       fs.mkdirSync(entryDst, { recursive: true, mode: 0o755 });
       const nextAncestors = new Set(ancestors);
       nextAncestors.add(realTarget);
-      copyDirDereferencedInner(entrySrc, entryDst, nextAncestors, depth + 1, skipNames, validateRealTarget, stats, log);
+      copyDirDereferencedInner(
+        entrySrc,
+        entryDst,
+        nextAncestors,
+        depth + 1,
+        skipNames,
+        validateRealTarget,
+        shouldSkipEntry,
+        stats,
+        log,
+      );
     } else if (entryStat.isFile()) {
       try {
         copyFilePreservingExec(entrySrc, entryDst, entryStat);
@@ -942,6 +1444,7 @@ export function syncHostTreeDereferenced(srcPath, dstPath, opts = {}) {
     : new Set(Array.isArray(opts.skipNames) ? opts.skipNames : [".git"]);
   const cleanDestination = opts.cleanDestination !== false;
   const validateRealTarget = typeof opts.validateRealTarget === "function" ? opts.validateRealTarget : null;
+  const shouldSkipEntry = typeof opts.shouldSkipEntry === "function" ? opts.shouldSkipEntry : null;
 
   const clearDstIfClean = () => {
     if (cleanDestination && fs.existsSync(dstPath)) {
@@ -1003,7 +1506,17 @@ export function syncHostTreeDereferenced(srcPath, dstPath, opts = {}) {
 
   if (!cleanDestination) {
     fs.mkdirSync(dstPath, { recursive: true, mode: 0o755 });
-    copyDirDereferencedInner(srcPath, dstPath, new Set([rootRealPath]), 0, skipNames, validateRealTarget, stats, log);
+    copyDirDereferencedInner(
+      srcPath,
+      dstPath,
+      new Set([rootRealPath]),
+      0,
+      skipNames,
+      validateRealTarget,
+      shouldSkipEntry,
+      stats,
+      log,
+    );
     const incomplete = stats.dirReadErrors > 0;
     return {
       synced: !incomplete,
@@ -1020,7 +1533,17 @@ export function syncHostTreeDereferenced(srcPath, dstPath, opts = {}) {
   fs.rmSync(stagingDir, { recursive: true, force: true });
   fs.mkdirSync(stagingDir, { recursive: true, mode: 0o755 });
   try {
-    copyDirDereferencedInner(srcPath, stagingDir, new Set([rootRealPath]), 0, skipNames, validateRealTarget, stats, log);
+    copyDirDereferencedInner(
+      srcPath,
+      stagingDir,
+      new Set([rootRealPath]),
+      0,
+      skipNames,
+      validateRealTarget,
+      shouldSkipEntry,
+      stats,
+      log,
+    );
     if (stats.dirReadErrors > 0) {
       try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
       log.warn("sandbox_host_tree_incomplete_preserved", { srcPath, dstPath, dirReadErrors: stats.dirReadErrors });
@@ -1518,22 +2041,51 @@ function pruneEmptyDirsUpTo(startDir, stopDir) {
 }
 
 function createProjectSymlinkValidator({ roots, homeDir, hostAgentDir, allowedExternalRoots }) {
+  const realRoots = roots.map((p) => safeRealPath(p));
+  const realHome = safeRealPath(homeDir);
+  const realHostPiDir = safeRealPath(path.join(homeDir, ".pi"));
   const explicitApprovedRoots = [
-    ...roots,
+    ...realRoots,
+    ...(Array.isArray(allowedExternalRoots) ? allowedExternalRoots.map((p) => safeRealPath(p)) : []),
+  ];
+  for (const hostDirCandidate of [
     path.join(hostAgentDir, "skills"),
     path.join(hostAgentDir, "agents"),
     path.join(hostAgentDir, "prompts"),
+    path.join(hostAgentDir, "rules"),
+    path.join(homeDir, ".pi", "skills"),
     path.join(homeDir, ".agents", "skills"),
-    ...(Array.isArray(allowedExternalRoots) ? allowedExternalRoots : []),
-  ].map((p) => safeRealPath(p));
-  const realHome = safeRealPath(homeDir);
+  ]) {
+    try {
+      if (fs.statSync(hostDirCandidate).isDirectory()) {
+        const realCandidate = safeRealPath(hostDirCandidate);
+        if (!isHostSecretOrSystemTarget(realCandidate, realHome, realHostPiDir)) {
+          explicitApprovedRoots.push(realCandidate);
+        }
+      }
+    } catch { /* absent */ }
+  }
 
   return (realTarget) => {
-    for (const approved of explicitApprovedRoots) {
-      if (isWithinRoot(realTarget, approved)) return true;
+    const resolvedTarget = path.resolve(realTarget);
+    if (isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir, realRoots)) {
+      return false;
     }
-    if (isWithinRoot(realTarget, realHome)) {
-      const relFromHome = path.relative(realHome, realTarget);
+    for (const realRoot of realRoots) {
+      const rootPi = path.join(realRoot, ".pi");
+      if (isWithinRoot(resolvedTarget, rootPi)) {
+        const relFromPi = path.relative(rootPi, resolvedTarget);
+        if (relFromPi && !relFromPi.startsWith("..")) {
+          const firstSeg = relFromPi.split(path.sep)[0];
+          if (PROJECT_PI_EXCLUDED_DIRS.has(firstSeg)) return false;
+        }
+      }
+    }
+    for (const approved of explicitApprovedRoots) {
+      if (isWithinRoot(resolvedTarget, approved)) return true;
+    }
+    if (isWithinRoot(resolvedTarget, realHome)) {
+      const relFromHome = path.relative(realHome, resolvedTarget);
       if (!relFromHome || relFromHome.startsWith("..")) return false;
       const firstSegment = relFromHome.split(path.sep)[0];
       // Block dotfiles/dot-directories directly under $HOME (~/.ssh, ~/.aws, ~/.gnupg, ~/.pi/agent/auth.json, ~/.config/gh, etc.).
@@ -1544,12 +2096,93 @@ function createProjectSymlinkValidator({ roots, homeDir, hostAgentDir, allowedEx
   };
 }
 
+function createGlobalPiSymlinkValidator({ homeDir, hostPiDir, hostAgentDir, allowedExternalRoots }) {
+  const realHome = safeRealPath(homeDir);
+  const realHostPiDir = safeRealPath(hostPiDir);
+
+  // Explicit allowlist of static config roots (plus standard dotfiles/stow/config-pi roots).
+  // Never blanket-approves private user home folders such as ~/Documents or ~/Downloads.
+  const approvedStaticDirs = [
+    path.join(realHome, "dotfiles"),
+    path.join(realHome, ".dotfiles"),
+    path.join(realHome, ".config", "pi"),
+    path.join(realHome, ".config", "pi-config"),
+    path.join(realHome, ".local", "share", "chezmoi"),
+  ];
+  for (const dirCandidate of [
+    path.join(hostPiDir, "skills"),
+    path.join(hostAgentDir, "skills"),
+    path.join(hostAgentDir, "agents"),
+    path.join(hostAgentDir, "prompts"),
+    path.join(hostAgentDir, "rules"),
+    path.join(hostAgentDir, "extensions"),
+    path.join(homeDir, ".agents", "skills"),
+  ]) {
+    try {
+      const lst = fs.lstatSync(dirCandidate);
+      if (lst.isDirectory() && !lst.isSymbolicLink()) {
+        approvedStaticDirs.push(safeRealPath(dirCandidate));
+      }
+    } catch { /* absent */ }
+  }
+  if (Array.isArray(allowedExternalRoots)) {
+    for (const ext of allowedExternalRoots) {
+      approvedStaticDirs.push(safeRealPath(ext));
+    }
+  }
+
+  const approvedStaticFiles = new Set();
+  for (const fileCandidate of [
+    path.join(hostPiDir, "pi-config-settings.json"),
+    path.join(hostPiDir, "pi-config-settings.jsonc"),
+    path.join(hostPiDir, "web-search.json"),
+    path.join(hostAgentDir, "mcp.json"),
+    path.join(hostAgentDir, "secrets.jsonc"),
+  ]) {
+    try {
+      const lst = fs.lstatSync(fileCandidate);
+      if (lst.isFile() && !lst.isSymbolicLink()) {
+        approvedStaticFiles.add(safeRealPath(fileCandidate));
+      }
+    } catch { /* absent */ }
+  }
+
+  return (realTarget, srcPath = "") => {
+    const resolvedTarget = path.resolve(realTarget);
+    if (isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir)) {
+      return false;
+    }
+    const baseName = path.basename(resolvedTarget);
+    // Allow skill bundle files (e.g. uv.lock, reference.db) while still rejecting dynamic/secret filenames for non-skill static configs.
+    const isUnderSkillTree =
+      typeof srcPath === "string" &&
+      (isWithinRoot(srcPath, path.join(hostPiDir, "skills")) ||
+        isWithinRoot(srcPath, path.join(hostAgentDir, "skills")) ||
+        isWithinRoot(srcPath, path.join(homeDir, ".agents", "skills")));
+    if (!isUnderSkillTree && isExcludedGlobalPiFileName(baseName)) {
+      return false;
+    }
+    if (approvedStaticFiles.has(resolvedTarget)) return true;
+    for (const approved of approvedStaticDirs) {
+      if (isWithinRoot(resolvedTarget, approved)) return true;
+    }
+    return false;
+  };
+}
+
 /**
- * Sync project `.pi/skills`, `.pi/agents`, and `.pi/prompts` from main repo root + worktree override
- * into `<workspaceDir>/.pi/{skills,agents,prompts}` with:
+ * Sync ALL static project `.pi/` resource directories (e.g. `skills`, `agents`, `prompts`, `rules`,
+ * and any other static config subdirectories) and static top-level config files (e.g.
+ * `pi-config-settings.json(c)`, `settings.json`, `mcp.json`, `gortex.json`, `work-status.json`,
+ * `secrets.jsonc`) from main repo root + worktree override into `<workspaceDir>/.pi/`, while
+ * strictly excluding dynamic/runtime/backup/integrity dirs & files (`cron/`, `data/`, `memory/`,
+ * `npm/`, `run/`, `tasks/`, `tmp/`, `logs/`, `cache/`, `*.bak.*`, `*.log`, `*.lock`, `*.db`,
+ * `*.sqlite*`, `.approval-hmac-key`, `.env`, `*.env`).
+ *
+ * Preserves:
  * - Approved symlink target validation (blocking links to host secret dirs like `~/.ssh` or `/etc`).
- * - Preservation of tracked Git paths (never dirtying tracked `.pi` symlinks or files).
- * - Content-hash tracking so peer edits/additions under `.pi/{skills,agents,prompts}` survive reuse/revive
+ * - Tracked Git paths (never dirtying tracked `.pi` symlinks or files).
+ * - Content-hash tracking so peer edits/additions/deletions under `.pi/` survive reuse/revive
  *   and trigger workspace backup on re-clone.
  */
 export function syncProjectPiResources(opts) {
@@ -1565,23 +2198,87 @@ export function syncProjectPiResources(opts) {
 
   const roots = resolveProjectPiSourceRoots(sourceCwd, execFn);
   const resolvedWorkspace = path.resolve(workspaceDir);
+  const workspacePiDir = path.join(workspaceDir, ".pi");
+  const resolvedWorkspacePiDir = path.resolve(workspacePiDir);
   const validateRealTarget = createProjectSymlinkValidator({
     roots,
     homeDir,
     hostAgentDir,
     allowedExternalRoots: opts.allowedExternalRoots,
   });
+  const shouldSkipProjectConfigEntry = (name, isDir) =>
+    isDir ? isExcludedProjectPiDirName(name) : isExcludedProjectPiFileName(name);
+  const shouldSkipProjectBundleEntry = (name, isDir) =>
+    isDir ? RESOURCE_BUNDLE_EXCLUDED_DIRS.has(name) : isSecretOrBackupResourceFileName(name);
+  const validateTopFileTarget = (realTarget, srcPath) =>
+    validateRealTarget(realTarget, srcPath) && !isExcludedProjectPiFileName(path.basename(realTarget));
+  const trackedWorkspacePaths = listTrackedPathsUnder(workspaceDir, ".pi", execFn);
 
-  const stagedDirs = [];
-  const nextStagedFiles = {};
+  const candidateDirs = new Set(PROJECT_PI_RESOURCE_DIRS);
+  const candidateTopFiles = new Set();
+
+  // Include previously staged dirs and top-level files so deletions on host are reconciled cleanly.
+  for (const relKey of Object.keys(previousStagedFiles)) {
+    if (!relKey.startsWith(".pi/")) continue;
+    const rest = relKey.slice(4);
+    if (!rest) continue;
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx === -1) {
+      if (!isExcludedProjectPiFileName(rest)) candidateTopFiles.add(rest);
+    } else {
+      const dirName = rest.slice(0, slashIdx);
+      if (!isExcludedProjectPiDirName(dirName)) candidateDirs.add(dirName);
+    }
+  }
+
   let copiedFiles = 0;
   let skipped = 0;
 
-  for (const kind of PROJECT_PI_RESOURCE_DIRS) {
+  // Discover all static subdirectories and top-level static files across project roots.
+  for (const root of roots) {
+    const rootPiDir = path.join(root, ".pi");
+    if (path.resolve(rootPiDir) === resolvedWorkspacePiDir) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(rootPiDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const candidatePath = path.join(rootPiDir, entry.name);
+      let st;
+      try {
+        st = fs.statSync(candidatePath);
+      } catch (err) {
+        if (err?.code === "ENOENT") {
+          let isBroken = false;
+          try { isBroken = fs.lstatSync(candidatePath).isSymbolicLink(); } catch { /* absent */ }
+          if (isBroken) {
+            log.warn("sandbox_host_tree_broken_symlink", { srcPath: candidatePath });
+            skipped += 1;
+          }
+        }
+        continue;
+      }
+      if (st.isDirectory()) {
+        if (!isExcludedProjectPiDirName(entry.name)) {
+          candidateDirs.add(entry.name);
+        }
+      } else if (st.isFile()) {
+        if (!isExcludedProjectPiFileName(entry.name)) {
+          candidateTopFiles.add(entry.name);
+        }
+      }
+    }
+  }
+
+  const stagedDirs = [];
+  const nextStagedFiles = {};
+
+  for (const kind of candidateDirs) {
     const relKind = `.pi/${kind}`;
-    const dstDir = path.join(workspaceDir, ".pi", kind);
+    const dstDir = path.join(workspacePiDir, kind);
     const resolvedDst = path.resolve(dstDir);
-    const trackedWorkspacePaths = listTrackedPathsUnder(workspaceDir, relKind, execFn);
     const existingSources = [];
 
     for (const root of roots) {
@@ -1608,6 +2305,9 @@ export function syncProjectPiResources(opts) {
             logger: log,
             cleanDestination: false,
             validateRealTarget,
+            shouldSkipEntry: RESOURCE_BUNDLE_DIR_NAMES.has(kind)
+              ? shouldSkipProjectBundleEntry
+              : shouldSkipProjectConfigEntry,
           });
           copiedFiles += res.copiedFiles;
           skipped += res.skipped;
@@ -1666,7 +2366,7 @@ export function syncProjectPiResources(opts) {
         if (!nextEntry) {
           try {
             fs.unlinkSync(current.absPath);
-            pruneEmptyDirsUpTo(path.dirname(current.absPath), path.join(workspaceDir, ".pi"));
+            pruneEmptyDirsUpTo(path.dirname(current.absPath), workspacePiDir);
           } catch { /* best-effort */ }
           continue;
         }
@@ -1713,7 +2413,114 @@ export function syncProjectPiResources(opts) {
     }
   }
 
-  if (stagedDirs.length > 0) {
+  // Reconcile top-level static files under `.pi/` (e.g. pi-config-settings.json(c), settings.json,
+  // mcp.json, gortex.json, work-status.json, secrets.jsonc).
+  if (candidateTopFiles.size > 0) {
+    const fileStagingDir = path.join(sandboxDir, `.project-pi-files.staging.${process.pid}.${Date.now()}`);
+    fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
+    fs.rmSync(fileStagingDir, { recursive: true, force: true });
+    fs.mkdirSync(fileStagingDir, { recursive: true, mode: 0o755 });
+    try {
+      for (const fileName of candidateTopFiles) {
+        const relPosix = `.pi/${fileName}`;
+        if (isPathTrackedOrNestedTracked(relPosix, trackedWorkspacePaths)) continue;
+
+        const dstFile = path.join(workspacePiDir, fileName);
+        const resolvedDstFile = path.resolve(dstFile);
+        const stagedFile = path.join(fileStagingDir, fileName);
+        let stageFailed = false;
+        let hasStagedSource = false;
+
+        for (const root of roots) {
+          const candidate = path.join(root, ".pi", fileName);
+          if (path.resolve(candidate) === resolvedDstFile) continue;
+          let st;
+          try {
+            st = fs.statSync(candidate);
+          } catch {
+            continue;
+          }
+          if (!st.isFile()) continue;
+          const res = syncHostTreeDereferenced(candidate, stagedFile, {
+            logger: log,
+            cleanDestination: false,
+            validateRealTarget: validateTopFileTarget,
+          });
+          copiedFiles += res.copiedFiles;
+          skipped += res.skipped;
+          if (res.incomplete) {
+            stageFailed = true;
+          } else if (res.synced) {
+            hasStagedSource = true;
+          }
+        }
+
+        if (stageFailed) {
+          if (previousStagedFiles[relPosix] !== undefined) {
+            nextStagedFiles[relPosix] = previousStagedFiles[relPosix];
+          }
+          continue;
+        }
+
+        const nextEntry = hasStagedSource && fs.existsSync(stagedFile)
+          ? { absPath: stagedFile, sha256: sha256File(stagedFile), mode: fs.statSync(stagedFile).mode }
+          : null;
+
+        let currentRegular = null;
+        try {
+          const curStat = fs.lstatSync(dstFile);
+          if (curStat.isFile() && !curStat.isSymbolicLink()) {
+            currentRegular = { absPath: dstFile, sha256: sha256File(dstFile) };
+          }
+        } catch { /* absent */ }
+
+        const prevHash = previousStagedFiles[relPosix];
+        if (currentRegular) {
+          if (prevHash === undefined) {
+            if (nextEntry && currentRegular.sha256 !== nextEntry.sha256) {
+              log.warn("sandbox_project_pi_peer_edit_preserved", { path: relPosix });
+            }
+            continue;
+          }
+          if (currentRegular.sha256 !== prevHash) {
+            log.warn("sandbox_project_pi_peer_edit_preserved", { path: relPosix });
+            continue;
+          }
+          if (!nextEntry) {
+            try { fs.unlinkSync(dstFile); } catch { /* best-effort */ }
+            continue;
+          }
+          if (nextEntry.sha256 !== currentRegular.sha256) {
+            copyFilePreservingExec(nextEntry.absPath, dstFile, { mode: nextEntry.mode });
+          }
+          nextStagedFiles[relPosix] = nextEntry.sha256;
+        } else if (nextEntry) {
+          if (prevHash !== undefined) {
+            log.warn("sandbox_project_pi_peer_deletion_preserved", { path: relPosix });
+            nextStagedFiles[relPosix] = prevHash;
+            continue;
+          }
+          if (hasPathCollisionForNewFile(workspaceDir, relPosix)) {
+            log.warn("sandbox_project_pi_peer_collision_preserved", { path: relPosix });
+            continue;
+          }
+          copyFilePreservingExec(nextEntry.absPath, dstFile, { mode: nextEntry.mode });
+          nextStagedFiles[relPosix] = nextEntry.sha256;
+        }
+      }
+    } finally {
+      try { fs.rmSync(fileStagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+
+  // Clean up empty `.pi` dir if all previously staged entries were removed and nothing remains.
+  if (fs.existsSync(workspacePiDir) && !isPathTrackedOrNestedTracked(".pi", trackedWorkspacePaths)) {
+    try {
+      if (fs.readdirSync(workspacePiDir).length === 0) fs.rmdirSync(workspacePiDir);
+    } catch { /* ignore */ }
+  }
+
+  if (stagedDirs.length > 0 || Object.keys(nextStagedFiles).length > 0) {
     ensureWorkspacePiExcluded(workspaceDir);
   }
   log.debug("sandbox_project_pi_synced", {
@@ -1747,8 +2554,22 @@ function isDirtyBeyondStagedProjectPi(dirtyOutput, workspaceDir, stagedDirs, sta
 
   if (!dirtyOutput) return false;
 
+  const verifyFileMatchesStagedManifest = (fileAbs, relPath) => {
+    if (!stagedFileMap) return false;
+    const expected = stagedFileMap[relPath];
+    if (!expected) return false;
+    try {
+      const st = fs.lstatSync(fileAbs);
+      if (!st.isFile() || st.isSymbolicLink()) return false;
+      return sha256File(fileAbs) === expected;
+    } catch {
+      return false;
+    }
+  };
+
   const verifyDirMatchesStagedManifest = (dirAbs, relPrefix) => {
     if (!stagedFileMap) return false;
+    if (!stagedKeys.some((k) => k.startsWith(`${relPrefix}/`))) return false;
     const walk = (dir, prefix) => {
       let entries;
       try {
@@ -1756,6 +2577,7 @@ function isDirtyBeyondStagedProjectPi(dirtyOutput, workspaceDir, stagedDirs, sta
       } catch {
         return false;
       }
+      if (entries.length === 0) return false;
       for (const entry of entries) {
         const abs = path.join(dir, entry.name);
         const rel = `${prefix}/${entry.name}`;
@@ -1780,19 +2602,36 @@ function isDirtyBeyondStagedProjectPi(dirtyOutput, workspaceDir, stagedDirs, sta
     return walk(dirAbs, relPrefix);
   };
 
+  const isEmptySharedProjectMountpoint = (dirAbs, relPath) => {
+    if (relPath !== ".pi/memory" && relPath !== ".pi/data") return false;
+    try {
+      const st = fs.lstatSync(dirAbs);
+      return st.isDirectory() && !st.isSymbolicLink() && fs.readdirSync(dirAbs).length === 0;
+    } catch {
+      return false;
+    }
+  };
+
   const lines = dirtyOutput.split(/\r?\n/).filter((line) => line.trim().length > 0);
   for (const line of lines) {
     if (!line.startsWith("!! ")) return true;
     const rel = line.slice(3).trim();
     if (rel === ".pi/") {
-      if (stagedSet.size === 0) return true;
       try {
-        const entries = fs.readdirSync(path.join(workspaceDir, ".pi"));
-        if (entries.length === 0 || entries.some((name) => !stagedSet.has(name))) {
-          return true;
-        }
-        for (const name of entries) {
-          if (!verifyDirMatchesStagedManifest(path.join(workspaceDir, ".pi", name), `.pi/${name}`)) {
+        const entries = fs.readdirSync(path.join(workspaceDir, ".pi"), { withFileTypes: true });
+        if (entries.length === 0) return true;
+        for (const entry of entries) {
+          const abs = path.join(workspaceDir, ".pi", entry.name);
+          const relEntry = `.pi/${entry.name}`;
+          if (entry.isSymbolicLink()) return true;
+          if (entry.isFile()) {
+            if (!verifyFileMatchesStagedManifest(abs, relEntry)) return true;
+          } else if (entry.isDirectory()) {
+            if (isEmptySharedProjectMountpoint(abs, relEntry)) continue;
+            if (!stagedSet.has(entry.name) || !verifyDirMatchesStagedManifest(abs, relEntry)) {
+              return true;
+            }
+          } else {
             return true;
           }
         }
@@ -1801,12 +2640,28 @@ function isDirtyBeyondStagedProjectPi(dirtyOutput, workspaceDir, stagedDirs, sta
       }
       continue;
     }
-    const subMatch = rel.match(/^\.pi\/([^/]+)\/?$/);
-    if (subMatch && stagedSet.has(subMatch[1])) {
-      if (!verifyDirMatchesStagedManifest(path.join(workspaceDir, ".pi", subMatch[1]), `.pi/${subMatch[1]}`)) {
+    if (rel.startsWith(".pi/") && !rel.includes("..")) {
+      const normalizedRel = rel.endsWith("/") ? rel.slice(0, -1) : rel;
+      const abs = path.join(workspaceDir, ...normalizedRel.split("/"));
+      let st;
+      try {
+        st = fs.lstatSync(abs);
+      } catch {
         return true;
       }
-      continue;
+      if (st.isSymbolicLink()) return true;
+      if (st.isFile()) {
+        if (!verifyFileMatchesStagedManifest(abs, normalizedRel)) return true;
+        continue;
+      }
+      if (st.isDirectory()) {
+        if (isEmptySharedProjectMountpoint(abs, normalizedRel)) continue;
+        const topSeg = normalizedRel.slice(4).split("/")[0];
+        if (!stagedSet.has(topSeg) || !verifyDirMatchesStagedManifest(abs, normalizedRel)) {
+          return true;
+        }
+        continue;
+      }
     }
     return true;
   }
@@ -2042,6 +2897,7 @@ function splitGlobBaseAndSuffix(rawPath) {
 export function prepareSandboxAgentDir(opts) {
   const { sandboxDir, hostAgentDir } = opts;
   const homeDir = opts.homeDir ?? os.homedir();
+  const hostPiDir = opts.hostPiDir ?? path.join(homeDir, ".pi");
   const workspacePath = opts.workspacePath ?? null;
   const piConfigDir = opts.piConfigDir ?? null;
   const log = opts.logger ?? createPodmanLogger();
@@ -2049,8 +2905,61 @@ export function prepareSandboxAgentDir(opts) {
   const agentDir = path.join(sandboxDir, "agent-dir");
   fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
 
-  const resolveSnapshotMount = (srcDir, snapDir) => {
-    const res = syncHostTreeDereferenced(srcDir, snapDir, { logger: log });
+  const ensureAgentDirPlaceholder = (relDir) => {
+    const parts = relDir.split("/").filter(Boolean);
+    let current = agentDir;
+    for (const part of parts) {
+      current = path.join(current, part);
+      try {
+        const st = fs.lstatSync(current);
+        if (!st.isDirectory() || st.isSymbolicLink()) {
+          fs.rmSync(current, { recursive: true, force: true });
+        }
+      } catch { /* absent */ }
+      fs.mkdirSync(current, { recursive: true, mode: 0o700 });
+    }
+    return current;
+  };
+
+  const ensureAgentFilePlaceholder = (relFile) => {
+    const parts = relFile.split("/").filter(Boolean);
+    if (parts.length > 1) {
+      ensureAgentDirPlaceholder(parts.slice(0, -1).join("/"));
+    }
+    const absPlaceholder = path.join(agentDir, ...parts);
+    try {
+      const st = fs.lstatSync(absPlaceholder);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        fs.rmSync(absPlaceholder, { recursive: true, force: true });
+      } else {
+        return absPlaceholder;
+      }
+    } catch { /* absent */ }
+    try {
+      fs.writeFileSync(absPlaceholder, "", { mode: 0o600, flag: "wx" });
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+    }
+    return absPlaceholder;
+  };
+
+  const shouldSkipGlobalBundleEntry = (name, isDir) =>
+    isDir ? RESOURCE_BUNDLE_EXCLUDED_DIRS.has(name) : isSecretOrBackupResourceFileName(name);
+  const shouldSkipGlobalConfigEntry = (name, isDir) =>
+    isDir ? GLOBAL_PI_EXCLUDED_DIRS.has(name) : isExcludedGlobalPiFileName(name);
+  const validateGlobalRealTarget = createGlobalPiSymlinkValidator({
+    homeDir,
+    hostPiDir,
+    hostAgentDir,
+    allowedExternalRoots: opts.allowedExternalRoots,
+  });
+
+  const resolveSnapshotMount = (srcDir, snapDir, extraOpts = {}) => {
+    const res = syncHostTreeDereferenced(srcDir, snapDir, {
+      logger: log,
+      shouldSkipEntry: shouldSkipGlobalBundleEntry,
+      ...extraOpts,
+    });
     if (res.synced) return snapDir;
     // Retain last usable snapshot when a directory read failed rather than replacing or dropping it.
     if (res.incomplete && fs.existsSync(snapDir)) return snapDir;
@@ -2059,7 +2968,7 @@ export function prepareSandboxAgentDir(opts) {
 
   // 1. Stage dereferenced read-only snapshots of host user skills, agents, and prompts.
   const hostSkillsDir = resolveSnapshotMount(path.join(hostAgentDir, "skills"), path.join(sandboxDir, "host-skills"));
-  if (hostSkillsDir) fs.mkdirSync(path.join(agentDir, "skills"), { recursive: true, mode: 0o700 });
+  if (hostSkillsDir) ensureAgentDirPlaceholder("skills");
 
   const hostAgentsSkillsDir = resolveSnapshotMount(
     path.join(homeDir, ".agents", "skills"),
@@ -2067,10 +2976,143 @@ export function prepareSandboxAgentDir(opts) {
   );
 
   const hostAgentsDir = resolveSnapshotMount(path.join(hostAgentDir, "agents"), path.join(sandboxDir, "host-agents"));
-  if (hostAgentsDir) fs.mkdirSync(path.join(agentDir, "agents"), { recursive: true, mode: 0o700 });
+  if (hostAgentsDir) ensureAgentDirPlaceholder("agents");
 
   const hostPromptsDir = resolveSnapshotMount(path.join(hostAgentDir, "prompts"), path.join(sandboxDir, "host-prompts"));
-  if (hostPromptsDir) fs.mkdirSync(path.join(agentDir, "prompts"), { recursive: true, mode: 0o700 });
+  if (hostPromptsDir) ensureAgentDirPlaceholder("prompts");
+
+  // 1b. Stage dereferenced read-only snapshots of static global `~/.pi/` and `~/.pi/agent/`
+  //     config files and resource dirs (strictly excluding dynamic/runtime/backup/secret paths).
+  const hostGlobalPiStageDir = path.join(sandboxDir, "host-global-pi");
+  const hostGlobalPiMounts = [];
+  const nextAgentPlaceholders = new Set();
+
+  const resolveGlobalFileSnapshot = (srcFile, dstFile) => {
+    try {
+      if (fs.statSync(srcFile).isDirectory()) {
+        if (fs.existsSync(dstFile)) {
+          try { fs.rmSync(dstFile, { recursive: true, force: true }); } catch { /* best-effort */ }
+        }
+        return null;
+      }
+    } catch { /* let syncHostTreeDereferenced handle ENOENT, broken symlinks, and unreadable files */ }
+    const res = syncHostTreeDereferenced(srcFile, dstFile, {
+      logger: log,
+      validateRealTarget: validateGlobalRealTarget,
+    });
+    if (res.synced && res.isFile) return dstFile;
+    if (res.incomplete && fs.existsSync(dstFile)) return dstFile;
+    return null;
+  };
+
+  for (const spec of GLOBAL_PI_STATIC_FILE_MOUNTS) {
+    const srcFile = path.join(spec.base === "agent" ? hostAgentDir : hostPiDir, spec.relSource);
+    const dstFile = path.join(hostGlobalPiStageDir, spec.stageName);
+    const staged = resolveGlobalFileSnapshot(srcFile, dstFile);
+    if (staged) {
+      hostGlobalPiMounts.push({ hostPath: staged, containerPath: spec.containerPath });
+      if (spec.agentPlaceholder) nextAgentPlaceholders.add(spec.agentPlaceholder);
+    }
+  }
+
+  const globalDirStagedMap = new Map();
+  for (const spec of GLOBAL_PI_STATIC_DIR_MOUNTS) {
+    const srcDir = path.join(spec.base === "agent" ? hostAgentDir : hostPiDir, spec.relSource);
+    let isDir = false;
+    try {
+      isDir = fs.statSync(srcDir).isDirectory();
+    } catch (err) {
+      isDir = err?.code !== "ENOENT"; // let syncHostTreeDereferenced handle unreadable dirs
+    }
+    const snapDir = path.join(sandboxDir, spec.stageName);
+    let staged = null;
+    if (isDir) {
+      staged = resolveSnapshotMount(srcDir, snapDir, {
+        validateRealTarget: validateGlobalRealTarget,
+        shouldSkipEntry: RESOURCE_BUNDLE_DIR_NAMES.has(spec.relSource)
+          ? shouldSkipGlobalBundleEntry
+          : shouldSkipGlobalConfigEntry,
+      });
+    } else if (fs.existsSync(snapDir)) {
+      try { fs.rmSync(snapDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+    }
+    if (staged) {
+      globalDirStagedMap.set(spec.containerPath, { srcDir, staged });
+      hostGlobalPiMounts.push({ hostPath: staged, containerPath: spec.containerPath });
+      if (spec.agentPlaceholderDir) {
+        ensureAgentDirPlaceholder(spec.agentPlaceholderDir);
+      }
+    }
+  }
+
+  // Mirror static JSON/JSONC config files directly under `~/.pi/agent/extensions/` (e.g. gortex.json)
+  // without clobbering the writable container extensions directory.
+  const hostAgentExtDir = path.join(hostAgentDir, "extensions");
+  const stagedAgentExtConfigDir = path.join(hostGlobalPiStageDir, "agent-extensions");
+  const activeExtConfigNames = new Set();
+  let extEntries = [];
+  try {
+    if (fs.statSync(hostAgentExtDir).isDirectory()) {
+      extEntries = fs.readdirSync(hostAgentExtDir, { withFileTypes: true });
+    }
+  } catch {
+    extEntries = [];
+  }
+  for (const entry of extEntries) {
+    const name = entry.name;
+    if (!/^[^/]+\.jsonc?$/i.test(name)) continue;
+    if (isExcludedGlobalPiFileName(name) || /[:\x00-\x1f\x7f]/.test(name)) continue;
+    const srcFile = path.join(hostAgentExtDir, name);
+    const dstFile = path.join(stagedAgentExtConfigDir, name);
+    const staged = resolveGlobalFileSnapshot(srcFile, dstFile);
+    if (staged) {
+      activeExtConfigNames.add(name);
+      hostGlobalPiMounts.push({
+        hostPath: staged,
+        containerPath: `/home/peer/.pi/agent/extensions/${name}`,
+      });
+      nextAgentPlaceholders.add(`extensions/${name}`);
+    }
+  }
+  if (activeExtConfigNames.size === 0) {
+    try { fs.rmSync(stagedAgentExtConfigDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  } else if (fs.existsSync(stagedAgentExtConfigDir)) {
+    try {
+      for (const existing of fs.readdirSync(stagedAgentExtConfigDir)) {
+        if (!activeExtConfigNames.has(existing)) {
+          fs.rmSync(path.join(stagedAgentExtConfigDir, existing), { recursive: true, force: true });
+        }
+      }
+    } catch { /* best-effort */ }
+  }
+
+  // Reconcile empty bind-mount placeholder files inside `agentDir` so removed host files
+  // never leave stale 0-byte JSON placeholders on respawn.
+  const placeholderManifestPath = path.join(sandboxDir, ".agent-mount-placeholders.json");
+  let prevPlaceholders = [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(placeholderManifestPath, "utf8"));
+    if (Array.isArray(parsed)) prevPlaceholders = parsed.filter((p) => typeof p === "string");
+  } catch { /* no previous manifest */ }
+  for (const relPlaceholder of prevPlaceholders) {
+    if (nextAgentPlaceholders.has(relPlaceholder)) continue;
+    const absPlaceholder = path.join(agentDir, ...relPlaceholder.split("/"));
+    try {
+      const st = fs.lstatSync(absPlaceholder);
+      if (st.isFile() && !st.isSymbolicLink() && st.size === 0) {
+        fs.unlinkSync(absPlaceholder);
+        pruneEmptyDirsUpTo(path.dirname(absPlaceholder), agentDir);
+      }
+    } catch { /* absent or non-empty peer file */ }
+  }
+  for (const relPlaceholder of nextAgentPlaceholders) {
+    ensureAgentFilePlaceholder(relPlaceholder);
+  }
+  if (nextAgentPlaceholders.size > 0) {
+    writeJsonAtomic(placeholderManifestPath, [...nextAgentPlaceholders], 0o600);
+  } else if (fs.existsSync(placeholderManifestPath)) {
+    try { fs.unlinkSync(placeholderManifestPath); } catch { /* ignore */ }
+  }
 
   // 2. Read host settings.json (read-only) and mirror non-bundled packages + local resources.
   let hostSettings = {};
@@ -2102,6 +3144,9 @@ export function prepareSandboxAgentDir(opts) {
   if (hostAgentsSkillsDir) registerHostMapping(path.join(homeDir, ".agents", "skills"), "/home/peer/.agents/skills");
   if (hostAgentsDir) registerHostMapping(path.join(hostAgentDir, "agents"), "/home/peer/.pi/agent/agents");
   if (hostPromptsDir) registerHostMapping(path.join(hostAgentDir, "prompts"), "/home/peer/.pi/agent/prompts");
+  for (const [containerPath, info] of globalDirStagedMap.entries()) {
+    registerHostMapping(info.srcDir, containerPath);
+  }
 
   const translateHostPathToContainer = (absHostPath) => {
     const resolved = path.resolve(absHostPath);
@@ -2342,15 +3387,13 @@ export function prepareSandboxAgentDir(opts) {
   const hostAuthPath = path.join(hostAgentDir, "auth.json");
   const hasHostAuth = fs.existsSync(hostAuthPath);
   if (hasHostAuth) {
-    const placeholder = path.join(agentDir, "auth.json");
-    if (!fs.existsSync(placeholder)) fs.writeFileSync(placeholder, "", { mode: 0o600 });
+    ensureAgentFilePlaceholder("auth.json");
   }
 
   const hostModelsPath = path.join(hostAgentDir, "models.json");
   const hasHostModels = fs.existsSync(hostModelsPath);
   if (hasHostModels) {
-    const placeholder = path.join(agentDir, "models.json");
-    if (!fs.existsSync(placeholder)) fs.writeFileSync(placeholder, "", { mode: 0o600 });
+    ensureAgentFilePlaceholder("models.json");
   }
 
   log.info("sandbox_host_resources_staged", {
@@ -2359,6 +3402,7 @@ export function prepareSandboxAgentDir(opts) {
     hostAgents: Boolean(hostAgentsDir),
     hostPrompts: Boolean(hostPromptsDir),
     hostPackageCount: hostPackageMounts.length,
+    hostGlobalPiMountCount: hostGlobalPiMounts.length,
   });
 
   return {
@@ -2370,6 +3414,7 @@ export function prepareSandboxAgentDir(opts) {
     hostAgentsDir,
     hostPromptsDir,
     hostPackageMounts,
+    hostGlobalPiMounts,
   };
 }
 
@@ -2861,8 +3906,37 @@ export function buildPodmanRunArgs(opts) {
       args.push("-v", `${mount.hostPath}:${mount.containerPath}:ro`);
     }
   }
+  if (Array.isArray(opts.hostGlobalPiMounts)) {
+    const seenGlobalPiTargets = new Set();
+    for (const mount of opts.hostGlobalPiMounts) {
+      if (!mount || typeof mount.hostPath !== "string" || typeof mount.containerPath !== "string") continue;
+      if (
+        !mount.hostPath.trim() ||
+        !path.isAbsolute(mount.hostPath) ||
+        /[:\x00-\x1f\x7f]/.test(mount.hostPath)
+      ) {
+        continue;
+      }
+      if (!isAllowedGlobalPiContainerMountPath(mount.containerPath)) continue;
+      if (seenGlobalPiTargets.has(mount.containerPath)) continue;
+      seenGlobalPiTargets.add(mount.containerPath);
+      args.push("-v", `${mount.hostPath}:${mount.containerPath}:ro`);
+    }
+  }
   const hasHostGlobalGitignore = isMountableHostGlobalGitignore(opts.hostGlobalGitignorePath);
   const hasHostQodoDir = isMountableHostQodoDir(opts.hostQodoDir);
+  const hasHostGlobalMemoryDir = isMountableHostMemoryDir(opts.hostGlobalMemoryDir);
+  const hasHostGlobalDataDir = isMountableHostMemoryDir(opts.hostGlobalDataDir);
+  const workspaceMemoryTarget = path.join(opts.workspacePath, ".pi", "memory");
+  const workspaceDataTarget = path.join(opts.workspacePath, ".pi", "data");
+  const hasHostProjectMemoryDir =
+    isMountableHostMemoryDir(opts.hostProjectMemoryDir) &&
+    isMountableHostMemoryDir(opts.workspacePath) &&
+    path.resolve(opts.hostProjectMemoryDir) !== path.resolve(workspaceMemoryTarget);
+  const hasHostProjectDataDir =
+    isMountableHostMemoryDir(opts.hostProjectDataDir) &&
+    isMountableHostMemoryDir(opts.workspacePath) &&
+    path.resolve(opts.hostProjectDataDir) !== path.resolve(workspaceDataTarget);
   const hasValidPidiffPort = Number.isInteger(opts.pidiffPort) && opts.pidiffPort > 0 && opts.pidiffPort <= 65535;
   const hasPidiffBridge =
     hasValidPidiffPort &&
@@ -2875,7 +3949,11 @@ export function buildPodmanRunArgs(opts) {
     "-v", `${opts.gitconfigSeedPath}:/opt/gitconfig.seed:ro`,
     ...(hasHostGlobalGitignore ? ["-v", `${opts.hostGlobalGitignorePath}:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`] : []),
     ...(hasHostQodoDir ? ["-v", `${opts.hostQodoDir}:${CONTAINER_HOST_QODO_DIR}:ro`] : []),
+    ...(hasHostGlobalMemoryDir ? ["-v", `${opts.hostGlobalMemoryDir}:/home/peer/.pi/memory:rw`] : []),
+    ...(hasHostGlobalDataDir ? ["-v", `${opts.hostGlobalDataDir}:/home/peer/.pi/data:rw`] : []),
     "-v", `${opts.workspacePath}:${opts.workspacePath}:rw`,
+    ...(hasHostProjectMemoryDir ? ["-v", `${opts.hostProjectMemoryDir}:${workspaceMemoryTarget}:rw`] : []),
+    ...(hasHostProjectDataDir ? ["-v", `${opts.hostProjectDataDir}:${workspaceDataTarget}:rw`] : []),
     "-v", `${projectComsDir}:${projectComsDir}:rw`,
     "-v", `${socketsComsDir}:${socketsComsDir}:rw`,
     ...(hasPidiffBridge ? ["-v", `${opts.pidiffBridgeDir}:${CONTAINER_PIDIFF_BRIDGE_DIR}:rw`] : []),

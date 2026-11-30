@@ -2,6 +2,7 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
+@import "../../../shared/ui/theme-tokens.css";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -33,26 +34,7 @@
     --radius-2xl: calc(var(--radius) * 1.8);
 }
 
-/* Match pidash dark theme exactly */
 :root {
-    --background: #010409;
-    --foreground: #ffffff;
-    --card: #0d1117;
-    --card-foreground: #ffffff;
-    --popover: #161b22;
-    --popover-foreground: #ffffff;
-    --primary: #ffffff;
-    --primary-foreground: #0d1117;
-    --secondary: #161b22;
-    --secondary-foreground: #e8ecf1;
-    --muted: #161b22;
-    --muted-foreground: #c3cbd4;
-    --accent: #1c2128;
-    --accent-foreground: #ffffff;
-    --destructive: oklch(0.704 0.191 22.216);
-    --border: #30363d;
-    --input: #30363d;
-    --ring: #388bfd;
     --radius: 0.625rem;
 }
 
@@ -71,9 +53,9 @@
 /* Scrollbar */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: #30363d; border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: #656d76; }
-* { scrollbar-width: thin; scrollbar-color: #30363d transparent; }
+::-webkit-scrollbar-thumb { background: var(--pi-scrollbar-thumb); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--pi-scrollbar-thumb-hover); }
+* { scrollbar-width: thin; scrollbar-color: var(--pi-scrollbar-thumb) transparent; }
 
 html, body, #root { height: 100dvh; height: 100vh; }
 @supports (height: 100dvh) { html, body, #root { height: 100dvh; } }

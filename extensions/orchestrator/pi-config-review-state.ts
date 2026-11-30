@@ -111,16 +111,22 @@ function getWorktreeDataDir(cwd: string): string {
 }
 
 function getStore(cwd: string): SqliteStateStore<ReviewState> {
-  const dir = getWorktreeDataDir(cwd);
+  const dbPath = getWorktreeStateDbPath(cwd);
+  // Containerized supervised Podman peers keep isolated review state in `.pi/run/state.db`
+  // while `.pi/data/` is bind-mounted `:rw` from the host main checkout — never import the
+  // host checkout's legacy review-state files into a fresh peer database.
+  const isContainerizedSupervisedPeer =
+    process.env.PI_COMS_SUPERVISED_PEER === "1" && Boolean(process.env.PI_COMS_CONTAINER_NAME);
+  const legacyFiles = isContainerizedSupervisedPeer
+    ? []
+    : (() => {
+        const dir = getWorktreeDataDir(cwd);
+        return [join(dir, STATE_FILE_JSONL), join(dir, LEGACY_STATE_FILE)];
+      })();
   return createSqliteStateStore<ReviewState>(
-    getWorktreeStateDbPath(cwd),
+    dbPath,
     REVIEW_STATE_STORE_KEY,
-    {
-      legacyFiles: [
-        join(dir, STATE_FILE_JSONL),
-        join(dir, LEGACY_STATE_FILE),
-      ],
-    },
+    { legacyFiles },
   );
 }
 

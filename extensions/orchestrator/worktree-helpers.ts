@@ -218,7 +218,15 @@ export function inspectLiveComsPeers(
   cwd: string,
   opts: ReadLivePeersOptions = {},
 ): PeerInspectionResult {
-  const baseDir = opts.comsDir || getSetting(cwd, "coms_dir") || path.join(os.homedir(), ".pi", "coms");
+  const envComsDir = (process.env.PI_COMS_DIR || "").trim();
+  const configuredComsDir = getSetting(cwd, "coms_dir");
+  const trimmedConfigured = typeof configuredComsDir === "string" ? configuredComsDir.trim() : "";
+  const baseDir =
+    opts.comsDir ||
+    (process.env.PI_COMS_CONTAINER_NAME && envComsDir) ||
+    trimmedConfigured ||
+    envComsDir ||
+    path.join(os.homedir(), ".pi", "coms");
   const projectsRoot = path.join(baseDir, "projects");
   const now = opts.now ?? Date.now();
   const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;

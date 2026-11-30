@@ -207,7 +207,12 @@ function resolveRequestedCwd(
     }
   }
 
-  for (const client of deps.getPiClients().values()) {
+  const clients = Array.from(deps.getPiClients().values());
+  const orderedClients = [
+    ...clients.filter((c) => c?.session?.subagentChild !== true),
+    ...clients.filter((c) => c?.session?.subagentChild === true),
+  ];
+  for (const client of orderedClients) {
     const candidate = client?.session?.active ? client.session.cwd : "";
     if (candidate && path.isAbsolute(candidate)) {
       try {
@@ -656,10 +661,31 @@ export function collectAgents(deps: PidashApiDeps, sessionParam: string | null) 
     }
   }
 
+  const subagentSessions = [];
+  for (const client of deps.getPiClients().values()) {
+    const s = client?.session;
+    if (!s || !s.active || s.subagentChild !== true) continue;
+    if (sessionFilter && s.parentSessionId !== sessionFilter && s.sessionId !== sessionFilter) continue;
+    subagentSessions.push({
+      sessionId: s.sessionId,
+      pid: s.pid,
+      cwd: s.cwd,
+      model: s.model || "",
+      activity: s.activity || "idle",
+      streaming: s.streaming === true,
+      startedAt: s.startedAt,
+      subagentChild: true as const,
+      subagentAgent: s.subagentAgent ?? null,
+      subagentName: s.subagentName ?? null,
+      parentSessionId: s.parentSessionId ?? null,
+    });
+  }
+
   return {
     session: sessionFilter,
     count: agents.length,
     agents,
+    subagentSessions,
   };
 }
 
@@ -1003,7 +1029,12 @@ type ReviewStateReadResult =
 function readReviewStateReadOnly(cwd: string): ReviewStateReadResult {
   const wtRoot = resolveWorktreeRoot(cwd);
   const dataDir = path.join(wtRoot, ".pi", "data");
-  const dbPath = path.join(dataDir, "state.db");
+  const runDbPath = path.join(wtRoot, ".pi", "run", "state.db");
+  const dataDbPath = path.join(dataDir, "state.db");
+  // Containerized supervised Podman peers store per-peer review state in `.pi/run/state.db`
+  // so it stays isolated from the shared `:rw` host project `.pi/data/state.db`.
+  const hasRunDb = fs.existsSync(runDbPath);
+  const dbPath = hasRunDb ? runDbPath : dataDbPath;
 
   let sqliteOutcome: { kind: "found"; raw: Record<string, unknown> } | { kind: "absent" } | { kind: "error"; error: string } = {
     kind: "absent",
@@ -1044,7 +1075,7 @@ function readReviewStateReadOnly(cwd: string): ReviewStateReadResult {
 
   let raw: Record<string, unknown> | null = sqliteOutcome.kind === "found" ? sqliteOutcome.raw : null;
 
-  if (!raw) {
+  if (!raw && !hasRunDb) {
     const jsonlPath = path.join(dataDir, "pi-config-review-state.jsonl");
     if (fs.existsSync(jsonlPath)) {
       try {
@@ -1055,7 +1086,7 @@ function readReviewStateReadOnly(cwd: string): ReviewStateReadResult {
     }
   }
 
-  if (!raw) {
+  if (!raw && !hasRunDb) {
     const legacyJsonPath = path.join(dataDir, "pi-config-review-state.json");
     if (fs.existsSync(legacyJsonPath)) {
       try {
@@ -1850,6 +1881,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
               total: allSessions.length,
               active: activeSessions.length,
               afk: activeSessions.filter((s) => s.afkActive === true).length,
+              subagents: activeSessions.filter((s) => s.subagentChild === true).length,
               sessions: allSessions,
             },
             peers,

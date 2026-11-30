@@ -21,7 +21,7 @@ import { createLogger, type Logger } from "./logger.js";
 import { TOOL_NAMESPACES } from "./tool-namespaces.js";
 import { findJitiPath } from "./find-jiti.js";
 import { formatHostForUrl } from "./lan-host.js";
-import { hasInteractiveTui, isLiveExtensionCtx } from "./live-ctx.js";
+import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "./live-ctx.js";
 import { buildUiDist } from "../../scripts/serve-ui.ts";
 
 const log = createLogger("daemon-manager");
@@ -62,7 +62,7 @@ export function parseHealth(body: string): { running: boolean; degraded: boolean
   }
 }
 
-export function checkHealth(port: number, host = "127.0.0.1"): Promise<boolean> {
+export function checkHealth(port: number, host = "127.0.0.1", unrefSocket = false): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.request(
       { hostname: host, port, path: "/api/health", timeout: HEALTH_CHECK_TIMEOUT_MS },
@@ -72,6 +72,9 @@ export function checkHealth(port: number, host = "127.0.0.1"): Promise<boolean> 
         res.on("end", () => resolve(parseHealth(body).running));
       },
     );
+    if (unrefSocket) {
+      req.on("socket", (sock) => sock.unref());
+    }
     req.on("error", () => resolve(false));
     req.on("timeout", () => { req.destroy(); resolve(false); });
     req.end();
@@ -229,15 +232,17 @@ export const SETTINGS_CHANGED_EVENTS = [
   "pi-config:settings-changed",
 ] as const;
 
+export { isHeadlessChildSession } from "./live-ctx.js";
+
 /**
  * True when running inside a headless/child session (subagent child, supervised COMS peer,
  * or non-interactive RPC/print/json context) that must NEVER auto-start/stop host daemons.
  */
-export function isHeadlessChildSession(
+function isHeadlessDaemonContext(
   ctx?: unknown,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  if (env.PI_SUBAGENT_CHILD === "1" || env.PI_COMS_SUPERVISED_PEER === "1") {
+  if (isHeadlessChildSession(env)) {
     return true;
   }
   if (ctx !== undefined && ctx !== null && !hasInteractiveTui(ctx, env)) {
@@ -287,7 +292,7 @@ export function subscribeDaemonSettingsChanged(
         const next = queued;
         queued = null;
         const ctx = opts.getCtx?.();
-        if (isHeadlessChildSession(ctx, env)) {
+        if (isHeadlessDaemonContext(ctx, env)) {
           log.debug("daemon_settings_change_skipped_headless", { key: next.key });
           continue;
         }
@@ -311,7 +316,7 @@ export function subscribeDaemonSettingsChanged(
   const schedule = (key: string, cwd: string): void => {
     if (isStopped()) return;
     const ctx = opts.getCtx?.();
-    if (isHeadlessChildSession(ctx, env)) {
+    if (isHeadlessDaemonContext(ctx, env)) {
       log.debug("daemon_settings_change_skipped_headless", { key });
       return;
     }
@@ -457,6 +462,19 @@ export function registerDaemonManageTool(pi: ExtensionAPI): void {
       ),
     }),
     async execute(_callId, params, _signal, _onUpdate, ctx) {
+      if (isHeadlessChildSession() && params.action !== "status") {
+        log.warn("daemon_manage_supervised_peer_blocked", { name: params.name, action: params.action });
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Refused: daemon_manage action "${params.action}" for "${params.name}" is blocked inside supervised COMS peers and subagent children. Only read-only "status" is permitted; ask the host orchestrator to control daemons.`,
+            },
+          ],
+          details: { ok: false, blocked: true, name: params.name, action: params.action },
+          isError: true,
+        };
+      }
       let executor = busHandlers.get(params.name) ?? localDaemonHandlers.get(pi)?.get(params.name);
       if (!executor) {
         try { pi.events?.emit?.(DAEMON_REQUEST_EVENT, undefined); } catch {}
@@ -562,6 +580,8 @@ export interface DaemonClientAdapter<TConnectData = void> {
   getHost?: (ctx?: any) => string;
   /** Dynamic enable predicate (evaluated fresh on connect, commands, and live settings updates). */
   isEnabled?: (ctx?: any) => boolean;
+  /** Unref pending and open HTTP/WebSocket sockets so optional attach-only clients never block process exit. */
+  unrefSocket?: boolean;
   /** Optional readiness guard before `connect()` runs (e.g. pidiff requires `lockDir`). */
   canConnect?: (ctx: any) => boolean;
   /**
@@ -676,8 +696,9 @@ export function createDaemonClient<TConnectData = void>(
   const resolvePort = (ctx?: any): number | undefined => adapter.getPort ? adapter.getPort(ctx) : adapter.port;
   const resolveEnabled = (ctx?: any): boolean => (adapter.isEnabled ? adapter.isEnabled(ctx) : true);
   const createWs = adapter.createWebSocket ?? defaultCreateWebSocket;
+  const unrefSocket = adapter.unrefSocket === true;
   const probeHealth = (port: number, ctx?: any): Promise<boolean> =>
-    adapter.probeHealth ? adapter.probeHealth(port) : checkHealth(port, resolveHost(ctx));
+    adapter.probeHealth ? adapter.probeHealth(port) : checkHealth(port, resolveHost(ctx), unrefSocket);
   const waitReady = (port: number, maxWaitSeconds: number, onLog: (msg: string) => void, ctx?: any): Promise<boolean> =>
     adapter.waitReady
       ? adapter.waitReady(port, maxWaitSeconds, onLog)
@@ -737,7 +758,10 @@ export function createDaemonClient<TConnectData = void>(
     connected = false;
     connecting = false;
     if (prev) {
-      try { prev.close(); } catch {}
+      try {
+        if (prev.readyState === 0 && typeof prev.terminate === "function") prev.terminate();
+        else prev.close();
+      } catch {}
     }
   }
 
@@ -911,9 +935,19 @@ export function createDaemonClient<TConnectData = void>(
       const activeHost = resolveHost(ctx);
       adapter.log.debug(`connecting WebSocket to ${activeHost}:${port}...`);
       const wsClient = createWs(`ws://${formatHostForUrl(activeHost)}:${port}/ws/pi`);
+      if (unrefSocket) {
+        // Unref the underlying socket BEFORE TCP handshake completes so a blackholed/stale
+        // PI_PIDASH_HOST can never keep a finished json/print subagent alive until connect timeout.
+        try { wsClient?._socket?.unref?.(); } catch {}
+        try { wsClient?._req?.socket?.unref?.(); } catch {}
+        try { wsClient?._req?.on?.("socket", (sock: any) => sock?.unref?.()); } catch {}
+      }
       activeSocket = wsClient;
 
       wsClient.on("open", () => {
+        if (unrefSocket) {
+          try { wsClient?._socket?.unref?.(); } catch {}
+        }
         if (shuttingDown || activeSocket !== wsClient) {
           try { wsClient.close(); } catch {}
           return;
