@@ -669,6 +669,8 @@ export function collectAgents(deps: PidashApiDeps, sessionParam: string | null) 
       sessionId: s.sessionId,
       pid: s.pid,
       cwd: s.cwd,
+      projectRoot: s.projectRoot ?? null,
+      projectSlug: s.projectSlug ?? null,
       model: s.model || "",
       activity: s.activity || "idle",
       streaming: s.streaming === true,
