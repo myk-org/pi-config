@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import ipaddress
 import json
 import math
 import os
@@ -465,6 +466,38 @@ def _parse_tool_permissions(raw: Any) -> dict[str, Any] | None:
     return rules if rules else None
 
 
+_BIND_ADDRESS_KEYS = frozenset({"pidash_bind", "pidiff_bind", "statuspage_bind"})
+
+
+def _parse_bind_address(raw: Any) -> str | None:
+    """Validate and normalize IPv4/IPv6/wildcard bind address (matches TS parseBindAddress)."""
+    if not isinstance(raw, str):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    trimmed = raw.strip()
+    if not trimmed or any(ch.isspace() for ch in trimmed):
+        return None
+    if trimmed.startswith("[") or trimmed.endswith("]"):
+        if not (trimmed.startswith("[") and trimmed.endswith("]")):
+            return None
+        inner = trimmed[1:-1]
+        if not inner or "%" in inner:
+            return None
+        try:
+            addr = ipaddress.ip_address(inner)
+        except ValueError:
+            return None
+        return inner if addr.version == 6 else None
+    if "%" in trimmed:
+        return None
+    try:
+        ipaddress.ip_address(trimmed)
+    except ValueError:
+        return None
+    return trimmed
+
+
 def _coerce_file_value(key: str, meta: dict[str, Any], raw: dict[str, Any]) -> Any | None:
     """Validate one settings-file value from JSON type metadata. Invalid → None."""
     if key not in raw:
@@ -500,6 +533,8 @@ def _coerce_file_value(key: str, meta: dict[str, Any], raw: dict[str, Any]) -> A
             trimmed = value.strip()
             if key == "coms_peer_sandbox_memory":
                 return _parse_podman_memory(trimmed)
+            if key in _BIND_ADDRESS_KEYS:
+                return _parse_bind_address(trimmed)
             enum_vals = meta.get("enum")
             if isinstance(enum_vals, list) and enum_vals and trimmed not in enum_vals:
                 return None
@@ -700,6 +735,9 @@ def _resolve_env_or_default(key: str, meta: dict[str, Any]) -> SettingValue:
                 if key == "coms_peer_sandbox_memory":
                     parsed_mem = _parse_podman_memory(trimmed)
                     return parsed_mem if parsed_mem is not None else default
+                if key in _BIND_ADDRESS_KEYS:
+                    parsed_bind = _parse_bind_address(trimmed)
+                    return parsed_bind if parsed_bind is not None else default
                 enum_vals = meta.get("enum")
                 if isinstance(enum_vals, list) and enum_vals and trimmed not in enum_vals:
                     return default

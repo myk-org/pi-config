@@ -928,6 +928,8 @@ describe("buildSettingItems integration", () => {
           testVal = "google/gemini-2.5-flash";
         } else if (key === "coms_peer_sandbox_memory") {
           testVal = "8g";
+        } else if (key === "pidash_bind" || key === "pidiff_bind" || key === "statuspage_bind") {
+          testVal = "0.0.0.0";
         } else if (def.type === "int") {
           const min = def.min ?? 1;
           const max = def.max ?? min + 10;

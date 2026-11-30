@@ -28,7 +28,9 @@ import {
   Markdown,
   Spacer,
   Text,
+  type Component,
 } from "@earendil-works/pi-tui";
+import { buildPreviewTooltipContent, wrapHoverPreview } from "../shared/tui-tooltip.js";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgentByName, discoverAgents } from "./agents.js";
 import type { AsyncChainState } from "./async-agents.js";
@@ -2058,21 +2060,62 @@ export function registerSubagentTool(
         return t;
       };
 
+      const buildSubagentPreview = (): { title: string; text: string } | null => {
+        if (!details || details.results.length === 0) {
+          const t = result.content[0];
+          const txt = t?.type === "text" ? t.text : "";
+          return txt ? { title: "subagent", text: txt } : null;
+        }
+        if (details.mode === "single" && details.results.length === 1) {
+          const r = details.results[0];
+          const textOut = getFinalOutput(r.messages) || r.errorMessage || (result.content[0]?.type === "text" ? result.content[0].text : "");
+          if (!textOut) return null;
+          return { title: `subagent · ${r.agent}`, text: textOut };
+        }
+        const sections: string[] = [];
+        for (const r of details.results) {
+          const head = r.step !== undefined ? `Step ${r.step} (${r.agent})` : r.agent;
+          const statusStr = r.exitCode === -1 ? "running" : r.exitCode === 0 ? "ok" : `exit ${r.exitCode}`;
+          const out = getFinalOutput(r.messages) || r.errorMessage || "";
+          const firstLines = out ? out.split("\n").slice(0, 3).join("\n") : "(no output)";
+          sections.push(`[${head} · ${statusStr}]\n${firstLines}`);
+        }
+        return sections.length > 0 ? { title: `subagent (${details.mode})`, text: sections.join("\n\n") } : null;
+      };
+
+      const maybeWrapCollapsed = (comp: Component): Component => {
+        if (expanded) return comp;
+        return wrapHoverPreview(comp, {
+          expanded: false,
+          pinOnClick: false,
+          maxLines: 14,
+          theme,
+          getPreview: () => {
+            const p = buildSubagentPreview();
+            if (!p) return null;
+            return buildPreviewTooltipContent(p.title, p.text, {
+              maxLines: 14,
+              footerHint: "click or ctrl+o to expand",
+            });
+          },
+        });
+      };
+
       // Single
       if (details.mode === "single" && details.results.length === 1) {
-        return renderSingleResult(details.results[0], expanded, theme, ts, mdTheme, renderItems);
+        return maybeWrapCollapsed(renderSingleResult(details.results[0], expanded, theme, ts, mdTheme, renderItems));
       }
 
       // Chain
       if (details.mode === "chain") {
         const ok = details.results.filter((r) => r.exitCode === 0).length;
-        return renderMultiAgentResults(details, expanded, theme, ts, mdTheme, renderItems, aggUsage, {
+        return maybeWrapCollapsed(renderMultiAgentResults(details, expanded, theme, ts, mdTheme, renderItems, aggUsage, {
           label: "chain ",
           icon: ok === details.results.length ? theme.fg("success", "✓") : theme.fg("error", "✗"),
           status: `${ok}/${details.results.length} steps`,
           isRunning: false,
           stepPrefix: (r) => `─── Step ${r.step}: `,
-        });
+        }));
       }
 
       // Parallel
@@ -2081,7 +2124,7 @@ export function registerSubagentTool(
         const ok = details.results.filter((r) => r.exitCode === 0).length;
         const fail = details.results.filter((r) => r.exitCode > 0).length;
         const isRunning = running > 0;
-        return renderMultiAgentResults(details, expanded, theme, ts, mdTheme, renderItems, aggUsage, {
+        return maybeWrapCollapsed(renderMultiAgentResults(details, expanded, theme, ts, mdTheme, renderItems, aggUsage, {
           label: "parallel ",
           icon: isRunning
             ? theme.fg("warning", "⏳")
@@ -2093,11 +2136,11 @@ export function registerSubagentTool(
             : `${ok}/${details.results.length} tasks`,
           isRunning,
           stepPrefix: () => "─── ",
-        });
+        }));
       }
 
       const t = result.content[0];
-      return new Text(t?.type === "text" ? t.text : "(no output)", 0, 0);
+      return maybeWrapCollapsed(new Text(t?.type === "text" ? t.text : "(no output)", 0, 0));
     },
   });
 }

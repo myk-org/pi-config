@@ -40,6 +40,10 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
+import {
+  formatHostForUrl,
+  resolveLocalProbeHost,
+} from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
 import { ComsRegistry, isRegistryRowAlive, resolveComsDir } from "../extensions/coms/coms-registry.ts";
@@ -125,6 +129,7 @@ export const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
 
 export interface PidashApiDeps {
   getPort: () => number;
+  getBind?: () => string;
   getPiClients: () => Map<string, PiClient>;
   getBrowserCount: () => number;
   getAsyncAgents: () => Iterable<ActiveAsyncAgentInfo>;
@@ -138,7 +143,7 @@ export interface PidashApiDeps {
   statuspagePort?: number;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
-  probeLocalHttp?: (port: number, urlPath: string, timeoutMs: number) => Promise<{ ok: boolean; status: number; body: any } | null>;
+  probeLocalHttp?: (port: number, urlPath: string, timeoutMs: number, host?: string) => Promise<{ ok: boolean; status: number; body: any } | null>;
   execVersionCmd?: (cmd: string, args: string[], timeoutMs: number) => Promise<string | null>;
   readPodmanBuildStatus?: () => unknown;
 }
@@ -229,6 +234,7 @@ function defaultProbeLocalHttp(
   port: number,
   urlPath: string,
   timeoutMs: number,
+  host = "127.0.0.1",
 ): Promise<{ ok: boolean; status: number; body: any } | null> {
   return new Promise((resolve) => {
     let settled = false;
@@ -238,7 +244,7 @@ function defaultProbeLocalHttp(
       resolve(val);
     };
     const req = http.get(
-      { host: "127.0.0.1", port, path: urlPath, timeout: timeoutMs },
+      { hostname: host, port, path: urlPath, timeout: timeoutMs },
       (res) => {
         let raw = "";
         res.setEncoding("utf8");
@@ -1391,6 +1397,9 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
   const probe = deps.probeLocalHttp ?? defaultProbeLocalHttp;
   const env = deps.env ?? process.env;
   const pidashPort = deps.getPort();
+  const pidashBind = deps.getBind?.() || String(getSetting(cwd, "pidash_bind") || "127.0.0.1");
+  const configuredPidiffBind = String(getSetting(cwd, "pidiff_bind") || "127.0.0.1");
+  const configuredStatuspageBind = String(getSetting(cwd, "statuspage_bind") || "127.0.0.1");
   const startupError = deps.getStartupError?.() ?? null;
   const piClients = deps.getPiClients();
 
@@ -1400,6 +1409,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     status: startupError ? "degraded" : "ok",
     ...(startupError ? { startupError } : {}),
     port: pidashPort,
+    bind: pidashBind,
     sessions: piClients.size,
     browsers: deps.getBrowserCount(),
     uptime: process.uptime(),
@@ -1433,17 +1443,22 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
   const statuspageLockRaw = readRegularSmallTextFile(path.join(homeDir, ".pi", "statuspage-server.lock"), 4096);
   let statuspagePort: number | null = deps.statuspagePort ?? null;
   let statuspagePid: number | null = null;
+  let statuspageLockBind: string | null = null;
   if (statuspageLockRaw) {
     try {
       const parsed = JSON.parse(statuspageLockRaw);
       if (parsed && typeof parsed === "object") {
         const lockPort = Number((parsed as { port?: unknown }).port);
         const lockPid = Number((parsed as { pid?: unknown }).pid);
+        const lockBind = (parsed as { bind?: unknown }).bind;
         if (statuspagePort === null && Number.isInteger(lockPort) && lockPort > 0 && lockPort <= 65535) {
           statuspagePort = lockPort;
         }
         if (Number.isInteger(lockPid) && lockPid > 0) {
           statuspagePid = lockPid;
+        }
+        if (typeof lockBind === "string" && lockBind.trim()) {
+          statuspageLockBind = lockBind.trim();
         }
       }
     } catch {
@@ -1462,10 +1477,13 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     }
   }
 
+  const pidiffProbeHost = resolveLocalProbeHost(configuredPidiffBind);
+  const statuspageProbeHost = resolveLocalProbeHost(statuspageLockBind ?? configuredStatuspageBind);
+
   const [pidiffProbe, sidecarProbe, statuspageProbe] = await Promise.all([
-    pidiffPort !== null ? probe(pidiffPort, "/api/health", HEALTH_PROBE_TIMEOUT_MS) : Promise.resolve(null),
-    probe(sidecarPort, "/health", HEALTH_PROBE_TIMEOUT_MS),
-    statuspagePort !== null ? probe(statuspagePort, "/api/health", HEALTH_PROBE_TIMEOUT_MS) : Promise.resolve(null),
+    pidiffPort !== null ? probe(pidiffPort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, pidiffProbeHost) : Promise.resolve(null),
+    probe(sidecarPort, "/health", HEALTH_PROBE_TIMEOUT_MS, "127.0.0.1"),
+    statuspagePort !== null ? probe(statuspagePort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, statuspageProbeHost) : Promise.resolve(null),
   ]);
 
   const pidiffRunning = Boolean(pidiffProbe?.ok && pidiffProbe.body && typeof pidiffProbe.body === "object");
@@ -1498,6 +1516,16 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
         ? statuspagePid
         : null;
 
+  const resolvedSpBind =
+    statuspageRunning && typeof statuspageBody?.bind === "string" && statuspageBody.bind
+      ? (statuspageBody.bind as string)
+      : configuredStatuspageBind;
+  const resolvedSpUrlHost = formatHostForUrl(resolveLocalProbeHost(resolvedSpBind));
+  const resolvedPidiffBind =
+    pidiffRunning && typeof pidiffProbe?.body?.bind === "string" && pidiffProbe.body.bind
+      ? (pidiffProbe.body.bind as string)
+      : configuredPidiffBind;
+
   return {
     cwd,
     pidash,
@@ -1506,6 +1534,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       healthy: pidiffRunning && pidiffStatus === "ok",
       status: pidiffStatus,
       port: pidiffRunning ? pidiffPort : null,
+      bind: resolvedPidiffBind,
       pid: pidiffRunning ? pidiffPid : null,
     },
     statuspage: {
@@ -1513,8 +1542,9 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       healthy: statuspageRunning,
       status: statuspageRunning ? "ok" : "stopped",
       port: resolvedSpPort,
+      bind: resolvedSpBind,
       pid: resolvedSpPid,
-      url: resolvedSpPort ? `http://127.0.0.1:${resolvedSpPort}` : null,
+      url: resolvedSpPort ? `http://${resolvedSpUrlHost}:${resolvedSpPort}` : null,
       hub: statuspageRunning ? Boolean(statuspageBody?.hub) : false,
       repos: statuspageRunning && typeof statuspageBody?.repos === "number" ? (statuspageBody.repos as number) : 0,
     },

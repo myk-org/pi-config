@@ -3,10 +3,13 @@
  * Copied from @tintinweb/pi-tasks (MIT license).
  * Removed: TaskExecute, TaskOutput, TaskStop (handled by async-agents.ts).
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import { Text, type Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { extractMessageText } from "../shared/compact-message-renderer.js";
 import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
+import { buildPreviewTooltipContent, wrapHoverPreview } from "../shared/tui-tooltip.js";
 import type { TaskStore } from "./task-store.js";
 import type { TaskWidget } from "./task-widget.js";
 import { openTaskBlockers, selectTaskRows, taskAssigneeTag } from "./tasks-view.js";
@@ -18,6 +21,35 @@ const MAX_SUMMARY_SUBJECT_LEN = 48;
 
 function textResult(msg: string) {
 	return { content: [{ type: "text" as const, text: msg }], details: undefined };
+}
+
+/** Shared collapsed/expanded result renderer with hover preview for all `Task*` tools. */
+export function renderTaskToolResult(
+	toolName: string,
+	result: { content: unknown },
+	options: { expanded?: boolean },
+	theme: Theme,
+): Component {
+	const fullText = extractMessageText(result.content).trim();
+	if (options.expanded) {
+		return new Text(theme.fg("toolOutput", fullText || "(no output)"), 0, 0);
+	}
+	const lines = fullText ? fullText.split(/\r?\n/) : [];
+	const firstLine = lines[0] ?? "(no output)";
+	const moreSuffix = lines.length > 1 ? theme.fg("dim", ` (+${lines.length - 1} more lines)`) : "";
+	const compact = new Text(`${theme.fg("toolOutput", firstLine)}${moreSuffix}`, 0, 0);
+	if (!fullText) return compact;
+	return wrapHoverPreview(compact, {
+		expanded: false,
+		pinOnClick: false,
+		maxLines: 14,
+		theme,
+		getPreview: () =>
+			buildPreviewTooltipContent(toolName, fullText, {
+				maxLines: 14,
+				footerHint: "click or ctrl+o to expand",
+			}),
+	});
 }
 
 function formatOpenTaskSummary(store: TaskStore): string {
@@ -88,6 +120,9 @@ export function registerTaskTools(
 			widget.update();
 			return Promise.resolve(textResult(`Task #${task.id} created successfully: ${task.subject}`));
 		},
+		renderResult(result, options, theme) {
+			return renderTaskToolResult("TaskCreate", result, options, theme);
+		},
 	});
 
 	// ── TaskList ──
@@ -115,6 +150,9 @@ export function registerTaskTools(
 				return line;
 			});
 			return Promise.resolve(textResult(lines.join("\n")));
+		},
+		renderResult(result, options, theme) {
+			return renderTaskToolResult("TaskList", result, options, theme);
 		},
 	});
 
@@ -158,6 +196,9 @@ export function registerTaskTools(
 			const metaKeys = Object.keys(task.metadata);
 			if (metaKeys.length > 0) lines.push(`Metadata: ${JSON.stringify(task.metadata)}`);
 			return Promise.resolve(textResult(lines.join("\n")));
+		},
+		renderResult(result, options, theme) {
+			return renderTaskToolResult("TaskGet", result, options, theme);
 		},
 	});
 
@@ -206,6 +247,9 @@ export function registerTaskTools(
 			msg += `\n${formatOpenTaskSummary(store)}`;
 			return Promise.resolve(textResult(msg));
 		},
+		renderResult(result, options, theme) {
+			return renderTaskToolResult("TaskUpdate", result, options, theme);
+		},
 	});
 
 	// ── TaskBulkCreate ──
@@ -232,6 +276,9 @@ export function registerTaskTools(
 			const lines = created.map(t => `#${t.id}: ${t.subject}`);
 			return textResult(`Created ${created.length} tasks:\n${lines.join("\n")}`);
 		},
+		renderResult(result, options, theme) {
+			return renderTaskToolResult("TaskBulkCreate", result, options, theme);
+		},
 	});
 
 	// ── TaskBulkDelete ──
@@ -250,6 +297,9 @@ export function registerTaskTools(
 			const count = store.deleteTasks(params.taskIds);
 			widget.update();
 			return textResult(`Deleted ${count} task(s)`);
+		},
+		renderResult(result, options, theme) {
+			return renderTaskToolResult("TaskBulkDelete", result, options, theme);
 		},
 	});
 
@@ -302,6 +352,9 @@ export function registerTaskTools(
 			const lines = results.map(r => r.success ? `#${r.id}: ${r.changedFields?.join(", ") || "no changes"}` : `#${r.id}: not found`);
 			const summary = formatOpenTaskSummary(store);
 			return textResult(`Updated ${results.filter(r => r.success).length} task(s):\n${[...lines, ...refused, summary].join("\n")}`);
+		},
+		renderResult(result, options, theme) {
+			return renderTaskToolResult("TaskBulkUpdate", result, options, theme);
 		},
 	});
 }

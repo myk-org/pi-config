@@ -43,6 +43,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import stripJsonComments from "strip-json-comments";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { parseBindAddress } from "../shared/lan-host.js";
 type SettingsKeysSchema = typeof import("../../settings-keys.json");
 
 // ── Injected bootstrap logger (avoids cycle with extensions/shared/logger.ts) ──
@@ -813,6 +814,16 @@ export function validateSetting(
         }
         return { ok: true, value: parsed };
       }
+      if (key === "pidash_bind" || key === "pidiff_bind" || key === "statuspage_bind") {
+        const parsed = parseBindAddress(trimmed);
+        if (!parsed) {
+          return {
+            ok: false,
+            error: `${key} must be a valid IPv4/IPv6/wildcard bind address (e.g. "127.0.0.1", "0.0.0.0", "::1", "::")`,
+          };
+        }
+        return { ok: true, value: parsed };
+      }
       if (Array.isArray(def.enum) && def.enum.length > 0 && !def.enum.includes(trimmed)) {
         return { ok: false, error: `${key} must be one of: ${def.enum.join(", ")}` };
       }
@@ -961,7 +972,31 @@ export function parseReviewLoopMaxCycles(raw: unknown): number | undefined {
   return res.ok ? (res.value as number) : undefined;
 }
 
-const warnedInvalidBoolEnvs = new Set<string>();
+export const SETTINGS_LAYER_CACHE_SYMBOL = Symbol.for("pi-config:settings-layer-cache");
+
+interface SharedSettingsCacheStore {
+  layerCache: Map<string, CachedLayer>;
+  warnedInvalidBoolEnvs: Set<string>;
+}
+
+function getSharedSettingsCacheStore(): SharedSettingsCacheStore {
+  const g = globalThis as Record<PropertyKey, unknown>;
+  let store = g[SETTINGS_LAYER_CACHE_SYMBOL] as SharedSettingsCacheStore | undefined;
+  if (
+    !store ||
+    !(store.layerCache instanceof Map) ||
+    !(store.warnedInvalidBoolEnvs instanceof Set)
+  ) {
+    store = {
+      layerCache: new Map<string, CachedLayer>(),
+      warnedInvalidBoolEnvs: new Set<string>(),
+    };
+    g[SETTINGS_LAYER_CACHE_SYMBOL] = store;
+  }
+  return store;
+}
+
+const warnedInvalidBoolEnvs = getSharedSettingsCacheStore().warnedInvalidBoolEnvs;
 
 /** Parse and validate an env var for `key` using the unified schema validator. */
 function parseEnvSetting(key: string, def: SettingsKeyDef): unknown | undefined {
@@ -1201,7 +1236,7 @@ interface CachedLayer {
   parsed: ProjectSettings;
 }
 
-const layerCache = new Map<string, CachedLayer>();
+const layerCache = getSharedSettingsCacheStore().layerCache;
 
 export interface SettingsWrittenEvent {
   filePath: string;

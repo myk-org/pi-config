@@ -29,6 +29,7 @@ import {
 import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import type { TooltipContent } from "../shared/tui-tooltip.js";
 import { buildTellRequest } from "./coms-shared.js";
 import {
   collectComsActivityEvents,
@@ -104,6 +105,54 @@ function reportSinglePeerRevive(
     log.error("overlay_revive_peer_failed", { name: row.name, project: row.project, reason: outcome.reason });
     notify(sanitizePeerText(`Could not revive "${safeName}": ${outcome.reason}`, 160), "error");
   }
+}
+
+/** Build a hover preview tooltip for a `/coms` peer row (purpose, cwd/container, queue, context %, PID). */
+export function buildComsPeerRowTooltip(
+  row: RegistryRow,
+  heartbeatAgeSeconds?: (row: RegistryRow) => number | null,
+  theme?: Theme,
+): TooltipContent {
+  const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
+    if (!theme) return text;
+    try { return theme.fg(color, text); } catch { return text; }
+  };
+
+  const name = sanitizePeerText(row.name, 60) || "peer";
+  const statusLabel = row.stopped ? "stopped" : (isPeerBusy(row) ? "busy" : "idle");
+  const lines: string[] = [];
+
+  const purpose = row.purpose ? sanitizePeerText(row.purpose, 400) : "";
+  if (purpose) {
+    lines.push(`${fg("muted", "Purpose:")} ${purpose}`);
+  } else {
+    lines.push(fg("dim", "Purpose: (none)"));
+  }
+
+  const runtime = isPeerSandboxed(row)
+    ? (row.container?.trim() ? `🐳 ${sanitizePeerText(row.container, 80)}` : "🐳 podman")
+    : "💻 native";
+  lines.push(`${fg("muted", "Runtime:")} ${runtime} · ${fg("muted", "Project:")} ${sanitizePeerText(row.project, 80)}`);
+
+  if (row.cwd) {
+    lines.push(`${fg("muted", "CWD:")}     ${sanitizePeerText(row.cwd, 200)}`);
+  }
+
+  const metrics: string[] = [];
+  metrics.push(`queue: ${row.queueDepth ?? 0}`);
+  metrics.push(`ctx: ${row.contextUsedPct === null ? "n/a" : `${Math.round(row.contextUsedPct)}%`}`);
+  const pid = row.hostPid ?? row.pid;
+  metrics.push(`pid: ${pid ?? "n/a"}`);
+  const hb = heartbeatAgeSeconds?.(row);
+  if (typeof hb === "number") metrics.push(`hb: ${hb}s`);
+  if (row.stopped && typeof row.exitCode === "number") metrics.push(`exit: ${row.exitCode}`);
+  lines.push(fg("muted", metrics.join(" · ")));
+
+  return {
+    title: `${name} · ${statusLabel}`,
+    lines,
+    maxLines: 12,
+  };
 }
 
 function peerKey(row: Pick<RegistryRow, "project" | "name">): string {
@@ -479,6 +528,7 @@ export async function openComsPeersOverlay(
             ],
           };
         },
+        rowTooltip: (row, theme) => buildComsPeerRowTooltip(row, deps.heartbeatAgeSeconds, theme),
         onKey: (key, row, selected, notify) => {
           if (matchesOverlayKey(key, "2")) {
             if (row) reselectPeer = row.id;

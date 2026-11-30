@@ -1766,6 +1766,105 @@ def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path:
     assert matched[0]["changed_files"] == 4
 
 
+def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(tmp_path: Path) -> None:
+    import http.client
+    import importlib.util
+    import threading
+
+    srv_path = Path(__file__).resolve().parents[2] / "scripts" / "statuspage" / "statuspage_server.py"
+    spec = importlib.util.spec_from_file_location("statuspage_server_bind_test", srv_path)
+    assert spec and spec.loader
+    srv_mod = importlib.util.module_from_spec(spec)
+    sys.modules["statuspage_server_bind_test"] = srv_mod
+    spec.loader.exec_module(srv_mod)
+
+    # CLI validation rejects bad bind addresses cleanly
+    assert srv_mod.main(["--bind", "bad host"]) == 2
+    assert srv_mod._parse_bind_address("0.0.0.0") == "0.0.0.0"
+    assert srv_mod._parse_bind_address("[::1]") == "::1"
+    assert srv_mod._parse_bind_address("100.64.9.9") == "100.64.9.9"
+    assert srv_mod._parse_bind_address("127.0.0.1\n") is None
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+    (out_dir / "status.json").write_text('{"ok": true}', encoding="utf-8")
+
+    target = srv_mod.RepoTarget(slug="demo", label="demo", repo_path=tmp_path, out_dir=out_dir)
+    stop_event = threading.Event()
+    server = srv_mod.StatusPageHTTPServer(
+        ("0.0.0.0", 0),
+        srv_mod.StatusPageHandler,
+        targets=[target],
+        multi_repo=False,
+        stop_event=stop_event,
+        hub_mode=False,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_port
+
+        # Health includes live bind address
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/health", headers={"Host": f"203.0.113.5:{port}"})
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode("utf-8"))
+        assert resp.status == 200
+        assert body["bind"] == "0.0.0.0"
+        conn.close()
+
+        # Non-loopback Host + matching Origin allowed on read-only GET when bound to 0.0.0.0 (no RFC1918 scoping!)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"203.0.113.5:{port}", "Origin": f"http://203.0.113.5:{port}"},
+        )
+        resp = conn.getresponse()
+        assert resp.status == 200
+        resp.read()
+        conn.close()
+
+        # Cross-origin read-only GET still blocked
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"203.0.113.5:{port}", "Origin": "https://evil.example"},
+        )
+        resp = conn.getresponse()
+        assert resp.status == 403
+        resp.read()
+        conn.close()
+
+        # DNS-rebound attacker domain Host header MUST be rejected even with no Origin or matching Origin
+        for headers in (
+            {"Host": f"rebind.evil.com:{port}"},
+            {"Host": f"rebind.evil.com:{port}", "Origin": f"http://rebind.evil.com:{port}"},
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/status.json", headers=headers)
+            resp = conn.getresponse()
+            assert resp.status == 403, f"expected 403 for DNS-rebound headers {headers}, got {resp.status}"
+            resp.read()
+            conn.close()
+
+        # Mutating POST /refresh, /register, /unregister, /api/repos remain strictly loopback Host/Origin only!
+        for mut_path in ("/refresh", "/register", "/unregister", "/api/repos"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", mut_path, body=b"{}", headers={"Host": f"203.0.113.5:{port}"})
+            resp = conn.getresponse()
+            assert resp.status == 403, f"expected 403 on non-loopback Host POST {mut_path}, got {resp.status}"
+            resp.read()
+            conn.close()
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_statuspage_inlines_shared_dark_theme_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Generated statuspage HTML embeds extensions/shared/ui/theme-tokens.css with zero drift."""
     theme_css = (REPO_ROOT / "extensions" / "shared" / "ui" / "theme-tokens.css").read_text(encoding="utf-8").strip()

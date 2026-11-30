@@ -14,6 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import { createLogger } from "../shared/logger.ts";
+import { DEFAULT_BIND_ADDRESS, resolveLanIpv4, resolveReachableUrl } from "../shared/lan-host.ts";
 import { chunkDiscordText, NO_MENTIONS, truncateLine, DISCORD_TEXT_LIMIT } from "./discord-format.ts";
 import {
   classifyAttachment,
@@ -99,6 +100,7 @@ export function setupDiscordBot(opts: {
   piEventHooks: Array<(sessionId: string, event: any) => void>;
   getActiveSessions: () => any[];
   log?: (msg: string) => void;
+  bind?: string;
 }): void {
   const { piClients, piEventHooks, getActiveSessions } = opts;
   const _require = createRequire(import.meta.url);
@@ -218,15 +220,7 @@ export function setupDiscordBot(opts: {
   }
 
   function lanHost(): string | null {
-    try {
-      const os = _require("node:os") as typeof import("node:os");
-      for (const addresses of Object.values(os.networkInterfaces())) {
-        for (const address of addresses ?? []) {
-          if (address.family === "IPv4" && !address.internal) return address.address;
-        }
-      }
-    } catch {}
-    return null;
+    return resolveLanIpv4();
   }
 
   async function isReachable(rawUrl: string): Promise<boolean> {
@@ -251,9 +245,12 @@ export function setupDiscordBot(opts: {
   }
 
   function dashboardUrl(): string | null {
-    const host = lanHost();
-    if (!host) return null;
-    return `http://${host}:${process.env.PI_PIDASH_PORT || 19190}`;
+    const port = Number(process.env.PI_PIDASH_PORT) || 19190;
+    const bind = (opts as { bind?: string }).bind || process.env.PI_PIDASH_BIND || DEFAULT_BIND_ADDRESS;
+    const resolved = resolveReachableUrl({ bind, port });
+    // Never post a 127.0.0.1 loopback button to remote Discord users — omit the link when loopback-only.
+    if (resolved.isLoopback) return null;
+    return resolved.url;
   }
 
   function inboxDir(cwd: string | undefined): string {

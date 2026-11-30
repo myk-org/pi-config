@@ -35,6 +35,7 @@ import {
   type OverlayActivityTab,
 } from "./overlay-activity-log.js";
 import { createLogger } from "../shared/logger.js";
+import type { TooltipContent } from "../shared/tui-tooltip.js";
 import { KILL_ORIGIN_LABELS, type AsyncKillOrigin } from "./async-agents.js";
 
 const log = createLogger("async-status");
@@ -156,6 +157,53 @@ function statusWord(status: string, theme: Theme): string {
     default:
       return theme.fg("muted", status);
   }
+}
+
+/** Build a hover preview tooltip for an `/async` job row (full name, task snippet, elapsed, current tool, status). */
+export function buildAsyncJobRowTooltip(
+  job: AsyncStatusJobView,
+  formatDur: (ms: number) => string = (ms) => `${ms}ms`,
+  theme?: Theme,
+): TooltipContent {
+  const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
+    if (!theme) return text;
+    try { return theme.fg(color, text); } catch { return text; }
+  };
+
+  const titleName = sanitizeActivityText(jobTitle(job), 80) || job.agent;
+  const modeTag = job.mode === "sync" ? " [sync]" : "";
+  const lines: string[] = [];
+
+  const statusMeta: string[] = [
+    `status: ${theme ? statusWord(job.status, theme) : job.status}`,
+    `elapsed: ${formatDur(elapsedMs(job))}`,
+    `agent: ${job.agent}`,
+  ];
+  if (job.model) statusMeta.push(`model: ${job.model}`);
+  lines.push(statusMeta.join(" · "));
+
+  if (job.currentTool) {
+    lines.push(`${fg("muted", "Current tool:")} ${fg("accent", sanitizeActivityText(job.currentTool, 80))}`);
+  }
+  if (job.cwd) {
+    lines.push(`${fg("muted", "CWD:")} ${sanitizeActivityText(job.cwd, 160)}`);
+  }
+  if (job.taskId) {
+    lines.push(`${fg("muted", "Task ID:")} #${job.taskId}`);
+  }
+
+  const rawPrompt = (job.fullTask || job.task || "").trim();
+  if (rawPrompt) {
+    lines.push("");
+    const snippet = rawPrompt.length > 420 ? `${rawPrompt.slice(0, 419)}…` : rawPrompt;
+    lines.push(`${fg("muted", "Prompt:")} ${snippet}`);
+  }
+
+  return {
+    title: `${titleName}${modeTag}`,
+    lines,
+    maxLines: 14,
+  };
 }
 
 function elapsedMs(job: AsyncStatusJobView): number {
@@ -768,6 +816,7 @@ export async function openAsyncStatusOverlay(
               ],
             };
           },
+          rowTooltip: (job, theme) => buildAsyncJobRowTooltip(job, deps.formatDuration, theme),
           onKey: (key, job, selected, notify) => {
             if (matchesOverlayKey(key, "2")) {
               if (job) reselectJobId = job.id;

@@ -30,12 +30,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -275,8 +277,51 @@ def regenerate_target(target: RepoTarget, *, use_global_lock: bool = False) -> t
         return code, detail, finished_at
 
 
+def _parse_bind_address(raw: str | None) -> str | None:
+    """Validate and normalize an IPv4/IPv6/wildcard bind address."""
+    if not isinstance(raw, str):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    trimmed = raw.strip()
+    if not trimmed or any(ch.isspace() for ch in trimmed):
+        return None
+    if trimmed.startswith("[") or trimmed.endswith("]"):
+        if not (trimmed.startswith("[") and trimmed.endswith("]")):
+            return None
+        inner = trimmed[1:-1]
+        if not inner or "%" in inner:
+            return None
+        try:
+            addr = ipaddress.ip_address(inner)
+        except ValueError:
+            return None
+        return inner if addr.version == 6 else None
+    if "%" in trimmed:
+        return None
+    try:
+        ipaddress.ip_address(trimmed)
+    except ValueError:
+        return None
+    return trimmed
+
+
+def _is_loopback_bind(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr)
+        return ip.is_loopback
+    except ValueError:
+        return addr.strip().lower() == "localhost"
+
+
 def _is_loopback_client(addr: str) -> bool:
-    return addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+    if addr in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return True
+    cleaned = addr[7:] if addr.lower().startswith("::ffff:") else addr
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -291,13 +336,110 @@ def _is_loopback_origin(origin: str | None) -> bool:
     return bool(LOOPBACK_ORIGIN_RE.match(origin.strip()))
 
 
-def write_lockfile(path: Path, port: int, *, hub: bool) -> None:
+def _is_wildcard_bind(addr: str) -> bool:
+    return addr.strip().lower() in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0")
+
+
+def _extract_host_hostname(host: str | None) -> str | None:
+    if not isinstance(host, str):
+        return None
+    trimmed = host.strip()
+    if not trimmed or any(ch.isspace() or ch in "/\\@" for ch in trimmed):
+        return None
+    if trimmed.startswith("["):
+        end = trimmed.find("]")
+        if end <= 1:
+            return None
+        rest = trimmed[end + 1 :]
+        if rest and not re.fullmatch(r":\d{1,5}", rest):
+            return None
+        return trimmed[1:end].lower()
+    if trimmed.count(":") > 1:
+        return None
+    if ":" in trimmed:
+        h, p = trimmed.split(":", 1)
+        if not re.fullmatch(r"\d{1,5}", p):
+            return None
+        return h.lower()
+    return trimmed.lower()
+
+
+def _is_ip_or_localhost_host(host: str | None) -> bool:
+    """Anti-DNS-rebinding Host validation: accept only `localhost` or valid IPv4/IPv6 literals."""
+    hostname = _extract_host_hostname(host)
+    if not hostname:
+        return False
+    if hostname == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_local_host_client(addr: str, bind_address: str) -> bool:
+    """Allow loopback clients, or same-host self-connects matching a concrete non-wildcard bind IP."""
+    if _is_loopback_client(addr):
+        return True
+    if _is_wildcard_bind(bind_address):
+        return False
+    cleaned = addr[7:] if addr.lower().startswith("::ffff:") else addr
+    try:
+        return ipaddress.ip_address(cleaned) == ipaddress.ip_address(bind_address)
+    except ValueError:
+        return False
+
+
+def _is_local_host_header(host: str | None, bind_address: str) -> bool:
+    if _is_loopback_host(host):
+        return True
+    if _is_wildcard_bind(bind_address):
+        return False
+    hostname = _extract_host_hostname(host)
+    if not hostname:
+        return False
+    try:
+        return ipaddress.ip_address(hostname) == ipaddress.ip_address(bind_address)
+    except ValueError:
+        return False
+
+
+def _is_allowed_readonly_origin(origin: str | None, host: str | None) -> bool:
+    if not origin:
+        return True
+    if _is_loopback_origin(origin):
+        return True
+    if not host or not _is_ip_or_localhost_host(host):
+        return False
+    try:
+        parsed = urlsplit(origin.strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if not _is_ip_or_localhost_host(parsed.netloc):
+        return False
+    return parsed.netloc.lower() == host.strip().lower()
+
+
+def _format_local_url_host(bind: str) -> str:
+    if _is_wildcard_bind(bind):
+        return "[::1]" if ":" in bind else "127.0.0.1"
+    if bind.strip().lower() in ("::1", "0:0:0:0:0:0:0:1"):
+        return "[::1]"
+    return f"[{bind}]" if ":" in bind else bind
+
+
+def write_lockfile(path: Path, port: int, *, hub: bool, bind: str = "127.0.0.1") -> None:
     """Atomically write ``~/.pi/statuspage-server.lock`` with owner-only permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    url_host = _format_local_url_host(bind)
     payload = {
         "pid": os.getpid(),
         "port": int(port),
-        "url": f"http://127.0.0.1:{int(port)}",
+        "bind": bind,
+        "url": f"http://{url_host}:{int(port)}",
         "hub": bool(hub),
         "startedAt": datetime.now(UTC).isoformat(timespec="seconds"),
     }
@@ -565,6 +707,14 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         self.repos_version = 0
         self.stop_event = stop_event
         self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
+        bind_host = server_address[0]
+        self.bind_address = bind_host
+        self.is_loopback_bind = _is_loopback_bind(bind_host)
+        try:
+            if ipaddress.ip_address(bind_host).version == 6:
+                self.address_family = socket.AF_INET6
+        except ValueError:
+            pass
         super().__init__(server_address, handler_cls)
 
     def snapshot_targets(self) -> list[RepoTarget]:
@@ -664,20 +814,44 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self._send_bytes(status, "application/json; charset=utf-8", body)
 
     def _reject_unless_loopback(self) -> bool:
-        """Enforce loopback client, Host (anti-DNS-rebinding), and Origin headers. Returns True if rejected."""
+        """Enforce local-host client, Host (anti-DNS-rebinding), and Origin headers. Returns True if rejected."""
+        bind_addr = getattr(self.server, "bind_address", "127.0.0.1")
         client_ip = self.client_address[0] if self.client_address else ""
-        if not _is_loopback_client(client_ip):
+        if not _is_local_host_client(client_ip, bind_addr):
             log.warning("rejected non-loopback client ip=%s", client_ip)
             self._send_json(403, {"error": "loopback only"})
             return True
         host = self.headers.get("Host")
-        if host is not None and not _is_loopback_host(host):
+        if host is not None and not _is_local_host_header(host, bind_addr):
             log.warning("rejected non-loopback Host header host=%s", host)
             self._send_json(403, {"error": "forbidden host"})
             return True
         origin = self.headers.get("Origin")
-        if origin and not _is_loopback_origin(origin):
+        if origin and not (
+            _is_loopback_origin(origin)
+            or (
+                not _is_wildcard_bind(bind_addr)
+                and _is_allowed_readonly_origin(origin, host)
+                and _is_local_host_header(host, bind_addr)
+            )
+        ):
             log.warning("rejected non-loopback Origin header origin=%s", origin)
+            self._send_json(403, {"error": "forbidden origin"})
+            return True
+        return False
+
+    def _reject_for_readonly_get(self) -> bool:
+        """Allow read-only GETs from IP/localhost Host when bound non-loopback; enforce loopback when bound loopback."""
+        if getattr(self.server, "is_loopback_bind", True):
+            return self._reject_unless_loopback()
+        host = self.headers.get("Host")
+        if host is not None and not _is_ip_or_localhost_host(host):
+            log.warning("rejected DNS-rebound Host header on read-only GET host=%s", host)
+            self._send_json(403, {"error": "forbidden host"})
+            return True
+        origin = self.headers.get("Origin")
+        if origin and not _is_allowed_readonly_origin(origin, host):
+            log.warning("rejected cross-origin read-only GET origin=%s host=%s", origin, host)
             self._send_json(403, {"error": "forbidden origin"})
             return True
         return False
@@ -880,13 +1054,14 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     daemon=True,
                 ).start()
             port = self.server.server_port
+            url_host = _format_local_url_host(getattr(self.server, "bind_address", "127.0.0.1"))
             self._send_json(
                 201 if created else 200,
                 {
                     "ok": True,
                     "created": created,
                     "repo": _repo_summary_entry(target),
-                    "url": f"http://127.0.0.1:{port}/?repo={target.slug}",
+                    "url": f"http://{url_host}:{port}/?repo={target.slug}",
                 },
             )
             return
@@ -910,7 +1085,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "only POST /refresh or POST /api/repos is supported"})
 
     def do_GET(self) -> None:
-        if self._reject_unless_loopback():
+        if self._reject_for_readonly_get():
             return
         raw_path = urlsplit(self.path).path
         route = raw_path.rstrip("/")
@@ -923,6 +1098,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "service": "statuspage",
                     "port": self.server.server_port,
+                    "bind": getattr(self.server, "bind_address", "127.0.0.1"),
                     "pid": os.getpid(),
                     "hub": bool(self.server.hub_mode),
                     "multi": bool(self.server.multi_repo or self.server.hub_mode),
@@ -985,7 +1161,12 @@ class StatusPageHandler(BaseHTTPRequestHandler):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=47145, help="Port on 127.0.0.1 (default: 47145)")
+    parser.add_argument("--port", type=int, default=47145, help="Port to listen on (default: 47145)")
+    parser.add_argument(
+        "--bind",
+        default=os.environ.get("PI_STATUSPAGE_BIND", "127.0.0.1"),
+        help="Bind address (default: PI_STATUSPAGE_BIND or 127.0.0.1)",
+    )
     parser.add_argument("--out", "--out-dir", dest="out", default="", help="Output directory (single-repo mode)")
     parser.add_argument(
         "--repo-dir",
@@ -1142,6 +1323,11 @@ def main(argv: list[str] | None = None) -> int:
         code = exc.code
         return int(code) if isinstance(code, int) else (1 if code else 0)
 
+    bind_address = _parse_bind_address(args.bind)
+    if bind_address is None:
+        print(f"statuspage: invalid --bind address: {args.bind!r}", file=sys.stderr, flush=True)
+        return 2
+
     if args.register_dirs:
         handled, lines = _try_register_remote(args.port, list(args.register_dirs))
         if handled:
@@ -1158,7 +1344,7 @@ def main(argv: list[str] | None = None) -> int:
         _save_registry(registry_path, targets)
     stop_event = threading.Event()
     server = StatusPageHTTPServer(
-        ("127.0.0.1", args.port),
+        (bind_address, args.port),
         StatusPageHandler,
         targets=targets,
         multi_repo=multi_repo,
@@ -1198,7 +1384,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_lockfile:
         lockfile_path = Path(args.lockfile).expanduser().resolve() if args.lockfile else DEFAULT_LOCKFILE_PATH
         try:
-            write_lockfile(lockfile_path, bound_port, hub=hub_mode)
+            write_lockfile(lockfile_path, bound_port, hub=hub_mode, bind=bind_address)
         except OSError as exc:
             log.warning("failed to write lockfile path=%s error=%s", lockfile_path, exc)
             lockfile_path = None
@@ -1209,8 +1395,9 @@ def main(argv: list[str] | None = None) -> int:
         mode_desc = f"multi-repo ({', '.join(t.slug for t in targets)})"
     else:
         mode_desc = str(targets[0].out_dir) if targets else "empty"
+    display_host = f"[{bind_address}]" if ":" in bind_address else bind_address
     print(
-        f"statuspage: http://127.0.0.1:{bound_port}/index.html "
+        f"statuspage: http://{display_host}:{bound_port}/index.html "
         f"[{mode_desc}] (GET /api/health, POST /refresh, POST /api/repos, GET /events, GET /last-refresh)",
         flush=True,
     )

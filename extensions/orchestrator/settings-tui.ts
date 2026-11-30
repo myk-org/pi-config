@@ -8,6 +8,13 @@
 
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import {
+  dismissTooltip,
+  showTooltip,
+  togglePinnedTooltip,
+  triggerRectFromMouseEvent,
+  type TooltipContent,
+} from "../shared/tui-tooltip.js";
 import type { ExtensionAPI, ExtensionCommandContext, ModelRegistry, Theme } from "@earendil-works/pi-coding-agent";
 import { getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import {
@@ -20,7 +27,7 @@ import {
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
-import type { Component, TUI } from "@earendil-works/pi-tui";
+import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import {
   EMPTY_VALUE_SENTINEL,
   SETTINGS_KEYS,
@@ -29,6 +36,8 @@ import {
   type SettingsScope,
   type SettingsSourceSnapshot,
   clearSettingsCache,
+  cloneDefaultValue,
+  getSettingEnvValue,
   loadSettingsSourceSnapshot,
   resolveSettingForScope,
   getFilePathForScope,
@@ -165,6 +174,72 @@ function formatItemValue(
 ): string {
   const displayValue = formatValue(key, value, def);
   return isGlobalOnlyInProject ? theme.fg("dim", displayValue) : displayValue;
+}
+
+/**
+ * Build a hover preview tooltip for a `/pi-config-settings` row showing full description,
+ * environment variable name, and full `env` / `project` / `global` / `default` scope breakdown.
+ * Secret setting values are automatically masked via `formatValue`.
+ */
+export function buildSettingRowTooltip(
+  key: string,
+  cwd: string,
+  theme?: Theme,
+  opts?: { snapshot?: SettingsSourceSnapshot; editScope?: SettingsScope },
+): TooltipContent | null {
+  const def = SETTINGS_KEYS[key];
+  if (!def) return null;
+  const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
+    if (!theme) return text;
+    try { return theme.fg(color, text); } catch { return text; }
+  };
+
+  const snapshot = opts?.snapshot ?? loadSettingsSourceSnapshot(cwd);
+  const editScope = opts?.editScope ?? "project";
+  const resolved = resolveSettingForScope(cwd, key, editScope, snapshot);
+  const envVal = getSettingEnvValue(key);
+  const projectRaw = def.global_only
+    ? undefined
+    : (snapshot.project as Record<string, unknown> | null)?.[key];
+  const globalRaw = (snapshot.global as Record<string, unknown> | null)?.[key];
+  const defaultVal = cloneDefaultValue(def);
+
+  const effectiveSource: SettingSource = resolved?.source ?? "D";
+
+  const fmtLayer = (val: unknown, unsetLabel = "(unset)"): string =>
+    val === undefined ? fg("dim", unsetLabel) : formatValue(key, val, def);
+
+  const markActive = (src: SettingSource): string =>
+    src === effectiveSource ? fg("accent", " ← active") : "";
+
+  const lines: string[] = [];
+  if (def.description) {
+    lines.push(def.description);
+  }
+
+  const metaParts: string[] = [
+    `type: ${def.type}`,
+    `category: ${getCategoryLabelForKey(key)}`,
+    ...(def.global_only ? [fg("warning", "global-only")] : []),
+  ];
+  lines.push(fg("muted", metaParts.join(" · ")));
+  lines.push(`${fg("muted", "Env var:")}  ${def.env ? fg("warning", def.env) : fg("dim", "(none)")}`);
+  lines.push("");
+
+  const projectText = def.global_only
+    ? fg("dim", "(n/a — global-only)")
+    : fmtLayer(projectRaw);
+  const envLabel = def.env ? `env (${def.env})` : "env";
+  lines.push(`${fg("warning", "E")} ${fg("muted", `${envLabel}:`)} ${fmtLayer(envVal)}${markActive("E")}`);
+  lines.push(`${fg("success", "P")} ${fg("muted", "project:")} ${projectText}${markActive("P")}`);
+  lines.push(`${fg("accent", "G")} ${fg("muted", "global:")}  ${fmtLayer(globalRaw)}${markActive("G")}`);
+  lines.push(`${fg("dim", "D")} ${fg("muted", "default:")} ${fmtLayer(defaultVal)}${markActive("D")}`);
+
+  return {
+    title: def.global_only ? `${key} (global-only)` : key,
+    lines,
+    maxLines: 14,
+  };
 }
 
 export function refreshItem(
@@ -516,6 +591,10 @@ export class SettingsOverlay implements Component {
   private statusBanner: { text: string; level: "warning" | "error" | "info" } | null = null;
   private cachedWidth?: number;
   private cachedLines?: string[];
+  private maxVisibleItems = 10;
+  private tooltipSnapshot: SettingsSourceSnapshot | null = null;
+  /** Maps overlay-local row `y` -> rendered setting key + right-pane column span for mouse hover tooltips. */
+  private renderedSettingRows = new Map<number, { key: string; startCol: number; endCol: number }>();
 
   constructor(
     tui: TUI,
@@ -588,6 +667,7 @@ export class SettingsOverlay implements Component {
   private createSettingsList(items: SettingItem[], isSearchMode: boolean): SettingsList {
     const rows = this.tui.terminal.rows || 30;
     const maxVisible = Math.max(5, Math.min(20, rows - 13));
+    this.maxVisibleItems = maxVisible;
 
     return new SettingsList(
       items,
@@ -664,7 +744,8 @@ export class SettingsOverlay implements Component {
           }
         }
 
-        // Invalidate cached cross-category items so toggling search shows fresh values.
+        // Invalidate cached cross-category items & tooltip snapshot so hover/search reflect fresh values.
+        this.tooltipSnapshot = null;
         if (!isSearchMode) this.allSearchItemsCache = null;
 
         // Update label + value in-place strictly for the active scope.
@@ -679,6 +760,7 @@ export class SettingsOverlay implements Component {
   }
 
   private rebuild(): void {
+    this.tooltipSnapshot = null;
     const query = this.searchQuery;
     if (query.length > 0) {
       const allItems = this.getAllSearchItems();
@@ -708,7 +790,95 @@ export class SettingsOverlay implements Component {
     this.invalidate();
   }
 
+  private getTooltipSnapshot(): SettingsSourceSnapshot {
+    if (!this.tooltipSnapshot) {
+      this.tooltipSnapshot = loadSettingsSourceSnapshot(this.cwd);
+    }
+    return this.tooltipSnapshot;
+  }
+
+  dispose(): void {
+    this.tooltipSnapshot = null;
+    dismissTooltip();
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    const state = getSettingsListState(this.settingsList);
+    if (state.hasActiveSubmenu) {
+      dismissTooltip();
+      return this.settingsList.handleMouse?.(event);
+    }
+
+    const rowHit = this.renderedSettingRows.get(event.y);
+    const matched =
+      rowHit && event.x >= rowHit.startCol && event.x < rowHit.endCol
+        ? rowHit
+        : undefined;
+    const originX = event.screenX - event.x;
+    const originY = event.screenY - event.y;
+
+    if (event.type === "move") {
+      if (!matched) {
+        dismissTooltip({ onlyUnpinned: true });
+        return undefined;
+      }
+      const content = buildSettingRowTooltip(matched.key, this.cwd, this.theme, {
+        snapshot: this.getTooltipSnapshot(),
+        editScope: this.editScope,
+      });
+      if (!content) {
+        dismissTooltip({ onlyUnpinned: true });
+        return undefined;
+      }
+      const shown = showTooltip({
+        triggerId: `overlay:settings:${matched.key}`,
+        content,
+        anchor: {
+          screenX: event.screenX,
+          screenY: event.screenY,
+          triggerRect: triggerRectFromMouseEvent(event, {
+            x: originX + matched.startCol,
+            y: originY + event.y,
+            width: Math.max(1, matched.endCol - matched.startCol),
+            height: 1,
+          }),
+        },
+        tui: this.tui,
+        theme: this.theme,
+      });
+      return shown ? { handled: true, render: false } : undefined;
+    }
+
+    if (event.type === "click" && event.button === "left" && matched) {
+      const content = buildSettingRowTooltip(matched.key, this.cwd, this.theme, {
+        snapshot: this.getTooltipSnapshot(),
+        editScope: this.editScope,
+      });
+      if (!content) return undefined;
+      togglePinnedTooltip({
+        triggerId: `overlay:settings:${matched.key}`,
+        content,
+        anchor: {
+          screenX: event.screenX,
+          screenY: event.screenY,
+          triggerRect: triggerRectFromMouseEvent(event, {
+            x: originX + matched.startCol,
+            y: originY + event.y,
+            width: Math.max(1, matched.endCol - matched.startCol),
+            height: 1,
+          }),
+        },
+        tui: this.tui,
+        theme: this.theme,
+      });
+      return { handled: true };
+    }
+
+    return undefined;
+  }
+
   handleInput(data: string): void {
+    dismissTooltip();
     // While a submenu (e.g. StringListSubmenu) is open, its local edits exist
     // ONLY in the submenu component — rebuilding would silently drop them.
     const state = getSettingsListState(this.settingsList);
@@ -819,6 +989,7 @@ export class SettingsOverlay implements Component {
             this.notify(`${selectedItem.id} is not set in ${this.editScope} scope`, "info");
           } else {
             this.notify(`Deleted ${selectedItem.id} from ${this.editScope} scope`, "info");
+            this.tooltipSnapshot = null;
             this.allSearchItemsCache = null;
             refreshItem(
               selectedItem,
@@ -946,7 +1117,13 @@ export class SettingsOverlay implements Component {
     return lines;
   }
 
-  private renderRightPaneLines(rightWidth: number, bodyHeight: number, isSearchMode: boolean): string[] {
+  private renderRightPaneLines(
+    rightWidth: number,
+    bodyHeight: number,
+    isSearchMode: boolean,
+    paneStartCol: number,
+    bodyStartY: number,
+  ): string[] {
     const theme = this.theme;
     const lines: string[] = [];
 
@@ -972,10 +1149,33 @@ export class SettingsOverlay implements Component {
     if (isSearchMode && this.currentItems.length === 0) {
       lines.push(truncateToWidth(theme.fg("dim", `  No matching settings for "${this.searchQuery}"`), rightWidth));
     } else {
+      const state = getSettingsListState(this.settingsList);
+      const settingsStartOffset = lines.length;
       const settingsLines = this.settingsList.render(rightWidth);
       for (const sl of settingsLines) {
         if (lines.length >= bodyHeight) break;
         lines.push(sl);
+      }
+      if (!state.hasActiveSubmenu && state.displayItems.length > 0) {
+        const displayItems = state.displayItems;
+        const maxVisible = Math.max(1, this.maxVisibleItems);
+        const startIndex = Math.max(
+          0,
+          Math.min(state.selectedIndex - Math.floor(maxVisible / 2), displayItems.length - maxVisible),
+        );
+        const endIndex = Math.min(startIndex + maxVisible, displayItems.length);
+        for (let i = startIndex; i < endIndex; i++) {
+          const offsetInBody = settingsStartOffset + (i - startIndex);
+          if (offsetInBody >= bodyHeight) break;
+          const item = displayItems[i];
+          if (item) {
+            this.renderedSettingRows.set(bodyStartY + offsetInBody, {
+              key: item.id,
+              startCol: paneStartCol,
+              endCol: paneStartCol + rightWidth,
+            });
+          }
+        }
       }
     }
 
@@ -985,6 +1185,7 @@ export class SettingsOverlay implements Component {
   render(width: number): string[] {
     if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
 
+    this.renderedSettingRows.clear();
     const theme = this.theme;
     const rows = this.tui.terminal.rows || 30;
     const innerWidth = Math.max(0, width - 2);
@@ -1022,9 +1223,10 @@ export class SettingsOverlay implements Component {
         theme.fg("border", "╮"),
       );
 
+      const bodyStartY = lines.length;
       const bodyLines = state.hasActiveSubmenu
         ? this.settingsList.render(innerWidth)
-        : this.renderRightPaneLines(innerWidth, bodyHeight, isSearchMode);
+        : this.renderRightPaneLines(innerWidth, bodyHeight, isSearchMode, 1, bodyStartY);
 
       for (let i = 0; i < bodyHeight; i++) {
         lines.push(divider + padAnsi(bodyLines[i] ?? "", innerWidth) + divider);
@@ -1053,8 +1255,10 @@ export class SettingsOverlay implements Component {
         theme.fg("border", "╮"),
       );
 
+      const bodyStartY = lines.length;
+      const rightPaneStartCol = 1 + sidebarWidth + 1;
       const sidebarLines = this.renderSidebarLines(sidebarWidth, bodyHeight, isSearchMode);
-      const rightLines = this.renderRightPaneLines(rightWidth, bodyHeight, isSearchMode);
+      const rightLines = this.renderRightPaneLines(rightWidth, bodyHeight, isSearchMode, rightPaneStartCol, bodyStartY);
 
       for (let i = 0; i < bodyHeight; i++) {
         const left = padAnsi(sidebarLines[i] ?? "", sidebarWidth);
@@ -1141,6 +1345,7 @@ async function openSettingsTui(ctx: ExtensionCommandContext, pi?: ExtensionAPI):
       OVERLAY_OPTS,
     );
   } finally {
+    dismissTooltip();
     endSettingsEditSession();
   }
 }

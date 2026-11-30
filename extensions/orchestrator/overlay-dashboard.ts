@@ -8,7 +8,7 @@ import type {
   KeybindingsManager,
   Theme,
 } from "@earendil-works/pi-coding-agent";
-import type { Component, TUI } from "@earendil-works/pi-tui";
+import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import {
   isKeyRelease,
   Key,
@@ -21,6 +21,13 @@ import {
 } from "@earendil-works/pi-tui";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import {
+  dismissTooltip,
+  showTooltip,
+  togglePinnedTooltip,
+  triggerRectFromMouseEvent,
+  type TooltipContent,
+} from "../shared/tui-tooltip.js";
 import {
   bulkRemove,
   bulkResultMessage,
@@ -125,6 +132,8 @@ export interface OverlayListSpec<
   listItems: () => TItem[];
   emptyBody?: string | (() => string);
   rowParts: (item: TItem, theme: Theme) => OverlayRowParts;
+  /** Optional hover/click tooltip builder for each rendered row. */
+  rowTooltip?: (item: TItem, theme: Theme) => TooltipContent | null | undefined;
   /** Optional destructive/action key (x). */
   onX?: (item: TItem, notify: OverlayNotify) => void;
   /** Opt-in multi-select: Space toggles the focused row; `x` then acts on the whole selection. */
@@ -224,6 +233,8 @@ export class OverlayListDashboard<
   /** Inline feedback banner visible inside fullscreen overlays. */
   private notice: OverlayNotice | undefined;
   private noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Maps overlay-local row `y` -> rendered item for mouse hover/click tooltips. */
+  private renderedRowItems = new Map<number, TItem>();
 
   constructor(
     private tui: TUI,
@@ -300,6 +311,7 @@ export class OverlayListDashboard<
       clearTimeout(this.noticeTimer);
       this.noticeTimer = undefined;
     }
+    dismissTooltip();
     return true;
   }
 
@@ -311,8 +323,89 @@ export class OverlayListDashboard<
     this.cleanup();
   }
 
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.closed || !this.spec.rowTooltip) return undefined;
+    const insideContentX = event.x >= 1 && event.x < Math.max(1, event.width - 1);
+    const item = insideContentX ? this.renderedRowItems.get(event.y) : undefined;
+    const triggerWidth = Math.max(1, event.width - 2);
+    const originX = event.screenX - event.x;
+    const originY = event.screenY - event.y;
+
+    if (event.type === "move") {
+      if (!item) {
+        dismissTooltip({ onlyUnpinned: true });
+        return undefined;
+      }
+      let content: TooltipContent | null | undefined;
+      try {
+        content = this.spec.rowTooltip(item, this.theme);
+      } catch (err) {
+        log.warn("overlay_row_tooltip_failed", {
+          title: this.spec.title,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return undefined;
+      }
+      if (!content) {
+        dismissTooltip({ onlyUnpinned: true });
+        return undefined;
+      }
+      const shown = showTooltip({
+        triggerId: `overlay:${this.spec.title}:${String(item.id)}`,
+        content,
+        anchor: {
+          screenX: event.screenX,
+          screenY: event.screenY,
+          triggerRect: triggerRectFromMouseEvent(event, {
+            x: originX + 1,
+            y: originY + event.y,
+            width: triggerWidth,
+            height: 1,
+          }),
+        },
+        tui: this.tui,
+        theme: this.theme,
+      });
+      return shown ? { handled: true, render: false } : undefined;
+    }
+
+    if (event.type === "click" && event.button === "left" && item) {
+      let content: TooltipContent | null | undefined;
+      try {
+        content = this.spec.rowTooltip(item, this.theme);
+      } catch (err) {
+        log.warn("overlay_row_tooltip_failed", {
+          title: this.spec.title,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return undefined;
+      }
+      if (!content) return undefined;
+      togglePinnedTooltip({
+        triggerId: `overlay:${this.spec.title}:${String(item.id)}`,
+        content,
+        anchor: {
+          screenX: event.screenX,
+          screenY: event.screenY,
+          triggerRect: triggerRectFromMouseEvent(event, {
+            x: originX + 1,
+            y: originY + event.y,
+            width: triggerWidth,
+            height: 1,
+          }),
+        },
+        tui: this.tui,
+        theme: this.theme,
+      });
+      return { handled: true };
+    }
+
+    return undefined;
+  }
+
   handleInput(data: string): void {
     if (isKeyRelease(data)) return;
+    dismissTooltip();
     const items = this.items();
     reconcileSelection(this.selection, items);
     const selected = this.selectedItems(items);
@@ -527,7 +620,8 @@ export class OverlayListDashboard<
     );
 
     const divider = theme.fg("border", "│");
-    const rowLines = this.renderRows(items, innerWidth, bodyHeight);
+    const bodyStartY = lines.length;
+    const rowLines = this.renderRows(items, innerWidth, bodyHeight, bodyStartY);
     for (let i = 0; i < bodyHeight; i++) {
       lines.push(divider + padAnsi(rowLines[i] ?? "", innerWidth) + divider);
     }
@@ -588,9 +682,11 @@ export class OverlayListDashboard<
     items: ReadonlyArray<TItem>,
     width: number,
     height: number,
+    bodyStartY = 2,
   ): string[] {
     const theme = this.theme;
     const out: string[] = [];
+    this.renderedRowItems.clear();
 
     log.debug("list_render_rows", { items: items.length, height, multi: this.multi.size });
     if (items.length === 0 && this.spec.emptyBody) {
@@ -623,16 +719,19 @@ export class OverlayListDashboard<
       const left = `${picked} ${marker} ${parts.glyph} ${title} ${parts.idLabel}`;
       const right = `${parts.rightParts.join(dot)} `;
       out.push(splitRow(left, right, width));
+      this.renderedRowItems.set(bodyStartY + i, item);
     }
 
     if (start > 0) {
       out[0] = truncateToWidth(theme.fg("dim", `   ... ${start} more`), width);
+      this.renderedRowItems.delete(bodyStartY);
     }
     if (start + height < items.length) {
       out[out.length - 1] = truncateToWidth(
         theme.fg("dim", `   ... ${items.length - start - height} more`),
         width,
       );
+      this.renderedRowItems.delete(bodyStartY + out.length - 1);
     }
     return out;
   }

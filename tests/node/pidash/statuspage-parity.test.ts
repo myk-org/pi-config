@@ -110,6 +110,7 @@ describe("pidash statuspage parity", () => {
       healthy: true,
       status: "ok",
       port: 47210,
+      bind: "127.0.0.1",
       pid: 4321,
       url: "http://127.0.0.1:47210",
       hub: true,

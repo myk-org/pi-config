@@ -20,7 +20,8 @@ import { Type } from "typebox";
 import { createLogger, type Logger } from "./logger.js";
 import { TOOL_NAMESPACES } from "./tool-namespaces.js";
 import { findJitiPath } from "./find-jiti.js";
-import { isHeadlessChildSession, isLiveExtensionCtx } from "./live-ctx.js";
+import { formatHostForUrl } from "./lan-host.js";
+import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "./live-ctx.js";
 import { buildUiDist } from "../../scripts/serve-ui.ts";
 
 const log = createLogger("daemon-manager");
@@ -225,20 +226,185 @@ function recordLocalDaemonHandler(pi: ExtensionAPI, name: string, executor: Daem
 
 /** Register `/<name> start|stop|restart|status` for a daemon extension (enabled or disabled)
  *  and publish its action executor for the `daemon_manage` LLM tool. */
+/** Event channels emitted when a pi-config setting changes in `/pi-config-settings` or `settings_set`. */
+export const SETTINGS_CHANGED_EVENTS = [
+  "orchestrator:settings-changed",
+  "pi-config:settings-changed",
+] as const;
+
+export { isHeadlessChildSession } from "./live-ctx.js";
+
+/**
+ * True when running inside a headless/child session (subagent child, supervised COMS peer,
+ * or non-interactive RPC/print/json context) that must NEVER auto-start/stop host daemons.
+ */
+function isHeadlessDaemonContext(
+  ctx?: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (isHeadlessChildSession(env)) {
+    return true;
+  }
+  if (ctx !== undefined && ctx !== null && !hasInteractiveTui(ctx, env)) {
+    return true;
+  }
+  return false;
+}
+
+export interface DaemonSettingsWatchOptions {
+  /** Debounce delay in ms to coalesce rapid consecutive setting edits (default: 150). */
+  debounceMs?: number;
+  /** Return true once the extension has shut down. */
+  isDisposed?: () => boolean;
+  /** Resolve the latest ExtensionContext for headless gating and notifications. */
+  getCtx?: () => any;
+  /** Injectable process env for testing. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Subscribe to live settings changes (`orchestrator:settings-changed` and `pi-config:settings-changed`)
+ * for daemon settings (`*_bind`, `*_port`, `*_enable`, etc.) with:
+ * - strict headless/child session gating (`!isHeadlessChildSession`),
+ * - debouncing of rapid edits, and
+ * - single-flight serialization so overlapping restarts never race on lockfiles or ports.
+ */
+const SHARED_SETTINGS_CACHE_SYMBOL = Symbol.for("pi-config:settings-layer-cache");
+
+function clearSharedSettingsLayerCache(): void {
+  const store = (globalThis as Record<PropertyKey, unknown>)[SHARED_SETTINGS_CACHE_SYMBOL] as
+    | { layerCache?: Map<unknown, unknown>; warnedInvalidBoolEnvs?: Set<unknown> }
+    | undefined;
+  if (store?.layerCache instanceof Map) store.layerCache.clear();
+  if (store?.warnedInvalidBoolEnvs instanceof Set) store.warnedInvalidBoolEnvs.clear();
+}
+
+export function subscribeDaemonSettingsChanged(
+  pi: ExtensionAPI,
+  watchedKeys: ReadonlySet<string>,
+  onApply: (event: { key: string; keys: ReadonlySet<string>; cwd: string }) => Promise<void> | void,
+  opts: DaemonSettingsWatchOptions = {},
+): () => void {
+  const debounceMs = opts.debounceMs ?? 150;
+  const env = opts.env ?? process.env;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let running = false;
+  let disposed = false;
+  const queuedKeys = new Set<string>();
+  let latestKey = "";
+  let latestCwd = process.cwd();
+
+  const isStopped = () => disposed || opts.isDisposed?.() === true;
+
+  const drain = async (): Promise<void> => {
+    if (running || isStopped()) return;
+    running = true;
+    try {
+      while (queuedKeys.size > 0 && !isStopped()) {
+        const batchKeys = new Set(queuedKeys);
+        const batchLastKey = latestKey;
+        const batchCwd = latestCwd;
+        queuedKeys.clear();
+        const ctx = opts.getCtx?.();
+        if (isHeadlessDaemonContext(ctx, env)) {
+          log.debug("daemon_settings_change_skipped_headless", { keys: [...batchKeys] });
+          continue;
+        }
+        try {
+          // Always invalidate the shared settings layer cache before reading updated daemon settings.
+          clearSharedSettingsLayerCache();
+          await onApply({ key: batchLastKey, keys: batchKeys, cwd: batchCwd });
+        } catch (err: any) {
+          log.warn("daemon_settings_change_apply_failed", {
+            keys: [...batchKeys],
+            error: err?.message ?? String(err),
+          });
+        }
+      }
+    } finally {
+      running = false;
+      if (queuedKeys.size > 0 && !isStopped()) {
+        void drain();
+      }
+    }
+  };
+
+  const schedule = (key: string, cwd: string): void => {
+    if (isStopped()) return;
+    const ctx = opts.getCtx?.();
+    if (isHeadlessDaemonContext(ctx, env)) {
+      log.debug("daemon_settings_change_skipped_headless", { key });
+      return;
+    }
+    queuedKeys.add(key);
+    latestKey = key;
+    latestCwd = cwd;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (debounceMs <= 0) {
+      void drain();
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      void drain();
+    }, debounceMs);
+    if (typeof (timer as any).unref === "function") (timer as any).unref();
+  };
+
+  const listener = (raw: unknown) => {
+    if (!raw || typeof raw !== "object") return;
+    const key = typeof (raw as { key?: unknown }).key === "string" ? (raw as { key: string }).key : "";
+    if (!key || !watchedKeys.has(key)) return;
+    const cwd = typeof (raw as { cwd?: unknown }).cwd === "string" && (raw as { cwd: string }).cwd
+      ? (raw as { cwd: string }).cwd
+      : process.cwd();
+    schedule(key, cwd);
+  };
+
+  const unsubs: Array<() => void> = [];
+  for (const channel of SETTINGS_CHANGED_EVENTS) {
+    try {
+      const unsub = pi.events?.on?.(channel, listener);
+      if (typeof unsub === "function") unsubs.push(unsub);
+    } catch (e: any) {
+      log.error("daemon_settings_subscribe_failed", { channel, error: e?.message ?? String(e) });
+    }
+  }
+
+  return () => {
+    disposed = true;
+    queuedKeys.clear();
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    for (const unsub of unsubs) {
+      try { unsub(); } catch {}
+    }
+  };
+}
+
 export function registerDaemonCommand(
   pi: ExtensionAPI,
   name: string,
-  enabled: boolean,
+  enabled: boolean | ((ctx?: any) => boolean),
   settingKey: string,
   handler?: (args: string, ctx: any) => Promise<void> | void,
   actionExecutor?: DaemonActionExecutor,
 ): void {
   const envKey = `PI_${settingKey.toUpperCase()}`;
   const disabledMessage = `${name} is disabled (${settingKey}=false in pi-config-settings.json or ${envKey}=false).`;
+  const isEnabled = (ctx?: any): boolean => (typeof enabled === "function" ? enabled(ctx) : enabled);
 
-  const resolvedExecutor: DaemonActionExecutor = enabled && actionExecutor
-    ? actionExecutor
-    : async () => ({ ok: false, disabled: true, text: disabledMessage });
+  const resolvedExecutor: DaemonActionExecutor = async (action, ctx, opts) => {
+    if (!actionExecutor || !isEnabled(ctx)) {
+      return { ok: false, disabled: true, text: disabledMessage };
+    }
+    return actionExecutor(action, ctx, opts);
+  };
 
   recordLocalDaemonHandler(pi, name, resolvedExecutor);
   const publishHandler = () => {
@@ -266,13 +432,15 @@ export function registerDaemonCommand(
       ];
       return items.filter((i) => i.value.startsWith(prefix.toLowerCase()));
     },
-    handler: enabled && handler
-      ? async (args, ctx) => { await handler(args, ctx); }
-      : async (_args, ctx) => {
-          if (ctx.hasUI) {
-            ctx.ui.notify(disabledMessage, "info");
-          }
-        },
+    handler: async (args, ctx) => {
+      if (!handler || !isEnabled(ctx)) {
+        if (ctx.hasUI) {
+          ctx.ui.notify(disabledMessage, "info");
+        }
+        return;
+      }
+      await handler(args, ctx);
+    },
   });
 }
 
@@ -419,11 +587,17 @@ export interface DaemonClientAdapter<TConnectData = void> {
   /**
    * Fixed daemon port (e.g. pidash). When provided, `createDaemonClient` uses it
    * for default health probing and `/<name> status` unless overridden by
-   * `findRunningPort` / `getStatusPort`.
+   * `getPort` / `findRunningPort` / `getStatusPort`.
    */
   port?: number;
+  /** Dynamic daemon port getter (evaluated fresh on connect/start/restart/status). */
+  getPort?: (ctx?: any) => number;
   /** Daemon host for HTTP health probes and WebSocket connections (default: `"127.0.0.1"`). */
   host?: string;
+  /** Dynamic daemon host getter (evaluated fresh on connect/probe/restart). */
+  getHost?: (ctx?: any) => string;
+  /** Dynamic enable predicate (evaluated fresh on connect, commands, and live settings updates). */
+  isEnabled?: (ctx?: any) => boolean;
   /** Unref pending and open HTTP/WebSocket sockets so optional attach-only clients never block process exit. */
   unrefSocket?: boolean;
   /** Optional readiness guard before `connect()` runs (e.g. pidiff requires `lockDir`). */
@@ -536,11 +710,17 @@ export function createDaemonClient<TConnectData = void>(
     adapter.heartbeatDeadReconnectDelayMs ?? DEFAULT_HEARTBEAT_DEAD_RECONNECT_DELAY_MS;
   const reconnectPollIntervalMs = adapter.reconnectPollIntervalMs ?? DEFAULT_RECONNECT_POLL_INTERVAL_MS;
   const restartWaitMs = adapter.restartWaitMs ?? DEFAULT_RESTART_WAIT_MS;
-  const daemonHost = (adapter.host || "").trim() || "127.0.0.1";
+  const resolveHost = (ctx?: any): string => ((adapter.getHost?.(ctx) ?? adapter.host) || "").trim() || "127.0.0.1";
+  const resolvePort = (ctx?: any): number | undefined => adapter.getPort ? adapter.getPort(ctx) : adapter.port;
+  const resolveEnabled = (ctx?: any): boolean => (adapter.isEnabled ? adapter.isEnabled(ctx) : true);
   const createWs = adapter.createWebSocket ?? defaultCreateWebSocket;
   const unrefSocket = adapter.unrefSocket === true;
-  const probeHealth = adapter.probeHealth ?? ((port: number) => checkHealth(port, daemonHost, unrefSocket));
-  const waitReady = adapter.waitReady ?? ((port, maxWaitSeconds, onLog) => waitForDaemon(port, maxWaitSeconds, onLog, probeHealth));
+  const probeHealth = (port: number, ctx?: any): Promise<boolean> =>
+    adapter.probeHealth ? adapter.probeHealth(port) : checkHealth(port, resolveHost(ctx), unrefSocket);
+  const waitReady = (port: number, maxWaitSeconds: number, onLog: (msg: string) => void, ctx?: any): Promise<boolean> =>
+    adapter.waitReady
+      ? adapter.waitReady(port, maxWaitSeconds, onLog)
+      : waitForDaemon(port, maxWaitSeconds, onLog, (p) => probeHealth(p, ctx));
   const sleep = adapter.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const shouldConnectCtx = adapter.shouldConnectCtx ?? ((ctx: any) => ctx?.mode === "tui");
   const shouldAutoSpawn = adapter.shouldAutoSpawn ?? (() => true);
@@ -605,13 +785,14 @@ export function createDaemonClient<TConnectData = void>(
 
   async function findRunningPort(ctx: any): Promise<number | null> {
     if (adapter.findRunningPort) return adapter.findRunningPort(ctx);
-    if (adapter.port === undefined) return null;
-    return (await probeHealth(adapter.port)) ? adapter.port : null;
+    const configured = resolvePort(ctx);
+    if (configured === undefined) return null;
+    return (await probeHealth(configured, ctx)) ? configured : null;
   }
 
   function getStatusPort(ctx: any): number | null {
     if (adapter.getStatusPort) return adapter.getStatusPort(ctx);
-    return adapter.port ?? null;
+    return resolvePort(ctx) ?? null;
   }
 
   /**
@@ -668,7 +849,7 @@ export function createDaemonClient<TConnectData = void>(
         adapter.log.debug("spawning daemon...");
         const port = await adapter.spawn(ctx, { mode: "connect" });
         if (!port || isSuperseded()) return null;
-        const ready = await waitReady(port, adapter.getStartupTimeoutSeconds(ctx), debugLog);
+        const ready = await waitReady(port, adapter.getStartupTimeoutSeconds(ctx), debugLog, ctx);
         if (!ready || isSuperseded()) return null;
         adapter.onPortResolved?.(port, ctx);
         return port;
@@ -713,7 +894,7 @@ export function createDaemonClient<TConnectData = void>(
   }
 
   async function connect(ctx: any, knownReadyPort?: number): Promise<void> {
-    if (connected || shuttingDown) return;
+    if (connected || shuttingDown || !resolveEnabled(ctx)) return;
     if (!isLiveExtensionCtx(ctx)) {
       adapter.log.debug("connect() skipped — stale ctx");
       return;
@@ -769,8 +950,9 @@ export function createDaemonClient<TConnectData = void>(
         return;
       }
 
-      adapter.log.debug(`connecting WebSocket to ${daemonHost}:${port}...`);
-      const wsClient = createWs(`ws://${daemonHost}:${port}/ws/pi`);
+      const activeHost = resolveHost(ctx);
+      adapter.log.debug(`connecting WebSocket to ${activeHost}:${port}...`);
+      const wsClient = createWs(`ws://${formatHostForUrl(activeHost)}:${port}/ws/pi`);
       if (unrefSocket) {
         // Unref the underlying socket BEFORE TCP handshake completes so a blackholed/stale
         // PI_PIDASH_HOST can never keep a finished json/print subagent alive until connect timeout.
@@ -910,7 +1092,7 @@ export function createDaemonClient<TConnectData = void>(
       }
       const port = await adapter.spawn(ctx, { mode: "start", preferredPort: null });
       if (notifyProgress && ctx?.hasUI) ctx.ui.notify(`Starting ${adapter.name} server...`, "info");
-      if (port && await waitReady(port, adapter.getStartupTimeoutSeconds(ctx), debugLog)) {
+      if (port && await waitReady(port, adapter.getStartupTimeoutSeconds(ctx), debugLog, ctx)) {
         adapter.onPortResolved?.(port, ctx);
         void connect(ctx, port);
         return {
@@ -937,7 +1119,7 @@ export function createDaemonClient<TConnectData = void>(
       await sleep(restartWaitMs);
       const port = await adapter.spawn(ctx, { mode: "restart", preferredPort });
       if (notifyProgress && ctx?.hasUI) ctx.ui.notify(`Restarting ${adapter.name} server...`, "info");
-      if (port && await waitReady(port, adapter.getStartupTimeoutSeconds(ctx), debugLog)) {
+      if (port && await waitReady(port, adapter.getStartupTimeoutSeconds(ctx), debugLog, ctx)) {
         adapter.onPortResolved?.(port, ctx);
         void connect(ctx, port);
         return {
@@ -958,7 +1140,7 @@ export function createDaemonClient<TConnectData = void>(
     }
 
     const statusPort = getStatusPort(ctx);
-    const running = statusPort ? await probeHealth(statusPort) : false;
+    const running = statusPort ? await probeHealth(statusPort, ctx) : false;
     let msg = `Server: ${running ? "running" : "stopped"}\nPort: ${statusPort || "(none)"}\n`;
     msg += `Extension: ${connected ? "connected" : "disconnected"}`;
     if (statusPort) msg += `\nURL: http://localhost:${statusPort}`;
@@ -988,7 +1170,14 @@ export function createDaemonClient<TConnectData = void>(
     }
   }
 
-  registerDaemonCommand(pi, adapter.name, true, adapter.settingKey, handleCommand, executeAction);
+  registerDaemonCommand(
+    pi,
+    adapter.name,
+    (ctx) => resolveEnabled(ctx),
+    adapter.settingKey,
+    handleCommand,
+    executeAction,
+  );
 
   // Reconnect fallback on tool_result (/reload recovery)
   pi.on("tool_result", (_event, ctx) => {

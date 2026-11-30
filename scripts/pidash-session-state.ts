@@ -311,6 +311,24 @@ export function handlePidashBrowserMessage(opts: {
       } catch {}
       return false;
     }
+    if (parsed.command === "settings-set" && !isLoopbackAddress(remoteAddress)) {
+      log.warn("settings_mutation_rejected_non_loopback", {
+        sessionId: parsed.sessionId,
+        key: parsed.key,
+        remoteAddress: remoteAddress ?? "unknown",
+      });
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "settings-error",
+            scope: parsed.scope,
+            key: parsed.key,
+            error: "Settings edits are restricted to localhost clients.",
+          }),
+        );
+      } catch {}
+      return false;
+    }
     if (isQaCommand(parsed.command)) {
       if (!piClient || !piClient.ws || !piClient.session.active) {
         try {

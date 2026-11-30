@@ -52,7 +52,12 @@ import {
   onSyncAgentRunsChanged,
   syncAgentRunCount,
 } from "./sync-agent-runs.js";
-import { setSlot } from "./status-bar.js";
+import { clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
+import {
+  buildPreviewTooltipContent,
+  wrapHoverPreview,
+  type TooltipContent,
+} from "../shared/tui-tooltip.js";
 import { getSetting } from "./project-settings.js";
 import { emitIfLive, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { sendSystemNote } from "../shared/system-note.js";
@@ -602,13 +607,85 @@ export function renderAsyncAgentResultMessage(
   const prefix = `${icon} ${namePart}${durPart}${warnBadge}`;
   const summary = rawSummary ? theme.fg(ok ? "muted" : "error", rawSummary) : "";
   const hint = formatExpandHint(options, theme);
-  return createCompactOneLineComponent({
+  const compact = createCompactOneLineComponent({
     prefix,
     summary,
     separator: theme.fg("dim", " — "),
     hint,
     outputPad: options.outputPad,
   });
+  const previewTitle = durationStr ? `${displayName} (${durationStr})` : displayName;
+  return wrapHoverPreview(compact, {
+    triggerId: `msg:async-agent-result:${displayName}:${d?.durationMs ?? 0}`,
+    expanded: false,
+    pinOnClick: true,
+    maxLines: 14,
+    theme,
+    getPreview: () =>
+      buildPreviewTooltipContent(previewTitle, body, {
+        maxLines: 14,
+        footerHint: "ctrl+o to expand",
+      }),
+  });
+}
+
+export interface AsyncTooltipJobInput {
+  id: string;
+  agent: string;
+  name?: string;
+  status: string;
+  startedAt: number;
+  workerDir?: string;
+  currentTool?: string;
+  mode?: "async" | "sync";
+}
+
+/** Build the footer `async` slot hover tooltip summarizing live async + sync agents. */
+export function buildAsyncFooterTooltip(
+  runningAsync: readonly AsyncTooltipJobInput[],
+  runningSync: readonly AsyncTooltipJobInput[],
+  formatDur: (ms: number) => string = formatDuration,
+  readStatus?: (workerDir: string) => { currentTool?: string } | null,
+  now = Date.now(),
+  theme?: Theme,
+): TooltipContent {
+  const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
+    if (!theme) return text;
+    try { return theme.fg(color, text); } catch { return text; }
+  };
+  const total = runningAsync.length + runningSync.length;
+  const lines: string[] = [];
+
+  if (total === 0) {
+    lines.push(fg("dim", "No agents currently running."));
+    lines.push(fg("dim", "Use /async to inspect recent jobs."));
+  } else {
+    const formatEntry = (job: AsyncTooltipJobInput, mode: "async" | "sync"): string => {
+      const label = job.name || job.agent;
+      const agentTag = job.name && job.name !== job.agent ? ` (${job.agent})` : "";
+      const modeTag = mode === "sync" ? fg("accent", " [sync]") : "";
+      const elapsed = formatDur(Math.max(0, now - job.startedAt));
+      const tool =
+        job.currentTool ||
+        (job.workerDir && readStatus ? readStatus(job.workerDir)?.currentTool : undefined);
+      const toolPart = tool ? ` · ${fg("dim", tool)}` : "";
+      const statusColor = job.status === "queued" ? "muted" : "warning";
+      return `${fg(statusColor, "●")} ${label}${fg("dim", agentTag)}${modeTag} · ${elapsed}${toolPart}`;
+    };
+
+    for (const job of runningAsync) {
+      lines.push(formatEntry(job, "async"));
+    }
+    for (const run of runningSync) {
+      lines.push(formatEntry(run, "sync"));
+    }
+  }
+
+  return {
+    title: total > 0 ? `Running Agents (${total})` : "Agents",
+    lines,
+    footerHint: "/async for details",
+  };
 }
 
 export function registerAsyncAgents(
@@ -948,6 +1025,47 @@ export function registerAsyncAgents(
 
   // Sync runs share the footer/pidash surface with async jobs, so a change repaints both.
   const unsubscribeSyncRuns = onSyncAgentRunsChanged(() => updateAsyncWidget());
+
+  // Short TTL cache avoids synchronous status.json reads on every footer mouse move event.
+  const TOOLTIP_STATUS_CACHE_TTL_MS = 1000;
+  const tooltipStatusCache = new Map<string, { at: number; currentTool?: string }>();
+  const readCachedAsyncStatus = (workerDir: string): { currentTool?: string } | null => {
+    const now = Date.now();
+    const cached = tooltipStatusCache.get(workerDir);
+    if (cached && now - cached.at < TOOLTIP_STATUS_CACHE_TTL_MS) {
+      return cached.currentTool ? { currentTool: cached.currentTool } : null;
+    }
+    const fresh = readAsyncStatus(workerDir);
+    tooltipStatusCache.set(workerDir, { at: now, currentTool: fresh?.currentTool });
+    return fresh;
+  };
+
+  setSlotTooltip("async", (theme) => {
+    const running = Array.from(asyncState.jobs.values()).filter(
+      (j) => j.status === "running" || j.status === "queued",
+    );
+    const activeDirs = new Set(running.map((j) => j.workerDir));
+    for (const dir of tooltipStatusCache.keys()) {
+      if (!activeDirs.has(dir)) tooltipStatusCache.delete(dir);
+    }
+    const syncRuns = listSyncAgentRuns().filter((r) => r.status === "running");
+    return buildAsyncFooterTooltip(
+      running,
+      syncRuns.map((r) => ({
+        id: r.id,
+        agent: r.agent,
+        name: r.agent,
+        status: r.status,
+        startedAt: r.startedAt,
+        currentTool: r.currentTool,
+        mode: "sync" as const,
+      })),
+      formatDuration,
+      readCachedAsyncStatus,
+      Date.now(),
+      theme,
+    );
+  });
 
   function ensureAsyncPoller() {
     if (asyncState.poller) return;
@@ -1998,6 +2116,8 @@ export function registerAsyncAgents(
     }
     if (asyncState.poller) { clearInterval(asyncState.poller); asyncState.poller = null; }
     if (asyncState.watcher) { asyncState.watcher.close(); asyncState.watcher = null; }
+    tooltipStatusCache.clear();
+    clearSlotTooltip("async");
     unsubscribeSyncRuns();
     // Sync children belong to this process: stop them, then clear, so none outlives the session.
     const stoppedSyncRuns = abortAllSyncAgentRuns();

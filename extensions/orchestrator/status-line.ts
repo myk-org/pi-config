@@ -2,8 +2,9 @@
  * Git status line, container indicator, desktop notifications, git poller.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { hyperlink } from "@earendil-works/pi-tui";
+import * as path from "node:path";
 import {
   countLinkedWorktrees,
   detectWorktreePresence,
@@ -17,10 +18,22 @@ import {
   type WorktreeEntry,
 } from "./git-helpers.js";
 import { ICON_SEP, ICON_CONTAINER, ICON_GIT_CLEAN, ICON_GIT_DIRTY } from "./icons.js";
-import { clearSlot, installTwoLineFooter, setSlot, type TwoLineFooterHandle } from "./status-bar.js";
+import {
+  clearSlot,
+  clearSlotTooltip,
+  installTwoLineFooter,
+  setSlot,
+  setSlotTooltip,
+  type TwoLineFooterHandle,
+} from "./status-bar.js";
 import { clockHHMM } from "./utils.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import {
+  disposeTooltips,
+  getTooltipController,
+  type TooltipContent,
+} from "../shared/tui-tooltip.js";
 
 const log = createLogger("status-line");
 
@@ -30,6 +43,49 @@ export interface StatusLineDeps {
   githubRepoCacheTtlMs?: number;
   worktreeCacheTtlMs?: number;
   hasLinkedWorktreesHint?: (cwd: string) => boolean | null;
+}
+
+/** Build the footer `worktrees` slot hover tooltip listing linked worktrees and dirty counts. */
+export function buildWorktreeFooterTooltip(
+  worktrees: readonly WorktreeEntry[],
+  theme?: Theme,
+): TooltipContent {
+  const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
+    if (!theme) return text;
+    try { return theme.fg(color, text); } catch { return text; }
+  };
+
+  const linked = worktrees.filter((wt) => !wt.isMain);
+  const lines: string[] = [];
+
+  if (linked.length === 0) {
+    lines.push(fg("dim", "No linked worktrees."));
+  } else {
+    for (const wt of linked) {
+      const branchLabel = wt.branch || (wt.detached ? `detached@${wt.head.slice(0, 7)}` : path.basename(wt.path));
+      const currentTag = wt.isCurrent ? fg("accent", " (current)") : "";
+      const flags: string[] = [];
+      if (wt.locked) flags.push(fg("warning", "locked"));
+      if (wt.prunable) flags.push(fg("error", "prunable"));
+
+      let dirtyStr = "";
+      if (wt.dirty) {
+        const modifiedCount = wt.dirty.modified + wt.dirty.added + wt.dirty.deleted;
+        const dirtyParts: string[] = [];
+        if (modifiedCount > 0) dirtyParts.push(fg("warning", `+${modifiedCount}M`));
+        if (wt.dirty.untracked > 0) dirtyParts.push(fg("dim", `?${wt.dirty.untracked}U`));
+        dirtyStr = dirtyParts.length > 0 ? ` · ${dirtyParts.join(" ")}` : ` · ${fg("success", "clean")}`;
+      }
+      const flagStr = flags.length > 0 ? ` · ${flags.join(", ")}` : "";
+      lines.push(`${fg("accent", "🌿")} ${branchLabel}${currentTag}${dirtyStr}${flagStr}`);
+    }
+  }
+
+  return {
+    title: `Linked Worktrees (${linked.length})`,
+    lines,
+    footerHint: "/worktree to manage",
+  };
 }
 
 export function registerStatusLine(
@@ -75,6 +131,9 @@ export function registerStatusLine(
   let lastStatusCtx: any = null;
   let lastWorktreesText: string | undefined = undefined;
   let lastWorktreesCtx: any = null;
+  let lastWorktrees: WorktreeEntry[] = [];
+  let lastDirtyRefreshAt = 0;
+  let dirtyRefreshInFlight = false;
   const buildStatus = (ctx: any, gitPart: string) => {
     if (!isLiveExtensionCtx(ctx)) return;
     const parts: string[] = [];
@@ -137,6 +196,7 @@ export function registerStatusLine(
       const isRepo = b !== null || status.code === 0;
       if (!isRepo) {
         lastBranch = null;
+        lastWorktrees = [];
         updateWorktreesSlot(ctx, 0);
         return;
       }
@@ -185,8 +245,13 @@ export function registerStatusLine(
         gitPart = `${gitPart} ${ctx.ui.theme.fg("accent", "[wt]")}`;
       }
 
+      // Preserve cached dirty counts across lightweight status polls until next hover refresh.
+      const prevDirtyByPath = new Map(lastWorktrees.filter((w) => w.dirty).map((w) => [w.path, w.dirty]));
+      lastWorktrees = worktrees.map((w) =>
+        w.dirty ? w : (prevDirtyByPath.has(w.path) ? { ...w, dirty: prevDirtyByPath.get(w.path) } : w),
+      );
       buildStatus(ctx, gitPart);
-      updateWorktreesSlot(ctx, countLinkedWorktrees(worktrees));
+      updateWorktreesSlot(ctx, countLinkedWorktrees(lastWorktrees));
 
       // Per-key coalesce lives in refreshOpenPr — no global pending gate.
       if (isGh && b) {
@@ -292,14 +357,68 @@ export function registerStatusLine(
   }, 30_000);
   if (timePoller.unref) timePoller.unref();
 
+  setSlotTooltip("worktrees", (theme) => {
+    const now = Date.now();
+    const hasScannableLinked = lastWorktrees.some((wt) => !wt.isMain && !wt.bare && !wt.prunable);
+    const needsDirty =
+      !shutDown &&
+      !dirtyRefreshInFlight &&
+      hasScannableLinked &&
+      lastCtx &&
+      isLiveExtensionCtx(lastCtx) &&
+      now - lastDirtyRefreshAt >= worktreeCacheTtlMs;
+    if (needsDirty) {
+      dirtyRefreshInFlight = true;
+      lastDirtyRefreshAt = now;
+      const refreshSeq = branchUpdateSeq;
+      const refreshCwd = lastCtx.cwd;
+      void listWorktreesAsync(refreshCwd, {
+        runGitAsync: execGitAsync,
+        includeDirty: true,
+        ttlMs: worktreeCacheTtlMs,
+      })
+        .then((enriched) => {
+          if (shutDown || refreshSeq !== branchUpdateSeq) return;
+          lastDirtyRefreshAt = Date.now();
+          lastWorktrees = enriched;
+          const active = getTooltipController().getActiveState();
+          if (active && active.triggerId === "footer:worktrees") {
+            getTooltipController().show(
+              {
+                triggerId: "footer:worktrees",
+                content: buildWorktreeFooterTooltip(lastWorktrees, theme),
+                anchor: {
+                  screenX: active.triggerRect.x,
+                  screenY: active.triggerRect.y,
+                  triggerRect: active.triggerRect,
+                },
+                theme,
+              },
+              { pinned: active.pinned },
+            );
+          }
+        })
+        .catch((err: unknown) => {
+          log.debug("worktree_tooltip_dirty_refresh_failed", { error: String(err) });
+        })
+        .finally(() => {
+          dirtyRefreshInFlight = false;
+        });
+    }
+    return buildWorktreeFooterTooltip(lastWorktrees, theme);
+  });
+
   pi.on("session_shutdown", (_event) => {
     shutDown = true;
     branchUpdateSeq++;
     lastCtx = null;
+    lastWorktrees = [];
+    clearSlotTooltip("worktrees");
     if (activeFooter) {
       activeFooter.clear();
       activeFooter = null;
     }
+    disposeTooltips();
     clearDebounce();
     clearInterval(gitPoller);
     clearInterval(timePoller);

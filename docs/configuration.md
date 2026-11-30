@@ -445,6 +445,24 @@ export PI_PIDASH_PORT=19191
 
 See [Using the Web Dashboard](using-the-web-dashboard.html) for details.
 
+### `pidash_bind`, `pidiff_bind`, and `statuspage_bind`
+
+| Parameter | Type | Default | Environment variable | Scope | Description |
+|---|---|---|---|---|---|
+| `pidash_bind` | string | `"127.0.0.1"` | `PI_PIDASH_BIND` | Global-only | Listen address for `pidash-server.ts` (IPv4, IPv6, or wildcard such as `127.0.0.1`, `0.0.0.0`, `::1`, `::`, or a specific interface IP). |
+| `pidiff_bind` | string | `"127.0.0.1"` | `PI_PIDIFF_BIND` | Global-only | Listen address for `pidiff-server.ts` (`--bind` / `PI_PIDIFF_BIND`). `/ws/pi` and Podman bridge registration stay strictly loopback-only. |
+| `statuspage_bind` | string | `"127.0.0.1"` | `PI_STATUSPAGE_BIND` | Global-only | Listen address for `statuspage_server.py` (`--bind` / `PI_STATUSPAGE_BIND`). Mutating `POST`/`DELETE` endpoints stay strictly loopback-only. |
+
+> **Warning:** Only valid IPv4/IPv6/wildcard addresses (no whitespace or control characters) are accepted. All three keys are `global_only` (stored in `~/.pi/pi-config-settings.json`, ignored in project scope) and default to `"127.0.0.1"`. Changes to `pidash_bind`, `pidiff_bind`, `statuspage_bind`, `pidash_port`, `statuspage_port`, or enable flags via `/pi-config-settings` or `settings_set` auto-apply live immediately (restarting the affected daemon on the new bind/port and refreshing the footer QR tooltip without requiring `/reload`; skipped inside headless/subagent/supervised child sessions). When bound non-loopback, browser UI and read-only clients are accepted without hardcoded IP-range scoping, and hovering `pi-dash`, `pi-diff`, or `status` in the TUI footer renders a scannable QR code pointing to the reachable URL.
+
+```json
+{
+  "pidash_bind": "0.0.0.0",
+  "pidiff_bind": "127.0.0.1",
+  "statuspage_bind": "127.0.0.1"
+}
+```
+
 ### `pidiff_daemon_startup_timeout_s`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |

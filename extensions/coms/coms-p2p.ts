@@ -34,6 +34,7 @@ import {
 	type CompactCustomMessage,
 	type CompactMessageRenderOptions,
 } from "../shared/compact-message-renderer.js";
+import { buildPreviewTooltipContent, wrapHoverPreview } from "../shared/tui-tooltip.js";
 import { resolveStorePath } from "../pitasks/task-store.js";
 import { openTaskBlockers } from "../pitasks/tasks-view.js";
 import { appendHistoryRecord, queryHistoryRecords, truncatePreview, type HistoryRecord } from "./coms-history.js";
@@ -997,7 +998,15 @@ export function renderComsPeerJoinedMessage(
 	const rawPeer = details?.peer || body.match(/Peer joined:\s*([^\s(\[]+)/)?.[1] || "peer";
 	const peer = sanitizeComsName(rawPeer);
 	const prefix = `${theme.fg("accent", "📡")} ${theme.fg("success", "+")} ${theme.bold(peer)} ${theme.fg("dim", "joined")}`;
-	return createCompactOneLineComponent({ prefix, outputPad: options.outputPad });
+	const compact = createCompactOneLineComponent({ prefix, outputPad: options.outputPad });
+	return wrapHoverPreview(compact, {
+		triggerId: `msg:coms-peer-joined:${peer}`,
+		expanded: false,
+		pinOnClick: true,
+		maxLines: 12,
+		theme,
+		getPreview: () => buildPreviewTooltipContent(`Peer joined: ${peer}`, body, { maxLines: 12, footerHint: "ctrl+o to expand" }),
+	});
 }
 
 export function renderComsPeerLeftMessage(
@@ -1015,7 +1024,15 @@ export function renderComsPeerLeftMessage(
 	const rawPeer = details?.peer || body.match(/Peer left:\s*([^\s\[]+)/)?.[1] || "peer";
 	const peer = sanitizeComsName(rawPeer);
 	const prefix = `${theme.fg("dim", "📡")} ${theme.fg("warning", "-")} ${theme.fg("muted", peer)} ${theme.fg("dim", "left")}`;
-	return createCompactOneLineComponent({ prefix, outputPad: options.outputPad });
+	const compact = createCompactOneLineComponent({ prefix, outputPad: options.outputPad });
+	return wrapHoverPreview(compact, {
+		triggerId: `msg:coms-peer-left:${peer}`,
+		expanded: false,
+		pinOnClick: true,
+		maxLines: 12,
+		theme,
+		getPreview: () => buildPreviewTooltipContent(`Peer left: ${peer}`, body, { maxLines: 12, footerHint: "ctrl+o to expand" }),
+	});
 }
 
 export function renderComsResponseMessage(
@@ -1045,12 +1062,20 @@ export function renderComsResponseMessage(
 	const prefix = `${icon} ${arrow} ${theme.bold(sender)}${queueBadge}`;
 	const summary = summaryLine ? theme.fg(isError ? "error" : "muted", summaryLine) : "";
 	const hint = formatExpandHint(options, theme);
-	return createCompactOneLineComponent({
+	const compact = createCompactOneLineComponent({
 		prefix,
 		summary,
 		separator: theme.fg("dim", ": "),
 		hint,
 		outputPad: options.outputPad,
+	});
+	return wrapHoverPreview(compact, {
+		triggerId: `msg:coms-response:${details?.msg_id || sender}`,
+		expanded: false,
+		pinOnClick: true,
+		maxLines: 14,
+		theme,
+		getPreview: () => buildPreviewTooltipContent(header, body, { maxLines: 14, footerHint: "ctrl+o to expand" }),
 	});
 }
 
@@ -1131,12 +1156,20 @@ export function renderComsInboundMessage(
 	const prefix = `${theme.fg("accent", "📡")} ${theme.fg("accent", "←")} ${theme.bold(sender)}${tagSuffix}`;
 	const summary = summaryLine ? theme.fg("muted", summaryLine) : "";
 	const hint = formatExpandHint(options, theme);
-	return createCompactOneLineComponent({
+	const compact = createCompactOneLineComponent({
 		prefix,
 		summary,
 		separator: theme.fg("dim", ": "),
 		hint,
 		outputPad: options.outputPad,
+	});
+	return wrapHoverPreview(compact, {
+		triggerId: `msg:coms-inbound:${details?.msg_id || sender}`,
+		expanded: false,
+		pinOnClick: true,
+		maxLines: 14,
+		theme,
+		getPreview: () => buildPreviewTooltipContent(header, body, { maxLines: 14, footerHint: "ctrl+o to expand" }),
 	});
 }
 
@@ -3968,9 +4001,6 @@ Do not respond to this message.`;
 			const agents: any[] = details?.agents ?? [];
 			const busyCount = agents.filter((a) => isPeerBusy(a)).length;
 			const header = theme.fg("accent", `📡 ${agents.length} peer(s)${busyCount > 0 ? ` (${busyCount} busy)` : ""}`);
-			if (!options.expanded || agents.length === 0) {
-				return new Text(header, 0, 0);
-			}
 			const rows = agents.map((a) => {
 				const dot = a.alive ? theme.fg("success", "●") : theme.fg("error", "✗");
 				const pct = a.context_used_pct != null ? `${a.context_used_pct}%` : "?%";
@@ -3979,7 +4009,18 @@ Do not respond to this message.`;
 				const agentsPart = agentsCount > 0 ? ` ${theme.fg("accent", `⏳${agentsCount}`)}` : "";
 				return `${dot} ${theme.fg("accent", a.name)} ${theme.fg("dim", a.model)} ${theme.fg("warning", pct)}${busy}${agentsPart}`;
 			}).join("\n");
-			return new Text(header + "\n" + rows, 0, 0);
+			if (options.expanded) {
+				return new Text(agents.length === 0 ? header : header + "\n" + rows, 0, 0);
+			}
+			const compact = new Text(header, 0, 0);
+			if (agents.length === 0) return compact;
+			return wrapHoverPreview(compact, {
+				expanded: false,
+				pinOnClick: false,
+				maxLines: 14,
+				theme,
+				getPreview: () => buildPreviewTooltipContent(`coms_list (${agents.length})`, rows, { maxLines: 14, footerHint: "click or ctrl+o to expand" }),
+			});
 		},
 	});
 
@@ -4063,19 +4104,29 @@ Do not respond to this message.`;
 				0, 0,
 			);
 		},
-		renderResult(result, _options, theme) {
+		renderResult(result, options, theme) {
 			const d = result.details as any;
+			const rawText = extractMessageText(result.content);
 			if (!d) {
-				const t = result.content[0];
-				return new Text(t?.type === "text" ? t.text : "", 0, 0);
+				return new Text(rawText, 0, 0);
 			}
-			return new Text(
+			const compact = new Text(
 				theme.fg("success", "→ ") +
 				theme.fg("accent", d.target) +
 				theme.fg("dim", `  msg_id `) +
 				theme.fg("warning", d.msg_id),
 				0, 0,
 			);
+			if (options.expanded) {
+				return rawText ? new Text(rawText, 0, 0) : compact;
+			}
+			return wrapHoverPreview(compact, {
+				expanded: false,
+				pinOnClick: false,
+				maxLines: 14,
+				theme,
+				getPreview: () => buildPreviewTooltipContent(`coms_send → ${d.target ?? "peer"}`, rawText, { maxLines: 14, footerHint: "click or ctrl+o to expand" }),
+			});
 		},
 	});
 
@@ -4165,13 +4216,26 @@ Do not respond to this message.`;
 		},
 		renderResult(result, options, theme) {
 			const d = result.details as any;
-			if (!options.expanded || !d) return new Text(theme.fg("accent", `📡 ${d?.sent ?? 0}/${(d?.results ?? []).length} sent`), 0, 0);
-			const rows = (d.results as BroadcastTargetResult[]).map((r) =>
-				r.status === "sent"
-					? `${theme.fg("success", "✓")} ${theme.fg("accent", r.target)} ${theme.fg("dim", r.msg_id ?? "")}`
-					: `${theme.fg("error", "✗")} ${theme.fg("accent", r.target)} ${theme.fg("dim", r.error ?? "error")}`,
-			).join("\n");
-			return new Text(theme.fg("accent", `📡 ${d.sent}/${d.results.length} sent`) + "\n" + rows, 0, 0);
+			const rows = d && Array.isArray(d.results)
+				? (d.results as BroadcastTargetResult[]).map((r) =>
+					r.status === "sent"
+						? `${theme.fg("success", "✓")} ${theme.fg("accent", r.target)} ${theme.fg("dim", r.msg_id ?? "")}`
+						: `${theme.fg("error", "✗")} ${theme.fg("accent", r.target)} ${theme.fg("dim", r.error ?? "error")}`,
+				).join("\n")
+				: "";
+			const summaryLine = theme.fg("accent", `📡 ${d?.sent ?? 0}/${(d?.results ?? []).length} sent`);
+			if (options.expanded) {
+				return new Text(rows ? summaryLine + "\n" + rows : summaryLine, 0, 0);
+			}
+			const compact = new Text(summaryLine, 0, 0);
+			if (!rows) return compact;
+			return wrapHoverPreview(compact, {
+				expanded: false,
+				pinOnClick: false,
+				maxLines: 14,
+				theme,
+				getPreview: () => buildPreviewTooltipContent(`coms_broadcast (${d?.sent ?? 0}/${(d?.results ?? []).length})`, rows, { maxLines: 14, footerHint: "click or ctrl+o to expand" }),
+			});
 		},
 	});
 
@@ -4219,7 +4283,20 @@ Do not respond to this message.`;
 		},
 		renderResult(result, options, theme) {
 			const d = result.details as any;
-			return new Text(theme.fg("accent", `🕘 ${d?.count ?? 0} record(s)`), 0, 0);
+			const rawText = extractMessageText(result.content);
+			const summary = theme.fg("accent", `🕘 ${d?.count ?? 0} record(s)`);
+			if (options.expanded) {
+				return new Text(rawText ? `${summary}\n${rawText}` : summary, 0, 0);
+			}
+			const compact = new Text(summary, 0, 0);
+			if (!rawText) return compact;
+			return wrapHoverPreview(compact, {
+				expanded: false,
+				pinOnClick: false,
+				maxLines: 14,
+				theme,
+				getPreview: () => buildPreviewTooltipContent(`coms_history (${d?.count ?? 0})`, rawText, { maxLines: 14, footerHint: "click or ctrl+o to expand" }),
+			});
 		},
 	});
 
@@ -4267,11 +4344,23 @@ Do not respond to this message.`;
 				0, 0,
 			);
 		},
-		renderResult(result, _options, theme) {
+		renderResult(result, options, theme) {
 			const d = result.details as any;
 			const status = d?.status ?? "?";
 			const color = status === "complete" ? "success" : status === "pending" ? "warning" : "error";
-			return new Text(theme.fg(color, status), 0, 0);
+			const rawText = extractMessageText(result.content);
+			if (options.expanded) {
+				return new Text(rawText ? `${theme.fg(color, status)}\n${rawText}` : theme.fg(color, status), 0, 0);
+			}
+			const compact = new Text(theme.fg(color, status), 0, 0);
+			if (!rawText) return compact;
+			return wrapHoverPreview(compact, {
+				expanded: false,
+				pinOnClick: false,
+				maxLines: 14,
+				theme,
+				getPreview: () => buildPreviewTooltipContent(`coms_get (${status})`, rawText, { maxLines: 14, footerHint: "click or ctrl+o to expand" }),
+			});
 		},
 	});
 

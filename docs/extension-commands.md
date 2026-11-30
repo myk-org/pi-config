@@ -54,6 +54,15 @@ The `tasks` (`aboveEditor`) and `coms-pool` (`belowEditor`) widgets support two 
 
 Shared state and shortcut helpers live in `extensions/shared/widget-visibility.ts`.
 
+## TUI Hover Tooltips
+
+`extensions/shared/tui-tooltip.ts` provides a single active non-capturing floating tooltip backed by Pi's `TUI.showOverlay(..., { nonCapturing: true })` (strictly no-op when `!hasInteractiveTui(ctx)`):
+
+- **Interaction:** mouse hover (`event.type === "move"`) shows/updates tooltips without stealing keyboard focus; moving off the trigger, scrolling, or pressing any key dismisses cleanly. In `tmux`/`zellij`/`screen` (button-motion tracking only), left-clicking a trigger toggles a pinned tooltip (`Esc` or clicking again/outside dismisses).
+- **Footer slots (`status-bar.ts`):** hover or click `async` (running async + sync agents), `crons` (scheduled crons, active/waiting/paused, next run, last outcome), `worktrees` (linked worktrees and dirty counts), `ctx` on Line B (token/cache/cost/auto-compact breakdown), or `pi-dash` / `pi-diff` / `status` (compact Unicode half-block QR code encoding the reachable URL from `pidash_bind` / `pidiff_bind` / `statuspage_bind`, with a settings hint when bound to `127.0.0.1`). `coms` and `tasks` are excluded.
+- **Fullscreen overlays:** hovering any row in `/tasks` (subject, description, blockers, owner, completion note), `/coms` (purpose, cwd, container, queue depth, context %, PID), `/async` (name, prompt snippet, elapsed, current tool, status), or `/pi-config-settings` (description, env var, and full `env`/`project`/`global`/`default` scope breakdown) previews untruncated details without drilling in.
+- **Collapsed `ctrl+o` chat cards:** hovering collapsed `async-agent-result`, COMS (`coms-response`, `coms-inbound`, peer join/leave), `subagent`, `coms_*`, `Task*`, or multi-line `ask_user` results shows a bounded floating preview (~12–15 wrapped lines) without expanding the whole transcript; suppressed automatically when `expanded === true`.
+
 ## Adding an Extension Command
 
 The `registerCommand()` pattern and the autocomplete wiring are documented with full code examples in
