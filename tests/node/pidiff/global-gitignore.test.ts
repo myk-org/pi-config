@@ -282,11 +282,23 @@ describe("pidiff safe git args with global gitignore (#1566)", () => {
     resetHostGlobalGitignoreCache();
   });
 
-  it("keeps GIT_CONFIG_GLOBAL isolated to /dev/null in buildSafeGitEnv", () => {
-    const env = buildSafeGitEnv({ PATH: process.env.PATH, HOME: "/tmp/fake-home" });
+  it("keeps GIT_CONFIG_GLOBAL isolated to /dev/null and strips ambient GIT_CONFIG_* overrides in buildSafeGitEnv", () => {
+    const env = buildSafeGitEnv({
+      PATH: process.env.PATH,
+      HOME: "/tmp/fake-home",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "log.abbrevCommit",
+      GIT_CONFIG_VALUE_0: "true",
+      GIT_CONFIG_PARAMETERS: "'commit.gpgsign=true'",
+    });
     assert.equal(env.GIT_CONFIG_GLOBAL, "/dev/null");
+    assert.equal(env.GIT_CONFIG_SYSTEM, "/dev/null");
     assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
     assert.equal(env.GIT_ATTR_NOSYSTEM, "1");
+    assert.equal(env.GIT_CONFIG_COUNT, undefined);
+    assert.equal(env.GIT_CONFIG_PARAMETERS, undefined);
+    assert.equal(env.GIT_CONFIG_KEY_0, undefined);
+    assert.equal(env.GIT_CONFIG_VALUE_0, undefined);
   });
 
   it("appends -c core.excludesFile in buildSafeGitArgs when global gitignore is configured", () => {

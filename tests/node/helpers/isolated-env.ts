@@ -49,6 +49,11 @@ export function isolatedGitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	for (const key of GIT_OVERRIDE_KEYS) {
 		delete env[key];
 	}
+	for (const key of Object.keys(env)) {
+		if (key.startsWith("GIT_CONFIG_KEY_") || key.startsWith("GIT_CONFIG_VALUE_")) {
+			delete env[key];
+		}
+	}
 	env.GIT_CONFIG_GLOBAL = "/dev/null";
 	env.GIT_CONFIG_SYSTEM = "/dev/null";
 	env.GIT_CONFIG_NOSYSTEM = "1";

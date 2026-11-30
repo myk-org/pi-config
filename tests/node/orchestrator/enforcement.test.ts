@@ -5590,16 +5590,17 @@ describe("git protection fast-path (#1194)", () => {
     );
     chmodSync(wrapper, 0o755);
 
-    execFileSync(realGit, ["init", "-q", "-b", "feat/test"], { cwd: repo });
-    execFileSync(realGit, ["config", "user.email", "t@example.com"], { cwd: repo });
-    execFileSync(realGit, ["config", "user.name", "T"], { cwd: repo });
+    const gitEnv = isolatedGitEnv();
+    execFileSync(realGit, ["init", "-q", "-b", "feat/test"], { cwd: repo, env: gitEnv });
+    execFileSync(realGit, ["config", "user.email", "t@example.com"], { cwd: repo, env: gitEnv });
+    execFileSync(realGit, ["config", "user.name", "T"], { cwd: repo, env: gitEnv });
     writeFileSync(join(repo, ".gitignore"), "*.log\n");
     writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
     writeFileSync(join(repo, "b.ts"), "export const b = 2;\n");
     writeFileSync(join(repo, "file with spaces.ts"), "export const s = 3;\n");
     writeFileSync(join(repo, "ignored with spaces.log"), "secret\n");
-    execFileSync(realGit, ["add", ".gitignore"], { cwd: repo });
-    execFileSync(realGit, ["commit", "-q", "-m", "init"], { cwd: repo });
+    execFileSync(realGit, ["add", ".gitignore"], { cwd: repo, env: gitEnv });
+    execFileSync(realGit, ["commit", "-q", "-m", "init"], { cwd: repo, env: gitEnv });
 
     writeFileSync(
       join(repo, ".pi", "pi-config-settings.json"),

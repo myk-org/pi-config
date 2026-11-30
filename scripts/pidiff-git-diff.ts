@@ -49,14 +49,21 @@ export const SAFE_GIT_FLAGS = [
   "-c", "credential.helper=",
 ] as const;
 
-/** Hardened environment isolating host git calls from system/global config and attributes. */
+/** Hardened environment isolating host git calls from system/global/env config and attributes. */
 export function buildSafeGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return {
-    ...baseEnv,
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_ATTR_NOSYSTEM: "1",
-  };
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  delete env.GIT_CONFIG_COUNT;
+  delete env.GIT_CONFIG_PARAMETERS;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_CONFIG_KEY_") || key.startsWith("GIT_CONFIG_VALUE_")) {
+      delete env[key];
+    }
+  }
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = "/dev/null";
+  env.GIT_CONFIG_SYSTEM = "/dev/null";
+  env.GIT_ATTR_NOSYSTEM = "1";
+  return env;
 }
 
 const DRIVER_ENUM_ARGS = [
