@@ -227,12 +227,12 @@ describe("settings_set tool (#1473)", () => {
     assert.match(res.content[0].text, /<= 50/);
   });
 
-  it("rejects project writes for real global_only lsp_enabled setting", async () => {
+  it("rejects project writes for real global_only coms_peer_sandbox setting", async () => {
     let prompted = false;
     const { tools } = createToolHarness();
     const res = await tools.get("settings_set").execute(
       "s3",
-      { action: "set", key: "lsp_enabled", scope: "project", value: true },
+      { action: "set", key: "coms_peer_sandbox", scope: "project", value: "podman" },
       undefined,
       undefined,
       { cwd: projectDir, hasUI: true, mode: "tui", ui: { select: async () => { prompted = true; return SETTINGS_APPROVAL_APPROVE; } } },
@@ -242,19 +242,19 @@ describe("settings_set tool (#1473)", () => {
     assert.match(res.content[0].text, /global-only/);
   });
 
-  it("shows security banner with key-by-key diff for lsp_servers", () => {
+  it("shows security banner with key-by-key diff for tool_permissions", () => {
     const prompt = buildSettingsApprovalPrompt({
       action: "set",
-      key: "lsp_servers",
+      key: "tool_permissions",
       scope: "global",
       scopeFile: "/tmp/global/pi-config-settings.json",
-      def: SETTINGS_KEYS.lsp_servers,
+      def: SETTINGS_KEYS.tool_permissions,
       hadOld: false,
       oldValue: undefined,
-      newValue: { pyright: { command: "pyright-langserver", args: ["--stdio"] } },
+      newValue: { fetch_content: { "*": "ask", "github.com": "allow" } },
     });
     assert.match(prompt, /SECURITY-SENSITIVE SETTING CHANGE/);
-    assert.match(prompt, /\+ "pyright":/);
+    assert.match(prompt, /\+ "fetch_content":/);
   });
 
   it("fails closed when ctx.hasUI is false", async () => {

@@ -1,7 +1,7 @@
 /**
  * Canonical logger core shared by `.ts` extensions (`logger.ts`, `file-logger.ts`)
  * and plain-Node `.mjs` scripts (`install-logger.mjs`, `coms-peer-supervisor.mjs`,
- * `podman-peer-image.mjs`, `lsp-broker-daemon.mjs`).
+ * `podman-peer-image.mjs`).
  *
  * `/reload` ESM cache invariant (#1568): Node caches `.mjs` modules for the entire
  * Pi process lifetime across `/reload`. Keep this module's export surface strictly

@@ -636,35 +636,6 @@ describe("compact custom message reducer (#1546)", () => {
     );
   });
 
-  it("replays top-level custom_message lsp-startup-summary without compactCustom metadata", () => {
-    const buffered: string[] = [];
-    const entries = [
-      {
-        type: "custom_message",
-        customType: "lsp-startup-summary",
-        display: true,
-        timestamp: "2026-11-28T21:17:00.000Z",
-        content: "LSP: typescript-language-server, gopls",
-      },
-    ];
-
-    replaySessionHistory(
-      { send: () => {} },
-      { sessionManager: { getEntries: () => entries } },
-      (frame) => buffered.push(frame),
-    );
-
-    const { messages, refs, sink } = makeReducerHarness();
-    for (const raw of buffered) {
-      applyTranscriptEvent(JSON.parse(raw), refs, sink);
-    }
-
-    assert.equal(messages.length, 1);
-    assert.equal(messages[0].className, "lsp-startup-summary");
-    assert.equal(messages[0].meta, undefined);
-    assert.equal(messages[0].text, "LSP: typescript-language-server, gopls");
-  });
-
   it("skips top-level custom_message entries with display false during replaySessionHistory", () => {
     const buffered: string[] = [];
     const entries = [
@@ -828,28 +799,6 @@ describe("compact custom message reducer (#1546)", () => {
       await new Promise<void>((resolve) => sockets.close(() => server.close(() => resolve())));
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("leaves lsp-startup-summary free of compactCustom metadata", () => {
-    const { messages, refs, sink } = makeReducerHarness();
-
-    applyTranscriptEvent(
-      {
-        type: "message_start",
-        timestamp: 2011,
-        message: {
-          role: "custom",
-          display: true,
-          customType: "lsp-startup-summary",
-          content: "LSP: typescript-language-server, gopls",
-        },
-      },
-      refs,
-      sink,
-    );
-
-    assert.equal(messages[0].className, "lsp-startup-summary");
-    assert.equal(messages[0].meta, undefined);
   });
 
   it("leaves unknown custom message types free of compactCustom metadata", () => {
@@ -1151,31 +1100,5 @@ describe("MessageList compact custom cards rendering (#1546)", () => {
     const card = elements(container, "div").find((el) => el.getAttribute("data-testid") === "compact-custom-message");
     assert.ok(card);
     assert.equal(card.getAttribute("data-expanded"), "true");
-  });
-
-  it("keeps lsp-startup-summary rendering unchanged alongside compact custom cards", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-
-    const msg = buildReducedMessage({
-      type: "message_start",
-      timestamp: Date.UTC(2026, 10, 28, 12, 40, 0),
-      message: {
-        role: "custom",
-        display: true,
-        customType: "lsp-startup-summary",
-        content: "LSP: typescript-language-server",
-      },
-    });
-
-    await act(async () => root.render(createElement(MessageItem, { msg })));
-
-    const lspRow = elements(container, "div").find((el) => el.getAttribute("data-testid") === "lsp-startup-summary");
-    assert.ok(lspRow);
-    assert.equal(
-      elements(container, "div").find((el) => el.getAttribute("data-testid") === "compact-custom-message"),
-      undefined,
-    );
   });
 });

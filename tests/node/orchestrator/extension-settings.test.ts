@@ -717,4 +717,35 @@ describe("Deep settings store — unified schema, cache, and atomic persistence 
 		writeFileSync(file, "{ invalid json");
 		assert.deepEqual(readSettingsObject(file), {});
 	});
+
+	it("gracefully ignores stale removed lsp_enabled and lsp_servers keys in existing settings files (#1607)", () => {
+		const globalFile = join(globalTmp, "pi-config-settings.json");
+		writeFileSync(
+			globalFile,
+			JSON.stringify({
+				dco: true,
+				lsp_enabled: true,
+				lsp_servers: {
+					rust: { command: "rust-analyzer", args: [], extensions: [".rs"] },
+				},
+			}),
+		);
+		clearSettingsCache();
+
+		assert.equal("lsp_enabled" in SETTINGS_KEYS, false);
+		assert.equal("lsp_servers" in SETTINGS_KEYS, false);
+
+		const parsed = parseSettingsFile(globalFile) as Record<string, unknown>;
+		assert.equal(parsed.dco, true);
+		assert.equal("lsp_enabled" in parsed, false);
+		assert.equal("lsp_servers" in parsed, false);
+
+		// Normal setting resolution and writes succeed alongside stale keys
+		assert.equal(getSetting(tmp, "dco"), true);
+		assert.equal(resolveSetting(tmp, "lsp_enabled"), null);
+		assert.equal(resolveSetting(tmp, "lsp_servers"), null);
+		const updateRes = updateSetting(tmp, "global", "dco", false);
+		assert.equal(updateRes.ok, true);
+		assert.equal(getSetting(tmp, "dco"), false);
+	});
 });

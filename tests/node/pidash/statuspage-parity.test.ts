@@ -79,7 +79,6 @@ describe("pidash statuspage parity", () => {
       defaultCwd: repoDir,
       homeDir,
       comsDir: path.join(homeDir, ".pi", "coms"),
-      brokerRunDir: path.join(tmpDir, "broker"),
       probeLocalHttp: probe,
       execVersionCmd: async () => "1.0.0",
     };

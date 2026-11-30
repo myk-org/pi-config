@@ -68,22 +68,22 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(projAllowlist.source, "P");
   });
 
-  it("groups real schema keys into sidebar categories preserving tail LSP category", () => {
+  it("groups real schema keys into sidebar categories preserving tail Session category", () => {
     const payload = buildSettingsPayload(projectDir, "project");
     const categories = buildSettingsCategories(payload.keys);
-    assert.ok(categories.length >= 18);
+    assert.ok(categories.length >= 17);
     assert.equal(categories[0].name, "Git");
-    assert.equal(categories[categories.length - 1].name, "LSP");
+    assert.equal(categories[categories.length - 1].name, "Session");
   });
 
-  it("filters real schema keys across all categories when searching for lsp", () => {
+  it("filters real schema keys across all categories when searching for coms_peer_sandbox", () => {
     const payload = buildSettingsPayload(projectDir, "project");
-    const matches = filterSettingsKeys(payload.keys, "lsp");
+    const matches = filterSettingsKeys(payload.keys, "coms_peer_sandbox");
     const keys = matches.map((m) => m.key);
-    assert.ok(keys.includes("lsp_enabled"));
-    assert.ok(keys.includes("lsp_servers"));
-    assert.equal(matches.find((m) => m.key === "lsp_enabled")?.group, "LSP");
-    assert.equal(matches.find((m) => m.key === "lsp_enabled")?.globalOnly, true);
+    assert.ok(keys.includes("coms_peer_sandbox"));
+    assert.ok(keys.includes("coms_peer_sandbox_cpus"));
+    assert.equal(matches.find((m) => m.key === "coms_peer_sandbox")?.group, "Coms");
+    assert.equal(matches.find((m) => m.key === "coms_peer_sandbox")?.globalOnly, true);
   });
 
   it("filters real schema keys across all categories when searching for turn_snapshots", () => {
@@ -174,23 +174,23 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       settingsPath: scope === "project" ? "/repo/.pi/pi-config-settings.json" : "/home/.pi/pi-config-settings.json",
       keys: [
         {
-          key: "lsp_enabled",
+          key: "sample_global_bool",
           type: "bool",
           default: false,
           effective: false,
           source: "D",
-          description: "Enable opt-in LSP diagnostics",
-          group: "LSP",
+          description: "Sample global-only boolean setting",
+          group: "Coms",
           globalOnly: true,
         },
         {
-          key: "lsp_servers",
-          type: "lsp_servers",
-          default: {},
-          effective: {},
+          key: "coms_peer_sandbox_memory",
+          type: "string",
+          default: "4g",
+          effective: "4g",
           source: "D",
-          description: "Per-server LSP overrides",
-          group: "LSP",
+          description: "Memory limit for Podman peer containers",
+          group: "Coms",
           globalOnly: true,
         },
       ],
@@ -240,7 +240,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     });
 
     const warning = elements(view.container, "div").find(
-      (el) => el.getAttribute("data-testid") === "global-only-warning-lsp_enabled",
+      (el) => el.getAttribute("data-testid") === "global-only-warning-sample_global_bool",
     );
     assert.ok(warning);
     assert.match(warning!.textContent, /Global-only setting — switch to Global scope to edit/);
@@ -259,7 +259,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     });
 
     const warning = elements(view.container, "div").find(
-      (el) => el.getAttribute("data-testid") === "global-only-warning-lsp_servers",
+      (el) => el.getAttribute("data-testid") === "global-only-warning-coms_peer_sandbox_memory",
     );
     assert.ok(warning);
     assert.match(warning!.textContent, /Global-only setting — switch to Global scope to edit/);
@@ -319,7 +319,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
             e.name === "SettingsPanel" &&
             e.level === "debug" &&
             e.msg.includes("global_only bool blocked in project scope") &&
-            e.msg.includes("lsp_enabled"),
+            e.msg.includes("sample_global_bool"),
         ),
       );
     });
@@ -339,7 +339,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
             e.name === "SettingsPanel" &&
             e.level === "debug" &&
             e.msg.includes("global_only input clicked in project scope") &&
-            e.msg.includes("lsp_servers"),
+            e.msg.includes("coms_peer_sandbox_memory"),
         ),
       );
     });
@@ -361,7 +361,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
             e.name === "SettingsPanel" &&
             e.level === "debug" &&
             e.msg.includes("global_only setting row clicked in project scope") &&
-            e.msg.includes("lsp_enabled"),
+            e.msg.includes("sample_global_bool"),
         ),
       );
     });
@@ -381,7 +381,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
             e.name === "SettingsPanel" &&
             e.level === "debug" &&
             e.msg.includes("global_only input keydown blocked in project scope") &&
-            e.msg.includes("lsp_servers"),
+            e.msg.includes("coms_peer_sandbox_memory"),
         ),
       );
     });

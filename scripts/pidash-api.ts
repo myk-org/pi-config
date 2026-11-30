@@ -1,7 +1,7 @@
 /**
  * Loopback-only read-only HTTP JSON API surface for PiDash (`/api/*`).
  *
- * Exposes 15 authoritative read-only endpoints (plus preserved `/api/podman-build-status`)
+ * Exposes 14 authoritative read-only endpoints (plus preserved `/api/podman-build-status`)
  * for external scripts, status bars, and dashboards without requiring them to scrape
  * internal `.pi/` files:
  *   1.  GET /api/peers?project=<slug|*>&format=array
@@ -9,24 +9,23 @@
  *   3.  GET /api/tasks?cwd=<repo>&session=<id>&assignee=<user|llm|all>
  *   4.  GET /api/agents?session=<id>
  *   5.  GET /api/crons?cwd=<repo>
- *   6.  GET /api/lsp?cwd=<repo>
- *   7.  GET /api/settings?cwd=<repo>&category=<cat>&only_overrides=true
- *   8.  GET /api/memory?cwd=<repo>
- *   9.  GET /api/review?cwd=<repo>
- *   10. GET /api/trail?cwd=<repo>&session=<id>
- *   11. GET /api/skills?cwd=<repo>
- *   12. GET /api/daemons?cwd=<repo>
- *   13. GET /api/security?cwd=<repo>
- *   14. GET /api/version
- *   15. GET /api/status?cwd=<repo>&project=<slug|*>
+ *   6.  GET /api/settings?cwd=<repo>&category=<cat>&only_overrides=true
+ *   7.  GET /api/memory?cwd=<repo>
+ *   8.  GET /api/review?cwd=<repo>
+ *   9.  GET /api/trail?cwd=<repo>&session=<id>
+ *   10. GET /api/skills?cwd=<repo>
+ *   11. GET /api/daemons?cwd=<repo>
+ *   12. GET /api/security?cwd=<repo>
+ *   13. GET /api/version
+ *   14. GET /api/status?cwd=<repo>&project=<slug|*>
  *   +   GET /api/podman-build-status
  *
  * Security & runtime invariants:
  * - Strictly loopback-only (`isLoopbackAddress`, valid loopback `Host` header to prevent
  *   DNS rebinding, and loopback-only `Origin` header when present — HTTP 403 otherwise).
  * - Strictly GET-only (HTTP 405 with `Allow: GET` for non-GET methods, including OPTIONS).
- * - Strictly read-only: SQLite databases opened with `{ readOnly: true }`, zero LSP
- *   spawning, zero LLM/MCP/external network calls, zero directory/DB/marker creation or
+ * - Strictly read-only: SQLite databases opened with `{ readOnly: true }`, zero LLM/MCP/
+ *   external network calls, zero directory/DB/marker creation or
  *   legacy migration on missing `.pi/` state, zero secrets or private tool/prompt outputs.
  * - Standalone daemon safe: zero runtime imports from `@earendil-works/*` or `typebox`.
  */
@@ -55,15 +54,6 @@ import { readBuildStatus } from "../extensions/coms/podman-peer-helpers.ts";
 import { isGitRepo, listWorktreesCheckedAsync, matchPathToWorktrees, type WorktreeEntry } from "../extensions/orchestrator/git-helpers.ts";
 import { TaskStore, resolveStorePath } from "../extensions/pitasks/task-store.ts";
 import { readDurableCronStoreOutcome } from "../extensions/orchestrator/cron-store.ts";
-import {
-  BUILTIN_LSP_SERVERS,
-  buildLspStartupSummary,
-  getDefaultLspBrokerRunDir,
-  getLspBrokerSocketPath,
-  resolveTrustedLspEnabled,
-  resolveTrustedLspServers,
-  sendBrokerRequest,
-} from "../extensions/orchestrator/lsp.ts";
 import {
   SETTINGS_KEYS,
   findSettingsFile,
@@ -109,7 +99,6 @@ const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 const SKILL_MAINTENANCE_MARKER_RE = /^\s*skill-maintenance\s*:\s*auto(?:\s+#.*|\s*)$/;
 const TRAIL_STALE_SKEW_MS = 5_000;
 const HEALTH_PROBE_TIMEOUT_MS = 300;
-const BROKER_PING_TIMEOUT_MS = 150;
 const VERSION_CACHE_TTL_MS = 60_000;
 const VERSION_CMD_TIMEOUT_MS = 1_500;
 const DEFAULT_SIDECAR_PORT = 9100;
@@ -122,7 +111,6 @@ export const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
   "/api/tasks",
   "/api/agents",
   "/api/crons",
-  "/api/lsp",
   "/api/settings",
   "/api/memory",
   "/api/review",
@@ -144,7 +132,6 @@ export interface PidashApiDeps {
   getStartupError?: () => string | null;
   defaultCwd?: string;
   comsDir?: string;
-  brokerRunDir?: string;
   homeDir?: string;
   packageRoot?: string;
   sidecarPort?: number;
@@ -152,7 +139,6 @@ export interface PidashApiDeps {
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   probeLocalHttp?: (port: number, urlPath: string, timeoutMs: number) => Promise<{ ok: boolean; status: number; body: any } | null>;
-  pingLspBroker?: (socketPath: string, timeoutMs: number) => Promise<any | null>;
   execVersionCmd?: (cmd: string, args: string[], timeoutMs: number) => Promise<string | null>;
   readPodmanBuildStatus?: () => unknown;
 }
@@ -702,60 +688,6 @@ export function collectCrons(cwd: string) {
     active: crons.length - paused,
     paused,
     crons,
-  };
-}
-
-export async function collectLsp(deps: PidashApiDeps, cwd: string) {
-  const enabled = resolveTrustedLspEnabled();
-  const overrides = resolveTrustedLspServers();
-  const summaryData = buildLspStartupSummary({ enabled, overrides });
-
-  const brokerRunDir = deps.brokerRunDir ?? getDefaultLspBrokerRunDir();
-  const pingBroker =
-    deps.pingLspBroker ??
-    (async (socketPath: string, timeoutMs: number) => {
-      try {
-        const pong = await sendBrokerRequest(socketPath, { op: "ping" }, timeoutMs);
-        return pong?.ok ? pong : null;
-      } catch {
-        return null;
-      }
-    });
-
-  let worktreeRoots: string[] = [resolveWorktreeRoot(cwd)];
-  if (isGitRepo(cwd)) {
-    const checked = await listWorktreesCheckedAsync(cwd, { includeDirty: false, forceRefresh: false });
-    if (checked.entries.length > 0) {
-      worktreeRoots = checked.entries.map((e) => e.path);
-    }
-  }
-
-  const serverIds = Array.from(new Set([...BUILTIN_LSP_SERVERS.map((s) => s.id), ...Object.keys(overrides)]));
-  const probes: Array<Promise<{ worktree: string; serverId: string; alive: boolean; pid: number | null } | null>> = [];
-
-  for (const wt of worktreeRoots) {
-    for (const serverId of serverIds) {
-      const socketPath = getLspBrokerSocketPath(wt, serverId, brokerRunDir);
-      if (!fs.existsSync(socketPath)) continue;
-      probes.push(
-        pingBroker(socketPath, BROKER_PING_TIMEOUT_MS).then((pong) => ({
-          worktree: wt,
-          serverId,
-          alive: Boolean(pong),
-          pid: typeof pong?.pid === "number" ? pong.pid : null,
-        })),
-      );
-    }
-  }
-
-  const probeResults = (await Promise.all(probes)).filter((r): r is NonNullable<typeof r> => r !== null);
-  return {
-    cwd,
-    enabled: summaryData.enabled,
-    available: summaryData.available,
-    missing: summaryData.missing,
-    summary: summaryData.summary,
-    activeBrokers: probeResults,
   };
 }
 
@@ -1838,10 +1770,6 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           sendJson(res, 200, collectCrons(cwd));
           return;
         }
-        case "/api/lsp": {
-          sendJson(res, 200, await collectLsp(deps, cwd));
-          return;
-        }
         case "/api/settings": {
           sendJson(
             res,
@@ -1880,9 +1808,8 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const allSessions = Array.from(deps.getPiClients().values()).map((c) => c.session);
           const activeSessions = allSessions.filter((s) => s.active);
 
-          const [worktrees, lsp, daemons, version] = await Promise.all([
+          const [worktrees, daemons, version] = await Promise.all([
             collectWorktrees(deps, cwd),
-            collectLsp(deps, cwd),
             collectDaemons(deps, cwd),
             collectVersion(),
           ]);
@@ -1914,7 +1841,6 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
             tasks: tasksRes.ok ? tasksRes.data : null,
             agents,
             crons,
-            lsp,
             settings: {
               total: settingsAll.count,
               overridesCount: settingsOverrides.length,

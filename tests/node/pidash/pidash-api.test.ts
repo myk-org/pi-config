@@ -24,7 +24,6 @@ import { addPersistentApproval } from "../../../extensions/orchestrator/restrict
 import { addPersistentHostApproval } from "../../../extensions/orchestrator/tool-permissions.ts";
 import { openStateDb } from "../../../extensions/orchestrator/state-db.ts";
 import { MIN_PI_VERSION } from "../../../extensions/shared/pi-version.ts";
-import { getLspBrokerSocketPath } from "../../../extensions/orchestrator/lsp.ts";
 
 // ── Test harness ────────────────────────────────────────────────────
 
@@ -125,11 +124,9 @@ function initGitRepo(repoDir: string): string {
 
 function makeBaseDeps(rootDir: string, overrides: Partial<PidashApiDeps> = {}): PidashApiDeps {
   const comsDir = path.join(rootDir, "coms");
-  const brokerRunDir = path.join(rootDir, "lsp-brokers");
   const homeDir = path.join(rootDir, "home");
   const pkgRoot = path.join(rootDir, "pkg");
   fs.mkdirSync(comsDir, { recursive: true });
-  fs.mkdirSync(brokerRunDir, { recursive: true });
   fs.mkdirSync(homeDir, { recursive: true });
   fs.mkdirSync(pkgRoot, { recursive: true });
   fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "pi-orchestrator-config", version: "9.9.9" }));
@@ -141,13 +138,11 @@ function makeBaseDeps(rootDir: string, overrides: Partial<PidashApiDeps> = {}): 
     getAsyncAgents: () => [],
     defaultCwd: rootDir,
     comsDir,
-    brokerRunDir,
     homeDir,
     packageRoot: pkgRoot,
     sidecarPort: 19999,
     now: () => 1_750_000_000_000,
     probeLocalHttp: async () => null,
-    pingLspBroker: async () => null,
     execVersionCmd: async (cmd) => (cmd === "pi" ? "1.7.0" : cmd === "myk-pi-tools" ? "6.2.0" : null),
     ...overrides,
   };
@@ -298,15 +293,16 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(response.statusCode, 403);
   });
 
-  it("returns false for unknown paths outside the 15 routes", async () => {
+  it("returns false for unknown paths outside the 14 routes", async () => {
     const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
     const { handled } = await invokeRouter(router, { urlPath: "/api/unknown" });
     assert.equal(handled, false);
   });
 
-  it("registers all 15 runtime endpoints plus preserved /api/podman-build-status", () => {
-    assert.equal(PIDASH_API_ROUTES.size, 16);
+  it("registers all 14 runtime endpoints plus preserved /api/podman-build-status", () => {
+    assert.equal(PIDASH_API_ROUTES.size, 15);
     assert.equal(PIDASH_API_ROUTES.has("/api/podman-build-status"), true);
+    assert.equal(PIDASH_API_ROUTES.has("/api/lsp"), false);
   });
 
   it("returns Podman image build status on /api/podman-build-status", async () => {
@@ -1063,39 +1059,7 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(response.bodyText.includes("SECRET_CRON_PROMPT"), false);
   });
 
-  // ── 6. GET /api/lsp ───────────────────────────────────────────────
-
-  it("reports LSP availability with existing broker sockets without spawning servers", async () => {
-    const projDir = path.join(tmpRoot, "proj-lsp");
-    fs.mkdirSync(projDir, { recursive: true });
-    const pinged: string[] = [];
-    const deps = makeBaseDeps(tmpRoot, {
-      pingLspBroker: async (sock) => {
-        pinged.push(sock);
-        return { ok: true, pid: 12345 };
-      },
-    });
-
-    const tsSocket = getLspBrokerSocketPath(projDir, "typescript", deps.brokerRunDir!);
-    fs.writeFileSync(tsSocket, "");
-
-    const router = createPidashApiRouter(deps);
-    const { response } = await invokeRouter(router, {
-      urlPath: `/api/lsp?cwd=${encodeURIComponent(projDir)}`,
-    });
-    assert.equal(response.statusCode, 200);
-    const data = response.json();
-    assert.equal(typeof data.enabled, "boolean");
-    assert.equal(Array.isArray(data.available), true);
-    assert.equal(Array.isArray(data.missing), true);
-    assert.equal(data.activeBrokers.length, 1);
-    assert.equal(data.activeBrokers[0].serverId, "typescript");
-    assert.equal(data.activeBrokers[0].alive, true);
-    assert.equal(data.activeBrokers[0].pid, 12345);
-    assert.equal(pinged.length, 1);
-  });
-
-  // ── 7. GET /api/settings ──────────────────────────────────────────
+  // ── 6. GET /api/settings ──────────────────────────────────────────
 
   it("redacts inline credentials plus secret keys on /api/settings", async () => {
     const projDir = path.join(tmpRoot, "proj-settings");
@@ -1155,12 +1119,12 @@ describe("pidash loopback /api/* surface", () => {
   it("filters /api/settings by category query parameter", async () => {
     const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
     const { response } = await invokeRouter(router, {
-      urlPath: `/api/settings?cwd=${encodeURIComponent(tmpRoot)}&category=LSP`,
+      urlPath: `/api/settings?cwd=${encodeURIComponent(tmpRoot)}&category=Coms`,
     });
     assert.equal(response.statusCode, 200);
     const data = response.json();
     assert.ok(data.count > 0);
-    assert.equal(data.settings.every((s: any) => s.category === "LSP"), true);
+    assert.equal(data.settings.every((s: any) => s.category === "Coms"), true);
   });
 
   // ── 8. GET /api/memory ────────────────────────────────────────────
@@ -1619,9 +1583,9 @@ describe("pidash loopback /api/* surface", () => {
     assert.ok(typeof data.pi === "string" && data.pi.length > 0);
   });
 
-  // ── 15. GET /api/status ───────────────────────────────────────────
+  // ── 14. GET /api/status ───────────────────────────────────────────
 
-  it("aggregates sessions with all 14 domains in one /api/status response", async () => {
+  it("aggregates sessions with all 13 domains in one /api/status response", async () => {
     const projDir = path.join(tmpRoot, "proj-status");
     fs.mkdirSync(projDir, { recursive: true });
     const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
@@ -1640,7 +1604,6 @@ describe("pidash loopback /api/* surface", () => {
       "tasks",
       "agents",
       "crons",
-      "lsp",
       "settings",
       "memory",
       "review",
