@@ -49,8 +49,6 @@ from questionary import Choice
 
 try:
     from install_sources import (
-        BASEDPYRIGHT_INSTALL_CMD,
-        GOPLS_INSTALL_CMD,
         MYK_PI_TOOLS_INSTALL_CMD,
         PI_CONFIG_NPM,
         PI_VERTEX_NPM,
@@ -60,10 +58,6 @@ try:
         RTK_BIN_DIR_REL,
         RTK_GITHUB_REPO,
         RTK_LIBEXEC_DIR_REL,
-        TS_LSP_BIN_DIR_REL,
-        TS_LSP_INSTALL_CMD,
-        TS_LSP_NPM_PACKAGES,
-        TS_LSP_PREFIX_REL,
         create_logger,
         is_pi_pkg_installed,
         pi_config_pi_cmd,
@@ -77,12 +71,6 @@ except ModuleNotFoundError:
     PI_VERTEX_NPM = "npm:@myk-org/pi-vertex-claude"
     PI_CONFIG_NPM = "npm:pi-orchestrator-config"
     MYK_PI_TOOLS_INSTALL_CMD = "uv tool install --python 3.14 --upgrade myk-pi-tools"
-    BASEDPYRIGHT_INSTALL_CMD = "uv tool install --upgrade basedpyright"
-    TS_LSP_NPM_PACKAGES = ("typescript@6", "typescript-language-server")
-    TS_LSP_PREFIX_REL = ".pi/lsp/ts-lsp"
-    TS_LSP_BIN_DIR_REL = ".pi/lsp/bin"
-    TS_LSP_INSTALL_CMD = "npm install --prefix ~/.pi/lsp/ts-lsp typescript@6 typescript-language-server"
-    GOPLS_INSTALL_CMD = "go install golang.org/x/tools/gopls@latest"
     QODO_INSTALLER_URL = (
         "https://get.qodo.ai/installers/bd546a0fc51ac4bb32486c9f766870ba0dedef27bf0472bb1e15ffdede52acf8/install.sh"
     )
@@ -135,7 +123,7 @@ ARCH = platform.machine()
 ARCH_DL = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(ARCH, ARCH)
 OS_LOWER = SYSTEM.lower()
 HOME = Path.home()
-TOTAL_STEPS = 7
+TOTAL_STEPS = 6
 
 
 GREEN = "\033[32m"
@@ -262,7 +250,6 @@ def _trusted_home_tool_bin_dirs() -> tuple[Path, ...]:
         (home / ".npm-global/bin").resolve(),
         (home / QODO_BIN_DIR_REL).resolve(),
         (home / "go/bin").resolve(),
-        (home / TS_LSP_BIN_DIR_REL).resolve(),
     )
 
 
@@ -574,119 +561,6 @@ def _find_npm_bin(name: str) -> str | None:
 
 def _find_agent_browser() -> str | None:
     return _find_npm_bin("agent-browser")
-
-
-def _find_uv_tool_bin(name: str) -> str | None:
-    found = shutil.which(name)
-    if found:
-        return found
-    raw_dirs: list[str | Path] = []
-    env_bin_dir = os.environ.get("UV_TOOL_BIN_DIR", "").strip()
-    if env_bin_dir:
-        raw_dirs.append(env_bin_dir)
-    if shutil.which("uv"):
-        uv_bin_dir = _run_quiet(["uv", "tool", "dir", "--bin"])
-        if uv_bin_dir:
-            raw_dirs.append(uv_bin_dir)
-    raw_dirs.append(HOME / ".local/bin")
-    for raw_dir in raw_dirs:
-        safe_dir = _validate_safe_tool_bin_dir(raw_dir)
-        if safe_dir is None:
-            continue
-        candidate = safe_dir / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
-
-
-def _find_go_bin(name: str) -> str | None:
-    found = shutil.which(name)
-    if found:
-        return found
-    raw_dirs: list[Path] = []
-    if shutil.which("go"):
-        gopath = _run_quiet(["go", "env", "GOPATH"])
-        if gopath:
-            for root in gopath.split(os.pathsep):
-                if root:
-                    raw_dirs.append(Path(root) / "bin")
-    raw_dirs.append(HOME / "go/bin")
-    for raw_dir in raw_dirs:
-        safe_dir = _validate_safe_tool_bin_dir(raw_dir)
-        if safe_dir is None:
-            continue
-        candidate = safe_dir / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return None
-
-
-def _find_ts_lsp_bin() -> str | None:
-    managed_bin = HOME / TS_LSP_BIN_DIR_REL / "typescript-language-server"
-    if managed_bin.is_file() and os.access(managed_bin, os.X_OK):
-        return str(managed_bin)
-    return _find_npm_bin("typescript-language-server")
-
-
-def install_typescript_lsp() -> None:
-    if not shutil.which("npm"):
-        raise RuntimeError("npm not found on PATH")
-    prefix = HOME / TS_LSP_PREFIX_REL
-    bin_dir = HOME / TS_LSP_BIN_DIR_REL
-    prefix.mkdir(parents=True, exist_ok=True)
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        ["npm", "install", "--prefix", str(prefix), *TS_LSP_NPM_PACKAGES],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    if result.returncode != 0:
-        raise _CommandFailedError(f"{TS_LSP_INSTALL_CMD} failed", result.stderr or result.stdout)
-    target = prefix / "node_modules/.bin/typescript-language-server"
-    link = bin_dir / "typescript-language-server"
-    if target.is_file():
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        link.symlink_to(target)
-    _prepend_to_path(bin_dir)
-    log.info("typescript-language-server installed in isolated prefix=%s bin_dir=%s", prefix, bin_dir)
-
-
-def install_basedpyright() -> None:
-    if not shutil.which("uv"):
-        raise RuntimeError("uv not found on PATH")
-    result = subprocess.run(
-        ["uv", "tool", "install", "--upgrade", "basedpyright"],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    if result.returncode != 0:
-        raise _CommandFailedError(f"{BASEDPYRIGHT_INSTALL_CMD} failed", result.stderr or result.stdout)
-    found = _find_uv_tool_bin("basedpyright-langserver")
-    uv_bin = _validate_safe_tool_bin_dir(Path(found).parent if found else HOME / ".local/bin")
-    if uv_bin is not None and uv_bin.is_dir():
-        _prepend_to_path(uv_bin)
-    log.info("basedpyright installation verified bin_dir=%s", uv_bin)
-
-
-def install_gopls() -> None:
-    if not shutil.which("go"):
-        raise RuntimeError("go not found on PATH")
-    result = subprocess.run(
-        ["go", "install", "golang.org/x/tools/gopls@latest"],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    if result.returncode != 0:
-        raise _CommandFailedError(f"{GOPLS_INSTALL_CMD} failed", result.stderr or result.stdout)
-    gopath = _run_quiet(["go", "env", "GOPATH"])
-    go_bin = Path(gopath.split(os.pathsep)[0]) / "bin" if gopath else HOME / "go/bin"
-    if go_bin.is_dir():
-        _prepend_to_path(go_bin)
-    log.info("gopls installation verified")
 
 
 def install_browser() -> None:
@@ -1397,7 +1271,7 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
         ],
     )
 
-    # ── Step 6: Environment Setup ────────────────────────────────────────
+    # ── Step 5: Environment Setup ────────────────────────────────────────
     gd = "" if has["git"] else "requires git"
     gi = _gitignore_path()
     pi_inst = wt_inst = False
@@ -1450,41 +1324,7 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
         ],
     )
 
-    # ── Step 6: Language Servers (LSP) ───────────────────────────────────
-    has_go = shutil.which("go") is not None
-    step6 = Step(
-        "🧠",
-        "Language Servers (LSP)",
-        "Optional language servers for opt-in write/edit LSP diagnostics",
-        [
-            Tool(
-                "typescript-language-server",
-                "TypeScript/JavaScript LSP (isolated typescript@6 + typescript-language-server)",
-                installed=bool(_find_ts_lsp_bin()),
-                disabled=nd,
-                install_cmd=TS_LSP_INSTALL_CMD,
-                install_fn=install_typescript_lsp,
-            ),
-            Tool(
-                "basedpyright",
-                "Python LSP server (basedpyright-langserver)",
-                installed=bool(_find_uv_tool_bin("basedpyright-langserver")),
-                disabled=uv_dis,
-                install_cmd=BASEDPYRIGHT_INSTALL_CMD,
-                install_fn=install_basedpyright,
-            ),
-            Tool(
-                "gopls",
-                "Go language server (skipped if go is not installed)",
-                installed=bool(_find_go_bin("gopls")),
-                disabled="" if has_go else "requires go",
-                install_cmd=GOPLS_INSTALL_CMD,
-                install_fn=install_gopls,
-            ),
-        ],
-    )
-
-    # ── Step 7: Workflow CLI Tools ───────────────────────────────────────
+    # ── Step 6: Workflow CLI Tools ───────────────────────────────────────
     qodo_installed = bool(_find_qodo_bin())
     if qodo_installed:
         qodo_disabled = ""
@@ -1504,7 +1344,7 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
     gh_cmd = None if gh_installed else _gh_install_cmd()
     gh_disabled = "" if (gh_installed or gh_cmd) else _gh_manual_hint()
 
-    step7 = Step(
+    step6 = Step(
         "🛠️",
         "Workflow CLI Tools",
         "Optional CLIs for reviews, output compaction, and GitHub workflows",
@@ -1534,7 +1374,7 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
         ],
     )
 
-    return [step1, step2, step3, step4, step5, step6, step7]
+    return [step1, step2, step3, step4, step5, step6]
 
 
 # ── Step UI ────────────────────────────────────────────────────────────────

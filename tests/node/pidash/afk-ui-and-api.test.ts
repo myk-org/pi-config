@@ -264,7 +264,6 @@ describe("PiDash loopback /api/* AFK exposure", () => {
       getAsyncAgents: () => [],
       defaultCwd: cwd,
       probeLocalHttp: async () => null,
-      pingLspBroker: async () => null,
       execVersionCmd: async () => null,
     });
 

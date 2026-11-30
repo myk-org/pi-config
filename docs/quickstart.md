@@ -36,7 +36,7 @@ pi install npm:pi-orchestrator-config
 uv tool install --python 3.14 --upgrade myk-pi-tools
 ```
 
-To get everything at once — the pi package, `myk-pi-tools`, `prek`, `agent-browser`, `trail` (`@trailhq/trail-code`), agent-browser Chromium, the git-excludes setup, optional LSP language servers (`typescript-language-server`, `basedpyright`, plus `gopls` when `go` is installed), and optional workflow CLI tools (`qodo`, `rtk` with SHA-256 verification and `RTK_TELEMETRY_DISABLED=1`, and `gh`) — run the interactive installer instead:
+To get everything at once — the pi package, `myk-pi-tools`, `prek`, `agent-browser`, `trail` (`@trailhq/trail-code`), agent-browser Chromium, the git-excludes setup, and optional workflow CLI tools (`qodo`, `rtk` with SHA-256 verification and `RTK_TELEMETRY_DISABLED=1`, and `gh`) — run the interactive installer instead (users who want LSP diagnostics can install community Pi packages such as `pi-lens` from [pi.dev/packages](https://pi.dev/packages) via `pi install`):
 
 ```bash
 uv run https://raw.githubusercontent.com/myk-org/pi-config/main/scripts/install.py

@@ -538,7 +538,6 @@ describe("pidash loopback /api/* subagent exposure (#1610)", () => {
         comsDir: path.join(tmpRoot, "coms"),
         homeDir: tmpRoot,
         probeLocalHttp: async () => null,
-        pingLspBroker: async () => null,
         execVersionCmd: async () => null,
       };
       const router = createPidashApiRouter(deps);

@@ -216,25 +216,6 @@ function buildCustomMessageReplayEvent(
   });
 }
 
-function buildCustomEntryReplayEvent(entry: any): string | null {
-  if (!entry || entry.type !== "custom" || entry.customType !== "lsp-startup-summary") {
-    return null;
-  }
-  const summary = typeof entry.data?.summary === "string" ? entry.data.summary.trim() : "";
-  if (!summary) return null;
-  const ts = parseReplayTimestamp(entry.timestamp);
-  return JSON.stringify({
-    type: "message_start",
-    message: {
-      role: "custom",
-      display: true,
-      content: summary,
-      customType: entry.customType,
-    },
-    timestamp: ts,
-  });
-}
-
 /** Replay session history to the WebSocket client for browser display. */
 export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev: string) => void): void {
   // Wrap the whole history in the replay markers the browser already
@@ -248,12 +229,6 @@ export function replaySessionHistory(wsClient: any, ctx: any, pushBuffered: (ev:
     let historyCount = 0;
     for (const entry of entries) {
       const e = entry as any;
-      const customEv = buildCustomEntryReplayEvent(e);
-      if (customEv) {
-        pushBuffered(customEv);
-        historyCount++;
-        continue;
-      }
       // Pi SessionManager persists `pi.sendMessage(...)` as top-level `custom_message` entries.
       if (e && e.type === "custom_message") {
         const customMsgEv = buildCustomMessageReplayEvent(e, parseReplayTimestamp(e.timestamp));
@@ -1808,28 +1783,6 @@ export function registerPidash(
       client.send({ type: "podman-build-status", ...(data as Record<string, unknown>) });
     });
 
-    // Forward display-only custom session entries (e.g. lsp-startup-summary) live
-    pi.events.on("pidash:custom-entry", (data: unknown) => {
-      if (client.shuttingDown || !client.connected) return;
-      const d = data as { customType?: unknown; content?: unknown; timestamp?: unknown; sessionFile?: unknown } | null;
-      if (typeof d?.customType !== "string" || !d.customType) return;
-      const content = typeof d.content === "string" ? d.content.trim() : "";
-      if (!content) return;
-      // When an extension emits during a session switch before handleSessionStart sends
-      // session_switch, skip the stale-session send so handleSessionStart replays it cleanly
-      // right after session_switch without duplicating or getting wiped by resetSessionViewState.
-      if (typeof d.sessionFile === "string" && d.sessionFile && lastSessionFile && d.sessionFile !== lastSessionFile) {
-        log.debug("pidash_custom_entry_deferred_for_session_switch", { customType: d.customType });
-        return;
-      }
-      const ts = typeof d.timestamp === "number" && Number.isFinite(d.timestamp) ? d.timestamp : Date.now();
-      client.send({
-        type: "message_start",
-        message: { role: "custom", display: true, content, customType: d.customType },
-        timestamp: ts,
-      });
-    });
-
     // Keep connected browsers in sync when TUI /worktree mutates worktrees (#1427)
     pi.events.on("orchestrator:worktrees-changed", (data: unknown) => {
       if (client.shuttingDown || !client.connected) return;
@@ -2019,13 +1972,6 @@ export function registerPidash(
       });
       try { pi.events.emit("statuspage:request-info", undefined); } catch {}
       log.debug(`session_switch sent: cwd=${switchCtx.cwd}`);
-      if (event?.reason === "new") {
-        const entries = switchCtx.sessionManager?.getEntries?.() || [];
-        for (const entry of entries) {
-          const customEv = buildCustomEntryReplayEvent(entry);
-          if (customEv) client.send(customEv);
-        }
-      }
       void (async () => {
         try {
           const git = await fetchGitStatus(switchCtx.cwd);

@@ -61,7 +61,5 @@
   "auto_afk_minutes": 0,
   "magic_keywords": true,
   "turn_snapshots": true,
-  "qa_overlay_shortcut": "alt+q",
-  "lsp_enabled": false,
-  "lsp_servers": {}
+  "qa_overlay_shortcut": "alt+q"
 }

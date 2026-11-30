@@ -252,7 +252,7 @@ function parseLegacyAsyncResultFallback(body: string): {
 /**
  * Build structured 1-line summary metadata for `async-agent-result` and `coms-*`
  * displayable custom messages while leaving the full untruncated `body` intact.
- * Returns `undefined` for all other custom message types (e.g. `lsp-startup-summary`).
+ * Returns `undefined` for all other custom message types.
  */
 export function buildCompactCustomSummary(
   customType: unknown,
@@ -665,9 +665,7 @@ export function applyTranscriptEvent(
             ? (extractToolContentText(content) || safeFormatJson(content))
             : safeFormatJson(content);
         const compactCustom = buildCompactCustomSummary(msg.customType, text, msg.details);
-        const className = msg.customType === "lsp-startup-summary"
-          ? "lsp-startup-summary"
-          : compactCustom?.customType;
+        const className = compactCustom?.customType;
         sink.add(
           "system",
           text,

@@ -867,7 +867,7 @@ describe("getFilePathForScope", () => {
 
 describe("buildSettingItems integration", () => {
   it("every CATEGORIES key has a matching SETTINGS_KEYS entry with valid type", () => {
-    const validTypes = new Set(["bool", "bool_enable", "bool_or_string", "string", "int", "port", "number", "agent_overrides", "string_list", "lsp_servers", "tool_permissions"]);
+    const validTypes = new Set(["bool", "bool_enable", "bool_or_string", "string", "int", "port", "number", "agent_overrides", "string_list", "tool_permissions"]);
     for (const category of CATEGORIES) {
       for (const key of category.keys) {
         const def = SETTINGS_KEYS[key];
@@ -1580,29 +1580,29 @@ describe("global_only settings UX in TUI (#1491)", () => {
   });
 
   it("dims global_only label with indicator on project scope", () => {
-    const lspIdx = CATEGORIES.findIndex((c) => c.keys.includes("lsp_enabled"));
-    assert.ok(lspIdx >= 0);
-    const items = buildCategoryItems(lspIdx, projectDir, "project", recordingTheme);
-    const row = items.find((i) => i.id === "lsp_enabled")!;
-    assert.equal(row.label, "<dim>D lsp_enabled (global-only)</dim>");
+    const comsIdx = CATEGORIES.findIndex((c) => c.keys.includes("coms_peer_sandbox"));
+    assert.ok(comsIdx >= 0);
+    const items = buildCategoryItems(comsIdx, projectDir, "project", recordingTheme);
+    const row = items.find((i) => i.id === "coms_peer_sandbox")!;
+    assert.equal(row.label, "<dim>D coms_peer_sandbox (global-only)</dim>");
   });
 
   it("dims global_only currentValue on project scope", () => {
-    const lspIdx = CATEGORIES.findIndex((c) => c.keys.includes("lsp_enabled"));
-    const items = buildCategoryItems(lspIdx, projectDir, "project", recordingTheme);
-    const row = items.find((i) => i.id === "lsp_enabled")!;
-    assert.equal(row.currentValue, "<dim>false</dim>");
+    const comsIdx = CATEGORIES.findIndex((c) => c.keys.includes("coms_peer_sandbox"));
+    const items = buildCategoryItems(comsIdx, projectDir, "project", recordingTheme);
+    const row = items.find((i) => i.id === "coms_peer_sandbox")!;
+    assert.equal(row.currentValue, "<dim>off</dim>");
   });
 
   it("renders global_only row normally on global scope", () => {
-    const lspIdx = CATEGORIES.findIndex((c) => c.keys.includes("lsp_enabled"));
-    const items = buildCategoryItems(lspIdx, projectDir, "global", recordingTheme);
-    const row = items.find((i) => i.id === "lsp_enabled")!;
-    assert.equal(row.label, "<dim>D</dim> lsp_enabled");
-    assert.equal(row.currentValue, "false");
+    const comsIdx = CATEGORIES.findIndex((c) => c.keys.includes("coms_peer_sandbox"));
+    const items = buildCategoryItems(comsIdx, projectDir, "global", recordingTheme);
+    const row = items.find((i) => i.id === "coms_peer_sandbox")!;
+    assert.equal(row.label, "<dim>D</dim> coms_peer_sandbox");
+    assert.equal(row.currentValue, "off");
   });
 
-  it("surfaces inline warning inside SettingsOverlay when toggling global_only bool on project scope", () => {
+  it("surfaces inline warning inside SettingsOverlay when activating global_only key on project scope", () => {
     const notifications: string[] = [];
     const overlay = new SettingsOverlay(
       makeFakeTui(30),
@@ -1613,11 +1613,11 @@ describe("global_only settings UX in TUI (#1491)", () => {
       () => {},
       (msg) => notifications.push(msg),
     );
-    for (const ch of "lsp_enabled") overlay.handleInput(ch);
+    for (const ch of "coms_peer_sandbox_cpus") overlay.handleInput(ch);
     overlay.handleInput(ENTER);
 
     const rendered = stripAnsi(overlay.render(120).join("\n"));
-    assert.match(rendered, /<warning>⚠ lsp_enabled is global-only — press Tab to switch to Global scope<\/warning>/);
+    assert.match(rendered, /<warning>⚠ coms_peer_sandbox_cpus is global-only — press Tab to switch to Global scope<\/warning>/);
     assert.equal(notifications.length, 0);
   });
 
@@ -1632,11 +1632,11 @@ describe("global_only settings UX in TUI (#1491)", () => {
       () => {},
       (msg) => notifications.push(msg),
     );
-    for (const ch of "lsp_servers") overlay.handleInput(ch);
+    for (const ch of "coms_peer_sandbox_memory") overlay.handleInput(ch);
     overlay.handleInput(ENTER);
 
     const rendered = stripAnsi(overlay.render(120).join("\n"));
-    assert.match(rendered, /lsp_servers is global-only — press Tab to switch to Global scope/);
+    assert.match(rendered, /coms_peer_sandbox_memory is global-only — press Tab to switch to Global scope/);
     assert.doesNotMatch(rendered, /Editing \(Project\)/);
     assert.equal(notifications.length, 0);
   });
@@ -1651,7 +1651,7 @@ describe("global_only settings UX in TUI (#1491)", () => {
       () => {},
       () => {},
     );
-    for (const ch of "lsp") overlay.handleInput(ch);
+    for (const ch of "coms_peer_sandbox") overlay.handleInput(ch);
     overlay.handleInput(ENTER);
     assert.match(stripAnsi(overlay.render(120).join("\n")), /is global-only — press Tab to switch to Global scope/);
 
@@ -1669,7 +1669,7 @@ describe("global_only settings UX in TUI (#1491)", () => {
       () => {},
       () => {},
     );
-    for (const ch of "lsp_enabled") overlay.handleInput(ch);
+    for (const ch of "coms_peer_sandbox_cpus") overlay.handleInput(ch);
     overlay.handleInput(ENTER);
     assert.match(stripAnsi(overlay.render(120).join("\n")), /is global-only — press Tab to switch to Global scope/);
 
@@ -1682,7 +1682,7 @@ describe("global_only settings UX in TUI (#1491)", () => {
 
   it("surfaces inline warning when pressing Delete on global_only key in project scope", () => {
     const notifications: string[] = [];
-    const lspCategory = CATEGORIES.find((c) => c.keys.includes("lsp_enabled"))!;
+    const globalOnlyCategory = { label: "Coms", keys: ["coms_peer_sandbox", "coms_peer_sandbox_memory"] };
     const overlay = new SettingsOverlay(
       makeFakeTui(30),
       recordingTheme,
@@ -1692,11 +1692,11 @@ describe("global_only settings UX in TUI (#1491)", () => {
       () => {},
       (msg) => notifications.push(msg),
       undefined,
-      { categories: [lspCategory] },
+      { categories: [globalOnlyCategory] },
     );
     overlay.handleInput(DEL);
     const rendered = stripAnsi(overlay.render(120).join("\n"));
-    assert.match(rendered, /lsp_enabled is global-only — press Tab to switch to Global scope/);
+    assert.match(rendered, /coms_peer_sandbox is global-only — press Tab to switch to Global scope/);
     assert.equal(notifications.length, 0);
   });
 
@@ -1736,18 +1736,18 @@ describe("global_only settings UX in TUI (#1491)", () => {
         () => {},
         () => {},
       );
-      for (const ch of "lsp_enabled") overlay.handleInput(ch);
+      for (const ch of "coms_peer_sandbox_cpus") overlay.handleInput(ch);
       overlay.handleInput(ENTER);
       const logBody = readLog();
       assert.match(logBody, /settings_global_only_blocked/);
-      assert.match(logBody, /"key":"lsp_enabled"/);
+      assert.match(logBody, /"key":"coms_peer_sandbox_cpus"/);
       assert.match(logBody, /"action":"edit"/);
     });
   });
 
   it("logs settings_global_only_blocked on blocked Delete in project scope", () => {
     withIsolatedSettingsTuiDebugLog((readLog) => {
-      const lspCategory = CATEGORIES.find((c) => c.keys.includes("lsp_enabled"))!;
+      const globalOnlyCategory = { label: "Coms", keys: ["coms_peer_sandbox", "coms_peer_sandbox_memory"] };
       const overlay = new SettingsOverlay(
         makeFakeTui(30),
         recordingTheme,
@@ -1757,19 +1757,19 @@ describe("global_only settings UX in TUI (#1491)", () => {
         () => {},
         () => {},
         undefined,
-        { categories: [lspCategory] },
+        { categories: [globalOnlyCategory] },
       );
       overlay.handleInput(DEL);
       const logBody = readLog();
       assert.match(logBody, /settings_global_only_blocked/);
-      assert.match(logBody, /"key":"lsp_enabled"/);
+      assert.match(logBody, /"key":"coms_peer_sandbox"/);
       assert.match(logBody, /"action":"delete"/);
     });
   });
 
   it("logs settings_global_only_blocked on direct SettingsList onChange in project scope", () => {
     withIsolatedSettingsTuiDebugLog((readLog) => {
-      const lspCategory = CATEGORIES.find((c) => c.keys.includes("lsp_enabled"))!;
+      const globalOnlyCategory = { label: "Coms", keys: ["coms_peer_sandbox", "coms_peer_sandbox_memory"] };
       const overlay = new SettingsOverlay(
         makeFakeTui(30),
         recordingTheme,
@@ -1779,14 +1779,14 @@ describe("global_only settings UX in TUI (#1491)", () => {
         () => {},
         () => {},
         undefined,
-        { categories: [lspCategory] },
+        { categories: [globalOnlyCategory] },
       );
-      (overlay as any).settingsList.onChange("lsp_enabled", "true");
+      (overlay as any).settingsList.onChange("coms_peer_sandbox", "podman");
       const rendered = stripAnsi(overlay.render(120).join("\n"));
-      assert.match(rendered, /lsp_enabled is global-only — press Tab to switch to Global scope/);
+      assert.match(rendered, /coms_peer_sandbox is global-only — press Tab to switch to Global scope/);
       const logBody = readLog();
       assert.match(logBody, /settings_global_only_blocked/);
-      assert.match(logBody, /"key":"lsp_enabled"/);
+      assert.match(logBody, /"key":"coms_peer_sandbox"/);
       assert.match(logBody, /"action":"change"/);
     });
   });
