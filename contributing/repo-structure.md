@@ -244,6 +244,7 @@ pi-config/
 │   ├── reviews/
 │   └── utils.py                     # Shared utilities (git root, atomic JSON, stderr, backwards-compat re-exports from github.py)
 ├── scripts/                         # Utility scripts
+│   ├── check-architecture.mjs       # TypeScript AST architecture boundary gate (`npm run check:arch`, issue #1581)
 │   ├── httpd.py                     # HTTP file server for file preview (used by rules/45-file-preview.md)
 │   ├── pidash-server.ts             # Pidash daemon (WebSocket hub for all pi sessions + Discord bot)
 │   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (15 endpoints)

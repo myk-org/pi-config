@@ -11,8 +11,9 @@ ci:
   autofix_prs: false
   autoupdate_commit_msg: "ci: [pre-commit.ci] pre-commit autoupdate"
   # pre-commit.ci runs offline without `npm install`, so hooks that depend on
-  # local `node_modules/` are skipped there (they still run locally via `prek`).
-  skip: [node-tests, sidecar-tests, tsc-typecheck]
+  # local `node_modules/` are skipped there; they run locally via `prek` and on
+  # every PR via the required `tox` CI check-run (`tox.toml [env.node]`).
+  skip: [node-tests, sidecar-tests, tsc-typecheck, check-arch]
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -110,6 +111,13 @@ repos:
         # .ts/.tsx/.mts (incl. .d.mts declarations), tsconfigs, and package.json
         # (dependency changes can break compilation) — Qodo PR #954.
         files: \.(ts|tsx|mts)$|(^|/)(tsconfig\.typecheck\.json|tsconfig\.tests\.json|package\.json)$|/tsconfig\.json$
+      - id: check-arch
+        name: npm run check:arch (AST architecture boundary gate, issue #1581)
+        language: system
+        entry: >-
+          bash -c 'test -d node_modules/typescript || { echo "check-arch: node_modules/typescript missing - run npm install first"; exit 1; }; npm run check:arch'
+        pass_filenames: false
+        files: \.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$
 
   - repo: https://github.com/igorshubovych/markdownlint-cli
     rev: v0.50.1

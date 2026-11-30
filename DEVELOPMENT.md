@@ -51,6 +51,9 @@ uv run --group tests pytest
 # Node tests
 npx tsx --test tests/node/**/*.test.ts
 
+# AST architecture boundary gate (enforces layer import boundaries via scripts/check-architecture.mjs)
+npm run check:arch
+
 # TypeScript type-check gate (strict tsc --noEmit, all 7 projects incl. tests/node via tsconfig.tests.json)
 npm run typecheck
 npm run typecheck:tests
