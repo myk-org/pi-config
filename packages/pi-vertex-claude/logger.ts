@@ -72,6 +72,8 @@ export function isDebugEnabled(name: string): boolean {
 const testLogRootsToClean = new Set<string>();
 let testLogCleanupRegistered = false;
 const reapedParents = new Set<string>();
+const ensuredTestRoots = new Set<string>();
+const validatedRunRoots = new Map<string, string>();
 const TEST_LOGS_TOKEN = randomBytes(8).toString("hex");
 const TEST_LOGS_DIR_PATTERN = /^pi-vertex-claude-test-logs-(\d+)-[0-9a-f]{16}$/;
 
@@ -145,16 +147,23 @@ function isOwnedRealDir(dir: string): boolean {
 
 function getTestLogsParentDir(): string {
 	const runRoot = process.env.PI_TEST_RUN_ROOT;
-	if (runRoot && isInsideTempTree(runRoot)) {
-		const resolved = nearestRealPath(runRoot);
-		if (!existsSync(resolved) || isOwnedRealDir(resolved)) {
-			return resolved;
+	if (runRoot) {
+		const cached = validatedRunRoots.get(runRoot);
+		if (cached !== undefined) return cached;
+		if (isInsideTempTree(runRoot)) {
+			const resolved = nearestRealPath(runRoot);
+			if (!existsSync(resolved) || isOwnedRealDir(resolved)) {
+				validatedRunRoots.set(runRoot, resolved);
+				return resolved;
+			}
 		}
 	}
 	return INITIAL_TMPDIR;
 }
 
-function ensurePrivateTestLogsRoot(testRoot: string): void {
+function ensurePrivateTestLogsRoot(testRoot: string, force = false): void {
+	if (!force && ensuredTestRoots.has(testRoot)) return;
+	if (force) validatedRunRoots.clear();
 	const parentDir = dirname(testRoot);
 	if (parentDir !== INITIAL_TMPDIR && isInsideTempTree(parentDir)) {
 		if (!existsSync(parentDir)) {
@@ -176,6 +185,7 @@ function ensurePrivateTestLogsRoot(testRoot: string): void {
 				// best effort
 			}
 		}
+		ensuredTestRoots.add(testRoot);
 		return;
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
@@ -183,6 +193,7 @@ function ensurePrivateTestLogsRoot(testRoot: string): void {
 	if (!isOwnedRealDir(testRoot)) {
 		throw new Error(`Refusing unsafe test log directory: ${testRoot}`);
 	}
+	ensuredTestRoots.add(testRoot);
 }
 
 function nearestRealPath(target: string): string {
@@ -236,7 +247,8 @@ export function createLogger(name: string): Logger {
 		try {
 			const dir = getVertexLogDir(safeName);
 			const testRoot = getTestLogsRoot();
-			if (dir === testRoot || dir.startsWith(testRoot + sep)) {
+			const isUnderTestRoot = dir === testRoot || dir.startsWith(testRoot + sep);
+			if (isUnderTestRoot) {
 				ensurePrivateTestLogsRoot(testRoot);
 			}
 			const safeSid = sanitizeLogSegment(sessionId());
@@ -246,6 +258,7 @@ export function createLogger(name: string): Logger {
 				appendFileSync(filePath, line);
 			} catch (err: any) {
 				if (err?.code !== "ENOENT") throw err;
+				if (isUnderTestRoot && !existsSync(testRoot)) ensurePrivateTestLogsRoot(testRoot, true);
 				mkdirSync(dir, { recursive: true });
 				appendFileSync(filePath, line);
 			}

@@ -659,6 +659,54 @@ describe("file-logger", () => {
     }
   });
 
+  it("memoizes private test log root creation across repeated redirected writes (#1626)", async (t) => {
+    const fs = await import("node:fs");
+    const { syncBuiltinESMExports } = await import("node:module");
+    const mod = await import(`../../../extensions/shared/file-logger.ts?t=${Date.now() + 101}`);
+    const savedNodeTest = process.env.NODE_TEST_CONTEXT;
+    const savedAllowReal = process.env.PI_TEST_ALLOW_REAL_LOGS;
+    process.env.NODE_TEST_CONTEXT = "child-v8";
+    delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+    process.env.HOME = "/non-temp-fake-home-1626";
+    process.env.USERPROFILE = "/non-temp-fake-home-1626";
+    mod.setGlobalSessionId("memo-root-session");
+    // Prime the private test root and per-logger subdir on the first write.
+    assert.equal(mod.fileLog("providers", "info", "providers", "memo-prime"), true);
+
+    let mkdirCalls = 0;
+    let lstatCalls = 0;
+    const origMkdir = fs.default.mkdirSync;
+    const origLstat = fs.default.lstatSync;
+    t.mock.method(fs.default, "mkdirSync", (target: any, opts: any) => {
+      mkdirCalls += 1;
+      return origMkdir(target, opts);
+    });
+    t.mock.method(fs.default, "lstatSync", (target: any, opts: any) => {
+      lstatCalls += 1;
+      return origLstat(target, opts);
+    });
+    syncBuiltinESMExports();
+    try {
+      for (let i = 0; i < 5; i++) {
+        assert.equal(mod.fileLog("providers", "info", "providers", `memo-${i}`), true);
+      }
+      assert.equal(mkdirCalls, 0, "subsequent redirected writes must not re-run mkdirSync");
+      assert.equal(lstatCalls, 0, "subsequent redirected writes must not re-run lstatSync");
+
+      // Mid-process deletion recovers cleanly via ENOENT re-validation.
+      rmSync(mod.getPiLogsDir(), { recursive: true, force: true });
+      assert.equal(mod.fileLog("providers", "info", "providers", "memo-after-delete"), true);
+      assert.match(readFileSync(mod.getPiLogPath("providers")!, "utf8"), /memo-after-delete/);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      if (savedNodeTest === undefined) delete process.env.NODE_TEST_CONTEXT;
+      else process.env.NODE_TEST_CONTEXT = savedNodeTest;
+      if (savedAllowReal === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+      else process.env.PI_TEST_ALLOW_REAL_LOGS = savedAllowReal;
+    }
+  });
+
   it("isLevelEnabled is false for debug at default info", async () => {
     const { isLevelEnabled } = await import(
       `../../../extensions/shared/file-logger.ts?t=${Date.now() + 13}`

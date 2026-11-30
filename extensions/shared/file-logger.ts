@@ -69,6 +69,8 @@ export function getFileLogErrorCount(): number {
 const testLogsDirsToClean = new Set<string>();
 let testLogsCleanupRegistered = false;
 const reapedParents = new Set<string>();
+const ensuredTestRoots = new Set<string>();
+const validatedRunRoots = new Map<string, string>();
 const TEST_LOGS_TOKEN = randomBytes(8).toString("hex");
 const TEST_LOGS_DIR_PATTERN = /^pi-config-test-logs-(\d+)-[0-9a-f]{16}$/;
 
@@ -143,16 +145,23 @@ function isOwnedRealDir(dir: string): boolean {
 
 function getTestLogsParentDir(): string {
   const runRoot = process.env.PI_TEST_RUN_ROOT;
-  if (runRoot && isInsideTempTree(runRoot)) {
-    const resolved = nearestRealPath(runRoot);
-    if (!fs.existsSync(resolved) || isOwnedRealDir(resolved)) {
-      return resolved;
+  if (runRoot) {
+    const cached = validatedRunRoots.get(runRoot);
+    if (cached !== undefined) return cached;
+    if (isInsideTempTree(runRoot)) {
+      const resolved = nearestRealPath(runRoot);
+      if (!fs.existsSync(resolved) || isOwnedRealDir(resolved)) {
+        validatedRunRoots.set(runRoot, resolved);
+        return resolved;
+      }
     }
   }
   return INITIAL_TMPDIR;
 }
 
-function ensurePrivateTestLogsRoot(testRoot: string): void {
+function ensurePrivateTestLogsRoot(testRoot: string, force = false): void {
+  if (!force && ensuredTestRoots.has(testRoot)) return;
+  if (force) validatedRunRoots.clear();
   const parentDir = path.dirname(testRoot);
   if (parentDir !== INITIAL_TMPDIR && isInsideTempTree(parentDir)) {
     if (!fs.existsSync(parentDir)) {
@@ -174,6 +183,7 @@ function ensurePrivateTestLogsRoot(testRoot: string): void {
         /* best effort */
       }
     }
+    ensuredTestRoots.add(testRoot);
     return;
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
@@ -181,6 +191,7 @@ function ensurePrivateTestLogsRoot(testRoot: string): void {
   if (!isOwnedRealDir(testRoot)) {
     throw new Error(`Refusing unsafe test log directory: ${testRoot}`);
   }
+  ensuredTestRoots.add(testRoot);
 }
 
 const INITIAL_TMPDIR = nearestRealPath(os.tmpdir());
@@ -266,13 +277,14 @@ function recordWriteError(err: unknown): void {
     err instanceof Error ? err.message : String(err);
 }
 
-function appendLine(filePath: string, line: string): void {
+function appendLine(filePath: string, line: string, testRoot?: string): void {
   // Fast path: append directly; only mkdirSync on ENOENT so mid-process dir
   // deletions still recover without a stale dir cache or per-write mkdir syscalls.
   try {
     fs.appendFileSync(filePath, line, "utf-8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    if (testRoot && !fs.existsSync(testRoot)) ensurePrivateTestLogsRoot(testRoot, true);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.appendFileSync(filePath, line, "utf-8");
   }
@@ -376,19 +388,20 @@ export function writeFileLogLine(name: string, line: string): boolean {
   }
   try {
     const testRoot = getTestLogsRoot();
-    if (logPath === testRoot || logPath.startsWith(testRoot + path.sep)) {
+    const isUnderTestRoot = logPath === testRoot || logPath.startsWith(testRoot + path.sep);
+    if (isUnderTestRoot) {
       ensurePrivateTestLogsRoot(testRoot);
     }
-    appendLine(logPath, line);
+    appendLine(logPath, line, isUnderTestRoot ? testRoot : undefined);
     return true;
   } catch (primaryErr) {
     recordWriteError(primaryErr);
     // Never the OS temp dir: `.pi/tmp` is what the tmp cleanup sweeps. The project comes
     // first so its sweep owns the file; home is the second chance when the checkout is
     // read-only or has been deleted under us.
-    const fallbackDirs: string[] = [];
+    const fallbackDirs: Array<{ dir: string; testRoot?: string }> = [];
     try {
-      fallbackDirs.push(path.join(process.cwd(), ".pi", "tmp", "pi-logs"));
+      fallbackDirs.push({ dir: path.join(process.cwd(), ".pi", "tmp", "pi-logs") });
     } catch {
       /* cwd removed — the home fallback below still works */
     }
@@ -397,9 +410,9 @@ export function writeFileLogLine(name: string, line: string): boolean {
       if (isTestRealHomeBlocked(home)) {
         const testRoot = getTestLogsRoot();
         ensurePrivateTestLogsRoot(testRoot);
-        fallbackDirs.push(path.join(testRoot, "fallback"));
+        fallbackDirs.push({ dir: path.join(testRoot, "fallback"), testRoot });
       } else {
-        fallbackDirs.push(path.join(home, ".pi", "tmp", "pi-logs"));
+        fallbackDirs.push({ dir: path.join(home, ".pi", "tmp", "pi-logs") });
       }
     } catch {
       /* no home — nothing left to try */
@@ -413,9 +426,9 @@ export function writeFileLogLine(name: string, line: string): boolean {
         ? line.replace(/^(\S+\s+\[[a-z]+\]\s+)/i, `$1[session=${safeSid}] `)
         : `[session=${safeSid}] ${line}`
       : line;
-    for (const fallbackDir of fallbackDirs) {
+    for (const { dir: fallbackDir, testRoot: fallbackTestRoot } of fallbackDirs) {
       try {
-        appendLine(path.join(fallbackDir, `${safe}.log`), fallbackLine);
+        appendLine(path.join(fallbackDir, `${safe}.log`), fallbackLine, fallbackTestRoot);
         return true;
       } catch (fallbackErr) {
         recordWriteError(fallbackErr);
