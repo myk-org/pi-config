@@ -61,9 +61,9 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
     // Blocked/quota-limited storage must not crash the panel (Qodo R3)
     try {
       const saved = Number(localStorage.getItem("pidash.panelWidth"));
-      return Number.isFinite(saved) && saved >= MIN_W && saved <= MAX_W ? saved : 360;
+      return Number.isFinite(saved) && saved >= MIN_W && saved <= MAX_W ? saved : 340;
     } catch {
-      return 360;
+      return 340;
     }
   });
   const dragRef = useRef<{ startX: number; startW: number } | null>(null);

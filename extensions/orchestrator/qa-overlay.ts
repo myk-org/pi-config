@@ -1662,8 +1662,9 @@ function resolveBranchLabels(
  * Extract Q&A history from a Pi session context, preferring Pi's native typed
  * `sessionManager.getTree()` + `getLeafId()` + `SessionTreeNode.label` / `getLabel()`,
  * with graceful fallback to `getBranch()` for minimal session-manager mocks.
- * Pass `{ activeOnly: true }` (e.g. for buried-answer hint updates) to inspect only
- * the active branch in O(branch depth) without walking inactive sibling branches.
+ * Pass `{ activeOnly: true }` (e.g. for buried-answer hint updates) to resolve only
+ * the active branch (`root -> leafId`) via `getTree()` without walking/parsing inactive
+ * branches into Q&A pairs.
  */
 export function extractQaFromSession(
   ctx: { sessionManager?: QaSessionManagerLike } | undefined,
@@ -1674,20 +1675,6 @@ export function extractQaFromSession(
     return {
       active: { pairs: [], buriedLatest: null, backgroundTurnsAfterLatest: 0 },
       allPairs: [],
-      hasOtherBranches: false,
-      otherBranchPairCount: 0,
-    };
-  }
-
-  if (options.activeOnly && typeof sm.getBranch === "function") {
-    const branch = safeGetBranch(sm);
-    const active = extractQaHistory(branch, {
-      labelsById: resolveBranchLabels(sm, branch),
-      onActiveBranch: true,
-    });
-    return {
-      active,
-      allPairs: [...active.pairs],
       hasOtherBranches: false,
       otherBranchPairCount: 0,
     };
