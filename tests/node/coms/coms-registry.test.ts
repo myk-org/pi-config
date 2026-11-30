@@ -92,7 +92,7 @@ afterEach(async () => {
 	for (const srv of activeServers.splice(0)) {
 		await new Promise<void>((resolve) => srv.close(() => resolve())).catch(() => {});
 	}
-	for (const restore of comsEnvRestorers.splice(0)) restore();
+	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 	clearSettingsCache();
 	for (const dir of cleanupDirs.splice(0)) {
 		try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }

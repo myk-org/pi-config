@@ -38,7 +38,7 @@ afterEach(async () => {
   for (const peer of startedPeers.splice(0)) {
     try { await peer.shutdown(); } catch { /* ignore */ }
   }
-  for (const restore of comsEnvRestorers.splice(0)) restore();
+  for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
   resetSessionBridge({ all: true });
   for (const dir of cleanupDirs.splice(0)) {
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }

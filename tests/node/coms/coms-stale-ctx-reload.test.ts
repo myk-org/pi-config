@@ -150,7 +150,7 @@ afterEach(async () => {
 	for (const peer of startedPeers.splice(0)) {
 		await peer.shutdown();
 	}
-	for (const restore of comsEnvRestorers.splice(0)) restore();
+	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 	resetSessionBridge({ all: true });
 	delete (globalThis as any).__piConfigSessionId;
 });

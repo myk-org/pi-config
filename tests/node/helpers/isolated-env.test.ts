@@ -123,4 +123,26 @@ describe("isolated-env helpers (#1626)", () => {
 			else process.env.PI_COMS_DIR = savedComsDir;
 		}
 	});
+
+	it("withIsolatedComsEnv unwinds nested calls cleanly in LIFO order", () => {
+		const savedContainer = process.env.PI_COMS_CONTAINER_NAME;
+		const savedComsDir = process.env.PI_COMS_DIR;
+		process.env.PI_COMS_CONTAINER_NAME = "pi-peer-outer";
+		process.env.PI_COMS_DIR = "/outer/coms";
+		try {
+			const dirA = makeTempDir("isolated-coms-a-");
+			const dirB = makeTempDir("isolated-coms-b-");
+			const restorers = [withIsolatedComsEnv(dirA), withIsolatedComsEnv(dirB)];
+			assert.equal(process.env.PI_COMS_CONTAINER_NAME, undefined);
+			assert.equal(process.env.PI_COMS_DIR, dirB);
+			for (const restore of restorers.splice(0).reverse()) restore();
+			assert.equal(process.env.PI_COMS_CONTAINER_NAME, "pi-peer-outer");
+			assert.equal(process.env.PI_COMS_DIR, "/outer/coms");
+		} finally {
+			if (savedContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+			else process.env.PI_COMS_CONTAINER_NAME = savedContainer;
+			if (savedComsDir === undefined) delete process.env.PI_COMS_DIR;
+			else process.env.PI_COMS_DIR = savedComsDir;
+		}
+	});
 });

@@ -39,7 +39,7 @@ afterEach(async () => {
   for (const peer of startedPeers.splice(0)) {
     try { await peer.shutdown(); } catch { /* ignore */ }
   }
-  for (const restore of comsEnvRestorers.splice(0)) restore();
+  for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 });
 
 async function waitUntil(pred: () => boolean, timeoutMs = 4_000): Promise<void> {

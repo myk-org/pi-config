@@ -47,7 +47,7 @@ afterEach(async () => {
       /* ignore */
     }
   }
-  for (const restore of comsEnvRestorers.splice(0)) restore();
+  for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
   resetSessionBridge({ all: true });
   for (const dir of cleanupDirs.splice(0)) {
     try {

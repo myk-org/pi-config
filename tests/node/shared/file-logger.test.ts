@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -558,29 +558,48 @@ describe("file-logger", () => {
     assert.equal(result.status, 0, result.stderr || result.stdout);
   });
 
-  it("redirects default log dir into OS tmpdir under NODE_TEST_CONTEXT unless HOME is temp or opted in (#1626)", async () => {
-    const { getPiLogsDir } = await import(`../../../extensions/shared/file-logger.ts?t=${Date.now() + 99}`);
+  it("redirects default log dir into a private randomized tmpdir root under NODE_TEST_CONTEXT (#1626)", async () => {
+    const mod = await import(`../../../extensions/shared/file-logger.ts?t=${Date.now() + 99}`);
     const savedNodeTest = process.env.NODE_TEST_CONTEXT;
     const savedAllowReal = process.env.PI_TEST_ALLOW_REAL_LOGS;
+    const realTmp = realpathSync(tmpdir());
+    const staleDeadDir = join(realTmp, "pi-config-test-logs-999999999-0123456789abcdef");
     try {
       process.env.NODE_TEST_CONTEXT = "child-v8";
       delete process.env.PI_TEST_ALLOW_REAL_LOGS;
 
-      // Non-temp HOME must redirect into tmpdir
+      // Non-temp HOME/USERPROFILE must redirect into a randomized 0o700 tmpdir root
       process.env.HOME = "/non-temp-fake-home-1626";
-      const redirected = getPiLogsDir();
-      assert.equal(redirected, join(tmpdir(), `pi-config-test-logs-${process.pid}`));
+      process.env.USERPROFILE = "/non-temp-fake-home-1626";
+      const redirected = mod.getPiLogsDir();
+      assert.match(
+        redirected,
+        new RegExp(`^${realTmp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[/\\\\]pi-config-test-logs-${process.pid}-[0-9a-f]{16}$`),
+      );
+      assert.equal(existsSync(redirected), false, "getPiLogsDir must stay pure before any write");
 
-      // Explicit temp HOME resolves under <HOME>/.pi/logs
+      // Writing creates the private root with mode 0o700 and reaps dead-PID leftovers
+      mkdirSync(staleDeadDir, { recursive: true, mode: 0o700 });
+      mod.setGlobalSessionId("guard-session");
+      assert.equal(mod.fileLog("providers", "info", "providers", "guarded-write"), true);
+      assert.equal(existsSync(staleDeadDir), false, "dead-PID test log dir must be reaped");
+      if (process.platform !== "win32") {
+        assert.equal(statSync(redirected).mode & 0o777, 0o700);
+      }
+
+      // Explicit temp HOME/USERPROFILE resolves under <home>/.pi/logs
       tmpHome = makeTempDir("pi-file-log-guard-");
       process.env.HOME = tmpHome;
-      assert.equal(getPiLogsDir(), join(tmpHome, ".pi", "logs"));
+      process.env.USERPROFILE = tmpHome;
+      assert.equal(mod.getPiLogsDir(), join(tmpHome, ".pi", "logs"));
 
-      // Explicit opt-in PI_TEST_ALLOW_REAL_LOGS=1 allows non-temp HOME
+      // Explicit opt-in PI_TEST_ALLOW_REAL_LOGS=1 allows non-temp home
       process.env.HOME = "/non-temp-fake-home-1626";
+      process.env.USERPROFILE = "/non-temp-fake-home-1626";
       process.env.PI_TEST_ALLOW_REAL_LOGS = "1";
-      assert.equal(getPiLogsDir(), join("/non-temp-fake-home-1626", ".pi", "logs"));
+      assert.equal(mod.getPiLogsDir(), join("/non-temp-fake-home-1626", ".pi", "logs"));
     } finally {
+      rmSync(staleDeadDir, { recursive: true, force: true });
       if (savedNodeTest === undefined) delete process.env.NODE_TEST_CONTEXT;
       else process.env.NODE_TEST_CONTEXT = savedNodeTest;
       if (savedAllowReal === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;

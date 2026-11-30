@@ -50,7 +50,7 @@ afterEach(async () => {
 		const p = activePeers.pop()!;
 		try { await p.shutdown(); } catch { /* ignore */ }
 	}
-	for (const restore of comsEnvRestorers.splice(0)) restore();
+	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 	resetSessionBridge({ all: true });
 	delete (globalThis as any).__piConfigSessionId;
 });

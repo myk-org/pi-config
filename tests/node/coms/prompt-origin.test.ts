@@ -197,7 +197,7 @@ const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
 	for (const peer of peers.splice(0)) await peer.shutdown?.();
-	for (const restore of comsEnvRestorers.splice(0)) restore();
+	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 	if (workspace) rmSync(workspace, { recursive: true, force: true });
 	workspace = undefined;
 });

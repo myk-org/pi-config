@@ -186,7 +186,7 @@ describe("coms-pool TUI widget runtime icons (#1547)", () => {
 			const peer = activePeers.pop()!;
 			try { await peer.shutdown(); } catch { /* ignore */ }
 		}
-		for (const restore of comsEnvRestorers.splice(0)) restore();
+		for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 		resetSessionBridge({ all: true });
 		delete (globalThis as any).__piConfigSessionId;
 	});

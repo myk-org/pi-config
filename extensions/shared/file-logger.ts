@@ -10,6 +10,7 @@
  * Async would force every caller to await and risk unordered lines.
  */
 
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -67,6 +68,9 @@ export function getFileLogErrorCount(): number {
 
 const testLogsDirsToClean = new Set<string>();
 let testLogsCleanupRegistered = false;
+let deadTestLogsReaped = false;
+const TEST_LOGS_TOKEN = randomBytes(8).toString("hex");
+const TEST_LOGS_DIR_PATTERN = /^pi-config-test-logs-(\d+)-[0-9a-f]{16}$/;
 
 function registerTestLogsCleanup(dir: string): void {
   testLogsDirsToClean.add(dir);
@@ -81,6 +85,62 @@ function registerTestLogsCleanup(dir: string): void {
       }
     }
   });
+}
+
+function reapDeadTestLogDirs(): void {
+  if (deadTestLogsReaped) return;
+  deadTestLogsReaped = true;
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(INITIAL_TMPDIR);
+  } catch {
+    return;
+  }
+  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+  for (const name of entries) {
+    const match = TEST_LOGS_DIR_PATTERN.exec(name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    try {
+      process.kill(pid, 0);
+      continue; // process still alive (or EPERM for another user)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") continue;
+    }
+    const candidate = path.join(INITIAL_TMPDIR, name);
+    try {
+      const st = fs.lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (myUid !== null && st.uid !== myUid) continue;
+      fs.rmSync(candidate, { recursive: true, force: true });
+    } catch {
+      /* already gone or raced */
+    }
+  }
+}
+
+function ensurePrivateTestLogsRoot(testRoot: string): void {
+  reapDeadTestLogDirs();
+  registerTestLogsCleanup(testRoot);
+  try {
+    fs.mkdirSync(testRoot, { mode: 0o700 });
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(testRoot, 0o700);
+      } catch {
+        /* best effort */
+      }
+    }
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+  }
+  const st = fs.lstatSync(testRoot);
+  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (st.isSymbolicLink() || !st.isDirectory() || (myUid !== null && st.uid !== myUid)) {
+    throw new Error(`Refusing unsafe test log directory: ${testRoot}`);
+  }
 }
 
 const INITIAL_TMPDIR = nearestRealPath(os.tmpdir());
@@ -101,17 +161,17 @@ function isTestRealHomeBlocked(home: string): boolean {
 }
 
 function getTestLogsRoot(): string {
-  return path.join(INITIAL_TMPDIR, `pi-config-test-logs-${process.pid}`);
+  return path.join(INITIAL_TMPDIR, `pi-config-test-logs-${process.pid}-${TEST_LOGS_TOKEN}`);
 }
 
 /** Pure path — no mkdir.
  *
- * Under `node:test` (`NODE_TEST_CONTEXT`), an unredirected (non-temp) `HOME` resolves into a
- * per-process temp directory so tests never mutate the real host `~/.pi/logs/` unless `HOME`
- * was explicitly redirected inside the OS temp tree or `PI_TEST_ALLOW_REAL_LOGS=1` is set.
+ * Under `node:test` (`NODE_TEST_CONTEXT`), an unredirected (non-temp) home resolves into a
+ * private per-process temp directory so tests never mutate the real host `~/.pi/logs/` unless
+ * the test home is inside the OS temp tree or `PI_TEST_ALLOW_REAL_LOGS=1` is set.
  */
 export function getPiLogsDir(): string {
-  const home = process.env.HOME || os.homedir();
+  const home = os.homedir();
   if (isTestRealHomeBlocked(home)) {
     return getTestLogsRoot();
   }
@@ -277,7 +337,7 @@ export function writeFileLogLine(name: string, line: string): boolean {
   try {
     const testRoot = getTestLogsRoot();
     if (logPath === testRoot || logPath.startsWith(testRoot + path.sep)) {
-      registerTestLogsCleanup(testRoot);
+      ensurePrivateTestLogsRoot(testRoot);
     }
     appendLine(logPath, line);
     return true;
@@ -293,11 +353,11 @@ export function writeFileLogLine(name: string, line: string): boolean {
       /* cwd removed — the home fallback below still works */
     }
     try {
-      const home = process.env.HOME || os.homedir();
+      const home = os.homedir();
       if (isTestRealHomeBlocked(home)) {
-        const testFallbackRoot = `${getTestLogsRoot()}-fallback`;
-        registerTestLogsCleanup(testFallbackRoot);
-        fallbackDirs.push(testFallbackRoot);
+        const testRoot = getTestLogsRoot();
+        ensurePrivateTestLogsRoot(testRoot);
+        fallbackDirs.push(path.join(testRoot, "fallback"));
       } else {
         fallbackDirs.push(path.join(home, ".pi", "tmp", "pi-logs"));
       }

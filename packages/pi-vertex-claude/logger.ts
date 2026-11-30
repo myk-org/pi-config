@@ -3,7 +3,8 @@
  * Writes ~/.pi/logs/<name>/<session-id>.log
  */
 
-import { appendFileSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
@@ -70,6 +71,9 @@ export function isDebugEnabled(name: string): boolean {
 
 const testLogRootsToClean = new Set<string>();
 let testLogCleanupRegistered = false;
+let deadTestLogsReaped = false;
+const TEST_LOGS_TOKEN = randomBytes(8).toString("hex");
+const TEST_LOGS_DIR_PATTERN = /^pi-vertex-claude-test-logs-(\d+)-[0-9a-f]{16}$/;
 
 function registerTestLogCleanup(dir: string): void {
 	testLogRootsToClean.add(dir);
@@ -84,6 +88,62 @@ function registerTestLogCleanup(dir: string): void {
 			}
 		}
 	});
+}
+
+function reapDeadTestLogDirs(): void {
+	if (deadTestLogsReaped) return;
+	deadTestLogsReaped = true;
+	let entries: string[];
+	try {
+		entries = readdirSync(INITIAL_TMPDIR);
+	} catch {
+		return;
+	}
+	const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+	for (const name of entries) {
+		const match = TEST_LOGS_DIR_PATTERN.exec(name);
+		if (!match) continue;
+		const pid = Number(match[1]);
+		if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+		try {
+			process.kill(pid, 0);
+			continue;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") continue;
+		}
+		const candidate = join(INITIAL_TMPDIR, name);
+		try {
+			const st = lstatSync(candidate);
+			if (st.isSymbolicLink() || !st.isDirectory()) continue;
+			if (myUid !== null && st.uid !== myUid) continue;
+			rmSync(candidate, { recursive: true, force: true });
+		} catch {
+			// already gone or raced
+		}
+	}
+}
+
+function ensurePrivateTestLogsRoot(testRoot: string): void {
+	reapDeadTestLogDirs();
+	registerTestLogCleanup(testRoot);
+	try {
+		mkdirSync(testRoot, { mode: 0o700 });
+		if (process.platform !== "win32") {
+			try {
+				chmodSync(testRoot, 0o700);
+			} catch {
+				// best effort
+			}
+		}
+		return;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+	}
+	const st = lstatSync(testRoot);
+	const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+	if (st.isSymbolicLink() || !st.isDirectory() || (myUid !== null && st.uid !== myUid)) {
+		throw new Error(`Refusing unsafe test log directory: ${testRoot}`);
+	}
 }
 
 function nearestRealPath(target: string): string {
@@ -113,13 +173,13 @@ function isInsideTempTree(targetPath: string): boolean {
 }
 
 function getTestLogsRoot(): string {
-	return join(INITIAL_TMPDIR, `pi-vertex-claude-test-logs-${process.pid}`);
+	return join(INITIAL_TMPDIR, `pi-vertex-claude-test-logs-${process.pid}-${TEST_LOGS_TOKEN}`);
 }
 
-/** Resolve the per-logger directory dynamically so test HOME overrides and test-runner guards take effect. */
+/** Resolve the per-logger directory dynamically so test home overrides and test-runner guards take effect. */
 export function getVertexLogDir(name: string): string {
 	const safeName = sanitizeLogSegment(name);
-	const home = process.env.HOME || homedir();
+	const home = homedir();
 	const inTestRunner = process.env.NODE_TEST_CONTEXT !== undefined || process.env.VITEST !== undefined;
 	if (inTestRunner && process.env.PI_TEST_ALLOW_REAL_LOGS !== "1" && !isInsideTempTree(home)) {
 		return join(getTestLogsRoot(), safeName);
@@ -138,7 +198,7 @@ export function createLogger(name: string): Logger {
 			const dir = getVertexLogDir(safeName);
 			const testRoot = getTestLogsRoot();
 			if (dir === testRoot || dir.startsWith(testRoot + sep)) {
-				registerTestLogCleanup(testRoot);
+				ensurePrivateTestLogsRoot(testRoot);
 			}
 			const safeSid = sanitizeLogSegment(sessionId());
 			const filePath = join(dir, `${safeSid}.log`);

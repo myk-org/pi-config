@@ -16,7 +16,7 @@ import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 
 const comsEnvRestorers: Array<() => void> = [];
 afterEach(() => {
-  for (const restore of comsEnvRestorers.splice(0)) restore();
+  for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 });
 
 type Handler = (data: unknown) => any;
