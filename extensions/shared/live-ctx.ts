@@ -40,6 +40,16 @@ export function isLiveExtensionCtx(ctx: unknown): boolean {
 }
 
 /**
+ * True when this process is a headless child session (either a subagent child or a
+ * supervised COMS peer) rather than the user's own interactive orchestrator session.
+ * Use this single helper wherever host-only daemons, background workers, peer lifecycle
+ * mutations, or interactive UI prompts must be skipped or blocked.
+ */
+export function isHeadlessChildSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.PI_SUBAGENT_CHILD === "1" || env.PI_COMS_SUPERVISED_PEER === "1";
+}
+
+/**
  * Return `true` only when `ctx` represents an interactive TUI session that can
  * safely display blocking UI prompts (`select`/`confirm`/`input`/`custom`) or
  * bridge them to PiDash/Discord.
@@ -54,7 +64,7 @@ export function hasInteractiveTui(
   ctx: unknown,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  if (env.PI_COMS_SUPERVISED_PEER === "1" || env.PI_SUBAGENT_CHILD === "1") {
+  if (isHeadlessChildSession(env)) {
     return false;
   }
   if (ctx == null || typeof ctx !== "object") return false;

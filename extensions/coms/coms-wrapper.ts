@@ -23,7 +23,7 @@ import { createLogger } from "../shared/logger.js";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
-import { emitIfLive, hasInteractiveTui, isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { emitIfLive, hasInteractiveTui, isBrowserDispatch, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
     WIDGET_MODE_CHANGED_EVENT,
     cycleWidgetMode,
@@ -424,7 +424,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     };
 
     const maybePrewarmPodmanPeerImage = (cwd: string, ctx: any): void => {
-        if (process.env.PI_COMS_SUPERVISED_PEER === "1" || process.env.PI_SUBAGENT_CHILD === "1") return;
+        if (isHeadlessChildSession()) return;
         let mode: string;
         try {
             mode = String(getSetting(cwd, "coms_peer_sandbox") || "off");
@@ -1669,53 +1669,73 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                 return { content: [{ type: "text" as const, text: listPeers({ project: scope.project ?? undefined, name: params?.name }) }], details: {} };
             },
         });
-        pi.registerTool({
-            name: "coms_peer_spawn",
-            label: "coms peer spawn",
-            exposure: "codemode",
-            namespace: TOOL_NAMESPACES.coms,
-            annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-            description: "Spawn a supervised `pi --coms` peer process. Runtime isolation is controlled exclusively by the global `coms_peer_sandbox` setting ('off' default = native host process, 'podman' = isolated rootless Podman container with `coms_peer_sandbox_{cpus,memory,pids_limit}`) and cannot be overridden per spawn. Enforces `coms_max_concurrent_peers` (default 5, 0 = unlimited); registers in ~20-30s. Stop it with coms_peer_kill when done.",
-            parameters: Type.Object({
-                cname: Type.String({ description: "Peer name (letters, digits, dot, dash, underscore)" }),
-                purpose: Type.Optional(Type.String({ description: "One-line peer purpose" })),
-                project: Type.Optional(Type.String({ description: "Project namespace (default: this project)" })),
-                cwd: Type.Optional(Type.String({ description: "Working directory (default: this cwd)" })),
-            }),
-            async execute(_id: string, params: any) {
-                const res = await spawnSupervisedPeer({
-                    cname: params?.cname,
-                    purpose: params?.purpose,
-                    project: params?.project ?? ownProject(),
-                    cwd: params?.cwd ?? (liveCtx?.cwd || process.cwd()),
-                    sandbox: params?.sandbox,
-                });
-                return {
-                    content: [{ type: "text" as const, text: res.message }],
-                    details: { ok: res.ok, pid: res.pid, ...(res.ok && res.building ? { building: true } : {}) },
-                    ...(!res.ok ? { isError: true } : {}),
-                };
-            },
-        });
-        pi.registerTool({
-            name: "coms_peer_kill",
-            label: "coms peer kill",
-            exposure: "codemode",
-            namespace: TOOL_NAMESPACES.coms,
-            annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-            description: "Stop a running supervised peer by name (pass project if ambiguous), or all:true for all peers in scope.",
-            parameters: Type.Object({
-                name: Type.Optional(Type.String({ description: "Peer name to stop" })),
-                project: Type.Optional(Type.String({ description: "Project namespace when name is ambiguous" })),
-                all: Type.Optional(Type.Boolean({ description: "Stop all running peers in scope" })),
-            }),
-            async execute(_id: string, params: any) {
-                const scope = resolveKillScope({ name: params?.name, project: params?.project, all: params?.all }, ownProject(), log);
-                if (scope.refused) return { content: [{ type: "text" as const, text: scope.refused }], details: { ok: false, killed: 0 } };
-                const result = killPeers(scope);
-                return { content: [{ type: "text" as const, text: result.text }], details: { ok: result.killed > 0, killed: result.killed } };
-            },
-        });
+        if (!isHeadlessChildSession()) {
+            pi.registerTool({
+                name: "coms_peer_spawn",
+                label: "coms peer spawn",
+                exposure: "codemode",
+                namespace: TOOL_NAMESPACES.coms,
+                annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+                description: "Spawn a supervised `pi --coms` peer process. Runtime isolation is controlled exclusively by the global `coms_peer_sandbox` setting ('off' default = native host process, 'podman' = isolated rootless Podman container with `coms_peer_sandbox_{cpus,memory,pids_limit}`) and cannot be overridden per spawn. Enforces `coms_max_concurrent_peers` (default 5, 0 = unlimited); registers in ~20-30s. Stop it with coms_peer_kill when done.",
+                parameters: Type.Object({
+                    cname: Type.String({ description: "Peer name (letters, digits, dot, dash, underscore)" }),
+                    purpose: Type.Optional(Type.String({ description: "One-line peer purpose" })),
+                    project: Type.Optional(Type.String({ description: "Project namespace (default: this project)" })),
+                    cwd: Type.Optional(Type.String({ description: "Working directory (default: this cwd)" })),
+                }),
+                async execute(_id: string, params: any) {
+                    if (isHeadlessChildSession()) {
+                        log.warn("coms_peer_spawn_supervised_peer_blocked", { cname: params?.cname ?? null });
+                        return {
+                            content: [{ type: "text" as const, text: "Refused: coms_peer_spawn is blocked inside supervised COMS peers and subagent children. Ask the host orchestrator to spawn peers." }],
+                            details: { ok: false, pid: null as number | null, blocked: true } as { ok: boolean; pid: number | null; blocked?: boolean; building?: boolean },
+                            isError: true,
+                        };
+                    }
+                    const res = await spawnSupervisedPeer({
+                        cname: params?.cname,
+                        purpose: params?.purpose,
+                        project: params?.project ?? ownProject(),
+                        cwd: params?.cwd ?? (liveCtx?.cwd || process.cwd()),
+                        sandbox: params?.sandbox,
+                    });
+                    return {
+                        content: [{ type: "text" as const, text: res.message }],
+                        details: { ok: res.ok, pid: res.pid, ...(res.ok && res.building ? { building: true } : {}) } as { ok: boolean; pid: number | null; blocked?: boolean; building?: boolean },
+                        ...(!res.ok ? { isError: true } : {}),
+                    };
+                },
+            });
+            pi.registerTool({
+                name: "coms_peer_kill",
+                label: "coms peer kill",
+                exposure: "codemode",
+                namespace: TOOL_NAMESPACES.coms,
+                annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+                description: "Stop a running supervised peer by name (pass project if ambiguous), or all:true for all peers in scope.",
+                parameters: Type.Object({
+                    name: Type.Optional(Type.String({ description: "Peer name to stop" })),
+                    project: Type.Optional(Type.String({ description: "Project namespace when name is ambiguous" })),
+                    all: Type.Optional(Type.Boolean({ description: "Stop all running peers in scope" })),
+                }),
+                async execute(_id: string, params: any) {
+                    if (isHeadlessChildSession()) {
+                        log.warn("coms_peer_kill_supervised_peer_blocked", { name: params?.name ?? null, all: Boolean(params?.all) });
+                        return {
+                            content: [{ type: "text" as const, text: "Refused: coms_peer_kill is blocked inside supervised COMS peers and subagent children. Ask the host orchestrator to stop peers." }],
+                            details: { ok: false, killed: 0, blocked: true } as { ok: boolean; killed: number; blocked?: boolean },
+                            isError: true,
+                        };
+                    }
+                    const scope = resolveKillScope({ name: params?.name, project: params?.project, all: params?.all }, ownProject(), log);
+                    if (scope.refused) return { content: [{ type: "text" as const, text: scope.refused }], details: { ok: false, killed: 0 } as { ok: boolean; killed: number; blocked?: boolean } };
+                    const result = killPeers(scope);
+                    return { content: [{ type: "text" as const, text: result.text }], details: { ok: result.killed > 0, killed: result.killed } as { ok: boolean; killed: number; blocked?: boolean } };
+                },
+            });
+        } else {
+            log.debug("coms_peer_lifecycle_tools_skipped_supervised_peer");
+        }
     } catch (e: unknown) {
         log.warn("registering coms_peers/coms_peer_kill failed", e instanceof Error ? e.message : String(e));
     }

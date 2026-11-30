@@ -1,0 +1,274 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
+import { registerCron } from "../../../extensions/orchestrator/cron.ts";
+import { registerDreaming } from "../../../extensions/orchestrator/dreaming.ts";
+import { registerPrRetro } from "../../../extensions/orchestrator/pr-retro.ts";
+import { createReviewLearning } from "../../../extensions/orchestrator/review-learning.ts";
+import { registerDaemonCommand, registerDaemonManageTool } from "../../../extensions/shared/daemon-manager.ts";
+import { hasInteractiveTui, isHeadlessChildSession } from "../../../extensions/shared/live-ctx.ts";
+import { registerStatuspage } from "../../../extensions/statuspage/statuspage.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeFakePi() {
+  const events: Array<{ name: string; fn: (...args: any[]) => any }> = [];
+  const tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  const busListeners = new Map<string, Array<(data: unknown) => void>>();
+
+  const pi: any = {
+    on(name: string, fn: (...args: any[]) => any) {
+      events.push({ name, fn });
+    },
+    registerTool(def: any) {
+      tools.set(def.name, def);
+    },
+    registerCommand(name: string, def: any) {
+      commands.set(name, def);
+    },
+    registerFlag() {},
+    registerMessageRenderer() {},
+    sendMessage() {},
+    getFlag() {
+      return undefined;
+    },
+    events: {
+      on(name: string, fn: (data: unknown) => void) {
+        const list = busListeners.get(name) ?? [];
+        list.push(fn);
+        busListeners.set(name, list);
+        return () => {
+          const idx = list.indexOf(fn);
+          if (idx >= 0) list.splice(idx, 1);
+        };
+      },
+      emit(name: string, data: unknown) {
+        for (const fn of busListeners.get(name) ?? []) {
+          fn(data);
+        }
+      },
+    },
+  };
+  return { pi, events, tools, commands };
+}
+
+function withSupervisedPeerEnv<T>(value: string | undefined, fn: () => T): T {
+  const prevSupervised = process.env.PI_COMS_SUPERVISED_PEER;
+  const prevSubagent = process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_SUBAGENT_CHILD;
+  if (value === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+  else process.env.PI_COMS_SUPERVISED_PEER = value;
+  const restore = () => {
+    if (prevSupervised === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+    else process.env.PI_COMS_SUPERVISED_PEER = prevSupervised;
+    if (prevSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
+    else process.env.PI_SUBAGENT_CHILD = prevSubagent;
+  };
+  try {
+    const out = fn();
+    if (out && typeof (out as unknown as PromiseLike<unknown>).then === "function") {
+      return (out as unknown as Promise<unknown>).finally(restore) as unknown as T;
+    }
+    restore();
+    return out;
+  } catch (err) {
+    restore();
+    throw err;
+  }
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control guards (#1606)", () => {
+  it("detects subagent children or supervised COMS peers via isHeadlessChildSession", () => {
+    assert.equal(isHeadlessChildSession({}), false);
+    assert.equal(isHeadlessChildSession({ PI_SUBAGENT_CHILD: "0", PI_COMS_SUPERVISED_PEER: "0" }), false);
+    assert.equal(isHeadlessChildSession({ PI_SUBAGENT_CHILD: "1" }), true);
+    assert.equal(isHeadlessChildSession({ PI_COMS_SUPERVISED_PEER: "1" }), true);
+    assert.equal(hasInteractiveTui({ hasUI: true, mode: "tui" }, { PI_COMS_SUPERVISED_PEER: "1" }), false);
+    assert.equal(hasInteractiveTui({ hasUI: true, mode: "tui" }, { PI_SUBAGENT_CHILD: "1" }), false);
+    assert.equal(hasInteractiveTui({ hasUI: true, mode: "tui" }, {}), true);
+  });
+
+  it("skips registerStatuspage completely when PI_COMS_SUPERVISED_PEER=1", () => {
+    withSupervisedPeerEnv("1", () => {
+      const { pi, events, commands } = makeFakePi();
+      registerStatuspage(pi);
+      assert.equal(events.length, 0);
+      assert.equal(commands.size, 0);
+    });
+  });
+
+  it("registers statuspage normally when PI_COMS_SUPERVISED_PEER is unset", () => {
+    withSupervisedPeerEnv(undefined, () => {
+      const { pi, commands } = makeFakePi();
+      registerStatuspage(pi);
+      assert.equal(commands.has("statuspage"), true);
+    });
+  });
+
+  it("skips registerDreaming completely when PI_COMS_SUPERVISED_PEER=1", () => {
+    withSupervisedPeerEnv("1", () => {
+      const { pi, events, tools } = makeFakePi();
+      registerDreaming(pi, () => ({ id: "noop" }));
+      assert.equal(events.length, 0);
+      assert.equal(tools.size, 0);
+    });
+  });
+
+  it("registers dreaming normally when PI_COMS_SUPERVISED_PEER is unset", () => {
+    withSupervisedPeerEnv(undefined, () => {
+      const { pi, events, tools } = makeFakePi();
+      registerDreaming(pi, () => ({ id: "noop" }));
+      assert.ok(events.length > 0);
+      assert.equal(tools.has("memory_dream"), true);
+    });
+  });
+
+  it("skips review-learning registration when PI_COMS_SUPERVISED_PEER=1", () => {
+    withSupervisedPeerEnv("1", () => {
+      const { pi, events } = makeFakePi();
+      const rl = createReviewLearning();
+      rl.register(pi);
+      assert.equal(events.length, 0);
+    });
+  });
+
+  it("registers review-learning hooks normally when PI_COMS_SUPERVISED_PEER is unset", () => {
+    withSupervisedPeerEnv(undefined, () => {
+      const { pi, events } = makeFakePi();
+      const rl = createReviewLearning();
+      rl.register(pi);
+      assert.ok(events.some((e) => e.name === "tool_result"));
+    });
+  });
+
+  it("skips registerPrRetro completely when PI_COMS_SUPERVISED_PEER=1", () => {
+    withSupervisedPeerEnv("1", () => {
+      const { pi, events } = makeFakePi();
+      registerPrRetro(pi, () => ({ id: "noop" }), { argv: ["node", "pi"] });
+      assert.equal(events.length, 0);
+    });
+  });
+
+  it("registers PR retro hooks normally when PI_COMS_SUPERVISED_PEER is unset", () => {
+    withSupervisedPeerEnv(undefined, () => {
+      const { pi, events } = makeFakePi();
+      registerPrRetro(pi, () => ({ id: "noop" }), { argv: ["node", "pi"] });
+      assert.ok(events.some((e) => e.name === "tool_result"));
+    });
+  });
+
+  it("skips registerCron completely when PI_COMS_SUPERVISED_PEER=1", () => {
+    withSupervisedPeerEnv("1", () => {
+      const { pi, events, tools } = makeFakePi();
+      const handle = registerCron(pi, () => ({ id: "noop" }));
+      assert.equal(events.length, 0);
+      assert.equal(tools.size, 0);
+      assert.deepEqual(handle.getCronTasks(), []);
+      const scopeRes = handle.setScope("x", "project");
+      assert.equal(scopeRes.ok, false);
+      assert.match(scopeRes.error ?? "", /supervised COMS peer/i);
+    });
+  });
+
+  it("registers cron normally when PI_COMS_SUPERVISED_PEER is unset", () => {
+    withSupervisedPeerEnv(undefined, () => {
+      const { pi, tools } = makeFakePi();
+      registerCron(pi, () => ({ id: "noop" }));
+      assert.equal(tools.has("cron_manage"), true);
+    });
+  });
+
+  it("skips coms_peer_spawn/coms_peer_kill registration when PI_COMS_SUPERVISED_PEER=1 while keeping coms_peers", () => {
+    const comsDir = makeTempDir("pi-coms-sup-guard-");
+    withSupervisedPeerEnv("1", () => {
+      const { pi, tools } = makeFakePi();
+      registerComs(pi, { comsDir });
+      assert.equal(tools.has("coms_peers"), true);
+      assert.equal(tools.has("coms_peer_spawn"), false);
+      assert.equal(tools.has("coms_peer_kill"), false);
+    });
+  });
+
+  it("registers coms_peer_spawn/coms_peer_kill normally when PI_COMS_SUPERVISED_PEER is unset", () => {
+    const comsDir = makeTempDir("pi-coms-orch-guard-");
+    withSupervisedPeerEnv(undefined, () => {
+      const { pi, tools } = makeFakePi();
+      registerComs(pi, { comsDir });
+      assert.equal(tools.has("coms_peers"), true);
+      assert.equal(tools.has("coms_peer_spawn"), true);
+      assert.equal(tools.has("coms_peer_kill"), true);
+    });
+  });
+
+  it("refuses coms_peer_spawn/coms_peer_kill execution if PI_COMS_SUPERVISED_PEER becomes 1 at runtime", async () => {
+    const comsDir = makeTempDir("pi-coms-rt-guard-");
+    const { pi, tools } = makeFakePi();
+    withSupervisedPeerEnv(undefined, () => {
+      registerComs(pi, { comsDir });
+    });
+
+    await withSupervisedPeerEnv("1", async () => {
+      const spawnRes = await tools.get("coms_peer_spawn").execute("c1", { cname: "nested" });
+      assert.equal(spawnRes.isError, true);
+      assert.equal(spawnRes.details.blocked, true);
+      assert.match(spawnRes.content[0].text, /supervised COMS peers/i);
+
+      const killRes = await tools.get("coms_peer_kill").execute("c2", { name: "sibling" });
+      assert.equal(killRes.isError, true);
+      assert.equal(killRes.details.blocked, true);
+      assert.match(killRes.content[0].text, /supervised COMS peers/i);
+    });
+  });
+
+  it("blocks mutating daemon_manage actions under PI_COMS_SUPERVISED_PEER=1 while permitting status", async () => {
+    const { pi, tools } = makeFakePi();
+    const calledActions: string[] = [];
+    registerDaemonCommand(pi, "pidash", true, "pidash_enable", undefined, async (action) => {
+      calledActions.push(action);
+      return { ok: true, text: `pidash ${action} ok` };
+    });
+    withSupervisedPeerEnv("1", () => {
+      registerDaemonManageTool(pi);
+    });
+    const tool = tools.get("daemon_manage");
+    assert.ok(tool);
+
+    await withSupervisedPeerEnv("1", async () => {
+      for (const action of ["start", "stop", "restart"] as const) {
+        const res = await tool.execute(`c-${action}`, { name: "pidash", action }, undefined, undefined, {});
+        assert.equal(res.isError, true);
+        assert.equal(res.details.blocked, true);
+        assert.match(res.content[0].text, /supervised COMS peers/i);
+      }
+      assert.deepEqual(calledActions, []);
+
+      const statusRes = await tool.execute("c-status", { name: "pidash", action: "status" }, undefined, undefined, {});
+      assert.equal(statusRes.isError, undefined);
+      assert.equal(statusRes.details.ok, true);
+      assert.deepEqual(calledActions, ["status"]);
+    });
+
+    await withSupervisedPeerEnv(undefined, async () => {
+      const restartRes = await tool.execute("c-restart-ok", { name: "pidash", action: "restart" }, undefined, undefined, {});
+      assert.equal(restartRes.isError, undefined);
+      assert.equal(restartRes.details.ok, true);
+      assert.deepEqual(calledActions, ["status", "restart"]);
+    });
+  });
+});

@@ -11,7 +11,7 @@ import { formatCronSchedule, formatCronStatusSlot, cronStateLabel, toCronStatusT
 import { parseModelOverride } from "./parse-model-override.js";
 import { openCronStatusOverlay } from "./cron-status-ui.js";
 import { setSlot } from "./status-bar.js";
-import { hasInteractiveTui, isBrowserDispatch } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isBrowserDispatch, isHeadlessChildSession } from "../shared/live-ctx.js";
 import { acquireLeaderLock, applyCronRunOutcomeUpdate, durableCronSupported, isCronNoopOutput, isLeaderLockCurrent, mutateDurableCronStore, readDurableCronStore, readDurableCronStoreOutcome, recordDurableCronRunOutcome, refreshLeaderLock, releaseLeaderLock, setDurableCronPaused, validateDurableCronTask, type CronLockOwner, type CronRunOutcome, type CronScope, type DurableCronTask } from "./cron-store.js";
 
 export { isCronNoopOutput, type CronRunOutcome } from "./cron-store.js";
@@ -178,11 +178,14 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
   setScope: (id: string, targetScope: CronScope) => CronScopeResult;
   syncProjectCrons: () => void;
 } {
-  if (process.env.PI_SUBAGENT_CHILD === "1") {
+  if (isHeadlessChildSession()) {
+    const reason = process.env.PI_COMS_SUPERVISED_PEER === "1"
+      ? "Unavailable in supervised COMS peer"
+      : "Unavailable in subagent child";
     return {
       getCronTasks: () => [],
       togglePaused: () => ({ ok: false, paused: false }),
-      setScope: (_id, scope) => ({ ok: false, scope, error: "Unavailable in subagent child" }),
+      setScope: (_id, scope) => ({ ok: false, scope, error: reason }),
       syncProjectCrons: () => {},
     };
   }

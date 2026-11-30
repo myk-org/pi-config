@@ -60,6 +60,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { getSetting } from "./project-settings.js";
 import { getOriginUrl, parseRemoteRepo, runGit } from "./git-helpers.js";
@@ -1610,9 +1611,9 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
     // mechanically — no guessing about whether a reload happened.
     emitReviewLearningLoaded();
 
-    // Subagent children never run `reviews address` (main-session bash by design)
-    // and receive their findings via the dispatch rewrite below, not by re-querying.
-    if (process.env.PI_SUBAGENT_CHILD === "1") return;
+    // Subagent children and supervised COMS peers never run background review-learning distillations
+    // against shared `.pi/data/reviews.db`.
+    if (isHeadlessChildSession()) return;
 
     pi.on("session_start", () => {
       recall.injectedPaths.clear();

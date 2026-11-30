@@ -22,7 +22,7 @@ import {
   type DaemonAction,
   type DaemonActionResult,
 } from "../shared/daemon-manager.js";
-import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { getSetting } from "../orchestrator/project-settings.js";
@@ -303,7 +303,13 @@ function defaultStopPid(pid: number): boolean {
 
 /** Register the built-in Status Page extension (`/statuspage`, `daemon_manage`, TUI link, PiDash event). */
 export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOptions = {}): void {
-  if (process.env.PI_SUBAGENT_CHILD === "1") return;
+  if (isHeadlessChildSession()) {
+    log.debug("skip_register_non_orchestrator", {
+      subagent: process.env.PI_SUBAGENT_CHILD === "1",
+      supervisedPeer: process.env.PI_COMS_SUPERVISED_PEER === "1",
+    });
+    return;
+  }
   if (shouldSkipOneshotRegister(log)) return;
 
   const projectCwd = process.cwd();
