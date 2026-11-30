@@ -73,7 +73,7 @@ const testLogRootsToClean = new Set<string>();
 let testLogCleanupRegistered = false;
 const reapedParents = new Set<string>();
 const ensuredTestRoots = new Set<string>();
-const validatedRunRoots = new Map<string, string>();
+const validatedBaseDirs = new Map<string, string>();
 const TEST_LOGS_TOKEN = randomBytes(8).toString("hex");
 const TEST_LOGS_DIR_PATTERN = /^pi-vertex-claude-test-logs-(\d+)-[0-9a-f]{16}$/;
 
@@ -146,16 +146,17 @@ function isOwnedRealDir(dir: string): boolean {
 }
 
 function getTestLogsParentDir(): string {
-	const runRoot = process.env.PI_TEST_RUN_ROOT;
-	if (runRoot) {
-		const cached = validatedRunRoots.get(runRoot);
-		if (cached !== undefined) return cached;
-		if (isInsideTempTree(runRoot)) {
-			const resolved = nearestRealPath(runRoot);
-			if (!existsSync(resolved) || isOwnedRealDir(resolved)) {
-				validatedRunRoots.set(runRoot, resolved);
-				return resolved;
-			}
+	// Place each process's own private log root directly under the shared test base
+	// (`PI_TEST_TMP_BASE` or `<tmpdir>/pi-config-tests`), NEVER inside a parent's `run-<ppid>`
+	// directory, so a parent exiting cannot delete a still-running child's active log dir.
+	const baseCandidate = process.env.PI_TEST_TMP_BASE || join(INITIAL_TMPDIR, "pi-config-tests");
+	const cached = validatedBaseDirs.get(baseCandidate);
+	if (cached !== undefined) return cached;
+	if (isInsideTempTree(baseCandidate)) {
+		const resolved = nearestRealPath(baseCandidate);
+		if (!existsSync(resolved) || isOwnedRealDir(resolved)) {
+			validatedBaseDirs.set(baseCandidate, resolved);
+			return resolved;
 		}
 	}
 	return INITIAL_TMPDIR;
@@ -163,7 +164,7 @@ function getTestLogsParentDir(): string {
 
 function ensurePrivateTestLogsRoot(testRoot: string, force = false): void {
 	if (!force && ensuredTestRoots.has(testRoot)) return;
-	if (force) validatedRunRoots.clear();
+	if (force) validatedBaseDirs.clear();
 	const parentDir = dirname(testRoot);
 	if (parentDir !== INITIAL_TMPDIR && isInsideTempTree(parentDir)) {
 		if (!existsSync(parentDir)) {

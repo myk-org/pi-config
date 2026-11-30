@@ -588,18 +588,18 @@ describe("package-local logger", () => {
 		const savedHome = process.env.HOME;
 		const savedUserProfile = process.env.USERPROFILE;
 		const savedAllow = process.env.PI_TEST_ALLOW_REAL_LOGS;
-		const savedRunRoot = process.env.PI_TEST_RUN_ROOT;
+		const savedTmpBase = process.env.PI_TEST_TMP_BASE;
 		const tmpHome = mkdtempSync(join(tmpdir(), "pi-vertex-log-test-"));
-		const realTmp = realpathSync(tmpdir());
+		const realDefaultBase = join(realpathSync(tmpdir()), "pi-config-tests");
 		try {
 			delete process.env.PI_TEST_ALLOW_REAL_LOGS;
-			delete process.env.PI_TEST_RUN_ROOT;
+			delete process.env.PI_TEST_TMP_BASE;
 			process.env.HOME = "/non-temp-fake-home-1626";
 			process.env.USERPROFILE = "/non-temp-fake-home-1626";
 			const guardedDir = getVertexLogDir("pi-vertex-claude");
-			const escapedTmp = realTmp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const escapedBase = realDefaultBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 			expect(guardedDir).toMatch(
-				new RegExp(`^${escapedTmp}[/\\\\]pi-vertex-claude-test-logs-${process.pid}-[0-9a-f]{16}[/\\\\]pi-vertex-claude$`),
+				new RegExp(`^${escapedBase}[/\\\\]pi-vertex-claude-test-logs-${process.pid}-[0-9a-f]{16}[/\\\\]pi-vertex-claude$`),
 			);
 
 			const localLog = createLogger("pi-vertex-claude");
@@ -615,8 +615,8 @@ describe("package-local logger", () => {
 			const sessionLog = join(tmpHome, ".pi", "logs", "pi-vertex-claude", `${sanitizeLogSegment(process.env.__PI_CONFIG_SESSION_ID || process.env.PI_SESSION_ID || "unknown")}.log`);
 			expect(readFileSync(sessionLog, "utf8")).toContain("isolated-write");
 		} finally {
-			if (savedRunRoot === undefined) delete process.env.PI_TEST_RUN_ROOT;
-			else process.env.PI_TEST_RUN_ROOT = savedRunRoot;
+			if (savedTmpBase === undefined) delete process.env.PI_TEST_TMP_BASE;
+			else process.env.PI_TEST_TMP_BASE = savedTmpBase;
 			if (savedHome === undefined) delete process.env.HOME;
 			else process.env.HOME = savedHome;
 			if (savedUserProfile === undefined) delete process.env.USERPROFILE;

@@ -19,12 +19,6 @@ export const TEST_TMP_BASE = process.env.PI_TEST_TMP_BASE ?? path.join(os.tmpdir
 /** This process's run root — the single directory a run adds under /tmp. */
 export const TEST_RUN_ROOT = path.join(TEST_TMP_BASE, `run-${process.pid}`);
 
-// Expose the run root to spawned child processes so runtime test-log guards can nest their
-// private directories inside this swept run root (cleaned up even when a child dies to SIGKILL).
-if (!process.env.PI_TEST_RUN_ROOT) {
-  process.env.PI_TEST_RUN_ROOT = TEST_RUN_ROOT;
-}
-
 /** Every dir this file created, in creation order. Dirs made before the first test (module
  *  setup) or inside `before()` belong to the file and live until its teardown; dirs made
  *  inside a test die with that test. */
@@ -53,7 +47,7 @@ function removeDirs(dirs: string[]): void {
   }
 }
 
-/** Delete run roots whose process is gone — a killed run, not a time-based rule. */
+/** Delete run roots and private test-log roots whose owning process is gone. */
 function reapDeadRuns(): void {
   let entries: string[] = [];
   try {
@@ -61,20 +55,26 @@ function reapDeadRuns(): void {
   } catch {
     return;
   }
+  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
   for (const name of entries) {
-    const match = /^run-(\d+)$/.exec(name);
+    const match = /^(?:run|pi-config-test-logs|pi-vertex-claude-test-logs)-(\d+)(?:-[0-9a-f]{16})?$/.exec(name);
     if (!match) continue;
     const pid = Number(match[1]);
     if (pid === process.pid) continue;
     try {
       process.kill(pid, 0);
       continue; // owner still alive
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") continue;
+    }
+    const candidate = path.join(TEST_TMP_BASE, name);
+    try {
+      const st = fs.lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (myUid !== null && st.uid !== myUid) continue;
+      fs.rmSync(candidate, { recursive: true, force: true });
     } catch {
-      try {
-        fs.rmSync(path.join(TEST_TMP_BASE, name), { recursive: true, force: true });
-      } catch {
-        /* raced with its own cleanup */
-      }
+      /* raced with its own cleanup */
     }
   }
 }
