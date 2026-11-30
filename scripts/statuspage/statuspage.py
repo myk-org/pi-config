@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import functools
 import json
 import logging
 import os
@@ -59,27 +60,29 @@ def load_shared_theme_css() -> str:
     return css
 
 
-STATUSPAGE_FAVICON_BASE_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
-    '<rect x="1" y="1" width="30" height="30" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="2"/>'
-    '<line x1="10.5" y1="12.5" x2="10.5" y2="20.5" stroke="#e6edf3" stroke-width="2.4" stroke-linecap="round"/>'
-    '<circle cx="10.5" cy="10" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/>'
-    '<circle cx="10.5" cy="22.5" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/>'
-    '<path d="M20.5 19.5v-5.5a3.5 3.5 0 0 0-3.5-3.5h-2.2" '
-    'fill="none" stroke="#388bfd" stroke-width="2.4" stroke-linecap="round"/>'
-    '<circle cx="20.5" cy="22.5" r="2.7" fill="none" stroke="#388bfd" stroke-width="2.2"/>'
-    "</svg>"
-)
-STATUSPAGE_FAVICON_READY_DOT = (
-    '<circle cx="25" cy="7" r="6" fill="#0d1117"/><circle cx="25" cy="7" r="4.5" fill="#3fb950"/>'
-)
+STATUSPAGE_TEMPLATE_PATH = Path(__file__).with_name("statuspage.html")
+_FAVICON_CONST_RE = re.compile(r"const\s+(STATUSPAGE_FAVICON_(?:BASE_SVG|READY_DOT))\s*=\s*'([^']+)';")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_statuspage_favicon_parts() -> tuple[str, str]:
+    """Read canonical SVG favicon markup once from ``statuspage.html`` (single source of truth)."""
+    template = STATUSPAGE_TEMPLATE_PATH.read_text(encoding="utf-8")
+    found = dict(_FAVICON_CONST_RE.findall(template))
+    base_svg = found.get("STATUSPAGE_FAVICON_BASE_SVG", "")
+    ready_dot = found.get("STATUSPAGE_FAVICON_READY_DOT", "")
+    if not base_svg or not ready_dot:
+        log.error("statuspage favicon constants missing from %s", STATUSPAGE_TEMPLATE_PATH)
+        raise ValueError(f"Status Page favicon constants missing from {STATUSPAGE_TEMPLATE_PATH}")
+    return base_svg, ready_dot
 
 
 def statuspage_favicon_svg(has_ready: bool = False) -> str:
     """Return the Status Page SVG favicon, with a top-right green ready badge when ``has_ready``."""
+    base_svg, ready_dot = _load_statuspage_favicon_parts()
     if not has_ready:
-        return STATUSPAGE_FAVICON_BASE_SVG
-    return STATUSPAGE_FAVICON_BASE_SVG.replace("</svg>", f"{STATUSPAGE_FAVICON_READY_DOT}</svg>")
+        return base_svg
+    return base_svg.replace("</svg>", f"{ready_dot}</svg>")
 
 
 def statuspage_favicon_data_uri(has_ready: bool = False) -> str:

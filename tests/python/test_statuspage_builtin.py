@@ -1967,21 +1967,9 @@ def test_verify_statuspage_catches_favicon_violations(tmp_path: Path, monkeypatc
     assert sp_verify.main(["--out", str(out_zero), "--repo", "acme/fav-zero"]) == 1
 
 
-def test_statuspage_server_fallback_html_and_favicon_ico(tmp_path: Path) -> None:
-    """Status Page server returns 200 image/svg+xml for /favicon.ico (never 404/HTML) and reflects hub ready state."""
-    fallback = sp_srv._fallback_html(None).decode("utf-8")
-    assert "__FAVICON__" not in fallback
-    assert '<link id="statuspage-favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,' in fallback
-
-    repo_a = tmp_path / "repo-a"
-    repo_b = tmp_path / "repo-b"
-    _init_git_repo(repo_a)
-    _init_git_repo(repo_b)
-    out_a = tmp_path / "out-a"
-    out_b = tmp_path / "out-b"
-    out_a.mkdir()
-    out_b.mkdir()
-
+def _start_statuspage_hub_server(
+    tmp_path: Path,
+) -> tuple[Any, threading.Event, threading.Thread, int]:
     stop_event = threading.Event()
     server = sp_srv.StatusPageHTTPServer(
         ("127.0.0.1", 0),
@@ -1992,54 +1980,198 @@ def test_statuspage_server_fallback_html_and_favicon_ico(tmp_path: Path) -> None
         hub_mode=True,
         registry_path=tmp_path / "repos.json",
     )
-    port = server.server_port
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    return server, stop_event, thread, server.server_port
 
-    def get_favicon(path: str = "/favicon.ico") -> tuple[int, str, str]:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
-        resp = conn.getresponse()
-        body = resp.read().decode("utf-8")
-        ctype = resp.getheader("Content-Type", "")
-        conn.close()
-        return resp.status, ctype, body
 
+def _http_get_text(port: int, path: str) -> tuple[int, str, str]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+    resp = conn.getresponse()
+    body = resp.read().decode("utf-8")
+    ctype = resp.getheader("Content-Type", "")
+    conn.close()
+    return resp.status, ctype, body
+
+
+def test_statuspage_favicon_python_and_js_ssr_match_byte_for_byte(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python favicon helper and JS SSR renderer derive from one canonical source in statuspage.html."""
+    for ready_flag, prs in ((False, []), (True, [_make_pr_stub(12, ready_for_user=True)])):
+        payload = _make_payload("acme/fav-parity", prs)
+        rendered, rc = _render_and_verify(monkeypatch, tmp_path / f"out-{ready_flag}", payload)
+        assert rc == 0
+        m = re.search(
+            r'<link id="statuspage-favicon" rel="icon" type="image/svg\+xml" href="(data:image/svg\+xml,[^"]+)">',
+            rendered,
+        )
+        assert m is not None
+        assert m.group(1) == sp.statuspage_favicon_data_uri(ready_flag)
+
+
+def test_statuspage_server_fallback_html_embeds_base_favicon() -> None:
+    """Fallback HTML for an empty server replaces __FAVICON__ with the unbadged inline SVG."""
+    fallback = sp_srv._fallback_html(None).decode("utf-8")
+    assert "__FAVICON__" not in fallback
+    assert f'href="{sp.statuspage_favicon_data_uri(False)}"' in fallback
+
+
+def test_statuspage_server_fallback_html_reflects_target_ready_state(tmp_path: Path) -> None:
+    """Fallback HTML computes its favicon green dot from the target's existing status.json."""
+    repo = tmp_path / "repo-ready"
+    _init_git_repo(repo)
+    out = tmp_path / "out-ready"
+    out.mkdir()
+    (out / "status.json").write_text(json.dumps({"repo": "acme/ready", "summary": {"ready_for_user": 1}}))
+    target = sp_srv.RepoTarget(slug="ready", label="ready", repo_path=repo, out_dir=out)
+
+    fallback = sp_srv._fallback_html(target).decode("utf-8")
+    assert f'href="{sp.statuspage_favicon_data_uri(True)}"' in fallback
+
+
+def test_statuspage_server_empty_hub_favicon_ico_returns_svg(tmp_path: Path) -> None:
+    """Empty hub answers GET /favicon.ico with 200 image/svg+xml (never 404 or HTML)."""
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
     try:
-        # Empty hub still serves clean SVG (never 404 or HTML)
-        status, ctype, body = get_favicon("/favicon.ico")
+        status, ctype, body = _http_get_text(port, "/favicon.ico")
         assert status == 200
         assert ctype.startswith("image/svg+xml")
         assert "<svg " in body and "#3fb950" not in body
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
-        # Register two repos with 0 ready PRs
-        (out_a / "status.json").write_text(json.dumps({"repo": "acme/a", "summary": {"ready_for_user": 0}}))
-        (out_b / "status.json").write_text(json.dumps({"repo": "acme/b", "summary": {"ready_for_user": 0}}))
-        target_a, _ = server.register_repo(repo_a, label="a", out_dir=out_a)
+
+def test_statuspage_server_favicon_ico_shows_green_dot_when_any_hub_repo_ready(tmp_path: Path) -> None:
+    """Root GET /favicon.ico adds the #3fb950 green dot when any non-primary hub repo is ready."""
+    repo_a, repo_b = tmp_path / "repo-a", tmp_path / "repo-b"
+    out_a, out_b = tmp_path / "out-a", tmp_path / "out-b"
+    _init_git_repo(repo_a)
+    _init_git_repo(repo_b)
+    out_a.mkdir()
+    out_b.mkdir()
+    (out_a / "status.json").write_text(json.dumps({"repo": "acme/a", "summary": {"ready_for_user": 0}}))
+    (out_b / "status.json").write_text(json.dumps({"repo": "acme/b", "summary": {"ready_for_user": 1}}))
+
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        server.register_repo(repo_a, label="a", out_dir=out_a)
         server.register_repo(repo_b, label="b", out_dir=out_b)
-
-        status, ctype, body = get_favicon("/favicon.ico")
-        assert status == 200
-        assert ctype.startswith("image/svg+xml")
-        assert "#3fb950" not in body
-
-        # Repo B becomes ready -> both root and prefixed /favicon.ico include #3fb950 green dot
-        (out_b / "status.json").write_text(json.dumps({"repo": "acme/b", "summary": {"ready_for_user": 1}}))
-        status, ctype, body = get_favicon("/favicon.ico")
+        status, ctype, body = _http_get_text(port, "/favicon.ico")
         assert status == 200
         assert ctype.startswith("image/svg+xml")
         assert "#3fb950" in body
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
-        status_r, ctype_r, body_r = get_favicon(f"/r/{target_a.slug}/favicon.ico")
-        assert status_r == 200
-        assert ctype_r.startswith("image/svg+xml")
-        assert "#3fb950" in body_r
 
-        # Repo B drops back to 0 -> green dot disappears
+def test_statuspage_server_prefixed_favicon_ico_shows_green_dot_when_hub_ready(tmp_path: Path) -> None:
+    """Prefixed /r/<slug>/favicon.ico reflects hub-wide readiness in hub mode."""
+    repo_a, repo_b = tmp_path / "repo-a", tmp_path / "repo-b"
+    out_a, out_b = tmp_path / "out-a", tmp_path / "out-b"
+    _init_git_repo(repo_a)
+    _init_git_repo(repo_b)
+    out_a.mkdir()
+    out_b.mkdir()
+    (out_a / "status.json").write_text(json.dumps({"repo": "acme/a", "summary": {"ready_for_user": 0}}))
+    (out_b / "status.json").write_text(json.dumps({"repo": "acme/b", "summary": {"ready_for_user": 2}}))
+
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        target_a, _ = server.register_repo(repo_a, label="a", out_dir=out_a)
+        server.register_repo(repo_b, label="b", out_dir=out_b)
+        status, ctype, body = _http_get_text(port, f"/r/{target_a.slug}/favicon.ico")
+        assert status == 200
+        assert ctype.startswith("image/svg+xml")
+        assert "#3fb950" in body
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_server_favicon_ico_clears_green_dot_when_hub_drops_to_zero(tmp_path: Path) -> None:
+    """GET /favicon.ico drops the #3fb950 green dot once all hub repos return to 0 ready PRs."""
+    repo_a, repo_b = tmp_path / "repo-a", tmp_path / "repo-b"
+    out_a, out_b = tmp_path / "out-a", tmp_path / "out-b"
+    _init_git_repo(repo_a)
+    _init_git_repo(repo_b)
+    out_a.mkdir()
+    out_b.mkdir()
+    (out_a / "status.json").write_text(json.dumps({"repo": "acme/a", "summary": {"ready_for_user": 0}}))
+    (out_b / "status.json").write_text(json.dumps({"repo": "acme/b", "summary": {"ready_for_user": 1}}))
+
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        server.register_repo(repo_a, label="a", out_dir=out_a)
+        server.register_repo(repo_b, label="b", out_dir=out_b)
+        assert "#3fb950" in _http_get_text(port, "/favicon.ico")[2]
+
         (out_b / "status.json").write_text(json.dumps({"repo": "acme/b", "summary": {"ready_for_user": 0}}))
-        status, _ctype, body = get_favicon("/favicon.ico")
+        status, _ctype, body = _http_get_text(port, "/favicon.ico")
         assert status == 200
         assert "#3fb950" not in body
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_server_favicon_ico_tolerates_malformed_ready_count(tmp_path: Path) -> None:
+    """Malformed non-numeric summary.ready_for_user never crashes /favicon.ico and still inspects other repos."""
+    repo_bad, repo_ok = tmp_path / "repo-bad", tmp_path / "repo-ok"
+    out_bad, out_ok = tmp_path / "out-bad", tmp_path / "out-ok"
+    _init_git_repo(repo_bad)
+    _init_git_repo(repo_ok)
+    out_bad.mkdir()
+    out_ok.mkdir()
+    (out_bad / "status.json").write_text(json.dumps({"repo": "acme/bad", "summary": {"ready_for_user": "not-a-num"}}))
+    (out_ok / "status.json").write_text(json.dumps({"repo": "acme/ok", "summary": {"ready_for_user": 1}}))
+
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        server.register_repo(repo_bad, label="bad", out_dir=out_bad)
+        server.register_repo(repo_ok, label="ok", out_dir=out_ok)
+        status, ctype, body = _http_get_text(port, "/favicon.ico")
+        assert status == 200
+        assert ctype.startswith("image/svg+xml")
+        assert "#3fb950" in body
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_server_hub_index_rewrites_favicon_for_aggregate_ready_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hub root GET / serves the green-dot favicon on initial paint when a non-primary repo is ready."""
+    repo_a, repo_b = tmp_path / "repo-a", tmp_path / "repo-b"
+    out_a, out_b = tmp_path / "out-a", tmp_path / "out-b"
+    _init_git_repo(repo_a)
+    _init_git_repo(repo_b)
+    _render_and_verify(monkeypatch, out_a, _make_payload("acme/a", []))
+    out_b.mkdir()
+    (out_b / "status.json").write_text(json.dumps({"repo": "acme/b", "summary": {"ready_for_user": 1}}))
+
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        server.register_repo(repo_a, label="a", out_dir=out_a)
+        server.register_repo(repo_b, label="b", out_dir=out_b)
+        status, _ctype, body = _http_get_text(port, "/")
+        assert status == 200
+        assert f'href="{sp.statuspage_favicon_data_uri(True)}"' in body
+        assert 'data-hub-ready="1"' in body
     finally:
         stop_event.set()
         server.shutdown()

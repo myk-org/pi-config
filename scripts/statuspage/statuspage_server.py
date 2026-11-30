@@ -89,13 +89,40 @@ def _statuspage_favicon_data_uri(has_ready: bool = False) -> str:
     return str(_load_statuspage_mod().statuspage_favicon_data_uri(has_ready))
 
 
+_FAVICON_LINK_RE = re.compile(r'<link\b[^>]*\bid="statuspage-favicon"[^>]*>', re.IGNORECASE)
+
+
+def _parse_ready_count(raw: Any) -> int:
+    """Safely parse ``summary.ready_for_user`` without crashing on malformed JSON values."""
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        log.debug("ignoring malformed ready_for_user value: %r", raw)
+        return 0
+
+
 def _any_target_has_ready(targets: list[RepoTarget]) -> bool:
     """Return True when any target's latest ``status.json`` reports ``ready_for_user >= 1``."""
     for target in targets:
         summary = _repo_summary_entry(target).get("summary")
-        if isinstance(summary, dict) and int(summary.get("ready_for_user") or 0) >= 1:
+        if isinstance(summary, dict) and _parse_ready_count(summary.get("ready_for_user")) >= 1:
             return True
     return False
+
+
+def _inject_hub_favicon(html_bytes: bytes, *, has_ready: bool) -> bytes:
+    """Rewrite the inline favicon link in served hub HTML to reflect aggregate hub readiness."""
+    try:
+        html = html_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return html_bytes
+    href = _statuspage_favicon_data_uri(has_ready)
+    hint = ' data-hub-ready="1"' if has_ready else ""
+    replacement = f'<link id="statuspage-favicon" rel="icon" type="image/svg+xml" href="{href}"{hint}>'
+    updated, count = _FAVICON_LINK_RE.subn(lambda _m: replacement, html, count=1)
+    return updated.encode("utf-8") if count else html_bytes
 
 
 DEFAULT_REGISTRY_PATH = Path.home() / ".pi" / "statuspage" / "repos.json"
@@ -525,10 +552,13 @@ def _sanitize_label(raw: str) -> str:
     return cleaned[:128]
 
 
-def _fallback_html(target: RepoTarget | None) -> bytes:
+def _fallback_html(target: RepoTarget | None, *, has_ready: bool | None = None) -> bytes:
     label = _sanitize_label(target.label if target is not None else "Projects") or "Projects"
     safe_label = html_escape(label, quote=True)
     template = (Path(__file__).parent / "statuspage.html").read_text(encoding="utf-8")
+    effective_ready = (
+        bool(has_ready) if has_ready is not None else (_any_target_has_ready([target]) if target is not None else False)
+    )
     empty_payload: dict[str, Any] = {
         "generated_at": "",
         "repo": label,
@@ -544,7 +574,7 @@ def _fallback_html(target: RepoTarget | None) -> bytes:
     }
     replacements = {
         "__TITLE__": f"{safe_label} — PR status",
-        "__FAVICON__": _statuspage_favicon_data_uri(False),
+        "__FAVICON__": _statuspage_favicon_data_uri(effective_ready),
         "__SHARED_THEME_CSS__": _load_shared_theme_css(),
         "__HEADING__": f"{safe_label} PR status <span>— CI, reviews</span>",
         "__META__": "",
@@ -719,7 +749,13 @@ class StatusPageHandler(BaseHTTPRequestHandler):
 
         if not candidate.is_file():
             if clean_rel == "index.html" and fallback_target is not None:
-                self._send_bytes(200, "text/html; charset=utf-8", _fallback_html(fallback_target))
+                is_multi = self.server.multi_repo or self.server.hub_mode
+                scope = self.server.snapshot_targets() if is_multi else [fallback_target]
+                has_ready = _any_target_has_ready(scope)
+                body = _fallback_html(fallback_target, has_ready=has_ready)
+                if has_ready:
+                    body = _inject_hub_favicon(body, has_ready=True)
+                self._send_bytes(200, "text/html; charset=utf-8", body)
                 return
             self._send_json(404, {"error": f"not found: {clean_rel}"})
             return
@@ -734,6 +770,8 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         except OSError as exc:
             self._send_json(500, {"error": str(exc)})
             return
+        if clean_rel == "index.html" and (self.server.multi_repo or self.server.hub_mode):
+            data = _inject_hub_favicon(data, has_ready=_any_target_has_ready(self.server.snapshot_targets()))
         self._send_bytes(200, ctype, data)
 
     def _handle_refresh(self, target: RepoTarget) -> None:

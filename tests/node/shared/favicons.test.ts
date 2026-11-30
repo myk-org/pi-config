@@ -184,6 +184,7 @@ describe("Status Page dynamic green-dot favicon badge (#1621)", () => {
   interface MockRepoEntry {
     slug: string;
     label: string;
+    generated_at?: string;
     summary: { open: number; ready_for_user: number };
   }
 
@@ -220,9 +221,11 @@ describe("Status Page dynamic green-dot favicon badge (#1621)", () => {
     initialPayload: ReturnType<typeof buildPayload>;
     reposPayload?: { multi: boolean; hub: boolean; repos: MockRepoEntry[] };
     statusByUrl?: Record<string, ReturnType<typeof buildPayload>>;
+    hubReadyHint?: boolean;
+    customFetch?: (cleanPath: string) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
   }) {
     const template = readFileSync(STATUSPAGE_HTML, "utf8");
-    const html = template
+    let html = template
       .replace("__TITLE__", "Test — PR status")
       .replace("__FAVICON__", "")
       .replace("__SHARED_THEME_CSS__", "")
@@ -238,6 +241,13 @@ describe("Status Page dynamic green-dot favicon badge (#1621)", () => {
       .replace("__OPEN_ISSUES__", "")
       .replace("__MERGED__", "")
       .replace("__DATA__", JSON.stringify(opts.initialPayload).replace(/<\//g, "<\\/"));
+
+    if (opts.hubReadyHint) {
+      html = html.replace(
+        '<link id="statuspage-favicon" rel="icon" type="image/svg+xml" href="">',
+        '<link id="statuspage-favicon" rel="icon" type="image/svg+xml" href="" data-hub-ready="1">',
+      );
+    }
 
     const eventListeners = new Map<string, Array<(ev: { data?: string }) => void>>();
     let currentReposPayload = opts.reposPayload ?? { multi: false, hub: false, repos: [] };
@@ -264,6 +274,7 @@ describe("Status Page dynamic green-dot favicon badge (#1621)", () => {
         window.setInterval = () => 0;
         window.fetch = async (rawUrl: string) => {
           const clean = String(rawUrl).split("?")[0];
+          if (opts.customFetch) return opts.customFetch(clean);
           if (clean === "/repos.json") {
             return { ok: true, status: 200, json: async () => currentReposPayload };
           }
@@ -280,6 +291,7 @@ describe("Status Page dynamic green-dot favicon badge (#1621)", () => {
 
     return {
       dom,
+      flush,
       getFaviconSvg: () => {
         const link = dom.window.document.getElementById("statuspage-favicon");
         assert.ok(link, "Expected #statuspage-favicon link element");
@@ -320,7 +332,7 @@ describe("Status Page dynamic green-dot favicon badge (#1621)", () => {
     }
   });
 
-  it("shows green dot in hub mode when ANY inactive repo has ready_for_user >= 1 and clears when all reach 0", async () => {
+  it("shows green dot in hub mode when an inactive repo has ready_for_user >= 1", async () => {
     const alpha0 = buildPayload("acme/alpha", 0, "2026-01-01T00:00:00Z");
     const page = await mountStatusPage({
       initialPayload: alpha0,
@@ -328,37 +340,176 @@ describe("Status Page dynamic green-dot favicon badge (#1621)", () => {
         multi: true,
         hub: true,
         repos: [
-          { slug: "alpha", label: "alpha", summary: { open: 1, ready_for_user: 0 } },
-          { slug: "beta", label: "beta", summary: { open: 1, ready_for_user: 1 } },
+          { slug: "alpha", label: "alpha", generated_at: "2026-01-01T00:00:00Z", summary: { open: 1, ready_for_user: 0 } },
+          { slug: "beta", label: "beta", generated_at: "2026-01-01T00:00:00Z", summary: { open: 1, ready_for_user: 1 } },
         ],
       },
       statusByUrl: { "/r/alpha/status.json": alpha0 },
     });
     try {
-      // Active repo alpha has 0 ready, but hub peer beta has 1 ready -> green dot ON
       assert.equal(page.getFaviconSvg().includes("#3fb950"), true);
+    } finally {
+      page.close();
+    }
+  });
 
-      // Beta drops to 0 via SSE update -> green dot OFF without page reload
+  it("clears green dot in hub mode once every hub repo drops to 0 ready PRs", async () => {
+    const alpha0 = buildPayload("acme/alpha", 0, "2026-01-01T00:00:00Z");
+    const page = await mountStatusPage({
+      initialPayload: alpha0,
+      reposPayload: {
+        multi: true,
+        hub: true,
+        repos: [
+          { slug: "alpha", label: "alpha", generated_at: "2026-01-01T00:00:00Z", summary: { open: 1, ready_for_user: 0 } },
+          { slug: "beta", label: "beta", generated_at: "2026-01-01T00:00:00Z", summary: { open: 1, ready_for_user: 1 } },
+        ],
+      },
+      statusByUrl: { "/r/alpha/status.json": alpha0 },
+    });
+    try {
+      assert.equal(page.getFaviconSvg().includes("#3fb950"), true);
       page.setReposPayload({
         multi: true,
         hub: true,
         repos: [
-          { slug: "alpha", label: "alpha", summary: { open: 1, ready_for_user: 0 } },
-          { slug: "beta", label: "beta", summary: { open: 0, ready_for_user: 0 } },
+          { slug: "alpha", label: "alpha", generated_at: "2026-01-01T00:00:00Z", summary: { open: 1, ready_for_user: 0 } },
+          { slug: "beta", label: "beta", generated_at: "2026-01-01T00:01:00Z", summary: { open: 0, ready_for_user: 0 } },
         ],
       });
       await page.emitSse("update", { slug: "beta", generated_at: "2026-01-01T00:01:00Z" });
       assert.equal(page.getFaviconSvg().includes("#3fb950"), false);
+    } finally {
+      page.close();
+    }
+  });
 
-      // Active repo alpha transitions 0 -> 1 via status.json before /repos.json catches up -> green dot ON
-      page.setStatusFor("/r/alpha/status.json", buildPayload("acme/alpha", 1, "2026-01-01T00:02:00Z"));
+  it("uses newer /repos.json summary for the active repo when status.json fetch fails", async () => {
+    const alpha0 = buildPayload("acme/alpha", 0, "2026-01-01T00:00:00Z");
+    let failStatus = false;
+    let reposPayload = {
+      multi: true,
+      hub: true,
+      repos: [
+        { slug: "alpha", label: "alpha", generated_at: "2026-01-01T00:00:00Z", summary: { open: 1, ready_for_user: 0 } },
+        { slug: "beta", label: "beta", generated_at: "2026-01-01T00:00:00Z", summary: { open: 0, ready_for_user: 0 } },
+      ],
+    };
+    const page = await mountStatusPage({
+      initialPayload: alpha0,
+      customFetch: async (cleanPath) => {
+        if (cleanPath === "/repos.json") {
+          return { ok: true, status: 200, json: async () => reposPayload };
+        }
+        if (cleanPath === "/r/alpha/status.json" && !failStatus) {
+          return { ok: true, status: 200, json: async () => alpha0 };
+        }
+        return { ok: false, status: 503, json: async () => ({}) };
+      },
+    });
+    try {
+      assert.equal(page.getFaviconSvg().includes("#3fb950"), false);
+      failStatus = true;
+      reposPayload = {
+        multi: true,
+        hub: true,
+        repos: [
+          { slug: "alpha", label: "alpha", generated_at: "2026-01-01T00:02:00Z", summary: { open: 1, ready_for_user: 1 } },
+          { slug: "beta", label: "beta", generated_at: "2026-01-01T00:00:00Z", summary: { open: 0, ready_for_user: 0 } },
+        ],
+      };
       await page.emitSse("update", { slug: "alpha", generated_at: "2026-01-01T00:02:00Z" });
       assert.equal(page.getFaviconSvg().includes("#3fb950"), true);
+    } finally {
+      page.close();
+    }
+  });
 
-      // Active repo alpha drops back to 0 while /repos.json still lags -> green dot OFF
-      page.setStatusFor("/r/alpha/status.json", buildPayload("acme/alpha", 0, "2026-01-01T00:03:00Z"));
-      await page.emitSse("update", { slug: "alpha", generated_at: "2026-01-01T00:03:00Z" });
+  it("ignores late out-of-order /repos.json responses so stale hub alerts cannot return", async () => {
+    const alpha0 = buildPayload("acme/alpha", 0, "2026-01-01T00:00:00Z");
+    const resolvers: Array<() => void> = [];
+    let callNum = 0;
+    const page = await mountStatusPage({
+      initialPayload: alpha0,
+      customFetch: async (cleanPath) => {
+        if (cleanPath === "/r/alpha/status.json") {
+          return { ok: true, status: 200, json: async () => alpha0 };
+        }
+        if (cleanPath === "/repos.json") {
+          callNum += 1;
+          const idx = callNum;
+          if (idx === 1) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                multi: true,
+                hub: true,
+                repos: [
+                  { slug: "alpha", label: "alpha", generated_at: "2026-01-01T00:00:00Z", summary: { open: 0, ready_for_user: 0 } },
+                  { slug: "beta", label: "beta", generated_at: "2026-01-01T00:00:00Z", summary: { open: 1, ready_for_user: 1 } },
+                ],
+              }),
+            };
+          }
+          if (idx === 2) {
+            // Delayed stale response still reporting beta ready=1
+            await new Promise<void>((resolve) => { resolvers.push(resolve); });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                multi: true,
+                hub: true,
+                repos: [
+                  { slug: "alpha", label: "alpha", generated_at: "2026-01-01T00:00:00Z", summary: { open: 0, ready_for_user: 0 } },
+                  { slug: "beta", label: "beta", generated_at: "2026-01-01T00:01:00Z", summary: { open: 1, ready_for_user: 1 } },
+                ],
+              }),
+            };
+          }
+          // Newer response (call #3) resolves immediately with beta ready=0
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              multi: true,
+              hub: true,
+              repos: [
+                { slug: "alpha", label: "alpha", generated_at: "2026-01-01T00:00:00Z", summary: { open: 0, ready_for_user: 0 } },
+                { slug: "beta", label: "beta", generated_at: "2026-01-01T00:02:00Z", summary: { open: 0, ready_for_user: 0 } },
+              ],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+    try {
+      assert.equal(page.getFaviconSvg().includes("#3fb950"), true);
+      // Fire slow request #2, then fast request #3
+      await page.emitSse("update", { slug: "beta", generated_at: "2026-01-01T00:01:00Z" });
+      await page.emitSse("update", { slug: "beta", generated_at: "2026-01-01T00:02:00Z" });
       assert.equal(page.getFaviconSvg().includes("#3fb950"), false);
+
+      // Now let the older request #2 finish late — green dot must stay cleared
+      assert.equal(resolvers.length, 1);
+      resolvers[0]();
+      await page.flush();
+      assert.equal(page.getFaviconSvg().includes("#3fb950"), false);
+    } finally {
+      page.close();
+    }
+  });
+
+  it("preserves the server-injected hub ready badge on first paint when /repos.json fails", async () => {
+    const page = await mountStatusPage({
+      initialPayload: buildPayload("acme/alpha", 0, "2026-01-01T00:00:00Z"),
+      hubReadyHint: true,
+      customFetch: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+    });
+    try {
+      assert.equal(page.getFaviconSvg().includes("#3fb950"), true);
     } finally {
       page.close();
     }
