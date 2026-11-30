@@ -38,25 +38,25 @@ from typing import Any
 
 log = logging.getLogger("statuspage")
 
-SHARED_THEME_TOKENS_REL = Path("extensions") / "shared" / "ui" / "theme-tokens.css"
+SHARED_THEME_TOKENS_PATH = Path(__file__).resolve().parents[2] / "extensions" / "shared" / "ui" / "theme-tokens.css"
 
 
 def load_shared_theme_css() -> str:
-    """Load the canonical shared dark theme CSS tokens for inline embedding."""
-    candidates = [
-        Path(__file__).resolve().parents[2] / SHARED_THEME_TOKENS_REL,
-        Path.home() / ".pi" / "agent" / "npm" / "node_modules" / "pi-orchestrator-config" / SHARED_THEME_TOKENS_REL,
-    ]
-    for candidate in candidates:
-        try:
-            if candidate.is_file():
-                css = candidate.read_text(encoding="utf-8").strip()
-                log.debug("loaded shared theme CSS from %s (%d bytes)", candidate, len(css))
-                return css
-        except OSError as exc:
-            log.warning("failed reading shared theme CSS at %s: %s", candidate, exc)
-    log.warning("shared theme CSS not found in %s; falling back to empty inline block", candidates)
-    return ""
+    """Load the canonical shared dark theme CSS tokens for inline embedding.
+
+    Fails fast with ``FileNotFoundError`` when the bundled asset is missing or empty,
+    matching how ``statuspage.html`` is loaded so the page never silently renders
+    with unresolved CSS color variables.
+    """
+    if not SHARED_THEME_TOKENS_PATH.is_file():
+        log.error("shared theme CSS asset missing at %s", SHARED_THEME_TOKENS_PATH)
+        raise FileNotFoundError(f"Shared theme CSS not found: {SHARED_THEME_TOKENS_PATH}")
+    css = SHARED_THEME_TOKENS_PATH.read_text(encoding="utf-8").strip()
+    if not css:
+        log.error("shared theme CSS asset is empty at %s", SHARED_THEME_TOKENS_PATH)
+        raise ValueError(f"Shared theme CSS is empty: {SHARED_THEME_TOKENS_PATH}")
+    log.debug("loaded shared theme CSS from %s (%d bytes)", SHARED_THEME_TOKENS_PATH, len(css))
+    return css
 
 
 OPEN = {"pending", "partial_implementation", "not_implemented", "focus_areas_edited"}

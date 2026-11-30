@@ -1814,6 +1814,30 @@ def test_verify_statuspage_catches_missing_shared_theme_tokens(tmp_path: Path, m
     (out_dir / "index.html").write_text(unreplaced, encoding="utf-8")
     assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/theme-drift"]) == 1
 
+    # Appending a later CSS override must also fail even when the original stylesheet remains intact.
+    overridden_root = rendered.replace("</style>", "\n:root { --pi-bg: #ffffff; }\n</style>", 1)
+    (out_dir / "index.html").write_text(overridden_root, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/theme-drift"]) == 1
+
+    overridden_surface = rendered.replace("</style>", "\n:root { --surface-0: #ffffff; }\n</style>", 1)
+    (out_dir / "index.html").write_text(overridden_surface, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/theme-drift"]) == 1
+
+
+def test_load_shared_theme_css_fails_fast_when_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing bundled theme-tokens.css raises FileNotFoundError instead of silently emitting empty CSS."""
+    monkeypatch.setattr(sp, "SHARED_THEME_TOKENS_PATH", tmp_path / "missing-theme-tokens.css")
+    with pytest.raises(FileNotFoundError, match="Shared theme CSS not found"):
+        sp.load_shared_theme_css()
+
+
+def test_statuspage_server_reuses_statuspage_theme_loader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """statuspage_server._load_shared_theme_css delegates to statuspage.load_shared_theme_css."""
+    monkeypatch.setattr(sp_srv, "_STATUSPAGE_MOD", sp)
+    sentinel = ":root { --pi-bg: #010409; }"
+    monkeypatch.setattr(sp, "load_shared_theme_css", lambda: sentinel)
+    assert sp_srv._load_shared_theme_css() == sentinel
+
 
 def test_shared_theme_tokens_parity_across_all_three_uis() -> None:
     """PiDash, PiDiff, and Status Page all consume extensions/shared/ui/theme-tokens.css."""
@@ -1834,6 +1858,11 @@ def test_shared_theme_tokens_parity_across_all_three_uis() -> None:
         "--pi-ring: #388bfd",
         "--pi-scrollbar-thumb: #30363d",
         "--pi-scrollbar-thumb-hover: #656d76",
+        "--pi-text-subtle: #8b949e",
+        "--pi-ok-soft: #17331f",
+        "--pi-warn-soft: #2e2410",
+        "--pi-bad-soft: #331917",
+        "--pi-info-soft: #10243a",
     ):
         assert expected in theme_css
 

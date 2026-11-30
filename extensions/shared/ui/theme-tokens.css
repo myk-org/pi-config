@@ -19,6 +19,11 @@
   --pi-sidebar-border: #30363d;
   --pi-scrollbar-thumb: #30363d;
   --pi-scrollbar-thumb-hover: #656d76;
+  --pi-text-subtle: #8b949e;
+  --pi-ok-soft: #17331f;
+  --pi-warn-soft: #2e2410;
+  --pi-bad-soft: #331917;
+  --pi-info-soft: #10243a;
 }
 
 /* :root.dark and :root[data-theme="dark"] carry (0,2,0) specificity so importing

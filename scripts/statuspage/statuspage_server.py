@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import logging
 import mimetypes
@@ -53,23 +54,24 @@ from urllib.request import Request, urlopen
 log = logging.getLogger("statuspage_server")
 
 SCRIPT = Path(__file__).with_name("statuspage.py")
-SHARED_THEME_TOKENS_REL = Path("extensions") / "shared" / "ui" / "theme-tokens.css"
+_STATUSPAGE_MOD: Any | None = None
 
 
 def _load_shared_theme_css() -> str:
-    """Load canonical shared dark theme CSS tokens for fallback HTML rendering."""
-    candidates = [
-        Path(__file__).resolve().parents[2] / SHARED_THEME_TOKENS_REL,
-        Path.home() / ".pi" / "agent" / "npm" / "node_modules" / "pi-orchestrator-config" / SHARED_THEME_TOKENS_REL,
-    ]
-    for candidate in candidates:
-        try:
-            if candidate.is_file():
-                return candidate.read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            log.warning("failed reading shared theme CSS at %s: %s", candidate, exc)
-    log.warning("shared theme CSS not found in %s; falling back to empty inline block", candidates)
-    return ""
+    """Delegate shared theme CSS loading to ``statuspage.load_shared_theme_css``."""
+    global _STATUSPAGE_MOD
+    if _STATUSPAGE_MOD is None:
+        existing = sys.modules.get("statuspage") or sys.modules.get("builtin_statuspage")
+        if existing is not None and callable(getattr(existing, "load_shared_theme_css", None)):
+            _STATUSPAGE_MOD = existing
+        else:
+            spec = importlib.util.spec_from_file_location("_statuspage_theme_source", SCRIPT)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to load statuspage module from {SCRIPT}")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _STATUSPAGE_MOD = mod
+    return str(_STATUSPAGE_MOD.load_shared_theme_css())
 
 
 DEFAULT_REGISTRY_PATH = Path.home() / ".pi" / "statuspage" / "repos.json"

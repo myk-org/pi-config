@@ -22,24 +22,100 @@ GATE_CHECKS = frozenset({"can-be-merged", "verified"})
 PASSING_BUCKETS = frozenset({"pass", "skipping"})
 SHARED_THEME_TOKENS_PATH = Path(__file__).resolve().parents[2] / "extensions" / "shared" / "ui" / "theme-tokens.css"
 
+_EXPECTED_DARK_TOKENS: dict[str, str] = {
+    "--pi-bg": "#010409",
+    "--pi-card": "#0d1117",
+    "--pi-border": "#30363d",
+    "--surface-0": "#010409",
+    "--surface-1": "#0d1117",
+    "--surface-2": "#161b22",
+    "--border": "#30363d",
+    "--border-strong": "#30363d",
+    "--text-1": "#ffffff",
+    "--text-2": "#c3cbd4",
+    "--text-3": "#8b949e",
+    "--info": "#388bfd",
+}
+
+_VAR_REF_RE = re.compile(r"^var\(\s*(--[a-z0-9-]+)(?:\s*,\s*([^)]+))?\s*\)$", re.IGNORECASE)
+
+
+def _strip_light_media_blocks(css: str) -> str:
+    """Remove ``@media (prefers-color-scheme: light) { ... }`` blocks using balanced braces."""
+    out: list[str] = []
+    idx = 0
+    pattern = re.compile(r"@media\s*\(\s*prefers-color-scheme\s*:\s*light\s*\)\s*\{", re.IGNORECASE)
+    while idx < len(css):
+        match = pattern.search(css, idx)
+        if not match:
+            out.append(css[idx:])
+            break
+        out.append(css[idx : match.start()])
+        depth = 1
+        pos = match.end()
+        while pos < len(css) and depth > 0:
+            if css[pos] == "{":
+                depth += 1
+            elif css[pos] == "}":
+                depth -= 1
+            pos += 1
+        idx = pos
+    return "".join(out)
+
+
+def _resolve_effective_dark_tokens(css: str) -> dict[str, str]:
+    """Compute effective dark-mode custom properties on ``<html data-theme='dark'>``."""
+    stripped = _strip_light_media_blocks(re.sub(r"/\*[\s\S]*?\*/", "", css))
+    # Track winning declarations by (specificity, source_order) to mirror CSS cascade.
+    entries: dict[str, tuple[int, int, str]] = {}
+    order = 0
+    for block in re.finditer(r"([^{}@;]+)\{([^{}]*)\}", stripped):
+        selectors = [s.strip() for s in block.group(1).split(",") if s.strip()]
+        best_spec = 0
+        for sel in selectors:
+            if sel in (':root[data-theme="dark"]', ":root[data-theme=dark]"):
+                best_spec = max(best_spec, 2)
+            elif sel in (":root", '[data-theme="dark"]', "[data-theme=dark]"):
+                best_spec = max(best_spec, 1)
+        if best_spec == 0:
+            continue
+        for decl in re.finditer(r"(--[a-z0-9-]+)\s*:\s*([^;]+);", block.group(2), flags=re.IGNORECASE):
+            order += 1
+            name = decl.group(1).lower()
+            value = decl.group(2).strip().lower()
+            prev = entries.get(name)
+            if prev is None or (best_spec, order) >= (prev[0], prev[1]):
+                entries[name] = (best_spec, order, value)
+
+    raw = {k: v for k, (_, _, v) in entries.items()}
+
+    def resolve(name: str, seen: frozenset[str] | None = None) -> str | None:
+        visited = seen or frozenset()
+        if name in visited or name not in raw:
+            return None
+        val = raw[name]
+        ref = _VAR_REF_RE.match(val)
+        if not ref:
+            return val
+        target = ref.group(1).lower()
+        resolved = resolve(target, visited | {name})
+        if resolved is not None:
+            return resolved
+        return ref.group(2).strip().lower() if ref.group(2) else None
+
+    return {k: resolved for k in raw if (resolved := resolve(k)) is not None}
+
 
 def _shared_theme_tokens_ok(html: str, css: str) -> bool:
-    """Verify generated HTML inlines the canonical shared dark theme tokens."""
+    """Verify generated HTML inlines the canonical shared dark theme tokens without later overrides."""
     if "__SHARED_THEME_CSS__" in html:
-        return False
-    required_snippets = (
-        "--pi-bg: #010409",
-        "--pi-card: #0d1117",
-        "--pi-border: #30363d",
-        "--surface-0: var(--background)",
-    )
-    if not all(snippet in css for snippet in required_snippets):
         return False
     if SHARED_THEME_TOKENS_PATH.is_file():
         expected_css = SHARED_THEME_TOKENS_PATH.read_text(encoding="utf-8").strip()
         if expected_css not in css:
             return False
-    return True
+    effective = _resolve_effective_dark_tokens(css)
+    return all(effective.get(token) == expected for token, expected in _EXPECTED_DARK_TOKENS.items())
 
 
 def _has_blocking_merge_state(pr: dict, *, strict_behind_blocks: bool = False) -> bool:
