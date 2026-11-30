@@ -2,15 +2,26 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
+import { resolveComsDir } from "../../../extensions/coms/coms-registry.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import { evaluateBashPolicy } from "../../../extensions/orchestrator/bash-policy.ts";
 import { registerCron } from "../../../extensions/orchestrator/cron.ts";
 import { registerDreaming } from "../../../extensions/orchestrator/dreaming.ts";
+import { pruneEmbeddings } from "../../../extensions/orchestrator/memory-embeddings.ts";
 import { markNeedsReview, readReviewState } from "../../../extensions/orchestrator/pi-config-review-state.ts";
 import { registerPrRetro } from "../../../extensions/orchestrator/pr-retro.ts";
+import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { createReviewLearning } from "../../../extensions/orchestrator/review-learning.ts";
-import { getProjectStateDbPath, getWorktreeStateDbPath } from "../../../extensions/orchestrator/state-db.ts";
+import {
+  closeStateDb,
+  CURRENT_SCHEMA_VERSION,
+  getProjectStateDbPath,
+  getWorktreeStateDbPath,
+  openStateDb,
+} from "../../../extensions/orchestrator/state-db.ts";
+import { inspectLiveComsPeers } from "../../../extensions/orchestrator/worktree-helpers.ts";
 import { registerDaemonCommand, registerDaemonManageTool } from "../../../extensions/shared/daemon-manager.ts";
 import { hasInteractiveTui, isHeadlessChildSession } from "../../../extensions/shared/live-ctx.ts";
 import { registerStatuspage } from "../../../extensions/statuspage/statuspage.ts";
@@ -92,6 +103,8 @@ function withSupervisedPeerEnv<T>(value: string | undefined, fn: () => T): T {
 }
 
 afterEach(() => {
+  setGlobalSettingsPath(null);
+  clearSettingsCache();
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -371,5 +384,125 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
       assert.equal(restartRes.details.ok, true);
       assert.deepEqual(calledActions, ["status", "restart"]);
     });
+  });
+
+  it("honors PI_COMS_DIR in resolveComsDir when global settings contain empty coms_dir", () => {
+    const repoDir = makeTempDir("pi-coms-empty-repo-");
+    const globalDir = makeTempDir("pi-coms-empty-global-");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    const globalSettings = path.join(globalDir, "pi-config-settings.json");
+    fs.writeFileSync(globalSettings, JSON.stringify({ coms_dir: "" }));
+    setGlobalSettingsPath(globalSettings);
+    clearSettingsCache();
+
+    const prevComsDir = process.env.PI_COMS_DIR;
+    const prevContainer = process.env.PI_COMS_CONTAINER_NAME;
+    try {
+      delete process.env.PI_COMS_CONTAINER_NAME;
+      process.env.PI_COMS_DIR = "/tmp/host-injected-coms";
+      assert.equal(resolveComsDir(repoDir), "/tmp/host-injected-coms");
+    } finally {
+      if (prevComsDir === undefined) delete process.env.PI_COMS_DIR;
+      else process.env.PI_COMS_DIR = prevComsDir;
+      if (prevContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+      else process.env.PI_COMS_CONTAINER_NAME = prevContainer;
+    }
+  });
+
+  it("prefers container-injected PI_COMS_DIR over mirrored coms_dir inside Podman peers", () => {
+    const repoDir = makeTempDir("pi-coms-ct-repo-");
+    const globalDir = makeTempDir("pi-coms-ct-global-");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    const globalSettings = path.join(globalDir, "pi-config-settings.json");
+    fs.writeFileSync(globalSettings, JSON.stringify({ coms_dir: "~/custom-host-coms" }));
+    setGlobalSettingsPath(globalSettings);
+    clearSettingsCache();
+
+    const prevComsDir = process.env.PI_COMS_DIR;
+    const prevContainer = process.env.PI_COMS_CONTAINER_NAME;
+    try {
+      process.env.PI_COMS_CONTAINER_NAME = "pi-peer-proj-w1-12345678";
+      process.env.PI_COMS_DIR = "/home/hostuser/.pi/coms";
+      assert.equal(resolveComsDir(repoDir), "/home/hostuser/.pi/coms");
+    } finally {
+      if (prevComsDir === undefined) delete process.env.PI_COMS_DIR;
+      else process.env.PI_COMS_DIR = prevComsDir;
+      if (prevContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+      else process.env.PI_COMS_CONTAINER_NAME = prevContainer;
+    }
+  });
+
+  it("honors PI_COMS_DIR in inspectLiveComsPeers when global settings contain empty coms_dir", () => {
+    const repoDir = makeTempDir("pi-wt-coms-repo-");
+    const globalDir = makeTempDir("pi-wt-coms-global-");
+    const comsDir = makeTempDir("pi-wt-coms-dir-");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    const globalSettings = path.join(globalDir, "pi-config-settings.json");
+    fs.writeFileSync(globalSettings, JSON.stringify({ coms_dir: "" }));
+    setGlobalSettingsPath(globalSettings);
+    clearSettingsCache();
+
+    const agentsDir = path.join(comsDir, "projects", "demo", "agents");
+    fs.mkdirSync(agentsDir, { recursive: true });
+    const sockPath = path.join(comsDir, "demo.sock");
+    fs.writeFileSync(sockPath, "");
+    fs.writeFileSync(
+      path.join(agentsDir, "peer-a.json"),
+      JSON.stringify({
+        name: "peer-a",
+        cwd: repoDir,
+        pid: process.pid,
+        endpoint: sockPath,
+        heartbeat_at: new Date().toISOString(),
+      }),
+    );
+
+    const prevComsDir = process.env.PI_COMS_DIR;
+    const prevContainer = process.env.PI_COMS_CONTAINER_NAME;
+    try {
+      delete process.env.PI_COMS_CONTAINER_NAME;
+      process.env.PI_COMS_DIR = comsDir;
+      const res = inspectLiveComsPeers(repoDir);
+      assert.equal(res.verified, true);
+      assert.equal(res.peers.length, 1);
+      assert.equal(res.peers[0]?.name, "peer-a");
+    } finally {
+      if (prevComsDir === undefined) delete process.env.PI_COMS_DIR;
+      else process.env.PI_COMS_DIR = prevComsDir;
+      if (prevContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+      else process.env.PI_COMS_CONTAINER_NAME = prevContainer;
+    }
+  });
+
+  it("self-heals missing embeddings table on startup when schema_version is already current", () => {
+    const repoDir = makeTempDir("pi-sdb-heal-");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    const dbPath = getProjectStateDbPath(repoDir);
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+
+    // Simulate a pre-existing host state.db at CURRENT_SCHEMA_VERSION missing the embeddings table
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      CREATE TABLE embedding_meta (id INTEGER PRIMARY KEY CHECK (id = 1), model TEXT NOT NULL, dim INTEGER NOT NULL, pooling TEXT NOT NULL, updated_at TEXT NOT NULL);
+    `);
+    raw
+      .prepare("INSERT INTO schema_version (version, applied_at) VALUES (?, ?)")
+      .run(CURRENT_SCHEMA_VERSION, new Date().toISOString());
+    raw.close();
+
+    try {
+      const db = openStateDb(dbPath);
+      const tables = new Set(
+        (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(
+          (r) => r.name,
+        ),
+      );
+      assert.equal(tables.has("embeddings"), true);
+      assert.equal(tables.has("kv_state"), true);
+      assert.equal(pruneEmbeddings(repoDir, [{ text: "remember this", category: "lesson" }]), 0);
+    } finally {
+      closeStateDb(dbPath);
+    }
   });
 });

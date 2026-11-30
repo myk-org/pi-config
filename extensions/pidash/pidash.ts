@@ -587,7 +587,15 @@ export function registerPidash(
   currentPiEvents = pi.events;
 
   const projectCwd = process.cwd();
-  const pidashPort = getSetting(projectCwd, "pidash_port");
+  const rawContainerPidashPort = (registrationEnv.PI_PIDASH_PORT || "").trim();
+  const parsedContainerPidashPort =
+    registrationEnv.PI_COMS_CONTAINER_NAME && /^\d+$/.test(rawContainerPidashPort)
+      ? Number.parseInt(rawContainerPidashPort, 10)
+      : 0;
+  const pidashPort =
+    parsedContainerPidashPort >= 1 && parsedContainerPidashPort <= 65535
+      ? parsedContainerPidashPort
+      : getSetting(projectCwd, "pidash_port");
   const pidashDisabled = !getSetting(projectCwd, "pidash_enable");
   if (pidashDisabled) {
     registerDaemonCommand(pi, "pidash", false, "pidash_enable");
