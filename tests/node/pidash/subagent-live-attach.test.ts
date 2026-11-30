@@ -460,13 +460,75 @@ describe("subagent child env propagation (#1610)", () => {
         cwd: extWt,
         persistSession: false,
         parentPidashSessionId: `300:${extWt}`,
-        argv: ["--coms", "--project", "home__dev__main-repo"],
+        argv: ["--coms", "--project", "main-repo"],
       });
       assert.equal(realpathSync(spec.env.PI_PIDASH_PROJECT_ROOT!), realpathSync(mainRepo));
-      assert.equal(spec.env.PI_PIDASH_PROJECT, "home__dev__main-repo");
+      assert.equal(spec.env.PI_PIDASH_PROJECT, "main-repo");
     } finally {
       restore();
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers subagent's own git repo over spawner PI_COMS_PARENT_SESSION_ID and inherited projectRoot (#1618)", () => {
+    const root = makeTempDir("subagent-env-crossrepo-");
+    const repoB = path.join(root, "repo-b");
+    const restore = saveAndSetEnv({
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_COMS_PARENT_SESSION_ID: "100:/home/dev/git/repo-a",
+      PI_PIDASH_PROJECT_ROOT: "/home/dev/git/repo-a",
+      PI_PIDASH_PROJECT: "home__dev__git__repo-a",
+      PI_PEER_PROJECT: undefined,
+    });
+    try {
+      mkdirSync(repoB, { recursive: true });
+      execFileSync("git", ["init", "-q"], { cwd: repoB });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoB });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoB });
+      writeFileSync(path.join(repoB, "README.md"), "b\n");
+      execFileSync("git", ["add", "README.md"], { cwd: repoB });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoB });
+
+      const spec = buildSubagentChildSpec({
+        mode: "async",
+        agentName: "worker",
+        agent: { systemPrompt: "Work" },
+        task: "Inspect repo B",
+        cwd: repoB,
+        persistSession: false,
+        parentPidashSessionId: `200:${repoB}`,
+      });
+      assert.equal(realpathSync(spec.env.PI_PIDASH_PROJECT_ROOT!), realpathSync(repoB));
+      assert.equal(spec.env.PI_PIDASH_PROJECT, undefined);
+    } finally {
+      restore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("omits spawner host root when cross-project Podman peer targets a different PI_PEER_PROJECT (#1618)", () => {
+    const restore = saveAndSetEnv({
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_COMS_PARENT_SESSION_ID: "100:/home/dev/git/repo-a",
+      PI_PEER_PROJECT: "home__dev__git__repo-b",
+      PI_PIDASH_PROJECT_ROOT: undefined,
+      PI_PIDASH_PROJECT: undefined,
+    });
+    const sandboxCwd = "/home/dev/.pi/sandboxes/pi-peer-home__dev__git-worker-1234abcd/workspace";
+    try {
+      const spec = buildSubagentChildSpec({
+        mode: "async",
+        agentName: "worker",
+        agent: { systemPrompt: "Work" },
+        task: "Work in repo B",
+        cwd: sandboxCwd,
+        persistSession: false,
+        parentPidashSessionId: `200:${sandboxCwd}`,
+      });
+      assert.equal(spec.env.PI_PIDASH_PROJECT_ROOT, undefined);
+      assert.equal(spec.env.PI_PIDASH_PROJECT, "home__dev__git__repo-b");
+    } finally {
+      restore();
     }
   });
 });
@@ -983,6 +1045,14 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
       cwd: "/home/dev/git/pi-config",
       comsProject: "home__dev__git__pi-config",
     });
+    const peer = makeSession("105:/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace", {
+      cwd: "/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace",
+      containerName: "pi-peer-pi-config-worker-deadbeef",
+      comsName: "worker",
+      comsProject: "home__dev__git__pi-config",
+      supervisedPeer: true,
+      parentSessionId: main.sessionId,
+    });
     // 1. Shutdown Dream whose parent disconnected and whose cwd differs, matched via parentSessionId :cwd suffix
     const shutdownDream = makeSession("150:/tmp/scratch", {
       cwd: "/tmp/scratch",
@@ -1008,8 +1078,8 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
       subagentName: "Dream",
       parentSessionId: "97:/home/dev/.pi/sandboxes/pi-peer-home__dev__git-peer-1618-abcd1234/workspace",
     });
-    // 4. Podman sandbox subagent with no projectRoot/projectSlug matched unambiguously via sandbox prefix
-    const sandboxPrefixSub = makeSession("153:/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace", {
+    // 4. Podman sandbox subagent with restarted peer PID matched via exact peer container/workspace
+    const sandboxExactContainerSub = makeSession("153:/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace", {
       cwd: "/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace",
       subagentChild: true,
       subagentAgent: "ts-expert",
@@ -1017,7 +1087,7 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
     });
 
     const parts = partitionSidebarSessions(
-      [main, shutdownDream, extWorktreeSub, sandboxSlugSub, sandboxPrefixSub],
+      [main, peer, shutdownDream, extWorktreeSub, sandboxSlugSub, sandboxExactContainerSub],
       { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS },
     );
 
@@ -1028,7 +1098,7 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
         shutdownDream.sessionId,
         extWorktreeSub.sessionId,
         sandboxSlugSub.sessionId,
-        sandboxPrefixSub.sessionId,
+        sandboxExactContainerSub.sessionId,
       ]),
     );
   });
@@ -1054,36 +1124,85 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
     assert.deepEqual(parts.groups[0].projectSubagents.map((s) => s.sessionId), [siblingSub.sessionId]);
   });
 
-  it("does not mis-assign an ambiguous truncated sandbox prefix across two same-prefix projects (#1618)", () => {
-    const repoA = makeSession("100:/home/myakove/git/pi-config", { cwd: "/home/myakove/git/pi-config" });
-    const repoB = makeSession("101:/home/myakove/git/rootcoz", { cwd: "/home/myakove/git/rootcoz" });
-    // Both derived slugs truncate to `home__myakove__git` (20 chars), so without projectRoot/projectSlug it is ambiguous.
-    const ambiguousSub = makeSession("201:/home/myakove/.pi/sandboxes/pi-peer-home__myakove__git-worker-1234abcd/workspace", {
-      cwd: "/home/myakove/.pi/sandboxes/pi-peer-home__myakove__git-worker-1234abcd/workspace",
-      subagentChild: true,
-      subagentAgent: "worker",
-      parentSessionId: "200:/home/myakove/.pi/sandboxes/pi-peer-home__myakove__git-worker-1234abcd/workspace",
+  it("routes sibling worktree detached subagent to its specific worktree group and avoids tying ambiguity (#1618)", () => {
+    const wtA = makeSession("100:/home/dev/git/pi-config/.worktrees/wt-a", {
+      cwd: "/home/dev/git/pi-config/.worktrees/wt-a",
+      projectRoot: "/home/dev/git/pi-config",
     });
-    // With propagated projectSlug, it disambiguates cleanly to repoA.
-    const disambiguatedSub = makeSession("202:/home/myakove/.pi/sandboxes/pi-peer-home__myakove__git-dream-5678ef01/workspace", {
-      cwd: "/home/myakove/.pi/sandboxes/pi-peer-home__myakove__git-dream-5678ef01/workspace",
-      projectSlug: "home__myakove__git__pi-config",
+    const wtB = makeSession("101:/home/dev/git/pi-config/.worktrees/wt-b", {
+      cwd: "/home/dev/git/pi-config/.worktrees/wt-b",
+      projectRoot: "/home/dev/git/pi-config",
+    });
+    // Carries shared repo projectRoot, but its parentSessionId identifies wt-b specifically.
+    const wtBSub = makeSession("201:/tmp/scratch", {
+      cwd: "/tmp/scratch",
+      projectRoot: "/home/dev/git/pi-config",
       subagentChild: true,
       subagentAgent: "worker",
-      subagentName: "Dream",
-      parentSessionId: "200:/home/myakove/.pi/sandboxes/pi-peer-home__myakove__git-dream-5678ef01/workspace",
+      parentSessionId: "199:/home/dev/git/pi-config/.worktrees/wt-b",
+    });
+    // Carries only shared repo projectRoot with no worktree-specific signal — ambiguous across wt-a & wt-b.
+    const tiedSub = makeSession("202:/tmp/other", {
+      cwd: "/tmp/other",
+      projectRoot: "/home/dev/git/pi-config",
+      subagentChild: true,
+      subagentAgent: "scout",
+      parentSessionId: "198:/tmp/other",
     });
 
-    const parts = partitionSidebarSessions([repoA, repoB, ambiguousSub, disambiguatedSub], {
+    const parts = partitionSidebarSessions([wtA, wtB, wtBSub, tiedSub], {
       pinnedIds: EMPTY_IDS,
       archivedIds: EMPTY_IDS,
     });
 
-    const piConfigGroup = parts.groups.find((g) => g.cwd === "/home/myakove/git/pi-config");
-    const rootcozGroup = parts.groups.find((g) => g.cwd === "/home/myakove/git/rootcoz");
-    assert.deepEqual(piConfigGroup?.projectSubagents.map((s) => s.sessionId), [disambiguatedSub.sessionId]);
-    assert.deepEqual(rootcozGroup?.projectSubagents, []);
-    assert.deepEqual(parts.orphanSubagents.map((s) => s.sessionId), [ambiguousSub.sessionId]);
+    const groupA = parts.groups.find((g) => g.cwd.endsWith("wt-a"));
+    const groupB = parts.groups.find((g) => g.cwd.endsWith("wt-b"));
+    assert.deepEqual(groupA?.projectSubagents, []);
+    assert.deepEqual(groupB?.projectSubagents.map((s) => s.sessionId), [wtBSub.sessionId]);
+    assert.deepEqual(parts.orphanSubagents.map((s) => s.sessionId), [tiedSub.sessionId]);
+  });
+
+  it("prefers explicit projectSlug over host projectRoot for cross-project detached peer subagents (#1618)", () => {
+    const repoA = makeSession("100:/home/dev/git/repo-a", { cwd: "/home/dev/git/repo-a" });
+    const repoB = makeSession("101:/home/dev/git/repo-b", { cwd: "/home/dev/git/repo-b" });
+    const crossPeerSub = makeSession("201:/home/dev/.pi/sandboxes/pi-peer-home__dev__git-worker-deadbeef/workspace", {
+      cwd: "/home/dev/.pi/sandboxes/pi-peer-home__dev__git-worker-deadbeef/workspace",
+      projectRoot: "/home/dev/git/repo-a",
+      projectSlug: "home__dev__git__repo-b",
+      subagentChild: true,
+      subagentAgent: "worker",
+      subagentName: "Dream",
+      parentSessionId: "200:/home/dev/.pi/sandboxes/pi-peer-home__dev__git-worker-deadbeef/workspace",
+    });
+
+    const parts = partitionSidebarSessions([repoA, repoB, crossPeerSub], {
+      pinnedIds: EMPTY_IDS,
+      archivedIds: EMPTY_IDS,
+    });
+
+    const groupA = parts.groups.find((g) => g.cwd === "/home/dev/git/repo-a");
+    const groupB = parts.groups.find((g) => g.cwd === "/home/dev/git/repo-b");
+    assert.deepEqual(groupA?.projectSubagents, []);
+    assert.deepEqual(groupB?.projectSubagents.map((s) => s.sessionId), [crossPeerSub.sessionId]);
+    assert.equal(parts.orphanSubagents.length, 0);
+  });
+
+  it("never attaches an unattributed pi-config sandbox container to an unrelated shorter-prefix pi project (#1618)", () => {
+    const unrelatedPi = makeSession("100:/home/dev/git/pi", { cwd: "/home/dev/git/pi" });
+    const unattributedPiConfigSub = makeSession("201:/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace", {
+      cwd: "/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace",
+      subagentChild: true,
+      subagentAgent: "worker",
+      parentSessionId: "200:/home/dev/.pi/sandboxes/pi-peer-pi-config-worker-deadbeef/workspace",
+    });
+
+    const parts = partitionSidebarSessions([unrelatedPi, unattributedPiConfigSub], {
+      pinnedIds: EMPTY_IDS,
+      archivedIds: EMPTY_IDS,
+    });
+
+    assert.deepEqual(parts.groups[0].projectSubagents, []);
+    assert.deepEqual(parts.orphanSubagents.map((s) => s.sessionId), [unattributedPiConfigSub.sessionId]);
   });
 
   it("renders nested subagents in SessionSidebar at depth 1 under Main LLM and depth 2 under Peer", async () => {

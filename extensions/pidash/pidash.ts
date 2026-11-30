@@ -551,29 +551,54 @@ function stripWorktreeSuffix(dir: string): string {
   return idx > 0 ? trimmed.slice(0, idx) : trimmed;
 }
 
+function deriveSlugFromPath(dir: string): string {
+  const cleaned = dir.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  return cleaned.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
+}
+
+function basenameFromPath(dir: string): string {
+  const cleaned = dir.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  return cleaned.split(/[\\/]/).pop() || cleaned;
+}
+
+function pathMatchesSlug(dir: string, projectSlug: string | undefined): boolean {
+  const slug = (projectSlug ?? "").trim();
+  if (!slug) return true;
+  return slug === deriveSlugFromPath(dir) || slug === basenameFromPath(dir);
+}
+
 /**
  * Resolve the normalized main repository root for PiDash project-group attachment (#1618).
- * Prefers propagated `PI_PIDASH_PROJECT_ROOT` for subagents, falls back to `tryResolveMainCheckoutRoot`
- * for non-sandbox git worktrees, and uses `PI_COMS_PARENT_SESSION_ID`'s `:cwd` suffix for Podman peers.
+ * Prefers the session's own resolvable non-sandbox git checkout root, falling back to propagated
+ * `PI_PIDASH_PROJECT_ROOT` (for subagents in sandboxes/non-git dirs) or `PI_COMS_PARENT_SESSION_ID`'s
+ * `:cwd` suffix (for same-project Podman peers) only when consistent with any explicit project slug.
  */
 export function resolvePidashProjectRoot(
   cwd: string,
   env: NodeJS.ProcessEnv = process.env,
   subagentChild = false,
 ): string | undefined {
-  if (subagentChild) {
-    const propagated = (env.PI_PIDASH_PROJECT_ROOT || "").trim();
-    if (propagated && !PODMAN_SANDBOX_WORKSPACE_RE.test(propagated)) return propagated;
-  }
   const cwdIsSandbox = PODMAN_SANDBOX_WORKSPACE_RE.test(cwd);
   if (!cwdIsSandbox && cwd) {
     const mainRoot = tryResolveMainCheckoutRoot(cwd);
     if (mainRoot && !PODMAN_SANDBOX_WORKSPACE_RE.test(mainRoot)) return mainRoot;
   }
+  const projectSlug = subagentChild
+    ? (env.PI_PIDASH_PROJECT || env.PI_PEER_PROJECT || "").trim()
+    : (env.PI_PEER_PROJECT || "").trim();
+  if (subagentChild) {
+    const propagated = (env.PI_PIDASH_PROJECT_ROOT || "").trim();
+    if (propagated && !PODMAN_SANDBOX_WORKSPACE_RE.test(propagated) && pathMatchesSlug(propagated, projectSlug)) {
+      return propagated;
+    }
+  }
   if (!subagentChild && env.PI_COMS_SUPERVISED_PEER === "1") {
     const parentCwd = extractCwdFromPidashSessionId(env.PI_COMS_PARENT_SESSION_ID);
     if (parentCwd && !PODMAN_SANDBOX_WORKSPACE_RE.test(parentCwd)) {
-      return tryResolveMainCheckoutRoot(parentCwd) || stripWorktreeSuffix(parentCwd) || undefined;
+      const candidate = tryResolveMainCheckoutRoot(parentCwd) || stripWorktreeSuffix(parentCwd) || undefined;
+      if (candidate && pathMatchesSlug(candidate, projectSlug)) return candidate;
     }
   }
   return undefined;
@@ -1471,9 +1496,13 @@ export function registerPidash(
           ? ((registrationEnv.PI_COMS_PARENT_SESSION_ID || "").trim() || undefined)
           : undefined;
       const projectRoot = resolvePidashProjectRoot(ctx.cwd, registrationEnv, subagentChild);
-      const projectSlug = subagentChild
+      const rawProjectSlug = subagentChild
         ? ((registrationEnv.PI_PIDASH_PROJECT || registrationEnv.PI_PEER_PROJECT || "").trim() || undefined)
         : undefined;
+      const projectSlug =
+        rawProjectSlug && (!projectRoot || pathMatchesSlug(projectRoot, rawProjectSlug))
+          ? rawProjectSlug
+          : undefined;
       const currentSessionFile = ctx.sessionManager?.getSessionFile?.() || ctx.sessionFile || "";
       lastSessionFile = currentSessionFile;
       const reg = JSON.stringify({
