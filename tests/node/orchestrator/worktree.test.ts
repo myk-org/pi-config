@@ -48,6 +48,7 @@ import {
 } from "../../../extensions/orchestrator/worktree-helpers.js";
 import { fakeTheme, fakeTui } from "../helpers/fake-tui.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const SAMPLE_PORCELAIN = [
@@ -195,7 +196,7 @@ describe("parseWorktreePorcelain & listWorktreesAsync (#1316)", () => {
   it("runs real runGitAsync against a temporary git repository", async () => {
     const tmpRepo = makeTempDir("wt-real-git-");
     try {
-      execFileSync("git", ["init", "-q"], { cwd: tmpRepo });
+      execFileSync("git", ["init", "-q"], { cwd: tmpRepo, env: isolatedGitEnv() });
       const res = await runGitAsync(["worktree", "list", "--porcelain"], tmpRepo);
       assert.equal(res.code, 0);
       assert.match(res.stdout, /worktree /);
@@ -1160,13 +1161,14 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
     const wtDir = join(tmpBase, "detached-wt");
     try {
       mkdirSync(mainDir, { recursive: true });
-      execFileSync("git", ["init", "-q"], { cwd: mainDir });
-      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainDir });
-      execFileSync("git", ["config", "user.name", "Test"], { cwd: mainDir });
+      const gitEnv = isolatedGitEnv();
+      execFileSync("git", ["init", "-q"], { cwd: mainDir, env: gitEnv });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainDir, env: gitEnv });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: mainDir, env: gitEnv });
       writeFileSync(join(mainDir, "a.txt"), "hello\n");
-      execFileSync("git", ["add", "a.txt"], { cwd: mainDir });
-      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainDir });
-      execFileSync("git", ["worktree", "add", "-q", "--detach", wtDir, "HEAD"], { cwd: mainDir });
+      execFileSync("git", ["add", "a.txt"], { cwd: mainDir, env: gitEnv });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainDir, env: gitEnv });
+      execFileSync("git", ["worktree", "add", "-q", "--detach", wtDir, "HEAD"], { cwd: mainDir, env: gitEnv });
 
       let statusHandler: ((args: string, ctx: any) => Promise<void>) | undefined;
       const mockPi: any = {
@@ -1208,6 +1210,19 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
   });
 
   it("includes 1-line Worktrees summary in /status when linked worktrees exist", async () => {
+    const base = makeTempDir("wt-status-git-");
+    const mainDir = join(base, "main");
+    const wtDir = join(base, "wt-linked");
+    mkdirSync(mainDir, { recursive: true });
+    const gitEnv = isolatedGitEnv();
+    execFileSync("git", ["init", "-q"], { cwd: mainDir, env: gitEnv });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainDir, env: gitEnv });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: mainDir, env: gitEnv });
+    writeFileSync(join(mainDir, "a.txt"), "hello\n");
+    execFileSync("git", ["add", "a.txt"], { cwd: mainDir, env: gitEnv });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainDir, env: gitEnv });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/linked", wtDir, "HEAD"], { cwd: mainDir, env: gitEnv });
+
     let statusHandler: ((args: string, ctx: any) => Promise<void>) | undefined;
     const mockPi: any = {
       registerCommand(name: string, opts: any) {
@@ -1221,11 +1236,11 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
     let notified = "";
     await statusHandler!("", {
       hasUI: true,
-      cwd: process.cwd(),
+      cwd: mainDir,
       ui: { notify: (msg: string) => { notified = msg; } },
     });
-    // This test runs inside a repo — if linked worktrees exist, verify Worktrees line; always check Git line
     assert.match(notified, /Git:/);
+    assert.match(notified, /Worktrees:/);
   });
 
   it("omits Git and Worktrees lines in /status for non-git directories", async () => {

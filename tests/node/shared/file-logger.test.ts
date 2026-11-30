@@ -5,6 +5,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, it } from "node:test";
+import { tmpdir } from "node:os";
+import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
@@ -159,9 +161,6 @@ describe("file-logger", () => {
     process.chdir(projectDir);
     process.env.HOME = tmpHome;
     process.env.USERPROFILE = tmpHome;
-    process.env.TMPDIR = tmpFallbackBase;
-    process.env.TMP = tmpFallbackBase;
-    process.env.TEMP = tmpFallbackBase;
 
     mkdirSync(join(tmpHome, ".pi"), { recursive: true });
     writeFileSync(join(tmpHome, ".pi", "logs"), "not-a-dir");
@@ -368,6 +367,7 @@ describe("file-logger", () => {
 
   it("providers import enables debug from project settings without project-settings import", () => {
     const project = makeTempDir("pi-file-log-setting-");
+    const home = makeTempDir("pi-file-log-setting-home-");
     mkdirSync(join(project, ".pi"));
     writeFileSync(join(project, ".pi", "pi-config-settings.json"), '{"log_providers":"debug"}');
 
@@ -378,6 +378,7 @@ describe("file-logger", () => {
     `;
     const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], {
       cwd: project,
+      env: isolatedChildEnv(home),
       encoding: "utf8",
     });
 
@@ -392,7 +393,6 @@ describe("file-logger", () => {
     mkdirSync(join(home, ".pi"));
     writeFileSync(join(root, ".pi", "pi-config-settings.json"), '{"log_coms":"debug","private_value":"do-not-log"}');
     const script = `
-      process.env.HOME = ${JSON.stringify(home)};
       delete process.env.__PI_PARENT_SESSION_ID;
       const logger = await import(${JSON.stringify(join(REPO, "extensions/shared/logger.ts"))});
       const fileLogger = await import(${JSON.stringify(join(REPO, "extensions/shared/file-logger.ts"))});
@@ -400,7 +400,11 @@ describe("file-logger", () => {
       const { isLevelEnabled } = fileLogger;
       if (!isLevelEnabled("coms", "debug")) process.exit(1);
     `;
-    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], { cwd: root, encoding: "utf8" });
+    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], {
+      cwd: root,
+      env: isolatedChildEnv(home),
+      encoding: "utf8",
+    });
     const settingsLog = readFileSync(join(home, ".pi", "logs", "settings-source", "audit-session", "main.log"), "utf8");
     const bootstrapLog = readFileSync(join(home, ".pi", "logs", "file-logger-bootstrap", "audit-session", "main.log"), "utf8");
     rmSync(root, { recursive: true, force: true });
@@ -419,11 +423,14 @@ describe("file-logger", () => {
     writeFileSync(join(root, ".pi", "pi-config-settings.json"), '{"log_coms":42}');
     writeFileSync(join(home, ".pi", "pi-config-settings.json"), '{"log_coms":"debug"}');
     const script = `
-      process.env.HOME = ${JSON.stringify(home)};
       const { isLevelEnabled } = await import(${JSON.stringify(join(REPO, "extensions/shared/file-logger.ts"))});
       if (!isLevelEnabled("coms", "debug")) process.exit(1);
     `;
-    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], { cwd: root, encoding: "utf8" });
+    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], {
+      cwd: root,
+      env: isolatedChildEnv(home),
+      encoding: "utf8",
+    });
     rmSync(root, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
     assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -431,6 +438,7 @@ describe("file-logger", () => {
 
   it("caches repository resolution for repeated lookups", () => {
     const root = makeTempDir("pi-file-log-cache-");
+    const home = makeTempDir("pi-file-log-cache-home-");
     mkdirSync(join(root, ".pi"));
     writeFileSync(join(root, ".pi", "pi-config-settings.json"), '{"log_coms":"debug"}');
     const script = `
@@ -441,13 +449,18 @@ describe("file-logger", () => {
       settings.getSetting(process.cwd() + "/.", "log_providers");
       if (resolutions !== 1) process.exit(1);
     `;
-    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], { cwd: root, encoding: "utf8" });
+    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], {
+      cwd: root,
+      env: isolatedChildEnv(home),
+      encoding: "utf8",
+    });
     rmSync(root, { recursive: true, force: true });
     assert.equal(result.status, 0, result.stderr || result.stdout);
   });
 
   it("caches repository fallback for repeated lookups", () => {
     const root = makeTempDir("pi-file-log-cache-fallback-");
+    const home = makeTempDir("pi-file-log-cache-fallback-home-");
     const script = `
       const settings = await import(${JSON.stringify(join(REPO, "extensions/orchestrator/project-settings.ts"))});
       let resolutions = 0;
@@ -456,7 +469,11 @@ describe("file-logger", () => {
       settings.getSetting(process.cwd(), "log_providers");
       if (resolutions !== 1) process.exit(1);
     `;
-    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], { cwd: root, encoding: "utf8" });
+    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], {
+      cwd: root,
+      env: isolatedChildEnv(home),
+      encoding: "utf8",
+    });
     rmSync(root, { recursive: true, force: true });
     assert.equal(result.status, 0, result.stderr || result.stdout);
   });
@@ -470,7 +487,6 @@ describe("file-logger", () => {
     const script = `
       import { writeFileSync } from "node:fs";
       import { join } from "node:path";
-      process.env.HOME = ${JSON.stringify(home)};
       const settings = await import(${JSON.stringify(join(REPO, "extensions/orchestrator/project-settings.ts"))});
       const fileLogger = await import(${JSON.stringify(join(REPO, "extensions/shared/file-logger.ts"))});
       settings.setRepoRootResolverForTests(cwd => cwd);
@@ -485,7 +501,11 @@ describe("file-logger", () => {
       if (settings.getSetting(process.cwd(), "log_coms") !== "error") process.exit(4);
       if (fileLogger.isLevelEnabled("coms", "debug")) process.exit(5);
     `;
-    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], { cwd: root, encoding: "utf8" });
+    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], {
+      cwd: root,
+      env: isolatedChildEnv(home),
+      encoding: "utf8",
+    });
     rmSync(root, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
     assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -493,6 +513,7 @@ describe("file-logger", () => {
 
   it("loads project log settings from a nested directory", () => {
     const root = makeTempDir("pi-file-log-nested-");
+    const home = makeTempDir("pi-file-log-nested-home-");
     const nested = join(root, "a", "b");
     mkdirSync(join(root, ".git"));
     mkdirSync(join(root, ".pi"));
@@ -502,13 +523,18 @@ describe("file-logger", () => {
       const { isLevelEnabled } = await import(${JSON.stringify(join(REPO, "extensions/shared/file-logger.ts"))});
       if (!isLevelEnabled("coms", "debug")) process.exit(1);
     `;
-    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], { cwd: nested, encoding: "utf8" });
+    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], {
+      cwd: nested,
+      env: isolatedChildEnv(home),
+      encoding: "utf8",
+    });
     rmSync(root, { recursive: true, force: true });
     assert.equal(result.status, 0, result.stderr || result.stdout);
   });
 
   it("loads project log settings from a linked worktree", () => {
     const root = makeTempDir("pi-file-log-main-");
+    const home = makeTempDir("pi-file-log-main-home-");
     const worktree = makeTempDir("pi-file-log-worktree-");
     const nested = join(worktree, "nested");
     mkdirSync(join(root, ".git"));
@@ -522,10 +548,44 @@ describe("file-logger", () => {
       const { isLevelEnabled } = await import(${JSON.stringify(join(REPO, "extensions/shared/file-logger.ts"))});
       if (!isLevelEnabled("coms", "debug")) process.exit(1);
     `;
-    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], { cwd: nested, encoding: "utf8" });
+    const result = spawnSync(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], {
+      cwd: nested,
+      env: isolatedChildEnv(home),
+      encoding: "utf8",
+    });
     rmSync(root, { recursive: true, force: true });
     rmSync(worktree, { recursive: true, force: true });
     assert.equal(result.status, 0, result.stderr || result.stdout);
+  });
+
+  it("redirects default log dir into OS tmpdir under NODE_TEST_CONTEXT unless HOME is temp or opted in (#1626)", async () => {
+    const { getPiLogsDir } = await import(`../../../extensions/shared/file-logger.ts?t=${Date.now() + 99}`);
+    const savedNodeTest = process.env.NODE_TEST_CONTEXT;
+    const savedAllowReal = process.env.PI_TEST_ALLOW_REAL_LOGS;
+    try {
+      process.env.NODE_TEST_CONTEXT = "child-v8";
+      delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+
+      // Non-temp HOME must redirect into tmpdir
+      process.env.HOME = "/non-temp-fake-home-1626";
+      const redirected = getPiLogsDir();
+      assert.equal(redirected, join(tmpdir(), `pi-config-test-logs-${process.pid}`));
+
+      // Explicit temp HOME resolves under <HOME>/.pi/logs
+      tmpHome = makeTempDir("pi-file-log-guard-");
+      process.env.HOME = tmpHome;
+      assert.equal(getPiLogsDir(), join(tmpHome, ".pi", "logs"));
+
+      // Explicit opt-in PI_TEST_ALLOW_REAL_LOGS=1 allows non-temp HOME
+      process.env.HOME = "/non-temp-fake-home-1626";
+      process.env.PI_TEST_ALLOW_REAL_LOGS = "1";
+      assert.equal(getPiLogsDir(), join("/non-temp-fake-home-1626", ".pi", "logs"));
+    } finally {
+      if (savedNodeTest === undefined) delete process.env.NODE_TEST_CONTEXT;
+      else process.env.NODE_TEST_CONTEXT = savedNodeTest;
+      if (savedAllowReal === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+      else process.env.PI_TEST_ALLOW_REAL_LOGS = savedAllowReal;
+    }
   });
 
   it("isLevelEnabled is false for debug at default info", async () => {

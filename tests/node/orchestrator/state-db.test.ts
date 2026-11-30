@@ -76,15 +76,15 @@ import { discoverAgents } from "../../../extensions/orchestrator/agents.js";
 import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.js";
 import { registerMemoryTools } from "../../../extensions/orchestrator/memory-tools.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
-const GIT_ENV = {
-  ...process.env,
+const GIT_ENV = isolatedGitEnv({
   GIT_AUTHOR_NAME: "Test",
   GIT_AUTHOR_EMAIL: "test@example.com",
   GIT_COMMITTER_NAME: "Test",
   GIT_COMMITTER_EMAIL: "test@example.com",
-};
+});
 
 const cleanupDirs: string[] = [];
 

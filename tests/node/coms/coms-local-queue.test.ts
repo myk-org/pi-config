@@ -11,6 +11,7 @@ import net from "node:net";
 import { join } from "node:path";
 
 import { createComsPeerRuntime, type ComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -26,6 +27,7 @@ interface TestPeer {
 const startedPeers: TestPeer[] = [];
 const activeServers: net.Server[] = [];
 const activeSockets: net.Socket[] = [];
+const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
   for (const sock of activeSockets.splice(0)) {
@@ -37,6 +39,7 @@ afterEach(async () => {
   for (const peer of startedPeers.splice(0)) {
     try { await peer.shutdown(); } catch { /* ignore */ }
   }
+  for (const restore of comsEnvRestorers.splice(0)) restore();
 });
 
 async function waitUntil(pred: () => boolean, timeoutMs = 4_000): Promise<void> {
@@ -57,6 +60,7 @@ function makeWorkspace() {
   const comsDir = join(workspace, "coms");
   mkdirSync(join(workspace, ".pi"), { recursive: true });
   writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+  comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
   return { workspace, comsDir };
 }
 

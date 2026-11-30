@@ -43,6 +43,7 @@ import { embedEntry } from "../../../extensions/orchestrator/memory-embeddings.j
 import { entryHash, loadScores, type ScoredEntry } from "../../../extensions/orchestrator/memory-scoring.js";
 import { readAllTopicEntries } from "../../../extensions/orchestrator/memory-tree.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 
 // ── Scratch reviews DB (schema mirrors myk_pi_tools/reviews/store.py) ──────
@@ -187,7 +188,7 @@ describe("parseGitHubRepo", () => {
 
 describe("resolveRepoInfo (git remote origin)", () => {
   function git(cwd: string, ...args: string[]): void {
-    execFileSync("git", args, { cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    execFileSync("git", args, { cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], env: isolatedGitEnv() });
   }
   function tempRepo(): string {
     const cwd = makeTempDir("review-learning-repo-");

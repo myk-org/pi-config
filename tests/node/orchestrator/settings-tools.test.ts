@@ -27,6 +27,7 @@ import {
   registerSettingsTools,
 } from "../../../extensions/orchestrator/settings-tools.js";
 import { markBrowserDispatch } from "../../../extensions/shared/live-ctx.js";
+import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 function createToolHarness() {
@@ -697,9 +698,10 @@ describe("settings_set tool (#1473)", () => {
           );
           console.log(JSON.stringify(res));
         `;
+        const childHome = makeTempDir("settings-tools-child-home-");
         const child = spawn(tsxBin, ["-e", script], {
           cwd: process.cwd(),
-          env: { ...process.env },
+          env: isolatedChildEnv(childHome),
           stdio: ["ignore", "pipe", "pipe"],
         });
         let out = "";
@@ -731,9 +733,10 @@ describe("settings_set tool (#1473)", () => {
 
     const spawnScript = (script: string) =>
       new Promise<string>((resolve, reject) => {
+        const childHome = makeTempDir("settings-tools-child-home-");
         const child = spawn(tsxBin, ["-e", script], {
           cwd: process.cwd(),
-          env: { ...process.env },
+          env: isolatedChildEnv(childHome),
           stdio: ["ignore", "pipe", "pipe"],
         });
         let out = "";

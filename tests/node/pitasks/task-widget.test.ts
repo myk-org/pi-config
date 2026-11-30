@@ -30,6 +30,7 @@ import {
 	publishedTaskTelemetryActive,
 	resetSessionBridge,
 } from "../../../extensions/shared/session-bridge.js";
+import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 
@@ -182,7 +183,11 @@ describe("session-targeted task helpers", () => {
       // runs beside typecheck and the sidecar suite — tsx startup crossed 5 s and spawnSync
       // killed the child with SIGTERM, which is what `signal === null` reports. A real
       // watcher leak never exits, so a longer budget does not weaken the assertion.
-      const result = spawnSync(process.execPath, ["--import", "tsx", "-e", script, dir], { cwd: process.cwd(), timeout: 20_000 });
+      const result = spawnSync(process.execPath, ["--import", "tsx", "-e", script, dir], {
+				cwd: process.cwd(),
+				env: isolatedChildEnv(dir),
+				timeout: 20_000,
+			});
 			assert.equal(result.signal, null, result.stderr.toString());
 			assert.equal(result.status, 0, result.stderr.toString());
 		} finally { rmSync(dir, { recursive: true, force: true }); }

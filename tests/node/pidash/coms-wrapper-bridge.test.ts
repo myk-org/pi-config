@@ -2,7 +2,7 @@
  * #1481 — Unit tests for coms-wrapper PiDash bridge (`pidash:coms-peers-request`,
  * `pidash:coms-kill`, tab-isolated `allPeers`) and dreaming PiDash bridge (`pidash:memory-dream-request`).
  */
-import { describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
@@ -10,8 +10,14 @@ import { join } from "node:path";
 import { createComsPeerRuntime, type ComsPeerRuntime } from "../../../extensions/coms/coms-p2p.ts";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
 import { registerDreaming } from "../../../extensions/orchestrator/dreaming.ts";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
+
+const comsEnvRestorers: Array<() => void> = [];
+afterEach(() => {
+  for (const restore of comsEnvRestorers.splice(0)) restore();
+});
 
 type Handler = (data: unknown) => any;
 
@@ -82,6 +88,7 @@ async function bootActiveQueuePeer(workspace: string, sessionId: string) {
   const comsDir = join(workspace, "coms");
   mkdirSync(join(workspace, ".pi"), { recursive: true });
   writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+  comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 
   const flags = new Map<string, any>([
     ["cname", "receiver"],

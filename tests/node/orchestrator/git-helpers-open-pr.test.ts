@@ -18,25 +18,17 @@ import {
   seedOpenPrCacheForTests,
   setGhPrViewRunner,
 } from "../../../extensions/orchestrator/git-helpers.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
-const {
-  GIT_DIR: _GIT_DIR,
-  GIT_WORK_TREE: _GIT_WORK_TREE,
-  GIT_INDEX_FILE: _GIT_INDEX_FILE,
-  GIT_COMMON_DIR: _GIT_COMMON_DIR,
-  GIT_CEILING_DIRECTORIES: _GIT_CEILING_DIRECTORIES,
-  ...baseEnv
-} = process.env;
-
-const GIT_ENV = {
-  ...baseEnv,
+const GIT_ENV = isolatedGitEnv({
   GIT_AUTHOR_NAME: "test",
   GIT_AUTHOR_EMAIL: "test@example.com",
   GIT_COMMITTER_NAME: "test",
   GIT_COMMITTER_EMAIL: "test@example.com",
-};
+  GIT_CEILING_DIRECTORIES: undefined,
+});
 
 function initGithubRepo(): string {
   const dir = makeTempDir("open-pr-");

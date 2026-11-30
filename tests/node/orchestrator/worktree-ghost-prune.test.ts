@@ -21,6 +21,7 @@ import { pruneWorktreesOp } from "../../../extensions/pidash/browser-ops.js";
 import type { Logger } from "../../../extensions/shared/logger.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 interface CapturedLog {
   level: "debug" | "info" | "warn" | "error";
@@ -43,13 +44,13 @@ function makeCapturingLogger(): { logger: Logger; entries: CapturedLog[] } {
 function initTempGitRepo(rootDir: string): string {
   const repoDir = join(rootDir, "repo");
   mkdirSync(repoDir, { recursive: true });
-  execFileSync("git", ["init", "-q", "-b", "main", repoDir], { stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["init", "-q", "-b", "main", repoDir], { stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
   writeFileSync(join(repoDir, ".gitignore"), ".pi/\ngraft\n");
   writeFileSync(join(repoDir, "README.md"), "# repo\n");
-  execFileSync("git", ["add", ".gitignore", "README.md"], { cwd: repoDir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-q", "-m", "initial commit"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["add", ".gitignore", "README.md"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["commit", "-q", "-m", "initial commit"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
   return repoDir;
 }
 
@@ -190,7 +191,7 @@ describe("pruneOrphanedWorktreeShells / runWorktreePrune (#1504)", () => {
       const registeredWt = join(repoDir, ".worktrees", "active-wt");
       execFileSync("git", ["worktree", "add", "-q", "-b", "feat/active", registeredWt], {
         cwd: repoDir,
-        stdio: "ignore",
+        stdio: "ignore", env: isolatedGitEnv()
       });
       mkdirSync(join(registeredWt, ".pi", "tmp"), { recursive: true });
 
@@ -388,7 +389,7 @@ describe("pruneOrphanedWorktreeShells / runWorktreePrune (#1504)", () => {
     try {
       const repoDir = initTempGitRepo(dir);
       const linkedWt = join(repoDir, ".worktrees", "live-linked");
-      execFileSync("git", ["worktree", "add", "-q", "-b", "feat/live", linkedWt], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "-q", "-b", "feat/live", linkedWt], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
       const ghostDir = join(repoDir, ".worktrees", "dead-ghost");
       mkdirSync(join(ghostDir, ".pi", "memory"), { recursive: true });
 
@@ -635,7 +636,7 @@ describe("per-worktree getProjectTmpDir isolation (#1504)", () => {
     try {
       const repoDir = initTempGitRepo(dir);
       const wtDir = join(repoDir, ".worktrees", "isolated-wt");
-      execFileSync("git", ["worktree", "add", "-q", "-b", "feat/iso", wtDir], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "-q", "-b", "feat/iso", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
 
       const mainTmp = getProjectTmpDir(repoDir);
       const wtTmp = getProjectTmpDir(wtDir);

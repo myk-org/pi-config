@@ -16,6 +16,7 @@ import {
   markStreamLoopAborted,
   resetSessionBridge,
 } from "../../../extensions/shared/session-bridge.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
@@ -36,6 +37,7 @@ interface PeerHarness {
 
 const cleanupDirs: string[] = [];
 const startedPeers: PeerHarness[] = [];
+const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
   for (const peer of startedPeers.splice(0)) {
@@ -45,6 +47,7 @@ afterEach(async () => {
       /* ignore */
     }
   }
+  for (const restore of comsEnvRestorers.splice(0)) restore();
   resetSessionBridge({ all: true });
   for (const dir of cleanupDirs.splice(0)) {
     try {
@@ -73,6 +76,7 @@ function makeWorkspace() {
     join(workspace, ".pi", "pi-config-settings.json"),
     JSON.stringify({ coms_dir: comsDir }),
   );
+  comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
   return { workspace, comsDir };
 }
 

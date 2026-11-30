@@ -24,6 +24,7 @@ import {
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { elements, installReactDomShim } from "./react-dom-shim.mjs";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 describe("PiDash settings payload scope isolation (#1473)", () => {
   let projectDir: string;
@@ -31,7 +32,7 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
 
   beforeEach(() => {
     projectDir = makeTempDir("pidash-1473-proj-");
-    execFileSync("git", ["init", "-q", projectDir]);
+    execFileSync("git", ["init", "-q", projectDir], { env: isolatedGitEnv() });
     mkdirSync(join(projectDir, ".pi"), { recursive: true });
     globalDir = makeTempDir("pidash-1473-global-");
     setGlobalSettingsPath(join(globalDir, "pi-config-settings.json"));

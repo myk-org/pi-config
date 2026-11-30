@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import WebSocket from "ws";
+import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeFileTempDir } from "../helpers/temp-dirs.js";
 
 const VIEWPORTS: ReadonlyArray<readonly [number, number]> = [
@@ -280,9 +281,10 @@ async function createPidashChromeFixture(chromeBin: string): Promise<PidashChrom
   ];
 
   try {
+    const serverHome = makeFileTempDir("pidash-e2e-home-");
     const tsxBin = resolve("node_modules/.bin/tsx");
     serverProc = spawn(tsxBin, [resolve("scripts/pidash-server.ts")], {
-      env: { ...process.env, PI_PIDASH_PORT: String(serverPort) },
+      env: isolatedChildEnv(serverHome, { PI_PIDASH_PORT: String(serverPort) }),
       stdio: "ignore",
     });
     await waitForHttp(`http://127.0.0.1:${serverPort}/health`, 15_000);

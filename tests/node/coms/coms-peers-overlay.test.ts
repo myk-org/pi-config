@@ -330,6 +330,7 @@ describe("openComsPeersOverlay delivery truth (#1084 findings 1-3)", () => {
 
 describe("overlay_tell_failed (#1084 finding 3): one event, error level", () => {
   let savedHome: string | undefined;
+  let savedUserProfile: string | undefined;
   const sink = (): string => {
     const logPath = getPiLogPath("coms-peers-ui");
     assert.ok(logPath, "coms-peers-ui log path must resolve");
@@ -339,6 +340,7 @@ describe("overlay_tell_failed (#1084 finding 3): one event, error level", () => 
 
   before(() => {
     savedHome = process.env.HOME;
+    savedUserProfile = process.env.USERPROFILE;
     const dir = makeTempDir("pi-coms-tell-log-");
     process.env.HOME = dir;
     process.env.USERPROFILE = dir;
@@ -350,6 +352,8 @@ describe("overlay_tell_failed (#1084 finding 3): one event, error level", () => 
   after(() => {
     if (savedHome === undefined) delete process.env.HOME;
     else process.env.HOME = savedHome;
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedUserProfile;
     delete process.env.PI_LOG_COMS_PEERS_UI;
     clearLogLevelCache();
   });

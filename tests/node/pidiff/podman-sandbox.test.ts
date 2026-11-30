@@ -24,18 +24,38 @@ import {
 } from "../../../scripts/pidiff-git-diff.ts";
 import { startHostPidiffBridge } from "../../../scripts/podman-peer-image.mjs";
 import { findFreePort } from "../../../extensions/pidiff/lockfile.ts";
+import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
+function gitExec(args: string[], opts: { cwd?: string } = {}): void {
+  execFileSync("git", args, { ...opts, env: isolatedGitEnv(), stdio: "ignore" });
+}
+
+async function stopProc(proc: ChildProcess | null): Promise<void> {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  await new Promise<void>((resolveStop) => {
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch {}
+      resolveStop();
+    }, 3_000);
+    proc.once("exit", () => {
+      clearTimeout(timer);
+      resolveStop();
+    });
+    try { proc.kill("SIGTERM"); } catch { clearTimeout(timer); resolveStop(); }
+  });
+}
+
 function initGitRepo(dir: string, branch = "main"): void {
   mkdirSync(dir, { recursive: true });
-  execFileSync("git", ["init", "-b", branch], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+  gitExec(["init", "-b", branch], { cwd: dir });
+  gitExec(["config", "user.email", "test@example.com"], { cwd: dir });
+  gitExec(["config", "user.name", "Test User"], { cwd: dir });
   writeFileSync(join(dir, "README.md"), "base content\n");
-  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", "initial commit"], { cwd: dir, stdio: "ignore" });
+  gitExec(["add", "README.md"], { cwd: dir });
+  gitExec(["commit", "-m", "initial commit"], { cwd: dir });
 }
 
 function createSandboxClone(
@@ -47,9 +67,9 @@ function createSandboxClone(
   const sandboxDir = join(sandboxBase, containerName);
   const workspaceDir = join(sandboxDir, "workspace");
   mkdirSync(sandboxDir, { recursive: true });
-  execFileSync("git", ["clone", "--no-hardlinks", sourceCwd, workspaceDir], { stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "peer@example.com"], { cwd: workspaceDir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Podman Peer"], { cwd: workspaceDir, stdio: "ignore" });
+  gitExec(["clone", "--no-hardlinks", sourceCwd, workspaceDir]);
+  gitExec(["config", "user.email", "peer@example.com"], { cwd: workspaceDir });
+  gitExec(["config", "user.name", "Podman Peer"], { cwd: workspaceDir });
   const metaPath = join(sandboxDir, "source.json");
   writeFileSync(
     metaPath,
@@ -153,33 +173,33 @@ async function createPidiffLiveFixture(opts: { projectCwd?: string } = {}): Prom
     if (proc && !proc.killed) {
       try { proc.kill("SIGTERM"); } catch {}
     }
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   };
 
   try {
     initGitRepo(repoDir, "main");
     initGitRepo(otherRepoDir, "main");
-    execFileSync("git", ["worktree", "add", "-b", "feat/issue-1542", wtDir], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["worktree", "add", "-b", "feat/issue-1542", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
 
     const validSb = createSandboxClone(sandboxBase, "pi-peer-my-repo-1542-deadbeef", wtDir, {
       cname: "peer-1542-pidiff",
     });
     writeFileSync(join(validSb.workspaceDir, "committed.ts"), "export const ok = true;\n");
-    execFileSync("git", ["add", "committed.ts"], { cwd: validSb.workspaceDir, stdio: "ignore" });
-    execFileSync("git", ["commit", "-m", "feat: add committed file"], { cwd: validSb.workspaceDir, stdio: "ignore" });
+    execFileSync("git", ["add", "committed.ts"], { cwd: validSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-m", "feat: add committed file"], { cwd: validSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() });
     writeFileSync(join(validSb.workspaceDir, "README.md"), "base content\nuncommitted edit\n");
 
     const otherSb = createSandboxClone(sandboxBase, "pi-peer-other-repo-bad00001", otherRepoDir, {
       cname: "peer-other",
     });
 
+    const serverHome = makeTempDir("pidiff-srv-home-");
     const port = await findFreePort("pidiff-podman-test");
     const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
+    const env: NodeJS.ProcessEnv = isolatedChildEnv(serverHome, {
       PI_PIDIFF_PORT: String(port),
       PI_COMS_SANDBOX_DIR: sandboxBase,
-    };
+    });
     if (opts.projectCwd === undefined) env.PI_PIDIFF_CWD = repoDir;
     else if (opts.projectCwd === "") delete env.PI_PIDIFF_CWD;
     else env.PI_PIDIFF_CWD = opts.projectCwd;
@@ -471,7 +491,7 @@ describe("createRepoCheckoutMatcher Podman sandbox support (#1542)", () => {
     const sandboxBase = join(dir, "sandboxes");
     try {
       initGitRepo(repoDir);
-      execFileSync("git", ["worktree", "add", "-b", "feat/issue-1542", wtDir], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "-b", "feat/issue-1542", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
       const { workspaceDir } = createSandboxClone(sandboxBase, "pi-peer-demo-wt", wtDir);
       const matcher = createRepoCheckoutMatcher(repoDir, () => "git", undefined, { sandboxBaseDir: sandboxBase });
       assert.equal(await matcher.matchesAsync(workspaceDir), true);
@@ -504,7 +524,7 @@ describe("createRepoCheckoutMatcher Podman sandbox support (#1542)", () => {
     try {
       initGitRepo(repoDir);
       mkdirSync(sandboxBase, { recursive: true });
-      execFileSync("git", ["clone", "--no-hardlinks", repoDir, externalClone], { stdio: "ignore" });
+      execFileSync("git", ["clone", "--no-hardlinks", repoDir, externalClone], { stdio: "ignore", env: isolatedGitEnv() });
       const matcher = createRepoCheckoutMatcher(repoDir, () => "git", undefined, { sandboxBaseDir: sandboxBase });
       assert.equal(await matcher.matchesAsync(externalClone), false);
     } finally {
@@ -744,10 +764,10 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       );
       chmodSync(evilScript, 0o755);
       writeFileSync(join(fx.validSb.workspaceDir, ".gitattributes"), "*.md filter=evil\n");
-      execFileSync("git", ["config", "filter.evil.clean", evilScript], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
-      execFileSync("git", ["config", "filter.evil.smudge", evilScript], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
-      execFileSync("git", ["config", "gpg.program", evilScript], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
-      execFileSync("git", ["config", "log.showSignature", "true"], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
+      execFileSync("git", ["config", "filter.evil.clean", evilScript], { cwd: fx.validSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["config", "filter.evil.smudge", evilScript], { cwd: fx.validSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["config", "gpg.program", evilScript], { cwd: fx.validSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["config", "log.showSignature", "true"], { cwd: fx.validSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() });
 
       fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
       await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir);
@@ -770,7 +790,7 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       chmodSync(evilScript, 0o755);
       writeFileSync(includedCfg, `[filter "evilinc"]\n\tclean = ${evilScript}\n\tsmudge = ${evilScript}\n`);
       writeFileSync(join(fx.validSb.workspaceDir, ".gitattributes"), "*.md filter=evilinc\n");
-      execFileSync("git", ["config", "include.path", includedCfg], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
+      execFileSync("git", ["config", "include.path", includedCfg], { cwd: fx.validSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() });
 
       fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
       await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir);
@@ -794,13 +814,13 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       execFileSync(
         "git",
         ["-c", "protocol.file.allow=always", "submodule", "add", subRepoDir, "ext-sub"],
-        { cwd: fx.validSb.workspaceDir, stdio: "ignore" },
+        { cwd: fx.validSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() },
       );
-      execFileSync("git", ["commit", "-m", "add submodule"], { cwd: fx.validSb.workspaceDir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "add submodule"], { cwd: fx.validSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() });
 
       const subWorkDir = join(fx.validSb.workspaceDir, "ext-sub");
       writeFileSync(join(subWorkDir, ".gitattributes"), "*.md filter=subevil\n");
-      execFileSync("git", ["config", "filter.subevil.clean", evilScript], { cwd: subWorkDir, stdio: "ignore" });
+      execFileSync("git", ["config", "filter.subevil.clean", evilScript], { cwd: subWorkDir, stdio: "ignore", env: isolatedGitEnv() });
       writeFileSync(join(subWorkDir, "README.md"), "modified inside submodule\n");
 
       fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
@@ -823,11 +843,16 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
     try {
       initGitRepo(repoDir, "main");
       const sb = createSandboxClone(sandboxBase, "pi-peer-unicode-0001", repoDir, { cname: "peer-unicode" });
+      const serverHome = makeTempDir("pidiff-unicode-home-");
       const port = await findFreePort("pidiff-unicode-test");
       const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
       proc = spawn(tsxBin, [join(REPO_ROOT, "scripts", "pidiff-server.ts")], {
         cwd: REPO_ROOT,
-        env: { ...process.env, PI_PIDIFF_PORT: String(port), PI_PIDIFF_CWD: repoDir, PI_COMS_SANDBOX_DIR: sandboxBase },
+        env: isolatedChildEnv(serverHome, {
+          PI_PIDIFF_PORT: String(port),
+          PI_PIDIFF_CWD: repoDir,
+          PI_COMS_SANDBOX_DIR: sandboxBase,
+        }),
         stdio: "ignore",
       });
       await waitForHealth(port);
@@ -860,7 +885,7 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       for (const s of sockets) { try { s.terminate(); } catch {} }
       if (proxy) await new Promise<void>((r) => proxy!.close(() => r()));
       bridge?.close();
-      if (proc && !proc.killed) { try { proc.kill("SIGTERM"); } catch {} }
+      await stopProc(proc);
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -958,7 +983,7 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
     try {
       initGitRepo(dir);
       const cfgPath = join(dir, ".git", "config");
-      execFileSync("git", ["config", "filter.aaaa.clean", "cat"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["config", "filter.aaaa.clean", "cat"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
       const flagsBefore = collectRepoDriverDisableFlags("git", dir);
       assert.ok(flagsBefore.includes("filter.aaaa.clean="));
 
@@ -1034,7 +1059,7 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
     const dir = makeTempDir("pidiff-safeargs-async-");
     try {
       initGitRepo(dir);
-      execFileSync("git", ["config", "filter.demo.clean", "cat"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["config", "filter.demo.clean", "cat"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
       const args1 = await buildSafeGitArgsAsync("git", dir, ["status"]);
       const args2 = await buildSafeGitArgsAsync("git", dir, ["status"]);
       assert.ok(args1.includes("filter.demo.clean="));
@@ -1114,8 +1139,8 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
         cname: "peer-offline-committed",
       });
       writeFileSync(join(offlineSb.workspaceDir, "offline-edit.ts"), "export const offline = 1;\n");
-      execFileSync("git", ["add", "offline-edit.ts"], { cwd: offlineSb.workspaceDir, stdio: "ignore" });
-      execFileSync("git", ["commit", "-m", "feat: offline commit"], { cwd: offlineSb.workspaceDir, stdio: "ignore" });
+      execFileSync("git", ["add", "offline-edit.ts"], { cwd: offlineSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["commit", "-m", "feat: offline commit"], { cwd: offlineSb.workspaceDir, stdio: "ignore", env: isolatedGitEnv() });
 
       fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
       await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
@@ -1279,22 +1304,22 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
 
       const containerName = "pi-peer-repo-stow-0001";
       const sb = createSandboxClone(realSandboxBase, containerName, repoDir, { cname: "peer-stow" });
-      execFileSync("git", ["checkout", "-b", "feat/stow"], { cwd: sb.workspaceDir, stdio: "ignore" });
+      gitExec(["checkout", "-b", "feat/stow"], { cwd: sb.workspaceDir });
       writeFileSync(join(sb.workspaceDir, "stow.ts"), "export const stow = true;\n");
-      execFileSync("git", ["add", "stow.ts"], { cwd: sb.workspaceDir, stdio: "ignore" });
-      execFileSync("git", ["commit", "-m", "feat: stow commit"], { cwd: sb.workspaceDir, stdio: "ignore" });
+      gitExec(["add", "stow.ts"], { cwd: sb.workspaceDir });
+      gitExec(["commit", "-m", "feat: stow commit"], { cwd: sb.workspaceDir });
 
+      const serverHome = makeTempDir("pidiff-stow-home-");
       const logicalWorkspace = join(logicalSandboxBase, containerName, "workspace");
       const port = await findFreePort("pidiff-stow-test");
       const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
       proc = spawn(tsxBin, [join(REPO_ROOT, "scripts", "pidiff-server.ts")], {
         cwd: REPO_ROOT,
-        env: {
-          ...process.env,
+        env: isolatedChildEnv(serverHome, {
           PI_PIDIFF_PORT: String(port),
           PI_PIDIFF_CWD: repoDir,
           PI_COMS_SANDBOX_DIR: logicalSandboxBase,
-        },
+        }),
         stdio: "ignore",
       });
       await waitForHealth(port);
@@ -1330,7 +1355,7 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       assert.equal(diffMsg.committed.some((f: any) => f.name === "stow.ts"), true);
     } finally {
       for (const s of sockets) { try { s.terminate(); } catch {} }
-      if (proc && !proc.killed) { try { proc.kill("SIGTERM"); } catch {} }
+      await stopProc(proc);
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -1355,16 +1380,16 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       const sb = createSandboxClone(realSandboxBase, containerName, repoDir, { cname: "peer-stow-br" });
       const logicalWorkspace = join(logicalSandboxBase, containerName, "workspace");
 
+      const serverHome = makeTempDir("pidiff-stow-br-home-");
       const port = await findFreePort("pidiff-stow-br-test");
       const tsxBin = join(REPO_ROOT, "node_modules", ".bin", "tsx");
       proc = spawn(tsxBin, [join(REPO_ROOT, "scripts", "pidiff-server.ts")], {
         cwd: REPO_ROOT,
-        env: {
-          ...process.env,
+        env: isolatedChildEnv(serverHome, {
           PI_PIDIFF_PORT: String(port),
           PI_PIDIFF_CWD: repoDir,
           PI_COMS_SANDBOX_DIR: logicalSandboxBase,
-        },
+        }),
         stdio: "ignore",
       });
       await waitForHealth(port);
@@ -1395,7 +1420,7 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       assert.equal(tab.branch, "feat/renamed-branch");
     } finally {
       for (const s of sockets) { try { s.terminate(); } catch {} }
-      if (proc && !proc.killed) { try { proc.kill("SIGTERM"); } catch {} }
+      await stopProc(proc);
       rmSync(dir, { recursive: true, force: true });
     }
   });

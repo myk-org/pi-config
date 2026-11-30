@@ -29,6 +29,7 @@ import {
 import { entryHash, loadScores, mutateScores, type MemoryCategory, type ScoredEntry } from "../../../extensions/orchestrator/memory-scoring.js";
 import { getProjectDataDir } from "../../../extensions/orchestrator/utils.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 
 // ── Scratch reviews DB (schema mirrors myk_pi_tools/reviews/store.py) ──────
@@ -133,7 +134,7 @@ function seedLessonEntry(cwd: string, text: string, derivedFrom?: string, catego
 }
 
 function git(cwd: string, ...args: string[]): void {
-  execFileSync("git", args, { cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+  execFileSync("git", args, { cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], env: isolatedGitEnv() });
 }
 
 /** First comment id for a path in a cwd's seeded DB. */
@@ -837,8 +838,8 @@ describe("review-learning per-turn cache invalidation (#1197)", () => {
 
     // Add a second commit on the feature branch — HEAD ref change invalidates cache
     fs.writeFileSync(path.join(repo, "src", "second.py"), "z = 3\n");
-    execFileSync("git", ["add", "src/second.py"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-q", "-m", "second"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "src/second.py"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-q", "-m", "second"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
 
     assert.deepEqual(branchDiffPaths(repo), ["src/api.py", "src/second.py"]);
   });
@@ -879,7 +880,7 @@ describe("review-learning per-turn cache invalidation (#1197)", () => {
     const repo = gitRepoWithBranch();
     execFileSync("git", ["remote", "add", "origin", "https://github.com/myk-org/demo.git"], {
       cwd: repo,
-      stdio: "ignore",
+      stdio: "ignore", env: isolatedGitEnv()
     });
     const dbCwd = cwdWithDb([[{ path: "src/api.py", body: "Original cached finding" }]]);
     const dataDir = getProjectDataDir(repo);
@@ -895,7 +896,7 @@ describe("review-learning per-turn cache invalidation (#1197)", () => {
     // Mutate remote URL (within 60s TTL, cached until clearReviewLearningCaches)
     execFileSync("git", ["remote", "set-url", "origin", "https://github.com/other-org/other-repo.git"], {
       cwd: repo,
-      stdio: "ignore",
+      stdio: "ignore", env: isolatedGitEnv()
     });
     assert.deepEqual(resolveRepoInfo(repo), { owner: "myk-org", repo: "demo" }, "still cached before reset");
 

@@ -23,6 +23,7 @@ import pitasks, { taskStore } from "../../../extensions/pitasks/index.js";
 import { formatTaskRowLine } from "../../../extensions/pitasks/tasks-view.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { publishWorkloadSources, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 
@@ -129,8 +130,10 @@ describe("coms-p2p peer task boundaries (#1090)", { concurrency: false }, () => 
 
   async function bootLivePeer(tag: string) {
     workspace = makeTempDir(`coms-assignee-${tag}-`);
+    const comsDir = join(workspace, "coms");
     mkdirSync(join(workspace, ".pi"));
-    writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: join(workspace, "coms") }));
+    writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+    cleanups.push(withIsolatedComsEnv(comsDir));
 
     const subagent = process.env.PI_SUBAGENT_CHILD;
     const piTasks = process.env.PI_TASKS;

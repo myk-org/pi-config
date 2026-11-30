@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, it, afterEach } from "node:test";
 import { qodoReviewArgumentCompletions } from "../../../extensions/orchestrator/extended-autocomplete.js";
+import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
@@ -81,7 +82,8 @@ describe("qodo-review autocomplete", () => {
         qodoReviewArgumentCompletions("--ticket https://secret:password@example.test/T-1?token=private /private/path --fast "); // pragma: allowlist secret — synthetic test URL
       `;
       const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
-        encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home, __PI_PARENT_SESSION_ID: "", PI_LOG_AUTOCOMPLETE: "debug" },
+        encoding: "utf8",
+        env: isolatedChildEnv(home, { __PI_PARENT_SESSION_ID: "", PI_LOG_AUTOCOMPLETE: "debug" }),
       });
       assert.equal(result.status, 0, result.stderr || result.stdout);
       const body = readFileSync(join(home, ".pi/logs/autocomplete/test-session/main.log"), "utf8");

@@ -26,6 +26,7 @@ import {
   type HistoryRecord,
 } from "../../../extensions/coms/coms-history.js";
 import { fakeCommandCtx, fakeCustom, type FakeCustomFactory } from "../helpers/fake-extension-ctx.js";
+import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const tempDirs: string[] = [];
@@ -190,12 +191,10 @@ describe("coms-peer-supervisor --session preservation (#1417)", () => {
       process.execPath,
       [supervisor, "revived-peer", "--project", "proj", "--cwd", root, "--session", "sess-resume-42"],
       {
-        env: {
-          ...process.env,
-          HOME: home,
+        env: isolatedChildEnv(home, {
           PI_COMS_DIR: coms,
           PATH: `${bin}:${process.env.PATH}`,
-        },
+        }),
         stdio: ["pipe", "pipe", "pipe"],
       },
     );

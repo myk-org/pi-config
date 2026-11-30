@@ -562,12 +562,13 @@ describe("d in /tasks closes the focused task (#1090)", () => {
  * because it is their free text and the log is not the place for it.
  */
 describe("the completion log carries the id only (#1090)", () => {
-	const saved: { home?: string; level?: string } = {};
+	const saved: { home?: string; userProfile?: string; level?: string } = {};
 	const secret = "SECRET-OWNER-NOTE-1090"; // pragma: allowlist secret
 	let tmpHome: string;
 
 	before(() => {
 		saved.home = process.env.HOME;
+		saved.userProfile = process.env.USERPROFILE;
 		saved.level = process.env.PI_LOG_PITASKS;
 		tmpHome = makeTempDir("pitasks-assignee-logs-");
 		process.env.HOME = tmpHome;
@@ -580,6 +581,8 @@ describe("the completion log carries the id only (#1090)", () => {
 	after(() => {
 		if (saved.home === undefined) delete process.env.HOME;
 		else process.env.HOME = saved.home;
+		if (saved.userProfile === undefined) delete process.env.USERPROFILE;
+		else process.env.USERPROFILE = saved.userProfile;
 		if (saved.level === undefined) delete process.env.PI_LOG_PITASKS;
 		else process.env.PI_LOG_PITASKS = saved.level;
 		clearLogLevelCache();
@@ -609,10 +612,11 @@ describe("the completion log carries the id only (#1090)", () => {
 });
 
 describe("debug logging for stale reminders and pure view helpers (#1090)", () => {
-	const saved: { home?: string; pitasks?: string; reminders?: string } = {};
+	const saved: { home?: string; userProfile?: string; pitasks?: string; reminders?: string } = {};
 
 	before(() => {
 		saved.home = process.env.HOME;
+		saved.userProfile = process.env.USERPROFILE;
 		saved.pitasks = process.env.PI_LOG_PITASKS;
 		saved.reminders = process.env.PI_LOG_PITASKS_REMINDERS;
 		const tmpHome = makeTempDir("pitasks-debug-logs-");
@@ -627,6 +631,8 @@ describe("debug logging for stale reminders and pure view helpers (#1090)", () =
 	after(() => {
 		if (saved.home === undefined) delete process.env.HOME;
 		else process.env.HOME = saved.home;
+		if (saved.userProfile === undefined) delete process.env.USERPROFILE;
+		else process.env.USERPROFILE = saved.userProfile;
 		if (saved.pitasks === undefined) delete process.env.PI_LOG_PITASKS;
 		else process.env.PI_LOG_PITASKS = saved.pitasks;
 		if (saved.reminders === undefined) delete process.env.PI_LOG_PITASKS_REMINDERS;

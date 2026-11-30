@@ -15,6 +15,7 @@ import { isPidiffConnectableCtx, registerPidiff } from "../../../extensions/pidi
 import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { createRepoCheckoutMatcher, isSameGitRepoCheckout } from "../../../scripts/pidiff-git-diff.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 function createHarness() {
   const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
@@ -69,12 +70,12 @@ async function closeServer(server: Server, sockets: WebSocketServer): Promise<vo
 }
 
 function initGitRepo(dir: string, branch = "main"): void {
-  execFileSync("git", ["init", "-b", branch], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["init", "-b", branch], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
   writeFileSync(join(dir, "README.md"), "hello\n");
-  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
 }
 
 describe("isPidiffConnectableCtx (#1501)", () => {
@@ -223,7 +224,7 @@ describe("registerPidiff supervised COMS RPC attach-only lifecycle (#1501)", () 
     try {
       mkdirSync(repoDir, { recursive: true });
       initGitRepo(repoDir, "main");
-      execFileSync("git", ["worktree", "add", "-b", "feat/wt-peer", wtDir], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "-b", "feat/wt-peer", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
 
       const port = await listenHttp(server);
       mkdirSync(join(repoDir, ".pi", "run"), { recursive: true });
@@ -528,7 +529,7 @@ describe("isSameGitRepoCheckout (#1501)", () => {
     try {
       mkdirSync(repoDir, { recursive: true });
       initGitRepo(repoDir, "main");
-      execFileSync("git", ["worktree", "add", "-b", "feat/wt-1", wtDir], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "-b", "feat/wt-1", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
       assert.equal(isSameGitRepoCheckout(repoDir, wtDir), true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -573,7 +574,7 @@ describe("supervised RPC daemon management guards (#1501)", () => {
     const sockets = new WebSocketServer({ server, path: "/ws/pi" });
     mkdirSync(repoDir, { recursive: true });
     initGitRepo(repoDir, "main");
-    execFileSync("git", ["worktree", "add", "-b", "feat/wt-guard", wtDir], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["worktree", "add", "-b", "feat/wt-guard", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
     const port = await listenHttp(server);
     mkdirSync(join(repoDir, ".pi", "run"), { recursive: true });
     writeFileSync(join(repoDir, ".pi", "run", "pidiff.port"), String(port));
@@ -712,7 +713,7 @@ describe("createRepoCheckoutMatcher (#1501)", () => {
     try {
       mkdirSync(repoDir, { recursive: true });
       initGitRepo(repoDir, "main");
-      execFileSync("git", ["worktree", "add", "-b", "feat/wt-async", wtDir], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "-b", "feat/wt-async", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
       const matcher = createRepoCheckoutMatcher(repoDir);
       assert.equal(matcher.isExactMatch(repoDir), true);
       assert.equal(matcher.isExactMatch(wtDir), false);

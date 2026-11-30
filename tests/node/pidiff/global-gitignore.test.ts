@@ -20,15 +20,16 @@ import {
 } from "../../../scripts/pidiff-git-diff.ts";
 import { isGitIgnoredRelPath } from "../../../scripts/pidiff-git-ignore.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 function initGitRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
-  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
   writeFileSync(join(dir, "README.md"), "hello\n");
-  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", "initial"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["commit", "-m", "initial"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
 }
 
 function createIsolatedEnv(homeDir: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {

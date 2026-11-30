@@ -3,9 +3,9 @@
  * Writes ~/.pi/logs/<name>/<session-id>.log
  */
 
-import { appendFileSync, mkdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve, sep } from "node:path";
 
 export interface Logger {
 	debug(...args: unknown[]): void;
@@ -68,19 +68,77 @@ export function isDebugEnabled(name: string): boolean {
 	);
 }
 
+const testLogRootsToClean = new Set<string>();
+let testLogCleanupRegistered = false;
+
+function registerTestLogCleanup(dir: string): void {
+	testLogRootsToClean.add(dir);
+	if (testLogCleanupRegistered) return;
+	testLogCleanupRegistered = true;
+	process.once("exit", () => {
+		for (const target of testLogRootsToClean) {
+			try {
+				rmSync(target, { recursive: true, force: true });
+			} catch {
+				// ignore
+			}
+		}
+	});
+}
+
+function nearestRealPath(target: string): string {
+	const absolute = resolve(target);
+	const tail: string[] = [];
+	let current = absolute;
+	for (;;) {
+		try {
+			const real = realpathSync(current);
+			return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+		} catch {
+			const parent = dirname(current);
+			if (parent === current) return absolute;
+			tail.push(basename(current));
+			current = parent;
+		}
+	}
+}
+
+const INITIAL_TMPDIR = nearestRealPath(tmpdir());
+
+function isInsideTempTree(targetPath: string): boolean {
+	const target = nearestRealPath(targetPath);
+	if (target === INITIAL_TMPDIR || target.startsWith(INITIAL_TMPDIR + sep)) return true;
+	const current = nearestRealPath(tmpdir());
+	return target === current || target.startsWith(current + sep);
+}
+
+function getTestLogsRoot(): string {
+	return join(INITIAL_TMPDIR, `pi-vertex-claude-test-logs-${process.pid}`);
+}
+
+/** Resolve the per-logger directory dynamically so test HOME overrides and test-runner guards take effect. */
+export function getVertexLogDir(name: string): string {
+	const safeName = sanitizeLogSegment(name);
+	const home = process.env.HOME || homedir();
+	const inTestRunner = process.env.NODE_TEST_CONTEXT !== undefined || process.env.VITEST !== undefined;
+	if (inTestRunner && process.env.PI_TEST_ALLOW_REAL_LOGS !== "1" && !isInsideTempTree(home)) {
+		return join(getTestLogsRoot(), safeName);
+	}
+	return join(home, ".pi", "logs", safeName);
+}
+
 export function createLogger(name: string): Logger {
 	const safeName = sanitizeLogSegment(name);
 	const envName = `PI_LOG_${safeName.replace(/[-.]/g, "_").toUpperCase()}`;
 	const hyphenated = `PI_LOG_${safeName.toUpperCase()}`;
-	const dir = join(homedir(), ".pi", "logs", safeName);
-	let dirReady = false;
 	let failed = false;
 	const emit = (level: string, args: unknown[]) => {
 		if (failed) return;
 		try {
-			if (!dirReady) {
-				mkdirSync(dir, { recursive: true });
-				dirReady = true;
+			const dir = getVertexLogDir(safeName);
+			const testRoot = getTestLogsRoot();
+			if (dir === testRoot || dir.startsWith(testRoot + sep)) {
+				registerTestLogCleanup(testRoot);
 			}
 			const safeSid = sanitizeLogSegment(sessionId());
 			const filePath = join(dir, `${safeSid}.log`);

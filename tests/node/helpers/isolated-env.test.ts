@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import path from "node:path";
+import { isolatedChildEnv, isolatedGitEnv, withIsolatedComsEnv } from "./isolated-env.js";
+import { makeTempDir, TEST_RUN_ROOT } from "./temp-dirs.js";
+
+describe("isolated-env helpers (#1626)", () => {
+	it("isolatedGitEnv sets git config isolation and strips caller GIT_CONFIG_* / repo overrides", () => {
+		const saved = {
+			GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT,
+			GIT_CONFIG_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
+			GIT_DIR: process.env.GIT_DIR,
+			GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+			GIT_INDEX_FILE: process.env.GIT_INDEX_FILE,
+			GIT_COMMON_DIR: process.env.GIT_COMMON_DIR,
+			XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+		};
+		process.env.GIT_CONFIG_COUNT = "1";
+		process.env.GIT_CONFIG_PARAMETERS = "'commit.gpgsign=true'";
+		process.env.GIT_DIR = "/real/.git";
+		process.env.GIT_WORK_TREE = "/real";
+		process.env.GIT_INDEX_FILE = "/real/.git/index";
+		process.env.GIT_COMMON_DIR = "/real/.git";
+		process.env.XDG_CONFIG_HOME = "/real/.config";
+		try {
+			const env = isolatedGitEnv({ CUSTOM_FLAG: "1", GIT_AUTHOR_NAME: "Override Author" });
+			assert.equal(env.GIT_CONFIG_GLOBAL, "/dev/null");
+			assert.equal(env.GIT_CONFIG_SYSTEM, "/dev/null");
+			assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
+			assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+			assert.equal(env.XDG_CONFIG_HOME, path.join(TEST_RUN_ROOT, "git-xdg"));
+			assert.equal(env.GIT_CONFIG_COUNT, undefined);
+			assert.equal(env.GIT_CONFIG_PARAMETERS, undefined);
+			assert.equal(env.GIT_DIR, undefined);
+			assert.equal(env.GIT_WORK_TREE, undefined);
+			assert.equal(env.GIT_INDEX_FILE, undefined);
+			assert.equal(env.GIT_COMMON_DIR, undefined);
+			assert.equal(env.GIT_AUTHOR_NAME, "Override Author");
+			assert.equal(env.GIT_AUTHOR_EMAIL, "test@example.com");
+			assert.equal(env.GIT_COMMITTER_NAME, "Test User");
+			assert.equal(env.GIT_COMMITTER_EMAIL, "test@example.com");
+			assert.equal(env.CUSTOM_FLAG, "1");
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
+
+	it("isolatedChildEnv redirects HOME/USERPROFILE/XDG_* and strips host-coupled vars", () => {
+		const homeDir = makeTempDir("isolated-child-");
+		const saved = {
+			QODO_HOME: process.env.QODO_HOME,
+			PI_AGENT_DIR: process.env.PI_AGENT_DIR,
+			PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+			PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
+			PI_COMS_DIR: process.env.PI_COMS_DIR,
+			DISCORD_BOT_TOKEN: process.env.DISCORD_BOT_TOKEN,
+			GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+			GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT,
+			PI_LOG: process.env.PI_LOG,
+			PI_LOG_COMS: process.env.PI_LOG_COMS,
+		};
+		process.env.QODO_HOME = "/host/.qodo";
+		process.env.PI_AGENT_DIR = "/host/.pi/agent";
+		process.env.PI_CODING_AGENT_DIR = "/host/.pi/agent";
+		process.env.PI_COMS_CONTAINER_NAME = "pi-peer-host-x";
+		process.env.PI_COMS_DIR = "/host/.pi/coms";
+		process.env.DISCORD_BOT_TOKEN = "secret";
+		process.env.GIT_CONFIG_GLOBAL = "/host/.gitconfig";
+		process.env.GIT_CONFIG_COUNT = "2";
+		process.env.PI_LOG = "debug";
+		process.env.PI_LOG_COMS = "debug";
+		try {
+			const env = isolatedChildEnv(homeDir, { PI_LOG_PITASKS: "debug", EXTRA_KEY: "yes" });
+			assert.equal(env.HOME, homeDir);
+			assert.equal(env.USERPROFILE, homeDir);
+			assert.equal(env.XDG_CONFIG_HOME, path.join(homeDir, ".config"));
+			assert.equal(env.XDG_DATA_HOME, path.join(homeDir, ".local", "share"));
+			assert.equal(env.XDG_CACHE_HOME, path.join(homeDir, ".cache"));
+			assert.equal(env.QODO_HOME, undefined);
+			assert.equal(env.PI_AGENT_DIR, undefined);
+			assert.equal(env.PI_CODING_AGENT_DIR, undefined);
+			assert.equal(env.PI_COMS_CONTAINER_NAME, undefined);
+			assert.equal(env.PI_COMS_DIR, undefined);
+			assert.equal(env.DISCORD_BOT_TOKEN, undefined);
+			assert.equal(env.GIT_CONFIG_GLOBAL, undefined);
+			assert.equal(env.GIT_CONFIG_COUNT, undefined);
+			assert.equal(env.PI_LOG, undefined);
+			assert.equal(env.PI_LOG_COMS, undefined);
+			assert.equal(env.PI_LOG_PITASKS, "debug");
+			assert.equal(env.EXTRA_KEY, "yes");
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
+
+	it("withIsolatedComsEnv clears PI_COMS_CONTAINER_NAME, sets PI_COMS_DIR, and restores idempotently", () => {
+		const savedContainer = process.env.PI_COMS_CONTAINER_NAME;
+		const savedComsDir = process.env.PI_COMS_DIR;
+		process.env.PI_COMS_CONTAINER_NAME = "pi-peer-live-test";
+		process.env.PI_COMS_DIR = "/live/coms";
+		try {
+			const isolatedDir = makeTempDir("isolated-coms-");
+			const restore = withIsolatedComsEnv(isolatedDir);
+			assert.equal(process.env.PI_COMS_CONTAINER_NAME, undefined);
+			assert.equal(process.env.PI_COMS_DIR, isolatedDir);
+			restore();
+			assert.equal(process.env.PI_COMS_CONTAINER_NAME, "pi-peer-live-test");
+			assert.equal(process.env.PI_COMS_DIR, "/live/coms");
+			// Idempotent second call must not overwrite later changes.
+			process.env.PI_COMS_DIR = "/later/coms";
+			restore();
+			assert.equal(process.env.PI_COMS_DIR, "/later/coms");
+		} finally {
+			if (savedContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+			else process.env.PI_COMS_CONTAINER_NAME = savedContainer;
+			if (savedComsDir === undefined) delete process.env.PI_COMS_DIR;
+			else process.env.PI_COMS_DIR = savedComsDir;
+		}
+	});
+});

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeContext, type Tool, type TranscriptContext } from "@earendil-works/pi-ai";
-import { createLogger, isDebugEnabled, oneLine, sanitizeLogSegment } from "../logger.ts";
+import { createLogger, getVertexLogDir, isDebugEnabled, oneLine, sanitizeLogSegment } from "../logger.ts";
 
 const vertexMock = vi.hoisted(() => ({
 	ctorArgs: [] as Array<Record<string, unknown>>,
@@ -582,6 +582,31 @@ describe("package-local logger", () => {
 		expect(localLog.isDebugEnabled()).toBe(true);
 		process.env.PI_LOG_PI_VERTEX_CLAUDE = "off";
 		expect(localLog.isDebugEnabled()).toBe(false);
+	});
+
+	it("isolates log writes from real HOME under test runners and honors temp HOME dynamically (#1626)", () => {
+		const savedHome = process.env.HOME;
+		const savedAllow = process.env.PI_TEST_ALLOW_REAL_LOGS;
+		const tmpHome = mkdtempSync(join(tmpdir(), "pi-vertex-log-test-"));
+		try {
+			delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+			process.env.HOME = "/non-temp-fake-home-1626";
+			const guardedDir = getVertexLogDir("pi-vertex-claude");
+			expect(guardedDir).toBe(join(tmpdir(), `pi-vertex-claude-test-logs-${process.pid}`, "pi-vertex-claude"));
+
+			const localLog = createLogger("pi-vertex-claude");
+			process.env.HOME = tmpHome;
+			expect(getVertexLogDir("pi-vertex-claude")).toBe(join(tmpHome, ".pi", "logs", "pi-vertex-claude"));
+			localLog.info("isolated-write");
+			const sessionLog = join(tmpHome, ".pi", "logs", "pi-vertex-claude", `${sanitizeLogSegment(process.env.__PI_CONFIG_SESSION_ID || process.env.PI_SESSION_ID || "unknown")}.log`);
+			expect(readFileSync(sessionLog, "utf8")).toContain("isolated-write");
+		} finally {
+			if (savedHome === undefined) delete process.env.HOME;
+			else process.env.HOME = savedHome;
+			if (savedAllow === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+			else process.env.PI_TEST_ALLOW_REAL_LOGS = savedAllow;
+			rmSync(tmpHome, { recursive: true, force: true });
+		}
 	});
 });
 

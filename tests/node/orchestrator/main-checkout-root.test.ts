@@ -21,18 +21,18 @@ import {
   getProjectMemoryDir,
   getProjectDataDir,
 } from "../../../extensions/orchestrator/utils.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
 let base: string;
 
-const GIT_ENV = {
-  ...process.env,
+const GIT_ENV = isolatedGitEnv({
   GIT_AUTHOR_NAME: "test",
   GIT_AUTHOR_EMAIL: "test@example.com",
   GIT_COMMITTER_NAME: "test",
   GIT_COMMITTER_EMAIL: "test@example.com",
-};
+});
 
 function git(args: string[], cwd: string): void {
   execFileSync("git", args, { cwd, env: GIT_ENV, stdio: ["ignore", "pipe", "ignore"] });

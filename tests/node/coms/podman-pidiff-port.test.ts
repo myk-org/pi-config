@@ -23,14 +23,15 @@ import {
   startHostPidiffBridge,
 } from "../../../scripts/podman-peer-image.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 function initGitRepo(dir: string, branch = "main"): void {
-  execFileSync("git", ["init", "-b", branch], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["init", "-b", branch], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
   writeFileSync(join(dir, "README.md"), "hello\n");
-  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
 }
 
 function makeBaseRunOpts(overrides: Record<string, unknown> = {}) {
@@ -94,7 +95,7 @@ describe("resolveHostPidiffPort (#1542)", () => {
     try {
       mkdirSync(repoDir, { recursive: true });
       initGitRepo(repoDir);
-      execFileSync("git", ["worktree", "add", "-b", "feat/wt", wtDir], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "-b", "feat/wt", wtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
       const runDir = join(repoDir, ".pi", "run");
       mkdirSync(runDir, { recursive: true });
       writeFileSync(join(runDir, "pidiff.port"), "42345\n");

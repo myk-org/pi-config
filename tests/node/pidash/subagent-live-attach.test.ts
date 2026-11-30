@@ -51,6 +51,7 @@ import { useMessageHandler } from "../../../extensions/pidash/pidash-ui/src/hook
 import type { ChatMessage, SessionInfo } from "../../../extensions/shared/types.ts";
 import { elements, installReactDomShim } from "./react-dom-shim.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 let vite: ViteDevServer;
 let createRoot: (container: Element) => Root;
@@ -444,13 +445,13 @@ describe("subagent child env propagation (#1610)", () => {
     });
     try {
       mkdirSync(mainRepo, { recursive: true });
-      execFileSync("git", ["init", "-q"], { cwd: mainRepo });
-      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainRepo });
-      execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo });
+      execFileSync("git", ["init", "-q"], { cwd: mainRepo, env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainRepo, env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo, env: isolatedGitEnv() });
       writeFileSync(path.join(mainRepo, "README.md"), "hello\n");
-      execFileSync("git", ["add", "README.md"], { cwd: mainRepo });
-      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainRepo });
-      execFileSync("git", ["worktree", "add", "-q", "-b", "wt-1618", extWt], { cwd: mainRepo });
+      execFileSync("git", ["add", "README.md"], { cwd: mainRepo, env: isolatedGitEnv() });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainRepo, env: isolatedGitEnv() });
+      execFileSync("git", ["worktree", "add", "-q", "-b", "wt-1618", extWt], { cwd: mainRepo, env: isolatedGitEnv() });
 
       const spec = buildSubagentChildSpec({
         mode: "async",
@@ -482,12 +483,12 @@ describe("subagent child env propagation (#1610)", () => {
     });
     try {
       mkdirSync(repoB, { recursive: true });
-      execFileSync("git", ["init", "-q"], { cwd: repoB });
-      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoB });
-      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoB });
+      execFileSync("git", ["init", "-q"], { cwd: repoB, env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoB, env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoB, env: isolatedGitEnv() });
       writeFileSync(path.join(repoB, "README.md"), "b\n");
-      execFileSync("git", ["add", "README.md"], { cwd: repoB });
-      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoB });
+      execFileSync("git", ["add", "README.md"], { cwd: repoB, env: isolatedGitEnv() });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoB, env: isolatedGitEnv() });
 
       const spec = buildSubagentChildSpec({
         mode: "async",

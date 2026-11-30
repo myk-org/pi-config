@@ -40,6 +40,7 @@ import {
 } from "../../../extensions/orchestrator/skill-maintenance.js";
 import { getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const cleanups: Array<() => void> = [];
 
@@ -651,15 +652,15 @@ describe("registerSkillMaintenance", () => {
 
   it("auto-stamps brand-new .pi/skills/<name>/SKILL.md in main checkout and linked worktree, leaving already-marked untouched", () => {
     const mainRepo = tempDir("wt-main-");
-    execFileSync("git", ["init", "-q"], { cwd: mainRepo });
-    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainRepo });
-    execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo });
+    execFileSync("git", ["init", "-q"], { cwd: mainRepo, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: mainRepo, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo, env: isolatedGitEnv() });
     fs.writeFileSync(path.join(mainRepo, "README.md"), "# repo\n");
-    execFileSync("git", ["add", "README.md"], { cwd: mainRepo });
-    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainRepo });
+    execFileSync("git", ["add", "README.md"], { cwd: mainRepo, env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainRepo, env: isolatedGitEnv() });
 
     const wtDir = path.join(tempDir("wt-linked-parent-"), "wt");
-    execFileSync("git", ["worktree", "add", "-q", "-b", "feat", wtDir], { cwd: mainRepo });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "feat", wtDir], { cwd: mainRepo, env: isolatedGitEnv() });
 
     const { pi, emit } = createMockPi(() => []);
     registerSkillMaintenance(pi);

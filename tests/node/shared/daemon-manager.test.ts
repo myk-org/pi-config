@@ -26,6 +26,7 @@ import {
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { createLogger } from "../../../extensions/shared/logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const testLog = createLogger("daemon-manager-test");
 
@@ -212,7 +213,7 @@ describe("getGitBranch (#1172)", () => {
   it("returns the branch name in a git repo", () => {
     const repo = makeTempDir("dm-branch-");
     try {
-      execFileSync("git", ["init", "-b", "feat/test-branch"], { cwd: repo, stdio: "ignore" });
+      execFileSync("git", ["init", "-b", "feat/test-branch"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
       assert.equal(getGitBranch(repo), "feat/test-branch");
     } finally {
       rmSync(repo, { recursive: true, force: true });

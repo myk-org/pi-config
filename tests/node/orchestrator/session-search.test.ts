@@ -2,7 +2,7 @@
  * Session-search store, harvest, and recent-session scan tests (issues #915, #1342).
  * Run: npx tsx --test tests/node/orchestrator/session-search.test.ts
  */
-import { describe, it, beforeEach } from "node:test";
+import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -64,8 +64,17 @@ function registerHandlers(): {
   return { tools, handlers };
 }
 
+let prevAgentDirForSuite: string | undefined;
+
 beforeEach(() => {
   clearSessionScanCache();
+  prevAgentDirForSuite = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = makeTempDir("session-search-agent-");
+});
+
+afterEach(() => {
+  if (prevAgentDirForSuite === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = prevAgentDirForSuite;
 });
 
 describe("session-search JSONL store", () => {

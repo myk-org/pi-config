@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { isolatedChildEnv } from "./helpers/isolated-env.js";
 
 import {
   checkArchitecture,
@@ -51,10 +52,11 @@ function runScript(
   args: string[],
   opts?: { cwd?: string; env?: Record<string, string> },
 ): { status: number | null; stdout: string; stderr: string } {
+  const home = opts?.env?.HOME ?? createFixtureRoot({});
   const result = spawnSync(process.execPath, [scriptPath, ...args], {
     cwd: opts?.cwd ?? REPO_ROOT,
     encoding: "utf8",
-    env: { ...process.env, PI_LOG_CHECK_ARCHITECTURE: "off", ...opts?.env },
+    env: isolatedChildEnv(home, { PI_LOG_CHECK_ARCHITECTURE: "off", ...opts?.env }),
   });
   return {
     status: result.status,

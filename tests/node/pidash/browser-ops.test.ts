@@ -8,11 +8,12 @@ import { join } from "node:path";
 import { applySetting, buildSettingsPayload, mcpList, TERMINAL_ONLY_SETTING_KEYS, validateSettingValue } from "../../../extensions/pidash/browser-ops.ts";
 import { SETTINGS_KEYS } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 
 function tempProject(): string {
   const dir = makeTempDir("pidash-settings-");
-  execFileSync("git", ["init", "-q", dir]);
+  execFileSync("git", ["init", "-q", dir], { env: isolatedGitEnv() });
   mkdirSync(join(dir, ".pi"), { recursive: true });
   return dir;
 }

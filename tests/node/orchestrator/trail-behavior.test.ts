@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import * as trail from "../../../extensions/orchestrator/trail.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 
 type TrailRun = (args: readonly string[], opts: { cwd: string; timeoutMs?: number }) => Promise<{ stdout: string; stderr: string; code: number }>;
@@ -823,7 +824,7 @@ describe("Production registration (registerTrail)", () => {
   it("registers the tools and every handler through the real entry point", async () => {
     const root = makeTempDir("trail-behavior-register-");
     try {
-      execFileSync("git", ["init", "-q", root]);
+      execFileSync("git", ["init", "-q", root], { env: isolatedGitEnv() });
       settings(root, { trail_enable: true });
       clearSettingsCache();
       const mock = mockPi();

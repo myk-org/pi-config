@@ -18,6 +18,7 @@ import {
 } from "../../../extensions/coms/coms-shared.js";
 import { ComsRegistry } from "../../../extensions/coms/coms-registry.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
@@ -43,11 +44,13 @@ interface PeerHarness {
 
 const cleanupDirs: string[] = [];
 const startedPeers: PeerHarness[] = [];
+const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
 	for (const peer of startedPeers.splice(0)) {
 		try { await peer.shutdown(); } catch { /* ignore */ }
 	}
+	for (const restore of comsEnvRestorers.splice(0)) restore();
 	resetSessionBridge({ all: true });
 	for (const dir of cleanupDirs.splice(0)) {
 		try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -69,6 +72,7 @@ function makeWorkspace() {
 	const comsDir = join(workspace, "coms");
 	mkdirSync(join(workspace, ".pi"), { recursive: true });
 	writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+	comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 	return { workspace, comsDir };
 }
 

@@ -18,11 +18,13 @@ import {
 } from "../../../extensions/coms/coms-registry.js";
 import { createComsPeerRuntime, type ComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const cleanupDirs: string[] = [];
 const activeServers: net.Server[] = [];
 const activeRuntimes: ComsPeerRuntime[] = [];
+const comsEnvRestorers: Array<() => void> = [];
 
 function createTempDir(prefix: string): string {
 	const dir = makeTempDir(prefix);
@@ -90,6 +92,7 @@ afterEach(async () => {
 	for (const srv of activeServers.splice(0)) {
 		await new Promise<void>((resolve) => srv.close(() => resolve())).catch(() => {});
 	}
+	for (const restore of comsEnvRestorers.splice(0)) restore();
 	clearSettingsCache();
 	for (const dir of cleanupDirs.splice(0)) {
 		try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -244,6 +247,7 @@ describe("ComsRegistry", () => {
 			join(workspace, ".pi", "pi-config-settings.json"),
 			JSON.stringify({ coms_dir: comsDir, coms_entry_grace_period_ms: 0, coms_probe_timeout_ms: 150 }),
 		);
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 		clearSettingsCache();
 
 		const registry = new ComsRegistry(comsDir);

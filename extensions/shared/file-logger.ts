@@ -13,7 +13,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resolveSetting } from "../orchestrator/project-settings.js";
+import { nearestRealPath, resolveSetting } from "../orchestrator/project-settings.js";
 import { formatErr, oneLine } from "./logger-core.mjs";
 
 var logLevelDecision: (message: string, context: object) => void;
@@ -65,9 +65,57 @@ export function getFileLogErrorCount(): number {
   return fileLogErrorCount;
 }
 
-/** Pure path — no mkdir. */
+const testLogsDirsToClean = new Set<string>();
+let testLogsCleanupRegistered = false;
+
+function registerTestLogsCleanup(dir: string): void {
+  testLogsDirsToClean.add(dir);
+  if (testLogsCleanupRegistered) return;
+  testLogsCleanupRegistered = true;
+  process.once("exit", () => {
+    for (const target of testLogsDirsToClean) {
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+}
+
+const INITIAL_TMPDIR = nearestRealPath(os.tmpdir());
+
+function isInsideTempTree(targetPath: string): boolean {
+  const target = nearestRealPath(targetPath);
+  if (target === INITIAL_TMPDIR || target.startsWith(INITIAL_TMPDIR + path.sep)) return true;
+  const current = nearestRealPath(os.tmpdir());
+  return target === current || target.startsWith(current + path.sep);
+}
+
+function isTestRealHomeBlocked(home: string): boolean {
+  return (
+    process.env.NODE_TEST_CONTEXT !== undefined &&
+    process.env.PI_TEST_ALLOW_REAL_LOGS !== "1" &&
+    !isInsideTempTree(home)
+  );
+}
+
+function getTestLogsRoot(): string {
+  return path.join(INITIAL_TMPDIR, `pi-config-test-logs-${process.pid}`);
+}
+
+/** Pure path — no mkdir.
+ *
+ * Under `node:test` (`NODE_TEST_CONTEXT`), an unredirected (non-temp) `HOME` resolves into a
+ * per-process temp directory so tests never mutate the real host `~/.pi/logs/` unless `HOME`
+ * was explicitly redirected inside the OS temp tree or `PI_TEST_ALLOW_REAL_LOGS=1` is set.
+ */
 export function getPiLogsDir(): string {
-  return path.join(os.homedir(), ".pi", "logs");
+  const home = process.env.HOME || os.homedir();
+  if (isTestRealHomeBlocked(home)) {
+    return getTestLogsRoot();
+  }
+  return path.join(home, ".pi", "logs");
 }
 
 /** Pure path — no mkdir. Returns null if session ID not yet set. */
@@ -227,6 +275,10 @@ export function writeFileLogLine(name: string, line: string): boolean {
     return true;
   }
   try {
+    const testRoot = getTestLogsRoot();
+    if (logPath === testRoot || logPath.startsWith(testRoot + path.sep)) {
+      registerTestLogsCleanup(testRoot);
+    }
     appendLine(logPath, line);
     return true;
   } catch (primaryErr) {
@@ -241,7 +293,14 @@ export function writeFileLogLine(name: string, line: string): boolean {
       /* cwd removed — the home fallback below still works */
     }
     try {
-      fallbackDirs.push(path.join(os.homedir(), ".pi", "tmp", "pi-logs"));
+      const home = process.env.HOME || os.homedir();
+      if (isTestRealHomeBlocked(home)) {
+        const testFallbackRoot = `${getTestLogsRoot()}-fallback`;
+        registerTestLogsCleanup(testFallbackRoot);
+        fallbackDirs.push(testFallbackRoot);
+      } else {
+        fallbackDirs.push(path.join(home, ".pi", "tmp", "pi-logs"));
+      }
     } catch {
       /* no home — nothing left to try */
     }

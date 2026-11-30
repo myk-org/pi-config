@@ -27,6 +27,7 @@ import {
   clearSettingsCache,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 function git(cwd: string, args: string[]): string {
@@ -34,14 +35,7 @@ function git(cwd: string, args: string[]): string {
     cwd,
     encoding: "utf-8",
     stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      LC_ALL: "C",
-      GIT_AUTHOR_NAME: "Test User",
-      GIT_AUTHOR_EMAIL: "test@example.com",
-      GIT_COMMITTER_NAME: "Test User",
-      GIT_COMMITTER_EMAIL: "test@example.com",
-    },
+    env: isolatedGitEnv({ LC_ALL: "C" }),
   }).trimEnd();
 }
 

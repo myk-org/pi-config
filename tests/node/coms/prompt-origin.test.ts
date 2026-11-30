@@ -30,6 +30,7 @@ import {
 } from "../../../extensions/coms/coms-shared.js";
 import { sanitizePeerText } from "../../../extensions/coms/peer-text.js";
 import { userTargetProblem } from "../../../extensions/coms/coms-peers.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 describe("resolvePromptOrigin (#1077)", () => {
@@ -192,9 +193,11 @@ interface FakePi {
 
 let workspace: string | undefined;
 const peers: FakePi[] = [];
+const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
 	for (const peer of peers.splice(0)) await peer.shutdown?.();
+	for (const restore of comsEnvRestorers.splice(0)) restore();
 	if (workspace) rmSync(workspace, { recursive: true, force: true });
 	workspace = undefined;
 });
@@ -258,8 +261,10 @@ async function startPeer(name: string, sessionId: string): Promise<FakePi> {
 
 async function startPair(receiverName = "receiver", senderName = "sender") {
 	workspace = makeTempDir("coms-prompt-origin-");
+	const comsDir = join(workspace, "coms");
 	mkdirSync(join(workspace, ".pi"));
-	writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: join(workspace, "coms") }));
+	writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+	comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 	const receiver = await startPeer(receiverName, "receiver-session");
 	const sender = await startPeer(senderName, "sender-session");
 	return { sender, receiver };
