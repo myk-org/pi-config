@@ -4383,17 +4383,20 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
   let prevParentSessionIdEnv: string | undefined;
   let throwawaySessionId: string | undefined;
   let testLogDir: string | undefined;
+  let gateHomeDir: string | undefined;
+  let restoreHome: (() => void) | undefined;
 
   before(() => {
-    // Pin a throwaway session id (and clear any inherited parent session id)
-    // so audit-log assertions never depend on ambient __PI_CONFIG_SESSION_ID
-    // and cleanup never touches a parent agent's shared enforcement log dir.
+    // Pin a throwaway session id in an isolated temp HOME (and clear any inherited
+    // parent session id) so audit-log assertions never depend on ambient
+    // __PI_CONFIG_SESSION_ID and cleanup never touches a parent agent's shared log dir.
+    gateHomeDir = makeTempDir("enforcement-gate-home-");
+    restoreHome = withIsolatedHome(gateHomeDir);
     prevSessionId = (globalThis as any).__piConfigSessionId;
     prevSessionIdEnv = process.env.__PI_CONFIG_SESSION_ID;
     prevParentSessionIdEnv = process.env.__PI_PARENT_SESSION_ID;
     delete process.env.__PI_PARENT_SESSION_ID;
     throwawaySessionId = `enforcement-gate-${process.pid}-${Date.now()}`;
-    // test-isolation-ok: suite intentionally keeps real HOME to test NODE_TEST_CONTEXT global-settings guard (file-logger redirects logs under NODE_TEST_CONTEXT)
     setGlobalSessionId(throwawaySessionId);
     setLogLevelPin("enforcement", "debug");
     const logPath = getPiLogPath("enforcement");
@@ -4418,6 +4421,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
     else (globalThis as any).__piConfigSessionId = prevSessionId;
     if (prevSessionIdEnv === undefined) delete process.env.__PI_CONFIG_SESSION_ID;
     else process.env.__PI_CONFIG_SESSION_ID = prevSessionIdEnv;
+    restoreHome?.();
   });
 
   beforeEach(() => {
@@ -4791,6 +4795,9 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
 
   it("a global-scope write without a test override NEVER touches the real user settings (sandbox)", async () => {
     const tdir = makeTempDir("rl-sandbox-");
+    // Temporarily expose the real HOME only for this guard assertion so the
+    // NODE_TEST_CONTEXT global-settings sandbox engages against real homedir().
+    restoreHome?.();
     const realGlobal = join(homedir(), ".pi", "pi-config-settings.json");
     const realGlobalBefore = existsSync(realGlobal) ? readFileSync(realGlobal, "utf-8") : null;
     try {
@@ -4821,6 +4828,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       }
       clearTrackedSettingsCache();
       rmSync(tdir, { recursive: true, force: true });
+      if (gateHomeDir) restoreHome = withIsolatedHome(gateHomeDir);
     }
   });
   it("'always allow (everywhere)' stores in the GLOBAL settings file (explicit scope choice)", async () => {

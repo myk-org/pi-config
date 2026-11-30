@@ -206,6 +206,64 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     );
   });
 
+  it("flags in-process setGlobalSessionId() even when a nearby sibling test calls isolatedChildEnv()", () => {
+    const src = [
+      'it("in-process leak", () => {',
+      '  setGlobalSessionId("leaks-to-real-home");',
+      "});",
+      'it("unrelated child test", () => {',
+      '  spawnSync("node", ["-e", "1"], { env: isolatedChildEnv(tmpDir) });',
+      "});",
+    ].join("\n");
+    const violations = checkSource("tests/node/sibling-child-env.test.ts", src);
+    assert.deepEqual(
+      violations.map((v) => ({ rule: v.rule, line: v.line })),
+      [{ rule: RULES.DIRECT_HOME_IO, line: 2 }],
+    );
+  });
+
+  it("allows setGlobalSessionId() inside a template-literal child script spawned with isolatedChildEnv()", () => {
+    const src = [
+      'it("child script", () => {',
+      "  const script = `",
+      '    setGlobalSessionId("child-session");',
+      "  `;",
+      '  spawnSync(process.execPath, ["--eval", script], { env: isolatedChildEnv(home) });',
+      "});",
+    ].join("\n");
+    assert.deepEqual(checkSource("tests/node/eval-child-sid.test.ts", src), []);
+  });
+
+  it("does not leak same-line callback HOME assignment to sibling tests in TS", () => {
+    const src = [
+      'it("isolated inline", () => { process.env.HOME = tmpDir; setGlobalSessionId("ok"); });',
+      'it("unisolated sibling", () => {',
+      '  setGlobalSessionId("leaks");',
+      "});",
+    ].join("\n");
+    const violations = checkSource("tests/node/same-line-scope.test.ts", src);
+    assert.deepEqual(
+      violations.map((v) => ({ rule: v.rule, line: v.line })),
+      [{ rule: RULES.DIRECT_HOME_IO, line: 3 }],
+    );
+  });
+
+  it("flags unisolated Path.home() write in a Python test even when a sibling test isolates Path.home", () => {
+    const src = [
+      "def test_isolated(tmp_path, monkeypatch):",
+      '    monkeypatch.setattr(Path, "home", lambda: tmp_path)',
+      '    (Path.home() / ".pi").mkdir()',
+      "",
+      "def test_unisolated():",
+      '    (Path.home() / ".pi").mkdir()',
+    ].join("\n");
+    const violations = checkSource("tests/python/test_sibling_home.py", src);
+    assert.deepEqual(
+      violations.map((v) => ({ rule: v.rule, line: v.line })),
+      [{ rule: RULES.DIRECT_HOME_IO, line: 6 }],
+    );
+  });
+
   it("flags unisolated Path.home() or expanduser('~') mutations in Python", () => {
     const src = [
       '(Path.home() / ".pi").mkdir()',
@@ -331,6 +389,27 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     );
   });
 
+  it("rejects pass-through GIT_CONFIG_GLOBAL inheriting process.env", () => {
+    const src = [
+      "const passThroughEnv = {",
+      "  ...process.env,",
+      "  HOME: tmpDir,",
+      "  GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,",
+      "};",
+      'execFileSync("git", ["status"], { cwd: dir, env: passThroughEnv });',
+      'execFileSync("git", ["log"], { cwd: dir, env: { ...process.env, GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL } });',
+    ].join("\n");
+    const violations = checkSource("tests/node/passthrough-git.test.ts", src);
+    assert.deepEqual(
+      violations.map((v) => ({ rule: v.rule, line: v.line })),
+      [
+        { rule: RULES.UNISOLATED_CHILD_HOME, line: 1 },
+        { rule: RULES.UNISOLATED_GIT_SUBPROCESS, line: 6 },
+        { rule: RULES.UNISOLATED_GIT_SUBPROCESS, line: 7 },
+      ],
+    );
+  });
+
   it("allows git subprocesses using isolatedGitEnv, isolatedChildEnv, or GIT_CONFIG_GLOBAL", () => {
     const src = [
       "const GIT_ENV = isolatedGitEnv();",
@@ -422,6 +501,36 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     );
   });
 
+  it("flags unisolated sibling coms_dir write even when another test isolates COMS or mentions PI_COMS_CONTAINER_NAME", () => {
+    const tsSrc = [
+      'it("isolated sibling", () => {',
+      "  const restore = withIsolatedComsEnv(comsDir);",
+      '  writeFileSync(join(ws, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));',
+      "  restore();",
+      "});",
+      'it("unisolated sibling", () => {',
+      '  const ignored = process.env.PI_COMS_CONTAINER_NAME;',
+      '  writeFileSync(join(ws, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));',
+      "});",
+    ].join("\n");
+    const pySrc = [
+      "def test_isolated(tmp_path, monkeypatch):",
+      '    monkeypatch.delenv("PI_COMS_CONTAINER_NAME", raising=False)',
+      '    (tmp_path / ".pi" / "pi-config-settings.json").write_text(\'{"coms_dir": "/tmp/a"}\')',
+      "",
+      "def test_unisolated(tmp_path):",
+      '    (tmp_path / ".pi" / "pi-config-settings.json").write_text(\'{"coms_dir": "/tmp/b"}\')',
+    ].join("\n");
+    assert.deepEqual(
+      checkSource("tests/node/sibling-coms.test.ts", tsSrc).map((v) => ({ rule: v.rule, line: v.line })),
+      [{ rule: RULES.UNISOLATED_COMS_DIR, line: 8 }],
+    );
+    assert.deepEqual(
+      checkSource("tests/python/test_sibling_coms.py", pySrc).map((v) => ({ rule: v.rule, line: v.line })),
+      [{ rule: RULES.UNISOLATED_COMS_DIR, line: 6 }],
+    );
+  });
+
   it("allows writing coms_dir settings when withIsolatedComsEnv or PI_COMS_CONTAINER_NAME cleanup is present", () => {
     const tsSrc = [
       "const restoreComs = withIsolatedComsEnv(comsDir);",
@@ -483,6 +592,19 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
   });
 
   // ── CLI, explicit file args, E2E skip, structured logging ───────────────
+
+  it("scans helper files under tests/ in default discovery mode matching pre-commit", () => {
+    const root = createFixtureRoot({
+      "tests/node/helpers/bad-helper.ts": 'execFileSync("git", ["init"], { cwd: dir });\n',
+      "tests/node/ok.test.ts": "assert.equal(1, 1);\n",
+    });
+    const fullScan = checkTestIsolation(root);
+    const explicitScan = checkTestIsolation(root, ["tests/node/helpers/bad-helper.ts", "tests/node/ok.test.ts"]);
+    assert.equal(fullScan.ok, false);
+    assert.equal(fullScan.filesScanned, 2);
+    assert.deepEqual(fullScan.violations, explicitScan.violations);
+    assert.equal(fullScan.violations[0]?.rule, RULES.UNISOLATED_GIT_SUBPROCESS);
+  });
 
   it("skips packages/pi-sidecar/tests/e2e/ live E2E suites", () => {
     const root = createFixtureRoot({

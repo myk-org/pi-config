@@ -44,6 +44,7 @@ import {
   setLogLevelPin,
 } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 
 
 // ── detectSource ────────────────────────────────────────────────────
@@ -1019,17 +1020,21 @@ describe("registerSettingsTuiCommand", () => {
 describe("resolveSecretPrefill", () => {
   let tempDir: string;
   let globalDir: string;
+  let restoreComsEnv: (() => void) | undefined;
 
   beforeEach(() => {
     tempDir = makeTempDir("settings-secret-prefill-");
     mkdirSync(join(tempDir, ".git"), { recursive: true });
     mkdirSync(join(tempDir, ".pi"), { recursive: true });
     globalDir = makeTempDir("settings-secret-prefill-global-");
+    restoreComsEnv = withIsolatedComsEnv(join(tempDir, "coms"));
     setGlobalSettingsPath(join(globalDir, "pi-config-settings.json"));
     clearSettingsCache();
   });
 
   afterEach(() => {
+    restoreComsEnv?.();
+    restoreComsEnv = undefined;
     setGlobalSettingsPath(null);
     clearSettingsCache();
     rmSync(tempDir, { recursive: true, force: true });
@@ -1037,7 +1042,6 @@ describe("resolveSecretPrefill", () => {
   });
 
   it("returns scope value but empty prefill when secret exists in project scope", () => {
-    // test-isolation-ok: pure resolveSecretPrefill unit test using coms_dir as a synthetic key name (never invokes COMS)
     writeFileSync(join(tempDir, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: "project-token" }));
     const result = resolveSecretPrefill("coms_dir", "project", tempDir);
     assert.equal(result.scopeValue, "project-token");
@@ -1080,7 +1084,6 @@ describe("resolveSecretPrefill", () => {
   });
 
   it("end-to-end: secret in scope + empty submit = allowed change", () => {
-    // test-isolation-ok: pure resolveSecretPrefill unit test using coms_dir as a synthetic key name (never invokes COMS)
     writeFileSync(join(tempDir, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: "existing" }));
     const info = resolveSecretPrefill("coms_dir", "project", tempDir);
     assert.equal(info.scopeValue, "existing");

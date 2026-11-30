@@ -359,8 +359,10 @@ describe("envelope origin end to end (#1077)", () => {
 
 	it("re-enables sendAsUser after a stop and start cycle", async () => {
 		workspace = makeTempDir("coms-prompt-origin-restart-");
+		const comsDir = join(workspace, "coms");
 		mkdirSync(join(workspace, ".pi"));
-		writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: join(workspace, "coms") }));
+		writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 		const peer = await startPeer("solo", "solo-session");
 		assert.equal(peer.runtime.isActive(), true);
 		await peer.shutdown?.();

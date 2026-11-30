@@ -2,10 +2,10 @@
 /**
  * Zero-dependency static test-isolation checker (issue #1627).
  *
- * Scans unit test files across `tests/node/`, `tests/python/`, and
- * `packages/*\/tests?/` (or explicit CLI file paths passed by pre-commit)
- * using pure Node built-ins only (`node:fs`, `node:path`, `node:url`) so it
- * executes in <1s offline with zero `node_modules` dependencies.
+ * Scans unit test files across `tests/` and `packages/*\/tests?/` (or explicit
+ * CLI file paths passed by pre-commit) using pure Node built-ins only
+ * (`node:fs`, `node:path`, `node:url`) so it executes in <1s offline with zero
+ * `node_modules` dependencies.
  *
  * Enforced rules:
  *   1. `hardcoded-home-path`: literal `/home/<user>`, `/Users/<user>`, or
@@ -19,7 +19,7 @@
  *      `isolatedChildEnv(...)` or also isolating `XDG_CONFIG_HOME` / `GIT_CONFIG_*`.
  *   4. `unisolated-git-subprocess`: `execFileSync("git", ...)` / `spawnSync("git", ...)`
  *      / `spawn("git", ...)` / `execSync("git ...")` in Node tests without
- *      `isolatedGitEnv` / `isolatedChildEnv` / `GIT_CONFIG_GLOBAL`.
+ *      `isolatedGitEnv` / `isolatedChildEnv` / isolated `GIT_CONFIG_GLOBAL`.
  *   5. `real-repo-write`: writing or creating fixtures directly under
  *      `process.cwd()/.pi/` or `REPO_ROOT / ...` instead of `makeTempDir(...)` / `tmp_path`.
  *   6. `unisolated-coms-dir`: writing `.pi/pi-config-settings.json` with
@@ -63,7 +63,9 @@ const SKIP_DIRS = new Set([
 
 const JS_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 const PY_EXTENSIONS = new Set([".py"]);
+const DECLARATION_SUFFIXES = [".d.ts", ".d.mts", ".d.cts"];
 const EXCLUDED_PATH_PREFIXES = ["packages/pi-sidecar/tests/e2e/"];
+const SCANNED_TEST_PATH_RE = /^(?:tests\/|packages\/[^/]+\/tests?\/)/;
 
 const HARDCODED_HOME_LITERAL_SRC =
   String.raw`(?:\/home\/[^/\s"'` + "`" + String.raw`\\]+(?:\/[^"'` + "`" + String.raw`]*)?|\/Users\/[^/\s"'` + "`" + String.raw`\\]+(?:\/[^"'` + "`" + String.raw`]*)?|~\/\.(?:pi|config|gitconfig|qodo|ssh)(?:\/[^"'` + "`" + String.raw`]*)?)`;
@@ -89,6 +91,9 @@ const PY_DEST_FS_HOME_RE = new RegExp(
 );
 const PY_ENV_HOME_RE = new RegExp(
   `(?:\\bos\\.environ\\[\\s*["'][A-Z0-9_]+["']\\s*\\]\\s*=|\\bos\\.environ\\.setdefault\\(\\s*["'][A-Z0-9_]+["']\\s*,|\\bmonkeypatch\\.setenv\\(\\s*["'][A-Z0-9_]+["']\\s*,)\\s*(?:[frFR]{1,2})?(["'])(${HARDCODED_HOME_LITERAL_SRC})\\1`,
+);
+const PY_HARDCODED_HOME_QUOTED_RE = new RegExp(
+  `(?:[frFR]{1,2})?(["'])(${HARDCODED_HOME_LITERAL_SRC})\\1`,
 );
 
 const JS_ALL_FS_NAMES =
@@ -145,6 +150,15 @@ const PY_OPEN_WRITE_MODE_RE = /(?:,\s*|mode\s*=\s*)["'][^"']*[wax+][^"']*["']/;
 
 const RESTORE_IDENT_RE = /^(?:prev|saved|orig|original|old|initial|prior|backup)/i;
 
+const JS_COMS_ISOLATION_OP_RE =
+  /\bwithIsolatedComsEnv\s*\(|\bdelete\s+process\.env(?:\.PI_COMS_CONTAINER_NAME|\[\s*["']PI_COMS_CONTAINER_NAME["']\s*\])|\bprocess\.env(?:\.PI_COMS_CONTAINER_NAME|\[\s*["']PI_COMS_CONTAINER_NAME["']\s*\])\s*=\s*(?:undefined|""|'')/;
+
+const PY_HOME_ISOLATION_OP_RE =
+  /\bmonkeypatch\.setattr\(\s*(?:Path|pathlib\.Path)\s*,\s*["']home["']|\bmonkeypatch\.setenv\(\s*["']HOME["']|\bpatch(?:\.object)?\([^)]*["'](?:pathlib\.)?Path\.home["']|\bpatch\.object\(\s*Path\s*,\s*["']home["']/;
+
+const PY_COMS_ISOLATION_OP_RE =
+  /\bmonkeypatch\.delenv\(\s*["']PI_COMS_CONTAINER_NAME["']|\bos\.environ\.pop\(\s*["']PI_COMS_CONTAINER_NAME["']|\bdel\s+os\.environ\[\s*["']PI_COMS_CONTAINER_NAME["']\s*\]|\bmonkeypatch\.setenv\(\s*["']PI_COMS_CONTAINER_NAME["']\s*,\s*(?:""|'')\s*\)/;
+
 function toPosix(p) {
   return p.replaceAll("\\", "/");
 }
@@ -157,10 +171,24 @@ function isExcludedRelPath(relPosix) {
 }
 
 function languageForFile(relPosix) {
+  for (const suffix of DECLARATION_SUFFIXES) {
+    if (relPosix.endsWith(suffix)) return null;
+  }
   const ext = path.extname(relPosix).toLowerCase();
   if (JS_EXTENSIONS.has(ext)) return "js";
   if (PY_EXTENSIONS.has(ext)) return "py";
   return null;
+}
+
+/**
+ * Shared file-eligibility predicate used by BOTH `discoverTestFiles` (CI/npm)
+ * and explicit-file CLI mode (pre-commit) so both gates scan the exact same set.
+ */
+export function isScannedTestFile(relPosix) {
+  const normalized = toPosix(relPosix);
+  if (!SCANNED_TEST_PATH_RE.test(normalized)) return false;
+  if (isExcludedRelPath(normalized)) return false;
+  return languageForFile(normalized) !== null;
 }
 
 function walkDir(dirAbs, predicate, results) {
@@ -179,7 +207,8 @@ function walkDir(dirAbs, predicate, results) {
 }
 
 /**
- * Discover all unit test files under a repository root.
+ * Discover all unit test files under a repository root using the exact same
+ * eligibility predicate as explicit-file pre-commit invocations.
  *
  * @param {string} rootDir
  * @returns {string[]} Absolute file paths sorted deterministically
@@ -188,8 +217,9 @@ export function discoverTestFiles(rootDir) {
   const absRoot = path.resolve(rootDir);
   const found = [];
 
-  walkDir(path.join(absRoot, "tests", "node"), (_full, name) => name.endsWith(".test.ts"), found);
-  walkDir(path.join(absRoot, "tests", "python"), (_full, name) => name.endsWith(".py"), found);
+  const checkRel = (full) => isScannedTestFile(toPosix(path.relative(absRoot, full)));
+
+  walkDir(path.join(absRoot, "tests"), checkRel, found);
 
   const packagesDir = path.join(absRoot, "packages");
   if (fs.existsSync(packagesDir)) {
@@ -198,16 +228,7 @@ export function discoverTestFiles(rootDir) {
     for (const pkg of pkgEntries) {
       if (!pkg.isDirectory() || SKIP_DIRS.has(pkg.name)) continue;
       for (const testDirName of ["tests", "test"]) {
-        const testDir = path.join(packagesDir, pkg.name, testDirName);
-        walkDir(
-          testDir,
-          (full, name) => {
-            const rel = toPosix(path.relative(absRoot, full));
-            if (isExcludedRelPath(rel)) return false;
-            return name.endsWith(".ts") || name.endsWith(".py");
-          },
-          found,
-        );
+        walkDir(path.join(packagesDir, pkg.name, testDirName), checkRel, found);
       }
     }
   }
@@ -231,17 +252,15 @@ function parseEscapeDirective(commentBody) {
 
 /**
  * Strip comments (and Python standalone docstrings) while preserving line count,
- * and collect audited `test-isolation-ok` directives from actual comment tokens.
- *
- * @param {string} content
- * @param {"js" | "py"} lang
- * @returns {{ codeLines: string[], validEscapeLines: Set<number>, commentOnlyLines: Set<number>, invalidEscapeLines: number[] }}
+ * collect audited `test-isolation-ok` directives from actual comment tokens,
+ * and track JS template-literal body lines.
  */
 function preprocessSource(content, lang) {
   const rawLines = content.split(/\r?\n/);
   const validEscapeLines = new Set();
   const invalidEscapeLines = [];
   const commentOnlyLines = new Set();
+  const templateContentLines = new Set();
 
   if (lang === "js") {
     const outChars = [];
@@ -333,12 +352,16 @@ function preprocessSource(content, lang) {
         outChars.push(ch);
         if (ch === "\\" && next !== undefined) {
           outChars.push(next);
-          if (next === "\n") line += 1;
+          if (next === "\n") {
+            line += 1;
+            templateContentLines.add(line);
+          }
           i += 1;
         } else if (ch === "`") {
           inTemplate = false;
         } else if (ch === "\n") {
           line += 1;
+          templateContentLines.add(line);
         }
         continue;
       }
@@ -379,7 +402,7 @@ function preprocessSource(content, lang) {
         commentOnlyLines.add(idx + 1);
       }
     }
-    return { codeLines, validEscapeLines, commentOnlyLines, invalidEscapeLines };
+    return { codeLines, validEscapeLines, commentOnlyLines, invalidEscapeLines, templateContentLines };
   }
 
   // Python preprocessing: strip `#` comments and standalone triple-quoted docstrings.
@@ -536,7 +559,7 @@ function preprocessSource(content, lang) {
       commentOnlyLines.add(idx + 1);
     }
   }
-  return { codeLines, validEscapeLines, commentOnlyLines, invalidEscapeLines };
+  return { codeLines, validEscapeLines, commentOnlyLines, invalidEscapeLines, templateContentLines };
 }
 
 /**
@@ -704,9 +727,74 @@ function matchesAnyIdentifier(exprNoStrings, identSet) {
 }
 
 /**
+ * Verify that `keyName` is assigned an explicit isolated value (NOT inheriting
+ * host `process.env.*` / `os.environ.*`, `undefined`/`None`, or a hardcoded home path).
+ */
+function hasIsolatedEnvValue(expr, keyName, lang) {
+  if (lang === "js") {
+    const propRe = new RegExp(`(?:^|[,{\\s])["']?${keyName}["']?\\s*:\\s*([^,}\\n]+)`);
+    const assignRe = new RegExp(`(?:\\.${keyName}|\\[\\s*["']${keyName}["']\\s*\\])\\s*=\\s*([^;\\n]+)`);
+    const match = propRe.exec(expr) ?? assignRe.exec(expr);
+    if (!match) return false;
+    const val = match[1].trim();
+    if (!val || val === "undefined" || val === "null") return false;
+    if (/\bprocess\.env\b/.test(val)) return false;
+    if (JS_HARDCODED_HOME_QUOTED_RE.test(val)) return false;
+    return true;
+  }
+  const pyDictRe = new RegExp(`["']${keyName}["']\\s*:\\s*([^,}\\n]+)`);
+  const pyAssignRe = new RegExp(`\\[\\s*["']${keyName}["']\\s*\\]\\s*=\\s*([^\\n]+)`);
+  const match = pyDictRe.exec(expr) ?? pyAssignRe.exec(expr);
+  if (!match) return false;
+  const val = match[1].trim();
+  if (!val || val === "None") return false;
+  if (/\bos\.environ\b|\bos\.getenv\b/.test(val)) return false;
+  if (PY_HARDCODED_HOME_QUOTED_RE.test(val)) return false;
+  return true;
+}
+
+function hasIsolatedChildGuards(expr, lang) {
+  return (
+    hasIsolatedEnvValue(expr, "XDG_CONFIG_HOME", lang) ||
+    hasIsolatedEnvValue(expr, "GIT_CONFIG_GLOBAL", lang) ||
+    hasIsolatedEnvValue(expr, "GIT_CONFIG_SYSTEM", lang) ||
+    hasIsolatedEnvValue(expr, "GIT_CONFIG_NOSYSTEM", lang)
+  );
+}
+
+/**
+ * Find named JS/TS helper functions in `joined` whose own body performs a real
+ * COMS isolation operation (`withIsolatedComsEnv` or clearing `PI_COMS_CONTAINER_NAME`).
+ */
+function collectJsComsHelperFns(joined) {
+  const helpers = new Set();
+  const fnRe =
+    /\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(|\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(/g;
+  for (const m of joined.matchAll(fnRe)) {
+    const fnName = m[1] ?? m[2];
+    if (!fnName) continue;
+    const openParenIdx = m.index + m[0].length - 1;
+    const paramsText = extractBalanced(joined, openParenIdx, "(", ")");
+    let cursor = openParenIdx + paramsText.length;
+    if (m[2]) {
+      const arrowIdx = joined.indexOf("=>", cursor);
+      if (arrowIdx === -1 || arrowIdx - cursor > 200) continue;
+      cursor = arrowIdx + 2;
+    }
+    const bodyBraceIdx = joined.indexOf("{", cursor);
+    if (bodyBraceIdx === -1 || bodyBraceIdx - cursor > 250) continue;
+    const body = extractBalanced(joined, bodyBraceIdx, "{", "}", 8000);
+    if (JS_COMS_ISOLATION_OP_RE.test(body)) {
+      helpers.add(fnName);
+    }
+  }
+  return helpers;
+}
+
+/**
  * Check a JavaScript / TypeScript test file for all 6 isolation rules.
  */
-function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
+function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, templateContentLines) {
   const violations = [];
   const joined = codeLines.join("\n");
   const lineStarts = buildLineStarts(codeLines);
@@ -720,40 +808,13 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     violations.push({ rule, file: relPath, line: lineNum, message });
   };
 
-  const fileHasComsIsolation =
-    /\bwithIsolatedComsEnv\s*\(/.test(joined) ||
-    /\bPI_COMS_CONTAINER_NAME\b/.test(joined) ||
-    /\bisolatedChildEnv\s*\(/.test(joined);
+  const comsHelperFns = collectJsComsHelperFns(joined);
+  const comsHelperCallRe =
+    comsHelperFns.size > 0
+      ? new RegExp(`\\b(?:${[...comsHelperFns].join("|")})\\s*\\(`)
+      : null;
 
-  // Scope-aware pass: track HOME isolation and scoped path/env variables per line
-  // so variables from one test never bleed into unrelated sibling tests.
-  const scopeStack = [
-    {
-      hasHomeIsolation: false,
-      isBeforeHook: false,
-      homedirVars: new Set(),
-      realRepoVars: new Set(),
-      hardcodedHomeVars: new Set(),
-      projectSettingsVars: new Set(),
-      isolatedGitEnvVars: new Set(),
-    },
-  ];
-  const lineHomeIsolated = new Array(codeLines.length).fill(false);
-  const lineHomedirVars = new Array(codeLines.length);
-  const lineRealRepoVars = new Array(codeLines.length);
-  const lineHardcodedHomeVars = new Array(codeLines.length);
-  const lineProjectSettingsVars = new Array(codeLines.length);
-  const lineIsolatedGitEnvVars = new Array(codeLines.length);
-
-  const unionScopeSets = (prop) => {
-    const out = new Set();
-    for (const s of scopeStack) {
-      for (const v of s[prop]) out.add(v);
-    }
-    return out;
-  };
-
-  // Precompute multi-line `const <var> = { ... GIT_CONFIG_GLOBAL ... }` line numbers.
+  // Precompute multi-line `const <var> = { ... GIT_CONFIG_GLOBAL: <isolated> ... }` line numbers.
   const multilineIsolatedGitDefLine = new Map();
   const gitEnvObjDefRe = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*\{/g;
   for (const m of joined.matchAll(gitEnvObjDefRe)) {
@@ -762,96 +823,213 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     if (isInsideInlineQuote(codeLines[defLine - 1], colOnLine)) continue;
     const braceIdx = m.index + m[0].length - 1;
     const objText = extractBalanced(joined, braceIdx, "{", "}");
-    if (/\bGIT_CONFIG_GLOBAL\b/.test(objText)) {
+    if (hasIsolatedEnvValue(objText, "GIT_CONFIG_GLOBAL", "js")) {
       multilineIsolatedGitDefLine.set(defLine, m[1]);
     }
   }
 
+  // Scope tree for column-accurate JS scoping (prevents same-line callback
+  // assignments from leaking to outer scopes and prevents sibling-test bleed).
+  const scopes = [];
+  const createScope = (parentId, isBeforeHook, initialIsoGitVar = null) => {
+    const id = scopes.length;
+    const isolatedGitEnvVars = new Set();
+    if (initialIsoGitVar) isolatedGitEnvVars.add(initialIsoGitVar);
+    const scope = {
+      id,
+      parentId,
+      isBeforeHook,
+      hasHomeIsolation: false,
+      hasComsIsolation: false,
+      homedirVars: new Set(),
+      realRepoVars: new Set(),
+      hardcodedHomeVars: new Set(),
+      projectSettingsVars: new Set(),
+      isolatedGitEnvVars,
+    };
+    scopes.push(scope);
+    return scope;
+  };
+
+  const rootScope = createScope(-1, false);
+  const scopeStack = [rootScope];
+
+  // Per-line snapshots & scope id maps
+  const lineStartScopeId = new Array(codeLines.length).fill(0);
+  const lineBraceEvents = new Array(codeLines.length);
+  const lineHomeIsolatedAtEnd = new Array(codeLines.length).fill(false);
+  const lineHomedirVars = new Array(codeLines.length);
+  const lineRealRepoVars = new Array(codeLines.length);
+  const lineHardcodedHomeVars = new Array(codeLines.length);
+  const lineProjectSettingsVars = new Array(codeLines.length);
+  const lineIsolatedGitEnvVars = new Array(codeLines.length);
+
+  const isScopeOrAncestor = (scopeId, prop) => {
+    let cur = scopeId;
+    while (cur >= 0) {
+      if (scopes[cur][prop]) return true;
+      cur = scopes[cur].parentId;
+    }
+    return false;
+  };
+
+  const unionScopeProp = (scopeId, prop) => {
+    const out = new Set();
+    let cur = scopeId;
+    while (cur >= 0) {
+      for (const v of scopes[cur][prop]) out.add(v);
+      cur = scopes[cur].parentId;
+    }
+    return out;
+  };
+
+  const markScopeFlag = (scopeId, prop) => {
+    const sc = scopes[scopeId];
+    sc[prop] = true;
+    if (sc.isBeforeHook && sc.parentId >= 0) {
+      scopes[sc.parentId][prop] = true;
+    }
+  };
+
+  const scopeAtColumn = (lineIdx, col) => {
+    let sid = lineStartScopeId[lineIdx];
+    for (const ev of lineBraceEvents[lineIdx]) {
+      if (ev.col >= col) break;
+      sid = ev.afterScopeId;
+    }
+    return sid;
+  };
+
+  // Pass 1: build column-exact brace scope transitions and collect scoped
+  // isolation flags + variable bindings.
   for (let i = 0; i < codeLines.length; i += 1) {
     const line = codeLines[i];
     const lineNum = i + 1;
-    const top = scopeStack[scopeStack.length - 1];
+    lineStartScopeId[i] = scopeStack[scopeStack.length - 1].id;
 
-    // Detect HOME isolation assignments (`process.env.HOME = <non-restore, non-hardcoded>`
-    // or `withIsolatedHome(`).
-    const homeAssignMatch = /\bprocess\.env(?:\.HOME|\[\s*["']HOME["']\s*\])\s*=\s*([^;\n]+)/.exec(line);
+    // Detect default-parameter git env bindings (e.g. `function git(args, env = isolatedGitEnv())`)
+    const varDeclPreview = /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=]+)?=/.exec(line);
+    const gitParamMatch =
+      /\b([A-Za-z_$][\w$]*)\s*(?::[^=,)]+)?=\s*(?:isolatedGitEnv|isolatedChildEnv|buildSafeGitEnv)\s*\(/.exec(line);
+    const paramIsoGitVar =
+      gitParamMatch && !isInsideInlineQuote(line, gitParamMatch.index) && !varDeclPreview
+        ? gitParamMatch[1]
+        : null;
+    const startsBeforeHook = /\b(?:before|beforeEach)\s*\(/.test(line);
+
+    const events = [];
+    let quote = null;
+    for (let c = 0; c < line.length; c += 1) {
+      const ch = line[c];
+      if (quote) {
+        if (ch === "\\") {
+          c += 1;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "{") {
+        const parent = scopeStack[scopeStack.length - 1];
+        const nextScope = createScope(parent.id, startsBeforeHook && events.length === 0, paramIsoGitVar);
+        scopeStack.push(nextScope);
+        events.push({ col: c, afterScopeId: nextScope.id });
+      } else if (ch === "}" && scopeStack.length > 1) {
+        scopeStack.pop();
+        events.push({ col: c, afterScopeId: scopeStack[scopeStack.length - 1].id });
+      }
+    }
+    lineBraceEvents[i] = events;
+
+    // HOME isolation (`process.env.HOME = <temp>` or `withIsolatedHome(`)
+    const homeAssignMatch = /\bprocess\.env(?:\.HOME|\[\s*["']HOME["']\s*\])\s*=\s*([^;\n}]+)/.exec(line);
     if (
       homeAssignMatch &&
       !isInsideInlineQuote(line, homeAssignMatch.index) &&
       !isHomeRestoreAssignment(homeAssignMatch[1]) &&
       !JS_HARDCODED_HOME_QUOTED_RE.test(homeAssignMatch[1])
     ) {
-      top.hasHomeIsolation = true;
-      if (top.isBeforeHook && scopeStack.length >= 2) {
-        scopeStack[scopeStack.length - 2].hasHomeIsolation = true;
-      }
+      markScopeFlag(scopeAtColumn(i, homeAssignMatch.index), "hasHomeIsolation");
     }
     const helperHomeMatch = /\bwithIsolatedHome\s*\(/.exec(line);
     if (helperHomeMatch && !isInsideInlineQuote(line, helperHomeMatch.index)) {
-      top.hasHomeIsolation = true;
-      if (top.isBeforeHook && scopeStack.length >= 2) {
-        scopeStack[scopeStack.length - 2].hasHomeIsolation = true;
+      markScopeFlag(scopeAtColumn(i, helperHomeMatch.index), "hasHomeIsolation");
+    }
+
+    // COMS isolation (`withIsolatedComsEnv(`, deleting/clearing `PI_COMS_CONTAINER_NAME`,
+    // or calling a helper function defined in this file that isolates COMS)
+    const comsOpMatch = JS_COMS_ISOLATION_OP_RE.exec(line);
+    if (comsOpMatch && !isInsideInlineQuote(line, comsOpMatch.index)) {
+      markScopeFlag(scopeAtColumn(i, comsOpMatch.index), "hasComsIsolation");
+    } else if (comsHelperCallRe) {
+      const helperCallMatch = comsHelperCallRe.exec(line);
+      if (
+        helperCallMatch &&
+        !isInsideInlineQuote(line, helperCallMatch.index) &&
+        !/^\s*(?:async\s+)?function\b/.test(line)
+      ) {
+        markScopeFlag(scopeAtColumn(i, helperCallMatch.index), "hasComsIsolation");
       }
     }
 
-    const isHomeIso = scopeStack.some((s) => s.hasHomeIsolation);
-    lineHomeIsolated[i] = isHomeIso;
-
-    // Track scoped variable declarations
+    // Scoped variable declarations
     const varAssign = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.+)$/.exec(line);
     if (varAssign && !isInsideInlineQuote(line, varAssign.index)) {
       const [, varName, rhs] = varAssign;
-      top.homedirVars.delete(varName);
-      top.realRepoVars.delete(varName);
-      top.hardcodedHomeVars.delete(varName);
-      top.projectSettingsVars.delete(varName);
-      top.isolatedGitEnvVars.delete(varName);
+      const declScopeId = scopeAtColumn(i, varAssign.index);
+      const declScope = scopes[declScopeId];
+      const homeIsoHere = isScopeOrAncestor(declScopeId, "hasHomeIsolation");
 
-      if (JS_HOME_CALL_RE.test(rhs) && !isHomeIso) {
-        top.homedirVars.add(varName);
+      declScope.homedirVars.delete(varName);
+      declScope.realRepoVars.delete(varName);
+      declScope.hardcodedHomeVars.delete(varName);
+      declScope.projectSettingsVars.delete(varName);
+      declScope.isolatedGitEnvVars.delete(varName);
+
+      if (JS_HOME_CALL_RE.test(rhs) && !homeIsoHere) {
+        declScope.homedirVars.add(varName);
       }
       if (
         (/\bprocess\.cwd\s*\(\s*\)/.test(rhs) && /["'`]\.pi\b/.test(rhs)) ||
         /\b(?:path\.)?(?:join|resolve)\s*\(\s*REPO_ROOT\b/.test(rhs) ||
         /`\$\{REPO_ROOT\}\//.test(rhs)
       ) {
-        top.realRepoVars.add(varName);
+        declScope.realRepoVars.add(varName);
       }
       if (JS_HARDCODED_HOME_PATH_ARG_RE.test(rhs.trim())) {
-        top.hardcodedHomeVars.add(varName);
+        declScope.hardcodedHomeVars.add(varName);
       }
       if (/pi-config-settings\.json/.test(rhs) && /\.pi\b/.test(rhs)) {
-        top.projectSettingsVars.add(varName);
+        declScope.projectSettingsVars.add(varName);
       }
       if (
         /\b(?:isolatedGitEnv|isolatedChildEnv|buildSafeGitEnv)\s*\(/.test(rhs) ||
-        /\bGIT_CONFIG_GLOBAL\b/.test(rhs) ||
+        hasIsolatedEnvValue(rhs, "GIT_CONFIG_GLOBAL", "js") ||
         multilineIsolatedGitDefLine.get(lineNum) === varName
       ) {
-        top.isolatedGitEnvVars.add(varName);
+        declScope.isolatedGitEnvVars.add(varName);
       }
     } else {
       const bareGitAssign = /\b([A-Za-z_$][\w$]*)\s*=\s*(?:isolatedGitEnv|isolatedChildEnv|buildSafeGitEnv)\s*\(/.exec(
         line,
       );
       if (bareGitAssign && !isInsideInlineQuote(line, bareGitAssign.index)) {
-        top.isolatedGitEnvVars.add(bareGitAssign[1]);
+        const sc = scopes[scopeAtColumn(i, bareGitAssign.index)];
+        sc.isolatedGitEnvVars.add(bareGitAssign[1]);
       }
     }
 
-    // Also track default-parameter git env bindings (e.g. `function git(args, env = isolatedGitEnv())`)
-    const gitParamMatch =
-      /\b([A-Za-z_$][\w$]*)\s*(?::[^=,)]+)?=\s*(?:isolatedGitEnv|isolatedChildEnv|buildSafeGitEnv)\s*\(/.exec(line);
-    const paramIsoGitVar =
-      gitParamMatch && !isInsideInlineQuote(line, gitParamMatch.index) && !varAssign
-        ? gitParamMatch[1]
-        : null;
-
-    lineHomedirVars[i] = unionScopeSets("homedirVars");
-    lineRealRepoVars[i] = unionScopeSets("realRepoVars");
-    lineHardcodedHomeVars[i] = unionScopeSets("hardcodedHomeVars");
-    lineProjectSettingsVars[i] = unionScopeSets("projectSettingsVars");
-    lineIsolatedGitEnvVars[i] = unionScopeSets("isolatedGitEnvVars");
+    const endScopeId = scopeStack[scopeStack.length - 1].id;
+    lineHomeIsolatedAtEnd[i] = isScopeOrAncestor(endScopeId, "hasHomeIsolation");
+    lineHomedirVars[i] = unionScopeProp(endScopeId, "homedirVars");
+    lineRealRepoVars[i] = unionScopeProp(endScopeId, "realRepoVars");
+    lineHardcodedHomeVars[i] = unionScopeProp(endScopeId, "hardcodedHomeVars");
+    lineProjectSettingsVars[i] = unionScopeProp(endScopeId, "projectSettingsVars");
+    lineIsolatedGitEnvVars[i] = unionScopeProp(endScopeId, "isolatedGitEnvVars");
 
     // ── Rule 1 (process.env.<VAR> = "/home/...") ─────────────────────────
     const procEnvMatch = JS_PROCESS_ENV_HOME_RE.exec(line);
@@ -872,10 +1050,28 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     ) {
       const arg = sidMatch[1].trim();
       const isRestoreCall = RESTORE_IDENT_RE.test(arg) || /\b(?:prev|saved|orig)\w*\.\w+/i.test(arg);
-      if (!isRestoreCall && !isHomeIso) {
-        // Also allow when inside an inline `--eval` child script passed to `isolatedChildEnv(` nearby.
-        const lookahead = codeLines.slice(i, Math.min(codeLines.length, i + 25)).join("\n");
-        const inIsolatedEvalChild = /\bisolatedChildEnv\s*\(/.test(lookahead);
+      const callScopeId = scopeAtColumn(i, sidMatch.index);
+      const homeIsoAtCall = isScopeOrAncestor(callScopeId, "hasHomeIsolation");
+
+      if (!isRestoreCall && !homeIsoAtCall) {
+        // Allow ONLY when `setGlobalSessionId(...)` is inside a template-literal
+        // `--eval` child script whose closing template is immediately followed
+        // (in the same test block, before any sibling test) by `isolatedChildEnv(`.
+        let inIsolatedEvalChild = false;
+        if (templateContentLines.has(lineNum)) {
+          let sawClosingBacktick = false;
+          for (let k = i; k < Math.min(codeLines.length, i + 25); k += 1) {
+            const probe = codeLines[k];
+            if (k > i && /\b(?:it|test|describe)\s*\(/.test(probe)) break;
+            if (!sawClosingBacktick && probe.includes("`")) {
+              sawClosingBacktick = true;
+            }
+            if (sawClosingBacktick && /\bisolatedChildEnv\s*\(/.test(probe)) {
+              inIsolatedEvalChild = true;
+              break;
+            }
+          }
+        }
         if (!inIsolatedEvalChild) {
           addViolation(
             RULES.DIRECT_HOME_IO,
@@ -883,40 +1079,6 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
             "setGlobalSessionId() called without isolating process.env.HOME to a temp directory",
           );
         }
-      }
-    }
-
-    // Update brace stack for subsequent lines (skipping braces inside strings).
-    const startsBeforeHook = /\b(?:before|beforeEach)\s*\(/.test(line);
-    let quote = null;
-    for (let c = 0; c < line.length; c += 1) {
-      const ch = line[c];
-      if (quote) {
-        if (ch === "\\") {
-          c += 1;
-          continue;
-        }
-        if (ch === quote) quote = null;
-        continue;
-      }
-      if (ch === "'" || ch === '"' || ch === "`") {
-        quote = ch;
-        continue;
-      }
-      if (ch === "{") {
-        const nextIsoGit = new Set();
-        if (paramIsoGitVar) nextIsoGit.add(paramIsoGitVar);
-        scopeStack.push({
-          hasHomeIsolation: false,
-          isBeforeHook: startsBeforeHook,
-          homedirVars: new Set(),
-          realRepoVars: new Set(),
-          hardcodedHomeVars: new Set(),
-          projectSettingsVars: new Set(),
-          isolatedGitEnvVars: nextIsoGit,
-        });
-      } else if (ch === "}" && scopeStack.length > 1) {
-        scopeStack.pop();
       }
     }
   }
@@ -944,8 +1106,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     if (
       /\.\.\.process\.env\b/.test(objText) &&
       /(?:^|[,{\s])["']?HOME["']?\s*:/.test(objText) &&
-      !/\bXDG_CONFIG_HOME\b/.test(objText) &&
-      !/\bGIT_CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)\b/.test(objText)
+      !hasIsolatedChildGuards(objText, "js")
     ) {
       addViolation(
         RULES.UNISOLATED_CHILD_HOME,
@@ -967,8 +1128,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     if (
       /\.\.\.process\.env\b/.test(objText) &&
       /(?:^|[,{\s])["']?HOME["']?\s*:/.test(objText) &&
-      !/\bXDG_CONFIG_HOME\b/.test(objText) &&
-      !/\bGIT_CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)\b/.test(objText)
+      !hasIsolatedChildGuards(objText, "js")
     ) {
       addViolation(
         RULES.UNISOLATED_CHILD_HOME,
@@ -987,11 +1147,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     const varName = m[1];
     const windowText = codeLines.slice(startLine - 1, Math.min(codeLines.length, startLine + 25)).join("\n");
     const homeSetRe = new RegExp(`\\b${varName}(?:\\.HOME|\\[\\s*["']HOME["']\\s*\\])\\s*=`);
-    if (
-      homeSetRe.test(windowText) &&
-      !/\bXDG_CONFIG_HOME\b/.test(windowText) &&
-      !/\bGIT_CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)\b/.test(windowText)
-    ) {
+    if (homeSetRe.test(windowText) && !hasIsolatedChildGuards(windowText, "js")) {
       addViolation(
         RULES.UNISOLATED_CHILD_HOME,
         startLine,
@@ -1007,6 +1163,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     const colOnLine = m.index - lineStarts[callLine - 1];
     if (isInsideInlineQuote(codeLines[callLine - 1], colOnLine)) continue;
 
+    const callScopeId = scopeAtColumn(callLine - 1, colOnLine);
     const opName = m[1];
     const parenIdx = m.index + m[0].length - 1;
     const callArgsText = extractBalanced(joined, parenIdx, "(", ")");
@@ -1019,11 +1176,12 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     const candidateArgsForRule1 = JS_DEST_SECOND_ARG_OPS.has(opName)
       ? [args[0] ?? "", args[1] ?? ""]
       : [args[0] ?? ""];
+    const scopedHardcodedVars = lineHardcodedHomeVars[callLine - 1];
     for (const arg of candidateArgsForRule1) {
       const trimmedArg = arg.trim();
       if (
         JS_HARDCODED_HOME_PATH_ARG_RE.test(trimmedArg) ||
-        matchesAnyIdentifier(stripStringContents(trimmedArg), lineHardcodedHomeVars[callLine - 1])
+        matchesAnyIdentifier(stripStringContents(trimmedArg), scopedHardcodedVars)
       ) {
         addViolation(
           RULES.HARDCODED_HOME_PATH,
@@ -1037,7 +1195,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     if (!isMutating) continue;
 
     // Rule 2a: direct or indirect homedir() in write/delete/mkdir/unlink/open
-    if (!lineHomeIsolated[callLine - 1]) {
+    if (!isScopeOrAncestor(callScopeId, "hasHomeIsolation") && !lineHomeIsolatedAtEnd[callLine - 1]) {
       const directHome = JS_HOME_CALL_RE.test(targetArgNoStrings);
       const indirectHome =
         !directHome && matchesAnyIdentifier(targetArgNoStrings, lineHomedirVars[callLine - 1]);
@@ -1069,7 +1227,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
       );
     }
 
-    // Rule 6: writing .pi/pi-config-settings.json with coms_dir without COMS env isolation
+    // Rule 6: writing .pi/pi-config-settings.json with coms_dir without scoped COMS env isolation
     const isProjectSettingsTarget =
       (/pi-config-settings\.json/.test(targetArg) && /\.pi\b/.test(targetArg)) ||
       matchesAnyIdentifier(targetArgNoStrings, lineProjectSettingsVars[callLine - 1]);
@@ -1077,7 +1235,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
       (opName === "writeFileSync" || opName === "writeFile") &&
       isProjectSettingsTarget &&
       /\bcoms_dir\b/.test(args[1] ?? "") &&
-      !fileHasComsIsolation
+      !isScopeOrAncestor(callScopeId, "hasComsIsolation")
     ) {
       addViolation(
         RULES.UNISOLATED_COMS_DIR,
@@ -1101,10 +1259,11 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
 
     const hasInlineIsolation =
       /\b(?:isolatedGitEnv|isolatedChildEnv|buildSafeGitEnv)\s*\(/.test(callText) ||
-      /\bGIT_CONFIG_GLOBAL\b/.test(callText);
+      hasIsolatedEnvValue(callText, "GIT_CONFIG_GLOBAL", "js");
     if (hasInlineIsolation) continue;
 
-    const scopedGitEnvVars = lineIsolatedGitEnvVars[callLine - 1];
+    const callScopeId = scopeAtColumn(callLine - 1, colOnLine);
+    const scopedGitEnvVars = unionScopeProp(callScopeId, "isolatedGitEnvVars");
     let usesIsolatedVar = false;
     const explicitEnvMatch = /\benv\s*:\s*([A-Za-z_$][\w$]*)\b/.exec(callText);
     if (explicitEnvMatch && scopedGitEnvVars.has(explicitEnvMatch[1])) {
@@ -1126,6 +1285,97 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
 }
 
 /**
+ * Parse Python `def` blocks and `@pytest.fixture` metadata so HOME and COMS
+ * isolation checks are scoped per function / fixture rather than file-wide.
+ */
+function parsePythonFunctionBlocks(codeLines) {
+  const blocks = [];
+  const homeIsoFixtures = new Set();
+  const comsIsoFixtures = new Set();
+  let autouseHomeIso = false;
+  let autouseComsIso = false;
+
+  let pendingFixture = null; // { autouse: boolean } | null
+
+  for (let i = 0; i < codeLines.length; i += 1) {
+    const line = codeLines[i];
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    const indent = line.length - line.trimStart().length;
+
+    if (trimmed.startsWith("@")) {
+      if (/@pytest\.fixture\b/.test(trimmed)) {
+        pendingFixture = { autouse: /\bautouse\s*=\s*True\b/.test(trimmed) };
+      }
+      continue;
+    }
+
+    const defMatch = /^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\((.*)/.exec(trimmed);
+    if (defMatch) {
+      const name = defMatch[1];
+      // Collect full parameter list across continuation lines until `):`
+      let sigBuf = defMatch[2];
+      let sigEnd = i;
+      while (!/\)\s*(?:->[^:]+)?\s*:/.test(sigBuf) && sigEnd + 1 < codeLines.length) {
+        sigEnd += 1;
+        sigBuf += " " + codeLines[sigEnd].trim();
+      }
+      const paramChunk = sigBuf.split(/\)\s*(?:->[^:]+)?\s*:/)[0] ?? "";
+      const params = new Set(
+        paramChunk
+          .split(",")
+          .map((p) => p.trim().split(/[:=]/)[0].trim().replace(/^\*+/, ""))
+          .filter(Boolean),
+      );
+
+      // Find end of block by indentation
+      let endIdx = codeLines.length - 1;
+      for (let j = sigEnd + 1; j < codeLines.length; j += 1) {
+        const nextTrim = codeLines[j].trim();
+        if (!nextTrim) continue;
+        const nextIndent = codeLines[j].length - codeLines[j].trimStart().length;
+        if (nextIndent <= indent) {
+          endIdx = j - 1;
+          break;
+        }
+      }
+
+      const bodyText = codeLines.slice(sigEnd + 1, endIdx + 1).join("\n");
+      const bodyHasHomeIso = PY_HOME_ISOLATION_OP_RE.test(bodyText);
+      const bodyHasComsIso = PY_COMS_ISOLATION_OP_RE.test(bodyText);
+
+      if (pendingFixture) {
+        if (bodyHasHomeIso) {
+          homeIsoFixtures.add(name);
+          if (pendingFixture.autouse) autouseHomeIso = true;
+        }
+        if (bodyHasComsIso) {
+          comsIsoFixtures.add(name);
+          if (pendingFixture.autouse) autouseComsIso = true;
+        }
+      }
+
+      blocks.push({
+        name,
+        startIdx: i,
+        endIdx,
+        params,
+        bodyHasHomeIso,
+        bodyHasComsIso,
+      });
+      pendingFixture = null;
+      continue;
+    }
+
+    // Any non-decorator, non-def statement cancels pending fixture decorator
+    pendingFixture = null;
+  }
+
+  return { blocks, homeIsoFixtures, comsIsoFixtures, autouseHomeIso, autouseComsIso };
+}
+
+/**
  * Check a Python test file for all applicable isolation rules.
  */
 function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
@@ -1142,21 +1392,51 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     violations.push({ rule, file: relPath, line: lineNum, message });
   };
 
-  const fileIsolatesHome =
-    /\bmonkeypatch\.setattr\(\s*(?:Path|pathlib\.Path)\s*,\s*["']home["']/.test(joined) ||
-    /\bmonkeypatch\.setenv\(\s*["']HOME["']/.test(joined) ||
-    /\bpatch(?:\.object)?\([^)]*["'](?:pathlib\.)?Path\.home["']|\bpatch\.object\(\s*Path\s*,\s*["']home["']/.test(
-      joined,
-    );
+  const { blocks, homeIsoFixtures, comsIsoFixtures, autouseHomeIso, autouseComsIso } =
+    parsePythonFunctionBlocks(codeLines);
 
-  const fileHasComsIsolation = /\bPI_COMS_CONTAINER_NAME\b/.test(joined);
+  // Map each line index to its innermost enclosing `def` block (or null for module scope).
+  const lineBlock = new Array(codeLines.length).fill(null);
+  for (const block of blocks) {
+    for (let idx = block.startIdx; idx <= block.endIdx; idx += 1) {
+      lineBlock[idx] = block;
+    }
+  }
 
-  const homeVars = new Set();
-  const realRepoVars = new Set();
+  let currentBlock = null;
+  let blockHomeIsoSeen = false;
+  let blockComsIsoSeen = false;
+  let homeVars = new Set();
+  let realRepoVars = new Set();
 
   for (let i = 0; i < codeLines.length; i += 1) {
     const line = codeLines[i];
     const lineNum = i + 1;
+    const blk = lineBlock[i];
+
+    if (blk !== currentBlock) {
+      currentBlock = blk;
+      blockHomeIsoSeen = false;
+      blockComsIsoSeen = false;
+      homeVars = new Set();
+      realRepoVars = new Set();
+    }
+
+    if (PY_HOME_ISOLATION_OP_RE.test(line)) {
+      blockHomeIsoSeen = true;
+    }
+    if (PY_COMS_ISOLATION_OP_RE.test(line)) {
+      blockComsIsoSeen = true;
+    }
+
+    const usesHomeFixture =
+      blk !== null && [...blk.params].some((p) => homeIsoFixtures.has(p));
+    const usesComsFixture =
+      blk !== null && [...blk.params].some((p) => comsIsoFixtures.has(p));
+
+    const homeIsolatedHere = autouseHomeIso || usesHomeFixture || blockHomeIsoSeen;
+    const comsIsolatedHere =
+      autouseComsIso || usesComsFixture || blockComsIsoSeen || (blk !== null && blk.bodyHasComsIso);
 
     // ── Rule 1: hardcoded-home-path ──────────────────────────────────────
     const pyHomeMatch =
@@ -1169,13 +1449,13 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
       );
     }
 
-    // Track local variable bindings for Rule 2 & Rule 5
+    // Track local variable bindings for Rule 2 & Rule 5 within the current block
     const assignMatch = /^\s*([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(.+)$/.exec(line);
     if (assignMatch) {
       const [, varName, rhs] = assignMatch;
       homeVars.delete(varName);
       realRepoVars.delete(varName);
-      if (PY_HOME_CALL_RE.test(rhs) && !fileIsolatesHome) {
+      if (PY_HOME_CALL_RE.test(rhs) && !homeIsolatedHere) {
         homeVars.add(varName);
       }
       if (
@@ -1187,7 +1467,7 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     }
 
     // ── Rule 2: direct-home-io (direct or via tracked var) ───────────────
-    if (!fileIsolatesHome) {
+    if (!homeIsolatedHere) {
       const directPathMethod =
         PY_HOME_CALL_RE.test(line) &&
         (PY_MUTATING_METHOD_RE.test(line) ||
@@ -1270,7 +1550,7 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
 
     // ── Rule 6: unisolated-coms-dir ──────────────────────────────────────
     if (
-      !fileHasComsIsolation &&
+      !comsIsolatedHere &&
       /pi-config-settings\.json/.test(line) &&
       /\.pi\b/.test(line) &&
       /\bcoms_dir\b/.test(line) &&
@@ -1291,11 +1571,7 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     const colOnLine = m.index - lineStarts[startLine - 1];
     if (isInsideInlineQuote(codeLines[startLine - 1], colOnLine)) continue;
     const objText = extractBalanced(joined, m.index, "{", "}");
-    if (
-      /["']HOME["']\s*:/.test(objText) &&
-      !/["']XDG_CONFIG_HOME["']/.test(objText) &&
-      !/["']GIT_CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)["']/.test(objText)
-    ) {
+    if (/["']HOME["']\s*:/.test(objText) && !hasIsolatedChildGuards(objText, "py")) {
       addViolation(
         RULES.UNISOLATED_CHILD_HOME,
         startLine,
@@ -1310,13 +1586,9 @@ function checkPySource(relPath, codeLines, validEscapeLines, commentOnlyLines) {
     const colOnLine = m.index - lineStarts[startLine - 1];
     if (isInsideInlineQuote(codeLines[startLine - 1], colOnLine)) continue;
     const varName = m[1];
-    const windowText = codeLines.slice(startLine - 1, Math.min(codeLines.length, startLine + 12)).join("\n");
+    const windowText = codeLines.slice(startLine - 1, Math.min(codeLines.length, startLine + 25)).join("\n");
     const homeSetRe = new RegExp(`\\b${varName}\\[\\s*["']HOME["']\\s*\\]\\s*=`);
-    if (
-      homeSetRe.test(windowText) &&
-      !/["']XDG_CONFIG_HOME["']/.test(windowText) &&
-      !/["']GIT_CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)["']/.test(windowText)
-    ) {
+    if (homeSetRe.test(windowText) && !hasIsolatedChildGuards(windowText, "py")) {
       addViolation(
         RULES.UNISOLATED_CHILD_HOME,
         startLine,
@@ -1341,10 +1613,8 @@ export function checkSource(relPath, content) {
   const lang = languageForFile(relPosix);
   if (!lang) return [];
 
-  const { codeLines, validEscapeLines, commentOnlyLines, invalidEscapeLines } = preprocessSource(
-    content,
-    lang,
-  );
+  const { codeLines, validEscapeLines, commentOnlyLines, invalidEscapeLines, templateContentLines } =
+    preprocessSource(content, lang);
 
   const violations = [];
   for (const badLine of invalidEscapeLines) {
@@ -1359,7 +1629,7 @@ export function checkSource(relPath, content) {
 
   const ruleViolations =
     lang === "js"
-      ? checkJsSource(relPosix, codeLines, validEscapeLines, commentOnlyLines)
+      ? checkJsSource(relPosix, codeLines, validEscapeLines, commentOnlyLines, templateContentLines)
       : checkPySource(relPosix, codeLines, validEscapeLines, commentOnlyLines);
 
   violations.push(...ruleViolations);
@@ -1389,8 +1659,7 @@ export function checkTestIsolation(rootDir, explicitFiles = []) {
       const resolved = fs.existsSync(candidate) ? candidate : path.resolve(fileArg);
       if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) continue;
       const rel = toPosix(path.relative(absRoot, resolved));
-      if (isExcludedRelPath(rel)) continue;
-      if (!languageForFile(rel)) continue;
+      if (!isScannedTestFile(rel)) continue;
       if (seen.has(resolved)) continue;
       seen.add(resolved);
       targetFiles.push(resolved);
