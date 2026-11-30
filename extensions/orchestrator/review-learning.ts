@@ -1611,9 +1611,10 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
     // mechanically — no guessing about whether a reload happened.
     emitReviewLearningLoaded();
 
-    // Subagent children and supervised COMS peers never run background review-learning distillations
-    // against shared `.pi/data/reviews.db`.
-    if (isHeadlessChildSession()) return;
+    // Subagent children never run `reviews address` and receive lessons via
+    // parent dispatch rewrite. Supervised COMS peers keep read-only recall
+    // hooks active (Part B) while skipping background LLM distillation (Part A).
+    if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
     pi.on("session_start", () => {
       recall.injectedPaths.clear();
@@ -1623,28 +1624,32 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
 
     // Part A — address-fire distillation watcher (first among tool_result
     // handlers; tests index it as handlers.get("tool_result")[0]).
-    pi.on("tool_result", (event: any, ctx: any) => {
-      try {
-        if (event?.isError) return;
-        const tool = String(event?.toolName ?? "").toLowerCase();
-        if (tool !== "bash") return;
-        const command = event?.input?.command;
-        if (!isReviewsAddressCommand(command) && !isReviewsStoreSessionCommand(command)) return;
-        log.debug("address_detected", { cwd: ctx?.cwd, command: String(command).slice(0, 120) });
-        // Fire-and-forget, deferred past the handler's synchronous frame —
-        // the tool result must not wait for git exec, SQLite queries, or the
-        // provenance lookup (all sync I/O inside `distill` before its first
-        // await). All failures are handled inside `distill` (log.warn, never
-        // throw).
-        setImmediate(() => {
-          void distill(ctx.cwd, command).catch((error) =>
-            log.warn("distill_unexpected_failure", { reason: String((error as any)?.message ?? error).slice(0, 300) }),
-          );
-        });
-      } catch (error: any) {
-        log.warn("tool_result_handler_failed", { reason: String(error?.message ?? error).slice(0, 300) });
-      }
-    });
+    // Skipped inside headless child sessions (supervised COMS peers / subagents)
+    // so peers never run duplicate LLM distillations against shared `.pi/data/reviews.db`.
+    if (!isHeadlessChildSession()) {
+      pi.on("tool_result", (event: any, ctx: any) => {
+        try {
+          if (event?.isError) return;
+          const tool = String(event?.toolName ?? "").toLowerCase();
+          if (tool !== "bash") return;
+          const command = event?.input?.command;
+          if (!isReviewsAddressCommand(command) && !isReviewsStoreSessionCommand(command)) return;
+          log.debug("address_detected", { cwd: ctx?.cwd, command: String(command).slice(0, 120) });
+          // Fire-and-forget, deferred past the handler's synchronous frame —
+          // the tool result must not wait for git exec, SQLite queries, or the
+          // provenance lookup (all sync I/O inside `distill` before its first
+          // await). All failures are handled inside `distill` (log.warn, never
+          // throw).
+          setImmediate(() => {
+            void distill(ctx.cwd, command).catch((error) =>
+              log.warn("distill_unexpected_failure", { reason: String((error as any)?.message ?? error).slice(0, 300) }),
+            );
+          });
+        } catch (error: any) {
+          log.warn("tool_result_handler_failed", { reason: String(error?.message ?? error).slice(0, 300) });
+        }
+      });
+    }
 
     // Surface 1 — before_agent_start injection (trail-gate pattern).
     // Purely mechanical path extraction (prompt tokens + branch diff), sync

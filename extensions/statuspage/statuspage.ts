@@ -303,15 +303,10 @@ function defaultStopPid(pid: number): boolean {
 
 /** Register the built-in Status Page extension (`/statuspage`, `daemon_manage`, TUI link, PiDash event). */
 export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOptions = {}): void {
-  if (isHeadlessChildSession()) {
-    log.debug("skip_register_non_orchestrator", {
-      subagent: process.env.PI_SUBAGENT_CHILD === "1",
-      supervisedPeer: process.env.PI_COMS_SUPERVISED_PEER === "1",
-    });
-    return;
-  }
+  if (process.env.PI_SUBAGENT_CHILD === "1") return;
   if (shouldSkipOneshotRegister(log)) return;
 
+  const supervisedPeer = isHeadlessChildSession();
   const projectCwd = process.cwd();
   const enabled = Boolean(getSetting(projectCwd, "statuspage_enable"));
   if (!enabled) {
@@ -504,6 +499,12 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     ctx: any,
     actionOpts?: { notifyProgress?: boolean },
   ): Promise<DaemonActionResult> {
+    if (supervisedPeer && action !== "status") {
+      return {
+        ok: false,
+        text: `Refused: statuspage "${action}" is blocked inside supervised COMS peers. Only read-only "status" is permitted.`,
+      };
+    }
     const notifyProgress = actionOpts?.notifyProgress ?? false;
     if (action === "start") return startDaemon(ctx, notifyProgress);
     if (action === "stop") return stopDaemon(ctx);
@@ -531,6 +532,13 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     },
     executeAction,
   );
+
+  // Supervised COMS peers expose ONLY the read-only `status` executor for `daemon_manage` —
+  // never auto-spawn, register repos, or probe statuspage on session startup.
+  if (supervisedPeer) {
+    log.debug("statuspage_supervised_peer_readonly_only");
+    return;
+  }
 
   // Allow pidash to query current statuspage info whenever it connects after us.
   pi.events?.on?.("statuspage:request-info", () => {

@@ -8,6 +8,7 @@ import { registerCron } from "../../../extensions/orchestrator/cron.ts";
 import { registerDreaming } from "../../../extensions/orchestrator/dreaming.ts";
 import { registerPrRetro } from "../../../extensions/orchestrator/pr-retro.ts";
 import { createReviewLearning } from "../../../extensions/orchestrator/review-learning.ts";
+import { getProjectStateDbPath, getWorktreeStateDbPath } from "../../../extensions/orchestrator/state-db.ts";
 import { registerDaemonCommand, registerDaemonManageTool } from "../../../extensions/shared/daemon-manager.ts";
 import { hasInteractiveTui, isHeadlessChildSession } from "../../../extensions/shared/live-ctx.ts";
 import { registerStatuspage } from "../../../extensions/statuspage/statuspage.ts";
@@ -104,20 +105,40 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
     assert.equal(hasInteractiveTui({ hasUI: true, mode: "tui" }, {}), true);
   });
 
-  it("skips registerStatuspage completely when PI_COMS_SUPERVISED_PEER=1", () => {
-    withSupervisedPeerEnv("1", () => {
-      const { pi, events, commands } = makeFakePi();
-      registerStatuspage(pi);
+  it("registers statuspage read-only status without session hooks when PI_COMS_SUPERVISED_PEER=1", async () => {
+    await withSupervisedPeerEnv("1", async () => {
+      const { pi, events, tools } = makeFakePi();
+      let spawned = false;
+      registerDaemonManageTool(pi);
+      registerStatuspage(pi, {
+        lockfilePath: path.join(makeTempDir("pi-sp-lock-"), "statuspage.json"),
+        probeHealthFn: async () => ({ status: "ok", ok: true, pid: 999, hub: true, repos: 2, port: 19290 }),
+        spawnServerFn: () => {
+          spawned = true;
+          return 12345;
+        },
+      });
       assert.equal(events.length, 0);
-      assert.equal(commands.size, 0);
+      assert.equal(spawned, false);
+
+      const tool = tools.get("daemon_manage");
+      const statusRes = await tool.execute("c-sp-status", { name: "statuspage", action: "status" }, undefined, undefined, {});
+      assert.equal(statusRes.isError, undefined);
+      assert.equal(statusRes.details.ok, true);
+      assert.equal(spawned, false);
+
+      const startRes = await tool.execute("c-sp-start", { name: "statuspage", action: "start" }, undefined, undefined, {});
+      assert.equal(startRes.isError, true);
+      assert.equal(spawned, false);
     });
   });
 
-  it("registers statuspage normally when PI_COMS_SUPERVISED_PEER is unset", () => {
+  it("registers statuspage session hooks normally when PI_COMS_SUPERVISED_PEER is unset", () => {
     withSupervisedPeerEnv(undefined, () => {
-      const { pi, commands } = makeFakePi();
+      const { pi, events, commands } = makeFakePi();
       registerStatuspage(pi);
       assert.equal(commands.has("statuspage"), true);
+      assert.ok(events.some((e) => e.name === "session_start"));
     });
   });
 
@@ -139,22 +160,41 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
     });
   });
 
-  it("skips review-learning registration when PI_COMS_SUPERVISED_PEER=1", () => {
-    withSupervisedPeerEnv("1", () => {
+  it("skips review-learning distillation watcher under PI_COMS_SUPERVISED_PEER=1 while keeping recall hooks", () => {
+    const peerResult = withSupervisedPeerEnv("1", () => {
       const { pi, events } = makeFakePi();
-      const rl = createReviewLearning();
-      rl.register(pi);
-      assert.equal(events.length, 0);
+      createReviewLearning().register(pi);
+      return events;
     });
+    const orchResult = withSupervisedPeerEnv(undefined, () => {
+      const { pi, events } = makeFakePi();
+      createReviewLearning().register(pi);
+      return events;
+    });
+    assert.ok(peerResult.some((e) => e.name === "before_agent_start"), "supervised peer keeps recall prompt injection");
+    const peerToolResults = peerResult.filter((e) => e.name === "tool_result").length;
+    const orchToolResults = orchResult.filter((e) => e.name === "tool_result").length;
+    assert.equal(peerToolResults, orchToolResults - 1, "Part A distillation watcher omitted for supervised peer");
   });
 
-  it("registers review-learning hooks normally when PI_COMS_SUPERVISED_PEER is unset", () => {
-    withSupervisedPeerEnv(undefined, () => {
-      const { pi, events } = makeFakePi();
-      const rl = createReviewLearning();
-      rl.register(pi);
-      assert.ok(events.some((e) => e.name === "tool_result"));
-    });
+  it("isolates per-worktree state.db under .pi/run inside containerized Podman peers", () => {
+    const repoDir = makeTempDir("pi-sdb-peer-");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    const prevContainer = process.env.PI_COMS_CONTAINER_NAME;
+    try {
+      withSupervisedPeerEnv("1", () => {
+        process.env.PI_COMS_CONTAINER_NAME = "pi-peer-proj-w1-12345678";
+        assert.equal(getProjectStateDbPath(repoDir), path.join(repoDir, ".pi", "data", "state.db"));
+        assert.equal(getWorktreeStateDbPath(repoDir), path.join(repoDir, ".pi", "run", "state.db"));
+      });
+      withSupervisedPeerEnv(undefined, () => {
+        delete process.env.PI_COMS_CONTAINER_NAME;
+        assert.equal(getWorktreeStateDbPath(repoDir), path.join(repoDir, ".pi", "data", "state.db"));
+      });
+    } finally {
+      if (prevContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+      else process.env.PI_COMS_CONTAINER_NAME = prevContainer;
+    }
   });
 
   it("skips registerPrRetro completely when PI_COMS_SUPERVISED_PEER=1", () => {

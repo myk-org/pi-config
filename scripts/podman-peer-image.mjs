@@ -148,7 +148,7 @@ function hasGitMetadataSegment(resolvedTarget) {
   return resolvedTarget.split(path.sep).includes(".git");
 }
 
-function isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir) {
+function isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir, realRoots = []) {
   if (hasGitMetadataSegment(resolvedTarget)) return true;
   const baseName = path.basename(resolvedTarget);
   if (
@@ -166,7 +166,8 @@ function isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir) {
       if (GLOBAL_PI_EXCLUDED_DIRS.has(firstPiSeg)) return true;
     }
   }
-  if (realHome && isWithinRoot(resolvedTarget, realHome)) {
+  const isUnderUserHome = Boolean(realHome && isWithinRoot(resolvedTarget, realHome));
+  if (isUnderUserHome) {
     const relFromHome = path.relative(realHome, resolvedTarget);
     if (relFromHome && !relFromHome.startsWith("..")) {
       const parts = relFromHome.split(path.sep);
@@ -181,8 +182,14 @@ function isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir) {
       }
     }
   }
-  for (const sysRoot of SYSTEM_FORBIDDEN_ROOTS) {
-    if (isWithinRoot(resolvedTarget, sysRoot)) return true;
+  const isUnderProjectRoot =
+    Array.isArray(realRoots) && realRoots.some((root) => root && isWithinRoot(resolvedTarget, root));
+  // Skip system-root rejection for paths inside the user's real home (e.g. `/var/home/<user>` on
+  // Fedora Silverblue/Atomic) or inside an approved project root.
+  if (!isUnderUserHome && !isUnderProjectRoot) {
+    for (const sysRoot of SYSTEM_FORBIDDEN_ROOTS) {
+      if (isWithinRoot(resolvedTarget, sysRoot)) return true;
+    }
   }
   return false;
 }
@@ -251,16 +258,18 @@ export function isMountableHostMemoryDir(dirPath) {
   );
 }
 
-function isSafeSharedPiTargetDir(resolvedDir, realHome, realHostPiDir, allowedPiSubdir) {
+function isSafeSharedPiTargetDir(resolvedDir, realHome, realHostPiDir, allowedPiSubdir, realProjectRoots = []) {
   if (hasGitMetadataSegment(resolvedDir)) return false;
   if (realHostPiDir && isWithinRoot(resolvedDir, realHostPiDir)) {
     const relFromPi = path.relative(realHostPiDir, resolvedDir);
-    if (relFromPi && !relFromPi.startsWith("..")) {
-      const firstPiSeg = relFromPi.split(path.sep)[0];
-      if (firstPiSeg !== allowedPiSubdir && GLOBAL_PI_EXCLUDED_DIRS.has(firstPiSeg)) return false;
-    }
+    if (!relFromPi || relFromPi.startsWith("..")) return false;
+    const firstPiSeg = relFromPi.split(path.sep)[0];
+    // Strictly permit ONLY `~/.pi/<allowedPiSubdir>` inside `~/.pi/` — blocks `~/.pi` itself,
+    // `~/.pi/agent` (which holds `auth.json` and `.approval-hmac-key`), and all other subdirs.
+    if (firstPiSeg !== allowedPiSubdir) return false;
   }
-  if (realHome && isWithinRoot(resolvedDir, realHome)) {
+  const isUnderUserHome = Boolean(realHome && isWithinRoot(resolvedDir, realHome));
+  if (isUnderUserHome) {
     const relFromHome = path.relative(realHome, resolvedDir);
     if (relFromHome && !relFromHome.startsWith("..")) {
       const parts = relFromHome.split(path.sep);
@@ -275,8 +284,13 @@ function isSafeSharedPiTargetDir(resolvedDir, realHome, realHostPiDir, allowedPi
       }
     }
   }
-  for (const sysRoot of SYSTEM_FORBIDDEN_ROOTS) {
-    if (isWithinRoot(resolvedDir, sysRoot)) return false;
+  const isUnderProjectRoot =
+    Array.isArray(realProjectRoots) &&
+    realProjectRoots.some((root) => root && isWithinRoot(resolvedDir, root));
+  if (!isUnderUserHome && !isUnderProjectRoot) {
+    for (const sysRoot of SYSTEM_FORBIDDEN_ROOTS) {
+      if (isWithinRoot(resolvedDir, sysRoot)) return false;
+    }
   }
   return true;
 }
@@ -303,8 +317,9 @@ function resolveHostGlobalSharedPiDir(subdir, homeDir, opts = {}, allowSymlink =
         if (err?.code !== "ENOENT") return null;
       }
     }
-    if (!isSafeSharedPiTargetDir(realHostPiDir, realHome, realHostPiDir, subdir)) {
-      log.warn(`sandbox_global_${subdir}_target_rejected`, { candidate, target: realHostPiDir });
+    const candidateRealParent = path.join(realHostPiDir, subdir);
+    if (!isSafeSharedPiTargetDir(candidateRealParent, realHome, realHostPiDir, subdir)) {
+      log.warn(`sandbox_global_${subdir}_target_rejected`, { candidate, target: candidateRealParent });
       return null;
     }
     try {
@@ -349,6 +364,7 @@ function resolveHostProjectSharedPiDir(subdir, sourceCwd, opts = {}, allowSymlin
   const roots = resolveProjectPiSourceRoots(sourceCwd, execFn);
   const mainRepoRoot = roots[0];
   if (!mainRepoRoot) return null;
+  const realProjectRoots = roots.map((r) => safeRealPath(r));
 
   // Never bind-mount over a git-tracked `.pi/<subdir>` path (either in main repo or sandbox workspace).
   if (listTrackedPathsUnder(mainRepoRoot, relPiSubdir, execFn).size > 0) {
@@ -400,7 +416,10 @@ function resolveHostProjectSharedPiDir(subdir, sourceCwd, opts = {}, allowSymlin
   if (!st.isDirectory()) return null;
 
   const resolved = safeRealPath(candidate);
-  if (!isMountableHostMemoryDir(resolved) || !isSafeSharedPiTargetDir(resolved, realHome, realHostPiDir, subdir)) {
+  if (
+    !isMountableHostMemoryDir(resolved) ||
+    !isSafeSharedPiTargetDir(resolved, realHome, realHostPiDir, subdir, realProjectRoots)
+  ) {
     log.warn(`sandbox_project_${subdir}_target_rejected`, { candidate, target: resolved });
     return null;
   }
@@ -413,6 +432,7 @@ function resolveHostProjectSharedPiDir(subdir, sourceCwd, opts = {}, allowSymlin
 
 function prepareWorkspaceProjectSharedMountpoint(workspaceDir, subdir, opts = {}) {
   const execFn = opts.execFileSync ?? execFileSync;
+  const log = opts.logger ?? createPodmanLogger();
   if (listTrackedPathsUnder(workspaceDir, `.pi/${subdir}`, execFn).size > 0) return false;
   const workspacePiDir = path.join(workspaceDir, ".pi");
   try {
@@ -426,10 +446,14 @@ function prepareWorkspaceProjectSharedMountpoint(workspaceDir, subdir, opts = {}
   try {
     const st = fs.lstatSync(mountpoint);
     if (!st.isDirectory() || st.isSymbolicLink()) {
-      fs.rmSync(mountpoint, { recursive: true, force: true });
+      // Preserve peer-created colliding files or symlinks rather than deleting them on respawn.
+      log.warn(`sandbox_project_${subdir}_mountpoint_collision`, { mountpoint });
+      return false;
     }
-  } catch { /* absent */ }
-  fs.mkdirSync(mountpoint, { recursive: true, mode: 0o700 });
+  } catch (err) {
+    if (err?.code !== "ENOENT") return false;
+    fs.mkdirSync(mountpoint, { recursive: true, mode: 0o700 });
+  }
   ensureWorkspacePiExcluded(workspaceDir);
   return true;
 }
@@ -2044,7 +2068,7 @@ function createProjectSymlinkValidator({ roots, homeDir, hostAgentDir, allowedEx
 
   return (realTarget) => {
     const resolvedTarget = path.resolve(realTarget);
-    if (isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir)) {
+    if (isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir, realRoots)) {
       return false;
     }
     for (const realRoot of realRoots) {

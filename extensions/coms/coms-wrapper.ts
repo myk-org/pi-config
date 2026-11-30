@@ -1733,8 +1733,6 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
                     return { content: [{ type: "text" as const, text: result.text }], details: { ok: result.killed > 0, killed: result.killed } as { ok: boolean; killed: number; blocked?: boolean } };
                 },
             });
-        } else {
-            log.debug("coms_peer_lifecycle_tools_skipped_supervised_peer");
         }
     } catch (e: unknown) {
         log.warn("registering coms_peers/coms_peer_kill failed", e instanceof Error ? e.message : String(e));

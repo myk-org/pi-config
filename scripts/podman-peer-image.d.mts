@@ -74,11 +74,11 @@ export declare function resolveHostProjectDataDir(
 ): string | null;
 export declare function prepareWorkspaceProjectMemoryMountpoint(
   workspaceDir: string,
-  opts?: { execFileSync?: (...args: any[]) => any },
+  opts?: { execFileSync?: (...args: any[]) => any; logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void } },
 ): boolean;
 export declare function prepareWorkspaceProjectDataMountpoint(
   workspaceDir: string,
-  opts?: { execFileSync?: (...args: any[]) => any },
+  opts?: { execFileSync?: (...args: any[]) => any; logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void } },
 ): boolean;
 export declare function isAllowedGlobalPiContainerMountPath(containerPath: unknown): boolean;
 export declare const BUNDLED_CONTAINER_PACKAGES: Set<string>;

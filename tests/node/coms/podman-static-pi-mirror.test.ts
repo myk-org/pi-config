@@ -1134,4 +1134,82 @@ describe("Direct :rw host global/project memory bind-mounts (#1606)", () => {
     assert.equal(second.cloned, true);
     assert.equal(second.backupPath, null);
   });
+
+  it("rejects global or project memory symlinks pointing to ~/.pi/agent", () => {
+    const fakeHome = makeTempDir("pi-mem-agent-");
+    const hostAgentDir = path.join(fakeHome, ".pi", "agent");
+    fs.mkdirSync(hostAgentDir, { recursive: true });
+    fs.writeFileSync(path.join(hostAgentDir, "auth.json"), "{\"secret\":true}");
+    fs.symlinkSync(hostAgentDir, path.join(fakeHome, ".pi", "memory"));
+
+    const repo = path.join(fakeHome, "git", "mem-agent-repo");
+    initTempGitRepo(repo);
+    fs.mkdirSync(path.join(repo, ".pi"), { recursive: true });
+    fs.symlinkSync(hostAgentDir, path.join(repo, ".pi", "memory"));
+
+    const { logger } = makeSilentLogger();
+    assert.equal(resolveHostGlobalMemoryDir(fakeHome, { logger }), null);
+    assert.equal(resolveHostProjectMemoryDir(repo, { homeDir: fakeHome, logger }), null);
+  });
+
+  it("preserves peer-created colliding files at .pi/memory or .pi/data on respawn", () => {
+    const repo = makeTempDir("pi-mem-collide-");
+    initTempGitRepo(repo);
+    const sandboxDir = makeTempDir("pi-sb-mem-collide-");
+    const { logger } = makeSilentLogger();
+
+    const { workspaceDir } = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
+    fs.mkdirSync(path.join(workspaceDir, ".pi"), { recursive: true });
+    const memFile = path.join(workspaceDir, ".pi", "memory");
+    const dataFile = path.join(workspaceDir, ".pi", "data");
+    fs.writeFileSync(memFile, "peer-note");
+    fs.writeFileSync(dataFile, "peer-data");
+
+    assert.equal(prepareWorkspaceProjectMemoryMountpoint(workspaceDir, { logger }), false);
+    assert.equal(prepareWorkspaceProjectDataMountpoint(workspaceDir, { logger }), false);
+    assert.equal(fs.readFileSync(memFile, "utf8"), "peer-note");
+    assert.equal(fs.readFileSync(dataFile, "utf8"), "peer-data");
+  });
+
+  it("stages global settings when host home resolves beneath /var", () => {
+    if (!fs.existsSync("/var/tmp")) return;
+    const varHome = fs.mkdtempSync(path.join("/var/tmp", "pi-var-home-"));
+    tempDirs.push(varHome);
+    const hostPiDir = path.join(varHome, ".pi");
+    const hostAgentDir = path.join(hostPiDir, "agent");
+    const sandboxDir = makeTempDir("pi-sb-var-");
+    fs.mkdirSync(hostAgentDir, { recursive: true });
+    fs.writeFileSync(path.join(hostPiDir, "pi-config-settings.json"), JSON.stringify({ dco: true }));
+    fs.mkdirSync(path.join(hostPiDir, "memory"), { recursive: true });
+
+    const { logger } = makeSilentLogger();
+    const agentRes = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: varHome, logger });
+    assert.ok(agentRes.hostGlobalPiMounts.some((m) => m.containerPath === "/home/peer/.pi/pi-config-settings.json"));
+    assert.equal(resolveHostGlobalMemoryDir(varHome, { logger }), fs.realpathSync(path.join(hostPiDir, "memory")));
+  });
+
+  it("syncs project resources when repository resides beneath /var", () => {
+    if (!fs.existsSync("/var/tmp")) return;
+    const varHome = fs.mkdtempSync(path.join("/var/tmp", "pi-var-proj-"));
+    tempDirs.push(varHome);
+    const hostAgentDir = path.join(varHome, ".pi", "agent");
+    fs.mkdirSync(hostAgentDir, { recursive: true });
+    const repo = path.join(varHome, "repo");
+    initTempGitRepo(repo);
+    fs.mkdirSync(path.join(repo, ".pi", "rules"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".pi", "rules", "10-var.md"), "# Var Home Rule\n");
+
+    const sandboxDir = makeTempDir("pi-sb-var-proj-");
+    const { logger } = makeSilentLogger();
+    const wsRes = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "proj",
+      cname: "w1",
+      homeDir: varHome,
+      hostAgentDir,
+      logger,
+    });
+    assert.equal(fs.readFileSync(path.join(wsRes.workspaceDir, ".pi", "rules", "10-var.md"), "utf8"), "# Var Home Rule\n");
+  });
 });
