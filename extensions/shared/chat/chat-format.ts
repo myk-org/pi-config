@@ -14,20 +14,21 @@ export const DEFAULT_TEXT_LIMIT = 2000;
 
 const FENCE = "```";
 
-/** Language tag of the fence still open at the end of the given lines, or null. */
-function openFenceAfter(lines: string[]): string | null {
-  let open: string | null = null;
-  for (const line of lines) {
-    const matches = line.match(/```/g);
-    if (!matches || matches.length % 2 === 0) continue;
-    if (open === null) {
-      const idx = line.indexOf(FENCE);
-      open = line.slice(idx + FENCE.length).trim();
-    } else {
-      open = null;
-    }
+interface OpenFence {
+  marker: string;
+  lang: string;
+}
+
+/** Next fence state after one line (supports 3+ backtick fences per CommonMark §4.5). */
+function stepFence(open: OpenFence | null, line: string): OpenFence | null {
+  const match = line.match(/^\s{0,3}(`{3,})(.*)$/);
+  if (!match) return open;
+  const ticks = match[1];
+  const rest = match[2];
+  if (open === null) {
+    return rest.includes("`") ? null : { marker: ticks, lang: rest.trim() };
   }
-  return open;
+  return ticks.length >= open.marker.length && rest.trim() === "" ? null : open;
 }
 
 /**
@@ -36,8 +37,9 @@ function openFenceAfter(lines: string[]): string | null {
  * The previous implementation cut at the last newline before 2000 chars and
  * dropped the remainder's leading newlines, which broke any code block that
  * straddled the cut: the first chunk ended mid-fence and Discord rendered the
- * rest as plain text. Here a chunk that ends inside a fence closes it, and the
- * next chunk reopens it with the same language tag.
+ * rest as plain text. Here a chunk that ends inside a fence closes it with the
+ * matching backtick width, and the next chunk reopens it with the same width
+ * and language tag.
  */
 export function chunkText(text: string, limit = DEFAULT_TEXT_LIMIT): string[] {
   if (!text) return [];
@@ -47,39 +49,52 @@ export function chunkText(text: string, limit = DEFAULT_TEXT_LIMIT): string[] {
   const chunks: string[] = [];
   let current: string[] = [];
   let currentLen = 0;
+  let open: OpenFence | null = null;
+  let onlyReopenHeader = false;
 
-  const fenceLang = () => openFenceAfter(current);
-  const closingCost = () => (fenceLang() === null ? 0 : FENCE.length + 1);
-  const reopening = () => {
-    const lang = fenceLang();
-    return lang === null ? "" : FENCE + lang;
-  };
+  const reopenOf = (fence: OpenFence | null): string =>
+    fence === null ? "" : `${fence.marker}${fence.lang}`;
+  const closingCostOf = (fence: OpenFence | null): number =>
+    fence === null ? 0 : fence.marker.length + 1;
 
   const flush = () => {
-    if (!current.length) return;
-    const lang = fenceLang();
+    if (!current.length || onlyReopenHeader) return;
     let body = current.join("\n");
-    if (lang !== null) body += "\n" + FENCE;
+    if (open !== null) body += "\n" + open.marker;
     chunks.push(body);
-    const reopen = lang === null ? "" : FENCE + lang;
+    const reopen = reopenOf(open);
     current = reopen ? [reopen] : [];
     currentLen = reopen.length;
+    onlyReopenHeader = Boolean(reopen);
   };
 
   for (const line of text.split("\n")) {
-    // A single line longer than the limit cannot be helped by newline splitting.
+    const nextOpen = stepFence(open, line);
+    // Reserve exact room for the active fence's reopen header + newline + closing fence
+    // so even a single giant command line stays balanced inside every chunk.
+    const maxPiece = Math.max(
+      1,
+      open === null
+        ? limit - closingCostOf(nextOpen)
+        : limit - reopenOf(open).length - 1 - closingCostOf(open),
+    );
     let pieces = [line];
-    if (line.length > limit - FENCE.length * 2) {
+    if (line.length > maxPiece) {
       pieces = [];
-      for (let i = 0; i < line.length; i += limit - FENCE.length * 2) {
-        pieces.push(line.slice(i, i + limit - FENCE.length * 2));
+      for (let i = 0; i < line.length; i += maxPiece) {
+        pieces.push(line.slice(i, i + maxPiece));
       }
     }
     for (const piece of pieces) {
-      const projected = currentLen + (current.length ? 1 : 0) + piece.length + closingCost();
-      if (current.length > 0 && projected > limit) flush();
+      const pieceNextOpen: OpenFence | null = pieces.length === 1 ? nextOpen : open;
+      const sep = current.length > 0 ? 1 : 0;
+      const projected = currentLen + sep + piece.length + closingCostOf(pieceNextOpen);
+      if (current.length > 0 && !onlyReopenHeader && projected > limit) flush();
+      const nextSep = current.length > 0 ? 1 : 0;
       current.push(piece);
-      currentLen = currentLen + (current.length > 0 ? 1 : 0) + piece.length;
+      currentLen += nextSep + piece.length;
+      open = pieceNextOpen;
+      onlyReopenHeader = false;
     }
   }
   flush();

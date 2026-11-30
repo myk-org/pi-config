@@ -1246,3 +1246,63 @@ describe("approval-hmac-key protected storage guard (#1495)", () => {
     assert.match(res.reason ?? "", /\.approval-hmac-key/);
   });
 });
+
+describe("dangerous command approval prompt formatting (#1601)", () => {
+  it("places the exact dangerous command in a fenced shell block at the top before explanations", async () => {
+    const dir = makeTempDir("pi-bash-policy-1601-");
+    let seenTitle = "";
+    const ui: BashPolicyUi = {
+      select: async (title) => {
+        seenTitle = title;
+        return "No";
+      },
+      notify: () => {},
+    };
+    const cmd = "rm -rf /var/lib/old-cache-data";
+    const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui });
+    assert.equal(res.action, "block");
+    const expectedPrefix = `⚠️ Dangerous statement (of the full command):\n\n\`\`\`sh\n${cmd}\n\`\`\`\n\n`;
+    assert.ok(seenTitle.startsWith(expectedPrefix), `expected fenced command block at top, got:\n${seenTitle}`);
+    assert.ok(seenTitle.indexOf("```sh") < seenTitle.indexOf("What each answer grants:"));
+  });
+
+  it("lists multiple unapproved dangerous statements inside the top fenced shell block", async () => {
+    const dir = makeTempDir("pi-bash-policy-1601-multi-");
+    let seenTitle = "";
+    const ui: BashPolicyUi = {
+      select: async (title) => {
+        seenTitle = title;
+        return "No";
+      },
+      notify: () => {},
+    };
+    const res = await evaluateBashPolicy({
+      command: "rm -rf /var/lib/a && sudo systemctl restart nginx",
+      cwd: dir,
+      ui,
+    });
+    assert.equal(res.action, "block");
+    const expectedPrefix =
+      "⚠️ Dangerous statements (of the full command):\n\n```sh\nrm -rf /var/lib/a\nsudo systemctl restart nginx\n```\n\n";
+    assert.ok(seenTitle.startsWith(expectedPrefix), `expected multi-statement fenced block at top, got:\n${seenTitle}`);
+  });
+
+  it("widens the code fence when a dangerous command itself contains triple backticks", async () => {
+    const dir = makeTempDir("pi-bash-policy-1601-ticks-");
+    let seenTitle = "";
+    const ui: BashPolicyUi = {
+      select: async (title) => {
+        seenTitle = title;
+        return "No";
+      },
+      notify: () => {},
+    };
+    const cmd = "bash -c 'printf \"```\"'";
+    const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui });
+    assert.equal(res.action, "block");
+    assert.ok(
+      seenTitle.startsWith(`⚠️ Dangerous statement (of the full command):\n\n\`\`\`\`sh\n${cmd}\n\`\`\`\`\n\n`),
+      `expected 4-backtick fence around command with triple backticks, got:\n${seenTitle}`,
+    );
+  });
+});

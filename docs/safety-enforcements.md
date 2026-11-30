@@ -192,8 +192,13 @@ for confirmation every time it sees a matching command. For commands you run
 over and over — a debug skill that starts `nohup bash -c … | nc 127.0.0.1 4444`,
 for example — the prompt offers session and persistent approvals per statement:
 
-```text
+````text
 ⚠️ Dangerous statements (of the full command):
+
+```sh
+sudo zsh
+bash scripts/build-extension-uis.sh
+```
 
   sudo zsh
     ↳ sudo — runs the command as another user
@@ -226,7 +231,7 @@ Allow?
     Always allow all of the above (this project)
     Always allow all of the above (everywhere)
     No
-```
+````
 
 Every statement carries its own `why` (which rule fired), `consequence` (what
 can be lost) and `grants` (what approving that statement permits), so a chain

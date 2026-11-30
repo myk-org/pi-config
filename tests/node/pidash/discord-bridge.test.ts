@@ -437,6 +437,39 @@ describe("chunk size invariant (Qodo 983b4f6f)", () => {
     const text = "```\n" + "y".repeat(5000) + "\n```";
     const chunks = fenced(400, text);
     assert.ok(chunks.every((chunk) => chunk.length <= 400), `max ${Math.max(...chunks.map((c) => c.length))}`);
+    assert.ok(
+      chunks.every((chunk) => chunk.startsWith("```\n") && chunk.endsWith("\n```")),
+      "every chunk keeps balanced fences around the split line",
+    );
+  });
+
+  it("closes and reopens 4-backtick fences around commands containing triple backticks (#1601)", () => {
+    const longBody = Array.from({ length: 12 }, (_, i) => `echo "line-${i} \`\`\` ${"x".repeat(40)}"`).join("\n");
+    const text = "⚠️ Dangerous statement:\n\n````sh\n" + longBody + "\n````\n\nAllow?";
+    const chunks = fenced(220, text);
+    assert.ok(chunks.length >= 3, `expected multiple chunks, got ${chunks.length}`);
+    assert.ok(chunks.every((chunk) => chunk.length <= 220));
+    const fenceChunks = chunks.filter((chunk) => chunk.includes("echo "));
+    assert.ok(fenceChunks.length >= 2);
+    for (const chunk of fenceChunks) {
+      const lines = chunk.split("\n");
+      const openCount = lines.filter((l) => l === "````sh").length;
+      const closeCount = lines.filter((l) => l === "````").length;
+      assert.equal(openCount, 1, `expected one 4-backtick opener in chunk:\n${chunk}`);
+      assert.equal(closeCount, 1, `expected one 4-backtick closer in chunk:\n${chunk}`);
+    }
+  });
+
+  it("keeps balanced 4-backtick fences for a single giant command line containing triple backticks (#1601)", () => {
+    const giantCmd = `bash -c 'printf "\`\`\`" && echo ${"a".repeat(900)}'`;
+    const text = "````sh\n" + giantCmd + "\n````";
+    const chunks = fenced(250, text);
+    assert.ok(chunks.length >= 4);
+    assert.ok(chunks.every((chunk) => chunk.length <= 250));
+    assert.ok(
+      chunks.every((chunk) => chunk.startsWith("````sh\n") && chunk.endsWith("\n````")),
+      "every chunk preserves balanced 4-backtick shell fences",
+    );
   });
 
   it("keeps the invariant across mixed content and limits", () => {

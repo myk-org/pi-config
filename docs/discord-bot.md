@@ -176,7 +176,7 @@ will do.
 - **select prompts** get a dropdown, and you can also reply with `1`…`N`, the option text, or an unambiguous prefix
 - **input prompts** get an **Answer** button that opens a modal; typing the reply also works
 
-Any prompt can be dismissed with `/cancel`. A prompt that is not answered **expires after 10 minutes** instead of silently consuming your next message, and pending prompts are never written to disk — a restart cannot leave one waiting.
+Any prompt can be dismissed with `/cancel`. Multi-line approval prompts (including dangerous-command prompts with fenced shell command blocks) are delivered in full — bolding only the session header line so fenced code blocks and explanations render cleanly — and split across Discord's 2,000-character message limit while keeping code fences balanced. A prompt that is not answered **expires after 10 minutes** instead of silently consuming your next message, and pending prompts are never written to disk — a restart cannot leave one waiting.
 
 ## What you see while it works
 

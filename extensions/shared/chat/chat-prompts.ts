@@ -142,9 +142,26 @@ export function toBridgeResponse(
   return { type: "extension_ui_response", id: prompt.id, value: answer.value };
 }
 
+/** Bold only the first line so multi-line prompts and fenced code blocks stay valid markdown. */
+function formatPromptTitle(title: string): string[] {
+  const normalized = title
+    .replace(/\r\n?/g, "\n")
+    .replace(/^(?:[ \t]*\n)+/, "")
+    .replace(/\n+$/, "");
+  if (!normalized.trim()) return ["**The agent is asking**"];
+  const nl = normalized.indexOf("\n");
+  if (nl === -1) return [`**${normalized.trim()}**`];
+  const firstLine = normalized.slice(0, nl).trim();
+  const rest = normalized.slice(nl + 1);
+  const out: string[] = [];
+  if (firstLine) out.push(`**${firstLine}**`);
+  if (rest.trim().length > 0) out.push(rest);
+  return out.length ? out : ["**The agent is asking**"];
+}
+
 /** How the prompt is rendered, including the accepted vocabulary. */
 export function renderPrompt(prompt: PendingPrompt, title: string): string {
-  const lines = [`**${title}**`];
+  const lines = formatPromptTitle(title);
   if (prompt.method === "confirm") {
     lines.push("", "Reply **yes** or **no** (or use the platform buttons).", "_/cancel to dismiss_");
     return lines.join("\n");
