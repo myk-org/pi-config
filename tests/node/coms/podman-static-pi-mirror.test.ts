@@ -25,10 +25,17 @@ import {
   isExcludedGlobalPiFileName,
   isExcludedProjectPiDirName,
   isExcludedProjectPiFileName,
+  isMountableHostMemoryDir,
   prepareSandboxAgentDir,
   prepareSandboxWorkspace,
+  prepareWorkspaceProjectDataMountpoint,
+  prepareWorkspaceProjectMemoryMountpoint,
   PROJECT_PI_EXCLUDED_DIRS,
   PROJECT_PI_RESOURCE_DIRS,
+  resolveHostGlobalDataDir,
+  resolveHostGlobalMemoryDir,
+  resolveHostProjectDataDir,
+  resolveHostProjectMemoryDir,
   syncProjectPiResources,
 } from "../../../scripts/podman-peer-image.mjs";
 
@@ -115,6 +122,7 @@ describe("Global ~/.pi/ static mirroring (#1606)", () => {
     fs.writeFileSync(path.join(hostPiDir, "pi-config-settings.jsonc"), "// legacy\n{\"dco\": true}\n");
     fs.writeFileSync(path.join(hostPiDir, "web-search.json"), JSON.stringify({ provider: "exa" }));
     fs.writeFileSync(path.join(hostAgentDir, "mcp.json"), JSON.stringify({ mcpServers: { demo: { command: "demo" } } }));
+    fs.writeFileSync(path.join(hostAgentDir, "secrets.jsonc"), "// global secret rules\n{\"patterns\":[\"TOKEN_.*\"]}\n");
 
     fs.mkdirSync(path.join(hostPiDir, "skills", "global-skill"), { recursive: true });
     fs.writeFileSync(path.join(hostPiDir, "skills", "global-skill", "SKILL.md"), "# Global Skill\n");
@@ -140,6 +148,7 @@ describe("Global ~/.pi/ static mirroring (#1606)", () => {
       "/home/peer/.pi/skills",
       "/home/peer/.pi/agent/rules",
       "/home/peer/.pi/agent/mcp.json",
+      "/home/peer/.pi/agent/secrets.jsonc",
       "/home/peer/.pi/agent/extensions/gortex.json",
       "/home/peer/.pi/agent/extensions/custom.jsonc",
     ]) {
@@ -169,6 +178,10 @@ describe("Global ~/.pi/ static mirroring (#1606)", () => {
       JSON.parse(fs.readFileSync(byContainer.get("/home/peer/.pi/agent/mcp.json")!, "utf8")),
       { mcpServers: { demo: { command: "demo" } } },
     );
+    assert.ok(
+      fs.readFileSync(byContainer.get("/home/peer/.pi/agent/secrets.jsonc")!, "utf8").includes("TOKEN_.*"),
+    );
+    assert.equal(fs.lstatSync(path.join(res.agentDir, "secrets.jsonc")).isFile(), true);
     assert.deepEqual(
       JSON.parse(fs.readFileSync(byContainer.get("/home/peer/.pi/agent/extensions/gortex.json")!, "utf8")),
       { enabled: true },
@@ -862,5 +875,263 @@ describe("Read-only global pi-config-settings.json(c) loading (#1606)", () => {
     } finally {
       process.env.HOME = prevHome;
     }
+  });
+});
+
+describe("Direct :rw host global/project memory bind-mounts (#1606)", () => {
+  it("mounts host ~/.pi/memory read-write at /home/peer/.pi/memory without SELinux relabeling", () => {
+    const fakeHome = makeTempDir("pi-mem-home-");
+    const hostMem = path.join(fakeHome, ".pi", "memory");
+    fs.mkdirSync(hostMem, { recursive: true });
+    const { logger } = makeSilentLogger();
+
+    const resolved = resolveHostGlobalMemoryDir(fakeHome, { logger });
+    assert.equal(resolved, fs.realpathSync(hostMem));
+
+    const argv = buildPodmanRunArgs({
+      ...BASE_RUN_OPTS,
+      hostGlobalMemoryDir: resolved,
+    });
+    assert.ok(argv.includes(`${resolved}:/home/peer/.pi/memory:rw`));
+    for (const arg of argv) {
+      assert.doesNotMatch(arg, /:[zZ](?:,|$)/);
+    }
+  });
+
+  it("creates missing host ~/.pi/memory only when createIfMissing is enabled", () => {
+    const fakeHome = makeTempDir("pi-mem-create-");
+    fs.mkdirSync(path.join(fakeHome, ".pi"), { recursive: true });
+    const { logger } = makeSilentLogger();
+
+    assert.equal(resolveHostGlobalMemoryDir(fakeHome, { logger }), null);
+    const created = resolveHostGlobalMemoryDir(fakeHome, { createIfMissing: true, logger });
+    assert.equal(created, fs.realpathSync(path.join(fakeHome, ".pi", "memory")));
+    assert.equal(fs.statSync(created!).isDirectory(), true);
+  });
+
+  it("rejects unsafe global memory symlinks or colon-containing mount paths", () => {
+    const fakeHome = makeTempDir("pi-mem-unsafe-");
+    fs.mkdirSync(path.join(fakeHome, ".ssh"), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".pi"), { recursive: true });
+    fs.symlinkSync(path.join(fakeHome, ".ssh"), path.join(fakeHome, ".pi", "memory"));
+    const { logger } = makeSilentLogger();
+
+    assert.equal(resolveHostGlobalMemoryDir(fakeHome, { logger }), null);
+    assert.equal(isMountableHostMemoryDir("/tmp/has:colon/memory"), false);
+    assert.equal(isMountableHostMemoryDir("relative/memory"), false);
+
+    const argv = buildPodmanRunArgs({
+      ...BASE_RUN_OPTS,
+      hostGlobalMemoryDir: "/tmp/has:colon/memory",
+      hostProjectMemoryDir: "/tmp/has:colon/proj-memory",
+    });
+    assert.equal(argv.some((a) => a.includes("has:colon")), false);
+  });
+
+  it("resolves linked worktrees to main repository root .pi/memory for :rw mount", () => {
+    const mainRepo = makeTempDir("pi-mem-main-");
+    const wtRoot = path.join(makeTempDir("pi-mem-wt-"), "wt-branch");
+    initTempGitRepo(mainRepo);
+    execFileSync("git", ["worktree", "add", "-q", "-b", "wt-branch", wtRoot], { cwd: mainRepo, stdio: "ignore" });
+
+    const mainMem = path.join(mainRepo, ".pi", "memory");
+    const wtMem = path.join(wtRoot, ".pi", "memory");
+    fs.mkdirSync(mainMem, { recursive: true });
+    fs.mkdirSync(wtMem, { recursive: true });
+    fs.writeFileSync(path.join(mainMem, "lessons.md"), "# Main Lessons\n");
+
+    const sandboxDir = makeTempDir("pi-sb-mem-wt-");
+    const { logger } = makeSilentLogger();
+    const { workspaceDir } = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: wtRoot,
+      project: "proj",
+      cname: "w1",
+      logger,
+    });
+
+    // syncProjectPiResources must never duplicate .pi/memory/ files
+    assert.equal(fs.existsSync(path.join(workspaceDir, ".pi", "memory", "lessons.md")), false);
+
+    const hostProjectMemoryDir = resolveHostProjectMemoryDir(wtRoot, { workspaceDir, logger });
+    assert.equal(hostProjectMemoryDir, fs.realpathSync(mainMem));
+    assert.equal(prepareWorkspaceProjectMemoryMountpoint(workspaceDir), true);
+    assert.equal(fs.statSync(path.join(workspaceDir, ".pi", "memory")).isDirectory(), true);
+
+    const argv = buildPodmanRunArgs({
+      ...BASE_RUN_OPTS,
+      workspacePath: workspaceDir,
+      hostProjectMemoryDir,
+    });
+    const wsMountIdx = argv.indexOf(`${workspaceDir}:${workspaceDir}:rw`);
+    const memMountIdx = argv.indexOf(`${hostProjectMemoryDir}:${path.join(workspaceDir, ".pi", "memory")}:rw`);
+    assert.ok(wsMountIdx >= 0);
+    assert.ok(memMountIdx > wsMountIdx, "nested project memory mount must follow workspace mount");
+  });
+
+  it("skips project memory mount when .pi/memory is tracked in Git", () => {
+    const repo = makeTempDir("pi-mem-tracked-");
+    initTempGitRepo(repo);
+    fs.mkdirSync(path.join(repo, ".pi", "memory"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".pi", "memory", "tracked.md"), "tracked\n");
+    execFileSync("git", ["add", "-f", ".pi/memory/tracked.md"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-q", "-m", "track memory"], { cwd: repo, stdio: "ignore" });
+
+    const sandboxDir = makeTempDir("pi-sb-mem-tracked-");
+    const { logger } = makeSilentLogger();
+    const { workspaceDir } = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: repo,
+      project: "proj",
+      cname: "w1",
+      logger,
+    });
+
+    assert.equal(resolveHostProjectMemoryDir(repo, { workspaceDir, logger }), null);
+    assert.equal(prepareWorkspaceProjectMemoryMountpoint(workspaceDir), false);
+  });
+
+  it("avoids spurious workspace backups on HEAD advance when only empty .pi/memory mountpoint exists", () => {
+    const repo = makeTempDir("pi-mem-clean-adv-");
+    initTempGitRepo(repo);
+    const sandboxDir = makeTempDir("pi-sb-mem-clean-adv-");
+    const { logger } = makeSilentLogger();
+
+    const first = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
+    assert.equal(prepareWorkspaceProjectMemoryMountpoint(first.workspaceDir), true);
+    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: first.workspaceDir, encoding: "utf8" }).trim(), "");
+
+    fs.writeFileSync(path.join(repo, "README.md"), "v2\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+
+    const second = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
+    assert.equal(second.cloned, true);
+    assert.equal(second.backupPath, null);
+  });
+
+  it("mounts host ~/.pi/data read-write at /home/peer/.pi/data without SELinux relabeling", () => {
+    const fakeHome = makeTempDir("pi-data-home-");
+    const hostData = path.join(fakeHome, ".pi", "data");
+    fs.mkdirSync(hostData, { recursive: true });
+    const { logger } = makeSilentLogger();
+
+    const resolved = resolveHostGlobalDataDir(fakeHome, { logger });
+    assert.equal(resolved, fs.realpathSync(hostData));
+
+    const argv = buildPodmanRunArgs({
+      ...BASE_RUN_OPTS,
+      hostGlobalDataDir: resolved,
+    });
+    assert.ok(argv.includes(`${resolved}:/home/peer/.pi/data:rw`));
+    for (const arg of argv) {
+      assert.doesNotMatch(arg, /:[zZ](?:,|$)/);
+    }
+  });
+
+  it("rejects symlinked ~/.pi/data or colon-containing global data mount paths", () => {
+    const fakeHome = makeTempDir("pi-data-sym-");
+    const realTarget = path.join(fakeHome, "real-data");
+    fs.mkdirSync(realTarget, { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".pi"), { recursive: true });
+    fs.symlinkSync(realTarget, path.join(fakeHome, ".pi", "data"));
+    const { logger } = makeSilentLogger();
+
+    assert.equal(resolveHostGlobalDataDir(fakeHome, { logger }), null);
+
+    const argv = buildPodmanRunArgs({
+      ...BASE_RUN_OPTS,
+      hostGlobalDataDir: "/tmp/has:colon/data",
+      hostProjectDataDir: "/tmp/has:colon/proj-data",
+    });
+    assert.equal(argv.some((a) => a.includes("has:colon")), false);
+  });
+
+  it("resolves linked worktrees to main repository root .pi/data for :rw mount", () => {
+    const mainRepo = makeTempDir("pi-data-main-");
+    const wtRoot = path.join(makeTempDir("pi-data-wt-"), "wt-branch");
+    initTempGitRepo(mainRepo);
+    execFileSync("git", ["worktree", "add", "-q", "-b", "wt-branch", wtRoot], { cwd: mainRepo, stdio: "ignore" });
+
+    const mainData = path.join(mainRepo, ".pi", "data");
+    const wtData = path.join(wtRoot, ".pi", "data");
+    fs.mkdirSync(mainData, { recursive: true });
+    fs.mkdirSync(wtData, { recursive: true });
+    fs.writeFileSync(path.join(mainData, "state.db"), "sqlite-main");
+
+    const sandboxDir = makeTempDir("pi-sb-data-wt-");
+    const { logger } = makeSilentLogger();
+    const { workspaceDir } = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: wtRoot,
+      project: "proj",
+      cname: "w1",
+      logger,
+    });
+
+    // syncProjectPiResources must never duplicate .pi/data/ files
+    assert.equal(fs.existsSync(path.join(workspaceDir, ".pi", "data", "state.db")), false);
+
+    const hostProjectDataDir = resolveHostProjectDataDir(wtRoot, { workspaceDir, logger });
+    assert.equal(hostProjectDataDir, fs.realpathSync(mainData));
+    assert.equal(prepareWorkspaceProjectDataMountpoint(workspaceDir), true);
+    assert.equal(fs.statSync(path.join(workspaceDir, ".pi", "data")).isDirectory(), true);
+
+    const argv = buildPodmanRunArgs({
+      ...BASE_RUN_OPTS,
+      workspacePath: workspaceDir,
+      hostProjectDataDir,
+    });
+    const wsMountIdx = argv.indexOf(`${workspaceDir}:${workspaceDir}:rw`);
+    const dataMountIdx = argv.indexOf(`${hostProjectDataDir}:${path.join(workspaceDir, ".pi", "data")}:rw`);
+    assert.ok(wsMountIdx >= 0);
+    assert.ok(dataMountIdx > wsMountIdx, "nested project data mount must follow workspace mount");
+  });
+
+  it("skips project data mount when .pi/data is tracked in Git or symlinked", () => {
+    const trackedRepo = makeTempDir("pi-data-tracked-");
+    initTempGitRepo(trackedRepo);
+    fs.mkdirSync(path.join(trackedRepo, ".pi", "data"), { recursive: true });
+    fs.writeFileSync(path.join(trackedRepo, ".pi", "data", "tracked.db"), "tracked\n");
+    execFileSync("git", ["add", "-f", ".pi/data/tracked.db"], { cwd: trackedRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-q", "-m", "track data"], { cwd: trackedRepo, stdio: "ignore" });
+
+    const sandboxDir = makeTempDir("pi-sb-data-tracked-");
+    const { logger } = makeSilentLogger();
+    const { workspaceDir } = prepareSandboxWorkspace({
+      sandboxDir,
+      sourceCwd: trackedRepo,
+      project: "proj",
+      cname: "w1",
+      logger,
+    });
+    assert.equal(resolveHostProjectDataDir(trackedRepo, { workspaceDir, logger }), null);
+    assert.equal(prepareWorkspaceProjectDataMountpoint(workspaceDir), false);
+
+    const symRepo = makeTempDir("pi-data-sym-repo-");
+    initTempGitRepo(symRepo);
+    const extData = makeTempDir("pi-data-ext-");
+    fs.mkdirSync(path.join(symRepo, ".pi"), { recursive: true });
+    fs.symlinkSync(extData, path.join(symRepo, ".pi", "data"));
+    assert.equal(resolveHostProjectDataDir(symRepo, { logger }), null);
+  });
+
+  it("avoids spurious workspace backups on HEAD advance when only empty .pi/data mountpoint exists", () => {
+    const repo = makeTempDir("pi-data-clean-adv-");
+    initTempGitRepo(repo);
+    const sandboxDir = makeTempDir("pi-sb-data-clean-adv-");
+    const { logger } = makeSilentLogger();
+
+    const first = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
+    assert.equal(prepareWorkspaceProjectDataMountpoint(first.workspaceDir), true);
+    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: first.workspaceDir, encoding: "utf8" }).trim(), "");
+
+    fs.writeFileSync(path.join(repo, "README.md"), "v2\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+
+    const second = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
+    assert.equal(second.cloned, true);
+    assert.equal(second.backupPath, null);
   });
 });

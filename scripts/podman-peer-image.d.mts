@@ -35,6 +35,51 @@ export declare const GLOBAL_PI_STATIC_DIR_MOUNTS: ReadonlyArray<{
 export declare function isExcludedGlobalPiFileName(name: unknown): boolean;
 export declare function isExcludedProjectPiFileName(name: unknown): boolean;
 export declare function isExcludedProjectPiDirName(name: unknown): boolean;
+export declare function isMountableHostMemoryDir(dirPath: unknown): dirPath is string;
+export declare function resolveHostGlobalMemoryDir(
+  homeDir?: string,
+  opts?: {
+    hostPiDir?: string;
+    createIfMissing?: boolean;
+    logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void };
+  },
+): string | null;
+export declare function resolveHostGlobalDataDir(
+  homeDir?: string,
+  opts?: {
+    hostPiDir?: string;
+    createIfMissing?: boolean;
+    logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void };
+  },
+): string | null;
+export declare function resolveHostProjectMemoryDir(
+  sourceCwd: string,
+  opts?: {
+    workspaceDir?: string;
+    homeDir?: string;
+    createIfMissing?: boolean;
+    execFileSync?: (...args: any[]) => any;
+    logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void };
+  },
+): string | null;
+export declare function resolveHostProjectDataDir(
+  sourceCwd: string,
+  opts?: {
+    workspaceDir?: string;
+    homeDir?: string;
+    createIfMissing?: boolean;
+    execFileSync?: (...args: any[]) => any;
+    logger?: { debug?: (...args: unknown[]) => void; warn?: (...args: unknown[]) => void };
+  },
+): string | null;
+export declare function prepareWorkspaceProjectMemoryMountpoint(
+  workspaceDir: string,
+  opts?: { execFileSync?: (...args: any[]) => any },
+): boolean;
+export declare function prepareWorkspaceProjectDataMountpoint(
+  workspaceDir: string,
+  opts?: { execFileSync?: (...args: any[]) => any },
+): boolean;
 export declare function isAllowedGlobalPiContainerMountPath(containerPath: unknown): boolean;
 export declare const BUNDLED_CONTAINER_PACKAGES: Set<string>;
 export declare const MAX_COPY_DEPTH: number;
@@ -76,6 +121,10 @@ export interface PodmanRunArgsOptions {
   hostPromptsDir?: string | null;
   hostPackageMounts?: Array<{ hostPath: string; containerPath: string }>;
   hostGlobalPiMounts?: Array<{ hostPath: string; containerPath: string }>;
+  hostGlobalMemoryDir?: string | null;
+  hostGlobalDataDir?: string | null;
+  hostProjectMemoryDir?: string | null;
+  hostProjectDataDir?: string | null;
   entrypointPath: string;
   gitconfigSeedPath: string;
   hostGlobalGitignorePath?: string | null;
