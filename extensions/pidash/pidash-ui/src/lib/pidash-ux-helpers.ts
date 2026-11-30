@@ -93,6 +93,36 @@ function normalizeProjectPath(cwd: string | undefined | null): string {
   return stripped || trimmed;
 }
 
+function extractCwdFromSessionId(sessionId: string | undefined | null): string {
+  const trimmed = (sessionId ?? "").trim();
+  if (!trimmed) return "";
+  const match = /^\d+:(.+)$/.exec(trimmed);
+  return match ? match[1].trim() : "";
+}
+
+function stripWorktreePathSuffix(normalizedPath: string): string {
+  const idx = normalizedPath.search(/[\\/]\.worktrees(?:[\\/]|$)/);
+  return idx > 0 ? normalizedPath.slice(0, idx) : normalizedPath;
+}
+
+function sanitizeSandboxToken(value: string, maxLen = 20): string {
+  const cleaned = value
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[._-]+|[._-]+$/g, "")
+    .slice(0, maxLen)
+    .replace(/[._-]+$/g, "");
+  return cleaned || "peer";
+}
+
+function extractSandboxContainerName(cwd: string | undefined | null): string {
+  const normalized = normalizeProjectPath(cwd);
+  if (!normalized) return "";
+  const match = /(?:^|[\\/])sandboxes[\\/](pi-peer-[^\\/]+)(?:[\\/]|$)/i.exec(normalized);
+  return match ? match[1].toLowerCase() : "";
+}
+
 function cwdBasename(cwd: string | undefined | null): string {
   const cleaned = normalizeProjectPath(cwd);
   if (!cleaned) return "";
@@ -510,26 +540,46 @@ export function partitionSidebarSessions(
     projectKey: string;
     name: string;
     cwd: string;
+    projectRoot?: string;
   }
 
   const ownerBySessionId = new Map<string, LocalProjectOwner>();
   const projectByDerivedSlug = new Map<string, LocalProjectMeta>();
   const projectsByBasename = new Map<string, Map<string, LocalProjectMeta>>();
+  const localProjectsByKey = new Map<string, LocalProjectMeta>();
 
   const registerLocalOwner = (s: SessionInfo, regularNode?: SidebarSessionNode) => {
     const projectKey = normalizeProjectPath(s.cwd) || s.sessionId;
     const name = cwdBasename(s.cwd) || s.cwd;
+    const normalizedRoot = normalizeProjectPath(s.projectRoot) || undefined;
     ownerBySessionId.set(s.sessionId, { session: s, projectKey, name, cwd: s.cwd, regularNode });
-    const meta: LocalProjectMeta = { projectKey, name, cwd: s.cwd };
-    const derived = deriveComsProjectFromCwd(s.cwd);
-    if (derived && !projectByDerivedSlug.has(derived)) {
-      projectByDerivedSlug.set(derived, meta);
+    const existingMeta = localProjectsByKey.get(projectKey);
+    const meta: LocalProjectMeta = existingMeta ?? { projectKey, name, cwd: s.cwd, projectRoot: normalizedRoot };
+    if (!meta.projectRoot && normalizedRoot) meta.projectRoot = normalizedRoot;
+    localProjectsByKey.set(projectKey, meta);
+
+    const strippedCwd = stripWorktreePathSuffix(normalizeProjectPath(s.cwd));
+    const slugCandidates = [
+      deriveComsProjectFromCwd(s.cwd),
+      normalizedRoot ? deriveComsProjectFromCwd(normalizedRoot) : "",
+      strippedCwd && strippedCwd !== normalizeProjectPath(s.cwd) ? deriveComsProjectFromCwd(strippedCwd) : "",
+    ];
+    for (const slug of slugCandidates) {
+      if (slug && !projectByDerivedSlug.has(slug)) {
+        projectByDerivedSlug.set(slug, meta);
+      }
     }
-    if (name) {
-      let byKey = projectsByBasename.get(name);
+    const baseCandidates = [
+      name,
+      normalizedRoot ? cwdBasename(normalizedRoot) : "",
+      strippedCwd ? cwdBasename(strippedCwd) : "",
+    ];
+    for (const base of baseCandidates) {
+      if (!base) continue;
+      let byKey = projectsByBasename.get(base);
       if (!byKey) {
         byKey = new Map();
-        projectsByBasename.set(name, byKey);
+        projectsByBasename.set(base, byKey);
       }
       if (!byKey.has(projectKey)) byKey.set(projectKey, meta);
     }
@@ -615,22 +665,126 @@ export function partitionSidebarSessions(
   const subagentsByParent = new Map<string, SessionInfo[]>();
   const orphanSubagents: SessionInfo[] = [];
 
+  // Index supervised peer workspaces & container names already attached to a project group
+  // so subagents running in the same worktree/sandbox resolve directly to that group (#1618).
+  const peerGroupByCwd = new Map<string, SidebarProjectGroup>();
+  const peerGroupByContainer = new Map<string, SidebarProjectGroup>();
+  const indexPeerForGroup = (peer: SessionInfo, group: SidebarProjectGroup) => {
+    const normPeerCwd = normalizeProjectPath(peer.cwd);
+    if (normPeerCwd && !peerGroupByCwd.has(normPeerCwd)) peerGroupByCwd.set(normPeerCwd, group);
+    const peerContainer = peer.containerName?.trim().toLowerCase() || extractSandboxContainerName(peer.cwd);
+    if (peerContainer && !peerGroupByContainer.has(peerContainer)) {
+      peerGroupByContainer.set(peerContainer, group);
+    }
+  };
+  for (const g of groups) {
+    for (const node of g.nodes) {
+      for (const child of node.children) indexPeerForGroup(child, g);
+    }
+    for (const peer of g.projectPeers) indexPeerForGroup(peer, g);
+  }
+
+  const localProjectList = [...localProjectsByKey.values()];
+
   const matchProjectGroupByCwd = (cwd: string | undefined): SidebarProjectGroup | null => {
     const normalized = normalizeProjectPath(cwd);
     if (!normalized) return null;
     const exact = groupByProjectKey.get(normalized);
     if (exact) return exact;
-    let best: SidebarProjectGroup | null = null;
-    for (const g of groups) {
-      const gPath = normalizeProjectPath(g.cwd);
-      if (!gPath) continue;
-      if (normalized.startsWith(`${gPath}/`) || normalized.startsWith(`${gPath}\\`)) {
-        if (!best || gPath.length > normalizeProjectPath(best.cwd).length) {
-          best = g;
-        }
+    const byPeerCwd = peerGroupByCwd.get(normalized);
+    if (byPeerCwd) return byPeerCwd;
+
+    const stripped = stripWorktreePathSuffix(normalized);
+    if (stripped && stripped !== normalized) {
+      const exactStripped = groupByProjectKey.get(stripped);
+      if (exactStripped) return exactStripped;
+    }
+
+    // Match against all known project roots (regular groups plus pinned/archived local owners),
+    // normalizing `<repo>/.worktrees/...` on both sides and preferring the longest matching prefix.
+    let bestMeta: LocalProjectMeta | null = null;
+    let bestLen = -1;
+    const considerPath = (meta: LocalProjectMeta, rawPath: string | undefined) => {
+      const gPath = normalizeProjectPath(rawPath);
+      if (!gPath) return;
+      const isExact = normalized === gPath || stripped === gPath;
+      const isChild =
+        normalized.startsWith(`${gPath}/`) ||
+        normalized.startsWith(`${gPath}\\`) ||
+        stripped.startsWith(`${gPath}/`) ||
+        stripped.startsWith(`${gPath}\\`);
+      if (!isExact && !isChild) return;
+      // Rank exact matches strictly above prefix matches; break ties by longest path.
+      const score = (isExact ? 100_000 : 0) + gPath.length;
+      if (score > bestLen) {
+        bestLen = score;
+        bestMeta = meta;
+      }
+    };
+
+    for (const meta of localProjectList) {
+      considerPath(meta, meta.cwd);
+      if (meta.projectRoot) considerPath(meta, meta.projectRoot);
+      const strippedMetaCwd = stripWorktreePathSuffix(normalizeProjectPath(meta.cwd));
+      if (strippedMetaCwd && strippedMetaCwd !== normalizeProjectPath(meta.cwd)) {
+        considerPath(meta, strippedMetaCwd);
       }
     }
-    return best;
+    if (bestMeta !== null) {
+      const matched = bestMeta as LocalProjectMeta;
+      return ensureProjectGroup(matched.projectKey, matched.name, matched.cwd);
+    }
+
+    // Defense-in-depth for Podman sandbox workspaces (`~/.pi/sandboxes/pi-peer-<proj>-.../workspace`):
+    // match exact container name first, otherwise match an unambiguous project slug/basename token.
+    const containerName = extractSandboxContainerName(normalized);
+    if (containerName) {
+      const byContainer = peerGroupByContainer.get(containerName);
+      if (byContainer) return byContainer;
+      const matchedMetas = new Map<string, LocalProjectMeta>();
+      for (const meta of localProjectList) {
+        const tokens = new Set<string>();
+        const candidates = [
+          deriveComsProjectFromCwd(meta.cwd),
+          meta.projectRoot ? deriveComsProjectFromCwd(meta.projectRoot) : "",
+          meta.name,
+          meta.projectRoot ? cwdBasename(meta.projectRoot) : "",
+        ];
+        for (const c of candidates) {
+          if (!c) continue;
+          const tok = sanitizeSandboxToken(c, 20);
+          if (tok && tok !== "peer") tokens.add(tok);
+        }
+        for (const tok of tokens) {
+          if (containerName.startsWith(`pi-peer-${tok}-`)) {
+            matchedMetas.set(meta.projectKey, meta);
+            break;
+          }
+        }
+      }
+      if (matchedMetas.size === 1) {
+        const only = matchedMetas.values().next().value!;
+        return ensureProjectGroup(only.projectKey, only.name, only.cwd);
+      }
+    }
+
+    return null;
+  };
+
+  const resolveSubagentProjectGroup = (sub: SessionInfo): SidebarProjectGroup | null => {
+    const byProjectRoot = matchProjectGroupByCwd(sub.projectRoot);
+    if (byProjectRoot) return byProjectRoot;
+
+    const slugMeta = resolveOwningProjectMeta(sub.projectSlug || sub.comsProject);
+    if (slugMeta) {
+      return ensureProjectGroup(slugMeta.projectKey, slugMeta.name, slugMeta.cwd);
+    }
+
+    const parentCwd = extractCwdFromSessionId(sub.parentSessionId);
+    const byParentCwd = matchProjectGroupByCwd(parentCwd);
+    if (byParentCwd) return byParentCwd;
+
+    return matchProjectGroupByCwd(sub.cwd);
   };
 
   for (const sub of regularSubagents) {
@@ -641,7 +795,7 @@ export function partitionSidebarSessions(
       subagentsByParent.set(parentId, list);
       continue;
     }
-    const owningGroup = matchProjectGroupByCwd(sub.cwd);
+    const owningGroup = resolveSubagentProjectGroup(sub);
     if (owningGroup) {
       owningGroup.projectSubagents.push(sub);
     } else {

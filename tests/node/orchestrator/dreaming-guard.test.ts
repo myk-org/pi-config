@@ -9,15 +9,19 @@
 
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 import { join } from "node:path";
 
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   isProtectedTopicLine,
+  registerDreaming,
   restoreProtectedTopicLines,
   snapshotTopicLines,
 } from "../../../extensions/orchestrator/dreaming.js";
+import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.js";
 import { canonicalizeTopicLine } from "../../../extensions/orchestrator/memory-line.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -236,6 +240,62 @@ describe("restoreProtectedTopicLines", () => {
       assert.equal(read(dir), original);
     } finally {
       cleanup();
+    }
+  });
+});
+
+describe("Dream PiDash attachment (#1618)", () => {
+  it("spawns Dream without disablePidash so it attaches read-only to PiDash", async () => {
+    const dir = makeTempDir("dream-pidash-attach-");
+    const prevSubagentChild = process.env.PI_SUBAGENT_CHILD;
+    const prevDisablePidash = process.env.PI_PIDASH_DISABLE;
+    delete process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_PIDASH_DISABLE;
+
+    let registeredTool: { execute: (...args: any[]) => Promise<any> } | null = null;
+    const spawnedCalls: Array<{ agentName: string; cwd: string; options: Record<string, unknown> | undefined }> = [];
+    const fakePi = {
+      events: new EventEmitter(),
+      on: () => {},
+      registerTool: (tool: any) => {
+        if (tool.name === "memory_dream") registeredTool = tool;
+      },
+    } as unknown as ExtensionAPI;
+
+    try {
+      registerDreaming(fakePi, (agentName, _task, cwd, _agents, options) => {
+        spawnedCalls.push({ agentName, cwd, options: options as Record<string, unknown> | undefined });
+        return { id: "dream-job-1618" };
+      });
+      assert.ok(registeredTool, "memory_dream tool should be registered");
+      await (registeredTool as any).execute("call-1", { action: "run" }, undefined, undefined, { cwd: dir });
+
+      assert.equal(spawnedCalls.length, 1);
+      assert.equal(spawnedCalls[0].agentName, "worker");
+      assert.equal(spawnedCalls[0].options?.fireAndForget, true);
+      assert.equal(spawnedCalls[0].options?.name, "Dream");
+      assert.equal(spawnedCalls[0].options?.disablePidash, undefined);
+
+      // Verify child spec leaves PI_PIDASH_DISABLE unset when built from Dream's options
+      const spec = buildSubagentChildSpec({
+        mode: "async",
+        agentName: spawnedCalls[0].agentName,
+        agent: { systemPrompt: "Dream worker" },
+        task: "Consolidate memory",
+        cwd: dir,
+        persistSession: false,
+        displayName: String(spawnedCalls[0].options?.name || ""),
+        disablePidash: spawnedCalls[0].options?.disablePidash === true,
+      });
+      assert.equal(spec.env.PI_SUBAGENT_CHILD, "1");
+      assert.equal(spec.env.PI_SUBAGENT_NAME, "Dream");
+      assert.equal(spec.env.PI_PIDASH_DISABLE, undefined);
+    } finally {
+      if (prevSubagentChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevSubagentChild;
+      if (prevDisablePidash === undefined) delete process.env.PI_PIDASH_DISABLE;
+      else process.env.PI_PIDASH_DISABLE = prevDisablePidash;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
