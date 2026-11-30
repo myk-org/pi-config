@@ -439,6 +439,73 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
     assert.equal(changed, true);
     assert.equal(tracked.text, "\n🔧 read src/index.ts (offset: 1, limit: 20)");
   });
+
+  it("streams thinking_delta, deduplicated tool_execution_update, and fuller bounded tool_execution_end in appendAsyncAgentEventText (#1611)", () => {
+    const tracked = { text: "" };
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "message_update",
+        assistantMessageEvent: { type: "thinking_delta", delta: "Check " },
+      }),
+      true,
+    );
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "message_update",
+        assistantMessageEvent: { type: "thinking_delta", delta: "files." },
+      }),
+      true,
+    );
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "tool_execution_start",
+        toolCallId: "c1",
+        toolName: "bash",
+        args: { command: "npm test" },
+      }),
+      true,
+    );
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "step 1\n" }] },
+      }),
+      true,
+    );
+    // Exact repeat is suppressed
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "step 1\n" }] },
+      }),
+      false,
+    );
+    // Cumulative snapshot appends only the new delta
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "step 1\nstep 2\n" }] },
+      }),
+      true,
+    );
+    const medium = "R".repeat(500);
+    assert.equal(
+      appendAsyncAgentEventText(tracked, {
+        type: "tool_execution_end",
+        toolCallId: "c1",
+        isError: false,
+        result: { content: [{ type: "text", text: medium }] },
+      }),
+      true,
+    );
+    assert.ok(tracked.text.includes("💭 Thinking:\nCheck files."));
+    assert.equal(tracked.text.match(/step 1/g)?.length, 1);
+    assert.ok(tracked.text.includes("step 2"));
+    assert.ok(tracked.text.includes(`✓ ${medium}`), "tool_execution_end should retain up to 1000 chars");
+  });
 });
 
 describe("replaySessionHistory lossless replay (#1479)", () => {

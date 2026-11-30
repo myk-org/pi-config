@@ -9,7 +9,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { hasInteractiveTui } from "../shared/live-ctx.js";
-import { parseAsyncOutputLine } from "./async-status-parse.js";
+import {
+  createAsyncStreamParser,
+  type AsyncStreamChunk,
+  type AsyncStreamChunkKind,
+} from "./async-status-parse.js";
 import {
   openListDetailOverlay,
   OverlayScrollDetail,
@@ -35,7 +39,13 @@ import { KILL_ORIGIN_LABELS, type AsyncKillOrigin } from "./async-agents.js";
 
 const log = createLogger("async-status");
 
-export { parseAsyncOutputLine } from "./async-status-parse.js";
+export {
+  createAsyncStreamParser,
+  parseAsyncOutputLine,
+  type AsyncStreamChunk,
+  type AsyncStreamChunkKind,
+  type AsyncStreamParser,
+} from "./async-status-parse.js";
 
 export interface AsyncStatusJobView {
   id: string;
@@ -357,19 +367,139 @@ function triggerBulkRevive(
   });
 }
 
+const LIVE_POLL_FALLBACK_MS = 150;
+const WATCH_DEBOUNCE_MS = 25;
+
+export interface IncrementalLogReaderOptions {
+  /** Optional per-line formatter (e.g. theme styling for thinking/tool blocks in TUI). */
+  styleLine?: (line: string, kind: AsyncStreamChunkKind, isError?: boolean) => string;
+}
+
+/**
+ * Fail-soft `fs.watch` wrapper for an agent `output.log` file.
+ * Watches the parent worker directory (so it still triggers when `output.log` is created
+ * after the detail view opens or atomically replaced), coalesces write bursts, and
+ * guarantees clean idempotent disposal with zero leaked watchers or timers.
+ */
+export function watchLogFile(
+  logPath: string,
+  onChange: () => void,
+  opts?: { debounceMs?: number },
+): () => void {
+  const dir = path.dirname(logPath);
+  const basename = path.basename(logPath);
+  const debounceMs = Math.max(0, opts?.debounceMs ?? WATCH_DEBOUNCE_MS);
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let watcher: fs.FSWatcher | undefined;
+
+  const schedule = () => {
+    if (disposed) return;
+    if (debounceMs === 0) {
+      onChange();
+      return;
+    }
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (!disposed) onChange();
+    }, debounceMs);
+    timer.unref?.();
+  };
+
+  try {
+    watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
+      if (disposed) return;
+      if (filename && String(filename) !== basename) return;
+      schedule();
+    });
+    watcher.on("error", (err: NodeJS.ErrnoException) => {
+      log.debug("live_log_watch_error", { logPath, code: err?.code, error: err?.message || String(err) });
+      try { watcher?.close(); } catch {}
+      watcher = undefined;
+    });
+    log.debug("live_log_watch_started", { logPath, debounceMs });
+  } catch (e: any) {
+    log.debug("live_log_watch_unavailable", { logPath, code: e?.code, error: e?.message || String(e) });
+  }
+
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (watcher) {
+      try { watcher.close(); } catch {}
+      watcher = undefined;
+      log.debug("live_log_watch_stopped", { logPath });
+    }
+  };
+}
+
 /**
  * Incrementally read appended JSONL lines from `logPath` using byte offsets
- * and `StringDecoder("utf8")` so 500ms polling is O(delta_bytes) instead of O(file_size).
+ * and `StringDecoder("utf8")` so live tailing is O(delta_bytes) instead of O(file_size).
+ *
+ * Inline streaming chunks (`text_delta`, `thinking_delta`, `tool_execution_update`)
+ * concatenate onto the current line, starting new lines only on actual `\n` characters
+ * or block transitions (`tool_execution_start`, `tool_execution_end`, `agent_end`, etc.).
  */
-export function createIncrementalLogReader(logPath: string): {
+export function createIncrementalLogReader(
+  logPath: string,
+  opts?: IncrementalLogReaderOptions,
+): {
   readNewContent: () => boolean;
   getLines: () => string[];
 } {
+  const styleLine = opts?.styleLine;
+  const parser = createAsyncStreamParser();
   let lines: string[] = [];
+  let rawLastLine = "";
+  let lastLineKind: AsyncStreamChunkKind = "text";
+  let lastLineIsError = false;
+  let trailingNewline = false;
   let bytePos = 0;
   let textBuffer = "";
   let decoder = new StringDecoder("utf8");
   let lastLoggedError = "";
+
+  const formatLine = (raw: string, kind: AsyncStreamChunkKind, isError?: boolean): string =>
+    styleLine ? styleLine(raw, kind, isError) : raw;
+
+  const appendChunk = (chunk: AsyncStreamChunk): void => {
+    const normalized = chunk.text.replace(/\r\n?/g, "\n");
+    const segments = normalized.split("\n");
+    const isError = Boolean(chunk.isError);
+
+    if (chunk.startNewLine || lines.length === 0) {
+      if (chunk.startNewLine && trailingNewline && lines.length > 0 && rawLastLine === "") {
+        // Reuse the empty line left by a previous chunk's trailing `\n` to avoid a spurious blank line.
+        rawLastLine = segments[0];
+        lastLineKind = chunk.kind;
+        lastLineIsError = isError;
+        lines[lines.length - 1] = formatLine(rawLastLine, lastLineKind, lastLineIsError);
+      } else {
+        rawLastLine = segments[0];
+        lastLineKind = chunk.kind;
+        lastLineIsError = isError;
+        lines.push(formatLine(rawLastLine, lastLineKind, lastLineIsError));
+      }
+    } else {
+      rawLastLine += segments[0];
+      lines[lines.length - 1] = formatLine(rawLastLine, lastLineKind, lastLineIsError);
+    }
+
+    for (let i = 1; i < segments.length; i++) {
+      rawLastLine = segments[i];
+      lastLineKind = chunk.kind;
+      lastLineIsError = isError;
+      lines.push(formatLine(rawLastLine, lastLineKind, lastLineIsError));
+    }
+
+    trailingNewline = segments.length > 1 && segments[segments.length - 1] === "";
+  };
 
   const readNewContent = (): boolean => {
     try {
@@ -380,6 +510,11 @@ export function createIncrementalLogReader(logPath: string): {
         bytePos = 0;
         textBuffer = "";
         decoder = new StringDecoder("utf8");
+        parser.reset();
+        rawLastLine = "";
+        lastLineKind = "text";
+        lastLineIsError = false;
+        trailingNewline = false;
         if (lines.length > 0) {
           // Swap in a fresh array reference so OverlayScrollDetail drops its wrap cache.
           lines = [];
@@ -410,9 +545,9 @@ export function createIncrementalLogReader(logPath: string): {
       let changed = false;
       for (const part of parts) {
         if (!part.trim()) continue;
-        const parsed = parseAsyncOutputLine(part);
-        if (parsed === null) continue;
-        for (const l of parsed.split("\n")) lines.push(l);
+        const chunk = parser.parseLine(part);
+        if (chunk === null) continue;
+        appendChunk(chunk);
         changed = true;
       }
       return changed || reset;
@@ -430,6 +565,20 @@ export function createIncrementalLogReader(logPath: string): {
   return { readNewContent, getLines: () => lines };
 }
 
+function styleDetailLine(
+  theme: Theme,
+  line: string,
+  kind: AsyncStreamChunkKind,
+  isError?: boolean,
+): string {
+  if (!line) return line;
+  if (kind === "thinking" || kind === "tool_update") return theme.fg("dim", line);
+  if (kind === "tool_start") return theme.fg("accent", line);
+  if (kind === "tool_end" && isError) return theme.fg("error", line);
+  if (kind === "agent_end") return theme.fg("muted", line);
+  return line;
+}
+
 function createJobDetailComponent(
   job: AsyncStatusJobView,
   tui: TUI,
@@ -439,16 +588,37 @@ function createJobDetailComponent(
   ctx: ExtensionCommandContext,
 ): Component {
   // No worker dir means no output.log — path.join("", ...) would read the cwd.
-  const reader = job.workerDir
-    ? createIncrementalLogReader(path.join(job.workerDir, "output.log"))
+  const logPath = job.workerDir ? path.join(job.workerDir, "output.log") : undefined;
+  const reader = logPath
+    ? createIncrementalLogReader(logPath, {
+        styleLine: (line, kind, isError) => styleDetailLine(theme, line, kind, isError),
+      })
     : { readNewContent: () => false, getLines: () => [] as string[] };
 
   const jobId = job.id;
+  let fallbackOutput = "";
+  let fallbackLines: string[] = [];
+  const syncFallback = (): boolean => {
+    if (reader.getLines().length > 0) return false;
+    const current = deps.listJobs().find((j) => j.id === jobId) || job;
+    const next = current.output ?? "";
+    if (next === fallbackOutput) return false;
+    fallbackOutput = next;
+    fallbackLines = next ? next.replace(/\r\n?/g, "\n").split("\n") : [];
+    return true;
+  };
+  const pollBody = (): boolean => {
+    const fileChanged = reader.readNewContent();
+    const memChanged = syncFallback();
+    return fileChanged || memChanged;
+  };
+
   const detailNotify: OverlayNotify = (msg, level = "info") => {
     try { ctx.ui?.notify?.(msg, level); } catch {}
   };
 
-  return new OverlayScrollDetail(
+  let stopWatch: (() => void) | undefined;
+  const detail = new OverlayScrollDetail(
     tui,
     theme,
     {
@@ -457,8 +627,12 @@ function createJobDetailComponent(
       footerHints: deps.reviveJob
         ? "↑↓/jk scroll · PgUp/PgDn · Home/End · r revive · x kill · Esc back"
         : "↑↓/jk scroll · PgUp/PgDn · Home/End · x kill · Esc back",
-      pollMs: 500,
-      onPoll: reader.readNewContent,
+      pollMs: LIVE_POLL_FALLBACK_MS,
+      onPoll: pollBody,
+      onDispose: () => {
+        stopWatch?.();
+        stopWatch = undefined;
+      },
       onX: () => {
         const current = deps.listJobs().find((j) => j.id === jobId);
         if (current && isActive(current.status)) {
@@ -493,10 +667,19 @@ function createJobDetailComponent(
           t.fg("dim", ` · ${current.task.slice(0, 40)}`)
         );
       },
-      getBodyLines: () => reader.getLines(),
+      getBodyLines: () => {
+        const fileLines = reader.getLines();
+        return fileLines.length > 0 ? fileLines : fallbackLines;
+      },
     },
     done,
   );
+  if (logPath) {
+    stopWatch = watchLogFile(logPath, () => detail.pollNow());
+    // Catch any bytes written between constructor pollNow() and watch attach.
+    detail.pollNow();
+  }
+  return detail;
 }
 
 /**

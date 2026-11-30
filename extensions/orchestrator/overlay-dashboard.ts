@@ -181,6 +181,8 @@ export interface OverlayDetailSpec {
   pollMs?: number;
   /** Return true when content changed (triggers re-render). */
   onPoll?: () => boolean | void;
+  /** Called once when the detail pane closes or disposes (clean up watchers/resources). */
+  onDispose?: () => void;
 }
 
 export function padAnsi(text: string, width: number): string {
@@ -651,6 +653,9 @@ export class OverlayScrollDetail implements Component {
   private wrappedWidth: number | undefined;
   private wrappedBodyRef: string[] | undefined;
   private wrappedBodyLen = 0;
+  private wrappedLastLine: string | undefined;
+  private wrappedLastLineStart = 0;
+  private lastLineDirty = false;
   private cachedWrapped: string[] = [];
   private ticker: ReturnType<typeof setInterval>;
   private poller: ReturnType<typeof setInterval> | undefined;
@@ -669,15 +674,19 @@ export class OverlayScrollDetail implements Component {
     }, spec.tickMs ?? 1000);
     if (spec.onPoll) {
       this.poller = setInterval(() => {
-        if (spec.onPoll?.()) {
-          this.invalidate();
-          this.tui.requestRender();
-        }
+        this.pollNow();
       }, spec.pollMs ?? 500);
-      if (spec.onPoll()) {
-        this.invalidate();
-        this.tui.requestRender();
-      }
+      this.pollNow();
+    }
+  }
+
+  /** Run `onPoll` immediately (e.g. from an `fs.watch` notification) and re-render if changed. */
+  pollNow(): void {
+    if (this.closed || !this.spec.onPoll) return;
+    if (this.spec.onPoll()) {
+      this.lastLineDirty = true;
+      this.invalidate();
+      this.tui.requestRender();
     }
   }
 
@@ -686,6 +695,11 @@ export class OverlayScrollDetail implements Component {
     this.closed = true;
     clearInterval(this.ticker);
     if (this.poller) clearInterval(this.poller);
+    try {
+      this.spec.onDispose?.();
+    } catch (e: any) {
+      log.debug("detail_on_dispose_failed", { error: e?.message || String(e) });
+    }
     return true;
   }
 
@@ -786,11 +800,27 @@ export class OverlayScrollDetail implements Component {
       this.wrappedWidth = width;
       this.wrappedBodyRef = body;
       this.wrappedBodyLen = 0;
+      this.wrappedLastLine = undefined;
+      this.wrappedLastLineStart = 0;
+      this.lastLineDirty = false;
       this.cachedWrapped = [];
+    } else if (this.lastLineDirty && this.wrappedBodyLen > 0) {
+      this.lastLineDirty = false;
+      const prevIdx = this.wrappedBodyLen - 1;
+      if (body[prevIdx] !== this.wrappedLastLine) {
+        this.cachedWrapped.length = this.wrappedLastLineStart;
+        this.wrappedBodyLen = prevIdx;
+        this.wrappedLastLine = undefined;
+      }
     }
     if (body.length > this.wrappedBodyLen) {
       for (let i = this.wrappedBodyLen; i < body.length; i++) {
-        for (const wl of wrapTextWithAnsi(body[i], wrapWidth)) {
+        const line = body[i];
+        if (i === body.length - 1) {
+          this.wrappedLastLineStart = this.cachedWrapped.length;
+          this.wrappedLastLine = line;
+        }
+        for (const wl of wrapTextWithAnsi(line, wrapWidth)) {
           this.cachedWrapped.push(truncateToWidth(wl, width));
         }
       }

@@ -533,6 +533,72 @@ function appendFullOutputErrorNotice(text: string, details: any): string {
   return `${text}${text ? "\n" : ""}⚠️ Full output not saved: ${fullOutputError}`;
 }
 
+const ASYNC_TOOL_END_MAX_CHARS = 1000;
+const ASYNC_TRACKED_TOOL_CALLS_MAX = 64;
+
+interface AsyncAgentStreamState {
+  mode: "idle" | "text" | "thinking" | "tool_update" | "block";
+  activeToolCallId: string;
+  toolPartials: Map<string, string>;
+}
+
+const asyncAgentStreamStates = new WeakMap<object, AsyncAgentStreamState>();
+
+function getAsyncStreamState(tracked: object): AsyncAgentStreamState {
+  let state = asyncAgentStreamStates.get(tracked);
+  if (!state) {
+    state = { mode: "idle", activeToolCallId: "", toolPartials: new Map() };
+    asyncAgentStreamStates.set(tracked, state);
+  }
+  return state;
+}
+
+/** Bound tool output while preserving both opening context and final error/summary lines. */
+export function boundToolEndText(text: string, maxChars = ASYNC_TOOL_END_MAX_CHARS): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 40) return text.slice(0, maxChars);
+  const estMarker = `\n… (${text.length} chars omitted) …\n`;
+  const budget = Math.max(0, maxChars - estMarker.length);
+  const headLen = Math.floor(budget / 2);
+  const tailLen = budget - headLen;
+  const omitted = Math.max(1, text.length - headLen - tailLen);
+  const marker = `\n… (${omitted} chars omitted) …\n`;
+  return `${text.slice(0, headLen)}${marker}${text.slice(text.length - tailLen)}`;
+}
+
+/**
+ * Compute only the newly appended suffix between consecutive `tool_execution_update`
+ * payloads. Handles cumulative full-buffer snapshots, identical repeats, rolling tail
+ * buffers (suffix/prefix overlap), and disjoint replacements.
+ */
+export function computeIncrementalDelta(
+  prev: string | undefined,
+  current: string,
+): { delta: string; replaced: boolean } {
+  if (!current) return { delta: "", replaced: false };
+  if (!prev) return { delta: current, replaced: false };
+  if (current === prev) return { delta: "", replaced: false };
+  if (current.startsWith(prev)) return { delta: current.slice(prev.length), replaced: false };
+  if (prev.length >= 64) {
+    const anchor = prev.slice(-64);
+    const idx = current.lastIndexOf(anchor);
+    if (idx >= 0) {
+      const overlapLen = idx + anchor.length;
+      if (prev.endsWith(current.slice(0, overlapLen))) {
+        return { delta: current.slice(overlapLen), replaced: false };
+      }
+    }
+  } else {
+    const maxOverlap = Math.min(prev.length, current.length);
+    for (let k = maxOverlap; k >= 1; k--) {
+      if (prev.endsWith(current.slice(0, k))) {
+        return { delta: current.slice(k), replaced: false };
+      }
+    }
+  }
+  return { delta: current, replaced: true };
+}
+
 /**
  * Append one inner `async_agent_event` payload onto an accumulated text buffer.
  * Shared by both the transcript reducer and the daemon's `asyncAgents` registry
@@ -544,27 +610,80 @@ export function appendAsyncAgentEventText(
   maxChars = ASYNC_AGENT_TEXT_MAX,
 ): boolean {
   if (!inner || typeof inner !== "object") return false;
+  const st = getAsyncStreamState(tracked);
   let changed = false;
 
   if (inner.type === "message_update" && inner.assistantMessageEvent) {
     const ae = inner.assistantMessageEvent;
-    if (ae.type === "text_delta" && ae.delta) {
-      tracked.text += ae.delta;
+    if (ae.type === "text_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
+      if (st.mode === "thinking") {
+        if (ae.delta.startsWith("\n")) {
+          tracked.text += tracked.text.endsWith("\n") ? ae.delta : `\n${ae.delta}`;
+        } else {
+          tracked.text += tracked.text.endsWith("\n") ? `\n${ae.delta}` : `\n\n${ae.delta}`;
+        }
+      } else if ((st.mode === "tool_update" || st.mode === "block") && tracked.text && !tracked.text.endsWith("\n")) {
+        tracked.text += `\n${ae.delta}`;
+      } else {
+        tracked.text += ae.delta;
+      }
+      st.mode = "text";
+      changed = true;
+    } else if (ae.type === "thinking_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
+      if (st.mode === "thinking") {
+        tracked.text += ae.delta;
+      } else {
+        const prefix = tracked.text ? (tracked.text.endsWith("\n") ? "" : "\n") : "";
+        tracked.text += `${prefix}💭 Thinking:\n${ae.delta}`;
+        st.mode = "thinking";
+      }
       changed = true;
     }
   }
 
   if (inner.type === "tool_execution_start") {
+    const callKey = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : "__default__";
+    st.toolPartials.delete(callKey);
+    st.mode = "block";
+    st.activeToolCallId = "";
     const name = inner.toolName || "tool";
-    const preview = formatToolCallSummary(formatToolCallDetail(name, inner.args), 100);
+    const preview = formatToolCallSummary(formatToolCallDetail(name, inner.args), 120);
     const detail = preview ? ` ${preview}` : "";
     tracked.text += `\n🔧 ${name}${detail}`;
     changed = true;
   }
 
+  if (inner.type === "tool_execution_update") {
+    const callKey = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : "__default__";
+    const current = extractToolContentText(inner.partialResult?.content);
+    if (current) {
+      const prev = st.toolPartials.get(callKey);
+      const { delta, replaced } = computeIncrementalDelta(prev, current);
+      if (st.toolPartials.has(callKey)) {
+        st.toolPartials.delete(callKey);
+      } else if (st.toolPartials.size >= ASYNC_TRACKED_TOOL_CALLS_MAX) {
+        const oldest = st.toolPartials.keys().next();
+        if (!oldest.done) st.toolPartials.delete(oldest.value);
+      }
+      st.toolPartials.set(callKey, current);
+      if (delta) {
+        const sameStream = st.mode === "tool_update" && st.activeToolCallId === callKey && !replaced;
+        const prefix = !sameStream && tracked.text && !tracked.text.endsWith("\n") ? "\n" : "";
+        tracked.text += `${prefix}${delta}`;
+        st.mode = "tool_update";
+        st.activeToolCallId = callKey;
+        changed = true;
+      }
+    }
+  }
+
   if (inner.type === "tool_execution_end") {
+    const callKey = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : "__default__";
+    st.toolPartials.delete(callKey);
+    st.mode = "block";
+    st.activeToolCallId = "";
     const extracted = extractToolContentText(inner.result?.content);
-    const rawResult = extracted ? extracted.slice(0, 200) : "";
+    const rawResult = extracted ? boundToolEndText(extracted, ASYNC_TOOL_END_MAX_CHARS) : "";
     const result = appendFullOutputErrorNotice(rawResult, inner.result?.details);
     if (result) {
       tracked.text += `\n${inner.isError ? "✗" : "✓"} ${result}`;

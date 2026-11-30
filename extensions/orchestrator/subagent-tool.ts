@@ -32,6 +32,7 @@ import {
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgentByName, discoverAgents } from "./agents.js";
 import type { AsyncChainState } from "./async-agents.js";
+import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
 import { beginSyncAgentRun } from "./sync-agent-runs.js";
 
 // Task store access via the pitasks module.
@@ -544,8 +545,10 @@ export async function runSingleAgent(
         stdio: ["ignore", "pipe", "pipe"],
         env: spec.env,
       });
+      const streamParser = createAsyncStreamParser();
       let buf = "";
       let sawTextDelta = false;
+      let lastEndedWithNewline = false;
       if (proc.pid != null) syncRun.setPid(proc.pid);
 
       const processLine = (line: string) => {
@@ -556,13 +559,14 @@ export async function runSingleAgent(
         } catch {
           return;
         }
-        if (
-          ev.type === "message_update" &&
-          ev.assistantMessageEvent?.type === "text_delta" &&
-          typeof ev.assistantMessageEvent.delta === "string"
-        ) {
-          sawTextDelta = true;
-          syncRun.appendOutput(ev.assistantMessageEvent.delta);
+        const chunk = streamParser.parseEvent(ev);
+        if (chunk) {
+          if (chunk.kind === "text") sawTextDelta = true;
+          const formatted = formatStreamChunkText(chunk, lastEndedWithNewline ? "\n" : "");
+          if (formatted) {
+            syncRun.appendOutput(formatted);
+            lastEndedWithNewline = formatted.endsWith("\n");
+          }
         }
         if (ev.type === "message_end" && ev.message) {
           const msg = ev.message as Message;

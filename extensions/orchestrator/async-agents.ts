@@ -2,7 +2,7 @@
  * Async agent infrastructure — background agent spawning, polling, result watching.
  */
 
-import { parseAsyncOutputLine } from "./async-status-parse.js";
+import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
 import { isProcessAlive, signalAndReportSurvivors } from "./async-kill-signal.js";
 import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
@@ -760,12 +760,11 @@ export function registerAsyncAgents(
         // land on a record boundary. Unparseable lines are recovered leniently below instead.
         log.debug("kill_output_tail_read", { job: job.id, size, read: MAX_TAIL_BYTES });
       }
-      // Concatenate each parsed value VERBATIM. parseAsyncOutputLine returns text deltas
-      // unchanged and prefixes tool events with a newline, so appending preserves both the
-      // fragment boundaries of a streamed word ("Hel" + "lo") and the event boundaries.
-      // Splitting each value into lines and rejoining with "\n" turned "Hel" "lo" into
-      // "Hel\nlo" — corrupting the recovered text of every killed agent.
+      // Concatenate each parsed chunk VERBATIM via the stateful stream parser so inline
+      // deltas ("Hel" + "lo") stay joined, tool_execution_update progress is deduplicated,
+      // and thinking/tool/agent transitions break onto clean lines.
       let text = "";
+      const streamParser = createAsyncStreamParser();
       // Truncated-record recovery runs on any line that fails to parse, but recoverTruncatedDelta
       // decides on what the line CONTAINS: a partial assistant event keeps its type markers,
       // while stderr and complete-but-rejected events never qualify. `usedTailRead && i === 0`
@@ -775,8 +774,10 @@ export function registerAsyncAgents(
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         if (!line.trim()) continue;
-        const parsed = parseAsyncOutputLine(line)
-          ?? recoverTruncatedDelta(line, usedTailRead && i === 0);
+        const chunk = streamParser.parseLine(line);
+        const parsed = chunk !== null
+          ? formatStreamChunkText(chunk, text)
+          : recoverTruncatedDelta(line, usedTailRead && i === 0);
         if (parsed === null) continue;
         text += parsed;
       }
