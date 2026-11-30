@@ -92,7 +92,7 @@ pi-config/
 │   │   ├── session-validation.ts    # Session start tool checks, Pi version floor, copy-on-write self-healing of malformed assistant content & interrupted tool calls (`context` + `/repair`), and upgrade changelog notification (#1577)
 │   │   ├── nvim.ts                  # Neovim integration (quickfix, /nvim-changed-files)
 │   │   ├── status.ts                # /status command + session_status tool — unified session status snapshot (incl. worktree summary)
-│   │   ├── status-bar.ts            # Ordered status bar slot registry (afk, time, async, crons, dream, git, worktrees, trail, review, 9b-statuspage) & 2-line TUI extension status footer renderer
+│   │   ├── status-bar.ts            # Ordered status bar slot registry (afk, time, async, crons, dream, git, worktrees, trail, review, 9b-statuspage), 2-line TUI extension status footer renderer, and footer slot span/tooltip wiring (`async`, `crons`, `worktrees`, `ctx`)
 │   │   ├── status-line.ts           # Git status ([wt] tag, 4a-worktrees badge), notifications, container indicator, last-activity timestamp
 │   │   ├── worktree.ts              # /worktree zero-arg TUI overlay + worktree_status tool
 │   │   ├── worktree-helpers.ts      # Pure worktree helpers (COMS peer matching, remove guards, table/status/prune formatting, clipboard)
@@ -176,6 +176,7 @@ pi-config/
 │   │   ├── secret-patterns.mjs      # Shared built-in credential regexes & env-var secret filters (consumed by secret-obfuscation.ts, skill-maintenance.ts, and scripts/diagnostic-report-collect.mjs; typed via secret-patterns.d.mts)
 │   │   ├── tool-namespaces.ts       # Shared Pi 1.6 ToolNamespace definitions (memory, coms, tasks, trail, runtime) and read-only annotation constant
 │   │   ├── compact-message-renderer.ts # Shared compact 1-line / Ctrl+O expandable TUI message renderer primitives (`extractSummaryLine`, `createCompactOneLineComponent`, `createExpandedCustomBox`)
+│   │   ├── tui-tooltip.ts           # Shared zero-dep floating TUI hover/click-pin tooltip controller (`TuiTooltipController`, `renderTooltipBox`, `wrapHoverPreview`) backed by Pi non-capturing overlays (#1614)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge
 │   │   └── ui/                      # Shared UI components and browser helpers (cn, createBrowserLogger, useSharedWebSocket) used by pidash-ui and pidiff-ui
 │   └── providers/                  # Default model restore, thinking-level persistence & opt-in backup-model failover extension

@@ -16,10 +16,25 @@
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ReadonlyFooterDataProvider, Theme } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
+import {
+  truncateToWidth,
+  visibleWidth,
+  type Component,
+  type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
+import {
+  attachTooltipTui,
+  dismissTooltip,
+  showTooltip,
+  togglePinnedTooltip,
+  triggerRectFromMouseEvent,
+  type TooltipContent,
+} from "../shared/tui-tooltip.js";
 
 const log = createLogger("status-bar");
 
@@ -38,6 +53,64 @@ export const SLOTS = {
 } as const;
 
 export type StatusBarSlot = keyof typeof SLOTS;
+
+/** Canonical footer tooltip slots supported in Part 1 (`coms`, `tasks`, and loopback daemon links are explicitly excluded). */
+export type FooterTooltipSlot = "async" | "crons" | "worktrees" | "ctx";
+export type FooterTooltipSlotInput = FooterTooltipSlot | "cron" | "worktree";
+export type FooterTooltipProvider = (theme?: Theme) => TooltipContent | null | undefined;
+
+const STATUS_KEY_TO_TOOLTIP_SLOT: ReadonlyMap<string, FooterTooltipSlot> = new Map([
+  [SLOTS.async, "async"],
+  [SLOTS.crons, "crons"],
+  [SLOTS.worktrees, "worktrees"],
+]);
+
+const slotTooltipProviders = new Map<FooterTooltipSlot, FooterTooltipProvider>();
+
+function normalizeFooterTooltipSlot(slot: FooterTooltipSlotInput): FooterTooltipSlot | null {
+  if (slot === "async") return "async";
+  if (slot === "crons" || slot === "cron") return "crons";
+  if (slot === "worktrees" || slot === "worktree") return "worktrees";
+  if (slot === "ctx") return "ctx";
+  return null;
+}
+
+/** Register (or clear with `undefined`) a hover/click tooltip provider for a supported footer slot. */
+export function setSlotTooltip(
+  slot: FooterTooltipSlotInput,
+  provider: FooterTooltipProvider | undefined,
+): void {
+  const canonical = normalizeFooterTooltipSlot(slot);
+  if (!canonical) {
+    log.debug("slot_tooltip_ignored_unsupported", { slot });
+    return;
+  }
+  if (!provider) {
+    slotTooltipProviders.delete(canonical);
+    return;
+  }
+  slotTooltipProviders.set(canonical, provider);
+}
+
+/** Clear a registered footer tooltip provider. */
+export function clearSlotTooltip(slot: FooterTooltipSlotInput): void {
+  const canonical = normalizeFooterTooltipSlot(slot);
+  if (!canonical) return;
+  slotTooltipProviders.delete(canonical);
+}
+
+/** Clear all registered footer tooltip providers (for shutdown / tests). */
+export function clearAllSlotTooltips(): void {
+  slotTooltipProviders.clear();
+}
+
+/** Rendered column span for a single extension status slot inside `formatExtensionStatusLinesWithSpans`. */
+export interface FooterStatusSpan {
+  key: string;
+  lineIndex: number;
+  startCol: number;
+  endCol: number;
+}
 
 /** Extension status keys rendered on Status Line 1 (workspace & activity). */
 export const LINE1_STATUS_KEYS: ReadonlySet<string> = new Set([
@@ -96,16 +169,24 @@ export function formatCwdForFooter(cwd: string, home?: string): string {
   return relativeToHome === "" ? "~" : `~${sep}${relativeToHome}`;
 }
 
-function appendTrailingWithoutClipping(
+function appendTrailingWithoutClippingWithSpans(
   baseLine: string,
-  trailingTexts: readonly string[],
+  trailingEntries: readonly Array<[string, string]>[number][],
   width: number,
   ellipsis: string,
+  lineIndex: number,
+  spans: FooterStatusSpan[],
 ): string {
-  if (trailingTexts.length === 0) return baseLine;
+  if (trailingEntries.length === 0) return baseLine;
   const baseWidth = visibleWidth(baseLine);
-  const trailingJoined = trailingTexts.join(" ");
+  const trailingJoined = trailingEntries.map(([, text]) => text).join(" ");
   if (baseWidth + 1 + visibleWidth(trailingJoined) <= width) {
+    let col = baseWidth + 1;
+    for (const [key, text] of trailingEntries) {
+      const w = visibleWidth(text);
+      spans.push({ key, lineIndex, startCol: col, endCol: col + w });
+      col += w + 1;
+    }
     return `${baseLine} ${trailingJoined}`;
   }
   const remaining = width - baseWidth - 1;
@@ -114,23 +195,29 @@ function appendTrailingWithoutClipping(
     return baseLine;
   }
   const clippedTrailing = truncateToWidth(trailingJoined, remaining, ellipsis);
-  return clippedTrailing ? `${baseLine} ${clippedTrailing}` : baseLine;
+  if (!clippedTrailing) return baseLine;
+  const maxEnd = Math.min(width, baseWidth + 1 + visibleWidth(clippedTrailing));
+  let col = baseWidth + 1;
+  for (const [key, text] of trailingEntries) {
+    if (col >= maxEnd) break;
+    const w = visibleWidth(text);
+    const endCol = Math.min(maxEnd, col + w);
+    if (endCol > col) spans.push({ key, lineIndex, startCol: col, endCol });
+    col += w + 1;
+  }
+  return `${baseLine} ${clippedTrailing}`;
 }
 
 /**
- * Partition extension status slots into 2 primary terminal lines:
- * - Line 1: workspace & activity slots (`0-afk`..`7-podman-peer`), sorted by key.
- * - Line 2: priority daemon links (`8-diff`, `9-pidash`, `9b-statuspage`, `coms`), unknown/third-party slots,
- *   plus any narrow-terminal overflow from Line 1 placed after priority links so daemon links stay unclipped.
- * When terminal width is narrower than the priority links alone (<22 cols), priority links wrap at item
- * boundaries instead of cutting through or hiding a clickable link. Empty lines collapse completely.
+ * Partition extension status slots into 2 primary terminal lines and return exact rendered
+ * column spans per status key (used for footer hover/click hit-testing).
  */
-export function formatExtensionStatusLines(
+export function formatExtensionStatusLinesWithSpans(
   statuses: ReadonlyMap<string, string>,
   width: number,
   ellipsis: string,
-): string[] {
-  if (statuses.size === 0 || width <= 0) return [];
+): { lines: string[]; spans: FooterStatusSpan[] } {
+  if (statuses.size === 0 || width <= 0) return { lines: [], spans: [] };
 
   const line1Entries: Array<[string, string]> = [];
   const line2Priority = new Map<string, string>();
@@ -151,70 +238,124 @@ export function formatExtensionStatusLines(
   line1Entries.sort(([a], [b]) => compareKeys(a, b));
   line2Other.sort(([a], [b]) => compareKeys(a, b));
 
-  const line1Texts = line1Entries.map(([, text]) => text);
-  const keptLine1: string[] = [];
-  const overflowFromLine1: string[] = [];
+  const keptLine1: Array<[string, string]> = [];
+  const overflowFromLine1: Array<[string, string]> = [];
   let usedWidth = 0;
 
-  for (let i = 0; i < line1Texts.length; i++) {
-    const item = line1Texts[i];
-    const itemWidth = visibleWidth(item);
+  for (let i = 0; i < line1Entries.length; i++) {
+    const entry = line1Entries[i];
+    const itemWidth = visibleWidth(entry[1]);
     const nextWidth = keptLine1.length === 0 ? itemWidth : usedWidth + 1 + itemWidth;
     if (keptLine1.length === 0 || nextWidth <= width) {
-      keptLine1.push(item);
+      keptLine1.push(entry);
       usedWidth = nextWidth;
     } else {
-      overflowFromLine1.push(...line1Texts.slice(i));
+      overflowFromLine1.push(...line1Entries.slice(i));
       break;
     }
   }
 
-  const priorityTexts: string[] = [];
+  const priorityEntries: Array<[string, string]> = [];
   for (const key of LINE2_PRIORITY_KEYS) {
     const text = line2Priority.get(key);
-    if (text !== undefined) priorityTexts.push(text);
+    if (text !== undefined) priorityEntries.push([key, text]);
   }
-  const trailingTexts: string[] = [
-    ...line2Other.map(([, text]) => text),
+  const trailingEntries: Array<[string, string]> = [
+    ...line2Other,
     ...overflowFromLine1,
   ];
 
   const lines: string[] = [];
+  const spans: FooterStatusSpan[] = [];
+
+  const recordEntriesOnLine = (
+    entries: readonly Array<[string, string]>[number][],
+    lineIndex: number,
+    renderedLine: string,
+  ): void => {
+    const maxEnd = Math.min(width, visibleWidth(renderedLine));
+    let col = 0;
+    for (const [key, text] of entries) {
+      if (col >= maxEnd) break;
+      const w = visibleWidth(text);
+      const endCol = Math.min(maxEnd, col + w);
+      if (endCol > col) spans.push({ key, lineIndex, startCol: col, endCol });
+      col += w + 1;
+    }
+  };
+
   if (keptLine1.length > 0) {
-    lines.push(truncateToWidth(keptLine1.join(" "), width, ellipsis));
+    const lineIndex = lines.length;
+    const rendered = truncateToWidth(keptLine1.map(([, text]) => text).join(" "), width, ellipsis);
+    lines.push(rendered);
+    recordEntriesOnLine(keptLine1, lineIndex, rendered);
   }
 
-  if (priorityTexts.length > 0) {
-    const priorityRows: string[][] = [];
-    let currentRow: string[] = [];
+  if (priorityEntries.length > 0) {
+    const priorityRows: Array<Array<[string, string]>> = [];
+    let currentRow: Array<[string, string]> = [];
     let rowWidth = 0;
-    for (const item of priorityTexts) {
-      const itemWidth = visibleWidth(item);
+    for (const entry of priorityEntries) {
+      const itemWidth = visibleWidth(entry[1]);
       const nextWidth = currentRow.length === 0 ? itemWidth : rowWidth + 1 + itemWidth;
       if (currentRow.length === 0 || nextWidth <= width) {
-        currentRow.push(item);
+        currentRow.push(entry);
         rowWidth = nextWidth;
       } else {
         priorityRows.push(currentRow);
-        currentRow = [item];
+        currentRow = [entry];
         rowWidth = itemWidth;
       }
     }
     if (currentRow.length > 0) priorityRows.push(currentRow);
 
     for (let r = 0; r < priorityRows.length; r++) {
-      const rowJoined = truncateToWidth(priorityRows[r].join(" "), width, ellipsis);
+      const lineIndex = lines.length;
+      const rowJoined = truncateToWidth(
+        priorityRows[r].map(([, text]) => text).join(" "),
+        width,
+        ellipsis,
+      );
+      recordEntriesOnLine(priorityRows[r], lineIndex, rowJoined);
       if (r === priorityRows.length - 1) {
-        lines.push(appendTrailingWithoutClipping(rowJoined, trailingTexts, width, ellipsis));
+        lines.push(
+          appendTrailingWithoutClippingWithSpans(
+            rowJoined,
+            trailingEntries,
+            width,
+            ellipsis,
+            lineIndex,
+            spans,
+          ),
+        );
       } else {
         lines.push(rowJoined);
       }
     }
-  } else if (trailingTexts.length > 0) {
-    lines.push(truncateToWidth(trailingTexts.join(" "), width, ellipsis));
+  } else if (trailingEntries.length > 0) {
+    const lineIndex = lines.length;
+    const rendered = truncateToWidth(trailingEntries.map(([, text]) => text).join(" "), width, ellipsis);
+    lines.push(rendered);
+    recordEntriesOnLine(trailingEntries, lineIndex, rendered);
   }
 
-  return lines;
+  return { lines, spans };
+}
+
+/**
+ * Partition extension status slots into 2 primary terminal lines:
+ * - Line 1: workspace & activity slots (`0-afk`..`7-podman-peer`), sorted by key.
+ * - Line 2: priority daemon links (`8-diff`, `9-pidash`, `9b-statuspage`, `coms`), unknown/third-party slots,
+ *   plus any narrow-terminal overflow from Line 1 placed after priority links so daemon links stay unclipped.
+ * When terminal width is narrower than the priority links alone (<22 cols), priority links wrap at item
+ * boundaries instead of cutting through or hiding a clickable link. Empty lines collapse completely.
+ */
+export function formatExtensionStatusLines(
+  statuses: ReadonlyMap<string, string>,
+  width: number,
+  ellipsis: string,
+): string[] {
+  return formatExtensionStatusLinesWithSpans(statuses, width, ellipsis).lines;
 }
 
 interface UsageTotals {
@@ -267,6 +408,82 @@ function scanSessionUsage(entries: readonly any[]): {
   return { usageTotals, latestCacheHitRate };
 }
 
+const DEFAULT_COMPACTION_RESERVE_TOKENS = 16_384;
+
+export interface ContextTooltipSnapshot {
+  usageTotals: UsageTotals;
+  latestCacheHitRate: number | undefined;
+  contextTokens: number | null;
+  contextWindow: number;
+  contextPercent: number | null;
+  usingSubscription: boolean;
+  autoCompactEnabled: boolean;
+  reserveTokens?: number;
+}
+
+/** Build the compact token, cache, cost, and auto-compact breakdown tooltip for the footer `ctx` span. */
+export function buildContextFooterTooltip(
+  snapshot: ContextTooltipSnapshot,
+  theme?: Theme,
+): TooltipContent {
+  const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
+    if (!theme) return text;
+    try { return theme.fg(color, text); } catch { return text; }
+  };
+  const lines: string[] = [];
+
+  const pctStr = snapshot.contextPercent !== null ? `${snapshot.contextPercent.toFixed(1)}%` : "?";
+  const usedStr = snapshot.contextTokens !== null ? formatTokens(snapshot.contextTokens) : "?";
+  const winStr = snapshot.contextWindow > 0 ? formatTokens(snapshot.contextWindow) : "?";
+  const pctColor: Parameters<Theme["fg"]>[0] =
+    snapshot.contextPercent !== null && snapshot.contextPercent > 90
+      ? "error"
+      : snapshot.contextPercent !== null && snapshot.contextPercent > 70
+        ? "warning"
+        : "accent";
+  lines.push(`${fg("muted", "Context:")} ${fg(pctColor, pctStr)} (${usedStr} / ${winStr})`);
+
+  const tokenParts: string[] = [
+    `↑${formatTokens(snapshot.usageTotals.input)} in`,
+    `↓${formatTokens(snapshot.usageTotals.output)} out`,
+    `R${formatTokens(snapshot.usageTotals.cacheRead)} read`,
+    `W${formatTokens(snapshot.usageTotals.cacheWrite)} write`,
+  ];
+  lines.push(`${fg("muted", "Tokens:")}  ${tokenParts.join(" · ")}`);
+
+  const hasCache = snapshot.usageTotals.cacheRead > 0 || snapshot.usageTotals.cacheWrite > 0;
+  const cacheHitText =
+    hasCache && snapshot.latestCacheHitRate !== undefined
+      ? `${snapshot.latestCacheHitRate.toFixed(1)}%`
+      : "n/a";
+  const costText = `$${snapshot.usageTotals.cost.toFixed(3)}${snapshot.usingSubscription ? " (subscription)" : ""}`;
+  lines.push(`${fg("muted", "Cache:")}   ${cacheHitText}   ${fg("muted", "Cost:")} ${costText}`);
+
+  if (snapshot.autoCompactEnabled) {
+    const reserve = snapshot.reserveTokens ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
+    let thresholdText = "enabled";
+    if (snapshot.contextWindow > 0 && reserve >= 0 && reserve < snapshot.contextWindow) {
+      const thresholdPct = ((snapshot.contextWindow - reserve) / snapshot.contextWindow) * 100;
+      thresholdText = `enabled @ ${thresholdPct.toFixed(1)}% (${formatTokens(snapshot.contextWindow - reserve)})`;
+    }
+    lines.push(`${fg("muted", "Compact:")} ${thresholdText}`);
+  } else {
+    lines.push(`${fg("muted", "Compact:")} disabled`);
+  }
+
+  return {
+    title: "Context & Usage",
+    lines,
+  };
+}
+
+interface FooterRenderedSpan {
+  slot: FooterTooltipSlot;
+  y: number;
+  startCol: number;
+  endCol: number;
+}
+
 /**
  * Create a `ctx.ui.setFooter(...)` factory preserving Pi's standard top lines
  * (`pwd` + git branch/session name, and token/cost/context/model/thinking stats)
@@ -279,10 +496,13 @@ export function createTwoLineFooterFactory(
 ): (tui: TUI, theme: Theme, footerData: ReadonlyFooterDataProvider) => Component & { dispose(): void } {
   return (tui, theme, footerData) => {
     let disposed = false;
+    const detachTooltip = attachTooltipTui(tui, theme);
     const unsub = footerData.onBranchChange(() => {
       if (!disposed) tui.requestRender();
     });
     let cachedUsage: CachedSessionUsage | null = null;
+    let renderedSpans: FooterRenderedSpan[] = [];
+    let latestContextSnapshot: ContextTooltipSnapshot | null = null;
 
     const getUsage = (sessionManager: any): {
       usageTotals: UsageTotals;
@@ -318,20 +538,103 @@ export function createTwoLineFooterFactory(
       return computed;
     };
 
+    const resolveSlotContent = (slot: FooterTooltipSlot): TooltipContent | null => {
+      const customProvider = slotTooltipProviders.get(slot);
+      if (customProvider) {
+        try {
+          return customProvider(theme) ?? null;
+        } catch (err) {
+          log.warn("footer_slot_tooltip_failed", {
+            slot,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return null;
+        }
+      }
+      if (slot === "ctx" && latestContextSnapshot) {
+        return buildContextFooterTooltip(latestContextSnapshot, theme);
+      }
+      return null;
+    };
+
     return {
       dispose() {
         if (disposed) return;
         disposed = true;
         unsub();
+        detachTooltip();
         onDispose?.();
       },
       invalidate() {
         cachedUsage = null;
       },
+      handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+        if (disposed) return undefined;
+        const matched = renderedSpans.find(
+          (span) => span.y === event.y && event.x >= span.startCol && event.x < span.endCol,
+        );
+        if (event.type === "move") {
+          if (!matched) {
+            dismissTooltip({ onlyUnpinned: true });
+            return undefined;
+          }
+          const content = resolveSlotContent(matched.slot);
+          if (!content) {
+            dismissTooltip({ onlyUnpinned: true });
+            return undefined;
+          }
+          const originX = event.screenX - event.x;
+          const originY = event.screenY - event.y;
+          const shown = showTooltip({
+            triggerId: `footer:${matched.slot}`,
+            content,
+            anchor: {
+              screenX: event.screenX,
+              screenY: event.screenY,
+              triggerRect: triggerRectFromMouseEvent(event, {
+                x: originX + matched.startCol,
+                y: originY + matched.y,
+                width: Math.max(1, matched.endCol - matched.startCol),
+                height: 1,
+              }),
+            },
+            tui,
+            theme,
+          });
+          return shown ? { handled: true, render: false } : undefined;
+        }
+        if (event.type === "click" && event.button === "left" && matched) {
+          const content = resolveSlotContent(matched.slot);
+          if (!content) return undefined;
+          const originX = event.screenX - event.x;
+          const originY = event.screenY - event.y;
+          togglePinnedTooltip({
+            triggerId: `footer:${matched.slot}`,
+            content,
+            anchor: {
+              screenX: event.screenX,
+              screenY: event.screenY,
+              triggerRect: triggerRectFromMouseEvent(event, {
+                x: originX + matched.startCol,
+                y: originY + matched.y,
+                width: Math.max(1, matched.endCol - matched.startCol),
+                height: 1,
+              }),
+            },
+            tui,
+            theme,
+          });
+          return { handled: true };
+        }
+        return undefined;
+      },
       render(width: number): string[] {
-        if (width <= 0) return [];
+        if (width <= 0) {
+          renderedSpans = [];
+          return [];
+        }
         const dimEllipsis = theme.fg("dim", "...");
-        const statusLines = formatExtensionStatusLines(
+        const { lines: statusLines, spans: statusSpans } = formatExtensionStatusLinesWithSpans(
           footerData.getExtensionStatuses(),
           width,
           dimEllipsis,
@@ -346,6 +649,7 @@ export function createTwoLineFooterFactory(
         let usageTotals: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
         let latestCacheHitRate: number | undefined;
         let autoCompactEnabled = true;
+        let reserveTokens: number | undefined;
 
         try {
           if (isLiveExtensionCtx(ctx)) {
@@ -367,6 +671,9 @@ export function createTwoLineFooterFactory(
             }
             const settings = pi.getSettings?.();
             if (settings?.compaction?.enabled === false) autoCompactEnabled = false;
+            if (typeof settings?.compaction?.reserveTokens === "number") {
+              reserveTokens = settings.compaction.reserveTokens;
+            }
           }
         } catch (e: unknown) {
           log.debug("footer_render_ctx_unavailable", { error: String(e) });
@@ -384,6 +691,17 @@ export function createTwoLineFooterFactory(
         const contextPercentValue = contextUsage?.percent ?? 0;
         const contextPercent = contextUsage?.percent !== null ? contextPercentValue.toFixed(1) : "?";
 
+        latestContextSnapshot = {
+          usageTotals: { ...usageTotals },
+          latestCacheHitRate,
+          contextTokens: contextUsage?.tokens ?? null,
+          contextWindow,
+          contextPercent: contextUsage?.percent ?? null,
+          usingSubscription,
+          autoCompactEnabled,
+          reserveTokens,
+        };
+
         const statsParts: string[] = [];
         if (usageTotals.input) statsParts.push(`↑${formatTokens(usageTotals.input)}`);
         if (usageTotals.output) statsParts.push(`↓${formatTokens(usageTotals.output)}`);
@@ -396,11 +714,15 @@ export function createTwoLineFooterFactory(
           statsParts.push(`$${usageTotals.cost.toFixed(3)}${usingSubscription ? " (sub)" : ""}`);
         }
 
+        const beforeCtxWidth =
+          statsParts.length > 0 ? visibleWidth(statsParts.join(" ")) + 1 : 0;
+
         const autoIndicator = autoCompactEnabled ? " (auto)" : "";
         const contextPercentDisplay =
           contextPercent === "?"
             ? `?/${formatTokens(contextWindow)}${autoIndicator}`
             : `${contextPercent}%/${formatTokens(contextWindow)}${autoIndicator}`;
+        const ctxDisplayWidth = visibleWidth(contextPercentDisplay);
         if (contextPercentValue > 90) {
           statsParts.push(theme.fg("error", contextPercentDisplay));
         } else if (contextPercentValue > 70) {
@@ -419,6 +741,26 @@ export function createTwoLineFooterFactory(
           statsLeft = truncateToWidth(statsLeft, width, "...");
           statsLeftWidth = visibleWidth(statsLeft);
         }
+
+        const nextSpans: FooterRenderedSpan[] = [];
+        if (beforeCtxWidth < statsLeftWidth) {
+          const ctxEndCol = Math.min(statsLeftWidth, beforeCtxWidth + ctxDisplayWidth);
+          if (ctxEndCol > beforeCtxWidth) {
+            nextSpans.push({ slot: "ctx", y: 1, startCol: beforeCtxWidth, endCol: ctxEndCol });
+          }
+        }
+        for (const span of statusSpans) {
+          const slot = STATUS_KEY_TO_TOOLTIP_SLOT.get(span.key);
+          if (slot) {
+            nextSpans.push({
+              slot,
+              y: 2 + span.lineIndex,
+              startCol: span.startCol,
+              endCol: span.endCol,
+            });
+          }
+        }
+        renderedSpans = nextSpans;
 
         const minPadding = 2;
         const modelName = model?.id || "no-model";

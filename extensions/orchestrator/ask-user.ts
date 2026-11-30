@@ -23,6 +23,7 @@ import {
 import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import { resolveBridgeSessionKey } from "../shared/session-bridge.js";
+import { buildPreviewTooltipContent, wrapHoverPreview } from "../shared/tui-tooltip.js";
 import {
   activateAfk,
   buildAfkAskUserSkippedMessage,
@@ -766,7 +767,7 @@ export function registerAskUser(
       return new Text(t, 0, 0);
     },
 
-    renderResult(result, _options, theme) {
+    renderResult(result, options, theme) {
       const text = result.content[0];
       const value = text?.type === "text" ? text.text : "(no response)";
       const isAfk =
@@ -779,7 +780,16 @@ export function registerAskUser(
           : isAfk
             ? theme.fg("warning", "⏸")
             : theme.fg("success", "✓");
-      return new Text(`${icon} ${theme.fg("toolOutput", value)}`, 0, 0);
+      const rendered = new Text(`${icon} ${theme.fg("toolOutput", value)}`, 0, 0);
+      if (options.expanded) return rendered;
+      if (!value.includes("\n") && value.length <= 80) return rendered;
+      return wrapHoverPreview(rendered, {
+        expanded: false,
+        pinOnClick: false,
+        maxLines: 14,
+        theme,
+        getPreview: () => buildPreviewTooltipContent("ask_user", value, { maxLines: 14, footerHint: "click or ctrl+o to expand" }),
+      });
     },
   });
 }

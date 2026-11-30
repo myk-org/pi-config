@@ -4,13 +4,14 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { getProjectTmpDir } from "./utils.js";
 import { Type } from "typebox";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import { TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
+import type { TooltipContent } from "../shared/tui-tooltip.js";
 import { formatCronSchedule, formatCronStatusSlot, cronStateLabel, toCronStatusTaskView, type CronPauseResult, type CronScopeResult } from "./cron-status-format.js";
 import { parseModelOverride } from "./parse-model-override.js";
 import { openCronStatusOverlay } from "./cron-status-ui.js";
-import { setSlot } from "./status-bar.js";
+import { clearSlotTooltip, setSlot, setSlotTooltip } from "./status-bar.js";
 import { hasInteractiveTui, isBrowserDispatch } from "../shared/live-ctx.js";
 import { acquireLeaderLock, applyCronRunOutcomeUpdate, durableCronSupported, isCronNoopOutput, isLeaderLockCurrent, mutateDurableCronStore, readDurableCronStore, readDurableCronStoreOutcome, recordDurableCronRunOutcome, refreshLeaderLock, releaseLeaderLock, setDurableCronPaused, validateDurableCronTask, type CronLockOwner, type CronRunOutcome, type CronScope, type DurableCronTask } from "./cron-store.js";
 
@@ -172,6 +173,70 @@ export function decideCronArm(task: { paused?: boolean; scope: CronScope; leader
   return "arm";
 }
 
+function formatCronCountdown(nextRun: number | undefined, now: number): string {
+  if (nextRun === undefined || !Number.isFinite(nextRun)) return "n/a";
+  const diffSec = Math.max(0, Math.round((nextRun - now) / 1000));
+  if (diffSec < 60) return `in ${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins < 60) return secs > 0 ? `in ${mins}m ${secs}s` : `in ${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `in ${hours}h ${remMins}m` : `in ${hours}h`;
+}
+
+/** Build the footer `crons` slot hover tooltip listing scheduled crons, next run, and last outcome. */
+export function buildCronFooterTooltip(
+  cronTasks: readonly CronTask[],
+  now = Date.now(),
+  theme?: Theme,
+): TooltipContent {
+  const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
+    if (!theme) return text;
+    try { return theme.fg(color, text); } catch { return text; }
+  };
+
+  const lines: string[] = [];
+  if (cronTasks.length === 0) {
+    lines.push(fg("dim", "No scheduled cron tasks."));
+  } else {
+    for (const task of cronTasks) {
+      const state = task.paused ? "paused" : cronStateLabel(task);
+      const stateBadge = task.paused
+        ? fg("warning", "⏸ paused")
+        : state === "active"
+          ? fg("success", "● active")
+          : fg("muted", `○ ${state}`);
+      const schedule = formatCronSchedule(task);
+      const nextStr = task.paused ? "" : ` · next ${formatCronCountdown(task.nextRun, now)}`;
+      const outcomeStr = task.lastOutcome
+        ? ` · last ${fg(
+            task.lastOutcome === "error" ? "error" : task.lastOutcome === "delivered" ? "success" : "dim",
+            task.lastOutcome,
+          )}`
+        : "";
+      const desc = (task.description || task.id).replace(/\s+/g, " ").trim();
+      const shortDesc = desc.length > 36 ? `${desc.slice(0, 35)}…` : desc;
+      lines.push(`${stateBadge} ${shortDesc} ${fg("dim", `[${schedule}]`)}${nextStr}${outcomeStr}`);
+    }
+  }
+
+  const activeCount = cronTasks.filter((t) => !t.paused).length;
+  const pausedCount = cronTasks.length - activeCount;
+  const title =
+    cronTasks.length === 0
+      ? "Scheduled Crons"
+      : pausedCount > 0
+        ? `Crons (${activeCount} active, ${pausedCount} paused)`
+        : `Crons (${activeCount} active)`;
+
+  return {
+    title,
+    lines,
+    footerHint: "/cron for details",
+  };
+}
+
 export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
   getCronTasks: () => CronTask[];
   togglePaused: (id: string) => CronPauseResult;
@@ -205,6 +270,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
     try { if (ctx?.hasUI) setSlot("crons", formatCronStatusSlot([...tasks.values()], ctx.ui.theme), ctx); } catch {}
     pi.events.emit("pidash:cron-status", { count: tasks.size, tasks: [...tasks.values()].map(t => ({ id: qualifyCronId(t), scope: t.scope, description: t.description, schedule: formatCronSchedule(t), lastRun: t.lastRun, nextRun: t.nextRun, leader: t.leader, paused: t.paused === true, quiet_on_noop: t.quiet_on_noop === true, runCount: t.runCount, lastOutcome: t.lastOutcome })) });
   }
+  setSlotTooltip("crons", (theme) => buildCronFooterTooltip([...tasks.values()], Date.now(), theme));
   /** Persist run timestamps without clobbering peer edits, `paused`, or a changed schedule (#1089, #1381). */
   function persist(task: CronTask, kind: "lastRun" | "nextRun"): boolean {
     try {
@@ -898,6 +964,7 @@ export function registerCron(pi: ExtensionAPI, spawnAsyncAgent: any): {
     }
   });
   pi.on("session_shutdown", (event: any) => {
+    clearSlotTooltip("crons");
     cleanupRuntime();
     if (["new", "fork", "quit"].includes(event?.reason) && sessionStore) {
       try { fs.unlinkSync(sessionStore); } catch (error: any) { if (error?.code !== "ENOENT") log.warn("cron session cleanup failed", error?.message || error); }

@@ -31,6 +31,7 @@ import {
 	type TasksUiDeps,
 } from "./tasks-view.js";
 import { createLogger } from "../shared/logger.js";
+import type { TooltipContent } from "../shared/tui-tooltip.js";
 
 const log = createLogger("pitasks");
 
@@ -38,6 +39,58 @@ function glyphColor(status: string): "success" | "warning" | "muted" {
 	if (status === "completed") return "success";
 	if (status === "in_progress") return "warning";
 	return "muted";
+}
+
+/** Build a full hover preview tooltip for a `/tasks` row (subject, description, blockers, owner, completionNote). */
+export function buildTaskRowTooltip(
+	task: Task,
+	lookup: (id: string) => Task | undefined,
+	theme?: Theme,
+): TooltipContent {
+	const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
+		if (!theme) return text;
+		try { return theme.fg(color, text); } catch { return text; }
+	};
+	const lines: string[] = [];
+	lines.push(task.subject);
+
+	const assigneeLabel = task.assignee === "user" ? "you" : "llm";
+	const metaParts = [
+		`status: ${fg(glyphColor(task.status), task.status)}`,
+		`assignee: ${assigneeLabel}`,
+		`owner: ${task.owner || "unassigned"}`,
+	];
+	lines.push(fg("muted", metaParts.join(" · ")));
+
+	if (task.blockedBy.length > 0) {
+		const blockerStrs = task.blockedBy.map((id) => {
+			const ref = lookup(id);
+			if (!ref) return `#${id}`;
+			const icon = ref.status === "completed" ? "✓" : "⛔";
+			return `${icon}#${id} (${ref.status})`;
+		});
+		lines.push(`${fg("warning", "Blocked by:")} ${blockerStrs.join(", ")}`);
+	}
+	if (task.blocks.length > 0) {
+		lines.push(`${fg("muted", "Blocks:")} ${task.blocks.map((id) => `#${id}`).join(", ")}`);
+	}
+	if (task.description && task.description.trim().length > 0) {
+		lines.push("");
+		lines.push(task.description.trim());
+	}
+	if (task.completionNote && task.completionNote.trim().length > 0) {
+		const byTag = task.completedBy ? ` (by ${task.completedBy})` : "";
+		lines.push("");
+		lines.push(`${fg("success", `Completion note${byTag}:`)} ${task.completionNote.trim()}`);
+	} else if (task.completedBy) {
+		lines.push(`${fg("muted", "Completed by:")} ${task.completedBy}`);
+	}
+
+	return {
+		title: `Task #${task.id} · ${task.status}`,
+		lines,
+		maxLines: 14,
+	};
 }
 
 function detailHeader(task: Task, theme: Theme, taskById: Map<string, Task>): string {
@@ -313,6 +366,7 @@ export async function openTasksOverlay(
 							rightParts: row.blocked ? [theme.fg("warning", "⛔ blocked")] : [],
 						};
 					},
+					rowTooltip: (task, theme) => buildTaskRowTooltip(task, (id) => taskById.get(id), theme),
 					onKey: (key, task, selected, notify) => {
 						if (matchesOverlayKey(key, "f")) {
 							mineOnly = !mineOnly;
