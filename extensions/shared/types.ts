@@ -206,10 +206,15 @@ export interface PendingUiRequestPayload {
   [key: string]: unknown;
 }
 
+export interface ToolPartialCursor {
+  len: number;
+  tail: string;
+}
+
 export interface AsyncAgentStreamSnapshot {
   mode: "idle" | "text" | "thinking" | "tool_update" | "block";
   activeToolCallId: string;
-  toolPartials: Record<string, string>;
+  toolPartials: Record<string, ToolPartialCursor>;
 }
 
 export interface SessionLiveState {

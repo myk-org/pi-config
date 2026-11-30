@@ -1037,7 +1037,7 @@ describe("useMessageHandler session_snapshot hydration (#1398)", () => {
     assert.equal(reconcileActiveAsyncAgents(client, [info]), 1);
     const snap = buildSessionSnapshot(client);
     assert.deepEqual(snap.live.asyncMsgs["job-stream-state"]?.streamState?.toolPartials, {
-      c1: "pass 1\n",
+      c1: { len: "pass 1\n".length, tail: "pass 1\n" },
     });
 
     // Subsequent cumulative update on the reconciled viewState deduplicates without repeating "pass 1"

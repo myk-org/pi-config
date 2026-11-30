@@ -17,6 +17,7 @@ import type { Root } from "../../../extensions/pidash/pidash-ui/node_modules/rea
 import {
   appendAsyncAgentEventText,
   applyTranscriptEvent,
+  ASYNC_TOOL_PARTIAL_TAIL_MAX,
   extractToolContentText,
   formatToolCallDetail,
   formatToolCallSummary as reducerFormatToolCallSummary,
@@ -559,6 +560,43 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
       true,
     );
     assert.ok(hydrated.text.endsWith("\nabcdefghXYZ"), `expected full interleaved delta, got: ${hydrated.text}`);
+  });
+
+  it("bounds serialized toolPartials in snapshotAsyncAgentStreamState while still deduplicating large repetitive updates (#1611)", () => {
+    const live = { text: "" };
+    const largeRepetitive = "ok\n".repeat(20_000); // 60,000 chars
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_start",
+      toolCallId: "c-big",
+      toolName: "bash",
+      args: { command: "long-test" },
+    });
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_update",
+      toolCallId: "c-big",
+      partialResult: { content: [{ type: "text", text: largeRepetitive }] },
+    });
+
+    const snap = snapshotAsyncAgentStreamState(live);
+    assert.ok(snap);
+    assert.equal(snap.toolPartials["c-big"]?.len, largeRepetitive.length);
+    assert.ok(
+      (snap.toolPartials["c-big"]?.tail.length ?? 0) <= ASYNC_TOOL_PARTIAL_TAIL_MAX,
+      "snapshot partial tail must stay bounded regardless of raw tool output size",
+    );
+
+    const hydrated = { text: live.text };
+    restoreAsyncAgentStreamState(hydrated, snap);
+    assert.equal(
+      appendAsyncAgentEventText(hydrated, {
+        type: "tool_execution_update",
+        toolCallId: "c-big",
+        partialResult: { content: [{ type: "text", text: `${largeRepetitive}final-line\n` }] },
+      }),
+      true,
+    );
+    assert.ok(hydrated.text.endsWith("final-line\n"));
+    assert.ok(!hydrated.text.endsWith("ok\nfinal-line\nfinal-line\n"));
   });
 
   it("retains up to 1000 chars of tool_execution_end output in appendAsyncAgentEventText (#1611)", () => {

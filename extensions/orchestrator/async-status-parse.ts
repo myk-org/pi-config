@@ -5,7 +5,9 @@
 import {
   boundToolEndText,
   computeIncrementalDelta,
+  toToolPartialCursor,
 } from "../shared/pidash-transcript-reducer.js";
+import type { ToolPartialCursor } from "../shared/types.js";
 
 export { boundToolEndText, computeIncrementalDelta };
 
@@ -243,7 +245,7 @@ export function createAsyncStreamParser(opts?: AsyncStreamParserOptions): AsyncS
   const includeToolUpdates = opts?.includeToolUpdates === true;
   let mode: "idle" | "text" | "thinking" | "tool_update" | "block" = "idle";
   let activeToolCallId = "";
-  const toolPartials = new Map<string, string>();
+  const toolPartials = new Map<string, ToolPartialCursor>();
 
   const reset = () => {
     mode = "idle";
@@ -258,7 +260,7 @@ export function createAsyncStreamParser(opts?: AsyncStreamParserOptions): AsyncS
       const oldest = toolPartials.keys().next();
       if (!oldest.done) toolPartials.delete(oldest.value);
     }
-    toolPartials.set(callKey, value);
+    toolPartials.set(callKey, toToolPartialCursor(value));
   };
 
   const parseEvent = (candidate: unknown): AsyncStreamChunk | null => {
