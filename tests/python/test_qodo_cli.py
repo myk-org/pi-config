@@ -722,6 +722,7 @@ def test_poll_github_branch_when_no_cli_state(monkeypatch: pytest.MonkeyPatch, t
         return fetch_result
 
     monkeypatch.setattr(poll_mod, "fetch_run", fake_run)
+    monkeypatch.setattr(poll_mod, "run_gh_api", lambda *_a, **_kw: [])
     monkeypatch.setattr(poll_mod, "_print_poll_summary", lambda *_a, **_kw: None)
     monkeypatch.setattr(poll_mod, "_has_actionable_qodo_comments", lambda *_a, **_kw: False)
     monkeypatch.setattr(poll_mod, "_is_qodo_reviewing", fake_is_reviewing)
