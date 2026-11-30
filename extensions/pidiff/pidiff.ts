@@ -18,8 +18,9 @@ import {
   createDaemonClient,
   ensureUiBuilt,
   getGitBranch,
-  registerDaemonCommand,
+  isHeadlessChildSession,
   spawnDaemon,
+  subscribeDaemonSettingsChanged,
 } from "../shared/daemon-manager.js";
 import {
   DEFAULT_BIND_ADDRESS,
@@ -133,11 +134,15 @@ export function isPidiffConnectableCtx(
 
 export interface PidiffRegisterOptions {
   reconnectPollIntervalMs?: number;
-  /** Test injection seams for spawn/readiness isolation tests. */
+  /** Test injection seams for spawn/readiness isolation & live settings restart tests. */
   resolveSpawnPortFn?: (preferred: number | null | undefined) => Promise<number>;
-  spawnServerFn?: (port: number, cwd: string) => void;
+  spawnServerFn?: (port: number, cwd: string, bind?: string) => void;
+  stopDaemonFn?: () => void;
   probeHealthFn?: (port: number) => Promise<boolean>;
   waitReadyFn?: (port: number, maxWaitSeconds: number, onLog: (msg: string) => void) => Promise<boolean>;
+  createWebSocketFn?: (url: string) => any;
+  settingsDebounceMs?: number;
+  restartWaitMs?: number;
 }
 
 export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {}): void {
@@ -153,11 +158,18 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   const canConnectCtx = (ctx: unknown): boolean => isPidiffConnectableCtx(ctx, registrationEnv);
 
   const projectCwd = process.cwd();
-  const pidiffDisabled = !getSetting(projectCwd, "pidiff_enable");
-  if (pidiffDisabled) {
-    registerDaemonCommand(pi, "pidiff", false, "pidiff_enable");
-    return;
-  }
+  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDIFF_HOST || "").trim());
+  const getPidiffCwd = (ctx?: any): string => (typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : projectCwd);
+  const isPidiffEnabled = (ctx?: any): boolean => Boolean(getSetting(getPidiffCwd(ctx), "pidiff_enable"));
+  const getPidiffBind = (ctx?: any): string =>
+    parseBindAddress(getSetting(getPidiffCwd(ctx), "pidiff_bind")) ?? DEFAULT_BIND_ADDRESS;
+  const getPidiffHost = (ctx?: any): string => {
+    if (hasExplicitHostEnv) return resolvePidiffHost(registrationEnv);
+    const bind = getPidiffBind(ctx);
+    if (isWildcardBindAddress(bind)) return bind === "::" ? "::1" : "127.0.0.1";
+    if (isLoopbackBindAddress(bind)) return bind === "::1" ? "::1" : "127.0.0.1";
+    return bind;
+  };
 
   let lockDir = ""; // TUI-owned management lock dir (.pi/run); never points to shared repo dir for supervised peers
   let legacyLockDir = ""; // Pre-#1020 read-only fallback (.pi/tmp) for TUI-owned management
@@ -204,30 +216,22 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     if (activePort) pi.events?.emit("diff-viewer:port", activePort);
   }
 
-  function doSpawn(port: number, cwd: string): void {
+  function doSpawn(port: number, cwd: string, bind?: string): void {
     ensureUiBuilt(import.meta.url, "pidiff-ui", debugLog);
-    const bind = parseBindAddress(getSetting(cwd, "pidiff_bind")) ?? DEFAULT_BIND_ADDRESS;
+    const effectiveBind = bind ?? getPidiffBind({ cwd });
     spawnDaemon({
       serverScript: "pidiff-server.ts",
       logFile: path.join(process.env.HOME || "/tmp", ".pi", "pidiff-server.log"),
-      env: { PI_PIDIFF_PORT: String(port), PI_PIDIFF_CWD: cwd, PI_PIDIFF_BIND: bind },
+      env: { PI_PIDIFF_PORT: String(port), PI_PIDIFF_CWD: cwd, PI_PIDIFF_BIND: effectiveBind },
       log: debugLog,
     });
   }
 
-  const configuredPidiffBind = parseBindAddress(getSetting(projectCwd, "pidiff_bind")) ?? DEFAULT_BIND_ADDRESS;
-  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDIFF_HOST || "").trim());
-  const pidiffHost = hasExplicitHostEnv
-    ? resolvePidiffHost(registrationEnv)
-    : isWildcardBindAddress(configuredPidiffBind)
-      ? (configuredPidiffBind === "::" ? "::1" : "127.0.0.1")
-      : isLoopbackBindAddress(configuredPidiffBind)
-        ? (configuredPidiffBind === "::1" ? "::1" : "127.0.0.1")
-        : configuredPidiffBind;
   const pidiffPortOverride = resolvePidiffPortOverride(registrationEnv);
-  const probePidiffHealth = opts.probeHealthFn ?? ((port: number) => checkHealth(port, pidiffHost));
+  const probePidiffHealth = opts.probeHealthFn ?? ((port: number) => checkHealth(port, getPidiffHost()));
   const resolvePortForSpawn = opts.resolveSpawnPortFn ?? resolveSpawnPort;
   const spawnPidiffServer = opts.spawnServerFn ?? doSpawn;
+  let unsubSettingsWatch: (() => void) | null = null;
 
   function resolveRepoKeyForCtx(ctx: any): string {
     const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : "";
@@ -242,18 +246,22 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     name: "pidiff",
     settingKey: "pidiff_enable",
     statusKey: "8-diff",
-    host: pidiffHost,
+    getHost: (ctx) => getPidiffHost(ctx),
+    isEnabled: (ctx) => isPidiffEnabled(ctx),
     log,
     reconnectPollIntervalMs: opts.reconnectPollIntervalMs,
+    restartWaitMs: opts.restartWaitMs,
     probeHealth: probePidiffHealth,
     waitReady: opts.waitReadyFn,
-    shouldConnectCtx: canConnectCtx,
+    createWebSocket: opts.createWebSocketFn,
+    shouldConnectCtx: (ctx) => isPidiffEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidiff-server;
     // supervised COMS RPC peers attach when a daemon is already running.
     shouldAutoSpawn: (ctx) => {
+      if (!isPidiffEnabled(ctx)) return false;
       if (ctx?.mode !== "tui") return false;
       if (!hasExplicitHostEnv) return true;
-      const normalized = pidiffHost.trim().toLowerCase();
+      const normalized = getPidiffHost(ctx).trim().toLowerCase();
       return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1" || normalized === "[::1]";
     },
 
@@ -319,7 +327,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
         log.info("pidiff_spawn_superseded_on_repo_change", { from: myRepoKey, to: currentRepoKey });
         return 0;
       }
-      spawnPidiffServer(port, ctx.cwd);
+      spawnPidiffServer(port, ctx.cwd, getPidiffBind(ctx));
       writeLockfile(myLockDir, port, null, debugLog);
       return port;
     },
@@ -355,6 +363,10 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     },
 
     onBeforeShutdown() {
+      if (unsubSettingsWatch) {
+        unsubSettingsWatch();
+        unsubSettingsWatch = null;
+      }
       clearSlotTooltip("pidiff");
     },
 
@@ -385,12 +397,74 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     },
 
     stopDaemon() {
-      if (!lockDir) return;
-      stopPidiffDaemon(lockDir, legacyLockDir, debugLog);
+      clearSlotTooltip("pidiff");
+      if (opts.stopDaemonFn) {
+        opts.stopDaemonFn();
+      } else if (lockDir) {
+        stopPidiffDaemon(lockDir, legacyLockDir, debugLog);
+      }
       activePort = 0;
       activePortRepoKey = "";
     },
   });
+
+  unsubSettingsWatch = subscribeDaemonSettingsChanged(
+    pi,
+    new Set(["pidiff_bind", "pidiff_enable"]),
+    async ({ key, cwd }) => {
+      const ctx = client.lastCtx;
+      if (isHeadlessChildSession(ctx, registrationEnv)) return;
+      const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
+
+      if (key === "pidiff_enable") {
+        if (!isPidiffEnabled(effectiveCtx)) {
+          await client.executeAction("stop", effectiveCtx);
+          if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+            ctx.ui.notify("pidiff disabled and stopped.", "info");
+          }
+          return;
+        }
+        if (!lockDir && effectiveCtx.cwd && isGitRepo(effectiveCtx.cwd)) {
+          lockDir = path.join(effectiveCtx.cwd, ".pi", "run");
+          legacyLockDir = path.join(effectiveCtx.cwd, ".pi", "tmp");
+          attachLockDirs = [lockDir, legacyLockDir];
+          currentRepoKey = path.resolve(effectiveCtx.cwd);
+        }
+        const res = await client.executeAction("start", effectiveCtx);
+        if (res.ok && res.port) {
+          activePort = res.port;
+          activePortRepoKey = currentRepoKey;
+          setStatus(ctx);
+        }
+        if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+          ctx.ui.notify(res.ok ? `pidiff started (${getPidiffBind(effectiveCtx)})` : res.text, res.ok ? "info" : "warning");
+        }
+        return;
+      }
+
+      if (!isPidiffEnabled(effectiveCtx) || !lockDir) return;
+      const nextBind = getPidiffBind(effectiveCtx);
+      const res = await client.executeAction("restart", effectiveCtx);
+      if (res.ok && res.port) {
+        activePort = res.port;
+        activePortRepoKey = currentRepoKey;
+        setStatus(ctx);
+      }
+      if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+        const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
+        ctx.ui.notify(
+          res.ok ? `pidiff rebound to ${displayHost}${res.port ? `:${res.port}` : ""}` : res.text,
+          res.ok ? "info" : "warning",
+        );
+      }
+    },
+    {
+      debounceMs: opts.settingsDebounceMs,
+      isDisposed: () => client.shuttingDown,
+      getCtx: () => client.lastCtx,
+      env: registrationEnv,
+    },
+  );
 
   // Expose handler to pidash for browser command dispatch
   try {

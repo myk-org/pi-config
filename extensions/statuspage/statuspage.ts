@@ -17,7 +17,9 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hyperlink } from "@earendil-works/pi-tui";
 import {
+  isHeadlessChildSession,
   registerDaemonCommand,
+  subscribeDaemonSettingsChanged,
   waitForDaemon,
   type DaemonAction,
   type DaemonActionResult,
@@ -83,6 +85,7 @@ export interface StatuspageRegisterOptions {
   waitReadyFn?: (port: number, maxWaitSeconds: number) => Promise<boolean>;
   resolveRepoRootFn?: (cwd: string) => string | null;
   sleepFn?: (ms: number) => Promise<void>;
+  settingsDebounceMs?: number;
 }
 
 /** Resolve path to `~/.pi/statuspage-server.lock`. */
@@ -328,17 +331,14 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   if (shouldSkipOneshotRegister(log)) return;
 
   const projectCwd = process.cwd();
-  const enabled = Boolean(getSetting(projectCwd, "statuspage_enable"));
-  if (!enabled) {
-    registerDaemonCommand(pi, "statuspage", false, "statuspage_enable");
-    return;
-  }
-
-  const configuredPort = Number(getSetting(projectCwd, "statuspage_port")) || DEFAULT_STATUSPAGE_PORT;
-  const resolveConfiguredBind = (): string =>
-    parseBindAddress(getSetting(projectCwd, "statuspage_bind")) ?? DEFAULT_BIND_ADDRESS;
-  const resolveProbeHost = (): string => {
-    const bind = resolveConfiguredBind();
+  const getSpCwd = (ctx?: any): string => (typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : projectCwd);
+  const isStatuspageEnabled = (ctx?: any): boolean => Boolean(getSetting(getSpCwd(ctx), "statuspage_enable"));
+  const resolveConfiguredPort = (ctx?: any): number =>
+    Number(getSetting(getSpCwd(ctx), "statuspage_port")) || DEFAULT_STATUSPAGE_PORT;
+  const resolveConfiguredBind = (ctx?: any): string =>
+    parseBindAddress(getSetting(getSpCwd(ctx), "statuspage_bind")) ?? DEFAULT_BIND_ADDRESS;
+  const resolveProbeHost = (ctx?: any): string => {
+    const bind = resolveConfiguredBind(ctx);
     if (isWildcardBindAddress(bind)) return bind === "::" ? "::1" : "127.0.0.1";
     if (isLoopbackBindAddress(bind)) return bind === "::1" ? "::1" : "127.0.0.1";
     return bind;
@@ -404,8 +404,13 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       const health = await probeHealth(lock.port);
       if (health?.ok) return { health, lock };
     }
+    const configuredPort = resolveConfiguredPort(lastCtx);
     if (!lock || lock.port !== configuredPort) {
       const health = await probeHealth(configuredPort);
+      if (health?.ok) return { health, lock: null };
+    }
+    if (activePort && activePort !== configuredPort && (!lock || lock.port !== activePort)) {
+      const health = await probeHealth(activePort);
       if (health?.ok) return { health, lock: null };
     }
     return null;
@@ -455,7 +460,8 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     }
 
     const repoRoot = resolveRoot(cwd);
-    const configuredBind = resolveConfiguredBind();
+    const configuredPort = resolveConfiguredPort(ctx);
+    const configuredBind = resolveConfiguredBind(ctx);
     if (notifyProgress && ctx?.hasUI && isLiveExtensionCtx(ctx)) {
       const displayHost = configuredBind.includes(":") ? `[${configuredBind}]` : configuredBind;
       ctx.ui.notify(`Starting statuspage on ${displayHost}:${configuredPort}…`, "info");
@@ -558,7 +564,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   registerDaemonCommand(
     pi,
     "statuspage",
-    true,
+    (ctx) => isStatuspageEnabled(ctx),
     "statuspage_enable",
     async (args, ctx) => {
       const sub = (args || "").trim().toLowerCase();
@@ -577,10 +583,65 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     emitInfo();
   });
 
+  const unsubSettingsWatch = subscribeDaemonSettingsChanged(
+    pi,
+    new Set(["statuspage_bind", "statuspage_port", "statuspage_enable", "statuspage_auto_start"]),
+    async ({ key, cwd }) => {
+      const ctx = lastCtx;
+      if (isHeadlessChildSession(ctx)) return;
+      const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
+
+      if (key === "statuspage_enable") {
+        if (!isStatuspageEnabled(effectiveCtx)) {
+          await stopDaemon(effectiveCtx);
+          if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+            ctx.ui.notify("statuspage disabled and stopped.", "info");
+          }
+          return;
+        }
+        const res = await startDaemon(effectiveCtx, false);
+        if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+          ctx.ui.notify(res.text, res.ok ? "info" : "warning");
+        }
+        return;
+      }
+
+      if (key === "statuspage_auto_start") {
+        if (!isStatuspageEnabled(effectiveCtx)) return;
+        const existing = await detectRunning();
+        if (!existing) {
+          const res = await startDaemon(effectiveCtx, false);
+          if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+            ctx.ui.notify(res.text, res.ok ? "info" : "warning");
+          }
+        }
+        return;
+      }
+
+      if (!isStatuspageEnabled(effectiveCtx)) return;
+      const nextBind = resolveConfiguredBind(effectiveCtx);
+      const nextPort = resolveConfiguredPort(effectiveCtx);
+      const res = await executeAction("restart", effectiveCtx, { notifyProgress: false });
+      if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+        const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
+        ctx.ui.notify(
+          res.ok ? `statuspage rebound to ${displayHost}:${res.port ?? nextPort}` : res.text,
+          res.ok ? "info" : "warning",
+        );
+      }
+    },
+    {
+      debounceMs: opts.settingsDebounceMs,
+      isDisposed: () => shutDown,
+      getCtx: () => lastCtx,
+    },
+  );
+
   function syncSession(ctx: any, allowAutoSpawn: boolean): void {
     if (shutDown) return;
     const gen = ++sessionGen;
     lastCtx = ctx;
+    if (!isStatuspageEnabled(ctx)) return;
     const cwd = ctx?.cwd || process.cwd();
     const isInteractiveTui = ctx?.mode === "tui";
     void (async () => {
@@ -617,6 +678,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   pi.on("session_shutdown", () => {
     shutDown = true;
     sessionGen++;
+    unsubSettingsWatch();
     clearSlotTooltip("statuspage");
     if (lastCtx) {
       clearSlot("statuspage", lastCtx);

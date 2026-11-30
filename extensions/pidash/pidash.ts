@@ -20,9 +20,10 @@ import {
   createDaemonClient,
   ensureUiBuilt,
   getGitBranch,
+  isHeadlessChildSession,
   killDaemon,
-  registerDaemonCommand,
   spawnDaemon as spawnDaemonGeneric,
+  subscribeDaemonSettingsChanged,
 } from "../shared/daemon-manager.js";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
@@ -551,6 +552,14 @@ export interface PidashRegisterOptions {
   rpcStatusIntervalMs?: number;
   fetchGitStatus?: (cwd: string) => Promise<GitStatus>;
   fetchWorktreeSummary?: typeof getWorktreeSummary;
+  /** Test injection seams for live settings-change restart tests. */
+  spawnDaemonFn?: (port: number, bind: string) => void;
+  stopDaemonFn?: () => void;
+  probeHealthFn?: (port: number) => Promise<boolean>;
+  waitReadyFn?: (port: number, maxWaitSeconds: number, onLog: (msg: string) => void) => Promise<boolean>;
+  createWebSocketFn?: (url: string) => any;
+  settingsDebounceMs?: number;
+  restartWaitMs?: number;
 }
 
 // ── Registration ─────────────────────────────────────────────────────
@@ -574,15 +583,21 @@ export function registerPidash(
   const fetchWorktreeSummary = opts.fetchWorktreeSummary ?? getWorktreeSummary;
   const periodicStatusTickMs = opts.periodicStatusTickMs ?? TUI_PERIODIC_STATUS_INTERVAL_MS;
   const rpcStatusIntervalMs = opts.rpcStatusIntervalMs ?? RPC_PERIODIC_STATUS_INTERVAL_MS;
+  const spawnPidashDaemon = opts.spawnDaemonFn ?? spawnDaemon;
+  const stopPidashDaemon = opts.stopDaemonFn ?? (() => killDaemon("pidash-server", debugLog));
   currentPiEvents = pi.events;
 
   const projectCwd = process.cwd();
-  const pidashPort = getSetting(projectCwd, "pidash_port");
-  const pidashDisabled = !getSetting(projectCwd, "pidash_enable");
-  if (pidashDisabled) {
-    registerDaemonCommand(pi, "pidash", false, "pidash_enable");
-    return;
-  }
+  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDASH_HOST || "").trim());
+  const getPidashCwd = (ctx?: any): string => (typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : projectCwd);
+  const getPidashPort = (ctx?: any): number => Number(getSetting(getPidashCwd(ctx), "pidash_port")) || 19190;
+  const getPidashBind = (ctx?: any): string =>
+    parseBindAddress(getSetting(getPidashCwd(ctx), "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
+  const getPidashHost = (ctx?: any): string =>
+    hasExplicitHostEnv
+      ? resolvePidashHost(registrationEnv)
+      : resolvePidashConnectHost(getPidashBind(ctx), registrationEnv);
+  const isPidashEnabled = (ctx?: any): boolean => Boolean(getSetting(getPidashCwd(ctx), "pidash_enable"));
 
   // ── Closure state ──────────────────────────────────────────────────
 
@@ -1291,31 +1306,56 @@ export function registerPidash(
 
   // ── Shared daemon client adapter ───────────────────────────────────
 
-  const pidashBind = parseBindAddress(getSetting(projectCwd, "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
-  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDASH_HOST || "").trim());
-  const pidashHost = hasExplicitHostEnv
-    ? resolvePidashHost(registrationEnv)
-    : resolvePidashConnectHost(pidashBind, registrationEnv);
+  const updatePidashFooterStatus = (ctx: any, port: number): void => {
+    if (!ctx?.hasUI || !isLiveExtensionCtx(ctx)) return;
+    try {
+      const link = hyperlink("pi-dash", `http://localhost:${port}`);
+      ctx.ui.setStatus("9-pidash", ctx.ui.theme.fg("accent", link));
+      setSlotTooltip("pidash", (theme) => {
+        const bind = getPidashBind(ctx);
+        return buildDaemonQrTooltip({
+          service: "pi-dash",
+          settingKey: "pidash_bind",
+          port,
+          bind,
+          theme,
+        });
+      });
+    } catch {
+      /* stale ctx */
+    }
+  };
+
+  let unsubSettingsWatch: (() => void) | null = null;
 
   const client = createDaemonClient<{ git: GitStatus; worktrees: WorktreeSummary | null }>(pi, {
     name: "pidash",
     settingKey: "pidash_enable",
     statusKey: "9-pidash",
     log,
-    port: pidashPort,
-    host: pidashHost,
+    getPort: (ctx) => getPidashPort(ctx),
+    getHost: (ctx) => getPidashHost(ctx),
+    isEnabled: (ctx) => isPidashEnabled(ctx),
     startFailureHint: " — check ~/.pi/pidash-server.log",
     strictCommandUsage: true,
     reconnectPollIntervalMs: opts.reconnectPollIntervalMs,
-    shouldConnectCtx: canConnectCtx,
+    restartWaitMs: opts.restartWaitMs,
+    probeHealth: opts.probeHealthFn,
+    waitReady: opts.waitReadyFn,
+    createWebSocket: opts.createWebSocketFn,
+    shouldConnectCtx: (ctx) => isPidashEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidash-server; supervised
     // COMS RPC peers and containerized peers (`PI_PIDASH_HOST=host.containers.internal`) attach without spawning locally.
-    shouldAutoSpawn: (ctx) => ctx?.mode === "tui" && (!hasExplicitHostEnv || isLocalDaemonHost(pidashHost)),
+    shouldAutoSpawn: (ctx) =>
+      isPidashEnabled(ctx) &&
+      ctx?.mode === "tui" &&
+      (!hasExplicitHostEnv || isLocalDaemonHost(getPidashHost(ctx))),
 
-    spawn() {
-      const freshBind = parseBindAddress(getSetting(projectCwd, "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
-      spawnDaemon(pidashPort, freshBind);
-      return pidashPort;
+    spawn(ctx) {
+      const freshPort = getPidashPort(ctx);
+      const freshBind = getPidashBind(ctx);
+      spawnPidashDaemon(freshPort, freshBind);
+      return freshPort;
     },
 
     getStartupTimeoutSeconds() {
@@ -1447,20 +1487,7 @@ export function registerPidash(
         try { wsClient.send(JSON.stringify({ type: "async-status", ...lastAsyncStatus })); } catch {}
       }
 
-      if (ctx.hasUI) {
-        const link = hyperlink("pi-dash", `http://localhost:${pidashPort}`);
-        ctx.ui.setStatus("9-pidash", ctx.ui.theme.fg("accent", link));
-        setSlotTooltip("pidash", (theme) => {
-          const bind = parseBindAddress(getSetting(ctx.cwd || projectCwd, "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
-          return buildDaemonQrTooltip({
-            service: "pi-dash",
-            settingKey: "pidash_bind",
-            port: pidashPort,
-            bind,
-            theme,
-          });
-        });
-      }
+      updatePidashFooterStatus(ctx, _port || getPidashPort(ctx));
     },
 
     onMessage(data) {
@@ -1476,6 +1503,10 @@ export function registerPidash(
     },
 
     onBeforeShutdown(event, activeWs, isConnected) {
+      if (unsubSettingsWatch) {
+        unsubSettingsWatch();
+        unsubSettingsWatch = null;
+      }
       clearSlotTooltip("pidash");
       const cleared = clearPendingUiRequests(pendingUiStore);
       if (cleared > 0) log.debug("cleared pending UI requests on session_shutdown", { count: cleared });
@@ -1505,9 +1536,58 @@ export function registerPidash(
     },
 
     stopDaemon() {
-      killDaemon("pidash-server", debugLog);
+      clearSlotTooltip("pidash");
+      stopPidashDaemon();
     },
   });
+
+  unsubSettingsWatch = subscribeDaemonSettingsChanged(
+    pi,
+    new Set(["pidash_bind", "pidash_port", "pidash_enable"]),
+    async ({ key, cwd }) => {
+      const ctx = client.lastCtx ?? execCtx;
+      if (isHeadlessChildSession(ctx, registrationEnv)) return;
+      const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
+
+      if (key === "pidash_enable") {
+        if (!isPidashEnabled(effectiveCtx)) {
+          await client.executeAction("stop", effectiveCtx);
+          if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+            ctx.ui.notify("pidash disabled and stopped.", "info");
+          }
+          return;
+        }
+        const res = await client.executeAction("start", effectiveCtx);
+        if (res.ok && res.port) updatePidashFooterStatus(ctx, res.port);
+        if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+          ctx.ui.notify(
+            res.ok ? `pidash started (${getPidashBind(effectiveCtx)}:${res.port ?? getPidashPort(effectiveCtx)})` : res.text,
+            res.ok ? "info" : "warning",
+          );
+        }
+        return;
+      }
+
+      if (!isPidashEnabled(effectiveCtx)) return;
+      const nextBind = getPidashBind(effectiveCtx);
+      const nextPort = getPidashPort(effectiveCtx);
+      const res = await client.executeAction("restart", effectiveCtx);
+      if (res.ok) updatePidashFooterStatus(ctx, res.port ?? nextPort);
+      if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
+        const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
+        ctx.ui.notify(
+          res.ok ? `pidash rebound to ${displayHost}:${res.port ?? nextPort}` : res.text,
+          res.ok ? "info" : "warning",
+        );
+      }
+    },
+    {
+      debounceMs: opts.settingsDebounceMs,
+      isDisposed: () => client.shuttingDown,
+      getCtx: () => client.lastCtx ?? execCtx,
+      env: registrationEnv,
+    },
+  );
 
   // ── forward() helper ──────────────────────────────────────────────
 

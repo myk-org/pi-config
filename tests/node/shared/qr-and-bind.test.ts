@@ -1,5 +1,6 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as fs from "node:fs";
@@ -22,10 +23,18 @@ import {
   renderQrUnicodeLines,
 } from "../../../extensions/shared/qr-unicode.js";
 import {
+  clearSettingsCache,
   parseSettingInput,
   SETTINGS_KEYS,
   validateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
+import { registerPidash } from "../../../extensions/pidash/pidash.js";
+import { registerPidiff } from "../../../extensions/pidiff/pidiff.js";
+import { registerStatuspage } from "../../../extensions/statuspage/statuspage.js";
+import {
+  isHeadlessChildSession,
+  subscribeDaemonSettingsChanged,
+} from "../../../extensions/shared/daemon-manager.js";
 import {
   buildDaemonQrTooltip,
   clearAllSlotTooltips,
@@ -431,5 +440,305 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
     assert.equal(overlays.filter((o) => !o.hidden).length, 0);
 
     footer.dispose();
+  });
+});
+
+describe("live auto-apply on settings-changed across pidash, pidiff, and statuspage", () => {
+  const savedEnv = {
+    PI_PIDASH_BIND: process.env.PI_PIDASH_BIND,
+    PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
+    PI_PIDASH_ENABLE: process.env.PI_PIDASH_ENABLE,
+    PI_PIDIFF_BIND: process.env.PI_PIDIFF_BIND,
+    PI_PIDIFF_ENABLE: process.env.PI_PIDIFF_ENABLE,
+    PI_STATUSPAGE_BIND: process.env.PI_STATUSPAGE_BIND,
+    PI_STATUSPAGE_PORT: process.env.PI_STATUSPAGE_PORT,
+    PI_STATUSPAGE_ENABLE: process.env.PI_STATUSPAGE_ENABLE,
+    PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
+    PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
+  };
+
+  afterEach(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    clearSettingsCache();
+    clearAllSlotTooltips();
+    disposeTooltips();
+  });
+
+  function makeEventPi() {
+    const handlers = new Map<string, Array<(data: unknown) => void>>();
+    const lifecycle = new Map<string, Array<(...args: any[]) => any>>();
+    const pi = {
+      on(name: string, fn: (...args: any[]) => any) {
+        const list = lifecycle.get(name) ?? [];
+        list.push(fn);
+        lifecycle.set(name, list);
+      },
+      registerCommand() {},
+      registerTool() {},
+      events: {
+        on(channel: string, fn: (data: unknown) => void) {
+          const list = handlers.get(channel) ?? [];
+          list.push(fn);
+          handlers.set(channel, list);
+          return () => {
+            const arr = handlers.get(channel);
+            if (!arr) return;
+            const idx = arr.indexOf(fn);
+            if (idx >= 0) arr.splice(idx, 1);
+          };
+        },
+        emit(channel: string, data: unknown) {
+          for (const fn of [...(handlers.get(channel) ?? [])]) {
+            fn(data);
+          }
+        },
+      },
+    };
+    const emitLifecycle = async (name: string, ...args: any[]) => {
+      for (const fn of lifecycle.get(name) ?? []) {
+        await fn(...args);
+      }
+    };
+    return { pi: pi as any, emitLifecycle };
+  }
+
+  function makeTuiCtx(cwd: string) {
+    const notifications: Array<{ msg: string; level?: string }> = [];
+    const statuses = new Map<string, string | undefined>();
+    return {
+      ctx: {
+        cwd,
+        hasUI: true,
+        mode: "tui",
+        model: null,
+        sessionManager: {
+          getSessionFile: () => "",
+          getSessionName: () => undefined,
+        },
+        ui: {
+          theme: mockTheme,
+          custom: async () => undefined,
+          notify(msg: string, level?: string) {
+            notifications.push({ msg, level });
+          },
+          setStatus(key: string, val: string | undefined) {
+            statuses.set(key, val);
+          },
+        },
+      },
+      notifications,
+      statuses,
+    };
+  }
+
+  function makeFakeWs() {
+    const listeners = new Map<string, Array<(...args: any[]) => void>>();
+    const ws = {
+      readyState: 1,
+      on(ev: string, fn: (...args: any[]) => void) {
+        const list = listeners.get(ev) ?? [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      send() {},
+      ping() {},
+      close() {
+        ws.readyState = 3;
+      },
+      triggerOpen() {
+        for (const fn of listeners.get("open") ?? []) fn();
+      },
+    };
+    return ws;
+  }
+
+  it("restarts pidash live on pi-config:settings-changed (pidash_bind) and stops/starts on pidash_enable", async () => {
+    delete process.env.PI_COMS_SUPERVISED_PEER;
+    delete process.env.PI_SUBAGENT_CHILD;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-live-pidash-"));
+    try {
+      const { pi, emitLifecycle } = makeEventPi();
+      const { ctx, notifications } = makeTuiCtx(tmp);
+      const spawns: Array<{ port: number; bind: string }> = [];
+      let stops = 0;
+
+      process.env.PI_PIDASH_BIND = "127.0.0.1";
+      process.env.PI_PIDASH_PORT = "19490";
+      clearSettingsCache();
+
+      registerPidash(pi, {
+        spawnDaemonFn: (port, bind) => spawns.push({ port, bind }),
+        stopDaemonFn: () => { stops++; },
+        probeHealthFn: async () => true,
+        waitReadyFn: async () => true,
+        createWebSocketFn: () => {
+          const ws = makeFakeWs();
+          queueMicrotask(() => ws.triggerOpen());
+          return ws;
+        },
+        settingsDebounceMs: 0,
+        restartWaitMs: 0,
+        reconnectPollIntervalMs: 60_000,
+      });
+
+      await emitLifecycle("session_start", { reason: "startup" }, ctx);
+
+      // Update pidash_bind dynamically and emit pi-config:settings-changed
+      process.env.PI_PIDASH_BIND = "0.0.0.0";
+      clearSettingsCache();
+      pi.events.emit("pi-config:settings-changed", { key: "pidash_bind", cwd: tmp });
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(stops, 1);
+      assert.equal(spawns.length, 1);
+      assert.deepEqual(spawns[0], { port: 19490, bind: "0.0.0.0" });
+      assert.ok(notifications.some((n) => n.msg.includes("pidash rebound to 0.0.0.0:19490")));
+
+      // Disable live via orchestrator:settings-changed
+      process.env.PI_PIDASH_ENABLE = "false";
+      clearSettingsCache();
+      pi.events.emit("orchestrator:settings-changed", { key: "pidash_enable", cwd: tmp });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(stops, 2);
+
+      await emitLifecycle("session_shutdown", {});
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("restarts pidiff live on pi-config:settings-changed (pidiff_bind)", async () => {
+    delete process.env.PI_COMS_SUPERVISED_PEER;
+    delete process.env.PI_SUBAGENT_CHILD;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-live-pidiff-"));
+    try {
+      // Initialize a real git repo so isGitRepo(tmp) returns true
+      execFileSync("git", ["init", "-q"], { cwd: tmp });
+      const { pi, emitLifecycle } = makeEventPi();
+      const { ctx, notifications } = makeTuiCtx(tmp);
+      const spawns: Array<{ port: number; cwd: string; bind?: string }> = [];
+      let stops = 0;
+
+      process.env.PI_PIDIFF_BIND = "127.0.0.1";
+      clearSettingsCache();
+
+      registerPidiff(pi, {
+        resolveSpawnPortFn: async () => 19555,
+        spawnServerFn: (port, cwd, bind) => spawns.push({ port, cwd, bind }),
+        stopDaemonFn: () => { stops++; },
+        probeHealthFn: async () => true,
+        waitReadyFn: async () => true,
+        createWebSocketFn: () => {
+          const ws = makeFakeWs();
+          queueMicrotask(() => ws.triggerOpen());
+          return ws;
+        },
+        settingsDebounceMs: 0,
+        restartWaitMs: 0,
+        reconnectPollIntervalMs: 60_000,
+      });
+
+      await emitLifecycle("session_start", { reason: "startup" }, ctx);
+
+      process.env.PI_PIDIFF_BIND = "0.0.0.0";
+      clearSettingsCache();
+      pi.events.emit("pi-config:settings-changed", { key: "pidiff_bind", cwd: tmp });
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(stops, 1);
+      assert.equal(spawns.length, 1);
+      assert.equal(spawns[0].port, 19555);
+      assert.equal(spawns[0].bind, "0.0.0.0");
+      assert.ok(notifications.some((n) => n.msg.includes("pidiff rebound to 0.0.0.0:19555")));
+
+      await emitLifecycle("session_shutdown", {});
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("restarts statuspage live on pi-config:settings-changed (statuspage_bind & statuspage_port)", async () => {
+    delete process.env.PI_COMS_SUPERVISED_PEER;
+    delete process.env.PI_SUBAGENT_CHILD;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-live-sp-"));
+    try {
+      const lockfilePath = path.join(tmp, "statuspage-server.lock");
+      const { pi, emitLifecycle } = makeEventPi();
+      const { ctx, notifications } = makeTuiCtx(tmp);
+      const spawns: Array<{ port: number; bind?: string }> = [];
+      let running = true;
+      let stoppedPids: number[] = [];
+
+      process.env.PI_STATUSPAGE_BIND = "127.0.0.1";
+      process.env.PI_STATUSPAGE_PORT = "47222";
+      clearSettingsCache();
+
+      registerStatuspage(pi, {
+        lockfilePath,
+        probeHealthFn: async (port) =>
+          running ? { ok: true, status: "ok", port, bind: process.env.PI_STATUSPAGE_BIND, pid: 4321, hub: true, repos: 1 } : null,
+        spawnServerFn: (port, _root, _lock, bind) => {
+          spawns.push({ port, bind });
+          running = true;
+        },
+        stopPidFn: (pid) => {
+          stoppedPids.push(pid);
+          running = false;
+          return true;
+        },
+        registerRepoFn: async () => ({ ok: true, slug: "demo" }),
+        waitReadyFn: async () => true,
+        resolveRepoRootFn: () => tmp,
+        sleepFn: async () => {},
+        settingsDebounceMs: 0,
+      });
+
+      await emitLifecycle("session_start", { reason: "startup" }, ctx);
+      await new Promise((r) => setTimeout(r, 20));
+
+      process.env.PI_STATUSPAGE_BIND = "0.0.0.0";
+      process.env.PI_STATUSPAGE_PORT = "47333";
+      clearSettingsCache();
+      pi.events.emit("pi-config:settings-changed", { key: "statuspage_bind", cwd: tmp });
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.deepEqual(stoppedPids, [4321]);
+      assert.equal(spawns.length, 1);
+      assert.deepEqual(spawns[0], { port: 47333, bind: "0.0.0.0" });
+      assert.ok(notifications.some((n) => n.msg.includes("statuspage rebound to 0.0.0.0:47333")));
+
+      await emitLifecycle("session_shutdown", {});
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("skips live daemon restarts inside headless/supervised/subagent child sessions", async () => {
+    const { pi } = makeEventPi();
+    let applied = 0;
+
+    assert.equal(isHeadlessChildSession(undefined, { PI_SUBAGENT_CHILD: "1" }), true);
+    assert.equal(isHeadlessChildSession(undefined, { PI_COMS_SUPERVISED_PEER: "1" }), true);
+    assert.equal(isHeadlessChildSession({ hasUI: false, mode: "rpc" }, {}), true);
+
+    const unsub = subscribeDaemonSettingsChanged(
+      pi,
+      new Set(["pidash_bind"]),
+      () => { applied++; },
+      {
+        debounceMs: 0,
+        getCtx: () => ({ hasUI: true, mode: "rpc" }),
+        env: { PI_COMS_SUPERVISED_PEER: "1" },
+      },
+    );
+
+    pi.events.emit("pi-config:settings-changed", { key: "pidash_bind", cwd: "/tmp" });
+    pi.events.emit("orchestrator:settings-changed", { key: "pidash_bind", cwd: "/tmp" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(applied, 0);
+    unsub();
   });
 });
