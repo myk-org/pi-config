@@ -82,6 +82,8 @@ export interface AsyncStatusUiDeps {
   formatDuration: (ms: number) => string;
   /** Optional live status.json reader for detail header. */
   readLiveStatus?: (workerDir: string) => { state?: string; killOrigin?: string } | null;
+  /** Optional O(1) in-memory output tail getter for a single job (avoids rescanning all jobs during live tailing). */
+  readJobOutput?: (id: string) => string | undefined;
   /** Optional custom activity event collector for the `[2] Activity` tab (defaults to reading job output logs). */
   listActivityEvents?: (jobs: readonly AsyncStatusJobView[]) => ActivityEvent[];
   title?: string;
@@ -454,7 +456,7 @@ export function createIncrementalLogReader(
   getLines: () => string[];
 } {
   const styleLine = opts?.styleLine;
-  const parser = createAsyncStreamParser();
+  const parser = createAsyncStreamParser({ includeThinking: true, includeToolUpdates: true });
   let lines: string[] = [];
   let rawLastLine = "";
   let lastLineKind: AsyncStreamChunkKind = "text";
@@ -600,8 +602,8 @@ function createJobDetailComponent(
   let fallbackLines: string[] = [];
   const syncFallback = (): boolean => {
     if (reader.getLines().length > 0) return false;
-    const current = deps.listJobs().find((j) => j.id === jobId) || job;
-    const next = current.output ?? "";
+    // Use O(1) in-memory getter when supplied so 150ms tail polling never rescans every job on disk.
+    const next = (deps.readJobOutput ? deps.readJobOutput(jobId) : job.output) ?? "";
     if (next === fallbackOutput) return false;
     fallbackOutput = next;
     fallbackLines = next ? next.replace(/\r\n?/g, "\n").split("\n") : [];

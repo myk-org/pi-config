@@ -7,6 +7,7 @@ import {
   computeIncrementalDelta,
   createAsyncStreamParser,
   extractAsyncFallbackOutput,
+  formatStreamChunkText,
   formatToolStartArgs,
   parseAsyncOutputLine,
 } from "../../../extensions/orchestrator/async-status-parse.ts";
@@ -72,9 +73,37 @@ function toolEndLine(
   });
 }
 
+function makeLiveScrollHarness(initialLines: string[], rows = 14) {
+  const dir = makeTempDir("detail-live-");
+  tempDirs.push(dir);
+  const logPath = join(dir, "output.log");
+  writeFileSync(logPath, `${initialLines.join("\n")}\n`);
+  const reader = createIncrementalLogReader(logPath);
+  let disposed = 0;
+  const detail = new OverlayScrollDetail(
+    fakeTui({ rows }),
+    fakeTheme(),
+    {
+      followTail: true,
+      footerHints: "Esc back",
+      tickMs: 60_000,
+      pollMs: 60_000,
+      onPoll: reader.readNewContent,
+      onDispose: () => { disposed++; },
+      getHeader: () => "header",
+      getBodyLines: () => reader.getLines(),
+    },
+    () => {},
+  );
+  return { logPath, detail, getDisposed: () => disposed };
+}
+
 describe("parseAsyncOutputLine", () => {
-  it("extracts text_delta and thinking_delta", () => {
+  it("extracts text_delta", () => {
     assert.equal(parseAsyncOutputLine(textDeltaLine("hello")), "hello");
+  });
+
+  it("extracts thinking_delta", () => {
     assert.equal(parseAsyncOutputLine(thinkingDeltaLine("pondering")), "pondering");
   });
 
@@ -118,37 +147,41 @@ describe("parseAsyncOutputLine", () => {
     );
   });
 
-  it("formats tool_execution_end with multi-part blocks and bounded head+tail up to 1000 chars", () => {
-    const shortEnd = parseAsyncOutputLine(
-      toolEndLine([{ text: "line 1" }, { type: "text", text: "line 2" }]),
-    );
-    assert.equal(shortEnd, "\n✓ line 1\nline 2");
-
-    const medium = "M".repeat(600);
-    const mediumEnd = parseAsyncOutputLine(toolEndLine([{ text: medium }]));
-    assert.equal(mediumEnd, `\n✓ ${medium}`);
-
-    const huge = `HEAD_MARKER_${"x".repeat(1500)}_TAIL_ERROR_MARKER`;
-    const hugeEnd = parseAsyncOutputLine(toolEndLine([{ text: huge }], { isError: true }));
-    assert.ok(hugeEnd);
-    assert.ok(hugeEnd.startsWith("\n✗ HEAD_MARKER_"));
-    assert.ok(hugeEnd.includes("chars omitted"));
-    assert.ok(hugeEnd.includes("_TAIL_ERROR_MARKER"));
-    assert.ok(hugeEnd.length <= 1005);
+  it("joins multi-part tool_execution_end text blocks", () => {
+    const end = parseAsyncOutputLine(toolEndLine([{ text: "line 1" }, { type: "text", text: "line 2" }]));
+    assert.equal(end, "\n✓ line 1\nline 2");
   });
 
-  it("rejects toolcall_delta and invalid JSON", () => {
+  it("retains tool_execution_end output up to 1000 characters without truncating", () => {
+    const medium = "M".repeat(600);
+    assert.equal(parseAsyncOutputLine(toolEndLine([{ text: medium }])), `\n✓ ${medium}`);
+  });
+
+  it("bounds oversized tool_execution_end output while preserving head and tail markers", () => {
+    const huge = `HEAD_MARKER_${"x".repeat(1500)}_TAIL_ERROR_MARKER`;
+    const end = parseAsyncOutputLine(toolEndLine([{ text: huge }], { isError: true }));
+    assert.ok(end);
+    assert.ok(end.startsWith("\n✗ HEAD_MARKER_"));
+    assert.ok(end.includes("chars omitted"));
+    assert.ok(end.includes("_TAIL_ERROR_MARKER"));
+    assert.ok(end.length <= 1005);
+  });
+
+  it("rejects toolcall_delta events", () => {
     const toolcallDelta = JSON.stringify({
       type: "message_update",
       assistantMessageEvent: { type: "toolcall_delta", delta: '{"command":"rm"}' },
     });
     assert.equal(parseAsyncOutputLine(toolcallDelta), null);
+  });
+
+  it("returns null for invalid JSON", () => {
     assert.equal(parseAsyncOutputLine("not-json"), null);
   });
 });
 
-describe("formatToolStartArgs & boundToolEndText & computeIncrementalDelta", () => {
-  it("handles urls/queries arrays, parallel/chain subagents, and fallback fields", () => {
+describe("formatToolStartArgs", () => {
+  it("formats array queries/urls, parallel/chain subagents, tasks, and fallback fields", () => {
     assert.equal(formatToolStartArgs("web_search", { queries: ["q1", "q2", "q3"] }), "q1 (+2)");
     assert.equal(formatToolStartArgs("fetch_content", { urls: ["https://a.test", "https://b.test"] }), "https://a.test (+1)");
     assert.equal(formatToolStartArgs("subagent", { tasks: [{}, {}] }), "2 parallel tasks");
@@ -156,22 +189,10 @@ describe("formatToolStartArgs & boundToolEndText & computeIncrementalDelta", () 
     assert.equal(formatToolStartArgs("TaskUpdate", { taskId: "5", subject: "Finish docs" }), "#5 Finish docs");
     assert.equal(formatToolStartArgs("custom", { branch: "main" }), "branch=main");
   });
+});
 
-  it("deduplicates cumulative, duplicate, rolling-tail, and disjoint tool updates", () => {
-    assert.deepEqual(computeIncrementalDelta(undefined, "step 1\n"), { delta: "step 1\n", replaced: false });
-    assert.deepEqual(computeIncrementalDelta("step 1\n", "step 1\n"), { delta: "", replaced: false });
-    assert.deepEqual(computeIncrementalDelta("step 1\n", "step 1\nstep 2\n"), { delta: "step 2\n", replaced: false });
-    assert.deepEqual(computeIncrementalDelta("a\nb\n", "b\nc\n"), { delta: "c\n", replaced: false });
-
-    const longShared = "S".repeat(80);
-    assert.deepEqual(
-      computeIncrementalDelta(`OLD_${longShared}`, `${longShared}_NEW`),
-      { delta: "_NEW", replaced: false },
-    );
-    assert.deepEqual(computeIncrementalDelta("alpha", "omega"), { delta: "omega", replaced: true });
-  });
-
-  it("preserves exact omitted count in boundToolEndText", () => {
+describe("boundToolEndText", () => {
+  it("keeps opening and closing context within the character budget", () => {
     const raw = `START${"a".repeat(1200)}END`;
     const bounded = boundToolEndText(raw, 200);
     assert.ok(bounded.length <= 200);
@@ -181,58 +202,84 @@ describe("formatToolStartArgs & boundToolEndText & computeIncrementalDelta", () 
   });
 });
 
-describe("createAsyncStreamParser (#1611)", () => {
-  it("streams thinking_delta with header on transition and separates thinking -> text cleanly", () => {
-    const parser = createAsyncStreamParser();
-    assert.deepEqual(parser.parseLine(thinkingDeltaLine("First ")), {
-      kind: "thinking",
-      text: "💭 Thinking:\nFirst ",
-      startNewLine: false,
-    });
-    assert.deepEqual(parser.parseLine(thinkingDeltaLine("thought.")), {
-      kind: "thinking",
-      text: "thought.",
-      startNewLine: false,
-    });
-    assert.deepEqual(parser.parseLine(textDeltaLine("Answer ")), {
-      kind: "text",
-      text: "\nAnswer ",
-      startNewLine: true,
-    });
-    assert.deepEqual(parser.parseLine(textDeltaLine("here.")), {
-      kind: "text",
-      text: "here.",
-      startNewLine: false,
-    });
+describe("computeIncrementalDelta", () => {
+  it("emits only the newly appended suffix for cumulative snapshots", () => {
+    assert.deepEqual(computeIncrementalDelta(undefined, "step 1\n"), { delta: "step 1\n", replaced: false });
+    assert.deepEqual(computeIncrementalDelta("step 1\n", "step 1\nstep 2\n"), { delta: "step 2\n", replaced: false });
   });
 
-  it("deduplicates cumulative tool_execution_update chunks per toolCallId and resets on tool_execution_end", () => {
+  it("suppresses identical consecutive snapshots", () => {
+    assert.deepEqual(computeIncrementalDelta("step 1\n", "step 1\n"), { delta: "", replaced: false });
+  });
+
+  it("deduplicates long rolling tails sharing 64+ characters", () => {
+    const longShared = "S".repeat(80);
+    assert.deepEqual(
+      computeIncrementalDelta(`OLD_${longShared}`, `${longShared}_NEW`),
+      { delta: "_NEW", replaced: false },
+    );
+  });
+
+  it("deduplicates short rolling tails (< 64 chars overlap) even when previous buffer is >= 64 chars", () => {
+    const longPrefix = "P".repeat(100);
+    assert.deepEqual(
+      computeIncrementalDelta(`${longPrefix}SHARED_20_CHARS_HERE`, "SHARED_20_CHARS_HERE_NEW"),
+      { delta: "_NEW", replaced: false },
+    );
+    assert.deepEqual(computeIncrementalDelta("a\nb\n", "b\nc\n"), { delta: "c\n", replaced: false });
+  });
+
+  it("marks disjoint replacements without eating accidental 1-char overlaps", () => {
+    assert.deepEqual(computeIncrementalDelta("alpha", "apricot"), { delta: "apricot", replaced: true });
+  });
+});
+
+describe("createAsyncStreamParser (#1611)", () => {
+  it("excludes thinking_delta and tool_execution_update by default for recovery callers", () => {
     const parser = createAsyncStreamParser();
+    assert.equal(parser.parseLine(thinkingDeltaLine("private reasoning")), null);
+    assert.equal(parser.parseLine(toolUpdateLine("noisy stdout")), null);
+    assert.equal(parser.parseLine(textDeltaLine("final text"))?.text, "final text");
+  });
+
+  it("separates thinking_delta from subsequent text_delta with a single newline (no extra blank line)", () => {
+    const parser = createAsyncStreamParser({ includeThinking: true, includeToolUpdates: true });
+    let out = "";
+    for (const line of [thinkingDeltaLine("First "), thinkingDeltaLine("thought."), textDeltaLine("Answer "), textDeltaLine("here.")]) {
+      const chunk = parser.parseLine(line);
+      if (chunk) out += formatStreamChunkText(chunk, out);
+    }
+    assert.equal(out, "💭 Thinking:\nFirst thought.\nAnswer here.");
+  });
+
+  it("suppresses duplicate tool_execution_update snapshots and emits only new cumulative deltas", () => {
+    const parser = createAsyncStreamParser({ includeThinking: true, includeToolUpdates: true });
     assert.equal(parser.parseLine(toolStartLine("bash", { command: "pytest" }, "c1"))?.text, "→ bash pytest");
     assert.deepEqual(parser.parseLine(toolUpdateLine("test 1 ok\n", "c1")), {
       kind: "tool_update",
       text: "test 1 ok\n",
       startNewLine: true,
     });
-    // Exact duplicate is suppressed
     assert.equal(parser.parseLine(toolUpdateLine("test 1 ok\n", "c1")), null);
-    // Cumulative update emits ONLY the newly appended delta inline
     assert.deepEqual(parser.parseLine(toolUpdateLine("test 1 ok\ntest 2 ok\n", "c1")), {
       kind: "tool_update",
       text: "test 2 ok\n",
       startNewLine: false,
     });
-    // Separate toolCallId starts its own stream cleanly
-    assert.deepEqual(parser.parseLine(toolUpdateLine("other tool", "c2")), {
+  });
+
+  it("isolates concurrent toolCallId update streams and resets state on tool_execution_end", () => {
+    const parser = createAsyncStreamParser({ includeThinking: true, includeToolUpdates: true });
+    assert.equal(parser.parseLine(toolUpdateLine("tool one", "c1"))?.text, "tool one");
+    assert.deepEqual(parser.parseLine(toolUpdateLine("tool two", "c2")), {
       kind: "tool_update",
-      text: "other tool",
+      text: "tool two",
       startNewLine: true,
     });
-    assert.equal(parser.parseLine(toolEndLine([{ text: "2 passed" }], { toolCallId: "c1" }))?.text, "✓ 2 passed");
-    // After tool_execution_end cleared c1 state, a later c1 update emits fresh
-    assert.deepEqual(parser.parseLine(toolUpdateLine("test 1 ok\n", "c1")), {
+    assert.equal(parser.parseLine(toolEndLine([{ text: "done" }], { toolCallId: "c1" }))?.text, "✓ done");
+    assert.deepEqual(parser.parseLine(toolUpdateLine("tool one", "c1")), {
       kind: "tool_update",
-      text: "test 1 ok\n",
+      text: "tool one",
       startNewLine: true,
     });
   });
@@ -254,22 +301,17 @@ describe("extractAsyncFallbackOutput (#1274 & #1611)", () => {
     assert.doesNotMatch(out, /assistantMessageEvent/);
   });
 
-  it("deduplicates cumulative tool_execution_update and labels thinking_delta in default mode", () => {
+  it("excludes thinking_delta and intermediate tool_execution_update from default crash/kill fallback", () => {
     const tail = [
-      thinkingDeltaLine("Check "),
-      thinkingDeltaLine("tests."),
+      thinkingDeltaLine("Internal chain of thought"),
       toolStartLine("bash", { command: "npm test" }, "call-1"),
-      toolUpdateLine("run 1\n", "call-1"),
-      toolUpdateLine("run 1\nrun 2\n", "call-1"),
+      toolUpdateLine("noisy live stdout\n", "call-1"),
       toolEndLine([{ text: "done" }], { toolCallId: "call-1" }),
       textDeltaLine("All green"),
     ].join("\n");
 
     const out = extractAsyncFallbackOutput(tail);
-    assert.equal(out.match(/run 1/g)?.length, 1, "cumulative update must not repeat earlier chunks");
-    assert.ok(out.includes("💭 Thinking:\nCheck tests."));
-    assert.ok(out.includes("run 2"));
-    assert.ok(out.includes("All green"));
+    assert.equal(out, "→ bash npm test\n✓ done\nAll green");
   });
 
   it("returns empty string without leaking raw envelopes when JSONL has only non-display events", () => {
@@ -327,43 +369,57 @@ describe("extractAsyncFallbackOutput (#1274 & #1611)", () => {
 });
 
 describe("createIncrementalLogReader (#1209 & #1611)", () => {
-  it("concatenates streamed text_delta tokens inline without 1-token-per-line splitting and handles split UTF-8 + truncation", () => {
+  it("concatenates streamed text_delta chunks inline across polls including split UTF-8 bytes", () => {
     const dir = makeTempDir("inc-log-");
     tempDirs.push(dir);
     const logPath = join(dir, "output.log");
     const reader = createIncrementalLogReader(logPath);
 
-    // Missing file returns false without throwing
     assert.equal(reader.readNewContent(), false);
     assert.deepEqual(reader.getLines(), []);
 
-    // First write: complete line + partial UTF-8 sequence split mid-character
     const fullWithEmoji = `${textDeltaLine(" hi 🚀")}\n`;
     const emojiBuf = Buffer.from(fullWithEmoji, "utf8");
-    const splitPoint = emojiBuf.indexOf(0xf0) + 2; // middle of 4-byte UTF-8 rocket
+    const splitPoint = emojiBuf.indexOf(0xf0) + 2;
     writeFileSync(logPath, `${textDeltaLine("first")}\n`);
     appendFileSync(logPath, emojiBuf.subarray(0, splitPoint));
 
     assert.equal(reader.readNewContent(), true);
-    const beforeResetRef = reader.getLines();
-    assert.deepEqual(beforeResetRef, ["first"]);
-
-    // Unchanged size returns false
+    const initialRef = reader.getLines();
+    assert.deepEqual(initialRef, ["first"]);
     assert.equal(reader.readNewContent(), false);
 
-    // Append remaining UTF-8 bytes — concatenates inline onto the current line
     appendFileSync(logPath, emojiBuf.subarray(splitPoint));
     assert.equal(reader.readNewContent(), true);
     assert.deepEqual(reader.getLines(), ["first hi 🚀"]);
-    assert.equal(reader.getLines(), beforeResetRef);
+    assert.equal(reader.getLines(), initialRef);
+  });
 
-    // Explicit newline inside text_delta starts a new line cleanly
-    appendFileSync(logPath, `${textDeltaLine("!\nsecond line")}\n`);
+  it("starts a new line on explicit newlines inside text_delta", () => {
+    const dir = makeTempDir("inc-nl-");
+    tempDirs.push(dir);
+    const logPath = join(dir, "output.log");
+    const reader = createIncrementalLogReader(logPath);
+
+    writeFileSync(logPath, `${textDeltaLine("line one\nline two")}\n`);
     assert.equal(reader.readNewContent(), true);
-    assert.deepEqual(reader.getLines(), ["first hi 🚀!", "second line"]);
+    assert.deepEqual(reader.getLines(), ["line one", "line two"]);
+  });
 
-    // Truncation/rewrite swaps in a new array reference and resets parser state
-    writeFileSync(logPath, `${textDeltaLine("a\n")}\n${textDeltaLine("b")}\n`);
+  it("swaps array reference and resets parser state when output.log is truncated", () => {
+    const dir = makeTempDir("inc-trunc-");
+    tempDirs.push(dir);
+    const logPath = join(dir, "output.log");
+    const reader = createIncrementalLogReader(logPath);
+
+    writeFileSync(
+      logPath,
+      `${textDeltaLine("longer initial content ".repeat(10))}\n`,
+    );
+    assert.equal(reader.readNewContent(), true);
+    const beforeResetRef = reader.getLines();
+
+    writeFileSync(logPath, `${textDeltaLine("a\nb")}\n`);
     assert.equal(reader.readNewContent(), true);
     assert.deepEqual(reader.getLines(), ["a", "b"]);
     assert.notEqual(reader.getLines(), beforeResetRef);
@@ -400,7 +456,6 @@ describe("createIncrementalLogReader (#1209 & #1611)", () => {
     assert.deepEqual(reader.getLines(), [
       "💭 Thinking:",
       "Let me inspect the file.",
-      "",
       "Reading now.",
       "→ read src/main.ts (offset 1, limit 40)",
       "✓ export const x = 1;",
@@ -432,8 +487,8 @@ describe("createIncrementalLogReader (#1209 & #1611)", () => {
 });
 
 describe("watchLogFile (#1611)", () => {
-  it("notifies on log append and stops cleanly on dispose with no leaked events", async () => {
-    const dir = makeTempDir("watch-log-");
+  it("notifies when output.log is appended", async () => {
+    const dir = makeTempDir("watch-log-notify-");
     tempDirs.push(dir);
     const logPath = join(dir, "output.log");
     writeFileSync(logPath, "");
@@ -449,13 +504,23 @@ describe("watchLogFile (#1611)", () => {
       assert.ok(calls >= 1, "fs.watch should trigger callback when output.log is appended");
     } finally {
       stop();
-      stop(); // idempotent
     }
+  });
 
-    const callsAfterDispose = calls;
+  it("stops notifying after idempotent dispose", async () => {
+    const dir = makeTempDir("watch-log-dispose-");
+    tempDirs.push(dir);
+    const logPath = join(dir, "output.log");
+    writeFileSync(logPath, "");
+
+    let calls = 0;
+    const stop = watchLogFile(logPath, () => { calls++; }, { debounceMs: 10 });
+    stop();
+    stop();
+
     appendFileSync(logPath, `${textDeltaLine("after dispose")}\n`);
     await new Promise((r) => setTimeout(r, 60));
-    assert.equal(calls, callsAfterDispose, "disposed watcher must not fire again");
+    assert.equal(calls, 0, "disposed watcher must not fire");
   });
 
   it("fails softly when parent directory does not exist", () => {
@@ -466,66 +531,71 @@ describe("watchLogFile (#1611)", () => {
 });
 
 describe("OverlayScrollDetail live streaming integration (#1611)", () => {
-  it("updates wrapped inline tokens, follows tail at bottom, preserves manual scroll-up, and runs onDispose", () => {
-    const dir = makeTempDir("detail-live-");
-    tempDirs.push(dir);
-    const logPath = join(dir, "output.log");
-
-    // Seed enough lines to exceed a 14-row terminal viewHeight (14 - 8 = 6 visible rows)
-    const initial = Array.from({ length: 10 }, (_, i) => textDeltaLine(`line-${i}\n`)).join("\n");
-    writeFileSync(logPath, `${initial}\n${textDeltaLine("stream: Hel")}\n`);
-
-    const reader = createIncrementalLogReader(logPath);
-    const tui = fakeTui({ rows: 14 });
-    const theme = fakeTheme();
-    let disposed = 0;
-    const detail = new OverlayScrollDetail(
-      tui,
-      theme,
-      {
-        followTail: true,
-        footerHints: "Esc back",
-        tickMs: 60_000,
-        pollMs: 60_000,
-        onPoll: reader.readNewContent,
-        onDispose: () => { disposed++; },
-        getHeader: () => "header",
-        getBodyLines: () => reader.getLines(),
-      },
-      () => {},
-    );
-
+  it("renders inline tokens appended onto the active line on pollNow()", () => {
+    const h = makeLiveScrollHarness([textDeltaLine("stream: Hel")]);
     try {
-      const frame1 = detail.render(80);
-      assert.ok(frame1.some((l) => l.includes("stream: Hel")));
-
-      // Inline token appended onto the same last line updates immediately via pollNow()
-      appendFileSync(logPath, `${textDeltaLine("lo world")}\n`);
-      detail.pollNow();
-      const frame2 = detail.render(80);
-      assert.ok(frame2.some((l) => l.includes("stream: Hello world")));
-
-      // User scrolls up to top — subsequent streamed lines must NOT yank viewport back to bottom
-      detail.handleInput("\x1b[H"); // Home
-      const scrolledTop = detail.render(80);
-      assert.ok(scrolledTop.some((l) => l.includes("line-0")));
-      assert.ok(!scrolledTop.some((l) => l.includes("stream: Hello world")));
-
-      appendFileSync(logPath, `${textDeltaLine("\nnew-tail-line")}\n`);
-      detail.pollNow();
-      const stillAtTop = detail.render(80);
-      assert.ok(stillAtTop.some((l) => l.includes("line-0")), "scroll position must stay anchored when user scrolled up");
-      assert.ok(!stillAtTop.some((l) => l.includes("new-tail-line")));
-
-      // Pressing End re-engages auto-follow
-      detail.handleInput("\x1b[F"); // End
-      const backAtBottom = detail.render(80);
-      assert.ok(backAtBottom.some((l) => l.includes("new-tail-line")));
+      assert.ok(h.detail.render(80).some((l) => l.includes("stream: Hel")));
+      appendFileSync(h.logPath, `${textDeltaLine("lo world")}\n`);
+      h.detail.pollNow();
+      assert.ok(h.detail.render(80).some((l) => l.includes("stream: Hello world")));
     } finally {
-      detail.dispose();
-      detail.dispose(); // idempotent
+      h.detail.dispose();
     }
+  });
 
-    assert.equal(disposed, 1, "onDispose must run exactly once");
+  it("auto-follows newly streamed lines while pinned to bottom", () => {
+    const seed = Array.from({ length: 10 }, (_, i) => textDeltaLine(`line-${i}\n`));
+    const h = makeLiveScrollHarness(seed, 14);
+    try {
+      h.detail.render(80);
+      appendFileSync(h.logPath, `${textDeltaLine("newest-tail-line\n")}\n`);
+      h.detail.pollNow();
+      assert.ok(h.detail.render(80).some((l) => l.includes("newest-tail-line")));
+    } finally {
+      h.detail.dispose();
+    }
+  });
+
+  it("preserves manual scroll-up position when new lines stream in", () => {
+    const seed = Array.from({ length: 10 }, (_, i) => textDeltaLine(`line-${i}\n`));
+    const h = makeLiveScrollHarness(seed, 14);
+    try {
+      h.detail.render(80);
+      h.detail.handleInput("\x1b[H"); // Home
+      const atTop = h.detail.render(80);
+      assert.ok(atTop.some((l) => l.includes("line-0")));
+
+      appendFileSync(h.logPath, `${textDeltaLine("new-tail-line\n")}\n`);
+      h.detail.pollNow();
+      const stillAtTop = h.detail.render(80);
+      assert.ok(stillAtTop.some((l) => l.includes("line-0")));
+      assert.ok(!stillAtTop.some((l) => l.includes("new-tail-line")));
+    } finally {
+      h.detail.dispose();
+    }
+  });
+
+  it("re-engages auto-follow when user presses End", () => {
+    const seed = Array.from({ length: 10 }, (_, i) => textDeltaLine(`line-${i}\n`));
+    const h = makeLiveScrollHarness(seed, 14);
+    try {
+      h.detail.render(80);
+      h.detail.handleInput("\x1b[H"); // Home
+      h.detail.render(80);
+
+      appendFileSync(h.logPath, `${textDeltaLine("bottom-line\n")}\n`);
+      h.detail.pollNow();
+      h.detail.handleInput("\x1b[F"); // End
+      assert.ok(h.detail.render(80).some((l) => l.includes("bottom-line")));
+    } finally {
+      h.detail.dispose();
+    }
+  });
+
+  it("invokes onDispose exactly once across repeated dispose() calls", () => {
+    const h = makeLiveScrollHarness([textDeltaLine("hello")]);
+    h.detail.dispose();
+    h.detail.dispose();
+    assert.equal(h.getDisposed(), 1);
   });
 });

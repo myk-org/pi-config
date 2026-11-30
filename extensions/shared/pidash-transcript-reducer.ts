@@ -566,10 +566,12 @@ export function boundToolEndText(text: string, maxChars = ASYNC_TOOL_END_MAX_CHA
   return `${text.slice(0, headLen)}${marker}${text.slice(text.length - tailLen)}`;
 }
 
+const MIN_INLINE_OVERLAP = 8;
+
 /**
  * Compute only the newly appended suffix between consecutive `tool_execution_update`
  * payloads. Handles cumulative full-buffer snapshots, identical repeats, rolling tail
- * buffers (suffix/prefix overlap), and disjoint replacements.
+ * buffers of any overlap length (suffix/prefix overlap), and disjoint replacements.
  */
 export function computeIncrementalDelta(
   prev: string | undefined,
@@ -579,6 +581,8 @@ export function computeIncrementalDelta(
   if (!prev) return { delta: current, replaced: false };
   if (current === prev) return { delta: "", replaced: false };
   if (current.startsWith(prev)) return { delta: current.slice(prev.length), replaced: false };
+
+  // Fast path for long rolling-tail buffers sharing >= 64 chars.
   if (prev.length >= 64) {
     const anchor = prev.slice(-64);
     const idx = current.lastIndexOf(anchor);
@@ -588,14 +592,18 @@ export function computeIncrementalDelta(
         return { delta: current.slice(overlapLen), replaced: false };
       }
     }
-  } else {
-    const maxOverlap = Math.min(prev.length, current.length);
-    for (let k = maxOverlap; k >= 1; k--) {
-      if (prev.endsWith(current.slice(0, k))) {
-        return { delta: current.slice(k), replaced: false };
-      }
+  }
+
+  // Fallback for shorter overlaps (< 64 chars) on both short and long previous buffers.
+  // Require either a line boundary or >= MIN_INLINE_OVERLAP chars to avoid false 1-char matches.
+  const maxShort = Math.min(63, prev.length, current.length);
+  for (let k = maxShort; k >= 1; k--) {
+    const candidate = current.slice(0, k);
+    if ((k >= MIN_INLINE_OVERLAP || candidate.endsWith("\n")) && prev.endsWith(candidate)) {
+      return { delta: current.slice(k), replaced: false };
     }
   }
+
   return { delta: current, replaced: true };
 }
 
@@ -616,13 +624,12 @@ export function appendAsyncAgentEventText(
   if (inner.type === "message_update" && inner.assistantMessageEvent) {
     const ae = inner.assistantMessageEvent;
     if (ae.type === "text_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
-      if (st.mode === "thinking") {
-        if (ae.delta.startsWith("\n")) {
-          tracked.text += tracked.text.endsWith("\n") ? ae.delta : `\n${ae.delta}`;
-        } else {
-          tracked.text += tracked.text.endsWith("\n") ? `\n${ae.delta}` : `\n\n${ae.delta}`;
-        }
-      } else if ((st.mode === "tool_update" || st.mode === "block") && tracked.text && !tracked.text.endsWith("\n")) {
+      if (
+        (st.mode === "thinking" || st.mode === "tool_update" || st.mode === "block") &&
+        tracked.text &&
+        !tracked.text.endsWith("\n") &&
+        !ae.delta.startsWith("\n")
+      ) {
         tracked.text += `\n${ae.delta}`;
       } else {
         tracked.text += ae.delta;
@@ -658,7 +665,13 @@ export function appendAsyncAgentEventText(
     const current = extractToolContentText(inner.partialResult?.content);
     if (current) {
       const prev = st.toolPartials.get(callKey);
-      const { delta, replaced } = computeIncrementalDelta(prev, current);
+      // After browser hydration or daemon reconciliation, a fresh tracked object has no
+      // WeakMap history yet — deduplicate against its restored text tail so cumulative
+      // updates do not repeat output already rendered on the card.
+      const hydratedBaseline = prev === undefined && st.mode === "idle" && tracked.text.length > 0
+        ? tracked.text
+        : undefined;
+      const { delta, replaced } = computeIncrementalDelta(prev ?? hydratedBaseline, current);
       if (st.toolPartials.has(callKey)) {
         st.toolPartials.delete(callKey);
       } else if (st.toolPartials.size >= ASYNC_TRACKED_TOOL_CALLS_MAX) {
@@ -667,7 +680,10 @@ export function appendAsyncAgentEventText(
       }
       st.toolPartials.set(callKey, current);
       if (delta) {
-        const sameStream = st.mode === "tool_update" && st.activeToolCallId === callKey && !replaced;
+        const continuedFromHydrated = hydratedBaseline !== undefined && !replaced;
+        const sameStream =
+          (st.mode === "tool_update" && st.activeToolCallId === callKey && !replaced) ||
+          continuedFromHydrated;
         const prefix = !sameStream && tracked.text && !tracked.text.endsWith("\n") ? "\n" : "";
         tracked.text += `${prefix}${delta}`;
         st.mode = "tool_update";

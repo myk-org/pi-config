@@ -733,7 +733,11 @@ export function registerAsyncAgents(
       return fragment;
     }
   }
-  function readPartialWorkerOutput(job: Pick<AsyncJob, "id" | "workerDir">, budget: number): string {
+  function readPartialWorkerOutput(
+    job: Pick<AsyncJob, "id" | "workerDir">,
+    budget: number,
+    opts?: { includeLiveProgress?: boolean },
+  ): string {
     const outputPath = path.join(job.workerDir, "output.log");
     try {
       if (!fs.existsSync(outputPath)) {
@@ -761,10 +765,15 @@ export function registerAsyncAgents(
         log.debug("kill_output_tail_read", { job: job.id, size, read: MAX_TAIL_BYTES });
       }
       // Concatenate each parsed chunk VERBATIM via the stateful stream parser so inline
-      // deltas ("Hel" + "lo") stay joined, tool_execution_update progress is deduplicated,
-      // and thinking/tool/agent transitions break onto clean lines.
+      // deltas ("Hel" + "lo") stay joined and tool/agent transitions break onto clean lines.
+      // Thinking and intermediate tool stdout are excluded by default so killed-worker
+      // recoveries delivered to the orchestrator LLM are not displaced by internal progress.
       let text = "";
-      const streamParser = createAsyncStreamParser();
+      const includeLive = opts?.includeLiveProgress === true;
+      const streamParser = createAsyncStreamParser({
+        includeThinking: includeLive,
+        includeToolUpdates: includeLive,
+      });
       // Truncated-record recovery runs on any line that fails to parse, but recoverTruncatedDelta
       // decides on what the line CONTAINS: a partial assistant event keeps its type markers,
       // while stderr and complete-but-rejected events never qualify. `usedTailRead && i === 0`
@@ -2194,6 +2203,10 @@ export function registerAsyncAgents(
       reviveJob: (job) => reviveAsyncJob(job),
       formatDuration,
       readLiveStatus: (workerDir) => readAsyncStatus(workerDir),
+      readJobOutput: (id) =>
+        listSyncAgentRunsWithFinished().find((r) => r.id === id)?.outputTail
+        ?? asyncState.jobs.get(id)?.output
+        ?? recentFinishedJobs.get(id)?.output,
     });
   }
 
@@ -2248,7 +2261,7 @@ export function registerAsyncAgents(
         const job = matches[0];
         const budget = Math.max(200, Math.min(20000, params.max_chars ?? 4000));
         let tail = job.workerDir
-          ? readPartialWorkerOutput({ id: job.id, workerDir: job.workerDir }, budget)
+          ? readPartialWorkerOutput({ id: job.id, workerDir: job.workerDir }, budget, { includeLiveProgress: true })
           : "";
         if (!tail) {
           const memOutput = (

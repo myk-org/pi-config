@@ -226,12 +226,21 @@ export function formatStreamChunkText(chunk: AsyncStreamChunk, prevText = ""): s
   return needsNewline ? `\n${chunk.text}` : chunk.text;
 }
 
+export interface AsyncStreamParserOptions {
+  /** Include `thinking_delta` chunks (default false so killed/crashed LLM results stay focused on output). */
+  includeThinking?: boolean;
+  /** Include deduplicated `tool_execution_update` chunks (default false so killed/crashed LLM results stay focused on output). */
+  includeToolUpdates?: boolean;
+}
+
 /**
  * Stateful JSONL stream parser for async/sync agent output streams.
  * Tracks inline vs block transitions (`text`, `thinking`, `tool_update`, tool/agent boundaries)
  * and deduplicates cumulative `tool_execution_update` progress snapshots per `toolCallId`.
  */
-export function createAsyncStreamParser(): AsyncStreamParser {
+export function createAsyncStreamParser(opts?: AsyncStreamParserOptions): AsyncStreamParser {
+  const includeThinking = opts?.includeThinking === true;
+  const includeToolUpdates = opts?.includeToolUpdates === true;
   let mode: "idle" | "text" | "thinking" | "tool_update" | "block" = "idle";
   let activeToolCallId = "";
   const toolPartials = new Map<string, string>();
@@ -259,13 +268,11 @@ export function createAsyncStreamParser(): AsyncStreamParser {
     if (ev.type === "message_update" && ev.assistantMessageEvent) {
       const ae = ev.assistantMessageEvent;
       if (ae.type === "text_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
-        const wasThinking = mode === "thinking";
         const startNewLine = mode !== "idle" && mode !== "text";
         mode = "text";
-        const text = wasThinking && !ae.delta.startsWith("\n") ? `\n${ae.delta}` : ae.delta;
-        return { kind: "text", text, startNewLine };
+        return { kind: "text", text: ae.delta, startNewLine };
       }
-      if (ae.type === "thinking_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
+      if (includeThinking && ae.type === "thinking_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
         if (mode === "thinking") {
           return { kind: "thinking", text: ae.delta, startNewLine: false };
         }
@@ -291,7 +298,7 @@ export function createAsyncStreamParser(): AsyncStreamParser {
       };
     }
 
-    if (ev.type === "tool_execution_update") {
+    if (includeToolUpdates && ev.type === "tool_execution_update") {
       const callKey = typeof ev.toolCallId === "string" && ev.toolCallId ? ev.toolCallId : "__default__";
       const current =
         extractToolContentText(ev.partialResult?.content) ||

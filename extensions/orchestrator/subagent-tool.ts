@@ -545,11 +545,22 @@ export async function runSingleAgent(
         stdio: ["ignore", "pipe", "pipe"],
         env: spec.env,
       });
-      const streamParser = createAsyncStreamParser();
+      const streamParser = createAsyncStreamParser({ includeThinking: true, includeToolUpdates: true });
       let buf = "";
       let sawTextDelta = false;
       let lastEndedWithNewline = false;
       if (proc.pid != null) syncRun.setPid(proc.pid);
+
+      const appendParsedEvent = (ev: unknown, markStreamedText = false) => {
+        const chunk = streamParser.parseEvent(ev);
+        if (!chunk) return;
+        if (markStreamedText && chunk.kind === "text") sawTextDelta = true;
+        const formatted = formatStreamChunkText(chunk, lastEndedWithNewline ? "\n" : "");
+        if (formatted) {
+          syncRun.appendOutput(formatted);
+          lastEndedWithNewline = formatted.endsWith("\n");
+        }
+      };
 
       const processLine = (line: string) => {
         if (!line.trim()) return;
@@ -559,15 +570,7 @@ export async function runSingleAgent(
         } catch {
           return;
         }
-        const chunk = streamParser.parseEvent(ev);
-        if (chunk) {
-          if (chunk.kind === "text") sawTextDelta = true;
-          const formatted = formatStreamChunkText(chunk, lastEndedWithNewline ? "\n" : "");
-          if (formatted) {
-            syncRun.appendOutput(formatted);
-            lastEndedWithNewline = formatted.endsWith("\n");
-          }
-        }
+        appendParsedEvent(ev, true);
         if (ev.type === "message_end" && ev.message) {
           const msg = ev.message as Message;
           cur.messages.push(msg);
@@ -583,7 +586,12 @@ export async function runSingleAgent(
                 .filter((p): p is { type: "text"; text: string } => p.type === "text" && typeof p.text === "string")
                 .map((p) => p.text)
                 .join("");
-              if (textParts) syncRun.appendOutput(textParts);
+              if (textParts) {
+                appendParsedEvent({
+                  type: "message_update",
+                  assistantMessageEvent: { type: "text_delta", delta: textParts },
+                });
+              }
             }
             cur.usage.turns++;
             const u = msg.usage;

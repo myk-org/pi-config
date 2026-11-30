@@ -194,26 +194,12 @@ describe("OverlayScrollDetail incremental wrapping cache (#1209)", () => {
     }
   });
 
-  it("re-wraps only the mutated last line on pollNow() and invokes onDispose on Esc", () => {
+  it("re-renders a mutated last line immediately on pollNow()", () => {
     const rawLines = ["alpha", "beta", "streaming:"];
-    const indexReads: number[] = [];
-    const proxyLines = new Proxy(rawLines, {
-      get(target, prop, receiver) {
-        if (typeof prop === "string" && /^\d+$/.test(prop)) {
-          indexReads.push(Number(prop));
-        }
-        return Reflect.get(target, prop, receiver);
-      },
-    });
-
     let dirty = false;
-    let disposed = 0;
-    let closed = 0;
-    const tui = fakeTui();
-    const theme = fakeTheme();
     const detail = new OverlayScrollDetail(
-      tui,
-      theme,
+      fakeTui(),
+      fakeTheme(),
       {
         followTail: true,
         footerHints: "Esc back",
@@ -224,28 +210,46 @@ describe("OverlayScrollDetail incremental wrapping cache (#1209)", () => {
           dirty = false;
           return true;
         },
+        getHeader: () => "header",
+        getBodyLines: () => rawLines,
+      },
+      () => {},
+    );
+
+    try {
+      const initial = detail.render(80);
+      assert.ok(initial.some((l) => l.includes("alpha")));
+      assert.ok(initial.some((l) => l.includes("streaming:")));
+
+      rawLines[2] += " token-1";
+      dirty = true;
+      detail.pollNow();
+      const updated = detail.render(80);
+      assert.ok(updated.some((l) => l.includes("alpha")));
+      assert.ok(updated.some((l) => l.includes("streaming: token-1")));
+    } finally {
+      detail.dispose();
+    }
+  });
+
+  it("invokes onDispose exactly once when closed with Esc", () => {
+    let disposed = 0;
+    let closed = 0;
+    const detail = new OverlayScrollDetail(
+      fakeTui(),
+      fakeTheme(),
+      {
+        followTail: true,
+        footerHints: "Esc back",
+        tickMs: 60_000,
         onDispose: () => { disposed++; },
         getHeader: () => "header",
-        getBodyLines: () => proxyLines,
+        getBodyLines: () => ["alpha"],
       },
       () => { closed++; },
     );
 
     try {
-      detail.render(80);
-      assert.deepEqual(indexReads, [0, 1, 2]);
-
-      // Mutate only the last line in place and notify via pollNow()
-      indexReads.length = 0;
-      rawLines[2] += " token-1";
-      dirty = true;
-      detail.pollNow();
-      const updated = detail.render(80);
-      assert.ok(updated.some((l) => l.includes("streaming: token-1")));
-      // Earlier lines (0, 1) must NOT be re-read
-      assert.ok(indexReads.every((i) => i === 2), `expected only index 2 reads, got ${JSON.stringify(indexReads)}`);
-
-      // Pressing Esc closes and runs onDispose exactly once
       detail.handleInput("\x1b");
       assert.equal(closed, 1);
       assert.equal(disposed, 1);

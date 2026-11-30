@@ -440,7 +440,7 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
     assert.equal(tracked.text, "\n🔧 read src/index.ts (offset: 1, limit: 20)");
   });
 
-  it("streams thinking_delta, deduplicated tool_execution_update, and fuller bounded tool_execution_end in appendAsyncAgentEventText (#1611)", () => {
+  it("streams thinking_delta inline with a single-newline transition to text_delta (#1611)", () => {
     const tracked = { text: "" };
     assert.equal(
       appendAsyncAgentEventText(tracked, {
@@ -458,13 +458,22 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
     );
     assert.equal(
       appendAsyncAgentEventText(tracked, {
-        type: "tool_execution_start",
-        toolCallId: "c1",
-        toolName: "bash",
-        args: { command: "npm test" },
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "Done." },
       }),
       true,
     );
+    assert.equal(tracked.text, "💭 Thinking:\nCheck files.\nDone.");
+  });
+
+  it("deduplicates cumulative tool_execution_update snapshots in appendAsyncAgentEventText (#1611)", () => {
+    const tracked = { text: "" };
+    appendAsyncAgentEventText(tracked, {
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "npm test" },
+    });
     assert.equal(
       appendAsyncAgentEventText(tracked, {
         type: "tool_execution_update",
@@ -473,7 +482,6 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
       }),
       true,
     );
-    // Exact repeat is suppressed
     assert.equal(
       appendAsyncAgentEventText(tracked, {
         type: "tool_execution_update",
@@ -482,7 +490,6 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
       }),
       false,
     );
-    // Cumulative snapshot appends only the new delta
     assert.equal(
       appendAsyncAgentEventText(tracked, {
         type: "tool_execution_update",
@@ -491,6 +498,26 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
       }),
       true,
     );
+    assert.equal(tracked.text.match(/step 1/g)?.length, 1);
+    assert.ok(tracked.text.includes("step 2"));
+  });
+
+  it("deduplicates cumulative tool_execution_update after snapshot hydration/reconciliation (#1611)", () => {
+    // Fresh object hydrated from session_snapshot has no prior WeakMap state.
+    const hydrated = { text: "\n🔧 bash npm test\nstep 1\n" };
+    assert.equal(
+      appendAsyncAgentEventText(hydrated, {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "step 1\nstep 2\n" }] },
+      }),
+      true,
+    );
+    assert.equal(hydrated.text, "\n🔧 bash npm test\nstep 1\nstep 2\n");
+  });
+
+  it("retains up to 1000 chars of tool_execution_end output in appendAsyncAgentEventText (#1611)", () => {
+    const tracked = { text: "" };
     const medium = "R".repeat(500);
     assert.equal(
       appendAsyncAgentEventText(tracked, {
@@ -501,10 +528,7 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
       }),
       true,
     );
-    assert.ok(tracked.text.includes("💭 Thinking:\nCheck files."));
-    assert.equal(tracked.text.match(/step 1/g)?.length, 1);
-    assert.ok(tracked.text.includes("step 2"));
-    assert.ok(tracked.text.includes(`✓ ${medium}`), "tool_execution_end should retain up to 1000 chars");
+    assert.ok(tracked.text.includes(`✓ ${medium}`));
   });
 });
 
