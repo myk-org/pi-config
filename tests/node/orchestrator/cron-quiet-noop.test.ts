@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { afterEach, describe, it } from "node:test";
+import { after, afterEach, before, describe, it } from "node:test";
 import {
   registerAsyncAgents,
   shouldSuppressQuietNoop,
@@ -35,8 +35,16 @@ import { getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/fil
 import { fakeAgent, fakeSpawnProcess } from "../helpers/fake-async-runtime.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withIsolatedHome } from "../helpers/isolated-env.js";
 
-setGlobalSessionId("cron-quiet-noop-test");
+let restoreHome: (() => void) | undefined;
+before(() => {
+  restoreHome = withIsolatedHome(makeTempDir("cron-quiet-noop-home-"));
+  setGlobalSessionId("cron-quiet-noop-test");
+});
+after(() => {
+  restoreHome?.();
+});
 
 const NOW = 500_000;
 

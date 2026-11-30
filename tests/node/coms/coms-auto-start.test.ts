@@ -95,6 +95,7 @@ function writeWorkspaceSettings(workspace: string, comsDir: string, extraSetting
 		join(workspace, ".pi", "pi-config-settings.json"),
 		JSON.stringify({ coms_dir: comsDir, ...extraSettings }),
 	);
+	cleanupFns.push(withIsolatedComsEnv(comsDir));
 	clearSettingsCache();
 }
 

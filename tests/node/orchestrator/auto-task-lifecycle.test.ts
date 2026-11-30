@@ -2,7 +2,7 @@
  * Tests for autoCompleteTask() and autoMarkInProgress() task lifecycle helpers.
  * Run with: npx tsx --test tests/node/orchestrator/auto-task-lifecycle.test.ts
  */
-import { describe, it, beforeEach, afterEach } from "node:test";
+import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -27,10 +27,18 @@ import {
   resetSessionBridge,
 } from "../../../extensions/shared/session-bridge.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withIsolatedHome } from "../helpers/isolated-env.js";
 
 /** The lifecycle logger's own file — a warn-only pin proves these lines are not debug. */
 const LOG_NAME = "task-lifecycle";
-setGlobalSessionId("auto-task-lifecycle-test");
+let restoreHome: (() => void) | undefined;
+before(() => {
+  restoreHome = withIsolatedHome(makeTempDir("auto-task-lifecycle-home-"));
+  setGlobalSessionId("auto-task-lifecycle-test");
+});
+after(() => {
+  restoreHome?.();
+});
 
 function logOffset(): number {
   const logPath = getPiLogPath(LOG_NAME);

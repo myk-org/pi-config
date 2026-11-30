@@ -16,7 +16,7 @@ import {
   verifiedPodmanPeerSandbox,
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
-import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { isolatedGitEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const VALID_CONTAINER = "pi-peer-myproj-worker-a1b2c3d4";
@@ -260,6 +260,7 @@ describe("Podman peer sandbox relaxed container-local rules", () => {
 
   it("emits audit log when mixed command exempts workspace rm alongside non-relaxable sudo", async () => {
     const { workspace, comsDir } = makeSandboxDirs();
+    const restoreHome = withIsolatedHome(makeTempDir("podman-sandbox-audit-home-"));
     const prevSid = (globalThis as any).__piConfigSessionId;
     const prevSidEnv = process.env.__PI_CONFIG_SESSION_ID;
     const prevParentSidEnv = process.env.__PI_PARENT_SESSION_ID;
@@ -292,6 +293,7 @@ describe("Podman peer sandbox relaxed container-local rules", () => {
       else process.env.__PI_CONFIG_SESSION_ID = prevSidEnv;
       if (prevSid === undefined) delete (globalThis as any).__piConfigSessionId;
       else (globalThis as any).__piConfigSessionId = prevSid;
+      restoreHome();
     }
   });
 

@@ -44,6 +44,7 @@ import {
   setLogLevelPin,
 } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 
 
 // ── detectSource ────────────────────────────────────────────────────
@@ -1019,17 +1020,21 @@ describe("registerSettingsTuiCommand", () => {
 describe("resolveSecretPrefill", () => {
   let tempDir: string;
   let globalDir: string;
+  let restoreComsEnv: (() => void) | undefined;
 
   beforeEach(() => {
     tempDir = makeTempDir("settings-secret-prefill-");
     mkdirSync(join(tempDir, ".git"), { recursive: true });
     mkdirSync(join(tempDir, ".pi"), { recursive: true });
     globalDir = makeTempDir("settings-secret-prefill-global-");
+    restoreComsEnv = withIsolatedComsEnv(join(tempDir, "coms"));
     setGlobalSettingsPath(join(globalDir, "pi-config-settings.json"));
     clearSettingsCache();
   });
 
   afterEach(() => {
+    restoreComsEnv?.();
+    restoreComsEnv = undefined;
     setGlobalSettingsPath(null);
     clearSettingsCache();
     rmSync(tempDir, { recursive: true, force: true });

@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { DANGEROUS, DANGEROUS_EXPLANATIONS, DANGEROUS_LABELS, DANGEROUS_RULES, dangerousPatternExplanation, dangerousPatternExplanations, isNoexecSyntaxCheck, segmentRunsGit } from "../../../extensions/orchestrator/bash-policy.js";
 import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
-import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { isolatedGitEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 import { commitTrailerModelId, formatReviewStateSummary, registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
 import { clearSettingsCache, getSettingsPath, setGlobalSettingsPath, getGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
@@ -4383,11 +4383,15 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
   let prevParentSessionIdEnv: string | undefined;
   let throwawaySessionId: string | undefined;
   let testLogDir: string | undefined;
+  let gateHomeDir: string | undefined;
+  let restoreHome: (() => void) | undefined;
 
   before(() => {
-    // Pin a throwaway session id (and clear any inherited parent session id)
-    // so audit-log assertions never depend on ambient __PI_CONFIG_SESSION_ID
-    // and cleanup never touches a parent agent's shared enforcement log dir.
+    // Pin a throwaway session id in an isolated temp HOME (and clear any inherited
+    // parent session id) so audit-log assertions never depend on ambient
+    // __PI_CONFIG_SESSION_ID and cleanup never touches a parent agent's shared log dir.
+    gateHomeDir = makeTempDir("enforcement-gate-home-");
+    restoreHome = withIsolatedHome(gateHomeDir);
     prevSessionId = (globalThis as any).__piConfigSessionId;
     prevSessionIdEnv = process.env.__PI_CONFIG_SESSION_ID;
     prevParentSessionIdEnv = process.env.__PI_PARENT_SESSION_ID;
@@ -4417,6 +4421,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
     else (globalThis as any).__piConfigSessionId = prevSessionId;
     if (prevSessionIdEnv === undefined) delete process.env.__PI_CONFIG_SESSION_ID;
     else process.env.__PI_CONFIG_SESSION_ID = prevSessionIdEnv;
+    restoreHome?.();
   });
 
   beforeEach(() => {
@@ -4790,6 +4795,9 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
 
   it("a global-scope write without a test override NEVER touches the real user settings (sandbox)", async () => {
     const tdir = makeTempDir("rl-sandbox-");
+    // Temporarily expose the real HOME only for this guard assertion so the
+    // NODE_TEST_CONTEXT global-settings sandbox engages against real homedir().
+    restoreHome?.();
     const realGlobal = join(homedir(), ".pi", "pi-config-settings.json");
     const realGlobalBefore = existsSync(realGlobal) ? readFileSync(realGlobal, "utf-8") : null;
     try {
@@ -4820,6 +4828,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       }
       clearTrackedSettingsCache();
       rmSync(tdir, { recursive: true, force: true });
+      if (gateHomeDir) restoreHome = withIsolatedHome(gateHomeDir);
     }
   });
   it("'always allow (everywhere)' stores in the GLOBAL settings file (explicit scope choice)", async () => {
@@ -5333,6 +5342,7 @@ describe("dangerous approval scopes + explanations (#1073)", () => {
 
   it("the store stays bounded when sessions never emit a shutdown (sidecar dispose)", () => {
     clearAllDangerousSessionApprovals();
+    const restoreHome = withIsolatedHome(makeTempDir("enforcement-evict-home-"));
     const prevSid = (globalThis as any).__piConfigSessionId;
     const prevSidEnv = process.env.__PI_CONFIG_SESSION_ID;
     const prevParentSidEnv = process.env.__PI_PARENT_SESSION_ID;
@@ -5362,6 +5372,7 @@ describe("dangerous approval scopes + explanations (#1073)", () => {
       else (globalThis as any).__piConfigSessionId = prevSid;
       if (prevSidEnv === undefined) delete process.env.__PI_CONFIG_SESSION_ID;
       else process.env.__PI_CONFIG_SESSION_ID = prevSidEnv;
+      restoreHome();
     }
   });
 });

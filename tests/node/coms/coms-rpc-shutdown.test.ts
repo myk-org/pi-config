@@ -1073,6 +1073,7 @@ describe("real Pi 1.7.0 supervised RPC peer shutdown E2E (#1488)", { skip: proce
 		mkdirSync(comsDir, { recursive: true });
 
 		writeFileSync(join(workDir, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }, null, 2));
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 		writeFileSync(
 			join(agentDir, "settings.json"),
 			JSON.stringify({ enableInstallTelemetry: false, packages: [process.cwd()] }, null, 2),

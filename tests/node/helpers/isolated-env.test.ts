@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import path from "node:path";
-import { isolatedChildEnv, isolatedGitEnv, withIsolatedComsEnv } from "./isolated-env.js";
+import { isolatedChildEnv, isolatedGitEnv, withIsolatedComsEnv, withIsolatedHome } from "./isolated-env.js";
 import { makeTempDir, TEST_RUN_ROOT } from "./temp-dirs.js";
 
 describe("isolated-env helpers (#1626)", () => {
@@ -143,6 +143,32 @@ describe("isolated-env helpers (#1626)", () => {
 			else process.env.PI_COMS_CONTAINER_NAME = savedContainer;
 			if (savedComsDir === undefined) delete process.env.PI_COMS_DIR;
 			else process.env.PI_COMS_DIR = savedComsDir;
+		}
+	});
+
+	it("withIsolatedHome redirects HOME/USERPROFILE and restores idempotently", () => {
+		const savedHome = process.env.HOME;
+		const savedUserProfile = process.env.USERPROFILE;
+		const outerHome = makeTempDir("isolated-home-outer-");
+		const innerHome = makeTempDir("isolated-home-inner-");
+		process.env.HOME = outerHome;
+		process.env.USERPROFILE = outerHome;
+		try {
+			const restore = withIsolatedHome(innerHome);
+			assert.equal(process.env.HOME, innerHome);
+			assert.equal(process.env.USERPROFILE, innerHome);
+			restore();
+			assert.equal(process.env.HOME, outerHome);
+			assert.equal(process.env.USERPROFILE, outerHome);
+			// Second restore is a no-op.
+			process.env.HOME = innerHome;
+			restore();
+			assert.equal(process.env.HOME, innerHome);
+		} finally {
+			if (savedHome === undefined) delete process.env.HOME;
+			else process.env.HOME = savedHome;
+			if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+			else process.env.USERPROFILE = savedUserProfile;
 		}
 	});
 });

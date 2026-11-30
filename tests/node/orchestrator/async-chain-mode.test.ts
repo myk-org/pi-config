@@ -1,4 +1,4 @@
-import { describe, it, afterEach } from "node:test";
+import { describe, it, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -8,16 +8,33 @@ import { registerSubagentTool } from "../../../extensions/orchestrator/subagent-
 import { fireOnComplete, firePendingCompletions, registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withIsolatedHome } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { fakeAgent, fakeSpawnProcess } from "../helpers/fake-async-runtime.js";
 
 
-/** Log writes are captured from the real file logger under a test session id. */
+/** Log writes are captured from the real file logger under an isolated temp HOME. */
 const LOG_SESSION = "async-chain-mode-test";
-setGlobalSessionId(LOG_SESSION);
-process.env.PI_LOG_SUBAGENT = "info";
-process.env.PI_LOG_ASYNC_AGENTS = "info";
-clearLogLevelCache();
+let restoreHome: (() => void) | undefined;
+let prevSubagentLog: string | undefined;
+let prevAsyncLog: string | undefined;
+before(() => {
+  restoreHome = withIsolatedHome(makeTempDir("async-chain-mode-home-"));
+  prevSubagentLog = process.env.PI_LOG_SUBAGENT;
+  prevAsyncLog = process.env.PI_LOG_ASYNC_AGENTS;
+  setGlobalSessionId(LOG_SESSION);
+  process.env.PI_LOG_SUBAGENT = "info";
+  process.env.PI_LOG_ASYNC_AGENTS = "info";
+  clearLogLevelCache();
+});
+after(() => {
+  restoreHome?.();
+  if (prevSubagentLog === undefined) delete process.env.PI_LOG_SUBAGENT;
+  else process.env.PI_LOG_SUBAGENT = prevSubagentLog;
+  if (prevAsyncLog === undefined) delete process.env.PI_LOG_ASYNC_AGENTS;
+  else process.env.PI_LOG_ASYNC_AGENTS = prevAsyncLog;
+  clearLogLevelCache();
+});
 
 function logOffset(name: string): number {
   const path = getPiLogPath(name);

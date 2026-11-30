@@ -8,12 +8,14 @@
 - Node tests: `npx tsx --test tests/node/**/*.test.ts`
 - Sidecar TS tests (required for `extensions/{providers,shared}/`): `npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts`
 - Architecture boundary gate (AST): `npm run check:arch`
+- Test isolation gate (zero-dep): `npm run check:test-isolation`
 - TypeScript gate (all 7 projects): `npm run typecheck` (test-only: `npm run typecheck:tests`)
-- Full verify: `prek run --all-files && tox && npm run check:arch && npm run typecheck`
+- Full verify: `prek run --all-files && tox && npm run check:arch && npm run check:test-isolation && npm run typecheck`
 
 ## Definition of Done
 
-1. All gates exit 0: `prek run --all-files`, `uv run --group tests pytest`, `npx tsx --test tests/node/**/*.test.ts`, `npm run check:arch`, `npm run typecheck`.
+1. All gates exit 0: `prek run --all-files`, `uv run --group tests pytest`, `npx tsx --test tests/node/**/*.test.ts`,
+   `npm run check:arch`, `npm run check:test-isolation`, `npm run typecheck`.
 2. Update docs when code/features change:
    - New, changed, or removed feature/command/tool → `docs/features.md` + `README.md` feature table (sync enforced by `tests/python/test_features_doc.py`);
      new prompt template → `docs/features.md` + `README.md` prompt table; new CLI tool/dep → `docs/features.md` + `README.md` tools table.

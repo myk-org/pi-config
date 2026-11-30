@@ -27,6 +27,7 @@ import { runSingleAgent } from "../../../extensions/orchestrator/subagent-tool.j
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withIsolatedHome } from "../helpers/isolated-env.js";
 
 /** Every run writes a worker dir under its cwd, so each test gets its own project dir. */
 let projectCwd = "";
@@ -293,6 +294,7 @@ test("a pre-placed status.json symlink is not followed", () => {
 
 test("a symlinked run dir is refused and logged", () => {
   reset();
+  const restoreHome = withIsolatedHome(makeTempDir("sync-agent-runs-home-"));
   const previousSid = (globalThis as any).__piConfigSessionId;
   setGlobalSessionId("sync-agent-runs-symlinked-dir-test");
   const logPath = getPiLogPath("sync-agent-runs")!;
@@ -312,12 +314,14 @@ test("a symlinked run dir is refused and logged", () => {
   } finally {
     if (previousSid === undefined) delete (globalThis as any).__piConfigSessionId;
     else (globalThis as any).__piConfigSessionId = previousSid;
+    restoreHome();
     reset();
   }
 });
 
 test("two sessions never share a worker dir", () => {
   reset();
+  const restoreHome = withIsolatedHome(makeTempDir("sync-agent-runs-sessions-home-"));
   const previousSid = (globalThis as any).__piConfigSessionId;
   try {
     setGlobalSessionId("session-a");
@@ -334,6 +338,7 @@ test("two sessions never share a worker dir", () => {
   } finally {
     if (previousSid === undefined) delete (globalThis as any).__piConfigSessionId;
     else (globalThis as any).__piConfigSessionId = previousSid;
+    restoreHome();
     reset();
   }
 });
