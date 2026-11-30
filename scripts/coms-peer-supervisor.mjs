@@ -347,6 +347,7 @@ async function startPodmanPeer() {
     hostAgentsDir,
     hostPromptsDir,
     hostPackageMounts,
+    hostGlobalPiMounts,
   } = prepareSandboxAgentDir({
     sandboxDir,
     hostAgentDir,
@@ -407,6 +408,7 @@ async function startPodmanPeer() {
     hostAgentsDir,
     hostPromptsDir,
     hostPackageMounts,
+    hostGlobalPiMounts,
     entrypointPath,
     gitconfigSeedPath,
     hostGlobalGitignorePath: mountableGlobalGitignorePath,

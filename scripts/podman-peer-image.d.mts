@@ -16,6 +16,26 @@ export declare const CONTAINER_GLOBAL_GITIGNORE_PATH: string;
 export declare const CONTAINER_HOST_QODO_DIR: string;
 export declare const MAX_SANDBOX_BACKUPS: number;
 export declare const PROJECT_PI_RESOURCE_DIRS: readonly string[];
+export declare const GLOBAL_PI_EXCLUDED_DIRS: Set<string>;
+export declare const PROJECT_PI_EXCLUDED_DIRS: Set<string>;
+export declare const GLOBAL_PI_STATIC_FILE_MOUNTS: ReadonlyArray<{
+  relSource: string;
+  stageName: string;
+  containerPath: string;
+  base: "pi" | "agent";
+  agentPlaceholder?: string;
+}>;
+export declare const GLOBAL_PI_STATIC_DIR_MOUNTS: ReadonlyArray<{
+  relSource: string;
+  stageName: string;
+  containerPath: string;
+  base: "pi" | "agent";
+  agentPlaceholderDir?: string;
+}>;
+export declare function isExcludedGlobalPiFileName(name: unknown): boolean;
+export declare function isExcludedProjectPiFileName(name: unknown): boolean;
+export declare function isExcludedProjectPiDirName(name: unknown): boolean;
+export declare function isAllowedGlobalPiContainerMountPath(containerPath: unknown): boolean;
 export declare const BUNDLED_CONTAINER_PACKAGES: Set<string>;
 export declare const MAX_COPY_DEPTH: number;
 export declare const VALID_PEER_CONTAINER_RE: RegExp;
@@ -55,6 +75,7 @@ export interface PodmanRunArgsOptions {
   hostAgentsDir?: string | null;
   hostPromptsDir?: string | null;
   hostPackageMounts?: Array<{ hostPath: string; containerPath: string }>;
+  hostGlobalPiMounts?: Array<{ hostPath: string; containerPath: string }>;
   entrypointPath: string;
   gitconfigSeedPath: string;
   hostGlobalGitignorePath?: string | null;
@@ -225,6 +246,7 @@ export interface SandboxAgentDirResult {
   hostAgentsDir: string | null;
   hostPromptsDir: string | null;
   hostPackageMounts: Array<{ hostPath: string; containerPath: string }>;
+  hostGlobalPiMounts: Array<{ hostPath: string; containerPath: string }>;
 }
 
 export declare function syncHostTreeDereferenced(
@@ -235,6 +257,7 @@ export declare function syncHostTreeDereferenced(
     skipNames?: Set<string> | string[];
     cleanDestination?: boolean;
     validateRealTarget?: (realTarget: string, srcPath: string) => boolean;
+    shouldSkipEntry?: (entryName: string, isDir: boolean) => boolean;
   },
 ): SyncHostTreeResult;
 export declare function resolveProjectPiSourceRoots(
@@ -277,9 +300,11 @@ export declare function resolveHostPackageInstallPath(
 export declare function prepareSandboxAgentDir(opts: {
   sandboxDir: string;
   hostAgentDir: string;
+  hostPiDir?: string;
   homeDir?: string;
   workspacePath?: string | null;
   piConfigDir?: string | null;
+  allowedExternalRoots?: string[];
   logger?: ReturnType<typeof createPodmanLogger>;
 }): SandboxAgentDirResult;
 export declare function prepareSandboxWorkspace(opts: {
