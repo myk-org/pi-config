@@ -8,6 +8,7 @@
  */
 
 import type {
+  AsyncAgentStreamSnapshot,
   ChatMessage,
   CompactCustomSummary,
   CompactCustomType,
@@ -544,6 +545,14 @@ interface AsyncAgentStreamState {
 
 const asyncAgentStreamStates = new WeakMap<object, AsyncAgentStreamState>();
 
+const ASYNC_STREAM_MODES = new Set<AsyncAgentStreamState["mode"]>([
+  "idle",
+  "text",
+  "thinking",
+  "tool_update",
+  "block",
+]);
+
 function getAsyncStreamState(tracked: object): AsyncAgentStreamState {
   let state = asyncAgentStreamStates.get(tracked);
   if (!state) {
@@ -551,6 +560,40 @@ function getAsyncStreamState(tracked: object): AsyncAgentStreamState {
     asyncAgentStreamStates.set(tracked, state);
   }
   return state;
+}
+
+/** Serialize per-tool async stream state for session_snapshot and daemon reconciliation. */
+export function snapshotAsyncAgentStreamState(tracked: object): AsyncAgentStreamSnapshot | undefined {
+  const st = asyncAgentStreamStates.get(tracked);
+  if (!st || (st.mode === "idle" && st.toolPartials.size === 0)) return undefined;
+  const toolPartials: Record<string, string> = {};
+  for (const [k, v] of st.toolPartials.entries()) {
+    toolPartials[k] = v;
+  }
+  return {
+    mode: st.mode,
+    activeToolCallId: st.activeToolCallId,
+    toolPartials,
+  };
+}
+
+/** Restore per-tool async stream state onto a hydrated or reconciled tracked object. */
+export function restoreAsyncAgentStreamState(
+  tracked: object,
+  snapshot: AsyncAgentStreamSnapshot | undefined,
+): void {
+  if (!snapshot || typeof snapshot !== "object") return;
+  const mode = ASYNC_STREAM_MODES.has(snapshot.mode) ? snapshot.mode : "idle";
+  const activeToolCallId = typeof snapshot.activeToolCallId === "string" ? snapshot.activeToolCallId : "";
+  const toolPartials = new Map<string, string>();
+  if (snapshot.toolPartials && typeof snapshot.toolPartials === "object") {
+    for (const [k, v] of Object.entries(snapshot.toolPartials)) {
+      if (typeof v !== "string") continue;
+      if (toolPartials.size >= ASYNC_TRACKED_TOOL_CALLS_MAX) break;
+      toolPartials.set(k, v);
+    }
+  }
+  asyncAgentStreamStates.set(tracked, { mode, activeToolCallId, toolPartials });
 }
 
 /** Bound tool output while preserving both opening context and final error/summary lines. */
@@ -665,13 +708,7 @@ export function appendAsyncAgentEventText(
     const current = extractToolContentText(inner.partialResult?.content);
     if (current) {
       const prev = st.toolPartials.get(callKey);
-      // After browser hydration or daemon reconciliation, a fresh tracked object has no
-      // WeakMap history yet — deduplicate against its restored text tail so cumulative
-      // updates do not repeat output already rendered on the card.
-      const hydratedBaseline = prev === undefined && st.mode === "idle" && tracked.text.length > 0
-        ? tracked.text
-        : undefined;
-      const { delta, replaced } = computeIncrementalDelta(prev ?? hydratedBaseline, current);
+      const { delta, replaced } = computeIncrementalDelta(prev, current);
       if (st.toolPartials.has(callKey)) {
         st.toolPartials.delete(callKey);
       } else if (st.toolPartials.size >= ASYNC_TRACKED_TOOL_CALLS_MAX) {
@@ -680,10 +717,7 @@ export function appendAsyncAgentEventText(
       }
       st.toolPartials.set(callKey, current);
       if (delta) {
-        const continuedFromHydrated = hydratedBaseline !== undefined && !replaced;
-        const sameStream =
-          (st.mode === "tool_update" && st.activeToolCallId === callKey && !replaced) ||
-          continuedFromHydrated;
+        const sameStream = st.mode === "tool_update" && st.activeToolCallId === callKey && !replaced;
         const prefix = !sameStream && tracked.text && !tracked.text.endsWith("\n") ? "\n" : "";
         tracked.text += `${prefix}${delta}`;
         st.mode = "tool_update";

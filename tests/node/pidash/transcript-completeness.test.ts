@@ -20,6 +20,8 @@ import {
   extractToolContentText,
   formatToolCallDetail,
   formatToolCallSummary as reducerFormatToolCallSummary,
+  restoreAsyncAgentStreamState,
+  snapshotAsyncAgentStreamState,
   type TranscriptRefs,
   type TranscriptSink,
 } from "../../../extensions/shared/pidash-transcript-reducer.ts";
@@ -503,8 +505,22 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
   });
 
   it("deduplicates cumulative tool_execution_update after snapshot hydration/reconciliation (#1611)", () => {
-    // Fresh object hydrated from session_snapshot has no prior WeakMap state.
-    const hydrated = { text: "\n🔧 bash npm test\nstep 1\n" };
+    const live = { text: "" };
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "npm test" },
+    });
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_update",
+      toolCallId: "c1",
+      partialResult: { content: [{ type: "text", text: "step 1\n" }] },
+    });
+
+    const hydrated = { text: live.text };
+    restoreAsyncAgentStreamState(hydrated, snapshotAsyncAgentStreamState(live));
+
     assert.equal(
       appendAsyncAgentEventText(hydrated, {
         type: "tool_execution_update",
@@ -514,6 +530,35 @@ describe("applyTranscriptEvent lossless tool lifecycle (#1479)", () => {
       true,
     );
     assert.equal(hydrated.text, "\n🔧 bash npm test\nstep 1\nstep 2\n");
+  });
+
+  it("preserves interleaved tool_execution_update opening text after hydration when it matches another tool header (#1611)", () => {
+    const live = { text: "" };
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "run-first" },
+    });
+    appendAsyncAgentEventText(live, {
+      type: "tool_execution_start",
+      toolCallId: "c2",
+      toolName: "bash",
+      args: { command: "echo abcdefgh" },
+    });
+
+    const hydrated = { text: live.text };
+    restoreAsyncAgentStreamState(hydrated, snapshotAsyncAgentStreamState(live));
+
+    assert.equal(
+      appendAsyncAgentEventText(hydrated, {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "abcdefghXYZ" }] },
+      }),
+      true,
+    );
+    assert.ok(hydrated.text.endsWith("\nabcdefghXYZ"), `expected full interleaved delta, got: ${hydrated.text}`);
   });
 
   it("retains up to 1000 chars of tool_execution_end output in appendAsyncAgentEventText (#1611)", () => {

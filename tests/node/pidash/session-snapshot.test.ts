@@ -1010,4 +1010,49 @@ describe("useMessageHandler session_snapshot hydration (#1398)", () => {
       "\n✗ ⚠️ Full output not saved: EACCES: permission denied",
     );
   });
+
+  it("carries per-tool streamState across reconcileActiveAsyncAgents and buildSessionSnapshot (#1611)", () => {
+    const { client } = makeClient();
+    const info: ActiveAsyncAgentInfo = {
+      id: "job-stream-state",
+      agent: "worker",
+      task: "test",
+      cwd: "/repo",
+      sessionId: client.session.sessionId,
+      text: "",
+    };
+
+    appendAsyncAgentEventText(info, {
+      type: "tool_execution_start",
+      toolCallId: "c1",
+      toolName: "bash",
+      args: { command: "pytest" },
+    });
+    appendAsyncAgentEventText(info, {
+      type: "tool_execution_update",
+      toolCallId: "c1",
+      partialResult: { content: [{ type: "text", text: "pass 1\n" }] },
+    });
+
+    assert.equal(reconcileActiveAsyncAgents(client, [info]), 1);
+    const snap = buildSessionSnapshot(client);
+    assert.deepEqual(snap.live.asyncMsgs["job-stream-state"]?.streamState?.toolPartials, {
+      c1: "pass 1\n",
+    });
+
+    // Subsequent cumulative update on the reconciled viewState deduplicates without repeating "pass 1"
+    applyEventToViewState(client, {
+      type: "async_agent_event",
+      id: "job-stream-state",
+      sessionId: client.session.sessionId,
+      event: {
+        type: "tool_execution_update",
+        toolCallId: "c1",
+        partialResult: { content: [{ type: "text", text: "pass 1\npass 2\n" }] },
+      },
+    });
+    const after = buildSessionSnapshot(client);
+    assert.equal(after.live.asyncMsgs["job-stream-state"]?.text.match(/pass 1/g)?.length, 1);
+    assert.ok(after.live.asyncMsgs["job-stream-state"]?.text.includes("pass 2"));
+  });
 });

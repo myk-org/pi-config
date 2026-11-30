@@ -3,6 +3,7 @@ import type { Dispatch, SetStateAction } from "react";
 import type { ChatMessage, NotificationPreferences, PiEvent, SessionInfo, TokenUsage } from "@/types";
 import {
   applyTranscriptEvent,
+  restoreAsyncAgentStreamState,
   trimMessageDisplayText,
   type TranscriptRefs,
   type TranscriptSink,
@@ -383,7 +384,13 @@ export function useMessageHandler(
           asyncMsgs: new Map(
             Object.entries(ev.live?.asyncMsgs ?? {})
               .filter(([, entry]) => Boolean(entry && typeof entry.msgId === "string"))
-              .map(([id, entry]) => [id, { ...entry }]),
+              .map(([id, entry]) => {
+                const tracked = { msgId: entry.msgId, text: entry.text };
+                if (entry.streamState) {
+                  restoreAsyncAgentStreamState(tracked, entry.streamState);
+                }
+                return [id, tracked] as const;
+              }),
           ),
         };
 

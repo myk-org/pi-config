@@ -206,11 +206,17 @@ export interface PendingUiRequestPayload {
   [key: string]: unknown;
 }
 
+export interface AsyncAgentStreamSnapshot {
+  mode: "idle" | "text" | "thinking" | "tool_update" | "block";
+  activeToolCallId: string;
+  toolPartials: Record<string, string>;
+}
+
 export interface SessionLiveState {
   think: { id: string; text: string; startTs: number };
   assist: { id: string; text: string };
   tool: { id: string; name: string; startTs: number; callId: string };
-  asyncMsgs: Record<string, { msgId: string; text: string }>;
+  asyncMsgs: Record<string, { msgId: string; text: string; streamState?: AsyncAgentStreamSnapshot }>;
   lastUserText: string;
 }
 
