@@ -21,6 +21,7 @@ let MemoryPanel: any;
 let ComsPanel: any;
 let QaPanel: any;
 let SidePanel: any;
+let InfoBar: any;
 let SessionSidebar: any;
 
 before(async () => {
@@ -35,6 +36,7 @@ before(async () => {
   ({ ComsPanel } = await vite.ssrLoadModule("/src/components/ComsPanel.tsx"));
   ({ QaPanel } = await vite.ssrLoadModule("/src/components/QaPanel.tsx"));
   ({ SidePanel } = await vite.ssrLoadModule("/src/components/SidePanel.tsx"));
+  ({ InfoBar } = await vite.ssrLoadModule("/src/components/InfoBar.tsx"));
   ({ SessionSidebar } = await vite.ssrLoadModule("/src/components/SessionSidebar.tsx"));
 });
 after(() => vite.close());
@@ -1159,5 +1161,57 @@ describe("QaPanel & SidePanel layout regressions (#1597)", () => {
       false,
       "tab bar should wrap instead of clipping horizontally",
     );
+  });
+
+  it("wraps InfoBar Row 1 controls without squeezing left stats under right actions", async () => {
+    installLocalStorageStub();
+    const { container } = installReactDomShim();
+    const session: SessionInfo = {
+      sessionId: "s-infobar-wrap-1597",
+      cwd: "/repo",
+      branch: "main",
+      gitDirty: false,
+      active: true,
+      activity: "idle",
+      model: "gemini-4-neon",
+      reasoning: true,
+      thinkingLevel: "medium",
+      contextWindow: 1_000_000,
+      startedAt: new Date().toISOString(),
+      lastActivity: Date.now(),
+    } as SessionInfo;
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(
+        createElement(InfoBar, {
+          session,
+          model: session.model,
+          tokens: { input: 214_000, output: 1_000 },
+          send: () => {},
+          onMessage: () => () => {},
+          activePanel: "qa",
+          onOpenPanel: () => {},
+          onCompact: () => {},
+        }),
+      );
+    });
+
+    const divs = elements(container, "div");
+    const row1 = divs.find((el) => el.getAttribute("data-testid") === "pidash-infobar-controls");
+    assert.ok(row1, "expected InfoBar Row 1 controls container");
+    const row1Class = row1.getAttribute("class") ?? "";
+    assert.match(row1Class, /\bflex-wrap\b/);
+    assert.match(row1Class, /\bgap-y-1\b/);
+    assert.doesNotMatch(row1Class, /\bh-7\b/);
+
+    const qaBtn = elements(container, "button").find((btn) => btn.getAttribute("title") === "Human Q&A reader");
+    assert.ok(qaBtn, "expected Human Q&A reader icon button in InfoBar");
+
+    const actionsZone = divs.find((el) => (el.getAttribute("class") ?? "").includes("ml-auto"));
+    assert.ok(actionsZone, "expected right-aligned actions zone in InfoBar Row 1");
+    assert.match(actionsZone.getAttribute("class") ?? "", /\bflex-wrap\b/);
+    assert.doesNotMatch(actionsZone.getAttribute("class") ?? "", /\bshrink-0\b/);
   });
 });
