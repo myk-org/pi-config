@@ -166,7 +166,19 @@ export function useMessageHandler(
     let replaying = false;
 
     const processEvent = (ev: PiEvent, sink: MessageSink, isReplay: boolean) => {
-      if (ev.type === "session_added" || ev.type === "session_removed") return;
+      if (ev.type === "session_added") return;
+      if (ev.type === "session_removed") {
+        if (ev.sessionId && sessionRef.current?.sessionId === ev.sessionId) {
+          log.debug("watched session removed — preserving transcript as inactive", { sessionId: ev.sessionId });
+          setStreaming(false);
+          setSession((prev) =>
+            prev && prev.sessionId === ev.sessionId
+              ? { ...prev, active: false, streaming: false, activity: "idle" }
+              : prev,
+          );
+        }
+        return;
+      }
       if (ev.type === "session_updated" && ev.session) {
         const update = ev.session;
         // Side effects stay OUT of the state updater: an updater may be

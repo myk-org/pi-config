@@ -116,9 +116,9 @@ export function isSessionOwnComsProject(session: Pick<SessionInfo, "cwd" | "coms
 }
 
 function sessionSortLabel(
-  session: Pick<SessionInfo, "sessionId" | "name" | "cwd" | "model" | "comsName" | "supervisedPeer">,
+  session: Pick<SessionInfo, "sessionId" | "name" | "cwd" | "model" | "comsName" | "supervisedPeer" | "subagentChild" | "subagentAgent" | "subagentName">,
 ): string {
-  if (session.supervisedPeer) {
+  if (session.subagentChild || session.supervisedPeer) {
     const label = sessionRowDisplayLabel(session);
     if (label && label !== "—") return label;
   }
@@ -134,15 +134,21 @@ function normalizeLabelToken(value: string | undefined | null): string {
 
 /**
  * Primary sidebar row label for a session.
- * Prefers `comsName` whenever `preferComsName` is true OR `session.supervisedPeer` is true
- * (unless explicitly overridden with `preferComsName: false`) and the session title is empty
- * or merely repeats the model name (e.g. "Gemini 4 Neon"), so supervised peers remain
- * distinguishable across nested rows, Pinned, Archived, and cross-project Coms (#1481, #1527).
+ * - For `subagentChild: true`, prefers `subagentName || subagentAgent` (#1610).
+ * - Prefers `comsName` whenever `preferComsName` is true OR `session.supervisedPeer` is true
+ *   (unless explicitly overridden with `preferComsName: false`) and the session title is empty
+ *   or merely repeats the model name (e.g. "Gemini 4 Neon"), so supervised peers remain
+ *   distinguishable across nested rows, Pinned, Archived, and cross-project Coms (#1481, #1527).
  */
 export function sessionRowDisplayLabel(
-  session: Pick<SessionInfo, "name" | "model" | "comsName" | "supervisedPeer">,
+  session: Pick<SessionInfo, "name" | "model" | "comsName" | "supervisedPeer" | "subagentChild" | "subagentAgent" | "subagentName">,
   opts: { preferComsName?: boolean } = {},
 ): string {
+  if (session.subagentChild) {
+    const subName = session.subagentName?.trim() || "";
+    const subAgent = session.subagentAgent?.trim() || "";
+    return subName || subAgent || session.name?.trim() || session.model?.trim() || "subagent";
+  }
   const name = session.name?.trim() || "";
   const model = session.model?.trim() || "";
   const comsName = session.comsName?.trim() || "";
@@ -173,10 +179,14 @@ export function isSessionWaitingForInput(
 
 /** Format `document.title` for the active watched session (or `"pidash"` when none selected). */
 export function formatDocumentTitle(
-  session: Pick<SessionInfo, "sessionId" | "name" | "cwd" | "model" | "active" | "activity"> | null | undefined,
+  session: Pick<SessionInfo, "sessionId" | "name" | "cwd" | "model" | "active" | "activity" | "subagentChild" | "subagentAgent" | "subagentName"> | null | undefined,
   hasPendingPrompt = false,
 ): string {
   if (!session) return "pidash";
+  if (session.subagentChild) {
+    const subLabel = sessionRowDisplayLabel(session);
+    return `⚡ ${subLabel} — pidash`;
+  }
   const label = session.name?.trim()
     || (session.cwd || "").replace(/\/+$/, "").split("/").pop()
     || session.cwd?.trim()
@@ -381,7 +391,9 @@ export interface SidebarProjectGroup {
   nodes: SidebarSessionNode[];
   /** Same-project supervised peers matched by `comsProject` or via a pinned/archived owner in this project. */
   projectPeers: SessionInfo[];
-  /** Flat visual order of all sessions in this group (each parent followed by its children, then `projectPeers`). */
+  /** Live subagent children matched to this project folder when their spawning parent session is absent (#1610). */
+  projectSubagents: SessionInfo[];
+  /** Flat visual order of all sessions in this group (each parent followed by its subagents/peers, then `projectPeers`). */
   sessions: SessionInfo[];
 }
 
@@ -396,6 +408,10 @@ export interface SidebarSessionPartitions {
   /** Strictly cross-project or unattached COMS peers (empty when all sessions belong to local projects). */
   coms: SidebarComsGroup[];
   archived: SessionInfo[];
+  /** Live subagent children grouped by their spawning `parentSessionId` (Main LLM or Supervised Peer) (#1610). */
+  subagentsByParent: Map<string, SessionInfo[]>;
+  /** Live subagent children whose parent session and project folder are both absent (#1610). */
+  orphanSubagents: SessionInfo[];
 }
 
 function peerBelongsToParentProject(
@@ -429,10 +445,15 @@ export function partitionSidebarSessions(
   const pinned: SessionInfo[] = [];
   const regularInteractive: SessionInfo[] = [];
   const regularSupervised: SessionInfo[] = [];
+  const regularSubagents: SessionInfo[] = [];
   const archived: SessionInfo[] = [];
 
   for (const s of sessions) {
-    if (opts.archivedIds.has(s.sessionId)) {
+    // Subagent children are ephemeral read-only attachments: never archived, never pinned,
+    // never registered as top-level interactive owners or project roots (#1610).
+    if (s.subagentChild === true) {
+      regularSubagents.push(s);
+    } else if (opts.archivedIds.has(s.sessionId)) {
       archived.push(s);
     } else if (opts.pinnedIds.has(s.sessionId)) {
       pinned.push(s);
@@ -459,7 +480,7 @@ export function partitionSidebarSessions(
   const ensureProjectGroup = (projectKey: string, name: string, cwd: string): SidebarProjectGroup => {
     let group = groupByProjectKey.get(projectKey);
     if (!group) {
-      group = { id: projectKey, name, cwd, nodes: [], projectPeers: [], sessions: [] };
+      group = { id: projectKey, name, cwd, nodes: [], projectPeers: [], projectSubagents: [], sessions: [] };
       groupByProjectKey.set(projectKey, group);
       groups.push(group);
     }
@@ -583,14 +604,80 @@ export function partitionSidebarSessions(
     addToComs(peer.comsProject?.trim() || "unattached", peer);
   }
 
+  // Attach live subagent children under their direct spawning parent (Main LLM OR Supervised Peer),
+  // falling back to matching project folder or orphanSubagents when the parent is absent (#1610).
+  const knownParentIds = new Set<string>();
+  for (const s of pinned) knownParentIds.add(s.sessionId);
+  for (const s of regularInteractive) knownParentIds.add(s.sessionId);
+  for (const s of regularSupervised) knownParentIds.add(s.sessionId);
+  for (const s of archived) knownParentIds.add(s.sessionId);
+
+  const subagentsByParent = new Map<string, SessionInfo[]>();
+  const orphanSubagents: SessionInfo[] = [];
+
+  const matchProjectGroupByCwd = (cwd: string | undefined): SidebarProjectGroup | null => {
+    const normalized = normalizeProjectPath(cwd);
+    if (!normalized) return null;
+    const exact = groupByProjectKey.get(normalized);
+    if (exact) return exact;
+    let best: SidebarProjectGroup | null = null;
+    for (const g of groups) {
+      const gPath = normalizeProjectPath(g.cwd);
+      if (!gPath) continue;
+      if (normalized.startsWith(`${gPath}/`) || normalized.startsWith(`${gPath}\\`)) {
+        if (!best || gPath.length > normalizeProjectPath(best.cwd).length) {
+          best = g;
+        }
+      }
+    }
+    return best;
+  };
+
+  for (const sub of regularSubagents) {
+    const parentId = sub.parentSessionId?.trim();
+    if (parentId && knownParentIds.has(parentId)) {
+      const list = subagentsByParent.get(parentId) ?? [];
+      list.push(sub);
+      subagentsByParent.set(parentId, list);
+      continue;
+    }
+    const owningGroup = matchProjectGroupByCwd(sub.cwd);
+    if (owningGroup) {
+      owningGroup.projectSubagents.push(sub);
+    } else {
+      orphanSubagents.push(sub);
+    }
+  }
+
+  const sortSubagents = (a: SessionInfo, b: SessionInfo) => {
+    const startDiff = (a.startedAt || "").localeCompare(b.startedAt || "");
+    if (startDiff !== 0) return startDiff;
+    return sessionSortLabel(a).localeCompare(sessionSortLabel(b));
+  };
+  for (const list of subagentsByParent.values()) list.sort(sortSubagents);
+  orphanSubagents.sort(sortSubagents);
+
   for (const group of groups) {
     const flat: SessionInfo[] = [];
     for (const node of group.nodes) {
       node.children.sort(sortByActiveThenLabel);
-      flat.push(node.session, ...node.children);
+      flat.push(node.session);
+      const directSubs = subagentsByParent.get(node.session.sessionId);
+      if (directSubs) flat.push(...directSubs);
+      for (const child of node.children) {
+        flat.push(child);
+        const peerSubs = subagentsByParent.get(child.sessionId);
+        if (peerSubs) flat.push(...peerSubs);
+      }
     }
     group.projectPeers.sort(sortByActiveThenLabel);
-    flat.push(...group.projectPeers);
+    for (const peer of group.projectPeers) {
+      flat.push(peer);
+      const peerSubs = subagentsByParent.get(peer.sessionId);
+      if (peerSubs) flat.push(...peerSubs);
+    }
+    group.projectSubagents.sort(sortSubagents);
+    flat.push(...group.projectSubagents);
     group.sessions = flat;
   }
 
@@ -624,6 +711,8 @@ export function partitionSidebarSessions(
     groups,
     coms,
     archived,
+    subagentsByParent,
+    orphanSubagents,
   };
 }
 
@@ -638,10 +727,18 @@ export function flattenSidebarSessions(partitions: SidebarSessionPartitions): Se
       out.push(s);
     }
   };
-  pushUnique(partitions.pinned);
+  const pushWithSubagents = (list: readonly SessionInfo[]) => {
+    for (const s of list) {
+      pushUnique([s]);
+      const subs = partitions.subagentsByParent.get(s.sessionId);
+      if (subs) pushUnique(subs);
+    }
+  };
+  pushWithSubagents(partitions.pinned);
   for (const g of partitions.groups) pushUnique(g.sessions);
-  for (const c of partitions.coms) pushUnique(c.sessions);
-  pushUnique(partitions.archived);
+  for (const c of partitions.coms) pushWithSubagents(c.sessions);
+  pushUnique(partitions.orphanSubagents);
+  pushWithSubagents(partitions.archived);
   return out;
 }
 

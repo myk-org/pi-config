@@ -60,6 +60,7 @@ export function buildPidiffUrl(
 
 export function InfoBar({ session, model, tokens, send, onMessage, activePanel, onOpenPanel, onCompact }: Props) {
   const inactive = !session.active;
+  const isReadOnlySubagent = session.subagentChild === true;
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [projectSessions, setProjectSessions] = useState<ProjectSession[]>([]);
   const [thinkingLevel, setThinkingLevel] = useState(session.thinkingLevel || "medium");
@@ -242,6 +243,14 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 max-w-full">
       {/* Model */}
       <div className="relative min-w-[4.5rem] max-w-[16rem] shrink max-md:min-w-0 max-md:max-w-[90px]">
+        {isReadOnlySubagent ? (
+          <span
+            className="flex items-center gap-1 font-semibold text-foreground min-w-0 w-full cursor-default"
+            title={displayModel}
+          >
+            <Bot className="h-3.5 w-3.5 shrink-0" /> <span className="truncate min-w-0">{displayModel}</span>
+          </span>
+        ) : (
         <button
           className="flex items-center gap-1 font-semibold text-foreground hover:text-primary transition-colors min-w-0 w-full"
           title={displayModel}
@@ -252,7 +261,8 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         >
           <Bot className="h-3.5 w-3.5 shrink-0" /> <span className="truncate min-w-0">{displayModel}</span> <ChevronDown className="h-3 w-3 shrink-0" />
         </button>
-        {openMenu === "models" && (
+        )}
+        {!isReadOnlySubagent && openMenu === "models" && (
           <div
             id="model-menu"
             role="dialog"
@@ -297,6 +307,11 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
       {/* Thinking — compact on phones (icon + short level text) instead of
           hidden: it is the only browser control for set-thinking (Qodo R3). */}
       {supportsReasoning(session) && <div className="relative shrink-0 border-l border-border pl-2 max-md:border-l-0 max-md:pl-0">
+        {isReadOnlySubagent ? (
+          <span className="flex items-center gap-1 min-w-[3.75rem] cursor-default">
+            <Brain className="h-3.5 w-3.5" /> <span className="max-md:text-[10px]">{thinkingLevel}</span>
+          </span>
+        ) : (
         <button
           ref={thinkingButtonRef}
           className="flex items-center gap-1 hover:text-primary transition-colors min-w-[3.75rem]"
@@ -313,7 +328,8 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         >
           <Brain className="h-3.5 w-3.5" /> <span className="max-md:text-[10px]">{thinkingLevel}</span> <ChevronDown className="h-3 w-3 max-md:hidden" />
         </button>
-        {openMenu === "thinking" && (
+        )}
+        {!isReadOnlySubagent && openMenu === "thinking" && (
           <div
             id="thinking-level-menu"
             role="menu"
@@ -367,6 +383,17 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
       {/* Actions zone — right-aligned via ml-auto; wraps cleanly onto a second
           line instead of overlapping Row 1 stats on narrow center panes. */}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 ml-auto max-w-full">
+      {isReadOnlySubagent ? (
+        <span
+          data-testid="pidash-subagent-badge"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-medium shrink-0"
+          title={`Read-only live subagent${session.subagentAgent ? ` (${session.subagentAgent})` : ""}`}
+        >
+          <span aria-hidden="true">⚡</span>
+          <span>{session.subagentName || session.subagentAgent || "subagent"} (read-only)</span>
+        </span>
+      ) : (
+      <>
       {/* Cron — hidden on phones while idle (count 0): the bar must keep the
           action icons reachable on a phone-width column (Qodo R2). */}
       <div className={cn("relative inline-block shrink-0", cronTasks.count === 0 && "max-md:hidden")}>
@@ -597,6 +624,8 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           )}
         </div>
       </>
+      </>
+      )}
       </div>
       </div>
 
