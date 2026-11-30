@@ -113,7 +113,6 @@ export const GLOBAL_PI_STATIC_FILE_MOUNTS = [
 export const GLOBAL_PI_STATIC_DIR_MOUNTS = [
   { relSource: "skills", stageName: "host-pi-skills", containerPath: "/home/peer/.pi/skills", base: "pi" },
   { relSource: "rules", stageName: "host-rules", containerPath: "/home/peer/.pi/agent/rules", base: "agent", agentPlaceholderDir: "rules" },
-  { relSource: "themes", stageName: "host-themes", containerPath: "/home/peer/.pi/agent/themes", base: "agent", agentPlaceholderDir: "themes" },
 ];
 
 const ALLOWED_GLOBAL_PI_CONTAINER_PATHS = new Set([
@@ -1739,7 +1738,6 @@ function createGlobalPiSymlinkValidator({ homeDir, hostPiDir, hostAgentDir, allo
     path.join(hostAgentDir, "agents"),
     path.join(hostAgentDir, "prompts"),
     path.join(hostAgentDir, "rules"),
-    path.join(hostAgentDir, "themes"),
     path.join(hostAgentDir, "extensions"),
     path.join(homeDir, ".agents", "skills"),
   ]) {

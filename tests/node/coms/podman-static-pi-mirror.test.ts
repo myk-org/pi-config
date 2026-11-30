@@ -115,7 +115,7 @@ describe("Global ~/.pi/ & ~/.pi/agent/ static mirroring (#1606)", () => {
     fs.writeFileSync(path.join(hostPiDir, "web-search.json"), JSON.stringify({ provider: "exa" }));
     fs.writeFileSync(path.join(hostAgentDir, "mcp.json"), JSON.stringify({ mcpServers: { demo: { command: "demo" } } }));
 
-    // Global static dirs
+    // Global static dirs (themes is intentionally NOT mirrored — headless peers have no TUI)
     fs.mkdirSync(path.join(hostPiDir, "skills", "global-skill"), { recursive: true });
     fs.writeFileSync(path.join(hostPiDir, "skills", "global-skill", "SKILL.md"), "# Global Skill\n");
     fs.mkdirSync(path.join(hostAgentDir, "rules"), { recursive: true });
@@ -141,7 +141,6 @@ describe("Global ~/.pi/ & ~/.pi/agent/ static mirroring (#1606)", () => {
       "/home/peer/.pi/web-search.json",
       "/home/peer/.pi/skills",
       "/home/peer/.pi/agent/rules",
-      "/home/peer/.pi/agent/themes",
       "/home/peer/.pi/agent/mcp.json",
       "/home/peer/.pi/agent/extensions/gortex.json",
       "/home/peer/.pi/agent/extensions/custom.jsonc",
@@ -149,6 +148,7 @@ describe("Global ~/.pi/ & ~/.pi/agent/ static mirroring (#1606)", () => {
     for (const cp of expectedContainerPaths) {
       assert.ok(byContainer.has(cp), `expected global static mount for ${cp}`);
     }
+    assert.equal(byContainer.has("/home/peer/.pi/agent/themes"), false);
     assert.equal(byContainer.has("/home/peer/.pi/agent/extensions/local-ext.ts"), false);
     assert.equal(byContainer.has("/home/peer/.pi/agent/extensions/sub-ext"), false);
 
@@ -170,10 +170,6 @@ describe("Global ~/.pi/ & ~/.pi/agent/ static mirroring (#1606)", () => {
       "# User Rule\n",
     );
     assert.deepEqual(
-      JSON.parse(fs.readFileSync(path.join(byContainer.get("/home/peer/.pi/agent/themes")!, "midnight.json"), "utf8")),
-      { name: "midnight" },
-    );
-    assert.deepEqual(
       JSON.parse(fs.readFileSync(byContainer.get("/home/peer/.pi/agent/mcp.json")!, "utf8")),
       { mcpServers: { demo: { command: "demo" } } },
     );
@@ -184,7 +180,7 @@ describe("Global ~/.pi/ & ~/.pi/agent/ static mirroring (#1606)", () => {
 
     // Verify agentDir placeholders exist for mounts inside /home/peer/.pi/agent/
     assert.equal(fs.statSync(path.join(res.agentDir, "rules")).isDirectory(), true);
-    assert.equal(fs.statSync(path.join(res.agentDir, "themes")).isDirectory(), true);
+    assert.equal(fs.existsSync(path.join(res.agentDir, "themes")), false);
     assert.equal(fs.statSync(path.join(res.agentDir, "mcp.json")).isFile(), true);
     assert.equal(fs.statSync(path.join(res.agentDir, "extensions", "gortex.json")).isFile(), true);
     assert.equal(fs.statSync(path.join(res.agentDir, "extensions", "custom.jsonc")).isFile(), true);
@@ -399,6 +395,7 @@ describe("Global ~/.pi/ & ~/.pi/agent/ static mirroring (#1606)", () => {
     assert.equal(argv.some((a) => a.includes("has:colon")), false);
 
     assert.equal(isAllowedGlobalPiContainerMountPath("/home/peer/.pi/pi-config-settings.json"), true);
+    assert.equal(isAllowedGlobalPiContainerMountPath("/home/peer/.pi/agent/themes"), false);
     assert.equal(isAllowedGlobalPiContainerMountPath("/home/peer/.pi/agent/extensions/gortex.json"), true);
     assert.equal(isAllowedGlobalPiContainerMountPath("/home/peer/.pi/agent/extensions/discord-state.json"), false);
     assert.equal(isAllowedGlobalPiContainerMountPath("/home/peer/.pi/discord.env"), false);
