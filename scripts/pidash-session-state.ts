@@ -12,6 +12,8 @@ import {
   applyTranscriptEvent,
   ASYNC_AGENT_TEXT_MAX,
   extractToolContentText,
+  restoreAsyncAgentStreamState,
+  snapshotAsyncAgentStreamState,
   type TranscriptAddOptions,
   type TranscriptRefs,
   type TranscriptSink,
@@ -893,14 +895,17 @@ export function reconcileActiveAsyncAgents(
     });
 
     const tracked = state.asyncMsgs.get(agent.id);
-    if (tracked && agent.text) {
-      tracked.text = agent.text;
-      const body = tracked.text.trim();
-      if (body) {
-        patchViewMessage(state, tracked.msgId, (m) => {
-          const header = m.text.split("\n")[0];
-          return { ...m, text: `${header}\n${body}` };
-        });
+    if (tracked) {
+      restoreAsyncAgentStreamState(tracked, snapshotAsyncAgentStreamState(agent));
+      if (agent.text) {
+        tracked.text = agent.text;
+        const body = tracked.text.trim();
+        if (body) {
+          patchViewMessage(state, tracked.msgId, (m) => {
+            const header = m.text.split("\n")[0];
+            return { ...m, text: `${header}\n${body}` };
+          });
+        }
       }
     }
     reconciled++;
@@ -1073,9 +1078,10 @@ export function createAsyncAgentRegistry(
 
 export function buildSessionSnapshot(client: PiClient): SessionSnapshotPayload {
   const state = client.viewState;
-  const asyncMsgs: Record<string, { msgId: string; text: string }> = {};
+  const asyncMsgs: SessionSnapshotPayload["live"]["asyncMsgs"] = {};
   for (const [id, entry] of state.asyncMsgs.entries()) {
-    asyncMsgs[id] = { ...entry };
+    const streamState = snapshotAsyncAgentStreamState(entry);
+    asyncMsgs[id] = streamState ? { ...entry, streamState } : { ...entry };
   }
 
   const pendingUiRequests: PendingUiRequestPayload[] = [];

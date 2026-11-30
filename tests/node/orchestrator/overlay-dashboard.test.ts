@@ -193,4 +193,69 @@ describe("OverlayScrollDetail incremental wrapping cache (#1209)", () => {
       detail.dispose();
     }
   });
+
+  it("re-renders a mutated last line immediately on pollNow()", () => {
+    const rawLines = ["alpha", "beta", "streaming:"];
+    let dirty = false;
+    const detail = new OverlayScrollDetail(
+      fakeTui(),
+      fakeTheme(),
+      {
+        followTail: true,
+        footerHints: "Esc back",
+        tickMs: 60_000,
+        pollMs: 60_000,
+        onPoll: () => {
+          if (!dirty) return false;
+          dirty = false;
+          return true;
+        },
+        getHeader: () => "header",
+        getBodyLines: () => rawLines,
+      },
+      () => {},
+    );
+
+    try {
+      const initial = detail.render(80);
+      assert.ok(initial.some((l) => l.includes("alpha")));
+      assert.ok(initial.some((l) => l.includes("streaming:")));
+
+      rawLines[2] += " token-1";
+      dirty = true;
+      detail.pollNow();
+      const updated = detail.render(80);
+      assert.ok(updated.some((l) => l.includes("alpha")));
+      assert.ok(updated.some((l) => l.includes("streaming: token-1")));
+    } finally {
+      detail.dispose();
+    }
+  });
+
+  it("invokes onDispose exactly once when closed with Esc", () => {
+    let disposed = 0;
+    let closed = 0;
+    const detail = new OverlayScrollDetail(
+      fakeTui(),
+      fakeTheme(),
+      {
+        followTail: true,
+        footerHints: "Esc back",
+        tickMs: 60_000,
+        onDispose: () => { disposed++; },
+        getHeader: () => "header",
+        getBodyLines: () => ["alpha"],
+      },
+      () => { closed++; },
+    );
+
+    try {
+      detail.handleInput("\x1b");
+      assert.equal(closed, 1);
+      assert.equal(disposed, 1);
+    } finally {
+      detail.dispose();
+    }
+    assert.equal(disposed, 1);
+  });
 });

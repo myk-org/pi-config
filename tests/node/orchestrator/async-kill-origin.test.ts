@@ -330,6 +330,28 @@ describe("async kill origin attribution (issue #816)", () => {
     } finally { h.restore(); }
   });
 
+  it("excludes thinking_delta and tool_execution_update from killed-worker partial recovery (#1611)", () => {
+    const h = harness();
+    try {
+      const job = h.spawn();
+      writeFileSync(
+        join(h.cwd, ".pi", "tmp", job.id, "output.log"),
+        [
+          JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "PRIVATE_THINKING_MARKER" } }),
+          JSON.stringify({ type: "tool_execution_start", toolCallId: "c1", toolName: "bash", args: { command: "npm test" } }),
+          JSON.stringify({ type: "tool_execution_update", toolCallId: "c1", partialResult: { content: [{ type: "text", text: "LIVE_STDOUT_MARKER\n" }] } }),
+          JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "PARTIAL_ASSISTANT_ANSWER" } }),
+        ].join("\n"),
+        { mode: 0o600 },
+      );
+      h.api.killAsyncAgent(job.id, "user");
+      const delivered = String(h.messages[0].content);
+      assert.match(delivered, /PARTIAL_ASSISTANT_ANSWER/);
+      assert.ok(!delivered.includes("PRIVATE_THINKING_MARKER"), "thinking_delta must not pollute killed-worker LLM output");
+      assert.ok(!delivered.includes("LIVE_STDOUT_MARKER"), "tool_execution_update must not pollute killed-worker LLM output");
+    } finally { h.restore(); }
+  });
+
   it("does not promote quoted stderr to recovered agent output", () => {
     // Regression: the bare-fragment fallback accepted any unparsed line containing a quote,
     // so a diagnostic on stderr — which the runner writes into output.log — became output.

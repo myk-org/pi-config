@@ -127,7 +127,9 @@ an entry, `setTool()` for the current tool, `setAbort()` for the kill escalation
   never share a run dir. Running at `beginSyncAgentRun`
   with agent/task/startedAt, updated with `setPid`/`setTool`, final `complete`/`failed` plus
   `killOrigin` on end or abort — so the detail header reads a sync row through the same
-  `readLiveStatus(workerDir)` as an async job. No `output.log`: the row has no output pane.
+  `readLiveStatus(workerDir)` as an async job. Live output streams into the in-memory
+  `outputTail` (parsed through `createAsyncStreamParser()`), which `/async` detail view
+  and `async_status(id=...)` read when no `output.log` is present.
   The dir goes with its row (finished-run grace, cap, or teardown).
 - Two stops are tracked independently: a parent abort always cancels the call (throws), a
   registry stop alone returns a failed result so the batch survives. A registry-stopped

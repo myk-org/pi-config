@@ -214,11 +214,22 @@ export interface PendingUiRequestPayload {
   [key: string]: unknown;
 }
 
+export interface ToolPartialCursor {
+  len: number;
+  tail: string;
+}
+
+export interface AsyncAgentStreamSnapshot {
+  mode: "idle" | "text" | "thinking" | "tool_update" | "block";
+  activeToolCallId: string;
+  toolPartials: Record<string, ToolPartialCursor>;
+}
+
 export interface SessionLiveState {
   think: { id: string; text: string; startTs: number };
   assist: { id: string; text: string };
   tool: { id: string; name: string; startTs: number; callId: string };
-  asyncMsgs: Record<string, { msgId: string; text: string }>;
+  asyncMsgs: Record<string, { msgId: string; text: string; streamState?: AsyncAgentStreamSnapshot }>;
   lastUserText: string;
 }
 
