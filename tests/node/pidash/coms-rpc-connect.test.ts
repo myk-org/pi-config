@@ -39,6 +39,7 @@ import type { ChatMessage } from "../../../extensions/pidash/pidash-ui/src/types
 import type { SessionInfo } from "../../../extensions/shared/types.ts";
 import { installReactDomShim } from "./react-dom-shim.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 function createHarness(flags: Record<string, unknown> = {}) {
   const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
@@ -643,7 +644,7 @@ describe("pidash supervised rpc reconnect paths (#1470)", () => {
     let connections = 0;
 
     try {
-      execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
       const port = await listenHttp(server);
       mkdirSync(join(dir, ".pi", "run"), { recursive: true });
       writeFileSync(join(dir, ".pi", "run", "pidiff.port"), String(port));

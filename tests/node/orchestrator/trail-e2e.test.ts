@@ -16,7 +16,10 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { basename, dirname, join } from "node:path";
 import { createTrailIntegration } from "../../../extensions/orchestrator/trail.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedChildEnv } from "../helpers/isolated-env.js";
+import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
+
+const TRAIL_PROBE_HOME = makeFileTempDir("trail-e2e-probe-home-");
 
 
 type Handler = (event: any, ctx: any) => Promise<any> | any;
@@ -25,7 +28,12 @@ type Tool = { name: string; execute: (...args: any[]) => Promise<{ content: Arra
 /** `false` when the real binary answers, otherwise node:test's skip reason. */
 function skipReason(): false | string {
   try {
-    execFileSync("trail", ["--version"], { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "ignore"] });
+    execFileSync("trail", ["--version"], {
+      encoding: "utf8",
+      env: isolatedChildEnv(TRAIL_PROBE_HOME),
+      timeout: 20_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
     return false;
   } catch { return "trail binary not installed"; }
 }
@@ -101,7 +109,14 @@ function fixtureRepo(): string {
 /** The map file, in either layout the integration accepts. Fails with the CLI's stderr, never silently. */
 function assertBuild(root: string): string {
   try {
-    execFileSync("trail", ["build", "."], { cwd: root, encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
+    const trailHome = makeTempDir("trail-e2e-home-");
+    execFileSync("trail", ["build", "."], {
+      cwd: root,
+      encoding: "utf8",
+      env: isolatedChildEnv(trailHome),
+      timeout: 120_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
   } catch (error: any) {
     assert.fail(`trail build failed (exit ${error?.status ?? "?"}): ${String(error?.stderr || error?.message || "").trim()}`);
   }

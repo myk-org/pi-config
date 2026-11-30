@@ -26,6 +26,7 @@ import {
   updatePidashSession,
 } from "../../../scripts/pidash-session-state.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const REPO_MAIN = "/repo";
 const WT_CLEAN = "/repo/.worktrees/feat-clean";
@@ -407,15 +408,15 @@ describe("browser-ops worktrees (#1427)", () => {
     const dirtyWtDir = join(dir, "wt-dirty");
     const repoDir = join(dir, "main");
     try {
-      execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
-      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
-      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
       writeFileSync(join(repoDir, "README.md"), "# test\n");
-      execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
-      execFileSync("git", ["commit", "-m", "initial commit"], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["commit", "-m", "initial commit"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
 
-      execFileSync("git", ["worktree", "add", "-b", "feat/clean", cleanWtDir], { cwd: repoDir, stdio: "ignore" });
-      execFileSync("git", ["worktree", "add", "-b", "feat/dirty", dirtyWtDir], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "-b", "feat/clean", cleanWtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["worktree", "add", "-b", "feat/dirty", dirtyWtDir], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
       writeFileSync(join(dirtyWtDir, "untracked.txt"), "dirty\n");
 
       const noPeers = { readLivePeers: () => [], fetchOpenPrs: async () => new Map() };

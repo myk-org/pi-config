@@ -17,6 +17,7 @@ import {
   listCachedPeerImageTags,
 } from "../../../scripts/podman-peer-image.mjs";
 import { ComsRegistry, isRegistryRowAlive } from "../../../extensions/coms/coms-registry.ts";
+import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const E2E_ENABLED = process.env.PI_PODMAN_E2E === "1";
 const PODMAN_OK = E2E_ENABLED && isPodmanAvailable();
@@ -32,6 +33,7 @@ const SKIP_REASON = !E2E_ENABLED
 describe("Rootless Podman COMS peer zero-mock E2E (#1512)", { skip: SKIP_REASON }, () => {
   it("runs full rootless Podman peer lifecycle past 60s with host fs isolation", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-podman-e2e-"));
+    const homeDir = path.join(tmpRoot, "home");
     const comsDir = path.join(tmpRoot, "coms");
     const repoDir = path.join(tmpRoot, "repo");
     const project = `e2e-${Date.now()}`;
@@ -39,13 +41,15 @@ describe("Rootless Podman COMS peer zero-mock E2E (#1512)", { skip: SKIP_REASON 
     const containerName = buildPeerContainerName(project, cname);
     const supervisorScript = path.resolve("scripts", "coms-peer-supervisor.mjs");
 
+    fs.mkdirSync(homeDir, { recursive: true });
     fs.mkdirSync(repoDir, { recursive: true });
-    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
-    execFileSync("git", ["config", "user.name", "E2E Tester"], { cwd: repoDir, stdio: "ignore" });
-    execFileSync("git", ["config", "user.email", "e2e@example.com"], { cwd: repoDir, stdio: "ignore" });
+    const gitEnv = isolatedGitEnv();
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "E2E Tester"], { cwd: repoDir, env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "e2e@example.com"], { cwd: repoDir, env: gitEnv, stdio: "ignore" });
     fs.writeFileSync(path.join(repoDir, "README.md"), "# e2e\n");
-    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
-    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, env: gitEnv, stdio: "ignore" });
 
     const supervisor = spawn(
       process.execPath,
@@ -59,7 +63,7 @@ describe("Rootless Podman COMS peer zero-mock E2E (#1512)", { skip: SKIP_REASON 
         "--image", CACHED_IMAGES[0]!,
       ],
       {
-        env: { ...process.env, PI_COMS_DIR: comsDir },
+        env: isolatedChildEnv(homeDir, { PI_COMS_DIR: comsDir }),
         stdio: "ignore",
       },
     );

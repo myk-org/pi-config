@@ -20,6 +20,7 @@ import {
 import { requestPeerShutdown } from "../../../extensions/coms/coms-shutdown-client.mjs";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { buildPeerContainerName } from "../../../scripts/podman-peer-image.mjs";
+import { isolatedChildEnv, isolatedGitEnv, withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const SUPERVISOR_SCRIPT = join(process.cwd(), "scripts", "coms-peer-supervisor.mjs");
@@ -27,6 +28,7 @@ const SUPERVISOR_SCRIPT = join(process.cwd(), "scripts", "coms-peer-supervisor.m
 const activeRuntimes: ComsPeerRuntime[] = [];
 const spawnedChildren: ChildProcess[] = [];
 const tempDirs: string[] = [];
+const comsEnvRestorers: Array<() => void> = [];
 
 function createTmp(prefix: string): string {
 	const dir = makeTempDir(prefix);
@@ -42,6 +44,9 @@ afterEach(async () => {
 		} catch {
 			/* ignore */
 		}
+	}
+	while (comsEnvRestorers.length > 0) {
+		comsEnvRestorers.pop()!();
 	}
 	resetSessionBridge({ all: true });
 	delete (globalThis as any).__piConfigSessionId;
@@ -92,16 +97,18 @@ function makeWorkspace(prefix: string): { workspace: string; comsDir: string } {
 	const comsDir = join(workspace, "c");
 	mkdirSync(join(workspace, ".pi"), { recursive: true });
 	writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+	comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 	return { workspace, comsDir };
 }
 
 function initTempGitRepo(repoDir: string): void {
-	execFileSync("git", ["init", "-q"], { cwd: repoDir });
-	execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
-	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+	const env = isolatedGitEnv();
+	execFileSync("git", ["init", "-q"], { cwd: repoDir, env });
+	execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, env });
+	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, env });
 	writeFileSync(join(repoDir, "README.md"), "hi\n");
-	execFileSync("git", ["add", "README.md"], { cwd: repoDir });
-	execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
+	execFileSync("git", ["add", "README.md"], { cwd: repoDir, env });
+	execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir, env });
 }
 
 async function bootRuntime(opts: {
@@ -620,13 +627,11 @@ function spawnSupervisor(h: RpcStubHarness, timeoutMs: number): ChildProcess {
 		process.execPath,
 		[SUPERVISOR_SCRIPT, "peer1", "--project", "proj", "--cwd", h.root],
 		{
-			env: {
-				...process.env,
-				HOME: h.home,
+			env: isolatedChildEnv(h.home, {
 				PI_COMS_DIR: h.coms,
 				PATH: `${h.bin}:${process.env.PATH}`,
 				PI_COMS_STOP_TIMEOUT_MS: String(timeoutMs),
-			},
+			}),
 			stdio: ["pipe", "pipe", "pipe"],
 		},
 	);
@@ -817,13 +822,11 @@ exit 0
 					"localhost/pi-peer:111122223333",
 				],
 				{
-					env: {
-						...process.env,
-						HOME: tmpHome,
+					env: isolatedChildEnv(tmpHome, {
 						PI_COMS_DIR: comsDir,
 						PATH: `${binDir}:${process.env.PATH}`,
 						PI_COMS_STOP_TIMEOUT_MS: "4000",
-					},
+					}),
 					stdio: "ignore",
 				},
 			);
@@ -954,13 +957,11 @@ exit 0
 					"localhost/pi-peer:111122223333",
 				],
 				{
-					env: {
-						...process.env,
-						HOME: tmpHome,
+					env: isolatedChildEnv(tmpHome, {
 						PI_COMS_DIR: comsDir,
 						PATH: `${binDir}:${process.env.PATH}`,
 						PI_COMS_STOP_TIMEOUT_MS: "2000",
-					},
+					}),
 					stdio: "ignore",
 				},
 			);
@@ -1030,13 +1031,11 @@ exit 0
 				"localhost/pi-peer:111122223333",
 			],
 			{
-				env: {
-					...process.env,
-					HOME: tmpHome,
+				env: isolatedChildEnv(tmpHome, {
 					PI_COMS_DIR: comsDir,
 					PATH: `${binDir}:${process.env.PATH}`,
 					PI_COMS_STOP_TIMEOUT_MS: "2000",
-				},
+				}),
 				stdio: "ignore",
 			},
 		);
@@ -1089,11 +1088,13 @@ export default function (pi: any) {
 `,
 		);
 
+		const e2eHome = join(root, "h");
+		mkdirSync(e2eHome, { recursive: true });
 		const sup = spawn(
 			process.execPath,
 			[SUPERVISOR_SCRIPT, "real-pi-1488", "--project", "e2e1488", "--cwd", workDir, "--agent-dir", agentDir],
 			{
-				env: { ...process.env, PI_COMS_DIR: comsDir, PI_LOG_COMS: "debug" },
+				env: isolatedChildEnv(e2eHome, { PI_COMS_DIR: comsDir, PI_LOG_COMS: "debug" }),
 				stdio: ["ignore", "pipe", "pipe"],
 			},
 		);

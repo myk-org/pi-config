@@ -31,6 +31,7 @@ import {
   resolveHostQodoDir,
   resolveHostQodoLauncher,
 } from "../../../scripts/podman-peer-image.mjs";
+import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -88,12 +89,13 @@ const BUNDLE_RELATIVE_QODO_MJS = [
 
 function initTempGitRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
-  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+  const env = isolatedGitEnv();
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, env, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, env, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, env, stdio: "ignore" });
   writeFileSync(join(dir, "README.md"), "base\n");
-  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["add", "README.md"], { cwd: dir, env, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env, stdio: "ignore" });
 }
 
 function makeWritable(paths: string[]): void {
@@ -127,16 +129,15 @@ function runEntrypointSetup(opts: {
   execFileSync("bash", [ENTRYPOINT_PATH], {
     cwd: opts.repoDir,
     encoding: "utf8",
-    env: {
+    env: isolatedChildEnv(opts.peerHome, {
       PATH: process.env.PATH,
-      HOME: opts.peerHome,
       PI_PEER_HOME: opts.peerHome,
       PI_PEER_GITCONFIG_SEED: opts.seedPath,
       PI_PEER_GLOBAL_GITIGNORE: join(opts.peerHome, "nonexistent-gitignore"),
       PI_PEER_HOST_QODO_DIR: opts.hostQodoDir,
       PI_PEER_ENTRYPOINT_SETUP_ONLY: "1",
       ...opts.extraEnv,
-    },
+    }),
   });
 }
 
@@ -456,10 +457,9 @@ describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
       const out = execFileSync("qodo", ["read", "pr-review-session", "findings"], {
         cwd: fx.repoDir,
         encoding: "utf8",
-        env: {
+        env: isolatedChildEnv(fx.peerHome, {
           PATH: `${join(fx.peerQodo, "bin")}:${process.env.PATH ?? ""}`,
-          HOME: fx.peerHome,
-        },
+        }),
       });
       const parsed = JSON.parse(out);
       assert.equal(parsed.qodoHomeEnv, fx.peerQodo);
@@ -477,10 +477,9 @@ describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
       const out = execFileSync("qodo", ["read", "pr-review-session", "findings"], {
         cwd: fx.repoDir,
         encoding: "utf8",
-        env: {
+        env: isolatedChildEnv(fx.peerHome, {
           PATH: `${join(fx.peerQodo, "bin")}:${process.env.PATH ?? ""}`,
-          HOME: fx.peerHome,
-        },
+        }),
       });
       const parsed = JSON.parse(out);
       assert.deepEqual(parsed.args, ["read", "pr-review-session", "findings"]);
@@ -495,10 +494,9 @@ describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
       execFileSync("qodo", ["status"], {
         cwd: fx.repoDir,
         encoding: "utf8",
-        env: {
+        env: isolatedChildEnv(fx.peerHome, {
           PATH: `${join(fx.peerQodo, "bin")}:${process.env.PATH ?? ""}`,
-          HOME: fx.peerHome,
-        },
+        }),
       });
       assert.equal(existsSync(join(fx.hostQodo, "checkpoint.lock")), false);
       assert.equal(readFileSync(join(fx.hostQodo, "auth.key"), "utf8"), SEEDED_CONFIG_FILES["auth.key"]);
@@ -550,10 +548,9 @@ describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
       const out = execFileSync("qodo", ["--check"], {
         cwd: repoDir,
         encoding: "utf8",
-        env: {
+        env: isolatedChildEnv(peerHome, {
           PATH: `${join(peerHome, ".qodo", "bin")}:${process.env.PATH ?? ""}`,
-          HOME: peerHome,
-        },
+        }),
       });
       const parsed = JSON.parse(out);
       assert.equal(parsed.auth, "relocated-auth-value");
@@ -587,7 +584,7 @@ describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
       const out = execFileSync(peerQodoBin, ["--version"], {
         cwd: repoDir,
         encoding: "utf8",
-        env: { PATH: process.env.PATH, HOME: peerHome },
+        env: isolatedChildEnv(peerHome, { PATH: process.env.PATH }),
       }).trim();
       assert.equal(out, "standalone:--version");
     } finally {
@@ -646,16 +643,15 @@ describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
       execFileSync("bash", [ENTRYPOINT_PATH], {
         cwd: repoDir,
         encoding: "utf8",
-        env: {
+        env: isolatedChildEnv(peerHome, {
           PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
-          HOME: peerHome,
           PI_PEER_HOME: peerHome,
           PI_PEER_GITCONFIG_SEED: seedPath,
           PI_PEER_GLOBAL_GITIGNORE: join(tmp, "nonexistent-gitignore"),
           PI_PEER_HOST_QODO_DIR: hostQodo,
           PI_PEER_CNAME: "test-peer",
           PI_PEER_PROJECT: "test-proj",
-        },
+        }),
       });
 
       const recorded = JSON.parse(readFileSync(outPath, "utf8"));

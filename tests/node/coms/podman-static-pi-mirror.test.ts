@@ -38,6 +38,7 @@ import {
   resolveHostProjectMemoryDir,
   syncProjectPiResources,
 } from "../../../scripts/podman-peer-image.mjs";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const tempDirs: string[] = [];
 const restoreModes: Array<{ target: string; mode: number }> = [];
@@ -67,12 +68,12 @@ function makeSilentLogger() {
 
 function initTempGitRepo(repoDir: string) {
   fs.mkdirSync(repoDir, { recursive: true });
-  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
   fs.writeFileSync(path.join(repoDir, "README.md"), "hello\n");
-  execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
+  execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: repoDir, stdio: "ignore", env: isolatedGitEnv() });
 }
 
 const BASE_RUN_OPTS = {
@@ -546,7 +547,7 @@ describe("Project-local <repo>/.pi/ static mirroring (#1606)", () => {
     assert.equal(fs.existsSync(path.join(workspaceDir, ".pi", "gortex.json")), true);
     assert.equal(fs.existsSync(path.join(workspaceDir, ".pi", "work-status.json")), true);
     assert.equal(fs.existsSync(path.join(workspaceDir, ".pi", "secrets.jsonc")), true);
-    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: workspaceDir, encoding: "utf8" }).trim(), "");
+    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: workspaceDir, encoding: "utf8", env: isolatedGitEnv() }).trim(), "");
   });
 
   it("excludes dynamic project .pi/ dirs (incl. git/npm), nested runtime dirs, backup/secret files", () => {
@@ -612,7 +613,7 @@ describe("Project-local <repo>/.pi/ static mirroring (#1606)", () => {
     const mainRepo = makeTempDir("pi-main-static-");
     const wtRoot = path.join(makeTempDir("pi-wt-static-"), "wt-feature");
     initTempGitRepo(mainRepo);
-    execFileSync("git", ["worktree", "add", "-q", "-b", "wt-feature", wtRoot], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "wt-feature", wtRoot], { cwd: mainRepo, stdio: "ignore", env: isolatedGitEnv() });
 
     fs.mkdirSync(path.join(mainRepo, ".pi", "rules"), { recursive: true });
     fs.writeFileSync(path.join(mainRepo, ".pi", "rules", "base.md"), "main-rule");
@@ -723,18 +724,18 @@ describe("Project-local <repo>/.pi/ static mirroring (#1606)", () => {
     initTempGitRepo(repo);
     fs.mkdirSync(path.join(repo, ".pi"), { recursive: true });
     fs.writeFileSync(path.join(repo, ".pi", "settings.json"), JSON.stringify({ tracked: true }));
-    execFileSync("git", ["add", "-f", ".pi/settings.json"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-q", "-m", "track .pi/settings.json"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "-f", ".pi/settings.json"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-q", "-m", "track .pi/settings.json"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
     fs.writeFileSync(path.join(repo, ".pi", "work-status.json"), JSON.stringify({ step: 1 }));
 
     const sandboxDir = makeTempDir("pi-sb-clean-adv-");
     const { logger } = makeSilentLogger();
     const first = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
-    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: first.workspaceDir, encoding: "utf8" }).trim(), "");
+    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: first.workspaceDir, encoding: "utf8", env: isolatedGitEnv() }).trim(), "");
 
     fs.writeFileSync(path.join(repo, "README.md"), "v2\n");
-    execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
     const cleanAdvance = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
     assert.equal(cleanAdvance.cloned, true);
     assert.equal(cleanAdvance.backupPath, null);
@@ -764,8 +765,8 @@ describe("Project-local <repo>/.pi/ static mirroring (#1606)", () => {
     assert.equal(fs.existsSync(path.join(reused.workspaceDir, ".pi", "gortex.json")), false);
 
     fs.writeFileSync(path.join(repo, "README.md"), "v3\n");
-    execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-q", "-m", "v3"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-q", "-m", "v3"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
     const backedUp = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
     assert.equal(backedUp.cloned, true);
     assert.ok(backedUp.backupPath, "peer edit/deletion of staged top-level .pi file must trigger backup");
@@ -932,7 +933,7 @@ describe("Direct :rw host global/project memory bind-mounts (#1606)", () => {
     const mainRepo = makeTempDir("pi-mem-main-");
     const wtRoot = path.join(makeTempDir("pi-mem-wt-"), "wt-branch");
     initTempGitRepo(mainRepo);
-    execFileSync("git", ["worktree", "add", "-q", "-b", "wt-branch", wtRoot], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "wt-branch", wtRoot], { cwd: mainRepo, stdio: "ignore", env: isolatedGitEnv() });
 
     const mainMem = path.join(mainRepo, ".pi", "memory");
     const wtMem = path.join(wtRoot, ".pi", "memory");
@@ -974,8 +975,8 @@ describe("Direct :rw host global/project memory bind-mounts (#1606)", () => {
     initTempGitRepo(repo);
     fs.mkdirSync(path.join(repo, ".pi", "memory"), { recursive: true });
     fs.writeFileSync(path.join(repo, ".pi", "memory", "tracked.md"), "tracked\n");
-    execFileSync("git", ["add", "-f", ".pi/memory/tracked.md"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-q", "-m", "track memory"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "-f", ".pi/memory/tracked.md"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-q", "-m", "track memory"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
 
     const sandboxDir = makeTempDir("pi-sb-mem-tracked-");
     const { logger } = makeSilentLogger();
@@ -999,11 +1000,11 @@ describe("Direct :rw host global/project memory bind-mounts (#1606)", () => {
 
     const first = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
     assert.equal(prepareWorkspaceProjectMemoryMountpoint(first.workspaceDir), true);
-    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: first.workspaceDir, encoding: "utf8" }).trim(), "");
+    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: first.workspaceDir, encoding: "utf8", env: isolatedGitEnv() }).trim(), "");
 
     fs.writeFileSync(path.join(repo, "README.md"), "v2\n");
-    execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
 
     const second = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
     assert.equal(second.cloned, true);
@@ -1051,7 +1052,7 @@ describe("Direct :rw host global/project memory bind-mounts (#1606)", () => {
     const mainRepo = makeTempDir("pi-data-main-");
     const wtRoot = path.join(makeTempDir("pi-data-wt-"), "wt-branch");
     initTempGitRepo(mainRepo);
-    execFileSync("git", ["worktree", "add", "-q", "-b", "wt-branch", wtRoot], { cwd: mainRepo, stdio: "ignore" });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "wt-branch", wtRoot], { cwd: mainRepo, stdio: "ignore", env: isolatedGitEnv() });
 
     const mainData = path.join(mainRepo, ".pi", "data");
     const wtData = path.join(wtRoot, ".pi", "data");
@@ -1093,8 +1094,8 @@ describe("Direct :rw host global/project memory bind-mounts (#1606)", () => {
     initTempGitRepo(trackedRepo);
     fs.mkdirSync(path.join(trackedRepo, ".pi", "data"), { recursive: true });
     fs.writeFileSync(path.join(trackedRepo, ".pi", "data", "tracked.db"), "tracked\n");
-    execFileSync("git", ["add", "-f", ".pi/data/tracked.db"], { cwd: trackedRepo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-q", "-m", "track data"], { cwd: trackedRepo, stdio: "ignore" });
+    execFileSync("git", ["add", "-f", ".pi/data/tracked.db"], { cwd: trackedRepo, stdio: "ignore", env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-q", "-m", "track data"], { cwd: trackedRepo, stdio: "ignore", env: isolatedGitEnv() });
 
     const sandboxDir = makeTempDir("pi-sb-data-tracked-");
     const { logger } = makeSilentLogger();
@@ -1124,11 +1125,11 @@ describe("Direct :rw host global/project memory bind-mounts (#1606)", () => {
 
     const first = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
     assert.equal(prepareWorkspaceProjectDataMountpoint(first.workspaceDir), true);
-    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: first.workspaceDir, encoding: "utf8" }).trim(), "");
+    assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: first.workspaceDir, encoding: "utf8", env: isolatedGitEnv() }).trim(), "");
 
     fs.writeFileSync(path.join(repo, "README.md"), "v2\n");
-    execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: repo, stdio: "ignore", env: isolatedGitEnv() });
 
     const second = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1", logger });
     assert.equal(second.cloned, true);

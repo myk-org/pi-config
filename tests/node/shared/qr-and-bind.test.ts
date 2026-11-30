@@ -58,6 +58,7 @@ import { collectDaemons, collectSettings } from "../../../scripts/pidash-api.ts"
 import { handlePidashBrowserMessage } from "../../../scripts/pidash-session-state.ts";
 import type { Component, OverlayHandle, OverlayOptions, TUI, TuiInputListener, TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const mockTheme = {
   fg: (_c: string, text: string) => text,
@@ -725,7 +726,7 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-live-pidiff-"));
     try {
       // Initialize a real git repo so isGitRepo(tmp) returns true
-      execFileSync("git", ["init", "-q"], { cwd: tmp });
+      execFileSync("git", ["init", "-q"], { cwd: tmp, env: isolatedGitEnv() });
       const { pi, emitLifecycle } = makeEventPi();
       const { ctx, notifications } = makeTuiCtx(tmp);
       const spawns: Array<{ port: number; cwd: string; bind?: string }> = [];

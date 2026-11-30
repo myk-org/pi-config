@@ -42,6 +42,7 @@ import {
 import { buildPeerInfoRow } from "../../../extensions/coms/coms-drilldown.ts";
 import { buildComsPeersPayload } from "../../../extensions/coms/coms-shared.ts";
 import { attachSupervisionMeta, executePeerKillEntry } from "../../../extensions/coms/coms-wrapper.ts";
+import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..", "..");
 const tempDirs: string[] = [];
@@ -54,13 +55,14 @@ function makeTempDir(prefix: string): string {
 
 function initTempGitRepo(dir: string, filename = "a.txt", content = "v1\n"): string {
   fs.mkdirSync(dir, { recursive: true });
-  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
+  const env = isolatedGitEnv();
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, env, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, env, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, env, stdio: "ignore" });
   fs.writeFileSync(path.join(dir, filename), content);
-  execFileSync("git", ["add", filename], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
-  return execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+  execFileSync("git", ["add", filename], { cwd: dir, env, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env, stdio: "ignore" });
+  return execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, env, encoding: "utf8" }).trim();
 }
 
 afterEach(() => {
@@ -524,8 +526,8 @@ describe("Sandbox workspace isolation", () => {
 
     // Advance source repo HEAD
     fs.writeFileSync(path.join(repo, "file.txt"), "v2\n");
-    execFileSync("git", ["add", "file.txt"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "file.txt"], { cwd: repo, env: isolatedGitEnv(), stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, env: isolatedGitEnv(), stdio: "ignore" });
 
     const second = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1" });
     assert.equal(second.cloned, true);
@@ -542,12 +544,12 @@ describe("Sandbox workspace isolation", () => {
 
     const first = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1" });
     // Simulate a hostile peer configuring core.fsmonitor inside its writable clone .git/config
-    execFileSync("git", ["config", "core.fsmonitor", `touch "${markerFile}"`], { cwd: first.workspaceDir, stdio: "ignore" });
+    execFileSync("git", ["config", "core.fsmonitor", `touch "${markerFile}"`], { cwd: first.workspaceDir, env: isolatedGitEnv(), stdio: "ignore" });
 
     // Advance source HEAD to trigger host-side inspection + re-clone
     fs.writeFileSync(path.join(repo, "file.txt"), "v2\n");
-    execFileSync("git", ["add", "file.txt"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "file.txt"], { cwd: repo, env: isolatedGitEnv(), stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, env: isolatedGitEnv(), stdio: "ignore" });
 
     prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1" });
     assert.equal(fs.existsSync(markerFile), false, "host must never execute peer core.fsmonitor");
@@ -562,8 +564,8 @@ describe("Sandbox workspace isolation", () => {
     fs.writeFileSync(path.join(first.workspaceDir, "notes.local"), "ignored-peer-output\n");
 
     fs.writeFileSync(path.join(repo, "next.txt"), "v2\n");
-    execFileSync("git", ["add", "next.txt"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "next.txt"], { cwd: repo, env: isolatedGitEnv(), stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, env: isolatedGitEnv(), stdio: "ignore" });
 
     const second = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1" });
     assert.ok(second.backupPath && second.backupPath.endsWith(".bak"));
@@ -578,8 +580,8 @@ describe("Sandbox workspace isolation", () => {
     prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1" });
 
     fs.writeFileSync(path.join(repo, "file.txt"), "v2\n");
-    execFileSync("git", ["add", "file.txt"], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["add", "file.txt"], { cwd: repo, env: isolatedGitEnv(), stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "v2"], { cwd: repo, env: isolatedGitEnv(), stdio: "ignore" });
 
     const second = prepareSandboxWorkspace({ sandboxDir, sourceCwd: repo, project: "proj", cname: "w1" });
     assert.equal(second.cloned, true);
@@ -1131,7 +1133,7 @@ exit 0
       process.execPath,
       [supervisorScript, "exit-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
       {
-        env: { ...process.env, HOME: tmpHome, PI_COMS_DIR: comsDir, PATH: `${binDir}:${process.env.PATH}` },
+        env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PATH: `${binDir}:${process.env.PATH}` }),
         timeout: 15_000,
       },
     );
@@ -1180,7 +1182,7 @@ exit 0
       process.execPath,
       [supervisorScript, "race-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
       {
-        env: { ...process.env, HOME: tmpHome, PI_COMS_DIR: comsDir, PATH: `${binDir}:${process.env.PATH}` },
+        env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PATH: `${binDir}:${process.env.PATH}` }),
         stdio: "ignore",
       },
     );
@@ -1249,7 +1251,7 @@ exit 0
       process.execPath,
       [supervisorScript, "failrm-peer", "--project", "demo", "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
       {
-        env: { ...process.env, HOME: tmpHome, PI_COMS_DIR: comsDir, PATH: `${binDir}:${process.env.PATH}` },
+        env: isolatedChildEnv(tmpHome, { PI_COMS_DIR: comsDir, PATH: `${binDir}:${process.env.PATH}` }),
         timeout: 15_000,
       },
     );

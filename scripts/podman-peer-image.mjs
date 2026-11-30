@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createLoggerCore } from "../extensions/shared/logger-core.mjs";
+import { appendGuardedLogLine, resolveGuardedLogPath } from "../extensions/shared/install-logger.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -580,8 +581,7 @@ export function createPodmanLogger(logPath = resolveDefaultBuildPaths().logPath)
   return createLoggerCore("podman-peer", "podman-peer", {
     isLevelEnabled: (level) => minimum >= 0 && (LEVEL_ORDER[level] ?? 1) >= minimum,
     write: (line) => {
-      fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
-      fs.appendFileSync(logPath, line, { mode: 0o600 });
+      appendGuardedLogLine(logPath, line);
     },
   });
 }
@@ -590,7 +590,7 @@ export function resolveDefaultBuildPaths(homeDir = os.homedir()) {
   return {
     lockPath: path.join(homeDir, ".pi", "run", "podman-peer-build.lock"),
     statusPath: path.join(homeDir, ".pi", "run", "podman-peer-build.status.json"),
-    logPath: path.join(homeDir, ".pi", "logs", "coms", "podman-build.log"),
+    logPath: resolveGuardedLogPath(homeDir, "coms", "podman-build.log"),
   };
 }
 

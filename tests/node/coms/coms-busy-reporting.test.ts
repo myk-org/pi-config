@@ -16,6 +16,7 @@ import {
 	type ComsPeerStopOptions,
 } from "../../../extensions/coms/coms-p2p.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 interface TestPeer {
@@ -32,12 +33,14 @@ interface TestPeer {
 }
 
 const activePeers: Array<{ shutdown: () => Promise<void> }> = [];
+const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
 	while (activePeers.length > 0) {
 		const peer = activePeers.pop()!;
 		try { await peer.shutdown(); } catch { /* ignore */ }
 	}
+	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 	resetSessionBridge({ all: true });
 	delete (globalThis as any).__piConfigSessionId;
 });
@@ -47,6 +50,7 @@ function makeWorkspace(): { workspace: string; comsDir: string } {
 	const comsDir = join(workspace, "coms");
 	mkdirSync(join(workspace, ".pi"), { recursive: true });
 	writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+	comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 	return { workspace, comsDir };
 }
 

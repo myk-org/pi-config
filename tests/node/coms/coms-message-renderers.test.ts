@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type {
@@ -535,11 +536,14 @@ describe("live COMS runtime customType emission (#1454)", () => {
       sendMessage: (msg: any) => messages.push(msg),
       events: { on: () => () => {}, emit: () => {} },
     };
+    const comsDir = join(workspace!, "coms");
+    const restoreComsEnv = withIsolatedComsEnv(comsDir);
+    shutdowns.push(async () => { restoreComsEnv(); });
     const runtime: ComsPeerRuntime = createComsPeerRuntime(pi, {
       deferred: true,
       allowSubagentChild: true,
       registerSignalHandlers: false,
-      comsDir: join(workspace!, "coms"),
+      comsDir,
       sessionId,
       getFlag: (k) => flags.get(k),
     });

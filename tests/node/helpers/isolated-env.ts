@@ -1,0 +1,113 @@
+/**
+ * Process-env isolation helpers for Node/TS unit tests.
+ *
+ * Prevents test subprocesses and in-process COMS tests from inheriting real host
+ * git config (`commit.gpgsign`, `log.abbrevCommit`, `core.excludesfile`, `core.hooksPath`),
+ * host XDG directories, live Podman `PI_COMS_CONTAINER_NAME` / `PI_COMS_DIR`, or ambient
+ * `QODO_HOME` / `PI_LOG*` / `DISCORD_BOT_TOKEN` values.
+ */
+import path from "node:path";
+import { TEST_RUN_ROOT } from "./temp-dirs.js";
+
+const GIT_OVERRIDE_KEYS = [
+	"GIT_CONFIG_COUNT",
+	"GIT_CONFIG_PARAMETERS",
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_COMMON_DIR",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_PREFIX",
+] as const;
+
+const CHILD_STRIP_KEYS = [
+	"QODO_HOME",
+	"PI_AGENT_DIR",
+	"PI_CODING_AGENT_DIR",
+	"PI_COMS_CONTAINER_NAME",
+	"PI_COMS_DIR",
+	"DISCORD_BOT_TOKEN",
+] as const;
+
+function applyExtra(env: NodeJS.ProcessEnv, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	if (!extra) return env;
+	for (const [key, value] of Object.entries(extra)) {
+		if (value === undefined) delete env[key];
+		else env[key] = value;
+	}
+	return env;
+}
+
+/**
+ * Build an isolated env for `git` subprocesses in tests: blocks global/system/XDG git config,
+ * clears caller `GIT_CONFIG_*` and repo-pointer overrides, disables prompts, and supplies
+ * deterministic test author/committer identity.
+ */
+export function isolatedGitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...process.env };
+	for (const key of GIT_OVERRIDE_KEYS) {
+		delete env[key];
+	}
+	for (const key of Object.keys(env)) {
+		if (key.startsWith("GIT_CONFIG_KEY_") || key.startsWith("GIT_CONFIG_VALUE_")) {
+			delete env[key];
+		}
+	}
+	env.GIT_CONFIG_GLOBAL = "/dev/null";
+	env.GIT_CONFIG_SYSTEM = "/dev/null";
+	env.GIT_CONFIG_NOSYSTEM = "1";
+	env.GIT_TERMINAL_PROMPT = "0";
+	env.XDG_CONFIG_HOME = path.join(TEST_RUN_ROOT, "git-xdg");
+	env.GIT_AUTHOR_NAME = "Test User";
+	env.GIT_AUTHOR_EMAIL = "test@example.com";
+	env.GIT_COMMITTER_NAME = "Test User";
+	env.GIT_COMMITTER_EMAIL = "test@example.com";
+	return applyExtra(env, extra);
+}
+
+/**
+ * Build an isolated env for child processes spawned by tests: redirects `HOME`, `USERPROFILE`,
+ * and XDG base dirs under `homeDir`, and strips host-coupled `QODO_HOME`, `PI_AGENT_DIR`,
+ * `PI_CODING_AGENT_DIR`, `PI_COMS_*`, `GIT_CONFIG_*`, `DISCORD_BOT_TOKEN`, and `PI_LOG*`.
+ */
+export function isolatedChildEnv(homeDir: string, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...process.env };
+	for (const key of CHILD_STRIP_KEYS) {
+		delete env[key];
+	}
+	for (const key of GIT_OVERRIDE_KEYS) {
+		delete env[key];
+	}
+	for (const key of Object.keys(env)) {
+		if (key.startsWith("GIT_CONFIG_") || key === "PI_LOG" || key.startsWith("PI_LOG_")) {
+			delete env[key];
+		}
+	}
+	env.HOME = homeDir;
+	env.USERPROFILE = homeDir;
+	env.XDG_CONFIG_HOME = path.join(homeDir, ".config");
+	env.XDG_DATA_HOME = path.join(homeDir, ".local", "share");
+	env.XDG_CACHE_HOME = path.join(homeDir, ".cache");
+	return applyExtra(env, extra);
+}
+
+/**
+ * Isolate in-process COMS tests from live host/Podman `PI_COMS_CONTAINER_NAME` and `PI_COMS_DIR`.
+ * Returns an idempotent restore callback to invoke in `afterEach` / `finally`.
+ */
+export function withIsolatedComsEnv(comsDir: string): () => void {
+	const prevContainer = process.env.PI_COMS_CONTAINER_NAME;
+	const prevComsDir = process.env.PI_COMS_DIR;
+	delete process.env.PI_COMS_CONTAINER_NAME;
+	process.env.PI_COMS_DIR = comsDir;
+	let restored = false;
+	return () => {
+		if (restored) return;
+		restored = true;
+		if (prevContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+		else process.env.PI_COMS_CONTAINER_NAME = prevContainer;
+		if (prevComsDir === undefined) delete process.env.PI_COMS_DIR;
+		else process.env.PI_COMS_DIR = prevComsDir;
+	};
+}

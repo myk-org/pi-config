@@ -16,19 +16,12 @@ import {
   verifiedPodmanPeerSandbox,
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const VALID_CONTAINER = "pi-peer-myproj-worker-a1b2c3d4";
 
-const GIT_ENV = {
-  ...process.env,
-  GIT_AUTHOR_NAME: "Test User",
-  GIT_AUTHOR_EMAIL: "test@example.com",
-  GIT_COMMITTER_NAME: "Test User",
-  GIT_COMMITTER_EMAIL: "test@example.com",
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_SYSTEM: "/dev/null",
-};
+const GIT_ENV = isolatedGitEnv();
 
 function initFeatureRepo(dir: string): void {
   execFileSync("git", ["init", "-b", "feat/test-branch"], { cwd: dir, env: GIT_ENV, stdio: "ignore" });

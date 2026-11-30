@@ -24,6 +24,7 @@ import { addPersistentApproval } from "../../../extensions/orchestrator/restrict
 import { addPersistentHostApproval } from "../../../extensions/orchestrator/tool-permissions.ts";
 import { openStateDb } from "../../../extensions/orchestrator/state-db.ts";
 import { MIN_PI_VERSION } from "../../../extensions/shared/pi-version.ts";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 // ── Test harness ────────────────────────────────────────────────────
 
@@ -113,13 +114,13 @@ function makeTempDir(prefix: string): string {
 }
 
 function initGitRepo(repoDir: string): string {
-  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir, env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, env: isolatedGitEnv() });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir, env: isolatedGitEnv() });
   fs.writeFileSync(path.join(repoDir, "README.md"), "hello\n", "utf8");
-  execFileSync("git", ["add", "README.md"], { cwd: repoDir });
-  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
-  return execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).trim();
+  execFileSync("git", ["add", "README.md"], { cwd: repoDir, env: isolatedGitEnv() });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir, env: isolatedGitEnv() });
+  return execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8", env: isolatedGitEnv() }).trim();
 }
 
 function makeBaseDeps(rootDir: string, overrides: Partial<PidashApiDeps> = {}): PidashApiDeps {
@@ -726,7 +727,7 @@ describe("pidash loopback /api/* surface", () => {
     initGitRepo(repoDir);
 
     const linkedWt = path.join(repoDir, ".worktrees", "feat-x");
-    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/x", linkedWt], { cwd: repoDir });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "feat/x", linkedWt], { cwd: repoDir, env: isolatedGitEnv() });
     fs.writeFileSync(path.join(linkedWt, "dirty.txt"), "untracked\n", "utf8");
     // Unregistered ghost directory inside .worktrees/
     fs.mkdirSync(path.join(repoDir, ".worktrees", "stale-ghost"), { recursive: true });

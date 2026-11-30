@@ -27,6 +27,7 @@ import {
 import { ComsRegistry } from "../../../extensions/coms/coms-registry.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { fakeCommandCtx } from "../helpers/fake-extension-ctx.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const plainTheme: any = {
@@ -178,12 +179,14 @@ describe("openComsPeersOverlay runtime icons (#1547)", () => {
 
 describe("coms-pool TUI widget runtime icons (#1547)", () => {
 	const activePeers: Array<{ shutdown: (opts?: ComsPeerStopOptions) => Promise<void> }> = [];
+	const comsEnvRestorers: Array<() => void> = [];
 
 	afterEach(async () => {
 		while (activePeers.length > 0) {
 			const peer = activePeers.pop()!;
 			try { await peer.shutdown(); } catch { /* ignore */ }
 		}
+		for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 		resetSessionBridge({ all: true });
 		delete (globalThis as any).__piConfigSessionId;
 	});
@@ -198,6 +201,7 @@ describe("coms-pool TUI widget runtime icons (#1547)", () => {
 			join(workspace, ".pi", "pi-config-settings.json"),
 			JSON.stringify({ coms_dir: comsDir, widgets_default_mode: "expanded" }),
 		);
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 
 		const reg = new ComsRegistry(comsDir);
 		for (const p of peers) {

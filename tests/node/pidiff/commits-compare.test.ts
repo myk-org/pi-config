@@ -16,6 +16,7 @@ import {
   sanitizeCommitRef,
 } from "../../../scripts/pidiff-git-diff.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const SHA_1 = "1111111111111111111111111111111111111111";
 const SHA_2 = "2222222222222222222222222222222222222222";
@@ -23,7 +24,7 @@ const SHA_3 = "3333333333333333333333333333333333333333";
 
 function initMultiCommitRepo(dir: string): void {
   const git = (args: string[]) =>
-    execFileSync("git", args, { cwd: dir, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    execFileSync("git", args, { cwd: dir, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], env: isolatedGitEnv() });
   git(["init", "-b", "main"]);
   git(["config", "user.email", "test@example.com"]);
   git(["config", "user.name", "Test User"]);

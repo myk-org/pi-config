@@ -13,6 +13,7 @@ import {
   shouldPublishPeriodicGitStatus,
 } from "../../../extensions/pidash/pidash.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 describe("parseGitStatusPorcelainB", () => {
   it("parses clean branch with upstream", () => {
@@ -90,12 +91,12 @@ describe("getGitStatus", () => {
   it("reads branch and dirty state asynchronously in a real git repo", async () => {
     const dir = makeTempDir("pidash-git-status-");
     try {
-      execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
-      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
-      execFileSync("git", ["config", "user.name", "Test"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
       writeFileSync(join(dir, "a.txt"), "hello\n");
-      execFileSync("git", ["add", "a.txt"], { cwd: dir, stdio: "ignore" });
-      execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+      execFileSync("git", ["add", "a.txt"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore", env: isolatedGitEnv() });
 
       assert.deepEqual(await getGitStatus(dir), { branch: "main", dirty: false, changes: 0 });
 

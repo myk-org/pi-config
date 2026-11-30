@@ -10,10 +10,11 @@
  * Async would force every caller to await and risk unordered lines.
  */
 
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { resolveSetting } from "../orchestrator/project-settings.js";
+import { nearestRealPath, resolveSetting } from "../orchestrator/project-settings.js";
 import { formatErr, oneLine } from "./logger-core.mjs";
 
 var logLevelDecision: (message: string, context: object) => void;
@@ -65,9 +66,174 @@ export function getFileLogErrorCount(): number {
   return fileLogErrorCount;
 }
 
-/** Pure path — no mkdir. */
+const testLogsDirsToClean = new Set<string>();
+let testLogsCleanupRegistered = false;
+const reapedParents = new Set<string>();
+const ensuredTestRoots = new Set<string>();
+const validatedBaseDirs = new Map<string, string>();
+const TEST_LOGS_TOKEN = randomBytes(8).toString("hex");
+const TEST_LOGS_DIR_PATTERN = /^pi-config-test-logs-(\d+)-[0-9a-f]{16}$/;
+
+function cleanupTestLogDirs(): void {
+  for (const target of testLogsDirsToClean) {
+    try {
+      fs.rmSync(target, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function registerTestLogsCleanup(dir: string): void {
+  testLogsDirsToClean.add(dir);
+  if (testLogsCleanupRegistered) return;
+  testLogsCleanupRegistered = true;
+  process.once("exit", cleanupTestLogDirs);
+  for (const [signal, code] of [["SIGINT", 2], ["SIGTERM", 15], ["SIGHUP", 1]] as const) {
+    process.once(signal, () => {
+      cleanupTestLogDirs();
+      // Only exit if no application/test handler owns this signal.
+      if (process.listenerCount(signal) === 0) {
+        process.exit(128 + code);
+      }
+    });
+  }
+}
+
+function reapDeadTestLogDirs(parentDir: string): void {
+  if (reapedParents.has(parentDir)) return;
+  reapedParents.add(parentDir);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(parentDir);
+  } catch {
+    return;
+  }
+  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+  for (const name of entries) {
+    const match = TEST_LOGS_DIR_PATTERN.exec(name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    try {
+      process.kill(pid, 0);
+      continue; // process still alive (or EPERM for another user)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") continue;
+    }
+    const candidate = path.join(parentDir, name);
+    try {
+      const st = fs.lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (myUid !== null && st.uid !== myUid) continue;
+      fs.rmSync(candidate, { recursive: true, force: true });
+    } catch {
+      /* already gone or raced */
+    }
+  }
+}
+
+function isOwnedRealDir(dir: string): boolean {
+  try {
+    const st = fs.lstatSync(dir);
+    const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+    return !st.isSymbolicLink() && st.isDirectory() && (myUid === null || st.uid === myUid);
+  } catch {
+    return false;
+  }
+}
+
+function getTestLogsParentDir(): string {
+  // Place each process's own private log root directly under the shared test base
+  // (`PI_TEST_TMP_BASE` or `<tmpdir>/pi-config-tests`), NEVER inside a parent's `run-<ppid>`
+  // directory, so a parent exiting cannot delete a still-running child's active log dir.
+  const baseCandidate = process.env.PI_TEST_TMP_BASE || path.join(INITIAL_TMPDIR, "pi-config-tests");
+  const cached = validatedBaseDirs.get(baseCandidate);
+  if (cached !== undefined) return cached;
+  if (isInsideTempTree(baseCandidate)) {
+    const resolved = nearestRealPath(baseCandidate);
+    if (!fs.existsSync(resolved)) {
+      return resolved;
+    }
+    if (isOwnedRealDir(resolved)) {
+      validatedBaseDirs.set(baseCandidate, resolved);
+      return resolved;
+    }
+  }
+  return INITIAL_TMPDIR;
+}
+
+function ensurePrivateTestLogsRoot(testRoot: string, force = false): void {
+  if (!force && ensuredTestRoots.has(testRoot)) return;
+  if (force) validatedBaseDirs.clear();
+  const parentDir = path.dirname(testRoot);
+  if (parentDir !== INITIAL_TMPDIR) {
+    if (!isInsideTempTree(parentDir)) {
+      throw new Error(`Refusing test log parent outside temp tree: ${parentDir}`);
+    }
+    if (!fs.existsSync(parentDir)) {
+      fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    }
+    if (!isOwnedRealDir(parentDir) || !isInsideTempTree(parentDir)) {
+      throw new Error(`Refusing unsafe test log parent directory: ${parentDir}`);
+    }
+  }
+  reapDeadTestLogDirs(INITIAL_TMPDIR);
+  reapDeadTestLogDirs(parentDir);
+  registerTestLogsCleanup(testRoot);
+  try {
+    fs.mkdirSync(testRoot, { mode: 0o700 });
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(testRoot, 0o700);
+      } catch {
+        /* best effort */
+      }
+    }
+    ensuredTestRoots.add(testRoot);
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+  }
+  if (!isOwnedRealDir(testRoot)) {
+    throw new Error(`Refusing unsafe test log directory: ${testRoot}`);
+  }
+  ensuredTestRoots.add(testRoot);
+}
+
+const INITIAL_TMPDIR = nearestRealPath(os.tmpdir());
+
+function isInsideTempTree(targetPath: string): boolean {
+  const target = nearestRealPath(targetPath);
+  if (target === INITIAL_TMPDIR || target.startsWith(INITIAL_TMPDIR + path.sep)) return true;
+  const current = nearestRealPath(os.tmpdir());
+  return target === current || target.startsWith(current + path.sep);
+}
+
+function isTestRealHomeBlocked(home: string): boolean {
+  return (
+    process.env.NODE_TEST_CONTEXT !== undefined &&
+    process.env.PI_TEST_ALLOW_REAL_LOGS !== "1" &&
+    !isInsideTempTree(home)
+  );
+}
+
+function getTestLogsRoot(): string {
+  return path.join(getTestLogsParentDir(), `pi-config-test-logs-${process.pid}-${TEST_LOGS_TOKEN}`);
+}
+
+/** Pure path — no mkdir.
+ *
+ * Under `node:test` (`NODE_TEST_CONTEXT`), an unredirected (non-temp) home resolves into a
+ * private per-process temp directory so tests never mutate the real host `~/.pi/logs/` unless
+ * the test home is inside the OS temp tree or `PI_TEST_ALLOW_REAL_LOGS=1` is set.
+ */
 export function getPiLogsDir(): string {
-  return path.join(os.homedir(), ".pi", "logs");
+  const home = os.homedir();
+  if (isTestRealHomeBlocked(home)) {
+    return getTestLogsRoot();
+  }
+  return path.join(home, ".pi", "logs");
 }
 
 /** Pure path — no mkdir. Returns null if session ID not yet set. */
@@ -118,13 +284,14 @@ function recordWriteError(err: unknown): void {
     err instanceof Error ? err.message : String(err);
 }
 
-function appendLine(filePath: string, line: string): void {
+function appendLine(filePath: string, line: string, testRoot?: string): void {
   // Fast path: append directly; only mkdirSync on ENOENT so mid-process dir
   // deletions still recover without a stale dir cache or per-write mkdir syscalls.
   try {
     fs.appendFileSync(filePath, line, "utf-8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    if (testRoot && !fs.existsSync(testRoot)) ensurePrivateTestLogsRoot(testRoot, true);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.appendFileSync(filePath, line, "utf-8");
   }
@@ -227,21 +394,33 @@ export function writeFileLogLine(name: string, line: string): boolean {
     return true;
   }
   try {
-    appendLine(logPath, line);
+    const testRoot = getTestLogsRoot();
+    const isUnderTestRoot = logPath === testRoot || logPath.startsWith(testRoot + path.sep);
+    if (isUnderTestRoot) {
+      ensurePrivateTestLogsRoot(testRoot);
+    }
+    appendLine(logPath, line, isUnderTestRoot ? testRoot : undefined);
     return true;
   } catch (primaryErr) {
     recordWriteError(primaryErr);
     // Never the OS temp dir: `.pi/tmp` is what the tmp cleanup sweeps. The project comes
     // first so its sweep owns the file; home is the second chance when the checkout is
     // read-only or has been deleted under us.
-    const fallbackDirs: string[] = [];
+    const fallbackDirs: Array<{ dir: string; testRoot?: string }> = [];
     try {
-      fallbackDirs.push(path.join(process.cwd(), ".pi", "tmp", "pi-logs"));
+      fallbackDirs.push({ dir: path.join(process.cwd(), ".pi", "tmp", "pi-logs") });
     } catch {
       /* cwd removed — the home fallback below still works */
     }
     try {
-      fallbackDirs.push(path.join(os.homedir(), ".pi", "tmp", "pi-logs"));
+      const home = os.homedir();
+      if (isTestRealHomeBlocked(home)) {
+        const testRoot = getTestLogsRoot();
+        ensurePrivateTestLogsRoot(testRoot);
+        fallbackDirs.push({ dir: path.join(testRoot, "fallback"), testRoot });
+      } else {
+        fallbackDirs.push({ dir: path.join(home, ".pi", "tmp", "pi-logs") });
+      }
     } catch {
       /* no home — nothing left to try */
     }
@@ -254,9 +433,9 @@ export function writeFileLogLine(name: string, line: string): boolean {
         ? line.replace(/^(\S+\s+\[[a-z]+\]\s+)/i, `$1[session=${safeSid}] `)
         : `[session=${safeSid}] ${line}`
       : line;
-    for (const fallbackDir of fallbackDirs) {
+    for (const { dir: fallbackDir, testRoot: fallbackTestRoot } of fallbackDirs) {
       try {
-        appendLine(path.join(fallbackDir, `${safe}.log`), fallbackLine);
+        appendLine(path.join(fallbackDir, `${safe}.log`), fallbackLine, fallbackTestRoot);
         return true;
       } catch (fallbackErr) {
         recordWriteError(fallbackErr);

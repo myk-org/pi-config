@@ -33,7 +33,9 @@ function sortByOldest(a: Task, b: Task): number {
 }
 
 const SORT_FNS: Record<string, (a: Task, b: Task) => number> = { id: sortById, status: sortByStatus, recent: sortByRecent, oldest: sortByOldest };
-const TASKS_DIR = join(homedir(), ".pi", "tasks");
+function getTasksDir(): string {
+	return join(homedir(), ".pi", "tasks");
+}
 const LOCK_RETRY_MS = 50;
 const LOCK_MAX_RETRIES = 100;
 const MAX_SYMLINK_HOPS = 8;
@@ -81,7 +83,7 @@ export function resolveStorePath(sessionId?: string, options: ResolveStorePathOp
 			? piTasks
 			: piTasks.startsWith(".")
 				? resolve(baseCwd, piTasks)
-				: join(TASKS_DIR, `${piTasks}.json`);
+				: join(getTasksDir(), `${piTasks}.json`);
 		log.debug("store_path_resolved", { source: "pi_tasks", storePath: resolved });
 		return resolved;
 	}
@@ -195,7 +197,7 @@ export class TaskStore {
 	constructor(listIdOrPath?: string, opts: TaskStoreOptions = {}) {
 		if (!listIdOrPath) return;
 		const isAbsPath = isAbsolute(listIdOrPath);
-		const filePath = isAbsPath ? listIdOrPath : join(TASKS_DIR, `${listIdOrPath}.json`);
+		const filePath = isAbsPath ? listIdOrPath : join(getTasksDir(), `${listIdOrPath}.json`);
 		this.filePath = filePath;
 		this.lockPath = filePath + ".lock";
 		if (opts.watch !== false) {

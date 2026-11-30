@@ -10,6 +10,7 @@ import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
 import { isComsInboundCustomType, loadPitasks, summarizeTaskList } from "../../../extensions/coms/coms-shared.js";
 import { publishTaskStore, publishWorkloadSources, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { TaskStore } from "../../../extensions/pitasks/task-store.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
@@ -110,11 +111,14 @@ function createFakePi(flagOverrides: Record<string, any> = {}): FakePi {
 	};
 }
 
+const comsEnvRestorers: Array<() => void> = [];
+
 function makeWorkspace(): { workspace: string; comsDir: string } {
 	const workspace = makeTempDir("coms-wt13-");
 	const comsDir = join(workspace, "coms");
 	mkdirSync(join(workspace, ".pi"), { recursive: true });
 	writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+	comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 	return { workspace, comsDir };
 }
 
@@ -162,6 +166,7 @@ afterEach(async () => {
 	for (const peer of startedPeers.splice(0)) {
 		await peer.shutdown();
 	}
+	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 	resetSessionBridge({ all: true });
 	delete (globalThis as any).__piConfigSessionId;
 });

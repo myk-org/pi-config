@@ -17,6 +17,7 @@ import { join } from "node:path";
 
 import { tryResolveWorktreeRoot, resolveWorktreeRoot, mainCheckoutRoot } from "../../../extensions/orchestrator/utils.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 
 let base: string;
@@ -24,7 +25,7 @@ let base: string;
 function makeRepo(name: string): string {
   const dir = join(base, name);
   mkdirSync(dir, { recursive: true });
-  execFileSync("git", ["init", "-q"], { cwd: dir, stdio: ["ignore", "pipe", "ignore"] });
+  execFileSync("git", ["init", "-q"], { cwd: dir, stdio: ["ignore", "pipe", "ignore"], env: isolatedGitEnv() });
   return dir;
 }
 
@@ -68,7 +69,7 @@ describe("tryResolveWorktreeRoot", () => {
     assert.equal(tryResolveWorktreeRoot(plain), null);
     // Turning the directory into a repo must not change the answer, which is how
     // a cache is verified without touching git: the second call short-circuits.
-    execFileSync("git", ["init", "-q"], { cwd: plain, stdio: ["ignore", "pipe", "ignore"] });
+    execFileSync("git", ["init", "-q"], { cwd: plain, stdio: ["ignore", "pipe", "ignore"], env: isolatedGitEnv() });
     assert.equal(tryResolveWorktreeRoot(plain), null, "negative result is cached for the session");
   });
 });

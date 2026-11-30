@@ -28,6 +28,17 @@ const NODE_MODULES = join(dirname(req.resolve("@types/node/package.json")), ".."
  * symlinked so the build resolves the same types) and never touches the
  * repo's dist/.
  */
+function isolatedEnv(dir: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    HOME: dir,
+    USERPROFILE: dir,
+    XDG_CONFIG_HOME: join(dir, ".config"),
+    XDG_DATA_HOME: join(dir, ".local", "share"),
+    XDG_CACHE_HOME: join(dir, ".cache"),
+  };
+}
+
 function withFixturePackage(run: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "pi-sidecar-npm-pack-"));
   try {
@@ -47,6 +58,7 @@ function withFixturePackage(run: (dir: string) => void): void {
     symlinkSync(NODE_MODULES, join(dir, "node_modules"), "junction");
     const build = spawnSync(process.execPath, [TSC, "-p", "tsconfig.json"], {
       cwd: dir,
+      env: isolatedEnv(dir),
       encoding: "utf8",
     });
     assert.equal(build.status, 0, build.stdout + build.stderr);
@@ -67,6 +79,7 @@ function withFixturePackage(run: (dir: string) => void): void {
 function packedPaths(dir: string): string[] {
   const result = spawnSync("npm", ["pack", "--dry-run", "--json"], {
     cwd: dir,
+    env: isolatedEnv(dir),
     encoding: "utf8",
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -97,6 +110,7 @@ describe("npm pack excludes Python artifacts from dist/", () => {
     withFixturePackage((dir) => {
       const result = spawnSync("npm", ["run", "postbuild"], {
         cwd: dir,
+        env: isolatedEnv(dir),
         encoding: "utf8",
       });
       assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -109,6 +123,7 @@ describe("npm pack excludes Python artifacts from dist/", () => {
     withFixturePackage((dir) => {
       const result = spawnSync("npm", ["run", "postbuild"], {
         cwd: dir,
+        env: isolatedEnv(dir),
         encoding: "utf8",
       });
       assert.equal(result.status, 0, result.stderr || result.stdout);

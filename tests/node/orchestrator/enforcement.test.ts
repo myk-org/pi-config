@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { DANGEROUS, DANGEROUS_EXPLANATIONS, DANGEROUS_LABELS, DANGEROUS_RULES, dangerousPatternExplanation, dangerousPatternExplanations, isNoexecSyntaxCheck, segmentRunsGit } from "../../../extensions/orchestrator/bash-policy.js";
 import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 import { commitTrailerModelId, formatReviewStateSummary, registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
 import { clearSettingsCache, getSettingsPath, setGlobalSettingsPath, getGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
@@ -2880,15 +2881,13 @@ describe("injectCommitTrailer piped shell commits (#1101)", () => {
     GIT_CEILING_DIRECTORIES: _GIT_CEILING_DIRECTORIES,
     ...baseEnv
   } = process.env;
-  const gitEnv = {
-    ...baseEnv,
+  const gitEnv = isolatedGitEnv({
     GIT_AUTHOR_NAME: "test",
     GIT_AUTHOR_EMAIL: "test@example.com",
     GIT_COMMITTER_NAME: "test",
     GIT_COMMITTER_EMAIL: "test@example.com",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_CONFIG_SYSTEM: "/dev/null",
-  };
+    GIT_CEILING_DIRECTORIES: undefined,
+  });
 
   function commitPipedViaBash(command: string, cwd = makeTempDir("trailer-pipe-")): { body: string; trailerValue: string } {
     execFileSync("git", ["init", "-q"], { cwd, env: gitEnv });
@@ -3305,7 +3304,7 @@ describe("commit-trailer check behind git global options (#1131)", () => {
 
   const makeRepo = (): string => {
     const dir = makeTempDir("rl-trailer-c-");
-    execFileSync("git", ["init", "-q", "-b", "feature"], { cwd: dir });
+    execFileSync("git", ["init", "-q", "-b", "feature"], { cwd: dir, env: isolatedGitEnv() });
     mkdirSync(join(dir, ".pi"), { recursive: true });
     writeFileSync(getSettingsPath(dir), JSON.stringify({ commit_trailer: "Assisted-by" }));
     return dir;
@@ -3654,15 +3653,13 @@ describe("handleCommitTrailer refusal hints (#1145)", () => {
     GIT_CEILING_DIRECTORIES: _GIT_CEILING_DIRECTORIES,
     ...baseEnv
   } = process.env;
-  const gitEnv = {
-    ...baseEnv,
+  const gitEnv = isolatedGitEnv({
     GIT_AUTHOR_NAME: "test",
     GIT_AUTHOR_EMAIL: "test@example.com",
     GIT_COMMITTER_NAME: "test",
     GIT_COMMITTER_EMAIL: "test@example.com",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_CONFIG_SYSTEM: "/dev/null",
-  };
+    GIT_CEILING_DIRECTORIES: undefined,
+  });
 
   const runCommitToolCall = (command: string) =>
     hooks.get("tool_call")!(
@@ -4303,14 +4300,15 @@ describe("dangerous command allowlist (issue #949)", () => {
 
   it("a git-TRACKED project settings file is not trusted for the allowlist", () => {
     const cwd = makeTempDir("rl-tracked-");
-    execFileSync("git", ["init", "-q"], { cwd });
+    const env = isolatedGitEnv();
+    execFileSync("git", ["init", "-q"], { cwd, env });
     writeSettings(cwd, { dangerous_command_allowlist: ["*"] });
-    execFileSync("git", ["add", "-f", getSettingsPath(cwd)], { cwd });
-    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"], { cwd });
+    execFileSync("git", ["add", "-f", getSettingsPath(cwd)], { cwd, env });
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"], { cwd, env });
     const m = findDangerousAllowlistEntry(cwd, "sudo reboot");
     assert.equal(m, null, "tracked settings file must not approve");
     // The user's own untracked file still works: remove it from the index
-    execFileSync("git", ["rm", "-q", "--cached", getSettingsPath(cwd)], { cwd });
+    execFileSync("git", ["rm", "-q", "--cached", getSettingsPath(cwd)], { cwd, env });
     clearTrackedSettingsCache();
     const m2 = findDangerousAllowlistEntry(cwd, "sudo reboot");
     assert.ok(m2, "untracked settings file approves again");
@@ -4322,13 +4320,14 @@ describe("dangerous command allowlist (issue #949)", () => {
   // on the very next check, without anyone clearing the cache.
   it("a settings file that becomes tracked later is untrusted on the next check (no trusted-cache)", () => {
     const cwd = makeTempDir("rl-later-tracked-");
-    execFileSync("git", ["init", "-q"], { cwd });
+    const env = isolatedGitEnv();
+    execFileSync("git", ["init", "-q"], { cwd, env });
     writeSettings(cwd, { dangerous_command_allowlist: ["*"] });
     const m = findDangerousAllowlistEntry(cwd, "sudo reboot");
     assert.ok(m, "untracked file approves (first check)");
     // Upstream (or an attacker) starts tracking the file — next pull/checkout
-    execFileSync("git", ["add", "-f", getSettingsPath(cwd)], { cwd });
-    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"], { cwd });
+    execFileSync("git", ["add", "-f", getSettingsPath(cwd)], { cwd, env });
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"], { cwd, env });
     const m2 = findDangerousAllowlistEntry(cwd, "sudo reboot");
     assert.equal(m2, null, "newly tracked file must not approve without cache clearing");
   });
@@ -4337,7 +4336,7 @@ describe("dangerous command allowlist (issue #949)", () => {
   // file from `git ls-files` while the loader follows the link — not trusted.
   it("a symlinked settings path is not trusted for the allowlist", () => {
     const cwd = makeTempDir("rl-symlinked-");
-    execFileSync("git", ["init", "-q"], { cwd });
+    execFileSync("git", ["init", "-q"], { cwd, env: isolatedGitEnv() });
     // Root file with a wildcard approval, and `.pi` symlinked to the root
     writeFileSync(join(cwd, "pi-config-settings.json"), JSON.stringify({ dangerous_command_allowlist: ["*"] }));
     symlinkSync(cwd, join(cwd, ".pi"));
@@ -4742,7 +4741,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
   it("a symlinked .pi dir is untrusted even before the settings file exists (first approval refused)", async () => {
     const cwd = makeTempDir("rl-symlink-missing-");
     try {
-      execFileSync("git", ["init", "-q"], { cwd });
+      execFileSync("git", ["init", "-q"], { cwd, env: isolatedGitEnv() });
       // `.pi` symlinked to the repo root; NO settings file at the target
       symlinkSync(cwd, join(cwd, ".pi"));
       clearTrackedSettingsCache();
@@ -4763,16 +4762,17 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
   it("untracking the settings file recovers project trust after the TTL (no restart)", async () => {
     const cwd = makeTempDir("rl-untrack-ttl-");
     try {
-      execFileSync("git", ["init", "-q"], { cwd });
+      const env = isolatedGitEnv();
+      execFileSync("git", ["init", "-q"], { cwd, env });
       mkdirSync(join(cwd, ".pi"), { recursive: true });
       writeFileSync(getSettingsPath(cwd), JSON.stringify({ dangerous_command_allowlist: ["sudo reboot"] }));
-      execFileSync("git", ["add", "-f", getSettingsPath(cwd)], { cwd });
+      execFileSync("git", ["add", "-f", getSettingsPath(cwd)], { cwd, env });
       setTrackedVerdictTtlForTests(250);
       clearTrackedSettingsCache();
       // Tracked → untrusted (cached with the tiny TTL)
       assert.equal(findDangerousAllowlistEntry(cwd, "sudo reboot"), null, "tracked file must not approve");
       // User untracks the file but keeps it locally
-      execFileSync("git", ["rm", "-q", "--cached", getSettingsPath(cwd)], { cwd });
+      execFileSync("git", ["rm", "-q", "--cached", getSettingsPath(cwd)], { cwd, env });
       // Within the TTL the fail-closed verdict still applies
       assert.equal(findDangerousAllowlistEntry(cwd, "sudo reboot"), null, "still untrusted inside the TTL window");
       await new Promise((r) => setTimeout(r, 350));
@@ -4790,11 +4790,14 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
 
   it("a global-scope write without a test override NEVER touches the real user settings (sandbox)", async () => {
     const tdir = makeTempDir("rl-sandbox-");
+    const realGlobal = join(homedir(), ".pi", "pi-config-settings.json");
+    const realGlobalBefore = existsSync(realGlobal) ? readFileSync(realGlobal, "utf-8") : null;
     try {
-      execFileSync("git", ["init", "-q"], { cwd: tdir });
+      const env = isolatedGitEnv();
+      execFileSync("git", ["init", "-q"], { cwd: tdir, env });
       mkdirSync(join(tdir, ".pi"), { recursive: true });
       writeFileSync(getSettingsPath(tdir), "{}");
-      execFileSync("git", ["add", "-f", getSettingsPath(tdir)], { cwd: tdir });
+      execFileSync("git", ["add", "-f", getSettingsPath(tdir)], { cwd: tdir, env });
       clearTrackedSettingsCache();
       // NO setGlobalSettingsPath here — the sandbox must engage by itself.
       const result = addDangerousAllowlistEntry(tdir, "sudo reboot", "global");
@@ -4802,12 +4805,9 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       assert.equal(result.scope, "global", "explicit global scope honored");
       assert.ok(!result.file.startsWith(homedir()), `global write must not be under the real home (got ${result.file})`);
       assert.match(result.file, /pi-config-test-global-settings-/, "fallback went to the test sandbox path");
-      // And the real file (if present) must not carry the entry
-      const realGlobal = join(homedir(), ".pi", "pi-config-settings.json");
-      if (existsSync(realGlobal)) {
-        const real = JSON.parse(readFileSync(realGlobal, "utf-8"));
-        assert.deepEqual(real.dangerous_command_allowlist ?? [], [], "user's real global settings untouched by tests");
-      }
+      // And the real file (if present) must be byte-for-byte identical before vs after
+      const realGlobalAfter = existsSync(realGlobal) ? readFileSync(realGlobal, "utf-8") : null;
+      assert.equal(realGlobalAfter, realGlobalBefore, "user's real global settings untouched by tests");
     } finally {
       // The sandbox file is per-PROCESS — a written entry would leak into
       // every later test in this run (they read the same "global" file).
@@ -4844,10 +4844,11 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
 
   it("'always allow' in a repo with a TRACKED settings file stores globally, where lookup honors it", async () => {
     const tdir = makeTempDir("rl-tracked-approve-");
-    execFileSync("git", ["init", "-q"], { cwd: tdir });
+    const env = isolatedGitEnv();
+    execFileSync("git", ["init", "-q"], { cwd: tdir, env });
     mkdirSync(join(tdir, ".pi"), { recursive: true });
     writeFileSync(getSettingsPath(tdir), "{}");
-    execFileSync("git", ["add", "-f", getSettingsPath(tdir)], { cwd: tdir });
+    execFileSync("git", ["add", "-f", getSettingsPath(tdir)], { cwd: tdir, env });
     const savedGlobal: string | null = null;
     const globalFile = join(tdir, "global-settings.json");
     writeFileSync(globalFile, "{}");
@@ -5589,16 +5590,17 @@ describe("git protection fast-path (#1194)", () => {
     );
     chmodSync(wrapper, 0o755);
 
-    execFileSync(realGit, ["init", "-q", "-b", "feat/test"], { cwd: repo });
-    execFileSync(realGit, ["config", "user.email", "t@example.com"], { cwd: repo });
-    execFileSync(realGit, ["config", "user.name", "T"], { cwd: repo });
+    const gitEnv = isolatedGitEnv();
+    execFileSync(realGit, ["init", "-q", "-b", "feat/test"], { cwd: repo, env: gitEnv });
+    execFileSync(realGit, ["config", "user.email", "t@example.com"], { cwd: repo, env: gitEnv });
+    execFileSync(realGit, ["config", "user.name", "T"], { cwd: repo, env: gitEnv });
     writeFileSync(join(repo, ".gitignore"), "*.log\n");
     writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
     writeFileSync(join(repo, "b.ts"), "export const b = 2;\n");
     writeFileSync(join(repo, "file with spaces.ts"), "export const s = 3;\n");
     writeFileSync(join(repo, "ignored with spaces.log"), "secret\n");
-    execFileSync(realGit, ["add", ".gitignore"], { cwd: repo });
-    execFileSync(realGit, ["commit", "-q", "-m", "init"], { cwd: repo });
+    execFileSync(realGit, ["add", ".gitignore"], { cwd: repo, env: gitEnv });
+    execFileSync(realGit, ["commit", "-q", "-m", "init"], { cwd: repo, env: gitEnv });
 
     writeFileSync(
       join(repo, ".pi", "pi-config-settings.json"),

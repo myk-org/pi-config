@@ -469,13 +469,13 @@ describe("tests_passed", () => {
   it("isCommitAllowed true when has_findings and max cycles exhausted", () => {
     // The cap now also requires the subject to BE the current one, so this worktree must be a repo
     // whose HEAD matches the reviewed subject.
-    execFileSync("git", ["init", "-q"], { cwd });
-    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd });
-    execFileSync("git", ["config", "user.name", "T"], { cwd });
+    execFileSync("git", ["init", "-q"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.name", "T"], { cwd, env: isolatedGitEnv() });
     writeFileSync(join(cwd, "f.txt"), "x\n");
-    execFileSync("git", ["add", "f.txt"], { cwd });
-    execFileSync("git", ["commit", "-qm", "init"], { cwd });
-    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8" }).trim();
+    execFileSync("git", ["add", "f.txt"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd, env: isolatedGitEnv() });
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8", env: isolatedGitEnv() }).trim();
     const subject: ReviewSubject = { kind: "local", head_sha: head };
 
     // Cycle 1: findings
@@ -523,15 +523,15 @@ describe("tests_passed", () => {
 
   it("isCommitAllowed true for needs_review when cycle >= max", () => {
     // The cap requires the subject to be the CURRENT one — this worktree must be a repo.
-    execFileSync("git", ["init", "-q"], { cwd });
-    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd });
-    execFileSync("git", ["config", "user.name", "T"], { cwd });
+    execFileSync("git", ["init", "-q"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.name", "T"], { cwd, env: isolatedGitEnv() });
     writeFileSync(join(cwd, "f.txt"), "x\n");
-    execFileSync("git", ["add", "f.txt"], { cwd });
-    execFileSync("git", ["commit", "-qm", "init"], { cwd });
+    execFileSync("git", ["add", "f.txt"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd, env: isolatedGitEnv() });
     const subject: ReviewSubject = {
       kind: "local",
-      head_sha: execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8" }).trim(),
+      head_sha: execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8", env: isolatedGitEnv() }).trim(),
     };
     // Reach max cycles with findings, then edit again → needs_review with empty pending
     markNeedsReview(cwd);
@@ -556,18 +556,18 @@ describe("tests_passed", () => {
 
 // ── Worktree state isolation ──
 
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
 
 // Git identity env vars for hermetic tests (CI may not have global git config)
-const GIT_ENV = {
-  ...process.env,
+const GIT_ENV = isolatedGitEnv({
   GIT_AUTHOR_NAME: "test",
   GIT_AUTHOR_EMAIL: "test@test.local",
   GIT_COMMITTER_NAME: "test",
   GIT_COMMITTER_EMAIL: "test@test.local",
-};
+});
 
 describe("worktree state isolation", () => {
   let mainRepo: string;
@@ -956,15 +956,15 @@ describe("review subject", () => {
 
   it("keeps today's reset after a CLEAN round, so the max-cycles cap cannot latch", () => {
     // Only a review of a commit can license a commit, so this needs a repo and a local subject.
-    execFileSync("git", ["init", "-q"], { cwd });
-    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd });
-    execFileSync("git", ["config", "user.name", "T"], { cwd });
+    execFileSync("git", ["init", "-q"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.name", "T"], { cwd, env: isolatedGitEnv() });
     writeFileSync(join(cwd, "f.txt"), "x\n");
-    execFileSync("git", ["add", "f.txt"], { cwd });
-    execFileSync("git", ["commit", "-qm", "init"], { cwd });
+    execFileSync("git", ["add", "f.txt"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd, env: isolatedGitEnv() });
     const local: ReviewSubject = {
       kind: "local",
-      head_sha: execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8" }).trim(),
+      head_sha: execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8", env: isolatedGitEnv() }).trim(),
     };
 
     markNeedsReview(cwd);
@@ -1030,19 +1030,19 @@ describe("resolveReviewSubject", () => {
   beforeEach(() => {
     repo = join(tmpdir(), `review-subject-${process.pid}-${Date.now()}`);
     mkdirSync(repo, { recursive: true });
-    execFileSync("git", ["init", "-q"], { cwd: repo });
-    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: repo });
-    execFileSync("git", ["config", "user.name", "T"], { cwd: repo });
+    execFileSync("git", ["init", "-q"], { cwd: repo, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: repo, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.name", "T"], { cwd: repo, env: isolatedGitEnv() });
     writeFileSync(join(repo, "f.txt"), "x\n");
-    execFileSync("git", ["add", "f.txt"], { cwd: repo });
-    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
+    execFileSync("git", ["add", "f.txt"], { cwd: repo, env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repo, env: isolatedGitEnv() });
   });
 
   afterEach(() => rmSync(repo, { recursive: true, force: true }));
 
   it("falls back to the commit when there is no PR to name", () => {
     const subject = resolveReviewSubject(repo, silent);
-    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf-8" }).trim();
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf-8", env: isolatedGitEnv() }).trim();
     assert.deepEqual(subject, { kind: "local", head_sha: head });
   });
 
@@ -1059,16 +1059,16 @@ describe("resolveReviewSubject", () => {
 
 describe("max-cycles cap is scoped to the reviewed subject", () => {
   const atCap = (head_sha: string): ReviewSubject => ({ kind: "local", head_sha });
-  const currentHead = () => execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8" }).trim();
+  const currentHead = () => execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8", env: isolatedGitEnv() }).trim();
 
   // The cap compares a commit-bearing subject with HEAD, so this worktree must be a repo.
   beforeEach(() => {
-    execFileSync("git", ["init", "-q"], { cwd });
-    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd });
-    execFileSync("git", ["config", "user.name", "T"], { cwd });
+    execFileSync("git", ["init", "-q"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.name", "T"], { cwd, env: isolatedGitEnv() });
     writeFileSync(join(cwd, "f.txt"), "x\n");
-    execFileSync("git", ["add", "f.txt"], { cwd });
-    execFileSync("git", ["commit", "-qm", "init"], { cwd });
+    execFileSync("git", ["add", "f.txt"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd, env: isolatedGitEnv() });
   });
 
   it("allows the commit when the cap was reached on THIS head", () => {
@@ -1190,12 +1190,12 @@ describe("only a commit-bearing review can exhaust the commit cap", () => {
   };
 
   beforeEach(() => {
-    execFileSync("git", ["init", "-q"], { cwd });
-    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd });
-    execFileSync("git", ["config", "user.name", "T"], { cwd });
+    execFileSync("git", ["init", "-q"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["config", "user.name", "T"], { cwd, env: isolatedGitEnv() });
     writeFileSync(join(cwd, "f.txt"), "x\n");
-    execFileSync("git", ["add", "f.txt"], { cwd });
-    execFileSync("git", ["commit", "-qm", "init"], { cwd });
+    execFileSync("git", ["add", "f.txt"], { cwd, env: isolatedGitEnv() });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd, env: isolatedGitEnv() });
   });
 
   it("does not license a commit from an unresolved round", () => {
@@ -1209,7 +1209,7 @@ describe("only a commit-bearing review can exhaust the commit cap", () => {
   });
 
   it("does license a commit from a review of THIS commit", () => {
-    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8" }).trim();
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf-8", env: isolatedGitEnv() }).trim();
     atCap({ kind: "local", head_sha: head });
     assert.equal(isCommitAllowed(cwd), true);
   });
@@ -1224,19 +1224,19 @@ describe("cold PR fallback is scoped to the branch", () => {
     const repo = join(tmpdir(), `review-cold-${process.pid}-${Date.now()}`);
     mkdirSync(repo, { recursive: true });
     try {
-      execFileSync("git", ["init", "-q"], { cwd: repo });
-      execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: repo });
-      execFileSync("git", ["config", "user.name", "T"], { cwd: repo });
+      execFileSync("git", ["init", "-q"], { cwd: repo, env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: repo, env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.name", "T"], { cwd: repo, env: isolatedGitEnv() });
       writeFileSync(join(repo, "f.txt"), "x\n");
-      execFileSync("git", ["add", "f.txt"], { cwd: repo });
-      execFileSync("git", ["commit", "-qm", "init"], { cwd: repo });
-      execFileSync("git", ["checkout", "-qb", "feat/one"], { cwd: repo });
+      execFileSync("git", ["add", "f.txt"], { cwd: repo, env: isolatedGitEnv() });
+      execFileSync("git", ["commit", "-qm", "init"], { cwd: repo, env: isolatedGitEnv() });
+      execFileSync("git", ["checkout", "-qb", "feat/one"], { cwd: repo, env: isolatedGitEnv() });
 
       const deps = { headSha: () => head, remoteUrl: () => "git@github.com:o/r.git" };
       // No gh in this temp repo: the fallback caches "no PR" for feat/one …
       assert.equal(resolveReviewSubject(repo, silent, deps)?.kind, "local");
       // … and a switch to another branch must not be answered from that entry.
-      execFileSync("git", ["checkout", "-qb", "feat/two"], { cwd: repo });
+      execFileSync("git", ["checkout", "-qb", "feat/two"], { cwd: repo, env: isolatedGitEnv() });
       const second = resolveReviewSubject(repo, silent, deps);
       assert.equal(second?.kind, "local", "the second branch gets its own answer, not the first's");
     } finally {

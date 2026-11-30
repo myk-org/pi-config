@@ -24,6 +24,7 @@ import pitasks, {
 	updateTaskAtStorePath,
 } from "../../../extensions/pitasks/index.js";
 import { TaskStore } from "../../../extensions/pitasks/task-store.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 
@@ -106,6 +107,7 @@ async function startComsPeer(opts: {
 			...(opts.probeTimeoutMs !== undefined ? { coms_probe_timeout_ms: opts.probeTimeoutMs } : {}),
 		}),
 	);
+	cleanups.push(withIsolatedComsEnv(opts.comsDir));
 	clearSettingsCache();
 
 	const fakePi = createFakePi(opts.name);

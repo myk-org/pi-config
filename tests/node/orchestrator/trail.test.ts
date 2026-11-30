@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import * as trail from "../../../extensions/orchestrator/trail.js";
 import { getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 
 type TrailRun = (args: readonly string[], opts: { cwd: string }) => Promise<{ stdout: string; stderr: string; code: number }>;
@@ -637,7 +638,7 @@ describe("Trail build locking", () => {
   it("writes child dirty signals under the resolved worktree root", async () => {
     const root = makeTempDir("trail-child-root-");
     try {
-      execFileSync("git", ["init", "-q", root]);
+      execFileSync("git", ["init", "-q", root], { env: isolatedGitEnv() });
       const nested = join(root, "nested"); mkdirSync(nested);
       process.env.PI_SUBAGENT_CHILD = "1"; process.env.__PI_PARENT_SESSION_ID = "parent";
       const child = register({ graph: async () => "fresh" }); const childCtx = await start(child, ctx(nested, true, "child"));

@@ -25,6 +25,7 @@ import {
 import { ComsRegistry } from "../../../extensions/coms/coms-registry.js";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { isolatedChildEnv, withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 interface TestPeer {
@@ -42,12 +43,14 @@ interface TestPeer {
 }
 
 const activePeers: Array<{ shutdown: () => Promise<void> }> = [];
+const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
 	while (activePeers.length > 0) {
 		const p = activePeers.pop()!;
 		try { await p.shutdown(); } catch { /* ignore */ }
 	}
+	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 	resetSessionBridge({ all: true });
 	delete (globalThis as any).__piConfigSessionId;
 });
@@ -57,6 +60,7 @@ function makeWorkspace(): { workspace: string; comsDir: string } {
 	const comsDir = join(workspace, "coms");
 	mkdirSync(join(workspace, ".pi"), { recursive: true });
 	writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+	comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 	return { workspace, comsDir };
 }
 
@@ -796,7 +800,7 @@ describe("COMS reload queue persistence (#1430)", () => {
 			execFile(
 				process.execPath,
 				["--import", "tsx", "--input-type=module", "-e", childScript],
-				{ cwd: process.cwd(), timeout: 30_000 },
+				{ cwd: process.cwd(), env: isolatedChildEnv(workspace, { PI_COMS_DIR: comsDir }), timeout: 30_000 },
 				(err) => (err ? reject(err) : resolve()),
 			);
 		});
@@ -1013,7 +1017,7 @@ describe("COMS reload queue persistence (#1430)", () => {
 			execFile(
 				process.execPath,
 				["--import", "tsx", "--input-type=module", "-e", childScript],
-				{ cwd: process.cwd(), timeout: 30_000 },
+				{ cwd: process.cwd(), env: isolatedChildEnv(workspace, { PI_COMS_DIR: comsDir }), timeout: 30_000 },
 				(err) => (err ? reject(err) : resolve()),
 			);
 		});
@@ -1119,7 +1123,7 @@ describe("COMS reload queue persistence (#1430)", () => {
 		const child = spawn(
 			process.execPath,
 			["--import", "tsx", "--input-type=module", "-e", childScript],
-			{ cwd: process.cwd(), stdio: "ignore" },
+			{ cwd: process.cwd(), env: isolatedChildEnv(workspace, { PI_COMS_DIR: comsDir }), stdio: "ignore" },
 		);
 		const exitInfo = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
 			child.once("exit", (code, signal) => resolve({ code, signal }));

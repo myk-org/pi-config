@@ -28,6 +28,7 @@ import {
 	type ComsPeerStopOptions,
 } from "../../../extensions/coms/coms-p2p.js";
 import { publishTaskStore, publishWorkloadSources, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { fakeCommandCtx } from "../helpers/fake-extension-ctx.js";
 
@@ -215,12 +216,14 @@ describe("PiDash COMS payload projections (#1509)", () => {
 
 describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 	const activePeers: Array<{ shutdown: () => Promise<void> }> = [];
+	const comsEnvRestorers: Array<() => void> = [];
 
 	afterEach(async () => {
 		while (activePeers.length > 0) {
 			const peer = activePeers.pop()!;
 			try { await peer.shutdown(); } catch { /* ignore */ }
 		}
+		for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 		resetSessionBridge({ all: true });
 		delete (globalThis as any).__piConfigSessionId;
 	});
@@ -234,6 +237,7 @@ describe("createComsPeerRuntime live busy-agent rendering (#1509)", () => {
 		hasUI?: boolean;
 		onWidget?: (id: string, factory: any) => void;
 	}) {
+		comsEnvRestorers.push(withIsolatedComsEnv(opts.comsDir));
 		const tools = new Map<string, any>();
 		const handlers = new Map<string, Function>();
 		const flags: Record<string, any> = { cname: opts.name, project: opts.project };

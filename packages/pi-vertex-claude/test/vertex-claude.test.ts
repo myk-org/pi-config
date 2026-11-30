@@ -1,9 +1,9 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { normalizeContext, type Tool, type TranscriptContext } from "@earendil-works/pi-ai";
-import { createLogger, isDebugEnabled, oneLine, sanitizeLogSegment } from "../logger.ts";
+import { createLogger, getVertexLogDir, isDebugEnabled, oneLine, sanitizeLogSegment } from "../logger.ts";
 
 const vertexMock = vi.hoisted(() => ({
 	ctorArgs: [] as Array<Record<string, unknown>>,
@@ -582,6 +582,49 @@ describe("package-local logger", () => {
 		expect(localLog.isDebugEnabled()).toBe(true);
 		process.env.PI_LOG_PI_VERTEX_CLAUDE = "off";
 		expect(localLog.isDebugEnabled()).toBe(false);
+	});
+
+	it("isolates log writes into a private randomized tmpdir root under test runners (#1626)", () => {
+		const savedHome = process.env.HOME;
+		const savedUserProfile = process.env.USERPROFILE;
+		const savedAllow = process.env.PI_TEST_ALLOW_REAL_LOGS;
+		const savedTmpBase = process.env.PI_TEST_TMP_BASE;
+		const tmpHome = mkdtempSync(join(tmpdir(), "pi-vertex-log-test-"));
+		const realDefaultBase = join(realpathSync(tmpdir()), "pi-config-tests");
+		try {
+			delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+			delete process.env.PI_TEST_TMP_BASE;
+			process.env.HOME = "/non-temp-fake-home-1626";
+			process.env.USERPROFILE = "/non-temp-fake-home-1626";
+			const guardedDir = getVertexLogDir("pi-vertex-claude");
+			const escapedBase = realDefaultBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			expect(guardedDir).toMatch(
+				new RegExp(`^${escapedBase}[/\\\\]pi-vertex-claude-test-logs-${process.pid}-[0-9a-f]{16}[/\\\\]pi-vertex-claude$`),
+			);
+
+			const localLog = createLogger("pi-vertex-claude");
+			localLog.info("guarded-root-write");
+			if (process.platform !== "win32") {
+				expect(statSync(dirname(guardedDir)).mode & 0o777).toBe(0o700);
+			}
+
+			process.env.HOME = tmpHome;
+			process.env.USERPROFILE = tmpHome;
+			expect(getVertexLogDir("pi-vertex-claude")).toBe(join(tmpHome, ".pi", "logs", "pi-vertex-claude"));
+			localLog.info("isolated-write");
+			const sessionLog = join(tmpHome, ".pi", "logs", "pi-vertex-claude", `${sanitizeLogSegment(process.env.__PI_CONFIG_SESSION_ID || process.env.PI_SESSION_ID || "unknown")}.log`);
+			expect(readFileSync(sessionLog, "utf8")).toContain("isolated-write");
+		} finally {
+			if (savedTmpBase === undefined) delete process.env.PI_TEST_TMP_BASE;
+			else process.env.PI_TEST_TMP_BASE = savedTmpBase;
+			if (savedHome === undefined) delete process.env.HOME;
+			else process.env.HOME = savedHome;
+			if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+			else process.env.USERPROFILE = savedUserProfile;
+			if (savedAllow === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+			else process.env.PI_TEST_ALLOW_REAL_LOGS = savedAllow;
+			rmSync(tmpHome, { recursive: true, force: true });
+		}
 	});
 });
 

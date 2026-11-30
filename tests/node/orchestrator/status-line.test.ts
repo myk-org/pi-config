@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { registerStatusLine } from "../../../extensions/orchestrator/status-line.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 function makeHarness(opts: {
 	debounceMs?: number;
@@ -322,7 +323,7 @@ describe("status-line (#1203)", () => {
 
 	it("avoids extra git worktree calls in single-checkout repositories (#1316)", async () => {
 		const repoDir = makeTempDir("status-line-single-");
-		execFileSync("git", ["init", "-q"], { cwd: repoDir });
+		execFileSync("git", ["init", "-q"], { cwd: repoDir, env: isolatedGitEnv() });
 		const gitCalls: string[][] = [];
 		const statuses: Array<{ key: string; text: string | undefined }> = [];
 		const handlers = new Map<string, Array<(e: unknown, ctx: any) => void>>();

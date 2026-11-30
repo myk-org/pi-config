@@ -19,6 +19,7 @@ import {
   stageHostGlobalGitignoreForPodman,
   writeGitconfigSeed,
 } from "../../../scripts/podman-peer-image.mjs";
+import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -43,12 +44,13 @@ const BASE_RUN_OPTS = {
 
 function initTempGitRepo(dir: string): void {
   mkdirSync(dir, { recursive: true });
-  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, stdio: "ignore" });
+  const env = isolatedGitEnv();
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, env, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, env, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir, env, stdio: "ignore" });
   writeFileSync(join(dir, "README.md"), "base\n");
-  execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["add", "README.md"], { cwd: dir, env, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env, stdio: "ignore" });
 }
 
 describe("Podman buildPodmanRunArgs global gitignore mount (#1566)", () => {
@@ -154,8 +156,8 @@ describe("prepareSandboxWorkspace global gitignore inspection (#1566)", () => {
 
       // Advance source HEAD so next prepareSandboxWorkspace runs the host-side dirty inspection
       writeFileSync(join(srcRepo, "README.md"), "updated\n");
-      execFileSync("git", ["add", "README.md"], { cwd: srcRepo, stdio: "ignore" });
-      execFileSync("git", ["commit", "-m", "second"], { cwd: srcRepo, stdio: "ignore" });
+      execFileSync("git", ["add", "README.md"], { cwd: srcRepo, env: isolatedGitEnv(), stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "second"], { cwd: srcRepo, env: isolatedGitEnv(), stdio: "ignore" });
 
       const captured: {
         args: string[] | null;
@@ -206,8 +208,8 @@ describe("prepareSandboxWorkspace global gitignore inspection (#1566)", () => {
       });
 
       writeFileSync(join(srcRepo, "README.md"), "updated\n");
-      execFileSync("git", ["add", "README.md"], { cwd: srcRepo, stdio: "ignore" });
-      execFileSync("git", ["commit", "-m", "second"], { cwd: srcRepo, stdio: "ignore" });
+      execFileSync("git", ["add", "README.md"], { cwd: srcRepo, env: isolatedGitEnv(), stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "second"], { cwd: srcRepo, env: isolatedGitEnv(), stdio: "ignore" });
 
       const captured: { args: string[] | null } = { args: null };
       const spyExec = (cmd: string, args: string[], opts: any) => {
@@ -271,14 +273,13 @@ describe("podman-peer-entrypoint.sh global gitignore handling (#1566)", () => {
     execFileSync("bash", [entrypointPath], {
       cwd: opts.repoDir,
       encoding: "utf8",
-      env: {
+      env: isolatedChildEnv(opts.peerHome, {
         PATH: process.env.PATH,
-        HOME: opts.peerHome,
         PI_PEER_HOME: opts.peerHome,
         PI_PEER_GITCONFIG_SEED: opts.seedPath,
         PI_PEER_GLOBAL_GITIGNORE: opts.hostGitignorePath,
         PI_PEER_ENTRYPOINT_SETUP_ONLY: "1",
-      },
+      }),
     });
   }
 
@@ -296,7 +297,7 @@ describe("podman-peer-entrypoint.sh global gitignore handling (#1566)", () => {
 
       runEntrypointGitSetup({ repoDir, peerHome, seedPath, hostGitignorePath: hostIgnore });
 
-      const env = { PATH: process.env.PATH, HOME: peerHome };
+      const env = isolatedChildEnv(peerHome, { PATH: process.env.PATH });
       const configured = execFileSync("git", ["config", "--global", "--get", "core.excludesfile"], {
         cwd: repoDir,
         encoding: "utf8",
@@ -344,7 +345,7 @@ describe("podman-peer-entrypoint.sh global gitignore handling (#1566)", () => {
       const status = execFileSync("git", ["status", "--porcelain"], {
         cwd: repoDir,
         encoding: "utf8",
-        env: { PATH: process.env.PATH, HOME: peerHome },
+        env: isolatedChildEnv(peerHome, { PATH: process.env.PATH }),
       }).trim();
       assert.equal(status, "");
     } finally {
@@ -370,7 +371,7 @@ describe("podman-peer-entrypoint.sh global gitignore handling (#1566)", () => {
       });
 
       const fallbackFile = join(peerHome, ".config", "git", "ignore");
-      const env = { PATH: process.env.PATH, HOME: peerHome };
+      const env = isolatedChildEnv(peerHome, { PATH: process.env.PATH });
       const configured = execFileSync("git", ["config", "--global", "--get", "core.excludesfile"], {
         cwd: repoDir,
         encoding: "utf8",

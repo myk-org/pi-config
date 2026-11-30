@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
-import { TaskStore } from "../../../extensions/pitasks/task-store.js";
-import { makeTempDir, TEST_TMP_BASE } from "../helpers/temp-dirs.js";
+import { TaskStore, resolveStorePath } from "../../../extensions/pitasks/task-store.js";
+import { isolatedChildEnv } from "../helpers/isolated-env.js";
+import { makeFileTempDir, makeTempDir, TEST_TMP_BASE } from "../helpers/temp-dirs.js";
 
 const createdBy = { type: "local" as const, origin: "system", session: "", project: "" };
-const projectTmpBase = join(process.cwd(), ".pi", "tmp");
+const projectTmpBase = makeFileTempDir("task-watch-project-");
 const projectRunRoot = join(projectTmpBase, `task-watch-run-${process.pid}`);
 after(() => { rmSync(projectRunRoot, { recursive: true, force: true }); });
 
@@ -44,7 +45,7 @@ function runStoreProcess(home: string, sessionId: string, logLevel: string, body
 	const script = `process.chdir(process.env.HOME); const { TaskStore } = await import(${JSON.stringify(taskStoreModuleUrl)}); ${body}`;
 	const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, ...args], {
 		cwd: process.cwd(),
-		env: { ...process.env, HOME: home, USERPROFILE: home, __PI_CONFIG_SESSION_ID: sessionId, __PI_PARENT_SESSION_ID: "", PI_LOG_PITASKS: logLevel },
+		env: isolatedChildEnv(home, { __PI_CONFIG_SESSION_ID: sessionId, __PI_PARENT_SESSION_ID: "", PI_LOG_PITASKS: logLevel }),
 		timeout: 20_000,
 	});
 	assert.ifError(result.error);
@@ -324,10 +325,11 @@ it("logs structured debug fields on watcher reopen", () => {
 });
 
 it("child stores skip watching across reopen without preventing process exit", () => {
-	const file = join(makeTempDir("task-watch-child-"), "tasks.json");
+	const dir = makeTempDir("task-watch-child-");
+	const file = join(dir, "tasks.json");
 	const script = `import { TaskStore } from './extensions/pitasks/task-store.ts'; const s = new TaskStore(process.argv[1]); s.create('child', '', ${JSON.stringify(createdBy)}); s.close(); s.reopen();`;
 	const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, file], {
-		cwd: process.cwd(), env: { ...process.env, PI_SUBAGENT_CHILD: "1" }, timeout: 20_000,
+		cwd: process.cwd(), env: isolatedChildEnv(dir, { PI_SUBAGENT_CHILD: "1" }), timeout: 20_000,
 	});
 	assert.ifError(result.error);
 	assert.equal(result.status, 0, result.stderr.toString());
@@ -448,6 +450,7 @@ it("reads existing tasks lazily on watch:false store without holding process exi
 		const script = `import { TaskStore } from './extensions/pitasks/task-store.ts'; import { writeFileSync } from 'node:fs'; const s = new TaskStore(process.argv[1], { watch: false }); const first = s.list().map(t => t.subject); writeFileSync(process.argv[1], JSON.stringify({ nextId: 2, tasks: [{ id: '1', subject: 'Updated', description: 'd', status: 'pending', assignee: 'llm', blocks: [], blockedBy: [], metadata: {} }] })); console.log(JSON.stringify({ first, second: s.list().map(t => t.subject) }));`;
 		const result = spawnSync(process.execPath, ["--import", "tsx", "-e", script, existing], {
 			cwd: process.cwd(),
+			env: isolatedChildEnv(dir),
 			timeout: 20_000,
 		});
 		assert.equal(result.signal, null, result.stderr.toString());
@@ -458,5 +461,24 @@ it("reads existing tasks lazily on watch:false store without holding process exi
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("resolves TASKS_DIR lazily from current HOME in resolveStorePath and TaskStore (#1626)", () => {
+	const savedHome = process.env.HOME;
+	const savedUserProfile = process.env.USERPROFILE;
+	const tmpHome = makeTempDir("task-store-lazy-home-");
+	try {
+		process.env.HOME = tmpHome;
+		process.env.USERPROFILE = tmpHome;
+		const resolved = resolveStorePath(undefined, { piTasks: "shared-list" });
+		assert.equal(resolved, join(tmpHome, ".pi", "tasks", "shared-list.json"));
+		const store = new TaskStore("shared-list", { watch: false });
+		assert.equal(store.filePath, join(tmpHome, ".pi", "tasks", "shared-list.json"));
+	} finally {
+		if (savedHome === undefined) delete process.env.HOME;
+		else process.env.HOME = savedHome;
+		if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+		else process.env.USERPROFILE = savedUserProfile;
 	}
 });

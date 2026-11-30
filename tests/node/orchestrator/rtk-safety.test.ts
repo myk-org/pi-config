@@ -31,7 +31,8 @@ import {
   skipToCommandWord,
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
+import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const ENTRYPOINT_PATH = join(REPO_ROOT, "scripts", "podman-peer-entrypoint.sh");
@@ -39,16 +40,7 @@ const CONTAINERFILE_PATH = join(REPO_ROOT, "Containerfile.peer");
 const INSTALL_PY_PATH = join(REPO_ROOT, "scripts", "install.py");
 const VALID_CONTAINER = "pi-peer-myproj-worker-a1b2c3d4";
 
-const GIT_ENV = {
-  ...process.env,
-  GIT_AUTHOR_NAME: "Test User",
-  GIT_AUTHOR_EMAIL: "test@example.com",
-  GIT_COMMITTER_NAME: "Test User",
-  GIT_COMMITTER_EMAIL: "test@example.com",
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_SYSTEM: "/dev/null",
-  RTK_TELEMETRY_DISABLED: "1",
-};
+const GIT_ENV = isolatedGitEnv({ RTK_TELEMETRY_DISABLED: "1" });
 
 const bareShellPattern = DANGEROUS.find((p) => dangerousPatternLabel(p) === "bare shell invocation")!;
 assert.ok(bareShellPattern, "expected bare shell invocation rule in DANGEROUS");
@@ -120,10 +112,11 @@ function forceKillPids(pids: number[]): void {
 }
 
 function hasRtkInstalled(): boolean {
+  const probeHome = makeFileTempDir("rtk-probe-home-");
   const res = spawnSync("rtk", ["gain", "--help"], {
     encoding: "utf8",
     timeout: 2000,
-    env: { ...process.env, RTK_TELEMETRY_DISABLED: "1" },
+    env: isolatedChildEnv(probeHome, { RTK_TELEMETRY_DISABLED: "1" }),
   });
   return res.status === 0;
 }
@@ -741,7 +734,8 @@ describe("live rtk rewrite & proxy safety (conditional on rtk on PATH) (#1583)",
   const rtkPresent = hasRtkInstalled();
 
   it("rtk rewrite preserves --porcelain semantics within 2s", { skip: !rtkPresent }, () => {
-    const rtkEnv = { ...process.env, RTK_TELEMETRY_DISABLED: "1" };
+    const rtkHome = makeTempDir("rtk-rewrite-home-");
+    const rtkEnv = isolatedChildEnv(rtkHome, { RTK_TELEMETRY_DISABLED: "1" });
     const porcelain = spawnSync("rtk", ["rewrite", "git status --porcelain"], {
       encoding: "utf8",
       timeout: 2000,
@@ -755,7 +749,8 @@ describe("live rtk rewrite & proxy safety (conditional on rtk on PATH) (#1583)",
   });
 
   it("rtk rewrite never corrupts shell redirects within 2s", { skip: !rtkPresent }, () => {
-    const rtkEnv = { ...process.env, RTK_TELEMETRY_DISABLED: "1" };
+    const rtkHome = makeTempDir("rtk-redirect-home-");
+    const rtkEnv = isolatedChildEnv(rtkHome, { RTK_TELEMETRY_DISABLED: "1" });
     const redirect = spawnSync("rtk", ["rewrite", "cat a > b"], {
       encoding: "utf8",
       timeout: 2000,
@@ -771,18 +766,26 @@ describe("live rtk rewrite & proxy safety (conditional on rtk on PATH) (#1583)",
 
   it("rtk proxy git status --porcelain matches raw git status --porcelain byte-for-byte", { skip: !rtkPresent }, () => {
     const repo = makeTempDir("rtk-porcelain-");
-    execFileSync("git", ["init", "-b", "main"], { cwd: repo, env: GIT_ENV, stdio: "ignore" });
+    const rtkHome = makeTempDir("rtk-proxy-home-");
+    const env = isolatedGitEnv({
+      HOME: rtkHome,
+      USERPROFILE: rtkHome,
+      XDG_DATA_HOME: join(rtkHome, ".local", "share"),
+      XDG_CACHE_HOME: join(rtkHome, ".cache"),
+      RTK_TELEMETRY_DISABLED: "1",
+    });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo, env, stdio: "ignore" });
     writeFileSync(join(repo, "untracked.txt"), "hello\n");
 
     const raw = execFileSync("git", ["status", "--porcelain"], {
       cwd: repo,
-      env: GIT_ENV,
+      env,
       encoding: "utf8",
       timeout: 2000,
     });
     const proxied = execFileSync("rtk", ["proxy", "git", "status", "--porcelain"], {
       cwd: repo,
-      env: GIT_ENV,
+      env,
       encoding: "utf8",
       timeout: 2000,
     });

@@ -4,6 +4,7 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 
 import { join } from "node:path";
 import { createComsPeerRuntime } from "../../../extensions/coms/coms-p2p.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
@@ -17,9 +18,11 @@ interface FakePi {
 
 let workspace: string | undefined;
 const peers: FakePi[] = [];
+const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
 	for (const peer of peers.splice(0)) await peer.shutdown?.();
+	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 	if (workspace) rmSync(workspace, { recursive: true, force: true });
 	workspace = undefined;
 });
@@ -58,11 +61,13 @@ function createPi(name: string): FakePi {
 }
 
 async function startPeer(name: string, sessionId: string): Promise<FakePi> {
+	const comsDir = join(workspace!, "coms");
+	comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 	const pi = createPi(name);
 	peers.push(pi);
 	createComsPeerRuntime(pi as any, {
 		deferred: false,
-		comsDir: join(workspace!, "coms"),
+		comsDir,
 		sessionId,
 		allowSubagentChild: true,
 		registerSignalHandlers: false,

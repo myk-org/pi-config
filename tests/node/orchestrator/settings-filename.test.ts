@@ -22,6 +22,7 @@ import {
 	writeSettingsFile,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const JSON_NAME = "pi-config-settings.json";
 const MIGRATED_NAME = `${LEGACY_SETTINGS_FILENAME}.migrated`;
@@ -166,8 +167,8 @@ describe("single settings filename", () => {
 	it("runs the tracked-file git check once per directory, however often settings are resolved", () => {
 		const legacy = join(piDir, LEGACY_SETTINGS_FILENAME);
 		writeFileSync(legacy, JSON.stringify({ dco: true }));
-		execFileSync("git", ["init", "-q"], { cwd: root, stdio: "ignore" });
-		execFileSync("git", ["add", "-f", join(".pi", LEGACY_SETTINGS_FILENAME)], { cwd: root, stdio: "ignore" });
+		execFileSync("git", ["init", "-q"], { cwd: root, stdio: "ignore", env: isolatedGitEnv() });
+		execFileSync("git", ["add", "-f", join(".pi", LEGACY_SETTINGS_FILENAME)], { cwd: root, stdio: "ignore", env: isolatedGitEnv() });
 
 		// A `git` first on PATH that records each call and delegates: settings resolution runs on
 		// nearly every tool call, so a tracked legacy file must cost exactly one subprocess.
@@ -204,8 +205,8 @@ describe("single settings filename", () => {
 		writeFileSync(legacy, bytes);
 		// A real repo: a clone ships this file, so migrating it would launder it into a NEW
 		// untracked `.json` — the exact file `projectSettingsTrust` withholds its trust from.
-		execFileSync("git", ["init", "-q"], { cwd: root, stdio: "ignore" });
-		execFileSync("git", ["add", "-f", join(".pi", LEGACY_SETTINGS_FILENAME)], { cwd: root, stdio: "ignore" });
+		execFileSync("git", ["init", "-q"], { cwd: root, stdio: "ignore", env: isolatedGitEnv() });
+		execFileSync("git", ["add", "-f", join(".pi", LEGACY_SETTINGS_FILENAME)], { cwd: root, stdio: "ignore", env: isolatedGitEnv() });
 
 		const warnings = captureWarnings(() => assert.equal(findSettingsFile(piDir), null));
 
@@ -218,8 +219,8 @@ describe("single settings filename", () => {
 	it("migrates a TRACKED legacy file in a GLOBAL dir: a dotfiles-managed ~/.pi is not an attack", () => {
 		const legacy = join(piDir, LEGACY_SETTINGS_FILENAME);
 		writeFileSync(legacy, JSON.stringify({ dco: true }));
-		execFileSync("git", ["init", "-q"], { cwd: root, stdio: "ignore" });
-		execFileSync("git", ["add", "-f", join(".pi", LEGACY_SETTINGS_FILENAME)], { cwd: root, stdio: "ignore" });
+		execFileSync("git", ["init", "-q"], { cwd: root, stdio: "ignore", env: isolatedGitEnv() });
+		execFileSync("git", ["add", "-f", join(".pi", LEGACY_SETTINGS_FILENAME)], { cwd: root, stdio: "ignore", env: isolatedGitEnv() });
 
 		const logs = captureLogs(() =>
 			assert.equal(findSettingsFile(piDir, { scope: "global" }), join(piDir, JSON_NAME)),

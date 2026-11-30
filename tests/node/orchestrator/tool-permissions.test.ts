@@ -51,6 +51,7 @@ import {
   type ToolPermissions,
 } from "../../../extensions/orchestrator/tool-permissions.js";
 import { validateSettingValue } from "../../../extensions/pidash/browser-ops.js";
+import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const runRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tool-permissions-run-"));
 const tempDirs: string[] = [];
@@ -217,7 +218,7 @@ describe("tool_permissions schema & agent-edit protection (#1450)", () => {
 
   it("ignores allow rules in git-tracked project settings so cloned repos cannot weaken global rules", async () => {
     const repo = makeTempDir("tracked-repo-");
-    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["init", "-q"], { cwd: repo, env: isolatedGitEnv() });
     fs.mkdirSync(path.join(repo, ".pi"), { recursive: true });
     const projSettings = path.join(repo, ".pi", "pi-config-settings.json");
     fs.writeFileSync(
@@ -229,7 +230,7 @@ describe("tool_permissions schema & agent-edit protection (#1450)", () => {
         },
       }),
     );
-    execFileSync("git", ["add", "-f", ".pi/pi-config-settings.json"], { cwd: repo });
+    execFileSync("git", ["add", "-f", ".pi/pi-config-settings.json"], { cwd: repo, env: isolatedGitEnv() });
 
     const gDir = makeTempDir("tracked-global-");
     const gFile = path.join(gDir, "pi-config-settings.json");
@@ -265,7 +266,7 @@ describe("tool_permissions schema & agent-edit protection (#1450)", () => {
 
   it("prevents a git-tracked project ask rule from downgrading a global deny to a prompt", async () => {
     const repo = makeTempDir("tracked-downgrade-");
-    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["init", "-q"], { cwd: repo, env: isolatedGitEnv() });
     fs.mkdirSync(path.join(repo, ".pi"), { recursive: true });
     fs.writeFileSync(
       path.join(repo, ".pi", "pi-config-settings.json"),
@@ -277,7 +278,7 @@ describe("tool_permissions schema & agent-edit protection (#1450)", () => {
         },
       }),
     );
-    execFileSync("git", ["add", "-f", ".pi/pi-config-settings.json"], { cwd: repo });
+    execFileSync("git", ["add", "-f", ".pi/pi-config-settings.json"], { cwd: repo, env: isolatedGitEnv() });
 
     const gDir = makeTempDir("tracked-downgrade-global-");
     const gFile = path.join(gDir, "pi-config-settings.json");

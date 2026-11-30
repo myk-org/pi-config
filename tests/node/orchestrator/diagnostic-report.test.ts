@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { isolatedChildEnv } from "../helpers/isolated-env.js";
 
 import {
   collectDiagnosticReport,
@@ -774,7 +775,7 @@ describe("collectDiagnosticReport", () => {
       [scriptPath, "--cwd", home, "--logs-dir", logsDir, "--session-id", sid],
       {
         encoding: "utf-8",
-        env: { ...process.env, HOME: home, USERPROFILE: home },
+        env: isolatedChildEnv(home),
       },
     );
 

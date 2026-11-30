@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
+import { isolatedChildEnv } from "../helpers/isolated-env.js";
 
 const supervisor = join(process.cwd(), "scripts", "coms-peer-supervisor.mjs");
 const roots: string[] = [];
@@ -72,17 +73,12 @@ function runSupervisor(
     envOverrides?: Record<string, string | undefined>;
   } = {},
 ) {
-  const env: Record<string, string | undefined> = {
-    ...process.env,
-    HOME: h.home,
+  const env = isolatedChildEnv(h.home, {
     PI_COMS_DIR: h.coms,
     PATH: `${h.bin}:${process.env.PATH}`,
     PI_COMS_STOP_TIMEOUT_MS: String(timeoutMs),
     ...envOverrides,
-  };
-  for (const [key, value] of Object.entries(envOverrides)) {
-    if (value === undefined) delete env[key];
-  }
+  });
   const child = spawn(
     process.execPath,
     [supervisor, "peer1", "--project", "proj", "--cwd", h.root, ...extraArgs],

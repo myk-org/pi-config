@@ -24,6 +24,7 @@ import { clearSettingsCache, getSetting } from "../../../extensions/orchestrator
 import { acquireTokenFileLock } from "../../../extensions/shared/file-lock.js";
 import { isComsActive, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
 import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
+import { isolatedChildEnv, withIsolatedComsEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 useSupportedPiVersion();
@@ -84,6 +85,7 @@ function makeNamedWorkspace(dirName: string, extraSettings: Record<string, unkno
 		join(workspace, ".pi", "pi-config-settings.json"),
 		JSON.stringify({ coms_dir: comsDir, ...extraSettings }),
 	);
+	cleanupFns.push(withIsolatedComsEnv(comsDir));
 	clearSettingsCache();
 	return { workspace, comsDir };
 }
@@ -1002,15 +1004,15 @@ describe("coms_auto_start real-entrypoint subprocess (#1503)", { concurrency: fa
 				projects: rows.map((r) => r.project),
 			}));
 		`;
-		const env: NodeJS.ProcessEnv = { ...process.env, PI_COMS_DIR: comsDir };
-		delete env.PI_SUBAGENT_CHILD;
-		delete env.PI_COMS_SUPERVISED_PEER;
-		delete env.PI_COMS_AUTO_START;
-		delete env.__PI_CONFIG_SESSION_ID;
-		for (const [k, v] of Object.entries(envOverrides)) {
-			if (v === undefined) delete env[k];
-			else env[k] = v;
-		}
+		const probeHome = makeTempDir("ca-probe-home-");
+		const env = isolatedChildEnv(probeHome, {
+			PI_COMS_DIR: comsDir,
+			PI_SUBAGENT_CHILD: undefined,
+			PI_COMS_SUPERVISED_PEER: undefined,
+			PI_COMS_AUTO_START: undefined,
+			__PI_CONFIG_SESSION_ID: undefined,
+			...envOverrides,
+		});
 		const { stdout } = await execFileAsync(tsxBin, ["--input-type=module", "-e", script], {
 			cwd: workspace,
 			env,
