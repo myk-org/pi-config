@@ -272,7 +272,7 @@ export interface DaemonSettingsWatchOptions {
 export function subscribeDaemonSettingsChanged(
   pi: ExtensionAPI,
   watchedKeys: ReadonlySet<string>,
-  onApply: (event: { key: string; cwd: string }) => Promise<void> | void,
+  onApply: (event: { key: string; keys: ReadonlySet<string>; cwd: string }) => Promise<void> | void,
   opts: DaemonSettingsWatchOptions = {},
 ): () => void {
   const debounceMs = opts.debounceMs ?? 150;
@@ -280,7 +280,9 @@ export function subscribeDaemonSettingsChanged(
   let timer: ReturnType<typeof setTimeout> | null = null;
   let running = false;
   let disposed = false;
-  let queued: { key: string; cwd: string } | null = null;
+  const queuedKeys = new Set<string>();
+  let latestKey = "";
+  let latestCwd = process.cwd();
 
   const isStopped = () => disposed || opts.isDisposed?.() === true;
 
@@ -288,26 +290,28 @@ export function subscribeDaemonSettingsChanged(
     if (running || isStopped()) return;
     running = true;
     try {
-      while (queued && !isStopped()) {
-        const next = queued;
-        queued = null;
+      while (queuedKeys.size > 0 && !isStopped()) {
+        const batchKeys = new Set(queuedKeys);
+        const batchLastKey = latestKey;
+        const batchCwd = latestCwd;
+        queuedKeys.clear();
         const ctx = opts.getCtx?.();
         if (isHeadlessDaemonContext(ctx, env)) {
-          log.debug("daemon_settings_change_skipped_headless", { key: next.key });
+          log.debug("daemon_settings_change_skipped_headless", { keys: [...batchKeys] });
           continue;
         }
         try {
-          await onApply(next);
+          await onApply({ key: batchLastKey, keys: batchKeys, cwd: batchCwd });
         } catch (err: any) {
           log.warn("daemon_settings_change_apply_failed", {
-            key: next.key,
+            keys: [...batchKeys],
             error: err?.message ?? String(err),
           });
         }
       }
     } finally {
       running = false;
-      if (queued && !isStopped()) {
+      if (queuedKeys.size > 0 && !isStopped()) {
         void drain();
       }
     }
@@ -320,7 +324,9 @@ export function subscribeDaemonSettingsChanged(
       log.debug("daemon_settings_change_skipped_headless", { key });
       return;
     }
-    queued = { key, cwd };
+    queuedKeys.add(key);
+    latestKey = key;
+    latestCwd = cwd;
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -352,13 +358,13 @@ export function subscribeDaemonSettingsChanged(
       const unsub = pi.events?.on?.(channel, listener);
       if (typeof unsub === "function") unsubs.push(unsub);
     } catch (e: any) {
-      log.debug("daemon_settings_subscribe_failed", { channel, error: e?.message ?? String(e) });
+      log.error("daemon_settings_subscribe_failed", { channel, error: e?.message ?? String(e) });
     }
   }
 
   return () => {
     disposed = true;
-    queued = null;
+    queuedKeys.clear();
     if (timer) {
       clearTimeout(timer);
       timer = null;

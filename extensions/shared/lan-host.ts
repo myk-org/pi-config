@@ -69,6 +69,83 @@ export function formatHostForUrl(host: string): string {
   return trimmed;
 }
 
+/** Normalize an IP string by stripping optional IPv6 brackets and `::ffff:` IPv4-mapped prefix. */
+export function normalizeIpAddress(addr: string | undefined | null): string {
+  if (!addr) return "";
+  let normalized = addr.trim().toLowerCase();
+  if (normalized.startsWith("[") && normalized.endsWith("]")) {
+    normalized = normalized.slice(1, -1);
+  }
+  if (normalized.startsWith("::ffff:")) {
+    normalized = normalized.slice(7);
+  }
+  return normalized;
+}
+
+/**
+ * True when `remoteAddress` represents the local machine itself:
+ * - Always true for loopback (`127.0.0.0/8`, `::1`, `::ffff:127.x`).
+ * - When `listenAddress` is a concrete (non-wildcard) local interface IP, also true when
+ *   `remoteAddress` equals that exact `listenAddress` (kernel self-connect on the bound local
+ *   interface, verified against `localAddress` when supplied so remote peers can never spoof it).
+ */
+export function isLocalHostClient(
+  remoteAddress: string | undefined | null,
+  listenAddress: string | undefined | null,
+  localAddress?: string | undefined | null,
+): boolean {
+  if (isLoopbackBindAddress(remoteAddress)) return true;
+  const normRemote = normalizeIpAddress(remoteAddress);
+  const normListen = normalizeIpAddress(listenAddress);
+  if (!normRemote || !normListen || isWildcardBindAddress(normListen)) return false;
+  if (normRemote !== normListen) return false;
+  if (localAddress) {
+    return normalizeIpAddress(localAddress) === normRemote;
+  }
+  return true;
+}
+
+/** Extract the hostname (without port or IPv6 brackets) from an HTTP `Host` header value. */
+export function extractHostnameFromHostHeader(hostHeader: string | undefined): string | null {
+  if (!hostHeader) return null;
+  const trimmed = hostHeader.trim();
+  if (!trimmed || /[\s/\\@]/.test(trimmed)) return null;
+  if (trimmed.startsWith("[")) {
+    const end = trimmed.indexOf("]");
+    if (end <= 1) return null;
+    const rest = trimmed.slice(end + 1);
+    if (rest && !/^:\d{1,5}$/.test(rest)) return null;
+    return trimmed.slice(1, end).toLowerCase();
+  }
+  const colonCount = (trimmed.match(/:/g) ?? []).length;
+  if (colonCount > 1) return null; // unbracketed IPv6 in Host header is invalid
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx !== -1) {
+    const portPart = trimmed.slice(colonIdx + 1);
+    if (!/^\d{1,5}$/.test(portPart)) return null;
+    return trimmed.slice(0, colonIdx).toLowerCase();
+  }
+  return trimmed.toLowerCase();
+}
+
+/**
+ * Anti-DNS-rebinding `Host` header validation without hardcoded IP-range scoping:
+ * - On loopback binds (`127.0.0.1`, `::1`): requires `localhost`, `127.x.x.x`, or `::1`.
+ * - On non-loopback binds (`0.0.0.0`, `::`, concrete IP): requires `localhost` or a valid IPv4/IPv6
+ *   literal (`net.isIP(hostname) !== 0`), rejecting attacker-controlled DNS domains (`rebind.evil.com`).
+ */
+export function isValidDaemonHostHeader(
+  hostHeader: string | undefined,
+  listenAddress: string,
+): boolean {
+  const hostname = extractHostnameFromHostHeader(hostHeader);
+  if (!hostname) return false;
+  if (isLoopbackBindAddress(listenAddress)) {
+    return isLoopbackBindAddress(hostname);
+  }
+  return hostname === "localhost" || net.isIP(hostname) !== 0;
+}
+
 /**
  * Resolve the host's first non-internal IPv4 address from network interfaces.
  * Prefers non-link-local addresses over `169.254.x.x` link-local fallbacks.

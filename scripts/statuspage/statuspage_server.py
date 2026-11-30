@@ -336,12 +336,81 @@ def _is_loopback_origin(origin: str | None) -> bool:
     return bool(LOOPBACK_ORIGIN_RE.match(origin.strip()))
 
 
+def _is_wildcard_bind(addr: str) -> bool:
+    return addr.strip().lower() in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0")
+
+
+def _extract_host_hostname(host: str | None) -> str | None:
+    if not isinstance(host, str):
+        return None
+    trimmed = host.strip()
+    if not trimmed or any(ch.isspace() or ch in "/\\@" for ch in trimmed):
+        return None
+    if trimmed.startswith("["):
+        end = trimmed.find("]")
+        if end <= 1:
+            return None
+        rest = trimmed[end + 1 :]
+        if rest and not re.fullmatch(r":\d{1,5}", rest):
+            return None
+        return trimmed[1:end].lower()
+    if trimmed.count(":") > 1:
+        return None
+    if ":" in trimmed:
+        h, p = trimmed.split(":", 1)
+        if not re.fullmatch(r"\d{1,5}", p):
+            return None
+        return h.lower()
+    return trimmed.lower()
+
+
+def _is_ip_or_localhost_host(host: str | None) -> bool:
+    """Anti-DNS-rebinding Host validation: accept only `localhost` or valid IPv4/IPv6 literals."""
+    hostname = _extract_host_hostname(host)
+    if not hostname:
+        return False
+    if hostname == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_local_host_client(addr: str, bind_address: str) -> bool:
+    """Allow loopback clients, or same-host self-connects matching a concrete non-wildcard bind IP."""
+    if _is_loopback_client(addr):
+        return True
+    if _is_wildcard_bind(bind_address):
+        return False
+    cleaned = addr[7:] if addr.lower().startswith("::ffff:") else addr
+    try:
+        return ipaddress.ip_address(cleaned) == ipaddress.ip_address(bind_address)
+    except ValueError:
+        return False
+
+
+def _is_local_host_header(host: str | None, bind_address: str) -> bool:
+    if _is_loopback_host(host):
+        return True
+    if _is_wildcard_bind(bind_address):
+        return False
+    hostname = _extract_host_hostname(host)
+    if not hostname:
+        return False
+    try:
+        return ipaddress.ip_address(hostname) == ipaddress.ip_address(bind_address)
+    except ValueError:
+        return False
+
+
 def _is_allowed_readonly_origin(origin: str | None, host: str | None) -> bool:
     if not origin:
         return True
     if _is_loopback_origin(origin):
         return True
-    if not host:
+    if not host or not _is_ip_or_localhost_host(host):
         return False
     try:
         parsed = urlsplit(origin.strip())
@@ -349,17 +418,28 @@ def _is_allowed_readonly_origin(origin: str | None, host: str | None) -> bool:
         return False
     if parsed.scheme.lower() not in ("http", "https"):
         return False
+    if not _is_ip_or_localhost_host(parsed.netloc):
+        return False
     return parsed.netloc.lower() == host.strip().lower()
+
+
+def _format_local_url_host(bind: str) -> str:
+    if _is_wildcard_bind(bind):
+        return "[::1]" if ":" in bind else "127.0.0.1"
+    if _is_loopback_bind(bind):
+        return "[::1]" if ":" in bind else "127.0.0.1"
+    return f"[{bind}]" if ":" in bind else bind
 
 
 def write_lockfile(path: Path, port: int, *, hub: bool, bind: str = "127.0.0.1") -> None:
     """Atomically write ``~/.pi/statuspage-server.lock`` with owner-only permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    url_host = _format_local_url_host(bind)
     payload = {
         "pid": os.getpid(),
         "port": int(port),
         "bind": bind,
-        "url": f"http://127.0.0.1:{int(port)}",
+        "url": f"http://{url_host}:{int(port)}",
         "hub": bool(hub),
         "startedAt": datetime.now(UTC).isoformat(timespec="seconds"),
     }
@@ -734,30 +814,42 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self._send_bytes(status, "application/json; charset=utf-8", body)
 
     def _reject_unless_loopback(self) -> bool:
-        """Enforce loopback client, Host (anti-DNS-rebinding), and Origin headers. Returns True if rejected."""
+        """Enforce local-host client, Host (anti-DNS-rebinding), and Origin headers. Returns True if rejected."""
+        bind_addr = getattr(self.server, "bind_address", "127.0.0.1")
         client_ip = self.client_address[0] if self.client_address else ""
-        if not _is_loopback_client(client_ip):
+        if not _is_local_host_client(client_ip, bind_addr):
             log.warning("rejected non-loopback client ip=%s", client_ip)
             self._send_json(403, {"error": "loopback only"})
             return True
         host = self.headers.get("Host")
-        if host is not None and not _is_loopback_host(host):
+        if host is not None and not _is_local_host_header(host, bind_addr):
             log.warning("rejected non-loopback Host header host=%s", host)
             self._send_json(403, {"error": "forbidden host"})
             return True
         origin = self.headers.get("Origin")
-        if origin and not _is_loopback_origin(origin):
+        if origin and not (
+            _is_loopback_origin(origin)
+            or (
+                not _is_wildcard_bind(bind_addr)
+                and _is_allowed_readonly_origin(origin, host)
+                and _is_local_host_header(host, bind_addr)
+            )
+        ):
             log.warning("rejected non-loopback Origin header origin=%s", origin)
             self._send_json(403, {"error": "forbidden origin"})
             return True
         return False
 
     def _reject_for_readonly_get(self) -> bool:
-        """Allow read-only GETs from any client when bound non-loopback; enforce loopback when bound loopback."""
+        """Allow read-only GETs from IP/localhost Host when bound non-loopback; enforce loopback when bound loopback."""
         if getattr(self.server, "is_loopback_bind", True):
             return self._reject_unless_loopback()
-        origin = self.headers.get("Origin")
         host = self.headers.get("Host")
+        if host is not None and not _is_ip_or_localhost_host(host):
+            log.warning("rejected DNS-rebound Host header on read-only GET host=%s", host)
+            self._send_json(403, {"error": "forbidden host"})
+            return True
+        origin = self.headers.get("Origin")
         if origin and not _is_allowed_readonly_origin(origin, host):
             log.warning("rejected cross-origin read-only GET origin=%s host=%s", origin, host)
             self._send_json(403, {"error": "forbidden origin"})
@@ -962,13 +1054,14 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     daemon=True,
                 ).start()
             port = self.server.server_port
+            url_host = _format_local_url_host(getattr(self.server, "bind_address", "127.0.0.1"))
             self._send_json(
                 201 if created else 200,
                 {
                     "ok": True,
                     "created": created,
                     "repo": _repo_summary_entry(target),
-                    "url": f"http://127.0.0.1:{port}/?repo={target.slug}",
+                    "url": f"http://{url_host}:{port}/?repo={target.slug}",
                 },
             )
             return

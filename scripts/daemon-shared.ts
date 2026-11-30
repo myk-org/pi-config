@@ -11,7 +11,9 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_BIND_ADDRESS,
+  isLocalHostClient,
   isLoopbackBindAddress,
+  isValidDaemonHostHeader,
   parseBindAddress,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
@@ -219,10 +221,17 @@ export function isAllowedBrowserOrigin(
   if (customOriginPattern) return customOriginPattern.test(origin);
   if (LOOPBACK_ORIGIN_RE.test(origin)) return true;
   if (isLoopbackBindAddress(listenAddress)) return false;
-  if (!hostHeader) return false;
+  if (!hostHeader || !isValidDaemonHostHeader(hostHeader, listenAddress)) return false;
   try {
     const parsed = new URL(origin);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    // Reject DNS-rebound domain origins: Origin hostname must be localhost or a valid IP literal matching Host.
+    const originHostClean = parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+      ? parsed.hostname.slice(1, -1)
+      : parsed.hostname;
+    if (originHostClean.toLowerCase() !== "localhost" && parseBindAddress(originHostClean) === null) {
+      return false;
+    }
     return parsed.host.toLowerCase() === hostHeader.trim().toLowerCase();
   } catch {
     return false;
@@ -291,6 +300,14 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     // Let daemon-specific API routes run before generic CORS/OPTIONS shortcuts so
     // loopback-only and GET-only endpoints enforce 403/405 on OPTIONS too.
     if (extraApiRoutes && extraApiRoutes(url, req, res)) return;
+
+    // Anti-DNS-rebinding Host validation (requires localhost or IP literal, never attacker domains).
+    if (req.headers.host && !originPattern && !isValidDaemonHostHeader(req.headers.host, listenAddress)) {
+      log(`rejected HTTP request with forbidden Host header: ${req.headers.host}`);
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Forbidden host" }));
+      return;
+    }
 
     const origin = req.headers.origin || "";
     const originAllowed = isAllowedBrowserOrigin(origin, req.headers.host, listenAddress, originPattern);
@@ -392,6 +409,20 @@ export function createDaemonServer(opts: DaemonServerOptions) {
   // ── Upgrade routing ─────────────────────────────────────────────
 
   server.on("upgrade", (req: IncomingMessage, socket: any, head: Buffer) => {
+    const url = new URL(req.url || "/", `http://localhost`);
+    if (req.headers.host && !originPattern && !isValidDaemonHostHeader(req.headers.host, listenAddress)) {
+      // Allow Podman containerized peers connecting to /ws/pi via host.containers.internal when loopbackOnlyPiWs is false.
+      const isContainerPiWs =
+        url.pathname === "/ws/pi" &&
+        !loopbackOnlyPiWs &&
+        /^host\.containers\.internal(?::\d{1,5})?$/i.test(req.headers.host.trim());
+      if (!isContainerPiWs) {
+        log(`rejected WebSocket upgrade with forbidden Host header: ${req.headers.host}`);
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+    }
     const origin = req.headers.origin || "";
     if (origin && !isAllowedBrowserOrigin(origin, req.headers.host, listenAddress, originPattern)) {
       log(`rejected WebSocket upgrade from origin: ${origin}`);
@@ -399,10 +430,12 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       socket.destroy();
       return;
     }
-    const url = new URL(req.url || "/", `http://localhost`);
     if (url.pathname === "/ws/pi") {
-      if (loopbackOnlyPiWs && !isLoopbackBindAddress(req.socket?.remoteAddress)) {
-        log(`rejected non-loopback /ws/pi upgrade from ${req.socket?.remoteAddress || "unknown"}`);
+      if (
+        loopbackOnlyPiWs &&
+        !isLocalHostClient(req.socket?.remoteAddress, listenAddress, req.socket?.localAddress)
+      ) {
+        log(`rejected non-local /ws/pi upgrade from ${req.socket?.remoteAddress || "unknown"}`);
         socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         socket.destroy();
         return;

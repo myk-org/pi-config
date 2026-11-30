@@ -1357,13 +1357,14 @@ export function registerPidash(
     try {
       const link = hyperlink("pi-dash", `http://localhost:${port}`);
       ctx.ui.setStatus("9-pidash", ctx.ui.theme.fg("accent", link));
-      setSlotTooltip("pidash", (theme) => {
+      setSlotTooltip("pidash", (theme, termRows) => {
         const bind = getPidashBind(ctx);
         return buildDaemonQrTooltip({
           service: "pi-dash",
           settingKey: "pidash_bind",
           port,
           bind,
+          termRows,
           theme,
         });
       });
@@ -1619,39 +1620,32 @@ export function registerPidash(
   unsubSettingsWatch = subscribeDaemonSettingsChanged(
     pi,
     new Set(["pidash_bind", "pidash_port", "pidash_enable"]),
-    async ({ key, cwd }) => {
+    async ({ keys, cwd }) => {
       const ctx = client.lastCtx ?? execCtx;
       if (isHeadlessChildSession(registrationEnv) || (ctx != null && !hasInteractiveTui(ctx, registrationEnv))) return;
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
 
-      if (key === "pidash_enable") {
-        if (!isPidashEnabled(effectiveCtx)) {
-          await client.executeAction("stop", effectiveCtx);
-          if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-            ctx.ui.notify("pidash disabled and stopped.", "info");
-          }
-          return;
-        }
-        const res = await client.executeAction("start", effectiveCtx);
-        if (res.ok && res.port) updatePidashFooterStatus(ctx, res.port);
+      if (!isPidashEnabled(effectiveCtx)) {
+        await client.executeAction("stop", effectiveCtx);
         if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-          ctx.ui.notify(
-            res.ok ? `pidash started (${getPidashBind(effectiveCtx)}:${res.port ?? getPidashPort(effectiveCtx)})` : res.text,
-            res.ok ? "info" : "warning",
-          );
+          ctx.ui.notify("pidash disabled and stopped.", "info");
         }
         return;
       }
 
-      if (!isPidashEnabled(effectiveCtx)) return;
       const nextBind = getPidashBind(effectiveCtx);
       const nextPort = getPidashPort(effectiveCtx);
-      const res = await client.executeAction("restart", effectiveCtx);
+      const needsRestart = keys.has("pidash_bind") || keys.has("pidash_port");
+      const res = await client.executeAction(needsRestart ? "restart" : "start", effectiveCtx);
       if (res.ok) updatePidashFooterStatus(ctx, res.port ?? nextPort);
       if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
         const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
         ctx.ui.notify(
-          res.ok ? `pidash rebound to ${displayHost}:${res.port ?? nextPort}` : res.text,
+          res.ok
+            ? (needsRestart
+              ? `pidash rebound to ${displayHost}:${res.port ?? nextPort}`
+              : `pidash started (${displayHost}:${res.port ?? nextPort})`)
+            : res.text,
           res.ok ? "info" : "warning",
         );
       }

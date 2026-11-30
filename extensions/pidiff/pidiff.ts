@@ -198,13 +198,14 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
         const link = hyperlink("pi-diff", `http://localhost:${portSnapshot}`);
         const label = ICON_DIFF ? `${ICON_DIFF} ${link}` : link;
         ctx.ui.setStatus("8-diff", ctx.ui.theme.fg("accent", label));
-        setSlotTooltip("pidiff", (theme) => {
+        setSlotTooltip("pidiff", (theme, termRows) => {
           const bind = parseBindAddress(getSetting(ctx.cwd || projectCwd, "pidiff_bind")) ?? DEFAULT_BIND_ADDRESS;
           return buildDaemonQrTooltip({
             service: "pi-diff",
             settingKey: "pidiff_bind",
             port: portSnapshot,
             bind,
+            termRows,
             theme,
           });
         });
@@ -410,40 +411,30 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   unsubSettingsWatch = subscribeDaemonSettingsChanged(
     pi,
     new Set(["pidiff_bind", "pidiff_enable"]),
-    async ({ key, cwd }) => {
+    async ({ keys, cwd }) => {
       const ctx = client.lastCtx;
       if (isHeadlessChildSession(registrationEnv) || (ctx != null && !hasInteractiveTui(ctx, registrationEnv))) return;
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
 
-      if (key === "pidiff_enable") {
-        if (!isPidiffEnabled(effectiveCtx)) {
-          await client.executeAction("stop", effectiveCtx);
-          if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-            ctx.ui.notify("pidiff disabled and stopped.", "info");
-          }
-          return;
-        }
-        if (!lockDir && effectiveCtx.cwd && isGitRepo(effectiveCtx.cwd)) {
-          lockDir = path.join(effectiveCtx.cwd, ".pi", "run");
-          legacyLockDir = path.join(effectiveCtx.cwd, ".pi", "tmp");
-          attachLockDirs = [lockDir, legacyLockDir];
-          currentRepoKey = path.resolve(effectiveCtx.cwd);
-        }
-        const res = await client.executeAction("start", effectiveCtx);
-        if (res.ok && res.port) {
-          activePort = res.port;
-          activePortRepoKey = currentRepoKey;
-          setStatus(ctx);
-        }
+      if (!isPidiffEnabled(effectiveCtx)) {
+        await client.executeAction("stop", effectiveCtx);
         if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-          ctx.ui.notify(res.ok ? `pidiff started (${getPidiffBind(effectiveCtx)})` : res.text, res.ok ? "info" : "warning");
+          ctx.ui.notify("pidiff disabled and stopped.", "info");
         }
         return;
       }
 
-      if (!isPidiffEnabled(effectiveCtx) || !lockDir) return;
+      if (!lockDir && effectiveCtx.cwd && isGitRepo(effectiveCtx.cwd)) {
+        lockDir = path.join(effectiveCtx.cwd, ".pi", "run");
+        legacyLockDir = path.join(effectiveCtx.cwd, ".pi", "tmp");
+        attachLockDirs = [lockDir, legacyLockDir];
+        currentRepoKey = path.resolve(effectiveCtx.cwd);
+      }
+      if (!lockDir) return;
+
       const nextBind = getPidiffBind(effectiveCtx);
-      const res = await client.executeAction("restart", effectiveCtx);
+      const needsRestart = keys.has("pidiff_bind");
+      const res = await client.executeAction(needsRestart ? "restart" : "start", effectiveCtx);
       if (res.ok && res.port) {
         activePort = res.port;
         activePortRepoKey = currentRepoKey;
@@ -452,7 +443,11 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
         const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
         ctx.ui.notify(
-          res.ok ? `pidiff rebound to ${displayHost}${res.port ? `:${res.port}` : ""}` : res.text,
+          res.ok
+            ? (needsRestart
+              ? `pidiff rebound to ${displayHost}${res.port ? `:${res.port}` : ""}`
+              : `pidiff started (${displayHost}${res.port ? `:${res.port}` : ""})`)
+            : res.text,
           res.ok ? "info" : "warning",
         );
       }

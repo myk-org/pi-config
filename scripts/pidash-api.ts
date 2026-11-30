@@ -40,6 +40,11 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
+import {
+  formatHostForUrl,
+  isLoopbackBindAddress,
+  isWildcardBindAddress,
+} from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
 import { ComsRegistry, isRegistryRowAlive, resolveComsDir } from "../extensions/coms/coms-registry.ts";
@@ -1505,6 +1510,9 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     statuspageRunning && typeof statuspageBody?.bind === "string" && statuspageBody.bind
       ? (statuspageBody.bind as string)
       : configuredStatuspageBind;
+  const resolvedSpUrlHost = isWildcardBindAddress(resolvedSpBind) || isLoopbackBindAddress(resolvedSpBind)
+    ? (resolvedSpBind.includes(":") ? "[::1]" : "127.0.0.1")
+    : formatHostForUrl(resolvedSpBind);
   const resolvedPidiffBind =
     pidiffRunning && typeof pidiffProbe?.body?.bind === "string" && pidiffProbe.body.bind
       ? (pidiffProbe.body.bind as string)
@@ -1528,7 +1536,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       port: resolvedSpPort,
       bind: resolvedSpBind,
       pid: resolvedSpPid,
-      url: resolvedSpPort ? `http://127.0.0.1:${resolvedSpPort}` : null,
+      url: resolvedSpPort ? `http://${resolvedSpUrlHost}:${resolvedSpPort}` : null,
       hub: statuspageRunning ? Boolean(statuspageBody?.hub) : false,
       repos: statuspageRunning && typeof statuspageBody?.repos === "number" ? (statuspageBody.repos as number) : 0,
     },

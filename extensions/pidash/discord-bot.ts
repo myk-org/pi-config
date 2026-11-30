@@ -14,7 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import { createLogger } from "../shared/logger.ts";
-import { resolveLanIpv4, resolveReachableUrl } from "../shared/lan-host.ts";
+import { DEFAULT_BIND_ADDRESS, resolveLanIpv4, resolveReachableUrl } from "../shared/lan-host.ts";
 import { chunkDiscordText, NO_MENTIONS, truncateLine, DISCORD_TEXT_LIMIT } from "./discord-format.ts";
 import {
   classifyAttachment,
@@ -100,6 +100,7 @@ export function setupDiscordBot(opts: {
   piEventHooks: Array<(sessionId: string, event: any) => void>;
   getActiveSessions: () => any[];
   log?: (msg: string) => void;
+  bind?: string;
 }): void {
   const { piClients, piEventHooks, getActiveSessions } = opts;
   const _require = createRequire(import.meta.url);
@@ -245,12 +246,8 @@ export function setupDiscordBot(opts: {
 
   function dashboardUrl(): string | null {
     const port = Number(process.env.PI_PIDASH_PORT) || 19190;
-    const bind = process.env.PI_PIDASH_BIND || "0.0.0.0";
+    const bind = (opts as { bind?: string }).bind || process.env.PI_PIDASH_BIND || DEFAULT_BIND_ADDRESS;
     const resolved = resolveReachableUrl({ bind, port });
-    if (resolved.isLoopback) {
-      const host = lanHost();
-      return host ? `http://${host}:${port}` : null;
-    }
     return resolved.url;
   }
 

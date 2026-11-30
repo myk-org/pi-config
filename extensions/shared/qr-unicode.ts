@@ -435,7 +435,7 @@ export function encodeQrMatrix(text: string): QrMatrix {
 }
 
 export interface RenderQrUnicodeOptions {
-  /** White border modules around the QR code (default 2). */
+  /** White border modules around the QR code (ISO/IEC 18004 full quiet zone default: 4). */
   quietZone?: number;
   /** Wrap each line in high-contrast black-on-white ANSI escapes (`\x1b[30;47m...\x1b[0m`, default true). */
   ansi?: boolean;
@@ -454,7 +454,7 @@ export function renderQrUnicodeLines(
     return null;
   }
   const { size, modules } = encodeQrMatrix(text);
-  const quiet = Math.max(0, Math.floor(opts.quietZone ?? 2));
+  const quiet = Math.max(0, Math.floor(opts.quietZone ?? 4));
   const useAnsi = opts.ansi !== false;
   const total = size + quiet * 2;
 

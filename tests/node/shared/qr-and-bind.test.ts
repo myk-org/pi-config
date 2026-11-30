@@ -7,7 +7,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   DEFAULT_BIND_ADDRESS,
+  isLocalHostClient,
   isLoopbackBindAddress,
+  isValidDaemonHostHeader,
   isWildcardBindAddress,
   parseBindAddress,
   resolveLanIpv4,
@@ -122,16 +124,21 @@ describe("qr-unicode — zero-dep QR Code encoder (Versions 1–6, ECC Level L)"
     }
   });
 
-  it("renders half-block Unicode ANSI lines and rejects payloads over 134 UTF-8 bytes", () => {
+  it("renders half-block Unicode ANSI lines with ISO 4-module quiet zone by default", () => {
     const lines = renderQrUnicodeLines("http://192.168.1.50:19190");
     assert.ok(lines && lines.length > 0);
+    // Version 2 (25x25) + 4-module quiet zone on each side = 33x33 -> 17 half-block lines
+    assert.equal(lines.length, 17);
     for (const line of lines) {
       assert.ok(line.startsWith("\x1b[30;47m"));
       assert.ok(line.endsWith("\x1b[0m"));
       const inner = line.slice("\x1b[30;47m".length, -"\x1b[0m".length);
       assert.match(inner, /^[▀▄█ ]+$/);
+      assert.equal(inner.length, 33);
     }
+  });
 
+  it("rejects payloads exceeding Version 6 134-byte capacity", () => {
     const tooLong = "x".repeat(QR_MAX_UTF8_BYTES + 1);
     assert.equal(renderQrUnicodeLines(tooLong), null);
     assert.throws(() => encodeQrMatrix(tooLong), RangeError);
@@ -243,22 +250,36 @@ describe("per-service *_bind settings, PiDash API, and daemon origin/loopback gu
     }
   });
 
-  it("parses --bind CLI/env and allows non-RFC1918 same-origin requests when non-loopback while blocking CSWSH", () => {
+  it("parses --bind CLI flags and env fallback with default 127.0.0.1", () => {
     assert.equal(parseBindArgFromArgv(["node", "srv.ts"], undefined), "127.0.0.1");
     assert.equal(parseBindArgFromArgv(["node", "srv.ts"], "0.0.0.0"), "0.0.0.0");
     assert.equal(parseBindArgFromArgv(["node", "srv.ts", "--bind", "::"], "0.0.0.0"), "::");
     assert.equal(parseBindArgFromArgv(["node", "srv.ts", "--bind=100.64.1.2"], undefined), "100.64.1.2");
+  });
 
-    // Loopback bind rejects non-loopback origins
+  it("rejects DNS-rebinding domain Host/Origin headers while allowing IP literals on non-loopback binds", () => {
+    assert.equal(isValidDaemonHostHeader("127.0.0.1:19190", "127.0.0.1"), true);
+    assert.equal(isValidDaemonHostHeader("rebind.evil.com:19190", "127.0.0.1"), false);
     assert.equal(isAllowedBrowserOrigin("http://127.0.0.1:19190", "127.0.0.1:19190", "127.0.0.1"), true);
     assert.equal(isAllowedBrowserOrigin("http://100.64.1.2:19190", "100.64.1.2:19190", "127.0.0.1"), false);
 
-    // Non-loopback bind accepts ANY IP/hostname (Tailscale/VPN/public/IPv6) when Origin matches Host
+    assert.equal(isValidDaemonHostHeader("100.64.1.2:19190", "0.0.0.0"), true);
+    assert.equal(isValidDaemonHostHeader("203.0.113.5:19290", "0.0.0.0"), true);
+    assert.equal(isValidDaemonHostHeader("[fd00::1]:19190", "::"), true);
     assert.equal(isAllowedBrowserOrigin("http://100.64.1.2:19190", "100.64.1.2:19190", "0.0.0.0"), true);
     assert.equal(isAllowedBrowserOrigin("http://203.0.113.5:19290", "203.0.113.5:19290", "0.0.0.0"), true);
     assert.equal(isAllowedBrowserOrigin("http://[fd00::1]:19190", "[fd00::1]:19190", "::"), true);
-    // Cross-site evil origin still rejected
+
+    assert.equal(isValidDaemonHostHeader("rebind.evil.com:19190", "0.0.0.0"), false);
+    assert.equal(isAllowedBrowserOrigin("http://rebind.evil.com:19190", "rebind.evil.com:19190", "0.0.0.0"), false);
     assert.equal(isAllowedBrowserOrigin("https://evil.example", "100.64.1.2:19190", "0.0.0.0"), false);
+  });
+
+  it("permits local self-connects on concrete non-wildcard interface binds while blocking remote peers", () => {
+    assert.equal(isLocalHostClient("127.0.0.1", "0.0.0.0"), true);
+    assert.equal(isLocalHostClient("192.168.1.50", "192.168.1.50", "192.168.1.50"), true);
+    assert.equal(isLocalHostClient("192.168.1.99", "192.168.1.50", "192.168.1.50"), false);
+    assert.equal(isLocalHostClient("192.168.1.50", "0.0.0.0", "192.168.1.50"), false);
   });
 
   it("rejects settings-set browser mutations from non-loopback remote addresses", () => {
@@ -440,6 +461,21 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
     assert.equal(overlays.filter((o) => !o.hidden).length, 0);
 
     footer.dispose();
+  });
+
+  it("omits partial QR code on short terminals rather than displaying an unscannable truncated matrix", () => {
+    const shortTip = buildDaemonQrTooltip({
+      service: "status",
+      settingKey: "statuspage_bind",
+      port: 47145,
+      bind: "100.64.2.3",
+      path: "/?repo=" + "a".repeat(90),
+      termRows: 24,
+    });
+    const joined = shortTip.lines.join("\n");
+    assert.ok(!joined.includes("\x1b[30;47m"), "must not render a truncated partial QR matrix");
+    assert.ok(joined.includes("Terminal too short"));
+    assert.ok(joined.includes("http://100.64.2.3:47145/"));
   });
 });
 
@@ -751,5 +787,31 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
     assert.equal(applied, 0);
     unsubEnv();
     unsubRpcCtx();
+  });
+
+  it("coalesces rapid multi-key settings edits into one batch so bind/port/enable changes are never dropped", async () => {
+    const { pi } = makeEventPi();
+    const batches: Array<string[]> = [];
+    const unsub = subscribeDaemonSettingsChanged(
+      pi,
+      new Set(["pidash_bind", "pidash_port", "pidash_enable"]),
+      ({ keys }) => {
+        batches.push([...keys].sort());
+      },
+      {
+        debounceMs: 15,
+        getCtx: () => ({ hasUI: true, mode: "tui", ui: { custom: async () => undefined } }),
+        env: {},
+      },
+    );
+
+    pi.events.emit("orchestrator:settings-changed", { key: "pidash_bind", cwd: "/tmp" });
+    pi.events.emit("orchestrator:settings-changed", { key: "pidash_port", cwd: "/tmp" });
+    pi.events.emit("orchestrator:settings-changed", { key: "pidash_enable", cwd: "/tmp" });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.equal(batches.length, 1);
+    assert.deepEqual(batches[0], ["pidash_bind", "pidash_enable", "pidash_port"]);
+    unsub();
   });
 });

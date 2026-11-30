@@ -69,7 +69,7 @@ export type FooterTooltipSlot =
   | "pidiff"
   | "statuspage";
 export type FooterTooltipSlotInput = FooterTooltipSlot | "cron" | "worktree" | "status";
-export type FooterTooltipProvider = (theme?: Theme) => TooltipContent | null | undefined;
+export type FooterTooltipProvider = (theme?: Theme, termRows?: number) => TooltipContent | null | undefined;
 
 const STATUS_KEY_TO_TOOLTIP_SLOT: ReadonlyMap<string, FooterTooltipSlot> = new Map([
   [SLOTS.async, "async"],
@@ -101,6 +101,8 @@ export interface DaemonQrTooltipOptions {
   port: number;
   bind?: string | null;
   path?: string;
+  /** Available terminal rows (used to guarantee the full QR code fits without truncating rows). */
+  termRows?: number;
   interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"];
   theme?: Theme;
 }
@@ -110,14 +112,15 @@ const qrTooltipCache = new Map<string, { at: number; content: TooltipContent }>(
 
 /**
  * Build a cached QR code hover/click tooltip for a footer daemon link (`pidash`, `pidiff`, `status`).
- * Encodes the reachable URL as Unicode half-blocks with black-on-white contrast, and shows a
- * settings hint when bound to loopback (`127.0.0.1` / `::1`).
+ * Uses the ISO/IEC 18004 4-module white quiet zone when terminal height allows, falling back to
+ * a plain URL notice instead of ever displaying a truncated, unscannable QR code.
  */
 export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipContent {
   const bindStr = opts.bind ?? DEFAULT_BIND_ADDRESS;
   const pathStr = opts.path ?? "";
+  const termRows = typeof opts.termRows === "number" && opts.termRows > 0 ? Math.floor(opts.termRows) : undefined;
   const useCache = opts.interfaces === undefined;
-  const cacheKey = `${opts.service}|${opts.settingKey}|${opts.port}|${bindStr}|${pathStr}`;
+  const cacheKey = `${opts.service}|${opts.settingKey}|${opts.port}|${bindStr}|${pathStr}|${termRows ?? "auto"}`;
   const now = Date.now();
   if (useCache) {
     const cached = qrTooltipCache.get(cacheKey);
@@ -132,7 +135,20 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
     path: pathStr,
     interfaces: opts.interfaces,
   });
-  const qrLines = renderQrUnicodeLines(resolved.url, { quietZone: 2, ansi: true });
+
+  // Tooltip chrome reserves 4 rows (top border, footer hint, bottom border, 1-row margin)
+  // plus 2 rows inside the body for the blank spacer and URL line.
+  const maxBodyRows = termRows !== undefined ? Math.max(1, termRows - 4) : Number.POSITIVE_INFINITY;
+  const qrLinesFull = renderQrUnicodeLines(resolved.url, { quietZone: 4, ansi: true });
+  let qrLines: string[] | null = null;
+  let qrOmittedForHeight = false;
+  if (qrLinesFull && qrLinesFull.length + 2 <= maxBodyRows) {
+    qrLines = qrLinesFull;
+  } else if (qrLinesFull) {
+    // Never render a partially truncated/unscannable QR code on a short terminal.
+    qrOmittedForHeight = true;
+  }
+
   const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
     if (!opts.theme) return text;
     try { return opts.theme.fg(color, text); } catch { return text; }
@@ -142,6 +158,8 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
   if (qrLines && qrLines.length > 0) {
     lines.push(...qrLines);
     lines.push("");
+  } else if (qrOmittedForHeight) {
+    lines.push(fg("dim", "Terminal too short for full scannable QR code — enlarge terminal or open URL:"));
   }
   lines.push(fg("accent", resolved.url));
 
@@ -154,7 +172,7 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
     lines,
     footerHint,
     maxWidth: 78,
-    maxLines: Math.max(24, lines.length),
+    maxLines: Math.max(28, lines.length),
   };
 
   if (useCache) {
@@ -635,7 +653,7 @@ export function createTwoLineFooterFactory(
       const customProvider = slotTooltipProviders.get(slot);
       if (customProvider) {
         try {
-          return customProvider(theme) ?? null;
+          return customProvider(theme, tui.terminal?.rows) ?? null;
         } catch (err) {
           log.warn("footer_slot_tooltip_failed", {
             slot,

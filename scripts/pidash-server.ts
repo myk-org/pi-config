@@ -551,5 +551,6 @@ start(() => {
     piEventHooks,
     getActiveSessions,
     log,
+    bind: listenAddress,
   });
 });

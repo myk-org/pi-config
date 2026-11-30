@@ -1838,6 +1838,18 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(tmp_pa
         resp.read()
         conn.close()
 
+        # DNS-rebound attacker domain Host header MUST be rejected even with no Origin or matching Origin
+        for headers in (
+            {"Host": f"rebind.evil.com:{port}"},
+            {"Host": f"rebind.evil.com:{port}", "Origin": f"http://rebind.evil.com:{port}"},
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/status.json", headers=headers)
+            resp = conn.getresponse()
+            assert resp.status == 403, f"expected 403 for DNS-rebound headers {headers}, got {resp.status}"
+            resp.read()
+            conn.close()
+
         # Mutating POST /refresh, /register, /unregister, /api/repos remain strictly loopback Host/Origin only!
         for mut_path in ("/refresh", "/register", "/unregister", "/api/repos"):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)

@@ -14,6 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
+import { isLocalHostClient } from "../extensions/shared/lan-host.ts";
 import {
   batchReadGitObjects,
   buildCommitsDiffPayload,
@@ -513,6 +514,7 @@ function syncMergedWorktreesAcrossSessions(skipBroadcastSessionId?: string): voi
 }
 
 const piBridgeWorkspaceMap = new WeakMap<object, string>();
+const browserRemoteAddrMap = new WeakMap<object, { remote?: string; local?: string }>();
 
 function normalizeFsPath(p: string): string {
   const resolved = path.resolve(p);
@@ -726,7 +728,11 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
     return { sessionId: watchId, worktreePath: null };  // pidiff stores {sessionId, worktreePath}
   },
 
-  onBrowserConnect: (ws) => {
+  onBrowserConnect: (ws, req) => {
+    browserRemoteAddrMap.set(ws, {
+      remote: req?.socket?.remoteAddress,
+      local: req?.socket?.localAddress,
+    });
     browserWatchMap.set(ws, { sessionId: null, worktreePath: null });
     const sessions = Array.from(piClients.values()).map((c: any) => c.session);
     try { ws.send(JSON.stringify({ type: "sessions-list", sessions })); } catch {}
@@ -856,9 +862,22 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
       return;
     }
 
-    // Publish review comments → route to the client owning the active worktree (e.g. Podman peer)
-    // rather than always sending to the watched host session.
+    // Publish review comments → restricted strictly to local host clients so non-loopback
+    // diff viewers remain read-only and cannot inject prompts into interactive Pi sessions.
     if (parsed.type === "publish-review") {
+      const sockAddr = browserRemoteAddrMap.get(ws);
+      if (!isLocalHostClient(sockAddr?.remote, listenAddress, sockAddr?.local)) {
+        slog.warn("publish-review rejected for non-local browser client", {
+          remoteAddress: sockAddr?.remote ?? "unknown",
+        });
+        try {
+          ws.send(JSON.stringify({
+            type: "publish-review-error",
+            error: "Publishing review comments is restricted to localhost clients.",
+          }));
+        } catch {}
+        return;
+      }
       const watchInfo = browserWatchMap.get(ws);
       if (!watchInfo?.sessionId) return;
       const targetClient =

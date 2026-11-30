@@ -26,6 +26,7 @@ import {
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
   DEFAULT_BIND_ADDRESS,
+  formatHostForUrl,
   isLoopbackBindAddress,
   isWildcardBindAddress,
   parseBindAddress,
@@ -114,9 +115,9 @@ export function slugifyRepoLabel(label: string): string {
     .replace(/^-+|-+$/g, "") || "repo";
 }
 
-/** Build a loopback Status Page URL, optionally deep-linking to a repository slug. */
-export function buildStatuspageRepoUrl(port: number, slug?: string | null): string {
-  const base = `http://127.0.0.1:${port}`;
+/** Build a Status Page URL, optionally deep-linking to a repository slug. */
+export function buildStatuspageRepoUrl(port: number, slug?: string | null, host = "127.0.0.1"): string {
+  const base = `http://${formatHostForUrl(host)}:${port}`;
   if (slug && slug.trim()) {
     return `${base}/?repo=${encodeURIComponent(slug.trim())}`;
   }
@@ -217,6 +218,7 @@ export function registerRepoWithStatuspage(
   port: number,
   repoPath: string,
   label: string,
+  host = "127.0.0.1",
 ): Promise<{ ok: boolean; slug?: string; url?: string }> {
   return new Promise((resolve) => {
     let settled = false;
@@ -228,7 +230,7 @@ export function registerRepoWithStatuspage(
     const payload = JSON.stringify({ repo_path: repoPath, label });
     const req = http.request(
       {
-        hostname: "127.0.0.1",
+        hostname: host,
         port,
         path: "/api/repos",
         method: "POST",
@@ -249,7 +251,7 @@ export function registerRepoWithStatuspage(
             const parsed = JSON.parse(body);
             if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300 && parsed?.ok) {
               const slug = typeof parsed?.repo?.slug === "string" ? parsed.repo.slug : slugifyRepoLabel(label);
-              const url = typeof parsed?.url === "string" ? parsed.url : buildStatuspageRepoUrl(port, slug);
+              const url = typeof parsed?.url === "string" ? parsed.url : buildStatuspageRepoUrl(port, slug, host);
               finish({ ok: true, slug, url });
               return;
             }
@@ -347,7 +349,10 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   const probeHealth = opts.probeHealthFn ?? ((p: number) => probeStatuspageHealth(p, resolveProbeHost()));
   const spawnServer = opts.spawnServerFn ?? defaultSpawnServer;
   const stopPid = opts.stopPidFn ?? defaultStopPid;
-  const registerRepo = opts.registerRepoFn ?? registerRepoWithStatuspage;
+  const registerRepo =
+    opts.registerRepoFn ??
+    ((port: number, repoRoot: string, label: string) =>
+      registerRepoWithStatuspage(port, repoRoot, label, resolveProbeHost()));
   const resolveRoot = opts.resolveRepoRootFn ?? defaultResolveRepoRoot;
   const sleep = opts.sleepFn ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const waitReady =
@@ -363,8 +368,9 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
   function emitInfo(): void {
     try {
+      const urlHost = resolveProbeHost(lastCtx);
       const payload: StatuspageInfoEvent | null = activePort
-        ? { port: activePort, url: buildStatuspageRepoUrl(activePort, activeSlug), slug: activeSlug }
+        ? { port: activePort, url: buildStatuspageRepoUrl(activePort, activeSlug, urlHost), slug: activeSlug }
         : null;
       pi.events?.emit?.("statuspage:info", payload);
     } catch (err: any) {
@@ -377,11 +383,11 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     if (activePort) {
       const portSnapshot = activePort;
       const slugSnapshot = activeSlug;
-      const url = buildStatuspageRepoUrl(portSnapshot, slugSnapshot);
+      const url = buildStatuspageRepoUrl(portSnapshot, slugSnapshot, resolveProbeHost(ctx));
       const label = hyperlink("status", url);
       setSlot("statuspage", ctx.ui.theme.fg("accent", label), ctx);
-      setSlotTooltip("statuspage", (theme) => {
-        const bind = resolveConfiguredBind();
+      setSlotTooltip("statuspage", (theme, termRows) => {
+        const bind = resolveConfiguredBind(ctx);
         const urlPath = slugSnapshot ? `/?repo=${encodeURIComponent(slugSnapshot)}` : "";
         return buildDaemonQrTooltip({
           service: "status",
@@ -389,6 +395,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
           port: portSnapshot,
           bind,
           path: urlPath,
+          termRows,
           theme,
         });
       });
@@ -598,47 +605,32 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
   const unsubSettingsWatch = subscribeDaemonSettingsChanged(
     pi,
-    new Set(["statuspage_bind", "statuspage_port", "statuspage_enable", "statuspage_auto_start"]),
-    async ({ key, cwd }) => {
+    new Set(["statuspage_bind", "statuspage_port", "statuspage_enable"]),
+    async ({ keys, cwd }) => {
       const ctx = lastCtx;
       if (isHeadlessChildSession() || (ctx != null && !hasInteractiveTui(ctx))) return;
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
 
-      if (key === "statuspage_enable") {
-        if (!isStatuspageEnabled(effectiveCtx)) {
-          await stopDaemon(effectiveCtx);
-          if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-            ctx.ui.notify("statuspage disabled and stopped.", "info");
-          }
-          return;
-        }
-        const res = await startDaemon(effectiveCtx, false);
+      if (!isStatuspageEnabled(effectiveCtx)) {
+        await stopDaemon(effectiveCtx);
         if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-          ctx.ui.notify(res.text, res.ok ? "info" : "warning");
+          ctx.ui.notify("statuspage disabled and stopped.", "info");
         }
         return;
       }
 
-      if (key === "statuspage_auto_start") {
-        if (!isStatuspageEnabled(effectiveCtx)) return;
-        const existing = await detectRunning();
-        if (!existing) {
-          const res = await startDaemon(effectiveCtx, false);
-          if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-            ctx.ui.notify(res.text, res.ok ? "info" : "warning");
-          }
-        }
-        return;
-      }
-
-      if (!isStatuspageEnabled(effectiveCtx)) return;
       const nextBind = resolveConfiguredBind(effectiveCtx);
       const nextPort = resolveConfiguredPort(effectiveCtx);
-      const res = await executeAction("restart", effectiveCtx, { notifyProgress: false });
+      const needsRestart = keys.has("statuspage_bind") || keys.has("statuspage_port");
+      const res = needsRestart
+        ? await executeAction("restart", effectiveCtx, { notifyProgress: false })
+        : await startDaemon(effectiveCtx, false);
       if (ctx?.hasUI && isLiveExtensionCtx(ctx)) {
         const displayHost = nextBind.includes(":") ? `[${nextBind}]` : nextBind;
         ctx.ui.notify(
-          res.ok ? `statuspage rebound to ${displayHost}:${res.port ?? nextPort}` : res.text,
+          res.ok
+            ? (needsRestart ? `statuspage rebound to ${displayHost}:${res.port ?? nextPort}` : res.text)
+            : res.text,
           res.ok ? "info" : "warning",
         );
       }
