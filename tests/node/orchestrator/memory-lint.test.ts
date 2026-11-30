@@ -42,16 +42,20 @@ import { closeStateDbs, getProjectStateDbPath, openStateDb } from "../../../exte
 import { setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { collectMemory } from "../../../scripts/pidash-api.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withIsolatedHome } from "../helpers/isolated-env.js";
 
 const DAY_MS = 86_400_000;
 const NOW = Date.parse("2026-11-29T12:00:00.000Z");
 
 const originalChild = process.env.PI_SUBAGENT_CHILD;
+let restoreHome: (() => void) | undefined;
 before(() => {
+  restoreHome = withIsolatedHome(makeTempDir("memory-lint-home-"));
   delete process.env.PI_SUBAGENT_CHILD;
   setGlobalSessionId("memory-lint-test");
 });
 after(() => {
+  restoreHome?.();
   if (originalChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
   else process.env.PI_SUBAGENT_CHILD = originalChild;
 });

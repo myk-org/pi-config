@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import * as trail from "../../../extensions/orchestrator/trail.js";
 import { getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
-import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { isolatedGitEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 
 
 type TrailRun = (args: readonly string[], opts: { cwd: string }) => Promise<{ stdout: string; stderr: string; code: number }>;
@@ -737,8 +737,9 @@ describe("Logger injection", () => {
       error(message: string) { events.push({ level: "error", message }); },
       isDebugEnabled: () => true,
     };
-    // Pin a throwaway session id so the real logger's destination is known and
-    // empty: anything written there during this test came from this test.
+    // Pin a throwaway session id in an isolated temp HOME so the real logger's
+    // destination is known and empty: anything written there came from this test.
+    const restoreHome = withIsolatedHome(makeTempDir("trail-injection-home-"));
     const sessionId = `trail-injection-${process.pid}-${Date.now()}`;
     const previous = (globalThis as any).__piConfigSessionId;
     setGlobalSessionId(sessionId);
@@ -763,6 +764,7 @@ describe("Logger injection", () => {
       rmSync(root, { recursive: true, force: true });
       if (previous === undefined) { delete (globalThis as any).__piConfigSessionId; delete process.env.__PI_CONFIG_SESSION_ID; }
       else setGlobalSessionId(previous);
+      restoreHome();
     }
   });
 });

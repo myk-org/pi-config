@@ -1,4 +1,4 @@
-import { describe, it } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -9,12 +9,20 @@ import { addReviewerPending, markNeedsReview, markTestsPassed, readReviewState, 
 import { createLogger } from "../../../extensions/shared/logger.js";
 import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withIsolatedHome } from "../helpers/isolated-env.js";
 import { fakeAgent, fakeSpawnProcess } from "../helpers/fake-async-runtime.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 
 
 const log = createLogger("async-delivery-wiring-test");
-setGlobalSessionId("async-delivery-wiring-test");
+let restoreHome: (() => void) | undefined;
+before(() => {
+  restoreHome = withIsolatedHome(makeTempDir("async-delivery-home-"));
+  setGlobalSessionId("async-delivery-wiring-test");
+});
+after(() => {
+  restoreHome?.();
+});
 
 /** Log trail of async-agents.ts, read from an offset so each assertion sees only its own lines. */
 function asyncLogOffset(): number {

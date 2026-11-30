@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { basename, dirname, join } from "node:path";
 import { createTrailIntegration } from "../../../extensions/orchestrator/trail.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
-import { isolatedChildEnv } from "../helpers/isolated-env.js";
+import { isolatedChildEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 
 const TRAIL_PROBE_HOME = makeFileTempDir("trail-e2e-probe-home-");
@@ -226,6 +226,7 @@ describe("Real `trail` binary end-to-end", { skip: SKIP }, () => {
    */
   it("emits the turn's real retrieval telemetry into the production trail log", async () => {
     const root = fixtureRepo();
+    const restoreHome = withIsolatedHome(makeTempDir("trail-e2e-telemetry-home-"));
     const sessionId = `trail-e2e-telemetry-${process.pid}-${Date.now()}`;
     const previousSession = (globalThis as any).__piConfigSessionId;
     const previousEnvSession = process.env.__PI_CONFIG_SESSION_ID;
@@ -265,6 +266,7 @@ describe("Real `trail` binary end-to-end", { skip: SKIP }, () => {
       if (previousParent === undefined) delete process.env.__PI_PARENT_SESSION_ID; else process.env.__PI_PARENT_SESSION_ID = previousParent;
       if (previousLevel === undefined) delete process.env.PI_LOG_TRAIL; else process.env.PI_LOG_TRAIL = previousLevel;
       clearLogLevelCache();
+      restoreHome();
     }
   });
 });

@@ -1037,6 +1037,7 @@ describe("resolveSecretPrefill", () => {
   });
 
   it("returns scope value but empty prefill when secret exists in project scope", () => {
+    // test-isolation-ok: pure resolveSecretPrefill unit test using coms_dir as a synthetic key name (never invokes COMS)
     writeFileSync(join(tempDir, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: "project-token" }));
     const result = resolveSecretPrefill("coms_dir", "project", tempDir);
     assert.equal(result.scopeValue, "project-token");
@@ -1079,6 +1080,7 @@ describe("resolveSecretPrefill", () => {
   });
 
   it("end-to-end: secret in scope + empty submit = allowed change", () => {
+    // test-isolation-ok: pure resolveSecretPrefill unit test using coms_dir as a synthetic key name (never invokes COMS)
     writeFileSync(join(tempDir, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: "existing" }));
     const info = resolveSecretPrefill("coms_dir", "project", tempDir);
     assert.equal(info.scopeValue, "existing");

@@ -5,7 +5,7 @@
  * the surfaces that render or stop sync agents — footer slot, pidash emit, the
  * `/async-status` overlay and session shutdown — are exercised, not assumed.
  */
-import { describe, it } from "node:test";
+import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 
@@ -21,13 +21,21 @@ import {
 import { createLogger } from "../../../extensions/shared/logger.js";
 import { setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
+import { withIsolatedHome } from "../helpers/isolated-env.js";
 import { fakeAgent, fakeSpawnProcess } from "../helpers/fake-async-runtime.js";
 import { fakeCustom } from "../helpers/fake-extension-ctx.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 
 const log = createLogger("sync-agent-runs-wiring-test");
-setGlobalSessionId("sync-agent-runs-wiring-test");
+let restoreHome: (() => void) | undefined;
+before(() => {
+  restoreHome = withIsolatedHome(makeTempDir("sync-agent-runs-wiring-home-"));
+  setGlobalSessionId("sync-agent-runs-wiring-test");
+});
+after(() => {
+  restoreHome?.();
+});
 
 function harness() {
   const cwd = makeTempDir("sync-runs-wiring-");

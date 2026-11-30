@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { DANGEROUS, DANGEROUS_EXPLANATIONS, DANGEROUS_LABELS, DANGEROUS_RULES, dangerousPatternExplanation, dangerousPatternExplanations, isNoexecSyntaxCheck, segmentRunsGit } from "../../../extensions/orchestrator/bash-policy.js";
 import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
-import { isolatedGitEnv } from "../helpers/isolated-env.js";
+import { isolatedGitEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 import { commitTrailerModelId, formatReviewStateSummary, registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
 import { clearSettingsCache, getSettingsPath, setGlobalSettingsPath, getGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
@@ -4393,6 +4393,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
     prevParentSessionIdEnv = process.env.__PI_PARENT_SESSION_ID;
     delete process.env.__PI_PARENT_SESSION_ID;
     throwawaySessionId = `enforcement-gate-${process.pid}-${Date.now()}`;
+    // test-isolation-ok: suite intentionally keeps real HOME to test NODE_TEST_CONTEXT global-settings guard (file-logger redirects logs under NODE_TEST_CONTEXT)
     setGlobalSessionId(throwawaySessionId);
     setLogLevelPin("enforcement", "debug");
     const logPath = getPiLogPath("enforcement");
@@ -5333,6 +5334,7 @@ describe("dangerous approval scopes + explanations (#1073)", () => {
 
   it("the store stays bounded when sessions never emit a shutdown (sidecar dispose)", () => {
     clearAllDangerousSessionApprovals();
+    const restoreHome = withIsolatedHome(makeTempDir("enforcement-evict-home-"));
     const prevSid = (globalThis as any).__piConfigSessionId;
     const prevSidEnv = process.env.__PI_CONFIG_SESSION_ID;
     const prevParentSidEnv = process.env.__PI_PARENT_SESSION_ID;
@@ -5362,6 +5364,7 @@ describe("dangerous approval scopes + explanations (#1073)", () => {
       else (globalThis as any).__piConfigSessionId = prevSid;
       if (prevSidEnv === undefined) delete process.env.__PI_CONFIG_SESSION_ID;
       else process.env.__PI_CONFIG_SESSION_ID = prevSidEnv;
+      restoreHome();
     }
   });
 });

@@ -111,3 +111,23 @@ export function withIsolatedComsEnv(comsDir: string): () => void {
 		else process.env.PI_COMS_DIR = prevComsDir;
 	};
 }
+
+/**
+ * Isolate in-process tests from real host `HOME` and `USERPROFILE`.
+ * Returns an idempotent restore callback to invoke in `after` / `afterEach` / `finally`.
+ */
+export function withIsolatedHome(homeDir: string): () => void {
+	const prevHome = process.env.HOME;
+	const prevUserProfile = process.env.USERPROFILE;
+	process.env.HOME = homeDir;
+	process.env.USERPROFILE = homeDir;
+	let restored = false;
+	return () => {
+		if (restored) return;
+		restored = true;
+		if (prevHome === undefined) delete process.env.HOME;
+		else process.env.HOME = prevHome;
+		if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+		else process.env.USERPROFILE = prevUserProfile;
+	};
+}

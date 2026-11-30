@@ -492,7 +492,7 @@ describe("file-logger", () => {
       settings.setRepoRootResolverForTests(cwd => cwd);
       if (settings.getSetting(process.cwd(), "log_coms") !== "debug") process.exit(1);
       if (!fileLogger.isLevelEnabled("coms", "debug")) process.exit(2);
-      writeFileSync(join(process.cwd(), ".pi", "pi-config-settings.json"), '{"log_coms":"error"}');
+      writeFileSync(${JSON.stringify(join(root, ".pi", "pi-config-settings.json"))}, '{"log_coms":"error"}');
       // Still cached within 30s TTL
       if (settings.getSetting(process.cwd(), "log_coms") !== "debug") process.exit(3);
       // Single clearSettingsCache() invalidates the cache for BOTH getSetting and file-logger

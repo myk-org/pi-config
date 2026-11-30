@@ -422,8 +422,9 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
     const prevContainer = process.env.PI_COMS_CONTAINER_NAME;
     try {
       process.env.PI_COMS_CONTAINER_NAME = "pi-peer-proj-w1-12345678";
-      process.env.PI_COMS_DIR = "/home/hostuser/.pi/coms";
-      assert.equal(resolveComsDir(repoDir), "/home/hostuser/.pi/coms");
+      const containerComsDir = path.join(globalDir, "container-coms");
+      process.env.PI_COMS_DIR = containerComsDir;
+      assert.equal(resolveComsDir(repoDir), containerComsDir);
     } finally {
       if (prevComsDir === undefined) delete process.env.PI_COMS_DIR;
       else process.env.PI_COMS_DIR = prevComsDir;

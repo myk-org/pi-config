@@ -120,6 +120,12 @@ repos:
           bash -c 'test -d node_modules/typescript || { echo "check-arch: node_modules/typescript missing - run npm install first"; exit 1; }; npm run check:arch'
         pass_filenames: false
         files: \.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$
+      - id: check-test-isolation
+        name: node scripts/check-test-isolation.mjs (unit-test sandbox isolation gate, issue #1627)
+        language: system
+        entry: node scripts/check-test-isolation.mjs
+        pass_filenames: true
+        files: ^(tests/|packages/.*/tests?/)
 
   - repo: https://github.com/igorshubovych/markdownlint-cli
     rev: v0.50.1
