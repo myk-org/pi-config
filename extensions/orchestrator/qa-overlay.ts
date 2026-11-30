@@ -1643,6 +1643,21 @@ function safeGetBranch(sm: QaSessionManagerLike | undefined): readonly QaSession
   }
 }
 
+function resolveBranchLabels(
+  sm: QaSessionManagerLike,
+  branch: readonly QaSessionEntryInput[],
+): Map<string, string> | undefined {
+  if (typeof sm.getLabel !== "function") return undefined;
+  const labelsById = new Map<string, string>();
+  for (const entry of branch) {
+    if (entry && typeof entry.id === "string") {
+      const label = safeGetLabel(sm, entry.id);
+      if (label) labelsById.set(entry.id, label);
+    }
+  }
+  return labelsById.size > 0 ? labelsById : undefined;
+}
+
 /**
  * Extract Q&A history from a Pi session context, preferring Pi's native typed
  * `sessionManager.getTree()` + `getLeafId()` + `SessionTreeNode.label` / `getLabel()`,
@@ -1666,7 +1681,10 @@ export function extractQaFromSession(
 
   if (options.activeOnly && typeof sm.getBranch === "function") {
     const branch = safeGetBranch(sm);
-    const active = extractQaHistory(branch, { onActiveBranch: true });
+    const active = extractQaHistory(branch, {
+      labelsById: resolveBranchLabels(sm, branch),
+      onActiveBranch: true,
+    });
     return {
       active,
       allPairs: [...active.pairs],
@@ -1691,17 +1709,8 @@ export function extractQaFromSession(
   }
 
   const branch = safeGetBranch(sm);
-  const labelsById = new Map<string, string>();
-  if (typeof sm.getLabel === "function") {
-    for (const entry of branch) {
-      if (entry && typeof entry.id === "string") {
-        const label = safeGetLabel(sm, entry.id);
-        if (label) labelsById.set(entry.id, label);
-      }
-    }
-  }
   const active = extractQaHistory(branch, {
-    labelsById: labelsById.size > 0 ? labelsById : undefined,
+    labelsById: resolveBranchLabels(sm, branch),
     onActiveBranch: true,
   });
   return {

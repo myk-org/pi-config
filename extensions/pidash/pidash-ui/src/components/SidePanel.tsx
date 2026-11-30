@@ -61,9 +61,9 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
     // Blocked/quota-limited storage must not crash the panel (Qodo R3)
     try {
       const saved = Number(localStorage.getItem("pidash.panelWidth"));
-      return Number.isFinite(saved) && saved >= MIN_W && saved <= MAX_W ? saved : 340;
+      return Number.isFinite(saved) && saved >= MIN_W && saved <= MAX_W ? saved : 360;
     } catch {
-      return 340;
+      return 360;
     }
   });
   const dragRef = useRef<{ startX: number; startW: number } | null>(null);
@@ -131,20 +131,22 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
         onMouseDown={startResize}
         title="Drag to resize panel"
       />
-      <div className="flex items-center border-b border-border overflow-x-auto scrollbar-none">
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            className={cn(
-              "flex-1 px-1.5 py-2 text-xs font-medium whitespace-nowrap transition-colors",
-              activeTab === t.id ? "text-foreground border-b-2 border-primary bg-accent/30" : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
-            )}
-            onClick={() => onTabChange(t.id)}
-          >
-            {t.label}
-          </button>
-        ))}
-        <button className="px-2 py-2 text-muted-foreground hover:text-foreground shrink-0" onClick={onClose} title="Close panel">
+      <div className="flex items-start border-b border-border min-w-0">
+        <div className="flex flex-1 flex-wrap items-center min-w-0">
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              className={cn(
+                "px-1.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors",
+                activeTab === t.id ? "text-foreground border-b-2 border-primary bg-accent/30" : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
+              )}
+              onClick={() => onTabChange(t.id)}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <button className="px-2 py-1.5 text-muted-foreground hover:text-foreground shrink-0 self-start" onClick={onClose} title="Close panel">
           <X className="h-3.5 w-3.5" />
         </button>
       </div>

@@ -231,7 +231,7 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
   }, [scopedPairs, query]);
 
   return (
-    <div className="p-3 space-y-2.5 min-w-0">
+    <div className="p-3 space-y-2.5 min-w-0 max-w-full overflow-x-hidden">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-semibold text-foreground">Human Q&amp;A</span>
         <div className="flex items-center gap-1.5">
@@ -275,8 +275,8 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
       </div>
 
       {error && (
-        <div className="text-xs text-red-400 p-2 rounded bg-red-500/10 border border-red-500/30 flex items-start justify-between gap-2 min-w-0">
-          <span className="break-words min-w-0">{error}</span>
+        <div className="text-xs text-red-400 p-2 rounded bg-red-500/10 border border-red-500/30 flex items-start justify-between gap-2 min-w-0 overflow-x-hidden">
+          <span className="min-w-0 max-w-full [overflow-wrap:anywhere]">{error}</span>
           <CopyButton text={error} title="Copy Q&A error" onCopied={() => notify("Copied Q&A error")} />
         </div>
       )}
@@ -295,7 +295,7 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
         </div>
       )}
 
-      <div className="space-y-1.5">
+      <div className="space-y-1.5 min-w-0">
         {visiblePairs.map((pair) => {
           const isOpen = expandedIds.has(pair.id);
           const time = formatShortTime(pair.timestamp);
@@ -304,37 +304,37 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
           return (
             <div
               key={pair.id}
-              className="rounded border border-border bg-card/50 min-w-0"
+              className="rounded border border-border bg-card/50 min-w-0 max-w-full overflow-x-hidden"
             >
-              <div className="flex items-start gap-1.5 p-2 min-w-0">
+              <div className="flex items-start gap-1.5 p-2 min-w-0 max-w-full">
                 <button
                   type="button"
                   aria-expanded={isOpen}
                   onClick={() => toggleExpand(pair.id)}
-                  className="flex-1 flex items-start gap-1.5 text-left min-w-0 hover:text-foreground"
+                  className="flex-1 flex items-start gap-1.5 text-left min-w-0 max-w-full hover:text-foreground"
                 >
                   {isOpen ? (
                     <ChevronDown className="h-3.5 w-3.5 mt-0.5 shrink-0 text-muted-foreground" />
                   ) : (
                     <ChevronRight className="h-3.5 w-3.5 mt-0.5 shrink-0 text-muted-foreground" />
                   )}
-                  <div className="flex-1 min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-1 min-w-0">
+                  <div className="flex-1 min-w-0 max-w-full space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1 min-w-0 max-w-full">
                       {pair.label && (
-                        <span className="px-1 py-0.2 text-[10px] rounded bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                        <span className="px-1 py-0.2 text-[10px] rounded bg-amber-500/15 text-amber-400 border border-amber-500/30 min-w-0 max-w-full [overflow-wrap:anywhere]">
                           [{pair.label}]
                         </span>
                       )}
                       {scope === "all" && pair.onActiveBranch === false && (
-                        <span className="px-1 py-0.2 text-[10px] rounded bg-muted text-muted-foreground border border-border">
+                        <span className="px-1 py-0.2 text-[10px] rounded bg-muted text-muted-foreground border border-border shrink-0">
                           [branch]
                         </span>
                       )}
-                      <span className="text-xs font-medium text-foreground break-words">
+                      <span className="text-xs font-medium text-foreground min-w-0 max-w-full [overflow-wrap:anywhere]">
                         {pair.questionPreview}
                       </span>
                     </div>
-                    <div className="text-[11px] text-muted-foreground break-words">
+                    <div className="text-[11px] text-muted-foreground min-w-0 max-w-full [overflow-wrap:anywhere]">
                       → {pair.answerTitle}
                       {time ? ` · ${time}` : ""}
                     </div>
@@ -362,8 +362,8 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
               </div>
 
               {isOpen && (
-                <div className="px-2.5 pb-2.5 pt-1 border-t border-border/60 space-y-2 min-w-0">
-                  <div className="space-y-1">
+                <div className="px-2.5 pb-2.5 pt-1 border-t border-border/60 space-y-2 min-w-0 max-w-full overflow-x-hidden">
+                  <div className="space-y-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                         Question
@@ -374,17 +374,17 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
                         onCopied={() => notify("Copied question")}
                       />
                     </div>
-                    <pre className="text-xs whitespace-pre-wrap break-words font-sans text-foreground">
+                    <pre className="text-xs whitespace-pre-wrap min-w-0 max-w-full [overflow-wrap:anywhere] font-sans text-foreground">
                       {pair.question}
                     </pre>
                   </div>
 
-                  <div className="space-y-1">
+                  <div className="space-y-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                         Answer
                       </span>
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1 shrink-0">
                         <CopyButton
                           text={formatQuote(pair.answerTitle)}
                           title="Copy quote prefix"
@@ -397,23 +397,23 @@ export function QaPanel({ sendCmd, onMessage, notify }: Props) {
                         />
                       </div>
                     </div>
-                    <pre className="text-xs whitespace-pre-wrap break-words font-sans text-foreground/90">
+                    <pre className="text-xs whitespace-pre-wrap min-w-0 max-w-full [overflow-wrap:anywhere] font-sans text-foreground/90">
                       {pair.answer}
                     </pre>
                   </div>
 
                   {pair.sections.length > 0 && (
-                    <div className="space-y-1 pt-1 border-t border-border/40">
+                    <div className="space-y-1 pt-1 border-t border-border/40 min-w-0">
                       <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                         Quotable Sections
                       </span>
-                      <div className="space-y-1">
+                      <div className="space-y-1 min-w-0">
                         {pair.sections.map((sec) => (
                           <div
                             key={`${pair.id}-sec-${sec.index}`}
-                            className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground"
+                            className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground min-w-0"
                           >
-                            <span className="break-words min-w-0">
+                            <span className="min-w-0 max-w-full [overflow-wrap:anywhere]">
                               [{sec.index}] {sec.label}
                             </span>
                             <CopyButton

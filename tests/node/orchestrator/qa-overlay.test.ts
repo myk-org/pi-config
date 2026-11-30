@@ -2233,6 +2233,27 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
     assert.ok(notifications.some((n) => n.level === "warning" && /unfinished tool call/.test(n.msg)));
   });
 
+  it("preserves Pi /tree labels when extractQaFromSession runs with activeOnly: true", () => {
+    const { sm, a1, a2b } = createBranchedSession();
+    let getTreeCalls = 0;
+    const wrappedSm = {
+      getTree: () => {
+        getTreeCalls += 1;
+        return sm.getTree();
+      },
+      getBranch: () => sm.getBranch(),
+      getLeafId: () => sm.getLeafId(),
+      getLabel: (id: string) => sm.getLabel(id),
+    };
+
+    const result = extractQaFromSession({ sessionManager: wrappedSm }, { activeOnly: true });
+    assert.equal(getTreeCalls, 0);
+    const basePair = result.active.pairs.find((p) => p.answerEntryId === a1);
+    const cookiePair = result.active.pairs.find((p) => p.answerEntryId === a2b);
+    assert.equal(basePair?.label, "jwt-base");
+    assert.equal(cookiePair?.label, "cookies-alt");
+  });
+
   it("skips full tree traversal during activeOnly extraction for buried-answer hint", () => {
     const { sm } = createBranchedSession();
     let getTreeCalls = 0;
