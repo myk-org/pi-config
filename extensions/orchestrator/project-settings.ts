@@ -977,7 +977,6 @@ export const SETTINGS_LAYER_CACHE_SYMBOL = Symbol.for("pi-config:settings-layer-
 interface SharedSettingsCacheStore {
   layerCache: Map<string, CachedLayer>;
   warnedInvalidBoolEnvs: Set<string>;
-  settingsWrittenListeners: Set<(event: SettingsWrittenEvent) => void>;
 }
 
 function getSharedSettingsCacheStore(): SharedSettingsCacheStore {
@@ -986,13 +985,11 @@ function getSharedSettingsCacheStore(): SharedSettingsCacheStore {
   if (
     !store ||
     !(store.layerCache instanceof Map) ||
-    !(store.warnedInvalidBoolEnvs instanceof Set) ||
-    !(store.settingsWrittenListeners instanceof Set)
+    !(store.warnedInvalidBoolEnvs instanceof Set)
   ) {
     store = {
       layerCache: new Map<string, CachedLayer>(),
       warnedInvalidBoolEnvs: new Set<string>(),
-      settingsWrittenListeners: new Set<(event: SettingsWrittenEvent) => void>(),
     };
     g[SETTINGS_LAYER_CACHE_SYMBOL] = store;
   }
@@ -1248,7 +1245,7 @@ export interface SettingsWrittenEvent {
   cwd?: string;
 }
 
-const settingsWrittenListeners = getSharedSettingsCacheStore().settingsWrittenListeners;
+const settingsWrittenListeners = new Set<(event: SettingsWrittenEvent) => void>();
 
 /** Subscribe to authorized in-process settings writes (`writeSettingsFile`). */
 export function onSettingsWritten(listener: (event: SettingsWrittenEvent) => void): () => void {

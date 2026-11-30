@@ -3,11 +3,18 @@ import assert from "node:assert/strict";
 import type { Component, OverlayHandle, OverlayOptions, TUI, TuiInputListener, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Text, visibleWidth } from "@earendil-works/pi-tui";
 import {
+  attachTooltipTui,
   buildPreviewTooltipContent,
   computeTooltipPlacement,
+  detachTooltipTui,
+  dismissTooltip,
+  disposeTooltips,
+  getTooltipController,
   isPointInRect,
   parseSgrMouseSequence,
   renderTooltipBox,
+  showTooltip,
+  togglePinnedTooltip,
   TuiTooltipController,
   wrapHoverPreview,
 } from "../../../extensions/shared/tui-tooltip.js";
@@ -459,5 +466,45 @@ describe("tui-tooltip core primitive", () => {
     assert.equal(rendered.height, 12); // top + 10 lines + bottom
     assert.ok(rendered.lines.some((l) => l.includes("…")));
     assert.ok(elapsedMs < 500, `huge preview render should stay fast (took ${elapsedMs.toFixed(1)}ms)`);
+  });
+
+  it("exercises exported global helpers (attachTooltipTui, showTooltip, togglePinnedTooltip, dismissTooltip, detachTooltipTui)", () => {
+    const fake = createFakeTui(100, 30);
+    try {
+      attachTooltipTui(fake.tui);
+      assert.equal(getTooltipController().isAttached(), true);
+
+      const req = {
+        triggerId: "global:helper:1",
+        content: { title: "Helper Test", lines: ["hello from global helper"] },
+        anchor: { screenX: 10, screenY: 28, triggerRect: { x: 8, y: 28, width: 10, height: 1 } },
+      };
+
+      assert.equal(showTooltip(req), true);
+      assert.equal(fake.activeOverlays().length, 1);
+      assert.equal(getTooltipController().getActiveState()?.pinned, false);
+
+      assert.equal(togglePinnedTooltip(req), true);
+      assert.equal(getTooltipController().getActiveState()?.pinned, true);
+
+      // onlyUnpinned must leave pinned tooltip active
+      assert.equal(dismissTooltip({ onlyUnpinned: true }), false);
+      assert.equal(fake.activeOverlays().length, 1);
+
+      // Unconditional dismiss closes pinned tooltip
+      assert.equal(dismissTooltip({ triggerId: "global:helper:1" }), true);
+      assert.equal(fake.activeOverlays().length, 0);
+
+      // Second togglePin opens then toggles closed
+      assert.equal(togglePinnedTooltip(req), true);
+      assert.equal(togglePinnedTooltip(req), false);
+      assert.equal(fake.activeOverlays().length, 0);
+
+      detachTooltipTui(fake.tui);
+      assert.equal(getTooltipController().isAttached(), false);
+      assert.equal(fake.inputListeners.size, 0);
+    } finally {
+      disposeTooltips();
+    }
   });
 });
