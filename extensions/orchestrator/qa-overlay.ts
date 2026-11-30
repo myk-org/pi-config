@@ -27,7 +27,7 @@ import {
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
-import { isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import { SYSTEM_NOTE_MARKER } from "../shared/system-note.js";
@@ -1429,7 +1429,7 @@ export async function openQaOverlay(
   ctx: ExtensionContext | ExtensionCommandContext,
   options: OpenQaOverlayOptions = {},
 ): Promise<string | null> {
-  if (!ctx?.hasUI) return null;
+  if (!hasInteractiveTui(ctx)) return null;
 
   let activePairs: QaPair[];
   let allPairs: QaPair[];
@@ -1813,7 +1813,7 @@ export function registerQaOverlay(
 
   const syncBuriedHint = (ctx: ExtensionContext | undefined): void => {
     if (!ctx || !isLiveExtensionCtx(ctx)) return;
-    if (!ctx.hasUI || isBrowserDispatch(ctx)) return;
+    if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) return;
     const state = getState(ctx);
     if (!state) return;
     const history = extractQaFromSession(ctx, { activeOnly: true }).active;
@@ -1883,7 +1883,7 @@ export function registerQaOverlay(
     handler: async (_args, ctx) => {
       if (!isLiveExtensionCtx(ctx)) return;
       log.debug("qa_command", { hasUI: !!ctx.hasUI, browser: isBrowserDispatch(ctx) });
-      if (!ctx.hasUI || isBrowserDispatch(ctx)) {
+      if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
         const treeHistory = extractQaFromSession(ctx);
         const pairs =
           treeHistory.active.pairs.length > 0

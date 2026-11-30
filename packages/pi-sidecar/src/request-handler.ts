@@ -14,6 +14,7 @@ import {
   isValidApiKey,
   isValidRequestId,
   MAX_REQUEST_ID_LENGTH,
+  parseProviderModelSpec,
   redactDiagnostic,
   type SessionStore,
 } from "./sessions.js";
@@ -199,7 +200,7 @@ export function createRequestHandler(
       // POST /sessions
       if (method === "POST" && url === "/sessions") {
         const body = await parseBody(req);
-        const { provider, model, system_prompt, cwd, custom_tools, tools, agent_dir, api_key } = body;
+        const { provider, model, system_prompt, cwd, custom_tools, tools, agent_dir, api_key, backup_models } = body;
         const rejectValidation = (
           field: string,
           error: string,
@@ -308,6 +309,32 @@ export function createRequestHandler(
             return;
           }
         }
+        let normalizedBackupModels: string[] | undefined;
+        if (backup_models !== undefined) {
+          if (!Array.isArray(backup_models)) {
+            rejectValidation("backup_models", "backup_models must be an array of provider/model-id strings", {
+              reason: "must be array of provider/model-id strings",
+            });
+            return;
+          }
+          normalizedBackupModels = [];
+          for (const entry of backup_models) {
+            if (typeof entry !== "string") {
+              rejectValidation("backup_models", "backup_models entries must be provider/model-id strings", {
+                reason: "entries must be provider/model-id strings",
+              });
+              return;
+            }
+            const parsed = parseProviderModelSpec(entry);
+            if (!parsed) {
+              rejectValidation("backup_models", "backup_models entries must be provider/model-id strings", {
+                reason: "invalid provider/model-id entry",
+              });
+              return;
+            }
+            normalizedBackupModels.push(`${parsed.provider}/${parsed.model}`);
+          }
+        }
         const sessionId = await store.create({
           provider,
           model,
@@ -317,6 +344,7 @@ export function createRequestHandler(
           apiKey: requestApiKey,
           tools,
           customTools: custom_tools,
+          backupModels: normalizedBackupModels,
         });
         logger.info(`[sidecar] POST /sessions 201 ${Date.now() - requestStart}ms session=${sessionId}`);
         sendJson(res, 201, { session_id: sessionId });

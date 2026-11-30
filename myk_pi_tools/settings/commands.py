@@ -299,6 +299,47 @@ _MIN_PODMAN_MEMORY_BYTES = 128 * 1024**2
 _MAX_PODMAN_MEMORY_BYTES = 512 * 1024**3
 
 
+def _parse_provider_model_spec(raw: str) -> str | None:
+    """Validate and normalize an explicit ``provider/model-id`` string."""
+    trimmed = raw.strip()
+    if not trimmed or any(ch.isspace() for ch in trimmed):
+        return None
+    slash_idx = trimmed.find("/")
+    if slash_idx <= 0 or slash_idx == len(trimmed) - 1:
+        return None
+    provider = trimmed[:slash_idx]
+    model = trimmed[slash_idx + 1 :]
+    if not provider or not model or model.startswith("/") or model.endswith("/"):
+        return None
+    return f"{provider}/{model}"
+
+
+def _parse_string_list_items(key: str, raw_items: list[Any]) -> list[str] | None:
+    """Normalize a ``string_list`` sequence (matching TypeScript lenient validation)."""
+    if key == "backup_models":
+        normalized: list[str] = []
+        for entry in raw_items:
+            if not isinstance(entry, str):
+                continue
+            spec = _parse_provider_model_spec(entry)
+            if spec is not None:
+                normalized.append(spec)
+        rejected = len(raw_items) - len(normalized)
+        if rejected:
+            log.debug("settings: dropped %d invalid backup_models entrie(s)", rejected)
+        if raw_items and not normalized:
+            return None
+        return normalized
+
+    filtered = [e for e in raw_items if isinstance(e, str) and e]
+    rejected = len(raw_items) - len(filtered)
+    if rejected:
+        log.debug("settings: dropped %d invalid string_list entrie(s) for %s", rejected, key)
+    if raw_items and not filtered:
+        return None
+    return filtered
+
+
 def _parse_podman_memory(raw: Any) -> str | None:
     """Parse Podman --memory size (e.g. '4g', '4gb', '4GiB', '8192m') within [128m, 512g]."""
     if not isinstance(raw, str):
@@ -515,12 +556,7 @@ def _coerce_file_value(key: str, meta: dict[str, Any], raw: dict[str, Any]) -> A
         return _parse_tool_permissions(value)
     if typ == "string_list":
         if isinstance(value, list):
-            filtered = [e for e in value if isinstance(e, str) and e]
-            rejected = len(value) - len(filtered)
-            if rejected:
-                log.debug("settings: dropped %d invalid string_list entrie(s) for %s", rejected, key)
-            if filtered:
-                return filtered
+            return _parse_string_list_items(key, value)
         return None
     return None
 
@@ -714,6 +750,26 @@ def _resolve_env_or_default(key: str, meta: dict[str, Any]) -> SettingValue:
                     return default
                 return trimmed
         return default
+
+    if typ == "string_list":
+        if env_name is not None:
+            env = os.environ.get(env_name)
+            if env is not None and env.strip() != "":
+                trimmed = env.strip()
+                items: list[Any] | None = None
+                if trimmed.startswith("["):
+                    try:
+                        parsed = json.loads(trimmed)
+                        if isinstance(parsed, list):
+                            items = parsed
+                    except json.JSONDecodeError:
+                        items = None
+                if items is None:
+                    items = [part.strip() for part in trimmed.split(",") if part.strip()]
+                parsed_list = _parse_string_list_items(key, items)
+                if parsed_list is not None:
+                    return parsed_list
+        return list(default) if isinstance(default, list) else []
 
     if typ in ("agent_overrides", "lsp_servers", "tool_permissions"):
         return default if isinstance(default, dict) else {}
