@@ -32,7 +32,7 @@ import {
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { getSetting } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, getSetting } from "../orchestrator/project-settings.js";
 import {
   buildDaemonQrTooltip,
   clearSlot,
@@ -617,6 +617,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     async ({ keys, cwd }) => {
       const ctx = lastCtx;
       if (isHeadlessChildSession() || (ctx != null && !hasInteractiveTui(ctx))) return;
+      clearSettingsCache();
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
 
       if (!isStatuspageEnabled(effectiveCtx)) {

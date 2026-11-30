@@ -972,7 +972,34 @@ export function parseReviewLoopMaxCycles(raw: unknown): number | undefined {
   return res.ok ? (res.value as number) : undefined;
 }
 
-const warnedInvalidBoolEnvs = new Set<string>();
+export const SETTINGS_LAYER_CACHE_SYMBOL = Symbol.for("pi-config:settings-layer-cache");
+
+interface SharedSettingsCacheStore {
+  layerCache: Map<string, CachedLayer>;
+  warnedInvalidBoolEnvs: Set<string>;
+  settingsWrittenListeners: Set<(event: SettingsWrittenEvent) => void>;
+}
+
+function getSharedSettingsCacheStore(): SharedSettingsCacheStore {
+  const g = globalThis as Record<PropertyKey, unknown>;
+  let store = g[SETTINGS_LAYER_CACHE_SYMBOL] as SharedSettingsCacheStore | undefined;
+  if (
+    !store ||
+    !(store.layerCache instanceof Map) ||
+    !(store.warnedInvalidBoolEnvs instanceof Set) ||
+    !(store.settingsWrittenListeners instanceof Set)
+  ) {
+    store = {
+      layerCache: new Map<string, CachedLayer>(),
+      warnedInvalidBoolEnvs: new Set<string>(),
+      settingsWrittenListeners: new Set<(event: SettingsWrittenEvent) => void>(),
+    };
+    g[SETTINGS_LAYER_CACHE_SYMBOL] = store;
+  }
+  return store;
+}
+
+const warnedInvalidBoolEnvs = getSharedSettingsCacheStore().warnedInvalidBoolEnvs;
 
 /** Parse and validate an env var for `key` using the unified schema validator. */
 function parseEnvSetting(key: string, def: SettingsKeyDef): unknown | undefined {
@@ -1212,7 +1239,7 @@ interface CachedLayer {
   parsed: ProjectSettings;
 }
 
-const layerCache = new Map<string, CachedLayer>();
+const layerCache = getSharedSettingsCacheStore().layerCache;
 
 export interface SettingsWrittenEvent {
   filePath: string;
@@ -1221,7 +1248,7 @@ export interface SettingsWrittenEvent {
   cwd?: string;
 }
 
-const settingsWrittenListeners = new Set<(event: SettingsWrittenEvent) => void>();
+const settingsWrittenListeners = getSharedSettingsCacheStore().settingsWrittenListeners;
 
 /** Subscribe to authorized in-process settings writes (`writeSettingsFile`). */
 export function onSettingsWritten(listener: (event: SettingsWrittenEvent) => void): () => void {

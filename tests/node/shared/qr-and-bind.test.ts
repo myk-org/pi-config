@@ -5,6 +5,8 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { Text } from "@earendil-works/pi-tui";
 import {
   DEFAULT_BIND_ADDRESS,
   isLocalHostClient,
@@ -884,5 +886,214 @@ describe("live auto-apply on settings-changed across pidash, pidiff, and statusp
     assert.equal(batches.length, 1);
     assert.deepEqual(batches[0], ["pidash_bind", "pidash_enable", "pidash_port"]);
     unsub();
+  });
+});
+
+describe("cross-extension Symbol.for singleton sharing (isolated module graphs)", () => {
+  afterEach(() => {
+    clearAllSlotTooltips();
+    disposeTooltips();
+    clearSettingsCache();
+  });
+
+  it("shares footer slotTooltipProviders and qrTooltipCache across isolated status-bar module instances", async () => {
+    const statusBarUrl = pathToFileURL(path.resolve("extensions/orchestrator/status-bar.ts")).href;
+    const modPidash = await import(`${statusBarUrl}?jiti=pidash-ext`);
+    const modOrchestrator = await import(`${statusBarUrl}?jiti=orchestrator-ext`);
+
+    assert.equal(modPidash.FOOTER_SLOT_TOOLTIPS_SYMBOL, Symbol.for("pi-config:footer-slot-tooltips"));
+    assert.equal(modOrchestrator.FOOTER_SLOT_TOOLTIPS_SYMBOL, Symbol.for("pi-config:footer-slot-tooltips"));
+
+    modPidash.setSlotTooltip("pidash", () =>
+      modPidash.buildDaemonQrTooltip({
+        service: "pi-dash",
+        settingKey: "pidash_bind",
+        port: 19190,
+        bind: "127.0.0.1",
+      }),
+    );
+
+    const statuses = new Map<string, string>([["9-pidash", "pi-dash"]]);
+    const { spans } = modOrchestrator.formatExtensionStatusLinesWithSpans(statuses, 120, "...");
+    const dashSpan = spans.find((s: { key: string }) => s.key === "9-pidash");
+    assert.ok(dashSpan);
+
+    const overlays: Array<{ component: Component; hidden: boolean }> = [];
+    const fakeTui = {
+      terminal: { columns: 120, rows: 40 },
+      inputListeners: new Set(),
+      requestRender() {},
+      addInputListener() { return () => {}; },
+      removeInputListener() {},
+      showOverlay(component: Component): OverlayHandle {
+        const rec = { component, hidden: false };
+        overlays.push(rec);
+        return {
+          hide() { rec.hidden = true; },
+          setHidden(h: boolean) { rec.hidden = h; },
+          isHidden() { return rec.hidden; },
+          focus() {},
+          unfocus() {},
+          isFocused() { return false; },
+          getBounds() { return undefined; },
+        };
+      },
+    } as unknown as TUI;
+
+    const footer = modOrchestrator.createTwoLineFooterFactory({}, { hasUI: true, mode: "tui", cwd: "/repo" })(
+      fakeTui,
+      mockTheme,
+      {
+        getGitBranch: () => "main",
+        getExtensionStatuses: () => statuses,
+        getAvailableProviderCount: () => 1,
+        onBranchChange: () => () => {},
+      } as any,
+    );
+    footer.render(120);
+    footer.handleMouse?.({
+      type: "move",
+      button: "none",
+      x: dashSpan.startCol + 1,
+      y: 2 + dashSpan.lineIndex,
+      screenX: dashSpan.startCol + 1,
+      screenY: 38,
+      width: 120,
+      height: 3,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+
+    const active = overlays.filter((o) => !o.hidden);
+    assert.equal(active.length, 1);
+    const rendered = active[0].component.render(120).join("\n");
+    assert.ok(rendered.includes("http://127.0.0.1:19190"));
+    assert.ok(rendered.includes("\x1b[30;47m"));
+    footer.dispose();
+  });
+
+  it("shares settings layerCache across isolated project-settings module instances and clears it in subscribeDaemonSettingsChanged", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-cross-mod-settings-"));
+    const globalFile = path.join(tmp, "global-settings.json");
+    const savedBindEnv = process.env.PI_STATUSPAGE_BIND;
+    delete process.env.PI_STATUSPAGE_BIND;
+    const settingsUrl = pathToFileURL(path.resolve("extensions/orchestrator/project-settings.ts")).href;
+    const modOrchestrator = await import(`${settingsUrl}?jiti=orch-settings`);
+    const modStatuspage = await import(`${settingsUrl}?jiti=sp-settings`);
+
+    try {
+      assert.equal(modOrchestrator.SETTINGS_LAYER_CACHE_SYMBOL, Symbol.for("pi-config:settings-layer-cache"));
+      fs.writeFileSync(globalFile, JSON.stringify({ statuspage_bind: "127.0.0.1" }), "utf8");
+      modOrchestrator.setGlobalSettingsPath(globalFile);
+      modStatuspage.setGlobalSettingsPath(globalFile);
+
+      // Populate cache in statuspage's isolated module instance
+      assert.equal(modStatuspage.getSetting(tmp, "statuspage_bind"), "127.0.0.1");
+
+      // Overwrite file on disk and clear cache ONLY via orchestrator's isolated module instance
+      fs.writeFileSync(globalFile, JSON.stringify({ statuspage_bind: "127.0.0.2" }), "utf8");
+      modOrchestrator.clearSettingsCache();
+
+      // statuspage's isolated module instance must immediately see 127.0.0.2 (no 30s stale cache!)
+      assert.equal(modStatuspage.getSetting(tmp, "statuspage_bind"), "127.0.0.2");
+
+      // Now populate cache again, mutate disk WITHOUT calling clearSettingsCache, and verify subscribeDaemonSettingsChanged clears it
+      fs.writeFileSync(globalFile, JSON.stringify({ statuspage_bind: "0.0.0.0" }), "utf8");
+      const listeners = new Map<string, Array<(data: unknown) => void>>();
+      const fakePi = {
+        events: {
+          on(ch: string, fn: (d: unknown) => void) {
+            const arr = listeners.get(ch) ?? [];
+            arr.push(fn);
+            listeners.set(ch, arr);
+            return () => {};
+          },
+          emit(ch: string, d: unknown) {
+            for (const fn of listeners.get(ch) ?? []) fn(d);
+          },
+        },
+      } as any;
+
+      let observedBind = "";
+      const unsub = subscribeDaemonSettingsChanged(
+        fakePi,
+        new Set(["statuspage_bind"]),
+        () => {
+          observedBind = String(modStatuspage.getSetting(tmp, "statuspage_bind"));
+        },
+        {
+          debounceMs: 0,
+          getCtx: () => ({ hasUI: true, mode: "tui", ui: { custom: async () => undefined } }),
+          env: {},
+        },
+      );
+      fakePi.events.emit("orchestrator:settings-changed", { key: "statuspage_bind", cwd: tmp });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(observedBind, "0.0.0.0");
+      unsub();
+    } finally {
+      modOrchestrator.setGlobalSettingsPath(null);
+      modStatuspage.setGlobalSettingsPath(null);
+      if (savedBindEnv === undefined) delete process.env.PI_STATUSPAGE_BIND;
+      else process.env.PI_STATUSPAGE_BIND = savedBindEnv;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("shares TuiTooltipController and hoverPreviewSeq across isolated tui-tooltip module instances", async () => {
+    const tooltipUrl = pathToFileURL(path.resolve("extensions/shared/tui-tooltip.ts")).href;
+    const modFooter = await import(`${tooltipUrl}?jiti=footer-tooltip`);
+    const modPitasks = await import(`${tooltipUrl}?jiti=pitasks-tooltip`);
+
+    assert.equal(modFooter.TUI_TOOLTIP_CONTROLLER_SYMBOL, Symbol.for("pi-config:tui-tooltip-controller"));
+    assert.strictEqual(modFooter.getTooltipController(), modPitasks.getTooltipController());
+
+    const overlays: Array<{ component: Component; hidden: boolean }> = [];
+    const fakeTui = {
+      terminal: { columns: 100, rows: 30 },
+      inputListeners: new Set(),
+      requestRender() {},
+      addInputListener() { return () => {}; },
+      removeInputListener() {},
+      showOverlay(component: Component): OverlayHandle {
+        const rec = { component, hidden: false };
+        overlays.push(rec);
+        return {
+          hide() { rec.hidden = true; },
+          setHidden(h: boolean) { rec.hidden = h; },
+          isHidden() { return rec.hidden; },
+          focus() {},
+          unfocus() {},
+          isFocused() { return false; },
+          getBounds() { return undefined; },
+        };
+      },
+    } as unknown as TUI;
+
+    // Attach TUI in footer's isolated module graph; hover a wrapped card from pitasks's isolated module graph
+    const detach = modFooter.attachTooltipTui(fakeTui, mockTheme);
+    const wrapped = modPitasks.wrapHoverPreview(new Text("TaskList collapsed", 0, 0), {
+      expanded: false,
+      getPreview: () => ({ title: "TaskList", lines: ["#1 Cross-extension hover works"] }),
+    });
+    const res = wrapped.handleMouse?.({
+      type: "move",
+      button: "none",
+      x: 2,
+      y: 0,
+      screenX: 5,
+      screenY: 12,
+      width: 40,
+      height: 1,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+    assert.equal(res?.handled, true);
+    const active = overlays.filter((o) => !o.hidden);
+    assert.equal(active.length, 1);
+    assert.ok(active[0].component.render(100).join("\n").includes("#1 Cross-extension hover works"));
+    detach();
   });
 });

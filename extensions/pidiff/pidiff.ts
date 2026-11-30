@@ -30,7 +30,7 @@ import { createLogger } from "../shared/logger.js";
 import { markHumanRelayedPrompt, resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
-import { getSetting } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, getSetting } from "../orchestrator/project-settings.js";
 import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
 import { getProjectLegacyRunDir, getProjectRunDir, resolveRepoRoot } from "../orchestrator/utils.js";
 import {
@@ -411,6 +411,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     async ({ keys, cwd }) => {
       const ctx = client.lastCtx;
       if (isHeadlessChildSession(registrationEnv) || (ctx != null && !hasInteractiveTui(ctx, registrationEnv))) return;
+      clearSettingsCache();
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
 
       if (!isPidiffEnabled(effectiveCtx)) {

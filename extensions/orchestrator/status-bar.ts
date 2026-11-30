@@ -80,7 +80,27 @@ const STATUS_KEY_TO_TOOLTIP_SLOT: ReadonlyMap<string, FooterTooltipSlot> = new M
   [SLOTS.statuspage, "statuspage"],
 ]);
 
-const slotTooltipProviders = new Map<FooterTooltipSlot, FooterTooltipProvider>();
+export const FOOTER_SLOT_TOOLTIPS_SYMBOL = Symbol.for("pi-config:footer-slot-tooltips");
+
+interface FooterSlotTooltipsStore {
+  providers: Map<FooterTooltipSlot, FooterTooltipProvider>;
+  qrCache: Map<string, { at: number; content: TooltipContent }>;
+}
+
+function getFooterSlotTooltipsStore(): FooterSlotTooltipsStore {
+  const g = globalThis as Record<PropertyKey, unknown>;
+  let store = g[FOOTER_SLOT_TOOLTIPS_SYMBOL] as FooterSlotTooltipsStore | undefined;
+  if (!store || !(store.providers instanceof Map) || !(store.qrCache instanceof Map)) {
+    store = {
+      providers: new Map<FooterTooltipSlot, FooterTooltipProvider>(),
+      qrCache: new Map<string, { at: number; content: TooltipContent }>(),
+    };
+    g[FOOTER_SLOT_TOOLTIPS_SYMBOL] = store;
+  }
+  return store;
+}
+
+const slotTooltipProviders = getFooterSlotTooltipsStore().providers;
 
 function normalizeFooterTooltipSlot(slot: FooterTooltipSlotInput): FooterTooltipSlot | null {
   if (slot === "async") return "async";
@@ -110,7 +130,7 @@ export interface DaemonQrTooltipOptions {
 }
 
 const QR_TOOLTIP_CACHE_TTL_MS = 10_000;
-const qrTooltipCache = new Map<string, { at: number; content: TooltipContent }>();
+const qrTooltipCache = getFooterSlotTooltipsStore().qrCache;
 
 /**
  * Build a cached QR code hover/click tooltip for a footer daemon link (`pidash`, `pidiff`, `status`).

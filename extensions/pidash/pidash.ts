@@ -24,7 +24,7 @@ import {
   spawnDaemon as spawnDaemonGeneric,
   subscribeDaemonSettingsChanged,
 } from "../shared/daemon-manager.js";
-import { getSetting, tryResolveMainCheckoutRoot } from "../orchestrator/project-settings.js";
+import { clearSettingsCache, getSetting, tryResolveMainCheckoutRoot } from "../orchestrator/project-settings.js";
 import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
 import { extractQaFromSession, jumpToQaPair } from "../orchestrator/qa-overlay.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
@@ -1703,6 +1703,7 @@ export function registerPidash(
     async ({ keys, cwd }) => {
       const ctx = client.lastCtx ?? execCtx;
       if (isHeadlessChildSession(registrationEnv) || (ctx != null && !hasInteractiveTui(ctx, registrationEnv))) return;
+      clearSettingsCache();
       const effectiveCtx = ctx ?? { cwd, hasUI: false, mode: "tui" };
 
       if (!isPidashEnabled(effectiveCtx)) {

@@ -269,6 +269,16 @@ export interface DaemonSettingsWatchOptions {
  * - debouncing of rapid edits, and
  * - single-flight serialization so overlapping restarts never race on lockfiles or ports.
  */
+const SHARED_SETTINGS_CACHE_SYMBOL = Symbol.for("pi-config:settings-layer-cache");
+
+function clearSharedSettingsLayerCache(): void {
+  const store = (globalThis as Record<PropertyKey, unknown>)[SHARED_SETTINGS_CACHE_SYMBOL] as
+    | { layerCache?: Map<unknown, unknown>; warnedInvalidBoolEnvs?: Set<unknown> }
+    | undefined;
+  if (store?.layerCache instanceof Map) store.layerCache.clear();
+  if (store?.warnedInvalidBoolEnvs instanceof Set) store.warnedInvalidBoolEnvs.clear();
+}
+
 export function subscribeDaemonSettingsChanged(
   pi: ExtensionAPI,
   watchedKeys: ReadonlySet<string>,
@@ -301,6 +311,8 @@ export function subscribeDaemonSettingsChanged(
           continue;
         }
         try {
+          // Always invalidate the shared settings layer cache before reading updated daemon settings.
+          clearSharedSettingsLayerCache();
           await onApply({ key: batchLastKey, keys: batchKeys, cwd: batchCwd });
         } catch (err: any) {
           log.warn("daemon_settings_change_apply_failed", {

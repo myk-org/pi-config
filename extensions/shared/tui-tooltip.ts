@@ -762,41 +762,59 @@ export class TuiTooltipController {
   }
 }
 
-const globalController = new TuiTooltipController();
+export const TUI_TOOLTIP_CONTROLLER_SYMBOL = Symbol.for("pi-config:tui-tooltip-controller");
 
-/** Return the process-wide single tooltip controller. */
+interface GlobalTooltipStore {
+  controller: TuiTooltipController;
+  hoverPreviewSeq: number;
+}
+
+function getGlobalTooltipStore(): GlobalTooltipStore {
+  const g = globalThis as Record<PropertyKey, unknown>;
+  let store = g[TUI_TOOLTIP_CONTROLLER_SYMBOL] as GlobalTooltipStore | undefined;
+  if (!store || typeof store.controller?.show !== "function") {
+    store = {
+      controller: new TuiTooltipController(),
+      hoverPreviewSeq: 0,
+    };
+    g[TUI_TOOLTIP_CONTROLLER_SYMBOL] = store;
+  }
+  return store;
+}
+
+/** Return the process-wide single tooltip controller (shared across jiti extension graphs). */
 export function getTooltipController(): TuiTooltipController {
-  return globalController;
+  return getGlobalTooltipStore().controller;
 }
 
 /** Capture the live `TUI` handle on footer install; returns a detach function for `dispose()`. */
 export function attachTooltipTui(tui: TUI, theme?: Theme): () => void {
-  return globalController.attach(tui, theme);
+  return getTooltipController().attach(tui, theme);
 }
 
 /** Clear the captured `TUI` handle and dismiss any active tooltip. */
 export function detachTooltipTui(tui?: TUI): void {
-  globalController.detach(tui);
+  getTooltipController().detach(tui);
 }
 
 /** Show a hover tooltip via the shared global controller. */
 export function showTooltip(request: TooltipRequest): boolean {
-  return globalController.show(request, { pinned: false });
+  return getTooltipController().show(request, { pinned: false });
 }
 
 /** Toggle a click-pinned tooltip via the shared global controller. */
 export function togglePinnedTooltip(request: TooltipRequest): boolean {
-  return globalController.togglePin(request);
+  return getTooltipController().togglePin(request);
 }
 
 /** Dismiss the active tooltip on the shared global controller. */
 export function dismissTooltip(opts?: { onlyUnpinned?: boolean; triggerId?: string }): boolean {
-  return globalController.dismiss(opts);
+  return getTooltipController().dismiss(opts);
 }
 
 /** Dispose all tooltip state & listeners (call on `session_shutdown`). */
 export function disposeTooltips(): void {
-  globalController.dispose();
+  getTooltipController().dispose();
 }
 
 export interface HoverPreviewOptions {
@@ -822,19 +840,13 @@ export interface HoverPreviewOptions {
   getPreview: () => TooltipContent | null | undefined;
 }
 
-let hoverPreviewSeq = 0;
-
-/**
- * Wrap any TUI `Component` (custom message card or custom tool result) so hovering it while
- * collapsed (`expanded === false`) displays a bounded floating preview tooltip without
- * expanding the entire transcript. Suppressed automatically when `expanded === true`.
- */
 export function wrapHoverPreview<T extends Component>(
   component: T,
   options: HoverPreviewOptions,
 ): Component {
-  const triggerId = options.triggerId ?? `hover-preview:${++hoverPreviewSeq}`;
-  const controller = options.controller ?? globalController;
+  const store = getGlobalTooltipStore();
+  const triggerId = options.triggerId ?? `hover-preview:${++store.hoverPreviewSeq}`;
+  const controller = options.controller ?? store.controller;
 
   const wrapper: Component = {
     render(width: number): readonly string[] {
