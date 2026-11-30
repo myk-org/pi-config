@@ -154,7 +154,10 @@ function getTestLogsParentDir(): string {
 	if (cached !== undefined) return cached;
 	if (isInsideTempTree(baseCandidate)) {
 		const resolved = nearestRealPath(baseCandidate);
-		if (!existsSync(resolved) || isOwnedRealDir(resolved)) {
+		if (!existsSync(resolved)) {
+			return resolved;
+		}
+		if (isOwnedRealDir(resolved)) {
 			validatedBaseDirs.set(baseCandidate, resolved);
 			return resolved;
 		}
@@ -166,11 +169,14 @@ function ensurePrivateTestLogsRoot(testRoot: string, force = false): void {
 	if (!force && ensuredTestRoots.has(testRoot)) return;
 	if (force) validatedBaseDirs.clear();
 	const parentDir = dirname(testRoot);
-	if (parentDir !== INITIAL_TMPDIR && isInsideTempTree(parentDir)) {
+	if (parentDir !== INITIAL_TMPDIR) {
+		if (!isInsideTempTree(parentDir)) {
+			throw new Error(`Refusing test log parent outside temp tree: ${parentDir}`);
+		}
 		if (!existsSync(parentDir)) {
 			mkdirSync(parentDir, { recursive: true, mode: 0o700 });
 		}
-		if (!isOwnedRealDir(parentDir)) {
+		if (!isOwnedRealDir(parentDir) || !isInsideTempTree(parentDir)) {
 			throw new Error(`Refusing unsafe test log parent directory: ${parentDir}`);
 		}
 	}

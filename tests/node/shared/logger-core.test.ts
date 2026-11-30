@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, it } from "node:test";
 import { createLoggerCore } from "../../../extensions/shared/logger-core.mjs";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -100,6 +100,80 @@ it("install-logger redirects non-temp home under NODE_TEST_CONTEXT instead of wr
     else process.env.HOME = savedHome;
     if (savedUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = savedUserProfile;
+    if (savedAllow === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+    else process.env.PI_TEST_ALLOW_REAL_LOGS = savedAllow;
+  }
+});
+
+it("appendGuardedLogLine creates a private 0o700 test root and writes lines (#1626)", async () => {
+  const customBase = makeTempDir("pi-install-log-write-");
+  const savedBase = process.env.PI_TEST_TMP_BASE;
+  const savedAllow = process.env.PI_TEST_ALLOW_REAL_LOGS;
+  process.env.PI_TEST_TMP_BASE = customBase;
+  delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+  try {
+    const mod = await import(`../../../extensions/shared/install-logger.mjs?t=${Date.now() + 1}`);
+    const logPath = mod.resolveGuardedLogPath("/non-temp-fake-home-1626", "check-architecture", "install.log");
+    mod.appendGuardedLogLine(logPath, "line-1\n");
+    mod.appendGuardedLogLine(logPath, "line-2\n");
+    assert.equal(readFileSync(logPath, "utf8"), "line-1\nline-2\n");
+    if (process.platform !== "win32") {
+      const testRoot = dirname(dirname(logPath));
+      assert.equal(statSync(testRoot).mode & 0o777, 0o700);
+    }
+  } finally {
+    if (savedBase === undefined) delete process.env.PI_TEST_TMP_BASE;
+    else process.env.PI_TEST_TMP_BASE = savedBase;
+    if (savedAllow === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+    else process.env.PI_TEST_ALLOW_REAL_LOGS = savedAllow;
+  }
+});
+
+it("appendGuardedLogLine recovers on ENOENT after external deletion of the test root (#1626)", async () => {
+  const customBase = makeTempDir("pi-install-log-enoent-");
+  const savedBase = process.env.PI_TEST_TMP_BASE;
+  const savedAllow = process.env.PI_TEST_ALLOW_REAL_LOGS;
+  process.env.PI_TEST_TMP_BASE = customBase;
+  delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+  try {
+    const mod = await import(`../../../extensions/shared/install-logger.mjs?t=${Date.now() + 2}`);
+    const logPath = mod.resolveGuardedLogPath("/non-temp-fake-home-1626", "check-architecture", "install.log");
+    const testRoot = dirname(dirname(logPath));
+    mod.appendGuardedLogLine(logPath, "before-delete\n");
+    rmSync(testRoot, { recursive: true, force: true });
+    mod.appendGuardedLogLine(logPath, "after-delete\n");
+    assert.equal(readFileSync(logPath, "utf8"), "after-delete\n");
+  } finally {
+    if (savedBase === undefined) delete process.env.PI_TEST_TMP_BASE;
+    else process.env.PI_TEST_TMP_BASE = savedBase;
+    if (savedAllow === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+    else process.env.PI_TEST_ALLOW_REAL_LOGS = savedAllow;
+  }
+});
+
+it("appendGuardedLogLine refuses a symlinked test root or symlinked parent base (#1626)", async () => {
+  if (process.platform === "win32") return;
+  const dir = makeTempDir("pi-install-log-symlink-");
+  const targetDir = join(dir, "real-target");
+  const symlinkBase = join(dir, "symlink-base");
+  mkdirSync(targetDir, { recursive: true });
+  const savedBase = process.env.PI_TEST_TMP_BASE;
+  const savedAllow = process.env.PI_TEST_ALLOW_REAL_LOGS;
+  process.env.PI_TEST_TMP_BASE = symlinkBase;
+  delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+  try {
+    const mod = await import(`../../../extensions/shared/install-logger.mjs?t=${Date.now() + 3}`);
+    // Resolve while symlinkBase does not exist yet (not cached), then plant a symlink before write.
+    const logPath = mod.resolveGuardedLogPath("/non-temp-fake-home-1626", "check-architecture", "install.log");
+    symlinkSync(targetDir, symlinkBase);
+    assert.throws(
+      () => mod.appendGuardedLogLine(logPath, "should-be-blocked\n"),
+      /Refusing unsafe test log parent directory/,
+    );
+    assert.equal(existsSync(join(targetDir, "check-architecture")), false);
+  } finally {
+    if (savedBase === undefined) delete process.env.PI_TEST_TMP_BASE;
+    else process.env.PI_TEST_TMP_BASE = savedBase;
     if (savedAllow === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;
     else process.env.PI_TEST_ALLOW_REAL_LOGS = savedAllow;
   }

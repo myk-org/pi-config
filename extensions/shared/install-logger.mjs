@@ -114,7 +114,10 @@ function getTestLogsParentDir() {
   if (cached !== undefined) return cached;
   if (isInsideTempTree(baseCandidate)) {
     const resolved = nearestRealPath(baseCandidate);
-    if (!existsSync(resolved) || isOwnedRealDir(resolved)) {
+    if (!existsSync(resolved)) {
+      return resolved;
+    }
+    if (isOwnedRealDir(resolved)) {
       validatedBaseDirs.set(baseCandidate, resolved);
       return resolved;
     }
@@ -130,11 +133,14 @@ function ensurePrivateTestLogsRoot(testRoot, force = false) {
   if (!force && ensuredTestRoots.has(testRoot)) return;
   if (force) validatedBaseDirs.clear();
   const parentDir = dirname(testRoot);
-  if (parentDir !== INITIAL_TMPDIR && isInsideTempTree(parentDir)) {
+  if (parentDir !== INITIAL_TMPDIR) {
+    if (!isInsideTempTree(parentDir)) {
+      throw new Error(`Refusing test log parent outside temp tree: ${parentDir}`);
+    }
     if (!existsSync(parentDir)) {
       mkdirSync(parentDir, { recursive: true, mode: 0o700 });
     }
-    if (!isOwnedRealDir(parentDir)) {
+    if (!isOwnedRealDir(parentDir) || !isInsideTempTree(parentDir)) {
       throw new Error(`Refusing unsafe test log parent directory: ${parentDir}`);
     }
   }
@@ -178,21 +184,30 @@ export function resolveGuardedLogPath(homeDir, ...segments) {
   return join(effectiveHome, ".pi", "logs", ...segments);
 }
 
+function findTestLogsRootInPath(filePath) {
+  let current = resolve(filePath);
+  for (;;) {
+    if (TEST_LOGS_DIR_PATTERN.test(basename(current))) return current;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
 /**
  * Append a log line safely: validates/creates the private `0o700` test root when `filePath`
- * targets the guarded test logs root, and avoids redundant per-write `mkdirSync` calls.
+ * targets a guarded test logs root, and avoids redundant per-write `mkdirSync` calls.
  */
 export function appendGuardedLogLine(filePath, line) {
-  const testRoot = getTestLogsRoot();
-  const isUnderTestRoot = filePath === testRoot || filePath.startsWith(testRoot + sep);
-  if (isUnderTestRoot) {
+  const testRoot = findTestLogsRootInPath(filePath);
+  if (testRoot) {
     ensurePrivateTestLogsRoot(testRoot);
   }
   try {
     appendFileSync(filePath, line, { mode: 0o600 });
   } catch (err) {
     if (err?.code !== "ENOENT") throw err;
-    if (isUnderTestRoot && !existsSync(testRoot)) {
+    if (testRoot && !existsSync(testRoot)) {
       ensurePrivateTestLogsRoot(testRoot, true);
     }
     mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
