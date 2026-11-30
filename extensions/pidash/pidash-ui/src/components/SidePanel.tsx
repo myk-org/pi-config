@@ -57,13 +57,14 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
   // user is reading — settings descriptions, task lists, peer cards.
   const MIN_W = 320;
   const MAX_W = 760;
+  const DEFAULT_W = 340;
   const [width, setWidth] = useState(() => {
     // Blocked/quota-limited storage must not crash the panel (Qodo R3)
     try {
       const saved = Number(localStorage.getItem("pidash.panelWidth"));
-      return Number.isFinite(saved) && saved >= MIN_W && saved <= MAX_W ? saved : 340;
+      return Number.isFinite(saved) && saved >= MIN_W && saved <= MAX_W ? saved : DEFAULT_W;
     } catch {
-      return 340;
+      return DEFAULT_W;
     }
   });
   const dragRef = useRef<{ startX: number; startW: number } | null>(null);
@@ -118,7 +119,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
     // Phone drawer (max-md) is FULL WIDTH and opaque: at 95% the session list
     // behind it stayed faintly legible and read as panel content.
     <div
-      className="relative w-[var(--panel-w)] max-md:w-full max-md:absolute max-md:inset-0 max-md:z-30 flex-shrink-0 border-l border-border flex flex-col bg-background"
+      className="relative w-[var(--panel-w)] max-w-full shrink min-w-0 max-md:w-full max-md:absolute max-md:inset-0 max-md:z-30 border-l border-border flex flex-col bg-background"
       // Width via CSS variable, not an inline width: the max-md:w-full
       // variant must be able to override it on phones — an inline style would
       // win the cascade and clamp the mobile drawer to the saved desktop
