@@ -11,10 +11,19 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
+import {
+  addRedactionSpan,
+  collectRegexMatches,
+  DEFAULT_MAX_REDACTION_SPANS,
+  renderRedactionSpans,
+  type RedactionSpan,
+} from "../shared/redaction-spans.js";
+import { BUILTIN_CREDENTIAL_RULES, isIgnoredEnvName } from "../shared/secret-patterns.mjs";
 import { TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { fileLog } from "../shared/file-logger.js";
 import { hasInteractiveTui, isBrowserDispatch } from "../shared/live-ctx.js";
@@ -34,6 +43,7 @@ export const MARKER_KEY = "skill-maintenance";
 export const MARKER_VALUE = "auto";
 export const MARKER_LINE = `${MARKER_KEY}: ${MARKER_VALUE}`;
 export const PROVENANCE_FILE = "skill-review.jsonl";
+export const MIN_PROCEDURE_STEPS = 3;
 export const MAINTAINER_INSTRUCTION =
   "**IMPORTANT — keep this skill true:** this skill is adopted and it is your responsibility to fix or improve it " +
   "whenever it is wrong, incomplete, or misleading while you use it. Pi only loads `name` and `description` at startup, " +
@@ -851,6 +861,400 @@ export function rotateProvenance(file: string): void {
   }
 }
 
+// ── post-task procedure & overlay curator (#1582) ───────────────────────────
+
+export type ProcedureProposalKind = "new-skill" | "overlay";
+export type ProcedureProposalReason = "multi-step" | "owner-revised";
+export type ProcedureAuthorization = "user" | "adopted-skill";
+
+export interface SanitizeProcedureOptions {
+  homeDir?: string;
+}
+
+export interface ProcedureCandidateInput {
+  /** Short title or summary of the completed task/workflow. */
+  title: string;
+  /** Ordered procedural steps executed to complete the task. */
+  steps: readonly string[];
+  /** Only completed workflows are proposed (default `true`). */
+  completed?: boolean;
+  /** True when the owner revised/corrected the workflow (qualifies with >= 1 non-empty step). */
+  revised?: boolean;
+  /** Optional existing skill name that was used/refined during this workflow. */
+  usedSkill?: string;
+  /** Optional loaded skills inventory for classifying package vs adopted skills. */
+  loadedSkills?: readonly RegisteredSkillInfo[];
+  /** Optional home directory override for deterministic path stripping. */
+  homeDir?: string;
+  /** Optional rationale/context to sanitize and attach to the proposal. */
+  notes?: string;
+}
+
+export interface ProcedureProposal {
+  kind: ProcedureProposalKind;
+  suggestedName: string;
+  /** Set when refining an existing skill (e.g. a built-in/package skill via an overlay). */
+  overlayFor?: string;
+  title: string;
+  steps: string[];
+  notes?: string;
+  reason: ProcedureProposalReason;
+  /** `"adopted-skill"` only when targeting an adoptable skill already marked `skill-maintenance: auto`; otherwise `"user"`. */
+  authorization: ProcedureAuthorization;
+  /** Curator never auto-writes skill files without explicit user or adopted-skill workflow action. */
+  autoWritten: false;
+  /** Non-intrusive one-line status hint. */
+  hint: string;
+}
+
+const PROCEDURE_POSIX_HOME_RE = /\/(?:home|Users)\/[A-Za-z0-9._-]+(?=\/|["'`\s,;:\]})]|$)/g;
+const PROCEDURE_WIN_HOME_RE = /[A-Za-z]:\\Users\\[^\\\s"'`,;:\]})]+(?=\\|["'`\s,;:\]})]|$)/g;
+const PROCEDURE_EMAIL_RE = /(?<![:/\w.-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b(?!:[A-Za-z0-9_./-])/g;
+const PROCEDURE_UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const PROCEDURE_SESSION_ID_RE = /\b(?:sess|session)[_-][A-Za-z0-9._-]{6,}\b/gi;
+const PROCEDURE_ULID_RE = /\b[0-7][0-9A-HJKMNP-TV-Z]{25}\b/g;
+const PROCEDURE_TICKET_KEY_RE = /\b([A-Z]{2,10})-(\d{1,7})\b/g;
+const PROCEDURE_GH_CONTEXT_ISSUE_RE = /\b(?:issue|pr|bug|ticket|closes|fixes|resolves)\s+(#\d{1,7})\b/gi;
+const PROCEDURE_GH_STANDALONE_ISSUE_RE = /(?:^|[\s([,;])(#\d{3,7})\b/g;
+
+const PROCEDURE_SECRET_KEY_PATTERN =
+  "(?:[A-Za-z0-9_-]+[_-])?(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|encryption[_-]?key|master[_-]?key|signing[_-]?key|auth[_-]?key|token|secret|password|passwd|pwd|passphrase|credentials?|oauth)(?:[_-][A-Za-z0-9_-]+)?";
+const PROCEDURE_KV_SECRET_RE = new RegExp(
+  `((?<![A-Za-z0-9_-])["']?(${PROCEDURE_SECRET_KEY_PATTERN})["']?\\s*[:=]\\s*)(?:"((?:\\\\.|[^"\\\\\\r\\n])+)"|'((?:\\\\.|[^'\\\\\\r\\n])+)'|([^\\s,;'"\`]*[^\\s,;'"\`\\]})]))`,
+  "gi",
+);
+const PROCEDURE_TRUNCATED_MARKER = "[REDACTED:TRUNCATED]";
+const PROCEDURE_NON_SECRET_VALUES = new Set([
+  "true",
+  "false",
+  "null",
+  "undefined",
+  "none",
+  "empty",
+  "redacted",
+  "[redacted]",
+]);
+const PROCEDURE_NON_TICKET_PREFIXES = new Set([
+  "UTF",
+  "SHA",
+  "MD",
+  "HTTP",
+  "HTTPS",
+  "TLS",
+  "SSL",
+  "TCP",
+  "UDP",
+  "IP",
+  "IPV",
+  "ISO",
+  "RFC",
+  "IEEE",
+  "POSIX",
+  "ANSI",
+  "ASCII",
+  "ECMA",
+  "ES",
+  "BASE",
+  "CRC",
+  "AES",
+  "RSA",
+  "ECDSA",
+  "ED",
+  "HMAC",
+  "PBKDF",
+  "EXIT",
+  "ERR",
+  "ERRNO",
+  "SIG",
+  "NODE",
+  "PYTHON",
+  "GO",
+]);
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function toProcedureSlug(raw: string, fallback = "custom-workflow"): string {
+  const cleaned = raw
+    .replace(/\[REDACTED(?::[A-Z0-9_-]+)?\]/gi, " ")
+    .replace(/<(?:email|ticket|id|session-id)>/gi, " ")
+    .replace(/~\/?/g, " ")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48)
+    .replace(/-+$/g, "");
+  return cleaned && SKILL_NAME_RE.test(cleaned) ? cleaned : fallback;
+}
+
+/**
+ * Strip personal home paths, credentials/secrets, inline secret key/value pairs,
+ * emails, and ticket/session IDs from procedural text in a single bounded span pass.
+ *
+ * Fails closed on span or regex match-cap exhaustion by truncating the unscanned
+ * tail to `[REDACTED:TRUNCATED]` so sensitive text past the cap cannot survive.
+ */
+export function sanitizeProcedureText(text: string, options: SanitizeProcedureOptions = {}): string {
+  if (typeof text !== "string" || text.length === 0) return text ?? "";
+
+  const spans: RedactionSpan[] = [];
+  const cap = DEFAULT_MAX_REDACTION_SPANS;
+  const len = text.length;
+  let effectiveEnd = len;
+  let truncated = false;
+  let spanCapWarned = false;
+
+  const truncateAt = (offset: number): void => {
+    truncated = true;
+    effectiveEnd = Math.min(effectiveEnd, Math.max(0, offset));
+  };
+
+  const currentScanText = (): string => (effectiveEnd < len ? text.slice(0, effectiveEnd) : text);
+
+  const scanMatches = (re: RegExp): RegExpExecArray[] => {
+    if (effectiveEnd === 0) return [];
+    const { matches, truncated: regexTruncated } = collectRegexMatches(currentScanText(), re);
+    if (regexTruncated) {
+      const last = matches[matches.length - 1];
+      truncateAt(last ? last.index + Math.max(1, last[0].length) : 0);
+    }
+    return matches;
+  };
+
+  const pushSpan = (start: number, end: number, replacement: string): boolean => {
+    if (start >= effectiveEnd) return false;
+    if (spans.length >= cap) {
+      if (!spanCapWarned) {
+        spanCapWarned = true;
+        log.warn("procedure_sanitize_span_cap_reached", { cap, textLength: len });
+      }
+      truncateAt(start);
+      return false;
+    }
+    return addRedactionSpan(spans, { start, end, replacement }, cap, len);
+  };
+
+  // 1. Built-in credential rules (shared with secret-obfuscation.ts via secret-patterns.mjs).
+  for (const rule of BUILTIN_CREDENTIAL_RULES) {
+    if (effectiveEnd === 0) break;
+    const matches = scanMatches(rule.regex);
+    const replacement = `[REDACTED:${rule.label}]`;
+    for (const m of matches) {
+      if (rule.secretGroup === 2) {
+        if (typeof m[1] !== "string" || typeof m[2] !== "string") continue;
+        const start = m.index + m[1].length;
+        const end = start + m[2].length;
+        if (!pushSpan(start, end, replacement) && spans.length >= cap) break;
+      } else {
+        if (!pushSpan(m.index, m.index + m[0].length, replacement) && spans.length >= cap) break;
+      }
+    }
+  }
+
+  // 2. Inline key=value / JSON secret values (including composite names like AWS_ACCESS_KEY_ID).
+  if (effectiveEnd > 0) {
+    const matches = scanMatches(PROCEDURE_KV_SECRET_RE);
+    for (const m of matches) {
+      const prefix = m[1];
+      const keyName = m[2] ?? "";
+      const dbl = m[3];
+      const sgl = m[4];
+      const bare = m[5];
+      const val = dbl ?? sgl ?? bare ?? "";
+      const lower = val.toLowerCase();
+      if (
+        !val ||
+        isIgnoredEnvName(keyName.toUpperCase()) ||
+        val.startsWith("$") ||
+        val.startsWith("[REDACTED") ||
+        PROCEDURE_NON_SECRET_VALUES.has(lower)
+      ) {
+        continue;
+      }
+      const quoteOffset = dbl !== undefined || sgl !== undefined ? 1 : 0;
+      const start = m.index + prefix.length + quoteOffset;
+      const end = start + val.length;
+      if (!pushSpan(start, end, "[REDACTED]") && spans.length >= cap) break;
+    }
+  }
+
+  // 3. Explicit homeDir and POSIX/Windows user home directories.
+  const homeDir = options.homeDir ?? os.homedir();
+  if (effectiveEnd > 0 && typeof homeDir === "string" && homeDir.length > 1) {
+    const normalizedHome = homeDir.replace(/[\\/]+$/, "");
+    if (normalizedHome.length > 1) {
+      const homeRe = new RegExp(
+        `${escapeRegExpLiteral(normalizedHome)}(?=[\\\\/]|["'\`\\s,;:\\]})]|$)`,
+        "g",
+      );
+      for (const m of scanMatches(homeRe)) {
+        if (!pushSpan(m.index, m.index + m[0].length, "~") && spans.length >= cap) break;
+      }
+    }
+  }
+  for (const re of [PROCEDURE_POSIX_HOME_RE, PROCEDURE_WIN_HOME_RE]) {
+    if (effectiveEnd === 0) break;
+    for (const m of scanMatches(re)) {
+      if (!pushSpan(m.index, m.index + m[0].length, "~") && spans.length >= cap) break;
+    }
+  }
+
+  // 4. Email addresses (excluding URL credentials and SSH git@host:path remotes).
+  if (effectiveEnd > 0) {
+    for (const m of scanMatches(PROCEDURE_EMAIL_RE)) {
+      if (!pushSpan(m.index, m.index + m[0].length, "<email>") && spans.length >= cap) break;
+    }
+  }
+
+  // 5. UUIDs and session IDs (named sess_/session- and 26-char ULIDs).
+  if (effectiveEnd > 0) {
+    for (const m of scanMatches(PROCEDURE_UUID_RE)) {
+      if (!pushSpan(m.index, m.index + m[0].length, "<id>") && spans.length >= cap) break;
+    }
+  }
+  if (effectiveEnd > 0) {
+    for (const m of scanMatches(PROCEDURE_SESSION_ID_RE)) {
+      if (!pushSpan(m.index, m.index + m[0].length, "<session-id>") && spans.length >= cap) break;
+    }
+  }
+  if (effectiveEnd > 0) {
+    for (const m of scanMatches(PROCEDURE_ULID_RE)) {
+      const token = m[0];
+      if (!/[0-9]/.test(token) || !/[A-Z]/.test(token)) continue;
+      if (!pushSpan(m.index, m.index + token.length, "<session-id>") && spans.length >= cap) break;
+    }
+  }
+
+  // 6. Ticket / issue references (Jira/Linear keys and GitHub #N references).
+  if (effectiveEnd > 0) {
+    for (const m of scanMatches(PROCEDURE_TICKET_KEY_RE)) {
+      if (PROCEDURE_NON_TICKET_PREFIXES.has(m[1])) continue;
+      if (!pushSpan(m.index, m.index + m[0].length, "<ticket>") && spans.length >= cap) break;
+    }
+  }
+  for (const re of [PROCEDURE_GH_CONTEXT_ISSUE_RE, PROCEDURE_GH_STANDALONE_ISSUE_RE]) {
+    if (effectiveEnd === 0) break;
+    for (const m of scanMatches(re)) {
+      const ref = m[1];
+      if (!ref) continue;
+      const start = m.index + m[0].length - ref.length;
+      if (!pushSpan(start, start + ref.length, "<ticket>") && spans.length >= cap) break;
+    }
+  }
+
+  if (truncated) {
+    let cutoff = effectiveEnd;
+    for (const s of spans) {
+      if (s.start < cutoff && s.end > cutoff) {
+        cutoff = s.start;
+      }
+    }
+    const keptSpans = spans.filter((s) => s.end <= cutoff);
+    const prefix = cutoff > 0 ? renderRedactionSpans(text.slice(0, cutoff), keptSpans) : "";
+    return `${prefix}${PROCEDURE_TRUNCATED_MARKER}`;
+  }
+
+  if (spans.length === 0) return text;
+  return renderRedactionSpans(text, spans);
+}
+
+/**
+ * Evaluate a completed workflow as a candidate for either a standalone reusable skill
+ * or an `overlayFor` refinement of an existing skill.
+ *
+ * Non-blocking and side-effect-free (never writes files to disk): strips personal paths,
+ * credentials, emails, and ticket/session IDs, logs a structured proposal event, and
+ * returns a sanitized proposal + one-line hint when eligible.
+ */
+export function evaluateProcedureCandidate(input: ProcedureCandidateInput): ProcedureProposal | null {
+  if (!input || input.completed === false) {
+    return null;
+  }
+
+  const sanitizeOpts: SanitizeProcedureOptions = { homeDir: input.homeDir };
+  const sanitizedTitle = sanitizeProcedureText(String(input.title ?? ""), sanitizeOpts).trim();
+  if (!sanitizedTitle) {
+    return null;
+  }
+
+  const sanitizedSteps = (Array.isArray(input.steps) ? input.steps : [])
+    .map((step) => sanitizeProcedureText(String(step ?? ""), sanitizeOpts).trim())
+    .filter((step) => step.length > 0);
+
+  const isMultiStep = sanitizedSteps.length >= MIN_PROCEDURE_STEPS;
+  const isRevised = input.revised === true && sanitizedSteps.length >= 1;
+  if (!isMultiStep && !isRevised) {
+    log.debug("procedure_candidate_skipped", { stepCount: sanitizedSteps.length, revised: input.revised === true });
+    return null;
+  }
+
+  const reason: ProcedureProposalReason = isRevised ? "owner-revised" : "multi-step";
+  const sanitizedNotes =
+    typeof input.notes === "string" && input.notes.trim().length > 0
+      ? sanitizeProcedureText(input.notes, sanitizeOpts).trim() || undefined
+      : undefined;
+
+  let overlayFor: string | undefined;
+  if (typeof input.usedSkill === "string" && input.usedSkill.trim().length > 0) {
+    const trimmedSkill = input.usedSkill.trim().replace(/^\/skill:/, "");
+    if (SKILL_NAME_RE.test(trimmedSkill)) {
+      overlayFor = trimmedSkill;
+    } else {
+      log.warn("procedure_candidate_invalid_skill_name", {
+        raw: sanitizeProcedureText(trimmedSkill, sanitizeOpts).slice(0, 64),
+      });
+    }
+  }
+
+  let kind: ProcedureProposalKind = "new-skill";
+  let authorization: ProcedureAuthorization = "user";
+  let suggestedName: string;
+  let hint: string;
+
+  if (overlayFor) {
+    kind = "overlay";
+    const matched = input.loadedSkills?.find((s) => s.name === overlayFor);
+    if (matched && isAdoptableSkill(matched, input.loadedSkills) && isSkillFileMarked(matched.filePath) === true) {
+      authorization = "adopted-skill";
+    }
+    const baseSlug = toProcedureSlug(overlayFor, "skill").replace(/-overlay$/, "");
+    suggestedName = `${baseSlug}-overlay`;
+    hint = `💡 Skill overlay candidate for \`${overlayFor}\` (${sanitizedSteps.length} steps): "${sanitizedTitle}" — review before creating an overlay (\`overlayFor: "${overlayFor}"\`).`;
+  } else {
+    suggestedName = toProcedureSlug(sanitizedTitle, "custom-workflow");
+    hint = `💡 Reusable skill candidate \`${suggestedName}\` (${sanitizedSteps.length} steps): "${sanitizedTitle}" — run /create-skill to save it.`;
+  }
+
+  const proposal: ProcedureProposal = {
+    kind,
+    suggestedName,
+    ...(overlayFor ? { overlayFor } : {}),
+    title: sanitizedTitle,
+    steps: sanitizedSteps,
+    ...(sanitizedNotes ? { notes: sanitizedNotes } : {}),
+    reason,
+    authorization,
+    autoWritten: false,
+    hint,
+  };
+
+  log.info("procedure_candidate_proposed", {
+    kind: proposal.kind,
+    suggestedName: proposal.suggestedName,
+    overlayFor: proposal.overlayFor ?? null,
+    stepCount: proposal.steps.length,
+    reason: proposal.reason,
+    authorization: proposal.authorization,
+  });
+
+  return proposal;
+}
+
+export function formatProcedureProposalNotice(proposal: ProcedureProposal): string {
+  return proposal.hint;
+}
+
 // ── registration ────────────────────────────────────────────────────────────
 
 function pathFromInput(input: unknown): string | null {
@@ -861,17 +1265,54 @@ function pathFromInput(input: unknown): string | null {
   return null;
 }
 
+function extractToolResultText(event: any): string {
+  const content = event?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block && block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function parseChangedFieldSet(raw: string): Set<string> {
+  const cleaned = raw.replace(/\s*\(warning:[\s\S]*$/, "").trim();
+  return new Set(
+    cleaned
+      .split(/,\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
+
+const KNOWN_TASK_SUBJECTS_MAX = 128;
+
 export function registerSkillMaintenance(pi: ExtensionAPI): void {
   let currentCwd = process.cwd();
   let turnIndex = 0;
   let usedSkills = new Set<string>();
+  let referencedSkills = new Set<string>();
   let nudgedSkills = new Set<string>();
   let invokedBeforeTurn = new Set<string>();
+  let referencedBeforeTurn = new Set<string>();
   let turnSnapshot = new Map<string, string>();
   let recordedChangesThisTurn: SkillChange[] = [];
   const pendingWrites = new Map<string, { skill: string; file: string; written: boolean }>();
+  const knownTaskSubjects = new Map<string, string>();
+  const completedTasks = new Map<string, string>();
+  const observedUserCompletedTasks = new Set<string>();
+  let workflowRevised = false;
   let provenanceFailed = false;
   let snapshotPrimed = false;
+
+  const rememberTaskSubject = (id: string, subject: string): void => {
+    const clean = subject.trim();
+    if (!id || !clean) return;
+    setBounded(knownTaskSubjects, id, clean, KNOWN_TASK_SUBJECTS_MAX);
+  };
 
   let lastRawCommands: unknown = null;
   let lastCommandsFingerprint: string | null = null;
@@ -937,6 +1378,12 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
     lastRawCommands = null;
     lastCommandsFingerprint = null;
     lastLiveSkills = undefined;
+    knownTaskSubjects.clear();
+    completedTasks.clear();
+    observedUserCompletedTasks.clear();
+    workflowRevised = false;
+    referencedSkills = new Set();
+    referencedBeforeTurn = new Set();
     invalidateSkillMaintenanceCache(ctx.cwd);
     turnSnapshot = snapshotSkillTree(projectSkillsRoots(ctx.cwd)[0]);
     snapshotPrimed = true;
@@ -947,16 +1394,26 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
     turnIndex = ((event as any)?.turnIndex as number | undefined) ?? turnIndex + 1;
     try { reconcile(ctx, "turn_start"); } catch (err) { log.error("skill_reconcile_start_failed", { reason: errMsg(err) }); }
     usedSkills = new Set(invokedBeforeTurn);
+    referencedSkills = new Set(referencedBeforeTurn);
     invokedBeforeTurn = new Set();
+    referencedBeforeTurn = new Set();
     nudgedSkills = new Set();
     provenanceFailed = false;
   });
 
   pi.on("input", (event, ctx) => {
     currentCwd = ctx.cwd;
-    for (const name of markedSkillsInText(ctx.cwd, (event as any)?.text ?? "", getLiveSkills())) {
+    const text = (event as any)?.text ?? "";
+    const liveSkills = getLiveSkills();
+    for (const name of markedSkillsInText(ctx.cwd, text, liveSkills)) {
       usedSkills.add(name);
       invokedBeforeTurn.add(name);
+    }
+    if (typeof text === "string" && text) {
+      for (const match of text.matchAll(SKILL_INVOCATION_RE)) {
+        referencedSkills.add(match[1]);
+        referencedBeforeTurn.add(match[1]);
+      }
     }
   });
 
@@ -1017,16 +1474,167 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
 
     if (target) {
       const matched = matchSkillPath(ctx.cwd, path.resolve(ctx.cwd, target), liveSkills);
-      if (matched && matched.adoptable && isSkillFileMarked(matched.skill.filePath) === true) {
-        usedSkills.add(matched.skill.name);
+      if (matched) {
+        referencedSkills.add(matched.skill.name);
+        if (matched.adoptable && isSkillFileMarked(matched.skill.filePath) === true) {
+          usedSkills.add(matched.skill.name);
+        }
       }
     } else if (typeof (input as any)?.command === "string") {
-      for (const name of markedSkillsInText(ctx.cwd, (input as any).command, liveSkills)) usedSkills.add(name);
+      for (const name of markedSkillsInText(ctx.cwd, (input as any).command, liveSkills)) {
+        usedSkills.add(name);
+        referencedSkills.add(name);
+      }
+    }
+
+    // Track verified task subjects, revisions, and deduplicated completions for non-blocking post-task proposals.
+    const toolName = String((event as any)?.toolName ?? "");
+    if ((event as any)?.isError !== true) {
+      const resultText = extractToolResultText(event);
+      let recordedNewCompletion = false;
+
+      if (toolName === "TaskCreate") {
+        const m = /^Task #(\S+) created successfully:\s*(.+)$/m.exec(resultText);
+        if (m) rememberTaskSubject(m[1], m[2]);
+      } else if (toolName === "TaskBulkCreate") {
+        for (const m of resultText.matchAll(/^#(\S+):\s*(.+)$/gm)) {
+          rememberTaskSubject(m[1], m[2]);
+        }
+      } else if (toolName === "TaskList") {
+        for (const m of resultText.matchAll(/^#(\S+)\s+\[[^\]]+\]\s+\[[^\]]+\]\s+(.+?)(?:\s+\[blocked by [^\]]+\])?$/gm)) {
+          rememberTaskSubject(m[1], m[2]);
+        }
+      } else if (toolName === "TaskGet") {
+        const m = /^Task #(\S+):\s*(.+)$/m.exec(resultText);
+        if (m) {
+          const id = m[1];
+          const subject = m[2].trim();
+          rememberTaskSubject(id, subject);
+          if (
+            /^Status:\s*completed\b/m.test(resultText) &&
+            /^Completed by:\s*user\b/m.test(resultText) &&
+            /^Completion note:\s*\S/m.test(resultText) &&
+            !observedUserCompletedTasks.has(id)
+          ) {
+            if (observedUserCompletedTasks.size >= KNOWN_TASK_SUBJECTS_MAX) {
+              const oldest = observedUserCompletedTasks.values().next().value;
+              if (oldest !== undefined) observedUserCompletedTasks.delete(oldest);
+            }
+            observedUserCompletedTasks.add(id);
+            workflowRevised = true;
+            if (subject) {
+              const wasAlreadyCompleted = completedTasks.has(id);
+              completedTasks.set(id, subject);
+              if (!wasAlreadyCompleted) recordedNewCompletion = true;
+            }
+          }
+        }
+      } else if (toolName === "TaskUpdate") {
+        const m = /^Updated task #(\S+)\s+([^\n]*)/.exec(resultText.trim());
+        if (m) {
+          const id = m[1];
+          const fields = parseChangedFieldSet(m[2]);
+          if (fields.has("subject") || fields.has("description")) {
+            if (knownTaskSubjects.has(id)) workflowRevised = true;
+            if (typeof (input as any)?.subject === "string") rememberTaskSubject(id, (input as any).subject);
+          }
+          if (fields.has("status")) {
+            const nextStatus = (input as any)?.status;
+            if (nextStatus === "completed") {
+              const label =
+                (typeof (input as any)?.subject === "string" && (input as any).subject.trim()) ||
+                knownTaskSubjects.get(id) ||
+                (typeof (input as any)?.description === "string" && (input as any).description.trim()) ||
+                "";
+              if (label) {
+                const wasAlreadyCompleted = completedTasks.has(id);
+                completedTasks.set(id, label);
+                if (!wasAlreadyCompleted) recordedNewCompletion = true;
+              }
+            } else if (nextStatus === "pending" || nextStatus === "in_progress") {
+              observedUserCompletedTasks.delete(id);
+              if (completedTasks.delete(id)) workflowRevised = true;
+            } else if (nextStatus === "deleted") {
+              observedUserCompletedTasks.delete(id);
+              completedTasks.delete(id);
+              knownTaskSubjects.delete(id);
+            }
+          }
+        }
+      } else if (toolName === "TaskBulkUpdate" && Array.isArray((input as any)?.updates)) {
+        if (/^Updated \d+ task\(s\):/.test(resultText.trim())) {
+          const reqById = new Map<string, Record<string, unknown>>();
+          for (const u of (input as any).updates as Array<Record<string, unknown>>) {
+            if (typeof u?.taskId === "string" && u.taskId) reqById.set(u.taskId, u);
+          }
+          for (const m of resultText.matchAll(/^#(\S+):\s*(.+)$/gm)) {
+            const id = m[1];
+            const outcome = m[2].trim();
+            if (
+              outcome === "not found" ||
+              outcome === "no changes" ||
+              outcome.startsWith("only the user may")
+            ) {
+              continue;
+            }
+            const req = reqById.get(id);
+            if (!req) continue;
+            const fields = parseChangedFieldSet(outcome);
+            if (fields.has("subject") || fields.has("description")) {
+              if (knownTaskSubjects.has(id)) workflowRevised = true;
+              if (typeof req.subject === "string") rememberTaskSubject(id, req.subject);
+            }
+            if (fields.has("status")) {
+              if (req.status === "completed") {
+                const label =
+                  (typeof req.subject === "string" && req.subject.trim()) ||
+                  knownTaskSubjects.get(id) ||
+                  (typeof req.description === "string" && req.description.trim()) ||
+                  "";
+                if (label) {
+                  const wasAlreadyCompleted = completedTasks.has(id);
+                  completedTasks.set(id, label);
+                  if (!wasAlreadyCompleted) recordedNewCompletion = true;
+                }
+              } else if (req.status === "pending" || req.status === "in_progress") {
+                observedUserCompletedTasks.delete(id);
+                if (completedTasks.delete(id)) workflowRevised = true;
+              } else if (req.status === "deleted") {
+                observedUserCompletedTasks.delete(id);
+                completedTasks.delete(id);
+                knownTaskSubjects.delete(id);
+              }
+            }
+          }
+        }
+      }
+
+      if (
+        recordedNewCompletion &&
+        recordedChangesThisTurn.length === 0 &&
+        (completedTasks.size >= MIN_PROCEDURE_STEPS || (workflowRevised && completedTasks.size >= 1))
+      ) {
+        const steps = [...completedTasks.values()];
+        const primarySkill = referencedSkills.values().next().value as string | undefined;
+        const proposal = evaluateProcedureCandidate({
+          title: steps[0],
+          steps,
+          completed: true,
+          revised: workflowRevised,
+          usedSkill: primarySkill,
+          loadedSkills: liveSkills,
+        });
+        if (proposal) {
+          completedTasks.clear();
+          workflowRevised = false;
+          ctx?.ui?.notify?.(formatProcedureProposalNotice(proposal), "info");
+        }
+      }
     }
 
     if ((event as any)?.isError !== true) return;
     // User cancellations / headless stops from ask_user are not skill execution failures.
-    if (String((event as any)?.toolName ?? "") === "ask_user") return;
+    if (toolName === "ask_user") return;
     for (const skill of usedSkills) {
       if (nudgedSkills.has(skill)) continue;
       nudgedSkills.add(skill);
@@ -1050,7 +1658,9 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
       fileLog("skill-maintenance", "error", "skill-maintenance", "turn_end reconcile failed", err);
     } finally {
       usedSkills = new Set();
+      referencedSkills = new Set();
       invokedBeforeTurn = new Set();
+      referencedBeforeTurn = new Set();
       nudgedSkills = new Set();
       pendingWrites.clear();
       provenanceFailed = false;
