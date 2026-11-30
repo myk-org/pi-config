@@ -11,8 +11,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_autouse_fixture_isolates_home_xdg_and_git_config() -> None:
-    """Every test runs with temp HOME/XDG dirs, nullified git config, and cleared ambient env."""
+def test_autouse_fixture_isolates_home_dir() -> None:
+    """Every test runs with ``HOME`` and ``USERPROFILE`` pointed at a temp directory."""
     temp_root = Path(tempfile.gettempdir()).resolve()
     home = Path(os.environ["HOME"]).resolve()
 
@@ -21,17 +21,28 @@ def test_autouse_fixture_isolates_home_xdg_and_git_config() -> None:
     assert Path.home().resolve() == home
     assert os.environ["USERPROFILE"] == os.environ["HOME"]
 
+
+def test_autouse_fixture_isolates_xdg_dirs() -> None:
+    """Every test runs with XDG config/data/cache directories under the temp dir."""
+    temp_root = Path(tempfile.gettempdir()).resolve()
+
     for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
         val = Path(os.environ[key]).resolve()
         assert val.is_dir(), f"{key} directory must exist"
         assert val.is_relative_to(temp_root), f"{key} must live under pytest temp dir"
 
+
+def test_autouse_fixture_nullifies_git_config_env() -> None:
+    """Every test runs with global/system git config nullified and Trail install logs off."""
     assert os.environ["GIT_CONFIG_GLOBAL"] == os.devnull
     assert os.environ["GIT_CONFIG_SYSTEM"] == os.devnull
     assert os.environ["GIT_CONFIG_NOSYSTEM"] == "1"
     assert os.environ["GIT_TERMINAL_PROMPT"] == "0"
     assert os.environ["PI_LOG_TRAIL_INSTALL"] == "off"
 
+
+def test_autouse_fixture_clears_ambient_host_env() -> None:
+    """Ambient git/qodo/statuspage override variables are stripped before each test."""
     for cleared in (
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_PARAMETERS",
@@ -83,7 +94,7 @@ def test_conftest_overrides_poisoned_ambient_env_in_child_pytest() -> None:
             "-q",
             str(Path(__file__)),
             "-k",
-            "test_autouse_fixture_isolates_home_xdg_and_git_config",
+            "test_autouse_fixture_",
         ],
         cwd=REPO_ROOT,
         capture_output=True,

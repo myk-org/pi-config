@@ -11,6 +11,7 @@ These tests assert the contract, so a later packaging change that reintroduces a
 second version source fails here rather than at release time.
 """
 
+import os
 import re
 import tomllib
 from pathlib import Path
@@ -19,6 +20,11 @@ import pytest
 
 PKG = Path(__file__).resolve().parents[2] / "packages" / "pi-docsite"
 ATTR = "pi_docsite.__version__"
+# Capture the pre-isolation host uv cache before conftest.py redirects HOME/XDG_CACHE_HOME
+# so `uv build --offline` reuses already-cached build backend wheels without hitting PyPI.
+_HOST_UV_CACHE_DIR = Path(
+    os.environ.get("UV_CACHE_DIR") or (Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "uv")
+)
 
 
 def _declared_version() -> str:
@@ -67,7 +73,6 @@ def test_wheel_metadata_matches_the_package(tmp_path: Path) -> None:
     Asserting only the pyproject contract would pass even if the build backend
     ignored `dynamic`, which is the failure that actually ships a wrong version.
     """
-    import os
     import shutil
     import subprocess
     import zipfile
@@ -88,20 +93,36 @@ def test_wheel_metadata_matches_the_package(tmp_path: Path) -> None:
     out_dir.mkdir()
     isolated_home = tmp_path / "home"
     isolated_home.mkdir()
-    uv_cache = tmp_path / "uv-cache"
-    uv_cache.mkdir()
-    env = os.environ | {
-        "HOME": str(isolated_home),
-        "UV_CACHE_DIR": str(uv_cache),
-    }
+    base_cmd = ["uv", "build", "--project", str(staged_pkg), "--wheel", "--out-dir", str(out_dir)]
 
-    result = subprocess.run(
-        ["uv", "build", "--project", str(staged_pkg), "--wheel", "--out-dir", str(out_dir)],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-    )
+    result: subprocess.CompletedProcess[str] | None = None
+    if _HOST_UV_CACHE_DIR.is_dir():
+        offline_env = os.environ | {
+            "HOME": str(isolated_home),
+            "UV_CACHE_DIR": str(_HOST_UV_CACHE_DIR),
+        }
+        result = subprocess.run(
+            [*base_cmd, "--offline"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=offline_env,
+        )
+
+    if result is None or result.returncode != 0:
+        uv_cache = tmp_path / "uv-cache"
+        uv_cache.mkdir()
+        fallback_env = os.environ | {
+            "HOME": str(isolated_home),
+            "UV_CACHE_DIR": str(uv_cache),
+        }
+        result = subprocess.run(
+            base_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=fallback_env,
+        )
     assert result.returncode == 0, f"wheel build failed:\n{result.stderr[-800:]}"
     wheels = list(out_dir.glob("*.whl"))
     assert wheels, "no wheel produced"
