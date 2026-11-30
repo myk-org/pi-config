@@ -221,14 +221,22 @@ export function buildCronFooterTooltip(
     }
   }
 
-  const activeCount = cronTasks.filter((t) => !t.paused).length;
-  const pausedCount = cronTasks.length - activeCount;
-  const title =
-    cronTasks.length === 0
-      ? "Scheduled Crons"
-      : pausedCount > 0
-        ? `Crons (${activeCount} active, ${pausedCount} paused)`
-        : `Crons (${activeCount} active)`;
+  let activeCount = 0;
+  let waitingCount = 0;
+  let pausedCount = 0;
+  for (const t of cronTasks) {
+    if (t.paused) pausedCount++;
+    else if (cronStateLabel(t) === "active") activeCount++;
+    else waitingCount++;
+  }
+  let title = "Scheduled Crons";
+  if (cronTasks.length > 0) {
+    const summaryParts: string[] = [];
+    if (activeCount > 0) summaryParts.push(`${activeCount} active`);
+    if (waitingCount > 0) summaryParts.push(`${waitingCount} waiting`);
+    if (pausedCount > 0) summaryParts.push(`${pausedCount} paused`);
+    title = `Crons (${summaryParts.join(", ")})`;
+  }
 
   return {
     title,

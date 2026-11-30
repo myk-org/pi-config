@@ -359,15 +359,18 @@ export function registerStatusLine(
 
   setSlotTooltip("worktrees", (theme) => {
     const now = Date.now();
+    const hasScannableLinked = lastWorktrees.some((wt) => !wt.isMain && !wt.bare && !wt.prunable);
     const needsDirty =
       !shutDown &&
       !dirtyRefreshInFlight &&
+      hasScannableLinked &&
       lastCtx &&
       isLiveExtensionCtx(lastCtx) &&
-      lastWorktrees.some((wt) => !wt.isMain && !wt.bare && !wt.prunable) &&
-      (now - lastDirtyRefreshAt >= worktreeCacheTtlMs || lastWorktrees.some((wt) => !wt.isMain && !wt.dirty));
+      now - lastDirtyRefreshAt >= worktreeCacheTtlMs;
     if (needsDirty) {
       dirtyRefreshInFlight = true;
+      lastDirtyRefreshAt = now;
+      const refreshSeq = branchUpdateSeq;
       const refreshCwd = lastCtx.cwd;
       void listWorktreesAsync(refreshCwd, {
         runGitAsync: execGitAsync,
@@ -375,7 +378,7 @@ export function registerStatusLine(
         ttlMs: worktreeCacheTtlMs,
       })
         .then((enriched) => {
-          if (shutDown) return;
+          if (shutDown || refreshSeq !== branchUpdateSeq) return;
           lastDirtyRefreshAt = Date.now();
           lastWorktrees = enriched;
           const active = getTooltipController().getActiveState();

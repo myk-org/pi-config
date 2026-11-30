@@ -1016,10 +1016,28 @@ export function registerAsyncAgents(
   // Sync runs share the footer/pidash surface with async jobs, so a change repaints both.
   const unsubscribeSyncRuns = onSyncAgentRunsChanged(() => updateAsyncWidget());
 
+  // Short TTL cache avoids synchronous status.json reads on every footer mouse move event.
+  const TOOLTIP_STATUS_CACHE_TTL_MS = 1000;
+  const tooltipStatusCache = new Map<string, { at: number; currentTool?: string }>();
+  const readCachedAsyncStatus = (workerDir: string): { currentTool?: string } | null => {
+    const now = Date.now();
+    const cached = tooltipStatusCache.get(workerDir);
+    if (cached && now - cached.at < TOOLTIP_STATUS_CACHE_TTL_MS) {
+      return cached.currentTool ? { currentTool: cached.currentTool } : null;
+    }
+    const fresh = readAsyncStatus(workerDir);
+    tooltipStatusCache.set(workerDir, { at: now, currentTool: fresh?.currentTool });
+    return fresh;
+  };
+
   setSlotTooltip("async", (theme) => {
     const running = Array.from(asyncState.jobs.values()).filter(
       (j) => j.status === "running" || j.status === "queued",
     );
+    const activeDirs = new Set(running.map((j) => j.workerDir));
+    for (const dir of tooltipStatusCache.keys()) {
+      if (!activeDirs.has(dir)) tooltipStatusCache.delete(dir);
+    }
     const syncRuns = listSyncAgentRuns().filter((r) => r.status === "running");
     return buildAsyncFooterTooltip(
       running,
@@ -1033,7 +1051,7 @@ export function registerAsyncAgents(
         mode: "sync" as const,
       })),
       formatDuration,
-      readAsyncStatus,
+      readCachedAsyncStatus,
       Date.now(),
       theme,
     );
@@ -2085,6 +2103,7 @@ export function registerAsyncAgents(
     }
     if (asyncState.poller) { clearInterval(asyncState.poller); asyncState.poller = null; }
     if (asyncState.watcher) { asyncState.watcher.close(); asyncState.watcher = null; }
+    tooltipStatusCache.clear();
     clearSlotTooltip("async");
     unsubscribeSyncRuns();
     // Sync children belong to this process: stop them, then clear, so none outlives the session.

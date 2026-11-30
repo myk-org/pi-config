@@ -186,12 +186,15 @@ export function computeTooltipPlacement(
 }
 
 function stripUnsafeControl(value: string): string {
-  // Preserve CSI SGR color sequences (\x1b[...m) while stripping cursor/OSC/C0/C1 controls.
+  // Preserve valid CSI SGR color/style sequences (\x1b[...m) while stripping OSC, non-SGR CSI,
+  // private CSI-m, 2-byte ESC sequences, stray ESC bytes, and C0/C1 controls (preserving \n and \t).
   return value
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/\x1b\[[0-?]*[ -/]*[@-ln-~]/g, "")
+    .replace(/\x1b\[(?![0-9;:]*m)[0-?]*[ -/]*m/g, "")
     .replace(/\x1b[@-Z\\-_]/g, "")
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+    .replace(/\x1b(?!\[[0-9;:]*m)/g, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f-\x9f]/g, "");
 }
 
 function styleFg(theme: Theme | undefined, color: Parameters<Theme["fg"]>[0], text: string): string {
@@ -244,27 +247,66 @@ export function renderTooltipBox(
   const safeFooter = rawFooter ? stripUnsafeControl(rawFooter).replace(/[\r\n\t]+/g, " ").trim() : "";
 
   const wrappedBody: string[] = [];
-  for (const rawLine of content.lines) {
-    const cleaned = stripUnsafeControl(String(rawLine ?? "")).replace(/\r/g, "");
-    const subLines = cleaned.split("\n");
-    for (const sub of subLines) {
-      if (sub.length === 0) {
+  // Bound wrapping work strictly to O(maxLines * maxWidth) so huge single-line previews never stall hover.
+  const maxCharsPerSourceLine = Math.max(maxInnerWidth * (safeMaxLines + 2) * 2, 2048);
+  let truncatedByBudget = false;
+  let remainingSourceLines = 0;
+
+  outer: for (let rawIdx = 0; rawIdx < content.lines.length; rawIdx++) {
+    const rawLine = String(content.lines[rawIdx] ?? "");
+    const rawSubLines = rawLine.replace(/\r/g, "").split("\n");
+    for (let subIdx = 0; subIdx < rawSubLines.length; subIdx++) {
+      if (wrappedBody.length > safeMaxLines) {
+        truncatedByBudget = true;
+        remainingSourceLines += rawSubLines.length - subIdx;
+        remainingSourceLines += content.lines.length - rawIdx - 1;
+        break outer;
+      }
+      let sub = rawSubLines[subIdx];
+      let subClipped = false;
+      if (sub.length > maxCharsPerSourceLine) {
+        sub = sub.slice(0, maxCharsPerSourceLine);
+        // Avoid cutting mid-escape sequence at the slice boundary
+        sub = sub.replace(/\x1b(?:\[[0-9;]*)?$/, "");
+        subClipped = true;
+      }
+      const cleaned = stripUnsafeControl(sub);
+      if (cleaned.length === 0) {
         wrappedBody.push("");
       } else {
-        const parts = wrapTextWithAnsi(sub, maxInnerWidth);
-        if (parts.length === 0) wrappedBody.push("");
-        else wrappedBody.push(...parts);
+        const parts = wrapTextWithAnsi(cleaned, maxInnerWidth);
+        if (parts.length === 0) {
+          wrappedBody.push("");
+        } else {
+          for (const part of parts) {
+            wrappedBody.push(part);
+            if (wrappedBody.length > safeMaxLines) {
+              truncatedByBudget = true;
+              break;
+            }
+          }
+        }
+      }
+      if (subClipped) {
+        truncatedByBudget = true;
       }
     }
   }
 
   let bodyLines = wrappedBody;
-  if (bodyLines.length > safeMaxLines) {
+  if (bodyLines.length > safeMaxLines || truncatedByBudget) {
     const keep = Math.max(0, safeMaxLines - 1);
-    const hiddenCount = bodyLines.length - keep;
+    const hiddenWrapped = Math.max(0, bodyLines.length - keep);
+    const hiddenTotal = hiddenWrapped + remainingSourceLines;
+    const moreLabel =
+      hiddenTotal > 0 && !truncatedByBudget
+        ? `… (+${hiddenTotal} more ${hiddenTotal === 1 ? "line" : "lines"})`
+        : hiddenTotal > 0
+          ? `… (+${hiddenTotal}+ more lines)`
+          : "… (truncated)";
     bodyLines = [
       ...bodyLines.slice(0, keep),
-      styleFg(theme, "dim", `… (+${hiddenCount} more ${hiddenCount === 1 ? "line" : "lines"})`),
+      styleFg(theme, "dim", moreLabel),
     ];
   }
   if (bodyLines.length === 0) {
@@ -331,7 +373,12 @@ export function buildPreviewTooltipContent(
   text: string,
   opts?: { maxLines?: number; maxWidth?: number; subtitle?: string; footerHint?: string },
 ): TooltipContent | null {
-  const cleaned = stripUnsafeControl(text).replace(/\r\n?/g, "\n");
+  const maxLines = opts?.maxLines ?? DEFAULT_PREVIEW_MAX_LINES;
+  const maxPreviewChars = Math.max(4096, (opts?.maxWidth ?? DEFAULT_MAX_WIDTH) * (maxLines + 4) * 2);
+  const boundedInput = text.length > maxPreviewChars
+    ? `${text.slice(0, maxPreviewChars).replace(/\x1b(?:\[[0-9;]*)?$/, "")}\n… (preview truncated)`
+    : text;
+  const cleaned = stripUnsafeControl(boundedInput).replace(/\r\n?/g, "\n");
   const rawLines = cleaned.split("\n");
   while (rawLines.length > 0 && rawLines[0].trim().length === 0) rawLines.shift();
   while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim().length === 0) rawLines.pop();
@@ -342,7 +389,6 @@ export function buildPreviewTooltipContent(
     lines.push(opts.subtitle);
   }
   // Cap raw input lines generously before render-time wrapping caps exact rendered rows.
-  const maxLines = opts?.maxLines ?? DEFAULT_PREVIEW_MAX_LINES;
   const sliceLimit = Math.max(maxLines + 8, 24);
   if (rawLines.length > sliceLimit) {
     lines.push(...rawLines.slice(0, sliceLimit));
@@ -568,8 +614,8 @@ export class TuiTooltipController {
     }
     const pinned = opts?.pinned === true;
 
-    // Never clobber a user-pinned tooltip on passive hover over another trigger.
-    if (!pinned && this.active?.pinned && this.active.triggerId !== request.triggerId) {
+    // Never clobber or unpin a user-pinned tooltip on passive hover (same or different trigger).
+    if (!pinned && this.active?.pinned) {
       return false;
     }
 

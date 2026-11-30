@@ -20,6 +20,7 @@ import type { Task } from "./types.js";
 import {
 	TASKS_EMPTY_MESSAGE,
 	bulkTaskCompletionPrompt,
+	openTaskBlockers,
 	planTaskCompose,
 	planTaskCompletion,
 	selectTaskRows,
@@ -62,12 +63,12 @@ export function buildTaskRowTooltip(
 	];
 	lines.push(fg("muted", metaParts.join(" · ")));
 
-	if (task.blockedBy.length > 0) {
-		const blockerStrs = task.blockedBy.map((id) => {
+	const openBlockers = openTaskBlockers(task, lookup);
+	if (openBlockers.length > 0) {
+		const blockerStrs = openBlockers.map((id) => {
 			const ref = lookup(id);
 			if (!ref) return `#${id}`;
-			const icon = ref.status === "completed" ? "✓" : "⛔";
-			return `${icon}#${id} (${ref.status})`;
+			return `⛔#${id} (${ref.status})`;
 		});
 		lines.push(`${fg("warning", "Blocked by:")} ${blockerStrs.join(", ")}`);
 	}

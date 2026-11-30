@@ -344,6 +344,24 @@ describe("Part 1 — Footer status bar hover tooltips (async, crons, worktrees, 
     assert.ok(joined.includes("(subscription)"));
     assert.ok(joined.includes("Compact: disabled"));
   });
+
+  it("counts waiting-for-leader project crons separately from active crons in title", () => {
+    const tip = buildCronFooterTooltip([
+      {
+        id: "c-wait",
+        scope: "project",
+        cwd: "/repo",
+        description: "Follower cron",
+        task: "check",
+        intervalMs: 60_000,
+        paused: false,
+        leader: false,
+        createdAt: 0,
+      } as CronTask,
+    ]);
+    assert.equal(tip.title, "Crons (1 waiting)");
+    assert.ok(!tip.title.includes("active"));
+  });
 });
 
 describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
@@ -418,6 +436,16 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
     assert.ok(text.includes("#1"));
     assert.ok(text.includes("maintainer"));
     assert.ok(text.includes("Verified live in interactive terminal"));
+
+    // Completed dependencies are NOT shown as active blockers
+    const resolvedTask: Task = {
+      ...task,
+      id: "3",
+      blockedBy: ["2"], // task #2 is completed
+    };
+    const resolvedById = new Map<string, Task>([...byId, ["3", resolvedTask]]);
+    const resolvedTip = buildTaskRowTooltip(resolvedTask, (id) => resolvedById.get(id), mockTheme);
+    assert.ok(!resolvedTip.lines.join("\n").includes("Blocked by:"));
 
     // Hovering header (y = 0) dismisses hover tooltip
     dash.handleMouse(mouse({ x: 10, y: 0, screenX: 10, screenY: 0, width: 100, height: 24 }));
@@ -569,6 +597,19 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
       assert.ok(globalOnlyTip.title.includes("(global-only)"));
       assert.ok(globalOnlyTip.lines.join("\n").includes("(n/a — global-only)"));
       assert.ok(globalOnlyTip.lines.join("\n").includes("global:  off"));
+
+      // Global editScope marks global/default active, never a project override
+      const globalScopeTip = buildSettingRowTooltip("dco", tmpDir, mockTheme, {
+        editScope: "global",
+        snapshot: {
+          project: { dco: true },
+          global: { dco: false },
+        },
+      });
+      assert.ok(globalScopeTip);
+      const gsLines = globalScopeTip.lines;
+      assert.ok(gsLines.some((l) => l.includes("global:") && l.includes("← active")));
+      assert.ok(!gsLines.some((l) => l.includes("project:") && l.includes("← active")));
 
       overlay.dispose();
       assert.equal(fake.activeOverlays().length, 0);

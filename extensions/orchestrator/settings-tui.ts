@@ -195,6 +195,8 @@ export function buildSettingRowTooltip(
   };
 
   const snapshot = opts?.snapshot ?? loadSettingsSourceSnapshot(cwd);
+  const editScope = opts?.editScope ?? "project";
+  const resolved = resolveSettingForScope(cwd, key, editScope, snapshot);
   const envVal = getSettingEnvValue(key);
   const projectRaw = def.global_only
     ? undefined
@@ -202,14 +204,7 @@ export function buildSettingRowTooltip(
   const globalRaw = (snapshot.global as Record<string, unknown> | null)?.[key];
   const defaultVal = cloneDefaultValue(def);
 
-  const effectiveSource: SettingSource =
-    projectRaw !== undefined
-      ? "P"
-      : globalRaw !== undefined
-        ? "G"
-        : envVal !== undefined
-          ? "E"
-          : "D";
+  const effectiveSource: SettingSource = resolved?.source ?? "D";
 
   const fmtLayer = (val: unknown, unsetLabel = "(unset)"): string =>
     val === undefined ? fg("dim", unsetLabel) : formatValue(key, val, def);
@@ -597,6 +592,7 @@ export class SettingsOverlay implements Component {
   private cachedWidth?: number;
   private cachedLines?: string[];
   private maxVisibleItems = 10;
+  private tooltipSnapshot: SettingsSourceSnapshot | null = null;
   /** Maps overlay-local row `y` -> rendered setting key + right-pane column span for mouse hover tooltips. */
   private renderedSettingRows = new Map<number, { key: string; startCol: number; endCol: number }>();
 
@@ -748,7 +744,8 @@ export class SettingsOverlay implements Component {
           }
         }
 
-        // Invalidate cached cross-category items so toggling search shows fresh values.
+        // Invalidate cached cross-category items & tooltip snapshot so hover/search reflect fresh values.
+        this.tooltipSnapshot = null;
         if (!isSearchMode) this.allSearchItemsCache = null;
 
         // Update label + value in-place strictly for the active scope.
@@ -763,6 +760,7 @@ export class SettingsOverlay implements Component {
   }
 
   private rebuild(): void {
+    this.tooltipSnapshot = null;
     const query = this.searchQuery;
     if (query.length > 0) {
       const allItems = this.getAllSearchItems();
@@ -792,7 +790,15 @@ export class SettingsOverlay implements Component {
     this.invalidate();
   }
 
+  private getTooltipSnapshot(): SettingsSourceSnapshot {
+    if (!this.tooltipSnapshot) {
+      this.tooltipSnapshot = loadSettingsSourceSnapshot(this.cwd);
+    }
+    return this.tooltipSnapshot;
+  }
+
   dispose(): void {
+    this.tooltipSnapshot = null;
     dismissTooltip();
   }
 
@@ -817,6 +823,7 @@ export class SettingsOverlay implements Component {
         return undefined;
       }
       const content = buildSettingRowTooltip(matched.key, this.cwd, this.theme, {
+        snapshot: this.getTooltipSnapshot(),
         editScope: this.editScope,
       });
       if (!content) {
@@ -844,6 +851,7 @@ export class SettingsOverlay implements Component {
 
     if (event.type === "click" && event.button === "left" && matched) {
       const content = buildSettingRowTooltip(matched.key, this.cwd, this.theme, {
+        snapshot: this.getTooltipSnapshot(),
         editScope: this.editScope,
       });
       if (!content) return undefined;
@@ -981,6 +989,7 @@ export class SettingsOverlay implements Component {
             this.notify(`${selectedItem.id} is not set in ${this.editScope} scope`, "info");
           } else {
             this.notify(`Deleted ${selectedItem.id} from ${this.editScope} scope`, "info");
+            this.tooltipSnapshot = null;
             this.allSearchItemsCache = null;
             refreshItem(
               selectedItem,

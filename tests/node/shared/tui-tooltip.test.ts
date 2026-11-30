@@ -286,6 +286,12 @@ describe("tui-tooltip core primitive", () => {
     );
     assert.equal(ctrl.getActiveState()?.triggerId, "footer:ctx");
 
+    // Hovering the SAME pinned trigger also MUST NOT unpin it
+    assert.equal(ctrl.show(req, { pinned: false }), false);
+    assert.equal(ctrl.getActiveState()?.pinned, true);
+    fake.dispatchInput("\x1b[<35;1;1M");
+    assert.equal(fake.activeOverlays().length, 1);
+
     // Esc dismisses pinned tooltip and consumes Esc so parent overlay/agent isn't aborted
     const escResult = fake.dispatchInput("\x1b");
     assert.deepEqual(escResult, { consume: true });
@@ -423,5 +429,35 @@ describe("tui-tooltip core primitive", () => {
     assert.equal(isPointInRect(6, 5, { x: 5, y: 5, width: 1, height: 1 }), false);
 
     ctrl.dispose();
+  });
+
+  it("preserves ANSI SGR color sequences while stripping unsafe control sequences", () => {
+    const rendered = renderTooltipBox(
+      {
+        title: "\x1b[38;5;39mColored Title\x1b[39m\x1b]0;evil\x07",
+        lines: ["\x1b[32m● active\x1b[39m \x1b[2Jclean\x07"],
+      },
+      { maxWidth: 48, maxLines: 4 },
+    );
+    const joined = rendered.lines.join("\n");
+    assert.ok(joined.includes("\x1b[32m"), "expected SGR foreground escape to be preserved");
+    assert.ok(joined.includes("\x1b[39m"), "expected SGR reset escape to be preserved");
+    assert.ok(!joined.includes("[32m") || joined.includes("\x1b[32m"), "must not leave bare [32m text");
+    assert.ok(!joined.includes("evil"), "OSC title sequence must be stripped");
+    assert.ok(!joined.includes("\x1b[2J"), "non-SGR CSI clear sequence must be stripped");
+    assert.ok(!joined.includes("\x07"), "BEL control char must be stripped");
+  });
+
+  it("bounds huge single-line previews without stalling hover", () => {
+    const huge = "x".repeat(250_000);
+    const start = performance.now();
+    const preview = buildPreviewTooltipContent("TaskGet", huge, { maxLines: 10, maxWidth: 60 });
+    assert.ok(preview);
+    const rendered = renderTooltipBox(preview, { maxWidth: 60, maxLines: 10 });
+    const elapsedMs = performance.now() - start;
+
+    assert.equal(rendered.height, 12); // top + 10 lines + bottom
+    assert.ok(rendered.lines.some((l) => l.includes("…")));
+    assert.ok(elapsedMs < 500, `huge preview render should stay fast (took ${elapsedMs.toFixed(1)}ms)`);
   });
 });
