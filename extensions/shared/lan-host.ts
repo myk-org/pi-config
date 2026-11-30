@@ -69,6 +69,21 @@ export function formatHostForUrl(host: string): string {
   return trimmed;
 }
 
+/**
+ * Resolve the local hostname/IP that same-host clients and health probes should connect to
+ * for a daemon configured with `bind`:
+ * - Any IPv6 wildcard (`::`, `0:0:0:0:0:0:0:0`) or IPv6 loopback (`::1`, `0:0:0:0:0:0:0:1`) → `"::1"`
+ * - Any IPv4 wildcard (`0.0.0.0`) or IPv4 loopback (`127.x.x.x`) → `"127.0.0.1"`
+ * - Any concrete non-loopback IPv4/IPv6 bind → that exact normalized IP
+ */
+export function resolveLocalProbeHost(bind: string | undefined | null): string {
+  const normalized = parseBindAddress(bind) ?? DEFAULT_BIND_ADDRESS;
+  if (isWildcardBindAddress(normalized) || isLoopbackBindAddress(normalized)) {
+    return normalized.includes(":") ? "::1" : "127.0.0.1";
+  }
+  return normalized;
+}
+
 /** Normalize an IP string by stripping optional IPv6 brackets and `::ffff:` IPv4-mapped prefix. */
 export function normalizeIpAddress(addr: string | undefined | null): string {
   if (!addr) return "";

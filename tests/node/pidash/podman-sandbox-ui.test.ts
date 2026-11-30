@@ -92,9 +92,10 @@ describe("Native daemon host resolution", () => {
     assert.equal(resolvePidiffPortOverride({}), null);
   });
 
-  it("keeps scripts/pidiff-server.ts strictly bound to host loopback 127.0.0.1", () => {
+  it("defaults scripts/pidiff-server.ts to host loopback 127.0.0.1 and keeps /ws/pi strictly local-only", () => {
     const src = fs.readFileSync(path.resolve("scripts", "pidiff-server.ts"), "utf8");
-    assert.match(src, /listenAddress:\s*"127\.0\.0\.1"/);
+    assert.match(src, /parseBindArgFromArgv\(process\.argv,\s*process\.env\.PI_PIDIFF_BIND,\s*"127\.0\.0\.1"\)/);
+    assert.match(src, /loopbackOnlyPiWs:\s*true/);
     assert.doesNotMatch(src, /PI_PIDIFF_LISTEN_HOST/);
     assert.doesNotMatch(src, /PI_PIDIFF_AUTH_TOKEN/);
     assert.equal(isLoopbackAddress("192.168.1.50"), false);

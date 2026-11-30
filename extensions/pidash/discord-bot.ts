@@ -248,6 +248,8 @@ export function setupDiscordBot(opts: {
     const port = Number(process.env.PI_PIDASH_PORT) || 19190;
     const bind = (opts as { bind?: string }).bind || process.env.PI_PIDASH_BIND || DEFAULT_BIND_ADDRESS;
     const resolved = resolveReachableUrl({ bind, port });
+    // Never post a 127.0.0.1 loopback button to remote Discord users — omit the link when loopback-only.
+    if (resolved.isLoopback) return null;
     return resolved.url;
   }
 

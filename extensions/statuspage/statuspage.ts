@@ -27,9 +27,8 @@ import { hasInteractiveTui, isHeadlessChildSession, isLiveExtensionCtx } from ".
 import {
   DEFAULT_BIND_ADDRESS,
   formatHostForUrl,
-  isLoopbackBindAddress,
-  isWildcardBindAddress,
   parseBindAddress,
+  resolveLocalProbeHost,
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
@@ -78,7 +77,7 @@ export interface StatuspageInfoEvent {
 export interface StatuspageRegisterOptions {
   homeDir?: string;
   lockfilePath?: string;
-  probeHealthFn?: (port: number) => Promise<StatuspageHealth | null>;
+  probeHealthFn?: (port: number, host?: string) => Promise<StatuspageHealth | null>;
   spawnServerFn?: (port: number, repoRoot: string | null, lockfilePath: string, bind?: string) => void;
   stopPidFn?: (pid: number) => boolean;
   registerRepoFn?: (port: number, repoRoot: string, label: string) => Promise<{ ok: boolean; slug?: string; url?: string }>;
@@ -339,20 +338,18 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     Number(getSetting(getSpCwd(ctx), "statuspage_port")) || DEFAULT_STATUSPAGE_PORT;
   const resolveConfiguredBind = (ctx?: any): string =>
     parseBindAddress(getSetting(getSpCwd(ctx), "statuspage_bind")) ?? DEFAULT_BIND_ADDRESS;
-  const resolveProbeHost = (ctx?: any): string => {
-    const bind = resolveConfiguredBind(ctx);
-    if (isWildcardBindAddress(bind)) return bind === "::" ? "::1" : "127.0.0.1";
-    if (isLoopbackBindAddress(bind)) return bind === "::1" ? "::1" : "127.0.0.1";
-    return bind;
-  };
+  const resolveProbeHost = (ctx?: any): string => resolveLocalProbeHost(resolveConfiguredBind(ctx));
   const lockfilePath = opts.lockfilePath ?? resolveStatuspageLockfilePath(opts.homeDir);
-  const probeHealth = opts.probeHealthFn ?? ((p: number) => probeStatuspageHealth(p, resolveProbeHost()));
+  const probeHealth = (p: number, hostOverride?: string) =>
+    opts.probeHealthFn
+      ? opts.probeHealthFn(p, hostOverride)
+      : probeStatuspageHealth(p, hostOverride ?? resolveProbeHost(lastCtx));
   const spawnServer = opts.spawnServerFn ?? defaultSpawnServer;
   const stopPid = opts.stopPidFn ?? defaultStopPid;
   const registerRepo =
     opts.registerRepoFn ??
     ((port: number, repoRoot: string, label: string) =>
-      registerRepoWithStatuspage(port, repoRoot, label, resolveProbeHost()));
+      registerRepoWithStatuspage(port, repoRoot, label, resolveProbeHost(lastCtx)));
   const resolveRoot = opts.resolveRepoRootFn ?? defaultResolveRepoRoot;
   const sleep = opts.sleepFn ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const waitReady =
@@ -363,6 +360,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   let shutDown = false;
   let sessionGen = 0;
   let activePort: number | null = null;
+  let activeBind: string | null = null;
   let activeSlug: string | null = null;
   let lastCtx: any = null;
 
@@ -408,17 +406,23 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   async function detectRunning(): Promise<{ health: StatuspageHealth; lock: StatuspageLockInfo | null } | null> {
     const lock = readStatuspageLockfile(lockfilePath);
     if (lock) {
-      const health = await probeHealth(lock.port);
+      // Probe the lockfile's recorded bind first so rebinding (e.g. 127.0.0.1 -> LAN IP) still finds the old server.
+      const lockHost = lock.bind ? resolveLocalProbeHost(lock.bind) : resolveProbeHost(lastCtx);
+      const health = await probeHealth(lock.port, lockHost);
       if (health?.ok) return { health, lock };
     }
     const configuredPort = resolveConfiguredPort(lastCtx);
-    if (!lock || lock.port !== configuredPort) {
-      const health = await probeHealth(configuredPort);
-      if (health?.ok) return { health, lock: null };
+    const configuredHost = resolveProbeHost(lastCtx);
+    if (!lock || lock.port !== configuredPort || (lock.bind && resolveLocalProbeHost(lock.bind) !== configuredHost)) {
+      const health = await probeHealth(configuredPort, configuredHost);
+      if (health?.ok) return { health, lock: lock && lock.port === configuredPort ? lock : null };
     }
-    if (activePort && activePort !== configuredPort && (!lock || lock.port !== activePort)) {
-      const health = await probeHealth(activePort);
-      if (health?.ok) return { health, lock: null };
+    if (activePort) {
+      const prevHost = activeBind ? resolveLocalProbeHost(activeBind) : configuredHost;
+      if (activePort !== configuredPort || prevHost !== configuredHost) {
+        const health = await probeHealth(activePort, prevHost);
+        if (health?.ok) return { health, lock: null };
+      }
     }
     return null;
   }
@@ -440,6 +444,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
 
   function clearActiveState(ctx: any): void {
     activePort = null;
+    activeBind = null;
     activeSlug = null;
     updateTuiSlot(ctx);
     emitInfo();
@@ -458,10 +463,11 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       const reg = await ensureRegistered(existing.health.port, cwd);
       if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
       activePort = existing.health.port;
+      activeBind = existing.health.bind ?? existing.lock?.bind ?? resolveConfiguredBind(ctx);
       activeSlug = reg.ok ? reg.slug : null;
       updateTuiSlot(ctx);
       emitInfo();
-      const url = buildStatuspageRepoUrl(activePort, activeSlug);
+      const url = buildStatuspageRepoUrl(activePort, activeSlug, resolveLocalProbeHost(activeBind));
       const regNote = reg.attempted && !reg.ok ? " (repo registration failed; showing hub root)" : "";
       return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}${regNote}` };
     }
@@ -489,10 +495,11 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     const reg = await ensureRegistered(configuredPort, cwd);
     if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     activePort = configuredPort;
+    activeBind = configuredBind;
     activeSlug = reg.ok ? reg.slug : null;
     updateTuiSlot(ctx);
     emitInfo();
-    const url = buildStatuspageRepoUrl(activePort, activeSlug);
+    const url = buildStatuspageRepoUrl(activePort, activeSlug, resolveProbeHost(ctx));
     const regNote = reg.attempted && !reg.ok ? " (repo registration failed; showing hub root)" : "";
     return { ok: true, running: true, port: activePort, text: `statuspage running at ${url}${regNote}` };
   }

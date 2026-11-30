@@ -38,9 +38,8 @@ import {
 import { markBrowserDispatch } from "../shared/ui-bridge.js";
 import {
   DEFAULT_BIND_ADDRESS,
-  isLoopbackBindAddress,
-  isWildcardBindAddress,
   parseBindAddress,
+  resolveLocalProbeHost,
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { extractToolContentText } from "../shared/pidash-transcript-reducer.js";
@@ -99,9 +98,7 @@ let currentPiEvents: any = null;
 function resolvePidashConnectHost(bind: string, env: NodeJS.ProcessEnv = process.env): string {
   const override = env.PI_PIDASH_HOST?.trim();
   if (override) return override;
-  if (isWildcardBindAddress(bind)) return bind === "::" ? "::1" : "127.0.0.1";
-  if (isLoopbackBindAddress(bind)) return bind === "::1" ? "::1" : "127.0.0.1";
-  return bind;
+  return resolveLocalProbeHost(bind);
 }
 
 function spawnDaemon(port: number, bind = DEFAULT_BIND_ADDRESS): void {

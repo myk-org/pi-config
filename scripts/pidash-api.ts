@@ -42,8 +42,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   formatHostForUrl,
-  isLoopbackBindAddress,
-  isWildcardBindAddress,
+  resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
@@ -144,7 +143,7 @@ export interface PidashApiDeps {
   statuspagePort?: number;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
-  probeLocalHttp?: (port: number, urlPath: string, timeoutMs: number) => Promise<{ ok: boolean; status: number; body: any } | null>;
+  probeLocalHttp?: (port: number, urlPath: string, timeoutMs: number, host?: string) => Promise<{ ok: boolean; status: number; body: any } | null>;
   execVersionCmd?: (cmd: string, args: string[], timeoutMs: number) => Promise<string | null>;
   readPodmanBuildStatus?: () => unknown;
 }
@@ -235,6 +234,7 @@ function defaultProbeLocalHttp(
   port: number,
   urlPath: string,
   timeoutMs: number,
+  host = "127.0.0.1",
 ): Promise<{ ok: boolean; status: number; body: any } | null> {
   return new Promise((resolve) => {
     let settled = false;
@@ -244,7 +244,7 @@ function defaultProbeLocalHttp(
       resolve(val);
     };
     const req = http.get(
-      { host: "127.0.0.1", port, path: urlPath, timeout: timeoutMs },
+      { hostname: host, port, path: urlPath, timeout: timeoutMs },
       (res) => {
         let raw = "";
         res.setEncoding("utf8");
@@ -1441,17 +1441,22 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
   const statuspageLockRaw = readRegularSmallTextFile(path.join(homeDir, ".pi", "statuspage-server.lock"), 4096);
   let statuspagePort: number | null = deps.statuspagePort ?? null;
   let statuspagePid: number | null = null;
+  let statuspageLockBind: string | null = null;
   if (statuspageLockRaw) {
     try {
       const parsed = JSON.parse(statuspageLockRaw);
       if (parsed && typeof parsed === "object") {
         const lockPort = Number((parsed as { port?: unknown }).port);
         const lockPid = Number((parsed as { pid?: unknown }).pid);
+        const lockBind = (parsed as { bind?: unknown }).bind;
         if (statuspagePort === null && Number.isInteger(lockPort) && lockPort > 0 && lockPort <= 65535) {
           statuspagePort = lockPort;
         }
         if (Number.isInteger(lockPid) && lockPid > 0) {
           statuspagePid = lockPid;
+        }
+        if (typeof lockBind === "string" && lockBind.trim()) {
+          statuspageLockBind = lockBind.trim();
         }
       }
     } catch {
@@ -1470,10 +1475,13 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     }
   }
 
+  const pidiffProbeHost = resolveLocalProbeHost(configuredPidiffBind);
+  const statuspageProbeHost = resolveLocalProbeHost(statuspageLockBind ?? configuredStatuspageBind);
+
   const [pidiffProbe, sidecarProbe, statuspageProbe] = await Promise.all([
-    pidiffPort !== null ? probe(pidiffPort, "/api/health", HEALTH_PROBE_TIMEOUT_MS) : Promise.resolve(null),
-    probe(sidecarPort, "/health", HEALTH_PROBE_TIMEOUT_MS),
-    statuspagePort !== null ? probe(statuspagePort, "/api/health", HEALTH_PROBE_TIMEOUT_MS) : Promise.resolve(null),
+    pidiffPort !== null ? probe(pidiffPort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, pidiffProbeHost) : Promise.resolve(null),
+    probe(sidecarPort, "/health", HEALTH_PROBE_TIMEOUT_MS, "127.0.0.1"),
+    statuspagePort !== null ? probe(statuspagePort, "/api/health", HEALTH_PROBE_TIMEOUT_MS, statuspageProbeHost) : Promise.resolve(null),
   ]);
 
   const pidiffRunning = Boolean(pidiffProbe?.ok && pidiffProbe.body && typeof pidiffProbe.body === "object");
@@ -1510,9 +1518,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     statuspageRunning && typeof statuspageBody?.bind === "string" && statuspageBody.bind
       ? (statuspageBody.bind as string)
       : configuredStatuspageBind;
-  const resolvedSpUrlHost = isWildcardBindAddress(resolvedSpBind) || isLoopbackBindAddress(resolvedSpBind)
-    ? (resolvedSpBind.includes(":") ? "[::1]" : "127.0.0.1")
-    : formatHostForUrl(resolvedSpBind);
+  const resolvedSpUrlHost = formatHostForUrl(resolveLocalProbeHost(resolvedSpBind));
   const resolvedPidiffBind =
     pidiffRunning && typeof pidiffProbe?.body?.bind === "string" && pidiffProbe.body.bind
       ? (pidiffProbe.body.bind as string)

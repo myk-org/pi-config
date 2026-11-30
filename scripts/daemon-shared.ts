@@ -302,7 +302,18 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     if (extraApiRoutes && extraApiRoutes(url, req, res)) return;
 
     // Anti-DNS-rebinding Host validation (requires localhost or IP literal, never attacker domains).
-    if (req.headers.host && !originPattern && !isValidDaemonHostHeader(req.headers.host, listenAddress)) {
+    // Allow Podman containerized peers probing /api/health via host.containers.internal when loopbackOnlyPiWs is false.
+    const isContainerHealthProbe =
+      url.pathname === "/api/health" &&
+      !loopbackOnlyPiWs &&
+      typeof req.headers.host === "string" &&
+      /^host\.containers\.internal(?::\d{1,5})?$/i.test(req.headers.host.trim());
+    if (
+      req.headers.host &&
+      !originPattern &&
+      !isContainerHealthProbe &&
+      !isValidDaemonHostHeader(req.headers.host, listenAddress)
+    ) {
       log(`rejected HTTP request with forbidden Host header: ${req.headers.host}`);
       res.writeHead(403, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Forbidden host" }));

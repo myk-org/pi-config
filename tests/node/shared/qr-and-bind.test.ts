@@ -13,6 +13,7 @@ import {
   isWildcardBindAddress,
   parseBindAddress,
   resolveLanIpv4,
+  resolveLocalProbeHost,
   resolveReachableUrl,
 } from "../../../extensions/shared/lan-host.js";
 import {
@@ -308,6 +309,61 @@ describe("per-service *_bind settings, PiDash API, and daemon origin/loopback gu
     assert.equal(piSent.length, 0);
     assert.equal(sent.length, 1);
     assert.ok(sent[0].includes("restricted to localhost"));
+  });
+
+  it("resolves expanded IPv6 wildcard/loopback and concrete network binds via resolveLocalProbeHost", () => {
+    assert.equal(resolveLocalProbeHost("0.0.0.0"), "127.0.0.1");
+    assert.equal(resolveLocalProbeHost("127.0.0.1"), "127.0.0.1");
+    assert.equal(resolveLocalProbeHost("::"), "::1");
+    assert.equal(resolveLocalProbeHost("0:0:0:0:0:0:0:0"), "::1");
+    assert.equal(resolveLocalProbeHost("::1"), "::1");
+    assert.equal(resolveLocalProbeHost("0:0:0:0:0:0:0:1"), "::1");
+    assert.equal(resolveLocalProbeHost("192.168.1.50"), "192.168.1.50");
+    assert.equal(resolveLocalProbeHost("fd00::5"), "fd00::5");
+  });
+
+  it("permits Podman host.containers.internal /api/health probes when loopbackOnlyPiWs is false and rejects attacker domains", async () => {
+    const tmpUi = fs.mkdtempSync(path.join(os.tmpdir(), "pi-daemon-podman-health-"));
+    try {
+      const daemon = createDaemonServer({
+        port: 0,
+        uiDir: tmpUi,
+        uiName: "test-ui",
+        log: () => {},
+        listenAddress: "127.0.0.1",
+        loopbackOnlyPiWs: false,
+        onPiMessage: () => {},
+        onPiClose: () => {},
+      });
+      await new Promise<void>((resolve) => {
+        daemon.server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const addr = daemon.server.address() as { port: number };
+      const reqWithHost = (hostHeader: string) =>
+        new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const req = http.request(
+            { hostname: "127.0.0.1", port: addr.port, path: "/api/health", headers: { Host: hostHeader } },
+            (res) => {
+              let data = "";
+              res.on("data", (c) => { data += c; });
+              res.on("end", () => resolve({ status: res.statusCode ?? 0, body: data }));
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        });
+
+      const podmanRes = await reqWithHost(`host.containers.internal:${addr.port}`);
+      assert.equal(podmanRes.status, 200);
+      assert.equal(JSON.parse(podmanRes.body).status, "ok");
+
+      const evilRes = await reqWithHost(`rebind.evil.com:${addr.port}`);
+      assert.equal(evilRes.status, 403);
+
+      await new Promise<void>((resolve) => daemon.server.close(() => resolve()));
+    } finally {
+      fs.rmSync(tmpUi, { recursive: true, force: true });
+    }
   });
 
   it("reports live bind in createDaemonServer /api/health", async () => {

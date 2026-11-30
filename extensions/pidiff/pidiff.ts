@@ -23,9 +23,8 @@ import {
 } from "../shared/daemon-manager.js";
 import {
   DEFAULT_BIND_ADDRESS,
-  isLoopbackBindAddress,
-  isWildcardBindAddress,
   parseBindAddress,
+  resolveLocalProbeHost,
 } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { markHumanRelayedPrompt, resolveBridgeSessionKey } from "../shared/session-bridge.js";
@@ -164,10 +163,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     parseBindAddress(getSetting(getPidiffCwd(ctx), "pidiff_bind")) ?? DEFAULT_BIND_ADDRESS;
   const getPidiffHost = (ctx?: any): string => {
     if (hasExplicitHostEnv) return resolvePidiffHost(registrationEnv);
-    const bind = getPidiffBind(ctx);
-    if (isWildcardBindAddress(bind)) return bind === "::" ? "::1" : "127.0.0.1";
-    if (isLoopbackBindAddress(bind)) return bind === "::1" ? "::1" : "127.0.0.1";
-    return bind;
+    return resolveLocalProbeHost(getPidiffBind(ctx));
   };
 
   let lockDir = ""; // TUI-owned management lock dir (.pi/run); never points to shared repo dir for supervised peers

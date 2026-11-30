@@ -137,15 +137,18 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
   });
 
   // Tooltip chrome reserves 4 rows (top border, footer hint, bottom border, 1-row margin)
-  // plus 2 rows inside the body for the blank spacer and URL line.
+  // plus 1 blank spacer row and however many wrapped rows the URL itself requires.
+  const maxBoxWidth = 78;
+  const maxInnerWidth = maxBoxWidth - 4;
+  const urlRowCount = Math.max(1, Math.ceil(visibleWidth(resolved.url) / Math.max(1, maxInnerWidth)));
   const maxBodyRows = termRows !== undefined ? Math.max(1, termRows - 4) : Number.POSITIVE_INFINITY;
   const qrLinesFull = renderQrUnicodeLines(resolved.url, { quietZone: 4, ansi: true });
   let qrLines: string[] | null = null;
   let qrOmittedForHeight = false;
-  if (qrLinesFull && qrLinesFull.length + 2 <= maxBodyRows) {
+  if (qrLinesFull && qrLinesFull.length + 1 + urlRowCount <= maxBodyRows) {
     qrLines = qrLinesFull;
   } else if (qrLinesFull) {
-    // Never render a partially truncated/unscannable QR code on a short terminal.
+    // Never render a partially truncated/unscannable QR code or clip the URL text on a short terminal.
     qrOmittedForHeight = true;
   }
 
