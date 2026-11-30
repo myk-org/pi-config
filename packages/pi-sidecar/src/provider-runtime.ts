@@ -27,6 +27,19 @@ import stripJsonComments from "strip-json-comments";
 import { createLogger, logger } from "./logger.js";
 import { readBoundedResponseBytes, sanitizeUrlForLog } from "./http-helpers.js";
 import { createHttpToolExecutor, normalizeHttpToolConfig } from "./http-tool-executor.js";
+import {
+  normalizeCooldownMinutes,
+  parseProviderModelSpec,
+  readSidecarBackupFailoverConfig,
+  selectBackupModel,
+  type BackupFailoverConfig,
+  type BackupModelCandidate,
+  type BackupModelRegistryLike,
+  type FailedErrorInput,
+  type FailoverContextInfo,
+  type SavedThinkingLevel,
+  type SelectBackupModelResult,
+} from "./backup-failover.js";
 
 const require = createRequire(import.meta.url);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -893,7 +906,8 @@ export function logUnreportedRuntimeDiagnostics(
 export const DEFAULT_TOOLS = ["read", "grep", "find", "ls", "bash"] as const;
 
 /** Methods SessionStore calls on a stored session. */
-export type StoredSession = Pick<AgentSession, "prompt" | "subscribe" | "dispose" | "abort">;
+export type StoredSession = Pick<AgentSession, "prompt" | "subscribe" | "dispose" | "abort"> &
+  Partial<Pick<AgentSession, "setModel" | "setThinkingLevel" | "model" | "thinkingLevel" | "messages" | "sessionManager">>;
 
 /**
  * Marker for a model whose prices were fabricated because its source published
@@ -1037,6 +1051,13 @@ export interface CreateSessionOptions {
   apiKey?: string;
   tools?: string[];
   customTools?: CustomToolConfig[];
+  /**
+   * Optional per-session allowlist of authorized backup `provider/model-id`
+   * candidates. Required for server-credential sessions (`apiKey` unset) so
+   * multi-tenant callers (e.g. RootCoz) never bypass server model grants;
+   * intersected with deployment `backup_models`.
+   */
+  backupModels?: string[];
 }
 
 export interface ProviderStatus {
@@ -1084,6 +1105,24 @@ export interface CreatedRuntimeSession {
   session: StoredSession;
   pricingKnown: boolean;
   customToolNames: string[];
+  modelRegistry?: BackupModelRegistryLike;
+  /** Original resolved primary model (used for cooldown auto-return after backup failover). */
+  primaryModel?: BackupModelCandidate;
+}
+
+export interface SidecarBackupFailoverInput {
+  currentModel: { provider: string; id: string };
+  context: FailoverContextInfo;
+  failedError: FailedErrorInput;
+  streamedContent: boolean;
+  aborted?: boolean;
+  upstreamContextOverflow?: boolean;
+  triedModels: ReadonlySet<string>;
+  thinkingLevel?: SavedThinkingLevel | string;
+  sessionApiKeyProvider?: string;
+  /** Caller-authorized per-session backup allowlist (`provider/model-id` specs). */
+  sessionBackupModels?: readonly string[];
+  modelRegistry?: BackupModelRegistryLike;
 }
 
 /**
@@ -1098,6 +1137,8 @@ export interface ProviderRuntime {
   readonly ready: boolean;
   readonly discoveryError: string | null;
   getInternalDiagnostics?(): readonly AgentSessionRuntimeDiagnostic[];
+  getBackupFailoverConfig?(): BackupFailoverConfig;
+  selectBackupModelForSession?(input: SidecarBackupFailoverInput): SelectBackupModelResult;
   getProviders(): Promise<DiscoveredProvider[]>;
   getModels(): Promise<DiscoveredModel[]>;
   refreshModels(): Promise<DiscoveredModel[]>;
@@ -1134,6 +1175,12 @@ export interface PiProviderRuntimeOptions {
     agentDir: string;
     extensionPaths: string[];
   }) => Promise<InternalRuntimeHandle>;
+  /**
+   * Optional explicit backup-model failover configuration (defaults to startup
+   * snapshot from global `pi-config-settings.json` / `<agentDir>/settings.json`
+   * / `PI_BACKUP_MODEL_FAILOVER_ENABLED` + `PI_BACKUP_MODELS`; default OFF).
+   */
+  backupFailoverConfig?: BackupFailoverConfig;
 }
 
 /**
@@ -1205,6 +1252,7 @@ export class PiProviderRuntime implements ProviderRuntime {
   private readonly trustedKeyScopedProviders: ReadonlyMap<string, TrustedProviderSnapshot>;
 
   private readonly createInternalRuntimeOverride?: PiProviderRuntimeOptions["createInternalRuntime"];
+  private readonly backupFailoverConfig: BackupFailoverConfig;
 
   /**
    * Post-startup `models.json` warning state updated by `runRefreshModels()`.
@@ -1219,6 +1267,13 @@ export class PiProviderRuntime implements ProviderRuntime {
     this.trustedKeyScopedProviders = readTrustedKeyScopedProviders(this.agentDir);
     this.legacyAmbientProviders = options?.legacyAmbientProviders ?? new WeakSet<Provider>();
     this.createInternalRuntimeOverride = options?.createInternalRuntime;
+    this.backupFailoverConfig = options?.backupFailoverConfig
+      ? {
+          enabled: options.backupFailoverConfig.enabled === true,
+          backupModels: [...options.backupFailoverConfig.backupModels],
+          cooldownMinutes: normalizeCooldownMinutes(options.backupFailoverConfig.cooldownMinutes),
+        }
+      : readSidecarBackupFailoverConfig({ settingsSeed: this.settingsSeed });
     if (options?.modelRuntime) {
       this.modelRuntime = options.modelRuntime;
       this.modelRegistry = new ModelRegistry(options.modelRuntime);
@@ -1230,7 +1285,65 @@ export class PiProviderRuntime implements ProviderRuntime {
       settingsSeedKeys: Object.keys(this.settingsSeed).length,
       trustedKeyScopedProviders: this.trustedKeyScopedProviders.size,
       preconfiguredModelRuntime: Boolean(options?.modelRuntime),
+      backupFailoverEnabled: this.backupFailoverConfig.enabled,
+      backupModelCount: this.backupFailoverConfig.backupModels.length,
     });
+  }
+
+  getBackupFailoverConfig(): BackupFailoverConfig {
+    return {
+      enabled: this.backupFailoverConfig.enabled,
+      backupModels: [...this.backupFailoverConfig.backupModels],
+      cooldownMinutes: normalizeCooldownMinutes(this.backupFailoverConfig.cooldownMinutes),
+    };
+  }
+
+  selectBackupModelForSession(input: SidecarBackupFailoverInput): SelectBackupModelResult {
+    if (!this.backupFailoverConfig.enabled) {
+      return { ok: false, reason: "disabled", skipped: [] };
+    }
+
+    // Fail closed for server-credential sessions unless the caller explicitly
+    // passed an authorized per-session `backup_models` allowlist (prevents
+    // multi-tenant callers from bypassing server model grants).
+    if (!input.sessionApiKeyProvider && input.sessionBackupModels === undefined) {
+      runtimeLog.info("backup_model_failover_skipped", {
+        from: `${input.currentModel.provider}/${input.currentModel.id}`,
+        reason: "session_backup_not_authorized",
+      });
+      return { ok: false, reason: "session_backup_not_authorized", skipped: [] };
+    }
+
+    let candidates = this.backupFailoverConfig.backupModels;
+    if (input.sessionBackupModels !== undefined) {
+      const allowed = new Set<string>();
+      for (const raw of input.sessionBackupModels) {
+        const parsed = parseProviderModelSpec(raw);
+        if (parsed) allowed.add(`${parsed.provider}/${parsed.model}`);
+      }
+      candidates = candidates.filter((spec) => {
+        const parsed = parseProviderModelSpec(spec);
+        return parsed !== null && allowed.has(`${parsed.provider}/${parsed.model}`);
+      });
+    }
+
+    return selectBackupModel(
+      candidates,
+      input.context,
+      input.failedError,
+      {
+        enabled: this.backupFailoverConfig.enabled,
+        modelRegistry: input.modelRegistry ?? this.modelRegistry,
+        currentModel: input.currentModel,
+        triedModels: input.triedModels,
+        thinkingLevel: input.thinkingLevel,
+        streamedContent: input.streamedContent,
+        aborted: input.aborted,
+        upstreamContextOverflow: input.upstreamContextOverflow,
+        restrictToProvider: input.sessionApiKeyProvider,
+        excludedProviders: HEADLESS_EXCLUDED_PROVIDERS,
+      },
+    );
   }
 
   get ready(): boolean {
@@ -1960,6 +2073,8 @@ export class PiProviderRuntime implements ProviderRuntime {
       session,
       pricingKnown: hasKnownPricing(model),
       customToolNames,
+      modelRegistry: apiKey === undefined ? this.modelRegistry : new ModelRegistry(modelRuntime),
+      primaryModel: model,
     };
   }
 

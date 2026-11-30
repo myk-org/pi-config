@@ -179,11 +179,12 @@ pi-config/
 │   │   ├── compact-message-renderer.ts # Shared compact 1-line / Ctrl+O expandable TUI message renderer primitives (`extractSummaryLine`, `createCompactOneLineComponent`, `createExpandedCustomBox`)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge
 │   │   └── ui/                      # Shared UI components and browser helpers (cn, createBrowserLogger, useSharedWebSocket) used by pidash-ui and pidiff-ui
-│   └── providers/                  # Default model restore & thinking-level persistence extension
-│       ├── index.ts                # Extension entry — delegates to registerSessionRestore (skips meta invocations)
+│   └── providers/                  # Default model restore, thinking-level persistence & opt-in backup-model failover extension
+│       ├── index.ts                # Extension entry — delegates to registerSessionRestore & registerBackupModelFailover (skips meta invocations)
 │       ├── session-restore.ts      # Unified session_start / model_select / thinking_level_select / session_shutdown restore lifecycle (#1360)
 │       ├── restore-default-model.ts # Cold-start restore of saved default (provider-agnostic) after auth-race fallback (#753)
-│       └── last-thinking-level.ts  # Per-model thinking-level persistence, locking, clamping, and policy helpers
+│       ├── last-thinking-level.ts  # Per-model thinking-level persistence, locking, clamping, and policy helpers
+│       └── backup-failover.ts      # Opt-in pre-stream backup-model failover with availability, image-capability, <90% context-fit, thinking clamping & cooldown auto-return (#1580)
 ├── templates/                       # Immutable prompt templates (source files for /create-* commands)
 │   └── coms-feature-manager-prompt.md  # Coms feature manager template
 ├── prompts/                         # Prompt templates (slash commands)
@@ -268,7 +269,8 @@ pi-config/
 │       │   ├── index.ts             # Public API + startSidecar()
 │       │   ├── server.ts            # CLI entry point
 │       │   ├── sessions.ts          # SessionStore — active sessions, SSE streaming, redaction holdback, abort, transcripts
-│       │   ├── provider-runtime.ts  # ProviderRuntime seam + PiProviderRuntime (extension resolution, snapshots, SDK runtime, discovery, session creation)
+│       │   ├── provider-runtime.ts  # ProviderRuntime seam + PiProviderRuntime (extension resolution, snapshots, SDK runtime, discovery, session creation, backup failover)
+│       │   ├── backup-failover.ts   # Opt-in pre-stream backup-model failover & cooldown auto-return mirrored for sidecar rootDir (#1580)
 │       │   ├── http-tool-executor.ts # HTTP-backed custom tool execution
 │       │   ├── watchdog.ts          # Health-check poller for companion backend
 │       │   ├── pi-version.ts        # Pi SDK version floor assertion
@@ -281,7 +283,7 @@ pi-config/
 │       │   ├── clean-dist.mjs       # Portable postbuild: strip dist/.gitignore + Python artifacts
 │       │   └── enforce-protobufjs-floor.mjs # Postinstall protobufjs version fix
 │       ├── tests/                   # Sidecar tests
-│       │   ├── test_ts/             # TypeScript unit tests (node:test)
+│       │   ├── test_ts/             # TypeScript unit tests (node:test, incl. backup-failover.test.ts)
 │       │   ├── test_python/         # Python client tests (pytest)
 │       │   └── e2e/                 # End-to-end live battery (opt-in: pytest -m e2e)
 │       ├── examples/               # Usage examples (Python + TypeScript)
@@ -303,7 +305,7 @@ pi-config/
 ├── pi-config-settings.example.json  # Example project settings file (plain JSON)
 ├── tests/                           # Test suite
 │   ├── node/                        # Node.js tests (tsx + node:test)
-│   │   ├── providers/               # index, session-restore, restore-default-model, last-thinking-level tests
+│   │   ├── providers/               # index, session-restore, restore-default-model, last-thinking-level, backup-failover tests
 │   │   ├── orchestrator/            # Orchestrator extension tests
 │   │   ├── pidiff/                  # Pidiff extension tests
 │   │   └── shared/                  # Shared tests (oneshot, coms, daemon, pricing-provenance, provider-stream-log, OpenAI-compatible discovery)

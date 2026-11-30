@@ -37,6 +37,10 @@ export type SessionRestoreOptions = {
   thinkingStatePath?: string;
   /** CLI argv scanned for --model/--provider/--models/--thinking overrides. */
   argv?: string[];
+  /** Optional hook invoked on session_start and session_shutdown to reset sibling extension state. */
+  onSessionReset?: () => void;
+  /** Optional hook invoked on model_select to notify sibling extension state without adding a second listener. */
+  onModelSelect?: (event: { model?: { provider?: unknown; id?: unknown }; source?: unknown }) => void;
 };
 
 export type SessionRestoreHandle = {
@@ -314,6 +318,7 @@ export function registerSessionRestore(
     cancelPendingRestore("session_start");
     suppressedEvents.length = 0;
     activeTransientModels.length = 0;
+    opts.onSessionReset?.();
 
     activeModelKey = modelThinkingKey(ctx?.model);
     preserveCliLevel = hasExplicitThinkingArg(opts.argv ?? process.argv);
@@ -338,6 +343,7 @@ export function registerSessionRestore(
   });
 
   pi.on("model_select", (event, ctx) => {
+    opts.onModelSelect?.(event);
     const selectedKey = modelThinkingKey(event.model);
     const currentKey = modelThinkingKey(ctx.model);
     if (selectedKey !== currentKey) {
@@ -426,6 +432,7 @@ export function registerSessionRestore(
     cancelPendingRestore("session_shutdown");
     suppressedEvents.length = 0;
     activeTransientModels.length = 0;
+    opts.onSessionReset?.();
     log.debug("session-restore shutdown cleanup completed");
   });
 
