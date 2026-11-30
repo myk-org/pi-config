@@ -187,7 +187,7 @@ def build_fixture_repo(tmp_path: Path) -> Path:
     """Build the fixture repo (plain builder — reusable by other test modules)."""
     repo = tmp_path / "repo"
     repo.mkdir()
-    git(repo, "init")
+    git(repo, "init", "-b", "main")
     git(repo, "config", "user.email", "test@example.com")
     git(repo, "config", "user.name", "Test")
     write_map(repo, VALID_MAP)

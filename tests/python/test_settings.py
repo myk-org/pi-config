@@ -125,7 +125,7 @@ def test_legacy_jsonc_settings_file_is_ignored(_isolated_settings: Path) -> None
 
 def _git_track(repo: Path, *paths: Path) -> None:
     """Create a git repo at `repo` that tracks `paths` (already on disk)."""
-    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
     # -f: a developer's global gitignore commonly ignores `.pi`.
     subprocess.run(
         ["git", "-C", str(repo), "add", "-f", "--", *(str(p) for p in paths)],

@@ -18,8 +18,10 @@ def _run_fetch(url: str, output_dir: Path) -> dict[str, Any] | int:
         patch.object(fetch, "run_gh_api", return_value={}),
         patch.object(fetch, "fetch_review_threads", return_value=[]),
         patch.object(fetch, "fetch_coderabbit_body_comments", return_value=[]),
+        patch.object(fetch, "fetch_qodo_cli_threads", return_value=(None, None)),
         patch.object(fetch, "fetch_qodo_sticky_findings", return_value=[]),
         patch.object(fetch, "fetch_qodo_reply_comments", return_value=[]),
+        patch.object(fetch, "is_qodo_approved", return_value=None),
         patch.object(fetch, "process_and_categorize", return_value={"human": [], "qodo": [], "coderabbit": []}),
         patch.object(fetch, "auto_skip_replied_findings"),
     ):

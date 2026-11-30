@@ -293,7 +293,7 @@ class TestBumpScoped:
     def test_without_map_refuses_and_exits_one(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         repo = tmp_path / "plain"
         repo.mkdir()
-        git(repo, "init")
+        git(repo, "init", "-b", "main")
         with pytest.raises(SystemExit) as excinfo:
             bump_scoped_run(repo)
         assert excinfo.value.code == 1

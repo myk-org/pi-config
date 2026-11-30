@@ -22,7 +22,6 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -56,28 +55,27 @@ def test_docs_tree_carries_no_generated_output() -> None:
     )
 
 
-def test_generator_builds_from_tracked_sources() -> None:
+def test_generator_builds_from_tracked_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Every tracked page still builds from the sources in the tree."""
     generate = pytest.importorskip(
         "pi_docsite.generate",
         reason="docs dependency group is not installed (uv run --group docs ...)",
     )
 
-    scratch_parent = REPO_ROOT / ".pi" / "tmp"
-    scratch_parent.mkdir(parents=True, exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(dir=scratch_parent, prefix="docsgen-guard-"))
-    try:
-        staged = scratch / "docs"
-        staged.mkdir()
-        sources = sorted(DOCS.glob("*.md"))
-        assert sources, "docs/ has no markdown sources"
-        for source in [*sources, DOCS / "nav.json"]:
-            shutil.copy2(source, staged / source.name)
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
+    monkeypatch.setattr(generate.Path, "home", classmethod(lambda _cls: isolated_home))
+    monkeypatch.setattr(generate, "_discover_repo_url", lambda _docs_dir: "")
 
-        assert generate.main(["--docs-dir", str(staged), "--tagline", TAGLINE]) == 0
+    staged = tmp_path / "docs"
+    staged.mkdir()
+    sources = sorted(DOCS.glob("*.md"))
+    assert sources, "docs/ has no markdown sources"
+    for source in [*sources, DOCS / "nav.json"]:
+        shutil.copy2(source, staged / source.name)
 
-        produced = {path.stem for path in staged.glob("*.html")}
-        missing = [source.stem for source in sources if source.stem not in produced]
-        assert not missing, f"pages that did not render: {', '.join(missing)}"
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+    assert generate.main(["--docs-dir", str(staged), "--tagline", TAGLINE]) == 0
+
+    produced = {path.stem for path in staged.glob("*.html")}
+    missing = [source.stem for source in sources if source.stem not in produced]
+    assert not missing, f"pages that did not render: {', '.join(missing)}"

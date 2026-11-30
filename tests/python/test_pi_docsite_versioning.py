@@ -11,6 +11,7 @@ These tests assert the contract, so a later packaging change that reintroduces a
 second version source fails here rather than at release time.
 """
 
+import os
 import re
 import tomllib
 from pathlib import Path
@@ -19,6 +20,11 @@ import pytest
 
 PKG = Path(__file__).resolve().parents[2] / "packages" / "pi-docsite"
 ATTR = "pi_docsite.__version__"
+# Capture the pre-isolation host uv cache before conftest.py redirects HOME/XDG_CACHE_HOME
+# so `uv build --offline` reuses already-cached build backend wheels without hitting PyPI.
+_HOST_UV_CACHE_DIR = Path(
+    os.environ.get("UV_CACHE_DIR") or (Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "uv")
+)
 
 
 def _declared_version() -> str:
@@ -61,7 +67,7 @@ def test_package_exposes_a_version() -> None:
     assert version.count(".") == 2, f"expected a semver, got {version!r}"
 
 
-def test_wheel_metadata_matches_the_package() -> None:
+def test_wheel_metadata_matches_the_package(tmp_path: Path) -> None:
     """Build the wheel and read the version off the artifact, not the manifest.
 
     Asserting only the pyproject contract would pass even if the build backend
@@ -69,7 +75,6 @@ def test_wheel_metadata_matches_the_package() -> None:
     """
     import shutil
     import subprocess
-    import tempfile
     import zipfile
 
     if shutil.which("uv") is None:
@@ -78,23 +83,54 @@ def test_wheel_metadata_matches_the_package() -> None:
     # would mean a broken wheel build passes the suite, which is the packaging
     # break this test exists to catch.
 
-    with tempfile.TemporaryDirectory() as tmp:
+    staged_pkg = tmp_path / "pi-docsite"
+    shutil.copytree(
+        PKG,
+        staged_pkg,
+        ignore=shutil.ignore_patterns("build", "*.egg-info", "__pycache__", "tests"),
+    )
+    out_dir = tmp_path / "dist"
+    out_dir.mkdir()
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
+    base_cmd = ["uv", "build", "--project", str(staged_pkg), "--wheel", "--out-dir", str(out_dir)]
+
+    result: subprocess.CompletedProcess[str] | None = None
+    if _HOST_UV_CACHE_DIR.is_dir():
+        offline_env = os.environ | {
+            "HOME": str(isolated_home),
+            "UV_CACHE_DIR": str(_HOST_UV_CACHE_DIR),
+        }
         result = subprocess.run(
-            ["uv", "build", "--project", str(PKG), "--wheel", "--out-dir", tmp],
+            [*base_cmd, "--offline"],
             capture_output=True,
             text=True,
             check=False,
+            env=offline_env,
         )
-        assert result.returncode == 0, f"wheel build failed:\n{result.stderr[-800:]}"
-        wheels = list(Path(tmp).glob("*.whl"))
-        assert wheels, "no wheel produced"
-        with zipfile.ZipFile(wheels[0]) as zf:
-            metadata = next(n for n in zf.namelist() if n.endswith("METADATA"))
-            version = next(
-                line.split(": ", 1)[1]
-                for line in zf.read(metadata).decode().splitlines()
-                if line.startswith("Version:")
-            )
+
+    if result is None or result.returncode != 0:
+        uv_cache = tmp_path / "uv-cache"
+        uv_cache.mkdir()
+        fallback_env = os.environ | {
+            "HOME": str(isolated_home),
+            "UV_CACHE_DIR": str(uv_cache),
+        }
+        result = subprocess.run(
+            base_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=fallback_env,
+        )
+    assert result.returncode == 0, f"wheel build failed:\n{result.stderr[-800:]}"
+    wheels = list(out_dir.glob("*.whl"))
+    assert wheels, "no wheel produced"
+    with zipfile.ZipFile(wheels[0]) as zf:
+        metadata = next(n for n in zf.namelist() if n.endswith("METADATA"))
+        version = next(
+            line.split(": ", 1)[1] for line in zf.read(metadata).decode().splitlines() if line.startswith("Version:")
+        )
 
     declared = _declared_version()
 

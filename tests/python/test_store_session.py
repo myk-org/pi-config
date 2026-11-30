@@ -306,7 +306,9 @@ def test_session_findings_stored_alongside_ordinary_rows(project_root: Path) -> 
         conn.close()
 
 
-def test_status_report_renders_session_findings(project_root: Path, tmp_path: Path) -> None:
+def test_status_report_renders_session_findings(
+    project_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """reviews status must render stored session findings into the HTML report."""
     findings = [
         _finding("uuid-1", "Rendered finding title", "Desc one", "sha-aaa", "2026-02-01T10:00:00+00:00"),
@@ -319,12 +321,9 @@ def test_status_report_renders_session_findings(project_root: Path, tmp_path: Pa
     import myk_pi_tools.reviews.status as status_mod
     from myk_pi_tools.reviews.status import run as status_run
 
-    monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(status_mod, "get_project_root", lambda: project_root)
-    try:
-        status_run(pr_number=939, output_dir=str(output_dir))
-    finally:
-        monkeypatch.undo()
+    monkeypatch.setattr(status_mod, "run_gh", lambda *_a, **_kw: (1, "", "mocked"))
+    status_run(pr_number=939, output_dir=str(output_dir))
 
     html_path = output_dir / "review-status-939.html"
     assert html_path.exists(), "HTML report generated for a session-reviewed PR"
