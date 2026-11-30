@@ -28,6 +28,11 @@ import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import {
+  DEFAULT_BIND_ADDRESS,
+  resolveReachableUrl,
+} from "../shared/lan-host.js";
+import { renderQrUnicodeLines } from "../shared/qr-unicode.js";
+import {
   attachTooltipTui,
   dismissTooltip,
   showTooltip,
@@ -54,15 +59,25 @@ export const SLOTS = {
 
 export type StatusBarSlot = keyof typeof SLOTS;
 
-/** Canonical footer tooltip slots supported in Part 1 (`coms`, `tasks`, and loopback daemon links are explicitly excluded). */
-export type FooterTooltipSlot = "async" | "crons" | "worktrees" | "ctx";
-export type FooterTooltipSlotInput = FooterTooltipSlot | "cron" | "worktree";
+/** Canonical footer tooltip slots (`coms` and `tasks` remain explicitly excluded). */
+export type FooterTooltipSlot =
+  | "async"
+  | "crons"
+  | "worktrees"
+  | "ctx"
+  | "pidash"
+  | "pidiff"
+  | "statuspage";
+export type FooterTooltipSlotInput = FooterTooltipSlot | "cron" | "worktree" | "status";
 export type FooterTooltipProvider = (theme?: Theme) => TooltipContent | null | undefined;
 
 const STATUS_KEY_TO_TOOLTIP_SLOT: ReadonlyMap<string, FooterTooltipSlot> = new Map([
   [SLOTS.async, "async"],
   [SLOTS.crons, "crons"],
   [SLOTS.worktrees, "worktrees"],
+  ["8-diff", "pidiff"],
+  ["9-pidash", "pidash"],
+  [SLOTS.statuspage, "statuspage"],
 ]);
 
 const slotTooltipProviders = new Map<FooterTooltipSlot, FooterTooltipProvider>();
@@ -72,7 +87,84 @@ function normalizeFooterTooltipSlot(slot: FooterTooltipSlotInput): FooterTooltip
   if (slot === "crons" || slot === "cron") return "crons";
   if (slot === "worktrees" || slot === "worktree") return "worktrees";
   if (slot === "ctx") return "ctx";
+  if (slot === "pidash") return "pidash";
+  if (slot === "pidiff") return "pidiff";
+  if (slot === "statuspage" || slot === "status") return "statuspage";
   return null;
+}
+
+export interface DaemonQrTooltipOptions {
+  /** Human-readable service title (e.g. `"pi-dash"`, `"pi-diff"`, `"status"`). */
+  service: string;
+  /** Settings key for remote bind hint (e.g. `"pidash_bind"`, `"pidiff_bind"`, `"statuspage_bind"`). */
+  settingKey: "pidash_bind" | "pidiff_bind" | "statuspage_bind";
+  port: number;
+  bind?: string | null;
+  path?: string;
+  interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"];
+  theme?: Theme;
+}
+
+const QR_TOOLTIP_CACHE_TTL_MS = 10_000;
+const qrTooltipCache = new Map<string, { at: number; content: TooltipContent }>();
+
+/**
+ * Build a cached QR code hover/click tooltip for a footer daemon link (`pidash`, `pidiff`, `status`).
+ * Encodes the reachable URL as Unicode half-blocks with black-on-white contrast, and shows a
+ * settings hint when bound to loopback (`127.0.0.1` / `::1`).
+ */
+export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipContent {
+  const bindStr = opts.bind ?? DEFAULT_BIND_ADDRESS;
+  const pathStr = opts.path ?? "";
+  const useCache = opts.interfaces === undefined;
+  const cacheKey = `${opts.service}|${opts.settingKey}|${opts.port}|${bindStr}|${pathStr}`;
+  const now = Date.now();
+  if (useCache) {
+    const cached = qrTooltipCache.get(cacheKey);
+    if (cached && now - cached.at < QR_TOOLTIP_CACHE_TTL_MS) {
+      return cached.content;
+    }
+  }
+
+  const resolved = resolveReachableUrl({
+    bind: bindStr,
+    port: opts.port,
+    path: pathStr,
+    interfaces: opts.interfaces,
+  });
+  const qrLines = renderQrUnicodeLines(resolved.url, { quietZone: 2, ansi: true });
+  const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
+    if (!opts.theme) return text;
+    try { return opts.theme.fg(color, text); } catch { return text; }
+  };
+
+  const lines: string[] = [];
+  if (qrLines && qrLines.length > 0) {
+    lines.push(...qrLines);
+    lines.push("");
+  }
+  lines.push(fg("accent", resolved.url));
+
+  const footerHint = resolved.isLoopback
+    ? `bound to ${resolved.bind} — set ${opts.settingKey} in /pi-config-settings for remote access`
+    : `bind ${resolved.bind} · scan to open ${opts.service}`;
+
+  const content: TooltipContent = {
+    title: `${opts.service} QR`,
+    lines,
+    footerHint,
+    maxWidth: 78,
+    maxLines: Math.max(24, lines.length),
+  };
+
+  if (useCache) {
+    qrTooltipCache.set(cacheKey, { at: now, content });
+    if (qrTooltipCache.size > 16) {
+      const oldest = qrTooltipCache.keys().next().value;
+      if (oldest !== undefined) qrTooltipCache.delete(oldest);
+    }
+  }
+  return content;
 }
 
 /** Register (or clear with `undefined`) a hover/click tooltip provider for a supported footer slot. */
@@ -102,6 +194,7 @@ export function clearSlotTooltip(slot: FooterTooltipSlotInput): void {
 /** Clear all registered footer tooltip providers (for shutdown / tests). */
 export function clearAllSlotTooltips(): void {
   slotTooltipProviders.clear();
+  qrTooltipCache.clear();
 }
 
 /** Rendered column span for a single extension status slot inside `formatExtensionStatusLinesWithSpans`. */

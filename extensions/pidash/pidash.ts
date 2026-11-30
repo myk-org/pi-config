@@ -25,10 +25,17 @@ import {
   spawnDaemon as spawnDaemonGeneric,
 } from "../shared/daemon-manager.js";
 import { getSetting } from "../orchestrator/project-settings.js";
+import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
 import { extractQaFromSession, jumpToQaPair } from "../orchestrator/qa-overlay.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { firstLiveExtensionCtx, isLiveExtensionCtx, resolveSessionStartCtx } from "../shared/live-ctx.js";
 import { markBrowserDispatch } from "../shared/ui-bridge.js";
+import {
+  DEFAULT_BIND_ADDRESS,
+  isLoopbackBindAddress,
+  isWildcardBindAddress,
+  parseBindAddress,
+} from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { extractToolContentText } from "../shared/pidash-transcript-reducer.js";
 import {
@@ -83,12 +90,20 @@ let currentPiEvents: any = null;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
-function spawnDaemon(port: number): void {
+function resolvePidashConnectHost(bind: string, env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.PI_PIDASH_HOST?.trim();
+  if (override) return override;
+  if (isWildcardBindAddress(bind)) return bind === "::" ? "::1" : "127.0.0.1";
+  if (isLoopbackBindAddress(bind)) return bind === "::1" ? "::1" : "127.0.0.1";
+  return bind;
+}
+
+function spawnDaemon(port: number, bind = DEFAULT_BIND_ADDRESS): void {
   ensureUiBuilt(import.meta.url, "pidash-ui", debugLog);
   spawnDaemonGeneric({
     serverScript: "pidash-server.ts",
     logFile: path.join(process.env.HOME || "/tmp", ".pi", "pidash-server.log"),
-    env: { PI_PIDASH_PORT: String(port) },
+    env: { PI_PIDASH_PORT: String(port), PI_PIDASH_BIND: bind },
     log: debugLog,
   });
 }
@@ -1276,7 +1291,11 @@ export function registerPidash(
 
   // ── Shared daemon client adapter ───────────────────────────────────
 
-  const pidashHost = resolvePidashHost(registrationEnv);
+  const pidashBind = parseBindAddress(getSetting(projectCwd, "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
+  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDASH_HOST || "").trim());
+  const pidashHost = hasExplicitHostEnv
+    ? resolvePidashHost(registrationEnv)
+    : resolvePidashConnectHost(pidashBind, registrationEnv);
 
   const client = createDaemonClient<{ git: GitStatus; worktrees: WorktreeSummary | null }>(pi, {
     name: "pidash",
@@ -1289,12 +1308,13 @@ export function registerPidash(
     strictCommandUsage: true,
     reconnectPollIntervalMs: opts.reconnectPollIntervalMs,
     shouldConnectCtx: canConnectCtx,
-    // Only interactive TUI sessions targeting local loopback auto-spawn pidash-server; supervised
+    // Only interactive TUI sessions targeting the local host auto-spawn pidash-server; supervised
     // COMS RPC peers and containerized peers (`PI_PIDASH_HOST=host.containers.internal`) attach without spawning locally.
-    shouldAutoSpawn: (ctx) => ctx?.mode === "tui" && isLocalDaemonHost(pidashHost),
+    shouldAutoSpawn: (ctx) => ctx?.mode === "tui" && (!hasExplicitHostEnv || isLocalDaemonHost(pidashHost)),
 
     spawn() {
-      spawnDaemon(pidashPort);
+      const freshBind = parseBindAddress(getSetting(projectCwd, "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
+      spawnDaemon(pidashPort, freshBind);
       return pidashPort;
     },
 
@@ -1430,6 +1450,16 @@ export function registerPidash(
       if (ctx.hasUI) {
         const link = hyperlink("pi-dash", `http://localhost:${pidashPort}`);
         ctx.ui.setStatus("9-pidash", ctx.ui.theme.fg("accent", link));
+        setSlotTooltip("pidash", (theme) => {
+          const bind = parseBindAddress(getSetting(ctx.cwd || projectCwd, "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
+          return buildDaemonQrTooltip({
+            service: "pi-dash",
+            settingKey: "pidash_bind",
+            port: pidashPort,
+            bind,
+            theme,
+          });
+        });
       }
     },
 
@@ -1446,6 +1476,7 @@ export function registerPidash(
     },
 
     onBeforeShutdown(event, activeWs, isConnected) {
+      clearSlotTooltip("pidash");
       const cleared = clearPendingUiRequests(pendingUiStore);
       if (cleared > 0) log.debug("cleared pending UI requests on session_shutdown", { count: cleared });
       if (activeWs && isConnected) {

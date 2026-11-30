@@ -953,3 +953,46 @@ def test_untrusted_tool_fencing_mistyped_env_warns_and_keeps_default(
     with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
         assert get_setting("untrusted_tool_fencing", cwd=_isolated_settings) is True
     assert any("settings_bool_env_invalid" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("key", "env_name"),
+    [
+        ("pidash_bind", "PI_PIDASH_BIND"),
+        ("pidiff_bind", "PI_PIDIFF_BIND"),
+        ("statuspage_bind", "PI_STATUSPAGE_BIND"),
+    ],
+)
+def test_daemon_bind_settings_defaults_validation_and_global_only(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    env_name: str,
+) -> None:
+    assert SETTINGS_KEYS[key].get("global_only") is True
+    assert get_setting(key, cwd=_isolated_settings) == "127.0.0.1"
+
+    # Project file cannot override global_only bind settings
+    proj_dir = _isolated_settings / ".pi"
+    proj_dir.mkdir(exist_ok=True)
+    (proj_dir / "pi-config-settings.json").write_text(json.dumps({key: "0.0.0.0"}), encoding="utf-8")
+    assert get_setting(key, cwd=_isolated_settings) == "127.0.0.1"
+
+    # Valid env override works when global file is absent
+    monkeypatch.setenv(env_name, "0.0.0.0")
+    assert get_setting(key, cwd=_isolated_settings) == "0.0.0.0"
+
+    # Bracketed IPv6 normalizes cleanly
+    monkeypatch.setenv(env_name, " [::] ")
+    assert get_setting(key, cwd=_isolated_settings) == "::"
+
+    # Invalid env falls back to default
+    monkeypatch.setenv(env_name, "not an ip\n0.0.0.0")
+    assert get_setting(key, cwd=_isolated_settings) == "127.0.0.1"
+
+    # Valid global file overrides env
+    monkeypatch.setenv(env_name, "0.0.0.0")
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({key: "100.64.1.2"}), encoding="utf-8")
+    assert get_setting(key, cwd=_isolated_settings) == "100.64.1.2"

@@ -23,10 +23,22 @@ import {
   type DaemonActionResult,
 } from "../shared/daemon-manager.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
+import {
+  DEFAULT_BIND_ADDRESS,
+  isLoopbackBindAddress,
+  isWildcardBindAddress,
+  parseBindAddress,
+} from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { getSetting } from "../orchestrator/project-settings.js";
-import { clearSlot, setSlot } from "../orchestrator/status-bar.js";
+import {
+  buildDaemonQrTooltip,
+  clearSlot,
+  clearSlotTooltip,
+  setSlot,
+  setSlotTooltip,
+} from "../orchestrator/status-bar.js";
 import { resolveRepoRoot } from "../orchestrator/utils.js";
 
 const log = createLogger("statuspage");
@@ -39,6 +51,7 @@ const STARTUP_WAIT_SECONDS = 15;
 export interface StatuspageLockInfo {
   pid: number;
   port: number;
+  bind?: string;
   url: string;
   hub: boolean;
   startedAt?: string;
@@ -48,6 +61,7 @@ export interface StatuspageHealth {
   ok: boolean;
   status: string;
   port: number;
+  bind?: string;
   pid: number | null;
   hub: boolean;
   repos: number;
@@ -63,7 +77,7 @@ export interface StatuspageRegisterOptions {
   homeDir?: string;
   lockfilePath?: string;
   probeHealthFn?: (port: number) => Promise<StatuspageHealth | null>;
-  spawnServerFn?: (port: number, repoRoot: string | null, lockfilePath: string) => void;
+  spawnServerFn?: (port: number, repoRoot: string | null, lockfilePath: string, bind?: string) => void;
   stopPidFn?: (pid: number) => boolean;
   registerRepoFn?: (port: number, repoRoot: string, label: string) => Promise<{ ok: boolean; slug?: string; url?: string }>;
   waitReadyFn?: (port: number, maxWaitSeconds: number) => Promise<boolean>;
@@ -121,6 +135,7 @@ export function readStatuspageLockfile(lockfilePath: string): StatuspageLockInfo
     return {
       pid,
       port,
+      bind: typeof raw.bind === "string" && raw.bind ? raw.bind : undefined,
       url: typeof raw.url === "string" && raw.url ? raw.url : `http://127.0.0.1:${port}`,
       hub: Boolean(raw.hub),
       startedAt: typeof raw.startedAt === "string" ? raw.startedAt : undefined,
@@ -172,6 +187,7 @@ export function probeStatuspageHealth(port: number, host = "127.0.0.1"): Promise
                 ok: true,
                 status: parsed.status,
                 port: Number.isInteger(parsed.port) ? parsed.port : port,
+                bind: typeof parsed.bind === "string" && parsed.bind ? parsed.bind : undefined,
                 pid: Number.isInteger(parsed.pid) ? parsed.pid : null,
                 hub: Boolean(parsed.hub),
                 repos: typeof parsed.repos === "number" ? parsed.repos : 0,
@@ -261,11 +277,16 @@ function defaultResolveRepoRoot(cwd: string): string | null {
   }
 }
 
-function defaultSpawnServer(port: number, repoRoot: string | null, lockfilePath: string): void {
+function defaultSpawnServer(
+  port: number,
+  repoRoot: string | null,
+  lockfilePath: string,
+  bind = DEFAULT_BIND_ADDRESS,
+): void {
   const serverScript = resolveStatuspageServerScript();
   const logFile = path.join(path.dirname(lockfilePath), "statuspage-server.log");
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
-  const args = [serverScript, "--hub", "--port", String(port), "--lockfile", lockfilePath];
+  const args = [serverScript, "--hub", "--port", String(port), "--bind", bind, "--lockfile", lockfilePath];
   if (repoRoot) {
     args.push("--repo-dir", repoRoot);
   }
@@ -274,12 +295,12 @@ function defaultSpawnServer(port: number, repoRoot: string | null, lockfilePath:
     const child = spawn("python3", args, {
       detached: true,
       stdio: ["ignore", outFd, outFd],
-      env: { ...process.env },
+      env: { ...process.env, PI_STATUSPAGE_BIND: bind },
     });
     child.unref();
-    log.info("spawned statuspage daemon port=%d pid=%d repo=%s", port, child.pid ?? 0, repoRoot ?? "none");
+    log.info("spawned statuspage daemon bind=%s port=%d pid=%d repo=%s", bind, port, child.pid ?? 0, repoRoot ?? "none");
   } catch (err: any) {
-    log.error("statuspage spawn failed", { error: err?.message ?? String(err), port });
+    log.error("statuspage spawn failed", { error: err?.message ?? String(err), port, bind });
   } finally {
     try {
       fs.closeSync(outFd);
@@ -314,8 +335,16 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   }
 
   const configuredPort = Number(getSetting(projectCwd, "statuspage_port")) || DEFAULT_STATUSPAGE_PORT;
+  const resolveConfiguredBind = (): string =>
+    parseBindAddress(getSetting(projectCwd, "statuspage_bind")) ?? DEFAULT_BIND_ADDRESS;
+  const resolveProbeHost = (): string => {
+    const bind = resolveConfiguredBind();
+    if (isWildcardBindAddress(bind)) return bind === "::" ? "::1" : "127.0.0.1";
+    if (isLoopbackBindAddress(bind)) return bind === "::1" ? "::1" : "127.0.0.1";
+    return bind;
+  };
   const lockfilePath = opts.lockfilePath ?? resolveStatuspageLockfilePath(opts.homeDir);
-  const probeHealth = opts.probeHealthFn ?? ((p: number) => probeStatuspageHealth(p));
+  const probeHealth = opts.probeHealthFn ?? ((p: number) => probeStatuspageHealth(p, resolveProbeHost()));
   const spawnServer = opts.spawnServerFn ?? defaultSpawnServer;
   const stopPid = opts.stopPidFn ?? defaultStopPid;
   const registerRepo = opts.registerRepoFn ?? registerRepoWithStatuspage;
@@ -346,11 +375,26 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   function updateTuiSlot(ctx: any): void {
     if (!ctx?.hasUI || !isLiveExtensionCtx(ctx)) return;
     if (activePort) {
-      const url = buildStatuspageRepoUrl(activePort, activeSlug);
+      const portSnapshot = activePort;
+      const slugSnapshot = activeSlug;
+      const url = buildStatuspageRepoUrl(portSnapshot, slugSnapshot);
       const label = hyperlink("status", url);
       setSlot("statuspage", ctx.ui.theme.fg("accent", label), ctx);
+      setSlotTooltip("statuspage", (theme) => {
+        const bind = resolveConfiguredBind();
+        const urlPath = slugSnapshot ? `/?repo=${encodeURIComponent(slugSnapshot)}` : "";
+        return buildDaemonQrTooltip({
+          service: "status",
+          settingKey: "statuspage_bind",
+          port: portSnapshot,
+          bind,
+          path: urlPath,
+          theme,
+        });
+      });
     } else {
       clearSlot("statuspage", ctx);
+      clearSlotTooltip("statuspage");
     }
   }
 
@@ -411,10 +455,12 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     }
 
     const repoRoot = resolveRoot(cwd);
+    const configuredBind = resolveConfiguredBind();
     if (notifyProgress && ctx?.hasUI && isLiveExtensionCtx(ctx)) {
-      ctx.ui.notify(`Starting statuspage on 127.0.0.1:${configuredPort}…`, "info");
+      const displayHost = configuredBind.includes(":") ? `[${configuredBind}]` : configuredBind;
+      ctx.ui.notify(`Starting statuspage on ${displayHost}:${configuredPort}…`, "info");
     }
-    spawnServer(configuredPort, repoRoot, lockfilePath);
+    spawnServer(configuredPort, repoRoot, lockfilePath, configuredBind);
     const ready = await waitReady(configuredPort, STARTUP_WAIT_SECONDS);
     if (isStale()) return { ok: false, running: false, port: null, text: "statuspage start superseded." };
     if (!ready) {
@@ -571,6 +617,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   pi.on("session_shutdown", () => {
     shutDown = true;
     sessionGen++;
+    clearSlotTooltip("statuspage");
     if (lastCtx) {
       clearSlot("statuspage", lastCtx);
       lastCtx = null;

@@ -21,11 +21,18 @@ import {
   registerDaemonCommand,
   spawnDaemon,
 } from "../shared/daemon-manager.js";
+import {
+  DEFAULT_BIND_ADDRESS,
+  isLoopbackBindAddress,
+  isWildcardBindAddress,
+  parseBindAddress,
+} from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 import { markHumanRelayedPrompt, resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { getSetting } from "../orchestrator/project-settings.js";
+import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
 import { getProjectLegacyRunDir, getProjectRunDir, resolveRepoRoot } from "../orchestrator/utils.js";
 import {
   acquireSpawnLocks,
@@ -176,9 +183,20 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
   function setStatus(ctx: any): void {
     try {
       if (ctx?.hasUI && activePort) {
-        const link = hyperlink("pi-diff", `http://localhost:${activePort}`);
+        const portSnapshot = activePort;
+        const link = hyperlink("pi-diff", `http://localhost:${portSnapshot}`);
         const label = ICON_DIFF ? `${ICON_DIFF} ${link}` : link;
         ctx.ui.setStatus("8-diff", ctx.ui.theme.fg("accent", label));
+        setSlotTooltip("pidiff", (theme) => {
+          const bind = parseBindAddress(getSetting(ctx.cwd || projectCwd, "pidiff_bind")) ?? DEFAULT_BIND_ADDRESS;
+          return buildDaemonQrTooltip({
+            service: "pi-diff",
+            settingKey: "pidiff_bind",
+            port: portSnapshot,
+            bind,
+            theme,
+          });
+        });
       }
     } catch {
       // ctx may be stale if session was replaced during WebSocket connect
@@ -188,16 +206,24 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
   function doSpawn(port: number, cwd: string): void {
     ensureUiBuilt(import.meta.url, "pidiff-ui", debugLog);
-    // Keep ordinary host pidiff daemons strictly bound to loopback 127.0.0.1.
+    const bind = parseBindAddress(getSetting(cwd, "pidiff_bind")) ?? DEFAULT_BIND_ADDRESS;
     spawnDaemon({
       serverScript: "pidiff-server.ts",
       logFile: path.join(process.env.HOME || "/tmp", ".pi", "pidiff-server.log"),
-      env: { PI_PIDIFF_PORT: String(port), PI_PIDIFF_CWD: cwd },
+      env: { PI_PIDIFF_PORT: String(port), PI_PIDIFF_CWD: cwd, PI_PIDIFF_BIND: bind },
       log: debugLog,
     });
   }
 
-  const pidiffHost = resolvePidiffHost(registrationEnv);
+  const configuredPidiffBind = parseBindAddress(getSetting(projectCwd, "pidiff_bind")) ?? DEFAULT_BIND_ADDRESS;
+  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDIFF_HOST || "").trim());
+  const pidiffHost = hasExplicitHostEnv
+    ? resolvePidiffHost(registrationEnv)
+    : isWildcardBindAddress(configuredPidiffBind)
+      ? (configuredPidiffBind === "::" ? "::1" : "127.0.0.1")
+      : isLoopbackBindAddress(configuredPidiffBind)
+        ? (configuredPidiffBind === "::1" ? "::1" : "127.0.0.1")
+        : configuredPidiffBind;
   const pidiffPortOverride = resolvePidiffPortOverride(registrationEnv);
   const probePidiffHealth = opts.probeHealthFn ?? ((port: number) => checkHealth(port, pidiffHost));
   const resolvePortForSpawn = opts.resolveSpawnPortFn ?? resolveSpawnPort;
@@ -222,10 +248,11 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     probeHealth: probePidiffHealth,
     waitReady: opts.waitReadyFn,
     shouldConnectCtx: canConnectCtx,
-    // Only interactive TUI sessions on loopback auto-spawn pidiff-server;
+    // Only interactive TUI sessions targeting the local host auto-spawn pidiff-server;
     // supervised COMS RPC peers attach when a daemon is already running.
     shouldAutoSpawn: (ctx) => {
       if (ctx?.mode !== "tui") return false;
+      if (!hasExplicitHostEnv) return true;
       const normalized = pidiffHost.trim().toLowerCase();
       return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1" || normalized === "[::1]";
     },
@@ -327,6 +354,10 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       }));
     },
 
+    onBeforeShutdown() {
+      clearSlotTooltip("pidiff");
+    },
+
     onMessage(data) {
       const parsed = JSON.parse(data.toString());
       if (parsed.type === "publish-review" && parsed.comments?.length > 0) {
@@ -385,6 +416,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
 
     if (currentRepoKey && nextRepoKey !== currentRepoKey) {
       log.info("pidiff_repo_changed", { from: currentRepoKey, to: nextRepoKey });
+      clearSlotTooltip("pidiff");
       client.disconnect();
       activePort = 0;
       activePortRepoKey = "";

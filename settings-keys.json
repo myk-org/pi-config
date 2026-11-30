@@ -190,8 +190,24 @@
     "min": 1,
     "group": "Dashboard"
   },
+  "pidash_bind": {
+    "description": "Bind address for pidash server (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
+    "type": "string",
+    "env": "PI_PIDASH_BIND",
+    "default": "127.0.0.1",
+    "global_only": true,
+    "group": "Dashboard"
+  },
+  "pidiff_bind": {
+    "description": "Bind address for pidiff server (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
+    "type": "string",
+    "env": "PI_PIDIFF_BIND",
+    "default": "127.0.0.1",
+    "global_only": true,
+    "group": "Pidiff"
+  },
   "statuspage_enable": {
-    "description": "Enable built-in loopback PR & work Status Page daemon",
+    "description": "Enable built-in PR & work Status Page daemon",
     "type": "bool_enable",
     "env": "PI_STATUSPAGE_ENABLE",
     "default": true,
@@ -203,6 +219,14 @@
     "env": "PI_STATUSPAGE_PORT",
     "default": 47145,
     "min": 1,
+    "group": "Dashboard"
+  },
+  "statuspage_bind": {
+    "description": "Bind address for Status Page server (IPv4/IPv6/wildcard such as 127.0.0.1, 0.0.0.0, ::1, ::, or a specific interface IP)",
+    "type": "string",
+    "env": "PI_STATUSPAGE_BIND",
+    "default": "127.0.0.1",
+    "global_only": true,
     "group": "Dashboard"
   },
   "statuspage_ai_reviewer": {

@@ -1,0 +1,435 @@
+import { afterEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import * as http from "node:http";
+import * as os from "node:os";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
+  DEFAULT_BIND_ADDRESS,
+  isLoopbackBindAddress,
+  isWildcardBindAddress,
+  parseBindAddress,
+  resolveLanIpv4,
+  resolveReachableUrl,
+} from "../../../extensions/shared/lan-host.js";
+import {
+  computeFormatBitsLevelL,
+  encodeQrCodewords,
+  encodeQrMatrix,
+  evalGfPoly,
+  gfPow,
+  QR_MAX_UTF8_BYTES,
+  renderQrUnicodeLines,
+} from "../../../extensions/shared/qr-unicode.js";
+import {
+  parseSettingInput,
+  SETTINGS_KEYS,
+  validateSetting,
+} from "../../../extensions/orchestrator/project-settings.js";
+import {
+  buildDaemonQrTooltip,
+  clearAllSlotTooltips,
+  createTwoLineFooterFactory,
+  formatExtensionStatusLinesWithSpans,
+  setSlotTooltip,
+  SLOTS,
+} from "../../../extensions/orchestrator/status-bar.js";
+import { disposeTooltips } from "../../../extensions/shared/tui-tooltip.js";
+import {
+  createDaemonServer,
+  isAllowedBrowserOrigin,
+  parseBindArgFromArgv,
+} from "../../../scripts/daemon-shared.ts";
+import { collectDaemons, collectSettings } from "../../../scripts/pidash-api.ts";
+import { handlePidashBrowserMessage } from "../../../scripts/pidash-session-state.ts";
+import type { Component, OverlayHandle, OverlayOptions, TUI, TuiInputListener, TuiMouseEvent } from "@earendil-works/pi-tui";
+import type { Theme } from "@earendil-works/pi-coding-agent";
+
+const mockTheme = {
+  fg: (_c: string, text: string) => text,
+  bg: (_c: string, text: string) => text,
+  bold: (text: string) => text,
+  italic: (text: string) => text,
+  underline: (text: string) => text,
+  strikethrough: (text: string) => text,
+} as unknown as Theme;
+
+describe("qr-unicode — zero-dep QR Code encoder (Versions 1–6, ECC Level L)", () => {
+  const versionSamples: Array<{ version: number; size: number; payload: string }> = [
+    { version: 1, size: 21, payload: "http://1.2.3.4:9" },          // 16 bytes -> V1 (max 17)
+    { version: 2, size: 25, payload: "http://192.168.1.50:19190/" }, // 26 bytes -> V2 (max 32)
+    { version: 3, size: 29, payload: "http://192.168.1.50:47145/?repo=pi-config" }, // 41 bytes -> V3 (max 53)
+    { version: 4, size: 33, payload: "http://100.64.12.34:19190/?session=0123456789abcdef0123456789abcdef" }, // 67 bytes -> V4 (max 78)
+    { version: 5, size: 37, payload: "http://example-lan.local:19190/?" + "a".repeat(60) }, // 92 bytes -> V5 (max 106)
+    { version: 6, size: 41, payload: "http://example-lan.local:47145/?" + "b".repeat(100) }, // 132 bytes -> V6 (max 134, 2 blocks)
+  ];
+
+  for (const sample of versionSamples) {
+    it(`encodes Version ${sample.version} (${sample.size}x${sample.size}) with valid RS GF(256) syndromes and structural patterns`, () => {
+      const { spec, blocks, interleaved } = encodeQrCodewords(sample.payload);
+      assert.equal(spec.version, sample.version);
+      assert.equal(spec.size, sample.size);
+      assert.equal(interleaved.length, spec.totalCodewords);
+      assert.equal(blocks.length, sample.version === 6 ? 2 : 1);
+
+      // Verify Reed-Solomon syndromes C(alpha^i) === 0 for every block and every EC root i = 0..ecLen-1
+      for (const block of blocks) {
+        const codeword = new Uint8Array(block.data.length + block.ec.length);
+        codeword.set(block.data, 0);
+        codeword.set(block.ec, block.data.length);
+        for (let i = 0; i < block.ec.length; i++) {
+          const syndrome = evalGfPoly(codeword, gfPow(i));
+          assert.equal(syndrome, 0, `V${sample.version} block syndrome non-zero at alpha^${i}: ${syndrome}`);
+        }
+      }
+
+      const matrix = encodeQrMatrix(sample.payload);
+      assert.equal(matrix.version, sample.version);
+      assert.equal(matrix.size, sample.size);
+      assert.equal(matrix.modules.length, sample.size * sample.size);
+
+      const at = (r: number, c: number) => matrix.modules[r * matrix.size + c];
+      // Verify 3 finder pattern centers & corners
+      for (const [top, left] of [[0, 0], [0, matrix.size - 7], [matrix.size - 7, 0]] as const) {
+        assert.equal(at(top, left), 1);
+        assert.equal(at(top + 3, left + 3), 1);
+        assert.equal(at(top + 1, left + 1), 0);
+      }
+      // Verify always-dark module at (4*version + 9, 8)
+      assert.equal(at(4 * sample.version + 9, 8), 1);
+      // Verify timing pattern alternation on row 6 / col 6
+      assert.equal(at(6, 8), 1);
+      assert.equal(at(6, 9), 0);
+      assert.equal(at(8, 6), 1);
+      assert.equal(at(9, 6), 0);
+    });
+  }
+
+  it("produces exact ISO/IEC 18004 BCH(15,5) format bits for ECC Level L masks 0..7", () => {
+    // Known ISO/IEC 18004 Annex C format info table for Level L (01):
+    const expected = [0x77c4, 0x72f3, 0x7daa, 0x789d, 0x662f, 0x6318, 0x6c41, 0x6976];
+    for (let mask = 0; mask < 8; mask++) {
+      assert.equal(computeFormatBitsLevelL(mask), expected[mask], `mask ${mask} format mismatch`);
+    }
+  });
+
+  it("renders half-block Unicode ANSI lines and rejects payloads over 134 UTF-8 bytes", () => {
+    const lines = renderQrUnicodeLines("http://192.168.1.50:19190");
+    assert.ok(lines && lines.length > 0);
+    for (const line of lines) {
+      assert.ok(line.startsWith("\x1b[30;47m"));
+      assert.ok(line.endsWith("\x1b[0m"));
+      const inner = line.slice("\x1b[30;47m".length, -"\x1b[0m".length);
+      assert.match(inner, /^[▀▄█ ]+$/);
+    }
+
+    const tooLong = "x".repeat(QR_MAX_UTF8_BYTES + 1);
+    assert.equal(renderQrUnicodeLines(tooLong), null);
+    assert.throws(() => encodeQrMatrix(tooLong), RangeError);
+  });
+});
+
+describe("lan-host — bind address validation & reachable URL resolution", () => {
+  it("validates IPv4, IPv6, bracketed IPv6, and wildcard binds while rejecting invalid input", () => {
+    assert.equal(parseBindAddress("127.0.0.1"), "127.0.0.1");
+    assert.equal(parseBindAddress(" 0.0.0.0 "), "0.0.0.0");
+    assert.equal(parseBindAddress("::1"), "::1");
+    assert.equal(parseBindAddress("[::1]"), "::1");
+    assert.equal(parseBindAddress("::"), "::");
+    assert.equal(parseBindAddress("[::]"), "::");
+    assert.equal(parseBindAddress("100.64.12.34"), "100.64.12.34");
+    assert.equal(parseBindAddress("fd00::42"), "fd00::42");
+
+    assert.equal(parseBindAddress(""), null);
+    assert.equal(parseBindAddress("   "), null);
+    assert.equal(parseBindAddress("127.0.0.1\n0.0.0.0"), null);
+    assert.equal(parseBindAddress("127.0.0.1 --evil"), null);
+    assert.equal(parseBindAddress("not-an-ip"), null);
+    assert.equal(parseBindAddress("[127.0.0.1]"), null);
+    assert.equal(parseBindAddress("[::1"), null);
+    assert.equal(parseBindAddress("fe80::1%eth0"), null);
+  });
+
+  it("resolves reachable URLs for wildcard, concrete non-loopback, and loopback binds", () => {
+    const fakeIfaces = {
+      lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4" as const, mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
+      eth0: [{ address: "100.64.55.7", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "100.64.55.7/24" }],
+    };
+
+    assert.equal(resolveLanIpv4(fakeIfaces), "100.64.55.7");
+    assert.equal(isLoopbackBindAddress("127.0.0.1"), true);
+    assert.equal(isLoopbackBindAddress("::1"), true);
+    assert.equal(isWildcardBindAddress("0.0.0.0"), true);
+    assert.equal(isWildcardBindAddress("::"), true);
+
+    const wildcardRes = resolveReachableUrl({ bind: "0.0.0.0", port: 19190, interfaces: fakeIfaces });
+    assert.equal(wildcardRes.url, "http://100.64.55.7:19190");
+    assert.equal(wildcardRes.isLoopback, false);
+
+    const concreteRes = resolveReachableUrl({ bind: "203.0.113.9", port: 19290, path: "/?branch=main", interfaces: fakeIfaces });
+    assert.equal(concreteRes.url, "http://203.0.113.9:19290/?branch=main");
+    assert.equal(concreteRes.isLoopback, false);
+
+    const ipv6Res = resolveReachableUrl({ bind: "fd00::9", port: 47145, path: "/?repo=pi-config", interfaces: fakeIfaces });
+    assert.equal(ipv6Res.url, "http://[fd00::9]:47145/?repo=pi-config");
+    assert.equal(ipv6Res.isLoopback, false);
+
+    const loopbackRes = resolveReachableUrl({ bind: "127.0.0.1", port: 19190, interfaces: fakeIfaces });
+    assert.equal(loopbackRes.url, "http://127.0.0.1:19190");
+    assert.equal(loopbackRes.isLoopback, true);
+
+    const loopbackV6Res = resolveReachableUrl({ bind: "::1", port: 47145, interfaces: fakeIfaces });
+    assert.equal(loopbackV6Res.url, "http://127.0.0.1:47145");
+    assert.equal(loopbackV6Res.isLoopback, true);
+  });
+});
+
+describe("per-service *_bind settings, PiDash API, and daemon origin/loopback guards", () => {
+  it("declares pidash_bind, pidiff_bind, and statuspage_bind as global_only with default 127.0.0.1", () => {
+    for (const [key, env, group] of [
+      ["pidash_bind", "PI_PIDASH_BIND", "Dashboard"],
+      ["pidiff_bind", "PI_PIDIFF_BIND", "Pidiff"],
+      ["statuspage_bind", "PI_STATUSPAGE_BIND", "Dashboard"],
+    ] as const) {
+      const def = SETTINGS_KEYS[key];
+      assert.ok(def, `missing ${key} in settings-keys.json`);
+      assert.equal(def.default, DEFAULT_BIND_ADDRESS);
+      assert.equal(def.env, env);
+      assert.equal(def.global_only, true);
+      assert.equal(def.group, group);
+
+      assert.deepEqual(validateSetting(key, "0.0.0.0"), { ok: true, value: "0.0.0.0" });
+      assert.deepEqual(parseSettingInput(key, " [::1] "), { ok: true, value: "::1" });
+      assert.equal(validateSetting(key, "bad host").ok, false);
+      assert.equal(validateSetting(key, "").ok, false);
+    }
+  });
+
+  it("exposes bind on /api/daemons and *_bind keys on /api/settings", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bind-api-"));
+    try {
+      const settings = collectSettings(tmp, null, null);
+      const keys = new Set(settings.settings.map((s) => s.key));
+      assert.ok(keys.has("pidash_bind"));
+      assert.ok(keys.has("pidiff_bind"));
+      assert.ok(keys.has("statuspage_bind"));
+
+      const daemons = await collectDaemons(
+        {
+          getPort: () => 19190,
+          getBind: () => "0.0.0.0",
+          getPiClients: () => new Map(),
+          getBrowserCount: () => 0,
+          getAsyncAgents: () => [],
+          probeLocalHttp: async () => null,
+          homeDir: tmp,
+        },
+        tmp,
+      );
+      assert.equal(daemons.pidash.bind, "0.0.0.0");
+      assert.equal(daemons.pidiff.bind, "127.0.0.1");
+      assert.equal(daemons.statuspage.bind, "127.0.0.1");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("parses --bind CLI/env and allows non-RFC1918 same-origin requests when non-loopback while blocking CSWSH", () => {
+    assert.equal(parseBindArgFromArgv(["node", "srv.ts"], undefined), "127.0.0.1");
+    assert.equal(parseBindArgFromArgv(["node", "srv.ts"], "0.0.0.0"), "0.0.0.0");
+    assert.equal(parseBindArgFromArgv(["node", "srv.ts", "--bind", "::"], "0.0.0.0"), "::");
+    assert.equal(parseBindArgFromArgv(["node", "srv.ts", "--bind=100.64.1.2"], undefined), "100.64.1.2");
+
+    // Loopback bind rejects non-loopback origins
+    assert.equal(isAllowedBrowserOrigin("http://127.0.0.1:19190", "127.0.0.1:19190", "127.0.0.1"), true);
+    assert.equal(isAllowedBrowserOrigin("http://100.64.1.2:19190", "100.64.1.2:19190", "127.0.0.1"), false);
+
+    // Non-loopback bind accepts ANY IP/hostname (Tailscale/VPN/public/IPv6) when Origin matches Host
+    assert.equal(isAllowedBrowserOrigin("http://100.64.1.2:19190", "100.64.1.2:19190", "0.0.0.0"), true);
+    assert.equal(isAllowedBrowserOrigin("http://203.0.113.5:19290", "203.0.113.5:19290", "0.0.0.0"), true);
+    assert.equal(isAllowedBrowserOrigin("http://[fd00::1]:19190", "[fd00::1]:19190", "::"), true);
+    // Cross-site evil origin still rejected
+    assert.equal(isAllowedBrowserOrigin("https://evil.example", "100.64.1.2:19190", "0.0.0.0"), false);
+  });
+
+  it("rejects settings-set browser mutations from non-loopback remote addresses", () => {
+    const sent: string[] = [];
+    const fakeWs = { send: (msg: string) => sent.push(msg) };
+    const piSent: string[] = [];
+    const piClients = new Map<string, any>([
+      [
+        "s1",
+        {
+          ws: { readyState: 1, send: (m: string) => piSent.push(m) },
+          session: { sessionId: "s1", active: true, cwd: "/repo" },
+        },
+      ],
+    ]);
+
+    const okRemote = handlePidashBrowserMessage({
+      ws: fakeWs,
+      parsed: { type: "pidash-command", sessionId: "s1", command: "settings-set", scope: "global", key: "dco", value: true },
+      piClients,
+      watchedSessionId: "s1",
+      remoteAddress: "100.64.1.9",
+      onLog: () => {},
+    });
+    assert.equal(okRemote, false);
+    assert.equal(piSent.length, 0);
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].includes("restricted to localhost"));
+  });
+
+  it("reports live bind in createDaemonServer /api/health", async () => {
+    const tmpUi = fs.mkdtempSync(path.join(os.tmpdir(), "pi-daemon-bind-ui-"));
+    try {
+      const daemon = createDaemonServer({
+        port: 0,
+        uiDir: tmpUi,
+        uiName: "test-ui",
+        log: () => {},
+        listenAddress: "127.0.0.1",
+        loopbackOnlyPiWs: true,
+        onPiMessage: () => {},
+        onPiClose: () => {},
+      });
+      await new Promise<void>((resolve) => {
+        daemon.server.listen(0, "127.0.0.1", () => resolve());
+      });
+      const addr = daemon.server.address() as { port: number };
+      const body = await new Promise<string>((resolve, reject) => {
+        http.get(`http://127.0.0.1:${addr.port}/api/health`, (res) => {
+          let data = "";
+          res.on("data", (c) => { data += c; });
+          res.on("end", () => resolve(data));
+        }).on("error", reject);
+      });
+      const parsed = JSON.parse(body);
+      assert.equal(parsed.status, "ok");
+      assert.equal(parsed.bind, "127.0.0.1");
+      await new Promise<void>((resolve) => daemon.server.close(() => resolve()));
+    } finally {
+      fs.rmSync(tmpUi, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
+  afterEach(() => {
+    clearAllSlotTooltips();
+    disposeTooltips();
+  });
+
+  it("shows QR tooltips on 9-pidash, 8-diff, and 9b-statuspage while excluding coms/tasks", () => {
+    const fakeIfaces = {
+      eth0: [{ address: "192.168.10.20", netmask: "255.255.255.0", family: "IPv4" as const, mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "192.168.10.20/24" }],
+    };
+
+    const statuses = new Map<string, string>([
+      ["8-diff", "pi-diff"],
+      ["9-pidash", "pi-dash"],
+      [SLOTS.statuspage, "status"],
+      ["coms", "📡 2 peers"],
+    ]);
+    const { spans } = formatExtensionStatusLinesWithSpans(statuses, 120, "...");
+    const diffSpan = spans.find((s) => s.key === "8-diff")!;
+    const dashSpan = spans.find((s) => s.key === "9-pidash")!;
+    const statusSpan = spans.find((s) => s.key === SLOTS.statuspage)!;
+    const comsSpan = spans.find((s) => s.key === "coms")!;
+
+    setSlotTooltip("pidiff", () =>
+      buildDaemonQrTooltip({ service: "pi-diff", settingKey: "pidiff_bind", port: 19290, bind: "127.0.0.1", interfaces: fakeIfaces }),
+    );
+    setSlotTooltip("pidash", () =>
+      buildDaemonQrTooltip({ service: "pi-dash", settingKey: "pidash_bind", port: 19190, bind: "0.0.0.0", interfaces: fakeIfaces }),
+    );
+    setSlotTooltip("status", () =>
+      buildDaemonQrTooltip({ service: "status", settingKey: "statuspage_bind", port: 47145, bind: "100.64.2.3", path: "/?repo=pi-config", interfaces: fakeIfaces }),
+    );
+    setSlotTooltip("coms" as any, () => ({ title: "NO", lines: ["NO"] }));
+
+    const overlays: Array<{ component: Component; options?: OverlayOptions; hidden: boolean }> = [];
+    const listeners = new Set<TuiInputListener>();
+    const fakeTui = {
+      terminal: { columns: 120, rows: 40 },
+      inputListeners: listeners,
+      requestRender() {},
+      addInputListener(fn: TuiInputListener) {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+      removeInputListener(fn: TuiInputListener) {
+        listeners.delete(fn);
+      },
+      showOverlay(component: Component, options?: OverlayOptions): OverlayHandle {
+        const rec = { component, options, hidden: false };
+        overlays.push(rec);
+        return {
+          hide() { rec.hidden = true; },
+          setHidden(h: boolean) { rec.hidden = h; },
+          isHidden() { return rec.hidden; },
+          focus() {},
+          unfocus() {},
+          isFocused() { return false; },
+          getBounds() { return undefined; },
+        };
+      },
+    } as unknown as TUI;
+
+    const footerData = {
+      getGitBranch: () => "feat/1614",
+      getExtensionStatuses: () => statuses,
+      getAvailableProviderCount: () => 1,
+      onBranchChange: () => () => {},
+    };
+    const footer = createTwoLineFooterFactory({}, { hasUI: true, mode: "tui", cwd: "/repo" })(
+      fakeTui,
+      mockTheme,
+      footerData as any,
+    );
+    footer.render(120);
+
+    const activeText = () => {
+      const active = overlays.filter((o) => !o.hidden);
+      return active.length ? active[active.length - 1].component.render(120).join("\n") : "";
+    };
+    const moveAt = (x: number, y: number): TuiMouseEvent => ({
+      type: "move",
+      button: "none",
+      x,
+      y,
+      screenX: x,
+      screenY: 36 + y,
+      width: 120,
+      height: 3,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    });
+
+    // Hover 8-diff (loopback bind -> 127.0.0.1 + hint)
+    footer.handleMouse?.(moveAt(diffSpan.startCol + 1, 2 + diffSpan.lineIndex));
+    const diffText = activeText();
+    assert.ok(diffText.includes("http://127.0.0.1:19290"));
+    assert.ok(diffText.includes("pidiff_bind"));
+    assert.ok(diffText.includes("\x1b[30;47m"));
+
+    // Hover 9-pidash (0.0.0.0 -> resolves LAN IP)
+    footer.handleMouse?.(moveAt(dashSpan.startCol + 1, 2 + dashSpan.lineIndex));
+    const dashText = activeText();
+    assert.ok(dashText.includes("http://192.168.10.20:19190"));
+    assert.ok(!dashText.includes("set pidash_bind"));
+
+    // Hover 9b-statuspage (concrete bind IP + repo query path)
+    footer.handleMouse?.(moveAt(statusSpan.startCol + 1, 2 + statusSpan.lineIndex));
+    const statusText = activeText();
+    assert.ok(statusText.includes("http://100.64.2.3:47145/?repo=pi-config"));
+
+    // Hover coms -> strictly excluded, dismisses previous hover tooltip
+    const comsRes = footer.handleMouse?.(moveAt(comsSpan.startCol + 1, 2 + comsSpan.lineIndex));
+    assert.equal(comsRes, undefined);
+    assert.equal(overlays.filter((o) => !o.hidden).length, 0);
+
+    footer.dispose();
+  });
+});

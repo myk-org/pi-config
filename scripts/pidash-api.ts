@@ -125,6 +125,7 @@ export const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
 
 export interface PidashApiDeps {
   getPort: () => number;
+  getBind?: () => string;
   getPiClients: () => Map<string, PiClient>;
   getBrowserCount: () => number;
   getAsyncAgents: () => Iterable<ActiveAsyncAgentInfo>;
@@ -1358,6 +1359,9 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
   const probe = deps.probeLocalHttp ?? defaultProbeLocalHttp;
   const env = deps.env ?? process.env;
   const pidashPort = deps.getPort();
+  const pidashBind = deps.getBind?.() || String(getSetting(cwd, "pidash_bind") || "127.0.0.1");
+  const configuredPidiffBind = String(getSetting(cwd, "pidiff_bind") || "127.0.0.1");
+  const configuredStatuspageBind = String(getSetting(cwd, "statuspage_bind") || "127.0.0.1");
   const startupError = deps.getStartupError?.() ?? null;
   const piClients = deps.getPiClients();
 
@@ -1367,6 +1371,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
     status: startupError ? "degraded" : "ok",
     ...(startupError ? { startupError } : {}),
     port: pidashPort,
+    bind: pidashBind,
     sessions: piClients.size,
     browsers: deps.getBrowserCount(),
     uptime: process.uptime(),
@@ -1465,6 +1470,15 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
         ? statuspagePid
         : null;
 
+  const resolvedSpBind =
+    statuspageRunning && typeof statuspageBody?.bind === "string" && statuspageBody.bind
+      ? (statuspageBody.bind as string)
+      : configuredStatuspageBind;
+  const resolvedPidiffBind =
+    pidiffRunning && typeof pidiffProbe?.body?.bind === "string" && pidiffProbe.body.bind
+      ? (pidiffProbe.body.bind as string)
+      : configuredPidiffBind;
+
   return {
     cwd,
     pidash,
@@ -1473,6 +1487,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       healthy: pidiffRunning && pidiffStatus === "ok",
       status: pidiffStatus,
       port: pidiffRunning ? pidiffPort : null,
+      bind: resolvedPidiffBind,
       pid: pidiffRunning ? pidiffPid : null,
     },
     statuspage: {
@@ -1480,6 +1495,7 @@ export async function collectDaemons(deps: PidashApiDeps, cwd: string) {
       healthy: statuspageRunning,
       status: statuspageRunning ? "ok" : "stopped",
       port: resolvedSpPort,
+      bind: resolvedSpBind,
       pid: resolvedSpPid,
       url: resolvedSpPort ? `http://127.0.0.1:${resolvedSpPort}` : null,
       hub: statuspageRunning ? Boolean(statuspageBody?.hub) : false,

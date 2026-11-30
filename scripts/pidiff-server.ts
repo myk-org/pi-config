@@ -13,7 +13,7 @@ import { execFile, execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import { createDaemonServer, resolveUiDir } from "./daemon-shared.ts";
+import { createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
 import {
   batchReadGitObjects,
   buildCommitsDiffPayload,
@@ -48,6 +48,7 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_PORT = 19290;
 const port = parseInt(process.env.PI_PIDIFF_PORT || "", 10) || DEFAULT_PORT;
+const listenAddress = parseBindArgFromArgv(process.argv, process.env.PI_PIDIFF_BIND, "127.0.0.1");
 
 const PROJECT_CWD = process.env.PI_PIDIFF_CWD || "";
 if (!PROJECT_CWD) {
@@ -540,15 +541,16 @@ function decodeBridgeWorkspaceHeader(raw: string): string | null {
   return normalizeFsPath(trimmed);
 }
 
-// Keep pidiff-server strictly bound to host loopback (127.0.0.1) — never expose a plaintext
-// diff listener on non-loopback interfaces; rootless Podman peers connect via a per-container
-// host-side Unix-domain-socket bridge that pins `X-Pi-Pidiff-Bridge-Workspace` to their sandbox.
+// Default bind is strictly host loopback (127.0.0.1), configurable via --bind / PI_PIDIFF_BIND.
+// `/ws/pi` (workspace registration and Podman bridge) remains strictly loopback-only even when
+// the read-only diff UI/browser WebSocket is bound to a non-loopback address.
 const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToMatchingBrowsers, start } = createDaemonServer({
   port,
   uiDir: resolveUiDir(process.argv[1], import.meta.url, "..", "extensions", "pidiff", "pidiff-ui", "dist"),
   uiName: "pidiff-ui",
   log,
-  listenAddress: "127.0.0.1",
+  listenAddress,
+  loopbackOnlyPiWs: true,
 
   onPiConnect: (ws, req) => {
     const rawHeader = req?.headers?.["x-pi-pidiff-bridge-workspace"];

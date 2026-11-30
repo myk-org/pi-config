@@ -41,6 +41,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import stripJsonComments from "strip-json-comments";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { parseBindAddress } from "../shared/lan-host.js";
 type SettingsKeysSchema = typeof import("../../settings-keys.json");
 
 // ── Injected bootstrap logger (avoids cycle with extensions/shared/logger.ts) ──
@@ -770,6 +771,16 @@ export function validateSetting(
           return {
             ok: false,
             error: `${key} must be a memory size like "4g" or "8192m" (128m–512g)`,
+          };
+        }
+        return { ok: true, value: parsed };
+      }
+      if (key === "pidash_bind" || key === "pidiff_bind" || key === "statuspage_bind") {
+        const parsed = parseBindAddress(trimmed);
+        if (!parsed) {
+          return {
+            ok: false,
+            error: `${key} must be a valid IPv4/IPv6/wildcard bind address (e.g. "127.0.0.1", "0.0.0.0", "::1", "::")`,
           };
         }
         return { ok: true, value: parsed };

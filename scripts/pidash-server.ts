@@ -11,7 +11,7 @@
 
 import * as path from "node:path";
 import { createRequire } from "node:module";
-import { createAsyncDebugLogWriter, createDaemonServer, resolveUiDir } from "./daemon-shared.ts";
+import { createAsyncDebugLogWriter, createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
 import type { SessionInfo } from "../extensions/shared/types.ts";
 import {
   applyPiAsyncStatusFrame,
@@ -45,6 +45,7 @@ const serverLog = createLogger("pidash-server");
 
 const DEFAULT_PORT = 19190;
 const port = parseInt(process.env.PI_PIDASH_PORT || "", 10) || DEFAULT_PORT;
+const listenAddress = parseBindArgFromArgv(process.argv, process.env.PI_PIDASH_BIND, "127.0.0.1");
 
 const LOG_PATH = path.join(process.env.HOME || "/tmp", ".pi", "pidash-debug.log");
 const debugLogWriter = createAsyncDebugLogWriter(LOG_PATH, (msg, err) => {
@@ -389,6 +390,7 @@ function handleBrowserMessage(ws: any, parsed: any): void {
 
 const pidashApiRouter = createPidashApiRouter({
   getPort: () => port,
+  getBind: () => listenAddress,
   getPiClients: () => piClients,
   getBrowserCount: () => browserClients.size,
   getAsyncAgents: () => asyncRegistry ? asyncRegistry.agents.values() : [],
@@ -401,9 +403,7 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
   uiDir: resolveUiDir(process.argv[1], import.meta.url, "..", "extensions", "pidash", "pidash-ui", "dist"),
   uiName: "pidash-ui",
   log,
-  listenAddress: "0.0.0.0",
-  // Pidash binds to 0.0.0.0 — accept localhost + private/LAN IPs (RFC 1918 + link-local)
-  originPattern: /^https?:\/\/(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|\[::1\])(:\d+)?$/,
+  listenAddress,
 
   extraApiRoutes: pidashApiRouter,
 

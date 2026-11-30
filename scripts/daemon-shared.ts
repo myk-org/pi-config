@@ -9,6 +9,11 @@ import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_BIND_ADDRESS,
+  isLoopbackBindAddress,
+  parseBindAddress,
+} from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { serveUi } from "./serve-ui.ts";
 
@@ -170,6 +175,60 @@ const WebSocket = _require("ws");
 
 // ── Types ───────────────────────────────────────────────────────────
 
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+
+/**
+ * Parse a daemon listen address from CLI `--bind <addr>` / `--bind=<addr>`,
+ * falling back to `envValue` and `defaultBind` (`"127.0.0.1"`).
+ */
+export function parseBindArgFromArgv(
+  argv: readonly string[],
+  envValue: string | undefined,
+  defaultBind = DEFAULT_BIND_ADDRESS,
+): string {
+  for (let i = 2; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--bind" && i + 1 < argv.length) {
+      const parsed = parseBindAddress(argv[i + 1]);
+      if (parsed) return parsed;
+    } else if (arg.startsWith("--bind=")) {
+      const parsed = parseBindAddress(arg.slice("--bind=".length));
+      if (parsed) return parsed;
+    }
+  }
+  const fromEnv = parseBindAddress(envValue);
+  if (fromEnv) return fromEnv;
+  return parseBindAddress(defaultBind) ?? DEFAULT_BIND_ADDRESS;
+}
+
+/**
+ * Validate a browser `Origin` header against the daemon's configured `listenAddress`
+ * without artificial RFC 1918 IP-range scoping:
+ * - If an explicit `customOriginPattern` is provided, use it.
+ * - If bound to loopback (`127.0.0.1` / `::1`), accept only loopback origins.
+ * - If bound to a non-loopback address (`0.0.0.0`, `::`, concrete IP), accept loopback
+ *   origins and same-origin `http(s)://` requests whose authority matches the `Host` header.
+ */
+export function isAllowedBrowserOrigin(
+  origin: string,
+  hostHeader: string | undefined,
+  listenAddress: string,
+  customOriginPattern?: RegExp,
+): boolean {
+  if (!origin) return true;
+  if (customOriginPattern) return customOriginPattern.test(origin);
+  if (LOOPBACK_ORIGIN_RE.test(origin)) return true;
+  if (isLoopbackBindAddress(listenAddress)) return false;
+  if (!hostHeader) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return parsed.host.toLowerCase() === hostHeader.trim().toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 export interface DaemonServerOptions {
   port: number;
   uiDir: string;
@@ -194,8 +253,10 @@ export interface DaemonServerOptions {
   extraUpgrades?: (pathname: string, req: IncomingMessage, socket: any, head: Buffer) => boolean;
   /** Listen address (default "127.0.0.1") */
   listenAddress?: string;
-  /** Custom origin validation regex (default: localhost/127.0.0.1 only) */
+  /** Custom origin validation regex (default: listenAddress-aware origin validation) */
   originPattern?: RegExp;
+  /** When true, restrict `/ws/pi` upgrades strictly to loopback clients even when bound non-loopback. */
+  loopbackOnlyPiWs?: boolean;
   /** Optional async cleanup hook awaited on SIGTERM/SIGINT (bounded by shutdownTimeoutMs). */
   onShutdown?: () => Promise<void> | void;
   /** Max time to wait for onShutdown before exiting on SIGTERM/SIGINT (default: 2000ms). */
@@ -211,8 +272,9 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     onPiConnect, onPiMessage, onPiClose, onPiError,
     onBrowserConnect, onBrowserMessage, onBrowserWatch,
     extraUpgrades,
-    listenAddress = "127.0.0.1",
-    originPattern = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/,
+    listenAddress = DEFAULT_BIND_ADDRESS,
+    originPattern,
+    loopbackOnlyPiWs = false,
     onShutdown,
     shutdownTimeoutMs = 2000,
   } = opts;
@@ -231,7 +293,8 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     if (extraApiRoutes && extraApiRoutes(url, req, res)) return;
 
     const origin = req.headers.origin || "";
-    const allowedOrigin = (origin.match(originPattern) ? origin : `http://localhost:${port}`);
+    const originAllowed = isAllowedBrowserOrigin(origin, req.headers.host, listenAddress, originPattern);
+    const allowedOrigin = origin && originAllowed ? origin : `http://localhost:${port}`;
     res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
@@ -244,7 +307,7 @@ export function createDaemonServer(opts: DaemonServerOptions) {
       res.end(JSON.stringify({
         status: startupError ? "degraded" : "ok",
         ...(startupError ? { startupError } : {}),
-        port, sessions: piClients.size, browsers: browserClients.size, uptime: process.uptime(),
+        port, bind: listenAddress, sessions: piClients.size, browsers: browserClients.size, uptime: process.uptime(),
       }));
       return;
     }
@@ -330,7 +393,7 @@ export function createDaemonServer(opts: DaemonServerOptions) {
 
   server.on("upgrade", (req: IncomingMessage, socket: any, head: Buffer) => {
     const origin = req.headers.origin || "";
-    if (origin && !origin.match(originPattern)) {
+    if (origin && !isAllowedBrowserOrigin(origin, req.headers.host, listenAddress, originPattern)) {
       log(`rejected WebSocket upgrade from origin: ${origin}`);
       socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
       socket.destroy();
@@ -338,6 +401,12 @@ export function createDaemonServer(opts: DaemonServerOptions) {
     }
     const url = new URL(req.url || "/", `http://localhost`);
     if (url.pathname === "/ws/pi") {
+      if (loopbackOnlyPiWs && !isLoopbackBindAddress(req.socket?.remoteAddress)) {
+        log(`rejected non-loopback /ws/pi upgrade from ${req.socket?.remoteAddress || "unknown"}`);
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       piWss.handleUpgrade(req, socket, head, (ws: any) => piWss.emit("connection", ws, req));
     } else if (url.pathname === "/ws/browser") {
       browserWss.handleUpgrade(req, socket, head, (ws: any) => browserWss.emit("connection", ws, req));
