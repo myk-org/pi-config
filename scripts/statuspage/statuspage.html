@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link id="statuspage-favicon" rel="icon" type="image/svg+xml" href="__FAVICON__">
 <title>__TITLE__</title>
 <style>
 __SHARED_THEME_CSS__
@@ -979,6 +980,10 @@ function render(data) {
   }).length;
   const failing = s.failing_check ?? prs.filter((p) => (p.watched_failed || []).length).length;
   const ready = s.ready_for_user ?? prs.filter((p) => p.ready_for_user).length;
+  currentReadyCount = Number(ready) || 0;
+  currentReadyGeneratedAt = String(currentData.generated_at || "");
+  currentReadySeq = ++readySourceSeq;
+  updateFavicon();
   const metaEl = document.getElementById("meta");
   if (metaEl) {
     const readyCriteria = hasGateQodo && hasGateCr
@@ -1071,8 +1076,101 @@ let activeRepoSlug = null;
 let multiRepoMode = false;
 let hubMode = false;
 let activeEventSource = null;
+let currentReadyCount = null;
+let currentReadyGeneratedAt = "";
+let readySourceSeq = 0;
+let currentReadySeq = 0;
+let hubReposSeq = 0;
+let repoTabsRequestSeq = 0;
+let statusRequestSeq = 0;
+let hubReposSnapshot = null;
+let lastFaviconReady = null;
 const ACTIVE_REPO_KEY = "work-status-active-repo";
 const SIDEBAR_COLLAPSED_KEY = "work-status-sidebar-collapsed";
+
+const STATUSPAGE_FAVICON_BASE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="2"/><line x1="10.5" y1="12.5" x2="10.5" y2="20.5" stroke="#e6edf3" stroke-width="2.4" stroke-linecap="round"/><circle cx="10.5" cy="10" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/><circle cx="10.5" cy="22.5" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/><path d="M20.5 19.5v-5.5a3.5 3.5 0 0 0-3.5-3.5h-2.2" fill="none" stroke="#388bfd" stroke-width="2.4" stroke-linecap="round"/><circle cx="20.5" cy="22.5" r="2.7" fill="none" stroke="#388bfd" stroke-width="2.2"/></svg>';
+const STATUSPAGE_FAVICON_READY_DOT = '<circle cx="25" cy="7" r="6" fill="#0d1117"/><circle cx="25" cy="7" r="4.5" fill="#3fb950"/>';
+
+function buildStatuspageFaviconHref(hasReady) {
+  const svg = hasReady
+    ? STATUSPAGE_FAVICON_BASE_SVG.replace("</svg>", STATUSPAGE_FAVICON_READY_DOT + "</svg>")
+    : STATUSPAGE_FAVICON_BASE_SVG;
+  return "data:image/svg+xml," + encodeURIComponent(svg);
+}
+
+function compareIsoTimestamps(a, b) {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) return ta - tb;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function activeRepoReadyCount(repoEntry) {
+  const hubCount = Number((repoEntry && repoEntry.summary && repoEntry.summary.ready_for_user) ?? 0) || 0;
+  if (currentReadyCount === null) return hubCount;
+  const hubGen = String((repoEntry && repoEntry.generated_at) || "");
+  if (hubGen && currentReadyGeneratedAt && hubGen !== currentReadyGeneratedAt) {
+    return compareIsoTimestamps(currentReadyGeneratedAt, hubGen) >= 0 ? currentReadyCount : hubCount;
+  }
+  return currentReadySeq >= hubReposSeq ? currentReadyCount : hubCount;
+}
+
+function hasServerHubReadyHint() {
+  if (typeof document === "undefined" || typeof document.getElementById !== "function") return false;
+  const link = document.getElementById("statuspage-favicon");
+  return Boolean(link && typeof link.getAttribute === "function" && link.getAttribute("data-hub-ready") === "1");
+}
+
+function clearServerHubReadyHint() {
+  if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
+  const link = document.getElementById("statuspage-favicon");
+  if (link && typeof link.removeAttribute === "function") {
+    link.removeAttribute("data-hub-ready");
+  } else if (link && typeof link.setAttribute === "function") {
+    link.setAttribute("data-hub-ready", "0");
+  }
+}
+
+function computeHasReadyPr() {
+  if (multiRepoMode && Array.isArray(hubReposSnapshot)) {
+    if (hubReposSnapshot.length > 0) {
+      return hubReposSnapshot.some((r) => {
+        const count =
+          activeRepoSlug && r && r.slug === activeRepoSlug
+            ? activeRepoReadyCount(r)
+            : Number((r && r.summary && r.summary.ready_for_user) ?? 0) || 0;
+        return count >= 1;
+      });
+    }
+    return (currentReadyCount || 0) >= 1;
+  }
+  if (hubReposSnapshot === null && hasServerHubReadyHint()) return true;
+  return (currentReadyCount || 0) >= 1;
+}
+
+function updateFavicon() {
+  if (typeof document === "undefined") return;
+  const hasReady = computeHasReadyPr();
+  const nextHref = buildStatuspageFaviconHref(hasReady);
+  let link = typeof document.getElementById === "function" ? document.getElementById("statuspage-favicon") : null;
+  if (!link && typeof document.createElement === "function" && document.head && typeof document.head.appendChild === "function") {
+    link = document.createElement("link");
+    link.id = "statuspage-favicon";
+    link.rel = "icon";
+    link.type = "image/svg+xml";
+    document.head.appendChild(link);
+  }
+  if (!link) return;
+  if (lastFaviconReady !== hasReady || link.href !== nextHref) {
+    if (typeof link.setAttribute === "function") {
+      link.setAttribute("href", nextHref);
+      link.setAttribute("data-ready", hasReady ? "1" : "0");
+    } else {
+      link.href = nextHref;
+    }
+    lastFaviconReady = hasReady;
+  }
+}
 
 function endpointFor(name) {
   if (activeRepoSlug) return `/r/${encodeURIComponent(activeRepoSlug)}/${name}`;
@@ -1103,17 +1201,23 @@ function checkAge(iso) {
 }
 
 async function fetchStatus(force) {
+  const reqSeq = ++statusRequestSeq;
   try {
     const res = await fetch(endpointFor("status.json") + "?ts=" + Date.now(), { cache: "no-store" });
     if (!res.ok) throw new Error(res.status);
     const data = await res.json();
+    if (reqSeq !== statusRequestSeq) return;
+    if (!multiRepoMode) clearServerHubReadyHint();
     if (force || data.generated_at !== lastGenerated) {
       lastGenerated = data.generated_at;
       render(data);
+    } else if (!multiRepoMode) {
+      updateFavicon();
     }
     setStale("");
     checkAge(data.generated_at);
   } catch (e) {
+    if (reqSeq !== statusRequestSeq) return;
     setLive(false, "status.json unreachable");
     setStale("status.json could not be fetched, so every verdict below is the one from " +
              (lastGenerated ? genLocal(lastGenerated) : "the file on disk") + " — NOT the current state.");
@@ -1181,23 +1285,31 @@ function applySidebarCollapsed() {
 async function loadRepoTabs() {
   const loc = (typeof window !== "undefined" && window.location) || { protocol: "file:", pathname: "/", search: "" };
   if (loc.protocol === "file:") return;
+  const reqSeq = ++repoTabsRequestSeq;
   try {
     const res = await fetch("/repos.json?ts=" + Date.now(), { cache: "no-store" });
     if (!res.ok) return;
     const payload = await res.json();
+    if (reqSeq !== repoTabsRequestSeq) return;
     const repos = (payload && payload.repos) || [];
     const sidebar = document.getElementById("repo-sidebar");
     const nav = document.getElementById("repo-tabs");
     hubMode = Boolean(payload && payload.hub);
     const showSidebar = Boolean(nav && sidebar && (hubMode || (payload.multi && repos.length > 1)));
+    clearServerHubReadyHint();
     if (!showSidebar) {
       if (sidebar) sidebar.style.display = "none";
       if (document.body) document.body.classList.remove("has-sidebar");
       multiRepoMode = false;
+      hubReposSnapshot = null;
+      hubReposSeq = ++readySourceSeq;
+      updateFavicon();
       return;
     }
     const wasMulti = multiRepoMode;
     multiRepoMode = true;
+    hubReposSnapshot = repos;
+    hubReposSeq = ++readySourceSeq;
     const slugs = new Set(repos.map((r) => r.slug));
     if (!activeRepoSlug || !slugs.has(activeRepoSlug)) {
       const m = String(loc.pathname || "").match(/^\/r\/([^/]+)/);
@@ -1207,11 +1319,17 @@ async function loadRepoTabs() {
       const picked = (candidate && slugs.has(candidate)) ? candidate : (repos[0] ? repos[0].slug : null);
       const changed = picked !== activeRepoSlug;
       activeRepoSlug = picked;
-      if (changed && activeRepoSlug) {
-        lastGenerated = null;
-        await fetchStatus(true);
+      if (changed) {
+        currentReadyCount = null;
+        currentReadyGeneratedAt = "";
+        if (activeRepoSlug) {
+          lastGenerated = null;
+          await fetchStatus(true);
+          if (reqSeq !== repoTabsRequestSeq) return;
+        }
       }
     }
+    updateFavicon();
     if (!wasMulti) connectEvents();
     sidebar.style.display = "flex";
     if (document.body) document.body.classList.add("has-sidebar");
@@ -1248,6 +1366,8 @@ async function loadRepoTabs() {
 async function switchRepo(slug) {
   if (!slug || slug === activeRepoSlug) return;
   activeRepoSlug = slug;
+  currentReadyCount = null;
+  currentReadyGeneratedAt = "";
   writeStorage(ACTIVE_REPO_KEY, slug);
   try {
     if (typeof history !== "undefined" && typeof history.replaceState === "function") {

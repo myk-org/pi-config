@@ -438,6 +438,7 @@ def test_statuspage_renders_amber_waiver_pill(
     cards = sp.static_cards(html.split("<script>", 1)[1].rsplit("</script>", 1)[0])
     rendered = (
         html
+        .replace("__FAVICON__", cards["favicon"] or sp.statuspage_favicon_data_uri(True))
         .replace("__PODMAN_BUILD__", cards["podman_build"])
         .replace("__STAGE__", cards["stage"])
         .replace("__ATTENTION__", cards["attention"])

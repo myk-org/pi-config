@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import functools
 import json
 import logging
 import os
@@ -57,6 +58,36 @@ def load_shared_theme_css() -> str:
         raise ValueError(f"Shared theme CSS is empty: {SHARED_THEME_TOKENS_PATH}")
     log.debug("loaded shared theme CSS from %s (%d bytes)", SHARED_THEME_TOKENS_PATH, len(css))
     return css
+
+
+STATUSPAGE_TEMPLATE_PATH = Path(__file__).with_name("statuspage.html")
+_FAVICON_CONST_RE = re.compile(r"const\s+(STATUSPAGE_FAVICON_(?:BASE_SVG|READY_DOT))\s*=\s*'([^']+)';")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_statuspage_favicon_parts() -> tuple[str, str]:
+    """Read canonical SVG favicon markup once from ``statuspage.html`` (single source of truth)."""
+    template = STATUSPAGE_TEMPLATE_PATH.read_text(encoding="utf-8")
+    found = dict(_FAVICON_CONST_RE.findall(template))
+    base_svg = found.get("STATUSPAGE_FAVICON_BASE_SVG", "")
+    ready_dot = found.get("STATUSPAGE_FAVICON_READY_DOT", "")
+    if not base_svg or not ready_dot:
+        log.error("statuspage favicon constants missing from %s", STATUSPAGE_TEMPLATE_PATH)
+        raise ValueError(f"Status Page favicon constants missing from {STATUSPAGE_TEMPLATE_PATH}")
+    return base_svg, ready_dot
+
+
+def statuspage_favicon_svg(has_ready: bool = False) -> str:
+    """Return the Status Page SVG favicon, with a top-right green ready badge when ``has_ready``."""
+    base_svg, ready_dot = _load_statuspage_favicon_parts()
+    if not has_ready:
+        return base_svg
+    return base_svg.replace("</svg>", f"{ready_dot}</svg>")
+
+
+def statuspage_favicon_data_uri(has_ready: bool = False) -> str:
+    """Return an inline ``data:image/svg+xml,...`` URI for the Status Page favicon."""
+    return "data:image/svg+xml," + urllib.parse.quote(statuspage_favicon_svg(has_ready), safe="-_.!~*'()")
 
 
 OPEN = {"pending", "partial_implementation", "not_implemented", "focus_areas_edited"}
@@ -2988,6 +3019,7 @@ def static_cards(script: str) -> dict[str, str]:
         "open_issues",
         "merged",
         "no_pr",
+        "favicon",
     )
     empty = {k: "" for k in keys}
     shim = Path(__file__).parent / "statuspage.render.mjs"
@@ -3860,8 +3892,10 @@ def main(argv: list[str] | None = None) -> int:
     script_template = template.split("<script>", 1)[1].rsplit("</script>", 1)[0]
     script = script_template.replace("__DATA__", safe_data, 1)
     cards = static_cards(script)
+    has_ready = int((payload.get("summary") or {}).get("ready_for_user") or 0) >= 1
     replacements = {
         "__TITLE__": safe_title,
+        "__FAVICON__": cards["favicon"] or statuspage_favicon_data_uri(has_ready),
         "__SHARED_THEME_CSS__": load_shared_theme_css(),
         "__HEADING__": cards["page_title"] or f"{safe_heading} <span>— CI, reviews</span>",
         "__META__": cards["meta"],

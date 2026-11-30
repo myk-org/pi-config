@@ -45,7 +45,37 @@ const MIME: Record<string, string> = {
   ".css": "text/css", ".json": "application/json",
   ".woff2": "font/woff2", ".woff": "font/woff",
   ".svg": "image/svg+xml", ".png": "image/png",
+  ".ico": "image/x-icon",
 };
+
+function serveFavicon(pathname: string, res: ServerResponse, opts: ServeUiOptions): boolean {
+  if (pathname !== "/favicon.ico" && pathname !== "/favicon.svg") return false;
+  const candidates: Array<{ file: string; contentType: string }> =
+    pathname === "/favicon.ico"
+      ? [
+          { file: path.join(opts.uiDir, "favicon.ico"), contentType: "image/x-icon" },
+          { file: path.join(opts.uiDir, "favicon.svg"), contentType: "image/svg+xml" },
+          { file: path.join(opts.uiDir, "..", "public", "favicon.svg"), contentType: "image/svg+xml" },
+        ]
+      : [
+          { file: path.join(opts.uiDir, "favicon.svg"), contentType: "image/svg+xml" },
+          { file: path.join(opts.uiDir, "..", "public", "favicon.svg"), contentType: "image/svg+xml" },
+        ];
+  for (const { file, contentType } of candidates) {
+    try {
+      const data = fs.readFileSync(file);
+      res.writeHead(200, { "Content-Type": contentType, "Cache-Control": "public, max-age=3600" });
+      res.end(data);
+      return true;
+    } catch {
+      // Try next candidate
+    }
+  }
+  serveLog.debug("no favicon asset found, returning 204", { name: opts.name, pathname, uiDir: opts.uiDir });
+  res.writeHead(204);
+  res.end();
+  return true;
+}
 
 export interface ServeUiOptions {
   /** Absolute path to the dist/ directory */
@@ -75,6 +105,9 @@ export function serveUi(
     res.end("Forbidden");
     return;
   }
+
+  // Handle favicon requests cleanly without 404 or SPA HTML fallback.
+  if (serveFavicon(pathname, res, opts)) return;
 
   try {
     const data = fs.readFileSync(absPath);

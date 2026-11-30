@@ -10,7 +10,16 @@ const makeNode = (id) => ({
   innerHTML: "",
   textContent: "",
   className: "",
+  href: "",
+  attributes: {},
   style: {},
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+    if (name === "href") this.href = String(value);
+  },
+  getAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null;
+  },
   addEventListener: () => {},
 });
 
@@ -61,5 +70,6 @@ process.stdout.write(
     open_issues: (nodes["open-issues"] || {}).innerHTML || "",
     merged: (nodes.merged || {}).innerHTML || "",
     no_pr: (nodes["no-pr"] || {}).innerHTML || "",
+    favicon: (nodes["statuspage-favicon"] || {}).href || "",
   }),
 );
