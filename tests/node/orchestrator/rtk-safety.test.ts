@@ -139,18 +139,23 @@ function makeSandboxWorkspace(): { workspace: string; comsDir: string } {
 }
 
 function makeEntrypointTestEnv(dir: string, binDir: string, peerHome: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  return {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: `${binDir}:${process.env.PATH || ""}`,
     HOME: peerHome,
+    XDG_CONFIG_HOME: join(peerHome, ".config"),
     PI_PEER_HOME: peerHome,
     PI_PEER_GITCONFIG_SEED: join(dir, "nonexistent-gitconfig"),
     PI_PEER_GLOBAL_GITIGNORE: join(dir, "nonexistent-gitignore"),
     PI_PEER_HOST_QODO_DIR: join(dir, "nonexistent-qodo"),
     PI_PEER_CNAME: "reap-test-peer",
     PI_PEER_PROJECT: "testproj",
-    ...extra,
   };
+  delete env.GIT_CONFIG_GLOBAL;
+  delete env.GIT_CONFIG_SYSTEM;
+  delete env.GIT_CONFIG_COUNT;
+  delete env.GIT_CONFIG_PARAMETERS;
+  return { ...env, ...extra };
 }
 
 afterEach(() => {
@@ -346,6 +351,61 @@ describe("Podman peer Containerfile & installer RTK hardening (#1583)", () => {
 });
 
 describe("podman-peer-entrypoint.sh behavioral telemetry & reaping (#1583)", () => {
+  it("isolates git global config from inherited host XDG_CONFIG_HOME and GIT_CONFIG_GLOBAL=/dev/null (#1623)", () => {
+    const dir = makeTempDir("podman-gitconfig-isolation-");
+    const hostHome = join(dir, "host-home");
+    const hostXdg = join(dir, "host-xdg");
+    const hostGitConfigDir = join(hostXdg, "git");
+    const hostGitConfig = join(hostGitConfigDir, "config");
+    const peerHome = join(dir, "peer-home");
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "workspace");
+    mkdirSync(hostHome, { recursive: true });
+    mkdirSync(hostGitConfigDir, { recursive: true });
+    mkdirSync(peerHome, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    const sentinelHostConfig = "[user]\n\tname = Host User\n\temail = host@example.com\n";
+    writeFileSync(hostGitConfig, sentinelHostConfig, "utf8");
+
+    const res = spawnSync("bash", [ENTRYPOINT_PATH], {
+      cwd: workDir,
+      encoding: "utf8",
+      timeout: 8000,
+      env: makeEntrypointTestEnv(dir, binDir, peerHome, {
+        HOME: hostHome,
+        XDG_CONFIG_HOME: hostXdg,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_SYSTEM: "/dev/null",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_PARAMETERS: "'core.excludesfile=/nonexistent/host/ignore'",
+        PI_PEER_ENTRYPOINT_SETUP_ONLY: "1",
+      }),
+    });
+    try {
+      assert.equal(res.status, 0, `entrypoint failed: ${res.stderr}`);
+      assert.equal(
+        readFileSync(hostGitConfig, "utf8"),
+        sentinelHostConfig,
+        "host $XDG_CONFIG_HOME/git/config must never be mutated",
+      );
+      assert.equal(
+        existsSync(join(hostHome, ".gitconfig")),
+        false,
+        "host $HOME/.gitconfig must never be created or mutated",
+      );
+      const peerGitConfig = readFileSync(join(peerHome, ".gitconfig"), "utf8");
+      assert.match(peerGitConfig, /directory = \*/);
+      assert.ok(
+        peerGitConfig.includes(join(peerHome, ".config", "git", "ignore")),
+        "peer ~/.gitconfig should point core.excludesfile inside peerHome",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("overrides inherited RTK_TELEMETRY_DISABLED=0 to 1 for spawned pi", async () => {
     const dir = makeTempDir("podman-rtk-env-");
     const peerHome = join(dir, "home");

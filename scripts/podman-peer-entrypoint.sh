@@ -19,6 +19,12 @@ trap '_cleanup_setup 143' TERM
 trap '_cleanup_setup 130' INT
 
 PEER_HOME="${PI_PEER_HOME:-/home/peer}"
+# Isolate git global config strictly to the peer's own home so `git config --global`
+# never writes to any inherited host $XDG_CONFIG_HOME/git/config and never fails on
+# inherited GIT_CONFIG_GLOBAL=/dev/null.
+export HOME="$PEER_HOME"
+export XDG_CONFIG_HOME="$PEER_HOME/.config"
+unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 GITCONFIG_SEED="${PI_PEER_GITCONFIG_SEED:-/opt/gitconfig.seed}"
 HOST_GITIGNORE="${PI_PEER_GLOBAL_GITIGNORE:-/opt/gitignore.global}"
 HOST_QODO_DIR="${PI_PEER_HOST_QODO_DIR:-/opt/host-qodo}"

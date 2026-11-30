@@ -5,7 +5,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   batchReadGitObjects,
@@ -62,11 +62,25 @@ describe("parseCatFileBatch", () => {
   });
 });
 
+function makeIsolatedGit(dir: string) {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: dir,
+    XDG_CONFIG_HOME: join(dir, ".config"),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_SYSTEM: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  delete env.GIT_CONFIG_COUNT;
+  delete env.GIT_CONFIG_PARAMETERS;
+  return (args: string[]) =>
+    execFileSync("git", args, { cwd: dir, encoding: "utf-8", env, stdio: ["ignore", "pipe", "ignore"] });
+}
+
 describe("batchReadGitObjects", () => {
   it("reads committed and staged blobs in one git cat-file --batch call", () => {
     const dir = makeTempDir("pidiff-catfile-");
-    const git = (args: string[]) =>
-      execFileSync("git", args, { cwd: dir, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    const git = makeIsolatedGit(dir);
     try {
       git(["init"]);
       git(["config", "user.email", "test@example.com"]);
@@ -102,9 +116,15 @@ describe("batchReadGitObjects", () => {
 
   it("matches git show for a changed gitlink whose commit object is locally available", () => {
     const dir = makeTempDir("pidiff-gitlink-");
-    const git = (args: string[]) =>
-      execFileSync("git", args, { cwd: dir, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    const hostXdg = makeTempDir("pidiff-host-xdg-");
+    const prevXdg = process.env.XDG_CONFIG_HOME;
     try {
+      // Simulate a host git config with log.abbrevCommit = true (#1623)
+      mkdirSync(join(hostXdg, "git"), { recursive: true });
+      writeFileSync(join(hostXdg, "git", "config"), "[log]\n\tabbrevCommit = true\n", "utf-8");
+      process.env.XDG_CONFIG_HOME = hostXdg;
+
+      const git = makeIsolatedGit(dir);
       git(["init"]);
       git(["config", "user.email", "test@example.com"]);
       git(["config", "user.name", "Test"]);
@@ -119,10 +139,14 @@ describe("batchReadGitObjects", () => {
       git(["commit", "-m", "add gitlink"]);
 
       const expected = git(["show", "HEAD:submod"]);
+      assert.match(expected, new RegExp(`^commit ${localCommit}\\b`));
       const blobs = batchReadGitObjects("git", dir, ["HEAD:submod", "HEAD:readme.txt"]);
       assert.equal(blobs.get("HEAD:readme.txt"), "root\n");
       assert.equal(blobs.get("HEAD:submod"), expected);
     } finally {
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevXdg;
+      rmSync(hostXdg, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });
