@@ -431,6 +431,7 @@ def test_statuspage_renders_amber_waiver_pill(
     html = (
         template
         .replace("__TITLE__", "acme/dual-repo — PR status")
+        .replace("__SHARED_THEME_CSS__", sp.load_shared_theme_css())
         .replace("__HEADING__", "acme/dual-repo PR status")
         .replace("__DATA__", json.dumps(payload).replace("</", "<\\/"))
     )

@@ -20,6 +20,26 @@ PILL_MAX = 46
 ALLOWED_MERGE_STATES = frozenset({"CLEAN", "HAS_HOOKS"})
 GATE_CHECKS = frozenset({"can-be-merged", "verified"})
 PASSING_BUCKETS = frozenset({"pass", "skipping"})
+SHARED_THEME_TOKENS_PATH = Path(__file__).resolve().parents[2] / "extensions" / "shared" / "ui" / "theme-tokens.css"
+
+
+def _shared_theme_tokens_ok(html: str, css: str) -> bool:
+    """Verify generated HTML inlines the canonical shared dark theme tokens."""
+    if "__SHARED_THEME_CSS__" in html:
+        return False
+    required_snippets = (
+        "--pi-bg: #010409",
+        "--pi-card: #0d1117",
+        "--pi-border: #30363d",
+        "--surface-0: var(--background)",
+    )
+    if not all(snippet in css for snippet in required_snippets):
+        return False
+    if SHARED_THEME_TOKENS_PATH.is_file():
+        expected_css = SHARED_THEME_TOKENS_PATH.read_text(encoding="utf-8").strip()
+        if expected_css not in css:
+            return False
+    return True
 
 
 def _has_blocking_merge_state(pr: dict, *, strict_behind_blocks: bool = False) -> bool:
@@ -387,6 +407,10 @@ def main(argv: list[str] | None = None) -> int:
         (
             "approved count == Qodo-approved PRs",
             data["summary"]["qodo_approved"] == len(approved),
+        ),
+        (
+            "shared dark theme tokens are inlined and match extensions/shared/ui/theme-tokens.css",
+            _shared_theme_tokens_ok(html, css),
         ),
     ]
     _ = gates

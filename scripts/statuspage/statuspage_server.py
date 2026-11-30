@@ -53,6 +53,25 @@ from urllib.request import Request, urlopen
 log = logging.getLogger("statuspage_server")
 
 SCRIPT = Path(__file__).with_name("statuspage.py")
+SHARED_THEME_TOKENS_REL = Path("extensions") / "shared" / "ui" / "theme-tokens.css"
+
+
+def _load_shared_theme_css() -> str:
+    """Load canonical shared dark theme CSS tokens for fallback HTML rendering."""
+    candidates = [
+        Path(__file__).resolve().parents[2] / SHARED_THEME_TOKENS_REL,
+        Path.home() / ".pi" / "agent" / "npm" / "node_modules" / "pi-orchestrator-config" / SHARED_THEME_TOKENS_REL,
+    ]
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            log.warning("failed reading shared theme CSS at %s: %s", candidate, exc)
+    log.warning("shared theme CSS not found in %s; falling back to empty inline block", candidates)
+    return ""
+
+
 DEFAULT_REGISTRY_PATH = Path.home() / ".pi" / "statuspage" / "repos.json"
 DEFAULT_LOCKFILE_PATH = Path.home() / ".pi" / "statuspage-server.lock"
 LOOPBACK_HOST_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$", re.IGNORECASE)
@@ -499,6 +518,7 @@ def _fallback_html(target: RepoTarget | None) -> bytes:
     }
     replacements = {
         "__TITLE__": f"{safe_label} — PR status",
+        "__SHARED_THEME_CSS__": _load_shared_theme_css(),
         "__HEADING__": f"{safe_label} PR status <span>— CI, reviews</span>",
         "__META__": "",
         "__DATA__": json.dumps(empty_payload).replace("</", "<\\/"),

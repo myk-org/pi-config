@@ -38,6 +38,27 @@ from typing import Any
 
 log = logging.getLogger("statuspage")
 
+SHARED_THEME_TOKENS_REL = Path("extensions") / "shared" / "ui" / "theme-tokens.css"
+
+
+def load_shared_theme_css() -> str:
+    """Load the canonical shared dark theme CSS tokens for inline embedding."""
+    candidates = [
+        Path(__file__).resolve().parents[2] / SHARED_THEME_TOKENS_REL,
+        Path.home() / ".pi" / "agent" / "npm" / "node_modules" / "pi-orchestrator-config" / SHARED_THEME_TOKENS_REL,
+    ]
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                css = candidate.read_text(encoding="utf-8").strip()
+                log.debug("loaded shared theme CSS from %s (%d bytes)", candidate, len(css))
+                return css
+        except OSError as exc:
+            log.warning("failed reading shared theme CSS at %s: %s", candidate, exc)
+    log.warning("shared theme CSS not found in %s; falling back to empty inline block", candidates)
+    return ""
+
+
 OPEN = {"pending", "partial_implementation", "not_implemented", "focus_areas_edited"}
 
 AI_REVIEWER_MODES = frozenset({"auto", "qodo", "coderabbit", "both", "off"})
@@ -3841,6 +3862,7 @@ def main(argv: list[str] | None = None) -> int:
     cards = static_cards(script)
     replacements = {
         "__TITLE__": safe_title,
+        "__SHARED_THEME_CSS__": load_shared_theme_css(),
         "__HEADING__": cards["page_title"] or f"{safe_heading} <span>— CI, reviews</span>",
         "__META__": cards["meta"],
         "__DATA__": safe_data,

@@ -1,0 +1,59 @@
+/* Canonical pi-config dark palette tokens — single source of truth shared across
+ * PiDash, PiDiff, and the built-in Status Page.
+ */
+
+:root {
+  --pi-bg: #010409;
+  --pi-fg: #ffffff;
+  --pi-card: #0d1117;
+  --pi-popover: #161b22;
+  --pi-secondary: #161b22;
+  --pi-secondary-fg: #e8ecf1;
+  --pi-muted: #161b22;
+  --pi-muted-fg: #c3cbd4;
+  --pi-accent: #1c2128;
+  --pi-border: #30363d;
+  --pi-ring: #388bfd;
+  --pi-sidebar: #0d1117;
+  --pi-sidebar-accent: #1c2128;
+  --pi-sidebar-border: #30363d;
+  --pi-scrollbar-thumb: #30363d;
+  --pi-scrollbar-thumb-hover: #656d76;
+}
+
+/* :root.dark and :root[data-theme="dark"] carry (0,2,0) specificity so importing
+ * this file at the top of a stylesheet still overrides a light-mode :root block
+ * declared later in the file, while .dark and [data-theme="dark"] support nested
+ * dark containers.
+ */
+:root.dark,
+:root[data-theme="dark"],
+.dark,
+[data-theme="dark"] {
+  --background: var(--pi-bg);
+  --foreground: var(--pi-fg);
+  --card: var(--pi-card);
+  --card-foreground: var(--pi-fg);
+  --popover: var(--pi-popover);
+  --popover-foreground: var(--pi-fg);
+  --primary: var(--pi-fg);
+  --primary-foreground: var(--pi-card);
+  --secondary: var(--pi-secondary);
+  --secondary-foreground: var(--pi-secondary-fg);
+  --muted: var(--pi-muted);
+  --muted-foreground: var(--pi-muted-fg);
+  --accent: var(--pi-accent);
+  --accent-foreground: var(--pi-fg);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: var(--pi-border);
+  --input: var(--pi-border);
+  --ring: var(--pi-ring);
+  --sidebar: var(--pi-sidebar);
+  --sidebar-foreground: var(--pi-fg);
+  --sidebar-primary: var(--pi-ring);
+  --sidebar-primary-foreground: var(--pi-fg);
+  --sidebar-accent: var(--pi-sidebar-accent);
+  --sidebar-accent-foreground: var(--pi-fg);
+  --sidebar-border: var(--pi-sidebar-border);
+  --sidebar-ring: var(--pi-ring);
+}
