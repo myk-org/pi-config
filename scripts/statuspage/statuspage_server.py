@@ -426,8 +426,8 @@ def _is_allowed_readonly_origin(origin: str | None, host: str | None) -> bool:
 def _format_local_url_host(bind: str) -> str:
     if _is_wildcard_bind(bind):
         return "[::1]" if ":" in bind else "127.0.0.1"
-    if _is_loopback_bind(bind):
-        return "[::1]" if ":" in bind else "127.0.0.1"
+    if bind.strip().lower() in ("::1", "0:0:0:0:0:0:0:1"):
+        return "[::1]"
     return f"[{bind}]" if ":" in bind else bind
 
 

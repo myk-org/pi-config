@@ -311,9 +311,10 @@ describe("per-service *_bind settings, PiDash API, and daemon origin/loopback gu
     assert.ok(sent[0].includes("restricted to localhost"));
   });
 
-  it("resolves expanded IPv6 wildcard/loopback and concrete network binds via resolveLocalProbeHost", () => {
+  it("resolves expanded IPv6 wildcard/loopback, alternate IPv4 loopback, and concrete network binds via resolveLocalProbeHost", () => {
     assert.equal(resolveLocalProbeHost("0.0.0.0"), "127.0.0.1");
     assert.equal(resolveLocalProbeHost("127.0.0.1"), "127.0.0.1");
+    assert.equal(resolveLocalProbeHost("127.0.0.2"), "127.0.0.2");
     assert.equal(resolveLocalProbeHost("::"), "::1");
     assert.equal(resolveLocalProbeHost("0:0:0:0:0:0:0:0"), "::1");
     assert.equal(resolveLocalProbeHost("::1"), "::1");
@@ -519,7 +520,7 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
     footer.dispose();
   });
 
-  it("omits partial QR code on short terminals rather than displaying an unscannable truncated matrix", () => {
+  it("omits partial QR code on short or narrow terminals rather than displaying an unscannable wrapped/truncated matrix", () => {
     const shortTip = buildDaemonQrTooltip({
       service: "status",
       settingKey: "statuspage_bind",
@@ -527,11 +528,25 @@ describe("footer QR code tooltips on pidash, pidiff, and status slots", () => {
       bind: "100.64.2.3",
       path: "/?repo=" + "a".repeat(90),
       termRows: 24,
+      termCols: 100,
     });
-    const joined = shortTip.lines.join("\n");
-    assert.ok(!joined.includes("\x1b[30;47m"), "must not render a truncated partial QR matrix");
-    assert.ok(joined.includes("Terminal too short"));
-    assert.ok(joined.includes("http://100.64.2.3:47145/"));
+    const shortJoined = shortTip.lines.join("\n");
+    assert.ok(!shortJoined.includes("\x1b[30;47m"), "must not render a truncated partial QR matrix on short terminals");
+    assert.ok(shortJoined.includes("Terminal too small"));
+    assert.ok(shortJoined.includes("http://100.64.2.3:47145/"));
+
+    const narrowTip = buildDaemonQrTooltip({
+      service: "status",
+      settingKey: "statuspage_bind",
+      port: 47145,
+      bind: "100.64.2.3",
+      path: "/?repo=" + "a".repeat(90),
+      termRows: 45,
+      termCols: 46,
+    });
+    const narrowJoined = narrowTip.lines.join("\n");
+    assert.ok(!narrowJoined.includes("\x1b[30;47m"), "must not render a wrapped QR matrix on narrow terminals");
+    assert.ok(narrowJoined.includes("Terminal too small"));
   });
 });
 

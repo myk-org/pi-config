@@ -1426,7 +1426,7 @@ export function registerPidash(
     try {
       const link = hyperlink("pi-dash", `http://localhost:${port}`);
       ctx.ui.setStatus("9-pidash", ctx.ui.theme.fg("accent", link));
-      setSlotTooltip("pidash", (theme, termRows) => {
+      setSlotTooltip("pidash", (theme, termRows, termCols) => {
         const bind = getPidashBind(ctx);
         return buildDaemonQrTooltip({
           service: "pi-dash",
@@ -1434,6 +1434,7 @@ export function registerPidash(
           port,
           bind,
           termRows,
+          termCols,
           theme,
         });
       });

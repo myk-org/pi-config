@@ -69,7 +69,7 @@ export type FooterTooltipSlot =
   | "pidiff"
   | "statuspage";
 export type FooterTooltipSlotInput = FooterTooltipSlot | "cron" | "worktree" | "status";
-export type FooterTooltipProvider = (theme?: Theme, termRows?: number) => TooltipContent | null | undefined;
+export type FooterTooltipProvider = (theme?: Theme, termRows?: number, termCols?: number) => TooltipContent | null | undefined;
 
 const STATUS_KEY_TO_TOOLTIP_SLOT: ReadonlyMap<string, FooterTooltipSlot> = new Map([
   [SLOTS.async, "async"],
@@ -103,6 +103,8 @@ export interface DaemonQrTooltipOptions {
   path?: string;
   /** Available terminal rows (used to guarantee the full QR code fits without truncating rows). */
   termRows?: number;
+  /** Available terminal columns (used to guarantee QR rows never wrap on narrow terminals). */
+  termCols?: number;
   interfaces?: Parameters<typeof resolveReachableUrl>[0]["interfaces"];
   theme?: Theme;
 }
@@ -112,15 +114,16 @@ const qrTooltipCache = new Map<string, { at: number; content: TooltipContent }>(
 
 /**
  * Build a cached QR code hover/click tooltip for a footer daemon link (`pidash`, `pidiff`, `status`).
- * Uses the ISO/IEC 18004 4-module white quiet zone when terminal height allows, falling back to
- * a plain URL notice instead of ever displaying a truncated, unscannable QR code.
+ * Uses the ISO/IEC 18004 4-module white quiet zone when terminal width and height allow, falling
+ * back to a plain URL notice instead of ever displaying a wrapped or truncated unscannable QR code.
  */
 export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipContent {
   const bindStr = opts.bind ?? DEFAULT_BIND_ADDRESS;
   const pathStr = opts.path ?? "";
   const termRows = typeof opts.termRows === "number" && opts.termRows > 0 ? Math.floor(opts.termRows) : undefined;
+  const termCols = typeof opts.termCols === "number" && opts.termCols > 0 ? Math.floor(opts.termCols) : undefined;
   const useCache = opts.interfaces === undefined;
-  const cacheKey = `${opts.service}|${opts.settingKey}|${opts.port}|${bindStr}|${pathStr}|${termRows ?? "auto"}`;
+  const cacheKey = `${opts.service}|${opts.settingKey}|${opts.port}|${bindStr}|${pathStr}|${termRows ?? "auto"}|${termCols ?? "auto"}`;
   const now = Date.now();
   if (useCache) {
     const cached = qrTooltipCache.get(cacheKey);
@@ -136,20 +139,21 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
     interfaces: opts.interfaces,
   });
 
-  // Tooltip chrome reserves 4 rows (top border, footer hint, bottom border, 1-row margin)
-  // plus 1 blank spacer row and however many wrapped rows the URL itself requires.
+  // Match TuiTooltipController.show width clamping: min(maxWidth, max(6, termCols - 2)), chrome = 4 cols.
   const maxBoxWidth = 78;
-  const maxInnerWidth = maxBoxWidth - 4;
-  const urlRowCount = Math.max(1, Math.ceil(visibleWidth(resolved.url) / Math.max(1, maxInnerWidth)));
+  const effectiveBoxWidth = termCols !== undefined ? Math.max(6, Math.min(maxBoxWidth, Math.max(6, termCols - 2))) : maxBoxWidth;
+  const maxInnerWidth = Math.max(1, effectiveBoxWidth - 4);
+  const urlRowCount = Math.max(1, Math.ceil(visibleWidth(resolved.url) / maxInnerWidth));
   const maxBodyRows = termRows !== undefined ? Math.max(1, termRows - 4) : Number.POSITIVE_INFINITY;
   const qrLinesFull = renderQrUnicodeLines(resolved.url, { quietZone: 4, ansi: true });
+  const qrRowWidth = qrLinesFull && qrLinesFull.length > 0 ? visibleWidth(qrLinesFull[0]) : 0;
   let qrLines: string[] | null = null;
-  let qrOmittedForHeight = false;
-  if (qrLinesFull && qrLinesFull.length + 1 + urlRowCount <= maxBodyRows) {
+  let qrOmittedForSize = false;
+  if (qrLinesFull && qrRowWidth <= maxInnerWidth && qrLinesFull.length + 1 + urlRowCount <= maxBodyRows) {
     qrLines = qrLinesFull;
   } else if (qrLinesFull) {
-    // Never render a partially truncated/unscannable QR code or clip the URL text on a short terminal.
-    qrOmittedForHeight = true;
+    // Never render a wrapped or partially truncated unscannable QR code on a small terminal.
+    qrOmittedForSize = true;
   }
 
   const fg = (color: Parameters<Theme["fg"]>[0], text: string): string => {
@@ -161,8 +165,8 @@ export function buildDaemonQrTooltip(opts: DaemonQrTooltipOptions): TooltipConte
   if (qrLines && qrLines.length > 0) {
     lines.push(...qrLines);
     lines.push("");
-  } else if (qrOmittedForHeight) {
-    lines.push(fg("dim", "Terminal too short for full scannable QR code — enlarge terminal or open URL:"));
+  } else if (qrOmittedForSize) {
+    lines.push(fg("dim", "Terminal too small for full scannable QR code — enlarge terminal or open URL:"));
   }
   lines.push(fg("accent", resolved.url));
 
@@ -656,7 +660,7 @@ export function createTwoLineFooterFactory(
       const customProvider = slotTooltipProviders.get(slot);
       if (customProvider) {
         try {
-          return customProvider(theme, tui.terminal?.rows) ?? null;
+          return customProvider(theme, tui.terminal?.rows, tui.terminal?.columns) ?? null;
         } catch (err) {
           log.warn("footer_slot_tooltip_failed", {
             slot,

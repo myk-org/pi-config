@@ -384,7 +384,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       const url = buildStatuspageRepoUrl(portSnapshot, slugSnapshot, resolveProbeHost(ctx));
       const label = hyperlink("status", url);
       setSlot("statuspage", ctx.ui.theme.fg("accent", label), ctx);
-      setSlotTooltip("statuspage", (theme, termRows) => {
+      setSlotTooltip("statuspage", (theme, termRows, termCols) => {
         const bind = resolveConfiguredBind(ctx);
         const urlPath = slugSnapshot ? `/?repo=${encodeURIComponent(slugSnapshot)}` : "";
         return buildDaemonQrTooltip({
@@ -394,6 +394,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
           bind,
           path: urlPath,
           termRows,
+          termCols,
           theme,
         });
       });

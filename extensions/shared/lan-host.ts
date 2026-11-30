@@ -78,8 +78,11 @@ export function formatHostForUrl(host: string): string {
  */
 export function resolveLocalProbeHost(bind: string | undefined | null): string {
   const normalized = parseBindAddress(bind) ?? DEFAULT_BIND_ADDRESS;
-  if (isWildcardBindAddress(normalized) || isLoopbackBindAddress(normalized)) {
+  if (isWildcardBindAddress(normalized)) {
     return normalized.includes(":") ? "::1" : "127.0.0.1";
+  }
+  if (normalized.toLowerCase() === "0:0:0:0:0:0:0:1") {
+    return "::1";
   }
   return normalized;
 }

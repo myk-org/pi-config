@@ -194,7 +194,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
         const link = hyperlink("pi-diff", `http://localhost:${portSnapshot}`);
         const label = ICON_DIFF ? `${ICON_DIFF} ${link}` : link;
         ctx.ui.setStatus("8-diff", ctx.ui.theme.fg("accent", label));
-        setSlotTooltip("pidiff", (theme, termRows) => {
+        setSlotTooltip("pidiff", (theme, termRows, termCols) => {
           const bind = parseBindAddress(getSetting(ctx.cwd || projectCwd, "pidiff_bind")) ?? DEFAULT_BIND_ADDRESS;
           return buildDaemonQrTooltip({
             service: "pi-diff",
@@ -202,6 +202,7 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
             port: portSnapshot,
             bind,
             termRows,
+            termCols,
             theme,
           });
         });
