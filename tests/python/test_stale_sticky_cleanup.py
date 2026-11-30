@@ -119,7 +119,7 @@ class TestStaleCleanupOnlyRunsOnce:
             patch(f"{_PATCH_PREFIX}._has_actionable_qodo_comments", side_effect=actionable_returns),
             patch(f"{_PATCH_PREFIX}._is_qodo_reviewing", return_value=False),
             patch(f"{_PATCH_PREFIX}._request_qodo_sticky_cleanup", return_value="") as mock_cleanup,
-            patch(f"{_PATCH_PREFIX}.post_issue_comment", return_value=True),
+            patch(f"{_PATCH_PREFIX}.post_issue_comment", return_value=(True, "", "")) as mock_post,
             patch(f"{_PATCH_PREFIX}._print_poll_summary"),
             patch(f"{_PATCH_PREFIX}.run_gh_api", return_value=[]),
             patch(f"{_PATCH_PREFIX}.is_qodo_approved", return_value=None),
@@ -131,6 +131,7 @@ class TestStaleCleanupOnlyRunsOnce:
         assert rc == 0
         # Cleanup was requested exactly once (cycle 1), NOT again in cycle 2
         mock_cleanup.assert_called_once()
+        mock_post.assert_called_once_with(_OWNER, _REPO, _PR, "/agentic_review", timeout=30)
 
 
 class TestStaleCleanupSkippedWhenNoStaleFindings:
@@ -185,7 +186,7 @@ class TestStaleCleanupEmptyReplyContinuesLoop:
             patch(f"{_PATCH_PREFIX}._has_actionable_qodo_comments", side_effect=actionable_returns),
             patch(f"{_PATCH_PREFIX}._is_qodo_reviewing", return_value=False),
             patch(f"{_PATCH_PREFIX}._request_qodo_sticky_cleanup", return_value="") as mock_cleanup,
-            patch(f"{_PATCH_PREFIX}.post_issue_comment", return_value=True),
+            patch(f"{_PATCH_PREFIX}.post_issue_comment", return_value=(True, "", "")) as mock_post,
             patch(f"{_PATCH_PREFIX}._print_poll_summary"),
             patch(f"{_PATCH_PREFIX}.run_gh_api", return_value=[]),
             patch(f"{_PATCH_PREFIX}.is_qodo_approved", return_value=None),
@@ -195,8 +196,9 @@ class TestStaleCleanupEmptyReplyContinuesLoop:
             rc = _run_qodo_poll(_REVIEW_URL, _OWNER, _REPO, _PR, str(tmp_path))
 
         assert rc == 0
-        # Cleanup was attempted
+        # Cleanup was attempted and triggered fallback /agentic_review without swallowing TypeError
         mock_cleanup.assert_called_once()
+        mock_post.assert_called_once_with(_OWNER, _REPO, _PR, "/agentic_review", timeout=30)
         # Sleep was called (loop continued after empty reply)
         mock_sleep.assert_called()
         # Final result should NOT contain qodo_cleanup_response (it came from actionable path)
