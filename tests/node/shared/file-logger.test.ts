@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { afterEach, describe, it } from "node:test";
 import { tmpdir } from "node:os";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
-import { makeTempDir, TEST_TMP_BASE } from "../helpers/temp-dirs.js";
+import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -592,7 +592,7 @@ describe("file-logger", () => {
 
       // With PI_TEST_TMP_BASE unset, defaults to <tmpdir>/pi-config-tests
       delete process.env.PI_TEST_TMP_BASE;
-      const defaultBase = realpathSync(TEST_TMP_BASE);
+      const defaultBase = join(realpathSync(tmpdir()), "pi-config-tests");
       assert.match(
         mod.getPiLogsDir(),
         new RegExp(`^${defaultBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[/\\\\]pi-config-test-logs-${process.pid}-[0-9a-f]{16}$`),
@@ -634,13 +634,13 @@ describe("file-logger", () => {
     `;
     const child = spawn(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], {
       cwd: baseDir,
-      env: {
-        ...process.env,
+      env: isolatedChildEnv(baseDir, {
         NODE_TEST_CONTEXT: "child-v8",
         PI_TEST_TMP_BASE: baseDir,
+        PI_TEST_ALLOW_REAL_LOGS: undefined,
         HOME: "/non-temp-fake-home-1626",
         USERPROFILE: "/non-temp-fake-home-1626",
-      },
+      }),
       stdio: "ignore",
     });
     try {
