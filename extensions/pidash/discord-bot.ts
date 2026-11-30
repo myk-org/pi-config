@@ -263,7 +263,7 @@ export function setupDiscordBot(opts: {
 
   function command(sessionId: string, payload: Record<string, unknown>): boolean {
     const client = piClients.get(sessionId);
-    if (!client?.ws) return false;
+    if (!client?.ws || client.session?.subagentChild === true) return false;
     try {
       client.ws.send(JSON.stringify({ type: "pidash-command", sessionId, ...payload }));
       return true;
@@ -278,7 +278,7 @@ export function setupDiscordBot(opts: {
     payload: { text: string; images?: Array<{ data: string; mimeType: string; filename: string }> },
   ): boolean {
     const client = piClients.get(sessionId);
-    if (!client?.ws) return false;
+    if (!client?.ws || client.session?.subagentChild === true) return false;
     try {
       client.ws.send(JSON.stringify({ type: "prompt", text: payload.text, images: payload.images }));
       return true;
@@ -308,12 +308,15 @@ export function setupDiscordBot(opts: {
     sendText: (channelId, text) => sendText(channelId, text),
     clearTyping,
     listLiveSessions: () => [...piClients.entries()]
-      .filter(([, client]) => Boolean(client?.ws))
+      .filter(([, client]) => Boolean(client?.ws) && client?.session?.subagentChild !== true)
       .map(([sessionId, client]) => ({
         sessionId,
         lastActivity: Number(client?.session?.lastActivity) || 0,
       })),
-    isSessionLive: (sessionId) => Boolean(piClients.get(sessionId)?.ws),
+    isSessionLive: (sessionId) => {
+      const client = piClients.get(sessionId);
+      return Boolean(client?.ws) && client?.session?.subagentChild !== true;
+    },
     getSession: (sessionId) => piClients.get(sessionId)?.session ?? null,
     getActiveSessions,
     sendCommand: command,
@@ -386,10 +389,21 @@ export function setupDiscordBot(opts: {
   });
 
   piEventHooks.push((sessionId: string, event: any) => {
+    const session = piClients.get(sessionId)?.session;
+    if (session?.subagentChild === true) {
+      if (event?.type === "extension_ui_request") {
+        log.warn("discord_ui_request_dropped_subagent_child", {
+          sessionId,
+          id: typeof event?.id === "string" ? event.id : null,
+          method: typeof event?.method === "string" ? event.method : null,
+        });
+      }
+      return;
+    }
     if (event?.type === "extension_ui_request" || event?.type === "ui-dismiss" || event?.type === "ui_prompt_end") {
       if (
         event?.type === "extension_ui_request" &&
-        piClients.get(sessionId)?.session?.supervisedPeer === true
+        session?.supervisedPeer === true
       ) {
         log.warn("discord_ui_request_dropped_supervised_peer", {
           sessionId,

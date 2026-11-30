@@ -174,7 +174,9 @@ export function App() {
     setScrollKey(k => k + 1);
     resetHandlerState(s.sessionId);
     send({ type: "watch", sessionId: s.sessionId });
-    send({ type: "pidash-command", sessionId: s.sessionId, command: "list-commands" });
+    if (s.subagentChild !== true) {
+      send({ type: "pidash-command", sessionId: s.sessionId, command: "list-commands" });
+    }
     // Auto-collapse sidebar on mobile
     if (typeof window !== 'undefined' && window.innerWidth <= 768) setSidebarCollapsed(true);
   }, [send, session, messages, model, tokens, setMessages, setModel, setTokens, setStreaming, setQueuedCount, resetHandlerState]);
@@ -210,14 +212,15 @@ export function App() {
     document.title = "pidash";
   }, []);
 
-  // Persist UI state to localStorage
+  // Persist UI state to localStorage (never persist ephemeral subagent children)
   useEffect(() => {
     const mobile = typeof window !== 'undefined' && window.innerWidth <= 768;
+    const persistSessionId = session?.subagentChild ? (session.parentSessionId ?? null) : (session?.sessionId ?? null);
     saveState({
       sidebarWidth,
       sidebarCollapsed: mobile ? true : sidebarCollapsed,
-      watchPid: session?.pid ?? null,
-      watchSessionId: session?.sessionId ?? null,
+      watchPid: session?.subagentChild ? null : (session?.pid ?? null),
+      watchSessionId: persistSessionId,
       activePanel,
     });
   }, [sidebarWidth, sidebarCollapsed, session, activePanel]);
@@ -234,13 +237,38 @@ export function App() {
   // the object on every stream tick and must not re-fire the watch.
   const watchedSessionIdRef = useRef<string | null>(null);
   watchedSessionIdRef.current = session?.sessionId ?? null;
+  const watchedIsSubagentRef = useRef(false);
+  watchedIsSubagentRef.current = session?.subagentChild === true;
+  const selectedSubagentId = session?.subagentChild === true ? session.sessionId : null;
+  const selectedSubagentLive = Boolean(
+    selectedSubagentId && sessions.some((candidate) => candidate.sessionId === selectedSubagentId && candidate.active),
+  );
+  const watchedIsActiveRef = useRef(false);
+  watchedIsActiveRef.current = selectedSubagentId ? selectedSubagentLive : selectedSession?.active === true;
+  const prevSubagentLiveRef = useRef<{ sessionId: string | null; live: boolean }>({ sessionId: null, live: false });
+
   useEffect(() => {
     if (connected && watchedSessionIdRef.current) {
+      if (watchedIsSubagentRef.current && !watchedIsActiveRef.current) return;
       log.debug("watching session", { sessionId: watchedSessionIdRef.current, reconnect: true });
       send({ type: "watch", sessionId: watchedSessionIdRef.current });
-      send({ type: "pidash-command", sessionId: watchedSessionIdRef.current, command: "list-commands" });
+      if (!watchedIsSubagentRef.current) {
+        send({ type: "pidash-command", sessionId: watchedSessionIdRef.current, command: "list-commands" });
+      }
     }
   }, [connected, send]);
+
+  // If a watched subagent temporarily disconnected (marked inactive by session_removed)
+  // and later re-registers as active in `sessions`, re-subscribe to its snapshot and live stream.
+  useEffect(() => {
+    const prev = prevSubagentLiveRef.current;
+    prevSubagentLiveRef.current = { sessionId: selectedSubagentId, live: selectedSubagentLive };
+    if (!connected || !selectedSubagentId || !selectedSubagentLive) return;
+    if (prev.sessionId === selectedSubagentId && !prev.live) {
+      log.debug("re-watching reconnected subagent session", { sessionId: selectedSubagentId });
+      send({ type: "watch", sessionId: selectedSubagentId });
+    }
+  }, [connected, selectedSubagentId, selectedSubagentLive, send]);
 
   useEffect(() => {
     if (!connected || !sessions.length) return;
@@ -295,17 +323,18 @@ export function App() {
   }, [connected, sessions, watchSession, clearProvisionalDeepLinkTimer]);
 
   const handleAbort = useCallback(() => {
-    if (session) send({ type: "pidash-command", sessionId: session.sessionId, command: "abort" });
+    if (session && session.subagentChild !== true) send({ type: "pidash-command", sessionId: session.sessionId, command: "abort" });
   }, [session, send]);
 
   const handleCompact = useCallback(() => {
-    if (session) send({ type: "pidash-command", sessionId: session.sessionId, command: "compact" });
+    if (session && session.subagentChild !== true) send({ type: "pidash-command", sessionId: session.sessionId, command: "compact" });
   }, [session, send]);
 
   // Stable identity — MessageItem is memoized and this is a prop on every
   // item; an inline arrow would defeat the memo and re-render the whole
   // list on every App render.
   const handleAskResponse = useCallback((id: string, value: string) => {
+    if (sessionRefForAsk.current?.subagentChild === true) return;
     log.debug("ask response sent", { id, confirmed: value === "__confirmed__" || value === "__denied__" ? value : "value" });
     if (value === "__confirmed__") {
       send({ type: "extension_ui_response", sessionId: sessionRefForAsk.current?.sessionId, id, confirmed: true });
@@ -357,12 +386,18 @@ export function App() {
   });
 
   const handleSend = useCallback((text: string, images?: Array<{ data: string; mimeType: string; filename: string }>) => {
-    if (!session) return;
+    if (!session || session.subagentChild === true) return;
     unarchiveSession(session.sessionId);
     setLastUserText(text);
     addMsg("user", text + (images ? ` [+${images.length} file(s)]` : ""));
     send({ type: "prompt", sessionId: session.sessionId, text, images: images || undefined });
   }, [session, send, addMsg, setLastUserText, unarchiveSession]);
+
+  const isReadOnlySubagent = selectedSession?.subagentChild === true;
+  const subagentParentSession = useMemo(() => {
+    if (!isReadOnlySubagent || !selectedSession?.parentSessionId) return null;
+    return sessions.find((s) => s.sessionId === selectedSession.parentSessionId) ?? null;
+  }, [isReadOnlySubagent, selectedSession?.parentSessionId, sessions]);
 
   return (
     <div className="flex w-screen overflow-hidden" style={{ height: '100dvh' }}>
@@ -462,7 +497,22 @@ export function App() {
                 <span>{queuedCount} prompt{queuedCount > 1 ? "s" : ""} queued — will run after current turn</span>
               </div>
             )}
-            <InputBar disabled={!session.active} streaming={streaming} onSend={handleSend} onAbort={handleAbort} commands={availableCommands} />
+            <InputBar
+              disabled={!selectedSession?.active}
+              streaming={streaming}
+              readOnly={isReadOnlySubagent}
+              readOnlyLabel={
+                isReadOnlySubagent
+                  ? selectedSession?.active
+                    ? `Subagent session (read-only)${selectedSession.subagentName || selectedSession.subagentAgent ? ` · ${selectedSession.subagentName || selectedSession.subagentAgent}` : ""}`
+                    : `Subagent session (read-only) · finished (${selectedSession?.subagentName || selectedSession?.subagentAgent || "subagent"})`
+                  : undefined
+              }
+              onJumpToParent={subagentParentSession ? () => selectSession(subagentParentSession) : undefined}
+              onSend={handleSend}
+              onAbort={handleAbort}
+              commands={availableCommands}
+            />
             <InfoBar session={selectedSession!} model={model} tokens={tokens} send={send} onMessage={onMessage} activePanel={activePanel} onOpenPanel={handleOpenPanel} onCompact={handleCompact} />
           </>
         )}

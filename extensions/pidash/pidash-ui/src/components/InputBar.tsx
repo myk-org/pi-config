@@ -5,12 +5,15 @@ import { Send, Square, Paperclip } from "lucide-react";
 interface Props {
   disabled: boolean;
   streaming?: boolean;
+  readOnly?: boolean;
+  readOnlyLabel?: string;
+  onJumpToParent?: () => void;
   onSend: (text: string, images?: Array<{ data: string; mimeType: string; filename: string }>) => void;
   onAbort?: () => void;
   commands?: Array<{ name: string; description: string }>;
 }
 
-export function InputBar({ disabled, streaming, onSend, onAbort, commands = [] }: Props) {
+export function InputBar({ disabled, streaming, readOnly, readOnlyLabel, onJumpToParent, onSend, onAbort, commands = [] }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const [pendingFiles, setPendingFiles] = useState<Array<{ data: string; mimeType: string; filename: string; preview?: string }>>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -106,6 +109,25 @@ export function InputBar({ disabled, streaming, onSend, onAbort, commands = [] }
     const el = suggestionsRef.current.children[selectedIdx] as HTMLElement;
     if (el) el.scrollIntoView({ block: "nearest" });
   }, [selectedIdx, showSuggestions]);
+
+  if (readOnly) {
+    return (
+      <div
+        data-testid="subagent-readonly-banner"
+        className="flex items-center justify-between gap-2 px-3 py-2 border-t border-border bg-muted/30 text-xs text-muted-foreground min-w-0 shrink-0"
+      >
+        <span className="flex items-center gap-1.5 min-w-0 truncate">
+          <span aria-hidden="true" className="text-amber-500 dark:text-amber-400 shrink-0">⚡</span>
+          <span className="truncate">{readOnlyLabel || "Subagent session (read-only)"}</span>
+        </span>
+        {onJumpToParent && (
+          <Button variant="ghost" size="sm" className="h-6 px-2 text-xs shrink-0" onClick={onJumpToParent}>
+            Back to parent
+          </Button>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="relative">

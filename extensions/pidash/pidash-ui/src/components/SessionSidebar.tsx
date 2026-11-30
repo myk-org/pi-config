@@ -32,6 +32,12 @@ function isSessionBusy(s: SessionInfo): boolean {
   return isPeerBusy({ busy: status.isWorking, workload: { agents: runningAsyncAgentCount(s) } });
 }
 
+function compactModelLabel(model: string | undefined): string {
+  const trimmed = (model || "").trim();
+  if (!trimmed) return "";
+  return trimmed.split("/").filter(Boolean).pop() || trimmed;
+}
+
 interface Props {
   sessions: SessionInfo[];
   activeSessionId: string | null;
@@ -144,13 +150,14 @@ export function SessionSidebar({
     });
   };
   const [theme, setThemeState] = useState<Theme>(() => loadTheme());
-  const { pinned, groups: sortedGroups, coms: sortedComsProjects, archived } = useMemo(
+  const { pinned, groups: sortedGroups, coms: sortedComsProjects, archived, subagentsByParent, orphanSubagents } = useMemo(
     () => partitionSidebarSessions(sessions, {
       pinnedIds: pinnedSessionIds ?? EMPTY_SESSION_IDS,
       archivedIds: archivedSessionIds ?? EMPTY_SESSION_IDS,
     }),
     [sessions, pinnedSessionIds, archivedSessionIds],
   );
+  const [orphanSubagentsOpen, setOrphanSubagentsOpen] = useState(true);
 
   // When multiple distinct local project paths share the same folder basename, disambiguate
   // their collapse keys by canonical project path (`group.id`) so collapsing one does not
@@ -222,7 +229,13 @@ export function SessionSidebar({
     }
     if (lastRevealedSessionIdRef.current === activeSessionId) return;
 
-    if (archived.some((s) => s.sessionId === activeSessionId)) {
+    if (
+      archived.some(
+        (s) =>
+          s.sessionId === activeSessionId ||
+          (subagentsByParent.get(s.sessionId)?.some((sub) => sub.sessionId === activeSessionId) ?? false),
+      )
+    ) {
       lastRevealedSessionIdRef.current = activeSessionId;
       setArchivedSectionOpen((prev) => {
         if (prev) return prev;
@@ -235,8 +248,20 @@ export function SessionSidebar({
     const owningGroup = sortedGroups.find((g) => g.sessions.some((s) => s.sessionId === activeSessionId));
     if (owningGroup) {
       lastRevealedSessionIdRef.current = activeSessionId;
-      const owningParent = owningGroup.nodes.find((n) => n.children.some((c) => c.sessionId === activeSessionId));
-      const inProjectPeers = owningGroup.projectPeers.some((p) => p.sessionId === activeSessionId);
+      const owningParent = owningGroup.nodes.find(
+        (n) =>
+          n.children.some(
+            (c) =>
+              c.sessionId === activeSessionId ||
+              (subagentsByParent.get(c.sessionId)?.some((sub) => sub.sessionId === activeSessionId) ?? false),
+          ) ||
+          (subagentsByParent.get(n.session.sessionId)?.some((sub) => sub.sessionId === activeSessionId) ?? false),
+      );
+      const inProjectPeers = owningGroup.projectPeers.some(
+        (p) =>
+          p.sessionId === activeSessionId ||
+          (subagentsByParent.get(p.sessionId)?.some((sub) => sub.sessionId === activeSessionId) ?? false),
+      );
       const keysToExpand = [groupCollapseKey(owningGroup)];
       if (owningParent) keysToExpand.push(parentPeersKey(owningParent.session.sessionId));
       if (inProjectPeers) keysToExpand.push(projectPeersCollapseKey(owningGroup));
@@ -256,7 +281,13 @@ export function SessionSidebar({
       return;
     }
 
-    const owningComs = sortedComsProjects.find((c) => c.sessions.some((s) => s.sessionId === activeSessionId));
+    const owningComs = sortedComsProjects.find((c) =>
+      c.sessions.some(
+        (s) =>
+          s.sessionId === activeSessionId ||
+          (subagentsByParent.get(s.sessionId)?.some((sub) => sub.sessionId === activeSessionId) ?? false),
+      ),
+    );
     if (owningComs) {
       lastRevealedSessionIdRef.current = activeSessionId;
       setComsSectionOpen((prev) => {
@@ -275,10 +306,16 @@ export function SessionSidebar({
       return;
     }
 
+    if (orphanSubagents.some((s) => s.sessionId === activeSessionId)) {
+      lastRevealedSessionIdRef.current = activeSessionId;
+      setOrphanSubagentsOpen(true);
+      return;
+    }
+
     if (pinned.some((s) => s.sessionId === activeSessionId)) {
       lastRevealedSessionIdRef.current = activeSessionId;
     }
-  }, [activeSessionId, archived, pinned, sortedGroups, sortedComsProjects, groupCollapseKey, projectPeersCollapseKey, setCollapsedProjects]);
+  }, [activeSessionId, archived, pinned, sortedGroups, sortedComsProjects, subagentsByParent, orphanSubagents, groupCollapseKey, projectPeersCollapseKey, setCollapsedProjects]);
 
   if (collapsed) return null;
 
@@ -297,7 +334,7 @@ export function SessionSidebar({
     );
   };
 
-  /** One session row — shared by Pinned, directory groups (including nested peers), Coms, and Archived. */
+  /** One session row — shared by Pinned, directory groups (including nested peers & subagents), Coms, and Archived. */
   const renderSession = (
     s: SessionInfo,
     opts: {
@@ -305,11 +342,13 @@ export function SessionSidebar({
       keyPrefix?: string;
       compactIndent?: boolean;
       nested?: boolean;
+      nestDepth?: 0 | 1 | 2;
       nestedUnder?: string;
       nestedUnderProject?: string;
       preferComsName?: boolean;
       childSummary?: {
         count: number;
+        subagentCount?: number;
         busy: number;
         waiting: number;
         expanded: boolean;
@@ -326,11 +365,73 @@ export function SessionSidebar({
     const containerName = s.containerName?.trim() || "";
     const rowKey = opts.keyPrefix ? `${opts.keyPrefix}:${s.sessionId}` : s.sessionId;
     const displayLabel = sessionRowDisplayLabel(s, { preferComsName: opts.preferComsName });
-    const indentClass = opts.nested
-      ? "pl-10 pr-2.5"
-      : opts.compactIndent
-        ? "pl-3 pr-2.5"
-        : "pl-7 pr-2.5";
+    const nestDepth: 0 | 1 | 2 = opts.nestDepth ?? (opts.nested ? 1 : 0);
+    const indentClass = nestDepth === 2
+      ? "pl-14 pr-2.5"
+      : nestDepth === 1
+        ? "pl-10 pr-2.5"
+        : opts.compactIndent
+          ? "pl-3 pr-2.5"
+          : "pl-7 pr-2.5";
+
+    if (s.subagentChild === true) {
+      const modelPill = compactModelLabel(s.model);
+      const subagentTooltip = [
+        displayLabel,
+        s.subagentAgent && s.subagentAgent !== displayLabel ? `agent: ${s.subagentAgent}` : "",
+        s.model ? `model: ${s.model}` : "",
+        "read-only live subagent",
+      ].filter(Boolean).join(" · ");
+      return (
+        <div
+          key={rowKey}
+          data-session-id={s.sessionId}
+          data-subagent-child="true"
+          data-subagent-agent={s.subagentAgent || undefined}
+          data-nested-under={opts.nestedUnder}
+          data-nested-under-project={opts.nestedUnderProject}
+          data-nest-depth={String(nestDepth)}
+          title={subagentTooltip}
+          className={cn(
+            "group/session py-1.5 cursor-pointer transition-colors border-b border-border/40 min-w-0 overflow-hidden",
+            indentClass,
+            "bg-amber-500/[0.04]",
+            isActive
+              ? "bg-accent border-l-3 border-l-amber-500"
+              : "hover:bg-accent/30",
+            !s.active && "opacity-65",
+          )}
+          onClick={() => onSelect(s)}
+        >
+          <div className="text-[11px] font-medium flex items-center gap-1.5 min-w-0 overflow-hidden text-foreground/90">
+            {nestDepth > 0 && (
+              <span aria-hidden="true" className="text-[10px] text-muted-foreground/70 shrink-0 select-none">↳</span>
+            )}
+            <span aria-hidden="true" className="text-amber-500 dark:text-amber-400 shrink-0 select-none">⚡</span>
+            {s.active && (
+              <span className="relative flex h-2 w-2 flex-shrink-0" aria-label={isBusy || s.streaming ? "subagent working" : "subagent active"}>
+                {(isBusy || s.streaming) && (
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75" />
+                )}
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-400" />
+              </span>
+            )}
+            <span className="truncate min-w-0 flex-1">{displayLabel}</span>
+            {modelPill && (
+              <Badge
+                variant="outline"
+                data-testid="sidebar-subagent-model-pill"
+                className="text-[9px] px-1 py-0 h-3.5 max-w-[6.5rem] truncate shrink-0 font-normal text-muted-foreground"
+                title={s.model}
+              >
+                {modelPill}
+              </Badge>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div
         key={rowKey}
@@ -340,10 +441,11 @@ export function SessionSidebar({
         data-supervised-peer={s.supervisedPeer ? "true" : undefined}
         data-nested-under={opts.nestedUnder}
         data-nested-under-project={opts.nestedUnderProject}
+        data-nest-depth={nestDepth > 0 ? String(nestDepth) : undefined}
         className={cn(
           "group/session py-2 cursor-pointer transition-colors border-b border-border/50 min-w-0",
           indentClass,
-          opts.nested && "bg-muted/20",
+          nestDepth > 0 && "bg-muted/20",
           isActive
             ? cn("bg-accent border-l-3", isWaiting ? "border-l-cyan-500" : "border-l-primary")
             : isWaiting
@@ -354,7 +456,7 @@ export function SessionSidebar({
         onClick={() => onSelect(s)}
       >
         <div className={cn("text-xs font-medium flex items-center gap-1.5 min-w-0", s.active ? "text-primary" : "text-muted-foreground")}>
-          {opts.nested && (
+          {nestDepth > 0 && (
             <span aria-hidden="true" className="text-[10px] text-muted-foreground/70 shrink-0 select-none">↳</span>
           )}
           {opts.showLocation && (
@@ -404,27 +506,35 @@ export function SessionSidebar({
           ) : (
             <>
               <span className="truncate min-w-0 flex-1">{displayLabel}</span>
-              {opts.childSummary && (
+              {opts.childSummary && (() => {
+                const peerCount = opts.childSummary.count;
+                const subCount = opts.childSummary.subagentCount ?? 0;
+                const summaryParts: string[] = [];
+                if (peerCount > 0) summaryParts.push(`${peerCount} ${peerCount === 1 ? "peer" : "peers"}`);
+                if (subCount > 0) summaryParts.push(`⚡${subCount}`);
+                const summaryLabel = summaryParts.join(" · ");
+                return (
                 <button
                   type="button"
                   data-toggle-children={s.sessionId}
                   className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-muted/70 hover:bg-accent text-[10px] font-normal text-muted-foreground hover:text-primary cursor-pointer shrink-0"
                   aria-expanded={opts.childSummary.expanded}
-                  aria-label={opts.childSummary.expanded ? `Collapse ${opts.childSummary.count} nested peer${opts.childSummary.count === 1 ? "" : "s"}` : `Expand ${opts.childSummary.count} nested peer${opts.childSummary.count === 1 ? "" : "s"}`}
-                  title={opts.childSummary.expanded ? "Collapse nested peers" : `Expand ${opts.childSummary.count} nested peer${opts.childSummary.count === 1 ? "" : "s"}`}
+                  aria-label={opts.childSummary.expanded ? `Collapse ${summaryLabel}` : `Expand ${summaryLabel}`}
+                  title={opts.childSummary.expanded ? "Collapse nested sessions" : `Expand ${summaryLabel}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     opts.childSummary!.onToggle();
                   }}
                 >
                   {opts.childSummary.expanded ? <ChevronDown className="h-2.5 w-2.5 shrink-0" /> : <ChevronRight className="h-2.5 w-2.5 shrink-0" />}
-                  <span>{opts.childSummary.count} {opts.childSummary.count === 1 ? "peer" : "peers"}</span>
+                  <span>{summaryLabel}</span>
                   {!opts.childSummary.expanded && renderAttentionBadge(opts.childSummary.waiting)}
                   {!opts.childSummary.expanded && opts.childSummary.busy > 0 && (
                     <span data-busy-badge="true" className="text-green-600 dark:text-green-400">●{opts.childSummary.busy}</span>
                   )}
                 </button>
-              )}
+                );
+              })()}
               {(onRename || onTogglePin || onToggleArchive) && (
                 <span className="flex items-center gap-0.5 shrink-0">
                   {onRename && (
@@ -621,7 +731,15 @@ export function SessionSidebar({
               <span className="truncate">Pinned</span>
               <span className="ml-auto text-[10px] font-normal text-muted-foreground">{pinned.length}</span>
             </div>
-            {pinned.map((s) => renderSession(s, { showLocation: true, keyPrefix: "pinned", compactIndent: true }))}
+            {pinned.map((s) => {
+              const subs = subagentsByParent.get(s.sessionId) ?? [];
+              return (
+                <div key={`pinned:${s.sessionId}`}>
+                  {renderSession(s, { showLocation: true, keyPrefix: "pinned", compactIndent: true })}
+                  {subs.map((sub) => renderSession(sub, { keyPrefix: "pinned", nested: true, nestDepth: 1, nestedUnder: s.sessionId }))}
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -681,20 +799,27 @@ export function SessionSidebar({
                 </span>
               </div>
 
-              {/* Sessions in this group (with same-project supervised peers nested under parent or collapsible Peers sub-header) */}
+              {/* Sessions in this group (with same-project supervised peers & live subagents nested under parent) */}
               {isExpanded && (
                 <>
                   {group.nodes.map((node) => {
                     const pKey = parentPeersKey(node.session.sessionId);
                     const childrenExpanded = !collapsedProjects.has(pKey);
-                    const childBusy = node.children.filter((c) => isSessionBusy(c)).length;
+                    const directSubs = subagentsByParent.get(node.session.sessionId) ?? [];
+                    const nestedSubCount =
+                      directSubs.length +
+                      node.children.reduce((n, c) => n + (subagentsByParent.get(c.sessionId)?.length ?? 0), 0);
+                    const childBusy =
+                      node.children.filter((c) => isSessionBusy(c)).length +
+                      directSubs.filter((sub) => isSessionBusy(sub)).length;
                     const childWaiting = node.children.filter((c) => isSessionWaitingForInput(c, extraAttentionIds)).length;
                     return (
                       <div key={node.session.sessionId}>
                         {renderSession(node.session, {
-                          childSummary: node.children.length > 0
+                          childSummary: node.children.length > 0 || nestedSubCount > 0
                             ? {
                                 count: node.children.length,
+                                subagentCount: nestedSubCount,
                                 busy: childBusy,
                                 waiting: childWaiting,
                                 expanded: childrenExpanded,
@@ -702,11 +827,35 @@ export function SessionSidebar({
                               }
                             : undefined,
                         })}
-                        {childrenExpanded && node.children.map((child) =>
-                          renderSession(child, {
-                            nested: true,
-                            nestedUnder: node.session.sessionId,
-                          }),
+                        {childrenExpanded && (
+                          <>
+                            {directSubs.map((sub) =>
+                              renderSession(sub, {
+                                nested: true,
+                                nestDepth: 1,
+                                nestedUnder: node.session.sessionId,
+                              }),
+                            )}
+                            {node.children.map((child) => {
+                              const peerSubs = subagentsByParent.get(child.sessionId) ?? [];
+                              return (
+                                <div key={child.sessionId}>
+                                  {renderSession(child, {
+                                    nested: true,
+                                    nestDepth: 1,
+                                    nestedUnder: node.session.sessionId,
+                                  })}
+                                  {peerSubs.map((sub) =>
+                                    renderSession(sub, {
+                                      nested: true,
+                                      nestDepth: 2,
+                                      nestedUnder: child.sessionId,
+                                    }),
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </>
                         )}
                       </div>
                     );
@@ -747,15 +896,35 @@ export function SessionSidebar({
                             )}
                           </span>
                         </div>
-                        {fallbackPeersExpanded && group.projectPeers.map((peer) =>
-                          renderSession(peer, {
-                            nested: true,
-                            nestedUnderProject: name,
-                          }),
-                        )}
+                        {fallbackPeersExpanded && group.projectPeers.map((peer) => {
+                          const peerSubs = subagentsByParent.get(peer.sessionId) ?? [];
+                          return (
+                            <div key={peer.sessionId}>
+                              {renderSession(peer, {
+                                nested: true,
+                                nestDepth: 1,
+                                nestedUnderProject: name,
+                              })}
+                              {peerSubs.map((sub) =>
+                                renderSession(sub, {
+                                  nested: true,
+                                  nestDepth: 2,
+                                  nestedUnder: peer.sessionId,
+                                }),
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     );
                   })()}
+                  {group.projectSubagents.map((sub) =>
+                    renderSession(sub, {
+                      nested: true,
+                      nestDepth: 1,
+                      nestedUnderProject: name,
+                    }),
+                  )}
                 </>
               )}
             </div>
@@ -811,10 +980,49 @@ export function SessionSidebar({
                       <span>{info.sessions.length}</span>
                     </span>
                   </div>
-                  {isProjectOpen && info.sessions.map((s) => renderSession(s, { showLocation: true, keyPrefix: `coms:${info.project}`, preferComsName: true }))}
+                  {isProjectOpen && info.sessions.map((s) => {
+                    const subs = subagentsByParent.get(s.sessionId) ?? [];
+                    return (
+                      <div key={`coms:${info.project}:${s.sessionId}`}>
+                        {renderSession(s, { showLocation: true, keyPrefix: `coms:${info.project}`, preferComsName: true })}
+                        {subs.map((sub) =>
+                          renderSession(sub, {
+                            keyPrefix: `coms:${info.project}`,
+                            nested: true,
+                            nestDepth: 1,
+                            nestedUnder: s.sessionId,
+                          }),
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {orphanSubagents.length > 0 && (
+          <div className="border-t border-border mt-1" data-section="subagents">
+            <div
+              className="flex items-center gap-1.5 px-3 py-2 cursor-pointer text-sm font-semibold text-muted-foreground hover:bg-accent/30 focus:outline-none focus:ring-1 focus:ring-primary focus:ring-inset"
+              onClick={() => setOrphanSubagentsOpen((prev) => !prev)}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" && e.key !== " ") return;
+                e.preventDefault();
+                setOrphanSubagentsOpen((prev) => !prev);
+              }}
+              role="button"
+              tabIndex={0}
+              aria-expanded={orphanSubagentsOpen}
+              title={`${orphanSubagents.length} live subagent${orphanSubagents.length === 1 ? "" : "s"}`}
+            >
+              {orphanSubagentsOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
+              <span aria-hidden="true" className="text-amber-500 dark:text-amber-400 shrink-0">⚡</span>
+              <span className="truncate">Subagents</span>
+              <span className="ml-auto text-[10px] font-normal shrink-0">{orphanSubagents.length}</span>
+            </div>
+            {orphanSubagentsOpen && orphanSubagents.map((sub) => renderSession(sub, { keyPrefix: "orphan-subagent", compactIndent: true }))}
           </div>
         )}
 
@@ -847,7 +1055,22 @@ export function SessionSidebar({
                 <span>{archived.length}</span>
               </span>
             </div>
-            {archivedSectionOpen && archived.map((s) => renderSession(s, { showLocation: true, keyPrefix: "archived", compactIndent: true }))}
+            {archivedSectionOpen && archived.map((s) => {
+              const subs = subagentsByParent.get(s.sessionId) ?? [];
+              return (
+                <div key={`archived:${s.sessionId}`}>
+                  {renderSession(s, { showLocation: true, keyPrefix: "archived", compactIndent: true })}
+                  {subs.map((sub) =>
+                    renderSession(sub, {
+                      keyPrefix: "archived",
+                      nested: true,
+                      nestDepth: 1,
+                      nestedUnder: s.sessionId,
+                    }),
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

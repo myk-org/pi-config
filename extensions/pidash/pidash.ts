@@ -427,17 +427,41 @@ export function isSupervisedRpcPeerCtx(
 }
 
 /**
+ * True when a subagent child (`PI_SUBAGENT_CHILD === "1"`) is permitted to attach
+ * read-only to an already-running PiDash daemon (`PI_PIDASH_DISABLE !== "1"`) (#1610).
+ */
+export function isSubagentChildPidashEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return env.PI_SUBAGENT_CHILD === "1" && env.PI_PIDASH_DISABLE !== "1";
+}
+
+/**
+ * True when `ctx` belongs to a live subagent child running in `json` or `print` mode
+ * that should attach read-only to PiDash (never `tui` or `rpc`, never when `PI_PIDASH_DISABLE=1`).
+ */
+export function isSubagentChildCtx(
+  ctx: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!isSubagentChildPidashEnabled(env)) return false;
+  if (!isLiveExtensionCtx(ctx)) return false;
+  const mode = (ctx as { mode?: unknown }).mode;
+  return mode === "json" || mode === "print";
+}
+
+/**
  * Status-polling policy per session mode:
  * - Interactive TUI sessions poll git status every 10s and keep periodic worktree badge updates.
- * - Supervised headless COMS RPC peers poll git status every 60s and skip periodic/initial
- *   repository-wide worktree scans so multiple peers in one repo do not multiply git work.
+ * - Supervised headless COMS RPC peers and live subagent children poll git status every 60s and
+ *   skip periodic/initial repository-wide worktree scans so parallel workers do not multiply git work.
  */
 export function getPeriodicStatusPolicy(
   ctx: unknown,
   env: NodeJS.ProcessEnv = process.env,
   overrides?: { tuiIntervalMs?: number; rpcIntervalMs?: number },
 ): PeriodicStatusPolicy {
-  if (isSupervisedRpcPeerCtx(ctx, env)) {
+  if (isSupervisedRpcPeerCtx(ctx, env) || isSubagentChildCtx(ctx, env)) {
     return {
       intervalMs: overrides?.rpcIntervalMs ?? RPC_PERIODIC_STATUS_INTERVAL_MS,
       pollWorktrees: false,
@@ -515,17 +539,23 @@ export function shouldForwardPidashUiRequest(
  * True when a session context should connect to the pidash daemon:
  * - Interactive TUI sessions (`ctx.mode === "tui"`)
  * - Supervised headless COMS peers (`ctx.mode === "rpc"` with `PI_COMS_SUPERVISED_PEER === "1"`)
+ * - Live subagent children (`ctx.mode === "json" | "print"` with `PI_SUBAGENT_CHILD === "1"` and
+ *   `PI_PIDASH_DISABLE !== "1"`), attached strictly read-only without spawning PiDash (#1610)
  *
- * Excludes subagent children, unsupervised RPC sessions (e.g. `pi-sidecar`),
- * `print`/`json` modes, and missing/stale contexts.
+ * Excludes `PI_PIDASH_DISABLE=1`, unsupervised RPC sessions (e.g. `pi-sidecar`),
+ * non-subagent `print`/`json` invocations, subagent children claiming `tui`/`rpc`,
+ * and missing/stale contexts.
  */
 export function isPidashConnectableCtx(
   ctx: unknown,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  if (env.PI_SUBAGENT_CHILD === "1") return false;
+  if (env.PI_PIDASH_DISABLE === "1") return false;
   if (!isLiveExtensionCtx(ctx)) return false;
   const mode = (ctx as { mode?: unknown }).mode;
+  if (env.PI_SUBAGENT_CHILD === "1") {
+    return mode === "json" || mode === "print";
+  }
   if (mode === "tui") return true;
   return mode === "rpc" && env.PI_COMS_SUPERVISED_PEER === "1";
 }
@@ -544,10 +574,17 @@ export function registerPidash(
   pi: ExtensionAPI,
   opts: PidashRegisterOptions = {},
 ): void {
-  if (process.env.PI_SUBAGENT_CHILD === "1") return;
-  if (shouldSkipOneshotRegister(log)) return;
+  if (process.env.PI_PIDASH_DISABLE === "1") return;
+  const isSubagentChild = process.env.PI_SUBAGENT_CHILD === "1";
+  if (!isSubagentChild && shouldSkipOneshotRegister(log)) return;
   const registrationEnv: NodeJS.ProcessEnv = {
     PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
+    PI_PIDASH_DISABLE: process.env.PI_PIDASH_DISABLE,
+    PI_AGENT_NAME: process.env.PI_AGENT_NAME,
+    PI_SUBAGENT_NAME: process.env.PI_SUBAGENT_NAME,
+    PI_PIDASH_PARENT_SESSION_ID: process.env.PI_PIDASH_PARENT_SESSION_ID,
+    PI_PIDASH_LOCALHOST_ONLY: process.env.PI_PIDASH_LOCALHOST_ONLY,
+    __PI_PARENT_SESSION_ID: process.env.__PI_PARENT_SESSION_ID,
     PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
     PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
     PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
@@ -683,6 +720,10 @@ export function registerPidash(
 
   /** Handle incoming WebSocket messages from the pidash daemon (prompts, commands). */
   async function handleWsMessage(data: Buffer): Promise<void> {
+    if (isSubagentChild) {
+      log.debug("subagent_child_ws_message_ignored", { bytes: data?.length ?? 0 });
+      return;
+    }
     try {
       const parsed = JSON.parse(data.toString());
       if (parsed.type === "prompt" && (parsed.text || parsed.images)) {
@@ -1285,13 +1326,15 @@ export function registerPidash(
     log,
     port: pidashPort,
     host: pidashHost,
+    unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
     strictCommandUsage: true,
     reconnectPollIntervalMs: opts.reconnectPollIntervalMs,
     shouldConnectCtx: canConnectCtx,
     // Only interactive TUI sessions targeting local loopback auto-spawn pidash-server; supervised
-    // COMS RPC peers and containerized peers (`PI_PIDASH_HOST=host.containers.internal`) attach without spawning locally.
-    shouldAutoSpawn: (ctx) => ctx?.mode === "tui" && isLocalDaemonHost(pidashHost),
+    // COMS RPC peers, live subagent children (#1610), and containerized peers (`PI_PIDASH_HOST=...`)
+    // attach without spawning locally.
+    shouldAutoSpawn: (ctx) => !isSubagentChild && ctx?.mode === "tui" && isLocalDaemonHost(pidashHost),
 
     spawn() {
       spawnDaemon(pidashPort);
@@ -1326,6 +1369,10 @@ export function registerPidash(
     },
 
     onOpen(wsClient, ctx, _port, initial) {
+      if (isSubagentChild) {
+        // Never allow the optional PiDash watch socket to keep a print/json subagent process alive on exit.
+        try { (wsClient as any)?._socket?.unref?.(); } catch {}
+      }
       const thisConnectionGeneration = ++connectionGeneration;
       const resolvedGit = initial?.git ?? { branch: "", dirty: false, changes: 0 };
       const initialWorktrees = initial?.worktrees ?? null;
@@ -1343,22 +1390,39 @@ export function registerPidash(
         const val = (pi as any).getFlag?.(flag);
         return typeof val === "string" && val.length > 0 ? val : undefined;
       };
-      const comsIdentity = resolveComsRegistrationIdentity({
-        comsIdentityKnown,
-        comsIdentityName,
-        comsIdentityPurpose,
-        comsIdentityProject,
-        comsFlag: (pi as any).getFlag?.("coms"),
-        cnameFlag: stringFlag("cname"),
-        purposeFlag: stringFlag("purpose"),
-        projectFlag: stringFlag("project"),
-        env: registrationEnv,
-      });
-      const supervisedPeer = isSupervisedRpcPeerCtx(ctx, registrationEnv);
-      const containerName = (registrationEnv.PI_COMS_CONTAINER_NAME || "").trim() || undefined;
-      const parentSessionId = supervisedPeer
-        ? ((registrationEnv.PI_COMS_PARENT_SESSION_ID || "").trim() || undefined)
+      const subagentChild = isSubagentChildCtx(ctx, registrationEnv);
+      const comsIdentity = subagentChild
+        ? { comsName: undefined, comsPurpose: undefined, comsProject: undefined }
+        : resolveComsRegistrationIdentity({
+            comsIdentityKnown,
+            comsIdentityName,
+            comsIdentityPurpose,
+            comsIdentityProject,
+            comsFlag: (pi as any).getFlag?.("coms"),
+            cnameFlag: stringFlag("cname"),
+            purposeFlag: stringFlag("purpose"),
+            projectFlag: stringFlag("project"),
+            env: registrationEnv,
+          });
+      const supervisedPeer = !subagentChild && isSupervisedRpcPeerCtx(ctx, registrationEnv);
+      const localhostOnly = subagentChild && registrationEnv.PI_PIDASH_LOCALHOST_ONLY === "1";
+      const containerName = !subagentChild
+        ? ((registrationEnv.PI_COMS_CONTAINER_NAME || "").trim() || undefined)
         : undefined;
+      const subagentAgent = subagentChild
+        ? ((registrationEnv.PI_AGENT_NAME || "").trim() || undefined)
+        : undefined;
+      const subagentName = subagentChild
+        ? ((registrationEnv.PI_SUBAGENT_NAME || "").trim() || undefined)
+        : undefined;
+      const parentPiSessionId = subagentChild
+        ? ((registrationEnv.__PI_PARENT_SESSION_ID || "").trim() || undefined)
+        : undefined;
+      const parentSessionId = subagentChild
+        ? ((registrationEnv.PI_PIDASH_PARENT_SESSION_ID || "").trim() || undefined)
+        : supervisedPeer
+          ? ((registrationEnv.PI_COMS_PARENT_SESSION_ID || "").trim() || undefined)
+          : undefined;
       const currentSessionFile = ctx.sessionManager?.getSessionFile?.() || ctx.sessionFile || "";
       lastSessionFile = currentSessionFile;
       const reg = JSON.stringify({
@@ -1390,12 +1454,17 @@ export function registerPidash(
         diffPort,
         statuspagePort,
         statuspageSlug,
-        name: (pi as any).getSessionName?.() || undefined,
+        name: subagentChild ? (subagentName || subagentAgent || undefined) : ((pi as any).getSessionName?.() || undefined),
         comsName: comsIdentity.comsName,
         comsPurpose: comsIdentity.comsPurpose,
         comsProject: comsIdentity.comsProject,
         ...(supervisedPeer ? { supervisedPeer: true } : {}),
+        ...(localhostOnly ? { localhostOnly: true } : {}),
+        ...(subagentChild ? { subagentChild: true } : {}),
+        ...(subagentAgent ? { subagentAgent } : {}),
+        ...(subagentName ? { subagentName } : {}),
         ...(parentSessionId ? { parentSessionId } : {}),
+        ...(parentPiSessionId ? { parentPiSessionId } : {}),
         trailTokenSavings,
         afkActive,
         ...(afkActive && afkReason ? { afkReason } : {}),
@@ -2023,12 +2092,12 @@ export function registerPidash(
 
   commandHandlerRegistry.set("pidash", (args, ctx) => client.handleCommand(args, ctx));
 
-  pi.on("input", async (event, _ctx) => { if (client.shuttingDown) return; return handleBrowserInput(event, _ctx); });
+  pi.on("input", async (event, _ctx) => { if (client.shuttingDown || isSubagentChild) return; return handleBrowserInput(event, _ctx); });
 
   // Auto-name session from first user prompt if no name set
   let sessionNamed = false;
   pi.on("agent_end" as any, () => {
-    if (sessionNamed || client.shuttingDown) return;
+    if (sessionNamed || client.shuttingDown || isSubagentChild) return;
     const currentName = (pi as any).getSessionName?.();
     if (currentName) { sessionNamed = true; return; }
     try {

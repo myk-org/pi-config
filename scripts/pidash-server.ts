@@ -77,7 +77,9 @@ const sessionRepoRootMap = new Map<string, string>();
 const sessionSyncAgentsMap = new Map<string, import("./pidash-session-state.ts").ActiveAsyncAgentInfo[]>();
 
 function getActiveSessions(): SessionInfo[] {
-  return Array.from(piClients.values()).map(c => c.session).filter(s => s.active);
+  return Array.from(piClients.values())
+    .map(c => c.session)
+    .filter(s => s.active && s.subagentChild !== true);
 }
 
 function sendToWatchers(sessionId: string, eventOrRaw: object | string) {
@@ -341,37 +343,40 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
       log(`pending UI request dismissed: ${sid} id=${parsed.id}`);
     }
 
-    // Forward to event hooks (Discord bot, etc.)
-    for (const hook of piEventHooks) {
-      try { hook(sid, parsed); } catch (e: any) {
-        log(`[discord] hook error: ${e.message}`);
+    // Read-only subagent children never forward to Discord hooks or emit global browser notifications (#1610).
+    if (piClient.session.subagentChild !== true) {
+      // Forward to event hooks (Discord bot, etc.)
+      for (const hook of piEventHooks) {
+        try { hook(sid, parsed); } catch (e: any) {
+          log(`[discord] hook error: ${e.message}`);
+        }
       }
-    }
 
-    // Broadcast metadata-only notification frame to authorized browsers (skip during replay;
-    // never broadcast raw tool output text to browsers watching other sessions).
-    if (parsed.type === "tool_execution_end" && !piClient.replaying) {
-      broadcastAuthorizedBrowsers(piClient.session, buildSessionNotification(sid, piClient.session.cwd, parsed));
-    }
+      // Broadcast metadata-only notification frame to authorized browsers (skip during replay;
+      // never broadcast raw tool output text to browsers watching other sessions).
+      if (parsed.type === "tool_execution_end" && !piClient.replaying) {
+        broadcastAuthorizedBrowsers(piClient.session, buildSessionNotification(sid, piClient.session.cwd, parsed));
+      }
 
-    // Broadcast AI turn complete to authorized browsers (skip during replay)
-    if (parsed.type === "agent_end" && !piClient.replaying) {
-      broadcastAuthorizedBrowsers(piClient.session, {
-        type: "session_turn_complete",
-        sessionId: sid,
-        cwd: piClient.session.cwd,
-      });
-    }
+      // Broadcast AI turn complete to authorized browsers (skip during replay)
+      if (parsed.type === "agent_end" && !piClient.replaying) {
+        broadcastAuthorizedBrowsers(piClient.session, {
+          type: "session_turn_complete",
+          sessionId: sid,
+          cwd: piClient.session.cwd,
+        });
+      }
 
-    // Broadcast input-needed events to authorized browsers (skip during replay)
-    if (!piClient.replaying && isInteractiveUiRequest(parsed)) {
-      broadcastAuthorizedBrowsers(piClient.session, {
-        type: "session_input_needed",
-        sessionId: sid,
-        cwd: piClient.session.cwd,
-        title: parsed.title || "Input needed",
-        method: parsed.method,
-      });
+      // Broadcast input-needed events to authorized browsers (skip during replay)
+      if (!piClient.replaying && isInteractiveUiRequest(parsed)) {
+        broadcastAuthorizedBrowsers(piClient.session, {
+          type: "session_input_needed",
+          sessionId: sid,
+          cwd: piClient.session.cwd,
+          title: parsed.title || "Input needed",
+          method: parsed.method,
+        });
+      }
     }
   }
 }
@@ -412,17 +417,27 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
   onPiClose: (piClient, ws) => {
     if (piClient.ws === ws) sessionSyncAgentsMap.delete(piClient.session.sessionId);
     disconnectPidashSession(piClient, ws, "close", event => {
-      log(`session disconnected: ${piClient.session.sessionId} (kept as inactive)`);
+      if ((event as { type?: string }).type === "session_removed") {
+        sessionRepoRootMap.delete(piClient.session.sessionId);
+        log(`subagent session disconnected and removed: ${piClient.session.sessionId}`);
+      } else {
+        log(`session disconnected: ${piClient.session.sessionId} (kept as inactive)`);
+      }
       broadcastToBrowsers(event);
-    });
+    }, piClients);
   },
 
   onPiError: (piClient, ws) => {
     if (piClient.ws === ws) sessionSyncAgentsMap.delete(piClient.session.sessionId);
     disconnectPidashSession(piClient, ws, "error", event => {
-      log(`session errored: ${piClient.session.sessionId} (kept as inactive)`);
+      if ((event as { type?: string }).type === "session_removed") {
+        sessionRepoRootMap.delete(piClient.session.sessionId);
+        log(`subagent session errored and removed: ${piClient.session.sessionId}`);
+      } else {
+        log(`session errored: ${piClient.session.sessionId} (kept as inactive)`);
+      }
       broadcastToBrowsers(event);
-    });
+    }, piClients);
   },
 
   onBrowserWatch: (ws, watchId, client) =>

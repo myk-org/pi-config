@@ -437,6 +437,7 @@ export async function runSingleAgent(
   parentProvider?: string,
   persistSession?: boolean,
   explicit?: { model?: string; provider?: string },
+  displayName?: string,
 ): Promise<SingleResult> {
   const agent = agents.find((a) => a.name === agentName);
   if (!agent) {
@@ -470,6 +471,8 @@ export async function runSingleAgent(
     persistSession: persistSession === true,
     parentModelId,
     parentProvider,
+    displayName,
+    parentPidashSessionId: `${process.pid}:${process.cwd()}`,
     explicit,
     onWarn: (msg) => log.warn("agent conditional evaluation:", msg),
   });
@@ -1230,6 +1233,7 @@ export function registerSubagentTool(
         parentProvider,
         params.persistSession,
         explicit,
+        (s as any).name,
       );
       activeAgents.delete(s.agent);
       updateWorking();
@@ -1394,6 +1398,7 @@ export function registerSubagentTool(
           parentProvider,
           params.persistSession,
           taskExplicit,
+          t.name,
         );
         all[i] = r;
         activeAgents.delete(t.name || t.agent);
@@ -1497,6 +1502,7 @@ export function registerSubagentTool(
       parentProvider,
       params.persistSession,
       explicit,
+      params.name,
     );
     const actualSeconds = Math.round((Date.now() - syncStartTime) / 1000);
     // A registry stop is the user killing a runaway child, not an overrun: penalising it would

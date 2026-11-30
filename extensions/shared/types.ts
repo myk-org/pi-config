@@ -40,7 +40,15 @@ export interface SessionInfo {
   comsProject?: string;
   /** True when the session is a supervised headless COMS RPC peer (localhost-only watch/control). */
   supervisedPeer?: boolean;
-  /** PiDash sessionId of the parent LLM session that spawned this supervised peer (#1527). */
+  /** True when watching or receiving broadcasts for this session is restricted to localhost clients (e.g. a subagent spawned by a supervised peer) (#1610). */
+  localhostOnly?: boolean;
+  /** True when the session is a read-only live subagent child (`PI_SUBAGENT_CHILD=1`) (#1610). */
+  subagentChild?: boolean;
+  /** Specialist agent identifier for a subagent child (`PI_AGENT_NAME`) (#1610). */
+  subagentAgent?: string;
+  /** Optional display name supplied when spawning a subagent child (`PI_SUBAGENT_NAME`) (#1610). */
+  subagentName?: string;
+  /** PiDash sessionId of the parent session that spawned this supervised peer (#1527) or subagent child (#1610). */
   parentSessionId?: string;
   /** Number of currently running async subagents spawned by this session (#1509). */
   runningAsyncAgents?: number;
