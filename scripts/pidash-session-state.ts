@@ -95,10 +95,10 @@ export function buildSessionNotification(
  * 0.0.0.0 without browser authentication.
  */
 export function authorizeSupervisedPeerBrowserAccess(opts: {
-  targetSession: Pick<SessionInfo, "supervisedPeer"> | null | undefined;
+  targetSession: Pick<SessionInfo, "supervisedPeer" | "localhostOnly"> | null | undefined;
   remoteAddress: string | undefined | null;
 }): { allowed: true } | { allowed: false; reason: string } {
-  if (opts.targetSession?.supervisedPeer !== true) {
+  if (opts.targetSession?.supervisedPeer !== true && opts.targetSession?.localhostOnly !== true) {
     return { allowed: true };
   }
   if (!isLoopbackAddress(opts.remoteAddress)) {
@@ -115,7 +115,7 @@ export function authorizeSupervisedPeerBrowserAccess(opts: {
  * live events or broadcasts originating from `session`.
  */
 export function shouldDeliverSupervisedPeerBroadcast(opts: {
-  session: Pick<SessionInfo, "supervisedPeer"> | null | undefined;
+  session: Pick<SessionInfo, "supervisedPeer" | "localhostOnly"> | null | undefined;
   remoteAddress: string | undefined | null;
 }): boolean {
   return authorizeSupervisedPeerBrowserAccess({
@@ -1237,6 +1237,7 @@ function registeredSession(parsed: any): SessionInfo {
     comsPurpose: parsed.subagentChild === true ? undefined : (parsed.comsPurpose || undefined),
     comsProject: parsed.subagentChild === true ? undefined : (parsed.comsProject || undefined),
     ...(parsed.supervisedPeer === true && parsed.subagentChild !== true ? { supervisedPeer: true } : {}),
+    ...(parsed.localhostOnly === true ? { localhostOnly: true } : {}),
     ...(parsed.subagentChild === true ? { subagentChild: true } : {}),
     ...(typeof parsed.subagentAgent === "string" && parsed.subagentAgent.trim()
       ? { subagentAgent: parsed.subagentAgent.trim() }
@@ -1306,8 +1307,10 @@ export function registerPidashSession(
 ): PiClient {
   const session = registeredSession(parsed);
   const currentPiSessionId = normalizePiSessionId(parsed?.piSessionId);
-  // Fallback parent resolution for subagent children: if parentSessionId wasn't provided or
-  // doesn't match a live session, match __PI_PARENT_SESSION_ID against registered Pi sessions (#1610).
+  // Fallback parent resolution & localhost-only inheritance for subagent children (#1610):
+  // - If parentSessionId wasn't provided or doesn't match a live session, match __PI_PARENT_SESSION_ID.
+  // - If any ancestor session is a supervisedPeer or localhostOnly, inherit localhostOnly=true
+  //   so LAN browsers can never watch a supervised peer's subagent transcript.
   if (session.subagentChild === true) {
     const parentPiSid = normalizePiSessionId(parsed?.parentPiSessionId);
     if (parentPiSid && (!session.parentSessionId || !sessions.has(session.parentSessionId))) {
@@ -1319,12 +1322,29 @@ export function registerPidashSession(
         }
       }
     }
+    if (session.localhostOnly !== true && session.parentSessionId) {
+      const visited = new Set<string>([session.sessionId]);
+      let ancestorId: string | undefined = session.parentSessionId;
+      while (ancestorId && !visited.has(ancestorId)) {
+        visited.add(ancestorId);
+        const ancestor: SessionInfo | undefined = sessions.get(ancestorId)?.session;
+        if (!ancestor) break;
+        if (ancestor.supervisedPeer === true || ancestor.localhostOnly === true) {
+          session.localhostOnly = true;
+          break;
+        }
+        ancestorId = ancestor.parentSessionId;
+      }
+    }
   }
   const existing = sessions.get(session.sessionId);
   let client: PiClient;
   if (existing) {
     if (!session.subagentChild && existing.session.subagentChild && parsed.subagentChild !== false) {
       session.subagentChild = true;
+    }
+    if (!session.localhostOnly && existing.session.localhostOnly && parsed.localhostOnly !== false) {
+      session.localhostOnly = true;
     }
     if (!session.subagentAgent && existing.session.subagentAgent) {
       session.subagentAgent = existing.session.subagentAgent;

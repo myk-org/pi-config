@@ -61,7 +61,7 @@ export function parseHealth(body: string): { running: boolean; degraded: boolean
   }
 }
 
-export function checkHealth(port: number, host = "127.0.0.1"): Promise<boolean> {
+export function checkHealth(port: number, host = "127.0.0.1", unrefSocket = false): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.request(
       { hostname: host, port, path: "/api/health", timeout: HEALTH_CHECK_TIMEOUT_MS },
@@ -71,6 +71,9 @@ export function checkHealth(port: number, host = "127.0.0.1"): Promise<boolean> 
         res.on("end", () => resolve(parseHealth(body).running));
       },
     );
+    if (unrefSocket) {
+      req.on("socket", (sock) => sock.unref());
+    }
     req.on("error", () => resolve(false));
     req.on("timeout", () => { req.destroy(); resolve(false); });
     req.end();
@@ -408,6 +411,8 @@ export interface DaemonClientAdapter<TConnectData = void> {
   port?: number;
   /** Daemon host for HTTP health probes and WebSocket connections (default: `"127.0.0.1"`). */
   host?: string;
+  /** Unref pending and open HTTP/WebSocket sockets so optional attach-only clients never block process exit. */
+  unrefSocket?: boolean;
   /** Optional readiness guard before `connect()` runs (e.g. pidiff requires `lockDir`). */
   canConnect?: (ctx: any) => boolean;
   /**
@@ -520,7 +525,8 @@ export function createDaemonClient<TConnectData = void>(
   const restartWaitMs = adapter.restartWaitMs ?? DEFAULT_RESTART_WAIT_MS;
   const daemonHost = (adapter.host || "").trim() || "127.0.0.1";
   const createWs = adapter.createWebSocket ?? defaultCreateWebSocket;
-  const probeHealth = adapter.probeHealth ?? ((port: number) => checkHealth(port, daemonHost));
+  const unrefSocket = adapter.unrefSocket === true;
+  const probeHealth = adapter.probeHealth ?? ((port: number) => checkHealth(port, daemonHost, unrefSocket));
   const waitReady = adapter.waitReady ?? ((port, maxWaitSeconds, onLog) => waitForDaemon(port, maxWaitSeconds, onLog, probeHealth));
   const sleep = adapter.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const shouldConnectCtx = adapter.shouldConnectCtx ?? ((ctx: any) => ctx?.mode === "tui");
@@ -577,7 +583,10 @@ export function createDaemonClient<TConnectData = void>(
     connected = false;
     connecting = false;
     if (prev) {
-      try { prev.close(); } catch {}
+      try {
+        if (prev.readyState === 0 && typeof prev.terminate === "function") prev.terminate();
+        else prev.close();
+      } catch {}
     }
   }
 
@@ -749,9 +758,19 @@ export function createDaemonClient<TConnectData = void>(
 
       adapter.log.debug(`connecting WebSocket to ${daemonHost}:${port}...`);
       const wsClient = createWs(`ws://${daemonHost}:${port}/ws/pi`);
+      if (unrefSocket) {
+        // Unref the underlying socket BEFORE TCP handshake completes so a blackholed/stale
+        // PI_PIDASH_HOST can never keep a finished json/print subagent alive until connect timeout.
+        try { wsClient?._socket?.unref?.(); } catch {}
+        try { wsClient?._req?.socket?.unref?.(); } catch {}
+        try { wsClient?._req?.on?.("socket", (sock: any) => sock?.unref?.()); } catch {}
+      }
       activeSocket = wsClient;
 
       wsClient.on("open", () => {
+        if (unrefSocket) {
+          try { wsClient?._socket?.unref?.(); } catch {}
+        }
         if (shuttingDown || activeSocket !== wsClient) {
           try { wsClient.close(); } catch {}
           return;

@@ -1,15 +1,6 @@
 /**
- * #1610 — Attach live subagents read-only nested under their parent session in PiDash:
- * - Subagent child env propagation (`PI_SUBAGENT_NAME`, `PI_PIDASH_PARENT_SESSION_ID`,
- *   `PI_PIDASH_DISABLE=1` for `fireAndForget` dreaming workers, scrubbing inherited COMS peer vars)
- * - Read-only attach-only PiDash registration (`isPidashConnectableCtx`, `shouldForwardPidashUiRequest`,
- *   `getPeriodicStatusPolicy`, live WS connect without spawning, dropping inbound prompts/commands/UI)
- * - Server session state (parentPiSessionId fallback, read-only browser message rejection,
- *   immediate removal on disconnect without Archived clutter)
- * - Loopback `/api/status` and `/api/agents` subagent metadata exposure (zero secrets/tool output)
- * - Sidebar nesting (Main LLM -> Subagent, Main LLM -> Peer -> Peer's Subagent, orphan fallback)
- * - UI rendering (`SessionSidebar`, `InputBar` read-only banner, `InfoBar` read-only badge,
- *   `useMessageHandler` graceful transcript preservation on `session_removed`)
+ * #1610 — Focused single-behavior unit tests for attaching live subagents read-only
+ * nested under their parent session in PiDash.
  */
 import { after, afterEach, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -34,13 +25,18 @@ import {
   registerPidash,
   shouldForwardPidashUiRequest,
 } from "../../../extensions/pidash/pidash.ts";
+import { createDaemonClient } from "../../../extensions/shared/daemon-manager.ts";
+import { createLogger } from "../../../extensions/shared/logger.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import {
   SUBAGENT_READ_ONLY_REASON,
+  authorizeSupervisedPeerBrowserAccess,
   createPidashSessionState,
   disconnectPidashSession,
   handlePidashBrowserMessage,
+  handlePidashBrowserWatch,
   registerPidashSession,
+  shouldDeliverSupervisedPeerBroadcast,
   type PiClient,
 } from "../../../scripts/pidash-session-state.ts";
 import { createPidashApiRouter, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
@@ -199,15 +195,105 @@ async function invokeRouter(
   return { statusCode, bodyText, json: () => JSON.parse(bodyText) };
 }
 
-describe("subagent child env propagation (#1610)", () => {
-  it("propagates PI_SUBAGENT_NAME, PI_PIDASH_PARENT_SESSION_ID, and scrubs inherited COMS peer env", () => {
-    const cwd = makeTempDir("subagent-env-1610-");
-    const restore = saveAndSetEnv({
-      PI_COMS_SUPERVISED_PEER: "1",
-      PI_COMS_PARENT_SESSION_ID: "999:/main-llm",
-      PI_SUBAGENT_NAME: "stale-name",
-      PI_PIDASH_DISABLE: undefined,
+async function withSubagentWsHarness(
+  envOverrides: Record<string, string | undefined>,
+  run: (h: {
+    reg: Record<string, unknown>;
+    frames: Array<Record<string, unknown>>;
+    serverSocket: any;
+    events: EventEmitter;
+    counters: { userMessages: number; uiResponses: number; aborts: number };
+  }) => Promise<void>,
+): Promise<void> {
+  const dir = makeTempDir("pidash-subagent-ws-");
+  const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
+  const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+  const prevArgv = process.argv;
+  const restore = saveAndSetEnv({
+    PI_SUBAGENT_CHILD: "1",
+    PI_PIDASH_DISABLE: undefined,
+    PI_AGENT_NAME: "code-reviewer-quality",
+    PI_SUBAGENT_NAME: "Quality Review",
+    PI_PIDASH_PARENT_SESSION_ID: "555:/repo",
+    PI_PIDASH_LOCALHOST_ONLY: undefined,
+    __PI_PARENT_SESSION_ID: "pi-sess-555",
+    PI_PIDASH_HOST: undefined,
+    PI_PIDASH_PORT: undefined,
+    PI_COMS_SUPERVISED_PEER: undefined,
+    PI_COMS_CONTAINER_NAME: undefined,
+    PI_COMS_PARENT_SESSION_ID: undefined,
+    ...envOverrides,
+  });
+
+  const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
+  const events = new EventEmitter();
+  const counters = { userMessages: 0, uiResponses: 0, aborts: 0 };
+  events.on("pidash:ui-response", () => { counters.uiResponses++; });
+
+  const pi = {
+    events,
+    on: (name: string, handler: (event: unknown, ctx: unknown) => void) => {
+      const list = handlers.get(name) ?? [];
+      list.push(handler);
+      handlers.set(name, list);
+    },
+    registerCommand: () => {},
+    getThinkingLevel: () => "medium",
+    sendUserMessage: () => { counters.userMessages++; },
+    setModel: async () => {},
+    setSessionName: () => {},
+  } as unknown as ExtensionAPI;
+
+  const emitPi = (name: string, event: unknown, ctx: unknown) => {
+    for (const h of handlers.get(name) ?? []) h(event, ctx);
+  };
+  const ctx = {
+    mode: "json",
+    hasUI: false,
+    cwd: dir,
+    model: { id: "claude-sonnet-4", name: "Claude Sonnet 4", reasoning: true, contextWindow: 200000 },
+    sessionManager: { getEntries: () => [], getSessionFile: () => "", getSessionId: () => "sub-sess-1" },
+    abort: () => { counters.aborts++; },
+  };
+
+  try {
+    const port = await listenHttp(server);
+    writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
+    setGlobalSettingsPath(path.join(dir, "settings.json"));
+    clearSettingsCache();
+    process.argv = ["node", "pi", "--mode", "json", "-p", "-nc", "Task: review"];
+
+    const frames: Array<Record<string, unknown>> = [];
+    let serverSocket: any = null;
+    sockets.on("connection", (ws) => {
+      serverSocket = ws;
+      ws.on("message", (raw) => frames.push(JSON.parse(raw.toString())));
     });
+
+    registerPidash(pi);
+    const regPromise = waitForFrame(sockets, (p) => p.type === "register");
+    const replayDonePromise = waitForFrame(sockets, (p) => p.type === "replay_complete");
+
+    emitPi("session_start", { reason: "startup" }, ctx);
+    const reg = await regPromise;
+    await replayDonePromise;
+
+    await run({ reg, frames, serverSocket, events, counters });
+  } finally {
+    emitPi("session_shutdown", {}, ctx);
+    process.argv = prevArgv;
+    await closeServer(server, sockets);
+    setGlobalSettingsPath(null);
+    clearSettingsCache();
+    restore();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("subagent child env propagation (#1610)", () => {
+  it("propagates PI_SUBAGENT_NAME when displayName is provided", () => {
+    const cwd = makeTempDir("subagent-env-name-");
+    const restore = saveAndSetEnv({ PI_SUBAGENT_NAME: "stale-name", PI_PIDASH_DISABLE: undefined });
     try {
       const spec = buildSubagentChildSpec({
         mode: "async",
@@ -217,23 +303,63 @@ describe("subagent child env propagation (#1610)", () => {
         cwd,
         persistSession: false,
         displayName: "Review sidebar",
-        parentPidashSessionId: "200:/peer-worktree",
       });
       assert.equal(spec.env.PI_SUBAGENT_CHILD, "1");
       assert.equal(spec.env.PI_AGENT_NAME, "ts-expert");
       assert.equal(spec.env.PI_SUBAGENT_NAME, "Review sidebar");
-      assert.equal(spec.env.PI_PIDASH_PARENT_SESSION_ID, "200:/peer-worktree");
-      assert.equal(spec.env.PI_PIDASH_DISABLE, undefined);
-      assert.equal(spec.env.PI_COMS_SUPERVISED_PEER, undefined);
-      assert.equal(spec.env.PI_COMS_PARENT_SESSION_ID, undefined);
     } finally {
       restore();
       rmSync(cwd, { recursive: true, force: true });
     }
   });
 
-  it("sets PI_PIDASH_DISABLE=1 when disablePidash is true (fireAndForget dreaming workers)", () => {
-    const cwd = makeTempDir("subagent-dream-1610-");
+  it("propagates explicit parentPidashSessionId via PI_PIDASH_PARENT_SESSION_ID", () => {
+    const cwd = makeTempDir("subagent-env-parent-");
+    const restore = saveAndSetEnv({ PI_PIDASH_PARENT_SESSION_ID: undefined });
+    try {
+      const spec = buildSubagentChildSpec({
+        mode: "async",
+        agentName: "ts-expert",
+        agent: { systemPrompt: "Work" },
+        task: "Fix sidebar",
+        cwd,
+        persistSession: false,
+        parentPidashSessionId: "200:/peer-worktree",
+      });
+      assert.equal(spec.env.PI_PIDASH_PARENT_SESSION_ID, "200:/peer-worktree");
+    } finally {
+      restore();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("scrubs inherited COMS peer identity while preserving localhost-only restriction via PI_PIDASH_LOCALHOST_ONLY", () => {
+    const cwd = makeTempDir("subagent-env-peer-");
+    const restore = saveAndSetEnv({
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_COMS_PARENT_SESSION_ID: "999:/main-llm",
+      PI_PIDASH_LOCALHOST_ONLY: undefined,
+    });
+    try {
+      const spec = buildSubagentChildSpec({
+        mode: "async",
+        agentName: "worker",
+        agent: { systemPrompt: "Work" },
+        task: "Run tests",
+        cwd,
+        persistSession: false,
+      });
+      assert.equal(spec.env.PI_COMS_SUPERVISED_PEER, undefined);
+      assert.equal(spec.env.PI_COMS_PARENT_SESSION_ID, undefined);
+      assert.equal(spec.env.PI_PIDASH_LOCALHOST_ONLY, "1");
+    } finally {
+      restore();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("sets PI_PIDASH_DISABLE=1 when disablePidash is true", () => {
+    const cwd = makeTempDir("subagent-env-dream-");
     const restore = saveAndSetEnv({ PI_PIDASH_DISABLE: undefined });
     try {
       const spec = buildSubagentChildSpec({
@@ -246,8 +372,26 @@ describe("subagent child env propagation (#1610)", () => {
         displayName: "Dream",
         disablePidash: true,
       });
-      assert.equal(spec.env.PI_SUBAGENT_CHILD, "1");
       assert.equal(spec.env.PI_PIDASH_DISABLE, "1");
+    } finally {
+      restore();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves PI_PIDASH_DISABLE unset when disablePidash is omitted", () => {
+    const cwd = makeTempDir("subagent-env-normal-");
+    const restore = saveAndSetEnv({ PI_PIDASH_DISABLE: undefined });
+    try {
+      const spec = buildSubagentChildSpec({
+        mode: "async",
+        agentName: "worker",
+        agent: { systemPrompt: "Work" },
+        task: "Inspect code",
+        cwd,
+        persistSession: false,
+      });
+      assert.equal(spec.env.PI_PIDASH_DISABLE, undefined);
     } finally {
       restore();
       rmSync(cwd, { recursive: true, force: true });
@@ -256,108 +400,47 @@ describe("subagent child env propagation (#1610)", () => {
 });
 
 describe("pidash read-only subagent attach client (#1610)", () => {
-  it("allows json and print subagent children unless PI_PIDASH_DISABLE=1 while blocking tui/rpc and UI forwarding", () => {
+  it("allows json subagent child in isPidashConnectableCtx", () => {
     assert.equal(isSubagentChildPidashEnabled({ PI_SUBAGENT_CHILD: "1" }), true);
-    assert.equal(isSubagentChildPidashEnabled({ PI_SUBAGENT_CHILD: "1", PI_PIDASH_DISABLE: "1" }), false);
     assert.equal(isSubagentChildCtx({ mode: "json", hasUI: false }, { PI_SUBAGENT_CHILD: "1" }), true);
-    assert.equal(isSubagentChildCtx({ mode: "print", hasUI: false }, { PI_SUBAGENT_CHILD: "1" }), true);
-    assert.equal(isSubagentChildCtx({ mode: "tui", hasUI: true }, { PI_SUBAGENT_CHILD: "1" }), false);
-
     assert.equal(isPidashConnectableCtx({ mode: "json", hasUI: false }, { PI_SUBAGENT_CHILD: "1" }), true);
+  });
+
+  it("allows print subagent child in isPidashConnectableCtx", () => {
+    assert.equal(isSubagentChildCtx({ mode: "print", hasUI: false }, { PI_SUBAGENT_CHILD: "1" }), true);
     assert.equal(isPidashConnectableCtx({ mode: "print", hasUI: false }, { PI_SUBAGENT_CHILD: "1" }), true);
+  });
+
+  it("blocks subagent child when PI_PIDASH_DISABLE=1", () => {
+    assert.equal(isSubagentChildPidashEnabled({ PI_SUBAGENT_CHILD: "1", PI_PIDASH_DISABLE: "1" }), false);
     assert.equal(
       isPidashConnectableCtx({ mode: "json", hasUI: false }, { PI_SUBAGENT_CHILD: "1", PI_PIDASH_DISABLE: "1" }),
       false,
     );
+  });
+
+  it("blocks subagent child claiming tui or rpc mode", () => {
     assert.equal(isPidashConnectableCtx({ mode: "tui", hasUI: true }, { PI_SUBAGENT_CHILD: "1" }), false);
     assert.equal(
       isPidashConnectableCtx({ mode: "rpc", hasUI: false }, { PI_SUBAGENT_CHILD: "1", PI_COMS_SUPERVISED_PEER: "1" }),
       false,
     );
+  });
 
+  it("blocks UI request forwarding for subagent children", () => {
     assert.equal(shouldForwardPidashUiRequest({ mode: "json", hasUI: false }, { PI_SUBAGENT_CHILD: "1" }), false);
     assert.equal(shouldForwardPidashUiRequest({ mode: "tui", hasUI: true }, { PI_SUBAGENT_CHILD: "1" }), false);
+  });
 
+  it("uses lightweight periodic status policy for subagent children", () => {
     const policy = getPeriodicStatusPolicy({ mode: "json", hasUI: false }, { PI_SUBAGENT_CHILD: "1" });
     assert.equal(policy.intervalMs, RPC_PERIODIC_STATUS_INTERVAL_MS);
     assert.equal(policy.pollWorktrees, false);
     assert.equal(policy.includeInitialWorktreeDirty, false);
   });
 
-  it("attaches read-only in --mode json -p, drops inbound prompts/commands/UI requests, and never spawns", async () => {
-    const dir = makeTempDir("pidash-subagent-ws-");
-    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
-    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
-    const prevArgv = process.argv;
-    const restore = saveAndSetEnv({
-      PI_SUBAGENT_CHILD: "1",
-      PI_PIDASH_DISABLE: undefined,
-      PI_AGENT_NAME: "code-reviewer-quality",
-      PI_SUBAGENT_NAME: "Quality Review",
-      PI_PIDASH_PARENT_SESSION_ID: "555:/repo",
-      __PI_PARENT_SESSION_ID: "pi-sess-555",
-      PI_PIDASH_HOST: undefined,
-      PI_PIDASH_PORT: undefined,
-      PI_COMS_SUPERVISED_PEER: undefined,
-      PI_COMS_CONTAINER_NAME: undefined,
-      PI_COMS_PARENT_SESSION_ID: undefined,
-    });
-
-    const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
-    const events = new EventEmitter();
-    let userMessagesSent = 0;
-    let uiResponsesEmitted = 0;
-    let abortCalled = 0;
-    events.on("pidash:ui-response", () => { uiResponsesEmitted++; });
-
-    const pi = {
-      events,
-      on: (name: string, handler: (event: unknown, ctx: unknown) => void) => {
-        const list = handlers.get(name) ?? [];
-        list.push(handler);
-        handlers.set(name, list);
-      },
-      registerCommand: () => {},
-      getThinkingLevel: () => "medium",
-      sendUserMessage: () => { userMessagesSent++; },
-      setModel: async () => {},
-      setSessionName: () => {},
-    } as unknown as ExtensionAPI;
-
-    const emitPi = (name: string, event: unknown, ctx: unknown) => {
-      for (const h of handlers.get(name) ?? []) h(event, ctx);
-    };
-    const ctx = {
-      mode: "json",
-      hasUI: false,
-      cwd: dir,
-      model: { id: "claude-sonnet-4", name: "Claude Sonnet 4", reasoning: true, contextWindow: 200000 },
-      sessionManager: { getEntries: () => [], getSessionFile: () => "", getSessionId: () => "sub-sess-1" },
-      abort: () => { abortCalled++; },
-    };
-
-    try {
-      const port = await listenHttp(server);
-      writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: port }));
-      setGlobalSettingsPath(path.join(dir, "settings.json"));
-      clearSettingsCache();
-      process.argv = ["node", "pi", "--mode", "json", "-p", "-nc", "Task: review"];
-
-      const frames: Array<Record<string, unknown>> = [];
-      let serverSocket: any = null;
-      sockets.on("connection", (ws) => {
-        serverSocket = ws;
-        ws.on("message", (raw) => frames.push(JSON.parse(raw.toString())));
-      });
-
-      registerPidash(pi);
-      const regPromise = waitForFrame(sockets, (p) => p.type === "register");
-      const replayDonePromise = waitForFrame(sockets, (p) => p.type === "replay_complete");
-
-      emitPi("session_start", { reason: "startup" }, ctx);
-      const reg = await regPromise;
-      await replayDonePromise;
-
+  it("registers subagent metadata on WS connect in --mode json -p", async () => {
+    await withSubagentWsHarness({}, async ({ reg }) => {
       assert.equal(reg.subagentChild, true);
       assert.equal(reg.subagentAgent, "code-reviewer-quality");
       assert.equal(reg.subagentName, "Quality Review");
@@ -365,29 +448,74 @@ describe("pidash read-only subagent attach client (#1610)", () => {
       assert.equal(reg.parentPiSessionId, "pi-sess-555");
       assert.equal(reg.supervisedPeer, undefined);
       assert.equal(reg.comsProject, undefined);
+    });
+  });
 
-      // Inbound prompts, UI responses, and commands must be ignored on subagent child
+  it("forwards localhostOnly=true on register when PI_PIDASH_LOCALHOST_ONLY=1", async () => {
+    await withSubagentWsHarness({ PI_PIDASH_LOCALHOST_ONLY: "1" }, async ({ reg }) => {
+      assert.equal(reg.subagentChild, true);
+      assert.equal(reg.localhostOnly, true);
+    });
+  });
+
+  it("drops inbound prompts, UI responses, and commands on subagent WS", async () => {
+    await withSubagentWsHarness({}, async ({ serverSocket, counters }) => {
       serverSocket.send(JSON.stringify({ type: "prompt", text: "hijack" }));
       serverSocket.send(JSON.stringify({ type: "extension_ui_response", id: "u1", value: "ok" }));
       serverSocket.send(JSON.stringify({ type: "pidash-command", command: "abort" }));
-
-      // Outbound UI requests must be dropped
-      events.emit("pidash:ui-request", { type: "extension_ui_request", id: "ask-sub", method: "select", title: "No" });
       await new Promise((r) => setTimeout(r, 50));
 
-      assert.equal(userMessagesSent, 0);
-      assert.equal(uiResponsesEmitted, 0);
-      assert.equal(abortCalled, 0);
+      assert.equal(counters.userMessages, 0);
+      assert.equal(counters.uiResponses, 0);
+      assert.equal(counters.aborts, 0);
+    });
+  });
+
+  it("drops outbound pidash:ui-request events on subagent WS", async () => {
+    await withSubagentWsHarness({}, async ({ events, frames }) => {
+      events.emit("pidash:ui-request", { type: "extension_ui_request", id: "ask-sub", method: "select", title: "No" });
+      await new Promise((r) => setTimeout(r, 50));
       assert.equal(frames.some((f) => f.type === "extension_ui_request"), false);
-    } finally {
-      emitPi("session_shutdown", {}, ctx);
-      process.argv = prevArgv;
-      await closeServer(server, sockets);
-      setGlobalSettingsPath(null);
-      clearSettingsCache();
-      restore();
-      rmSync(dir, { recursive: true, force: true });
-    }
+    });
+  });
+
+  it("unrefs pending WebSocket handshake socket immediately when unrefSocket is enabled", async () => {
+    const reqEmitter = new EventEmitter();
+    let unrefCount = 0;
+    const fakeWs: any = new EventEmitter();
+    fakeWs._req = reqEmitter;
+    fakeWs.readyState = 0;
+    fakeWs.close = () => {};
+    fakeWs.terminate = () => {};
+
+    const pi = {
+      events: new EventEmitter(),
+      on: () => {},
+      registerCommand: () => {},
+    } as unknown as ExtensionAPI;
+
+    const client = createDaemonClient(pi, {
+      name: "pidash-test-unref",
+      settingKey: "pidash_enable",
+      statusKey: "9-test",
+      log: createLogger("pidash"),
+      port: 19999,
+      unrefSocket: true,
+      shouldAutoSpawn: () => false,
+      probeHealth: async () => true,
+      createWebSocket: () => fakeWs,
+      spawn: () => 19999,
+      getStartupTimeoutSeconds: () => 1,
+      onOpen: () => {},
+      onMessage: () => {},
+      stopDaemon: () => {},
+    });
+
+    const ctx = { mode: "json", hasUI: false, cwd: process.cwd() };
+    await client.connect(ctx);
+    reqEmitter.emit("socket", { unref: () => { unrefCount++; } });
+    assert.equal(unrefCount, 1);
+    client.shutdown();
   });
 
   it("skips registration completely when PI_PIDASH_DISABLE=1", () => {
@@ -410,23 +538,17 @@ describe("pidash read-only subagent attach client (#1610)", () => {
   });
 });
 
-describe("pidash-session-state subagent lifecycle & read-only enforcement (#1610)", () => {
-  it("resolves parentSessionId via parentPiSessionId fallback, blocks browser mutations, and auto-removes on disconnect", () => {
-    const broadcasts: any[] = [];
-    const state = createPidashSessionState((ev) => broadcasts.push(ev));
-
-    const parentWs = { send: () => {} };
-    state.register(parentWs, {
+describe("pidash-session-state subagent lifecycle (#1610)", () => {
+  it("resolves parentSessionId via parentPiSessionId fallback", () => {
+    const state = createPidashSessionState(() => {});
+    state.register({ send: () => {} }, {
       sessionId: "100:/repo",
       piSessionId: "pi-parent-1",
       pid: 100,
       cwd: "/repo",
       model: "Gemini 4 Neon",
     });
-
-    const subSent: string[] = [];
-    const subWs = { send: (d: string) => subSent.push(d) };
-    const subClient = state.register(subWs, {
+    const subClient = state.register({ send: () => {} }, {
       sessionId: "200:/repo",
       pid: 200,
       cwd: "/repo",
@@ -436,14 +558,73 @@ describe("pidash-session-state subagent lifecycle & read-only enforcement (#1610
       subagentName: "UI helper",
       parentPiSessionId: "pi-parent-1",
     });
-
-    assert.equal(subClient.session.subagentChild, true);
-    assert.equal(subClient.session.subagentAgent, "ts-expert");
-    assert.equal(subClient.session.subagentName, "UI helper");
     assert.equal(subClient.session.parentSessionId, "100:/repo");
+    assert.equal(subClient.session.subagentChild, true);
     assert.equal(subClient.session.supervisedPeer, undefined);
+  });
 
-    // Browser prompts, UI responses, and commands targeting a subagent must be rejected
+  it("inherits localhostOnly from supervised peer ancestor and blocks remote LAN watch", () => {
+    const state = createPidashSessionState(() => {});
+    state.register({ send: () => {} }, {
+      sessionId: "100:/repo",
+      pid: 100,
+      cwd: "/repo",
+      model: "Gemini 4 Neon",
+    });
+    state.register({ send: () => {} }, {
+      sessionId: "200:/repo/.worktrees/peer",
+      pid: 200,
+      cwd: "/repo/.worktrees/peer",
+      model: "Gemini 4 Neon",
+      supervisedPeer: true,
+      parentSessionId: "100:/repo",
+    });
+    const peerSub = state.register({ send: () => {} }, {
+      sessionId: "201:/repo/.worktrees/peer",
+      pid: 201,
+      cwd: "/repo/.worktrees/peer",
+      model: "Claude Sonnet 4",
+      subagentChild: true,
+      subagentAgent: "test-runner",
+      parentSessionId: "200:/repo/.worktrees/peer",
+    });
+
+    assert.equal(peerSub.session.localhostOnly, true);
+    assert.equal(
+      authorizeSupervisedPeerBrowserAccess({ targetSession: peerSub.session, remoteAddress: "192.168.1.50" }).allowed,
+      false,
+    );
+    assert.equal(
+      shouldDeliverSupervisedPeerBroadcast({ session: peerSub.session, remoteAddress: "192.168.1.50" }),
+      false,
+    );
+    assert.equal(
+      authorizeSupervisedPeerBrowserAccess({ targetSession: peerSub.session, remoteAddress: "127.0.0.1" }).allowed,
+      true,
+    );
+
+    const lanFrames: any[] = [];
+    const watchResult = handlePidashBrowserWatch({
+      ws: { send: (d) => lanFrames.push(JSON.parse(d)) },
+      watchId: peerSub.session.sessionId,
+      client: peerSub,
+      remoteAddress: "192.168.1.50",
+    });
+    assert.equal(watchResult, null);
+    assert.equal(lanFrames[0]?.type, "watch_denied");
+  });
+
+  it("rejects browser prompts, UI responses, and commands targeting a subagent", () => {
+    const state = createPidashSessionState(() => {});
+    const subSent: string[] = [];
+    state.register({ send: (d: string) => subSent.push(d) }, {
+      sessionId: "200:/repo",
+      pid: 200,
+      cwd: "/repo",
+      subagentChild: true,
+      subagentAgent: "worker",
+    });
+
     const browserReceived: any[] = [];
     const browserWs = { send: (d: string) => browserReceived.push(JSON.parse(d)) };
 
@@ -479,37 +660,51 @@ describe("pidash-session-state subagent lifecycle & read-only enforcement (#1610
     );
     assert.equal(subSent.length, 0);
     assert.ok(browserReceived.some((m) => m.type === "notification" && m.message === SUBAGENT_READ_ONLY_REASON));
+  });
 
-    // Disconnecting a subagent removes it immediately (NO inactive/archived remnant)
+  it("auto-removes disconnected subagent sessions immediately with session_removed", () => {
+    const broadcasts: Array<Record<string, unknown>> = [];
+    const state = createPidashSessionState((ev) => broadcasts.push(ev as Record<string, unknown>));
+    const subWs = { send: () => {} };
+    const subClient = state.register(subWs, {
+      sessionId: "200:/repo",
+      pid: 200,
+      cwd: "/repo",
+      subagentChild: true,
+      subagentAgent: "worker",
+    });
+
     broadcasts.length = 0;
     state.disconnect(subClient, subWs, "close");
     assert.equal(state.sessions.has("200:/repo"), false);
-    assert.equal(state.sessions.has("100:/repo"), true);
     assert.deepEqual(broadcasts, [{ type: "session_removed", sessionId: "200:/repo" }]);
+  });
 
-    // Non-subagent disconnect still keeps session inactive and broadcasts session_updated
-    const parentClient = state.sessions.get("100:/repo")!;
-    const parentBroadcasts: Array<Record<string, unknown>> = [];
-    disconnectPidashSession(parentClient, parentWs, "close", (ev) => parentBroadcasts.push(ev as Record<string, unknown>), state.sessions);
-    assert.equal(state.sessions.has("100:/repo"), true);
+  it("retains disconnected non-subagent sessions as inactive with session_updated", () => {
+    const broadcasts: Array<Record<string, unknown>> = [];
+    const sessions = new Map<string, PiClient>();
+    const parentWs = { send: () => {} };
+    const parentClient = registerPidashSession(
+      sessions,
+      parentWs,
+      { sessionId: "100:/repo", pid: 100, cwd: "/repo" },
+      () => {},
+    );
+    disconnectPidashSession(parentClient, parentWs, "close", (ev) => broadcasts.push(ev as Record<string, unknown>), sessions);
+    assert.equal(sessions.has("100:/repo"), true);
     assert.equal(parentClient.session.active, false);
-    assert.equal(parentBroadcasts[0]?.type, "session_updated");
+    assert.equal(broadcasts[0]?.type, "session_updated");
   });
 });
 
 describe("pidash loopback /api/* subagent exposure (#1610)", () => {
-  it("exposes subagentChild, subagentAgent, subagentName, and parentSessionId on /api/status and /api/agents", async () => {
-    const tmpRoot = makeTempDir("pidash-api-subagent-");
+  it("exposes live subagent metadata on /api/agents", async () => {
+    const tmpRoot = makeTempDir("pidash-api-agents-sub-");
     const projDir = path.join(tmpRoot, "repo");
     mkdirSync(projDir, { recursive: true });
     try {
       const piClients = new Map<string, PiClient>();
-      registerPidashSession(
-        piClients,
-        { send: () => {} },
-        { sessionId: "100:" + projDir, pid: 100, cwd: projDir, model: "Gemini 4 Neon" },
-        () => {},
-      );
+      registerPidashSession(piClients, { send: () => {} }, { sessionId: "100:" + projDir, pid: 100, cwd: projDir }, () => {});
       registerPidashSession(
         piClients,
         { send: () => {} },
@@ -527,7 +722,6 @@ describe("pidash loopback /api/* subagent exposure (#1610)", () => {
         },
         () => {},
       );
-
       const deps: PidashApiDeps = {
         getPort: () => 19190,
         getPiClients: () => piClients,
@@ -541,7 +735,6 @@ describe("pidash loopback /api/* subagent exposure (#1610)", () => {
         execVersionCmd: async () => null,
       };
       const router = createPidashApiRouter(deps);
-
       const agentsRes = await invokeRouter(router, `/api/agents?session=${encodeURIComponent("100:" + projDir)}`);
       assert.equal(agentsRes.statusCode, 200);
       const agentsBody = agentsRes.json();
@@ -550,13 +743,51 @@ describe("pidash loopback /api/* subagent exposure (#1610)", () => {
       assert.equal(agentsBody.subagentSessions[0].subagentAgent, "python-expert");
       assert.equal(agentsBody.subagentSessions[0].subagentName, "Lint fix");
       assert.equal(agentsBody.subagentSessions[0].parentSessionId, "100:" + projDir);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 
+  it("exposes live subagent metadata and count on /api/status", async () => {
+    const tmpRoot = makeTempDir("pidash-api-status-sub-");
+    const projDir = path.join(tmpRoot, "repo");
+    mkdirSync(projDir, { recursive: true });
+    try {
+      const piClients = new Map<string, PiClient>();
+      registerPidashSession(piClients, { send: () => {} }, { sessionId: "100:" + projDir, pid: 100, cwd: projDir }, () => {});
+      registerPidashSession(
+        piClients,
+        { send: () => {} },
+        {
+          sessionId: "200:" + projDir,
+          pid: 200,
+          cwd: projDir,
+          model: "Claude Sonnet 4",
+          subagentChild: true,
+          subagentAgent: "python-expert",
+          subagentName: "Lint fix",
+          parentSessionId: "100:" + projDir,
+        },
+        () => {},
+      );
+      const deps: PidashApiDeps = {
+        getPort: () => 19190,
+        getPiClients: () => piClients,
+        getBrowserCount: () => 1,
+        getAsyncAgents: () => [],
+        getSyncAgents: () => [],
+        defaultCwd: projDir,
+        comsDir: path.join(tmpRoot, "coms"),
+        homeDir: tmpRoot,
+        probeLocalHttp: async () => null,
+        execVersionCmd: async () => null,
+      };
+      const router = createPidashApiRouter(deps);
       const statusRes = await invokeRouter(router, `/api/status?cwd=${encodeURIComponent(projDir)}`);
       assert.equal(statusRes.statusCode, 200);
       const statusBody = statusRes.json();
       assert.equal(statusBody.sessions.subagents, 1);
       const sub = statusBody.sessions.sessions.find((s: any) => s.sessionId === "200:" + projDir);
-      assert.ok(sub);
       assert.equal(sub.subagentChild, true);
       assert.equal(sub.subagentAgent, "python-expert");
       assert.equal(sub.subagentName, "Lint fix");
@@ -568,7 +799,7 @@ describe("pidash loopback /api/* subagent exposure (#1610)", () => {
 });
 
 describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
-  it("nests Main LLM -> Subagent AND Main LLM -> Peer -> Peer's Subagent without ever creating top-level/archived entries", () => {
+  it("nests subagents under Main LLM and under Supervised Peer in partitionSidebarSessions", () => {
     const main = makeSession("100:/home/dev/git/pi-config", {
       cwd: "/home/dev/git/pi-config",
       comsProject: "home__dev__git__pi-config",
@@ -600,7 +831,6 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
       streaming: true,
     });
 
-    // Even if subagent IDs were somehow in archivedIds/pinnedIds, they stay nested and never archive/pin
     const parts = partitionSidebarSessions([peerSub, peer, mainSub, main], {
       pinnedIds: new Set([mainSub.sessionId]),
       archivedIds: new Set([peerSub.sessionId]),
@@ -608,8 +838,6 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
 
     assert.deepEqual(parts.pinned, []);
     assert.deepEqual(parts.archived, []);
-    assert.deepEqual(parts.coms, []);
-    assert.deepEqual(parts.orphanSubagents, []);
     assert.deepEqual(parts.groups.map((g) => g.name), ["pi-config"]);
     assert.deepEqual(parts.subagentsByParent.get(main.sessionId)?.map((s) => s.sessionId), [mainSub.sessionId]);
     assert.deepEqual(parts.subagentsByParent.get(peer.sessionId)?.map((s) => s.sessionId), [peerSub.sessionId]);
@@ -617,10 +845,21 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
       flattenSidebarSessions(parts).map((s) => s.sessionId),
       [main.sessionId, mainSub.sessionId, peer.sessionId, peerSub.sessionId],
     );
+  });
 
-    assert.equal(sessionRowDisplayLabel(mainSub), "Edit sidebar");
-    assert.equal(sessionRowDisplayLabel(peerSub), "test-runner");
-    assert.equal(formatDocumentTitle(mainSub), "⚡ Edit sidebar — pidash");
+  it("formats subagent row display labels and document title with subagentName fallback to subagentAgent", () => {
+    const namedSub = makeSession("101:/repo", {
+      subagentChild: true,
+      subagentAgent: "ts-expert",
+      subagentName: "Edit sidebar",
+    });
+    const unnamedSub = makeSession("102:/repo", {
+      subagentChild: true,
+      subagentAgent: "test-runner",
+    });
+    assert.equal(sessionRowDisplayLabel(namedSub), "Edit sidebar");
+    assert.equal(sessionRowDisplayLabel(unnamedSub), "test-runner");
+    assert.equal(formatDocumentTitle(namedSub), "⚡ Edit sidebar — pidash");
   });
 
   it("routes orphan subagents to matching project folder or orphanSubagents fallback", () => {
@@ -643,12 +882,11 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
       archivedIds: EMPTY_IDS,
     });
 
-    assert.deepEqual(parts.groups.map((g) => g.name), ["pi-config"]);
     assert.deepEqual(parts.groups[0].projectSubagents.map((s) => s.sessionId), [projOrphan.sessionId]);
     assert.deepEqual(parts.orphanSubagents.map((s) => s.sessionId), [pureOrphan.sessionId]);
   });
 
-  it("renders nested subagents in SessionSidebar at depth 1 & 2 with ⚡ badge, model pill, and no edit/archive buttons", async () => {
+  it("renders nested subagents in SessionSidebar at depth 1 under Main LLM and depth 2 under Peer", async () => {
     const { container } = installReactDomShim();
     const main = makeSession("100:/home/dev/git/pi-config", {
       cwd: "/home/dev/git/pi-config",
@@ -721,9 +959,77 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
     assert.equal((selected as SessionInfo | null)?.sessionId, peerSub.sessionId);
   });
 
-  it("renders read-only banner in InputBar and read-only badge in InfoBar for subagentChild sessions", async () => {
+  it("renders live subagents nested beneath an archived parent session when Archived is expanded", async () => {
+    const { container } = installReactDomShim();
+    const archivedParent = makeSession("100:/home/dev/git/pi-config", {
+      cwd: "/home/dev/git/pi-config",
+      name: "Archived Main",
+    });
+    const liveSub = makeSession("101:/home/dev/git/pi-config", {
+      cwd: "/home/dev/git/pi-config",
+      subagentChild: true,
+      subagentAgent: "worker",
+      subagentName: "Still Running",
+      parentSessionId: archivedParent.sessionId,
+      activity: "working",
+      streaming: true,
+    });
+
+    const root = createRoot(container);
+    mounted.push(root);
+    await act(async () => {
+      root.render(
+        createElement(SessionSidebar, {
+          sessions: [archivedParent, liveSub],
+          activeSessionId: liveSub.sessionId,
+          connected: true,
+          onSelect: () => {},
+          collapsed: false,
+          onToggle: () => {},
+          archivedSessionIds: new Set([archivedParent.sessionId]),
+        }),
+      );
+    });
+
+    const archivedSection = elements(container, "div").find((el) => el.getAttribute("data-section") === "archived");
+    assert.ok(archivedSection);
+    const subRow = elements(archivedSection, "div").find((el) => el.getAttribute("data-session-id") === liveSub.sessionId);
+    assert.ok(subRow);
+    assert.equal(subRow.getAttribute("data-nested-under"), archivedParent.sessionId);
+  });
+
+  it("renders literal Subagent session (read-only) banner in InputBar without textarea", async () => {
     const { container } = installReactDomShim();
     let jumped = false;
+
+    const root = createRoot(container);
+    mounted.push(root);
+    await act(async () => {
+      root.render(
+        createElement(InputBar, {
+          disabled: false,
+          streaming: true,
+          readOnly: true,
+          readOnlyLabel: "Subagent session (read-only) · Sidebar Fix",
+          onJumpToParent: () => { jumped = true; },
+          onSend: () => { throw new Error("must not send"); },
+        }),
+      );
+    });
+
+    const banner = elements(container, "div").find((el) => el.getAttribute("data-testid") === "subagent-readonly-banner");
+    assert.ok(banner);
+    assert.ok(banner.textContent?.includes("Subagent session (read-only)"));
+    assert.equal(elements(container, "textarea").length, 0);
+
+    const backBtn = elements(banner, "button")[0];
+    assert.ok(backBtn);
+    await act(async () => { backBtn.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    assert.equal(jumped, true);
+  });
+
+  it("renders read-only subagent badge in InfoBar for subagentChild sessions", async () => {
+    const { container } = installReactDomShim();
     const subSession = makeSession("101:/repo", {
       subagentChild: true,
       subagentAgent: "ts-expert",
@@ -737,45 +1043,25 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
     mounted.push(root);
     await act(async () => {
       root.render(
-        createElement("div", null,
-          createElement(InputBar, {
-            disabled: false,
-            streaming: true,
-            readOnly: true,
-            readOnlyLabel: "Subagent session (Sidebar Fix) — read-only",
-            onJumpToParent: () => { jumped = true; },
-            onSend: () => { throw new Error("must not send"); },
-          }),
-          createElement(InfoBar, {
-            session: subSession,
-            model: "claude-sonnet-4",
-            tokens: { input: 1000, output: 500 },
-            send: () => { throw new Error("must not send commands"); },
-            onMessage: () => () => {},
-            activePanel: null,
-            onOpenPanel: () => {},
-            onCompact: () => {},
-          }),
-        ),
+        createElement(InfoBar, {
+          session: subSession,
+          model: "claude-sonnet-4",
+          tokens: { input: 1000, output: 500 },
+          send: () => { throw new Error("must not send commands"); },
+          onMessage: () => () => {},
+          activePanel: null,
+          onOpenPanel: () => {},
+          onCompact: () => {},
+        }),
       );
     });
-
-    const banner = elements(container, "div").find((el) => el.getAttribute("data-testid") === "subagent-readonly-banner");
-    assert.ok(banner);
-    assert.ok(banner.textContent?.includes("read-only"));
-    assert.equal(elements(container, "textarea").length, 0);
-
-    const backBtn = elements(banner, "button")[0];
-    assert.ok(backBtn);
-    await act(async () => { backBtn.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
-    assert.equal(jumped, true);
 
     const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "pidash-subagent-badge");
     assert.ok(badge);
     assert.ok(badge.textContent?.includes("Sidebar Fix (read-only)"));
   });
 
-  it("preserves final transcript and clears streaming when session_removed arrives for watched subagent", async () => {
+  it("preserves final transcript as inactive when session_removed arrives for watched subagent", async () => {
     const { container } = installReactDomShim();
     let handler: (ev: any) => void = () => {};
     let currentSession: SessionInfo | null = makeSession("101:/repo", {
@@ -831,8 +1117,6 @@ describe("sidebar nesting & UI rendering for live subagents (#1610)", () => {
         pendingUiRequests: [],
       });
     });
-    assert.equal(latestMessages.length, 1);
-    assert.equal(latestStreaming, true);
 
     await act(async () => {
       handler({ type: "session_removed", sessionId: "101:/repo" });

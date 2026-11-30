@@ -239,8 +239,14 @@ export function App() {
   watchedSessionIdRef.current = session?.sessionId ?? null;
   const watchedIsSubagentRef = useRef(false);
   watchedIsSubagentRef.current = session?.subagentChild === true;
+  const selectedSubagentId = session?.subagentChild === true ? session.sessionId : null;
+  const selectedSubagentLive = Boolean(
+    selectedSubagentId && sessions.some((candidate) => candidate.sessionId === selectedSubagentId && candidate.active),
+  );
   const watchedIsActiveRef = useRef(false);
-  watchedIsActiveRef.current = selectedSession?.active === true;
+  watchedIsActiveRef.current = selectedSubagentId ? selectedSubagentLive : selectedSession?.active === true;
+  const prevSubagentLiveRef = useRef<{ sessionId: string | null; live: boolean }>({ sessionId: null, live: false });
+
   useEffect(() => {
     if (connected && watchedSessionIdRef.current) {
       if (watchedIsSubagentRef.current && !watchedIsActiveRef.current) return;
@@ -251,6 +257,18 @@ export function App() {
       }
     }
   }, [connected, send]);
+
+  // If a watched subagent temporarily disconnected (marked inactive by session_removed)
+  // and later re-registers as active in `sessions`, re-subscribe to its snapshot and live stream.
+  useEffect(() => {
+    const prev = prevSubagentLiveRef.current;
+    prevSubagentLiveRef.current = { sessionId: selectedSubagentId, live: selectedSubagentLive };
+    if (!connected || !selectedSubagentId || !selectedSubagentLive) return;
+    if (prev.sessionId === selectedSubagentId && !prev.live) {
+      log.debug("re-watching reconnected subagent session", { sessionId: selectedSubagentId });
+      send({ type: "watch", sessionId: selectedSubagentId });
+    }
+  }, [connected, selectedSubagentId, selectedSubagentLive, send]);
 
   useEffect(() => {
     if (!connected || !sessions.length) return;
@@ -486,8 +504,8 @@ export function App() {
               readOnlyLabel={
                 isReadOnlySubagent
                   ? selectedSession?.active
-                    ? `Subagent session (${selectedSession.subagentName || selectedSession.subagentAgent || "subagent"}) — read-only`
-                    : `Subagent finished (${selectedSession?.subagentName || selectedSession?.subagentAgent || "subagent"}) — read-only final transcript`
+                    ? `Subagent session (read-only)${selectedSession.subagentName || selectedSession.subagentAgent ? ` · ${selectedSession.subagentName || selectedSession.subagentAgent}` : ""}`
+                    : `Subagent session (read-only) · finished (${selectedSession?.subagentName || selectedSession?.subagentAgent || "subagent"})`
                   : undefined
               }
               onJumpToParent={subagentParentSession ? () => selectSession(subagentParentSession) : undefined}

@@ -127,6 +127,8 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     (parentPidashSessionId || `${process.pid}:${process.cwd()}`).trim();
   const normalizedDisplayName = displayName?.trim() || undefined;
   const baseEnv = withPropagatedPiAgentDirEnv(process.env, opts.argv);
+  const inheritLocalhostOnly =
+    baseEnv.PI_COMS_SUPERVISED_PEER === "1" || baseEnv.PI_PIDASH_LOCALHOST_ONLY === "1";
   const env: Record<string, string | undefined> = {
     ...baseEnv,
     PI_MODEL: effectiveModel || undefined,
@@ -134,9 +136,11 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     PI_AGENT_NAME: agentName,
     PI_SUBAGENT_NAME: normalizedDisplayName,
     PI_PIDASH_PARENT_SESSION_ID: resolvedParentPidashSessionId || undefined,
+    ...(inheritLocalhostOnly ? { PI_PIDASH_LOCALHOST_ONLY: "1" } : { PI_PIDASH_LOCALHOST_ONLY: undefined }),
     ...(disablePidash ? { PI_PIDASH_DISABLE: "1" } : {}),
     // Subagent children spawned by a supervised COMS peer must never inherit the peer's
-    // COMS supervision identity; they attach to PiDash as read-only subagents nested under the peer.
+    // COMS supervision identity; they attach to PiDash as read-only subagents nested under the peer
+    // while retaining the peer's localhost-only watch restriction via PI_PIDASH_LOCALHOST_ONLY.
     PI_COMS_SUPERVISED_PEER: undefined,
     PI_COMS_PARENT_SESSION_ID: undefined,
     PI_PRIMARY_MODEL: process.env.PI_PRIMARY_MODEL || process.env.PI_MODEL || "",

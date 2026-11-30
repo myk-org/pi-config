@@ -583,6 +583,7 @@ export function registerPidash(
     PI_AGENT_NAME: process.env.PI_AGENT_NAME,
     PI_SUBAGENT_NAME: process.env.PI_SUBAGENT_NAME,
     PI_PIDASH_PARENT_SESSION_ID: process.env.PI_PIDASH_PARENT_SESSION_ID,
+    PI_PIDASH_LOCALHOST_ONLY: process.env.PI_PIDASH_LOCALHOST_ONLY,
     __PI_PARENT_SESSION_ID: process.env.__PI_PARENT_SESSION_ID,
     PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
     PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
@@ -1325,6 +1326,7 @@ export function registerPidash(
     log,
     port: pidashPort,
     host: pidashHost,
+    unrefSocket: isSubagentChild,
     startFailureHint: " — check ~/.pi/pidash-server.log",
     strictCommandUsage: true,
     reconnectPollIntervalMs: opts.reconnectPollIntervalMs,
@@ -1403,6 +1405,7 @@ export function registerPidash(
             env: registrationEnv,
           });
       const supervisedPeer = !subagentChild && isSupervisedRpcPeerCtx(ctx, registrationEnv);
+      const localhostOnly = subagentChild && registrationEnv.PI_PIDASH_LOCALHOST_ONLY === "1";
       const containerName = !subagentChild
         ? ((registrationEnv.PI_COMS_CONTAINER_NAME || "").trim() || undefined)
         : undefined;
@@ -1456,6 +1459,7 @@ export function registerPidash(
         comsPurpose: comsIdentity.comsPurpose,
         comsProject: comsIdentity.comsProject,
         ...(supervisedPeer ? { supervisedPeer: true } : {}),
+        ...(localhostOnly ? { localhostOnly: true } : {}),
         ...(subagentChild ? { subagentChild: true } : {}),
         ...(subagentAgent ? { subagentAgent } : {}),
         ...(subagentName ? { subagentName } : {}),

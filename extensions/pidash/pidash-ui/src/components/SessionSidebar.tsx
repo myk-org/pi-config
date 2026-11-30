@@ -229,7 +229,13 @@ export function SessionSidebar({
     }
     if (lastRevealedSessionIdRef.current === activeSessionId) return;
 
-    if (archived.some((s) => s.sessionId === activeSessionId)) {
+    if (
+      archived.some(
+        (s) =>
+          s.sessionId === activeSessionId ||
+          (subagentsByParent.get(s.sessionId)?.some((sub) => sub.sessionId === activeSessionId) ?? false),
+      )
+    ) {
       lastRevealedSessionIdRef.current = activeSessionId;
       setArchivedSectionOpen((prev) => {
         if (prev) return prev;
@@ -1049,7 +1055,22 @@ export function SessionSidebar({
                 <span>{archived.length}</span>
               </span>
             </div>
-            {archivedSectionOpen && archived.map((s) => renderSession(s, { showLocation: true, keyPrefix: "archived", compactIndent: true }))}
+            {archivedSectionOpen && archived.map((s) => {
+              const subs = subagentsByParent.get(s.sessionId) ?? [];
+              return (
+                <div key={`archived:${s.sessionId}`}>
+                  {renderSession(s, { showLocation: true, keyPrefix: "archived", compactIndent: true })}
+                  {subs.map((sub) =>
+                    renderSession(sub, {
+                      keyPrefix: "archived",
+                      nested: true,
+                      nestDepth: 1,
+                      nestedUnder: s.sessionId,
+                    }),
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

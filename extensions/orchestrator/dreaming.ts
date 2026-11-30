@@ -130,6 +130,7 @@ export function registerDreaming(
     agents: any[],
     options?: {
       fireAndForget?: boolean;
+      disablePidash?: boolean;
       name?: string;
       parentModelId?: string;
       parentProvider?: string;
@@ -208,6 +209,7 @@ export function registerDreaming(
       agents,
       {
         fireAndForget: true,
+        disablePidash: true,
         name: "Dream",
         parentModelId: dreamModelId,
         parentProvider: dreamProvider,
