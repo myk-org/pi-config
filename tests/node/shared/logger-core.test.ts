@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 
 import { join } from "node:path";
 import { afterEach, it } from "node:test";
@@ -80,6 +80,29 @@ it("isDebugEnabled reports the configured level for each adapter", async () => {
   const debugLogs = await adapters("debug");
   assert.equal(debugLogs.extension.isDebugEnabled(), true);
   assert.equal(debugLogs.standalone.isDebugEnabled(), true);
+});
+
+it("install-logger redirects non-temp home under NODE_TEST_CONTEXT instead of writing host ~/.pi/logs (#1626)", async () => {
+  const savedHome = process.env.HOME;
+  const savedUserProfile = process.env.USERPROFILE;
+  const savedAllow = process.env.PI_TEST_ALLOW_REAL_LOGS;
+  try {
+    delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+    process.env.HOME = "/non-temp-fake-home-1626";
+    process.env.USERPROFILE = "/non-temp-fake-home-1626";
+    const { resolveGuardedLogPath } = await import("../../../extensions/shared/install-logger.mjs");
+    const guarded = resolveGuardedLogPath("/non-temp-fake-home-1626", "check-architecture", "install.log");
+    assert.ok(!guarded.startsWith("/non-temp-fake-home-1626"), `expected temp redirect, got ${guarded}`);
+    assert.match(guarded, /pi-config-test-logs-\d+-[0-9a-f]{16}[/\\]check-architecture[/\\]install\.log$/);
+    assert.equal(existsSync(guarded), false, "resolveGuardedLogPath must be pure");
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedUserProfile;
+    if (savedAllow === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+    else process.env.PI_TEST_ALLOW_REAL_LOGS = savedAllow;
+  }
 });
 
 it("canonical logger swallows destination failures", () => {

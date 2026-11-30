@@ -5,13 +5,90 @@
  * tsc and uv build share dist/. Strip Unix-only leftovers so npm pack never
  * ships Python wheels/sdists and so tests can run postbuild on Windows.
  */
-import { appendFileSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const dist = join(root, "dist");
+
+function nearestRealPath(target) {
+  const absolute = resolve(target);
+  const tail = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+const INITIAL_TMPDIR = nearestRealPath(tmpdir());
+
+function isInsideTempTree(targetPath) {
+  const target = nearestRealPath(targetPath);
+  if (target === INITIAL_TMPDIR || target.startsWith(INITIAL_TMPDIR + sep)) return true;
+  const current = nearestRealPath(tmpdir());
+  return target === current || target.startsWith(current + sep);
+}
+
+function isOwnedRealDir(dir) {
+  try {
+    const st = lstatSync(dir);
+    const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+    return !st.isSymbolicLink() && st.isDirectory() && (myUid === null || st.uid === myUid);
+  } catch {
+    return false;
+  }
+}
+
+function resolvePostbuildLogDir(name) {
+  const home = homedir();
+  if (
+    process.env.NODE_TEST_CONTEXT !== undefined &&
+    process.env.PI_TEST_ALLOW_REAL_LOGS !== "1" &&
+    !isInsideTempTree(home)
+  ) {
+    const baseCandidate = process.env.PI_TEST_TMP_BASE || join(INITIAL_TMPDIR, "pi-config-tests");
+    let parentDir = INITIAL_TMPDIR;
+    if (isInsideTempTree(baseCandidate)) {
+      const resolvedBase = nearestRealPath(baseCandidate);
+      if (!existsSync(resolvedBase)) {
+        mkdirSync(resolvedBase, { recursive: true, mode: 0o700 });
+      }
+      if (isOwnedRealDir(resolvedBase)) parentDir = resolvedBase;
+    }
+    const testRoot = join(parentDir, `pi-config-test-logs-${process.pid}-${randomBytes(8).toString("hex")}`);
+    mkdirSync(testRoot, { mode: 0o700 });
+    if (process.platform !== "win32") {
+      try { chmodSync(testRoot, 0o700); } catch { /* best effort */ }
+    }
+    const cleanup = () => {
+      try { rmSync(testRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    };
+    process.once("exit", cleanup);
+    for (const [signal, code] of [["SIGINT", 2], ["SIGTERM", 15], ["SIGHUP", 1]]) {
+      process.once(signal, () => {
+        cleanup();
+        if (process.listenerCount(signal) === 0) process.exit(128 + code);
+      });
+    }
+    const dir = join(testRoot, name);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+  const dir = join(home, ".pi", "logs", name);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
 
 function createLogger(name) {
   const noop = {
@@ -22,8 +99,7 @@ function createLogger(name) {
   };
   let file;
   try {
-    const dir = join(homedir(), ".pi", "logs", name);
-    mkdirSync(dir, { recursive: true });
+    const dir = resolvePostbuildLogDir(name);
     file = join(dir, "postbuild.log");
   } catch (err) {
     try {

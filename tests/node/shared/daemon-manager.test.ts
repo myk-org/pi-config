@@ -2,7 +2,7 @@
  * Tests for shared daemon-manager primitives and the deep `createDaemonClient` lifecycle.
  * Run with: npx tsx --test tests/node/shared/daemon-manager.test.ts
  */
-import { describe, it, afterEach } from "node:test";
+import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { rmSync, writeFileSync, mkdirSync } from "node:fs";
@@ -29,6 +29,21 @@ import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
 const testLog = createLogger("daemon-manager-test");
+
+let savedSubagentChild: string | undefined;
+let savedSupervisedPeer: string | undefined;
+beforeEach(() => {
+  savedSubagentChild = process.env.PI_SUBAGENT_CHILD;
+  savedSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER;
+  delete process.env.PI_SUBAGENT_CHILD;
+  delete process.env.PI_COMS_SUPERVISED_PEER;
+});
+afterEach(() => {
+  if (savedSubagentChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+  else process.env.PI_SUBAGENT_CHILD = savedSubagentChild;
+  if (savedSupervisedPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+  else process.env.PI_COMS_SUPERVISED_PEER = savedSupervisedPeer;
+});
 
 class FakeWebSocket extends EventEmitter {
   readyState = 0; // CONNECTING

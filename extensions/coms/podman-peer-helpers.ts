@@ -24,6 +24,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { getPiLogsDir } from "../shared/file-logger.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { MIN_PI_VERSION } from "../shared/pi-version.js";
 
@@ -176,11 +177,16 @@ export function clearCachedHostPiVersion(): void {
   cachedHostPiVersion = null;
 }
 
-export function resolveDefaultBuildPaths(homeDir: string = os.homedir()): BuildPaths {
+export function resolveDefaultBuildPaths(homeDir?: string): BuildPaths {
+  const resolvedHome = homeDir ?? os.homedir();
+  const logPath =
+    homeDir === undefined
+      ? path.join(getPiLogsDir(), "coms", "podman-build.log")
+      : path.join(homeDir, ".pi", "logs", "coms", "podman-build.log");
   return {
-    lockPath: path.join(homeDir, ".pi", "run", "podman-peer-build.lock"),
-    statusPath: path.join(homeDir, ".pi", "run", "podman-peer-build.status.json"),
-    logPath: path.join(homeDir, ".pi", "logs", "coms", "podman-build.log"),
+    lockPath: path.join(resolvedHome, ".pi", "run", "podman-peer-build.lock"),
+    statusPath: path.join(resolvedHome, ".pi", "run", "podman-peer-build.status.json"),
+    logPath,
   };
 }
 
