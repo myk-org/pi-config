@@ -19,6 +19,9 @@ let TasksPanel: any;
 let McpPanel: any;
 let MemoryPanel: any;
 let ComsPanel: any;
+let QaPanel: any;
+let SidePanel: any;
+let InfoBar: any;
 let SessionSidebar: any;
 
 before(async () => {
@@ -31,6 +34,9 @@ before(async () => {
   ({ McpPanel } = await vite.ssrLoadModule("/src/components/McpPanel.tsx"));
   ({ MemoryPanel } = await vite.ssrLoadModule("/src/components/MemoryPanel.tsx"));
   ({ ComsPanel } = await vite.ssrLoadModule("/src/components/ComsPanel.tsx"));
+  ({ QaPanel } = await vite.ssrLoadModule("/src/components/QaPanel.tsx"));
+  ({ SidePanel } = await vite.ssrLoadModule("/src/components/SidePanel.tsx"));
+  ({ InfoBar } = await vite.ssrLoadModule("/src/components/InfoBar.tsx"));
   ({ SessionSidebar } = await vite.ssrLoadModule("/src/components/SessionSidebar.tsx"));
 });
 after(() => vite.close());
@@ -1021,5 +1027,193 @@ describe("SessionSidebar Coms peer display name (#1481)", () => {
     });
     assert.equal(container.textContent.includes("●1"), false);
     assert.equal(container.textContent.includes("⏳"), false);
+  });
+});
+
+describe("QaPanel & SidePanel layout regressions (#1597)", () => {
+  it("wraps unbroken long tokens in QaPanel without horizontal overflow", async () => {
+    installLocalStorageStub();
+    const { container } = installReactDomShim();
+    const sent: Array<{ command: string; extra?: Record<string, unknown> }> = [];
+    let listener: ((ev: any) => void) | null = null;
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(
+        createElement(QaPanel, {
+          sendCmd: (command: string, extra?: Record<string, unknown>) => {
+            sent.push({ command, extra });
+          },
+          onMessage: (handler: (ev: any) => void) => {
+            listener = handler;
+            return () => {
+              listener = null;
+            };
+          },
+          notify: () => {},
+        }),
+      );
+    });
+
+    const listReqId = sent.find((s) => s.command === "qa-list")?.extra?.requestId;
+    const longToken = "registry.fedoraproject.org/fedora:latest /api/{peers,worktrees,tasks,agents,crons}";
+    await act(async () => {
+      listener?.({
+        type: "qa-list",
+        requestId: listReqId,
+        activePairs: [
+          {
+            id: "a1",
+            promptEntryId: "u1",
+            answerEntryId: "a1",
+            question: longToken,
+            questionPreview: longToken,
+            answer: `Details for ${longToken}`,
+            answerTitle: longToken,
+            sections: [],
+            label: "very-long-tree-label-without-spaces",
+            onActiveBranch: true,
+          },
+        ],
+        allPairs: [
+          {
+            id: "a1",
+            promptEntryId: "u1",
+            answerEntryId: "a1",
+            question: longToken,
+            questionPreview: longToken,
+            answer: `Details for ${longToken}`,
+            answerTitle: longToken,
+            sections: [],
+            label: "very-long-tree-label-without-spaces",
+            onActiveBranch: true,
+          },
+        ],
+        hasOtherBranches: false,
+        otherBranchPairCount: 0,
+        canNavigateTree: true,
+      });
+    });
+
+    const spans = elements(container, "span");
+    const qSpan = spans.find((el) => el.textContent === longToken);
+    assert.ok(qSpan, "expected question preview span");
+    const qClass = qSpan.getAttribute("class") ?? "";
+    assert.match(qClass, /min-w-0/);
+    assert.match(qClass, /max-w-full/);
+    assert.match(qClass, /\[overflow-wrap:anywhere\]/);
+
+    const divs = elements(container, "div");
+    assert.ok(
+      divs.some((el) => (el.getAttribute("class") ?? "").includes("overflow-x-hidden")),
+      "expected overflow-x-hidden container in QaPanel",
+    );
+  });
+
+  it("renders all 7 SidePanel tabs inside a wrapping tab bar without horizontal clipping", async () => {
+    installLocalStorageStub();
+    const { container } = installReactDomShim();
+    const session: SessionInfo = {
+      sessionId: "s-tabs-1597",
+      cwd: "/repo",
+      branch: "main",
+      gitDirty: false,
+      active: true,
+      activity: "idle",
+      model: "test",
+      startedAt: new Date().toISOString(),
+      lastActivity: Date.now(),
+    } as SessionInfo;
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(
+        createElement(SidePanel, {
+          session,
+          activeTab: "qa",
+          onTabChange: () => {},
+          onClose: () => {},
+          send: () => {},
+          onMessage: () => () => {},
+        }),
+      );
+    });
+
+    const buttons = elements(container, "button");
+    const tabLabels = ["Tasks", "Worktrees", "Coms", "Memory", "MCP", "Q&A", "Settings"];
+    for (const label of tabLabels) {
+      assert.ok(
+        buttons.some((btn) => btn.textContent.trim() === label),
+        `expected SidePanel tab "${label}"`,
+      );
+    }
+
+    const divs = elements(container, "div");
+    const wrappingTabRow = divs.find((el) => {
+      const cls = el.getAttribute("class") ?? "";
+      return cls.includes("flex-wrap") && el.textContent.includes("Tasks") && el.textContent.includes("Settings");
+    });
+    assert.ok(wrappingTabRow, "expected flex-wrap tab container holding all 7 tabs");
+    assert.equal(
+      (wrappingTabRow.getAttribute("class") ?? "").includes("overflow-x-auto"),
+      false,
+      "tab bar should wrap instead of clipping horizontally",
+    );
+  });
+
+  it("wraps InfoBar Row 1 controls without squeezing left stats under right actions", async () => {
+    installLocalStorageStub();
+    const { container } = installReactDomShim();
+    const session: SessionInfo = {
+      sessionId: "s-infobar-wrap-1597",
+      cwd: "/repo",
+      branch: "main",
+      gitDirty: false,
+      active: true,
+      activity: "idle",
+      model: "gemini-4-neon",
+      reasoning: true,
+      thinkingLevel: "medium",
+      contextWindow: 1_000_000,
+      startedAt: new Date().toISOString(),
+      lastActivity: Date.now(),
+    } as SessionInfo;
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(
+        createElement(InfoBar, {
+          session,
+          model: session.model,
+          tokens: { input: 214_000, output: 1_000 },
+          send: () => {},
+          onMessage: () => () => {},
+          activePanel: "qa",
+          onOpenPanel: () => {},
+          onCompact: () => {},
+        }),
+      );
+    });
+
+    const divs = elements(container, "div");
+    const row1 = divs.find((el) => el.getAttribute("data-testid") === "pidash-infobar-controls");
+    assert.ok(row1, "expected InfoBar Row 1 controls container");
+    const row1Tokens = new Set((row1.getAttribute("class") ?? "").trim().split(/\s+/));
+    assert.equal(row1Tokens.has("flex-wrap"), true);
+    assert.equal(row1Tokens.has("gap-y-1"), true);
+    assert.equal(row1Tokens.has("min-h-7"), true);
+    assert.equal(row1Tokens.has("h-7"), false);
+
+    const qaBtn = elements(container, "button").find((btn) => btn.getAttribute("title") === "Human Q&A reader");
+    assert.ok(qaBtn, "expected Human Q&A reader icon button in InfoBar");
+
+    const actionsZone = divs.find((el) => (el.getAttribute("class") ?? "").includes("ml-auto"));
+    assert.ok(actionsZone, "expected right-aligned actions zone in InfoBar Row 1");
+    const actionsTokens = new Set((actionsZone.getAttribute("class") ?? "").trim().split(/\s+/));
+    assert.equal(actionsTokens.has("flex-wrap"), true);
+    assert.equal(actionsTokens.has("shrink-0"), false);
   });
 });

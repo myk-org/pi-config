@@ -10,9 +10,10 @@ import { WorktreesPanel } from "./WorktreesPanel";
 import { ComsPanel } from "./ComsPanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { McpPanel } from "./McpPanel";
+import { QaPanel } from "./QaPanel";
 import { SettingsPanel } from "./SettingsPanel";
 
-export type PanelTab = "tasks" | "worktrees" | "coms" | "memory" | "mcp" | "settings";
+export type PanelTab = "tasks" | "worktrees" | "coms" | "memory" | "mcp" | "qa" | "settings";
 
 const TABS: Array<{ id: PanelTab; label: string }> = [
   { id: "tasks", label: "Tasks" },
@@ -20,6 +21,7 @@ const TABS: Array<{ id: PanelTab; label: string }> = [
   { id: "coms", label: "Coms" },
   { id: "memory", label: "Memory" },
   { id: "mcp", label: "MCP" },
+  { id: "qa", label: "Q&A" },
   { id: "settings", label: "Settings" },
 ];
 
@@ -55,13 +57,14 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
   // user is reading — settings descriptions, task lists, peer cards.
   const MIN_W = 320;
   const MAX_W = 760;
+  const DEFAULT_W = 340;
   const [width, setWidth] = useState(() => {
     // Blocked/quota-limited storage must not crash the panel (Qodo R3)
     try {
       const saved = Number(localStorage.getItem("pidash.panelWidth"));
-      return Number.isFinite(saved) && saved >= MIN_W && saved <= MAX_W ? saved : 340;
+      return Number.isFinite(saved) && saved >= MIN_W && saved <= MAX_W ? saved : DEFAULT_W;
     } catch {
-      return 340;
+      return DEFAULT_W;
     }
   });
   const dragRef = useRef<{ startX: number; startW: number } | null>(null);
@@ -116,7 +119,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
     // Phone drawer (max-md) is FULL WIDTH and opaque: at 95% the session list
     // behind it stayed faintly legible and read as panel content.
     <div
-      className="relative w-[var(--panel-w)] max-md:w-full max-md:absolute max-md:inset-0 max-md:z-30 flex-shrink-0 border-l border-border flex flex-col bg-background"
+      className="relative w-[var(--panel-w)] max-w-full shrink min-w-0 max-md:w-full max-md:absolute max-md:inset-0 max-md:z-30 border-l border-border flex flex-col bg-background"
       // Width via CSS variable, not an inline width: the max-md:w-full
       // variant must be able to override it on phones — an inline style would
       // win the cascade and clamp the mobile drawer to the saved desktop
@@ -129,20 +132,22 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
         onMouseDown={startResize}
         title="Drag to resize panel"
       />
-      <div className="flex items-center border-b border-border overflow-x-auto scrollbar-none">
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            className={cn(
-              "flex-1 px-1.5 py-2 text-xs font-medium whitespace-nowrap transition-colors",
-              activeTab === t.id ? "text-foreground border-b-2 border-primary bg-accent/30" : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
-            )}
-            onClick={() => onTabChange(t.id)}
-          >
-            {t.label}
-          </button>
-        ))}
-        <button className="px-2 py-2 text-muted-foreground hover:text-foreground shrink-0" onClick={onClose} title="Close panel">
+      <div className="flex items-start border-b border-border min-w-0">
+        <div className="flex flex-1 flex-wrap items-center min-w-0">
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              className={cn(
+                "px-1.5 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors",
+                activeTab === t.id ? "text-foreground border-b-2 border-primary bg-accent/30" : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
+              )}
+              onClick={() => onTabChange(t.id)}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <button className="px-2 py-1.5 text-muted-foreground hover:text-foreground shrink-0 self-start" onClick={onClose} title="Close panel">
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
@@ -160,6 +165,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
         {activeTab === "coms" && <ComsPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} sessions={sessions} onWatch={onWatch} />}
         {activeTab === "memory" && <MemoryPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}
         {activeTab === "mcp" && <McpPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}
+        {activeTab === "qa" && <QaPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}
         {activeTab === "settings" && <SettingsPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} cwd={session.cwd} />}
       </div>
       {toast && (

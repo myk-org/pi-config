@@ -238,6 +238,9 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
   if (
     (parsed.type === "sessions-list" ||
       parsed.type === "models-list" ||
+      parsed.type === "qa-list" ||
+      parsed.type === "qa-jump-result" ||
+      parsed.type === "session_tree" ||
       parsed.type === "worktrees-list" ||
       parsed.type === "worktrees-detail" ||
       parsed.type === "worktrees-op-result") &&

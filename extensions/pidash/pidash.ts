@@ -25,6 +25,7 @@ import {
   spawnDaemon as spawnDaemonGeneric,
 } from "../shared/daemon-manager.js";
 import { getSetting } from "../orchestrator/project-settings.js";
+import { extractQaFromSession, jumpToQaPair } from "../orchestrator/qa-overlay.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
 import { firstLiveExtensionCtx, isLiveExtensionCtx, resolveSessionStartCtx } from "../shared/live-ctx.js";
 import { markBrowserDispatch } from "../shared/ui-bridge.js";
@@ -949,6 +950,196 @@ export function registerPidash(
           });
         }
 
+        // ── #1597: Human Q&A reader parity (qa-list / qa-jump) ──────
+        if (parsed.command === "qa-list") {
+          const resolveSessionId = (ctx: any): string | null => {
+            try {
+              const sid = ctx?.sessionManager?.getSessionId?.();
+              return typeof sid === "string" && sid ? sid : null;
+            } catch {
+              return null;
+            }
+          };
+          try {
+            if (lastCmdCtx && !isLiveExtensionCtx(lastCmdCtx)) {
+              lastCmdCtx = null;
+            }
+            const liveLastCtx = isLiveExtensionCtx(client.lastCtx) ? client.lastCtx : null;
+            const liveCmdCtx = isLiveExtensionCtx(lastCmdCtx) ? lastCmdCtx : null;
+            const readCtx = liveLastCtx ?? liveCmdCtx;
+            if (!readCtx) {
+              client.send({
+                type: "qa-list",
+                requestId: parsed.requestId,
+                activePairs: [],
+                allPairs: [],
+                hasOtherBranches: false,
+                otherBranchPairCount: 0,
+                canNavigateTree: false,
+                error: "Session context is unavailable.",
+              });
+            } else {
+              const readSid = resolveSessionId(readCtx);
+              const cmdSid = liveCmdCtx ? resolveSessionId(liveCmdCtx) : null;
+              const sameSessionCmdCtx =
+                liveCmdCtx && (!readSid || !cmdSid || cmdSid === readSid) ? liveCmdCtx : null;
+              const navCtx =
+                sameSessionCmdCtx && typeof (sameSessionCmdCtx as any).navigateTree === "function"
+                  ? sameSessionCmdCtx
+                  : typeof (readCtx as any).navigateTree === "function"
+                    ? readCtx
+                    : null;
+              const history = extractQaFromSession(readCtx);
+              const canNavigateTree = Boolean(navCtx);
+              log.debug("qa-list from browser", {
+                active: history.active.pairs.length,
+                all: history.allPairs.length,
+                canNavigateTree,
+              });
+              client.send({
+                type: "qa-list",
+                requestId: parsed.requestId,
+                activePairs: history.active.pairs,
+                allPairs: history.allPairs,
+                hasOtherBranches: history.hasOtherBranches,
+                otherBranchPairCount: history.otherBranchPairCount,
+                canNavigateTree,
+              });
+            }
+          } catch (err: any) {
+            const msg = err instanceof Error ? err.message : String(err);
+            log.error("qa-list failed", err);
+            client.send({
+              type: "qa-list",
+              requestId: parsed.requestId,
+              activePairs: [],
+              allPairs: [],
+              hasOtherBranches: false,
+              otherBranchPairCount: 0,
+              canNavigateTree: false,
+              error: `Failed to read Q&A history: ${msg}`,
+            });
+          }
+        }
+        if (parsed.command === "qa-jump" && typeof parsed.pairId === "string") {
+          const resolveSessionId = (ctx: any): string | null => {
+            try {
+              const sid = ctx?.sessionManager?.getSessionId?.();
+              return typeof sid === "string" && sid ? sid : null;
+            } catch {
+              return null;
+            }
+          };
+          try {
+            if (lastCmdCtx && !isLiveExtensionCtx(lastCmdCtx)) {
+              lastCmdCtx = null;
+            }
+            const liveLastCtx = isLiveExtensionCtx(client.lastCtx) ? client.lastCtx : null;
+            const liveCmdCtx = isLiveExtensionCtx(lastCmdCtx) ? lastCmdCtx : null;
+            const readCtx = liveLastCtx ?? liveCmdCtx;
+            const readSid = readCtx ? resolveSessionId(readCtx) : null;
+            const cmdSid = liveCmdCtx ? resolveSessionId(liveCmdCtx) : null;
+            const sameSessionCmdCtx =
+              liveCmdCtx && (!readSid || !cmdSid || cmdSid === readSid) ? liveCmdCtx : null;
+            const navCtx =
+              sameSessionCmdCtx && typeof (sameSessionCmdCtx as any).navigateTree === "function"
+                ? sameSessionCmdCtx
+                : readCtx && typeof (readCtx as any).navigateTree === "function"
+                  ? readCtx
+                  : null;
+
+            if (!readCtx) {
+              log.warn("qa-jump unavailable — no live session context");
+              client.send({
+                type: "qa-jump-result",
+                requestId: parsed.requestId,
+                ok: false,
+                reason: "non-command",
+                message: "Session context is unavailable.",
+              });
+            } else {
+              const history = extractQaFromSession(readCtx);
+              const targetPair = history.allPairs.find((p) => p.id === parsed.pairId);
+              if (!targetPair) {
+                log.warn("qa-jump pair not found", { pairId: parsed.pairId });
+                client.send({
+                  type: "qa-jump-result",
+                  requestId: parsed.requestId,
+                  ok: false,
+                  reason: "not-found",
+                  message: "Selected Q&A entry was not found in the current session.",
+                });
+              } else if (!navCtx) {
+                log.warn("qa-jump unavailable — no live matching command context");
+                client.send({
+                  type: "qa-jump-result",
+                  requestId: parsed.requestId,
+                  ok: false,
+                  reason: "non-command",
+                  message: "Tree navigation requires an active command context for this session.",
+                });
+              } else {
+                const jumpEpoch = sessionEpoch;
+                const result = await jumpToQaPair(navCtx, targetPair);
+                const liveAfterCtx = isLiveExtensionCtx(client.lastCtx) ? client.lastCtx : null;
+                const afterSid = liveAfterCtx ? resolveSessionId(liveAfterCtx) : null;
+                const sessionChanged =
+                  client.shuttingDown ||
+                  jumpEpoch !== sessionEpoch ||
+                  !isLiveExtensionCtx(navCtx) ||
+                  (readSid !== null && afterSid !== null && afterSid !== readSid);
+                if (sessionChanged) {
+                  log.warn("qa-jump completed after session switch", {
+                    pairId: parsed.pairId,
+                    jumpEpoch,
+                    sessionEpoch,
+                  });
+                  if (!client.shuttingDown) {
+                    client.send({
+                      type: "qa-jump-result",
+                      requestId: parsed.requestId,
+                      ok: false,
+                      reason: "stale-session",
+                      message: "Session changed during tree navigation.",
+                    });
+                  }
+                } else {
+                  const message = result.jumped
+                    ? `Jumped to "${targetPair.questionPreview}"`
+                    : result.reason === "busy"
+                      ? "Agent is busy — wait for the current response to finish before jumping."
+                      : result.reason === "unfinished-tool-call"
+                        ? "Cannot jump: this turn ended with an unfinished tool call."
+                        : result.reason === "non-command"
+                          ? "Tree navigation requires an active command context for this session."
+                          : result.reason === "cancelled"
+                            ? "Tree navigation cancelled."
+                            : "Tree navigation failed.";
+                  client.send({
+                    type: "qa-jump-result",
+                    requestId: parsed.requestId,
+                    ok: result.jumped,
+                    cancelled: result.cancelled === true,
+                    reason: result.reason,
+                    targetId: result.targetId,
+                    message,
+                  });
+                }
+              }
+            }
+          } catch (err: any) {
+            const msg = err instanceof Error ? err.message : String(err);
+            log.error("qa-jump failed", err);
+            client.send({
+              type: "qa-jump-result",
+              requestId: parsed.requestId,
+              ok: false,
+              reason: "error",
+              message: `Tree navigation failed: ${msg}`,
+            });
+          }
+        }
+
         // ── #968 part F: MCP management ─────────────────────────────
         if (parsed.command === "mcp-list") {
           const cwd = client.lastCtx?.cwd || process.cwd();
@@ -1695,6 +1886,10 @@ export function registerPidash(
       if (cleared > 0) log.debug("cleared pending UI requests on session_start", { reason: event?.reason, count: cleared });
     }
 
+    if (event?.reason && ["new", "resume", "fork"].includes(event.reason)) {
+      lastCmdCtx = null;
+    }
+
     const resolved = resolveSessionStartCtx(client.lastCtx, ctx);
     client.setLastCtx(resolved.lastCtx);
     execCtx = resolved.execCtx;
@@ -1860,6 +2055,25 @@ export function registerPidash(
   statusInterval = setupPeriodicStatus();
 
   pi.on("session_start", (event: any, ctx: any) => { if (client.shuttingDown) return; handleSessionStart(event, ctx); });
+
+  pi.on("session_tree", (event: any, ctx: any) => {
+    if (client.shuttingDown) return;
+    if (isLiveExtensionCtx(ctx)) {
+      client.setLastCtx(ctx);
+    }
+    if (client.connected) {
+      log.debug("session_tree forwarded to browser", {
+        newLeafId: event?.newLeafId ?? null,
+        oldLeafId: event?.oldLeafId ?? null,
+      });
+      client.send({
+        type: "session_tree",
+        newLeafId: event?.newLeafId ?? null,
+        oldLeafId: event?.oldLeafId ?? null,
+        timestamp: Date.now(),
+      });
+    }
+  });
 
   commandHandlerRegistry.set("pidash", (args, ctx) => client.handleCommand(args, ctx));
 

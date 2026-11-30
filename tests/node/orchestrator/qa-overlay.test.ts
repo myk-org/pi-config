@@ -34,23 +34,27 @@ import {
   createDetailBodyLinesGetter,
   extractAnswerSections,
   extractAnswerTitle,
+  extractQaFromSession,
   extractQaHistory,
+  extractQaTreeHistory,
   filterQaPairs,
   formatBuriedAnswerHint,
   formatQaPlainText,
   formatQuotePrefix,
   formatShortcutLabel,
   isAutomatedUserMessage,
+  jumpToQaPair,
   openQaOverlay,
   registerQaOverlay,
   resolveConfiguredQaShortcut,
   type QaListResult,
+  type QaSessionEntryInput,
 } from "../../../extensions/orchestrator/qa-overlay.js";
 import { fakeKeybindings, fakeTheme, fakeTui } from "../helpers/fake-tui.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
-function userEntry(id: string, content: unknown, timestamp = "2026-11-27T10:00:00.000Z") {
+function userEntry(id: string, content: unknown, timestamp = "2026-11-27T10:00:00.000Z"): QaSessionEntryInput {
   return {
     type: "message",
     id,
@@ -59,7 +63,7 @@ function userEntry(id: string, content: unknown, timestamp = "2026-11-27T10:00:0
   };
 }
 
-function assistantEntry(id: string, content: unknown, timestamp = "2026-11-27T10:00:05.000Z") {
+function assistantEntry(id: string, content: unknown, timestamp = "2026-11-27T10:00:05.000Z"): QaSessionEntryInput {
   return {
     type: "message",
     id,
@@ -75,7 +79,7 @@ function customEntry(
   display = true,
   timestamp = "2026-11-27T10:01:00.000Z",
   details?: Record<string, unknown>,
-) {
+): QaSessionEntryInput {
   return {
     type: "custom_message",
     id,
@@ -228,7 +232,7 @@ describe("extractQaHistory", () => {
   });
 
   it("keeps final assistant text across multi-tool human turns", () => {
-    const branch = [
+    const branch: QaSessionEntryInput[] = [
       userEntry("u1", "Fix parser"),
       assistantEntry("a1", [
         { type: "text", text: "Let me inspect parser.ts." },
@@ -403,7 +407,7 @@ describe("extractQaHistory", () => {
   });
 
   it("excludes cron-dispatched slash commands recorded via cron-user-message", () => {
-    const branch = [
+    const branch: QaSessionEntryInput[] = [
       userEntry("u1", "What should I deploy?"),
       assistantEntry("a1", [{ type: "text", text: "Deploy PR #1475." }]),
       { type: "custom", id: "cm1", customType: CRON_USER_MESSAGE_ENTRY_TYPE, data: { command: "/review-local" } },
@@ -472,7 +476,7 @@ describe("extractQaHistory", () => {
   });
 
   it("preserves human pairing across mid-turn skill-maintenance-nudge steer", () => {
-    const branch = [
+    const branch: QaSessionEntryInput[] = [
       userEntry("u1", "Check PR review status"),
       assistantEntry("a1", [
         { type: "toolCall", id: "tc1", name: "bash", arguments: {} },
@@ -480,7 +484,7 @@ describe("extractQaHistory", () => {
       {
         type: "message",
         id: "tr1",
-        message: { role: "toolResult", isError: true, content: [{ type: "text", text: "failed" }] },
+        message: { role: "toolResult", content: [{ type: "text", text: "failed" }] },
       },
       customEntry(
         "c1",
@@ -1598,6 +1602,744 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
       assert.equal(ui.editor.getText(), 'Re: "Recommendation for Issue #2" — ');
     } finally {
       ui.stop();
+    }
+  });
+});
+
+describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and ctx.navigateTree() (#1597)", () => {
+  const usage = {
+    input: 10,
+    output: 10,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 20,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+
+  function appendUser(sm: SessionManager, text: string, timestamp: number): string {
+    return sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text }],
+      timestamp,
+    });
+  }
+
+  function appendAssistant(sm: SessionManager, text: string, timestamp: number): string {
+    return sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage,
+      stopReason: "stop",
+      timestamp,
+    });
+  }
+
+  function createBranchedSession(): {
+    sm: SessionManager;
+    u1: string;
+    a1: string;
+    u2a: string;
+    a2a: string;
+    u2b: string;
+    a2b: string;
+  } {
+    const sm = SessionManager.inMemory("/tmp/qa-tree-test");
+    const u1 = appendUser(sm, "Design auth strategy", 1_795_788_000_000);
+    const a1 = appendAssistant(sm, "### Auth Baseline\n1. Use signed JWT", 1_795_788_010_000);
+    sm.appendLabelChange(a1, "jwt-base");
+
+    const u2a = appendUser(sm, "Add refresh token rotation", 1_795_788_020_000);
+    const a2a = appendAssistant(sm, "### Refresh Rotation\n1. Store hash in DB", 1_795_788_030_000);
+    sm.appendLabelChange(a2a, "branch-a");
+
+    // Branch from a1 to create a sibling branch (now active leaf)
+    sm.branch(a1);
+    const u2b = appendUser(sm, "Use HttpOnly session cookies", 1_795_788_040_000);
+    const a2b = appendAssistant(sm, "### Cookie Sessions\n1. Set SameSite=Lax", 1_795_788_050_000);
+    sm.appendLabelChange(u2b, "cookies-alt");
+
+    return { sm, u1, a1, u2a, a2a, u2b, a2b };
+  }
+
+  it("resolves Pi SessionTreeNode labels from answer entries on the active branch", () => {
+    const { sm, a1 } = createBranchedSession();
+    const treeHistory = extractQaTreeHistory(sm.getTree(), sm.getLeafId());
+
+    const basePair = treeHistory.active.pairs.find((p) => p.answerEntryId === a1);
+    assert.ok(basePair);
+    assert.equal(basePair.label, "jwt-base");
+    assert.equal(basePair.onActiveBranch, true);
+  });
+
+  it("resolves Pi SessionTreeNode labels attached to prompt entries when answer is unlabeled", () => {
+    const { sm, a2b } = createBranchedSession();
+    const treeHistory = extractQaTreeHistory(sm.getTree(), sm.getLeafId());
+
+    const cookiePair = treeHistory.active.pairs.find((p) => p.answerEntryId === a2b);
+    assert.ok(cookiePair);
+    assert.equal(cookiePair.label, "cookies-alt");
+    assert.equal(cookiePair.onActiveBranch, true);
+  });
+
+  it("does not treat Pi LabelEntry after latest answer as a burying background turn", () => {
+    const sm = SessionManager.inMemory("/tmp/qa-label-test");
+    appendUser(sm, "How do labels work?", 1_795_788_000_000);
+    const a1 = appendAssistant(sm, "Labels bookmark tree nodes.", 1_795_788_005_000);
+    sm.appendLabelChange(a1, "bookmark");
+
+    const treeHistory = extractQaFromSession({ sessionManager: sm });
+    assert.equal(treeHistory.active.pairs.length, 1);
+    assert.equal(treeHistory.active.pairs[0].label, "bookmark");
+    assert.equal(treeHistory.active.buriedLatest, null);
+    assert.equal(treeHistory.active.backgroundTurnsAfterLatest, 0);
+  });
+
+  it("separates active-branch pairs from sibling-branch pairs without duplicating shared ancestors", () => {
+    const { sm, a1, a2a, a2b } = createBranchedSession();
+    const treeHistory = extractQaFromSession({ sessionManager: sm });
+
+    assert.deepEqual(
+      treeHistory.active.pairs.map((p) => p.answerEntryId),
+      [a2b, a1],
+    );
+    assert.equal(treeHistory.hasOtherBranches, true);
+    assert.equal(treeHistory.otherBranchPairCount, 1);
+    assert.equal(treeHistory.allPairs.length, 3);
+    assert.equal(
+      treeHistory.allPairs.filter((p) => p.answerEntryId === a1).length,
+      1,
+    );
+
+    const sibling = treeHistory.allPairs.find((p) => p.answerEntryId === a2a);
+    assert.ok(sibling);
+    assert.equal(sibling.onActiveBranch, false);
+    assert.equal(sibling.label, "branch-a");
+  });
+
+  it("keeps buried-answer detection isolated to the active branch", () => {
+    const sm = SessionManager.inMemory("/tmp/qa-buried-branch");
+    appendUser(sm, "Root Q", 1_795_788_000_000);
+    const a1 = appendAssistant(sm, "Root A", 1_795_788_005_000);
+    // Sibling branch gets a background async result
+    sm.appendCustomMessageEntry("async-agent-result", "## Async Agent Result: job", true);
+    appendAssistant(sm, "Background finished.", 1_795_788_010_000);
+
+    // Switch back to a1 and ask a clean human question on the active branch
+    sm.branch(a1);
+    appendUser(sm, "Clean active Q", 1_795_788_020_000);
+    appendAssistant(sm, "Clean active A", 1_795_788_025_000);
+
+    const treeHistory = extractQaFromSession({ sessionManager: sm });
+    assert.equal(treeHistory.active.buriedLatest, null);
+    assert.equal(treeHistory.active.backgroundTurnsAfterLatest, 0);
+  });
+
+  it("collects Q&A pairs across multi-root trees after SessionManager.resetLeaf()", () => {
+    const sm = SessionManager.inMemory("/tmp/qa-multi-root");
+    appendUser(sm, "First root question", 1_795_788_000_000);
+    const a1 = appendAssistant(sm, "First root answer", 1_795_788_005_000);
+
+    sm.resetLeaf();
+    appendUser(sm, "Second root question", 1_795_788_010_000);
+    const a2 = appendAssistant(sm, "Second root answer", 1_795_788_015_000);
+
+    const treeHistory = extractQaFromSession({ sessionManager: sm });
+    assert.deepEqual(treeHistory.active.pairs.map((p) => p.answerEntryId), [a2]);
+    assert.equal(treeHistory.hasOtherBranches, true);
+    assert.equal(treeHistory.allPairs.length, 2);
+    const firstRootPair = treeHistory.allPairs.find((p) => p.answerEntryId === a1);
+    assert.equal(firstRootPair?.onActiveBranch, false);
+  });
+
+  it("matches Pi /tree labels in filterQaPairs", () => {
+    const { sm } = createBranchedSession();
+    const { allPairs } = extractQaFromSession({ sessionManager: sm });
+
+    const matched = filterQaPairs(allPairs, "branch-a");
+    assert.equal(matched.length, 1);
+    assert.equal(matched[0].question, "Add refresh token rotation");
+  });
+
+  it("includes Pi label tag in formatQaPlainText", () => {
+    const { sm, a1 } = createBranchedSession();
+    const basePair = extractQaFromSession({ sessionManager: sm }).active.pairs.find(
+      (p) => p.answerEntryId === a1,
+    )!;
+
+    const plain = formatQaPlainText([basePair]);
+    assert.match(plain, /\[jwt-base\] Q: Design auth strategy/);
+  });
+
+  it("includes off-branch tag in formatQaPlainText for sibling pairs", () => {
+    const { sm, a2a } = createBranchedSession();
+    const sibling = extractQaFromSession({ sessionManager: sm }).allPairs.find(
+      (p) => p.answerEntryId === a2a,
+    )!;
+
+    const plain = formatQaPlainText([sibling]);
+    assert.match(plain, /\[branch\] Q: Add refresh token rotation/);
+  });
+
+  it("renders Pi label metadata line in buildQaDetailLines", () => {
+    const { sm, a1 } = createBranchedSession();
+    const basePair = extractQaFromSession({ sessionManager: sm }).active.pairs.find(
+      (p) => p.answerEntryId === a1,
+    )!;
+    const lines = buildQaDetailLines(basePair, fakeTheme());
+    assert.ok(lines.some((line) => line.includes("[jwt-base]")));
+  });
+
+  it("renders off-branch indicator in buildQaDetailLines for sibling pairs", () => {
+    const { sm, a2a } = createBranchedSession();
+    const sibling = extractQaFromSession({ sessionManager: sm }).allPairs.find(
+      (p) => p.answerEntryId === a2a,
+    )!;
+    const lines = buildQaDetailLines(sibling, fakeTheme());
+    assert.ok(lines.some((line) => line.includes("(other branch)")));
+  });
+
+  it("toggles active vs all branches on pressing b in QaListOverlay", () => {
+    const { sm } = createBranchedSession();
+    const treeHistory = extractQaFromSession({ sessionManager: sm });
+    const selection = { index: 0, id: treeHistory.active.pairs[0]?.id };
+    const overlay = new QaListOverlay(
+      fakeTui(),
+      fakeTheme(),
+      treeHistory.active.pairs,
+      selection,
+      () => {},
+      "",
+      undefined,
+      { allBranchPairs: treeHistory.allPairs, canNavigateTree: true },
+    );
+
+    const activeFrame = overlay.render(120).join("\n");
+    assert.match(activeFrame, /Active Branch · Newest First/);
+    assert.match(activeFrame, /\+1 other branch/);
+    assert.match(activeFrame, /b all branches/);
+    assert.match(activeFrame, /g jump/);
+    assert.doesNotMatch(activeFrame, /Add refresh token rotation/);
+
+    overlay.handleInput("b");
+    const allFrame = overlay.render(120).join("\n");
+    assert.match(allFrame, /All Branches · Newest First/);
+    assert.match(allFrame, /3 answers \(all branches\)/);
+    assert.match(allFrame, /\[branch-a\]/);
+    assert.match(allFrame, /Add refresh token rotation/);
+    assert.match(allFrame, /\[branch\]/);
+
+    overlay.handleInput("b");
+    const backFrame = overlay.render(120).join("\n");
+    assert.match(backFrame, /Active Branch · Newest First/);
+    assert.doesNotMatch(backFrame, /Add refresh token rotation/);
+  });
+
+  it("does not trigger branch toggle or jump while typing b or g in filter mode", () => {
+    const { sm } = createBranchedSession();
+    const treeHistory = extractQaFromSession({ sessionManager: sm });
+    const results: QaListResult[] = [];
+    const selection = { index: 0, id: treeHistory.active.pairs[0]?.id };
+    const overlay = new QaListOverlay(
+      fakeTui(),
+      fakeTheme(),
+      treeHistory.active.pairs,
+      selection,
+      (r) => results.push(r),
+      "",
+      undefined,
+      { allBranchPairs: treeHistory.allPairs, canNavigateTree: true },
+    );
+
+    overlay.handleInput("/");
+    overlay.handleInput("b");
+    overlay.handleInput("g");
+    assert.equal(results.length, 0);
+    assert.match(overlay.render(100).join("\n"), /Filter: \/bg/);
+  });
+
+  it("opens in all-branches view when active branch is empty after resetLeaf()", async () => {
+    const sm = SessionManager.inMemory("/tmp/qa-empty-active");
+    appendUser(sm, "Archived branch Q", 1_795_788_000_000);
+    appendAssistant(sm, "Archived branch A", 1_795_788_005_000);
+    sm.resetLeaf();
+
+    const frames: string[] = [];
+    const ctx = {
+      cwd: "/tmp/qa-empty-active",
+      hasUI: true,
+      sessionManager: sm,
+      ui: {
+        notify() {},
+        pasteToEditor() {},
+        async custom(factory: any) {
+          let resolved: any;
+          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
+            resolved = v;
+          });
+          frames.push(comp.render(100).join("\n"));
+          comp.handleInput("\x1b");
+          comp.dispose?.();
+          return resolved;
+        },
+      },
+    } as unknown as ExtensionCommandContext;
+
+    await openQaOverlay(ctx);
+    assert.equal(frames.length, 1);
+    assert.match(frames[0], /All Branches · Newest First/);
+    assert.match(frames[0], /Archived branch Q/);
+  });
+
+  it("navigates via ctx.navigateTree(answerEntryId, { summarize: false }) when pressing g in list view", async () => {
+    const { sm, a2b } = createBranchedSession();
+    const navCalls: Array<{ targetId: string; options: unknown }> = [];
+    const notifications: Array<{ msg: string; level?: string }> = [];
+
+    const ctx = {
+      cwd: "/tmp/qa-nav-list",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async (targetId: string, options?: unknown) => {
+        navCalls.push({ targetId, options });
+        return { cancelled: false };
+      },
+      ui: {
+        notify(msg: string, level?: string) {
+          notifications.push({ msg, level });
+        },
+        pasteToEditor() {},
+        async custom(factory: any) {
+          let resolved: any;
+          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
+            resolved = v;
+          });
+          comp.render(100);
+          comp.handleInput("g");
+          comp.dispose?.();
+          return resolved;
+        },
+      },
+    } as unknown as ExtensionCommandContext;
+
+    const pasted = await openQaOverlay(ctx);
+    assert.equal(pasted, null);
+    assert.deepEqual(navCalls, [{ targetId: a2b, options: { summarize: false } }]);
+    assert.ok(notifications.some((n) => n.msg.includes('Jumped to "Use HttpOnly session cookies"')));
+  });
+
+  it("navigates to a sibling-branch Q&A entry via ctx.navigateTree() after pressing b then g", async () => {
+    const { sm, a2a } = createBranchedSession();
+    const navCalls: string[] = [];
+
+    const ctx = {
+      cwd: "/tmp/qa-nav-sibling",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async (targetId: string) => {
+        navCalls.push(targetId);
+        sm.branch(targetId);
+        return { cancelled: false };
+      },
+      ui: {
+        notify() {},
+        pasteToEditor() {},
+        async custom(factory: any) {
+          let resolved: any;
+          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
+            resolved = v;
+          });
+          comp.render(120);
+          comp.handleInput("b"); // switch to all branches: [a2b, a2a, a1]
+          comp.handleInput("j"); // move to sibling a2a
+          comp.handleInput("g"); // jump to a2a
+          comp.dispose?.();
+          return resolved;
+        },
+      },
+    } as unknown as ExtensionCommandContext;
+
+    await openQaOverlay(ctx);
+    assert.deepEqual(navCalls, [a2a]);
+    assert.equal(sm.getLeafId(), a2a);
+  });
+
+  it("navigates via ctx.navigateTree() when pressing g inside detail reader", async () => {
+    const { sm, a2b } = createBranchedSession();
+    const navCalls: Array<{ targetId: string; options: unknown }> = [];
+    let callIdx = 0;
+
+    const ctx = {
+      cwd: "/tmp/qa-nav-detail",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async (targetId: string, options?: unknown) => {
+        navCalls.push({ targetId, options });
+        return { cancelled: false };
+      },
+      ui: {
+        notify() {},
+        pasteToEditor() {},
+        async custom(factory: any) {
+          let resolved: any;
+          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
+            resolved = v;
+          });
+          comp.render(100);
+          comp.handleInput(callIdx === 0 ? "\r" : "g");
+          callIdx += 1;
+          comp.dispose?.();
+          return resolved;
+        },
+      },
+    } as unknown as ExtensionCommandContext;
+
+    await openQaOverlay(ctx);
+    assert.deepEqual(navCalls, [{ targetId: a2b, options: { summarize: false } }]);
+  });
+
+  it("blocks tree jump gracefully with warning notification when agent is busy", async () => {
+    const { sm } = createBranchedSession();
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    let navCalled = false;
+    const notifications: Array<{ msg: string; level?: string }> = [];
+
+    const ctx = {
+      cwd: "/tmp/qa-nav-busy",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => false,
+      navigateTree: async () => {
+        navCalled = true;
+        return { cancelled: false };
+      },
+      ui: {
+        notify(msg: string, level?: string) {
+          notifications.push({ msg, level });
+        },
+      },
+    } as unknown as ExtensionCommandContext;
+
+    const res = await jumpToQaPair(ctx, pair);
+    assert.equal(res.jumped, false);
+    assert.equal(res.reason, "busy");
+    assert.equal(navCalled, false);
+    assert.equal(notifications[0]?.level, "warning");
+    assert.match(notifications[0]?.msg ?? "", /Agent is busy/);
+  });
+
+  it("ignores g without closing overlay or losing filter when opened outside command context", async () => {
+    const { sm } = createBranchedSession();
+    const notifications: Array<{ msg: string; level?: string }> = [];
+    let renderedFooter = "";
+    let afterGFrame = "";
+
+    const ctx = {
+      cwd: "/tmp/qa-nav-shortcut",
+      hasUI: true,
+      sessionManager: sm,
+      ui: {
+        notify(msg: string, level?: string) {
+          notifications.push({ msg, level });
+        },
+        pasteToEditor() {},
+        async custom(factory: any) {
+          let resolved: any;
+          let closed = false;
+          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
+            resolved = v;
+            closed = true;
+          });
+          renderedFooter = comp.render(120).at(-1) ?? "";
+          comp.handleInput("/");
+          comp.handleInput("j");
+          comp.handleInput("w");
+          comp.handleInput("t");
+          comp.handleInput("\x1b"); // clear filter
+          comp.handleInput("b"); // switch to all branches
+          comp.handleInput("g"); // must be a no-op when canNavigateTree is false
+          assert.equal(closed, false);
+          afterGFrame = comp.render(120).join("\n");
+          comp.handleInput("\x1b");
+          comp.dispose?.();
+          return resolved;
+        },
+      },
+    } as unknown as ExtensionCommandContext;
+
+    await openQaOverlay(ctx);
+    assert.doesNotMatch(renderedFooter, /g jump/);
+    assert.match(afterGFrame, /All Branches · Newest First/);
+    assert.equal(notifications.length, 0);
+  });
+
+  it("returns non-command reason when jumpToQaPair is called without navigateTree", async () => {
+    const { sm } = createBranchedSession();
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    const notifications: Array<{ msg: string; level?: string }> = [];
+    const ctx = {
+      cwd: "/tmp/qa-nav-direct-non-cmd",
+      hasUI: true,
+      sessionManager: sm,
+      ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
+    } as unknown as ExtensionCommandContext;
+
+    const res = await jumpToQaPair(ctx, pair);
+    assert.equal(res.jumped, false);
+    assert.equal(res.reason, "non-command");
+    assert.ok(notifications.some((n) => /requires running \/qa as a command/.test(n.msg)));
+  });
+
+  it("targets completing toolResult entry when text came with toolCall and no trailing text followed", async () => {
+    const sm = SessionManager.inMemory("/tmp/qa-tool-result-jump");
+    appendUser(sm, "Inspect config", 1_795_788_000_000);
+    const a1 = sm.appendMessage({
+      role: "assistant",
+      content: [
+        { type: "text", text: "Reading config file now." },
+        { type: "toolCall", id: "tc-1", name: "read", arguments: { path: "config.json" } },
+      ],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage,
+      stopReason: "toolUse",
+      timestamp: 1_795_788_005_000,
+    });
+    const tr1 = sm.appendMessage({
+      role: "toolResult",
+      toolCallId: "tc-1",
+      toolName: "read",
+      content: [{ type: "text", text: "{}" }],
+      isError: false,
+      timestamp: 1_795_788_006_000,
+    });
+
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    assert.equal(pair.answerEntryId, a1);
+    assert.equal(pair.jumpTargetEntryId, tr1);
+    assert.equal(pair.hasUnfinishedToolCall, undefined);
+
+    const navTargets: string[] = [];
+    const ctx = {
+      cwd: "/tmp/qa-tool-result-jump",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async (targetId: string) => {
+        navTargets.push(targetId);
+        return { cancelled: false };
+      },
+      ui: { notify() {} },
+    } as unknown as ExtensionCommandContext;
+
+    const res = await jumpToQaPair(ctx, pair);
+    assert.equal(res.jumped, true);
+    assert.deepEqual(navTargets, [tr1]);
+  });
+
+  it("does not clear an open tool call when a toolResult carries a different toolCallId", async () => {
+    const sm = SessionManager.inMemory("/tmp/qa-mismatched-tc");
+    appendUser(sm, "Inspect config", 1_795_788_000_000);
+    sm.appendMessage({
+      role: "assistant",
+      content: [
+        { type: "text", text: "Reading config..." },
+        { type: "toolCall", id: "tc-real", name: "read", arguments: { path: "config.json" } },
+      ],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage,
+      stopReason: "toolUse",
+      timestamp: 1_795_788_005_000,
+    });
+    sm.appendMessage({
+      role: "toolResult",
+      toolCallId: "tc-unrelated",
+      toolName: "read",
+      content: [{ type: "text", text: "wrong result" }],
+      isError: false,
+      timestamp: 1_795_788_006_000,
+    });
+
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    assert.equal(pair.hasUnfinishedToolCall, true);
+    assert.equal(pair.jumpTargetEntryId, undefined);
+
+    let navCalled = false;
+    const ctx = {
+      cwd: "/tmp/qa-mismatched-tc",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async () => {
+        navCalled = true;
+        return { cancelled: false };
+      },
+      ui: { notify() {} },
+    } as unknown as ExtensionCommandContext;
+
+    const res = await jumpToQaPair(ctx, pair);
+    assert.equal(res.jumped, false);
+    assert.equal(res.reason, "unfinished-tool-call");
+    assert.equal(navCalled, false);
+  });
+
+  it("blocks jump when turn ended with an unfinished tool call", async () => {
+    const sm = SessionManager.inMemory("/tmp/qa-unfinished-tc");
+    appendUser(sm, "Run build", 1_795_788_000_000);
+    sm.appendMessage({
+      role: "assistant",
+      content: [
+        { type: "text", text: "Starting build..." },
+        { type: "toolCall", id: "tc-open", name: "bash", arguments: { command: "npm test" } },
+      ],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage,
+      stopReason: "toolUse",
+      timestamp: 1_795_788_005_000,
+    });
+
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    assert.equal(pair.hasUnfinishedToolCall, true);
+    assert.equal(pair.jumpTargetEntryId, undefined);
+
+    let navCalled = false;
+    const notifications: Array<{ msg: string; level?: string }> = [];
+    const ctx = {
+      cwd: "/tmp/qa-unfinished-tc",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async () => {
+        navCalled = true;
+        return { cancelled: false };
+      },
+      ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
+    } as unknown as ExtensionCommandContext;
+
+    const res = await jumpToQaPair(ctx, pair);
+    assert.equal(res.jumped, false);
+    assert.equal(res.reason, "unfinished-tool-call");
+    assert.equal(navCalled, false);
+    assert.ok(notifications.some((n) => n.level === "warning" && /unfinished tool call/.test(n.msg)));
+  });
+
+  it("preserves Pi /tree labels when extractQaFromSession runs with activeOnly: true", () => {
+    const { sm, a1, a2b } = createBranchedSession();
+
+    const result = extractQaFromSession({ sessionManager: sm }, { activeOnly: true });
+    const basePair = result.active.pairs.find((p) => p.answerEntryId === a1);
+    const cookiePair = result.active.pairs.find((p) => p.answerEntryId === a2b);
+    assert.equal(basePair?.label, "jwt-base");
+    assert.equal(cookiePair?.label, "cookies-alt");
+  });
+
+  it("omits sibling-branch pairs when extractQaFromSession runs with activeOnly: true", () => {
+    const { sm, a1, a2a, a2b } = createBranchedSession();
+
+    const result = extractQaFromSession({ sessionManager: sm }, { activeOnly: true });
+    assert.deepEqual(
+      result.active.pairs.map((p) => p.answerEntryId),
+      [a2b, a1],
+    );
+    assert.deepEqual(
+      result.allPairs.map((p) => p.answerEntryId),
+      [a2b, a1],
+    );
+    assert.equal(result.allPairs.some((p) => p.answerEntryId === a2a), false);
+    assert.equal(result.hasOtherBranches, false);
+    assert.equal(result.otherBranchPairCount, 0);
+  });
+
+  it("handles cancelled navigateTree response cleanly", async () => {
+    const { sm } = createBranchedSession();
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    const notifications: Array<{ msg: string; level?: string }> = [];
+
+    const cancelCtx = {
+      cwd: "/tmp/qa-nav-cancel",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async () => ({ cancelled: true }),
+      ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
+    } as unknown as ExtensionCommandContext;
+    const cancelRes = await jumpToQaPair(cancelCtx, pair);
+    assert.equal(cancelRes.jumped, false);
+    assert.equal(cancelRes.cancelled, true);
+    assert.equal(cancelRes.reason, "cancelled");
+    assert.ok(notifications.some((n) => /cancelled/i.test(n.msg)));
+  });
+
+  it("handles throwing navigateTree errors without rejecting", async () => {
+    const { sm } = createBranchedSession();
+    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
+    const notifications: Array<{ msg: string; level?: string }> = [];
+
+    const errorCtx = {
+      cwd: "/tmp/qa-nav-err",
+      hasUI: true,
+      sessionManager: sm,
+      isIdle: () => true,
+      navigateTree: async () => {
+        throw new Error("compaction active");
+      },
+      ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
+    } as unknown as ExtensionCommandContext;
+    const errRes = await jumpToQaPair(errorCtx, pair);
+    assert.equal(errRes.jumped, false);
+    assert.equal(errRes.reason, "error");
+    assert.ok(notifications.some((n) => n.level === "error" && /compaction active/.test(n.msg)));
+  });
+
+  it("re-syncs buried-answer widget when session_tree fires after branching", async () => {
+    const tempDir = makeTempDir("qa-session-tree-");
+    try {
+      const sm = SessionManager.inMemory(tempDir);
+      appendUser(sm, "Buried question", 1_795_788_000_000);
+      const a1 = appendAssistant(sm, "Buried answer", 1_795_788_005_000);
+      sm.appendCustomMessageEntry("async-agent-result", "## Async Agent Result: done", true);
+      appendAssistant(sm, "Async done.", 1_795_788_010_000);
+
+      const harness = createFakePi();
+      withSubagentChildEnv(undefined, () => {
+        registerQaOverlay(harness.pi, { cwd: tempDir });
+        return undefined;
+      });
+
+      const widgets = new Map<string, unknown>();
+      const ctx = {
+        cwd: tempDir,
+        hasUI: true,
+        sessionManager: sm,
+        ui: {
+          notify() {},
+          pasteToEditor() {},
+          setWidget(key: string, content: unknown) {
+            if (content === undefined) widgets.delete(key);
+            else widgets.set(key, content);
+          },
+        },
+      } as unknown as ExtensionCommandContext;
+
+      await harness.emit("agent_end", {}, ctx);
+      assert.equal(widgets.has(QA_HINT_WIDGET_KEY), true);
+
+      // Navigate back to a1 (before the background turn) -> buried hint should clear on session_tree
+      sm.branch(a1);
+      await harness.emit("session_tree", {}, ctx);
+      assert.equal(widgets.has(QA_HINT_WIDGET_KEY), false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

@@ -1376,7 +1376,7 @@ export PI_TURN_SNAPSHOTS=false
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `qa_overlay_shortcut` | string | `"alt+q"` | `PI_QA_OVERLAY_SHORTCUT` | Keyboard shortcut to open the `/qa` human Q&A reader overlay. | Registers a Pi keyboard shortcut that opens the scrollable `/qa` overlay (listing human Q&A pairs newest-first with `/` live filter, `Enter` full reader, `r` whole-answer quoting, and `1`–`9` section/item quoting via `ctx.ui.pasteToEditor()`). Set to `""` to disable the shortcut while keeping the `/qa` slash command active; invalid key syntax logs a warning and falls back to `/qa` in the 1-line buried-answer hint widget. Skipped in subagent children (`PI_SUBAGENT_CHILD=1`). |
+| `qa_overlay_shortcut` | string | `"alt+q"` | `PI_QA_OVERLAY_SHORTCUT` | Keyboard shortcut to open the `/qa` human Q&A reader overlay. | Registers a Pi keyboard shortcut that opens the scrollable `/qa` overlay built on `SessionManager.getTree()` (listing human Q&A pairs newest-first with Pi `/tree` labels, `b` active/all-branches toggle, `/` live filter, `Enter` full reader, `r` whole-answer quoting, and `1`–`9` section/item quoting via `ctx.ui.pasteToEditor()`; running `/qa` as a command also enables `g` tree navigation via `ctx.navigateTree()`). Set to `""` to disable the shortcut while keeping the `/qa` slash command active; invalid key syntax logs a warning and falls back to `/qa` in the 1-line buried-answer hint widget. Skipped in subagent children (`PI_SUBAGENT_CHILD=1`). |
 
 ```json
 {
