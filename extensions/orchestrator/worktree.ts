@@ -8,7 +8,7 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
 import { hyperlink } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import {
@@ -770,6 +770,7 @@ export async function openWorktreeOverlay(
   ctx: ExtensionCommandContext,
   deps: WorktreeDeps = {},
 ): Promise<void> {
+  if (!hasInteractiveTui(ctx)) return;
   const openOverlay = deps.openOverlay ?? openListDetailOverlay;
   const runner = deps.runGitAsync ?? runGitAsync;
   const copyFn = deps.copyToClipboard ?? copyTextToClipboard;
@@ -1071,7 +1072,7 @@ export function registerWorktree(pi: ExtensionAPI, deps: WorktreeDeps = {}): voi
     description: "Open the git worktrees TUI overlay",
     handler: async (_args, ctx) => {
       log.debug("worktree_command", { hasUI: !!ctx?.hasUI, browser: isBrowserDispatch(ctx) });
-      if (!ctx?.hasUI || isBrowserDispatch(ctx)) {
+      if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
         const views = await loadWorktreeViews(ctx.cwd, effectiveDeps, true);
         emitOutput(pi, ctx, formatWorktreeTable(views, ctx.cwd, { hyperlinks: false }), "info");
         return;

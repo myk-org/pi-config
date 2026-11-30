@@ -387,6 +387,17 @@ export function setupDiscordBot(opts: {
 
   piEventHooks.push((sessionId: string, event: any) => {
     if (event?.type === "extension_ui_request" || event?.type === "ui-dismiss" || event?.type === "ui_prompt_end") {
+      if (
+        event?.type === "extension_ui_request" &&
+        piClients.get(sessionId)?.session?.supervisedPeer === true
+      ) {
+        log.warn("discord_ui_request_dropped_supervised_peer", {
+          sessionId,
+          id: typeof event?.id === "string" ? event.id : null,
+          method: typeof event?.method === "string" ? event.method : null,
+        });
+        return;
+      }
       router.handleUiRequest(sessionId, event, bridge);
       return;
     }

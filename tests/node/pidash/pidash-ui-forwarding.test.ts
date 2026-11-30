@@ -10,7 +10,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { registerPidash } from "../../../extensions/pidash/pidash.ts";
+import { registerPidash, shouldForwardPidashUiRequest } from "../../../extensions/pidash/pidash.ts";
 import { setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -41,11 +41,19 @@ async function withPidashHarness(
     dropActiveSocket: () => Promise<void>;
     waitForReplayComplete: (count: number) => Promise<void>;
   }) => Promise<void>,
+  opts: {
+    mode?: string;
+    hasUI?: boolean;
+    supervisedPeerEnv?: string;
+  } = {},
 ): Promise<void> {
   const dir = makeTempDir("pidash-ui-fwd-");
   const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
   const sockets = new WebSocketServer({ server, path: "/ws/pi" });
   const previousChild = process.env.PI_SUBAGENT_CHILD;
+  const previousSupervised = process.env.PI_COMS_SUPERVISED_PEER;
+  const previousPidashHost = process.env.PI_PIDASH_HOST;
+  const previousPidashPort = process.env.PI_PIDASH_PORT;
   const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
   const events = new EventEmitter();
   const frames: Array<Record<string, unknown>> = [];
@@ -64,7 +72,8 @@ async function withPidashHarness(
   } as unknown as ExtensionAPI;
 
   const ctx = {
-    mode: "tui",
+    mode: opts.mode ?? "tui",
+    ...(opts.hasUI !== undefined ? { hasUI: opts.hasUI } : {}),
     cwd: process.cwd(),
     model: null,
     sessionManager: { getEntries: () => [], getSessionFile: () => "" },
@@ -101,6 +110,10 @@ async function withPidashHarness(
     writeFileSync(join(dir, "settings.json"), JSON.stringify({ pidash_enable: true, pidash_port: address.port }));
     setGlobalSettingsPath(join(dir, "settings.json"));
     delete process.env.PI_SUBAGENT_CHILD;
+    if (opts.supervisedPeerEnv === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+    else process.env.PI_COMS_SUPERVISED_PEER = opts.supervisedPeerEnv;
+    delete process.env.PI_PIDASH_HOST;
+    delete process.env.PI_PIDASH_PORT;
     registerPidash(pi);
 
     emitPi("session_start", { reason: "startup" }, ctx);
@@ -123,6 +136,12 @@ async function withPidashHarness(
     setGlobalSettingsPath(null);
     if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = previousChild;
+    if (previousSupervised === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+    else process.env.PI_COMS_SUPERVISED_PEER = previousSupervised;
+    if (previousPidashHost === undefined) delete process.env.PI_PIDASH_HOST;
+    else process.env.PI_PIDASH_HOST = previousPidashHost;
+    if (previousPidashPort === undefined) delete process.env.PI_PIDASH_PORT;
+    else process.env.PI_PIDASH_PORT = previousPidashPort;
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -354,5 +373,39 @@ describe("pidash extension UI forwarding (#1331)", () => {
       assert.ok(replayCompleteIdx >= 0);
       assert.ok(syncIdx > replayCompleteIdx);
     });
+  });
+
+  it("drops pidash:ui-request on supervised headless RPC peers even when connected (#1600)", async () => {
+    await withPidashHarness(
+      async ({ events, frames }) => {
+        const before = frames.length;
+        events.emit("pidash:ui-request", {
+          type: "extension_ui_request",
+          id: "rpc-peer-blocked-1",
+          method: "select",
+          title: "Dangerous command?",
+          options: ["Yes — run once", "No"],
+        });
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(
+          frames.slice(before).some((f) => f.id === "rpc-peer-blocked-1"),
+          false,
+          "supervised RPC peer must never forward pidash:ui-request over WebSocket",
+        );
+      },
+      { mode: "rpc", hasUI: true, supervisedPeerEnv: "1" },
+    );
+  });
+
+  it("shouldForwardPidashUiRequest allows only interactive TUI contexts (#1600)", () => {
+    assert.equal(shouldForwardPidashUiRequest({ mode: "tui", hasUI: true }, {}), true);
+    assert.equal(shouldForwardPidashUiRequest({ mode: "tui" }, {}), true);
+    assert.equal(shouldForwardPidashUiRequest({ mode: "tui", hasUI: false }, {}), false);
+    assert.equal(shouldForwardPidashUiRequest({ mode: "rpc", hasUI: true }, {}), false);
+    assert.equal(shouldForwardPidashUiRequest({ mode: "rpc", hasUI: true }, { PI_COMS_SUPERVISED_PEER: "1" }), false);
+    assert.equal(shouldForwardPidashUiRequest({ mode: "tui", hasUI: true }, { PI_COMS_SUPERVISED_PEER: "1" }), false);
+    assert.equal(shouldForwardPidashUiRequest({ mode: "tui", hasUI: true }, { PI_SUBAGENT_CHILD: "1" }), false);
+    assert.equal(shouldForwardPidashUiRequest({ mode: "print", hasUI: true }, {}), false);
+    assert.equal(shouldForwardPidashUiRequest(null, {}), false);
   });
 });

@@ -39,6 +39,37 @@ export function isLiveExtensionCtx(ctx: unknown): boolean {
   }
 }
 
+/**
+ * Return `true` only when `ctx` represents an interactive TUI session that can
+ * safely display blocking UI prompts (`select`/`confirm`/`input`/`custom`) or
+ * bridge them to PiDash/Discord.
+ *
+ * Pi 1.7.0 sets `ctx.hasUI = true` in `--mode rpc` (used by supervised COMS
+ * peers and headless RPC clients), so `ctx.hasUI` alone is insufficient.
+ * Fails closed for any explicit non-`"tui"` mode (`rpc`, `print`, `json`, `sdk`),
+ * supervised COMS peers (`PI_COMS_SUPERVISED_PEER === "1"`), subagent children
+ * (`PI_SUBAGENT_CHILD === "1"`), missing `hasUI`, or stale contexts.
+ */
+export function hasInteractiveTui(
+  ctx: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.PI_COMS_SUPERVISED_PEER === "1" || env.PI_SUBAGENT_CHILD === "1") {
+    return false;
+  }
+  if (ctx == null || typeof ctx !== "object") return false;
+  let hasUI: unknown;
+  let mode: unknown;
+  try {
+    hasUI = (ctx as { hasUI?: unknown }).hasUI;
+    mode = (ctx as { mode?: unknown }).mode;
+  } catch {
+    return false;
+  }
+  if (!hasUI) return false;
+  return mode === undefined || mode === "tui";
+}
+
 /** Emit on an extension's event bus, tolerating a dead instance.
  *
  *  After /reload or a session replacement the captured `pi` rejects every emit (pi's

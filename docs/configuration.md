@@ -334,6 +334,59 @@ export VERTEX_CLAUDE_1M=true
 
 See [Vertex Claude Provider](vertex-claude-provider.html) for details.
 
+### `backup_model_failover_enabled`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `backup_model_failover_enabled` | boolean | `false` | `PI_BACKUP_MODEL_FAILOVER_ENABLED` | Enables opt-in automatic failover to `backup_models` on transient pre-stream provider errors. | Strictly disabled by default (zero behavior change when `false`). When `true` and `backup_models` is non-empty, retries transient pre-stream provider errors (HTTP 408/429/5xx, rate limits, quota/overload, connection/timeout failures) that occur before any assistant text, thinking, or tool call starts streaming. Never retries mid-stream and never fails over on genuine context-window overflow. |
+
+```json
+{
+  "backup_model_failover_enabled": true
+}
+```
+
+```bash
+export PI_BACKUP_MODEL_FAILOVER_ENABLED=true
+```
+
+### `backup_models`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `backup_models` | string[] | `[]` | `PI_BACKUP_MODELS` | Ordered list of `provider/model-id` backup candidates used when `backup_model_failover_enabled` is `true`. | Evaluated in configured order. Skips models unavailable in the registry (or missing auth), skips text-only models when the conversation contains images, skips candidates whose `contextWindow` cannot fit the estimated context strictly below 90%, and clamps thinking level safely for the selected backup model (without overwriting saved per-model thinking preferences). Interactive sessions display a warning notification on failover; structured events (`backup_model_failover_selected`, `backup_model_failover_skipped`, `backup_model_failover_exhausted`) log under `providers`. |
+
+```json
+{
+  "backup_model_failover_enabled": true,
+  "backup_models": [
+    "anthropic/claude-sonnet-4-5",
+    "google/gemini-2.5-pro",
+    "openai/gpt-4o"
+  ]
+}
+```
+
+```bash
+export PI_BACKUP_MODELS="anthropic/claude-sonnet-4-5,google/gemini-2.5-pro"
+```
+
+### `backup_model_failover_cooldown_minutes`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `backup_model_failover_cooldown_minutes` | int | `10` | `PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES` | Minutes to stay on a backup model after failover before automatically returning to the original primary model on the next turn (`0`–`1440`). | When `> 0`, once the cooldown elapses after switching to a backup model, the next turn checks availability, image capability, and `< 90%` context-window fit on the original primary model and switches back (restoring clamped thinking level and notifying interactive TUI sessions). Set to `0` to stay on the backup model (sticky) for the rest of the session. Explicit manual model switches cancel pending auto-return. |
+
+```json
+{
+  "backup_model_failover_cooldown_minutes": 10
+}
+```
+
+```bash
+export PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES=10
+```
+
 ## Dashboard & UI Keys
 
 ### `pidash_enable`
@@ -1376,6 +1429,19 @@ See [Running Background Agents and Scheduled Tasks](async-agents-and-cron.html) 
 ```bash
 pi --agent-dir /path/to/custom-agent
 ```
+
+### `RTK_TELEMETRY_DISABLED` & `rtk proxy <command>`
+
+When optional `rtk` output compaction is installed (via `uv run scripts/install.py` or inside `Containerfile.peer`), `pi-config` enforces `RTK_TELEMETRY_DISABLED=1` in the host `rtk` launcher, `Containerfile.peer`, and `scripts/podman-peer-entrypoint.sh`.
+
+- **Raw output escape hatch:** Prefix a command with `rtk proxy <command>` (or its newer alias `rtk bypass <command>`) whenever exact unfiltered stdout is needed (for example, strict machine-readable output such as `rtk proxy git status --porcelain`).
+- **Transparent safety enforcement:** `extensions/orchestrator/bash-policy.ts` unwraps `rtk proxy <command>` and `rtk bypass <command>` transparently just like `rtk <command>` — read-only commands still receive a read-only pass, and dangerous, git-guard, or protected-target commands cannot bypass enforcement behind `rtk proxy`.
+
+### `PI_PEER_REAP_GRACE_MS`
+
+| Parameter | Type | Default | Description | Effect |
+|---|---|---|---|---|
+| `PI_PEER_REAP_GRACE_MS` | int (`50`–`15000`) | `3000` | Process-group reaping grace window (ms) in `scripts/podman-peer-entrypoint.sh`. | Controls how long the Podman peer entrypoint waits after forwarding `SIGTERM`/`SIGINT` (or after `pi` exits with surviving process-group children) before escalating to `SIGKILL` for detached child/grandchild processes. |
 
 ## Temporary Pi 1.7.0 Upstream Workarounds
 

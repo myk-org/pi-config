@@ -18,15 +18,28 @@ import {
   type KeyScopedModelsResult,
   type ProviderRuntime,
   type ProviderStatus,
+  type SidecarBackupFailoverInput,
   type StoredSession,
   PiProviderRuntime,
   createApiKeyRedactor,
+  hasKnownPricing,
   httpError,
   isValidApiKey,
   redactDiagnostic,
   redactorHoldback,
   redactorLiteralHoldback,
 } from "./provider-runtime.js";
+import {
+  assistantMessageHasOutput,
+  canReturnToPrimaryModel,
+  clampBackupThinkingLevel,
+  normalizeCooldownMinutes,
+  parseProviderModelSpec,
+  type BackupModelCandidate,
+  type BackupModelRegistryLike,
+  type FailedErrorInput,
+  type FailoverContextInfo,
+} from "./backup-failover.js";
 import {
   drainTranscriptWrites,
   maybeEnforceRetention,
@@ -78,9 +91,40 @@ export {
   type ProviderStatus,
   type ResolveResult,
   type ServiceDiagnosticsSource,
+  type SidecarBackupFailoverInput,
   type StoredSession,
   type TrustedProviderSnapshot,
 } from "./provider-runtime.js";
+export {
+  DEFAULT_FAILOVER_COOLDOWN_MINUTES,
+  DEFAULT_MAX_CONTEXT_FIT_RATIO,
+  IMAGE_TOKEN_ESTIMATE,
+  MAX_FAILOVER_COOLDOWN_MINUTES,
+  THINKING_LEVELS,
+  assistantMessageHasOutput,
+  canReturnToPrimaryModel,
+  clampBackupThinkingLevel,
+  contextHasImages,
+  estimateContextTokens,
+  extractFailedErrorMessage,
+  isGenuineContextOverflowError,
+  isThinkingLevel,
+  isTransientPreStreamError,
+  normalizeCooldownMinutes,
+  parseProviderModelSpec,
+  readSidecarBackupFailoverConfig,
+  selectBackupModel,
+  type BackupFailoverConfig,
+  type BackupFailoverSkipReason,
+  type BackupFailoverSkippedCandidate,
+  type BackupModelCandidate,
+  type BackupModelRegistryLike,
+  type FailedErrorInput,
+  type FailoverContextInfo,
+  type SavedThinkingLevel,
+  type SelectBackupModelOptions,
+  type SelectBackupModelResult,
+} from "./backup-failover.js";
 
 const sessionStoreLog = createLogger("session-store");
 const sessionStoreInitLog = createLogger("session-store-init");
@@ -113,6 +157,9 @@ export interface PromptResult {
   stop_reason: string | null;
   context_overflow?: boolean;
   replayed?: boolean;
+  /** Populated when backup-model failover switched the active model for accurate usage attribution. */
+  provider?: string;
+  model?: string;
 }
 
 type RequestCacheEntry =
@@ -131,6 +178,12 @@ function clonePromptResult(result: PromptResult, replayed?: boolean): PromptResu
   if (result.context_overflow !== undefined) {
     cloned.context_overflow = result.context_overflow;
   }
+  if (result.provider !== undefined) {
+    cloned.provider = result.provider;
+  }
+  if (result.model !== undefined) {
+    cloned.model = result.model;
+  }
   if (replayed === true) {
     cloned.replayed = true;
   }
@@ -143,6 +196,12 @@ function estimateRequestCacheBytes(message: string, result?: PromptResult): numb
     bytes += Buffer.byteLength(result.text, "utf8");
     if (result.error) {
       bytes += Buffer.byteLength(result.error, "utf8");
+    }
+    if (result.provider) {
+      bytes += Buffer.byteLength(result.provider, "utf8");
+    }
+    if (result.model) {
+      bytes += Buffer.byteLength(result.model, "utf8");
     }
   }
   return bytes;
@@ -189,6 +248,127 @@ interface StreamSubscriber {
  * newlines, so an unescaped payload would let a delta forge its own `data:`
  * frames.
  */
+const SIDECAR_STREAMED_CONTENT_EVENT_TYPES = new Set([
+  "text_start",
+  "text_delta",
+  "text_end",
+  "thinking_start",
+  "thinking_delta",
+  "thinking_end",
+  "toolcall_start",
+  "toolcall_delta",
+  "toolcall_end",
+]);
+
+type CleanupLeafSnapshot = {
+  hasSessionManager: boolean;
+  leafId: string | null;
+};
+
+function snapshotCleanupLeaf(session: StoredSession): CleanupLeafSnapshot {
+  const sm = session.sessionManager as { getLeafId?: () => string | null } | undefined;
+  if (!sm) return { hasSessionManager: false, leafId: null };
+  if (typeof sm.getLeafId !== "function") return { hasSessionManager: true, leafId: null };
+  try {
+    return { hasSessionManager: true, leafId: sm.getLeafId() ?? null };
+  } catch {
+    return { hasSessionManager: true, leafId: null };
+  }
+}
+
+function canOmitFailedAttemptEntries(
+  session: StoredSession,
+  snapshot: CleanupLeafSnapshot,
+  sawSessionMutation: boolean,
+): boolean {
+  const sm = session.sessionManager as
+    | {
+        getLeafId?: () => string | null;
+        getBranch?: () => Array<{ id?: string; type?: string }>;
+        appendContextEdit?: (id: string, replacement: null) => unknown;
+      }
+    | undefined;
+  if (!sm) return !sawSessionMutation;
+  if (
+    typeof sm.getLeafId !== "function"
+    || typeof sm.getBranch !== "function"
+    || typeof sm.appendContextEdit !== "function"
+  ) {
+    return false;
+  }
+  try {
+    const branch = sm.getBranch();
+    if (snapshot.leafId !== null && branch.findIndex((e) => e?.id === snapshot.leafId) < 0) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Omit message entries appended during a failed pre-stream attempt so replaying
+ * the prompt on a backup model does not duplicate the user prompt or leave the
+ * failed assistant error in model context. Fails closed (`false`) whenever
+ * cleanup is incomplete or required session-manager methods are missing after
+ * session state mutated.
+ */
+function omitFailedAttemptEntries(
+  session: StoredSession,
+  snapshot: CleanupLeafSnapshot,
+  sawSessionMutation: boolean,
+): boolean {
+  const sm = session.sessionManager as
+    | {
+        getLeafId?: () => string | null;
+        getBranch?: () => Array<{ id?: string; type?: string }>;
+        appendContextEdit?: (id: string, replacement: null) => unknown;
+      }
+    | undefined;
+  if (!sm) {
+    if (sawSessionMutation) {
+      logger.warn("[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: reason=missing_session_manager");
+      return false;
+    }
+    return true;
+  }
+  if (
+    typeof sm.getLeafId !== "function"
+    || typeof sm.getBranch !== "function"
+    || typeof sm.appendContextEdit !== "function"
+  ) {
+    logger.warn("[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: reason=incomplete_session_manager");
+    return false;
+  }
+  try {
+    const branch = sm.getBranch();
+    let startIdx = 0;
+    if (snapshot.leafId !== null) {
+      const idx = branch.findIndex((e) => e?.id === snapshot.leafId);
+      if (idx < 0) {
+        logger.warn("[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: reason=snapshot_leaf_missing");
+        return false;
+      }
+      startIdx = idx + 1;
+    }
+    for (let i = startIdx; i < branch.length; i++) {
+      const bEntry = branch[i];
+      if (bEntry?.type === "message") {
+        if (typeof bEntry.id !== "string" || bEntry.id.length === 0) {
+          logger.warn("[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: reason=missing_entry_id");
+          return false;
+        }
+        sm.appendContextEdit(bEntry.id, null);
+      }
+    }
+    return true;
+  } catch (err) {
+    logger.warn(`[sidecar] BACKUP_FAILOVER_OMIT_FAILED: error=${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
 function sseFrame(event: SessionStreamEvent): string {
   return "data: " + JSON.stringify(event) + "\n\n";
 }
@@ -427,6 +607,22 @@ interface SessionEntry {
    * stays null instead. A catalog zero is authoritative and reported as free.
    */
   pricingKnown: boolean;
+  /** Currently active provider & model (may switch on opt-in backup-model failover). */
+  activeProvider: string;
+  activeModel: string;
+  /** System prompt text for failover context-window estimation. */
+  systemPrompt: string;
+  /** Non-undefined when the session was created with a per-session `api_key`. */
+  sessionApiKeyProvider?: string;
+  /** Optional caller-authorized per-session backup allowlist (`provider/model-id`). */
+  sessionBackupModels?: string[];
+  /** Optional session-scoped model registry for backup failover candidate lookup. */
+  modelRegistry?: BackupModelRegistryLike;
+  /** Original primary model metadata & thinking level (for cooldown auto-return). */
+  primaryModel?: BackupModelCandidate;
+  primaryThinkingLevel?: string;
+  /** Timestamp (ms) when failover switched away from primary (or last failed primary re-probe). */
+  failoverActiveSinceMs?: number;
   /** SSE feed hub for this entry (#1019) — dies with the session. */
   streams: SessionEventStreams;
   /**
@@ -451,11 +647,14 @@ export interface SessionStoreOptions {
    * instantiation. Defaults to `PiProviderRuntime`.
    */
   runtime?: ProviderRuntime;
+  /** Optional clock override (tests). Defaults to `Date.now`. */
+  now?: () => number;
 }
 
 export class SessionStore {
   private sessions = new Map<string, SessionEntry>();
   private readonly runtime: ProviderRuntime;
+  private readonly now: () => number;
 
   /**
    * Runtime recording override (#935) — INSTANCE state, not module state:
@@ -477,6 +676,7 @@ export class SessionStore {
 
   constructor(options?: SessionStoreOptions) {
     this.runtime = options?.runtime ?? new PiProviderRuntime({ agentDir: options?.agentDir });
+    this.now = options?.now ?? Date.now;
     sessionStoreInitLog.debug("SessionStore constructed", {
       customRuntime: Boolean(options?.runtime),
     });
@@ -665,6 +865,14 @@ export class SessionStore {
         createdAt: new Date().toISOString(),
         redact,
       };
+      let normalizedSessionBackupModels: string[] | undefined;
+      if (options.backupModels !== undefined) {
+        normalizedSessionBackupModels = [];
+        for (const raw of options.backupModels) {
+          const parsed = parseProviderModelSpec(raw);
+          if (parsed) normalizedSessionBackupModels.push(`${parsed.provider}/${parsed.model}`);
+        }
+      }
       const newEntry: SessionEntry = {
         session: created.session,
         lastActivity: Date.now(),
@@ -672,6 +880,14 @@ export class SessionStore {
         cwd: options.cwd,
         redact,
         pricingKnown: created.pricingKnown,
+        activeProvider: options.provider,
+        activeModel: options.model,
+        systemPrompt: options.systemPrompt,
+        sessionApiKeyProvider: apiKey !== undefined ? options.provider : undefined,
+        sessionBackupModels: normalizedSessionBackupModels,
+        modelRegistry: created.modelRegistry,
+        primaryModel: created.primaryModel ?? (created.session.model as BackupModelCandidate | undefined),
+        primaryThinkingLevel: created.session.thinkingLevel ?? "off",
         turnCount: 0,
         transcriptHeader,
         headerWritten: false,
@@ -989,6 +1205,20 @@ export class SessionStore {
       entry.streams.emit(terminal);
     };
 
+    const failoverConfig = this.runtime.getBackupFailoverConfig?.();
+    const failoverActive =
+      failoverConfig?.enabled === true
+      && failoverConfig.backupModels.length > 0
+      && typeof this.runtime.selectBackupModelForSession === "function"
+      && typeof entry.session.setModel === "function";
+    const triedModels = new Set<string>([`${entry.activeProvider}/${entry.activeModel}`]);
+    let streamedAnyOutput = false;
+    let lastFailedRawError: FailedErrorInput = undefined;
+    let attemptSawAgentEnd = false;
+    const priorMessageCountBeforeTurn = Array.isArray(entry.session.messages)
+      ? entry.session.messages.length
+      : 0;
+
     const unsubscribe = entry.session.subscribe((event) => {
       // Pi SDK event types don't export the error variant — cast is necessary
       if ((event as any).type === "error") {
@@ -1005,8 +1235,12 @@ export class SessionStore {
             errorMsg = "[unstringifiable error]";
           }
         }
+        lastFailedRawError = errorMsg;
         const redactedError = pushError(errorMsg);
         logger.error(`[sidecar] Prompt error event: session=${id}, error=${redactedError}`);
+      }
+      if ((event as any).type === "tool_execution_start") {
+        streamedAnyOutput = true;
       }
       // Track assistant message boundaries via message_start events.
       // Using message_start instead of object reference comparison because some
@@ -1022,13 +1256,20 @@ export class SessionStore {
           }
         }
       }
-      if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-        const prevLen = responseText.length;
-        responseText += event.assistantMessageEvent.delta;
-        textDeltaCount++;
-        holdback.pushDelta(event.assistantMessageEvent.delta, responseText, prevLen);
+      if (event.type === "message_update") {
+        const evType = event.assistantMessageEvent?.type;
+        if (typeof evType === "string" && SIDECAR_STREAMED_CONTENT_EVENT_TYPES.has(evType)) {
+          streamedAnyOutput = true;
+        }
+        if (evType === "text_delta") {
+          const prevLen = responseText.length;
+          responseText += event.assistantMessageEvent.delta;
+          textDeltaCount++;
+          holdback.pushDelta(event.assistantMessageEvent.delta, responseText, prevLen);
+        }
       }
       if (event.type === "agent_end" && event.messages) {
+        attemptSawAgentEnd = true;
         for (const msg of event.messages) {
           if (msg.role === "assistant" && msg.usage) {
             usage.input_tokens += msg.usage.input || 0;
@@ -1070,6 +1311,9 @@ export class SessionStore {
             break;
           }
         }
+        if (finalAssistant && assistantMessageHasOutput(finalAssistant)) {
+          streamedAnyOutput = true;
+        }
         if (finalAssistant?.stopReason === "error" && finalAssistant.errorMessage) {
           // TODO(pi-upstream): revert once @earendil-works/pi-ai fixes NON_OVERFLOW_PATTERNS upstream (#1578).
           // Compute guarded context_overflow for PromptResult so callers never confuse
@@ -1082,6 +1326,7 @@ export class SessionStore {
               `[sidecar] UPSTREAM_OVERFLOW_MISCLASSIFICATION_OBSERVED: session=${id}, upstream_overflow=true, safe_overflow=false`,
             );
           }
+          lastFailedRawError = finalAssistant.errorMessage;
           pushError(finalAssistant.errorMessage);
         }
 
@@ -1121,39 +1366,353 @@ export class SessionStore {
       }
     });
 
-    try {
-      await entry.session.prompt(message);
-    } catch (err: any) {
-      logger.error(`[sidecar] Prompt failed: session=${id}, error=${redactDiagnostic(err?.message || String(err), entry.redact)}, stack=${redactDiagnostic(err instanceof Error ? err.stack ?? err.message : String(err), entry.redact)}`);
-      // Transcript fallback (#923 review): a prompt that rejects without an
-      // agent_end event must still leave a record of the attempt — the
-      // submitted user prompt, partial output, collected errors plus the
-      // rejection error, usage, and the assigned turn number — so offline
-      // analysis sees failed turns too. Fail-soft like every transcript write.
-      if (recordTurn && !turnWasRecorded) {
-        const rejectionError = redactDiagnostic(err?.message || "Prompt rejected", entry.redact);
-        queueTurn({
-          sessionId: id,
-          turnNumber,
-          messages: [{ role: "user", content: [{ type: "text", text: message }] }],
-          usage: transcriptUsage({ ...usage, duration_ms: Date.now() - startTime }),
-          stopReason: "error",
-          finalText: responseText || undefined,
-          errors: [rejectionError, ...errors].slice(0, 10),
-          redact: entry.redact,
-          ensureHeader: headerGuard,
-        });
-        maybeEnforceRetention(new Set(this.sessions.keys()));
+    let turnProvider = entry.activeProvider;
+    let turnModel = entry.activeModel;
+
+    const trySelectAndSwitchBackup = async (
+      failedErr: FailedErrorInput,
+      upstreamOverflow: boolean,
+    ): Promise<{
+      switched: boolean;
+      abortedAfterSwitch: boolean;
+      backupSpec?: string;
+      backupThinkingLevel?: string;
+      prevProvider: string;
+      prevModel: string;
+      prevPricingKnown: boolean;
+      prevModelObj: unknown;
+      prevThinkingLevel: unknown;
+      prevFailoverActiveSinceMs: number | undefined;
+    }> => {
+      const prevProvider = entry.activeProvider;
+      const prevModel = entry.activeModel;
+      const prevPricingKnown = entry.pricingKnown;
+      const prevModelObj = entry.session.model ?? entry.modelRegistry?.find?.(prevProvider, prevModel);
+      const prevThinkingLevel = entry.session.thinkingLevel ?? "off";
+      const prevFailoverActiveSinceMs = entry.failoverActiveSinceMs;
+      const base = {
+        prevProvider,
+        prevModel,
+        prevPricingKnown,
+        prevModelObj,
+        prevThinkingLevel,
+        prevFailoverActiveSinceMs,
+      };
+      if (!failoverActive || !failoverConfig || streamedAnyOutput || entry.abortState.requested) {
+        return { ...base, switched: false, abortedAfterSwitch: false };
       }
-      // If we captured partial text or error events before the rejection,
-      // return structured data instead of throwing — preserves partial state for callers
-      if (responseText || errors.length > 0) {
-        pushError(err?.message || "Prompt rejected");
-        turnRejected = true;
-        // fall through to structured return below
+      const rawMessages = Array.isArray(entry.session.messages) ? entry.session.messages : [];
+      // Exclude all messages appended by the failed attempt (both user prompt and
+      // failed assistant error) so `promptText` is counted exactly once.
+      const priorMessages = rawMessages.slice(0, priorMessageCountBeforeTurn);
+      const contextInfo: FailoverContextInfo = {
+        messages: priorMessages,
+        systemPrompt: entry.systemPrompt,
+        promptText: message,
+      };
+      const maxTries = failoverConfig.backupModels.length;
+      for (let i = 0; i < maxTries; i++) {
+        if (entry.abortState.requested) {
+          return { ...base, switched: false, abortedAfterSwitch: false };
+        }
+        const selection = this.runtime.selectBackupModelForSession!({
+          currentModel: { provider: entry.activeProvider, id: entry.activeModel },
+          context: contextInfo,
+          failedError: failedErr,
+          streamedContent: streamedAnyOutput,
+          aborted: entry.abortState.requested,
+          upstreamContextOverflow: upstreamOverflow,
+          triedModels,
+          thinkingLevel: entry.session.thinkingLevel ?? "off",
+          sessionApiKeyProvider: entry.sessionApiKeyProvider,
+          sessionBackupModels: entry.sessionBackupModels,
+          modelRegistry: entry.modelRegistry,
+        } satisfies SidecarBackupFailoverInput);
+        if (!selection.ok) return { ...base, switched: false, abortedAfterSwitch: false };
+        triedModels.add(selection.spec);
+        try {
+          await entry.session.setModel!(selection.model as any);
+        } catch (err) {
+          logger.warn(
+            `[sidecar] backup_model_failover_skipped: session=${id}, candidate=${selection.spec}, reason=set_model_failed, error=${redactDiagnostic(err instanceof Error ? err.message : String(err), entry.redact)}`,
+          );
+          continue;
+        }
+        // SDK session is now on selection.model — update metadata and clamp
+        // thinking level immediately so state never drifts from the live SDK model.
+        if (entry.failoverActiveSinceMs === undefined) {
+          if (!entry.primaryModel && prevModelObj && typeof prevModelObj === "object") {
+            entry.primaryModel = prevModelObj as BackupModelCandidate;
+          }
+          entry.primaryThinkingLevel = typeof prevThinkingLevel === "string" ? prevThinkingLevel : "off";
+        }
+        entry.activeProvider = selection.model.provider;
+        entry.activeModel = selection.model.id;
+        entry.pricingKnown = hasKnownPricing(selection.model);
+        entry.failoverActiveSinceMs = this.now();
+        try {
+          entry.session.setThinkingLevel?.(selection.thinkingLevel as any);
+        } catch (err) {
+          logger.warn(
+            `[sidecar] backup_model_failover_thinking_clamp_failed: session=${id}, to=${selection.spec}, thinking=${selection.thinkingLevel}, error=${redactDiagnostic(err instanceof Error ? err.message : String(err), entry.redact)}`,
+          );
+        }
+        if (entry.abortState.requested) {
+          return {
+            ...base,
+            switched: true,
+            abortedAfterSwitch: true,
+            backupSpec: selection.spec,
+            backupThinkingLevel: selection.thinkingLevel,
+          };
+        }
+        return {
+          ...base,
+          switched: true,
+          abortedAfterSwitch: false,
+          backupSpec: selection.spec,
+          backupThinkingLevel: selection.thinkingLevel,
+        };
+      }
+      return { ...base, switched: false, abortedAfterSwitch: false };
+    };
+
+    const rollbackSwitchedModel = async (state: {
+      prevProvider: string;
+      prevModel: string;
+      prevPricingKnown: boolean;
+      prevModelObj: unknown;
+      prevThinkingLevel: unknown;
+      prevFailoverActiveSinceMs: number | undefined;
+      backupSpec?: string;
+    }, reason: string): Promise<void> => {
+      if (!state.prevModelObj || typeof entry.session.setModel !== "function") {
+        // Cannot revert SDK session — keep entry metadata aligned with the live backup model.
+        logger.warn(
+          `[sidecar] backup_model_failover_rollback_unavailable: session=${id}, reason=${reason}, active=${entry.activeProvider}/${entry.activeModel}`,
+        );
+        return;
+      }
+      try {
+        await entry.session.setModel(state.prevModelObj as any);
+        try {
+          entry.session.setThinkingLevel?.(state.prevThinkingLevel as any);
+        } catch (err) {
+          logger.warn(
+            `[sidecar] backup_model_failover_rollback_thinking_failed: session=${id}, reason=${reason}, error=${redactDiagnostic(err instanceof Error ? err.message : String(err), entry.redact)}`,
+          );
+        }
+        entry.activeProvider = state.prevProvider;
+        entry.activeModel = state.prevModel;
+        entry.pricingKnown = state.prevPricingKnown;
+        entry.failoverActiveSinceMs = state.prevFailoverActiveSinceMs;
+        logger.debug(
+          `[sidecar] backup_model_failover_rolled_back: session=${id}, reason=${reason}, restored=${state.prevProvider}/${state.prevModel}`,
+        );
+      } catch (err) {
+        // Revert failed — retain accurate backup metadata matching the live SDK model.
+        logger.warn(
+          `[sidecar] backup_model_failover_rollback_failed: session=${id}, reason=${reason}, active=${entry.activeProvider}/${entry.activeModel}, error=${redactDiagnostic(err instanceof Error ? err.message : String(err), entry.redact)}`,
+        );
+      }
+    };
+
+    const maybeReturnToPrimaryAfterCooldown = async (): Promise<boolean> => {
+      if (!failoverActive || entry.failoverActiveSinceMs === undefined) return false;
+      const cooldownMinutes = normalizeCooldownMinutes(failoverConfig?.cooldownMinutes);
+      if (cooldownMinutes <= 0) return false;
+
+      const primaryProvider = entry.transcriptHeader.provider;
+      const primaryModelId = entry.transcriptHeader.model;
+      if (entry.activeProvider === primaryProvider && entry.activeModel === primaryModelId) {
+        entry.failoverActiveSinceMs = undefined;
+        return false;
+      }
+
+      const elapsedMs = this.now() - entry.failoverActiveSinceMs;
+      if (elapsedMs < cooldownMinutes * 60_000) return false;
+
+      const primaryCandidate = entry.modelRegistry
+        ? typeof entry.modelRegistry.getAvailable === "function"
+          ? entry.modelRegistry.getAvailable().find(
+              (m) => String(m.provider) === primaryProvider && m.id === primaryModelId,
+            )
+          : entry.modelRegistry.find?.(primaryProvider, primaryModelId)
+        : entry.primaryModel;
+
+      const returnContext: FailoverContextInfo = {
+        messages: Array.isArray(entry.session.messages) ? entry.session.messages : [],
+        systemPrompt: entry.systemPrompt,
+        promptText: message,
+      };
+      const fit = canReturnToPrimaryModel(primaryCandidate, returnContext);
+      if (!fit.ok || !primaryCandidate) {
+        logger.warn(
+          `[sidecar] backup_model_failover_return_skipped: session=${id}, from=${entry.activeProvider}/${entry.activeModel}, to=${primaryProvider}/${primaryModelId}, reason=${fit.ok ? "primary_unavailable" : fit.reason}`,
+        );
+        entry.failoverActiveSinceMs = this.now();
+        return false;
+      }
+
+      const prevBackupSpec = `${entry.activeProvider}/${entry.activeModel}`;
+      try {
+        await entry.session.setModel!(primaryCandidate as any);
+      } catch (err) {
+        logger.warn(
+          `[sidecar] backup_model_failover_return_skipped: session=${id}, from=${prevBackupSpec}, to=${primaryProvider}/${primaryModelId}, reason=set_model_failed, error=${redactDiagnostic(err instanceof Error ? err.message : String(err), entry.redact)}`,
+        );
+        entry.failoverActiveSinceMs = this.now();
+        return false;
+      }
+
+      const restoredThinking = clampBackupThinkingLevel(primaryCandidate, entry.primaryThinkingLevel ?? "off");
+      try {
+        entry.session.setThinkingLevel?.(restoredThinking as any);
+      } catch (err) {
+        logger.warn(
+          `[sidecar] backup_model_failover_return_thinking_clamp_failed: session=${id}, to=${primaryProvider}/${primaryModelId}, thinking=${restoredThinking}, error=${redactDiagnostic(err instanceof Error ? err.message : String(err), entry.redact)}`,
+        );
+      }
+
+      entry.activeProvider = primaryCandidate.provider;
+      entry.activeModel = primaryCandidate.id;
+      entry.pricingKnown = hasKnownPricing(primaryCandidate);
+      entry.failoverActiveSinceMs = undefined;
+      turnProvider = entry.activeProvider;
+      turnModel = entry.activeModel;
+      triedModels.clear();
+      triedModels.add(`${entry.activeProvider}/${entry.activeModel}`);
+
+      logger.info(
+        `[sidecar] backup_model_failover_returned_to_primary: session=${id}, from=${prevBackupSpec}, to=${primaryProvider}/${primaryModelId}, thinking=${restoredThinking}, cooldown_minutes=${cooldownMinutes}`,
+      );
+      return true;
+    };
+
+    try {
+      await maybeReturnToPrimaryAfterCooldown();
+      if (entry.abortState.requested) {
+        turnStopReason = "aborted";
       } else {
-        promptRejected = redactDiagnostic(err?.message || String(err), entry.redact);
-        throw httpError(promptRejected, err?.statusCode ?? 500, err);
+        while (true) {
+          turnProvider = entry.activeProvider;
+          turnModel = entry.activeModel;
+          const cleanupSnapshot = failoverActive
+            ? snapshotCleanupLeaf(entry.session)
+            : { hasSessionManager: false, leafId: null };
+          const msgCountBeforeAttempt = Array.isArray(entry.session.messages)
+            ? entry.session.messages.length
+            : 0;
+          attemptSawAgentEnd = false;
+          let attemptRejected = false;
+          let attemptError: any = undefined;
+          try {
+            await entry.session.prompt(message);
+          } catch (err: any) {
+            attemptRejected = true;
+            attemptError = err;
+          }
+
+          if (failoverActive) {
+            const abortedNow = entry.abortState.requested || turnStopReason === "aborted";
+            const candidateErr: FailedErrorInput = attemptRejected
+              ? attemptError
+              : (turnStopReason === "error" || errors.length > 0
+                ? (lastFailedRawError ?? errors[errors.length - 1])
+                : undefined);
+            const upstreamOverflow = turnContextOverflow === true || fallbackErrorOverflow;
+            const sawSessionMutation = attemptSawAgentEnd
+              || (Array.isArray(entry.session.messages) && entry.session.messages.length > msgCountBeforeAttempt);
+            if (!abortedNow && candidateErr !== undefined && !streamedAnyOutput) {
+              if (!canOmitFailedAttemptEntries(entry.session, cleanupSnapshot, sawSessionMutation)) {
+                logger.warn(`[sidecar] BACKUP_FAILOVER_CLEANUP_INCOMPLETE: session=${id}, reason=precheck_failed`);
+              } else {
+                const switchOutcome = await trySelectAndSwitchBackup(candidateErr, upstreamOverflow);
+                if (switchOutcome.abortedAfterSwitch || (entry.abortState.requested && switchOutcome.switched)) {
+                  await rollbackSwitchedModel(switchOutcome, "aborted_during_switch");
+                  turnStopReason = "aborted";
+                  break;
+                }
+                if (entry.abortState.requested) {
+                  turnStopReason = "aborted";
+                  break;
+                }
+                if (switchOutcome.switched) {
+                  const cleaned = omitFailedAttemptEntries(
+                    entry.session,
+                    cleanupSnapshot,
+                    sawSessionMutation,
+                  );
+                  if (entry.abortState.requested) {
+                    await rollbackSwitchedModel(switchOutcome, "aborted_after_cleanup");
+                    turnStopReason = "aborted";
+                    break;
+                  }
+                  if (cleaned) {
+                    errors.length = 0;
+                    errorsDropped = 0;
+                    turnRejected = false;
+                    turnStopReason = undefined;
+                    turnContextOverflow = undefined;
+                    fallbackErrorOverflow = false;
+                    turnWasRecorded = false;
+                    turnMessages = null;
+                    lastFailedRawError = undefined;
+                    responseText = "";
+                    textDeltaCount = 0;
+                    assistantMessageCount = 0;
+                    messageBoundaries.length = 0;
+                    usage.input_tokens = 0;
+                    usage.output_tokens = 0;
+                    usage.cache_read_tokens = 0;
+                    usage.cache_write_tokens = 0;
+                    usage.cost_usd = null;
+                    usage.cost_partial = false;
+                    streamedAnyOutput = false;
+                    continue;
+                  }
+                  await rollbackSwitchedModel(switchOutcome, "cleanup_failed");
+                }
+              }
+            }
+          }
+
+          if (attemptRejected) {
+            const err = attemptError;
+            logger.error(`[sidecar] Prompt failed: session=${id}, error=${redactDiagnostic(err?.message || String(err), entry.redact)}, stack=${redactDiagnostic(err instanceof Error ? err.stack ?? err.message : String(err), entry.redact)}`);
+            // Transcript fallback (#923 review): a prompt that rejects without an
+            // agent_end event must still leave a record of the attempt — the
+            // submitted user prompt, partial output, collected errors plus the
+            // rejection error, usage, and the assigned turn number — so offline
+            // analysis sees failed turns too. Fail-soft like every transcript write.
+            if (recordTurn && !turnWasRecorded) {
+              const rejectionError = redactDiagnostic(err?.message || "Prompt rejected", entry.redact);
+              queueTurn({
+                sessionId: id,
+                turnNumber,
+                messages: [{ role: "user", content: [{ type: "text", text: message }] }],
+                usage: transcriptUsage({ ...usage, duration_ms: Date.now() - startTime }),
+                stopReason: "error",
+                finalText: responseText || undefined,
+                errors: [rejectionError, ...errors].slice(0, 10),
+                redact: entry.redact,
+                ensureHeader: headerGuard,
+              });
+              maybeEnforceRetention(new Set(this.sessions.keys()));
+            }
+            // If we captured partial text or error events before the rejection,
+            // return structured data instead of throwing — preserves partial state for callers
+            if (responseText || errors.length > 0) {
+              pushError(err?.message || "Prompt rejected");
+              turnRejected = true;
+              // fall through to structured return below
+            } else {
+              promptRejected = redactDiagnostic(err?.message || String(err), entry.redact);
+              throw httpError(promptRejected, err?.statusCode ?? 500, err);
+            }
+          }
+          break;
+        }
       }
     } finally {
       unsubscribe();
@@ -1289,6 +1848,12 @@ export class SessionStore {
     // A rejected turn was recorded as `error`; null would make the body
     // contradict its own transcript.
     const stopReason = turnRejected ? "error" : turnStopReason ?? null;
+    const modelSwitched =
+      turnProvider !== entry.transcriptHeader.provider
+      || turnModel !== entry.transcriptHeader.model;
+    const modelAttribution = modelSwitched
+      ? { provider: turnProvider, model: turnModel }
+      : {};
 
     // If we got errors from the AI, surface them
     if (errors.length > 0) {
@@ -1301,6 +1866,7 @@ export class SessionStore {
           error: errorText,
           stop_reason: stopReason,
           context_overflow: turnContextOverflow ?? fallbackErrorOverflow,
+          ...modelAttribution,
         },
         abortState,
       };
@@ -1311,7 +1877,10 @@ export class SessionStore {
       logger.warn(`[sidecar] AI returned empty text: session=${id}, tokens_in=${usage.input_tokens}, tokens_out=${usage.output_tokens}`);
     }
 
-    return { result: { text: responseText, usage, stop_reason: stopReason }, abortState };
+    return {
+      result: { text: responseText, usage, stop_reason: stopReason, ...modelAttribution },
+      abortState,
+    };
   }
 
   async abort(id: string): Promise<void> {

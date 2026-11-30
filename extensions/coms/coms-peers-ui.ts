@@ -27,6 +27,7 @@ import {
   type OverlayActivityTab,
 } from "../orchestrator/overlay-activity-log.js";
 import type { ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
+import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import { buildTellRequest } from "./coms-shared.js";
 import {
@@ -261,7 +262,7 @@ export async function openComsPeersOverlay(
     });
   };
 
-  if (!ctx.hasUI) {
+  if (!hasInteractiveTui(ctx)) {
     const live = deps.listPeers(projectScope);
     const stopped = deps.listStoppedPeers?.(projectScope) ?? [];
     const events = getActivityEvents();

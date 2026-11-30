@@ -6,6 +6,7 @@
  * isolation, themed header/footer, colored source glyphs, and fuzzy pickers.
  */
 
+import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import type { ExtensionAPI, ExtensionCommandContext, ModelRegistry, Theme } from "@earendil-works/pi-coding-agent";
 import { getSettingsListTheme } from "@earendil-works/pi-coding-agent";
@@ -1127,9 +1128,8 @@ export class SettingsOverlay implements Component {
 
 async function openSettingsTui(ctx: ExtensionCommandContext, pi?: ExtensionAPI): Promise<void> {
   log.info("settings_opened");
-  if (!ctx.hasUI) return;
-  if (ctx.mode !== "tui") {
-    ctx.ui.notify("/pi-config-settings requires TUI mode", "error");
+  if (!hasInteractiveTui(ctx)) {
+    if (ctx?.hasUI) ctx.ui.notify("/pi-config-settings requires TUI mode", "error");
     return;
   }
 

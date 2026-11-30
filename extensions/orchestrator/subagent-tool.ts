@@ -17,7 +17,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import { sendSystemNote } from "../shared/system-note.js";
 import { publishedTaskStore } from "../shared/session-bridge.js";
-import { createBridgedUi } from "../shared/ui-bridge.js";
+import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import {
   getMarkdownTheme,
@@ -1818,7 +1818,7 @@ export function registerSubagentTool(
       }
 
       // Confirm project agents
-      if ((scope === "project" || scope === "both") && confirm && ctx.hasUI) {
+      if ((scope === "project" || scope === "both") && confirm) {
         const requested = new Set<string>();
         if (params.chain) for (const s of params.chain) requested.add(s.agent);
         if (params.tasks) for (const t of params.tasks) requested.add(t.agent);
@@ -1857,6 +1857,31 @@ export function registerSubagentTool(
         }
         if (projAgents.length > 0) {
           const uniqueSources = [...new Set(sources)];
+          if (!hasInteractiveTui(ctx)) {
+            log.info("project_agents_blocked_non_tui", {
+              agents: projAgents.map((a) => a.name),
+              sources: uniqueSources,
+              hasUI: Boolean(ctx?.hasUI),
+              mode: (ctx as any)?.mode ?? null,
+              supervisedComsPeer: process.env.PI_COMS_SUPERVISED_PEER === "1",
+              subagentChild: process.env.PI_SUBAGENT_CHILD === "1",
+            });
+            return {
+              content: [
+                {
+                  type: "text",
+                  text:
+                    `Blocked: project-local agents (${projAgents.map((a) => a.name).join(", ")}) require interactive TUI confirmation, ` +
+                    `which is unavailable in this headless/non-TUI session. Use built-in/user agents (agentScope: "user") ` +
+                    `or run from an interactive TUI session.`,
+                },
+              ],
+              details: mkd(
+                hasChain ? "chain" : hasTasks ? "parallel" : "single",
+              )([]),
+              isError: true,
+            };
+          }
           const ok = await bridgedUi.confirm(
             ctx,
             "Run project-local agents?",
