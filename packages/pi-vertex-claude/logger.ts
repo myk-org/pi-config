@@ -4,7 +4,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
@@ -71,31 +71,41 @@ export function isDebugEnabled(name: string): boolean {
 
 const testLogRootsToClean = new Set<string>();
 let testLogCleanupRegistered = false;
-let deadTestLogsReaped = false;
+const reapedParents = new Set<string>();
 const TEST_LOGS_TOKEN = randomBytes(8).toString("hex");
 const TEST_LOGS_DIR_PATTERN = /^pi-vertex-claude-test-logs-(\d+)-[0-9a-f]{16}$/;
+
+function cleanupTestLogDirs(): void {
+	for (const target of testLogRootsToClean) {
+		try {
+			rmSync(target, { recursive: true, force: true });
+		} catch {
+			// ignore
+		}
+	}
+}
 
 function registerTestLogCleanup(dir: string): void {
 	testLogRootsToClean.add(dir);
 	if (testLogCleanupRegistered) return;
 	testLogCleanupRegistered = true;
-	process.once("exit", () => {
-		for (const target of testLogRootsToClean) {
-			try {
-				rmSync(target, { recursive: true, force: true });
-			} catch {
-				// ignore
+	process.once("exit", cleanupTestLogDirs);
+	for (const [signal, code] of [["SIGINT", 2], ["SIGTERM", 15], ["SIGHUP", 1]] as const) {
+		process.once(signal, () => {
+			cleanupTestLogDirs();
+			if (process.listenerCount(signal) === 0) {
+				process.exit(128 + code);
 			}
-		}
-	});
+		});
+	}
 }
 
-function reapDeadTestLogDirs(): void {
-	if (deadTestLogsReaped) return;
-	deadTestLogsReaped = true;
+function reapDeadTestLogDirs(parentDir: string): void {
+	if (reapedParents.has(parentDir)) return;
+	reapedParents.add(parentDir);
 	let entries: string[];
 	try {
-		entries = readdirSync(INITIAL_TMPDIR);
+		entries = readdirSync(parentDir);
 	} catch {
 		return;
 	}
@@ -111,7 +121,7 @@ function reapDeadTestLogDirs(): void {
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") continue;
 		}
-		const candidate = join(INITIAL_TMPDIR, name);
+		const candidate = join(parentDir, name);
 		try {
 			const st = lstatSync(candidate);
 			if (st.isSymbolicLink() || !st.isDirectory()) continue;
@@ -123,8 +133,39 @@ function reapDeadTestLogDirs(): void {
 	}
 }
 
+function isOwnedRealDir(dir: string): boolean {
+	try {
+		const st = lstatSync(dir);
+		const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+		return !st.isSymbolicLink() && st.isDirectory() && (myUid === null || st.uid === myUid);
+	} catch {
+		return false;
+	}
+}
+
+function getTestLogsParentDir(): string {
+	const runRoot = process.env.PI_TEST_RUN_ROOT;
+	if (runRoot && isInsideTempTree(runRoot)) {
+		const resolved = nearestRealPath(runRoot);
+		if (!existsSync(resolved) || isOwnedRealDir(resolved)) {
+			return resolved;
+		}
+	}
+	return INITIAL_TMPDIR;
+}
+
 function ensurePrivateTestLogsRoot(testRoot: string): void {
-	reapDeadTestLogDirs();
+	const parentDir = dirname(testRoot);
+	if (parentDir !== INITIAL_TMPDIR && isInsideTempTree(parentDir)) {
+		if (!existsSync(parentDir)) {
+			mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+		}
+		if (!isOwnedRealDir(parentDir)) {
+			throw new Error(`Refusing unsafe test log parent directory: ${parentDir}`);
+		}
+	}
+	reapDeadTestLogDirs(INITIAL_TMPDIR);
+	reapDeadTestLogDirs(parentDir);
 	registerTestLogCleanup(testRoot);
 	try {
 		mkdirSync(testRoot, { mode: 0o700 });
@@ -139,9 +180,7 @@ function ensurePrivateTestLogsRoot(testRoot: string): void {
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
 	}
-	const st = lstatSync(testRoot);
-	const myUid = typeof process.getuid === "function" ? process.getuid() : null;
-	if (st.isSymbolicLink() || !st.isDirectory() || (myUid !== null && st.uid !== myUid)) {
+	if (!isOwnedRealDir(testRoot)) {
 		throw new Error(`Refusing unsafe test log directory: ${testRoot}`);
 	}
 }
@@ -173,7 +212,7 @@ function isInsideTempTree(targetPath: string): boolean {
 }
 
 function getTestLogsRoot(): string {
-	return join(INITIAL_TMPDIR, `pi-vertex-claude-test-logs-${process.pid}-${TEST_LOGS_TOKEN}`);
+	return join(getTestLogsParentDir(), `pi-vertex-claude-test-logs-${process.pid}-${TEST_LOGS_TOKEN}`);
 }
 
 /** Resolve the per-logger directory dynamically so test home overrides and test-runner guards take effect. */

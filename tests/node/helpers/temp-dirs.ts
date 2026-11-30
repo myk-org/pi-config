@@ -19,6 +19,12 @@ export const TEST_TMP_BASE = process.env.PI_TEST_TMP_BASE ?? path.join(os.tmpdir
 /** This process's run root — the single directory a run adds under /tmp. */
 export const TEST_RUN_ROOT = path.join(TEST_TMP_BASE, `run-${process.pid}`);
 
+// Expose the run root to spawned child processes so runtime test-log guards can nest their
+// private directories inside this swept run root (cleaned up even when a child dies to SIGKILL).
+if (!process.env.PI_TEST_RUN_ROOT) {
+  process.env.PI_TEST_RUN_ROOT = TEST_RUN_ROOT;
+}
+
 /** Every dir this file created, in creation order. Dirs made before the first test (module
  *  setup) or inside `before()` belong to the file and live until its teardown; dirs made
  *  inside a test die with that test. */

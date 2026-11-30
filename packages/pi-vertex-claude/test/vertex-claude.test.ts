@@ -588,10 +588,12 @@ describe("package-local logger", () => {
 		const savedHome = process.env.HOME;
 		const savedUserProfile = process.env.USERPROFILE;
 		const savedAllow = process.env.PI_TEST_ALLOW_REAL_LOGS;
+		const savedRunRoot = process.env.PI_TEST_RUN_ROOT;
 		const tmpHome = mkdtempSync(join(tmpdir(), "pi-vertex-log-test-"));
 		const realTmp = realpathSync(tmpdir());
 		try {
 			delete process.env.PI_TEST_ALLOW_REAL_LOGS;
+			delete process.env.PI_TEST_RUN_ROOT;
 			process.env.HOME = "/non-temp-fake-home-1626";
 			process.env.USERPROFILE = "/non-temp-fake-home-1626";
 			const guardedDir = getVertexLogDir("pi-vertex-claude");
@@ -613,6 +615,8 @@ describe("package-local logger", () => {
 			const sessionLog = join(tmpHome, ".pi", "logs", "pi-vertex-claude", `${sanitizeLogSegment(process.env.__PI_CONFIG_SESSION_ID || process.env.PI_SESSION_ID || "unknown")}.log`);
 			expect(readFileSync(sessionLog, "utf8")).toContain("isolated-write");
 		} finally {
+			if (savedRunRoot === undefined) delete process.env.PI_TEST_RUN_ROOT;
+			else process.env.PI_TEST_RUN_ROOT = savedRunRoot;
 			if (savedHome === undefined) delete process.env.HOME;
 			else process.env.HOME = savedHome;
 			if (savedUserProfile === undefined) delete process.env.USERPROFILE;

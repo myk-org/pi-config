@@ -3,11 +3,11 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, wr
 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { afterEach, describe, it } from "node:test";
 import { tmpdir } from "node:os";
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
-import { makeTempDir } from "../helpers/temp-dirs.js";
+import { makeTempDir, TEST_RUN_ROOT } from "../helpers/temp-dirs.js";
 
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -562,19 +562,21 @@ describe("file-logger", () => {
     const mod = await import(`../../../extensions/shared/file-logger.ts?t=${Date.now() + 99}`);
     const savedNodeTest = process.env.NODE_TEST_CONTEXT;
     const savedAllowReal = process.env.PI_TEST_ALLOW_REAL_LOGS;
+    const savedRunRoot = process.env.PI_TEST_RUN_ROOT;
     const realTmp = realpathSync(tmpdir());
-    const staleDeadDir = join(realTmp, "pi-config-test-logs-999999999-0123456789abcdef");
+    const realRunRoot = realpathSync(TEST_RUN_ROOT);
+    const staleDeadDir = join(realRunRoot, "pi-config-test-logs-999999999-0123456789abcdef");
     try {
       process.env.NODE_TEST_CONTEXT = "child-v8";
       delete process.env.PI_TEST_ALLOW_REAL_LOGS;
 
-      // Non-temp HOME/USERPROFILE must redirect into a randomized 0o700 tmpdir root
+      // With PI_TEST_RUN_ROOT set (default under temp-dirs.ts), nests inside TEST_RUN_ROOT
       process.env.HOME = "/non-temp-fake-home-1626";
       process.env.USERPROFILE = "/non-temp-fake-home-1626";
       const redirected = mod.getPiLogsDir();
       assert.match(
         redirected,
-        new RegExp(`^${realTmp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[/\\\\]pi-config-test-logs-${process.pid}-[0-9a-f]{16}$`),
+        new RegExp(`^${realRunRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[/\\\\]pi-config-test-logs-${process.pid}-[0-9a-f]{16}$`),
       );
       assert.equal(existsSync(redirected), false, "getPiLogsDir must stay pure before any write");
 
@@ -586,6 +588,13 @@ describe("file-logger", () => {
       if (process.platform !== "win32") {
         assert.equal(statSync(redirected).mode & 0o777, 0o700);
       }
+
+      // Without PI_TEST_RUN_ROOT, falls back to OS tmpdir with randomized private dir
+      delete process.env.PI_TEST_RUN_ROOT;
+      assert.match(
+        mod.getPiLogsDir(),
+        new RegExp(`^${realTmp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[/\\\\]pi-config-test-logs-${process.pid}-[0-9a-f]{16}$`),
+      );
 
       // Explicit temp HOME/USERPROFILE resolves under <home>/.pi/logs
       tmpHome = makeTempDir("pi-file-log-guard-");
@@ -600,10 +609,53 @@ describe("file-logger", () => {
       assert.equal(mod.getPiLogsDir(), join("/non-temp-fake-home-1626", ".pi", "logs"));
     } finally {
       rmSync(staleDeadDir, { recursive: true, force: true });
+      if (savedRunRoot === undefined) delete process.env.PI_TEST_RUN_ROOT;
+      else process.env.PI_TEST_RUN_ROOT = savedRunRoot;
       if (savedNodeTest === undefined) delete process.env.NODE_TEST_CONTEXT;
       else process.env.NODE_TEST_CONTEXT = savedNodeTest;
       if (savedAllowReal === undefined) delete process.env.PI_TEST_ALLOW_REAL_LOGS;
       else process.env.PI_TEST_ALLOW_REAL_LOGS = savedAllowReal;
+    }
+  });
+
+  it("cleans up its private test log root when a child process is killed with SIGTERM (#1626)", async () => {
+    if (process.platform === "win32") return;
+    const runRoot = makeTempDir("pi-file-log-sigterm-");
+    const readyFile = join(runRoot, "ready.txt");
+    const script = `
+      import { writeFileSync } from "node:fs";
+      const mod = await import(${JSON.stringify(join(REPO, "extensions/shared/file-logger.ts"))});
+      mod.setGlobalSessionId("sigterm-child");
+      mod.fileLog("providers", "info", "providers", "before-sigterm");
+      writeFileSync(${JSON.stringify(readyFile)}, mod.getPiLogsDir(), "utf8");
+      setInterval(() => {}, 1_000);
+    `;
+    const child = spawn(process.execPath, ["--import", TSX, "--input-type=module", "--eval", script], {
+      cwd: runRoot,
+      env: {
+        ...process.env,
+        NODE_TEST_CONTEXT: "child-v8",
+        PI_TEST_RUN_ROOT: runRoot,
+        HOME: "/non-temp-fake-home-1626",
+        USERPROFILE: "/non-temp-fake-home-1626",
+      },
+      stdio: "ignore",
+    });
+    try {
+      const deadline = Date.now() + 15_000;
+      while (!existsSync(readyFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(existsSync(readyFile), true, "child should write its test logs root path");
+      const childLogRoot = readFileSync(readyFile, "utf8").trim();
+      assert.equal(existsSync(childLogRoot), true, "child test log root should exist before SIGTERM");
+
+      const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
+      child.kill("SIGTERM");
+      await exited;
+      assert.equal(existsSync(childLogRoot), false, "child test log root must be removed on SIGTERM");
+    } finally {
+      try { child.kill("SIGKILL"); } catch {}
     }
   });
 

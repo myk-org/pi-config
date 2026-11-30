@@ -68,31 +68,42 @@ export function getFileLogErrorCount(): number {
 
 const testLogsDirsToClean = new Set<string>();
 let testLogsCleanupRegistered = false;
-let deadTestLogsReaped = false;
+const reapedParents = new Set<string>();
 const TEST_LOGS_TOKEN = randomBytes(8).toString("hex");
 const TEST_LOGS_DIR_PATTERN = /^pi-config-test-logs-(\d+)-[0-9a-f]{16}$/;
+
+function cleanupTestLogDirs(): void {
+  for (const target of testLogsDirsToClean) {
+    try {
+      fs.rmSync(target, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 function registerTestLogsCleanup(dir: string): void {
   testLogsDirsToClean.add(dir);
   if (testLogsCleanupRegistered) return;
   testLogsCleanupRegistered = true;
-  process.once("exit", () => {
-    for (const target of testLogsDirsToClean) {
-      try {
-        fs.rmSync(target, { recursive: true, force: true });
-      } catch {
-        /* ignore */
+  process.once("exit", cleanupTestLogDirs);
+  for (const [signal, code] of [["SIGINT", 2], ["SIGTERM", 15], ["SIGHUP", 1]] as const) {
+    process.once(signal, () => {
+      cleanupTestLogDirs();
+      // Only exit if no application/test handler owns this signal.
+      if (process.listenerCount(signal) === 0) {
+        process.exit(128 + code);
       }
-    }
-  });
+    });
+  }
 }
 
-function reapDeadTestLogDirs(): void {
-  if (deadTestLogsReaped) return;
-  deadTestLogsReaped = true;
+function reapDeadTestLogDirs(parentDir: string): void {
+  if (reapedParents.has(parentDir)) return;
+  reapedParents.add(parentDir);
   let entries: string[];
   try {
-    entries = fs.readdirSync(INITIAL_TMPDIR);
+    entries = fs.readdirSync(parentDir);
   } catch {
     return;
   }
@@ -108,7 +119,7 @@ function reapDeadTestLogDirs(): void {
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") continue;
     }
-    const candidate = path.join(INITIAL_TMPDIR, name);
+    const candidate = path.join(parentDir, name);
     try {
       const st = fs.lstatSync(candidate);
       if (st.isSymbolicLink() || !st.isDirectory()) continue;
@@ -120,8 +131,39 @@ function reapDeadTestLogDirs(): void {
   }
 }
 
+function isOwnedRealDir(dir: string): boolean {
+  try {
+    const st = fs.lstatSync(dir);
+    const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+    return !st.isSymbolicLink() && st.isDirectory() && (myUid === null || st.uid === myUid);
+  } catch {
+    return false;
+  }
+}
+
+function getTestLogsParentDir(): string {
+  const runRoot = process.env.PI_TEST_RUN_ROOT;
+  if (runRoot && isInsideTempTree(runRoot)) {
+    const resolved = nearestRealPath(runRoot);
+    if (!fs.existsSync(resolved) || isOwnedRealDir(resolved)) {
+      return resolved;
+    }
+  }
+  return INITIAL_TMPDIR;
+}
+
 function ensurePrivateTestLogsRoot(testRoot: string): void {
-  reapDeadTestLogDirs();
+  const parentDir = path.dirname(testRoot);
+  if (parentDir !== INITIAL_TMPDIR && isInsideTempTree(parentDir)) {
+    if (!fs.existsSync(parentDir)) {
+      fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    }
+    if (!isOwnedRealDir(parentDir)) {
+      throw new Error(`Refusing unsafe test log parent directory: ${parentDir}`);
+    }
+  }
+  reapDeadTestLogDirs(INITIAL_TMPDIR);
+  reapDeadTestLogDirs(parentDir);
   registerTestLogsCleanup(testRoot);
   try {
     fs.mkdirSync(testRoot, { mode: 0o700 });
@@ -136,9 +178,7 @@ function ensurePrivateTestLogsRoot(testRoot: string): void {
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
   }
-  const st = fs.lstatSync(testRoot);
-  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
-  if (st.isSymbolicLink() || !st.isDirectory() || (myUid !== null && st.uid !== myUid)) {
+  if (!isOwnedRealDir(testRoot)) {
     throw new Error(`Refusing unsafe test log directory: ${testRoot}`);
   }
 }
@@ -161,7 +201,7 @@ function isTestRealHomeBlocked(home: string): boolean {
 }
 
 function getTestLogsRoot(): string {
-  return path.join(INITIAL_TMPDIR, `pi-config-test-logs-${process.pid}-${TEST_LOGS_TOKEN}`);
+  return path.join(getTestLogsParentDir(), `pi-config-test-logs-${process.pid}-${TEST_LOGS_TOKEN}`);
 }
 
 /** Pure path — no mkdir.
