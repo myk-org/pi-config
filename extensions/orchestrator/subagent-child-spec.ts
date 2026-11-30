@@ -7,7 +7,7 @@
 import { createLogger } from "../shared/logger.js";
 import { withPropagatedPiAgentDirEnv } from "../shared/pi-agent-dir.js";
 import type { AgentConfig } from "./agents.js";
-import { getSettingDynamic, SETTINGS_KEYS } from "./project-settings.js";
+import { getSettingDynamic, SETTINGS_KEYS, tryResolveMainCheckoutRoot } from "./project-settings.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
 import { resolveAgentSystemPrompt } from "./rule-placeholders.js";
 import { trailToolsArgs } from "./trail.js";
@@ -32,7 +32,7 @@ export interface SubagentChildSpecOptions {
   displayName?: string;
   /** Parent PiDash sessionId (`<pid>:<cwd>`) for nesting the live subagent under its spawner (#1610). */
   parentPidashSessionId?: string;
-  /** Opt-out from attaching this subagent child to PiDash (used for `fireAndForget` dreaming workers) (#1610). */
+  /** Explicit opt-out from attaching this subagent child to PiDash (never auto-set for Dream or fireAndForget workers) (#1610, #1618). */
   disablePidash?: boolean;
   explicit?: { model?: string; provider?: string };
   extraEnv?: Record<string, string | undefined>;
@@ -50,6 +50,107 @@ export interface SubagentChildSpec {
   resolvedPrompt: string;
   /** Environment variables for spawning the child process. */
   env: Record<string, string | undefined>;
+}
+
+const PODMAN_SANDBOX_WORKSPACE_RE = /(?:^|[\\/])sandboxes[\\/]pi-peer-[^\\/]+[\\/]workspace(?:[\\/]|$)/i;
+
+function extractCwdFromSessionId(sessionId: string | undefined): string | undefined {
+  const trimmed = (sessionId ?? "").trim();
+  if (!trimmed) return undefined;
+  const match = /^\d+:(.+)$/.exec(trimmed);
+  return match ? match[1].trim() || undefined : undefined;
+}
+
+function stripWorktreePathSuffix(dir: string): string {
+  const trimmed = dir.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  const idx = trimmed.search(/[\\/]\.worktrees(?:[\\/]|$)/);
+  return idx > 0 ? trimmed.slice(0, idx) : trimmed;
+}
+
+function extractCliFlagValue(argv: readonly string[], flag: string): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === flag) {
+      const next = argv[i + 1];
+      return typeof next === "string" && next.trim() ? next.trim() : undefined;
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      const val = arg.slice(flag.length + 1).trim();
+      return val || undefined;
+    }
+  }
+  return undefined;
+}
+
+function deriveProjectSlugFromPath(dir: string): string {
+  const cleaned = dir.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  return cleaned.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
+}
+
+function pathBasename(dir: string): string {
+  const cleaned = dir.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  return cleaned.split(/[\\/]/).pop() || cleaned;
+}
+
+function pathMatchesProjectSlug(dir: string, projectSlug: string | undefined): boolean {
+  const slug = (projectSlug ?? "").trim();
+  if (!slug) return true;
+  return slug === deriveProjectSlugFromPath(dir) || slug === pathBasename(dir);
+}
+
+function resolveNonSandboxProjectRoot(candidate: string | undefined): string | undefined {
+  const trimmed = (candidate ?? "").trim();
+  if (!trimmed || PODMAN_SANDBOX_WORKSPACE_RE.test(trimmed)) return undefined;
+  const resolved = tryResolveMainCheckoutRoot(trimmed);
+  if (resolved && !PODMAN_SANDBOX_WORKSPACE_RE.test(resolved)) return resolved;
+  const stripped = stripWorktreePathSuffix(trimmed);
+  return stripped && !PODMAN_SANDBOX_WORKSPACE_RE.test(stripped) ? stripped : undefined;
+}
+
+function resolveSubagentProjectIdentity(
+  baseEnv: Record<string, string | undefined>,
+  cwd: string,
+  parentPidashSessionId: string,
+  argv: readonly string[],
+): { projectRoot: string | undefined; projectSlug: string | undefined } {
+  const rawSlug =
+    (baseEnv.PI_PIDASH_PROJECT || baseEnv.PI_PEER_PROJECT || "").trim() ||
+    extractCliFlagValue(argv, "--project");
+
+  // 1. Prefer the subagent's own resolvable non-sandbox git checkout root so peers and nested
+  //    workers running in a different repository stay grouped with their own repository (#1618).
+  if (!PODMAN_SANDBOX_WORKSPACE_RE.test(cwd)) {
+    const fromCwd = tryResolveMainCheckoutRoot(cwd);
+    if (fromCwd && !PODMAN_SANDBOX_WORKSPACE_RE.test(fromCwd)) {
+      const alignedSlug = rawSlug && pathMatchesProjectSlug(fromCwd, rawSlug) ? rawSlug : undefined;
+      return { projectRoot: fromCwd, projectSlug: alignedSlug };
+    }
+  }
+
+  // 2. Preserve an inherited projectRoot only when consistent with any explicit projectSlug.
+  const inherited = (baseEnv.PI_PIDASH_PROJECT_ROOT || "").trim();
+  if (inherited && !PODMAN_SANDBOX_WORKSPACE_RE.test(inherited) && pathMatchesProjectSlug(inherited, rawSlug)) {
+    return { projectRoot: inherited, projectSlug: rawSlug };
+  }
+
+  // 3. Supervised peers (native or Podman sandbox) carry their spawning main session's host cwd in
+  //    PI_COMS_PARENT_SESSION_ID — adopt it only when consistent with rawSlug so cross-project peers
+  //    never attach their subagents to the spawner's unrelated repository.
+  const comsParentCwd = extractCwdFromSessionId(baseEnv.PI_COMS_PARENT_SESSION_ID);
+  const fromComsParent = resolveNonSandboxProjectRoot(comsParentCwd);
+  if (fromComsParent && pathMatchesProjectSlug(fromComsParent, rawSlug)) {
+    return { projectRoot: fromComsParent, projectSlug: rawSlug };
+  }
+
+  const fromParentSession = resolveNonSandboxProjectRoot(extractCwdFromSessionId(parentPidashSessionId));
+  if (fromParentSession && pathMatchesProjectSlug(fromParentSession, rawSlug)) {
+    return { projectRoot: fromParentSession, projectSlug: rawSlug };
+  }
+
+  return { projectRoot: undefined, projectSlug: rawSlug };
 }
 
 /**
@@ -126,9 +227,12 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
   const resolvedParentPidashSessionId =
     (parentPidashSessionId || `${process.pid}:${process.cwd()}`).trim();
   const normalizedDisplayName = displayName?.trim() || undefined;
+  const effectiveArgv = opts.argv ?? process.argv.slice(2);
   const baseEnv = withPropagatedPiAgentDirEnv(process.env, opts.argv);
   const inheritLocalhostOnly =
     baseEnv.PI_COMS_SUPERVISED_PEER === "1" || baseEnv.PI_PIDASH_LOCALHOST_ONLY === "1";
+  const { projectRoot: resolvedProjectRoot, projectSlug: resolvedProjectSlug } =
+    resolveSubagentProjectIdentity(baseEnv, cwd, resolvedParentPidashSessionId, effectiveArgv);
   const env: Record<string, string | undefined> = {
     ...baseEnv,
     PI_MODEL: effectiveModel || undefined,
@@ -136,6 +240,8 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     PI_AGENT_NAME: agentName,
     PI_SUBAGENT_NAME: normalizedDisplayName,
     PI_PIDASH_PARENT_SESSION_ID: resolvedParentPidashSessionId || undefined,
+    PI_PIDASH_PROJECT_ROOT: resolvedProjectRoot,
+    PI_PIDASH_PROJECT: resolvedProjectSlug,
     ...(inheritLocalhostOnly ? { PI_PIDASH_LOCALHOST_ONLY: "1" } : { PI_PIDASH_LOCALHOST_ONLY: undefined }),
     ...(disablePidash ? { PI_PIDASH_DISABLE: "1" } : {}),
     // Subagent children spawned by a supervised COMS peer must never inherit the peer's
@@ -162,6 +268,8 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     agent: agentName,
     displayName: normalizedDisplayName ?? null,
     parentPidashSessionId: resolvedParentPidashSessionId || null,
+    projectRoot: resolvedProjectRoot ?? null,
+    projectSlug: resolvedProjectSlug ?? null,
     disablePidash,
     model: effectiveModel,
     provider: effectiveProvider,

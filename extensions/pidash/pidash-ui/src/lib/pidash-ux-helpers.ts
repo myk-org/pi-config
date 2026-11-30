@@ -93,6 +93,25 @@ function normalizeProjectPath(cwd: string | undefined | null): string {
   return stripped || trimmed;
 }
 
+function extractCwdFromSessionId(sessionId: string | undefined | null): string {
+  const trimmed = (sessionId ?? "").trim();
+  if (!trimmed) return "";
+  const match = /^\d+:(.+)$/.exec(trimmed);
+  return match ? match[1].trim() : "";
+}
+
+function stripWorktreePathSuffix(normalizedPath: string): string {
+  const idx = normalizedPath.search(/[\\/]\.worktrees(?:[\\/]|$)/);
+  return idx > 0 ? normalizedPath.slice(0, idx) : normalizedPath;
+}
+
+function extractSandboxContainerName(cwd: string | undefined | null): string {
+  const normalized = normalizeProjectPath(cwd);
+  if (!normalized) return "";
+  const match = /(?:^|[\\/])sandboxes[\\/](pi-peer-[^\\/]+)(?:[\\/]|$)/i.exec(normalized);
+  return match ? match[1].toLowerCase() : "";
+}
+
 function cwdBasename(cwd: string | undefined | null): string {
   const cleaned = normalizeProjectPath(cwd);
   if (!cleaned) return "";
@@ -510,26 +529,54 @@ export function partitionSidebarSessions(
     projectKey: string;
     name: string;
     cwd: string;
+    projectRoot?: string;
   }
 
   const ownerBySessionId = new Map<string, LocalProjectOwner>();
   const projectByDerivedSlug = new Map<string, LocalProjectMeta>();
+  const projectsByRootSlug = new Map<string, Map<string, LocalProjectMeta>>();
   const projectsByBasename = new Map<string, Map<string, LocalProjectMeta>>();
+  const localProjectsByKey = new Map<string, LocalProjectMeta>();
 
   const registerLocalOwner = (s: SessionInfo, regularNode?: SidebarSessionNode) => {
     const projectKey = normalizeProjectPath(s.cwd) || s.sessionId;
     const name = cwdBasename(s.cwd) || s.cwd;
+    const normalizedRoot = normalizeProjectPath(s.projectRoot) || undefined;
     ownerBySessionId.set(s.sessionId, { session: s, projectKey, name, cwd: s.cwd, regularNode });
-    const meta: LocalProjectMeta = { projectKey, name, cwd: s.cwd };
-    const derived = deriveComsProjectFromCwd(s.cwd);
-    if (derived && !projectByDerivedSlug.has(derived)) {
-      projectByDerivedSlug.set(derived, meta);
+    const existingMeta = localProjectsByKey.get(projectKey);
+    const meta: LocalProjectMeta = existingMeta ?? { projectKey, name, cwd: s.cwd, projectRoot: normalizedRoot };
+    if (!meta.projectRoot && normalizedRoot) meta.projectRoot = normalizedRoot;
+    localProjectsByKey.set(projectKey, meta);
+
+    const exactSlug = deriveComsProjectFromCwd(s.cwd);
+    if (exactSlug && !projectByDerivedSlug.has(exactSlug)) {
+      projectByDerivedSlug.set(exactSlug, meta);
     }
-    if (name) {
-      let byKey = projectsByBasename.get(name);
+    const strippedCwd = stripWorktreePathSuffix(normalizeProjectPath(s.cwd));
+    const rootSlugCandidates = [
+      normalizedRoot ? deriveComsProjectFromCwd(normalizedRoot) : "",
+      strippedCwd && strippedCwd !== normalizeProjectPath(s.cwd) ? deriveComsProjectFromCwd(strippedCwd) : "",
+    ];
+    for (const slug of rootSlugCandidates) {
+      if (!slug || slug === exactSlug) continue;
+      let byRoot = projectsByRootSlug.get(slug);
+      if (!byRoot) {
+        byRoot = new Map();
+        projectsByRootSlug.set(slug, byRoot);
+      }
+      if (!byRoot.has(projectKey)) byRoot.set(projectKey, meta);
+    }
+    const baseCandidates = [
+      name,
+      normalizedRoot ? cwdBasename(normalizedRoot) : "",
+      strippedCwd ? cwdBasename(strippedCwd) : "",
+    ];
+    for (const base of baseCandidates) {
+      if (!base) continue;
+      let byKey = projectsByBasename.get(base);
       if (!byKey) {
         byKey = new Map();
-        projectsByBasename.set(name, byKey);
+        projectsByBasename.set(base, byKey);
       }
       if (!byKey.has(projectKey)) byKey.set(projectKey, meta);
     }
@@ -570,6 +617,10 @@ export function partitionSidebarSessions(
     if (!project) return null;
     const byDerived = projectByDerivedSlug.get(project);
     if (byDerived) return byDerived;
+    const byRoot = projectsByRootSlug.get(project);
+    if (byRoot && byRoot.size === 1) {
+      return byRoot.values().next().value ?? null;
+    }
     const byName = projectsByBasename.get(project);
     if (byName && byName.size === 1) {
       return byName.values().next().value ?? null;
@@ -615,22 +666,142 @@ export function partitionSidebarSessions(
   const subagentsByParent = new Map<string, SessionInfo[]>();
   const orphanSubagents: SessionInfo[] = [];
 
-  const matchProjectGroupByCwd = (cwd: string | undefined): SidebarProjectGroup | null => {
+  // Index supervised peer workspaces & container names already attached to a project group
+  // so subagents running in the same worktree/sandbox resolve directly to that group (#1618).
+  const peerGroupByCwd = new Map<string, SidebarProjectGroup>();
+  const peerGroupByContainer = new Map<string, SidebarProjectGroup>();
+  const indexPeerForGroup = (peer: SessionInfo, group: SidebarProjectGroup) => {
+    const normPeerCwd = normalizeProjectPath(peer.cwd);
+    if (normPeerCwd && !peerGroupByCwd.has(normPeerCwd)) peerGroupByCwd.set(normPeerCwd, group);
+    const peerContainer = peer.containerName?.trim().toLowerCase() || extractSandboxContainerName(peer.cwd);
+    if (peerContainer && !peerGroupByContainer.has(peerContainer)) {
+      peerGroupByContainer.set(peerContainer, group);
+    }
+  };
+  for (const g of groups) {
+    for (const node of g.nodes) {
+      for (const child of node.children) indexPeerForGroup(child, g);
+    }
+    for (const peer of g.projectPeers) indexPeerForGroup(peer, g);
+  }
+
+  const localProjectList = [...localProjectsByKey.values()];
+
+  const matchProjectGroupByCwd = (
+    cwd: string | undefined,
+    opts?: { allowRootFallback?: boolean },
+  ): SidebarProjectGroup | null => {
+    const allowRootFallback = opts?.allowRootFallback ?? true;
     const normalized = normalizeProjectPath(cwd);
     if (!normalized) return null;
     const exact = groupByProjectKey.get(normalized);
     if (exact) return exact;
-    let best: SidebarProjectGroup | null = null;
-    for (const g of groups) {
-      const gPath = normalizeProjectPath(g.cwd);
-      if (!gPath) continue;
-      if (normalized.startsWith(`${gPath}/`) || normalized.startsWith(`${gPath}\\`)) {
-        if (!best || gPath.length > normalizeProjectPath(best.cwd).length) {
-          best = g;
+    const byPeerCwd = peerGroupByCwd.get(normalized);
+    if (byPeerCwd) return byPeerCwd;
+
+    // Exact sandbox container match against a peer already attached to a project group.
+    // Never guess from a truncated `pi-peer-<tok>-` prefix (e.g. `pi-config` would falsely match `pi`).
+    const containerName = extractSandboxContainerName(normalized);
+    if (containerName) {
+      const byContainer = peerGroupByContainer.get(containerName);
+      if (byContainer) return byContainer;
+    }
+
+    // Pass 1 (direct): match candidate path directly against each local project's actual `cwd`
+    // without collapsing distinct sibling worktree owners onto a shared repo root.
+    const considerCandidate = (
+      meta: LocalProjectMeta,
+      gPath: string,
+      cand: string,
+      tierBase: number,
+      state: { best: LocalProjectMeta | null; score: number; tied: boolean },
+    ) => {
+      if (!gPath || !cand) return;
+      const isExact = cand === gPath;
+      const isChild = !isExact && (cand.startsWith(`${gPath}/`) || cand.startsWith(`${gPath}\\`));
+      if (!isExact && !isChild) return;
+      const score = tierBase + (isExact ? 100_000 : 0) + gPath.length;
+      if (score > state.score) {
+        state.score = score;
+        state.best = meta;
+        state.tied = false;
+      } else if (score === state.score && state.best && state.best.projectKey !== meta.projectKey) {
+        state.tied = true;
+      }
+    };
+
+    const directState: { best: LocalProjectMeta | null; score: number; tied: boolean } = {
+      best: null,
+      score: -1,
+      tied: false,
+    };
+    for (const meta of localProjectList) {
+      considerCandidate(meta, normalizeProjectPath(meta.cwd), normalized, 200_000, directState);
+    }
+    if (directState.best && !directState.tied) {
+      return ensureProjectGroup(directState.best.projectKey, directState.best.name, directState.best.cwd);
+    }
+    if (!allowRootFallback) return null;
+
+    // Pass 2 (root fallback): normalize `<repo>/.worktrees/...` and owner `projectRoot` on both
+    // sides, returning a match ONLY when unambiguous (never picking an arbitrary first sibling worktree).
+    const stripped = stripWorktreePathSuffix(normalized);
+    if (stripped && stripped !== normalized) {
+      const exactStripped = groupByProjectKey.get(stripped);
+      if (exactStripped) return exactStripped;
+    }
+    const fallbackState = { best: null as LocalProjectMeta | null, score: -1, tied: false };
+    for (const meta of localProjectList) {
+      const metaCwd = normalizeProjectPath(meta.cwd);
+      const strippedMetaCwd = stripWorktreePathSuffix(metaCwd);
+      if (stripped && stripped !== normalized) {
+        considerCandidate(meta, metaCwd, stripped, 100_000, fallbackState);
+      }
+      if (meta.projectRoot) {
+        considerCandidate(meta, normalizeProjectPath(meta.projectRoot), normalized, 0, fallbackState);
+        if (stripped && stripped !== normalized) {
+          considerCandidate(meta, normalizeProjectPath(meta.projectRoot), stripped, 0, fallbackState);
+        }
+      }
+      if (strippedMetaCwd && strippedMetaCwd !== metaCwd) {
+        considerCandidate(meta, strippedMetaCwd, normalized, 0, fallbackState);
+        if (stripped && stripped !== normalized) {
+          considerCandidate(meta, strippedMetaCwd, stripped, 0, fallbackState);
         }
       }
     }
-    return best;
+    if (fallbackState.best && !fallbackState.tied) {
+      return ensureProjectGroup(fallbackState.best.projectKey, fallbackState.best.name, fallbackState.best.cwd);
+    }
+
+    return null;
+  };
+
+  const resolveSubagentProjectGroup = (sub: SessionInfo): SidebarProjectGroup | null => {
+    const parentCwd = extractCwdFromSessionId(sub.parentSessionId);
+
+    // 1. Most specific direct matches first (exact cwd / peer workspace / exact container / child of group cwd)
+    //    so sibling worktree sessions never lose their child to another worktree sharing the same repo root.
+    const directByCwd = matchProjectGroupByCwd(sub.cwd, { allowRootFallback: false });
+    if (directByCwd) return directByCwd;
+    const directByParent = matchProjectGroupByCwd(parentCwd, { allowRootFallback: false });
+    if (directByParent) return directByParent;
+
+    // 2. Explicit projectSlug / comsProject before host projectRoot so cross-project peers
+    //    attach to their target project rather than their spawner's host repository.
+    const slugMeta = resolveOwningProjectMeta(sub.projectSlug || sub.comsProject);
+    if (slugMeta) {
+      return ensureProjectGroup(slugMeta.projectKey, slugMeta.name, slugMeta.cwd);
+    }
+
+    // 3. Normalized main repo root (exact main checkout first, then unambiguous worktree root fallback).
+    const byProjectRoot = matchProjectGroupByCwd(sub.projectRoot, { allowRootFallback: true });
+    if (byProjectRoot) return byProjectRoot;
+
+    // 4. Worktree-stripped fallback on parentCwd and sub.cwd when projectRoot/projectSlug were absent.
+    const fallbackByParent = matchProjectGroupByCwd(parentCwd, { allowRootFallback: true });
+    if (fallbackByParent) return fallbackByParent;
+    return matchProjectGroupByCwd(sub.cwd, { allowRootFallback: true });
   };
 
   for (const sub of regularSubagents) {
@@ -641,7 +812,7 @@ export function partitionSidebarSessions(
       subagentsByParent.set(parentId, list);
       continue;
     }
-    const owningGroup = matchProjectGroupByCwd(sub.cwd);
+    const owningGroup = resolveSubagentProjectGroup(sub);
     if (owningGroup) {
       owningGroup.projectSubagents.push(sub);
     } else {

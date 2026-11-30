@@ -1272,6 +1272,12 @@ function registeredSession(parsed: any): SessionInfo {
     ...(typeof parsed.parentSessionId === "string" && parsed.parentSessionId.trim()
       ? { parentSessionId: parsed.parentSessionId.trim() }
       : {}),
+    ...(typeof parsed.projectRoot === "string" && parsed.projectRoot.trim()
+      ? { projectRoot: parsed.projectRoot.trim() }
+      : {}),
+    ...(typeof parsed.projectSlug === "string" && parsed.projectSlug.trim()
+      ? { projectSlug: parsed.projectSlug.trim() }
+      : {}),
     trailTokenSavings: Number.isSafeInteger(parsed.trailTokenSavings) && parsed.trailTokenSavings >= 0 ? parsed.trailTokenSavings : undefined,
     worktreeCount: Number.isSafeInteger(parsed.worktreeCount) && parsed.worktreeCount >= 0 ? parsed.worktreeCount : undefined,
     worktreeDirtyCount: Number.isSafeInteger(parsed.worktreeDirtyCount) && parsed.worktreeDirtyCount >= 0 ? parsed.worktreeDirtyCount : undefined,
@@ -1346,7 +1352,7 @@ export function registerPidashSession(
         }
       }
     }
-    if (session.localhostOnly !== true && session.parentSessionId) {
+    if (session.parentSessionId) {
       const visited = new Set<string>([session.sessionId]);
       let ancestorId: string | undefined = session.parentSessionId;
       while (ancestorId && !visited.has(ancestorId)) {
@@ -1355,7 +1361,15 @@ export function registerPidashSession(
         if (!ancestor) break;
         if (ancestor.supervisedPeer === true || ancestor.localhostOnly === true) {
           session.localhostOnly = true;
-          break;
+        }
+        if (!session.projectRoot && ancestor.projectRoot) {
+          session.projectRoot = ancestor.projectRoot;
+        }
+        if (!session.projectSlug && (ancestor.projectSlug || ancestor.comsProject)) {
+          session.projectSlug = ancestor.projectSlug || ancestor.comsProject;
+        }
+        if (!session.projectRoot && ancestor.supervisedPeer !== true && ancestor.subagentChild !== true && ancestor.cwd) {
+          session.projectRoot = ancestor.cwd;
         }
         ancestorId = ancestor.parentSessionId;
       }
@@ -1392,6 +1406,12 @@ export function registerPidashSession(
     }
     if (!session.parentSessionId && existing.session.parentSessionId) {
       session.parentSessionId = existing.session.parentSessionId;
+    }
+    if (!session.projectRoot && existing.session.projectRoot) {
+      session.projectRoot = existing.session.projectRoot;
+    }
+    if (!session.projectSlug && existing.session.projectSlug) {
+      session.projectSlug = existing.session.projectSlug;
     }
     const preservedCommands = existing.viewState.availableCommands;
     existing.ws = ws;

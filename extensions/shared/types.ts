@@ -50,6 +50,10 @@ export interface SessionInfo {
   subagentName?: string;
   /** PiDash sessionId of the parent session that spawned this supervised peer (#1527) or subagent child (#1610). */
   parentSessionId?: string;
+  /** Normalized main repository root path (resolves worktrees and sandbox peer ancestors to the owning project root) (#1618). */
+  projectRoot?: string;
+  /** Owning project slug propagated to read-only subagent children (e.g. from `PI_PEER_PROJECT` / `--project`) (#1618). */
+  projectSlug?: string;
   /** Number of currently running async subagents spawned by this session (#1509). */
   runningAsyncAgents?: number;
   /** Exact authoritative Trail savings for this parent Pi session. */
