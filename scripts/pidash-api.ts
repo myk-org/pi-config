@@ -1070,7 +1070,12 @@ type ReviewStateReadResult =
 function readReviewStateReadOnly(cwd: string): ReviewStateReadResult {
   const wtRoot = resolveWorktreeRoot(cwd);
   const dataDir = path.join(wtRoot, ".pi", "data");
-  const dbPath = path.join(dataDir, "state.db");
+  const runDbPath = path.join(wtRoot, ".pi", "run", "state.db");
+  const dataDbPath = path.join(dataDir, "state.db");
+  // Containerized supervised Podman peers store per-peer review state in `.pi/run/state.db`
+  // so it stays isolated from the shared `:rw` host project `.pi/data/state.db`.
+  const hasRunDb = fs.existsSync(runDbPath);
+  const dbPath = hasRunDb ? runDbPath : dataDbPath;
 
   let sqliteOutcome: { kind: "found"; raw: Record<string, unknown> } | { kind: "absent" } | { kind: "error"; error: string } = {
     kind: "absent",
@@ -1111,7 +1116,7 @@ function readReviewStateReadOnly(cwd: string): ReviewStateReadResult {
 
   let raw: Record<string, unknown> | null = sqliteOutcome.kind === "found" ? sqliteOutcome.raw : null;
 
-  if (!raw) {
+  if (!raw && !hasRunDb) {
     const jsonlPath = path.join(dataDir, "pi-config-review-state.jsonl");
     if (fs.existsSync(jsonlPath)) {
       try {
@@ -1122,7 +1127,7 @@ function readReviewStateReadOnly(cwd: string): ReviewStateReadResult {
     }
   }
 
-  if (!raw) {
+  if (!raw && !hasRunDb) {
     const legacyJsonPath = path.join(dataDir, "pi-config-review-state.json");
     if (fs.existsSync(legacyJsonPath)) {
       try {

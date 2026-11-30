@@ -4,14 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.ts";
+import { evaluateBashPolicy } from "../../../extensions/orchestrator/bash-policy.ts";
 import { registerCron } from "../../../extensions/orchestrator/cron.ts";
 import { registerDreaming } from "../../../extensions/orchestrator/dreaming.ts";
+import { markNeedsReview, readReviewState } from "../../../extensions/orchestrator/pi-config-review-state.ts";
 import { registerPrRetro } from "../../../extensions/orchestrator/pr-retro.ts";
 import { createReviewLearning } from "../../../extensions/orchestrator/review-learning.ts";
 import { getProjectStateDbPath, getWorktreeStateDbPath } from "../../../extensions/orchestrator/state-db.ts";
 import { registerDaemonCommand, registerDaemonManageTool } from "../../../extensions/shared/daemon-manager.ts";
 import { hasInteractiveTui, isHeadlessChildSession } from "../../../extensions/shared/live-ctx.ts";
 import { registerStatuspage } from "../../../extensions/statuspage/statuspage.ts";
+import { collectReview } from "../../../scripts/pidash-api.ts";
 
 const tempDirs: string[] = [];
 
@@ -191,6 +194,64 @@ describe("Supervised COMS peer (PI_COMS_SUPERVISED_PEER=1) background/control gu
         delete process.env.PI_COMS_CONTAINER_NAME;
         assert.equal(getWorktreeStateDbPath(repoDir), path.join(repoDir, ".pi", "data", "state.db"));
       });
+    } finally {
+      if (prevContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+      else process.env.PI_COMS_CONTAINER_NAME = prevContainer;
+    }
+  });
+
+  it("blocks bash tampering against peer-isolated .pi/run/state.db", async () => {
+    const repoDir = makeTempDir("pi-bp-run-db-");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    for (const cmd of [
+      `sqlite3 .pi/run/state.db "UPDATE kv_state SET payload='{}'"`,
+      `rm -f .pi/run/state.db`,
+      `echo '{}' > .pi/run/state.db`,
+    ]) {
+      const res = await evaluateBashPolicy({
+        command: cmd,
+        cwd: repoDir,
+        hasTimeout: false,
+        inContainer: true,
+        isSubagentChild: false,
+      });
+      assert.equal(res?.action, "block", `expected bash-policy block for: ${cmd}`);
+    }
+  });
+
+  it("does not import legacy .pi/data review files into a fresh peer .pi/run/state.db", () => {
+    const repoDir = makeTempDir("pi-legacy-peer-");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, ".pi", "data"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, ".pi", "data", "pi-config-review-state.jsonl"),
+      `${JSON.stringify({ status: "clean", cycle: 4, tests_passed: true })}\n`,
+    );
+    const prevContainer = process.env.PI_COMS_CONTAINER_NAME;
+    try {
+      withSupervisedPeerEnv("1", () => {
+        process.env.PI_COMS_CONTAINER_NAME = "pi-peer-proj-w2-87654321";
+        const state = readReviewState(repoDir);
+        assert.equal(state.status, "none");
+        assert.equal(state.cycle, 0);
+      });
+    } finally {
+      if (prevContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
+      else process.env.PI_COMS_CONTAINER_NAME = prevContainer;
+    }
+  });
+
+  it("surfaces peer review state from .pi/run/state.db via PiDash collectReview", () => {
+    const repoDir = makeTempDir("pi-pidash-peer-rev-");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    const prevContainer = process.env.PI_COMS_CONTAINER_NAME;
+    try {
+      withSupervisedPeerEnv("1", () => {
+        process.env.PI_COMS_CONTAINER_NAME = "pi-peer-proj-w3-11223344";
+        markNeedsReview(repoDir);
+      });
+      const apiReview = collectReview(repoDir);
+      assert.equal(apiReview.status, "needed");
     } finally {
       if (prevContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
       else process.env.PI_COMS_CONTAINER_NAME = prevContainer;
