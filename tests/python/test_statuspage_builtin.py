@@ -79,6 +79,7 @@ def _render_and_verify(
     rendered = (
         template
         .replace("__TITLE__", f"{payload['repo']} — PR status")
+        .replace("__SHARED_THEME_CSS__", sp.load_shared_theme_css())
         .replace("__HEADING__", cards["page_title"] or f"{payload['repo']} PR status")
         .replace("__META__", cards["meta"])
         .replace("__DATA__", safe_data)
@@ -1763,3 +1764,113 @@ def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path:
     assert len(matched) == 1
     assert matched[0]["dirty"] is True
     assert matched[0]["changed_files"] == 4
+
+
+def test_statuspage_inlines_shared_dark_theme_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Generated statuspage HTML embeds extensions/shared/ui/theme-tokens.css with zero drift."""
+    theme_css = (REPO_ROOT / "extensions" / "shared" / "ui" / "theme-tokens.css").read_text(encoding="utf-8").strip()
+    assert sp.load_shared_theme_css() == theme_css
+
+    payload = _make_payload("acme/theme-test", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-theme", payload)
+    assert verify_rc == 0
+    assert "__SHARED_THEME_CSS__" not in rendered
+    assert theme_css in rendered
+    assert "--pi-bg: #010409" in rendered
+    assert "--pi-card: #0d1117" in rendered
+    assert "--pi-border: #30363d" in rendered
+    assert "--surface-0: var(--background)" in rendered
+    assert "--surface-1: var(--card)" in rendered
+    assert "--surface-2: var(--secondary)" in rendered
+    assert "--border-strong: var(--border)" in rendered
+    assert "--text-1: var(--foreground)" in rendered
+    assert "--text-2: var(--muted-foreground)" in rendered
+    assert "--info: var(--ring)" in rendered
+
+
+def test_statuspage_server_fallback_html_inlines_shared_theme_tokens() -> None:
+    """Server fallback HTML also inlines the canonical shared dark theme tokens."""
+    theme_css = (REPO_ROOT / "extensions" / "shared" / "ui" / "theme-tokens.css").read_text(encoding="utf-8").strip()
+    html = sp_srv._fallback_html(None).decode("utf-8")
+    assert "__SHARED_THEME_CSS__" not in html
+    assert theme_css in html
+    assert "--pi-bg: #010409" in html
+
+
+def test_verify_statuspage_catches_missing_shared_theme_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """verify_statuspage.py fails when __SHARED_THEME_CSS__ is unreplaced or tokens are stripped."""
+    payload = _make_payload("acme/theme-drift", [])
+    out_dir = tmp_path / "out-theme-drift"
+    rendered, verify_rc = _render_and_verify(monkeypatch, out_dir, payload)
+    assert verify_rc == 0
+
+    # Replace canonical background token with an old hand-coded value to simulate drift.
+    drifted = rendered.replace("--pi-bg: #010409", "--pi-bg: #111111")
+    (out_dir / "index.html").write_text(drifted, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/theme-drift"]) == 1
+
+    # Leaving the raw placeholder unreplaced must also fail.
+    unreplaced = rendered.replace("--pi-bg: #010409", "__SHARED_THEME_CSS__")
+    (out_dir / "index.html").write_text(unreplaced, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/theme-drift"]) == 1
+
+    # Appending a later CSS override must also fail even when the original stylesheet remains intact.
+    overridden_root = rendered.replace("</style>", "\n:root { --pi-bg: #ffffff; }\n</style>", 1)
+    (out_dir / "index.html").write_text(overridden_root, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/theme-drift"]) == 1
+
+    overridden_surface = rendered.replace("</style>", "\n:root { --surface-0: #ffffff; }\n</style>", 1)
+    (out_dir / "index.html").write_text(overridden_surface, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/theme-drift"]) == 1
+
+
+def test_load_shared_theme_css_fails_fast_when_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing bundled theme-tokens.css raises FileNotFoundError instead of silently emitting empty CSS."""
+    monkeypatch.setattr(sp, "SHARED_THEME_TOKENS_PATH", tmp_path / "missing-theme-tokens.css")
+    with pytest.raises(FileNotFoundError, match="Shared theme CSS not found"):
+        sp.load_shared_theme_css()
+
+
+def test_statuspage_server_reuses_statuspage_theme_loader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """statuspage_server._load_shared_theme_css delegates to statuspage.load_shared_theme_css."""
+    monkeypatch.setattr(sp_srv, "_STATUSPAGE_MOD", sp)
+    sentinel = ":root { --pi-bg: #010409; }"
+    monkeypatch.setattr(sp, "load_shared_theme_css", lambda: sentinel)
+    assert sp_srv._load_shared_theme_css() == sentinel
+
+
+def test_shared_theme_tokens_parity_across_all_three_uis() -> None:
+    """PiDash, PiDiff, and Status Page all consume extensions/shared/ui/theme-tokens.css."""
+    theme_path = REPO_ROOT / "extensions" / "shared" / "ui" / "theme-tokens.css"
+    assert theme_path.is_file()
+    theme_css = theme_path.read_text(encoding="utf-8")
+    for expected in (
+        "--pi-bg: #010409",
+        "--pi-fg: #ffffff",
+        "--pi-card: #0d1117",
+        "--pi-popover: #161b22",
+        "--pi-secondary: #161b22",
+        "--pi-secondary-fg: #e8ecf1",
+        "--pi-muted: #161b22",
+        "--pi-muted-fg: #c3cbd4",
+        "--pi-accent: #1c2128",
+        "--pi-border: #30363d",
+        "--pi-ring: #388bfd",
+        "--pi-scrollbar-thumb: #30363d",
+        "--pi-scrollbar-thumb-hover: #656d76",
+        "--pi-text-subtle: #8b949e",
+        "--pi-ok-soft: #17331f",
+        "--pi-warn-soft: #2e2410",
+        "--pi-bad-soft: #331917",
+        "--pi-info-soft: #10243a",
+    ):
+        assert expected in theme_css
+
+    pidash_css = (REPO_ROOT / "extensions" / "pidash" / "pidash-ui" / "src" / "styles.css").read_text(encoding="utf-8")
+    pidiff_css = (REPO_ROOT / "extensions" / "pidiff" / "pidiff-ui" / "src" / "styles.css").read_text(encoding="utf-8")
+    status_html = (STATUSPAGE_DIR / "statuspage.html").read_text(encoding="utf-8")
+
+    assert '@import "../../../shared/ui/theme-tokens.css";' in pidash_css
+    assert '@import "../../../shared/ui/theme-tokens.css";' in pidiff_css
+    assert "__SHARED_THEME_CSS__" in status_html
+    assert 'data-theme="dark"' in status_html

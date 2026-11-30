@@ -177,7 +177,7 @@ pi-config/
 │   │   ├── tool-namespaces.ts       # Shared Pi 1.6 ToolNamespace definitions (memory, coms, tasks, trail, runtime) and read-only annotation constant
 │   │   ├── compact-message-renderer.ts # Shared compact 1-line / Ctrl+O expandable TUI message renderer primitives (`extractSummaryLine`, `createCompactOneLineComponent`, `createExpandedCustomBox`)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge
-│   │   └── ui/                      # Shared UI components and browser helpers (cn, createBrowserLogger, useSharedWebSocket) used by pidash-ui and pidiff-ui
+│   │   └── ui/                      # Shared UI components, canonical dark theme CSS (`theme-tokens.css` shared by pidash-ui, pidiff-ui, and statuspage), and browser helpers (cn, createBrowserLogger, useSharedWebSocket)
 │   └── providers/                  # Default model restore, thinking-level persistence & opt-in backup-model failover extension
 │       ├── index.ts                # Extension entry — delegates to registerSessionRestore & registerBackupModelFailover (skips meta invocations)
 │       ├── session-restore.ts      # Unified session_start / model_select / thinking_level_select / session_shutdown restore lifecycle (#1360)
@@ -252,7 +252,7 @@ pi-config/
 │   ├── statuspage/                  # Built-in general-purpose 2-layer Status Page (Python stdlib + Node SSR)
 │   │   ├── statuspage.py            # 2-layer PR & work status generator (Universal Core + composable gates)
 │   │   ├── statuspage_server.py     # Loopback-only SSE + multi-repo Hub HTTP server with /api/health & lockfile
-│   │   ├── statuspage.html          # Adaptive status page template & client-side SSE renderer
+│   │   ├── statuspage.html          # Adaptive status page template & client-side SSE renderer (inlines `extensions/shared/ui/theme-tokens.css` via `__SHARED_THEME_CSS__`)
 │   │   ├── statuspage.render.mjs    # ESM Node SSR pre-renderer
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema

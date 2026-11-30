@@ -2,6 +2,7 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
+@import "../../../shared/ui/theme-tokens.css";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -83,40 +84,6 @@
     --sidebar-ring: oklch(0.708 0 0);
 }
 
-.dark {
-    --background: #010409;
-    --foreground: #ffffff;
-    --card: #0d1117;
-    --card-foreground: #ffffff;
-    --popover: #161b22;
-    --popover-foreground: #ffffff;
-    --primary: #ffffff;
-    --primary-foreground: #0d1117;
-    --secondary: #161b22;
-    --secondary-foreground: #e8ecf1;
-    --muted: #161b22;
-    --muted-foreground: #c3cbd4;
-    --accent: #1c2128;
-    --accent-foreground: #ffffff;
-    --destructive: oklch(0.704 0.191 22.216);
-    --border: #30363d;
-    --input: #30363d;
-    --ring: #388bfd;
-    --chart-1: oklch(0.87 0 0);
-    --chart-2: oklch(0.556 0 0);
-    --chart-3: oklch(0.439 0 0);
-    --chart-4: oklch(0.371 0 0);
-    --chart-5: oklch(0.269 0 0);
-    --sidebar: #0d1117;
-    --sidebar-foreground: #ffffff;
-    --sidebar-primary: #388bfd;
-    --sidebar-primary-foreground: #ffffff;
-    --sidebar-accent: #1c2128;
-    --sidebar-accent-foreground: #ffffff;
-    --sidebar-border: #30363d;
-    --sidebar-ring: #388bfd;
-}
-
 @layer base {
   * {
     @apply border-border outline-ring/50;
@@ -163,15 +130,15 @@ body {
 }
 .dark ::-webkit-scrollbar-thumb,
 .dark::-webkit-scrollbar-thumb {
-  background: #30363d;
+  background: var(--pi-scrollbar-thumb);
 }
 .dark ::-webkit-scrollbar-thumb:hover,
 .dark::-webkit-scrollbar-thumb:hover {
-  background: #656d76;
+  background: var(--pi-scrollbar-thumb-hover);
 }
 .dark,
 .dark * {
-  scrollbar-color: #30363d transparent;
+  scrollbar-color: var(--pi-scrollbar-thumb) transparent;
 }
 
 /* Mobile viewport fix — use dvh (dynamic viewport height) to account for browser chrome */

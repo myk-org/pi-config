@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import logging
 import mimetypes
@@ -53,6 +54,26 @@ from urllib.request import Request, urlopen
 log = logging.getLogger("statuspage_server")
 
 SCRIPT = Path(__file__).with_name("statuspage.py")
+_STATUSPAGE_MOD: Any | None = None
+
+
+def _load_shared_theme_css() -> str:
+    """Delegate shared theme CSS loading to ``statuspage.load_shared_theme_css``."""
+    global _STATUSPAGE_MOD
+    if _STATUSPAGE_MOD is None:
+        existing = sys.modules.get("statuspage") or sys.modules.get("builtin_statuspage")
+        if existing is not None and callable(getattr(existing, "load_shared_theme_css", None)):
+            _STATUSPAGE_MOD = existing
+        else:
+            spec = importlib.util.spec_from_file_location("_statuspage_theme_source", SCRIPT)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to load statuspage module from {SCRIPT}")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _STATUSPAGE_MOD = mod
+    return str(_STATUSPAGE_MOD.load_shared_theme_css())
+
+
 DEFAULT_REGISTRY_PATH = Path.home() / ".pi" / "statuspage" / "repos.json"
 DEFAULT_LOCKFILE_PATH = Path.home() / ".pi" / "statuspage-server.lock"
 LOOPBACK_HOST_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$", re.IGNORECASE)
@@ -499,6 +520,7 @@ def _fallback_html(target: RepoTarget | None) -> bytes:
     }
     replacements = {
         "__TITLE__": f"{safe_label} — PR status",
+        "__SHARED_THEME_CSS__": _load_shared_theme_css(),
         "__HEADING__": f"{safe_label} PR status <span>— CI, reviews</span>",
         "__META__": "",
         "__DATA__": json.dumps(empty_payload).replace("</", "<\\/"),

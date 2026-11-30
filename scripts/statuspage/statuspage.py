@@ -38,6 +38,27 @@ from typing import Any
 
 log = logging.getLogger("statuspage")
 
+SHARED_THEME_TOKENS_PATH = Path(__file__).resolve().parents[2] / "extensions" / "shared" / "ui" / "theme-tokens.css"
+
+
+def load_shared_theme_css() -> str:
+    """Load the canonical shared dark theme CSS tokens for inline embedding.
+
+    Fails fast with ``FileNotFoundError`` when the bundled asset is missing or empty,
+    matching how ``statuspage.html`` is loaded so the page never silently renders
+    with unresolved CSS color variables.
+    """
+    if not SHARED_THEME_TOKENS_PATH.is_file():
+        log.error("shared theme CSS asset missing at %s", SHARED_THEME_TOKENS_PATH)
+        raise FileNotFoundError(f"Shared theme CSS not found: {SHARED_THEME_TOKENS_PATH}")
+    css = SHARED_THEME_TOKENS_PATH.read_text(encoding="utf-8").strip()
+    if not css:
+        log.error("shared theme CSS asset is empty at %s", SHARED_THEME_TOKENS_PATH)
+        raise ValueError(f"Shared theme CSS is empty: {SHARED_THEME_TOKENS_PATH}")
+    log.debug("loaded shared theme CSS from %s (%d bytes)", SHARED_THEME_TOKENS_PATH, len(css))
+    return css
+
+
 OPEN = {"pending", "partial_implementation", "not_implemented", "focus_areas_edited"}
 
 AI_REVIEWER_MODES = frozenset({"auto", "qodo", "coderabbit", "both", "off"})
@@ -3841,6 +3862,7 @@ def main(argv: list[str] | None = None) -> int:
     cards = static_cards(script)
     replacements = {
         "__TITLE__": safe_title,
+        "__SHARED_THEME_CSS__": load_shared_theme_css(),
         "__HEADING__": cards["page_title"] or f"{safe_heading} <span>— CI, reviews</span>",
         "__META__": cards["meta"],
         "__DATA__": safe_data,
