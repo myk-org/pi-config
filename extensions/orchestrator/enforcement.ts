@@ -10,7 +10,7 @@ import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
-import { createBridgedUi } from "../shared/ui-bridge.js";
+import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import {
   clearDangerousSessionApprovals,
@@ -134,7 +134,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     }
 
     let promptedInThisCall = false;
-    const ui: BashPolicyUi | null = ctx.hasUI
+    const ui: BashPolicyUi | null = hasInteractiveTui(ctx)
       ? {
           select: (title, options) => {
             promptedInThisCall = true;

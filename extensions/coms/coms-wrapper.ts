@@ -23,7 +23,7 @@ import { createLogger } from "../shared/logger.js";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
-import { emitIfLive, isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { emitIfLive, hasInteractiveTui, isBrowserDispatch, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
     WIDGET_MODE_CHANGED_EVENT,
     cycleWidgetMode,
@@ -1191,7 +1191,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
 
     const comsCmdHandler = async (_args: string, ctx: any) => {
         log.debug("coms_command_open", { hasUI: !!ctx?.hasUI, browser: isBrowserDispatch(ctx), active });
-        if (!ctx?.hasUI || isBrowserDispatch(ctx)) {
+        if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
             try { ctx?.ui?.notify?.(listPeers({ project: ownProject() }), "info"); } catch {}
             return;
         }

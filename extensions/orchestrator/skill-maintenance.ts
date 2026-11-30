@@ -17,7 +17,7 @@ import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import { TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { fileLog } from "../shared/file-logger.js";
-import { isBrowserDispatch } from "../shared/live-ctx.js";
+import { hasInteractiveTui, isBrowserDispatch } from "../shared/live-ctx.js";
 import {
   bulkResultMessage,
   matchesOverlayKey,
@@ -1063,7 +1063,7 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
       currentCwd = ctx.cwd;
       const liveSkills = getLiveSkills();
       log.debug("adopt_skill_command_open", { hasUI: !!ctx?.hasUI, browser: isBrowserDispatch(ctx) });
-      if (!ctx?.hasUI || isBrowserDispatch(ctx)) {
+      if (!hasInteractiveTui(ctx) || isBrowserDispatch(ctx)) {
         const rows = listAdoptableSkillRows(ctx.cwd, liveSkills);
         ctx.ui?.notify(formatAdoptableSkillsPlainText(rows), "info");
         return;

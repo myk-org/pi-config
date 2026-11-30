@@ -37,6 +37,7 @@ import {
   computeQuestionViewportCap,
   computeSelectMaxVisible,
   createMinimizedBar,
+  hasInteractiveTui,
 } from "../shared/ui-bridge.js";
 
 export {
@@ -207,22 +208,26 @@ export function registerAskUser(
     }),
 
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const isSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER === "1";
-      const isNonTuiMode = ctx.mode !== undefined && ctx.mode !== "tui";
-      if (!ctx.hasUI || isNonTuiMode || isSupervisedPeer) {
-        // A headless or non-TUI session (a spawned coms peer, or --mode rpc/print/json where
+      if (!hasInteractiveTui(ctx)) {
+        // A headless or non-TUI session (a spawned coms peer, subagent, or --mode rpc/print/json where
         // ctx.hasUI can still be true) has no interactive TUI attached. Block before notifying or
         // emitting pidash UI events, and route the question back to the main LLM over coms.
+        const isSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER === "1";
+        const isSubagentChild = process.env.PI_SUBAGENT_CHILD === "1";
+        const isNonTuiMode = ctx.mode !== undefined && ctx.mode !== "tui";
         const reason = isSupervisedPeer
           ? "supervised_coms_peer"
-          : isNonTuiMode
-            ? `non_tui_mode:${ctx.mode}`
-            : "no_ui";
+          : isSubagentChild
+            ? "subagent_child"
+            : isNonTuiMode
+              ? `non_tui_mode:${ctx.mode}`
+              : "no_ui";
         log.info("ask_user_unattended", {
           reason,
           hasUI: Boolean(ctx.hasUI),
           mode: ctx.mode ?? null,
           supervisedComsPeer: isSupervisedPeer,
+          subagentChild: isSubagentChild,
         });
         return {
           content: [

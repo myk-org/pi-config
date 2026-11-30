@@ -19,6 +19,7 @@ import {
   wrapTextWithAnsi,
   type KeyId,
 } from "@earendil-works/pi-tui";
+import { hasInteractiveTui } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
 import {
   bulkRemove,
@@ -862,7 +863,7 @@ export async function openListDetailOverlay<
     ) => Component;
   },
 ): Promise<void> {
-  if (!ctx.hasUI) return;
+  if (!hasInteractiveTui(ctx)) return;
 
   // Seeded from the caller's row so Esc returns to where the user was, not to row 0.
   const selection: OverlaySelection<TId> = {
