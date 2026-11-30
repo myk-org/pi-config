@@ -71,10 +71,11 @@ export const GLOBAL_PI_EXCLUDED_DIRS = new Set([
   ".git",
 ]);
 
-/** Project `<repo>/.pi/` dynamic, runtime, log, and cache directories never synced into Podman workspaces. */
+/** Project `<repo>/.pi/` dynamic, runtime, log, package-install, and cache directories never synced into Podman workspaces. */
 export const PROJECT_PI_EXCLUDED_DIRS = new Set([
   "cron",
   "data",
+  "git",
   "memory",
   "npm",
   "run",
@@ -85,8 +86,106 @@ export const PROJECT_PI_EXCLUDED_DIRS = new Set([
   ".git",
 ]);
 
+/** Nested runtime/cache directories skipped inside skill/agent/prompt bundles (preserving legitimate skill data dirs). */
+const RESOURCE_BUNDLE_EXCLUDED_DIRS = new Set([
+  ".git",
+  "cache",
+  "logs",
+  "tmp",
+  "run",
+  "sessions",
+  "sandboxes",
+  "coms",
+  "coms-net",
+  "statuspage",
+  "pidiff-ports",
+  "web-search-cache",
+  "cli-model-cache",
+  "cli-sessions",
+  "cli-specialist-plugin",
+]);
+
+/** Skill/agent/prompt directories whose bundled lockfiles/databases/templates (e.g. `uv.lock`, `reference.db`) must stay intact. */
+const RESOURCE_BUNDLE_DIR_NAMES = new Set(["skills", "agents", "prompts"]);
+
 const EXCLUDED_DYNAMIC_FILE_RE =
   /(?:^\.env$|\.env$|\.log$|\.lock$|\.db$|\.sqlite[^/]*$|\.bak(?:\.|$))/i;
+
+const SECRET_OR_BACKUP_RESOURCE_FILE_RE = /(?:^\.env$|^discord\.env$|^discord-state\.json$|^\.approval-hmac-key$|\.bak\.[^/]+$)/i;
+
+const HOST_SECRET_HOME_SEGMENTS = new Set([
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker",
+  ".password-store",
+  ".pki",
+  ".vault-token",
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+  ".git-credentials",
+]);
+
+const HOST_SECRET_SUBPATHS = [
+  [".config", "gh"],
+  [".config", "gcloud"],
+  [".config", "hub"],
+  [".config", "op"],
+  [".config", "1Password"],
+  [".local", "share", "keyrings"],
+];
+
+const SYSTEM_FORBIDDEN_ROOTS = ["/etc", "/proc", "/sys", "/dev", "/root", "/var", "/run", "/boot"];
+
+function isSecretOrBackupResourceFileName(name) {
+  if (typeof name !== "string" || !name) return true;
+  return SECRET_OR_BACKUP_RESOURCE_FILE_RE.test(name);
+}
+
+function hasGitMetadataSegment(resolvedTarget) {
+  return resolvedTarget.split(path.sep).includes(".git");
+}
+
+function isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir) {
+  if (hasGitMetadataSegment(resolvedTarget)) return true;
+  const baseName = path.basename(resolvedTarget);
+  if (
+    isSecretOrBackupResourceFileName(baseName) ||
+    baseName === "auth.json" ||
+    baseName === "pi-config-last-version" ||
+    HOST_SECRET_HOME_SEGMENTS.has(baseName)
+  ) {
+    return true;
+  }
+  if (realHostPiDir && isWithinRoot(resolvedTarget, realHostPiDir)) {
+    const relFromPi = path.relative(realHostPiDir, resolvedTarget);
+    if (relFromPi && !relFromPi.startsWith("..")) {
+      const firstPiSeg = relFromPi.split(path.sep)[0];
+      if (GLOBAL_PI_EXCLUDED_DIRS.has(firstPiSeg)) return true;
+    }
+  }
+  if (realHome && isWithinRoot(resolvedTarget, realHome)) {
+    const relFromHome = path.relative(realHome, resolvedTarget);
+    if (relFromHome && !relFromHome.startsWith("..")) {
+      const parts = relFromHome.split(path.sep);
+      if (HOST_SECRET_HOME_SEGMENTS.has(parts[0])) return true;
+      for (const secretParts of HOST_SECRET_SUBPATHS) {
+        if (
+          parts.length >= secretParts.length &&
+          secretParts.every((seg, idx) => parts[idx] === seg)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  for (const sysRoot of SYSTEM_FORBIDDEN_ROOTS) {
+    if (isWithinRoot(resolvedTarget, sysRoot)) return true;
+  }
+  return false;
+}
 
 const GLOBAL_PI_EXCLUDED_FILES = new Set([
   ".env",
@@ -1673,6 +1772,8 @@ function pruneEmptyDirsUpTo(startDir, stopDir) {
 
 function createProjectSymlinkValidator({ roots, homeDir, hostAgentDir, allowedExternalRoots }) {
   const realRoots = roots.map((p) => safeRealPath(p));
+  const realHome = safeRealPath(homeDir);
+  const realHostPiDir = safeRealPath(path.join(homeDir, ".pi"));
   const explicitApprovedRoots = [
     ...realRoots,
     ...(Array.isArray(allowedExternalRoots) ? allowedExternalRoots.map((p) => safeRealPath(p)) : []),
@@ -1686,18 +1787,18 @@ function createProjectSymlinkValidator({ roots, homeDir, hostAgentDir, allowedEx
     path.join(homeDir, ".agents", "skills"),
   ]) {
     try {
-      const lst = fs.lstatSync(hostDirCandidate);
-      if (lst.isDirectory() && !lst.isSymbolicLink()) {
-        explicitApprovedRoots.push(safeRealPath(hostDirCandidate));
+      if (fs.statSync(hostDirCandidate).isDirectory()) {
+        const realCandidate = safeRealPath(hostDirCandidate);
+        if (!isHostSecretOrSystemTarget(realCandidate, realHome, realHostPiDir)) {
+          explicitApprovedRoots.push(realCandidate);
+        }
       }
     } catch { /* absent */ }
   }
-  const realHome = safeRealPath(homeDir);
 
   return (realTarget) => {
     const resolvedTarget = path.resolve(realTarget);
-    const baseName = path.basename(resolvedTarget);
-    if (isExcludedProjectPiFileName(baseName) || baseName === "auth.json") {
+    if (isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir)) {
       return false;
     }
     for (const realRoot of realRoots) {
@@ -1729,9 +1830,15 @@ function createGlobalPiSymlinkValidator({ homeDir, hostPiDir, hostAgentDir, allo
   const realHome = safeRealPath(homeDir);
   const realHostPiDir = safeRealPath(hostPiDir);
 
-  // Only approve non-symlink static host dirs/files directly so a symlinked `~/.pi/skills -> ~/.ssh`
-  // cannot self-approve `~/.ssh` via realpath.
-  const approvedStaticDirs = [];
+  // Explicit allowlist of static config roots (plus standard dotfiles/stow/config-pi roots).
+  // Never blanket-approves private user home folders such as ~/Documents or ~/Downloads.
+  const approvedStaticDirs = [
+    path.join(realHome, "dotfiles"),
+    path.join(realHome, ".dotfiles"),
+    path.join(realHome, ".config", "pi"),
+    path.join(realHome, ".config", "pi-config"),
+    path.join(realHome, ".local", "share", "chezmoi"),
+  ];
   for (const dirCandidate of [
     path.join(hostPiDir, "skills"),
     path.join(hostAgentDir, "skills"),
@@ -1769,30 +1876,24 @@ function createGlobalPiSymlinkValidator({ homeDir, hostPiDir, hostAgentDir, allo
     } catch { /* absent */ }
   }
 
-  return (realTarget) => {
+  return (realTarget, srcPath = "") => {
     const resolvedTarget = path.resolve(realTarget);
-    const baseName = path.basename(resolvedTarget);
-    if (isExcludedGlobalPiFileName(baseName) || baseName === "auth.json") {
+    if (isHostSecretOrSystemTarget(resolvedTarget, realHome, realHostPiDir)) {
       return false;
     }
-    if (isWithinRoot(resolvedTarget, realHostPiDir)) {
-      const relFromPi = path.relative(realHostPiDir, resolvedTarget);
-      if (relFromPi && !relFromPi.startsWith("..")) {
-        const firstPiSeg = relFromPi.split(path.sep)[0];
-        if (GLOBAL_PI_EXCLUDED_DIRS.has(firstPiSeg)) return false;
-      }
+    const baseName = path.basename(resolvedTarget);
+    // Allow skill bundle files (e.g. uv.lock, reference.db) while still rejecting dynamic/secret filenames for non-skill static configs.
+    const isUnderSkillTree =
+      typeof srcPath === "string" &&
+      (isWithinRoot(srcPath, path.join(hostPiDir, "skills")) ||
+        isWithinRoot(srcPath, path.join(hostAgentDir, "skills")) ||
+        isWithinRoot(srcPath, path.join(homeDir, ".agents", "skills")));
+    if (!isUnderSkillTree && isExcludedGlobalPiFileName(baseName)) {
+      return false;
     }
     if (approvedStaticFiles.has(resolvedTarget)) return true;
     for (const approved of approvedStaticDirs) {
       if (isWithinRoot(resolvedTarget, approved)) return true;
-    }
-    if (isWithinRoot(resolvedTarget, realHome)) {
-      const relFromHome = path.relative(realHome, resolvedTarget);
-      if (!relFromHome || relFromHome.startsWith("..")) return false;
-      const firstSegment = relFromHome.split(path.sep)[0];
-      // Block dotfiles/dot-directories directly under $HOME (~/.ssh, ~/.aws, ~/.gnupg, ~/.config/gh, etc.).
-      if (!firstSegment || firstSegment.startsWith(".")) return false;
-      return true;
     }
     return false;
   };
@@ -1834,7 +1935,12 @@ export function syncProjectPiResources(opts) {
     hostAgentDir,
     allowedExternalRoots: opts.allowedExternalRoots,
   });
-  const shouldSkipProjectEntry = (name, isDir) => (isDir ? name === ".git" : isExcludedProjectPiFileName(name));
+  const shouldSkipProjectConfigEntry = (name, isDir) =>
+    isDir ? isExcludedProjectPiDirName(name) : isExcludedProjectPiFileName(name);
+  const shouldSkipProjectBundleEntry = (name, isDir) =>
+    isDir ? RESOURCE_BUNDLE_EXCLUDED_DIRS.has(name) : isSecretOrBackupResourceFileName(name);
+  const validateTopFileTarget = (realTarget, srcPath) =>
+    validateRealTarget(realTarget, srcPath) && !isExcludedProjectPiFileName(path.basename(realTarget));
   const trackedWorkspacePaths = listTrackedPathsUnder(workspaceDir, ".pi", execFn);
 
   const candidateDirs = new Set(PROJECT_PI_RESOURCE_DIRS);
@@ -1928,7 +2034,9 @@ export function syncProjectPiResources(opts) {
             logger: log,
             cleanDestination: false,
             validateRealTarget,
-            shouldSkipEntry: shouldSkipProjectEntry,
+            shouldSkipEntry: RESOURCE_BUNDLE_DIR_NAMES.has(kind)
+              ? shouldSkipProjectBundleEntry
+              : shouldSkipProjectConfigEntry,
           });
           copiedFiles += res.copiedFiles;
           skipped += res.skipped;
@@ -2065,7 +2173,7 @@ export function syncProjectPiResources(opts) {
           const res = syncHostTreeDereferenced(candidate, stagedFile, {
             logger: log,
             cleanDestination: false,
-            validateRealTarget,
+            validateRealTarget: validateTopFileTarget,
           });
           copiedFiles += res.copiedFiles;
           skipped += res.skipped;
@@ -2515,7 +2623,48 @@ export function prepareSandboxAgentDir(opts) {
   const agentDir = path.join(sandboxDir, "agent-dir");
   fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
 
-  const shouldSkipGlobalEntry = (name, isDir) => (isDir ? name === ".git" : isExcludedGlobalPiFileName(name));
+  const ensureAgentDirPlaceholder = (relDir) => {
+    const parts = relDir.split("/").filter(Boolean);
+    let current = agentDir;
+    for (const part of parts) {
+      current = path.join(current, part);
+      try {
+        const st = fs.lstatSync(current);
+        if (!st.isDirectory() || st.isSymbolicLink()) {
+          fs.rmSync(current, { recursive: true, force: true });
+        }
+      } catch { /* absent */ }
+      fs.mkdirSync(current, { recursive: true, mode: 0o700 });
+    }
+    return current;
+  };
+
+  const ensureAgentFilePlaceholder = (relFile) => {
+    const parts = relFile.split("/").filter(Boolean);
+    if (parts.length > 1) {
+      ensureAgentDirPlaceholder(parts.slice(0, -1).join("/"));
+    }
+    const absPlaceholder = path.join(agentDir, ...parts);
+    try {
+      const st = fs.lstatSync(absPlaceholder);
+      if (!st.isFile() || st.isSymbolicLink()) {
+        fs.rmSync(absPlaceholder, { recursive: true, force: true });
+      } else {
+        return absPlaceholder;
+      }
+    } catch { /* absent */ }
+    try {
+      fs.writeFileSync(absPlaceholder, "", { mode: 0o600, flag: "wx" });
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+    }
+    return absPlaceholder;
+  };
+
+  const shouldSkipGlobalBundleEntry = (name, isDir) =>
+    isDir ? RESOURCE_BUNDLE_EXCLUDED_DIRS.has(name) : isSecretOrBackupResourceFileName(name);
+  const shouldSkipGlobalConfigEntry = (name, isDir) =>
+    isDir ? GLOBAL_PI_EXCLUDED_DIRS.has(name) : isExcludedGlobalPiFileName(name);
   const validateGlobalRealTarget = createGlobalPiSymlinkValidator({
     homeDir,
     hostPiDir,
@@ -2526,7 +2675,7 @@ export function prepareSandboxAgentDir(opts) {
   const resolveSnapshotMount = (srcDir, snapDir, extraOpts = {}) => {
     const res = syncHostTreeDereferenced(srcDir, snapDir, {
       logger: log,
-      shouldSkipEntry: shouldSkipGlobalEntry,
+      shouldSkipEntry: shouldSkipGlobalBundleEntry,
       ...extraOpts,
     });
     if (res.synced) return snapDir;
@@ -2537,7 +2686,7 @@ export function prepareSandboxAgentDir(opts) {
 
   // 1. Stage dereferenced read-only snapshots of host user skills, agents, and prompts.
   const hostSkillsDir = resolveSnapshotMount(path.join(hostAgentDir, "skills"), path.join(sandboxDir, "host-skills"));
-  if (hostSkillsDir) fs.mkdirSync(path.join(agentDir, "skills"), { recursive: true, mode: 0o700 });
+  if (hostSkillsDir) ensureAgentDirPlaceholder("skills");
 
   const hostAgentsSkillsDir = resolveSnapshotMount(
     path.join(homeDir, ".agents", "skills"),
@@ -2545,10 +2694,10 @@ export function prepareSandboxAgentDir(opts) {
   );
 
   const hostAgentsDir = resolveSnapshotMount(path.join(hostAgentDir, "agents"), path.join(sandboxDir, "host-agents"));
-  if (hostAgentsDir) fs.mkdirSync(path.join(agentDir, "agents"), { recursive: true, mode: 0o700 });
+  if (hostAgentsDir) ensureAgentDirPlaceholder("agents");
 
   const hostPromptsDir = resolveSnapshotMount(path.join(hostAgentDir, "prompts"), path.join(sandboxDir, "host-prompts"));
-  if (hostPromptsDir) fs.mkdirSync(path.join(agentDir, "prompts"), { recursive: true, mode: 0o700 });
+  if (hostPromptsDir) ensureAgentDirPlaceholder("prompts");
 
   // 1b. Stage dereferenced read-only snapshots of static global `~/.pi/` and `~/.pi/agent/`
   //     config files and resource dirs (strictly excluding dynamic/runtime/backup/secret paths).
@@ -2596,7 +2745,12 @@ export function prepareSandboxAgentDir(opts) {
     const snapDir = path.join(sandboxDir, spec.stageName);
     let staged = null;
     if (isDir) {
-      staged = resolveSnapshotMount(srcDir, snapDir, { validateRealTarget: validateGlobalRealTarget });
+      staged = resolveSnapshotMount(srcDir, snapDir, {
+        validateRealTarget: validateGlobalRealTarget,
+        shouldSkipEntry: RESOURCE_BUNDLE_DIR_NAMES.has(spec.relSource)
+          ? shouldSkipGlobalBundleEntry
+          : shouldSkipGlobalConfigEntry,
+      });
     } else if (fs.existsSync(snapDir)) {
       try { fs.rmSync(snapDir, { recursive: true, force: true }); } catch { /* best-effort */ }
     }
@@ -2604,7 +2758,7 @@ export function prepareSandboxAgentDir(opts) {
       globalDirStagedMap.set(spec.containerPath, { srcDir, staged });
       hostGlobalPiMounts.push({ hostPath: staged, containerPath: spec.containerPath });
       if (spec.agentPlaceholderDir) {
-        fs.mkdirSync(path.join(agentDir, spec.agentPlaceholderDir), { recursive: true, mode: 0o700 });
+        ensureAgentDirPlaceholder(spec.agentPlaceholderDir);
       }
     }
   }
@@ -2670,11 +2824,7 @@ export function prepareSandboxAgentDir(opts) {
     } catch { /* absent or non-empty peer file */ }
   }
   for (const relPlaceholder of nextAgentPlaceholders) {
-    const absPlaceholder = path.join(agentDir, ...relPlaceholder.split("/"));
-    fs.mkdirSync(path.dirname(absPlaceholder), { recursive: true, mode: 0o700 });
-    if (!fs.existsSync(absPlaceholder)) {
-      fs.writeFileSync(absPlaceholder, "", { mode: 0o600 });
-    }
+    ensureAgentFilePlaceholder(relPlaceholder);
   }
   if (nextAgentPlaceholders.size > 0) {
     writeJsonAtomic(placeholderManifestPath, [...nextAgentPlaceholders], 0o600);
@@ -2955,15 +3105,13 @@ export function prepareSandboxAgentDir(opts) {
   const hostAuthPath = path.join(hostAgentDir, "auth.json");
   const hasHostAuth = fs.existsSync(hostAuthPath);
   if (hasHostAuth) {
-    const placeholder = path.join(agentDir, "auth.json");
-    if (!fs.existsSync(placeholder)) fs.writeFileSync(placeholder, "", { mode: 0o600 });
+    ensureAgentFilePlaceholder("auth.json");
   }
 
   const hostModelsPath = path.join(hostAgentDir, "models.json");
   const hasHostModels = fs.existsSync(hostModelsPath);
   if (hasHostModels) {
-    const placeholder = path.join(agentDir, "models.json");
-    if (!fs.existsSync(placeholder)) fs.writeFileSync(placeholder, "", { mode: 0o600 });
+    ensureAgentFilePlaceholder("models.json");
   }
 
   log.info("sandbox_host_resources_staged", {
