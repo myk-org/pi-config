@@ -39,7 +39,11 @@ def _setup(tmp_path: Path, monkeypatch: MonkeyPatch, slugs: list[str]) -> Path:
     (docs / "assets").mkdir()
     (docs / "assets" / "style.css").write_text("body{}\n", encoding="utf-8")
     (docs / ".nojekyll").touch()
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir(exist_ok=True)
     monkeypatch.setattr(generate_docs, "DOCS_DIR", docs)
+    monkeypatch.setattr(generate_docs.Path, "home", _fake_home(isolated_home))
+    monkeypatch.setattr(generate_docs, "_discover_repo_url", lambda _docs_dir: "")
     return docs
 
 

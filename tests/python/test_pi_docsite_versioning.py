@@ -61,15 +61,15 @@ def test_package_exposes_a_version() -> None:
     assert version.count(".") == 2, f"expected a semver, got {version!r}"
 
 
-def test_wheel_metadata_matches_the_package() -> None:
+def test_wheel_metadata_matches_the_package(tmp_path: Path) -> None:
     """Build the wheel and read the version off the artifact, not the manifest.
 
     Asserting only the pyproject contract would pass even if the build backend
     ignored `dynamic`, which is the failure that actually ships a wrong version.
     """
+    import os
     import shutil
     import subprocess
-    import tempfile
     import zipfile
 
     if shutil.which("uv") is None:
@@ -78,23 +78,38 @@ def test_wheel_metadata_matches_the_package() -> None:
     # would mean a broken wheel build passes the suite, which is the packaging
     # break this test exists to catch.
 
-    with tempfile.TemporaryDirectory() as tmp:
-        result = subprocess.run(
-            ["uv", "build", "--project", str(PKG), "--wheel", "--out-dir", tmp],
-            capture_output=True,
-            text=True,
-            check=False,
+    staged_pkg = tmp_path / "pi-docsite"
+    shutil.copytree(
+        PKG,
+        staged_pkg,
+        ignore=shutil.ignore_patterns("build", "*.egg-info", "__pycache__", "tests"),
+    )
+    out_dir = tmp_path / "dist"
+    out_dir.mkdir()
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
+    uv_cache = tmp_path / "uv-cache"
+    uv_cache.mkdir()
+    env = os.environ | {
+        "HOME": str(isolated_home),
+        "UV_CACHE_DIR": str(uv_cache),
+    }
+
+    result = subprocess.run(
+        ["uv", "build", "--project", str(staged_pkg), "--wheel", "--out-dir", str(out_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert result.returncode == 0, f"wheel build failed:\n{result.stderr[-800:]}"
+    wheels = list(out_dir.glob("*.whl"))
+    assert wheels, "no wheel produced"
+    with zipfile.ZipFile(wheels[0]) as zf:
+        metadata = next(n for n in zf.namelist() if n.endswith("METADATA"))
+        version = next(
+            line.split(": ", 1)[1] for line in zf.read(metadata).decode().splitlines() if line.startswith("Version:")
         )
-        assert result.returncode == 0, f"wheel build failed:\n{result.stderr[-800:]}"
-        wheels = list(Path(tmp).glob("*.whl"))
-        assert wheels, "no wheel produced"
-        with zipfile.ZipFile(wheels[0]) as zf:
-            metadata = next(n for n in zf.namelist() if n.endswith("METADATA"))
-            version = next(
-                line.split(": ", 1)[1]
-                for line in zf.read(metadata).decode().splitlines()
-                if line.startswith("Version:")
-            )
 
     declared = _declared_version()
 

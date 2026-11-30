@@ -472,6 +472,7 @@ class TestReadOnlySqliteIndexes1285:
 
         with (
             patch("myk_pi_tools.reviews.status.get_project_root", return_value=tmp_path),
+            patch("myk_pi_tools.reviews.status.run_gh", return_value=(1, "", "no gh")),
             patch("myk_pi_tools.reviews.status.subprocess.run", side_effect=OSError("no gh")),
             patch("sqlite3.connect", side_effect=counting_connect),
         ):

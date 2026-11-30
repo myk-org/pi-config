@@ -6,6 +6,7 @@ import importlib
 import json
 import multiprocessing
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,24 @@ from install_sources import (  # noqa: E402
 )
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_install_module_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ``install.HOME`` aligned with the per-test isolated ``HOME``."""
+    install = sys.modules.get("install")
+    if install is not None:
+        monkeypatch.setattr(install, "HOME", Path.home())
+
+
+def _isolated_trail_auditor_env(tmp_path: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Isolate ``trail-allow-scripts.mjs`` subprocesses from host HOME and log output."""
+    env = dict(base_env if base_env is not None else os.environ)
+    isolated_home = tmp_path / "trail-auditor-home"
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    env["HOME"] = str(isolated_home)
+    env["PI_LOG_TRAIL_INSTALL"] = "off"
+    return env
 
 
 def _publish_trail_worker(
@@ -214,36 +233,74 @@ def _package_files_field() -> list[str]:
     return files
 
 
-def _ensure_ui_dist_pack_fixtures() -> None:
-    """Gitignored dist/ may be absent on a clean checkout. Write minimal
-    index.html so ``npm pack --ignore-scripts`` still lists dashboard entrypoints.
+def _stage_npm_pack_copy(stage: Path) -> None:
+    """Stage a temporary copy of packable repo entries so ``npm pack`` never writes to ``REPO``.
+
+    Gitignored ``dist/`` may be absent on a clean checkout. Write minimal
+    ``index.html`` fixtures only inside ``stage`` so ``npm pack --ignore-scripts``
+    still lists dashboard entrypoints without mutating the real repo tree.
     """
     log = create_logger("install-test")
+    stage.mkdir(parents=True, exist_ok=True)
+    ignore = shutil.ignore_patterns("node_modules", ".git", "__pycache__", ".venv", "*.pyc")
+    pkg_data = json.loads((REPO / "package.json").read_text(encoding="utf-8"))
+    top_entries = {
+        "package.json",
+        "README.md",
+        "LICENSE",
+        "CHANGELOG.md",
+        ".gitignore",
+        ".npmignore",
+        *(entry.split("/", 1)[0] for entry in pkg_data.get("files", []) if entry and not entry.startswith("!")),
+    }
+    for name in sorted(top_entries):
+        src = REPO / name
+        dst = stage / name
+        if not src.exists() or dst.exists():
+            continue
+        if src.is_dir():
+            shutil.copytree(src, dst, ignore=ignore)
+        else:
+            shutil.copy2(src, dst)
+
     for rel in (
         "extensions/pidash/pidash-ui/dist/index.html",
         "extensions/pidiff/pidiff-ui/dist/index.html",
     ):
-        path = REPO / rel
+        path = stage / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.is_file():
-            log.debug("ui dist already present path=%s", path)
+            log.debug("ui dist already present in stage path=%s", path)
             continue
         path.write_text("<!doctype html><title>pack-fixture</title>\n", encoding="utf-8")
-        log.debug("wrote ui dist pack fixture path=%s", path)
+        log.debug("wrote ui dist pack fixture in stage path=%s", path)
 
 
-def _npm_pack_paths() -> list[str]:
-    _ensure_ui_dist_pack_fixtures()
+def _npm_pack_paths(stage: Path) -> list[str]:
+    pkg_stage = stage / "pkg"
+    stage_home = stage / "home"
+    stage_home.mkdir(parents=True, exist_ok=True)
+    _stage_npm_pack_copy(pkg_stage)
+    env = os.environ | {
+        "HOME": str(stage_home),
+        "npm_config_cache": str(stage_home / ".npm"),
+    }
     result = subprocess.run(
         ["npm", "pack", "--dry-run", "--json", "--ignore-scripts"],
-        cwd=REPO,
+        cwd=pkg_stage,
         check=True,
         capture_output=True,
         text=True,
+        env=env,
     )
     payload = json.loads(result.stdout)
     listing = payload[0] if isinstance(payload, list) else payload
     return [entry["path"] if isinstance(entry, dict) else entry for entry in listing["files"]]
+
+
+@pytest.fixture(scope="module")
+def npm_pack_paths(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
+    return _npm_pack_paths(tmp_path_factory.mktemp("npm-pack-stage"))
 
 
 def test_npm_files_field_ships_pidash_pidiff_without_swallowing_node_modules() -> None:
@@ -255,22 +312,19 @@ def test_npm_files_field_ships_pidash_pidiff_without_swallowing_node_modules() -
         assert glob not in files
 
 
-def test_npm_pack_includes_pidash_pidiff_daemons() -> None:
-    paths = _npm_pack_paths()
-    assert npm_pack_paths_include_pidash_pidiff_runtime(paths) is True
+def test_npm_pack_includes_pidash_pidiff_daemons(npm_pack_paths: list[str]) -> None:
+    assert npm_pack_paths_include_pidash_pidiff_runtime(npm_pack_paths) is True
     for required in NPM_PACK_REQUIRED_PATHS:
-        assert required in paths
+        assert required in npm_pack_paths
 
 
-def test_npm_pack_includes_ui_source() -> None:
-    paths = _npm_pack_paths()
-    assert "extensions/pidash/pidash-ui/package.json" in paths
-    assert "extensions/pidiff/pidiff-ui/package.json" in paths
+def test_npm_pack_includes_ui_source(npm_pack_paths: list[str]) -> None:
+    assert "extensions/pidash/pidash-ui/package.json" in npm_pack_paths
+    assert "extensions/pidiff/pidiff-ui/package.json" in npm_pack_paths
 
 
-def test_npm_pack_includes_ui_dist() -> None:
-    paths = _npm_pack_paths()
-    assert npm_pack_paths_include_ui_dist(paths) is True
+def test_npm_pack_includes_ui_dist(npm_pack_paths: list[str]) -> None:
+    assert npm_pack_paths_include_ui_dist(npm_pack_paths) is True
 
 
 def test_package_json_prepack_builds_extension_uis() -> None:
@@ -307,6 +361,14 @@ def _tool(
 ) -> Any:
     _stub_questionary()
     install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", Path.home())
+    monkeypatch.delenv("QODO_HOME", raising=False)
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
+    monkeypatch.setattr(
+        install.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
+    )
     monkeypatch.setattr(
         install.shutil,
         "which",
@@ -526,7 +588,7 @@ def _successful_trail_install(
         if cmd == ["npm", "prefix", "-g"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(prefix))
         if len(cmd) >= 2 and cmd[0] == "node" and cmd[1].endswith("trail-allow-scripts.mjs"):
-            return real_run(cmd, **kwargs)
+            return real_run(cmd, **{**kwargs, "env": _isolated_trail_auditor_env(tmp_path, kwargs.get("env"))})
         if cmd[:3] == ["npm", "install", "-g"]:
             stage = Path(cmd[cmd.index("--prefix") + 1])
             stages.append(stage)
@@ -603,7 +665,7 @@ def _failed_second_trail_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         if cmd == ["npm", "prefix", "-g"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(prefix))
         if len(cmd) >= 2 and cmd[0] == "node" and cmd[1].endswith("trail-allow-scripts.mjs"):
-            return real_run(cmd, **kwargs)
+            return real_run(cmd, **{**kwargs, "env": _isolated_trail_auditor_env(tmp_path, kwargs.get("env"))})
         if cmd[:3] == ["npm", "install", "-g"]:
             stage = Path(cmd[cmd.index("--prefix") + 1])
             stages.append(stage)
@@ -1054,7 +1116,9 @@ def test_install_py_runs_standalone_without_install_sources(tmp_path: Path) -> N
         "def checkbox(*a, **kw): return None\n"
     )
 
-    env = os.environ | {"PYTHONPATH": str(stub_dir)}
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
+    env = os.environ | {"PYTHONPATH": str(stub_dir), "HOME": str(isolated_home)}
     help_proc = subprocess.run(
         [sys.executable, str(standalone_script), "--help"],
         cwd=tmp_path,
@@ -1164,6 +1228,8 @@ def test_step4_uses_agent_browser_chromium_and_binary_detection(
     assert install._is_chromium_installed() is False
 
     # Step 4 must be enabled when Node is present even before agent-browser is installed.
+    monkeypatch.delenv("QODO_HOME", raising=False)
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
     monkeypatch.setattr(install.shutil, "which", lambda _name: None)
     steps = install.build_steps(_prereqs(node=True))
     browser_tool = steps[3].tools[0]
@@ -1286,7 +1352,7 @@ def test_trail_native_install_npm10_uses_ignore_scripts_and_scoped_rebuild(
         if cmd == ["npm", "prefix", "-g"]:
             return subprocess.CompletedProcess(cmd, 0, stdout=str(prefix))
         if len(cmd) >= 2 and cmd[0] == "node" and cmd[1].endswith("trail-allow-scripts.mjs"):
-            return real_run(cmd, **kwargs)
+            return real_run(cmd, **{**kwargs, "env": _isolated_trail_auditor_env(tmp_path, kwargs.get("env"))})
         if cmd[:3] == ["npm", "install", "-g"]:
             stage = Path(cmd[cmd.index("--prefix") + 1])
             stages.append(stage)
@@ -1384,8 +1450,13 @@ def test_trail_prereqs_surfaces_auto_install_failure_reason(monkeypatch: pytest.
 def test_add_to_gitignore_uses_exact_line_match(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
+    home = tmp_path / "home"
+    home.mkdir()
     gi = tmp_path / "ignore"
     gi.write_text(".pi/memory/")  # substring of ".pi/" and no trailing newline
+    monkeypatch.setattr(install, "HOME", home)
+    monkeypatch.delenv("QODO_HOME", raising=False)
+    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
     monkeypatch.setattr(install, "_gitignore_path", lambda: str(gi))
     monkeypatch.setattr(install.shutil, "which", lambda _name: "/usr/bin/git")
     monkeypatch.setattr(
@@ -1880,8 +1951,14 @@ def test_workflow_cli_tools_disable_gh_when_package_manager_missing(
     monkeypatch.setattr(install, "HOME", tmp_path)
     monkeypatch.setattr(install, "SYSTEM", "Linux")
     monkeypatch.setattr(install, "ARCH", "x86_64")
+    monkeypatch.delenv("QODO_HOME", raising=False)
     monkeypatch.setattr(install.shutil, "which", lambda _name: None)
     monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
+    monkeypatch.setattr(
+        install.subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
+    )
 
     steps = install.build_steps(_prereqs(node=True))
     gh_tool = next(t for t in steps[5].tools if t.name == "gh")

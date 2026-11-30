@@ -459,7 +459,7 @@ class TestSharedPlumbing1299:
         repo = tmp_path / "repo"
         sub = repo / "nested" / "dir"
         sub.mkdir(parents=True)
-        git(repo, "init")
+        git(repo, "init", "-b", "main")
 
         assert find_git_root(sub) == repo.resolve()
         assert settings_commands._resolve_repo_root(sub) == repo.resolve()

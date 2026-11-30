@@ -734,9 +734,20 @@ def test_poll_github_branch_when_no_cli_state(monkeypatch: pytest.MonkeyPatch, t
     assert github_heuristic_ran["approved_detail"] is True
 
 
+def _isolate_fetch_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
+    """Import ``reviews.fetch`` and isolate its DB + dependency checks from host state."""
+    from myk_pi_tools.reviews import fetch as fetch_mod
+
+    real_review_db = fetch_mod.ReviewDB
+    isolated_db = tmp_path / "reviews.db"
+    monkeypatch.setattr(fetch_mod, "check_dependencies", lambda *_a, **_kw: None)
+    monkeypatch.setattr(fetch_mod, "ReviewDB", lambda *_a, **_kw: real_review_db(db_path=isolated_db))
+    return fetch_mod
+
+
 def test_fetch_run_cli_branch_used(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """fetch_run prefers the CLI threads and skips the GitHub sticky scrape."""
-    from myk_pi_tools.reviews import fetch as fetch_mod
+    fetch_mod = _isolate_fetch_run(monkeypatch, tmp_path)
 
     cli_threads: list[dict[str, Any]] = [
         {
@@ -806,7 +817,7 @@ def test_fetch_run_dedups_github_threads_covered_by_cli(monkeypatch: pytest.Monk
     the CLI session — same PRRT thread_id. The CLI entries are canonical;
     the GitHub twins (raw HTML bodies) must not double every finding.
     """
-    from myk_pi_tools.reviews import fetch as fetch_mod
+    fetch_mod = _isolate_fetch_run(monkeypatch, tmp_path)
 
     cli_threads: list[dict[str, Any]] = [
         {
@@ -923,7 +934,7 @@ def test_fetch_run_dedups_github_threads_covered_by_cli(monkeypatch: pytest.Monk
 
 def test_fetch_run_cli_failure_falls_back_to_github(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """CLI read failure → GitHub sticky scrape runs for that cycle."""
-    from myk_pi_tools.reviews import fetch as fetch_mod
+    fetch_mod = _isolate_fetch_run(monkeypatch, tmp_path)
 
     sticky_threads = [
         {
@@ -973,7 +984,7 @@ def test_fetch_run_cli_failure_falls_back_to_github(monkeypatch: pytest.MonkeyPa
 
 def test_fetch_run_stale_head_downgrades_cli_approval(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A push during the fetch must not let a stale CLI review approve."""
-    from myk_pi_tools.reviews import fetch as fetch_mod
+    fetch_mod = _isolate_fetch_run(monkeypatch, tmp_path)
 
     cli_state = {
         "source": "qodo-cli",
@@ -1020,7 +1031,7 @@ def test_fetch_run_stale_head_downgrades_cli_approval(monkeypatch: pytest.Monkey
 
 def test_fetch_run_same_head_keeps_cli_approval(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """No push during the fetch — the CLI approval stands."""
-    from myk_pi_tools.reviews import fetch as fetch_mod
+    fetch_mod = _isolate_fetch_run(monkeypatch, tmp_path)
 
     cli_state = {
         "source": "qodo-cli",
