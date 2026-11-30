@@ -1201,17 +1201,19 @@ describe("QaPanel & SidePanel layout regressions (#1597)", () => {
     const divs = elements(container, "div");
     const row1 = divs.find((el) => el.getAttribute("data-testid") === "pidash-infobar-controls");
     assert.ok(row1, "expected InfoBar Row 1 controls container");
-    const row1Class = row1.getAttribute("class") ?? "";
-    assert.match(row1Class, /\bflex-wrap\b/);
-    assert.match(row1Class, /\bgap-y-1\b/);
-    assert.doesNotMatch(row1Class, /\bh-7\b/);
+    const row1Tokens = new Set((row1.getAttribute("class") ?? "").trim().split(/\s+/));
+    assert.equal(row1Tokens.has("flex-wrap"), true);
+    assert.equal(row1Tokens.has("gap-y-1"), true);
+    assert.equal(row1Tokens.has("min-h-7"), true);
+    assert.equal(row1Tokens.has("h-7"), false);
 
     const qaBtn = elements(container, "button").find((btn) => btn.getAttribute("title") === "Human Q&A reader");
     assert.ok(qaBtn, "expected Human Q&A reader icon button in InfoBar");
 
     const actionsZone = divs.find((el) => (el.getAttribute("class") ?? "").includes("ml-auto"));
     assert.ok(actionsZone, "expected right-aligned actions zone in InfoBar Row 1");
-    assert.match(actionsZone.getAttribute("class") ?? "", /\bflex-wrap\b/);
-    assert.doesNotMatch(actionsZone.getAttribute("class") ?? "", /\bshrink-0\b/);
+    const actionsTokens = new Set((actionsZone.getAttribute("class") ?? "").trim().split(/\s+/));
+    assert.equal(actionsTokens.has("flex-wrap"), true);
+    assert.equal(actionsTokens.has("shrink-0"), false);
   });
 });
