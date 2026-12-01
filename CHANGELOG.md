@@ -1,5 +1,67 @@
 # Changelog
 
+## [7.2.0] - 2026-12-01
+
+- **Zero-dep `check-test-isolation` pre-commit hook & CI gate** — Added
+  `scripts/check-test-isolation.mjs` enforcing 6 unit-test sandbox isolation rules across TS/Node
+  and Python suites with `prek` and `tox` integration (#1630).
+- **Node/TS unit-test & logger host isolation** — Guarded `file-logger.ts`, `install-logger.mjs`,
+  and `podman-peer-image.mjs` under `NODE_TEST_CONTEXT`, resolved `TASKS_DIR` lazily, and stripped
+  `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` in `buildSafeGitEnv` (#1629).
+- **Podman entrypoint git-config isolation** — Scoped `HOME`/`XDG_CONFIG_HOME` to `$PEER_HOME` and
+  unset `GIT_CONFIG_*` in `scripts/podman-peer-entrypoint.sh` so `git config --global` never
+  touches host configs (#1624).
+- **SVG favicons & Status Page live green-dot badge** — Added cohesive dark-theme SVG favicons and
+  clean `/favicon.ico` handling across PiDash, PiDiff, and Status Page, plus a live `#3fb950`
+  green-dot tab badge whenever any hub repo has a PR ready (#1622).
+- **Unified TUI hover tooltips, configurable daemon binds & footer QR codes** — Added floating SGR
+  hover tooltips across footer slots, overlays (`/tasks`, `/coms`, `/async`, `/pi-config-settings`),
+  and collapsed cards, configurable `pidash_bind`/`pidiff_bind`/`statuspage_bind` (`127.0.0.1`
+  default) with live `pi-config:settings-changed` auto-rebind, and Unicode QR hover tooltips on
+  `pidash`/`pidiff`/`status` (#1617).
+- **Dream visibility & project-attached detached subagents in PiDash** — Showed `Dream` and all
+  `fireAndForget` subagents read-only in PiDash and attached parent-disconnected/worktree/sandbox
+  subagents to their owning project group (#1620).
+- **100% Podman peer config parity & unified headless guards** — Mirrored all static global
+  (`~/.pi`, `~/.pi/agent`) and project (`.pi`) config files plus `:rw` `memory/`/`data/` into
+  Podman peers and unified host-only subsystem guards under `isHeadlessChildSession()` (#1608).
+- **Real-time `/async` live streaming** — Streamed inline `text_delta`, `thinking_delta`, rich
+  `tool_execution_start`, and deduplicated `tool_execution_update` events live in `/async` detail
+  view with scroll-pin vs. auto-follow and PiDash parity (#1615).
+- **Shared dark theme CSS tokens** — Unified dark theme surface, border, text, and status tokens
+  across PiDash, PiDiff, and Status Page via `extensions/shared/ui/theme-tokens.css` (#1616).
+- **Live read-only nested subagents in PiDash** — Attached live subagents read-only nested under
+  their parent session with auto-removal on exit and zero Archived clutter (#1613).
+- **Removed built-in LSP tooling** — Removed built-in LSP extension, broker, API, and
+  installer/container tooling while gracefully ignoring stale `lsp_*` settings (#1609).
+- **Full command display in Discord approval prompts** — Removed 500-char truncation and rendered
+  clean markdown with balanced chunking in Discord approval prompts (#1604).
+- **Native `/qa` tree view** — Powered `/qa` from Pi's native `SessionManager.getTree()` with
+  `/tree` labels, multi-branch view, `navigateTree` jump, and PiDash `QaPanel` parity (#1602).
+- **Podman orphan-process reaping & `rtk proxy` unwrapping** — Reaped orphaned descendants in Podman
+  peer containers and unwrapped `rtk proxy`/`bypass`/`--` in `bash-policy.ts` (#1599).
+- **TypeScript AST architecture boundary gate** — Added `scripts/check-architecture.mjs` AST
+  boundary enforcement (`npm run check:arch`) (#1596).
+- **Bounded span-based secret redaction & skill/overlay curator** — Added ReDoS-bounded span
+  redaction (`extensions/shared/redaction-spans.ts`) and post-task skill/overlay curation (#1598).
+- **Opt-in backup-model automatic failover** — Added opt-in pre-stream backup-model failover with
+  configurable cooldown auto-return to primary (#1594).
+- **Universal non-TUI UI/Discord prompt guard** — Blocked gated commands immediately in non-TUI
+  sessions via shared `hasInteractiveTui(ctx)` without hanging on UI/Discord prompts (#1605).
+- **Optional workflow CLI tools in `scripts/install.py`** — Offered selectable `qodo`, `rtk`, and
+  `gh` installs in Step 7 aligned with `Containerfile.peer` (#1593).
+- **Delimiter-neutralized untrusted tool-result fences** — Wrapped untrusted tool results with
+  delimiter-neutralized data fences (#1586).
+- **Host `qodo` CLI & auth mirroring into Podman peers** — Mirrored `~/.qodo` into rootless Podman
+  COMS peers (#1592).
+- **Non-overflow HTTP/quota guard & codemode call annotation** — Guarded non-overflow HTTP/quota
+  errors from false context overflow and annotated pending codemode calls (#1587).
+- **Session self-healing & batched image pruning** — Self-healed malformed assistant messages,
+  closed interrupted tool calls, and pruned old tool-result images with prompt-cache-friendly batch
+  hysteresis (`session_kept_images`) (#1588).
+- **Zero-LLM memory lint, provenance & secret guard** — Added deterministic memory linting, quote
+  provenance tracking, and secret guards (#1589).
+
 ## [7.1.1] - 2026-11-29
 
 - **Unconditional CodeRabbit `--no-wait-rate-limit` handling** — Honored `--no-wait-rate-limit`
