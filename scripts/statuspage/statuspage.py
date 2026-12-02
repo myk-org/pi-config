@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -218,13 +219,35 @@ def atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
+DEFAULT_LOCK_TIMEOUT_SECONDS = 120.0
+_LOCK_POLL_INTERVAL_SECONDS = 0.05
+_MAX_FUTURE_CLOCK_SKEW = timedelta(seconds=5)
+
+
+def _resolve_lock_timeout(timeout: float | None) -> float:
+    """Resolve the lock acquisition timeout from explicit argument or ``PI_STATUSPAGE_LOCK_TIMEOUT``."""
+    if timeout is not None:
+        return max(0.0, float(timeout))
+    raw = os.environ.get("PI_STATUSPAGE_LOCK_TIMEOUT", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            log.warning("ignoring invalid PI_STATUSPAGE_LOCK_TIMEOUT=%r", raw)
+        else:
+            if parsed >= 0.0:
+                return parsed
+    return DEFAULT_LOCK_TIMEOUT_SECONDS
+
+
 @contextmanager
-def _statuspage_lock(out_dir: Path) -> Generator[None]:
-    """Serialize refreshes across processes for a given ``--out`` directory."""
+def _statuspage_lock(out_dir: Path, *, timeout: float | None = None) -> Generator[None]:
+    """Serialize refreshes across processes for a given ``--out`` directory with bounded wait."""
     out_dir.mkdir(parents=True, exist_ok=True)
     lock_path = out_dir / ".statuspage.lock"
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(lock_path), flags, 0o600)
+    effective_timeout = _resolve_lock_timeout(timeout)
     try:
         try:
             if hasattr(os, "fchmod"):
@@ -232,10 +255,32 @@ def _statuspage_lock(out_dir: Path) -> Generator[None]:
             else:
                 os.chmod(lock_path, 0o600)
         except OSError as exc:
-            log.debug("chmod_statuspage_lock_failed path=%s error=%s", lock_path, exc)
+            log.warning("chmod_statuspage_lock_failed path=%s error=%s", lock_path, exc)
         if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        log.debug("acquired statuspage lock path=%s", lock_path)
+            wait_start = time.monotonic()
+            logged_wait = False
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    elapsed = time.monotonic() - wait_start
+                    if not logged_wait:
+                        log.info(
+                            "waiting for statuspage lock path=%s timeout=%.1fs",
+                            lock_path,
+                            effective_timeout,
+                        )
+                        logged_wait = True
+                    if elapsed >= effective_timeout:
+                        raise TimeoutError(
+                            f"timed out after {effective_timeout:.1f}s waiting for statuspage lock {lock_path}"
+                        ) from None
+                    time.sleep(min(_LOCK_POLL_INTERVAL_SECONDS, max(0.0, effective_timeout - elapsed)))
+            if logged_wait:
+                log.info("acquired statuspage lock after %.2fs path=%s", time.monotonic() - wait_start, lock_path)
+            else:
+                log.debug("acquired statuspage lock path=%s", lock_path)
         try:
             yield
         finally:
@@ -268,7 +313,7 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
 
 
 def _existing_status_timestamp(status_path: Path) -> tuple[datetime | None, str]:
-    """Read ``fetch_started_at`` (falling back to ``generated_at``) from an existing ``status.json``."""
+    """Return the newest valid UTC timestamp across ``fetch_started_at`` and ``generated_at``."""
     if not status_path.is_file():
         return None, ""
     try:
@@ -277,12 +322,15 @@ def _existing_status_timestamp(status_path: Path) -> tuple[datetime | None, str]
         return None, ""
     if not isinstance(raw, dict):
         return None, ""
+    best_dt: datetime | None = None
+    best_raw = ""
     for key in ("fetch_started_at", "generated_at"):
         val = raw.get(key)
         parsed = _parse_iso_utc(val)
-        if parsed is not None:
-            return parsed, str(val).strip()
-    return None, ""
+        if parsed is not None and (best_dt is None or parsed > best_dt):
+            best_dt = parsed
+            best_raw = str(val).strip()
+    return best_dt, best_raw
 
 
 def _extract_author_login(raw_author: Any) -> str:
@@ -3902,7 +3950,6 @@ def _run_refresh(
         current_user: str | None = None
         kept_reports = []
         gone_for_cleanup: list[dict[str, Any]] = []
-        other_author_open: list[dict[str, Any]] = []
 
         for r in reports:
             num = r.get("number")
@@ -3937,7 +3984,12 @@ def _run_refresh(
                     )
                     kept_reports.append(r)
                     continue
-                other_author_open.append(r)
+                log.info(
+                    "omitting open worktree PR #%s from prs[] and no_pr[] (author=%s current_user=%s)",
+                    num,
+                    pr_author or "unknown",
+                    current_user or "unknown",
+                )
                 continue
 
             gone_for_cleanup.append(r)
@@ -3958,29 +4010,6 @@ def _run_refresh(
                     "changed_files": int((by_pr.get(r.get("number")) or {}).get("changed_files") or 0),
                 }
                 for r in gone_for_cleanup
-                if (by_pr.get(r.get("number")) or {}).get("branch")
-            )
-            no_pr = dedupe_branches(no_pr)
-        if other_author_open:
-            no_pr.extend(
-                {
-                    "branch": (by_pr.get(r.get("number")) or {}).get("branch") or "",
-                    "detached": False,
-                    "worktree": (by_pr.get(r.get("number")) or {}).get("worktree") or "",
-                    "reason": (
-                        f"PR #{r.get('number')} is open by @{r.get('author')} (not @me)"
-                        if current_user and r.get("author")
-                        else (
-                            f"PR #{r.get('number')} is open by @{r.get('author')} (current user unknown)"
-                            if r.get("author")
-                            else f"PR #{r.get('number')} is open (author unknown)"
-                        )
-                    ),
-                    "head_short": str((by_pr.get(r.get("number")) or {}).get("local_sha") or "")[:8],
-                    "dirty": bool((by_pr.get(r.get("number")) or {}).get("dirty")),
-                    "changed_files": int((by_pr.get(r.get("number")) or {}).get("changed_files") or 0),
-                }
-                for r in other_author_open
                 if (by_pr.get(r.get("number")) or {}).get("branch")
             )
             no_pr = dedupe_branches(no_pr)
@@ -4116,18 +4145,27 @@ def _run_refresh(
     status_path = out / "status.json"
     existing_dt, existing_raw = _existing_status_timestamp(status_path)
     current_dt = _parse_iso_utc(fetch_started_at)
+    write_now = datetime.now(UTC)
     if existing_dt is not None and current_dt is not None and existing_dt > current_dt:
-        log.warning(
-            "skipping stale statuspage write out=%s existing=%s fetch_started_at=%s",
-            out,
-            existing_raw,
-            fetch_started_at,
-        )
-        print(
-            f"statuspage: skipping stale write to {status_path} "
-            f"(existing={existing_raw} > fetch_started_at={fetch_started_at})"
-        )
-        return 0
+        if existing_dt > write_now + _MAX_FUTURE_CLOCK_SKEW:
+            log.warning(
+                "existing status.json timestamp is ahead of wall clock; overriding out=%s existing=%s now=%s",
+                out,
+                existing_raw,
+                write_now.isoformat(timespec="seconds"),
+            )
+        else:
+            log.warning(
+                "skipping stale statuspage write out=%s existing=%s fetch_started_at=%s",
+                out,
+                existing_raw,
+                fetch_started_at,
+            )
+            print(
+                f"statuspage: skipping stale write to {status_path} "
+                f"(existing={existing_raw} > fetch_started_at={fetch_started_at})"
+            )
+            return 0
 
     atomic_write_text(status_path, json.dumps(payload, indent=2) + "\n")
 
@@ -4191,15 +4229,20 @@ def main(argv: list[str] | None = None) -> int:
         out = (Path(repo_path) / ".pi" / "tmp" / "statuspage").resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    with _statuspage_lock(out):
-        return _run_refresh(
-            args,
-            repo_path=repo_path,
-            cfg=cfg,
-            repo=repo,
-            default_branch=default_branch,
-            out=out,
-        )
+    try:
+        with _statuspage_lock(out):
+            return _run_refresh(
+                args,
+                repo_path=repo_path,
+                cfg=cfg,
+                repo=repo,
+                default_branch=default_branch,
+                out=out,
+            )
+    except TimeoutError as exc:
+        log.warning("statuspage lock contention timeout out=%s error=%s", out, exc)
+        print(f"statuspage: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

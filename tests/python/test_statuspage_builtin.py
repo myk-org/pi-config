@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import importlib.util
 import json
+import logging
 import os
 import re
 import stat
@@ -13,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -2371,9 +2373,7 @@ print("[]")
     return gh_path
 
 
-def test_cross_process_flock_serializes_concurrent_statuspage_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cross_process_flock_serializes_concurrent_statuspage_runs(tmp_path: Path) -> None:
     """Two concurrent statuspage.py processes targeting the same --out serialize cleanly via fcntl.flock."""
     repo_dir = tmp_path / "flock-repo"
     head = _init_git_repo(repo_dir, with_stage=False)
@@ -2452,16 +2452,79 @@ def test_cross_process_flock_serializes_concurrent_statuspage_runs(
     events = [line.strip() for line in trace_log.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert events == ["enter:1", "exit:1", "enter:2", "exit:2"], f"runs overlapped: {events}"
 
-    lock_file = out_dir / ".statuspage.lock"
-    assert lock_file.is_file()
-    assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
-
     final_data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
     assert final_data.get("fetch_started_at")
     assert [p["number"] for p in final_data["prs"]] == [20]
 
-    monkeypatch.setattr(sp_verify, "_authored_open_prs", lambda _repo, _path: {20})
-    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/flock"]) == 0
+
+def test_statuspage_lock_file_enforces_0o600_permissions(tmp_path: Path) -> None:
+    """_statuspage_lock creates and tightens <out>/.statuspage.lock to owner-only 0o600 mode."""
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    lock_file = out_dir / ".statuspage.lock"
+    lock_file.write_text("", encoding="utf-8")
+    lock_file.chmod(0o644)
+
+    with sp._statuspage_lock(out_dir):
+        assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
+
+
+def test_statuspage_lock_logs_warning_when_chmod_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Recoverable fchmod/chmod permission failures on .statuspage.lock are logged at WARNING level."""
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def fail_chmod(*_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError("simulated chmod denied")
+
+    if hasattr(os, "fchmod"):
+        monkeypatch.setattr(os, "fchmod", fail_chmod)
+    else:
+        monkeypatch.setattr(os, "chmod", fail_chmod)
+
+    with caplog.at_level(logging.WARNING, logger="statuspage"), sp._statuspage_lock(out_dir):
+        pass
+
+    assert any(
+        rec.levelno == logging.WARNING and "chmod_statuspage_lock_failed" in rec.getMessage() for rec in caplog.records
+    )
+
+
+def test_statuspage_lock_times_out_when_contended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A contended .statuspage.lock fails with a clear timeout message instead of hanging indefinitely."""
+    if sp.fcntl is None:
+        pytest.skip("fcntl not available on this platform")
+    repo_dir = tmp_path / "contended-repo"
+    _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("PI_STATUSPAGE_LOCK_TIMEOUT", "0.1")
+
+    with sp._statuspage_lock(out_dir):
+        rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/contended", "--out", str(out_dir), "--skip-qodo"])
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "timed out" in captured.err
+    assert ".statuspage.lock" in captured.err
+
+
+def test_verify_statuspage_passes_with_statuspage_lock_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """verify_statuspage.main succeeds when <out>/.statuspage.lock sits alongside status.json and index.html."""
+    out_dir = tmp_path / "out"
+    with sp._statuspage_lock(out_dir):
+        pass
+    assert (out_dir / ".statuspage.lock").is_file()
+
+    payload = _make_payload("acme/lock-verify", [_make_pr_stub(20, ready_for_user=True)])
+    _rendered, rc = _render_and_verify(monkeypatch, out_dir, payload)
+    assert rc == 0
 
 
 def test_statuspage_lock_does_not_affect_local_fingerprint(tmp_path: Path) -> None:
@@ -2490,9 +2553,12 @@ def test_monotonic_fetch_started_at_refuses_older_overwrite(
     out_dir = tmp_path / "out"
     out_dir.mkdir()
 
+    now = datetime.now(UTC)
+    existing_ts = (now - timedelta(seconds=5)).isoformat(timespec="microseconds")
+    older_fetch_ts = (now - timedelta(seconds=30)).isoformat(timespec="microseconds")
     newer_snapshot = {
-        "fetch_started_at": "2099-01-01T00:00:00.000000+00:00",
-        "generated_at": "2099-01-01T00:00:01+00:00",
+        "fetch_started_at": existing_ts,
+        "generated_at": (now - timedelta(seconds=4)).isoformat(timespec="seconds"),
         "repo": "acme/mono",
         "prs": [{"number": 999}],
     }
@@ -2500,6 +2566,7 @@ def test_monotonic_fetch_started_at_refuses_older_overwrite(
     (out_dir / "index.html").write_text("<!-- newer-sentinel -->", encoding="utf-8")
 
     _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "_utc_now_iso", lambda: older_fetch_ts)
     monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
     monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
 
@@ -2512,6 +2579,38 @@ def test_monotonic_fetch_started_at_refuses_older_overwrite(
     assert (out_dir / "index.html").read_text(encoding="utf-8") == "<!-- newer-sentinel -->"
 
 
+def test_monotonic_guard_checks_generated_at_even_when_fetch_started_at_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Stale-write guard compares max(fetch_started_at, generated_at) so a newer generated_at still blocks."""
+    repo_dir = tmp_path / "gen-newer-repo"
+    _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    now = datetime.now(UTC)
+    existing_snapshot = {
+        "fetch_started_at": (now - timedelta(seconds=40)).isoformat(timespec="microseconds"),
+        "generated_at": (now - timedelta(seconds=5)).isoformat(timespec="seconds"),
+        "repo": "acme/gen-newer",
+        "prs": [{"number": 777}],
+    }
+    older_fetch_ts = (now - timedelta(seconds=30)).isoformat(timespec="microseconds")
+    (out_dir / "status.json").write_text(json.dumps(existing_snapshot), encoding="utf-8")
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "_utc_now_iso", lambda: older_fetch_ts)
+    monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
+    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/gen-newer", "--out", str(out_dir), "--skip-qodo"])
+    captured = capsys.readouterr()
+
+    assert rc == 0
+    assert "skipping stale write" in captured.out
+    assert json.loads((out_dir / "status.json").read_text(encoding="utf-8")) == existing_snapshot
+
+
 def test_monotonic_guard_falls_back_to_generated_at_when_fetch_started_at_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2521,14 +2620,17 @@ def test_monotonic_guard_falls_back_to_generated_at_when_fetch_started_at_missin
     out_dir = tmp_path / "out"
     out_dir.mkdir()
 
+    now = datetime.now(UTC)
     legacy_newer = {
-        "generated_at": "2099-01-01T00:00:01+00:00",
+        "generated_at": (now - timedelta(seconds=5)).isoformat(timespec="seconds"),
         "repo": "acme/legacy-mono",
         "prs": [{"number": 555}],
     }
+    older_fetch_ts = (now - timedelta(seconds=30)).isoformat(timespec="microseconds")
     (out_dir / "status.json").write_text(json.dumps(legacy_newer), encoding="utf-8")
 
     _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "_utc_now_iso", lambda: older_fetch_ts)
     monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
     monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
 
@@ -2538,6 +2640,38 @@ def test_monotonic_guard_falls_back_to_generated_at_when_fetch_started_at_missin
     assert rc == 0
     assert "skipping stale write" in captured.out
     assert json.loads((out_dir / "status.json").read_text(encoding="utf-8")) == legacy_newer
+
+
+def test_monotonic_guard_recovers_after_backwards_clock_jump(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A future-dated status.json from a backwards clock jump is overridden so refreshes never freeze."""
+    repo_dir = tmp_path / "clock-jump-repo"
+    _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    future_ts = (datetime.now(UTC) + timedelta(minutes=10)).isoformat(timespec="microseconds")
+    future_snapshot = {
+        "fetch_started_at": future_ts,
+        "generated_at": future_ts,
+        "repo": "acme/clock-jump",
+        "prs": [{"number": 404}],
+    }
+    (out_dir / "status.json").write_text(json.dumps(future_snapshot), encoding="utf-8")
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
+    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
+
+    with caplog.at_level(logging.WARNING, logger="statuspage"):
+        rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/clock-jump", "--out", str(out_dir), "--skip-qodo"])
+
+    assert rc == 0
+    updated = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert updated["prs"] == []
+    assert updated["fetch_started_at"] != future_ts
+    assert any("ahead of wall clock" in rec.getMessage() for rec in caplog.records)
 
 
 def test_freshly_merged_pr_state_excluded_from_prs_and_routed_to_merged(
@@ -2718,10 +2852,10 @@ def test_lagging_pr_list_preserves_open_worktree_pr_for_matching_author(
     assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/lag-list"]) == 0
 
 
-def test_open_worktree_pr_by_other_author_excluded_without_false_closed_reason(
+def test_open_worktree_pr_by_other_author_excluded_from_prs_and_no_pr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An open worktree PR authored by someone else is excluded from prs[] without falsely calling it closed."""
+    """An open worktree PR authored by someone else is omitted from prs[] and no_pr[] (never labeled PR-free)."""
     repo_dir = tmp_path / "other-author-repo"
     head = _init_git_repo(repo_dir, with_stage=False)
     out_dir = tmp_path / "out"
@@ -2782,7 +2916,4 @@ def test_open_worktree_pr_by_other_author_excluded_without_false_closed_reason(
 
     data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
     assert data["prs"] == []
-    assert len(data["no_pr"]) == 1
-    assert "no longer open" not in data["no_pr"][0]["reason"]
-    assert "due for cleanup" not in data["no_pr"][0]["reason"]
-    assert "@bob" in data["no_pr"][0]["reason"]
+    assert data["no_pr"] == []
