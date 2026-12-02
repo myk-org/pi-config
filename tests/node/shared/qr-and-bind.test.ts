@@ -279,6 +279,21 @@ describe("per-service *_bind settings, PiDash API, and daemon origin/loopback gu
     assert.equal(isAllowedBrowserOrigin("https://evil.example", "100.64.1.2:19190", "0.0.0.0"), false);
   });
 
+  it("allows 127.0.0.0/8 loopback browser origins when bound to alternate loopback addresses like 127.0.0.2 while rejecting non-loopback/malformed origins", () => {
+    assert.equal(isAllowedBrowserOrigin("http://127.0.0.2:19190", "127.0.0.2:19190", "127.0.0.2"), true);
+    assert.equal(isAllowedBrowserOrigin("https://127.0.0.2:19190", "127.0.0.2:19190", "127.0.0.2"), true);
+    assert.equal(isAllowedBrowserOrigin("http://127.255.255.254:19190", "127.255.255.254:19190", "127.255.255.254"), true);
+    assert.equal(isAllowedBrowserOrigin("http://localhost:19190", "127.0.0.2:19190", "127.0.0.2"), true);
+    assert.equal(isAllowedBrowserOrigin("http://[::1]:19190", "[::1]:19190", "::1"), true);
+
+    assert.equal(isAllowedBrowserOrigin("http://evil.example:19190", "127.0.0.2:19190", "127.0.0.2"), false);
+    assert.equal(isAllowedBrowserOrigin("http://192.168.1.5:19190", "127.0.0.2:19190", "127.0.0.2"), false);
+    assert.equal(isAllowedBrowserOrigin("ws://127.0.0.2:19190", "127.0.0.2:19190", "127.0.0.2"), false);
+    assert.equal(isAllowedBrowserOrigin("http://127.0.0.2:19190/path", "127.0.0.2:19190", "127.0.0.2"), false);
+    assert.equal(isAllowedBrowserOrigin("http://127.1:19190", "127.0.0.2:19190", "127.0.0.2"), false);
+    assert.equal(isAllowedBrowserOrigin("http://127.0.0.2:99999", "127.0.0.2:19190", "127.0.0.2"), false);
+  });
+
   it("permits local self-connects on concrete non-wildcard interface binds while blocking remote peers", () => {
     assert.equal(isLocalHostClient("127.0.0.1", "0.0.0.0"), true);
     assert.equal(isLocalHostClient("192.168.1.50", "192.168.1.50", "192.168.1.50"), true);

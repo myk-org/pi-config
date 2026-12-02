@@ -1061,4 +1061,57 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
       rmSync(uiDir, { recursive: true, force: true });
     }
   });
+
+  it("accepts same-origin /ws/browser on alternate loopback bind 127.0.0.2 while rejecting non-loopback origins", async (t) => {
+    if (!(await canBindHost("127.0.0.2"))) {
+      t.skip("127.0.0.2 not bindable on this host");
+      return;
+    }
+    const uiDir = makeTempDir("pidash-loop2-ui-");
+    writeFileSync(join(uiDir, "index.html"), "<!doctype html><html><body>ok</body></html>");
+    const daemon = createDaemonServer({
+      port: 0,
+      uiDir,
+      uiName: "pidash-ui",
+      log: () => {},
+      listenAddress: "127.0.0.2",
+      onPiMessage: () => {},
+      onPiClose: () => {},
+    });
+    let boundPort = 0;
+    await new Promise<void>((resolvePromise) => {
+      daemon.server.listen(0, "127.0.0.2", () => {
+        const addr = daemon.server.address();
+        assert.ok(addr && typeof addr !== "string");
+        boundPort = addr.port;
+        resolvePromise();
+      });
+    });
+    try {
+      const okWs = new WebSocket(`ws://127.0.0.2:${boundPort}/ws/browser`, {
+        headers: { Host: `127.0.0.2:${boundPort}`, Origin: `http://127.0.0.2:${boundPort}` },
+      });
+      await new Promise<void>((res, rej) => {
+        okWs.once("open", () => res());
+        okWs.once("error", rej);
+      });
+      okWs.close();
+
+      for (const badOrigin of [`http://192.168.1.5:${boundPort}`, `http://evil.example:${boundPort}`]) {
+        const status = await new Promise<number>((resolvePromise, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.2:${boundPort}/ws/browser`, {
+            headers: { Host: `127.0.0.2:${boundPort}`, Origin: badOrigin },
+          });
+          ws.once("unexpected-response", (_req, res) => resolvePromise(res.statusCode ?? 0));
+          ws.once("open", () => { ws.close(); reject(new Error(`expected 403 for ${badOrigin}`)); });
+        });
+        assert.equal(status, 403, `expected 403 for ${badOrigin}`);
+      }
+    } finally {
+      await new Promise<void>((r) => daemon.browserWss.close(() => r()));
+      await new Promise<void>((r) => daemon.piWss.close(() => r()));
+      await new Promise<void>((r) => daemon.server.close(() => r()));
+      rmSync(uiDir, { recursive: true, force: true });
+    }
+  });
 });

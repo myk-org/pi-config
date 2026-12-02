@@ -177,7 +177,21 @@ const WebSocket = _require("ws");
 
 // ── Types ───────────────────────────────────────────────────────────
 
-const LOOPBACK_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
+function isLoopbackOrigin(origin: string): boolean {
+  const trimmed = origin.trim();
+  if (!/^https?:\/\/[^/?#@]+$/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+      return false;
+    }
+    const rawAuthority = trimmed.replace(/^https?:\/\//i, "");
+    return isValidDaemonHostHeader(rawAuthority, DEFAULT_BIND_ADDRESS);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Parse a daemon listen address from CLI `--bind <addr>` / `--bind=<addr>`,
@@ -207,7 +221,7 @@ export function parseBindArgFromArgv(
  * Validate a browser `Origin` header against the daemon's configured `listenAddress`
  * without artificial RFC 1918 IP-range scoping:
  * - If an explicit `customOriginPattern` is provided, use it.
- * - If bound to loopback (`127.0.0.1` / `::1`), accept only loopback origins.
+ * - If bound to loopback (`127.0.0.0/8`, `::1`), accept only loopback `http(s)://` origins.
  * - If bound to a non-loopback address (`0.0.0.0`, `::`, concrete IP), accept loopback
  *   origins and same-origin `http(s)://` requests whose authority matches the `Host` header.
  */
@@ -219,7 +233,7 @@ export function isAllowedBrowserOrigin(
 ): boolean {
   if (!origin) return true;
   if (customOriginPattern) return customOriginPattern.test(origin);
-  if (LOOPBACK_ORIGIN_RE.test(origin)) return true;
+  if (isLoopbackOrigin(origin)) return true;
   if (isLoopbackBindAddress(listenAddress)) return false;
   if (!hostHeader || !isValidDaemonHostHeader(hostHeader, listenAddress)) return false;
   try {
