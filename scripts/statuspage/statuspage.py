@@ -21,21 +21,29 @@ import fnmatch
 import functools
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from html import escape as html_escape
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger("statuspage")
 
@@ -210,6 +218,174 @@ def atomic_write_text(path: Path, content: str) -> None:
             except OSError:
                 pass
         raise
+
+
+DEFAULT_LOCK_TIMEOUT_SECONDS = 120.0
+_LOCK_POLL_INTERVAL_SECONDS = 0.05
+_MAX_FUTURE_CLOCK_SKEW = timedelta(seconds=5)
+
+
+def _resolve_lock_timeout(timeout: float | None) -> float:
+    """Resolve a finite, non-negative lock timeout from explicit argument or ``PI_STATUSPAGE_LOCK_TIMEOUT``."""
+    if timeout is not None:
+        parsed_arg = float(timeout)
+        if math.isfinite(parsed_arg) and parsed_arg >= 0.0:
+            return parsed_arg
+        log.warning(
+            "ignoring invalid lock timeout argument=%r; using default %.1fs", timeout, DEFAULT_LOCK_TIMEOUT_SECONDS
+        )
+        return DEFAULT_LOCK_TIMEOUT_SECONDS
+    raw = os.environ.get("PI_STATUSPAGE_LOCK_TIMEOUT", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            log.warning("ignoring invalid PI_STATUSPAGE_LOCK_TIMEOUT=%r", raw)
+        else:
+            if math.isfinite(parsed) and parsed >= 0.0:
+                return parsed
+            log.warning("ignoring non-finite or negative PI_STATUSPAGE_LOCK_TIMEOUT=%r", raw)
+    return DEFAULT_LOCK_TIMEOUT_SECONDS
+
+
+@contextmanager
+def _statuspage_lock(out_dir: Path, *, timeout: float | None = None) -> Generator[None]:
+    """Serialize refreshes across processes for a given ``--out`` directory with bounded wait."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = out_dir / ".statuspage.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    effective_timeout = _resolve_lock_timeout(timeout)
+    try:
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:
+                os.chmod(lock_path, 0o600)
+        except OSError as exc:
+            log.warning("chmod_statuspage_lock_failed path=%s error=%s", lock_path, exc)
+        if fcntl is not None:
+            wait_start = time.monotonic()
+            logged_wait = False
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    elapsed = time.monotonic() - wait_start
+                    if not logged_wait:
+                        log.info(
+                            "waiting for statuspage lock path=%s timeout=%.1fs",
+                            lock_path,
+                            effective_timeout,
+                        )
+                        logged_wait = True
+                    if elapsed >= effective_timeout:
+                        raise TimeoutError(
+                            f"timed out after {effective_timeout:.1f}s waiting for statuspage lock {lock_path}"
+                        ) from None
+                    time.sleep(min(_LOCK_POLL_INTERVAL_SECONDS, max(0.0, effective_timeout - elapsed)))
+            if logged_wait:
+                log.info("acquired statuspage lock after %.2fs path=%s", time.monotonic() - wait_start, lock_path)
+            else:
+                log.debug("acquired statuspage lock path=%s", lock_path)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            log.debug("released statuspage lock path=%s", lock_path)
+    finally:
+        os.close(fd)
+
+
+def _utc_now_iso() -> str:
+    """Return the current UTC timestamp in microsecond-precision ISO-8601 format."""
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime, or None if invalid."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _existing_status_timestamp(status_path: Path) -> tuple[datetime | None, str]:
+    """Return the newest valid UTC timestamp across ``fetch_started_at`` and ``generated_at``."""
+    if not status_path.is_file():
+        return None, ""
+    try:
+        raw = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None, ""
+    if not isinstance(raw, dict):
+        return None, ""
+    best_dt: datetime | None = None
+    best_raw = ""
+    for key in ("fetch_started_at", "generated_at"):
+        val = raw.get(key)
+        parsed = _parse_iso_utc(val)
+        if parsed is not None and (best_dt is None or parsed > best_dt):
+            best_dt = parsed
+            best_raw = str(val).strip()
+    return best_dt, best_raw
+
+
+def _extract_author_login(raw_author: Any) -> str:
+    """Normalize a GitHub PR author field (``{"login": "..."}`` or bare string) into a login."""
+    if isinstance(raw_author, dict):
+        return str(raw_author.get("login") or "").strip()
+    return str(raw_author or "").strip()
+
+
+def _current_gh_login(listed: Sequence[dict[str, Any]]) -> str:
+    """Resolve the authenticated GitHub login, reusing ``listed`` (already ``--author @me``) when possible."""
+    for item in listed:
+        if isinstance(item, dict):
+            login = _extract_author_login(item.get("author"))
+            if login:
+                return login
+    user = gh_json(["api", "user"])
+    if isinstance(user, dict):
+        return str(user.get("login") or "").strip()
+    return ""
+
+
+def _is_report_non_open(report: dict[str, Any]) -> bool:
+    """Return True when a PR report explicitly shows a merged or closed state."""
+    if str(report.get("merged_at") or "").strip():
+        return True
+    state = str(report.get("state") or "").strip().upper()
+    return bool(state and state != "OPEN")
+
+
+def _is_report_merged(report: dict[str, Any]) -> bool:
+    """Return True when a PR report indicates the PR was merged."""
+    if str(report.get("merged_at") or "").strip():
+        return True
+    return str(report.get("state") or "").strip().upper() == "MERGED"
+
+
+def _merged_entry_from_report(report: dict[str, Any], repo: str) -> dict[str, Any]:
+    """Convert a merged PR report into the schema expected by ``payload['merged']``."""
+    number = report["number"]
+    return {
+        "number": number,
+        "title": report.get("title") or "",
+        "url": report.get("url") or (f"https://github.com/{repo}/pull/{number}" if repo else ""),
+        "mergedAt": str(report.get("merged_at") or ""),
+        "mergeCommit": report.get("merge_commit"),
+    }
 
 
 def run(cmd: list[str], timeout: int = 120, stdin: str | None = None, cwd: str | None = None) -> tuple[int, str, str]:
@@ -2417,7 +2593,7 @@ def pr_report(
         "--repo",
         repo,
         "--json",
-        "number,title,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,updatedAt,body",
+        "number,title,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,updatedAt,body,state,mergedAt,author,mergeCommit",
     ])
     if not pr:
         return {
@@ -2429,6 +2605,26 @@ def pr_report(
 
     head = pr.get("headRefOid") or ""
     pr_url = pr.get("url") or f"https://github.com/{repo}/pull/{number}"
+    raw_state = str(pr.get("state") or "").strip().upper()
+    merged_at = str(pr.get("mergedAt") or "").strip()
+    author_login = _extract_author_login(pr.get("author"))
+    effective_state = "MERGED" if merged_at else raw_state
+    if merged_at or (raw_state and raw_state != "OPEN"):
+        log.debug("pr_report early-exit non-open PR #%s state=%s merged_at=%s", number, effective_state, merged_at)
+        return {
+            "number": pr["number"],
+            "title": pr.get("title") or "",
+            "url": pr_url,
+            "branch": pr.get("headRefName"),
+            "head": head,
+            "head_short": head[:8],
+            "state": effective_state,
+            "merged_at": merged_at,
+            "author": author_login,
+            "merge_commit": pr.get("mergeCommit"),
+            "unpushed": unpushed,
+            "worktree_reason": worktree_reason,
+        }
     checks = gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,state,bucket,link"]) or []
     check_runs = _fetch_commit_check_runs(repo, head)
     gate = next(
@@ -2747,6 +2943,9 @@ def pr_report(
         "branch": pr.get("headRefName"),
         "head": head,
         "head_short": head[:8],
+        "state": effective_state,
+        "merged_at": merged_at,
+        "author": author_login,
         "draft": pr.get("isDraft"),
         "mergeable": pr.get("mergeable"),
         "merge_state_status": pr.get("mergeStateStatus") or "",
@@ -2871,7 +3070,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
                 "--limit",
                 "200",
                 "--json",
-                "number,headRefName,state,headRefOid",
+                "number,headRefName,state,headRefOid,mergedAt",
             ])
             or []
         )
@@ -2919,13 +3118,18 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
         rc_rem, rem_out, _ = run(["git", "-C", repo_path, "rev-parse", "--verify", "--quiet", f"origin/{wt_branch}"])
         remote_sha = rem_out.strip() if rc_rem == 0 else None
         pr = prs_by_branch.get(wt_branch)
+        pr_effective_state = (
+            "MERGED"
+            if pr and str(pr.get("mergedAt") or "").strip()
+            else (str(pr.get("state") or "").strip().upper() if pr else None)
+        )
         if remote_sha is None:
             reason = "excluded: branch not on remote"
         elif pr is None:
             reason = "excluded: no pr for branch"
-        elif pr.get("state") == "MERGED":
+        elif pr_effective_state == "MERGED":
             reason = "excluded: pr merged"
-        elif pr.get("state") == "CLOSED":
+        elif pr_effective_state == "CLOSED":
             reason = "excluded: pr closed"
         elif remote_sha != wt_sha:
             reason = "excluded: unpushed commits"
@@ -2939,7 +3143,7 @@ def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
             "local_sha": wt_sha,
             "remote_sha": remote_sha,
             "pr": pr["number"] if pr else None,
-            "pr_state": pr.get("state") if pr else None,
+            "pr_state": pr_effective_state if pr else None,
             "pr_head": pr.get("headRefOid") if pr else None,
             "reason": reason,
             "dirty": dirty,
@@ -3615,30 +3819,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    try:
-        args = parser.parse_args(argv)
-    except SystemExit as exc:
-        code = exc.code
-        return int(code) if isinstance(code, int) else (1 if code else 0)
-
-    if args.self_check:
-        self_check()
-        print("self-check ok")
-        return 0
-
-    repo_path = str(Path(args.repo_path).resolve())
-    cfg = load_config(repo_path, config_path=args.config or None)
-    repo = args.repo or str(cfg.get("repo") or "") or discover_repo(repo_path)
-    default_branch = str(cfg.get("default_branch") or "main")
-
-    if args.out:
-        raw_out = Path(args.out)
-        out = raw_out.resolve() if raw_out.is_absolute() else (Path.cwd() / raw_out).resolve()
-    else:
-        out = (Path(repo_path) / ".pi" / "tmp" / "statuspage").resolve()
-    out.mkdir(parents=True, exist_ok=True)
+def _run_refresh(
+    args: argparse.Namespace,
+    *,
+    repo_path: str,
+    cfg: dict[str, Any],
+    repo: str,
+    default_branch: str,
+    out: Path,
+) -> int:
+    """Collect live GitHub/worktree state and atomically write ``status.json`` + ``index.html``."""
+    fetch_started_at = _utc_now_iso()
 
     prs = list(args.only) if args.only else []
     no_pr: list[dict[str, Any]] = []
@@ -3692,13 +3883,16 @@ def main(argv: list[str] | None = None) -> int:
                     "--state",
                     "open",
                     "--json",
-                    "number",
+                    "number,author",
                     "--limit",
                     "50",
                 ])
                 or []
             )
-        prs = sorted(set(prs) | {item["number"] for item in listed} | set(args.prs or []))
+        listed_numbers = {
+            item["number"] for item in listed if isinstance(item, dict) and item.get("number") is not None
+        }
+        prs = sorted(set(prs) | listed_numbers | set(args.prs or []))
 
     local_path = out / "local-checks.json"
     local: dict[str, Any] = {}
@@ -3741,11 +3935,75 @@ def main(argv: list[str] | None = None) -> int:
     else:
         reports = []
 
-    if not args.only:
-        still_open = {item["number"] for item in listed} | set(args.prs or [])
-        gone = [r for r in reports if r.get("number") not in still_open]
-        if gone:
-            reports = [r for r in reports if r.get("number") in still_open]
+    freshly_merged: list[dict[str, Any]] = []
+    if args.only:
+        kept_reports: list[dict[str, Any]] = []
+        for r in reports:
+            if _is_report_non_open(r):
+                log.info(
+                    "excluding non-open PR #%s state=%s merged_at=%s",
+                    r.get("number"),
+                    r.get("state") or "",
+                    r.get("merged_at") or "",
+                )
+                if _is_report_merged(r):
+                    freshly_merged.append(_merged_entry_from_report(r, repo))
+                continue
+            kept_reports.append(r)
+        reports = kept_reports
+    else:
+        still_open = {
+            item["number"] for item in listed if isinstance(item, dict) and item.get("number") is not None
+        } | set(args.prs or [])
+        current_user: str | None = None
+        kept_reports = []
+        gone_for_cleanup: list[dict[str, Any]] = []
+
+        for r in reports:
+            num = r.get("number")
+            if _is_report_non_open(r):
+                log.info(
+                    "excluding non-open PR #%s state=%s merged_at=%s",
+                    num,
+                    r.get("state") or "",
+                    r.get("merged_at") or "",
+                )
+                if _is_report_merged(r):
+                    freshly_merged.append(_merged_entry_from_report(r, repo))
+                gone_for_cleanup.append(r)
+                continue
+
+            if num in still_open:
+                kept_reports.append(r)
+                continue
+
+            # Discovered via worktree branch lookup when `gh pr list --author @me` lagged:
+            # keep if fresh `pr_report()` confirms state == "OPEN" and matching current author.
+            pr_state = str(r.get("state") or "").strip().upper()
+            pr_author = str(r.get("author") or "").strip()
+            if pr_state == "OPEN" and not r.get("error"):
+                if current_user is None:
+                    current_user = _current_gh_login(listed)
+                if current_user and pr_author and pr_author.lower() == current_user.lower():
+                    log.info(
+                        "preserving worktree PR #%s absent from gh pr list (state=OPEN, author=%s)",
+                        num,
+                        pr_author,
+                    )
+                    kept_reports.append(r)
+                    continue
+                log.info(
+                    "omitting open worktree PR #%s from prs[] and no_pr[] (author=%s current_user=%s)",
+                    num,
+                    pr_author or "unknown",
+                    current_user or "unknown",
+                )
+                continue
+
+            gone_for_cleanup.append(r)
+
+        reports = kept_reports
+        if gone_for_cleanup:
             no_pr.extend(
                 {
                     "branch": (by_pr.get(r.get("number")) or {}).get("branch") or "",
@@ -3759,7 +4017,7 @@ def main(argv: list[str] | None = None) -> int:
                     "dirty": bool((by_pr.get(r.get("number")) or {}).get("dirty")),
                     "changed_files": int((by_pr.get(r.get("number")) or {}).get("changed_files") or 0),
                 }
-                for r in gone
+                for r in gone_for_cleanup
                 if (by_pr.get(r.get("number")) or {}).get("branch")
             )
             no_pr = dedupe_branches(no_pr)
@@ -3841,7 +4099,17 @@ def main(argv: list[str] | None = None) -> int:
         )
     pruned_attention = [e for e in attention if not (isinstance(e, dict) and e.get("issue") in attached)]
 
+    merged_rows = recently_merged(repo) if not args.only else []
+    if freshly_merged and not args.only:
+        seen_merged = {item.get("number") for item in merged_rows if isinstance(item, dict)}
+        for item in freshly_merged:
+            if item["number"] not in seen_merged:
+                merged_rows.append(item)
+                seen_merged.add(item["number"])
+        merged_rows.sort(key=lambda pr: str(pr.get("mergedAt") or ""), reverse=True)
+
     payload: dict[str, Any] = {
+        "fetch_started_at": fetch_started_at,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "repo": repo,
         "default_branch": default_branch,
@@ -3860,7 +4128,7 @@ def main(argv: list[str] | None = None) -> int:
         "prs": reports,
         "no_pr": no_pr if not args.only else [],
         "scratch": scratch if not args.only else [],
-        "merged": recently_merged(repo) if not args.only else [],
+        "merged": merged_rows,
         "coms_peers": coms_peers,
         "running_agents": running_agents,
         "worktree_health": worktree_health,
@@ -3882,7 +4150,32 @@ def main(argv: list[str] | None = None) -> int:
         },
     }
 
-    atomic_write_text(out / "status.json", json.dumps(payload, indent=2) + "\n")
+    status_path = out / "status.json"
+    existing_dt, existing_raw = _existing_status_timestamp(status_path)
+    current_dt = _parse_iso_utc(fetch_started_at)
+    write_now = datetime.now(UTC)
+    if existing_dt is not None and current_dt is not None and existing_dt > current_dt:
+        if existing_dt > write_now + _MAX_FUTURE_CLOCK_SKEW:
+            log.warning(
+                "existing status.json timestamp is ahead of wall clock; overriding out=%s existing=%s now=%s",
+                out,
+                existing_raw,
+                write_now.isoformat(timespec="seconds"),
+            )
+        else:
+            log.warning(
+                "skipping stale statuspage write out=%s existing=%s fetch_started_at=%s",
+                out,
+                existing_raw,
+                fetch_started_at,
+            )
+            print(
+                f"statuspage: skipping stale write to {status_path} "
+                f"(existing={existing_raw} > fetch_started_at={fetch_started_at})"
+            )
+            return 0
+
+    atomic_write_text(status_path, json.dumps(payload, indent=2) + "\n")
 
     display_repo = repo or Path(repo_path).name
     template = (Path(__file__).parent / "statuspage.html").read_text(encoding="utf-8")
@@ -3914,9 +4207,50 @@ def main(argv: list[str] | None = None) -> int:
     rendered_html = placeholder_re.sub(lambda m: replacements[m.group(0)], template)
     atomic_write_text(out / "index.html", rendered_html)
 
-    print(f"wrote {out / 'index.html'} and {out / 'status.json'} ({len(payload['prs'])} PRs)")
+    print(f"wrote {out / 'index.html'} and {status_path} ({len(payload['prs'])} PRs)")
     print(summary_lines(payload, strict_behind_blocks=bool(cfg.get("strict_behind_blocks"))))
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code
+        return int(code) if isinstance(code, int) else (1 if code else 0)
+
+    if args.self_check:
+        self_check()
+        print("self-check ok")
+        return 0
+
+    repo_path = str(Path(args.repo_path).resolve())
+    cfg = load_config(repo_path, config_path=args.config or None)
+    repo = args.repo or str(cfg.get("repo") or "") or discover_repo(repo_path)
+    default_branch = str(cfg.get("default_branch") or "main")
+
+    if args.out:
+        raw_out = Path(args.out)
+        out = raw_out.resolve() if raw_out.is_absolute() else (Path.cwd() / raw_out).resolve()
+    else:
+        out = (Path(repo_path) / ".pi" / "tmp" / "statuspage").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with _statuspage_lock(out):
+            return _run_refresh(
+                args,
+                repo_path=repo_path,
+                cfg=cfg,
+                repo=repo,
+                default_branch=default_branch,
+                out=out,
+            )
+    except TimeoutError as exc:
+        log.warning("statuspage lock contention timeout out=%s error=%s", out, exc)
+        print(f"statuspage: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
