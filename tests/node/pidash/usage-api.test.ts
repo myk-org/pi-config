@@ -417,20 +417,62 @@ function makeSession(): SessionInfo {
   } as SessionInfo;
 }
 
+function installFreshLocalStorage() {
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+      setItem: (k: string, v: string) => store.set(k, String(v)),
+      removeItem: (k: string) => store.delete(k),
+      clear: () => store.clear(),
+    },
+  });
+  return store;
+}
+
 describe("UsagePanel collapsible UI parity (#1632)", () => {
   const mounted: Root[] = [];
   const origFetch = globalThis.fetch;
   const origNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const origLocalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+
+  beforeEach(() => {
+    installFreshLocalStorage();
+  });
 
   afterEach(async () => {
     while (mounted.length) await act(async () => mounted.pop()!.unmount());
     globalThis.fetch = origFetch;
     if (origNavigator) Object.defineProperty(globalThis, "navigator", origNavigator);
     else delete (globalThis as any).navigator;
+    if (origLocalStorage) Object.defineProperty(globalThis, "localStorage", origLocalStorage);
+    else delete (globalThis as any).localStorage;
+  });
+
+  it("defaults to period=today on first visit", async () => {
+    const requestedUrls: string[] = [];
+    globalThis.fetch = (async (url: any) => {
+      requestedUrls.push(String(url));
+      return { ok: true, status: 200, json: async () => makeMockUsagePayload("today", 1.25) };
+    }) as any;
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    assert.ok(requestedUrls.some((u) => u.startsWith("/api/usage?period=today")));
   });
 
   it("starts all usage sections collapsed by default", async () => {
-    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("all", 1.25) })) as any;
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("today", 1.25) })) as any;
     const { container } = installReactDomShim();
     (globalThis as any).window.location = { hostname: "127.0.0.1" };
     const root = createRoot(container);
@@ -445,15 +487,17 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
 
     const btns = elements(container, "button");
     const totalsToggle = btns.find((b) => b.textContent.includes("Totals") && b.getAttribute("aria-expanded") !== null);
+    const topToggle = btns.find((b) => b.textContent.includes("Top 5 Projects (1)"));
     const modelsToggle = btns.find((b) => b.textContent.includes("Models (2)"));
-    const projectsToggle = btns.find((b) => b.textContent.includes("Projects (1)"));
+    const treeToggle = btns.find((b) => b.textContent.includes("Projects Tree (1)"));
     assert.equal(totalsToggle?.getAttribute("aria-expanded"), "false");
+    assert.equal(topToggle?.getAttribute("aria-expanded"), "false");
     assert.equal(modelsToggle?.getAttribute("aria-expanded"), "false");
-    assert.equal(projectsToggle?.getAttribute("aria-expanded"), "false");
+    assert.equal(treeToggle?.getAttribute("aria-expanded"), "false");
   });
 
   it("renders Status Page usage link when statuspagePort is present", async () => {
-    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("all", 1.25) })) as any;
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("today", 1.25) })) as any;
     const { container } = installReactDomShim();
     (globalThis as any).window.location = { hostname: "127.0.0.1" };
     const root = createRoot(container);
@@ -467,11 +511,11 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     });
 
     const spLink = elements(container, "a").find((a) => a.getAttribute("data-testid") === "usage-statuspage-link");
-    assert.equal(spLink?.getAttribute("href"), "http://127.0.0.1:47145/?view=usage&period=all");
+    assert.equal(spLink?.getAttribute("href"), "http://127.0.0.1:47145/?view=usage&period=today");
   });
 
   it("shows full untruncated models when expanded", async () => {
-    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("all", 1.25) })) as any;
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("today", 1.25) })) as any;
     const { container } = installReactDomShim();
     (globalThis as any).window.location = { hostname: "127.0.0.1" };
     const root = createRoot(container);
@@ -504,7 +548,7 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
         },
       },
     });
-    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("all", 1.25) })) as any;
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("today", 1.25) })) as any;
     const { container } = installReactDomShim();
     (globalThis as any).window.location = { hostname: "127.0.0.1" };
     const root = createRoot(container);
@@ -546,21 +590,19 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     });
     assert.equal(resolvers.length, 1);
 
-    // Switch quickly to 7d before initial "all" request resolves
     const btn7d = elements(container, "button").find((b) => b.textContent.trim() === "7d");
     await act(async () => {
       (btn7d as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     assert.equal(resolvers.length, 2);
 
-    // Resolve the newer 7d request FIRST ($0.50), then the stale "all" request LAST ($99.99)
     await act(async () => {
       resolvers[1]({ ok: true, status: 200, json: async () => makeMockUsagePayload("7d", 0.5) });
       await Promise.resolve();
       await Promise.resolve();
     });
     await act(async () => {
-      resolvers[0]({ ok: true, status: 200, json: async () => makeMockUsagePayload("all", 99.99) });
+      resolvers[0]({ ok: true, status: 200, json: async () => makeMockUsagePayload("today", 99.99) });
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -569,8 +611,8 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     assert.equal(container.textContent.includes("$99.99"), false, "stale response must be ignored");
   });
 
-  it("scopes totals when drilling into a project selector", async () => {
-    const payload = makeMockUsagePayload("all", 2.5);
+  it("drills from Top 5 Projects into Project Page with Top 5 Sessions", async () => {
+    const payload = makeMockUsagePayload("today", 2.5);
     payload.projects.push({
       project_key: "/workspace/beta",
       project_name: "beta",
@@ -652,17 +694,9 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       await Promise.resolve();
     });
 
-    const selects = elements(container, "select");
-    const projSel = selects.find((s) => s.getAttribute("id") === "pidash-usage-project");
-    const sessSel = selects.find((s) => s.getAttribute("id") === "pidash-usage-session");
-    assert.ok(projSel);
-    assert.ok(sessSel);
-    assert.equal(sessSel.hasAttribute("disabled"), true, "session selector disabled until a project is chosen");
-
-    // Expand Projects drill-down and click "beta" to scope to beta project
-    const drillToggle = elements(container, "button").find((b) => b.textContent.includes("Projects (2)"));
+    const topToggle = elements(container, "button").find((b) => b.textContent.includes("Top 5 Projects (2)"));
     await act(async () => {
-      (drillToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      (topToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     const betaBtn = elements(container, "button").find((b) => b.textContent.includes("beta") && b.textContent.includes("$0.75"));
     assert.ok(betaBtn);
@@ -670,9 +704,8 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       (betaBtn as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
 
-    const sessSelAfter = elements(container, "select").find((s) => s.getAttribute("id") === "pidash-usage-session");
-    assert.equal(sessSelAfter?.hasAttribute("disabled"), false, "session selector enabled once project is selected");
-    assert.ok(container.textContent.includes("Sessions (1)"));
+    assert.ok(container.textContent.includes("Top 5 Sessions (1)"));
     assert.ok(container.textContent.includes("Beta Run"));
+    assert.equal(globalThis.localStorage.getItem("pidash.usage.project"), "/workspace/beta");
   });
 });

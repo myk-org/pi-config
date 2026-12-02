@@ -101,12 +101,67 @@ interface ScopedTotals {
   projects: number;
 }
 
+const ZERO_TOTALS: ScopedTotals = {
+  cost_usd: 0,
+  input_tokens: 0,
+  output_tokens: 0,
+  cache_read_tokens: 0,
+  cache_write_tokens: 0,
+  reasoning_tokens: 0,
+  total_tokens: 0,
+  cache_hit_pct: 0,
+  turns: 0,
+  sessions: 0,
+  projects: 0,
+};
+
+const STORAGE_PERIOD_KEY = "pidash.usage.period";
+const STORAGE_PROJECT_KEY = "pidash.usage.project";
+const STORAGE_SESSION_KEY = "pidash.usage.session";
+const STORAGE_EXPANDED_PROJECTS_KEY = "pidash.usage.expandedProjects";
+
 const PERIODS: Array<{ id: UsagePeriod; label: string }> = [
   { id: "today", label: "Today" },
   { id: "7d", label: "7d" },
   { id: "30d", label: "30d" },
   { id: "all", label: "All Time" },
 ];
+
+function readLocal(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocal(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function loadSavedPeriod(): UsagePeriod {
+  const saved = readLocal(STORAGE_PERIOD_KEY);
+  if (saved === "today" || saved === "7d" || saved === "30d" || saved === "all") return saved;
+  return "today";
+}
+
+function loadSavedExpandedProjects(): Set<string> {
+  try {
+    const raw = readLocal(STORAGE_EXPANDED_PROJECTS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((x): x is string => typeof x === "string" && x.length > 0));
+    }
+  } catch {
+    /* ignore */
+  }
+  return new Set();
+}
 
 function fmtUsd(val: number): string {
   const n = Number(val) || 0;
@@ -206,14 +261,18 @@ interface Props {
 
 /**
  * #1632 — PiDash parity Usage panel backed by loopback `GET /api/usage`.
- * Uses interactive Project & Session selectors so large workspaces stay fast
- * and scannable. Every section starts collapsed by default, renders complete
- * untruncated data when expanded, and includes a visible Copy button.
+ * Defaults to `period=today` with persisted selection, hierarchical collapsible
+ * Projects -> Sessions tree, Top 5 Projects / Top 5 Sessions focused views, and
+ * visible Copy buttons on every section (all sections collapsed by default).
  */
 export function UsagePanel({ session, notify }: Props) {
-  const [period, setPeriod] = useState<UsagePeriod>("all");
-  const [selectedProjectKey, setSelectedProjectKey] = useState("");
-  const [selectedSessionId, setSelectedSessionId] = useState("");
+  const [period, setPeriod] = useState<UsagePeriod>(loadSavedPeriod);
+  const [selectedProjectKey, setSelectedProjectKey] = useState<string>(() => readLocal(STORAGE_PROJECT_KEY) ?? "");
+  const [selectedSessionId, setSelectedSessionId] = useState<string>(() => {
+    const savedProj = readLocal(STORAGE_PROJECT_KEY) ?? "";
+    return savedProj ? (readLocal(STORAGE_SESSION_KEY) ?? "") : "";
+  });
+  const [treeFilter, setTreeFilter] = useState("");
   const [data, setData] = useState<UsageApiResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -221,11 +280,22 @@ export function UsagePanel({ session, notify }: Props) {
 
   // All sections collapsed by default (DoD #4).
   const [totalsOpen, setTotalsOpen] = useState(false);
+  const [topOpen, setTopOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
-  const [drilldownOpen, setDrilldownOpen] = useState(false);
+  const [treeOpen, setTreeOpen] = useState(false);
+  const [expandedProjects, setExpandedProjects] = useState<Set<string>>(loadSavedExpandedProjects);
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    writeLocal(STORAGE_PERIOD_KEY, period);
+  }, [period]);
+
+  useEffect(() => {
+    writeLocal(STORAGE_PROJECT_KEY, selectedProjectKey);
+    writeLocal(STORAGE_SESSION_KEY, selectedProjectKey ? selectedSessionId : "");
+  }, [selectedProjectKey, selectedSessionId]);
 
   const fetchUsage = useCallback(async (targetPeriod: UsagePeriod) => {
     abortRef.current?.abort();
@@ -303,57 +373,89 @@ export function UsagePanel({ session, notify }: Props) {
     return activeProject.sessions.find((s) => s.session_id === selectedSessionId) ?? null;
   }, [activeProject, selectedSessionId]);
 
-  // Clear stale selection if a period switch excludes the previously chosen project/session
-  useEffect(() => {
-    if (!data) return;
-    if (selectedProjectKey && !activeProject) {
-      setSelectedProjectKey("");
-      setSelectedSessionId("");
-    } else if (selectedSessionId && !activeSession) {
-      setSelectedSessionId("");
-    }
-  }, [data, selectedProjectKey, selectedSessionId, activeProject, activeSession]);
+  const toggleProjectExpand = (projectKey: string) => {
+    setExpandedProjects((prev) => {
+      const next = new Set(prev);
+      if (next.has(projectKey)) next.delete(projectKey);
+      else next.add(projectKey);
+      writeLocal(STORAGE_EXPANDED_PROJECTS_KEY, JSON.stringify(Array.from(next)));
+      return next;
+    });
+  };
+
+  const selectProject = (projectKey: string) => {
+    setSelectedProjectKey(projectKey);
+    setSelectedSessionId("");
+  };
+
+  const selectSession = (projectKey: string, sessionId: string) => {
+    setSelectedProjectKey(projectKey);
+    setSelectedSessionId(sessionId);
+    setExpandedProjects((prev) => {
+      if (prev.has(projectKey)) return prev;
+      const next = new Set(prev);
+      next.add(projectKey);
+      writeLocal(STORAGE_EXPANDED_PROJECTS_KEY, JSON.stringify(Array.from(next)));
+      return next;
+    });
+  };
+
+  const projectDisplayName = useMemo(() => {
+    if (activeProject) return activeProject.project_name;
+    if (!selectedProjectKey) return "";
+    return selectedProjectKey.split(/[\\/]/).filter(Boolean).pop() ?? selectedProjectKey;
+  }, [activeProject, selectedProjectKey]);
+
+  const sessionDisplayName = useMemo(() => {
+    if (activeSession) return sessionLabel(activeSession);
+    if (!selectedSessionId) return "";
+    return selectedSessionId.slice(0, 16);
+  }, [activeSession, selectedSessionId]);
 
   const scoped = useMemo(() => {
     if (!data) return null;
-    if (activeProject && activeSession) {
-      const totals: ScopedTotals = {
-        cost_usd: activeSession.cost_usd,
-        input_tokens: activeSession.input_tokens,
-        output_tokens: activeSession.output_tokens,
-        cache_read_tokens: activeSession.cache_read_tokens,
-        cache_write_tokens: activeSession.cache_write_tokens,
-        reasoning_tokens: activeSession.reasoning_tokens,
-        total_tokens: activeSession.total_tokens,
-        cache_hit_pct: activeSession.cache_hit_pct,
-        turns: activeSession.turns,
-        sessions: 1,
-        projects: 1,
-      };
+    if (selectedProjectKey && selectedSessionId) {
+      const totals: ScopedTotals = activeSession
+        ? {
+            cost_usd: activeSession.cost_usd,
+            input_tokens: activeSession.input_tokens,
+            output_tokens: activeSession.output_tokens,
+            cache_read_tokens: activeSession.cache_read_tokens,
+            cache_write_tokens: activeSession.cache_write_tokens,
+            reasoning_tokens: activeSession.reasoning_tokens,
+            total_tokens: activeSession.total_tokens,
+            cache_hit_pct: activeSession.cache_hit_pct,
+            turns: activeSession.turns,
+            sessions: 1,
+            projects: 1,
+          }
+        : ZERO_TOTALS;
       return {
-        scopeTitle: `${activeProject.project_name} › ${sessionLabel(activeSession)}`,
+        scopeTitle: `${projectDisplayName} › ${sessionDisplayName}`,
         totals,
-        models: activeSession.models,
+        models: activeSession?.models ?? [],
       };
     }
-    if (activeProject) {
-      const totals: ScopedTotals = {
-        cost_usd: activeProject.cost_usd,
-        input_tokens: activeProject.input_tokens,
-        output_tokens: activeProject.output_tokens,
-        cache_read_tokens: activeProject.cache_read_tokens,
-        cache_write_tokens: activeProject.cache_write_tokens,
-        reasoning_tokens: activeProject.reasoning_tokens,
-        total_tokens: activeProject.total_tokens,
-        cache_hit_pct: activeProject.cache_hit_pct,
-        turns: activeProject.turns,
-        sessions: activeProject.sessions_count,
-        projects: 1,
-      };
+    if (selectedProjectKey) {
+      const totals: ScopedTotals = activeProject
+        ? {
+            cost_usd: activeProject.cost_usd,
+            input_tokens: activeProject.input_tokens,
+            output_tokens: activeProject.output_tokens,
+            cache_read_tokens: activeProject.cache_read_tokens,
+            cache_write_tokens: activeProject.cache_write_tokens,
+            reasoning_tokens: activeProject.reasoning_tokens,
+            total_tokens: activeProject.total_tokens,
+            cache_hit_pct: activeProject.cache_hit_pct,
+            turns: activeProject.turns,
+            sessions: activeProject.sessions_count,
+            projects: 1,
+          }
+        : ZERO_TOTALS;
       return {
-        scopeTitle: activeProject.project_name,
+        scopeTitle: projectDisplayName,
         totals,
-        models: activeProject.models,
+        models: activeProject?.models ?? [],
       };
     }
     return {
@@ -361,7 +463,7 @@ export function UsagePanel({ session, notify }: Props) {
       totals: data.totals,
       models: data.models,
     };
-  }, [data, activeProject, activeSession]);
+  }, [data, selectedProjectKey, selectedSessionId, activeProject, activeSession, projectDisplayName, sessionDisplayName]);
 
   const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
   const statuspageUsageUrl = buildStatuspageUsageUrl(
@@ -369,52 +471,61 @@ export function UsagePanel({ session, notify }: Props) {
     browserHostname,
     {
       period,
-      project: activeProject?.project_key ?? null,
-      session: activeSession?.session_id ?? null,
+      project: selectedProjectKey || null,
+      session: selectedProjectKey && selectedSessionId ? selectedSessionId : null,
     },
   );
 
-  const drilldownCopyText = useMemo(() => {
+  const visibleTreeProjects = useMemo(() => {
+    const all = data?.projects ?? [];
+    const q = treeFilter.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter((p) => `${p.project_name} ${p.project_key}`.toLowerCase().includes(q));
+  }, [data, treeFilter]);
+
+  const topSectionCopyText = useMemo(() => {
     if (!data) return "";
-    if (activeProject && activeSession) {
+    if (selectedProjectKey && selectedSessionId) {
       return [
-        `Session: ${sessionLabel(activeSession)} [${activeSession.session_id}]`,
-        activeSession.session_cwd ? `CWD: ${activeSession.session_cwd}` : "",
-        activeSession.first_ts ? `First: ${activeSession.first_ts}` : "",
-        activeSession.last_ts ? `Last: ${activeSession.last_ts}` : "",
-        `Models (${activeSession.models.length}):`,
-        formatModelsCopy(activeSession.models),
+        `Session: ${sessionDisplayName} [${selectedSessionId}]`,
+        activeSession?.session_cwd ? `CWD: ${activeSession.session_cwd}` : "",
+        activeSession?.first_ts ? `First: ${activeSession.first_ts}` : "",
+        activeSession?.last_ts ? `Last: ${activeSession.last_ts}` : "",
+        `Models (${activeSession?.models.length ?? 0}):`,
+        formatModelsCopy(activeSession?.models ?? []),
       ]
         .filter(Boolean)
         .join("\n");
     }
-    if (activeProject) {
-      return formatSessionsCopy(activeProject.sessions);
+    if (selectedProjectKey) {
+      return formatSessionsCopy((activeProject?.sessions ?? []).slice(0, 5));
+    }
+    return formatProjectsCopy(data.projects.slice(0, 5));
+  }, [data, selectedProjectKey, selectedSessionId, activeProject, activeSession, sessionDisplayName]);
+
+  const treeCopyText = useMemo(() => {
+    if (!data) return "";
+    if (selectedProjectKey && activeProject) {
+      return formatProjectsCopy([activeProject]);
     }
     return formatProjectsCopy(data.projects);
-  }, [data, activeProject, activeSession]);
+  }, [data, selectedProjectKey, activeProject]);
 
   const fullCopyText = useMemo(() => {
     if (!data || !scoped) return "";
-    const parts = [
+    return [
       formatTotalsCopy(scoped.scopeTitle, data.period, scoped.totals),
       "",
       `Models (${scoped.models.length}):`,
       formatModelsCopy(scoped.models),
-    ];
-    if (activeProject && activeSession) {
-      parts.push("", drilldownCopyText);
-    } else if (activeProject) {
-      parts.push("", `Sessions (${activeProject.sessions.length}):`, drilldownCopyText);
-    } else {
-      parts.push("", `Projects (${data.projects.length}):`, drilldownCopyText);
-    }
-    return parts.join("\n");
-  }, [data, scoped, activeProject, activeSession, drilldownCopyText]);
+      "",
+      treeCopyText,
+    ].join("\n");
+  }, [data, scoped, treeCopyText]);
 
   return (
     <div className="p-3 space-y-3 text-xs overflow-x-hidden" data-testid="usage-panel">
-      {/* Header toolbar: period selector, Refresh, and Copy All */}
+      {/* Header toolbar: period selector (default: Today), Refresh, Copy All */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
         <div className="flex items-center gap-1" role="group" aria-label="Usage period">
           {PERIODS.map((p) => (
@@ -455,103 +566,46 @@ export function UsagePanel({ session, notify }: Props) {
         </div>
       </div>
 
-      {/* Interactive Project & Session selectors */}
-      <div className="space-y-1.5" data-testid="usage-scope-selectors">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <label htmlFor="pidash-usage-project" className="text-[10px] uppercase tracking-wider text-muted-foreground w-14 shrink-0">
-            Project
-          </label>
-          <select
-            id="pidash-usage-project"
-            aria-label="Select project"
-            value={activeProject?.project_key ?? ""}
-            onChange={(e) => {
-              setSelectedProjectKey(e.target.value);
-              setSelectedSessionId("");
-            }}
-            className="flex-1 min-w-0 bg-card border border-border rounded px-2 py-1 text-[11px] font-mono text-foreground outline-none focus:border-primary"
-          >
-            <option value="">All Projects (Total{data ? ` — ${data.projects.length}` : ""})</option>
-            {(data?.projects ?? []).map((p) => (
-              <option key={p.project_key} value={p.project_key}>
-                {p.project_name} ({fmtUsd(p.cost_usd)} · {p.sessions_count} sessions)
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="flex items-center gap-1.5 min-w-0">
-          <label htmlFor="pidash-usage-session" className="text-[10px] uppercase tracking-wider text-muted-foreground w-14 shrink-0">
-            Session
-          </label>
-          <select
-            id="pidash-usage-session"
-            aria-label="Select session"
-            disabled={!activeProject}
-            value={activeSession?.session_id ?? ""}
-            onChange={(e) => setSelectedSessionId(e.target.value)}
-            className="flex-1 min-w-0 bg-card border border-border rounded px-2 py-1 text-[11px] font-mono text-foreground outline-none focus:border-primary disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            {!activeProject ? (
-              <option value="">All sessions (select a project)</option>
-            ) : (
-              <>
-                <option value="">
-                  All sessions in {activeProject.project_name} ({activeProject.sessions.length})
-                </option>
-                {activeProject.sessions.map((s) => (
-                  <option key={s.session_id} value={s.session_id}>
-                    {sessionLabel(s)} · {fmtUsd(s.cost_usd)}
-                  </option>
-                ))}
-              </>
-            )}
-          </select>
-        </div>
-
-        {activeProject && (
-          <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-muted-foreground pt-0.5">
-            <div className="truncate">
-              <button
-                type="button"
-                className="text-primary hover:underline"
-                onClick={() => {
-                  setSelectedProjectKey("");
-                  setSelectedSessionId("");
-                }}
-              >
-                All Projects
-              </button>
-              <span> › </span>
-              {activeSession ? (
-                <>
-                  <button
-                    type="button"
-                    className="text-primary hover:underline"
-                    onClick={() => setSelectedSessionId("")}
-                  >
-                    {activeProject.project_name}
-                  </button>
-                  <span> › </span>
-                  <span className="text-foreground">{sessionLabel(activeSession)}</span>
-                </>
-              ) : (
-                <span className="text-foreground">{activeProject.project_name}</span>
-              )}
-            </div>
+      {/* Breadcrumb when viewing a Project or Session node */}
+      {selectedProjectKey && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 px-2 py-1.5 rounded border border-border bg-muted/20 font-mono text-[11px]"
+          data-testid="usage-breadcrumb"
+        >
+          <div className="flex flex-wrap items-center gap-1 min-w-0">
             <button
               type="button"
-              className="px-1.5 py-0.5 rounded border border-border bg-muted/30 hover:text-foreground shrink-0"
-              onClick={() => {
-                setSelectedProjectKey("");
-                setSelectedSessionId("");
-              }}
+              className="text-primary hover:underline"
+              onClick={() => selectProject("")}
             >
-              Reset
+              Usage
             </button>
+            <span className="text-muted-foreground">›</span>
+            {selectedSessionId ? (
+              <>
+                <button
+                  type="button"
+                  className="text-primary hover:underline break-all"
+                  onClick={() => setSelectedSessionId("")}
+                >
+                  {projectDisplayName}
+                </button>
+                <span className="text-muted-foreground">›</span>
+                <span className="text-foreground font-semibold break-all">{sessionDisplayName}</span>
+              </>
+            ) : (
+              <span className="text-foreground font-semibold break-all">{projectDisplayName}</span>
+            )}
           </div>
-        )}
-      </div>
+          <button
+            type="button"
+            className="px-1.5 py-0.5 rounded border border-border bg-muted/30 text-[10px] text-primary hover:underline shrink-0"
+            onClick={() => (selectedSessionId ? setSelectedSessionId("") : selectProject(""))}
+          >
+            {selectedSessionId ? `← ${projectDisplayName}` : "← All Usage"}
+          </button>
+        </div>
+      )}
 
       {statuspageUsageUrl && (
         <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded border border-border bg-muted/20">
@@ -585,7 +639,7 @@ export function UsagePanel({ session, notify }: Props) {
             </div>
           )}
 
-          {/* Section 1: Scoped Totals (collapsible, collapsed by default) */}
+          {/* Section 1: Scoped Totals (collapsed by default) */}
           <div className="border border-border rounded-md bg-card/40 overflow-hidden" data-testid="usage-section-totals">
             <div className="flex items-center justify-between gap-2 px-2.5 py-2 bg-muted/20">
               <button
@@ -654,7 +708,110 @@ export function UsagePanel({ session, notify }: Props) {
             )}
           </div>
 
-          {/* Section 2: Scoped Per-Model Breakdown (collapsible, collapsed by default, untruncated) */}
+          {/* Section 2: Top 5 Projects | Top 5 Sessions | Session Details (collapsed by default) */}
+          <div className="border border-border rounded-md bg-card/40 overflow-hidden" data-testid="usage-section-top">
+            <div className="flex items-center justify-between gap-2 px-2.5 py-2 bg-muted/20">
+              <button
+                type="button"
+                onClick={() => setTopOpen((v) => !v)}
+                aria-expanded={topOpen}
+                className="flex items-center gap-1.5 flex-1 min-w-0 text-left font-medium text-foreground"
+              >
+                {topOpen ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+                <span>
+                  {selectedProjectKey && selectedSessionId
+                    ? "Session Details"
+                    : selectedProjectKey
+                      ? `Top 5 Sessions (${Math.min(5, activeProject?.sessions.length ?? 0)})`
+                      : `Top 5 Projects (${Math.min(5, data.projects.length)})`}
+                </span>
+              </button>
+              <CopyButton
+                text={topSectionCopyText}
+                title={
+                  selectedProjectKey && selectedSessionId
+                    ? "Copy session details"
+                    : selectedProjectKey
+                      ? "Copy top sessions"
+                      : "Copy top projects"
+                }
+                onCopied={() => notify?.("Copied usage summary")}
+              />
+            </div>
+            {topOpen && (
+              <div className="border-t border-border divide-y divide-border/60">
+                {selectedProjectKey && selectedSessionId ? (
+                  <div className="p-2.5 space-y-1 font-mono text-[11px] text-muted-foreground">
+                    <div className="break-all">
+                      <span className="text-foreground font-semibold">id:</span> {selectedSessionId}
+                    </div>
+                    {activeSession?.session_cwd && (
+                      <div className="break-all">
+                        <span className="text-foreground font-semibold">cwd:</span> {activeSession.session_cwd}
+                      </div>
+                    )}
+                    {activeSession?.first_ts && (
+                      <div>
+                        <span className="text-foreground font-semibold">first:</span> {activeSession.first_ts}
+                      </div>
+                    )}
+                    {activeSession?.last_ts && (
+                      <div>
+                        <span className="text-foreground font-semibold">last:</span> {activeSession.last_ts}
+                      </div>
+                    )}
+                  </div>
+                ) : selectedProjectKey ? (
+                  (activeProject?.sessions ?? []).length === 0 ? (
+                    <div className="p-2.5 text-muted-foreground text-[11px]">No sessions recorded in this period.</div>
+                  ) : (
+                    (activeProject?.sessions ?? []).slice(0, 5).map((s) => (
+                      <button
+                        key={s.session_id}
+                        type="button"
+                        onClick={() => selectSession(selectedProjectKey, s.session_id)}
+                        className="w-full text-left p-2.5 hover:bg-accent/20 transition-colors space-y-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-foreground break-all">{sessionLabel(s)}</span>
+                          <span className="font-mono text-[11px] text-green-500 shrink-0">{fmtUsd(s.cost_usd)}</span>
+                        </div>
+                        <div className="font-mono text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
+                          <span>{s.turns} turns</span>
+                          <span>{s.total_tokens.toLocaleString()} tok</span>
+                          <span>cache {s.cache_hit_pct.toFixed(1)}%</span>
+                        </div>
+                      </button>
+                    ))
+                  )
+                ) : data.projects.length === 0 ? (
+                  <div className="p-2.5 text-muted-foreground text-[11px]">No project usage recorded in this period.</div>
+                ) : (
+                  data.projects.slice(0, 5).map((p) => (
+                    <button
+                      key={p.project_key}
+                      type="button"
+                      onClick={() => selectProject(p.project_key)}
+                      className="w-full text-left p-2.5 hover:bg-accent/20 transition-colors space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-foreground break-all">{p.project_name}</span>
+                        <span className="font-mono text-[11px] text-green-500 shrink-0">{fmtUsd(p.cost_usd)}</span>
+                      </div>
+                      <div className="font-mono text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
+                        <span>{p.sessions_count} sessions</span>
+                        <span>{p.turns.toLocaleString()} turns</span>
+                        <span>{p.total_tokens.toLocaleString()} tok</span>
+                        <span>cache {p.cache_hit_pct.toFixed(1)}%</span>
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Section 3: Scoped Per-Model Breakdown (collapsed by default, untruncated) */}
           <div className="border border-border rounded-md bg-card/40 overflow-hidden" data-testid="usage-section-models">
             <div className="flex items-center justify-between gap-2 px-2.5 py-2 bg-muted/20">
               <button
@@ -703,114 +860,99 @@ export function UsagePanel({ session, notify }: Props) {
             )}
           </div>
 
-          {/* Section 3: Contextual Drill-Down (Projects | Sessions | Session Details — collapsed by default) */}
-          <div className="border border-border rounded-md bg-card/40 overflow-hidden" data-testid="usage-section-drilldown">
+          {/* Section 4: Hierarchical Collapsible Projects -> Sessions Tree (collapsed by default) */}
+          <div className="border border-border rounded-md bg-card/40 overflow-hidden" data-testid="usage-section-tree">
             <div className="flex items-center justify-between gap-2 px-2.5 py-2 bg-muted/20">
               <button
                 type="button"
-                onClick={() => setDrilldownOpen((v) => !v)}
-                aria-expanded={drilldownOpen}
+                onClick={() => setTreeOpen((v) => !v)}
+                aria-expanded={treeOpen}
                 className="flex items-center gap-1.5 flex-1 min-w-0 text-left font-medium text-foreground"
               >
-                {drilldownOpen ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
-                <span>
-                  {activeProject && activeSession
-                    ? "Session Details"
-                    : activeProject
-                      ? `Sessions (${activeProject.sessions.length})`
-                      : `Projects (${data.projects.length})`}
-                </span>
+                {treeOpen ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+                <span>Projects Tree ({data.projects.length})</span>
               </button>
               <CopyButton
-                text={drilldownCopyText}
-                title={
-                  activeProject && activeSession
-                    ? "Copy session details"
-                    : activeProject
-                      ? "Copy project sessions"
-                      : "Copy per-project usage"
-                }
-                onCopied={() => notify?.("Copied usage breakdown")}
+                text={treeCopyText}
+                title="Copy per-project usage"
+                onCopied={() => notify?.("Copied per-project usage")}
               />
             </div>
-            {drilldownOpen && (
-              <div className="border-t border-border divide-y divide-border/60">
-                {activeProject && activeSession ? (
-                  <div className="p-2.5 space-y-1 font-mono text-[11px] text-muted-foreground">
-                    <div className="break-all">
-                      <span className="text-foreground font-semibold">id:</span> {activeSession.session_id}
-                    </div>
-                    {activeSession.session_cwd && (
-                      <div className="break-all">
-                        <span className="text-foreground font-semibold">cwd:</span> {activeSession.session_cwd}
-                      </div>
-                    )}
-                    {activeSession.first_ts && (
-                      <div>
-                        <span className="text-foreground font-semibold">first:</span> {activeSession.first_ts}
-                      </div>
-                    )}
-                    {activeSession.last_ts && (
-                      <div>
-                        <span className="text-foreground font-semibold">last:</span> {activeSession.last_ts}
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      className="mt-1 px-2 py-0.5 rounded border border-border bg-muted/30 text-primary hover:underline"
-                      onClick={() => setSelectedSessionId("")}
-                    >
-                      ← Back to {activeProject.project_name}
-                    </button>
+            {treeOpen && (
+              <div className="border-t border-border p-2 space-y-1.5">
+                {data.projects.length > 10 && (
+                  <input
+                    type="search"
+                    value={treeFilter}
+                    onChange={(e) => setTreeFilter(e.target.value)}
+                    placeholder="Filter projects…"
+                    aria-label="Filter projects"
+                    className="w-full px-2 py-1 rounded border border-border bg-background text-[11px] font-mono outline-none focus:border-primary"
+                  />
+                )}
+                {visibleTreeProjects.length === 0 ? (
+                  <div className="p-1.5 text-muted-foreground text-[11px]">
+                    {treeFilter.trim() ? "No matching projects." : "No projects recorded."}
                   </div>
-                ) : activeProject ? (
-                  activeProject.sessions.length === 0 ? (
-                    <div className="p-2.5 text-muted-foreground text-[11px]">No sessions recorded.</div>
-                  ) : (
-                    activeProject.sessions.map((s) => (
-                      <button
-                        key={s.session_id}
-                        type="button"
-                        onClick={() => setSelectedSessionId(s.session_id)}
-                        className="w-full text-left p-2.5 hover:bg-accent/20 transition-colors space-y-0.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-foreground break-all">{sessionLabel(s)}</span>
-                          <span className="font-mono text-[11px] text-green-500 shrink-0">{fmtUsd(s.cost_usd)}</span>
-                        </div>
-                        <div className="font-mono text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
-                          <span>{s.turns} turns</span>
-                          <span>{s.total_tokens.toLocaleString()} tok</span>
-                          <span>cache {s.cache_hit_pct.toFixed(1)}%</span>
-                        </div>
-                      </button>
-                    ))
-                  )
-                ) : data.projects.length === 0 ? (
-                  <div className="p-2.5 text-muted-foreground text-[11px]">No project usage recorded.</div>
                 ) : (
-                  data.projects.map((p) => (
-                    <button
-                      key={p.project_key}
-                      type="button"
-                      onClick={() => {
-                        setSelectedProjectKey(p.project_key);
-                        setSelectedSessionId("");
-                      }}
-                      className="w-full text-left p-2.5 hover:bg-accent/20 transition-colors space-y-0.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-foreground break-all">{p.project_name}</span>
-                        <span className="font-mono text-[11px] text-green-500 shrink-0">{fmtUsd(p.cost_usd)}</span>
-                      </div>
-                      <div className="font-mono text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
-                        <span>{p.sessions_count} sessions</span>
-                        <span>{p.turns.toLocaleString()} turns</span>
-                        <span>{p.total_tokens.toLocaleString()} tok</span>
-                        <span>cache {p.cache_hit_pct.toFixed(1)}%</span>
-                      </div>
-                    </button>
-                  ))
+                  <div className="space-y-1">
+                    {visibleTreeProjects.map((p) => {
+                      const isExpanded = expandedProjects.has(p.project_key);
+                      const isProjActive = selectedProjectKey === p.project_key && !selectedSessionId;
+                      return (
+                        <div key={p.project_key} className="space-y-0.5">
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              aria-label={`Toggle sessions for ${p.project_name}`}
+                              onClick={() => toggleProjectExpand(p.project_key)}
+                              className="p-0.5 rounded text-muted-foreground hover:text-foreground hover:bg-accent/30 shrink-0"
+                            >
+                              {isExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => selectProject(p.project_key)}
+                              className={cn(
+                                "flex-1 min-w-0 flex items-center justify-between gap-2 px-1.5 py-1 rounded text-left font-mono text-[11px] transition-colors",
+                                isProjActive
+                                  ? "bg-primary/15 text-foreground font-semibold"
+                                  : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
+                              )}
+                            >
+                              <span className="break-all">{p.project_name}</span>
+                              <span className="text-green-500 shrink-0">{fmtUsd(p.cost_usd)}</span>
+                            </button>
+                          </div>
+                          {isExpanded && (
+                            <div className="pl-5 space-y-0.5">
+                              {p.sessions.map((s) => {
+                                const isSessActive =
+                                  selectedProjectKey === p.project_key && selectedSessionId === s.session_id;
+                                return (
+                                  <button
+                                    key={s.session_id}
+                                    type="button"
+                                    onClick={() => selectSession(p.project_key, s.session_id)}
+                                    className={cn(
+                                      "w-full flex items-center justify-between gap-2 px-1.5 py-0.5 rounded text-left font-mono text-[10px] transition-colors",
+                                      isSessActive
+                                        ? "bg-primary/15 text-foreground font-semibold"
+                                        : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
+                                    )}
+                                  >
+                                    <span className="break-all">{sessionLabel(s)}</span>
+                                    <span className="text-green-500 shrink-0">{fmtUsd(s.cost_usd)}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             )}

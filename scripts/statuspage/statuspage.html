@@ -33,8 +33,8 @@ __SHARED_THEME_CSS__
   body.has-sidebar { padding: 0; }
   .app-shell { display: flex; min-height: 100vh; }
   .repo-sidebar {
-    width: 248px; flex: 0 0 248px; background: var(--surface-1);
-    border-right: 1px solid var(--border); padding: 18px 12px;
+    width: 276px; flex: 0 0 276px; background: var(--surface-1);
+    border-right: 1px solid var(--border); padding: 16px 10px;
     display: flex; flex-direction: column; gap: 10px;
     position: sticky; top: 0; height: 100vh; overflow-y: auto;
   }
@@ -42,21 +42,53 @@ __SHARED_THEME_CSS__
   .repo-sidebar.collapsed .sb-title,
   .repo-sidebar.collapsed .repo-name,
   .repo-sidebar.collapsed .tab-badges,
-  .repo-sidebar.collapsed .sb-section-label { display: none; }
-  .sb-pinned { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
-  .sb-section-label { font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--text-3); padding: 2px 8px 0; }
+  .repo-sidebar.collapsed .sb-section-label,
+  .repo-sidebar.collapsed .sb-chevron,
+  .repo-sidebar.collapsed .usage-tree-children,
+  .repo-sidebar.collapsed .sb-section-btn { display: none; }
+  .sb-pinned { display: flex; flex-direction: column; gap: 4px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+  .sb-tree-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
+  .sb-chevron {
+    width: 22px; height: 26px; flex: 0 0 22px; display: inline-flex; align-items: center; justify-content: center;
+    background: transparent; border: 1px solid transparent; border-radius: 5px;
+    color: var(--text-3); font: 600 11px var(--mono); cursor: pointer; padding: 0;
+  }
+  .sb-chevron:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
+  .sb-section-btn {
+    width: 100%; display: flex; align-items: center; gap: 6px; padding: 4px 6px;
+    background: transparent; border: none; border-radius: 6px; cursor: pointer;
+    font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--text-3);
+    text-align: left;
+  }
+  .sb-section-btn:hover { color: var(--text-1); background: var(--surface-hover); }
+  .sb-section-chev { width: 12px; display: inline-block; text-align: center; font-size: 10px; }
   .usage-icon { width: 16px; text-align: center; flex: 0 0 16px; color: var(--info); font-size: 13px; line-height: 1; }
-  .view-tabs {
-    display: inline-flex; align-items: center; gap: 4px; margin-bottom: 18px;
-    padding: 3px; border-radius: 8px; background: var(--surface-1); border: 1px solid var(--border);
+  .usage-tree-children { display: flex; flex-direction: column; gap: 4px; padding: 4px 0 0 10px; }
+  .usage-tree-filter {
+    width: 100%; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border-strong);
+    background: var(--surface-0); color: var(--text-1); font: 11px var(--mono); outline: none; margin-bottom: 4px;
   }
-  body.has-sidebar .view-tabs { display: none; }
-  .view-tab {
-    padding: 6px 14px; border-radius: 6px; border: 1px solid transparent; background: transparent;
-    color: var(--text-2); font: 600 12px var(--mono); cursor: pointer;
+  .usage-tree-filter:focus { border-color: var(--info); }
+  .usage-tree-list { display: flex; flex-direction: column; gap: 2px; }
+  .usage-tree-proj { display: flex; flex-direction: column; gap: 2px; }
+  .usage-tree-btn {
+    flex: 1 1 auto; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 8px; border-radius: 6px; border: 1px solid transparent; background: transparent;
+    color: var(--text-2); text-align: left; font: 500 12px var(--mono); cursor: pointer;
   }
-  .view-tab:hover { color: var(--text-1); background: var(--surface-hover); }
-  .view-tab.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
+  .usage-tree-btn:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
+  .usage-tree-btn.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
+  .usage-tree-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .usage-tree-cost { flex: 0 0 auto; font: 600 11px var(--mono); color: var(--ok); }
+  .usage-tree-sessions { display: flex; flex-direction: column; gap: 2px; padding: 2px 0 4px 18px; }
+  .usage-tree-sess-btn {
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 4px 7px; border-radius: 5px; border: 1px solid transparent; background: transparent;
+    color: var(--text-3); text-align: left; font: 400 11px var(--mono); cursor: pointer;
+  }
+  .usage-tree-sess-btn:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
+  .usage-tree-sess-btn.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
+  .usage-tree-empty { padding: 4px 8px; font: 11px var(--mono); color: var(--text-3); }
   .sb-head {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 2px 6px 10px; border-bottom: 1px solid var(--border);
@@ -244,20 +276,9 @@ __SHARED_THEME_CSS__
   /* Usage analytics view */
   .usage-view { display: flex; flex-direction: column; gap: 16px; }
   .usage-toolbar {
-    display: flex; flex-direction: column; gap: 10px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
     padding: 12px 14px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
   }
-  .usage-toolbar-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
-  .usage-selectors { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex: 1 1 420px; min-width: 0; }
-  .usage-select-group { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; min-width: 180px; }
-  .usage-select-label { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .07em; color: var(--text-3); white-space: nowrap; }
-  .usage-select {
-    flex: 1 1 auto; min-width: 0; max-width: 100%; padding: 6px 10px; border-radius: 6px;
-    border: 1px solid var(--border-strong); background: var(--surface-0); color: var(--text-1);
-    font: 12px var(--mono); outline: none; cursor: pointer;
-  }
-  .usage-select:focus { border-color: var(--info); }
-  .usage-select:disabled { opacity: 0.55; cursor: not-allowed; }
   .usage-periods { display: inline-flex; flex-wrap: wrap; gap: 4px; }
   .usage-period-btn {
     padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-2);
@@ -279,8 +300,9 @@ __SHARED_THEME_CSS__
   .usage-refresh-btn:disabled { opacity: 0.6; cursor: wait; }
   .usage-sync-meta { font: 11px var(--mono); color: var(--text-3); }
   .usage-breadcrumb {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 8px;
-    border-top: 1px solid var(--border); font: 12px var(--mono); color: var(--text-2);
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 10px 14px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+    font: 12px var(--mono); color: var(--text-2);
   }
   .usage-crumb-btn {
     background: transparent; border: none; padding: 2px 5px; border-radius: 4px;
@@ -346,27 +368,37 @@ __SHARED_THEME_CSS__
   }
 </style>
 </head>
-<body>
+<body class="has-sidebar">
 <div class="app-shell">
-<aside id="repo-sidebar" class="repo-sidebar" style="display:none" aria-label="Projects">
+<aside id="repo-sidebar" class="repo-sidebar" aria-label="Navigation">
   <div class="sb-head">
-    <span class="sb-title">Projects</span>
-    <button type="button" id="sidebar-toggle" class="sb-toggle" title="Collapse or expand projects sidebar">«</button>
+    <span class="sb-title">Status Page</span>
+    <button type="button" id="sidebar-toggle" class="sb-toggle" title="Collapse or expand navigation sidebar">«</button>
   </div>
-  <div class="sb-pinned" aria-label="Global Views">
-    <button type="button" id="sidebar-usage-tab" class="repo-tab usage-nav-tab" data-view-tab="usage" title="Pi Token &amp; Cost Usage (Total, Projects, Sessions, Models)">
-      <span class="usage-icon" aria-hidden="true">◈</span>
-      <span class="repo-name">Usage</span>
+  <div id="usage-tree" class="sb-pinned" aria-label="Usage Navigation">
+    <div class="sb-tree-row">
+      <button type="button" id="usage-tree-toggle" class="sb-chevron" aria-expanded="false" aria-controls="usage-tree-projects" title="Expand or collapse Usage projects">▸</button>
+      <button type="button" id="sidebar-usage-tab" class="repo-tab usage-nav-tab" data-view-tab="usage" title="Pi Token &amp; Cost Usage">
+        <span class="usage-icon" aria-hidden="true">◈</span>
+        <span class="repo-name">Usage</span>
+      </button>
+    </div>
+    <div id="usage-tree-projects" class="usage-tree-children" style="display:none">
+      <div id="usage-tree-filter-wrap" style="display:none">
+        <input id="usage-sidebar-filter" class="usage-tree-filter" type="search" placeholder="Filter projects…" aria-label="Filter usage projects">
+      </div>
+      <div id="usage-tree-list" class="usage-tree-list"></div>
+    </div>
+  </div>
+  <div id="repos-section">
+    <button type="button" id="repos-section-toggle" class="sb-section-btn" aria-expanded="true" aria-controls="repo-tabs" title="Collapse or expand Repositories">
+      <span class="sb-section-chev" aria-hidden="true">▾</span>
+      <span class="sb-section-label">Repositories</span>
     </button>
+    <nav id="repo-tabs" class="repo-tabs" aria-label="Repositories"></nav>
   </div>
-  <span class="sb-section-label">Repositories</span>
-  <nav id="repo-tabs" class="repo-tabs" aria-label="Repositories"></nav>
 </aside>
 <div class="wrap">
-  <nav id="view-tabs" class="view-tabs" aria-label="Status Page Views">
-    <button type="button" id="tab-status" class="view-tab active" data-view-tab="status">Status</button>
-    <button type="button" id="tab-usage" class="view-tab" data-view-tab="usage">Usage</button>
-  </nav>
 
   <header>
     <div>
@@ -403,36 +435,17 @@ __SHARED_THEME_CSS__
 
   <section id="usage-view" class="usage-view" style="display:none" aria-label="Pi Usage Analytics">
     <div id="usage-toolbar" class="usage-toolbar">
-      <div class="usage-toolbar-row">
-        <div class="usage-periods" role="group" aria-label="Usage time range">
-          <button type="button" class="usage-period-btn" data-usage-period="today">Today</button>
-          <button type="button" class="usage-period-btn" data-usage-period="7d">7d</button>
-          <button type="button" class="usage-period-btn" data-usage-period="30d">30d</button>
-          <button type="button" class="usage-period-btn active" data-usage-period="all">All Time</button>
-        </div>
-        <div class="usage-controls-right">
-          <input id="usage-search" class="usage-search" type="search" placeholder="Filter models…" aria-label="Filter models">
-          <button type="button" id="usage-refresh" class="usage-refresh-btn" title="Refresh usage index now">refresh</button>
-          <span id="usage-sync-meta" class="usage-sync-meta"></span>
-        </div>
+      <div class="usage-periods" role="group" aria-label="Usage time range">
+        <button type="button" class="usage-period-btn active" data-usage-period="today">Today</button>
+        <button type="button" class="usage-period-btn" data-usage-period="7d">7d</button>
+        <button type="button" class="usage-period-btn" data-usage-period="30d">30d</button>
+        <button type="button" class="usage-period-btn" data-usage-period="all">All Time</button>
       </div>
-      <div class="usage-toolbar-row">
-        <div class="usage-selectors">
-          <label class="usage-select-group" for="usage-project-select">
-            <span class="usage-select-label">Project</span>
-            <select id="usage-project-select" class="usage-select" aria-label="Select project">
-              <option value="">All Projects (Total)</option>
-            </select>
-          </label>
-          <label class="usage-select-group" for="usage-session-select">
-            <span class="usage-select-label">Session</span>
-            <select id="usage-session-select" class="usage-select" aria-label="Select session" disabled>
-              <option value="">All sessions (select a project)</option>
-            </select>
-          </label>
-        </div>
+      <div class="usage-controls-right">
+        <input id="usage-search" class="usage-search" type="search" placeholder="Filter models…" aria-label="Filter models">
+        <button type="button" id="usage-refresh" class="usage-refresh-btn" title="Refresh usage index now">refresh</button>
+        <span id="usage-sync-meta" class="usage-sync-meta"></span>
       </div>
-      <div id="usage-breadcrumb" class="usage-breadcrumb" aria-label="Usage scope breadcrumb"></div>
     </div>
     <div id="usage-content"></div>
   </section>
@@ -1229,6 +1242,7 @@ function render(data) {
 
   rendering = false;
   applyOpenState();
+  if (!multiRepoMode) renderSingleRepoTab();
 }
 
 let lastGenerated = null;
@@ -1246,17 +1260,28 @@ let statusRequestSeq = 0;
 let hubReposSnapshot = null;
 let lastFaviconReady = null;
 let activeView = "status";
-let usagePeriod = "all";
+let usagePeriod = "today";
 let usageSearchQuery = "";
+let usageSidebarFilter = "";
 let usageSelectedProject = "";
 let usageSelectedSession = "";
+let usageTreeOpen = false;
+let reposSectionOpen = true;
+const expandedUsageProjects = new Set();
 let usageData = null;
 let usageRequestSeq = 0;
 let lastStatusTitleHtml = "";
 let lastStatusDocTitle = "";
 const ACTIVE_REPO_KEY = "work-status-active-repo";
+const ACTIVE_VIEW_KEY = "work-status-active-view";
 const SIDEBAR_COLLAPSED_KEY = "work-status-sidebar-collapsed";
+const REPOS_SECTION_OPEN_KEY = "work-status-repos-open";
+const USAGE_TREE_OPEN_KEY = "work-status-usage-tree-open";
+const USAGE_EXPANDED_PROJECTS_KEY = "work-status-usage-expanded-projects";
 const USAGE_PERIOD_KEY = "work-status-usage-period";
+const USAGE_PROJECT_KEY = "work-status-usage-project";
+const USAGE_SESSION_KEY = "work-status-usage-session";
+const USAGE_SEARCH_KEY = "work-status-usage-search";
 
 const STATUSPAGE_FAVICON_BASE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="2"/><line x1="10.5" y1="12.5" x2="10.5" y2="20.5" stroke="#e6edf3" stroke-width="2.4" stroke-linecap="round"/><circle cx="10.5" cy="10" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/><circle cx="10.5" cy="22.5" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/><path d="M20.5 19.5v-5.5a3.5 3.5 0 0 0-3.5-3.5h-2.2" fill="none" stroke="#388bfd" stroke-width="2.4" stroke-linecap="round"/><circle cx="20.5" cy="22.5" r="2.7" fill="none" stroke="#388bfd" stroke-width="2.2"/></svg>';
 const STATUSPAGE_FAVICON_READY_DOT = '<circle cx="25" cy="7" r="6" fill="#0d1117"/><circle cx="25" cy="7" r="4.5" fill="#3fb950"/>';
@@ -1450,31 +1475,87 @@ function applySidebarCollapsed() {
   const btn = document.getElementById("sidebar-toggle");
   if (!sb) return;
   const collapsed = readStorage(SIDEBAR_COLLAPSED_KEY) === "1";
-  sb.classList.toggle("collapsed", collapsed);
+  if (sb.classList) sb.classList.toggle("collapsed", collapsed);
   if (btn) btn.textContent = collapsed ? "»" : "«";
+}
+
+function applySidebarTreeStates() {
+  const reposBtn = document.getElementById("repos-section-toggle");
+  const repoNav = document.getElementById("repo-tabs");
+  if (reposBtn) {
+    reposBtn.setAttribute("aria-expanded", reposSectionOpen ? "true" : "false");
+    const chev = reposBtn.querySelector ? reposBtn.querySelector(".sb-section-chev") : null;
+    if (chev) chev.textContent = reposSectionOpen ? "▾" : "▸";
+  }
+  if (repoNav) repoNav.style.display = reposSectionOpen ? "flex" : "none";
+
+  const usageBtn = document.getElementById("usage-tree-toggle");
+  const usageProjects = document.getElementById("usage-tree-projects");
+  if (usageBtn) {
+    usageBtn.setAttribute("aria-expanded", usageTreeOpen ? "true" : "false");
+    usageBtn.textContent = usageTreeOpen ? "▾" : "▸";
+  }
+  if (usageProjects) usageProjects.style.display = usageTreeOpen ? "flex" : "none";
+}
+
+function persistExpandedUsageProjects() {
+  writeStorage(USAGE_EXPANDED_PROJECTS_KEY, JSON.stringify(Array.from(expandedUsageProjects)));
+}
+
+function renderSingleRepoTab() {
+  const nav = document.getElementById("repo-tabs");
+  if (!nav) return;
+  const label = (currentData && currentData.repo) || (INITIAL && INITIAL.repo) || "Current repository";
+  const s = (currentData && currentData.summary) || {};
+  const open = Number(s.open ?? 0);
+  const ready = Number(s.ready_for_user ?? 0);
+  const notReady = Math.max(0, open - ready);
+  const active = activeView !== "usage" ? " active" : "";
+  const dotCls = ready > 0 ? "ready" : open > 0 ? "open" : "";
+  const badges = [];
+  if (ready > 0) badges.push(`<span class="tab-count ready" title="${ready} ready for you">${ready}</span>`);
+  if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
+  if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
+  nav.innerHTML = `<div class="repo-item"><button type="button" class="repo-tab${active}" data-view-tab="status" title="${esc(label)}">`
+    + `<span class="repo-dot ${dotCls}" aria-hidden="true"></span>`
+    + `<span class="repo-name">${esc(label)}</span>`
+    + `<span class="tab-badges">${badges.join("")}</span>`
+    + `</button></div>`;
 }
 
 async function loadRepoTabs() {
   const loc = (typeof window !== "undefined" && window.location) || { protocol: "file:", pathname: "/", search: "" };
-  if (loc.protocol === "file:") return;
+  const sidebar = document.getElementById("repo-sidebar");
+  const nav = document.getElementById("repo-tabs");
+  if (sidebar) sidebar.style.display = "flex";
+  if (typeof document !== "undefined" && document.body && document.body.classList) {
+    document.body.classList.add("has-sidebar");
+  }
+  applySidebarCollapsed();
+  applySidebarTreeStates();
+
+  if (loc.protocol === "file:") {
+    renderSingleRepoTab();
+    return;
+  }
   const reqSeq = ++repoTabsRequestSeq;
   try {
     const res = await fetch("/repos.json?ts=" + Date.now(), { cache: "no-store" });
-    if (!res.ok) return;
+    if (!res.ok) {
+      renderSingleRepoTab();
+      return;
+    }
     const payload = await res.json();
     if (reqSeq !== repoTabsRequestSeq) return;
     const repos = (payload && payload.repos) || [];
-    const sidebar = document.getElementById("repo-sidebar");
-    const nav = document.getElementById("repo-tabs");
     hubMode = Boolean(payload && payload.hub);
-    const showSidebar = Boolean(nav && sidebar && (hubMode || (payload.multi && repos.length > 1)));
+    const isMulti = Boolean(nav && sidebar && (hubMode || (payload.multi && repos.length > 1)));
     clearServerHubReadyHint();
-    if (!showSidebar) {
-      if (sidebar) sidebar.style.display = "none";
-      if (document.body) document.body.classList.remove("has-sidebar");
+    if (!isMulti) {
       multiRepoMode = false;
       hubReposSnapshot = null;
       hubReposSeq = ++readySourceSeq;
+      renderSingleRepoTab();
       updateFavicon();
       return;
     }
@@ -1503,9 +1584,6 @@ async function loadRepoTabs() {
     }
     updateFavicon();
     if (!wasMulti) connectEvents();
-    sidebar.style.display = "flex";
-    if (document.body) document.body.classList.add("has-sidebar");
-    applySidebarCollapsed();
     if (!repos.length) {
       nav.innerHTML = `<div class="note" style="padding:8px 6px">No projects registered yet.</div>`;
       syncViewTabClasses();
@@ -1531,8 +1609,9 @@ async function loadRepoTabs() {
              `<span class="tab-badges">${badges.join("")}</span>` +
              `</button></div>`;
     }).join("");
+    syncViewTabClasses();
   } catch (_e) {
-    /* single-repo or static server without /repos.json */
+    renderSingleRepoTab();
   }
 }
 
@@ -1787,80 +1866,82 @@ function syncUsageUrl(mode) {
   } catch (_e) {}
 }
 
-function populateUsageSelectors(raw) {
-  const projSel = document.getElementById("usage-project-select");
-  const sessSel = document.getElementById("usage-session-select");
-  const projects = (raw && raw.projects) || [];
+function renderUsageSidebarTree(raw) {
+  const filterWrap = document.getElementById("usage-tree-filter-wrap");
+  const listEl = document.getElementById("usage-tree-list");
+  if (!listEl) return;
 
-  // Reconcile selection against currently loaded period data
-  const activeProj = usageSelectedProject
-    ? projects.find((p) => String(p.project_key || "") === usageSelectedProject) || null
-    : null;
-  if (usageSelectedProject && !activeProj) {
-    usageSelectedProject = "";
-    usageSelectedSession = "";
-  }
-  const projSessions = activeProj ? (activeProj.sessions || []) : [];
-  const activeSess = (activeProj && usageSelectedSession)
-    ? projSessions.find((s) => String(s.session_id || "") === usageSelectedSession) || null
-    : null;
-  if (usageSelectedSession && !activeSess) {
-    usageSelectedSession = "";
+  if (!raw) {
+    if (filterWrap) filterWrap.style.display = "none";
+    listEl.innerHTML = `<div class="usage-tree-empty">Loading…</div>`;
+    return;
   }
 
-  if (projSel) {
-    const opts = [`<option value="">All Projects (Total — ${projects.length})</option>`];
-    for (const p of projects) {
-      const pKey = String(p.project_key || "");
-      const label = `${p.project_name || pKey} (${fmtUsd(p.cost_usd)} · ${fmtInt(p.sessions_count || 0)} sessions)`;
-      opts.push(`<option value="${esc(pKey)}">${esc(label)}</option>`);
-    }
-    projSel.innerHTML = opts.join("");
-    projSel.value = usageSelectedProject;
+  const allProjects = (raw && raw.projects) || [];
+  if (filterWrap) {
+    filterWrap.style.display = allProjects.length > 10 ? "block" : "none";
   }
 
-  if (sessSel) {
-    if (!activeProj) {
-      sessSel.innerHTML = `<option value="">All sessions (select a project)</option>`;
-      sessSel.value = "";
-      sessSel.disabled = true;
-    } else {
-      const opts = [`<option value="">All sessions in ${esc(activeProj.project_name || activeProj.project_key)} (${projSessions.length})</option>`];
-      for (const s of projSessions) {
-        const sid = String(s.session_id || "");
-        const dt = shortDate(s.last_ts || s.first_ts);
-        const label = `${sessionDisplayLabel(s)}${dt ? ` · ${dt}` : ""} · ${fmtUsd(s.cost_usd)}`;
-        opts.push(`<option value="${esc(sid)}">${esc(label)}</option>`);
-      }
-      sessSel.innerHTML = opts.join("");
-      sessSel.disabled = false;
-      sessSel.value = usageSelectedSession;
-    }
+  const fq = usageSidebarFilter.trim().toLowerCase();
+  const visibleProjects = fq
+    ? allProjects.filter((p) => `${p.project_name || ""} ${p.project_key || ""}`.toLowerCase().includes(fq))
+    : allProjects;
+
+  if (!visibleProjects.length) {
+    listEl.innerHTML = `<div class="usage-tree-empty">${fq ? "No matching projects." : "No usage recorded yet."}</div>`;
+    return;
   }
+
+  listEl.innerHTML = visibleProjects.map((p) => {
+    const pKey = String(p.project_key || "");
+    const pName = p.project_name || pKey;
+    const isProjExpanded = expandedUsageProjects.has(pKey);
+    const isProjActive = activeView === "usage" && usageSelectedProject === pKey && !usageSelectedSession;
+    const sessions = p.sessions || [];
+    const sessionsHtml = isProjExpanded
+      ? `<div class="usage-tree-sessions">${sessions.length
+          ? sessions.map((s) => {
+              const sid = String(s.session_id || "");
+              const isSessActive = activeView === "usage" && usageSelectedProject === pKey && usageSelectedSession === sid;
+              const sLabel = sessionDisplayLabel(s);
+              return `<button type="button" class="usage-tree-sess-btn${isSessActive ? " active" : ""}" data-usage-sess-proj="${esc(pKey)}" data-usage-sess="${esc(sid)}" title="${esc(`${sLabel} (${sid}) · ${fmtUsd(s.cost_usd)}`)}">`
+                + `<span class="usage-tree-label">${esc(sLabel)}</span>`
+                + `<span class="usage-tree-cost">${esc(fmtUsd(s.cost_usd))}</span>`
+                + `</button>`;
+            }).join("")
+          : `<div class="usage-tree-empty">No sessions</div>`
+        }</div>`
+      : "";
+
+    return `<div class="usage-tree-proj">`
+      + `<div class="sb-tree-row">`
+      + `<button type="button" class="sb-chevron" data-usage-proj-toggle="${esc(pKey)}" aria-expanded="${isProjExpanded ? "true" : "false"}" title="${isProjExpanded ? "Collapse sessions" : "Expand sessions"}">${isProjExpanded ? "▾" : "▸"}</button>`
+      + `<button type="button" class="usage-tree-btn${isProjActive ? " active" : ""}" data-usage-proj="${esc(pKey)}" title="${esc(`${pName} (${pKey}) · ${fmtUsd(p.cost_usd)} · ${sessions.length} sessions`)}">`
+      + `<span class="usage-tree-label">${esc(pName)}</span>`
+      + `<span class="usage-tree-cost">${esc(fmtUsd(p.cost_usd))}</span>`
+      + `</button>`
+      + `</div>`
+      + sessionsHtml
+      + `</div>`;
+  }).join("");
 }
 
-function renderUsageBreadcrumb(activeProj, activeSess) {
-  const el = document.getElementById("usage-breadcrumb");
-  if (!el) return;
-  const parts = [];
-  if (!activeProj) {
-    parts.push(`<span class="usage-crumb-current">All Projects</span>`);
+function buildUsageBreadcrumbHtml(projLabel, sessLabel) {
+  if (!projLabel) return "";
+  const parts = [
+    `<button type="button" class="usage-crumb-btn" data-usage-crumb="all">Usage</button>`,
+    `<span class="usage-crumb-sep">›</span>`,
+  ];
+  if (!sessLabel) {
+    parts.push(`<span class="usage-crumb-current">${esc(projLabel)}</span>`);
+    parts.push(`<button type="button" class="usage-reset-btn" data-usage-crumb="all">← All Usage</button>`);
   } else {
-    parts.push(`<button type="button" class="usage-crumb-btn" data-usage-crumb="all">All Projects</button>`);
+    parts.push(`<button type="button" class="usage-crumb-btn" data-usage-crumb="project">${esc(projLabel)}</button>`);
     parts.push(`<span class="usage-crumb-sep">›</span>`);
-    if (!activeSess) {
-      parts.push(`<span class="usage-crumb-current">${esc(activeProj.project_name || activeProj.project_key)}</span>`);
-    } else {
-      parts.push(`<button type="button" class="usage-crumb-btn" data-usage-crumb="project">${esc(activeProj.project_name || activeProj.project_key)}</button>`);
-      parts.push(`<span class="usage-crumb-sep">›</span>`);
-      parts.push(`<span class="usage-crumb-current">${esc(sessionDisplayLabel(activeSess))}</span>`);
-    }
+    parts.push(`<span class="usage-crumb-current">${esc(sessLabel)}</span>`);
+    parts.push(`<button type="button" class="usage-reset-btn" data-usage-crumb="project">← Back to ${esc(projLabel)}</button>`);
   }
-  const hasFilter = Boolean(usageSelectedProject || usageSelectedSession || usageSearchQuery.trim());
-  if (hasFilter) {
-    parts.push(`<button type="button" id="usage-reset-scope" class="usage-reset-btn" title="Reset project, session, and model filters">Reset</button>`);
-  }
-  el.innerHTML = parts.join("");
+  return `<div class="usage-breadcrumb" aria-label="Usage breadcrumb">${parts.join("")}</div>`;
 }
 
 function renderModelsTable(models) {
@@ -1898,13 +1979,14 @@ function renderModelsTable(models) {
   </table></div>`;
 }
 
-function renderProjectsDrilldownTable(projects, totalCost, totalTok) {
+function renderTop5ProjectsTable(projects, totalCost, totalTok) {
   if (!projects || !projects.length) {
     return `<div class="usage-empty">${usageSearchQuery.trim()
       ? `No projects used models matching "${esc(usageSearchQuery.trim())}".`
       : "No Pi session usage recorded yet for this period."}</div>`;
   }
-  const rows = projects.map((p) => {
+  const top5 = projects.slice(0, 5);
+  const rows = top5.map((p) => {
     const pKey = String(p.project_key || "");
     const share = Math.max(0, Math.min(100, calcSharePct(Number(p.cost_usd) || 0, totalCost, Number(p.total_tokens) || 0, totalTok)));
     return `<tr class="usage-click-row" data-select-project="${esc(pKey)}">
@@ -1920,10 +2002,13 @@ function renderProjectsDrilldownTable(projects, totalCost, totalTok) {
       <td class="num-col"><span class="usage-share-wrap"><span class="usage-share-bar"><span class="usage-share-fill" style="width:${share}%"></span></span>${share.toFixed(1)}%</span></td>
     </tr>`;
   }).join("");
-  return `<div class="usage-panel">
+  const rightHint = projects.length > 5
+    ? `top 5 of ${projects.length} · expand Usage in sidebar for all`
+    : `${projects.length} project${projects.length === 1 ? "" : "s"} · click to open`;
+  return `<div class="usage-panel" data-usage-top-projects="1">
     <div class="usage-panel-head">
-      <span>Projects (${projects.length})</span>
-      <span>click any project to drill in</span>
+      <span>Top 5 Projects</span>
+      <span>${rightHint}</span>
     </div>
     <div class="table-wrap"><table class="data">
       <thead><tr>
@@ -1940,16 +2025,17 @@ function renderProjectsDrilldownTable(projects, totalCost, totalTok) {
   </div>`;
 }
 
-function renderSessionsDrilldownTable(proj, sessions, projCost, projTok) {
+function renderTop5SessionsTable(projKey, projLabel, sessions, projCost, projTok) {
   if (!sessions || !sessions.length) {
-    return `<div class="usage-empty">No sessions match the current filter in ${esc(proj.project_name || proj.project_key)}.</div>`;
+    return `<div class="usage-empty">No sessions recorded for ${esc(projLabel)} in this period.</div>`;
   }
-  const rows = sessions.map((s) => {
+  const top5 = sessions.slice(0, 5);
+  const rows = top5.map((s) => {
     const sid = String(s.session_id || "");
     const share = Math.max(0, Math.min(100, calcSharePct(Number(s.cost_usd) || 0, projCost, Number(s.total_tokens) || 0, projTok)));
     const lastActive = s.last_ts ? genLocal(s.last_ts) : "—";
     const subParts = [sid];
-    if (s.session_cwd && s.session_cwd !== proj.project_key) subParts.push(s.session_cwd);
+    if (s.session_cwd && s.session_cwd !== projKey) subParts.push(s.session_cwd);
     return `<tr class="usage-click-row" data-select-session="${esc(sid)}">
       <td>
         <button type="button" class="usage-row-link" data-select-session="${esc(sid)}">${esc(sessionDisplayLabel(s))}</button>
@@ -1963,10 +2049,13 @@ function renderSessionsDrilldownTable(proj, sessions, projCost, projTok) {
       <td class="num-col"><span class="usage-share-wrap"><span class="usage-share-bar"><span class="usage-share-fill" style="width:${share}%"></span></span>${share.toFixed(1)}%</span></td>
     </tr>`;
   }).join("");
-  return `<div class="usage-panel">
+  const rightHint = sessions.length > 5
+    ? `top 5 of ${sessions.length} · expand project in sidebar for all`
+    : `${sessions.length} session${sessions.length === 1 ? "" : "s"} · click to open`;
+  return `<div class="usage-panel" data-usage-top-sessions="1">
     <div class="usage-panel-head">
-      <span>Sessions in ${esc(proj.project_name || proj.project_key)} (${sessions.length})</span>
-      <span>click any session to drill in</span>
+      <span>Top 5 Sessions — ${esc(projLabel)}</span>
+      <span>${rightHint}</span>
     </div>
     <div class="table-wrap"><table class="data">
       <thead><tr>
@@ -1984,6 +2073,7 @@ function renderSessionsDrilldownTable(proj, sessions, projCost, projTok) {
 }
 
 function renderUsageView(raw) {
+  renderUsageSidebarTree(raw);
   const container = document.getElementById("usage-content");
   const syncMeta = document.getElementById("usage-sync-meta");
   if (!container) return;
@@ -1999,8 +2089,6 @@ function renderUsageView(raw) {
     syncMeta.textContent = `${fmtInt(stats.files_indexed || 0)} files · ${syncMs}`;
     syncMeta.title = `Indexed: ${stats.files_indexed || 0} · Updated this sync: ${stats.files_updated || 0} · Generated: ${genLocal(raw.generated_at)}`;
   }
-
-  populateUsageSelectors(raw);
 
   const filtered = filterUsageByModelQuery(raw, usageSearchQuery);
   const rawProjects = (raw && raw.projects) || [];
@@ -2018,33 +2106,50 @@ function renderUsageView(raw) {
     ? (scopedProj.sessions || []).find((s) => String(s.session_id || "") === usageSelectedSession) || null
     : null;
 
-  renderUsageBreadcrumb(rawProj, rawSess);
+  const zeroTotals = { cost_usd: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cache_hit_pct: 0, turns: 0, sessions: 0, projects: 0, sessions_count: 0 };
+  const projDisplayName = rawProj
+    ? (rawProj.project_name || rawProj.project_key)
+    : (usageSelectedProject ? (usageSelectedProject.split(/[\/]/).filter(Boolean).pop() || usageSelectedProject) : "");
+  const sessDisplayName = rawSess ? sessionDisplayLabel(rawSess) : (usageSelectedSession ? usageSelectedSession.slice(0, 16) : "");
 
   let scopeLabel = "All Projects";
-  let t = (filtered && filtered.totals) || { cost_usd: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cache_hit_pct: 0, turns: 0, sessions: 0, projects: 0 };
+  let t = (filtered && filtered.totals) || zeroTotals;
   let models = (filtered && filtered.models) || [];
   let activitySub = `${fmtInt(t.turns)} turns · ${fmtInt(t.sessions)} sessions · ${fmtInt(t.projects)} projects`;
+  let breadcrumbHtml = "";
+  let sessionStripHtml = "";
+  let topPanelHtml = "";
+  let modelsTitle = `All Models (${models.length})`;
 
-  if (rawProj && rawSess) {
-    scopeLabel = sessionDisplayLabel(rawSess);
-    if (scopedSess) {
-      t = scopedSess;
-      models = scopedSess.models || [];
-    } else {
-      t = { cost_usd: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cache_hit_pct: 0, turns: 0 };
-      models = [];
-    }
+  if (usageSelectedProject && usageSelectedSession) {
+    // Page 3: Session Page
+    scopeLabel = sessDisplayName;
+    breadcrumbHtml = buildUsageBreadcrumbHtml(projDisplayName, sessDisplayName);
+    t = scopedSess || zeroTotals;
+    models = (scopedSess && scopedSess.models) || [];
     activitySub = `${fmtInt(t.turns)} turns · ${models.length} model${models.length === 1 ? "" : "s"}`;
-  } else if (rawProj) {
-    scopeLabel = rawProj.project_name || rawProj.project_key;
-    if (scopedProj) {
-      t = scopedProj;
-      models = scopedProj.models || [];
-    } else {
-      t = { cost_usd: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cache_hit_pct: 0, turns: 0, sessions_count: 0 };
-      models = [];
-    }
-    activitySub = `${fmtInt(t.turns)} turns · ${fmtInt(t.sessions_count || 0)} sessions`;
+    modelsTitle = `Models — ${sessDisplayName} (${models.length})`;
+    sessionStripHtml = `<div class="usage-session-strip">
+      <div class="usage-meta-grid">
+        <span><b>Session:</b> <code>${esc((rawSess && rawSess.session_id) || usageSelectedSession)}</code></span>
+        ${rawSess && rawSess.session_cwd ? `<span><b>CWD:</b> <code>${esc(rawSess.session_cwd)}</code></span>` : ""}
+        ${rawSess && rawSess.first_ts ? `<span><b>First:</b> ${esc(genLocal(rawSess.first_ts))}</span>` : ""}
+        ${rawSess && rawSess.last_ts ? `<span><b>Last:</b> ${esc(genLocal(rawSess.last_ts))}</span>` : ""}
+      </div>
+    </div>`;
+  } else if (usageSelectedProject) {
+    // Page 2: Project Page
+    scopeLabel = projDisplayName;
+    breadcrumbHtml = buildUsageBreadcrumbHtml(projDisplayName, "");
+    t = scopedProj || zeroTotals;
+    models = (scopedProj && scopedProj.models) || [];
+    const projSessions = (scopedProj && scopedProj.sessions) || [];
+    activitySub = `${fmtInt(t.turns)} turns · ${fmtInt(t.sessions_count || projSessions.length)} sessions`;
+    modelsTitle = `Models — ${projDisplayName} (${models.length})`;
+    topPanelHtml = renderTop5SessionsTable(usageSelectedProject, projDisplayName, projSessions, Number(t.cost_usd) || 0, Number(t.total_tokens) || 0);
+  } else {
+    // Page 1: Main Usage Page
+    topPanelHtml = renderTop5ProjectsTable(filteredProjects, Number(t.cost_usd) || 0, Number(t.total_tokens) || 0);
   }
 
   const tokenSub = `in ${fmtTok(t.input_tokens)} · out ${fmtTok(t.output_tokens)} · cache R ${fmtTok(t.cache_read_tokens)} / W ${fmtTok(t.cache_write_tokens)}`
@@ -2055,7 +2160,7 @@ function renderUsageView(raw) {
 
   const kpisHtml = `<div class="usage-kpis">
     <div class="usage-kpi">
-      <div class="usage-kpi-label">Cost</div>
+      <div class="usage-kpi-label">Total Cost</div>
       <div class="usage-kpi-value cost">${esc(fmtUsd(t.cost_usd))}</div>
       <div class="usage-kpi-sub">${costSub}</div>
     </div>
@@ -2076,36 +2181,15 @@ function renderUsageView(raw) {
     </div>
   </div>`;
 
-  let sessionStripHtml = "";
-  if (rawProj && rawSess) {
-    sessionStripHtml = `<div class="usage-session-strip">
-      <div class="usage-meta-grid">
-        <span><b>Session:</b> <code>${esc(rawSess.session_id || "—")}</code></span>
-        ${rawSess.session_cwd ? `<span><b>CWD:</b> <code>${esc(rawSess.session_cwd)}</code></span>` : ""}
-        ${rawSess.first_ts ? `<span><b>First:</b> ${esc(genLocal(rawSess.first_ts))}</span>` : ""}
-        ${rawSess.last_ts ? `<span><b>Last:</b> ${esc(genLocal(rawSess.last_ts))}</span>` : ""}
-      </div>
-      <button type="button" class="usage-back-btn" data-usage-crumb="project">← Back to ${esc(rawProj.project_name || rawProj.project_key)}</button>
-    </div>`;
-  }
-
   const modelsPanelHtml = `<div class="usage-panel">
     <div class="usage-panel-head">
-      <span>Models — ${esc(scopeLabel)} (${models.length})</span>
+      <span>${esc(modelsTitle)}</span>
       <span>${usageSearchQuery.trim() ? "filtered dynamically" : "sorted by cost &amp; tokens"}</span>
     </div>
     ${renderModelsTable(models)}
   </div>`;
 
-  let drilldownHtml = "";
-  if (!rawProj) {
-    drilldownHtml = renderProjectsDrilldownTable(filteredProjects, Number(t.cost_usd) || 0, Number(t.total_tokens) || 0);
-  } else if (!rawSess) {
-    const sessions = (scopedProj && scopedProj.sessions) || [];
-    drilldownHtml = renderSessionsDrilldownTable(rawProj, sessions, Number(t.cost_usd) || 0, Number(t.total_tokens) || 0);
-  }
-
-  container.innerHTML = `${kpisHtml}${sessionStripHtml}${modelsPanelHtml}${drilldownHtml}`;
+  container.innerHTML = `${breadcrumbHtml}${sessionStripHtml}${kpisHtml}${topPanelHtml}${modelsPanelHtml}`;
 }
 
 async function fetchUsage(force) {
@@ -2139,14 +2223,35 @@ async function fetchUsage(force) {
   }
 }
 
+function persistUsageSelection() {
+  writeStorage(ACTIVE_VIEW_KEY, activeView);
+  writeStorage(USAGE_PERIOD_KEY, usagePeriod);
+  writeStorage(USAGE_PROJECT_KEY, usageSelectedProject);
+  writeStorage(USAGE_SESSION_KEY, usageSelectedSession);
+  writeStorage(USAGE_SEARCH_KEY, usageSearchQuery);
+}
+
+function autoExpandActiveUsagePath() {
+  let changed = false;
+  if (usageSelectedProject && !usageTreeOpen) {
+    usageTreeOpen = true;
+    writeStorage(USAGE_TREE_OPEN_KEY, "1");
+    changed = true;
+  }
+  if (usageSelectedProject && usageSelectedSession && !expandedUsageProjects.has(usageSelectedProject)) {
+    expandedUsageProjects.add(usageSelectedProject);
+    persistExpandedUsageProjects();
+    changed = true;
+  }
+  if (changed) applySidebarTreeStates();
+}
+
 function syncViewTabClasses() {
   const isUsage = activeView === "usage";
   const sbUsage = document.getElementById("sidebar-usage-tab");
-  const tabStatus = document.getElementById("tab-status");
-  const tabUsage = document.getElementById("tab-usage");
-  if (sbUsage && sbUsage.classList) sbUsage.classList.toggle("active", isUsage);
-  if (tabStatus && tabStatus.classList) tabStatus.classList.toggle("active", !isUsage);
-  if (tabUsage && tabUsage.classList) tabUsage.classList.toggle("active", isUsage);
+  if (sbUsage && sbUsage.classList) {
+    sbUsage.classList.toggle("active", isUsage && !usageSelectedProject && !usageSelectedSession);
+  }
   if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
     document.querySelectorAll(".repo-tab[data-repo-slug]").forEach((btn) => {
       if (btn && btn.classList) {
@@ -2154,17 +2259,22 @@ function syncViewTabClasses() {
         btn.classList.toggle("active", !isUsage && slug === activeRepoSlug);
       }
     });
+    document.querySelectorAll('.repo-tab[data-view-tab="status"]').forEach((btn) => {
+      if (btn && btn.classList) btn.classList.toggle("active", !isUsage);
+    });
     document.querySelectorAll(".usage-period-btn[data-usage-period]").forEach((btn) => {
       if (btn && btn.classList) {
         btn.classList.toggle("active", btn.getAttribute("data-usage-period") === usagePeriod);
       }
     });
   }
+  if (usageData) renderUsageSidebarTree(usageData);
 }
 
 function setActiveView(view, opts) {
   const next = view === "usage" ? "usage" : "status";
   activeView = next;
+  writeStorage(ACTIVE_VIEW_KEY, activeView);
   const statusView = document.getElementById("status-view");
   const usageView = document.getElementById("usage-view");
   const metaRow = document.getElementById("status-meta-row");
@@ -2210,14 +2320,41 @@ function setActiveView(view, opts) {
             if (activeRepoSlug && !/^\/r\/[^/]+/.test(basePath)) params.set("repo", activeRepoSlug);
           }
           const qs = params.toString();
-          history.replaceState(null, "", qs ? `${basePath}?${qs}` : basePath);
+          const nextUrl = qs ? `${basePath}?${qs}` : basePath;
+          if (opts && opts.pushHistory && typeof history.pushState === "function") {
+            history.pushState({ view: next, period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+          } else {
+            history.replaceState({ view: next, period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+          }
         }
       }
     } catch (_e) {}
   }
 
   if (next === "usage") {
-    fetchUsage(false);
+    if (usageData && !(opts && opts.forceFetch)) {
+      renderUsageView(usageData);
+    }
+    if (!usageData || (opts && opts.forceFetch !== false)) {
+      fetchUsage(Boolean(opts && opts.refresh));
+    }
+  }
+}
+
+function navigateUsageScope(projectKey, sessionId, opts) {
+  usageSelectedProject = projectKey || "";
+  usageSelectedSession = usageSelectedProject ? (sessionId || "") : "";
+  persistUsageSelection();
+  if (!opts || opts.autoExpand !== false) {
+    autoExpandActiveUsagePath();
+  }
+  if (activeView !== "usage") {
+    setActiveView("usage", { pushHistory: true, forceFetch: !usageData });
+  } else {
+    syncViewTabClasses();
+    syncUsageUrl(opts && opts.replaceUrl ? "replace" : "push");
+    if (usageData) renderUsageView(usageData);
+    else fetchUsage(false);
   }
 }
 
@@ -2231,9 +2368,59 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
       applySidebarCollapsed();
       return;
     }
+    const reposToggle = event.target instanceof Element ? event.target.closest("#repos-section-toggle") : null;
+    if (reposToggle) {
+      reposSectionOpen = !reposSectionOpen;
+      writeStorage(REPOS_SECTION_OPEN_KEY, reposSectionOpen ? "1" : "0");
+      applySidebarTreeStates();
+      return;
+    }
+    const usageTreeToggle = event.target instanceof Element ? event.target.closest("#usage-tree-toggle") : null;
+    if (usageTreeToggle) {
+      usageTreeOpen = !usageTreeOpen;
+      writeStorage(USAGE_TREE_OPEN_KEY, usageTreeOpen ? "1" : "0");
+      applySidebarTreeStates();
+      if (usageTreeOpen && !usageData) {
+        renderUsageSidebarTree(null);
+        await fetchUsage(false);
+      } else if (usageTreeOpen && usageData) {
+        renderUsageSidebarTree(usageData);
+      }
+      return;
+    }
+    const projTreeToggle = event.target instanceof Element ? event.target.closest("[data-usage-proj-toggle]") : null;
+    if (projTreeToggle) {
+      const pKey = projTreeToggle.getAttribute("data-usage-proj-toggle") || "";
+      if (pKey) {
+        if (expandedUsageProjects.has(pKey)) expandedUsageProjects.delete(pKey);
+        else expandedUsageProjects.add(pKey);
+        persistExpandedUsageProjects();
+        if (usageData) renderUsageSidebarTree(usageData);
+      }
+      return;
+    }
+    const sidebarProjBtn = event.target instanceof Element ? event.target.closest("[data-usage-proj]") : null;
+    if (sidebarProjBtn) {
+      navigateUsageScope(sidebarProjBtn.getAttribute("data-usage-proj") || "", "", { autoExpand: false });
+      return;
+    }
+    const sidebarSessBtn = event.target instanceof Element ? event.target.closest("[data-usage-sess]") : null;
+    if (sidebarSessBtn) {
+      navigateUsageScope(
+        sidebarSessBtn.getAttribute("data-usage-sess-proj") || "",
+        sidebarSessBtn.getAttribute("data-usage-sess") || "",
+        { autoExpand: true },
+      );
+      return;
+    }
     const viewBtn = event.target instanceof Element ? event.target.closest("[data-view-tab]") : null;
     if (viewBtn) {
-      setActiveView(viewBtn.getAttribute("data-view-tab"));
+      const targetView = viewBtn.getAttribute("data-view-tab");
+      if (targetView === "usage") {
+        navigateUsageScope("", "", { autoExpand: false });
+      } else {
+        setActiveView("status", { pushHistory: true });
+      }
       return;
     }
     const periodBtn = event.target instanceof Element ? event.target.closest(".usage-period-btn[data-usage-period]") : null;
@@ -2241,7 +2428,7 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
       const nextPeriod = periodBtn.getAttribute("data-usage-period");
       if (nextPeriod && nextPeriod !== usagePeriod) {
         usagePeriod = nextPeriod;
-        writeStorage(USAGE_PERIOD_KEY, usagePeriod);
+        persistUsageSelection();
         syncViewTabClasses();
         syncUsageUrl("push");
         await fetchUsage(false);
@@ -2252,39 +2439,20 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
     if (crumbBtn) {
       const targetCrumb = crumbBtn.getAttribute("data-usage-crumb");
       if (targetCrumb === "all") {
-        usageSelectedProject = "";
-        usageSelectedSession = "";
+        navigateUsageScope("", "", { autoExpand: false });
       } else if (targetCrumb === "project") {
-        usageSelectedSession = "";
+        navigateUsageScope(usageSelectedProject, "", { autoExpand: false });
       }
-      syncUsageUrl("push");
-      if (usageData) renderUsageView(usageData);
-      return;
-    }
-    const resetBtn = event.target instanceof Element ? event.target.closest("#usage-reset-scope") : null;
-    if (resetBtn) {
-      usageSelectedProject = "";
-      usageSelectedSession = "";
-      usageSearchQuery = "";
-      const searchEl = document.getElementById("usage-search");
-      if (searchEl) searchEl.value = "";
-      syncUsageUrl("push");
-      if (usageData) renderUsageView(usageData);
       return;
     }
     const selectProjEl = event.target instanceof Element ? event.target.closest("[data-select-project]") : null;
     if (selectProjEl) {
-      usageSelectedProject = selectProjEl.getAttribute("data-select-project") || "";
-      usageSelectedSession = "";
-      syncUsageUrl("push");
-      if (usageData) renderUsageView(usageData);
+      navigateUsageScope(selectProjEl.getAttribute("data-select-project") || "", "", { autoExpand: true });
       return;
     }
     const selectSessEl = event.target instanceof Element ? event.target.closest("[data-select-session]") : null;
     if (selectSessEl) {
-      usageSelectedSession = selectSessEl.getAttribute("data-select-session") || "";
-      syncUsageUrl("push");
-      if (usageData) renderUsageView(usageData);
+      navigateUsageScope(usageSelectedProject, selectSessEl.getAttribute("data-select-session") || "", { autoExpand: true });
       return;
     }
     const usageRefreshBtn = event.target instanceof Element ? event.target.closest("#usage-refresh") : null;
@@ -2372,23 +2540,14 @@ document.addEventListener("toggle", (event) => {
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("input", (event) => {
     const t = event.target;
-    if (t && t.id === "usage-search") {
-      usageSearchQuery = String(t.value || "");
-      if (usageData) renderUsageView(usageData);
-    }
-  });
-  document.addEventListener("change", (event) => {
-    const t = event.target;
     if (!t) return;
-    if (t.id === "usage-project-select") {
-      usageSelectedProject = String(t.value || "");
-      usageSelectedSession = "";
-      syncUsageUrl("push");
+    if (t.id === "usage-search") {
+      usageSearchQuery = String(t.value || "");
+      writeStorage(USAGE_SEARCH_KEY, usageSearchQuery);
       if (usageData) renderUsageView(usageData);
-    } else if (t.id === "usage-session-select") {
-      usageSelectedSession = String(t.value || "");
-      syncUsageUrl("push");
-      if (usageData) renderUsageView(usageData);
+    } else if (t.id === "usage-sidebar-filter") {
+      usageSidebarFilter = String(t.value || "");
+      if (usageData) renderUsageSidebarTree(usageData);
     }
   });
 }
@@ -2401,41 +2560,91 @@ document.addEventListener("click", (event) => {
 
 render(INITIAL);
 lastGenerated = (INITIAL || {}).generated_at || null;
-function applyUrlUsageParams() {
+function hydratePersistedTreeStates() {
+  const savedReposOpen = readStorage(REPOS_SECTION_OPEN_KEY);
+  reposSectionOpen = savedReposOpen === null ? true : savedReposOpen !== "0";
+  usageTreeOpen = readStorage(USAGE_TREE_OPEN_KEY) === "1";
+  expandedUsageProjects.clear();
+  try {
+    const rawExpanded = readStorage(USAGE_EXPANDED_PROJECTS_KEY);
+    const parsed = rawExpanded ? JSON.parse(rawExpanded) : [];
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (typeof item === "string" && item) expandedUsageProjects.add(item);
+      }
+    }
+  } catch (_e) {}
+  usageSearchQuery = readStorage(USAGE_SEARCH_KEY) || "";
+  const searchEl = document.getElementById("usage-search");
+  if (searchEl && "value" in searchEl) searchEl.value = usageSearchQuery;
+}
+
+function applyUrlAndStorageState(fromPopstate) {
   const loc = (typeof window !== "undefined" && window.location) || { search: "" };
   const params = typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "") : null;
-  const p = params ? params.get("period") : null;
-  if (p === "today" || p === "7d" || p === "30d" || p === "all") {
-    usagePeriod = p;
+  const urlView = params ? params.get("view") : null;
+  const urlRepo = params ? params.get("repo") : null;
+  const urlPeriod = params ? params.get("period") : null;
+  const hasUrlProject = Boolean(params && params.has("project"));
+  const hasUrlSession = Boolean(params && params.has("session"));
+
+  if (urlPeriod === "today" || urlPeriod === "7d" || urlPeriod === "30d" || urlPeriod === "all") {
+    usagePeriod = urlPeriod;
   } else {
     const savedPeriod = readStorage(USAGE_PERIOD_KEY);
     if (savedPeriod === "today" || savedPeriod === "7d" || savedPeriod === "30d" || savedPeriod === "all") {
       usagePeriod = savedPeriod;
+    } else {
+      usagePeriod = "today";
     }
   }
-  usageSelectedProject = (params && params.get("project")) || "";
-  usageSelectedSession = usageSelectedProject ? ((params && params.get("session")) || "") : "";
-  return params ? params.get("view") : null;
+
+  let resolvedView = "status";
+  if (urlView === "usage" || hasUrlProject) {
+    resolvedView = "usage";
+  } else if (urlView === "status" || urlRepo) {
+    resolvedView = "status";
+  } else if (!fromPopstate && readStorage(ACTIVE_VIEW_KEY) === "usage") {
+    resolvedView = "usage";
+  }
+
+  if (hasUrlProject) {
+    usageSelectedProject = (params && params.get("project")) || "";
+    usageSelectedSession = usageSelectedProject ? ((params && params.get("session")) || "") : "";
+  } else if (urlView === "usage" && fromPopstate) {
+    usageSelectedProject = "";
+    usageSelectedSession = "";
+  } else if (!fromPopstate && !urlView) {
+    usageSelectedProject = readStorage(USAGE_PROJECT_KEY) || "";
+    usageSelectedSession = usageSelectedProject ? (readStorage(USAGE_SESSION_KEY) || "") : "";
+  } else if (urlView === "usage" && !hasUrlProject && !hasUrlSession) {
+    usageSelectedProject = "";
+    usageSelectedSession = "";
+  }
+
+  if (resolvedView === "usage" && usageSelectedProject) {
+    autoExpandActiveUsagePath();
+  }
+  return resolvedView;
 }
 
 (() => {
-  const initialView = applyUrlUsageParams();
+  hydratePersistedTreeStates();
+  applySidebarTreeStates();
+  const initialView = applyUrlAndStorageState(false);
   if (initialView === "usage") {
-    setActiveView("usage", { updateUrl: false });
+    setActiveView("usage", { updateUrl: false, forceFetch: true });
   } else {
     syncViewTabClasses();
+    if (usageTreeOpen) fetchUsage(false);
   }
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("popstate", () => {
       const prevPeriod = usagePeriod;
-      const nextView = applyUrlUsageParams();
+      const nextView = applyUrlAndStorageState(true);
       if (nextView === "usage") {
-        if (activeView !== "usage" || usagePeriod !== prevPeriod || !usageData) {
-          setActiveView("usage", { updateUrl: false });
-        } else {
-          syncViewTabClasses();
-          renderUsageView(usageData);
-        }
+        const needFetch = !usageData || usagePeriod !== prevPeriod;
+        setActiveView("usage", { updateUrl: false, forceFetch: needFetch });
       } else if (activeView !== "status") {
         setActiveView("status", { updateUrl: false });
       }

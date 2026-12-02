@@ -518,13 +518,15 @@ def main(argv: list[str] | None = None) -> int:
             _statuspage_favicon_ok(dom, html, expect_ready=len(ready_in_json) >= 1),
         ),
         (
-            "always-visible Usage tab, project/session selectors, and Usage view container exist",
-            'id="sidebar-usage-tab"' in dom
-            and 'id="tab-usage"' in dom
+            "always-visible collapsible Usage tree, Repositories tree, and Usage view container exist",
+            'id="usage-tree"' in dom
+            and 'id="usage-tree-toggle"' in dom
+            and 'id="sidebar-usage-tab"' in dom
+            and 'id="usage-tree-projects"' in dom
+            and 'id="repos-section-toggle"' in dom
+            and 'id="repo-tabs"' in dom
             and 'id="usage-view"' in dom
             and 'id="usage-content"' in dom
-            and 'id="usage-project-select"' in dom
-            and 'id="usage-session-select"' in dom
             and 'data-view-tab="usage"' in dom,
         ),
     ]
