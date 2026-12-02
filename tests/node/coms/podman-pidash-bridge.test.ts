@@ -1061,12 +1061,10 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
       rmSync(uiDir, { recursive: true, force: true });
     }
   });
+});
 
-  it("accepts same-origin /ws/browser and loopback /api/* on alternate loopback bind 127.0.0.2 while rejecting non-loopback origins", async (t) => {
-    if (!(await canBindHost("127.0.0.2"))) {
-      t.skip("127.0.0.2 not bindable on this host");
-      return;
-    }
+describe("Alternate loopback bind (127.0.0.2) (#1633)", () => {
+  async function withLoopback2Daemon(fn: (port: number) => Promise<void>): Promise<void> {
     const uiDir = makeTempDir("pidash-loop2-ui-");
     writeFileSync(join(uiDir, "index.html"), "<!doctype html><html><body>ok</body></html>");
     let boundPort = 0;
@@ -1100,6 +1098,21 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
       });
     });
     try {
+      await fn(boundPort);
+    } finally {
+      await new Promise<void>((r) => daemon.browserWss.close(() => r()));
+      await new Promise<void>((r) => daemon.piWss.close(() => r()));
+      await new Promise<void>((r) => daemon.server.close(() => r()));
+      rmSync(uiDir, { recursive: true, force: true });
+    }
+  }
+
+  it("accepts same-origin /ws/browser upgrades on 127.0.0.2", async (t) => {
+    if (!(await canBindHost("127.0.0.2"))) {
+      t.skip("127.0.0.2 not bindable on this host");
+      return;
+    }
+    await withLoopback2Daemon(async (boundPort) => {
       const okWs = new WebSocket(`ws://127.0.0.2:${boundPort}/ws/browser`, {
         headers: { Host: `127.0.0.2:${boundPort}`, Origin: `http://127.0.0.2:${boundPort}` },
       });
@@ -1108,8 +1121,15 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
         okWs.once("error", rej);
       });
       okWs.close();
+    });
+  });
 
-      // Same-origin dashboard API requests on 127.0.0.2 must succeed (200) with loopback CORS
+  it("serves same-origin /api/podman-build-status and /api/version with loopback CORS on 127.0.0.2", async (t) => {
+    if (!(await canBindHost("127.0.0.2"))) {
+      t.skip("127.0.0.2 not bindable on this host");
+      return;
+    }
+    await withLoopback2Daemon(async (boundPort) => {
       for (const apiPath of ["/api/podman-build-status", "/api/version"]) {
         const apiRes = await fetch(`http://127.0.0.2:${boundPort}${apiPath}`, {
           headers: { Origin: `http://127.0.0.2:${boundPort}` },
@@ -1117,13 +1137,28 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
         assert.equal(apiRes.status, 200, `expected 200 for ${apiPath} on 127.0.0.2`);
         assert.equal(apiRes.headers.get("access-control-allow-origin"), `http://127.0.0.2:${boundPort}`);
       }
+    });
+  });
 
-      // Non-loopback Origin on /api/* must still return 403
+  it("rejects non-loopback Origin headers on /api/version when bound to 127.0.0.2", async (t) => {
+    if (!(await canBindHost("127.0.0.2"))) {
+      t.skip("127.0.0.2 not bindable on this host");
+      return;
+    }
+    await withLoopback2Daemon(async (boundPort) => {
       const badApiRes = await fetch(`http://127.0.0.2:${boundPort}/api/version`, {
         headers: { Origin: `http://192.168.1.5:${boundPort}` },
       });
       assert.equal(badApiRes.status, 403);
+    });
+  });
 
+  it("rejects non-loopback Origin headers on /ws/browser upgrades when bound to 127.0.0.2", async (t) => {
+    if (!(await canBindHost("127.0.0.2"))) {
+      t.skip("127.0.0.2 not bindable on this host");
+      return;
+    }
+    await withLoopback2Daemon(async (boundPort) => {
       for (const badOrigin of [`http://192.168.1.5:${boundPort}`, `http://evil.example:${boundPort}`]) {
         const status = await new Promise<number>((resolvePromise, reject) => {
           const ws = new WebSocket(`ws://127.0.0.2:${boundPort}/ws/browser`, {
@@ -1134,11 +1169,6 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
         });
         assert.equal(status, 403, `expected 403 for ${badOrigin}`);
       }
-    } finally {
-      await new Promise<void>((r) => daemon.browserWss.close(() => r()));
-      await new Promise<void>((r) => daemon.piWss.close(() => r()));
-      await new Promise<void>((r) => daemon.server.close(() => r()));
-      rmSync(uiDir, { recursive: true, force: true });
-    }
+    });
   });
 });
