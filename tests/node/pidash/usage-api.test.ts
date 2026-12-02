@@ -244,6 +244,10 @@ describe("pidash /api/usage loopback API (#1632)", () => {
 
   it("builds Status Page usage URL for loopback browsers", () => {
     assert.equal(buildStatuspageUsageUrl(47145, "localhost"), "http://127.0.0.1:47145/?view=usage");
+    assert.equal(
+      buildStatuspageUsageUrl(47145, "localhost", { period: "7d", project: "/workspace/alpha", session: "sess-1" }),
+      "http://127.0.0.1:47145/?view=usage&period=7d&project=%2Fworkspace%2Falpha&session=sess-1",
+    );
   });
 
   it("suppresses Status Page usage URL for non-loopback browsers", () => {
@@ -463,7 +467,7 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     });
 
     const spLink = elements(container, "a").find((a) => a.getAttribute("data-testid") === "usage-statuspage-link");
-    assert.equal(spLink?.getAttribute("href"), "http://127.0.0.1:47145/?view=usage");
+    assert.equal(spLink?.getAttribute("href"), "http://127.0.0.1:47145/?view=usage&period=all");
   });
 
   it("shows full untruncated models when expanded", async () => {
@@ -563,5 +567,112 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
 
     assert.ok(container.textContent.includes("$0.50"), "newer 7d cost must remain displayed");
     assert.equal(container.textContent.includes("$99.99"), false, "stale response must be ignored");
+  });
+
+  it("scopes totals when drilling into a project selector", async () => {
+    const payload = makeMockUsagePayload("all", 2.5);
+    payload.projects.push({
+      project_key: "/workspace/beta",
+      project_name: "beta",
+      cost_usd: 0.75,
+      total_tokens: 1500,
+      input_tokens: 1000,
+      output_tokens: 500,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+      cache_hit_pct: 0,
+      turns: 3,
+      sessions_count: 1,
+      last_ts: "2026-05-30T11:00:00Z",
+      models: [
+        {
+          provider: "google",
+          model: "gemini-2.5-pro",
+          turns: 3,
+          input_tokens: 1000,
+          output_tokens: 500,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 0,
+          total_tokens: 1500,
+          cache_hit_pct: 0,
+          cost_usd: 0.75,
+          share_pct: 100,
+        },
+      ],
+      sessions: [
+        {
+          session_id: "sess-beta-1",
+          session_name: "Beta Run",
+          session_cwd: "/workspace/beta",
+          first_ts: "2026-05-30T10:00:00Z",
+          last_ts: "2026-05-30T11:00:00Z",
+          turns: 3,
+          cost_usd: 0.75,
+          total_tokens: 1500,
+          input_tokens: 1000,
+          output_tokens: 500,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 0,
+          cache_hit_pct: 0,
+          models: [
+            {
+              provider: "google",
+              model: "gemini-2.5-pro",
+              turns: 3,
+              input_tokens: 1000,
+              output_tokens: 500,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              reasoning_tokens: 0,
+              total_tokens: 1500,
+              cache_hit_pct: 0,
+              cost_usd: 0.75,
+              share_pct: 100,
+            },
+          ],
+        },
+      ],
+    });
+    payload.totals.cost_usd = 3.25;
+    payload.totals.projects = 2;
+
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => payload })) as any;
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const selects = elements(container, "select");
+    const projSel = selects.find((s) => s.getAttribute("id") === "pidash-usage-project");
+    const sessSel = selects.find((s) => s.getAttribute("id") === "pidash-usage-session");
+    assert.ok(projSel);
+    assert.ok(sessSel);
+    assert.equal(sessSel.hasAttribute("disabled"), true, "session selector disabled until a project is chosen");
+
+    // Expand Projects drill-down and click "beta" to scope to beta project
+    const drillToggle = elements(container, "button").find((b) => b.textContent.includes("Projects (2)"));
+    await act(async () => {
+      (drillToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const betaBtn = elements(container, "button").find((b) => b.textContent.includes("beta") && b.textContent.includes("$0.75"));
+    assert.ok(betaBtn);
+    await act(async () => {
+      (betaBtn as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const sessSelAfter = elements(container, "select").find((s) => s.getAttribute("id") === "pidash-usage-session");
+    assert.equal(sessSelAfter?.hasAttribute("disabled"), false, "session selector enabled once project is selected");
+    assert.ok(container.textContent.includes("Sessions (1)"));
+    assert.ok(container.textContent.includes("Beta Run"));
   });
 });

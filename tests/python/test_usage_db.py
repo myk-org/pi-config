@@ -780,6 +780,8 @@ def test_statuspage_fallback_html_includes_usage_tab() -> None:
     assert 'id="sidebar-usage-tab"' in html
     assert 'id="tab-usage"' in html
     assert 'id="usage-view"' in html
+    assert 'id="usage-project-select"' in html
+    assert 'id="usage-session-select"' in html
 
 
 def test_verify_statuspage_passes_with_usage_tab(tmp_path: Path) -> None:
@@ -795,5 +797,15 @@ def test_verify_statuspage_fails_when_usage_tab_missing(tmp_path: Path) -> None:
     rendered = _render_minimal_statuspage(out_dir)
     (out_dir / "index.html").write_text(
         rendered.replace('id="sidebar-usage-tab"', 'id="removed-tab"'), encoding="utf-8"
+    )
+    assert verify_statuspage.main(["--out", str(out_dir)]) == 1
+
+
+def test_verify_statuspage_fails_when_usage_selectors_missing(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    rendered = _render_minimal_statuspage(out_dir)
+    (out_dir / "index.html").write_text(
+        rendered.replace('id="usage-project-select"', 'id="removed-select"'), encoding="utf-8"
     )
     assert verify_statuspage.main(["--out", str(out_dir)]) == 1

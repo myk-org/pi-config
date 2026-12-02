@@ -76,6 +76,17 @@ class FakeElement extends FakeNode {
   getAttribute(name) { return this.attributes.get(name) ?? null; }
   hasAttribute(name) { return this.attributes.has(name); }
   removeAttribute(name) { this.attributes.delete(name); }
+  get options() {
+    const collect = (node) => {
+      const out = [];
+      for (const child of node.childNodes || []) {
+        if (child.tagName === "OPTION") out.push(child);
+        else out.push(...collect(child));
+      }
+      return out;
+    };
+    return collect(this);
+  }
   focus() { this.ownerDocument.activeElement = this; }
   matches() { return false; }
   getAnimations() { return []; }

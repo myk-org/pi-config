@@ -1036,10 +1036,17 @@ export function buildStatuspageUrl(
 export function buildStatuspageUsageUrl(
   statuspagePort?: number | null,
   browserHostname?: string | null,
+  scope?: { period?: string | null; project?: string | null; session?: string | null },
 ): string | null {
   if (!isLoopbackBrowserHost(browserHostname)) return null;
   if (!statuspagePort) return null;
-  return `http://127.0.0.1:${statuspagePort}/?view=usage`;
+  const params = new URLSearchParams({ view: "usage" });
+  if (scope?.period) params.set("period", scope.period);
+  if (scope?.project) {
+    params.set("project", scope.project);
+    if (scope.session) params.set("session", scope.session);
+  }
+  return `http://127.0.0.1:${statuspagePort}/?${params.toString()}`;
 }
 
 /**

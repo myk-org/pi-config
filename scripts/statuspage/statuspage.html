@@ -129,18 +129,15 @@ __SHARED_THEME_CSS__
      card, section and legend. A second mechanism rendered a differently sized mark on the other
      side of some heads, which reads as two different controls that do two different things. */
   .toggle-zone { position: absolute; top: 0; right: 0; width: 46px; height: 100%; }
-  summary.head::after, summary.group-head::after, summary.legend-head::after, summary.usage-head::after {
+  summary.head::after, summary.group-head::after, summary.legend-head::after {
     content: "\25B8"; position: absolute; right: 18px; top: 17px; color: var(--text-3);
     font-size: 13px; transition: transform 0.15s ease; }
-  summary.group-head, summary.legend-head, summary.usage-head { position: relative; padding-right: 46px; list-style: none; }
-  summary.group-head::-webkit-details-marker, summary.legend-head::-webkit-details-marker, summary.usage-head::-webkit-details-marker { display: none; }
+  summary.group-head, summary.legend-head { position: relative; padding-right: 46px; list-style: none; }
+  summary.group-head::-webkit-details-marker, summary.legend-head::-webkit-details-marker { display: none; }
   summary.group-head::after { top: 1px; }
   summary.legend-head::after { top: 12px; }
-  summary.usage-head::after { top: 14px; }
   details.group[open] > summary.group-head::after,
-  details.legend-card[open] > summary.legend-head::after,
-  details.usage-project[open] > summary.usage-head::after,
-  details.usage-session[open] > summary.usage-head::after { transform: rotate(90deg); }
+  details.legend-card[open] > summary.legend-head::after { transform: rotate(90deg); }
   details.card[open] > summary.head { border-bottom: 1px solid var(--border); }
   details.card[open] > summary.head::after { transform: rotate(90deg); }
   .eq { color: var(--text-3); font: 600 13px/1 var(--mono); }
@@ -245,11 +242,22 @@ __SHARED_THEME_CSS__
   .group-empty .body { padding: 10px 14px; }
 
   /* Usage analytics view */
-  .usage-view { display: flex; flex-direction: column; gap: 18px; }
+  .usage-view { display: flex; flex-direction: column; gap: 16px; }
   .usage-toolbar {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    display: flex; flex-direction: column; gap: 10px;
     padding: 12px 14px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
   }
+  .usage-toolbar-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+  .usage-selectors { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex: 1 1 420px; min-width: 0; }
+  .usage-select-group { display: flex; align-items: center; gap: 6px; flex: 1 1 220px; min-width: 180px; }
+  .usage-select-label { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .07em; color: var(--text-3); white-space: nowrap; }
+  .usage-select {
+    flex: 1 1 auto; min-width: 0; max-width: 100%; padding: 6px 10px; border-radius: 6px;
+    border: 1px solid var(--border-strong); background: var(--surface-0); color: var(--text-1);
+    font: 12px var(--mono); outline: none; cursor: pointer;
+  }
+  .usage-select:focus { border-color: var(--info); }
+  .usage-select:disabled { opacity: 0.55; cursor: not-allowed; }
   .usage-periods { display: inline-flex; flex-wrap: wrap; gap: 4px; }
   .usage-period-btn {
     padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-2);
@@ -257,11 +265,11 @@ __SHARED_THEME_CSS__
   }
   .usage-period-btn:hover { color: var(--text-1); border-color: var(--info); }
   .usage-period-btn.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
-  .usage-controls-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 260px; justify-content: flex-end; }
+  .usage-controls-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 240px; justify-content: flex-end; }
   .usage-search {
-    flex: 1 1 200px; max-width: 340px; min-width: 160px; padding: 6px 10px; border-radius: 6px;
+    flex: 1 1 180px; max-width: 280px; min-width: 140px; padding: 6px 10px; border-radius: 6px;
     border: 1px solid var(--border-strong); background: var(--surface-0); color: var(--text-1);
-    font: 13px var(--mono); outline: none;
+    font: 12px var(--mono); outline: none;
   }
   .usage-search:focus { border-color: var(--info); }
   .usage-refresh-btn {
@@ -270,6 +278,22 @@ __SHARED_THEME_CSS__
   }
   .usage-refresh-btn:disabled { opacity: 0.6; cursor: wait; }
   .usage-sync-meta { font: 11px var(--mono); color: var(--text-3); }
+  .usage-breadcrumb {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 8px;
+    border-top: 1px solid var(--border); font: 12px var(--mono); color: var(--text-2);
+  }
+  .usage-crumb-btn {
+    background: transparent; border: none; padding: 2px 5px; border-radius: 4px;
+    color: var(--info); font: 600 12px var(--mono); cursor: pointer;
+  }
+  .usage-crumb-btn:hover { background: var(--info-soft); text-decoration: underline; }
+  .usage-crumb-current { color: var(--text-1); font-weight: 600; }
+  .usage-crumb-sep { color: var(--text-3); }
+  .usage-reset-btn {
+    margin-left: auto; padding: 2px 8px; border-radius: 5px; border: 1px solid var(--border-strong);
+    background: var(--surface-2); color: var(--text-2); font: 600 11px var(--mono); cursor: pointer;
+  }
+  .usage-reset-btn:hover { color: var(--text-1); border-color: var(--info); }
   .usage-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
   .usage-kpi {
     background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
@@ -281,42 +305,34 @@ __SHARED_THEME_CSS__
   .usage-kpi-sub { font: 12px var(--mono); color: var(--text-2); overflow-wrap: anywhere; }
   .usage-panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
   .usage-panel-head {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
     padding: 12px 16px; border-bottom: 1px solid var(--border);
     font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--text-3);
   }
-  .usage-section-heading {
-    font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--text-3);
-    margin: 4px 0 8px; display: flex; align-items: center; gap: 8px;
+  .usage-session-strip {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 16px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
   }
+  .usage-back-btn {
+    padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--surface-2);
+    color: var(--info); font: 600 12px var(--mono); cursor: pointer; white-space: nowrap;
+  }
+  .usage-back-btn:hover { background: var(--info-soft); border-color: var(--info); }
+  .usage-meta-grid { display: flex; flex-wrap: wrap; gap: 6px 16px; font: 12px var(--mono); color: var(--text-2); }
   table.data th.num-col, table.data td.num-col { text-align: right; font-family: var(--mono); white-space: nowrap; }
+  table.data tbody tr.usage-click-row { cursor: pointer; transition: background 0.1s ease; }
+  table.data tbody tr.usage-click-row:hover td { background: var(--surface-hover); }
+  .usage-row-link {
+    background: transparent; border: none; padding: 0; margin: 0; text-align: left;
+    color: var(--text-1); font: 600 13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    cursor: pointer; display: inline-block;
+  }
+  .usage-row-link:hover { color: var(--info); text-decoration: underline; }
+  .usage-row-sub { display: block; font: 11px var(--mono); color: var(--text-3); overflow-wrap: anywhere; margin-top: 2px; }
   .usage-share-wrap { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
   .usage-share-bar { width: 44px; height: 5px; border-radius: 999px; background: var(--surface-2); overflow: hidden; display: inline-block; }
   .usage-share-fill { height: 100%; background: var(--info); border-radius: 999px; }
-  .usage-project { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 10px; overflow: hidden; }
-  .usage-project > summary.usage-head {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 12px 46px 12px 16px; cursor: pointer; user-select: none;
-  }
-  .usage-project > summary.usage-head:hover { background: var(--surface-hover); }
-  .usage-project[open] > summary.usage-head { border-bottom: 1px solid var(--border); }
-  .usage-project-body { padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 14px; }
-  .usage-row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 240px; }
-  .usage-row-title { font-weight: 600; font-size: 14px; color: var(--text-1); overflow-wrap: anywhere; }
-  .usage-row-sub { font: 11px var(--mono); color: var(--text-3); overflow-wrap: anywhere; }
-  .usage-row-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--text-2); }
-  .usage-cost-badge { font: 600 12px var(--mono); color: var(--ok); background: var(--ok-soft); border: 1px solid var(--ok); border-radius: 999px; padding: 2px 8px; }
-  .usage-session { background: var(--surface-0); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; overflow: hidden; }
-  .usage-session:last-child { margin-bottom: 0; }
-  .usage-session > summary.usage-head {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 9px 46px 9px 12px; cursor: pointer; user-select: none;
-  }
-  .usage-session > summary.usage-head::after { top: 10px; }
-  .usage-session > summary.usage-head:hover { background: var(--surface-hover); }
-  .usage-session[open] > summary.usage-head { border-bottom: 1px solid var(--border); }
-  .usage-session-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
-  .usage-meta-grid { display: flex; flex-wrap: wrap; gap: 8px 16px; font: 12px var(--mono); color: var(--text-2); }
+  .usage-cost-val { font-weight: 600; color: var(--ok); }
   .usage-empty { padding: 24px 16px; text-align: center; color: var(--text-3); font-size: 13px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; }
   footer { color: var(--text-3); font-size: 12px; margin-top: 30px; border-top: 1px solid var(--border); padding-top: 14px; }
   @media (prefers-color-scheme: light) {
@@ -387,17 +403,36 @@ __SHARED_THEME_CSS__
 
   <section id="usage-view" class="usage-view" style="display:none" aria-label="Pi Usage Analytics">
     <div id="usage-toolbar" class="usage-toolbar">
-      <div class="usage-periods" role="group" aria-label="Usage time range">
-        <button type="button" class="usage-period-btn" data-usage-period="today">Today</button>
-        <button type="button" class="usage-period-btn" data-usage-period="7d">7d</button>
-        <button type="button" class="usage-period-btn" data-usage-period="30d">30d</button>
-        <button type="button" class="usage-period-btn active" data-usage-period="all">All Time</button>
+      <div class="usage-toolbar-row">
+        <div class="usage-periods" role="group" aria-label="Usage time range">
+          <button type="button" class="usage-period-btn" data-usage-period="today">Today</button>
+          <button type="button" class="usage-period-btn" data-usage-period="7d">7d</button>
+          <button type="button" class="usage-period-btn" data-usage-period="30d">30d</button>
+          <button type="button" class="usage-period-btn active" data-usage-period="all">All Time</button>
+        </div>
+        <div class="usage-controls-right">
+          <input id="usage-search" class="usage-search" type="search" placeholder="Filter models…" aria-label="Filter models">
+          <button type="button" id="usage-refresh" class="usage-refresh-btn" title="Refresh usage index now">refresh</button>
+          <span id="usage-sync-meta" class="usage-sync-meta"></span>
+        </div>
       </div>
-      <div class="usage-controls-right">
-        <input id="usage-search" class="usage-search" type="search" placeholder="Filter projects, sessions, or models…" aria-label="Filter usage">
-        <button type="button" id="usage-refresh" class="usage-refresh-btn" title="Refresh usage index now">refresh</button>
-        <span id="usage-sync-meta" class="usage-sync-meta"></span>
+      <div class="usage-toolbar-row">
+        <div class="usage-selectors">
+          <label class="usage-select-group" for="usage-project-select">
+            <span class="usage-select-label">Project</span>
+            <select id="usage-project-select" class="usage-select" aria-label="Select project">
+              <option value="">All Projects (Total)</option>
+            </select>
+          </label>
+          <label class="usage-select-group" for="usage-session-select">
+            <span class="usage-select-label">Session</span>
+            <select id="usage-session-select" class="usage-select" aria-label="Select session" disabled>
+              <option value="">All sessions (select a project)</option>
+            </select>
+          </label>
+        </div>
       </div>
+      <div id="usage-breadcrumb" class="usage-breadcrumb" aria-label="Usage scope breadcrumb"></div>
     </div>
     <div id="usage-content"></div>
   </section>
@@ -1213,12 +1248,12 @@ let lastFaviconReady = null;
 let activeView = "status";
 let usagePeriod = "all";
 let usageSearchQuery = "";
+let usageSelectedProject = "";
+let usageSelectedSession = "";
 let usageData = null;
 let usageRequestSeq = 0;
 let lastStatusTitleHtml = "";
 let lastStatusDocTitle = "";
-const openUsageProjects = new Set();
-const openUsageSessions = new Set();
 const ACTIVE_REPO_KEY = "work-status-active-repo";
 const SIDEBAR_COLLAPSED_KEY = "work-status-sidebar-collapsed";
 const USAGE_PERIOD_KEY = "work-status-usage-period";
@@ -1593,56 +1628,57 @@ function mergeModelsList(models, totalCost, totalTok) {
   return out;
 }
 
-function filterUsagePayload(raw, query) {
+function filterModelsByQuery(models, query) {
+  const q = String(query || "").trim().toLowerCase();
+  const matched = q
+    ? (models || []).filter((m) => `${m.provider || ""} ${m.model || ""}`.toLowerCase().includes(q))
+    : (models || []);
+  let cost = 0, tok = 0, inp = 0, out = 0, cr = 0, cw = 0, reas = 0, turns = 0;
+  for (const m of matched) {
+    cost += Number(m.cost_usd) || 0;
+    tok += Number(m.total_tokens) || 0;
+    inp += Number(m.input_tokens) || 0;
+    out += Number(m.output_tokens) || 0;
+    cr += Number(m.cache_read_tokens) || 0;
+    cw += Number(m.cache_write_tokens) || 0;
+    reas += Number(m.reasoning_tokens) || 0;
+    turns += Number(m.turns) || 0;
+  }
+  const roundedCost = Math.round(cost * 1e6) / 1e6;
+  return {
+    models: mergeModelsList(matched, roundedCost, tok),
+    totals: {
+      cost_usd: roundedCost,
+      total_tokens: tok,
+      input_tokens: inp,
+      output_tokens: out,
+      cache_read_tokens: cr,
+      cache_write_tokens: cw,
+      reasoning_tokens: reas,
+      cache_hit_pct: calcCacheHitPct(inp, cr, cw),
+      turns,
+    },
+  };
+}
+
+function filterUsageByModelQuery(raw, query) {
   if (!raw) return null;
   const q = String(query || "").trim().toLowerCase();
   if (!q) return raw;
 
   const projects = [];
   const globalModelsRaw = [];
-  let totalCost = 0;
-  let totalTok = 0;
-  let totalInp = 0;
-  let totalOut = 0;
-  let totalCr = 0;
-  let totalCw = 0;
-  let totalReas = 0;
-  let totalTurns = 0;
-  let totalSessions = 0;
+  let totalCost = 0, totalTok = 0, totalInp = 0, totalOut = 0, totalCr = 0, totalCw = 0, totalReas = 0, totalTurns = 0, totalSessions = 0;
 
   for (const proj of (raw.projects || [])) {
-    const projMatches = `${proj.project_name || ""} ${proj.project_key || ""}`.toLowerCase().includes(q);
     const keptSessions = [];
     for (const sess of (proj.sessions || [])) {
-      const sessMatches = projMatches || `${sess.session_name || ""} ${sess.session_id || ""} ${sess.session_cwd || ""}`.toLowerCase().includes(q);
-      const sessModels = sessMatches
-        ? (sess.models || [])
-        : (sess.models || []).filter((m) => `${m.provider || ""} ${m.model || ""}`.toLowerCase().includes(q));
-      if (!sessModels.length) continue;
-
-      let sCost = 0, sTok = 0, sInp = 0, sOut = 0, sCr = 0, sCw = 0, sReas = 0, sTurns = 0;
-      for (const m of sessModels) {
-        sCost += Number(m.cost_usd) || 0;
-        sTok += Number(m.total_tokens) || 0;
-        sInp += Number(m.input_tokens) || 0;
-        sOut += Number(m.output_tokens) || 0;
-        sCr += Number(m.cache_read_tokens) || 0;
-        sCw += Number(m.cache_write_tokens) || 0;
-        sReas += Number(m.reasoning_tokens) || 0;
-        sTurns += Number(m.turns) || 0;
-      }
+      const f = filterModelsByQuery(sess.models || [], q);
+      if (!f.models.length) continue;
       keptSessions.push({
         ...sess,
-        turns: sTurns,
-        cost_usd: Math.round(sCost * 1e6) / 1e6,
-        total_tokens: sTok,
-        input_tokens: sInp,
-        output_tokens: sOut,
-        cache_read_tokens: sCr,
-        cache_write_tokens: sCw,
-        reasoning_tokens: sReas,
-        cache_hit_pct: calcCacheHitPct(sInp, sCr, sCw),
-        models: mergeModelsList(sessModels, sCost, sTok),
+        ...f.totals,
+        models: f.models,
       });
     }
     if (!keptSessions.length) continue;
@@ -1712,6 +1748,121 @@ function filterUsagePayload(raw, query) {
   };
 }
 
+function sessionDisplayLabel(s) {
+  const name = String((s && s.session_name) || "").trim();
+  if (name) return name;
+  const sid = String((s && s.session_id) || "").trim();
+  return sid ? sid.slice(0, 16) : "session";
+}
+
+function shortDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return String(iso).slice(0, 10);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function syncUsageUrl(mode) {
+  if (activeView !== "usage") return;
+  try {
+    if (typeof history === "undefined" || typeof URLSearchParams !== "function") return;
+    const basePath = (window.location && window.location.pathname) || "/";
+    const params = new URLSearchParams((window.location && window.location.search) || "");
+    params.set("view", "usage");
+    params.set("period", usagePeriod);
+    if (usageSelectedProject) params.set("project", usageSelectedProject);
+    else params.delete("project");
+    if (usageSelectedProject && usageSelectedSession) params.set("session", usageSelectedSession);
+    else params.delete("session");
+    const qs = params.toString();
+    const nextUrl = qs ? `${basePath}?${qs}` : basePath;
+    if (mode === "push" && typeof history.pushState === "function") {
+      history.pushState({ view: "usage", period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+    } else if (typeof history.replaceState === "function") {
+      history.replaceState({ view: "usage", period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+    }
+  } catch (_e) {}
+}
+
+function populateUsageSelectors(raw) {
+  const projSel = document.getElementById("usage-project-select");
+  const sessSel = document.getElementById("usage-session-select");
+  const projects = (raw && raw.projects) || [];
+
+  // Reconcile selection against currently loaded period data
+  const activeProj = usageSelectedProject
+    ? projects.find((p) => String(p.project_key || "") === usageSelectedProject) || null
+    : null;
+  if (usageSelectedProject && !activeProj) {
+    usageSelectedProject = "";
+    usageSelectedSession = "";
+  }
+  const projSessions = activeProj ? (activeProj.sessions || []) : [];
+  const activeSess = (activeProj && usageSelectedSession)
+    ? projSessions.find((s) => String(s.session_id || "") === usageSelectedSession) || null
+    : null;
+  if (usageSelectedSession && !activeSess) {
+    usageSelectedSession = "";
+  }
+
+  if (projSel) {
+    const opts = [`<option value="">All Projects (Total — ${projects.length})</option>`];
+    for (const p of projects) {
+      const pKey = String(p.project_key || "");
+      const label = `${p.project_name || pKey} (${fmtUsd(p.cost_usd)} · ${fmtInt(p.sessions_count || 0)} sessions)`;
+      opts.push(`<option value="${esc(pKey)}">${esc(label)}</option>`);
+    }
+    projSel.innerHTML = opts.join("");
+    projSel.value = usageSelectedProject;
+  }
+
+  if (sessSel) {
+    if (!activeProj) {
+      sessSel.innerHTML = `<option value="">All sessions (select a project)</option>`;
+      sessSel.value = "";
+      sessSel.disabled = true;
+    } else {
+      const opts = [`<option value="">All sessions in ${esc(activeProj.project_name || activeProj.project_key)} (${projSessions.length})</option>`];
+      for (const s of projSessions) {
+        const sid = String(s.session_id || "");
+        const dt = shortDate(s.last_ts || s.first_ts);
+        const label = `${sessionDisplayLabel(s)}${dt ? ` · ${dt}` : ""} · ${fmtUsd(s.cost_usd)}`;
+        opts.push(`<option value="${esc(sid)}">${esc(label)}</option>`);
+      }
+      sessSel.innerHTML = opts.join("");
+      sessSel.disabled = false;
+      sessSel.value = usageSelectedSession;
+    }
+  }
+}
+
+function renderUsageBreadcrumb(activeProj, activeSess) {
+  const el = document.getElementById("usage-breadcrumb");
+  if (!el) return;
+  const parts = [];
+  if (!activeProj) {
+    parts.push(`<span class="usage-crumb-current">All Projects</span>`);
+  } else {
+    parts.push(`<button type="button" class="usage-crumb-btn" data-usage-crumb="all">All Projects</button>`);
+    parts.push(`<span class="usage-crumb-sep">›</span>`);
+    if (!activeSess) {
+      parts.push(`<span class="usage-crumb-current">${esc(activeProj.project_name || activeProj.project_key)}</span>`);
+    } else {
+      parts.push(`<button type="button" class="usage-crumb-btn" data-usage-crumb="project">${esc(activeProj.project_name || activeProj.project_key)}</button>`);
+      parts.push(`<span class="usage-crumb-sep">›</span>`);
+      parts.push(`<span class="usage-crumb-current">${esc(sessionDisplayLabel(activeSess))}</span>`);
+    }
+  }
+  const hasFilter = Boolean(usageSelectedProject || usageSelectedSession || usageSearchQuery.trim());
+  if (hasFilter) {
+    parts.push(`<button type="button" id="usage-reset-scope" class="usage-reset-btn" title="Reset project, session, and model filters">Reset</button>`);
+  }
+  el.innerHTML = parts.join("");
+}
+
 function renderModelsTable(models) {
   if (!models || !models.length) {
     return `<div class="note" style="padding:12px 16px">No model usage recorded for this selection.</div>`;
@@ -1728,7 +1879,7 @@ function renderModelsTable(models) {
       <td class="num-col" title="${fmtInt(m.output_tokens)}">${fmtTok(m.output_tokens)}</td>
       <td class="num-col" title="${esc(cacheTip)}">${esc(cacheRW)}</td>
       <td class="num-col">${Number(m.cache_hit_pct || 0).toFixed(1)}%</td>
-      <td class="num-col">${esc(fmtUsd(m.cost_usd))}</td>
+      <td class="num-col usage-cost-val">${esc(fmtUsd(m.cost_usd))}</td>
       <td class="num-col"><span class="usage-share-wrap"><span class="usage-share-bar"><span class="usage-share-fill" style="width:${share}%"></span></span>${share.toFixed(1)}%</span></td>
     </tr>`;
   }).join("");
@@ -1745,6 +1896,91 @@ function renderModelsTable(models) {
     </tr></thead>
     <tbody>${rows}</tbody>
   </table></div>`;
+}
+
+function renderProjectsDrilldownTable(projects, totalCost, totalTok) {
+  if (!projects || !projects.length) {
+    return `<div class="usage-empty">${usageSearchQuery.trim()
+      ? `No projects used models matching "${esc(usageSearchQuery.trim())}".`
+      : "No Pi session usage recorded yet for this period."}</div>`;
+  }
+  const rows = projects.map((p) => {
+    const pKey = String(p.project_key || "");
+    const share = Math.max(0, Math.min(100, calcSharePct(Number(p.cost_usd) || 0, totalCost, Number(p.total_tokens) || 0, totalTok)));
+    return `<tr class="usage-click-row" data-select-project="${esc(pKey)}">
+      <td>
+        <button type="button" class="usage-row-link" data-select-project="${esc(pKey)}">${esc(p.project_name || pKey)}</button>
+        <span class="usage-row-sub">${esc(pKey)}</span>
+      </td>
+      <td class="num-col">${fmtInt(p.sessions_count || 0)}</td>
+      <td class="num-col">${fmtInt(p.turns)}</td>
+      <td class="num-col" title="${fmtInt(p.total_tokens)} tokens">${esc(fmtTok(p.total_tokens))}</td>
+      <td class="num-col">${Number(p.cache_hit_pct || 0).toFixed(1)}%</td>
+      <td class="num-col usage-cost-val">${esc(fmtUsd(p.cost_usd))}</td>
+      <td class="num-col"><span class="usage-share-wrap"><span class="usage-share-bar"><span class="usage-share-fill" style="width:${share}%"></span></span>${share.toFixed(1)}%</span></td>
+    </tr>`;
+  }).join("");
+  return `<div class="usage-panel">
+    <div class="usage-panel-head">
+      <span>Projects (${projects.length})</span>
+      <span>click any project to drill in</span>
+    </div>
+    <div class="table-wrap"><table class="data">
+      <thead><tr>
+        <th>Project</th>
+        <th class="num-col">Sessions</th>
+        <th class="num-col">Turns</th>
+        <th class="num-col">Tokens</th>
+        <th class="num-col">Cache Hit %</th>
+        <th class="num-col">Cost</th>
+        <th class="num-col">Share %</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+  </div>`;
+}
+
+function renderSessionsDrilldownTable(proj, sessions, projCost, projTok) {
+  if (!sessions || !sessions.length) {
+    return `<div class="usage-empty">No sessions match the current filter in ${esc(proj.project_name || proj.project_key)}.</div>`;
+  }
+  const rows = sessions.map((s) => {
+    const sid = String(s.session_id || "");
+    const share = Math.max(0, Math.min(100, calcSharePct(Number(s.cost_usd) || 0, projCost, Number(s.total_tokens) || 0, projTok)));
+    const lastActive = s.last_ts ? genLocal(s.last_ts) : "—";
+    const subParts = [sid];
+    if (s.session_cwd && s.session_cwd !== proj.project_key) subParts.push(s.session_cwd);
+    return `<tr class="usage-click-row" data-select-session="${esc(sid)}">
+      <td>
+        <button type="button" class="usage-row-link" data-select-session="${esc(sid)}">${esc(sessionDisplayLabel(s))}</button>
+        <span class="usage-row-sub">${esc(subParts.join(" · "))}</span>
+      </td>
+      <td class="num-col">${esc(lastActive)}</td>
+      <td class="num-col">${fmtInt(s.turns)}</td>
+      <td class="num-col" title="${fmtInt(s.total_tokens)} tokens">${esc(fmtTok(s.total_tokens))}</td>
+      <td class="num-col">${Number(s.cache_hit_pct || 0).toFixed(1)}%</td>
+      <td class="num-col usage-cost-val">${esc(fmtUsd(s.cost_usd))}</td>
+      <td class="num-col"><span class="usage-share-wrap"><span class="usage-share-bar"><span class="usage-share-fill" style="width:${share}%"></span></span>${share.toFixed(1)}%</span></td>
+    </tr>`;
+  }).join("");
+  return `<div class="usage-panel">
+    <div class="usage-panel-head">
+      <span>Sessions in ${esc(proj.project_name || proj.project_key)} (${sessions.length})</span>
+      <span>click any session to drill in</span>
+    </div>
+    <div class="table-wrap"><table class="data">
+      <thead><tr>
+        <th>Session</th>
+        <th class="num-col">Last Active</th>
+        <th class="num-col">Turns</th>
+        <th class="num-col">Tokens</th>
+        <th class="num-col">Cache Hit %</th>
+        <th class="num-col">Cost</th>
+        <th class="num-col">Share %</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+  </div>`;
 }
 
 function renderUsageView(raw) {
@@ -1764,20 +2000,62 @@ function renderUsageView(raw) {
     syncMeta.title = `Indexed: ${stats.files_indexed || 0} · Updated this sync: ${stats.files_updated || 0} · Generated: ${genLocal(raw.generated_at)}`;
   }
 
-  const view = filterUsagePayload(raw, usageSearchQuery);
-  const t = (view && view.totals) || {};
-  const models = (view && view.models) || [];
-  const projects = (view && view.projects) || [];
+  populateUsageSelectors(raw);
+
+  const filtered = filterUsageByModelQuery(raw, usageSearchQuery);
+  const rawProjects = (raw && raw.projects) || [];
+  const filteredProjects = (filtered && filtered.projects) || [];
+  const rawProj = usageSelectedProject
+    ? rawProjects.find((p) => String(p.project_key || "") === usageSelectedProject) || null
+    : null;
+  const scopedProj = usageSelectedProject
+    ? filteredProjects.find((p) => String(p.project_key || "") === usageSelectedProject) || null
+    : null;
+  const rawSess = (rawProj && usageSelectedSession)
+    ? (rawProj.sessions || []).find((s) => String(s.session_id || "") === usageSelectedSession) || null
+    : null;
+  const scopedSess = (scopedProj && usageSelectedSession)
+    ? (scopedProj.sessions || []).find((s) => String(s.session_id || "") === usageSelectedSession) || null
+    : null;
+
+  renderUsageBreadcrumb(rawProj, rawSess);
+
+  let scopeLabel = "All Projects";
+  let t = (filtered && filtered.totals) || { cost_usd: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cache_hit_pct: 0, turns: 0, sessions: 0, projects: 0 };
+  let models = (filtered && filtered.models) || [];
+  let activitySub = `${fmtInt(t.turns)} turns · ${fmtInt(t.sessions)} sessions · ${fmtInt(t.projects)} projects`;
+
+  if (rawProj && rawSess) {
+    scopeLabel = sessionDisplayLabel(rawSess);
+    if (scopedSess) {
+      t = scopedSess;
+      models = scopedSess.models || [];
+    } else {
+      t = { cost_usd: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cache_hit_pct: 0, turns: 0 };
+      models = [];
+    }
+    activitySub = `${fmtInt(t.turns)} turns · ${models.length} model${models.length === 1 ? "" : "s"}`;
+  } else if (rawProj) {
+    scopeLabel = rawProj.project_name || rawProj.project_key;
+    if (scopedProj) {
+      t = scopedProj;
+      models = scopedProj.models || [];
+    } else {
+      t = { cost_usd: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cache_hit_pct: 0, turns: 0, sessions_count: 0 };
+      models = [];
+    }
+    activitySub = `${fmtInt(t.turns)} turns · ${fmtInt(t.sessions_count || 0)} sessions`;
+  }
 
   const tokenSub = `in ${fmtTok(t.input_tokens)} · out ${fmtTok(t.output_tokens)} · cache R ${fmtTok(t.cache_read_tokens)} / W ${fmtTok(t.cache_write_tokens)}`
     + (t.reasoning_tokens > 0 ? ` · reasoning ${fmtTok(t.reasoning_tokens)}` : "");
   const costSub = (t.cost_usd || 0) === 0 && (t.total_tokens || 0) > 0
     ? "Recorded provider cost ($0.00 / local)"
-    : `Period: ${esc(view.period || usagePeriod)}`;
+    : `${esc(scopeLabel)} · ${esc(raw.period || usagePeriod)}`;
 
   const kpisHtml = `<div class="usage-kpis">
     <div class="usage-kpi">
-      <div class="usage-kpi-label">Total Cost</div>
+      <div class="usage-kpi-label">Cost</div>
       <div class="usage-kpi-value cost">${esc(fmtUsd(t.cost_usd))}</div>
       <div class="usage-kpi-sub">${costSub}</div>
     </div>
@@ -1794,86 +2072,40 @@ function renderUsageView(raw) {
     <div class="usage-kpi">
       <div class="usage-kpi-label">Activity</div>
       <div class="usage-kpi-value">${fmtInt(t.turns)}</div>
-      <div class="usage-kpi-sub">${fmtInt(t.turns)} turns · ${fmtInt(t.sessions)} sessions · ${fmtInt(t.projects)} projects</div>
+      <div class="usage-kpi-sub">${esc(activitySub)}</div>
     </div>
   </div>`;
 
-  const allModelsHtml = `<div class="usage-panel">
+  let sessionStripHtml = "";
+  if (rawProj && rawSess) {
+    sessionStripHtml = `<div class="usage-session-strip">
+      <div class="usage-meta-grid">
+        <span><b>Session:</b> <code>${esc(rawSess.session_id || "—")}</code></span>
+        ${rawSess.session_cwd ? `<span><b>CWD:</b> <code>${esc(rawSess.session_cwd)}</code></span>` : ""}
+        ${rawSess.first_ts ? `<span><b>First:</b> ${esc(genLocal(rawSess.first_ts))}</span>` : ""}
+        ${rawSess.last_ts ? `<span><b>Last:</b> ${esc(genLocal(rawSess.last_ts))}</span>` : ""}
+      </div>
+      <button type="button" class="usage-back-btn" data-usage-crumb="project">← Back to ${esc(rawProj.project_name || rawProj.project_key)}</button>
+    </div>`;
+  }
+
+  const modelsPanelHtml = `<div class="usage-panel">
     <div class="usage-panel-head">
-      <span>All Models (${models.length})</span>
+      <span>Models — ${esc(scopeLabel)} (${models.length})</span>
       <span>${usageSearchQuery.trim() ? "filtered dynamically" : "sorted by cost &amp; tokens"}</span>
     </div>
     ${renderModelsTable(models)}
   </div>`;
 
-  let projectsHtml = "";
-  if (!projects.length) {
-    projectsHtml = `<div class="usage-empty">${usageSearchQuery.trim()
-      ? `No projects, sessions, or models match "${esc(usageSearchQuery.trim())}".`
-      : "No Pi session usage recorded yet for this period."}</div>`;
-  } else {
-    projectsHtml = projects.map((p) => {
-      const pKey = String(p.project_key || p.project_name || "");
-      const pOpen = openUsageProjects.has(pKey) ? " open" : "";
-      const sessionsHtml = (p.sessions || []).map((s) => {
-        const sKey = `${pKey}::${s.session_id || ""}`;
-        const sOpen = openUsageSessions.has(sKey) ? " open" : "";
-        const label = s.session_name || (s.session_id ? String(s.session_id).slice(0, 16) : "session");
-        const when = s.last_ts ? genLocal(s.last_ts) : "";
-        return `<details class="usage-session" data-usage-session="${esc(sKey)}"${sOpen}>
-          <summary class="usage-head"><span class="toggle-zone" aria-hidden="true"></span>
-            <div class="usage-row-main">
-              <div class="usage-row-title">${esc(label)}</div>
-              <div class="usage-row-sub">${esc(s.session_id || "")}${when ? ` · ${esc(when)}` : ""}</div>
-            </div>
-            <div class="usage-row-stats">
-              <span>${fmtInt(s.turns)} turns</span>
-              <span title="${fmtInt(s.total_tokens)} tokens">${esc(fmtTok(s.total_tokens))} tok</span>
-              <span>cache ${Number(s.cache_hit_pct || 0).toFixed(1)}%</span>
-              <span class="usage-cost-badge">${esc(fmtUsd(s.cost_usd))}</span>
-            </div>
-          </summary>
-          <div class="usage-session-body">
-            <div class="usage-meta-grid">
-              <span><b>Session:</b> <code>${esc(s.session_id || "—")}</code></span>
-              ${s.session_cwd ? `<span><b>CWD:</b> <code>${esc(s.session_cwd)}</code></span>` : ""}
-              ${s.first_ts ? `<span><b>First:</b> ${esc(genLocal(s.first_ts))}</span>` : ""}
-              ${s.last_ts ? `<span><b>Last:</b> ${esc(genLocal(s.last_ts))}</span>` : ""}
-            </div>
-            ${renderModelsTable(s.models || [])}
-          </div>
-        </details>`;
-      }).join("");
-
-      return `<details class="usage-project" data-usage-project="${esc(pKey)}"${pOpen}>
-        <summary class="usage-head"><span class="toggle-zone" aria-hidden="true"></span>
-          <div class="usage-row-main">
-            <div class="usage-row-title">${esc(p.project_name || pKey)}</div>
-            <div class="usage-row-sub">${esc(pKey)}${p.last_ts ? ` · last ${esc(genLocal(p.last_ts))}` : ""}</div>
-          </div>
-          <div class="usage-row-stats">
-            <span>${fmtInt(p.sessions_count || 0)} sessions</span>
-            <span>${fmtInt(p.turns)} turns</span>
-            <span title="${fmtInt(p.total_tokens)} tokens">${esc(fmtTok(p.total_tokens))} tok</span>
-            <span>cache ${Number(p.cache_hit_pct || 0).toFixed(1)}%</span>
-            <span class="usage-cost-badge">${esc(fmtUsd(p.cost_usd))}</span>
-          </div>
-        </summary>
-        <div class="usage-project-body">
-          <div>
-            <h3>Models in ${esc(p.project_name || pKey)} (${(p.models || []).length})</h3>
-            ${renderModelsTable(p.models || [])}
-          </div>
-          <div>
-            <h3>Sessions (${(p.sessions || []).length})</h3>
-            ${sessionsHtml}
-          </div>
-        </div>
-      </details>`;
-    }).join("");
+  let drilldownHtml = "";
+  if (!rawProj) {
+    drilldownHtml = renderProjectsDrilldownTable(filteredProjects, Number(t.cost_usd) || 0, Number(t.total_tokens) || 0);
+  } else if (!rawSess) {
+    const sessions = (scopedProj && scopedProj.sessions) || [];
+    drilldownHtml = renderSessionsDrilldownTable(rawProj, sessions, Number(t.cost_usd) || 0, Number(t.total_tokens) || 0);
   }
 
-  container.innerHTML = `${kpisHtml}${allModelsHtml}<div><div class="usage-section-heading">Per Projects <span class="group-count">${projects.length}</span></div>${projectsHtml}</div>`;
+  container.innerHTML = `${kpisHtml}${sessionStripHtml}${modelsPanelHtml}${drilldownHtml}`;
 }
 
 async function fetchUsage(force) {
@@ -1965,8 +2197,16 @@ function setActiveView(view, opts) {
           const basePath = (window.location && window.location.pathname) || "/";
           if (next === "usage") {
             params.set("view", "usage");
+            params.set("period", usagePeriod);
+            if (usageSelectedProject) params.set("project", usageSelectedProject);
+            else params.delete("project");
+            if (usageSelectedProject && usageSelectedSession) params.set("session", usageSelectedSession);
+            else params.delete("session");
           } else {
             params.delete("view");
+            params.delete("period");
+            params.delete("project");
+            params.delete("session");
             if (activeRepoSlug && !/^\/r\/[^/]+/.test(basePath)) params.set("repo", activeRepoSlug);
           }
           const qs = params.toString();
@@ -2003,8 +2243,48 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
         usagePeriod = nextPeriod;
         writeStorage(USAGE_PERIOD_KEY, usagePeriod);
         syncViewTabClasses();
+        syncUsageUrl("push");
         await fetchUsage(false);
       }
+      return;
+    }
+    const crumbBtn = event.target instanceof Element ? event.target.closest("[data-usage-crumb]") : null;
+    if (crumbBtn) {
+      const targetCrumb = crumbBtn.getAttribute("data-usage-crumb");
+      if (targetCrumb === "all") {
+        usageSelectedProject = "";
+        usageSelectedSession = "";
+      } else if (targetCrumb === "project") {
+        usageSelectedSession = "";
+      }
+      syncUsageUrl("push");
+      if (usageData) renderUsageView(usageData);
+      return;
+    }
+    const resetBtn = event.target instanceof Element ? event.target.closest("#usage-reset-scope") : null;
+    if (resetBtn) {
+      usageSelectedProject = "";
+      usageSelectedSession = "";
+      usageSearchQuery = "";
+      const searchEl = document.getElementById("usage-search");
+      if (searchEl) searchEl.value = "";
+      syncUsageUrl("push");
+      if (usageData) renderUsageView(usageData);
+      return;
+    }
+    const selectProjEl = event.target instanceof Element ? event.target.closest("[data-select-project]") : null;
+    if (selectProjEl) {
+      usageSelectedProject = selectProjEl.getAttribute("data-select-project") || "";
+      usageSelectedSession = "";
+      syncUsageUrl("push");
+      if (usageData) renderUsageView(usageData);
+      return;
+    }
+    const selectSessEl = event.target instanceof Element ? event.target.closest("[data-select-session]") : null;
+    if (selectSessEl) {
+      usageSelectedSession = selectSessEl.getAttribute("data-select-session") || "";
+      syncUsageUrl("push");
+      if (usageData) renderUsageView(usageData);
       return;
     }
     const usageRefreshBtn = event.target instanceof Element ? event.target.closest("#usage-refresh") : null;
@@ -2087,26 +2367,27 @@ function savePanel(el) {
 }
 document.addEventListener("toggle", (event) => {
   if (rendering) return;
-  const target = event.target;
-  if (target && target.tagName === "DETAILS") {
-    if (target.hasAttribute("data-usage-project")) {
-      const k = target.getAttribute("data-usage-project");
-      if (target.open) openUsageProjects.add(k); else openUsageProjects.delete(k);
-      return;
-    }
-    if (target.hasAttribute("data-usage-session")) {
-      const k = target.getAttribute("data-usage-session");
-      if (target.open) openUsageSessions.add(k); else openUsageSessions.delete(k);
-      return;
-    }
-  }
-  savePanel(target);
+  savePanel(event.target);
 }, true);
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("input", (event) => {
     const t = event.target;
     if (t && t.id === "usage-search") {
       usageSearchQuery = String(t.value || "");
+      if (usageData) renderUsageView(usageData);
+    }
+  });
+  document.addEventListener("change", (event) => {
+    const t = event.target;
+    if (!t) return;
+    if (t.id === "usage-project-select") {
+      usageSelectedProject = String(t.value || "");
+      usageSelectedSession = "";
+      syncUsageUrl("push");
+      if (usageData) renderUsageView(usageData);
+    } else if (t.id === "usage-session-select") {
+      usageSelectedSession = String(t.value || "");
+      syncUsageUrl("push");
       if (usageData) renderUsageView(usageData);
     }
   });
@@ -2120,19 +2401,45 @@ document.addEventListener("click", (event) => {
 
 render(INITIAL);
 lastGenerated = (INITIAL || {}).generated_at || null;
-(() => {
-  const savedPeriod = readStorage(USAGE_PERIOD_KEY);
-  if (savedPeriod === "today" || savedPeriod === "7d" || savedPeriod === "30d" || savedPeriod === "all") {
-    usagePeriod = savedPeriod;
-  }
+function applyUrlUsageParams() {
   const loc = (typeof window !== "undefined" && window.location) || { search: "" };
-  const initialView = typeof URLSearchParams === "function"
-    ? new URLSearchParams(loc.search || "").get("view")
-    : null;
+  const params = typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "") : null;
+  const p = params ? params.get("period") : null;
+  if (p === "today" || p === "7d" || p === "30d" || p === "all") {
+    usagePeriod = p;
+  } else {
+    const savedPeriod = readStorage(USAGE_PERIOD_KEY);
+    if (savedPeriod === "today" || savedPeriod === "7d" || savedPeriod === "30d" || savedPeriod === "all") {
+      usagePeriod = savedPeriod;
+    }
+  }
+  usageSelectedProject = (params && params.get("project")) || "";
+  usageSelectedSession = usageSelectedProject ? ((params && params.get("session")) || "") : "";
+  return params ? params.get("view") : null;
+}
+
+(() => {
+  const initialView = applyUrlUsageParams();
   if (initialView === "usage") {
     setActiveView("usage", { updateUrl: false });
   } else {
     syncViewTabClasses();
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("popstate", () => {
+      const prevPeriod = usagePeriod;
+      const nextView = applyUrlUsageParams();
+      if (nextView === "usage") {
+        if (activeView !== "usage" || usagePeriod !== prevPeriod || !usageData) {
+          setActiveView("usage", { updateUrl: false });
+        } else {
+          syncViewTabClasses();
+          renderUsageView(usageData);
+        }
+      } else if (activeView !== "status") {
+        setActiveView("status", { updateUrl: false });
+      }
+    });
   }
 })();
 connectEvents();
