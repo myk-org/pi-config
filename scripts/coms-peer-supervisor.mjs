@@ -38,6 +38,7 @@ import {
   resolveHostGlobalDataDir,
   resolveHostGlobalGitignore,
   resolveHostGlobalMemoryDir,
+  resolveHostPidashTarget,
   resolveHostPidiffPort,
   resolveHostProjectDataDir,
   resolveHostProjectMemoryDir,
@@ -46,6 +47,7 @@ import {
   resolvePackageRoot,
   resolveSandboxBaseDir,
   stageHostGlobalGitignoreForPodman,
+  startHostPidashBridge,
   startHostPidiffBridge,
   writeGitconfigSeed,
 } from "./podman-peer-image.mjs";
@@ -405,22 +407,56 @@ async function startPodmanPeer() {
     } catch { /* gh not authenticated or unavailable */ }
   }
 
-  const pidiffPort = (await resolveHostPidiffPort(workspaceSourceCwd, { logger: log })) ?? undefined;
+  const pidashTarget = resolveHostPidashTarget(workspaceSourceCwd, {
+    homeDir: os.homedir(),
+    env: process.env,
+    logger: log,
+  });
+  const pidashPort = pidashTarget.port;
+  let pidashBridge = null;
+  try {
+    pidashBridge = await startHostPidashBridge(pidashPort, {
+      sourceCwd: workspaceSourceCwd,
+      homeDir: os.homedir(),
+      env: process.env,
+      logger: log,
+    });
+  } catch (err) {
+    log.warn("podman_pidash_bridge_start_failed", { pidashPort, error: err?.message ?? String(err) });
+    pidashBridge = null;
+  }
+
+  const pidiffPort = (await resolveHostPidiffPort(workspaceSourceCwd, {
+    homeDir: os.homedir(),
+    env: process.env,
+    logger: log,
+  })) ?? undefined;
   let pidiffBridge = null;
   if (pidiffPort) {
     try {
-      pidiffBridge = await startHostPidiffBridge(pidiffPort, { workspacePath, logger: log });
+      pidiffBridge = await startHostPidiffBridge(pidiffPort, {
+        sourceCwd: workspaceSourceCwd,
+        homeDir: os.homedir(),
+        env: process.env,
+        workspacePath,
+        logger: log,
+      });
     } catch (err) {
       log.warn("podman_pidiff_bridge_start_failed", { pidiffPort, error: err?.message ?? String(err) });
       pidiffBridge = null;
     }
   }
-  const closePidiffBridge = () => {
-    if (!pidiffBridge) return;
-    try { pidiffBridge.close(); } catch { /* ignore */ }
-    pidiffBridge = null;
+  const closeHostBridges = () => {
+    if (pidashBridge) {
+      try { pidashBridge.close(); } catch { /* ignore */ }
+      pidashBridge = null;
+    }
+    if (pidiffBridge) {
+      try { pidiffBridge.close(); } catch { /* ignore */ }
+      pidiffBridge = null;
+    }
   };
-  process.on("exit", closePidiffBridge);
+  process.on("exit", closeHostBridges);
 
   const runArgs = buildPodmanRunArgs({
     containerName,
@@ -457,7 +493,8 @@ async function startPodmanPeer() {
     purpose,
     session,
     parentSessionId: parentSessionId || undefined,
-    pidashPort: process.env.PI_PIDASH_PORT ? Number.parseInt(process.env.PI_PIDASH_PORT, 10) || undefined : undefined,
+    pidashPort,
+    pidashBridgeDir: pidashBridge?.bridgeDir,
     pidiffPort: pidiffBridge ? pidiffPort : undefined,
     pidiffBridgeDir: pidiffBridge?.bridgeDir,
     env: containerEnv,
@@ -468,7 +505,7 @@ async function startPodmanPeer() {
     cid = execFileSync("podman", runArgs, { encoding: "utf8", env: containerEnv, timeout: 60_000 }).trim();
     if (!cid) throw new Error("podman run returned an empty container ID");
   } catch (err) {
-    closePidiffBridge();
+    closeHostBridges();
     const msg = err?.stderr ? String(err.stderr).trim() : (err?.message ?? String(err));
     log.error("podman_run_failed", { containerName, imageTag, error: msg });
     writeStateRecord(
@@ -516,7 +553,10 @@ async function startPodmanPeer() {
     imageTag,
     resources: podmanResources,
     workspacePath,
+    pidashPort,
+    pidashBridge: Boolean(pidashBridge),
     pidiffPort: pidiffPort ?? null,
+    pidiffBridge: Boolean(pidiffBridge),
     hostGlobalGitignore: Boolean(mountableGlobalGitignorePath),
     hostQodo: Boolean(hostQodoDir),
   });
@@ -590,7 +630,7 @@ async function startPodmanPeer() {
     // Always remove THIS supervisor's exited container (by immutable containerId) so stopped
     // containers never accumulate or block `pruneStalePeerImages`.
     removeOwnContainer();
-    closePidiffBridge();
+    closeHostBridges();
     log.info("podman_peer_exited", { containerName, cid: containerId.slice(0, 12), code, signal, forced, shutdownMode, containerRemoved });
     const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
     if (!owned) process.exit(0);
@@ -651,6 +691,7 @@ async function startPodmanPeer() {
       log.info("podman_stop_skipped_not_owner", { containerName, cid: containerId.slice(0, 12), signal });
       // Still clean up ONLY our own containerId (never touching the replacement's containerName).
       removeOwnContainer();
+      closeHostBridges();
       process.exit(0);
     }
 

@@ -12,6 +12,7 @@
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import { createAsyncDebugLogWriter, createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
+import { isLocalHostClient } from "../extensions/shared/lan-host.ts";
 import type { SessionInfo } from "../extensions/shared/types.ts";
 import {
   applyPiAsyncStatusFrame,
@@ -24,7 +25,6 @@ import {
   handlePidashBrowserMessage,
   handlePidashBrowserWatch,
   isInteractiveUiRequest,
-  isLoopbackAddress,
   processPiPendingUiEvent,
   reconcileActiveAsyncAgents,
   registerPidashSession,
@@ -460,8 +460,8 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
 
   extraUpgrades: (pathname, req, socket, head) => {
     if (pathname === "/ws/async") {
-      if (!isLoopbackAddress(req.socket?.remoteAddress)) {
-        log(`rejected non-loopback /ws/async upgrade from ${req.socket?.remoteAddress || "unknown"}`);
+      if (!isLocalHostClient(req.socket?.remoteAddress, listenAddress, req.socket?.localAddress)) {
+        log(`rejected non-local /ws/async upgrade from ${req.socket?.remoteAddress || "unknown"}`);
         socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         socket.destroy();
         return true;
