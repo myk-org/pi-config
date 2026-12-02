@@ -1,5 +1,31 @@
 # Changelog
 
+## [7.3.0] - 2026-12-02
+
+- **Always-visible Status Page `Usage` tab with incremental SQLite & PiDash parity** — Added
+  incremental byte-offset SQLite indexer (`scripts/statuspage/usage_db.py`) over Pi session JSONLs
+  with worktree collapsing, `GET /api/usage` on Status Page & PiDash, collapsible sidebar tree
+  (`Usage` → Projects → Sessions collapsed by default, `Repositories` expanded, crisp `14×14px` SVG
+  chevrons), 3 focused single-scope pages (Total / Project / Session with per-model breakdowns),
+  `Today` default with full URL/`localStorage`/SSE state persistence, and PiDash `UsagePanel`
+  parity (#1634).
+- **Status Page cross-process `flock`, stale-write guard & strict `OPEN`/`MERGED` PR filtering** —
+  Serialized concurrent `statuspage.py` runs per `--out` directory via `0o600` `.statuspage.lock`
+  with bounded timeout, blocked stale snapshot overwrites via monotonic
+  `fetch_started_at`/`generated_at` (with clock-skew recovery), excluded freshly merged PRs from
+  `prs[]`, and preserved open worktree PRs during GitHub search-index lag (#1639).
+- **Podman→PiDash host UDS bridge & any-subnet exposure** — Bridged rootless Podman peers to host
+  PiDash via `/opt/pidash-bridge/bridge.sock` (`PI_PIDASH_BRIDGE_SOCK`) with host-verified
+  container/workspace identity and `/api/health` + `/ws/pi` allowlist, dynamically resolved live
+  `pidash_bind` & `pidiff_bind` probe hosts per connection across live rebinds, canonicalized IPv6
+  local checks, and supported all `127.0.0.0/8` loopback & non-loopback subnet browser origins
+  (#1635).
+- **Route procedure candidates silently to Dreaming queue instead of TUI toasts** — Removed the
+  noisy `Reusable skill candidate` `ctx.ui.notify` toast from `skill-maintenance.ts`, queued
+  sanitized multi-step workflow candidates into locked `0o600` `.pi/memory/procedure-candidates.jsonl`,
+  and consumed/drained them in Dreaming Step `3c` & `onComplete` while keeping `/adopt-skill` and
+  skill-failure nudges intact (#1637).
+
 ## [7.2.0] - 2026-12-01
 
 - **Zero-dep `check-test-isolation` pre-commit hook & CI gate** — Added
