@@ -513,23 +513,49 @@ export function UsagePanel({ session, notify }: Props) {
 
   const treeCopyText = useMemo(() => {
     if (!data) return "";
-    if (selectedProjectKey && activeProject) {
-      return formatProjectsCopy([activeProject]);
-    }
     return formatProjectsCopy(data.projects);
-  }, [data, selectedProjectKey, activeProject]);
+  }, [data]);
 
   const fullCopyText = useMemo(() => {
     if (!data || !scoped) return "";
+    if (selectedProjectKey && selectedSessionId) {
+      const metaLines = [
+        `Session: ${sessionDisplayName} [${activeSession?.session_id ?? selectedSessionId}]`,
+        activeSession?.session_cwd ? `CWD: ${activeSession.session_cwd}` : "",
+        activeSession?.first_ts ? `First: ${activeSession.first_ts}` : "",
+        activeSession?.last_ts ? `Last: ${activeSession.last_ts}` : "",
+      ].filter(Boolean);
+      return [
+        formatTotalsCopy(scoped.scopeTitle, data.period, scoped.totals),
+        "",
+        ...metaLines,
+        "",
+        `Models (${scoped.models.length}):`,
+        formatModelsCopy(scoped.models),
+      ].join("\n");
+    }
+    if (selectedProjectKey) {
+      const sessions = activeProject?.sessions ?? [];
+      return [
+        formatTotalsCopy(scoped.scopeTitle, data.period, scoped.totals),
+        "",
+        `Models (${scoped.models.length}):`,
+        formatModelsCopy(scoped.models),
+        "",
+        `Sessions (${sessions.length}):`,
+        formatSessionsCopy(sessions),
+      ].join("\n");
+    }
     return [
       formatTotalsCopy(scoped.scopeTitle, data.period, scoped.totals),
       "",
       `Models (${scoped.models.length}):`,
       formatModelsCopy(scoped.models),
       "",
+      `Projects (${data.projects.length}):`,
       treeCopyText,
     ].join("\n");
-  }, [data, scoped, treeCopyText]);
+  }, [data, scoped, selectedProjectKey, selectedSessionId, activeProject, activeSession, sessionDisplayName, treeCopyText]);
 
   return (
     <div className="p-3 space-y-3 text-xs overflow-x-hidden" data-testid="usage-panel">
@@ -646,6 +672,37 @@ export function UsagePanel({ session, notify }: Props) {
               Usage index not initialized yet — open the Status Page Usage tab to run the first incremental scan.
             </div>
           )}
+
+          {data.db_available &&
+            selectedProjectKey &&
+            (!activeProject || (Boolean(selectedSessionId) && !activeSession)) && (
+              <div
+                data-testid="usage-empty-period-notice"
+                className="flex flex-wrap items-center justify-between gap-2 p-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px]"
+              >
+                <span>
+                  No recorded usage for <b>{scoped.scopeTitle}</b> in <b>{data.period}</b>.
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {period !== "all" && (
+                    <button
+                      type="button"
+                      className="px-1.5 py-0.5 rounded border border-amber-500/40 bg-background/40 hover:bg-background/70 text-[10px]"
+                      onClick={() => setPeriod("all")}
+                    >
+                      Show All Time
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="px-1.5 py-0.5 rounded border border-border bg-background/40 hover:bg-background/70 text-foreground text-[10px]"
+                    onClick={() => selectProject("")}
+                  >
+                    All Projects
+                  </button>
+                </div>
+              </div>
+            )}
 
           {/* Section 1: Scoped Totals (collapsed by default) */}
           <div className="border border-border rounded-md bg-card/40 overflow-hidden" data-testid="usage-section-totals">

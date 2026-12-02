@@ -790,4 +790,73 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     assert.ok(container.textContent.includes("$0.50"), "selecting second duplicate session must show its $0.50 cost");
     assert.equal(globalThis.localStorage.getItem("pidash.usage.session"), `${sharedId}#bbbbbbbb`);
   });
+
+  it("excludes sibling sessions when copying a single session report", async () => {
+    let copiedText = "";
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async (txt: string) => {
+            copiedText = txt;
+          },
+        },
+      },
+    });
+    const payload = makeMockUsagePayload("today", 1.5);
+    payload.projects[0].sessions.push({
+      ...payload.projects[0].sessions[0],
+      session_id: "sess-sibling-2",
+      session_name: "Sibling Session",
+      cost_usd: 0.25,
+    });
+    (payload.projects[0].sessions[0] as any).session_key = "sess-alpha-1";
+    (payload.projects[0].sessions[1] as any).session_key = "sess-sibling-2";
+
+    globalThis.localStorage.setItem("pidash.usage.project", "/workspace/alpha");
+    globalThis.localStorage.setItem("pidash.usage.session", "sess-alpha-1");
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => payload })) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const fullCopyBtn = elements(container, "button").find((b) => b.getAttribute("title") === "Copy full usage report");
+    assert.ok(fullCopyBtn);
+    await act(async () => {
+      (fullCopyBtn as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
+    assert.ok(copiedText.includes("Alpha Session [sess-alpha-1]"));
+    assert.equal(copiedText.includes("Sibling Session"), false, "session report copy must not include sibling sessions");
+  });
+
+  it("shows empty-period notice when selected project has no activity in active period", async () => {
+    globalThis.localStorage.setItem("pidash.usage.project", "/workspace/inactive-today");
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("today", 1.25) })) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    assert.ok(container.textContent.includes("No recorded usage for"));
+    assert.ok(container.textContent.includes("Show All Time"));
+    assert.equal(globalThis.localStorage.getItem("pidash.usage.project"), "/workspace/inactive-today");
+  });
 });

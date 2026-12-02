@@ -2201,7 +2201,18 @@ function renderUsageView(raw) {
     ${renderModelsTable(models)}
   </div>`;
 
-  container.innerHTML = `${breadcrumbHtml}${sessionStripHtml}${kpisHtml}${topPanelHtml}${modelsPanelHtml}`;
+  const missingInPeriod = Boolean(usageSelectedProject && (!rawProj || (usageSelectedSession && !rawSess)));
+  const emptyPeriodNoticeHtml = missingInPeriod
+    ? `<div class="usage-session-strip" data-usage-empty-period="1">
+        <span class="note" style="margin:0;color:var(--warn)">No recorded usage for <b>${esc(scopeLabel)}</b> in <b>${esc(raw.period || usagePeriod)}</b>.</span>
+        <div style="display:flex;gap:8px;align-items:center">
+          ${usagePeriod !== "all" ? `<button type="button" class="usage-back-btn usage-period-btn" data-usage-period="all">Show All Time</button>` : ""}
+          <button type="button" class="usage-back-btn" data-usage-crumb="all">All Projects</button>
+        </div>
+      </div>`
+    : "";
+
+  container.innerHTML = `${breadcrumbHtml}${emptyPeriodNoticeHtml}${sessionStripHtml}${kpisHtml}${topPanelHtml}${modelsPanelHtml}`;
 }
 
 async function fetchUsage(force) {
