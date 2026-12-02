@@ -314,7 +314,7 @@ describe("Dream procedure queue drain (#1636)", () => {
     delete process.env.PI_COMS_SUPERVISED_PEER;
 
     let registeredTool: { execute: (...args: any[]) => Promise<any> } | null = null;
-    let onComplete: (() => void) | undefined;
+    let onComplete: ((result?: { text: string; isError: boolean }) => void) | undefined;
     const fakePi = {
       events: new EventEmitter(),
       on: () => {},
@@ -347,11 +347,58 @@ describe("Dream procedure queue drain (#1636)", () => {
       // Concurrent task completes and appends while Dream is running
       assert.equal(appendProcedureCandidate(dir, concurrentProposal), true);
 
-      onComplete();
+      onComplete({ text: "done", isError: false });
 
       const remaining = readProcedureCandidates(dir);
       assert.equal(remaining.length, 1);
       assert.equal(remaining[0].title, "Appended during dream workflow");
+    } finally {
+      if (prevSubagentChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevSubagentChild;
+      if (prevSupervisedPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+      else process.env.PI_COMS_SUPERVISED_PEER = prevSupervisedPeer;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves queued procedure candidates when a Dream run fails", async () => {
+    const dir = makeTempDir("dream-proc-preserve-on-error-");
+    const prevSubagentChild = process.env.PI_SUBAGENT_CHILD;
+    const prevSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER;
+    delete process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_COMS_SUPERVISED_PEER;
+
+    let registeredTool: { execute: (...args: any[]) => Promise<any> } | null = null;
+    let onComplete: ((result?: { text: string; isError: boolean }) => void) | undefined;
+    const fakePi = {
+      events: new EventEmitter(),
+      on: () => {},
+      registerTool: (tool: any) => {
+        if (tool.name === "memory_dream") registeredTool = tool;
+      },
+    } as unknown as ExtensionAPI;
+
+    try {
+      const proposal = evaluateProcedureCandidate({
+        title: "Unreviewed workflow before failed dream",
+        steps: ["Step 1", "Step 2", "Step 3"],
+      });
+      assert.ok(proposal);
+      assert.equal(appendProcedureCandidate(dir, proposal), true);
+
+      registerDreaming(fakePi, (_agentName, _task, _cwd, _agents, options) => {
+        onComplete = options?.onComplete;
+        return { id: "dream-job-fail-1636" };
+      });
+      assert.ok(registeredTool, "memory_dream tool should be registered");
+      await (registeredTool as any).execute("call-1", { action: "run" }, undefined, undefined, { cwd: dir });
+      assert.ok(onComplete, "expected dream onComplete callback");
+
+      onComplete({ text: "provider quota exceeded", isError: true });
+
+      const remaining = readProcedureCandidates(dir);
+      assert.equal(remaining.length, 1);
+      assert.equal(remaining[0].title, "Unreviewed workflow before failed dream");
     } finally {
       if (prevSubagentChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
       else process.env.PI_SUBAGENT_CHILD = prevSubagentChild;

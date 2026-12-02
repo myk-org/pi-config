@@ -141,7 +141,7 @@ export function registerDreaming(
       name?: string;
       parentModelId?: string;
       parentProvider?: string;
-      onComplete?: () => void;
+      onComplete?: (result?: { text: string; isError: boolean }) => void;
     },
   ) => { id: string; error?: string },
 ): void {
@@ -220,7 +220,7 @@ export function registerDreaming(
         name: "Dream",
         parentModelId: dreamModelId,
         parentProvider: dreamProvider,
-        onComplete: () => {
+        onComplete: (result?: { text: string; isError: boolean }) => {
           if (!dreamId || currentDreamId === dreamId) {
             dreamInFlight = false;
             currentDreamId = "";
@@ -268,7 +268,16 @@ export function registerDreaming(
             fileLog("dreaming", "error", "dreaming", "provenance merge failed", err);
           }
           try {
-            if (procedureLinesBeforeDream.length > 0) {
+            if (result?.isError) {
+              if (procedureLinesBeforeDream.length > 0) {
+                fileLog(
+                  "dreaming",
+                  "warn",
+                  "dreaming",
+                  `preserving ${procedureLinesBeforeDream.length} queued procedure candidates after failed dream run`,
+                );
+              }
+            } else if (procedureLinesBeforeDream.length > 0) {
               const drained = drainProcedureCandidates(cwd, procedureLinesBeforeDream);
               if (drained > 0) fileLog("dreaming", "info", "dreaming", `drained ${drained} procedure candidates`);
             }
