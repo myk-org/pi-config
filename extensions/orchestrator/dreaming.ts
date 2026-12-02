@@ -37,6 +37,7 @@ import {
 import { rebuildAndOrganize } from "./situation-report.js";
 import { runPromotionPass } from "./memory-promotion.js";
 import { mergeProvenancePending } from "./memory-provenance.js";
+import { drainProcedureCandidates, snapshotProcedureQueueLines } from "./skill-maintenance.js";
 import { formatLintSummary, loadLastLintSummary, runMemoryLint } from "./memory-lint.js";
 import { getProjectMemoryDir, getProjectDataDir, shouldSkipOneshotShutdownDream } from "./utils.js";
 import { fileLog } from "../shared/file-logger.js";
@@ -89,8 +90,8 @@ export function buildDreamPrompt(
     `   multi-step workflow candidates alongside past sessions; discard one-off or task-scoped items\n` +
     `   (e.g. closing a single ticket or routine PR steps). ONLY for genuinely reusable recurring\n` +
     `   workflows, create/update .pi/skills/<name>/SKILL.md (step 7) or record a skill candidate in\n` +
-    `   promotions.md (step 9). Then RE-READ the file and rewrite keeping ONLY entries appended after\n` +
-    `   your first read (concurrent appends — never truncate); drop oldest if >100 lines.\n` +
+    `   promotions.md (step 9). Do NOT edit or rewrite procedure-candidates.jsonl — onComplete drains\n` +
+    `   processed entries under the shared queue lock (preserving concurrent appends, capped at 100).\n` +
     `4. Past sessions: read ${topicsDir}/../.dream-watermark (if present) and process only newer .jsonl\n` +
     `   files in the pi sessions dir per step 3 (max 5 sessions/cycle).\n` +
     `5. Reorganize each topic file (<20 entries/topic): remove duplicates, near-duplicates, stale\n` +
@@ -206,6 +207,7 @@ export function registerDreaming(
     // Snapshot before the dream touches anything: whatever it removes that is learned
     // knowledge rather than re-derivable history is put back below (issue #1010).
     const topicsBeforeDream = snapshotTopicLines(topicsDir);
+    const procedureLinesBeforeDream = snapshotProcedureQueueLines(cwd);
     const dreamStartedAt = Date.now();
     let dreamId = "";
     const { id, error } = spawnAsyncAgent(
@@ -264,6 +266,14 @@ export function registerDreaming(
             if (n > 0) fileLog("dreaming", "info", "dreaming", `merged provenance for ${n} entries`);
           } catch (err) {
             fileLog("dreaming", "error", "dreaming", "provenance merge failed", err);
+          }
+          try {
+            if (procedureLinesBeforeDream.length > 0) {
+              const drained = drainProcedureCandidates(cwd, procedureLinesBeforeDream);
+              if (drained > 0) fileLog("dreaming", "info", "dreaming", `drained ${drained} procedure candidates`);
+            }
+          } catch (err) {
+            fileLog("dreaming", "error", "dreaming", "procedure queue drain failed", err);
           }
           try {
             runPromotionPass(cwd);

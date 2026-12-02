@@ -67,7 +67,8 @@ describe("dream prompt", () => {
     assert.match(prompt, /discard one-off or task-scoped items/i);
     assert.match(prompt, /create\/update \.pi\/skills\/<name>\/SKILL\.md \(step 7\)/);
     assert.match(prompt, /promotions\.md \(step 9\)/);
-    assert.match(prompt, /drop oldest if >100 lines/);
+    assert.match(prompt, /Do NOT edit or rewrite procedure-candidates\.jsonl/);
+    assert.match(prompt, /onComplete drains\s+processed entries under the shared queue lock/);
   });
 });
 

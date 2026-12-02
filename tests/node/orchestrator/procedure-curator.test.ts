@@ -3,11 +3,13 @@
  */
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
 import {
   appendProcedureCandidate,
+  drainProcedureCandidates,
   evaluateProcedureCandidate,
   formatProcedureProposalNotice,
   MARKER_LINE,
@@ -17,6 +19,7 @@ import {
   readProcedureCandidates,
   registerSkillMaintenance,
   sanitizeProcedureText,
+  snapshotProcedureQueueLines,
   type RegisteredSkillInfo,
 } from "../../../extensions/orchestrator/skill-maintenance.js";
 import { DEFAULT_MAX_REDACTION_SPANS } from "../../../extensions/shared/redaction-spans.js";
@@ -330,36 +333,53 @@ describe("evaluateProcedureCandidate (#1582)", () => {
 });
 
 describe("appendProcedureCandidate & readProcedureCandidates (#1636)", () => {
-  it("appends sanitized compact JSONL entries with 0o600 permissions and preserves overlayFor", () => {
-    const cwd = tempDir("curator-queue-");
+  it("writes sanitized standalone candidate records to procedure-candidates.jsonl", () => {
+    const cwd = tempDir("curator-queue-standalone-");
     const standalone = evaluateProcedureCandidate({
       title: "Release package from /home/alice/repo",
       steps: ["Build", "Verify", "Publish"],
       homeDir: "/home/alice",
     });
+    assert.ok(standalone);
+
+    assert.equal(appendProcedureCandidate(cwd, standalone), true);
+
+    const records = readProcedureCandidates(cwd);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].kind, "new-skill");
+    assert.equal(records[0].title, "Release package from ~/repo");
+    assert.equal(records[0].overlayFor, undefined);
+    assert.ok(records[0].timestamp.length > 0);
+  });
+
+  it("creates procedure-candidates.jsonl with 0o600 permissions", () => {
+    const cwd = tempDir("curator-queue-perms-");
+    const proposal = evaluateProcedureCandidate({
+      title: "Check queue file mode",
+      steps: ["One", "Two", "Three"],
+    });
+    assert.ok(proposal);
+
+    assert.equal(appendProcedureCandidate(cwd, proposal), true);
+    const queueFile = procedureCandidateQueuePath(cwd);
+    assert.equal(fs.statSync(queueFile).mode & 0o777, 0o600);
+  });
+
+  it("preserves overlayFor on overlay candidate records", () => {
+    const cwd = tempDir("curator-queue-overlay-");
     const overlay = evaluateProcedureCandidate({
       title: "Refine PR workflow",
       steps: ["Open PR", "Run checks", "Verify"],
       usedSkill: "pr-workflow",
     });
-    assert.ok(standalone);
     assert.ok(overlay);
 
-    assert.equal(appendProcedureCandidate(cwd, standalone), true);
     assert.equal(appendProcedureCandidate(cwd, overlay), true);
 
-    const queueFile = procedureCandidateQueuePath(cwd);
-    assert.ok(fs.existsSync(queueFile));
-    assert.equal(fs.statSync(queueFile).mode & 0o777, 0o600);
-
     const records = readProcedureCandidates(cwd);
-    assert.equal(records.length, 2);
-    assert.equal(records[0].kind, "new-skill");
-    assert.equal(records[0].title, "Release package from ~/repo");
-    assert.equal(records[0].overlayFor, undefined);
-    assert.equal(records[1].kind, "overlay");
-    assert.equal(records[1].overlayFor, "pr-workflow");
-    assert.ok(records[0].timestamp.length > 0);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].kind, "overlay");
+    assert.equal(records[0].overlayFor, "pr-workflow");
   });
 
   it("caps queued candidates at PROCEDURE_CANDIDATES_MAX_ENTRIES keeping the newest entries", () => {
@@ -395,11 +415,59 @@ describe("appendProcedureCandidate & readProcedureCandidates (#1636)", () => {
     assert.equal(appendProcedureCandidate(cwd, proposal), false);
     assert.deepEqual(readProcedureCandidates(cwd), []);
   });
+
+  it("refuses unlocked append when the queue lock is held by a live process", () => {
+    const cwd = tempDir("curator-lock-contended-");
+    const queueFile = procedureCandidateQueuePath(cwd);
+    const lockFile = `${queueFile}.wlock`;
+    // Spawn a distinct live same-UID child process to hold the PID lockfile
+    const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+    assert.ok(holder.pid && holder.pid !== process.pid);
+    fs.writeFileSync(lockFile, String(holder.pid), { mode: 0o600 });
+    try {
+      const proposal = evaluateProcedureCandidate({
+        title: "Contended workflow",
+        steps: ["One", "Two", "Three"],
+      });
+      assert.ok(proposal);
+      assert.equal(appendProcedureCandidate(cwd, proposal), false);
+      assert.equal(fs.existsSync(queueFile), false);
+    } finally {
+      try { holder.kill("SIGKILL"); } catch { /* ignore */ }
+      try { fs.unlinkSync(lockFile); } catch { /* ignore */ }
+    }
+  });
+
+  it("drains processed lines under lock while preserving concurrently appended entries", () => {
+    const cwd = tempDir("curator-drain-");
+    const first = evaluateProcedureCandidate({
+      title: "Earlier workflow",
+      steps: ["One", "Two", "Three"],
+    });
+    const concurrent = evaluateProcedureCandidate({
+      title: "Concurrent workflow appended during dream",
+      steps: ["Alpha", "Beta", "Gamma"],
+    });
+    assert.ok(first);
+    assert.ok(concurrent);
+
+    assert.equal(appendProcedureCandidate(cwd, first), true);
+    const snapshot = snapshotProcedureQueueLines(cwd);
+    assert.equal(snapshot.length, 1);
+
+    // Simulate another task completing while Dream is running
+    assert.equal(appendProcedureCandidate(cwd, concurrent), true);
+
+    const drained = drainProcedureCandidates(cwd, snapshot);
+    assert.equal(drained, 1);
+    const remaining = readProcedureCandidates(cwd);
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].title, "Concurrent workflow appended during dream");
+  });
 });
 
 describe("registerSkillMaintenance post-task curator hook (#1582, #1636)", () => {
-  it("resolves real subjects from TaskBulkCreate and queues silently to procedure-candidates.jsonl with 0 toasts", () => {
-    const cwd = tempDir("curator-hook-create-");
+  function runThreeTaskPackageSkillWorkflow(cwd: string) {
     const pkgDir = path.join(cwd, "node_modules", "pkg", "skills", "pr-workflow");
     fs.mkdirSync(pkgDir, { recursive: true });
     const pkgFile = path.join(pkgDir, "SKILL.md");
@@ -427,7 +495,6 @@ describe("registerSkillMaintenance post-task curator hook (#1582, #1636)", () =>
       },
       ctx,
     );
-
     emit(
       "tool_result",
       {
@@ -439,9 +506,6 @@ describe("registerSkillMaintenance post-task curator hook (#1582, #1636)", () =>
       },
       ctx,
     );
-    assert.equal(notifications.length, 0);
-    assert.equal(readProcedureCandidates(cwd).length, 0);
-
     emit(
       "tool_result",
       {
@@ -458,10 +522,21 @@ describe("registerSkillMaintenance post-task curator hook (#1582, #1636)", () =>
       },
       ctx,
     );
+    return { messages, notifications };
+  }
+
+  it("emits zero notifications when completing 3 tasks created via TaskBulkCreate", () => {
+    const cwd = tempDir("curator-hook-silent-");
+    const { messages, notifications } = runThreeTaskPackageSkillWorkflow(cwd);
 
     assert.equal(notifications.length, 0);
     assert.equal(messages.length, 0);
     assert.equal(fs.existsSync(path.join(cwd, ".pi", "skills")), false);
+  });
+
+  it("queues sanitized overlay candidate from TaskBulkCreate subjects on completion", () => {
+    const cwd = tempDir("curator-hook-create-");
+    runThreeTaskPackageSkillWorkflow(cwd);
 
     const queued = readProcedureCandidates(cwd);
     assert.equal(queued.length, 1);
@@ -475,6 +550,63 @@ describe("registerSkillMaintenance post-task curator hook (#1582, #1636)", () =>
     ]);
     assert.ok(!JSON.stringify(queued[0]).includes("alice"));
     assert.ok(!JSON.stringify(queued[0]).includes("bob@example.com"));
+  });
+
+  it("retains completed task state for retry when queue write fails", () => {
+    const cwd = tempDir("curator-hook-retry-");
+    const piDir = path.join(cwd, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    const blocker = path.join(piDir, "memory");
+    fs.writeFileSync(blocker, "blocked");
+
+    const { emit, notifications } = createCuratorHarness();
+    const ctx = makeCtx(cwd, notifications);
+
+    emit("session_start", {}, ctx);
+    emit("turn_start", { turnIndex: 1 }, ctx);
+
+    for (const [id, subject] of [
+      ["1", "First retry step"],
+      ["2", "Second retry step"],
+      ["3", "Third retry step"],
+    ] as const) {
+      emit(
+        "tool_result",
+        {
+          toolCallId: `t-${id}`,
+          toolName: "TaskUpdate",
+          input: { taskId: id, status: "completed", subject },
+          content: textContent(`Updated task #${id} status`),
+          isError: false,
+        },
+        ctx,
+      );
+    }
+    assert.equal(readProcedureCandidates(cwd).length, 0);
+
+    // Unblock .pi/memory so a subsequent completion retries with preserved steps
+    fs.unlinkSync(blocker);
+    emit(
+      "tool_result",
+      {
+        toolCallId: "t-4",
+        toolName: "TaskUpdate",
+        input: { taskId: "4", status: "completed", subject: "Fourth retry step" },
+        content: textContent("Updated task #4 status"),
+        isError: false,
+      },
+      ctx,
+    );
+
+    assert.equal(notifications.length, 0);
+    const queued = readProcedureCandidates(cwd);
+    assert.equal(queued.length, 1);
+    assert.deepEqual(queued[0].steps, [
+      "First retry step",
+      "Second retry step",
+      "Third retry step",
+      "Fourth retry step",
+    ]);
   });
 
   it("ignores refused user-assigned or missing task completion responses", () => {

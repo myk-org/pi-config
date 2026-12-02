@@ -265,9 +265,9 @@ everything else is discarded, and the queue is rewritten keeping only concurrent
 remains available for immediate capture.
 
 Similarly, `skill-maintenance.ts` silently queues sanitized multi-step or owner-revised workflow candidates into
-`.pi/memory/procedure-candidates.jsonl` (capped at 100 entries, `0o600`, zero TUI toasts) for Dreaming Step 3c
-to evaluate alongside past sessions — discarding one-off/task-scoped tasks and promoting only genuinely reusable
-recurring workflows into `.pi/skills/<name>/SKILL.md` or `.pi/memory/promotions.md`.
+`.pi/memory/procedure-candidates.jsonl` (capped at 100 entries under a shared file lock, `0o600`, zero TUI toasts) for Dreaming Step 3c
+to read alongside past sessions — discarding one-off/task-scoped tasks and promoting only genuinely reusable
+recurring workflows into `.pi/skills/<name>/SKILL.md` or `.pi/memory/promotions.md`, after which `onComplete` drains the processed entries under the same lock while preserving concurrent appends.
 
 ### The write path guards against bad memories
 

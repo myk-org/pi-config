@@ -23,6 +23,11 @@ import {
 } from "../../../extensions/orchestrator/dreaming.js";
 import { buildSubagentChildSpec } from "../../../extensions/orchestrator/subagent-child-spec.js";
 import { canonicalizeTopicLine } from "../../../extensions/orchestrator/memory-line.js";
+import {
+  appendProcedureCandidate,
+  evaluateProcedureCandidate,
+  readProcedureCandidates,
+} from "../../../extensions/orchestrator/skill-maintenance.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
@@ -295,6 +300,63 @@ describe("Dream PiDash attachment (#1618)", () => {
       else process.env.PI_SUBAGENT_CHILD = prevSubagentChild;
       if (prevDisablePidash === undefined) delete process.env.PI_PIDASH_DISABLE;
       else process.env.PI_PIDASH_DISABLE = prevDisablePidash;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Dream procedure queue drain (#1636)", () => {
+  it("drains pre-dream procedure candidates on completion while keeping concurrent appends", async () => {
+    const dir = makeTempDir("dream-proc-drain-");
+    const prevSubagentChild = process.env.PI_SUBAGENT_CHILD;
+    const prevSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER;
+    delete process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_COMS_SUPERVISED_PEER;
+
+    let registeredTool: { execute: (...args: any[]) => Promise<any> } | null = null;
+    let onComplete: (() => void) | undefined;
+    const fakePi = {
+      events: new EventEmitter(),
+      on: () => {},
+      registerTool: (tool: any) => {
+        if (tool.name === "memory_dream") registeredTool = tool;
+      },
+    } as unknown as ExtensionAPI;
+
+    try {
+      const beforeProposal = evaluateProcedureCandidate({
+        title: "Before dream workflow",
+        steps: ["Step 1", "Step 2", "Step 3"],
+      });
+      const concurrentProposal = evaluateProcedureCandidate({
+        title: "Appended during dream workflow",
+        steps: ["Alpha", "Beta", "Gamma"],
+      });
+      assert.ok(beforeProposal);
+      assert.ok(concurrentProposal);
+      assert.equal(appendProcedureCandidate(dir, beforeProposal), true);
+
+      registerDreaming(fakePi, (_agentName, _task, _cwd, _agents, options) => {
+        onComplete = options?.onComplete;
+        return { id: "dream-job-1636" };
+      });
+      assert.ok(registeredTool, "memory_dream tool should be registered");
+      await (registeredTool as any).execute("call-1", { action: "run" }, undefined, undefined, { cwd: dir });
+      assert.ok(onComplete, "expected dream onComplete callback");
+
+      // Concurrent task completes and appends while Dream is running
+      assert.equal(appendProcedureCandidate(dir, concurrentProposal), true);
+
+      onComplete();
+
+      const remaining = readProcedureCandidates(dir);
+      assert.equal(remaining.length, 1);
+      assert.equal(remaining[0].title, "Appended during dream workflow");
+    } finally {
+      if (prevSubagentChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevSubagentChild;
+      if (prevSupervisedPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+      else process.env.PI_COMS_SUPERVISED_PEER = prevSupervisedPeer;
       rmSync(dir, { recursive: true, force: true });
     }
   });
