@@ -375,11 +375,11 @@ export function UsagePanel({ session, notify }: Props) {
 
   const activeSession = useMemo(() => {
     if (!activeProject || !selectedSessionId) return null;
-    return (
-      activeProject.sessions.find((s) => sessionKeyOf(s) === selectedSessionId) ??
-      activeProject.sessions.find((s) => s.session_id === selectedSessionId) ??
-      null
-    );
+    const exact = activeProject.sessions.find((s) => sessionKeyOf(s) === selectedSessionId);
+    if (exact) return exact;
+    if (selectedSessionId.includes("#")) return null;
+    const byId = activeProject.sessions.filter((s) => s.session_id === selectedSessionId);
+    return byId.length === 1 ? byId[0] : null;
   }, [activeProject, selectedSessionId]);
 
   const toggleProjectExpand = (projectKey: string) => {

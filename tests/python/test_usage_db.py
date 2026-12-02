@@ -783,6 +783,7 @@ def test_statuspage_fallback_html_includes_usage_tree() -> None:
     assert 'id="usage-tree-projects"' in html
     assert 'id="repos-section-toggle"' in html
     assert 'id="usage-view"' in html
+    assert 'class="sb-chev-svg"' in html
 
 
 def test_verify_statuspage_passes_with_usage_tab(tmp_path: Path) -> None:
@@ -833,9 +834,26 @@ def test_duplicate_session_ids_receive_unique_session_keys(tmp_path: Path) -> No
         encoding="utf-8",
     )
 
-    data = usage_db.sync_and_query_usage(period="all", db_path=db_path, sessions_dir=sessions_dir, force=True)
-    sessions = data["projects"][0]["sessions"]
+    data_all = usage_db.sync_and_query_usage(period="all", db_path=db_path, sessions_dir=sessions_dir, force=True)
+    sessions = data_all["projects"][0]["sessions"]
     assert len(sessions) == 2
     assert sessions[0]["session_key"] != sessions[1]["session_key"]
     assert sessions[0]["session_key"].startswith("shared-session-uuid-1234567890#")
     assert sessions[1]["session_key"].startswith("shared-session-uuid-1234567890#")
+
+    # Verify session_key is period-invariant even when only one copy is active in a narrower period
+    local_tz = datetime.now().astimezone().tzinfo
+    assert local_tz is not None
+    ts_today = datetime(2026, 5, 30, 12, 0, 0, tzinfo=local_tz).isoformat()
+    with open(sessions_dir / "--workspace-dup-.worktrees-wt1--" / "b.jsonl", "ab") as fh:
+        fh.write(
+            _assistant_turn(ts=ts_today, provider="openai", model="gpt-5", inp=50, out=25, cost_total=0.05).encode(
+                "utf-8"
+            )
+        )
+    usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
+    today_data = usage_db.query_usage(period="today", db_path=db_path, today=date(2026, 5, 30))
+    all_after = usage_db.query_usage(period="all", db_path=db_path, today=date(2026, 5, 30))
+    today_key = today_data["projects"][0]["sessions"][0]["session_key"]
+    all_keys = {s["session_cwd"]: s["session_key"] for s in all_after["projects"][0]["sessions"]}
+    assert today_key == all_keys["/workspace/dup/.worktrees/wt1"]

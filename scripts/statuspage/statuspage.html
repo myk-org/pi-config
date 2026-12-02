@@ -49,19 +49,24 @@ __SHARED_THEME_CSS__
   .sb-pinned { display: flex; flex-direction: column; gap: 4px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
   .sb-tree-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
   .sb-chevron {
-    width: 22px; height: 26px; flex: 0 0 22px; display: inline-flex; align-items: center; justify-content: center;
-    background: transparent; border: 1px solid transparent; border-radius: 5px;
-    color: var(--text-3); font: 600 11px var(--mono); cursor: pointer; padding: 0;
+    width: 24px; height: 24px; flex: 0 0 24px; display: inline-flex; align-items: center; justify-content: center;
+    background: transparent; border: none; border-radius: 6px;
+    color: var(--text-2); cursor: pointer; padding: 0;
   }
-  .sb-chevron:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
+  .sb-chevron:hover { color: var(--text-1); background: var(--surface-hover); }
+  .sb-chev-svg { display: block; flex: 0 0 auto; transition: transform 0.15s ease; }
+  .sb-chevron[aria-expanded="true"] .sb-chev-svg,
+  .sb-section-btn[aria-expanded="true"] .sb-chev-svg { transform: rotate(90deg); }
   .sb-section-btn {
-    width: 100%; display: flex; align-items: center; gap: 6px; padding: 4px 6px;
+    width: 100%; display: flex; align-items: center; gap: 4px; padding: 4px 6px 4px 2px;
     background: transparent; border: none; border-radius: 6px; cursor: pointer;
-    font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--text-3);
+    font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--text-2);
     text-align: left;
   }
   .sb-section-btn:hover { color: var(--text-1); background: var(--surface-hover); }
-  .sb-section-chev { width: 12px; display: inline-block; text-align: center; font-size: 10px; }
+  .sb-section-chev {
+    width: 24px; height: 24px; flex: 0 0 24px; display: inline-flex; align-items: center; justify-content: center;
+  }
   .usage-icon { width: 16px; text-align: center; flex: 0 0 16px; color: var(--info); font-size: 13px; line-height: 1; }
   .usage-tree-children { display: flex; flex-direction: column; gap: 4px; padding: 4px 0 0 10px; }
   .usage-tree-filter {
@@ -377,7 +382,7 @@ __SHARED_THEME_CSS__
   </div>
   <div id="usage-tree" class="sb-pinned" aria-label="Usage Navigation">
     <div class="sb-tree-row">
-      <button type="button" id="usage-tree-toggle" class="sb-chevron" aria-expanded="false" aria-controls="usage-tree-projects" title="Expand or collapse Usage projects">▸</button>
+      <button type="button" id="usage-tree-toggle" class="sb-chevron" aria-expanded="false" aria-controls="usage-tree-projects" title="Expand or collapse Usage projects"><svg class="sb-chev-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       <button type="button" id="sidebar-usage-tab" class="repo-tab usage-nav-tab" data-view-tab="usage" title="Pi Token &amp; Cost Usage">
         <span class="usage-icon" aria-hidden="true">◈</span>
         <span class="repo-name">Usage</span>
@@ -392,7 +397,7 @@ __SHARED_THEME_CSS__
   </div>
   <div id="repos-section">
     <button type="button" id="repos-section-toggle" class="sb-section-btn" aria-expanded="true" aria-controls="repo-tabs" title="Collapse or expand Repositories">
-      <span class="sb-section-chev" aria-hidden="true">▾</span>
+      <span class="sb-section-chev" aria-hidden="true"><svg class="sb-chev-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
       <span class="sb-section-label">Repositories</span>
     </button>
     <nav id="repo-tabs" class="repo-tabs" aria-label="Repositories"></nav>
@@ -1479,13 +1484,13 @@ function applySidebarCollapsed() {
   if (btn) btn.textContent = collapsed ? "»" : "«";
 }
 
+const SIDEBAR_CHEVRON_SVG = '<svg class="sb-chev-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
 function applySidebarTreeStates() {
   const reposBtn = document.getElementById("repos-section-toggle");
   const repoNav = document.getElementById("repo-tabs");
   if (reposBtn) {
     reposBtn.setAttribute("aria-expanded", reposSectionOpen ? "true" : "false");
-    const chev = reposBtn.querySelector ? reposBtn.querySelector(".sb-section-chev") : null;
-    if (chev) chev.textContent = reposSectionOpen ? "▾" : "▸";
   }
   if (repoNav) repoNav.style.display = reposSectionOpen ? "flex" : "none";
 
@@ -1493,7 +1498,6 @@ function applySidebarTreeStates() {
   const usageProjects = document.getElementById("usage-tree-projects");
   if (usageBtn) {
     usageBtn.setAttribute("aria-expanded", usageTreeOpen ? "true" : "false");
-    usageBtn.textContent = usageTreeOpen ? "▾" : "▸";
   }
   if (usageProjects) usageProjects.style.display = usageTreeOpen ? "flex" : "none";
 }
@@ -1833,9 +1837,11 @@ function sessionKeyOf(s) {
 
 function findMatchingSession(sessions, selectedKey) {
   if (!selectedKey || !Array.isArray(sessions)) return null;
-  return sessions.find((s) => sessionKeyOf(s) === selectedKey)
-    || sessions.find((s) => String((s && s.session_id) || "") === selectedKey)
-    || null;
+  const exact = sessions.find((s) => sessionKeyOf(s) === selectedKey);
+  if (exact) return exact;
+  if (String(selectedKey).includes("#")) return null;
+  const byId = sessions.filter((s) => String((s && s.session_id) || "") === selectedKey);
+  return byId.length === 1 ? byId[0] : null;
 }
 
 function sessionDisplayLabel(s) {
@@ -1926,7 +1932,7 @@ function renderUsageSidebarTree(raw) {
 
     return `<div class="usage-tree-proj">`
       + `<div class="sb-tree-row">`
-      + `<button type="button" class="sb-chevron" data-usage-proj-toggle="${esc(pKey)}" aria-expanded="${isProjExpanded ? "true" : "false"}" title="${isProjExpanded ? "Collapse sessions" : "Expand sessions"}">${isProjExpanded ? "▾" : "▸"}</button>`
+      + `<button type="button" class="sb-chevron" data-usage-proj-toggle="${esc(pKey)}" aria-expanded="${isProjExpanded ? "true" : "false"}" title="${isProjExpanded ? "Collapse sessions" : "Expand sessions"}">${SIDEBAR_CHEVRON_SVG}</button>`
       + `<button type="button" class="usage-tree-btn${isProjActive ? " active" : ""}" data-usage-proj="${esc(pKey)}" title="${esc(`${pName} (${pKey}) · ${fmtUsd(p.cost_usd)} · ${sessions.length} sessions`)}">`
       + `<span class="usage-tree-label">${esc(pName)}</span>`
       + `<span class="usage-tree-cost">${esc(fmtUsd(p.cost_usd))}</span>`
