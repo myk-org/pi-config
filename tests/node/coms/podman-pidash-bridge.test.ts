@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import net from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -39,6 +39,7 @@ import { createPidashApiRouter } from "../../../scripts/pidash-api.ts";
 import {
   decodePidashBridgeIdentity,
   handlePidashBrowserMessage,
+  isCwdWithinBridgeWorkspace,
   registerPidashSession,
   type PiClient,
 } from "../../../scripts/pidash-session-state.ts";
@@ -586,6 +587,81 @@ describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)"
       { listenAddress: "127.0.0.1" },
     );
     assert.deepEqual(validLocal, { ok: true, identity: peerIdentity });
+  });
+
+  it("accepts bridged registrations and session_switch cwds under symlinked home ancestors while rejecting symlink escapes", async () => {
+    const tmpRoot = makeTempDir("podman-symlink-home-");
+    const realHome = join(tmpRoot, "var-home", "user");
+    const symHome = join(tmpRoot, "home-link");
+    const realWorkspace = join(realHome, ".pi", "sandboxes", "pi-peer-demo-sym-12345678", "workspace");
+    const realSubdir = join(realWorkspace, "packages", "app");
+    const symWorkspace = join(symHome, ".pi", "sandboxes", "pi-peer-demo-sym-12345678", "workspace");
+    const symSubdir = join(symWorkspace, "packages", "app");
+    const outsideDir = join(tmpRoot, "outside-secret");
+    const escapeLink = join(realWorkspace, "escape-link");
+    const containerName = "pi-peer-demo-sym-12345678";
+
+    mkdirSync(realSubdir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    symlinkSync(realHome, symHome);
+    symlinkSync(outsideDir, escapeLink);
+
+    const daemon = await startMockDaemon("127.0.0.1", "sym-dash");
+    const bridge = await startHostPidashBridge(daemon.port, {
+      bind: "127.0.0.1",
+      containerName,
+      workspacePath: symWorkspace,
+    });
+    const { proxy, port: proxyPort } = await startTcpToUdsProxy(bridge.socketPath);
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${proxyPort}/ws/pi`);
+      await new Promise<void>((res, rej) => {
+        ws.once("open", () => res());
+        ws.once("error", rej);
+      });
+      ws.close();
+
+      assert.equal(daemon.seenPiHeaders.length, 1);
+      const decoded = decodePidashBridgeIdentity(
+        {
+          headers: daemon.seenPiHeaders[0],
+          socket: { remoteAddress: "127.0.0.1", localAddress: "127.0.0.1" },
+        },
+        { listenAddress: "127.0.0.1" },
+      );
+      assert.equal(decoded.ok, true);
+      assert.ok(decoded.ok && decoded.identity);
+      assert.equal(decoded.identity.workspacePath, realpathSync(realWorkspace));
+
+      // Container reports unresolved symlink path as cwd and sessionId — must be accepted
+      const sessions = new Map<string, PiClient>();
+      const registered = registerPidashSession(
+        sessions,
+        { id: "sym-ws" },
+        {
+          type: "register",
+          pid: 77,
+          cwd: symWorkspace,
+          sessionId: `77:${symWorkspace}`,
+        },
+        () => {},
+        { bridgeIdentity: decoded.identity },
+      );
+      assert.ok(registered);
+      assert.equal(registered.session.containerName, containerName);
+      assert.equal(registered.session.supervisedPeer, true);
+
+      // Subdirectory under symlinked ancestor is also accepted for session_switch
+      assert.equal(isCwdWithinBridgeWorkspace(symSubdir, decoded.identity.workspacePath!), true);
+
+      // Symlink inside workspace pointing outside workspace MUST be rejected
+      assert.equal(isCwdWithinBridgeWorkspace(escapeLink, decoded.identity.workspacePath!), false);
+    } finally {
+      await new Promise<void>((r) => proxy.close(() => r()));
+      bridge.close();
+      await daemon.close();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   it("matches expanded IPv6 bind spellings against compressed OS socket addresses in isLocalHostClient", () => {

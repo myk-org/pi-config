@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
   ChatMessage,
@@ -538,12 +539,30 @@ export interface PidashBridgeIdentity {
 
 const VALID_PIDASH_BRIDGE_CONTAINER_RE = /^pi-peer-[a-z0-9][a-z0-9._-]{0,127}$/;
 
-/** True when `candidateCwd` resolves to `workspacePath` or a descendant inside it. */
+/** Resolve symlinks on the nearest existing ancestor so symlinked home/sandbox roots compare canonically. */
+function normalizeFsPath(p: string): string {
+  const resolved = path.resolve(p);
+  const tail: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** True when `candidateCwd` resolves (following symlinks) to `workspacePath` or a descendant inside it. */
 export function isCwdWithinBridgeWorkspace(candidateCwd: string | undefined | null, workspacePath: string): boolean {
   if (typeof candidateCwd !== "string" || !candidateCwd.trim() || candidateCwd.includes("\0")) return false;
   if (!path.isAbsolute(candidateCwd) || !path.isAbsolute(workspacePath)) return false;
-  const resolvedBase = path.resolve(workspacePath);
-  const resolvedCandidate = path.resolve(candidateCwd);
+  const resolvedBase = normalizeFsPath(workspacePath);
+  const resolvedCandidate = normalizeFsPath(candidateCwd);
   return resolvedCandidate === resolvedBase || resolvedCandidate.startsWith(`${resolvedBase}${path.sep}`);
 }
 
@@ -585,7 +604,7 @@ export function decodePidashBridgeIdentity(
       if (!decoded || decoded.includes("\0") || !path.isAbsolute(decoded)) {
         return { ok: false, reason: "invalid_bridge_workspace_path" };
       }
-      workspacePath = path.resolve(decoded);
+      workspacePath = normalizeFsPath(decoded);
     } catch {
       return { ok: false, reason: "invalid_bridge_workspace_decode" };
     }
@@ -1432,10 +1451,12 @@ export function registerPidashSession(
         });
         return null;
       }
-      const normalizedCwd = path.resolve(session.cwd);
+      const resolvedCwd = path.resolve(session.cwd);
+      const realCwd = normalizeFsPath(session.cwd);
       const hasScopedSessionId =
         session.sessionId.endsWith(`:${session.cwd}`) ||
-        session.sessionId.endsWith(`:${normalizedCwd}`) ||
+        session.sessionId.endsWith(`:${resolvedCwd}`) ||
+        session.sessionId.endsWith(`:${realCwd}`) ||
         session.sessionId.startsWith(`${bridgeIdentity.containerName}:`);
       if (!hasScopedSessionId) {
         log.warn("rejected bridged session registration with unscoped sessionId", {
