@@ -1062,23 +1062,35 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
     }
   });
 
-  it("accepts same-origin /ws/browser on alternate loopback bind 127.0.0.2 while rejecting non-loopback origins", async (t) => {
+  it("accepts same-origin /ws/browser and loopback /api/* on alternate loopback bind 127.0.0.2 while rejecting non-loopback origins", async (t) => {
     if (!(await canBindHost("127.0.0.2"))) {
       t.skip("127.0.0.2 not bindable on this host");
       return;
     }
     const uiDir = makeTempDir("pidash-loop2-ui-");
     writeFileSync(join(uiDir, "index.html"), "<!doctype html><html><body>ok</body></html>");
+    let boundPort = 0;
+    const apiRouter = createPidashApiRouter({
+      getPort: () => boundPort,
+      getBind: () => "127.0.0.2",
+      getPiClients: () => new Map(),
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      getSyncAgents: () => [],
+      getStartupError: () => null,
+      readPodmanBuildStatus: () => ({ state: "idle", targetTag: null, logPath: "" }),
+      defaultCwd: uiDir,
+    });
     const daemon = createDaemonServer({
       port: 0,
       uiDir,
       uiName: "pidash-ui",
       log: () => {},
       listenAddress: "127.0.0.2",
+      extraApiRoutes: apiRouter,
       onPiMessage: () => {},
       onPiClose: () => {},
     });
-    let boundPort = 0;
     await new Promise<void>((resolvePromise) => {
       daemon.server.listen(0, "127.0.0.2", () => {
         const addr = daemon.server.address();
@@ -1096,6 +1108,21 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
         okWs.once("error", rej);
       });
       okWs.close();
+
+      // Same-origin dashboard API requests on 127.0.0.2 must succeed (200) with loopback CORS
+      for (const apiPath of ["/api/podman-build-status", "/api/version"]) {
+        const apiRes = await fetch(`http://127.0.0.2:${boundPort}${apiPath}`, {
+          headers: { Origin: `http://127.0.0.2:${boundPort}` },
+        });
+        assert.equal(apiRes.status, 200, `expected 200 for ${apiPath} on 127.0.0.2`);
+        assert.equal(apiRes.headers.get("access-control-allow-origin"), `http://127.0.0.2:${boundPort}`);
+      }
+
+      // Non-loopback Origin on /api/* must still return 403
+      const badApiRes = await fetch(`http://127.0.0.2:${boundPort}/api/version`, {
+        headers: { Origin: `http://192.168.1.5:${boundPort}` },
+      });
+      assert.equal(badApiRes.status, 403);
 
       for (const badOrigin of [`http://192.168.1.5:${boundPort}`, `http://evil.example:${boundPort}`]) {
         const status = await new Promise<number>((resolvePromise, reject) => {

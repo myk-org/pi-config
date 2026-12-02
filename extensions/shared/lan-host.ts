@@ -176,6 +176,28 @@ export function isValidDaemonHostHeader(
 }
 
 /**
+ * True when `origin` is a valid `http://` or `https://` loopback origin
+ * (`localhost`, `[::1]`, or any `127.0.0.0/8` IPv4 loopback address, with optional valid port
+ * and no userinfo, path, query, or fragment). Shared by `daemon-shared.ts` and `pidash-api.ts`.
+ */
+export function isLoopbackOrigin(origin: string | undefined | null): boolean {
+  if (typeof origin !== "string") return false;
+  const trimmed = origin.trim();
+  if (!/^https?:\/\/[^/?#@]+$/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+      return false;
+    }
+    const rawAuthority = trimmed.replace(/^https?:\/\//i, "");
+    return isValidDaemonHostHeader(rawAuthority, DEFAULT_BIND_ADDRESS);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Resolve the host's first non-internal IPv4 address from network interfaces.
  * Prefers non-link-local addresses over `169.254.x.x` link-local fallbacks.
  */

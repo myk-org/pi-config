@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 import type {
   ChatMessage,
@@ -9,7 +10,7 @@ import type {
   SessionSnapshotPayload,
   TokenUsage,
 } from "../extensions/shared/types.ts";
-import { isLocalHostClient } from "../extensions/shared/lan-host.ts";
+import { isLocalHostClient, normalizeIpAddress } from "../extensions/shared/lan-host.ts";
 import {
   appendAsyncAgentEventText,
   applyTranscriptEvent,
@@ -32,7 +33,9 @@ export const ASYNC_AGENTS_MAX = 100;
 export const MAX_SYNC_AGENTS_PER_SESSION = 50;
 
 export function isLoopbackAddress(addr: string | undefined | null): boolean {
-  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+  const normalized = normalizeIpAddress(addr);
+  if (!normalized) return false;
+  return normalized === "::1" || (net.isIPv4(normalized) && normalized.startsWith("127."));
 }
 
 /** Detect actual test-runner failure summaries/statuses without false-positives on test names. */

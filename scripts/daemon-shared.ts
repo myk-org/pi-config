@@ -13,6 +13,7 @@ import {
   DEFAULT_BIND_ADDRESS,
   isLocalHostClient,
   isLoopbackBindAddress,
+  isLoopbackOrigin,
   isValidDaemonHostHeader,
   parseBindAddress,
 } from "../extensions/shared/lan-host.ts";
@@ -176,22 +177,6 @@ const _require = createRequire(import.meta.url);
 const WebSocket = _require("ws");
 
 // ── Types ───────────────────────────────────────────────────────────
-
-function isLoopbackOrigin(origin: string): boolean {
-  const trimmed = origin.trim();
-  if (!/^https?:\/\/[^/?#@]+$/i.test(trimmed)) return false;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
-      return false;
-    }
-    const rawAuthority = trimmed.replace(/^https?:\/\//i, "");
-    return isValidDaemonHostHeader(rawAuthority, DEFAULT_BIND_ADDRESS);
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Parse a daemon listen address from CLI `--bind <addr>` / `--bind=<addr>`,
