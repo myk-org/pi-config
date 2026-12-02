@@ -89,15 +89,6 @@ deliberately not reported — the action is the signal, and the provenance recor
 external, user-global, or symlinked skill paths are not snapshotted and do not appear in the turn-end notice.
 If the provenance write fails, the line says so instead of claiming the change was recorded.
 
-## Post-Task Skill & Overlay Curator
-
-When a session completes a reusable multi-step workflow (`>= 3` distinct verified completed tasks via `TaskUpdate` / `TaskBulkUpdate`, or an owner-revised workflow detected from task subject/description revisions, reopened tasks, user completion notes, or direct `evaluateProcedureCandidate` evaluation), skill maintenance surfaces a single non-blocking proposal per completed workflow:
-
-- **Sanitized before proposing (fail-closed):** `sanitizeProcedureText` strips personal home paths (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`, and active `homeDir` → `~`), built-in credentials and inline secret key/value pairs including composite names like `AWS_ACCESS_KEY_ID` (via `extensions/shared/redaction-spans.ts` + `extensions/shared/secret-patterns.mjs`), email addresses (`<email>`), UUIDs (`<id>`), session IDs/ULIDs (`<session-id>`), and ticket/issue references (`<ticket>`) in a single bounded span pass, failing closed to `[REDACTED:TRUNCATED]` if a flood exceeds the span or regex match cap while keeping SSH git remotes, `$ENV_VAR` templates, and standard tokens (`UTF-8`, `SHA-256`, `ISO-8601`) intact.
-- **Verified, deduplicated task tracking:** real task subjects are cached from `TaskCreate` / `TaskBulkCreate` / `TaskList` / `TaskGet` / `TaskUpdate` / `TaskBulkUpdate`; refused or missing updates are ignored, completions are deduplicated by `taskId`, and completed steps reset immediately after emitting a proposal so subsequent tasks do not repeat stale notifications.
-- **Standalone skills and `overlayFor` refinements:** workflows with no referenced skill propose a standalone new skill (`/create-skill`); workflows that refined an existing skill (including shipped package skills that cannot be edited directly) propose an overlay with `overlayFor: "<skill>"`.
-- **Never auto-writes:** proposals never modify or create skill files on their own. They log a structured `procedure_candidate_proposed` event (marking `authorization: "adopted-skill"` only when targeting an adoptable skill already marked `skill-maintenance: auto`, and `"user"` otherwise) and display a single non-intrusive status hint.
-
 ## Related Pages
 
 - [Background Memory Consolidation (Dreaming)](background-dreaming.html) — the dream pass, which creates
