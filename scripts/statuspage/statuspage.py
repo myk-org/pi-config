@@ -21,6 +21,7 @@ import fnmatch
 import functools
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -225,9 +226,15 @@ _MAX_FUTURE_CLOCK_SKEW = timedelta(seconds=5)
 
 
 def _resolve_lock_timeout(timeout: float | None) -> float:
-    """Resolve the lock acquisition timeout from explicit argument or ``PI_STATUSPAGE_LOCK_TIMEOUT``."""
+    """Resolve a finite, non-negative lock timeout from explicit argument or ``PI_STATUSPAGE_LOCK_TIMEOUT``."""
     if timeout is not None:
-        return max(0.0, float(timeout))
+        parsed_arg = float(timeout)
+        if math.isfinite(parsed_arg) and parsed_arg >= 0.0:
+            return parsed_arg
+        log.warning(
+            "ignoring invalid lock timeout argument=%r; using default %.1fs", timeout, DEFAULT_LOCK_TIMEOUT_SECONDS
+        )
+        return DEFAULT_LOCK_TIMEOUT_SECONDS
     raw = os.environ.get("PI_STATUSPAGE_LOCK_TIMEOUT", "").strip()
     if raw:
         try:
@@ -235,8 +242,9 @@ def _resolve_lock_timeout(timeout: float | None) -> float:
         except ValueError:
             log.warning("ignoring invalid PI_STATUSPAGE_LOCK_TIMEOUT=%r", raw)
         else:
-            if parsed >= 0.0:
+            if math.isfinite(parsed) and parsed >= 0.0:
                 return parsed
+            log.warning("ignoring non-finite or negative PI_STATUSPAGE_LOCK_TIMEOUT=%r", raw)
     return DEFAULT_LOCK_TIMEOUT_SECONDS
 
 

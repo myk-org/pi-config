@@ -2515,6 +2515,20 @@ def test_statuspage_lock_times_out_when_contended(
     assert ".statuspage.lock" in captured.err
 
 
+@pytest.mark.parametrize("raw_value", ["inf", "-inf", "nan", "-5", "not-a-number"])
+def test_resolve_lock_timeout_rejects_invalid_env_values(monkeypatch: pytest.MonkeyPatch, raw_value: str) -> None:
+    """Non-finite, negative, or unparseable PI_STATUSPAGE_LOCK_TIMEOUT falls back to the finite default."""
+    monkeypatch.setenv("PI_STATUSPAGE_LOCK_TIMEOUT", raw_value)
+    assert sp._resolve_lock_timeout(None) == sp.DEFAULT_LOCK_TIMEOUT_SECONDS
+
+
+def test_resolve_lock_timeout_rejects_non_finite_argument() -> None:
+    """Explicit non-finite or negative timeout arguments fall back to the finite default."""
+    assert sp._resolve_lock_timeout(float("inf")) == sp.DEFAULT_LOCK_TIMEOUT_SECONDS
+    assert sp._resolve_lock_timeout(float("nan")) == sp.DEFAULT_LOCK_TIMEOUT_SECONDS
+    assert sp._resolve_lock_timeout(-1.0) == sp.DEFAULT_LOCK_TIMEOUT_SECONDS
+
+
 def test_verify_statuspage_passes_with_statuspage_lock_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """verify_statuspage.main succeeds when <out>/.statuspage.lock sits alongside status.json and index.html."""
     out_dir = tmp_path / "out"
