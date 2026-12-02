@@ -1,7 +1,7 @@
 /**
  * Loopback-only read-only HTTP JSON API surface for PiDash (`/api/*`).
  *
- * Exposes 14 authoritative read-only endpoints (plus preserved `/api/podman-build-status`)
+ * Exposes 15 authoritative read-only endpoints (plus preserved `/api/podman-build-status`)
  * for external scripts, status bars, and dashboards without requiring them to scrape
  * internal `.pi/` files:
  *   1.  GET /api/peers?project=<slug|*>&format=array
@@ -18,6 +18,7 @@
  *   12. GET /api/security?cwd=<repo>
  *   13. GET /api/version
  *   14. GET /api/status?cwd=<repo>&project=<slug|*>
+ *   15. GET /api/usage?period=all|today|7d|30d
  *   +   GET /api/podman-build-status
  *
  * Security & runtime invariants:
@@ -124,6 +125,7 @@ export const PIDASH_API_ROUTES: ReadonlySet<string> = new Set([
   "/api/security",
   "/api/version",
   "/api/status",
+  "/api/usage",
   "/api/podman-build-status",
 ]);
 
@@ -138,6 +140,7 @@ export interface PidashApiDeps {
   defaultCwd?: string;
   comsDir?: string;
   homeDir?: string;
+  usageDbPath?: string;
   packageRoot?: string;
   sidecarPort?: number;
   statuspagePort?: number;
@@ -1726,6 +1729,537 @@ export function createVersionCollector(deps: PidashApiDeps) {
   };
 }
 
+export type UsagePeriod = "all" | "today" | "7d" | "30d";
+
+const VALID_USAGE_PERIODS: ReadonlySet<string> = new Set(["all", "today", "7d", "30d"]);
+
+interface UsageModelAcc {
+  provider: string;
+  model: string;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+}
+
+export interface UsageModelSummary extends UsageModelAcc {
+  cache_hit_pct: number;
+  share_pct: number;
+}
+
+export interface UsageSessionSummary {
+  session_id: string;
+  session_name: string;
+  session_cwd: string;
+  first_ts: string;
+  last_ts: string;
+  turns: number;
+  cost_usd: number;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  cache_hit_pct: number;
+  models: UsageModelSummary[];
+}
+
+export interface UsageProjectSummary {
+  project_key: string;
+  project_name: string;
+  cost_usd: number;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  cache_hit_pct: number;
+  turns: number;
+  sessions_count: number;
+  last_ts: string;
+  models: UsageModelSummary[];
+  sessions: UsageSessionSummary[];
+}
+
+export interface UsagePayload {
+  period: UsagePeriod;
+  generated_at: string;
+  db_available: boolean;
+  db_stats: {
+    files_indexed: number;
+    files_updated: number;
+    sync_ms: number;
+  };
+  totals: {
+    cost_usd: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    reasoning_tokens: number;
+    total_tokens: number;
+    cache_hit_pct: number;
+    turns: number;
+    sessions: number;
+    projects: number;
+  };
+  models: UsageModelSummary[];
+  projects: UsageProjectSummary[];
+}
+
+function roundUsageCost(val: number): number {
+  return Math.round(val * 1e6) / 1e6;
+}
+
+function computeCacheHitPct(inputTokens: number, cacheReadTokens: number, cacheWriteTokens: number): number {
+  const denom = inputTokens + cacheReadTokens + cacheWriteTokens;
+  if (denom <= 0) return 0;
+  return Math.round((1000 * cacheReadTokens) / denom) / 10;
+}
+
+function computeSharePct(costUsd: number, totalCostUsd: number, tokens: number, totalTokens: number): number {
+  if (totalCostUsd > 0) return Math.round((1000 * costUsd) / totalCostUsd) / 10;
+  if (totalTokens > 0) return Math.round((1000 * tokens) / totalTokens) / 10;
+  return 0;
+}
+
+function resolveUsageCutoffDay(period: UsagePeriod, nowMs: number): string | null {
+  if (period === "all") return null;
+  const daysBack = period === "today" ? 0 : period === "7d" ? 6 : 29;
+  const d = new Date(nowMs);
+  const utcDay = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - daysBack);
+  return new Date(utcDay).toISOString().slice(0, 10);
+}
+
+function resolveUsageDbPath(deps: PidashApiDeps): string {
+  if (deps.usageDbPath) return path.resolve(deps.usageDbPath);
+  const homeDir = deps.homeDir ?? os.homedir();
+  const env = deps.env ?? process.env;
+  const rawOverride = (env.PI_STATUSPAGE_USAGE_DB ?? "").trim();
+  if (rawOverride) {
+    if (rawOverride === "~") return homeDir;
+    if (rawOverride.startsWith("~/") || rawOverride.startsWith("~\\")) {
+      return path.resolve(path.join(homeDir, rawOverride.slice(2)));
+    }
+    return path.resolve(rawOverride);
+  }
+  return path.join(homeDir, ".pi", "statuspage", "usage.db");
+}
+
+function addUsageModelAcc(
+  map: Map<string, UsageModelAcc>,
+  provider: string,
+  model: string,
+  turns: number,
+  inputTokens: number,
+  outputTokens: number,
+  cacheReadTokens: number,
+  cacheWriteTokens: number,
+  reasoningTokens: number,
+  totalTokens: number,
+  costUsd: number,
+): void {
+  const key = `${provider}\0${model}`;
+  const existing = map.get(key);
+  if (!existing) {
+    map.set(key, {
+      provider,
+      model,
+      turns,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cache_read_tokens: cacheReadTokens,
+      cache_write_tokens: cacheWriteTokens,
+      reasoning_tokens: reasoningTokens,
+      total_tokens: totalTokens,
+      cost_usd: costUsd,
+    });
+  } else {
+    existing.turns += turns;
+    existing.input_tokens += inputTokens;
+    existing.output_tokens += outputTokens;
+    existing.cache_read_tokens += cacheReadTokens;
+    existing.cache_write_tokens += cacheWriteTokens;
+    existing.reasoning_tokens += reasoningTokens;
+    existing.total_tokens += totalTokens;
+    existing.cost_usd += costUsd;
+  }
+}
+
+function finalizeUsageModels(
+  map: Map<string, UsageModelAcc>,
+  totalCostUsd: number,
+  totalTokens: number,
+): UsageModelSummary[] {
+  const rows: UsageModelSummary[] = [];
+  for (const acc of map.values()) {
+    const costUsd = roundUsageCost(acc.cost_usd);
+    rows.push({
+      ...acc,
+      cost_usd: costUsd,
+      cache_hit_pct: computeCacheHitPct(acc.input_tokens, acc.cache_read_tokens, acc.cache_write_tokens),
+      share_pct: computeSharePct(costUsd, totalCostUsd, acc.total_tokens, totalTokens),
+    });
+  }
+  rows.sort(
+    (a, b) =>
+      b.cost_usd - a.cost_usd ||
+      b.total_tokens - a.total_tokens ||
+      a.provider.localeCompare(b.provider) ||
+      a.model.localeCompare(b.model),
+  );
+  return rows;
+}
+
+/**
+ * Strictly read-only query against the Status Page incremental SQLite usage DB
+ * (`~/.pi/statuspage/usage.db` or `PI_STATUSPAGE_USAGE_DB`). Never creates files
+ * or mutates the DB; returns a graceful empty payload when the DB does not exist.
+ */
+export function collectUsage(
+  deps: PidashApiDeps,
+  periodParam: string | null,
+): { ok: true; data: UsagePayload } | { ok: false; error: string } {
+  const rawPeriod = (periodParam ?? "all").trim().toLowerCase() || "all";
+  if (!VALID_USAGE_PERIODS.has(rawPeriod)) {
+    return {
+      ok: false,
+      error: `Invalid period: ${JSON.stringify(rawPeriod)}; expected one of all, today, 7d, 30d`,
+    };
+  }
+  const period = rawPeriod as UsagePeriod;
+  const nowMs = (deps.now ?? Date.now)();
+  const generatedAt = new Date(nowMs).toISOString();
+  const dbPath = resolveUsageDbPath(deps);
+
+  const emptyPayload = (dbAvailable: boolean): UsagePayload => ({
+    period,
+    generated_at: generatedAt,
+    db_available: dbAvailable,
+    db_stats: { files_indexed: 0, files_updated: 0, sync_ms: 0 },
+    totals: {
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      reasoning_tokens: 0,
+      total_tokens: 0,
+      cache_hit_pct: 0,
+      turns: 0,
+      sessions: 0,
+      projects: 0,
+    },
+    models: [],
+    projects: [],
+  });
+
+  if (!fs.existsSync(dbPath)) {
+    return { ok: true, data: emptyPayload(false) };
+  }
+
+  const cutoffDay = resolveUsageCutoffDay(period, nowMs);
+
+  try {
+    const queryRes = withReadOnlySqlite(dbPath, (db) => {
+      const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM indexed_files").get() as { cnt?: number } | undefined;
+      const filesIndexed = Number(countRow?.cnt ?? 0) || 0;
+
+      const sql = cutoffDay
+        ? `
+          SELECT
+            f.path AS file_path,
+            f.project_key AS project_key,
+            f.project_name AS project_name,
+            f.session_id AS session_id,
+            f.session_cwd AS session_cwd,
+            f.session_name AS session_name,
+            f.first_ts AS first_ts,
+            f.last_ts AS last_ts,
+            b.provider AS provider,
+            b.model AS model,
+            SUM(b.turns) AS turns,
+            SUM(b.input_tokens) AS input_tokens,
+            SUM(b.output_tokens) AS output_tokens,
+            SUM(b.cache_read_tokens) AS cache_read_tokens,
+            SUM(b.cache_write_tokens) AS cache_write_tokens,
+            SUM(b.reasoning_tokens) AS reasoning_tokens,
+            SUM(b.total_tokens) AS total_tokens,
+            SUM(b.cost_usd) AS cost_usd
+          FROM usage_buckets b
+          JOIN indexed_files f ON f.path = b.file_path
+          WHERE b.day >= ?
+          GROUP BY f.path, b.provider, b.model
+        `
+        : `
+          SELECT
+            f.path AS file_path,
+            f.project_key AS project_key,
+            f.project_name AS project_name,
+            f.session_id AS session_id,
+            f.session_cwd AS session_cwd,
+            f.session_name AS session_name,
+            f.first_ts AS first_ts,
+            f.last_ts AS last_ts,
+            b.provider AS provider,
+            b.model AS model,
+            SUM(b.turns) AS turns,
+            SUM(b.input_tokens) AS input_tokens,
+            SUM(b.output_tokens) AS output_tokens,
+            SUM(b.cache_read_tokens) AS cache_read_tokens,
+            SUM(b.cache_write_tokens) AS cache_write_tokens,
+            SUM(b.reasoning_tokens) AS reasoning_tokens,
+            SUM(b.total_tokens) AS total_tokens,
+            SUM(b.cost_usd) AS cost_usd
+          FROM usage_buckets b
+          JOIN indexed_files f ON f.path = b.file_path
+          GROUP BY f.path, b.provider, b.model
+        `;
+
+      const stmt = db.prepare(sql);
+      const rows = (cutoffDay ? stmt.all(cutoffDay) : stmt.all()) as Array<Record<string, unknown>>;
+      return { filesIndexed, rows };
+    });
+
+    if (!queryRes) {
+      return { ok: true, data: emptyPayload(false) };
+    }
+
+    let totalTurns = 0;
+    let totalInp = 0;
+    let totalOut = 0;
+    let totalCr = 0;
+    let totalCw = 0;
+    let totalReas = 0;
+    let totalTok = 0;
+    let totalCost = 0;
+    const globalModels = new Map<string, UsageModelAcc>();
+    const projectsAcc = new Map<
+      string,
+      {
+        project_key: string;
+        project_name: string;
+        turns: number;
+        input_tokens: number;
+        output_tokens: number;
+        cache_read_tokens: number;
+        cache_write_tokens: number;
+        reasoning_tokens: number;
+        total_tokens: number;
+        cost_usd: number;
+        last_ts: string;
+        models: Map<string, UsageModelAcc>;
+        sessions: Map<
+          string,
+          {
+            session_id: string;
+            session_name: string;
+            session_cwd: string;
+            first_ts: string;
+            last_ts: string;
+            turns: number;
+            input_tokens: number;
+            output_tokens: number;
+            cache_read_tokens: number;
+            cache_write_tokens: number;
+            reasoning_tokens: number;
+            total_tokens: number;
+            cost_usd: number;
+            models: Map<string, UsageModelAcc>;
+          }
+        >;
+      }
+    >();
+
+    for (const row of queryRes.rows) {
+      const filePath = String(row.file_path ?? "");
+      const projectKey = String(row.project_key ?? "unknown");
+      const projectName = String(row.project_name ?? projectKey);
+      const sessionId = String(row.session_id ?? "");
+      const sessionCwd = String(row.session_cwd ?? "");
+      const sessionName = String(row.session_name ?? "");
+      const firstTs = String(row.first_ts ?? "");
+      const lastTs = String(row.last_ts ?? "");
+      const provider = String(row.provider ?? "unknown");
+      const model = String(row.model ?? "unknown");
+      const turns = Number(row.turns ?? 0) || 0;
+      const inp = Number(row.input_tokens ?? 0) || 0;
+      const out = Number(row.output_tokens ?? 0) || 0;
+      const cr = Number(row.cache_read_tokens ?? 0) || 0;
+      const cw = Number(row.cache_write_tokens ?? 0) || 0;
+      const reas = Number(row.reasoning_tokens ?? 0) || 0;
+      const tot = Number(row.total_tokens ?? 0) || 0;
+      const cost = Number(row.cost_usd ?? 0) || 0;
+
+      totalTurns += turns;
+      totalInp += inp;
+      totalOut += out;
+      totalCr += cr;
+      totalCw += cw;
+      totalReas += reas;
+      totalTok += tot;
+      totalCost += cost;
+
+      addUsageModelAcc(globalModels, provider, model, turns, inp, out, cr, cw, reas, tot, cost);
+
+      let proj = projectsAcc.get(projectKey);
+      if (!proj) {
+        proj = {
+          project_key: projectKey,
+          project_name: projectName,
+          turns: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 0,
+          total_tokens: 0,
+          cost_usd: 0,
+          last_ts: "",
+          models: new Map(),
+          sessions: new Map(),
+        };
+        projectsAcc.set(projectKey, proj);
+      }
+
+      proj.turns += turns;
+      proj.input_tokens += inp;
+      proj.output_tokens += out;
+      proj.cache_read_tokens += cr;
+      proj.cache_write_tokens += cw;
+      proj.reasoning_tokens += reas;
+      proj.total_tokens += tot;
+      proj.cost_usd += cost;
+      if (lastTs && (!proj.last_ts || lastTs > proj.last_ts)) proj.last_ts = lastTs;
+      addUsageModelAcc(proj.models, provider, model, turns, inp, out, cr, cw, reas, tot, cost);
+
+      let sess = proj.sessions.get(filePath);
+      if (!sess) {
+        sess = {
+          session_id: sessionId,
+          session_name: sessionName,
+          session_cwd: sessionCwd,
+          first_ts: firstTs,
+          last_ts: lastTs,
+          turns: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          reasoning_tokens: 0,
+          total_tokens: 0,
+          cost_usd: 0,
+          models: new Map(),
+        };
+        proj.sessions.set(filePath, sess);
+      }
+
+      sess.turns += turns;
+      sess.input_tokens += inp;
+      sess.output_tokens += out;
+      sess.cache_read_tokens += cr;
+      sess.cache_write_tokens += cw;
+      sess.reasoning_tokens += reas;
+      sess.total_tokens += tot;
+      sess.cost_usd += cost;
+      addUsageModelAcc(sess.models, provider, model, turns, inp, out, cr, cw, reas, tot, cost);
+    }
+
+    const totalCostRounded = roundUsageCost(totalCost);
+    const projectsOut: UsageProjectSummary[] = [];
+    let totalSessions = 0;
+
+    for (const proj of projectsAcc.values()) {
+      const sessionsOut: UsageSessionSummary[] = [];
+      for (const sess of proj.sessions.values()) {
+        const sCost = roundUsageCost(sess.cost_usd);
+        sessionsOut.push({
+          session_id: sess.session_id,
+          session_name: sess.session_name,
+          session_cwd: sess.session_cwd,
+          first_ts: sess.first_ts,
+          last_ts: sess.last_ts,
+          turns: sess.turns,
+          cost_usd: sCost,
+          total_tokens: sess.total_tokens,
+          input_tokens: sess.input_tokens,
+          output_tokens: sess.output_tokens,
+          cache_read_tokens: sess.cache_read_tokens,
+          cache_write_tokens: sess.cache_write_tokens,
+          reasoning_tokens: sess.reasoning_tokens,
+          cache_hit_pct: computeCacheHitPct(sess.input_tokens, sess.cache_read_tokens, sess.cache_write_tokens),
+          models: finalizeUsageModels(sess.models, sCost, sess.total_tokens),
+        });
+      }
+      sessionsOut.sort(
+        (a, b) => b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens || b.last_ts.localeCompare(a.last_ts),
+      );
+      totalSessions += sessionsOut.length;
+
+      const pCost = roundUsageCost(proj.cost_usd);
+      projectsOut.push({
+        project_key: proj.project_key,
+        project_name: proj.project_name,
+        cost_usd: pCost,
+        total_tokens: proj.total_tokens,
+        input_tokens: proj.input_tokens,
+        output_tokens: proj.output_tokens,
+        cache_read_tokens: proj.cache_read_tokens,
+        cache_write_tokens: proj.cache_write_tokens,
+        reasoning_tokens: proj.reasoning_tokens,
+        cache_hit_pct: computeCacheHitPct(proj.input_tokens, proj.cache_read_tokens, proj.cache_write_tokens),
+        turns: proj.turns,
+        sessions_count: sessionsOut.length,
+        last_ts: proj.last_ts,
+        models: finalizeUsageModels(proj.models, pCost, proj.total_tokens),
+        sessions: sessionsOut,
+      });
+    }
+
+    projectsOut.sort(
+      (a, b) => b.cost_usd - a.cost_usd || b.total_tokens - a.total_tokens || a.project_name.localeCompare(b.project_name),
+    );
+
+    return {
+      ok: true,
+      data: {
+        period,
+        generated_at: generatedAt,
+        db_available: true,
+        db_stats: { files_indexed: queryRes.filesIndexed, files_updated: 0, sync_ms: 0 },
+        totals: {
+          cost_usd: totalCostRounded,
+          input_tokens: totalInp,
+          output_tokens: totalOut,
+          cache_read_tokens: totalCr,
+          cache_write_tokens: totalCw,
+          reasoning_tokens: totalReas,
+          total_tokens: totalTok,
+          cache_hit_pct: computeCacheHitPct(totalInp, totalCr, totalCw),
+          turns: totalTurns,
+          sessions: totalSessions,
+          projects: projectsOut.length,
+        },
+        models: finalizeUsageModels(globalModels, totalCostRounded, totalTok),
+        projects: projectsOut,
+      },
+    };
+  } catch (err: any) {
+    if (isMissingSqliteTableError(err)) {
+      log.debug("usage_db_missing_tables", { dbPath });
+      return { ok: true, data: emptyPayload(false) };
+    }
+    log.warn("usage_db_read_failed", { dbPath, error: String(err?.message ?? err) });
+    return { ok: true, data: emptyPayload(false) };
+  }
+}
+
 // ── Router factory ──────────────────────────────────────────────────
 
 export function createPidashApiRouter(deps: PidashApiDeps) {
@@ -1782,6 +2316,16 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
 
       if (pathname === "/api/version") {
         sendJson(res, 200, await collectVersion());
+        return;
+      }
+
+      if (pathname === "/api/usage") {
+        const result = collectUsage(deps, url.searchParams.get("period"));
+        if (!result.ok) {
+          sendJson(res, 400, { error: result.error });
+          return;
+        }
+        sendJson(res, 200, result.data);
         return;
       }
 

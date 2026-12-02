@@ -50,13 +50,32 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 log = logging.getLogger("statuspage_server")
 
 SCRIPT = Path(__file__).with_name("statuspage.py")
+USAGE_DB_SCRIPT = Path(__file__).with_name("usage_db.py")
 _STATUSPAGE_MOD: Any | None = None
+_USAGE_DB_MOD: Any | None = None
+
+
+def _load_usage_db_mod() -> Any:
+    """Load and cache the sibling ``usage_db.py`` module."""
+    global _USAGE_DB_MOD
+    if _USAGE_DB_MOD is None:
+        existing = sys.modules.get("usage_db") or sys.modules.get("statuspage_usage_db")
+        if existing is not None and callable(getattr(existing, "sync_and_query_usage", None)):
+            _USAGE_DB_MOD = existing
+        else:
+            spec = importlib.util.spec_from_file_location("_statuspage_usage_db", USAGE_DB_SCRIPT)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to load usage_db module from {USAGE_DB_SCRIPT}")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _USAGE_DB_MOD = mod
+    return _USAGE_DB_MOD
 
 
 def _load_statuspage_mod() -> Any:
@@ -751,6 +770,8 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         hub_mode: bool = False,
         registry_path: Path | None = None,
         default_skip_qodo: bool = False,
+        usage_db_path: Path | None = None,
+        usage_sessions_dir: Path | None = None,
     ) -> None:
         self.targets_lock = threading.RLock()
         self.targets = list(targets)
@@ -759,6 +780,8 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         self.hub_mode = hub_mode
         self.registry_path = registry_path
         self.default_skip_qodo = default_skip_qodo
+        self.usage_db_path = usage_db_path
+        self.usage_sessions_dir = usage_sessions_dir
         self.repos_version = 0
         self.stop_event = stop_event
         self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
@@ -1170,6 +1193,36 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if route == "/api/usage":
+            qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            period_vals = qs.get("period")
+            period = (period_vals[0].strip().lower() if period_vals else "all") or "all"
+            if period not in ("all", "today", "7d", "30d"):
+                self._send_json(
+                    400,
+                    {"error": f"invalid period: {period!r}; expected one of all, today, 7d, 30d"},
+                )
+                return
+            refresh_vals = qs.get("refresh")
+            force_refresh = bool(refresh_vals and refresh_vals[0].strip().lower() in ("1", "true", "yes"))
+            try:
+                usage_mod = _load_usage_db_mod()
+                payload = usage_mod.sync_and_query_usage(
+                    period=period,
+                    db_path=getattr(self.server, "usage_db_path", None),
+                    sessions_dir=getattr(self.server, "usage_sessions_dir", None),
+                    force=force_refresh,
+                )
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except Exception as exc:
+                log.exception("usage_api_failed period=%s error=%s", period, exc)
+                self._send_json(500, {"error": "failed to query usage"})
+                return
+            self._send_json(200, payload)
+            return
+
         if route == "/repos.json":
             targets = self.server.snapshot_targets()
             self._send_json(
@@ -1474,7 +1527,8 @@ def main(argv: list[str] | None = None) -> int:
     display_host = f"[{bind_address}]" if ":" in bind_address else bind_address
     print(
         f"statuspage: http://{display_host}:{bound_port}/index.html "
-        f"[{mode_desc}] (GET /api/health, POST /refresh, POST /api/repos, GET /events, GET /last-refresh)",
+        f"[{mode_desc}] (GET /api/health, GET /api/usage, POST /refresh, "
+        f"POST /api/repos, GET /events, GET /last-refresh)",
         flush=True,
     )
     try:

@@ -1,0 +1,474 @@
+/**
+ * #1632 — Unit tests for PiDash loopback GET /api/usage (scripts/pidash-api.ts)
+ * and PiDash collapsible UsagePanel UI parity (extensions/pidash/pidash-ui).
+ */
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { after, afterEach, before, beforeEach, describe, it } from "node:test";
+import * as rootReact from "react";
+import { createServer, type ViteDevServer } from "vite";
+import * as pidashReact from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
+import { act, createElement } from "../../../extensions/pidash/pidash-ui/node_modules/react/index.js";
+import { createRoot, type Root } from "../../../extensions/pidash/pidash-ui/node_modules/react-dom/client.js";
+
+import { createPidashApiRouter, PIDASH_API_ROUTES, type PidashApiDeps } from "../../../scripts/pidash-api.ts";
+import { buildStatuspageUsageUrl } from "../../../extensions/pidash/pidash-ui/src/lib/pidash-ux-helpers.ts";
+import type { SessionInfo } from "../../../extensions/shared/types.ts";
+import { elements, installReactDomShim, type FakeElement } from "./react-dom-shim.mjs";
+
+function invokeRouter(
+  router: ReturnType<typeof createPidashApiRouter>,
+  opts: { urlPath: string; method?: string; remoteAddress?: string; host?: string },
+): Promise<{ handled: boolean; statusCode: number; json: any }> {
+  return new Promise((resolve) => {
+    let statusCode = 0;
+    let body = "";
+    let ended = false;
+    const req = {
+      method: opts.method ?? "GET",
+      url: opts.urlPath,
+      headers: { host: opts.host ?? "127.0.0.1:19190" },
+      socket: { remoteAddress: opts.remoteAddress ?? "127.0.0.1" },
+    } as unknown as IncomingMessage;
+    const res = {
+      get writableEnded() {
+        return ended;
+      },
+      setHeader() {},
+      writeHead(code: number) {
+        statusCode = code;
+      },
+      end(chunk?: string | Buffer) {
+        if (chunk !== undefined) body += String(chunk);
+        ended = true;
+        resolve({ handled: true, statusCode, json: body ? JSON.parse(body) : null });
+      },
+    } as unknown as ServerResponse;
+
+    const url = new URL(opts.urlPath, "http://127.0.0.1:19190");
+    const handled = router(url, req, res);
+    if (!handled) resolve({ handled: false, statusCode: 0, json: null });
+  });
+}
+
+function seedUsageDb(dbPath: string): void {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE indexed_files (
+        path TEXT PRIMARY KEY,
+        inode INTEGER NOT NULL,
+        mtime_ns INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        byte_offset INTEGER NOT NULL DEFAULT 0,
+        project_key TEXT NOT NULL,
+        project_name TEXT NOT NULL,
+        session_id TEXT NOT NULL DEFAULT '',
+        session_cwd TEXT NOT NULL DEFAULT '',
+        session_name TEXT NOT NULL DEFAULT '',
+        first_ts TEXT NOT NULL DEFAULT '',
+        last_ts TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE usage_buckets (
+        file_path TEXT NOT NULL,
+        day TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        turns INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0.0,
+        PRIMARY KEY (file_path, day, provider, model),
+        FOREIGN KEY (file_path) REFERENCES indexed_files(path) ON DELETE CASCADE
+      );
+    `);
+
+    const insertFile = db.prepare(`
+      INSERT INTO indexed_files (
+        path, inode, mtime_ns, size, byte_offset,
+        project_key, project_name, session_id, session_cwd, session_name, first_ts, last_ts
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertBucket = db.prepare(`
+      INSERT INTO usage_buckets (
+        file_path, day, provider, model, turns,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+        reasoning_tokens, total_tokens, cost_usd
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    insertFile.run(
+      "/tmp/sessions/alpha/s1.jsonl", 1, 100, 500, 500,
+      "/workspace/alpha", "alpha", "sess-1", "/workspace/alpha", "Refactor API",
+      "2026-05-30T08:00:00Z", "2026-05-30T09:00:00Z",
+    );
+    insertFile.run(
+      "/tmp/sessions/alpha/s2.jsonl", 2, 100, 500, 500,
+      "/workspace/alpha", "alpha", "sess-2", "/workspace/alpha/.worktrees/feat-x", "Worktree Fix",
+      "2026-05-25T10:00:00Z", "2026-05-25T11:00:00Z",
+    );
+    insertFile.run(
+      "/tmp/sessions/beta/s3.jsonl", 3, 100, 500, 500,
+      "/workspace/beta", "beta", "sess-3", "/workspace/beta", "Old Task",
+      "2026-04-01T10:00:00Z", "2026-04-01T11:00:00Z",
+    );
+
+    // Today (2026-05-30)
+    insertBucket.run("/tmp/sessions/alpha/s1.jsonl", "2026-05-30", "anthropic", "claude-sonnet-4-5", 3, 1000, 500, 3000, 500, 100, 5000, 0.30);
+    // Within 7d (2026-05-25)
+    insertBucket.run("/tmp/sessions/alpha/s2.jsonl", "2026-05-25", "google", "gemini-2.5-pro", 2, 400, 200, 600, 0, 0, 1200, 0.10);
+    // Older than 30d (2026-04-01), zero-cost local model
+    insertBucket.run("/tmp/sessions/beta/s3.jsonl", "2026-04-01", "ollama", "qwen3-coder", 4, 2000, 1000, 0, 0, 0, 3000, 0.0);
+  } finally {
+    db.close();
+  }
+}
+
+describe("pidash /api/usage loopback API (#1632)", () => {
+  let tmpDir: string;
+  let homeDir: string;
+  let repoDir: string;
+  const fixedNow = Date.parse("2026-05-30T15:00:00Z");
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pidash-usage-api-"));
+    homeDir = path.join(tmpDir, "home");
+    repoDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function makeDeps(overrides: Partial<PidashApiDeps> = {}): PidashApiDeps {
+    return {
+      getPort: () => 19190,
+      getPiClients: () => new Map(),
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      defaultCwd: repoDir,
+      homeDir,
+      comsDir: path.join(homeDir, ".pi", "coms"),
+      now: () => fixedNow,
+      env: {},
+      ...overrides,
+    };
+  }
+
+  it("registers /api/usage in PIDASH_API_ROUTES", () => {
+    assert.equal(PIDASH_API_ROUTES.has("/api/usage"), true);
+  });
+
+  it("returns graceful empty payload when usage.db is missing without creating any files", async () => {
+    const missingDb = path.join(homeDir, ".pi", "statuspage", "usage.db");
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: missingDb }));
+    const res = await invokeRouter(router, { urlPath: "/api/usage" });
+
+    assert.equal(res.handled, true);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json.period, "all");
+    assert.equal(res.json.db_available, false);
+    assert.equal(res.json.totals.cost_usd, 0);
+    assert.equal(res.json.totals.total_tokens, 0);
+    assert.deepEqual(res.json.models, []);
+    assert.deepEqual(res.json.projects, []);
+    assert.equal(fs.existsSync(missingDb), false, "read-only endpoint must not create DB");
+    assert.equal(fs.existsSync(path.dirname(missingDb)), false, "read-only endpoint must not create parent dir");
+  });
+
+  it("aggregates totals, models, projects, and sessions with period filtering", async () => {
+    const dbPath = path.join(tmpDir, "usage.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
+
+    const allRes = await invokeRouter(router, { urlPath: "/api/usage?period=all" });
+    assert.equal(allRes.statusCode, 200);
+    assert.equal(allRes.json.db_available, true);
+    assert.equal(allRes.json.db_stats.files_indexed, 3);
+    assert.equal(allRes.json.totals.cost_usd, 0.4);
+    assert.equal(allRes.json.totals.total_tokens, 9200);
+    assert.equal(allRes.json.totals.turns, 9);
+    assert.equal(allRes.json.totals.sessions, 3);
+    assert.equal(allRes.json.totals.projects, 2);
+    assert.equal(allRes.json.models.length, 3);
+    assert.equal(allRes.json.projects[0].project_name, "alpha");
+    assert.equal(allRes.json.projects[0].sessions.length, 2);
+    assert.equal(allRes.json.projects[0].sessions[0].models[0].model, "claude-sonnet-4-5");
+
+    const todayRes = await invokeRouter(router, { urlPath: "/api/usage?period=today" });
+    assert.equal(todayRes.statusCode, 200);
+    assert.equal(todayRes.json.totals.cost_usd, 0.3);
+    assert.equal(todayRes.json.totals.sessions, 1);
+
+    const sevenRes = await invokeRouter(router, { urlPath: "/api/usage?period=7d" });
+    assert.equal(sevenRes.statusCode, 200);
+    assert.equal(sevenRes.json.totals.cost_usd, 0.4);
+    assert.equal(sevenRes.json.totals.projects, 1);
+    assert.equal(sevenRes.json.totals.sessions, 2);
+  });
+
+  it("returns 400 on invalid period and enforces loopback + GET-only security", async () => {
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: path.join(tmpDir, "none.db") }));
+
+    const badPeriod = await invokeRouter(router, { urlPath: "/api/usage?period=invalid" });
+    assert.equal(badPeriod.statusCode, 400);
+
+    const nonLoopback = await invokeRouter(router, {
+      urlPath: "/api/usage",
+      remoteAddress: "192.168.1.99",
+    });
+    assert.equal(nonLoopback.statusCode, 403);
+
+    const postRes = await invokeRouter(router, { urlPath: "/api/usage", method: "POST" });
+    assert.equal(postRes.statusCode, 405);
+  });
+
+  it("builds Status Page ?view=usage URL only for loopback browsers", () => {
+    assert.equal(buildStatuspageUsageUrl(47145, "localhost"), "http://127.0.0.1:47145/?view=usage");
+    assert.equal(buildStatuspageUsageUrl(47145, "192.168.1.20"), null);
+    assert.equal(buildStatuspageUsageUrl(null, "127.0.0.1"), null);
+  });
+});
+
+// ── PiDash UI UsagePanel parity tests ───────────────────────────────
+
+let vite: ViteDevServer;
+let UsagePanel: any;
+
+before(async () => {
+  vite = await createServer({
+    root: path.resolve("extensions/pidash/pidash-ui"),
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  ({ UsagePanel } = await vite.ssrLoadModule("/src/components/UsagePanel.tsx"));
+});
+after(() => vite.close());
+
+const rootInternals = (rootReact as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+const pidashInternals = (pidashReact as any).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+for (const key of ["H", "A", "T"]) {
+  Object.defineProperty(rootInternals, key, {
+    configurable: true,
+    get: () => pidashInternals[key],
+    set: (value) => {
+      pidashInternals[key] = value;
+    },
+  });
+}
+
+describe("UsagePanel collapsible UI parity (#1632)", () => {
+  const mounted: Root[] = [];
+  const origFetch = globalThis.fetch;
+
+  afterEach(async () => {
+    while (mounted.length) await act(async () => mounted.pop()!.unmount());
+    globalThis.fetch = origFetch;
+  });
+
+  it("starts collapsed by default, shows full untruncated data when expanded, and has Copy buttons + Status Page link", async () => {
+    const requestedUrls: string[] = [];
+    const mockPayload = {
+      period: "all",
+      generated_at: "2026-05-30T15:00:00Z",
+      db_available: true,
+      db_stats: { files_indexed: 2, files_updated: 0, sync_ms: 0 },
+      totals: {
+        cost_usd: 1.25,
+        input_tokens: 1000,
+        output_tokens: 500,
+        cache_read_tokens: 8000,
+        cache_write_tokens: 500,
+        reasoning_tokens: 200,
+        total_tokens: 10000,
+        cache_hit_pct: 84.2,
+        turns: 12,
+        sessions: 2,
+        projects: 2,
+      },
+      models: [
+        {
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          turns: 8,
+          input_tokens: 700,
+          output_tokens: 300,
+          cache_read_tokens: 6000,
+          cache_write_tokens: 400,
+          reasoning_tokens: 200,
+          total_tokens: 7400,
+          cache_hit_pct: 84.5,
+          cost_usd: 1.0,
+          share_pct: 80.0,
+        },
+        {
+          provider: "google",
+          model: "gemini-2.5-pro",
+          turns: 4,
+          input_tokens: 300,
+          output_tokens: 200,
+          cache_read_tokens: 2000,
+          cache_write_tokens: 100,
+          reasoning_tokens: 0,
+          total_tokens: 2600,
+          cache_hit_pct: 83.3,
+          cost_usd: 0.25,
+          share_pct: 20.0,
+        },
+      ],
+      projects: [
+        {
+          project_key: "/workspace/alpha",
+          project_name: "alpha",
+          cost_usd: 1.0,
+          total_tokens: 7400,
+          input_tokens: 700,
+          output_tokens: 300,
+          cache_read_tokens: 6000,
+          cache_write_tokens: 400,
+          reasoning_tokens: 200,
+          cache_hit_pct: 84.5,
+          turns: 8,
+          sessions_count: 1,
+          last_ts: "2026-05-30T14:00:00Z",
+          models: [
+            {
+              provider: "anthropic",
+              model: "claude-sonnet-4-5",
+              turns: 8,
+              input_tokens: 700,
+              output_tokens: 300,
+              cache_read_tokens: 6000,
+              cache_write_tokens: 400,
+              reasoning_tokens: 200,
+              total_tokens: 7400,
+              cache_hit_pct: 84.5,
+              cost_usd: 1.0,
+              share_pct: 100.0,
+            },
+          ],
+          sessions: [
+            {
+              session_id: "sess-alpha-1",
+              session_name: "Alpha Session",
+              session_cwd: "/workspace/alpha",
+              first_ts: "2026-05-30T13:00:00Z",
+              last_ts: "2026-05-30T14:00:00Z",
+              turns: 8,
+              cost_usd: 1.0,
+              total_tokens: 7400,
+              input_tokens: 700,
+              output_tokens: 300,
+              cache_read_tokens: 6000,
+              cache_write_tokens: 400,
+              reasoning_tokens: 200,
+              cache_hit_pct: 84.5,
+              models: [
+                {
+                  provider: "anthropic",
+                  model: "claude-sonnet-4-5",
+                  turns: 8,
+                  input_tokens: 700,
+                  output_tokens: 300,
+                  cache_read_tokens: 6000,
+                  cache_write_tokens: 400,
+                  reasoning_tokens: 200,
+                  total_tokens: 7400,
+                  cache_hit_pct: 84.5,
+                  cost_usd: 1.0,
+                  share_pct: 100.0,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => mockPayload,
+      } as any;
+    }) as typeof fetch;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const session: SessionInfo = {
+      sessionId: "s-usage-1632",
+      cwd: "/workspace/alpha",
+      branch: "main",
+      gitDirty: false,
+      active: true,
+      activity: "idle",
+      model: "claude-sonnet-4-5",
+      statuspagePort: 47145,
+      startedAt: new Date().toISOString(),
+      lastActivity: Date.now(),
+    } as SessionInfo;
+
+    const root = createRoot(container);
+    mounted.push(root);
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session }));
+    });
+    // Flush async fetch microtasks
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    assert.ok(requestedUrls.some((u) => u.startsWith("/api/usage?period=all")));
+
+    // Status Page ?view=usage link present
+    const links = elements(container, "a");
+    const spLink = links.find((a) => a.getAttribute("data-testid") === "usage-statuspage-link");
+    assert.ok(spLink, "expected Status Page Usage deep-link");
+    assert.equal(spLink!.getAttribute("href"), "http://127.0.0.1:47145/?view=usage");
+
+    // All three main sections start collapsed by default
+    const btns = elements(container, "button");
+    const totalsToggle = btns.find((b) => b.textContent.includes("Totals") && b.getAttribute("aria-expanded") !== null);
+    const modelsToggle = btns.find((b) => b.textContent.includes("Models (2)"));
+    const projectsToggle = btns.find((b) => b.textContent.includes("Projects (1)"));
+    assert.equal(totalsToggle?.getAttribute("aria-expanded"), "false");
+    assert.equal(modelsToggle?.getAttribute("aria-expanded"), "false");
+    assert.equal(projectsToggle?.getAttribute("aria-expanded"), "false");
+
+    // Copy buttons visible on top toolbar + each collapsible section (4 total)
+    const copyBtns = btns.filter((b) => b.textContent.trim() === "Copy");
+    assert.equal(copyBtns.length, 4, "expected Copy button on toolbar and every section");
+
+    // Expand Models & Projects and verify full untruncated content renders
+    await act(async () => {
+      (modelsToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      (projectsToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.ok(container.textContent.includes("anthropic/claude-sonnet-4-5"));
+    assert.ok(container.textContent.includes("google/gemini-2.5-pro"));
+    assert.ok(container.textContent.includes("alpha"));
+
+    // Period switcher triggers /api/usage?period=7d
+    const btn7d = elements(container, "button").find((b) => b.textContent.trim() === "7d");
+    assert.ok(btn7d);
+    await act(async () => {
+      (btn7d as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    assert.ok(requestedUrls.some((u) => u.startsWith("/api/usage?period=7d")));
+  });
+});

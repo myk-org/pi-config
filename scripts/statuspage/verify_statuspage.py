@@ -517,6 +517,14 @@ def main(argv: list[str] | None = None) -> int:
             "inline SVG favicon is present and toggles the #3fb950 green dot cleanly with ready >= 1",
             _statuspage_favicon_ok(dom, html, expect_ready=len(ready_in_json) >= 1),
         ),
+        (
+            "always-visible Usage tab (sidebar + single-repo bar) and Usage view container exist",
+            'id="sidebar-usage-tab"' in dom
+            and 'id="tab-usage"' in dom
+            and 'id="usage-view"' in dom
+            and 'id="usage-content"' in dom
+            and 'data-view-tab="usage"' in dom,
+        ),
     ]
     _ = gates
 

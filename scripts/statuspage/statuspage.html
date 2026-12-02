@@ -41,7 +41,22 @@ __SHARED_THEME_CSS__
   .repo-sidebar.collapsed { width: 52px; flex: 0 0 52px; padding: 14px 8px; }
   .repo-sidebar.collapsed .sb-title,
   .repo-sidebar.collapsed .repo-name,
-  .repo-sidebar.collapsed .tab-badges { display: none; }
+  .repo-sidebar.collapsed .tab-badges,
+  .repo-sidebar.collapsed .sb-section-label { display: none; }
+  .sb-pinned { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+  .sb-section-label { font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--text-3); padding: 2px 8px 0; }
+  .usage-icon { width: 16px; text-align: center; flex: 0 0 16px; color: var(--info); font-size: 13px; line-height: 1; }
+  .view-tabs {
+    display: inline-flex; align-items: center; gap: 4px; margin-bottom: 18px;
+    padding: 3px; border-radius: 8px; background: var(--surface-1); border: 1px solid var(--border);
+  }
+  body.has-sidebar .view-tabs { display: none; }
+  .view-tab {
+    padding: 6px 14px; border-radius: 6px; border: 1px solid transparent; background: transparent;
+    color: var(--text-2); font: 600 12px var(--mono); cursor: pointer;
+  }
+  .view-tab:hover { color: var(--text-1); background: var(--surface-hover); }
+  .view-tab.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
   .sb-head {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 2px 6px 10px; border-bottom: 1px solid var(--border);
@@ -114,15 +129,18 @@ __SHARED_THEME_CSS__
      card, section and legend. A second mechanism rendered a differently sized mark on the other
      side of some heads, which reads as two different controls that do two different things. */
   .toggle-zone { position: absolute; top: 0; right: 0; width: 46px; height: 100%; }
-  summary.head::after, summary.group-head::after, summary.legend-head::after {
+  summary.head::after, summary.group-head::after, summary.legend-head::after, summary.usage-head::after {
     content: "\25B8"; position: absolute; right: 18px; top: 17px; color: var(--text-3);
     font-size: 13px; transition: transform 0.15s ease; }
-  summary.group-head, summary.legend-head { position: relative; padding-right: 46px; list-style: none; }
-  summary.group-head::-webkit-details-marker, summary.legend-head::-webkit-details-marker { display: none; }
+  summary.group-head, summary.legend-head, summary.usage-head { position: relative; padding-right: 46px; list-style: none; }
+  summary.group-head::-webkit-details-marker, summary.legend-head::-webkit-details-marker, summary.usage-head::-webkit-details-marker { display: none; }
   summary.group-head::after { top: 1px; }
   summary.legend-head::after { top: 12px; }
+  summary.usage-head::after { top: 14px; }
   details.group[open] > summary.group-head::after,
-  details.legend-card[open] > summary.legend-head::after { transform: rotate(90deg); }
+  details.legend-card[open] > summary.legend-head::after,
+  details.usage-project[open] > summary.usage-head::after,
+  details.usage-session[open] > summary.usage-head::after { transform: rotate(90deg); }
   details.card[open] > summary.head { border-bottom: 1px solid var(--border); }
   details.card[open] > summary.head::after { transform: rotate(90deg); }
   .eq { color: var(--text-3); font: 600 13px/1 var(--mono); }
@@ -225,6 +243,81 @@ __SHARED_THEME_CSS__
                  font-size: 11px; letter-spacing: 0; color: var(--text-2); }
   .group-empty { margin-bottom: 18px; }
   .group-empty .body { padding: 10px 14px; }
+
+  /* Usage analytics view */
+  .usage-view { display: flex; flex-direction: column; gap: 18px; }
+  .usage-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 14px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .usage-periods { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+  .usage-period-btn {
+    padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-2);
+    color: var(--text-2); font: 600 12px var(--mono); cursor: pointer;
+  }
+  .usage-period-btn:hover { color: var(--text-1); border-color: var(--info); }
+  .usage-period-btn.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
+  .usage-controls-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 260px; justify-content: flex-end; }
+  .usage-search {
+    flex: 1 1 200px; max-width: 340px; min-width: 160px; padding: 6px 10px; border-radius: 6px;
+    border: 1px solid var(--border-strong); background: var(--surface-0); color: var(--text-1);
+    font: 13px var(--mono); outline: none;
+  }
+  .usage-search:focus { border-color: var(--info); }
+  .usage-refresh-btn {
+    padding: 5px 10px; border-radius: 6px; border: 1px solid #2f4d3a; background: #17331f;
+    color: #3fb950; font: 600 12px var(--mono); cursor: pointer;
+  }
+  .usage-refresh-btn:disabled { opacity: 0.6; cursor: wait; }
+  .usage-sync-meta { font: 11px var(--mono); color: var(--text-3); }
+  .usage-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .usage-kpi {
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .usage-kpi-label { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--text-3); }
+  .usage-kpi-value { font: 650 22px/1.2 var(--mono); color: var(--text-1); }
+  .usage-kpi-value.cost { color: var(--ok); }
+  .usage-kpi-sub { font: 12px var(--mono); color: var(--text-2); overflow-wrap: anywhere; }
+  .usage-panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .usage-panel-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--text-3);
+  }
+  .usage-section-heading {
+    font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--text-3);
+    margin: 4px 0 8px; display: flex; align-items: center; gap: 8px;
+  }
+  table.data th.num-col, table.data td.num-col { text-align: right; font-family: var(--mono); white-space: nowrap; }
+  .usage-share-wrap { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
+  .usage-share-bar { width: 44px; height: 5px; border-radius: 999px; background: var(--surface-2); overflow: hidden; display: inline-block; }
+  .usage-share-fill { height: 100%; background: var(--info); border-radius: 999px; }
+  .usage-project { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 10px; overflow: hidden; }
+  .usage-project > summary.usage-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 46px 12px 16px; cursor: pointer; user-select: none;
+  }
+  .usage-project > summary.usage-head:hover { background: var(--surface-hover); }
+  .usage-project[open] > summary.usage-head { border-bottom: 1px solid var(--border); }
+  .usage-project-body { padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 14px; }
+  .usage-row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 240px; }
+  .usage-row-title { font-weight: 600; font-size: 14px; color: var(--text-1); overflow-wrap: anywhere; }
+  .usage-row-sub { font: 11px var(--mono); color: var(--text-3); overflow-wrap: anywhere; }
+  .usage-row-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--text-2); }
+  .usage-cost-badge { font: 600 12px var(--mono); color: var(--ok); background: var(--ok-soft); border: 1px solid #1f4d2b; border-radius: 999px; padding: 2px 8px; }
+  .usage-session { background: var(--surface-0); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; overflow: hidden; }
+  .usage-session:last-child { margin-bottom: 0; }
+  .usage-session > summary.usage-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 46px 9px 12px; cursor: pointer; user-select: none;
+  }
+  .usage-session > summary.usage-head::after { top: 10px; }
+  .usage-session > summary.usage-head:hover { background: var(--surface-hover); }
+  .usage-session[open] > summary.usage-head { border-bottom: 1px solid var(--border); }
+  .usage-session-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
+  .usage-meta-grid { display: flex; flex-wrap: wrap; gap: 8px 16px; font: 12px var(--mono); color: var(--text-2); }
+  .usage-empty { padding: 24px 16px; text-align: center; color: var(--text-3); font-size: 13px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; }
   footer { color: var(--text-3); font-size: 12px; margin-top: 30px; border-top: 1px solid var(--border); padding-top: 14px; }
   @media (prefers-color-scheme: light) {
     :root, :root[data-theme="dark"] {
@@ -244,19 +337,31 @@ __SHARED_THEME_CSS__
     <span class="sb-title">Projects</span>
     <button type="button" id="sidebar-toggle" class="sb-toggle" title="Collapse or expand projects sidebar">«</button>
   </div>
+  <div class="sb-pinned" aria-label="Global Views">
+    <button type="button" id="sidebar-usage-tab" class="repo-tab usage-nav-tab" data-view-tab="usage" title="Pi Token &amp; Cost Usage (Total, Projects, Sessions, Models)">
+      <span class="usage-icon" aria-hidden="true">◈</span>
+      <span class="repo-name">Usage</span>
+    </button>
+  </div>
+  <span class="sb-section-label">Repositories</span>
   <nav id="repo-tabs" class="repo-tabs" aria-label="Repositories"></nav>
 </aside>
 <div class="wrap">
+  <nav id="view-tabs" class="view-tabs" aria-label="Status Page Views">
+    <button type="button" id="tab-status" class="view-tab active" data-view-tab="status">Status</button>
+    <button type="button" id="tab-usage" class="view-tab" data-view-tab="usage">Usage</button>
+  </nav>
 
   <header>
     <div>
       <h1 id="page-title">__HEADING__</h1>
-      <div class="meta-row" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px"><div class="meta" id="meta">__META__</div><button id="refresh" title="Regenerate now" style="margin-left:2px;padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button><a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a></div>
+      <div class="meta-row" id="status-meta-row" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px"><div class="meta" id="meta">__META__</div><button id="refresh" title="Regenerate now" style="margin-left:2px;padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button><a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a></div>
       <div id="stale" style="display:none;margin:10px 0;padding:10px 12px;border:1px solid #7d2b26;border-radius:6px;background:#3a1715;color:#ffb4ab;font-weight:600"></div>
     </div>
     <div class="live"><span class="dot" id="dot"></span><span id="live">live</span></div>
   </header>
 
+  <div id="status-view">
   <details class="card legend-card" data-key="legend">
     <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Legend — what the pills mean</summary>
     <div class="body"><div class="legend">
@@ -278,6 +383,24 @@ __SHARED_THEME_CSS__
   <div id="coms-peers" style="margin-top:14px">__COMS_PEERS__</div>
   <div id="open-issues" style="margin-top:14px">__OPEN_ISSUES__</div>
   <div id="merged" style="margin-top:14px">__MERGED__</div>
+  </div>
+
+  <section id="usage-view" class="usage-view" style="display:none" aria-label="Pi Usage Analytics">
+    <div id="usage-toolbar" class="usage-toolbar">
+      <div class="usage-periods" role="group" aria-label="Usage time range">
+        <button type="button" class="usage-period-btn" data-usage-period="today">Today</button>
+        <button type="button" class="usage-period-btn" data-usage-period="7d">7d</button>
+        <button type="button" class="usage-period-btn" data-usage-period="30d">30d</button>
+        <button type="button" class="usage-period-btn active" data-usage-period="all">All Time</button>
+      </div>
+      <div class="usage-controls-right">
+        <input id="usage-search" class="usage-search" type="search" placeholder="Filter projects, sessions, or models…" aria-label="Filter usage">
+        <button type="button" id="usage-refresh" class="usage-refresh-btn" title="Refresh usage index now">refresh</button>
+        <span id="usage-sync-meta" class="usage-sync-meta"></span>
+      </div>
+    </div>
+    <div id="usage-content"></div>
+  </section>
 
   <footer>
     Generated by <code>statuspage.py</code> · served by <code>statuspage_server.py</code> (SSE live updates, on-demand <code>POST /refresh</code>).
@@ -949,14 +1072,16 @@ function render(data) {
   const e2eBlocking = e2eMode === "off" ? false : Boolean(gates.e2e_blocking);
   const e2eVisibleAny = e2eMode !== "off" && (e2eBlocking || prs.some((p) => p.e2e_visible));
   const repoLabel = currentData.repo || "Repository";
-  const h1 = document.getElementById("page-title");
-  if (h1) {
-    const subtitleParts = ["CI", aiActive ? aiLabel : "reviews"];
-    if (e2eVisibleAny) subtitleParts.push("local verification");
-    const subtitle = `— ${subtitleParts.join(", ")}`;
-    h1.innerHTML = `${esc(repoLabel)} PR status <span>${esc(subtitle)}</span>`;
+  const subtitleParts = ["CI", aiActive ? aiLabel : "reviews"];
+  if (e2eVisibleAny) subtitleParts.push("local verification");
+  const subtitle = `— ${subtitleParts.join(", ")}`;
+  lastStatusTitleHtml = `${esc(repoLabel)} PR status <span>${esc(subtitle)}</span>`;
+  lastStatusDocTitle = `${repoLabel} — PR status`;
+  if (activeView !== "usage") {
+    const h1 = document.getElementById("page-title");
+    if (h1) h1.innerHTML = lastStatusTitleHtml;
+    if (typeof document !== "undefined") document.title = lastStatusDocTitle;
   }
-  if (typeof document !== "undefined") document.title = `${repoLabel} — PR status`;
 
   const daemons = currentData.daemons || null;
   const pidashLink = document.getElementById("pidash-link");
@@ -1085,8 +1210,18 @@ let repoTabsRequestSeq = 0;
 let statusRequestSeq = 0;
 let hubReposSnapshot = null;
 let lastFaviconReady = null;
+let activeView = "status";
+let usagePeriod = "all";
+let usageSearchQuery = "";
+let usageData = null;
+let usageRequestSeq = 0;
+let lastStatusTitleHtml = "";
+let lastStatusDocTitle = "";
+const openUsageProjects = new Set();
+const openUsageSessions = new Set();
 const ACTIVE_REPO_KEY = "work-status-active-repo";
 const SIDEBAR_COLLAPSED_KEY = "work-status-sidebar-collapsed";
+const USAGE_PERIOD_KEY = "work-status-usage-period";
 
 const STATUSPAGE_FAVICON_BASE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="2"/><line x1="10.5" y1="12.5" x2="10.5" y2="20.5" stroke="#e6edf3" stroke-width="2.4" stroke-linecap="round"/><circle cx="10.5" cy="10" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/><circle cx="10.5" cy="22.5" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/><path d="M20.5 19.5v-5.5a3.5 3.5 0 0 0-3.5-3.5h-2.2" fill="none" stroke="#388bfd" stroke-width="2.4" stroke-linecap="round"/><circle cx="20.5" cy="22.5" r="2.7" fill="none" stroke="#388bfd" stroke-width="2.2"/></svg>';
 const STATUSPAGE_FAVICON_READY_DOT = '<circle cx="25" cy="7" r="6" fill="#0d1117"/><circle cx="25" cy="7" r="4.5" fill="#3fb950"/>';
@@ -1184,11 +1319,13 @@ function setLive(ok, label) {
   if (live) live.textContent = label;
 }
 
+let lastStaleMessage = "";
 function setStale(message) {
+  lastStaleMessage = message || "";
   const el = document.getElementById("stale");
   if (!el) return;
-  el.style.display = message ? "block" : "none";
-  el.textContent = message;
+  el.style.display = (lastStaleMessage && activeView !== "usage") ? "block" : "none";
+  el.textContent = lastStaleMessage;
 }
 
 function checkAge(iso) {
@@ -1336,10 +1473,11 @@ async function loadRepoTabs() {
     applySidebarCollapsed();
     if (!repos.length) {
       nav.innerHTML = `<div class="note" style="padding:8px 6px">No projects registered yet.</div>`;
+      syncViewTabClasses();
       return;
     }
     nav.innerHTML = repos.map((r) => {
-      const active = r.slug === activeRepoSlug ? " active" : "";
+      const active = activeView !== "usage" && r.slug === activeRepoSlug ? " active" : "";
       const s = r.summary || {};
       const open = Number(s.open ?? 0);
       const ready = Number(s.ready_for_user ?? 0);
@@ -1364,7 +1502,12 @@ async function loadRepoTabs() {
 }
 
 async function switchRepo(slug) {
-  if (!slug || slug === activeRepoSlug) return;
+  if (!slug) return;
+  const wasUsage = activeView === "usage";
+  if (wasUsage) {
+    setActiveView("status", { updateUrl: false });
+  }
+  if (slug === activeRepoSlug && !wasUsage) return;
   activeRepoSlug = slug;
   currentReadyCount = null;
   currentReadyGeneratedAt = "";
@@ -1380,6 +1523,463 @@ async function switchRepo(slug) {
   await loadRepoTabs();
 }
 
+function fmtUsd(val) {
+  const n = Number(val) || 0;
+  if (n === 0) return "$0.00";
+  if (n < 0.01) return `$${n.toFixed(4)}`;
+  return `$${n.toFixed(2)}`;
+}
+
+function fmtTok(val) {
+  const n = Math.round(Number(val) || 0);
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+  return String(n);
+}
+
+function fmtInt(val) {
+  return (Math.round(Number(val) || 0)).toLocaleString();
+}
+
+function calcCacheHitPct(inp, cr, cw) {
+  const denom = (Number(inp) || 0) + (Number(cr) || 0) + (Number(cw) || 0);
+  if (denom <= 0) return 0;
+  return Math.round(((1000 * (Number(cr) || 0)) / denom)) / 10;
+}
+
+function calcSharePct(cost, totalCost, tok, totalTok) {
+  if (totalCost > 0) return Math.round(((1000 * cost) / totalCost)) / 10;
+  if (totalTok > 0) return Math.round(((1000 * tok) / totalTok)) / 10;
+  return 0;
+}
+
+function mergeModelsList(models, totalCost, totalTok) {
+  const byKey = new Map();
+  for (const m of models) {
+    const key = `${m.provider}\0${m.model}`;
+    let cur = byKey.get(key);
+    if (!cur) {
+      cur = {
+        provider: m.provider,
+        model: m.model,
+        turns: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+        total_tokens: 0,
+        cost_usd: 0,
+      };
+      byKey.set(key, cur);
+    }
+    cur.turns += Number(m.turns) || 0;
+    cur.input_tokens += Number(m.input_tokens) || 0;
+    cur.output_tokens += Number(m.output_tokens) || 0;
+    cur.cache_read_tokens += Number(m.cache_read_tokens) || 0;
+    cur.cache_write_tokens += Number(m.cache_write_tokens) || 0;
+    cur.reasoning_tokens += Number(m.reasoning_tokens) || 0;
+    cur.total_tokens += Number(m.total_tokens) || 0;
+    cur.cost_usd += Number(m.cost_usd) || 0;
+  }
+  const out = Array.from(byKey.values()).map((m) => ({
+    ...m,
+    cost_usd: Math.round(m.cost_usd * 1e6) / 1e6,
+    cache_hit_pct: calcCacheHitPct(m.input_tokens, m.cache_read_tokens, m.cache_write_tokens),
+    share_pct: calcSharePct(m.cost_usd, totalCost, m.total_tokens, totalTok),
+  }));
+  out.sort((a, b) => (b.cost_usd - a.cost_usd) || (b.total_tokens - a.total_tokens) || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+  return out;
+}
+
+function filterUsagePayload(raw, query) {
+  if (!raw) return null;
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return raw;
+
+  const projects = [];
+  const globalModelsRaw = [];
+  let totalCost = 0;
+  let totalTok = 0;
+  let totalInp = 0;
+  let totalOut = 0;
+  let totalCr = 0;
+  let totalCw = 0;
+  let totalReas = 0;
+  let totalTurns = 0;
+  let totalSessions = 0;
+
+  for (const proj of (raw.projects || [])) {
+    const projMatches = `${proj.project_name || ""} ${proj.project_key || ""}`.toLowerCase().includes(q);
+    const keptSessions = [];
+    for (const sess of (proj.sessions || [])) {
+      const sessMatches = projMatches || `${sess.session_name || ""} ${sess.session_id || ""} ${sess.session_cwd || ""}`.toLowerCase().includes(q);
+      const sessModels = sessMatches
+        ? (sess.models || [])
+        : (sess.models || []).filter((m) => `${m.provider || ""} ${m.model || ""}`.toLowerCase().includes(q));
+      if (!sessModels.length) continue;
+
+      let sCost = 0, sTok = 0, sInp = 0, sOut = 0, sCr = 0, sCw = 0, sReas = 0, sTurns = 0;
+      for (const m of sessModels) {
+        sCost += Number(m.cost_usd) || 0;
+        sTok += Number(m.total_tokens) || 0;
+        sInp += Number(m.input_tokens) || 0;
+        sOut += Number(m.output_tokens) || 0;
+        sCr += Number(m.cache_read_tokens) || 0;
+        sCw += Number(m.cache_write_tokens) || 0;
+        sReas += Number(m.reasoning_tokens) || 0;
+        sTurns += Number(m.turns) || 0;
+      }
+      keptSessions.push({
+        ...sess,
+        turns: sTurns,
+        cost_usd: Math.round(sCost * 1e6) / 1e6,
+        total_tokens: sTok,
+        input_tokens: sInp,
+        output_tokens: sOut,
+        cache_read_tokens: sCr,
+        cache_write_tokens: sCw,
+        reasoning_tokens: sReas,
+        cache_hit_pct: calcCacheHitPct(sInp, sCr, sCw),
+        models: mergeModelsList(sessModels, sCost, sTok),
+      });
+    }
+    if (!keptSessions.length) continue;
+
+    let pCost = 0, pTok = 0, pInp = 0, pOut = 0, pCr = 0, pCw = 0, pReas = 0, pTurns = 0;
+    const pModelsRaw = [];
+    for (const s of keptSessions) {
+      pCost += s.cost_usd;
+      pTok += s.total_tokens;
+      pInp += s.input_tokens;
+      pOut += s.output_tokens;
+      pCr += s.cache_read_tokens;
+      pCw += s.cache_write_tokens;
+      pReas += s.reasoning_tokens;
+      pTurns += s.turns;
+      for (const m of s.models) {
+        pModelsRaw.push(m);
+        globalModelsRaw.push(m);
+      }
+    }
+    keptSessions.sort((a, b) => (b.cost_usd - a.cost_usd) || (b.total_tokens - a.total_tokens));
+    projects.push({
+      ...proj,
+      cost_usd: Math.round(pCost * 1e6) / 1e6,
+      total_tokens: pTok,
+      input_tokens: pInp,
+      output_tokens: pOut,
+      cache_read_tokens: pCr,
+      cache_write_tokens: pCw,
+      reasoning_tokens: pReas,
+      cache_hit_pct: calcCacheHitPct(pInp, pCr, pCw),
+      turns: pTurns,
+      sessions_count: keptSessions.length,
+      models: mergeModelsList(pModelsRaw, pCost, pTok),
+      sessions: keptSessions,
+    });
+    totalCost += pCost;
+    totalTok += pTok;
+    totalInp += pInp;
+    totalOut += pOut;
+    totalCr += pCr;
+    totalCw += pCw;
+    totalReas += pReas;
+    totalTurns += pTurns;
+    totalSessions += keptSessions.length;
+  }
+
+  projects.sort((a, b) => (b.cost_usd - a.cost_usd) || (b.total_tokens - a.total_tokens));
+  const roundedCost = Math.round(totalCost * 1e6) / 1e6;
+  return {
+    ...raw,
+    totals: {
+      cost_usd: roundedCost,
+      input_tokens: totalInp,
+      output_tokens: totalOut,
+      cache_read_tokens: totalCr,
+      cache_write_tokens: totalCw,
+      reasoning_tokens: totalReas,
+      total_tokens: totalTok,
+      cache_hit_pct: calcCacheHitPct(totalInp, totalCr, totalCw),
+      turns: totalTurns,
+      sessions: totalSessions,
+      projects: projects.length,
+    },
+    models: mergeModelsList(globalModelsRaw, roundedCost, totalTok),
+    projects,
+  };
+}
+
+function renderModelsTable(models) {
+  if (!models || !models.length) {
+    return `<div class="note" style="padding:12px 16px">No model usage recorded for this selection.</div>`;
+  }
+  const rows = models.map((m) => {
+    const share = Math.max(0, Math.min(100, Number(m.share_pct) || 0));
+    const cacheRW = `${fmtTok(m.cache_read_tokens)} / ${fmtTok(m.cache_write_tokens)}`;
+    const cacheTip = `Cache Read: ${fmtInt(m.cache_read_tokens)} · Cache Write: ${fmtInt(m.cache_write_tokens)}`;
+    const modelLabel = `<code>${esc(m.provider)}</code> / <b>${esc(m.model)}</b>`;
+    return `<tr>
+      <td>${modelLabel}</td>
+      <td class="num-col">${fmtInt(m.turns)}</td>
+      <td class="num-col" title="${fmtInt(m.input_tokens)}">${fmtTok(m.input_tokens)}</td>
+      <td class="num-col" title="${fmtInt(m.output_tokens)}">${fmtTok(m.output_tokens)}</td>
+      <td class="num-col" title="${esc(cacheTip)}">${esc(cacheRW)}</td>
+      <td class="num-col">${Number(m.cache_hit_pct || 0).toFixed(1)}%</td>
+      <td class="num-col">${esc(fmtUsd(m.cost_usd))}</td>
+      <td class="num-col"><span class="usage-share-wrap"><span class="usage-share-bar"><span class="usage-share-fill" style="width:${share}%"></span></span>${share.toFixed(1)}%</span></td>
+    </tr>`;
+  }).join("");
+  return `<div class="table-wrap"><table class="data">
+    <thead><tr>
+      <th>Provider / Model</th>
+      <th class="num-col">Turns</th>
+      <th class="num-col">Input</th>
+      <th class="num-col">Output</th>
+      <th class="num-col">Cache R/W</th>
+      <th class="num-col">Cache Hit %</th>
+      <th class="num-col">Cost</th>
+      <th class="num-col">Share %</th>
+    </tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+function renderUsageView(raw) {
+  const container = document.getElementById("usage-content");
+  const syncMeta = document.getElementById("usage-sync-meta");
+  if (!container) return;
+
+  if (!raw) {
+    container.innerHTML = `<div class="usage-empty">Loading Pi usage data…</div>`;
+    return;
+  }
+
+  const stats = raw.db_stats || {};
+  if (syncMeta) {
+    const syncMs = typeof stats.sync_ms === "number" ? `${stats.sync_ms.toFixed(1)}ms` : "0ms";
+    syncMeta.textContent = `${fmtInt(stats.files_indexed || 0)} files · ${syncMs}`;
+    syncMeta.title = `Indexed: ${stats.files_indexed || 0} · Updated this sync: ${stats.files_updated || 0} · Generated: ${genLocal(raw.generated_at)}`;
+  }
+
+  const view = filterUsagePayload(raw, usageSearchQuery);
+  const t = (view && view.totals) || {};
+  const models = (view && view.models) || [];
+  const projects = (view && view.projects) || [];
+
+  const tokenSub = `in ${fmtTok(t.input_tokens)} · out ${fmtTok(t.output_tokens)} · cache R ${fmtTok(t.cache_read_tokens)} / W ${fmtTok(t.cache_write_tokens)}`
+    + (t.reasoning_tokens > 0 ? ` · reasoning ${fmtTok(t.reasoning_tokens)}` : "");
+  const costSub = (t.cost_usd || 0) === 0 && (t.total_tokens || 0) > 0
+    ? "Recorded provider cost ($0.00 / local)"
+    : `Period: ${esc(view.period || usagePeriod)}`;
+
+  const kpisHtml = `<div class="usage-kpis">
+    <div class="usage-kpi">
+      <div class="usage-kpi-label">Total Cost</div>
+      <div class="usage-kpi-value cost">${esc(fmtUsd(t.cost_usd))}</div>
+      <div class="usage-kpi-sub">${costSub}</div>
+    </div>
+    <div class="usage-kpi">
+      <div class="usage-kpi-label">Total Tokens</div>
+      <div class="usage-kpi-value" title="${fmtInt(t.total_tokens)} tokens">${esc(fmtTok(t.total_tokens))}</div>
+      <div class="usage-kpi-sub">${esc(tokenSub)}</div>
+    </div>
+    <div class="usage-kpi">
+      <div class="usage-kpi-label">Cache Hit %</div>
+      <div class="usage-kpi-value">${Number(t.cache_hit_pct || 0).toFixed(1)}%</div>
+      <div class="usage-kpi-sub">${esc(fmtTok(t.cache_read_tokens))} cached read tokens</div>
+    </div>
+    <div class="usage-kpi">
+      <div class="usage-kpi-label">Activity</div>
+      <div class="usage-kpi-value">${fmtInt(t.turns)}</div>
+      <div class="usage-kpi-sub">${fmtInt(t.turns)} turns · ${fmtInt(t.sessions)} sessions · ${fmtInt(t.projects)} projects</div>
+    </div>
+  </div>`;
+
+  const allModelsHtml = `<div class="usage-panel">
+    <div class="usage-panel-head">
+      <span>All Models (${models.length})</span>
+      <span>${usageSearchQuery.trim() ? "filtered dynamically" : "sorted by cost &amp; tokens"}</span>
+    </div>
+    ${renderModelsTable(models)}
+  </div>`;
+
+  let projectsHtml = "";
+  if (!projects.length) {
+    projectsHtml = `<div class="usage-empty">${usageSearchQuery.trim()
+      ? `No projects, sessions, or models match "${esc(usageSearchQuery.trim())}".`
+      : "No Pi session usage recorded yet for this period."}</div>`;
+  } else {
+    projectsHtml = projects.map((p) => {
+      const pKey = String(p.project_key || p.project_name || "");
+      const pOpen = openUsageProjects.has(pKey) ? " open" : "";
+      const sessionsHtml = (p.sessions || []).map((s) => {
+        const sKey = `${pKey}::${s.session_id || ""}`;
+        const sOpen = openUsageSessions.has(sKey) ? " open" : "";
+        const label = s.session_name || (s.session_id ? String(s.session_id).slice(0, 16) : "session");
+        const when = s.last_ts ? genLocal(s.last_ts) : "";
+        return `<details class="usage-session" data-usage-session="${esc(sKey)}"${sOpen}>
+          <summary class="usage-head"><span class="toggle-zone" aria-hidden="true"></span>
+            <div class="usage-row-main">
+              <div class="usage-row-title">${esc(label)}</div>
+              <div class="usage-row-sub">${esc(s.session_id || "")}${when ? ` · ${esc(when)}` : ""}</div>
+            </div>
+            <div class="usage-row-stats">
+              <span>${fmtInt(s.turns)} turns</span>
+              <span title="${fmtInt(s.total_tokens)} tokens">${esc(fmtTok(s.total_tokens))} tok</span>
+              <span>cache ${Number(s.cache_hit_pct || 0).toFixed(1)}%</span>
+              <span class="usage-cost-badge">${esc(fmtUsd(s.cost_usd))}</span>
+            </div>
+          </summary>
+          <div class="usage-session-body">
+            <div class="usage-meta-grid">
+              <span><b>Session:</b> <code>${esc(s.session_id || "—")}</code></span>
+              ${s.session_cwd ? `<span><b>CWD:</b> <code>${esc(s.session_cwd)}</code></span>` : ""}
+              ${s.first_ts ? `<span><b>First:</b> ${esc(genLocal(s.first_ts))}</span>` : ""}
+              ${s.last_ts ? `<span><b>Last:</b> ${esc(genLocal(s.last_ts))}</span>` : ""}
+            </div>
+            ${renderModelsTable(s.models || [])}
+          </div>
+        </details>`;
+      }).join("");
+
+      return `<details class="usage-project" data-usage-project="${esc(pKey)}"${pOpen}>
+        <summary class="usage-head"><span class="toggle-zone" aria-hidden="true"></span>
+          <div class="usage-row-main">
+            <div class="usage-row-title">${esc(p.project_name || pKey)}</div>
+            <div class="usage-row-sub">${esc(pKey)}${p.last_ts ? ` · last ${esc(genLocal(p.last_ts))}` : ""}</div>
+          </div>
+          <div class="usage-row-stats">
+            <span>${fmtInt(p.sessions_count || 0)} sessions</span>
+            <span>${fmtInt(p.turns)} turns</span>
+            <span title="${fmtInt(p.total_tokens)} tokens">${esc(fmtTok(p.total_tokens))} tok</span>
+            <span>cache ${Number(p.cache_hit_pct || 0).toFixed(1)}%</span>
+            <span class="usage-cost-badge">${esc(fmtUsd(p.cost_usd))}</span>
+          </div>
+        </summary>
+        <div class="usage-project-body">
+          <div>
+            <h3>Models in ${esc(p.project_name || pKey)} (${(p.models || []).length})</h3>
+            ${renderModelsTable(p.models || [])}
+          </div>
+          <div>
+            <h3>Sessions (${(p.sessions || []).length})</h3>
+            ${sessionsHtml}
+          </div>
+        </div>
+      </details>`;
+    }).join("");
+  }
+
+  container.innerHTML = `${kpisHtml}${allModelsHtml}<div><div class="usage-section-heading">Per Projects <span class="group-count">${projects.length}</span></div>${projectsHtml}</div>`;
+}
+
+async function fetchUsage(force) {
+  const loc = (typeof window !== "undefined" && window.location) || { protocol: "file:" };
+  const container = document.getElementById("usage-content");
+  if (loc.protocol === "file:") {
+    if (container) container.innerHTML = `<div class="usage-empty">Usage analytics requires the live <code>statuspage_server.py</code> server (<code>GET /api/usage</code>).</div>`;
+    return;
+  }
+  const reqSeq = ++usageRequestSeq;
+  const refreshBtn = document.getElementById("usage-refresh");
+  if (refreshBtn) refreshBtn.disabled = true;
+  if (!usageData && container) {
+    container.innerHTML = `<div class="usage-empty">Loading Pi usage data…</div>`;
+  }
+  try {
+    const qs = `period=${encodeURIComponent(usagePeriod)}${force ? "&refresh=1" : ""}&ts=${Date.now()}`;
+    const res = await fetch(`/api/usage?${qs}`, { cache: "no-store" });
+    const data = await res.json();
+    if (reqSeq !== usageRequestSeq) return;
+    if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+    usageData = data;
+    renderUsageView(usageData);
+  } catch (err) {
+    if (reqSeq !== usageRequestSeq) return;
+    if (container) {
+      container.innerHTML = `<div class="usage-empty">Failed to load usage data: ${esc(err && err.message ? err.message : String(err))}</div>`;
+    }
+  } finally {
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+}
+
+function syncViewTabClasses() {
+  const isUsage = activeView === "usage";
+  const sbUsage = document.getElementById("sidebar-usage-tab");
+  const tabStatus = document.getElementById("tab-status");
+  const tabUsage = document.getElementById("tab-usage");
+  if (sbUsage && sbUsage.classList) sbUsage.classList.toggle("active", isUsage);
+  if (tabStatus && tabStatus.classList) tabStatus.classList.toggle("active", !isUsage);
+  if (tabUsage && tabUsage.classList) tabUsage.classList.toggle("active", isUsage);
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    document.querySelectorAll(".repo-tab[data-repo-slug]").forEach((btn) => {
+      if (btn && btn.classList) {
+        const slug = btn.getAttribute("data-repo-slug");
+        btn.classList.toggle("active", !isUsage && slug === activeRepoSlug);
+      }
+    });
+    document.querySelectorAll(".usage-period-btn[data-usage-period]").forEach((btn) => {
+      if (btn && btn.classList) {
+        btn.classList.toggle("active", btn.getAttribute("data-usage-period") === usagePeriod);
+      }
+    });
+  }
+}
+
+function setActiveView(view, opts) {
+  const next = view === "usage" ? "usage" : "status";
+  activeView = next;
+  const statusView = document.getElementById("status-view");
+  const usageView = document.getElementById("usage-view");
+  const metaRow = document.getElementById("status-meta-row");
+  const staleEl = document.getElementById("stale");
+  const h1 = document.getElementById("page-title");
+
+  if (next === "usage") {
+    if (statusView) statusView.style.display = "none";
+    if (usageView) usageView.style.display = "flex";
+    if (metaRow) metaRow.style.display = "none";
+    if (staleEl) staleEl.style.display = "none";
+    if (h1) h1.innerHTML = `Pi Usage <span>— tokens &amp; cost</span>`;
+    if (typeof document !== "undefined") document.title = "Pi Usage — Status Page";
+  } else {
+    if (statusView) statusView.style.display = "";
+    if (usageView) usageView.style.display = "none";
+    if (metaRow) metaRow.style.display = "flex";
+    if (staleEl) staleEl.style.display = lastStaleMessage ? "block" : "none";
+    if (h1 && lastStatusTitleHtml) h1.innerHTML = lastStatusTitleHtml;
+    if (typeof document !== "undefined" && lastStatusDocTitle) document.title = lastStatusDocTitle;
+  }
+
+  syncViewTabClasses();
+  const updateUrl = !opts || opts.updateUrl !== false;
+  if (updateUrl) {
+    try {
+      if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+        const params = typeof URLSearchParams === "function" ? new URLSearchParams((window.location && window.location.search) || "") : null;
+        if (params) {
+          if (next === "usage") {
+            params.set("view", "usage");
+          } else {
+            params.delete("view");
+            if (activeRepoSlug) params.set("repo", activeRepoSlug);
+          }
+          const qs = params.toString();
+          history.replaceState(null, "", qs ? `/?${qs}` : "/");
+        }
+      }
+    } catch (_e) {}
+  }
+
+  if (next === "usage") {
+    fetchUsage(false);
+  }
+}
+
 // Guarded: SSR pre-renderer runs under node where document is stubbed.
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("click", async (event) => {
@@ -1388,6 +1988,27 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
       const next = readStorage(SIDEBAR_COLLAPSED_KEY) === "1" ? "0" : "1";
       writeStorage(SIDEBAR_COLLAPSED_KEY, next);
       applySidebarCollapsed();
+      return;
+    }
+    const viewBtn = event.target instanceof Element ? event.target.closest("[data-view-tab]") : null;
+    if (viewBtn) {
+      setActiveView(viewBtn.getAttribute("data-view-tab"));
+      return;
+    }
+    const periodBtn = event.target instanceof Element ? event.target.closest(".usage-period-btn[data-usage-period]") : null;
+    if (periodBtn) {
+      const nextPeriod = periodBtn.getAttribute("data-usage-period");
+      if (nextPeriod && nextPeriod !== usagePeriod) {
+        usagePeriod = nextPeriod;
+        writeStorage(USAGE_PERIOD_KEY, usagePeriod);
+        syncViewTabClasses();
+        await fetchUsage(false);
+      }
+      return;
+    }
+    const usageRefreshBtn = event.target instanceof Element ? event.target.closest("#usage-refresh") : null;
+    if (usageRefreshBtn) {
+      await fetchUsage(true);
       return;
     }
     const tab = event.target instanceof Element ? event.target.closest(".repo-tab[data-repo-slug]") : null;
@@ -1465,8 +2086,30 @@ function savePanel(el) {
 }
 document.addEventListener("toggle", (event) => {
   if (rendering) return;
-  savePanel(event.target);
+  const target = event.target;
+  if (target && target.tagName === "DETAILS") {
+    if (target.hasAttribute("data-usage-project")) {
+      const k = target.getAttribute("data-usage-project");
+      if (target.open) openUsageProjects.add(k); else openUsageProjects.delete(k);
+      return;
+    }
+    if (target.hasAttribute("data-usage-session")) {
+      const k = target.getAttribute("data-usage-session");
+      if (target.open) openUsageSessions.add(k); else openUsageSessions.delete(k);
+      return;
+    }
+  }
+  savePanel(target);
 }, true);
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("input", (event) => {
+    const t = event.target;
+    if (t && t.id === "usage-search") {
+      usageSearchQuery = String(t.value || "");
+      if (usageData) renderUsageView(usageData);
+    }
+  });
+}
 document.addEventListener("click", (event) => {
   const summary = event.target instanceof Element ? event.target.closest("summary") : null;
   const panel = summary ? summary.parentElement : null;
@@ -1476,6 +2119,21 @@ document.addEventListener("click", (event) => {
 
 render(INITIAL);
 lastGenerated = (INITIAL || {}).generated_at || null;
+(() => {
+  const savedPeriod = readStorage(USAGE_PERIOD_KEY);
+  if (savedPeriod === "today" || savedPeriod === "7d" || savedPeriod === "30d" || savedPeriod === "all") {
+    usagePeriod = savedPeriod;
+  }
+  const loc = (typeof window !== "undefined" && window.location) || { search: "" };
+  const initialView = typeof URLSearchParams === "function"
+    ? new URLSearchParams(loc.search || "").get("view")
+    : null;
+  if (initialView === "usage") {
+    setActiveView("usage", { updateUrl: false });
+  } else {
+    syncViewTabClasses();
+  }
+})();
 connectEvents();
 loadRepoTabs();
 setInterval(() => checkAge(lastGenerated), 60000);
