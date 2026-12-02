@@ -249,14 +249,15 @@ pi-config/
 │   ├── check-test-isolation.mjs     # Zero-dependency static unit-test sandbox isolation gate (`npm run check:test-isolation`, issue #1627)
 │   ├── httpd.py                     # HTTP file server for file preview (used by rules/45-file-preview.md)
 │   ├── pidash-server.ts             # Pidash daemon (WebSocket hub for all pi sessions + Discord bot)
-│   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (14 endpoints)
+│   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (15 endpoints + /api/podman-build-status)
 │   ├── pidiff-server.ts             # Pidiff per-project server (diff hub with review comments, one per project cwd)
 │   ├── pidiff-git-diff.ts           # Batched git cat-file blob reader, diff status parser, and worktree list parser
 │   ├── pidiff-git-ignore.ts         # Chokidar gitignore filter (top-level dirs vs nested prefixes)
 │   ├── statuspage/                  # Built-in general-purpose 2-layer Status Page (Python stdlib + Node SSR)
 │   │   ├── statuspage.py            # 2-layer PR & work status generator (Universal Core + composable gates)
-│   │   ├── statuspage_server.py     # Loopback-only SSE + multi-repo Hub HTTP server with /api/health & lockfile
-│   │   ├── statuspage.html          # Adaptive status page template & client-side SSE renderer (inlines `extensions/shared/ui/theme-tokens.css` via `__SHARED_THEME_CSS__` and dynamic SVG favicon via `__FAVICON__`)
+│   │   ├── statuspage_server.py     # Loopback-only SSE + multi-repo Hub HTTP server with /api/health, /api/usage & lockfile
+│   │   ├── usage_db.py              # Incremental delta SQLite indexer & query engine over Pi session JSONL files (`~/.pi/statuspage/usage.db`)
+│   │   ├── statuspage.html          # Adaptive status page template, always-visible Usage tab (`?view=usage`), & client-side SSE renderer (inlines `extensions/shared/ui/theme-tokens.css` via `__SHARED_THEME_CSS__` and dynamic SVG favicon via `__FAVICON__`)
 │   │   ├── statuspage.render.mjs    # ESM Node SSR pre-renderer
 │   │   ├── verify_statuspage.py     # Invariant verifier (generic + strict gated repos)
 │   │   └── e2e-checks.schema.json   # Local E2E check record schema

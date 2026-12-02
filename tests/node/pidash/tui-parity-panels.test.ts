@@ -1111,7 +1111,7 @@ describe("QaPanel & SidePanel layout regressions (#1597)", () => {
     );
   });
 
-  it("renders all 7 SidePanel tabs inside a wrapping tab bar without horizontal clipping", async () => {
+  it("renders all 8 SidePanel tabs inside a wrapping tab bar without horizontal clipping", async () => {
     installLocalStorageStub();
     const { container } = installReactDomShim();
     const session: SessionInfo = {
@@ -1142,7 +1142,7 @@ describe("QaPanel & SidePanel layout regressions (#1597)", () => {
     });
 
     const buttons = elements(container, "button");
-    const tabLabels = ["Tasks", "Worktrees", "Coms", "Memory", "MCP", "Q&A", "Settings"];
+    const tabLabels = ["Tasks", "Worktrees", "Coms", "Memory", "MCP", "Q&A", "Usage", "Settings"];
     for (const label of tabLabels) {
       assert.ok(
         buttons.some((btn) => btn.textContent.trim() === label),

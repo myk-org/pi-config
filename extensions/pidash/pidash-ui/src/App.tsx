@@ -91,7 +91,7 @@ export function App() {
   const [activePanel, setActivePanel] = useState<PanelTab | null>(() => {
     if (typeof window !== "undefined" && window.innerWidth <= 768) return null;
     const savedPanel = saved.current.activePanel;
-    return savedPanel === "tasks" || savedPanel === "worktrees" || savedPanel === "coms" || savedPanel === "memory" || savedPanel === "mcp" || savedPanel === "qa" || savedPanel === "settings" ? savedPanel : null;
+    return savedPanel === "tasks" || savedPanel === "worktrees" || savedPanel === "coms" || savedPanel === "memory" || savedPanel === "mcp" || savedPanel === "qa" || savedPanel === "usage" || savedPanel === "settings" ? savedPanel : null;
   });
   const [isMobileViewport, setIsMobileViewport] = useState(() => typeof window !== "undefined" && window.innerWidth <= 768);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(isMobileViewport ? true : saved.current.sidebarCollapsed);

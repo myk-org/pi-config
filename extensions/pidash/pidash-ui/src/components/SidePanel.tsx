@@ -11,9 +11,10 @@ import { ComsPanel } from "./ComsPanel";
 import { MemoryPanel } from "./MemoryPanel";
 import { McpPanel } from "./McpPanel";
 import { QaPanel } from "./QaPanel";
+import { UsagePanel } from "./UsagePanel";
 import { SettingsPanel } from "./SettingsPanel";
 
-export type PanelTab = "tasks" | "worktrees" | "coms" | "memory" | "mcp" | "qa" | "settings";
+export type PanelTab = "tasks" | "worktrees" | "coms" | "memory" | "mcp" | "qa" | "usage" | "settings";
 
 const TABS: Array<{ id: PanelTab; label: string }> = [
   { id: "tasks", label: "Tasks" },
@@ -22,6 +23,7 @@ const TABS: Array<{ id: PanelTab; label: string }> = [
   { id: "memory", label: "Memory" },
   { id: "mcp", label: "MCP" },
   { id: "qa", label: "Q&A" },
+  { id: "usage", label: "Usage" },
   { id: "settings", label: "Settings" },
 ];
 
@@ -166,6 +168,7 @@ export function SidePanel({ session, activeTab, onTabChange, onClose, send, onMe
         {activeTab === "memory" && <MemoryPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}
         {activeTab === "mcp" && <McpPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}
         {activeTab === "qa" && <QaPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} />}
+        {activeTab === "usage" && <UsagePanel session={session} notify={notify} />}
         {activeTab === "settings" && <SettingsPanel sendCmd={sendCmd} onMessage={onMessage} notify={notify} cwd={session.cwd} />}
       </div>
       {toast && (

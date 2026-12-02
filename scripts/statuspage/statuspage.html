@@ -33,15 +33,67 @@ __SHARED_THEME_CSS__
   body.has-sidebar { padding: 0; }
   .app-shell { display: flex; min-height: 100vh; }
   .repo-sidebar {
-    width: 248px; flex: 0 0 248px; background: var(--surface-1);
-    border-right: 1px solid var(--border); padding: 18px 12px;
+    width: 276px; flex: 0 0 276px; background: var(--surface-1);
+    border-right: 1px solid var(--border); padding: 16px 10px;
     display: flex; flex-direction: column; gap: 10px;
     position: sticky; top: 0; height: 100vh; overflow-y: auto;
   }
   .repo-sidebar.collapsed { width: 52px; flex: 0 0 52px; padding: 14px 8px; }
   .repo-sidebar.collapsed .sb-title,
   .repo-sidebar.collapsed .repo-name,
-  .repo-sidebar.collapsed .tab-badges { display: none; }
+  .repo-sidebar.collapsed .tab-badges,
+  .repo-sidebar.collapsed .sb-section-label,
+  .repo-sidebar.collapsed .sb-chevron,
+  .repo-sidebar.collapsed .usage-tree-children,
+  .repo-sidebar.collapsed .sb-section-btn { display: none; }
+  .sb-pinned { display: flex; flex-direction: column; gap: 4px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+  .sb-tree-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
+  .sb-chevron {
+    width: 24px; height: 24px; flex: 0 0 24px; display: inline-flex; align-items: center; justify-content: center;
+    background: transparent; border: none; border-radius: 6px;
+    color: var(--text-2); cursor: pointer; padding: 0;
+  }
+  .sb-chevron:hover { color: var(--text-1); background: var(--surface-hover); }
+  .sb-chev-svg { display: block; flex: 0 0 auto; transition: transform 0.15s ease; }
+  .sb-chevron[aria-expanded="true"] .sb-chev-svg,
+  .sb-section-btn[aria-expanded="true"] .sb-chev-svg { transform: rotate(90deg); }
+  .sb-section-btn {
+    width: 100%; display: flex; align-items: center; gap: 4px; padding: 4px 6px 4px 2px;
+    background: transparent; border: none; border-radius: 6px; cursor: pointer;
+    font: 600 10px var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--text-2);
+    text-align: left;
+  }
+  .sb-section-btn:hover { color: var(--text-1); background: var(--surface-hover); }
+  .sb-section-chev {
+    width: 24px; height: 24px; flex: 0 0 24px; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .usage-icon { width: 16px; text-align: center; flex: 0 0 16px; color: var(--info); font-size: 13px; line-height: 1; }
+  .usage-tree-children { display: flex; flex-direction: column; gap: 4px; padding: 4px 0 0 10px; }
+  .usage-tree-filter {
+    width: 100%; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border-strong);
+    background: var(--surface-0); color: var(--text-1); font: 11px var(--mono); outline: none; margin-bottom: 4px;
+  }
+  .usage-tree-filter:focus { border-color: var(--info); }
+  .usage-tree-list { display: flex; flex-direction: column; gap: 2px; }
+  .usage-tree-proj { display: flex; flex-direction: column; gap: 2px; }
+  .usage-tree-btn {
+    flex: 1 1 auto; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 8px; border-radius: 6px; border: 1px solid transparent; background: transparent;
+    color: var(--text-2); text-align: left; font: 500 12px var(--mono); cursor: pointer;
+  }
+  .usage-tree-btn:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
+  .usage-tree-btn.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
+  .usage-tree-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .usage-tree-cost { flex: 0 0 auto; font: 600 11px var(--mono); color: var(--ok); }
+  .usage-tree-sessions { display: flex; flex-direction: column; gap: 2px; padding: 2px 0 4px 18px; }
+  .usage-tree-sess-btn {
+    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 4px 7px; border-radius: 5px; border: 1px solid transparent; background: transparent;
+    color: var(--text-3); text-align: left; font: 400 11px var(--mono); cursor: pointer;
+  }
+  .usage-tree-sess-btn:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
+  .usage-tree-sess-btn.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
+  .usage-tree-empty { padding: 4px 8px; font: 11px var(--mono); color: var(--text-3); }
   .sb-head {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 2px 6px 10px; border-bottom: 1px solid var(--border);
@@ -225,6 +277,90 @@ __SHARED_THEME_CSS__
                  font-size: 11px; letter-spacing: 0; color: var(--text-2); }
   .group-empty { margin-bottom: 18px; }
   .group-empty .body { padding: 10px 14px; }
+
+  /* Usage analytics view */
+  .usage-view { display: flex; flex-direction: column; gap: 16px; }
+  .usage-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 14px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .usage-periods { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+  .usage-period-btn {
+    padding: 5px 11px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-2);
+    color: var(--text-2); font: 600 12px var(--mono); cursor: pointer;
+  }
+  .usage-period-btn:hover { color: var(--text-1); border-color: var(--info); }
+  .usage-period-btn.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
+  .usage-controls-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 240px; justify-content: flex-end; }
+  .usage-search {
+    flex: 1 1 180px; max-width: 280px; min-width: 140px; padding: 6px 10px; border-radius: 6px;
+    border: 1px solid var(--border-strong); background: var(--surface-0); color: var(--text-1);
+    font: 12px var(--mono); outline: none;
+  }
+  .usage-search:focus { border-color: var(--info); }
+  .usage-refresh-btn {
+    padding: 5px 10px; border-radius: 6px; border: 1px solid var(--ok); background: var(--ok-soft);
+    color: var(--ok); font: 600 12px var(--mono); cursor: pointer;
+  }
+  .usage-refresh-btn:disabled { opacity: 0.6; cursor: wait; }
+  .usage-sync-meta { font: 11px var(--mono); color: var(--text-3); }
+  .usage-breadcrumb {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 10px 14px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+    font: 12px var(--mono); color: var(--text-2);
+  }
+  .usage-crumb-btn {
+    background: transparent; border: none; padding: 2px 5px; border-radius: 4px;
+    color: var(--info); font: 600 12px var(--mono); cursor: pointer;
+  }
+  .usage-crumb-btn:hover { background: var(--info-soft); text-decoration: underline; }
+  .usage-crumb-current { color: var(--text-1); font-weight: 600; }
+  .usage-crumb-sep { color: var(--text-3); }
+  .usage-reset-btn {
+    margin-left: auto; padding: 2px 8px; border-radius: 5px; border: 1px solid var(--border-strong);
+    background: var(--surface-2); color: var(--text-2); font: 600 11px var(--mono); cursor: pointer;
+  }
+  .usage-reset-btn:hover { color: var(--text-1); border-color: var(--info); }
+  .usage-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .usage-kpi {
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .usage-kpi-label { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--text-3); }
+  .usage-kpi-value { font: 650 22px/1.2 var(--mono); color: var(--text-1); }
+  .usage-kpi-value.cost { color: var(--ok); }
+  .usage-kpi-sub { font: 12px var(--mono); color: var(--text-2); overflow-wrap: anywhere; }
+  .usage-panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .usage-panel-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--text-3);
+  }
+  .usage-session-strip {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 16px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .usage-back-btn {
+    padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--surface-2);
+    color: var(--info); font: 600 12px var(--mono); cursor: pointer; white-space: nowrap;
+  }
+  .usage-back-btn:hover { background: var(--info-soft); border-color: var(--info); }
+  .usage-meta-grid { display: flex; flex-wrap: wrap; gap: 6px 16px; font: 12px var(--mono); color: var(--text-2); }
+  table.data th.num-col, table.data td.num-col { text-align: right; font-family: var(--mono); white-space: nowrap; }
+  table.data tbody tr.usage-click-row { cursor: pointer; transition: background 0.1s ease; }
+  table.data tbody tr.usage-click-row:hover td { background: var(--surface-hover); }
+  .usage-row-link {
+    background: transparent; border: none; padding: 0; margin: 0; text-align: left;
+    color: var(--text-1); font: 600 13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    cursor: pointer; display: inline-block;
+  }
+  .usage-row-link:hover { color: var(--info); text-decoration: underline; }
+  .usage-row-sub { display: block; font: 11px var(--mono); color: var(--text-3); overflow-wrap: anywhere; margin-top: 2px; }
+  .usage-share-wrap { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
+  .usage-share-bar { width: 44px; height: 5px; border-radius: 999px; background: var(--surface-2); overflow: hidden; display: inline-block; }
+  .usage-share-fill { height: 100%; background: var(--info); border-radius: 999px; }
+  .usage-cost-val { font-weight: 600; color: var(--ok); }
+  .usage-empty { padding: 24px 16px; text-align: center; color: var(--text-3); font-size: 13px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; }
   footer { color: var(--text-3); font-size: 12px; margin-top: 30px; border-top: 1px solid var(--border); padding-top: 14px; }
   @media (prefers-color-scheme: light) {
     :root, :root[data-theme="dark"] {
@@ -237,26 +373,48 @@ __SHARED_THEME_CSS__
   }
 </style>
 </head>
-<body>
+<body class="has-sidebar">
 <div class="app-shell">
-<aside id="repo-sidebar" class="repo-sidebar" style="display:none" aria-label="Projects">
+<aside id="repo-sidebar" class="repo-sidebar" aria-label="Navigation">
   <div class="sb-head">
-    <span class="sb-title">Projects</span>
-    <button type="button" id="sidebar-toggle" class="sb-toggle" title="Collapse or expand projects sidebar">«</button>
+    <span class="sb-title">Status Page</span>
+    <button type="button" id="sidebar-toggle" class="sb-toggle" title="Collapse or expand navigation sidebar">«</button>
   </div>
-  <nav id="repo-tabs" class="repo-tabs" aria-label="Repositories"></nav>
+  <div id="usage-tree" class="sb-pinned" aria-label="Usage Navigation">
+    <div class="sb-tree-row">
+      <button type="button" id="usage-tree-toggle" class="sb-chevron" aria-expanded="false" aria-controls="usage-tree-projects" title="Expand or collapse Usage projects"><svg class="sb-chev-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <button type="button" id="sidebar-usage-tab" class="repo-tab usage-nav-tab" data-view-tab="usage" title="Pi Token &amp; Cost Usage">
+        <span class="usage-icon" aria-hidden="true">◈</span>
+        <span class="repo-name">Usage</span>
+      </button>
+    </div>
+    <div id="usage-tree-projects" class="usage-tree-children" style="display:none">
+      <div id="usage-tree-filter-wrap" style="display:none">
+        <input id="usage-sidebar-filter" class="usage-tree-filter" type="search" placeholder="Filter projects…" aria-label="Filter usage projects">
+      </div>
+      <div id="usage-tree-list" class="usage-tree-list"></div>
+    </div>
+  </div>
+  <div id="repos-section">
+    <button type="button" id="repos-section-toggle" class="sb-section-btn" aria-expanded="true" aria-controls="repo-tabs" title="Collapse or expand Repositories">
+      <span class="sb-section-chev" aria-hidden="true"><svg class="sb-chev-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      <span class="sb-section-label">Repositories</span>
+    </button>
+    <nav id="repo-tabs" class="repo-tabs" aria-label="Repositories"></nav>
+  </div>
 </aside>
 <div class="wrap">
 
   <header>
     <div>
       <h1 id="page-title">__HEADING__</h1>
-      <div class="meta-row" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px"><div class="meta" id="meta">__META__</div><button id="refresh" title="Regenerate now" style="margin-left:2px;padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button><a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a></div>
+      <div class="meta-row" id="status-meta-row" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px"><div class="meta" id="meta">__META__</div><button id="refresh" title="Regenerate now" style="margin-left:2px;padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button><a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a></div>
       <div id="stale" style="display:none;margin:10px 0;padding:10px 12px;border:1px solid #7d2b26;border-radius:6px;background:#3a1715;color:#ffb4ab;font-weight:600"></div>
     </div>
     <div class="live"><span class="dot" id="dot"></span><span id="live">live</span></div>
   </header>
 
+  <div id="status-view">
   <details class="card legend-card" data-key="legend">
     <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Legend — what the pills mean</summary>
     <div class="body"><div class="legend">
@@ -278,6 +436,24 @@ __SHARED_THEME_CSS__
   <div id="coms-peers" style="margin-top:14px">__COMS_PEERS__</div>
   <div id="open-issues" style="margin-top:14px">__OPEN_ISSUES__</div>
   <div id="merged" style="margin-top:14px">__MERGED__</div>
+  </div>
+
+  <section id="usage-view" class="usage-view" style="display:none" aria-label="Pi Usage Analytics">
+    <div id="usage-toolbar" class="usage-toolbar">
+      <div class="usage-periods" role="group" aria-label="Usage time range">
+        <button type="button" class="usage-period-btn active" data-usage-period="today">Today</button>
+        <button type="button" class="usage-period-btn" data-usage-period="7d">7d</button>
+        <button type="button" class="usage-period-btn" data-usage-period="30d">30d</button>
+        <button type="button" class="usage-period-btn" data-usage-period="all">All Time</button>
+      </div>
+      <div class="usage-controls-right">
+        <input id="usage-search" class="usage-search" type="search" placeholder="Filter models…" aria-label="Filter models">
+        <button type="button" id="usage-refresh" class="usage-refresh-btn" title="Refresh usage index now">refresh</button>
+        <span id="usage-sync-meta" class="usage-sync-meta"></span>
+      </div>
+    </div>
+    <div id="usage-content"></div>
+  </section>
 
   <footer>
     Generated by <code>statuspage.py</code> · served by <code>statuspage_server.py</code> (SSE live updates, on-demand <code>POST /refresh</code>).
@@ -949,14 +1125,16 @@ function render(data) {
   const e2eBlocking = e2eMode === "off" ? false : Boolean(gates.e2e_blocking);
   const e2eVisibleAny = e2eMode !== "off" && (e2eBlocking || prs.some((p) => p.e2e_visible));
   const repoLabel = currentData.repo || "Repository";
-  const h1 = document.getElementById("page-title");
-  if (h1) {
-    const subtitleParts = ["CI", aiActive ? aiLabel : "reviews"];
-    if (e2eVisibleAny) subtitleParts.push("local verification");
-    const subtitle = `— ${subtitleParts.join(", ")}`;
-    h1.innerHTML = `${esc(repoLabel)} PR status <span>${esc(subtitle)}</span>`;
+  const subtitleParts = ["CI", aiActive ? aiLabel : "reviews"];
+  if (e2eVisibleAny) subtitleParts.push("local verification");
+  const subtitle = `— ${subtitleParts.join(", ")}`;
+  lastStatusTitleHtml = `${esc(repoLabel)} PR status <span>${esc(subtitle)}</span>`;
+  lastStatusDocTitle = `${repoLabel} — PR status`;
+  if (activeView !== "usage") {
+    const h1 = document.getElementById("page-title");
+    if (h1) h1.innerHTML = lastStatusTitleHtml;
+    if (typeof document !== "undefined") document.title = lastStatusDocTitle;
   }
-  if (typeof document !== "undefined") document.title = `${repoLabel} — PR status`;
 
   const daemons = currentData.daemons || null;
   const pidashLink = document.getElementById("pidash-link");
@@ -1069,6 +1247,7 @@ function render(data) {
 
   rendering = false;
   applyOpenState();
+  if (!multiRepoMode) renderSingleRepoTab();
 }
 
 let lastGenerated = null;
@@ -1085,8 +1264,29 @@ let repoTabsRequestSeq = 0;
 let statusRequestSeq = 0;
 let hubReposSnapshot = null;
 let lastFaviconReady = null;
+let activeView = "status";
+let usagePeriod = "today";
+let usageSearchQuery = "";
+let usageSidebarFilter = "";
+let usageSelectedProject = "";
+let usageSelectedSession = "";
+let usageTreeOpen = false;
+let reposSectionOpen = true;
+const expandedUsageProjects = new Set();
+let usageData = null;
+let usageRequestSeq = 0;
+let lastStatusTitleHtml = "";
+let lastStatusDocTitle = "";
 const ACTIVE_REPO_KEY = "work-status-active-repo";
+const ACTIVE_VIEW_KEY = "work-status-active-view";
 const SIDEBAR_COLLAPSED_KEY = "work-status-sidebar-collapsed";
+const REPOS_SECTION_OPEN_KEY = "work-status-repos-open";
+const USAGE_TREE_OPEN_KEY = "work-status-usage-tree-open";
+const USAGE_EXPANDED_PROJECTS_KEY = "work-status-usage-expanded-projects";
+const USAGE_PERIOD_KEY = "work-status-usage-period";
+const USAGE_PROJECT_KEY = "work-status-usage-project";
+const USAGE_SESSION_KEY = "work-status-usage-session";
+const USAGE_SEARCH_KEY = "work-status-usage-search";
 
 const STATUSPAGE_FAVICON_BASE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="2"/><line x1="10.5" y1="12.5" x2="10.5" y2="20.5" stroke="#e6edf3" stroke-width="2.4" stroke-linecap="round"/><circle cx="10.5" cy="10" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/><circle cx="10.5" cy="22.5" r="2.7" fill="none" stroke="#e6edf3" stroke-width="2.2"/><path d="M20.5 19.5v-5.5a3.5 3.5 0 0 0-3.5-3.5h-2.2" fill="none" stroke="#388bfd" stroke-width="2.4" stroke-linecap="round"/><circle cx="20.5" cy="22.5" r="2.7" fill="none" stroke="#388bfd" stroke-width="2.2"/></svg>';
 const STATUSPAGE_FAVICON_READY_DOT = '<circle cx="25" cy="7" r="6" fill="#0d1117"/><circle cx="25" cy="7" r="4.5" fill="#3fb950"/>';
@@ -1184,11 +1384,13 @@ function setLive(ok, label) {
   if (live) live.textContent = label;
 }
 
+let lastStaleMessage = "";
 function setStale(message) {
+  lastStaleMessage = message || "";
   const el = document.getElementById("stale");
   if (!el) return;
-  el.style.display = message ? "block" : "none";
-  el.textContent = message;
+  el.style.display = (lastStaleMessage && activeView !== "usage") ? "block" : "none";
+  el.textContent = lastStaleMessage;
 }
 
 function checkAge(iso) {
@@ -1278,31 +1480,86 @@ function applySidebarCollapsed() {
   const btn = document.getElementById("sidebar-toggle");
   if (!sb) return;
   const collapsed = readStorage(SIDEBAR_COLLAPSED_KEY) === "1";
-  sb.classList.toggle("collapsed", collapsed);
+  if (sb.classList) sb.classList.toggle("collapsed", collapsed);
   if (btn) btn.textContent = collapsed ? "»" : "«";
+}
+
+const SIDEBAR_CHEVRON_SVG = '<svg class="sb-chev-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+function applySidebarTreeStates() {
+  const reposBtn = document.getElementById("repos-section-toggle");
+  const repoNav = document.getElementById("repo-tabs");
+  if (reposBtn) {
+    reposBtn.setAttribute("aria-expanded", reposSectionOpen ? "true" : "false");
+  }
+  if (repoNav) repoNav.style.display = reposSectionOpen ? "flex" : "none";
+
+  const usageBtn = document.getElementById("usage-tree-toggle");
+  const usageProjects = document.getElementById("usage-tree-projects");
+  if (usageBtn) {
+    usageBtn.setAttribute("aria-expanded", usageTreeOpen ? "true" : "false");
+  }
+  if (usageProjects) usageProjects.style.display = usageTreeOpen ? "flex" : "none";
+}
+
+function persistExpandedUsageProjects() {
+  writeStorage(USAGE_EXPANDED_PROJECTS_KEY, JSON.stringify(Array.from(expandedUsageProjects)));
+}
+
+function renderSingleRepoTab() {
+  const nav = document.getElementById("repo-tabs");
+  if (!nav) return;
+  const label = (currentData && currentData.repo) || (INITIAL && INITIAL.repo) || "Current repository";
+  const s = (currentData && currentData.summary) || {};
+  const open = Number(s.open ?? 0);
+  const ready = Number(s.ready_for_user ?? 0);
+  const notReady = Math.max(0, open - ready);
+  const active = activeView !== "usage" ? " active" : "";
+  const dotCls = ready > 0 ? "ready" : open > 0 ? "open" : "";
+  const badges = [];
+  if (ready > 0) badges.push(`<span class="tab-count ready" title="${ready} ready for you">${ready}</span>`);
+  if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
+  if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
+  nav.innerHTML = `<div class="repo-item"><button type="button" class="repo-tab${active}" data-view-tab="status" title="${esc(label)}">`
+    + `<span class="repo-dot ${dotCls}" aria-hidden="true"></span>`
+    + `<span class="repo-name">${esc(label)}</span>`
+    + `<span class="tab-badges">${badges.join("")}</span>`
+    + `</button></div>`;
 }
 
 async function loadRepoTabs() {
   const loc = (typeof window !== "undefined" && window.location) || { protocol: "file:", pathname: "/", search: "" };
-  if (loc.protocol === "file:") return;
+  const sidebar = document.getElementById("repo-sidebar");
+  const nav = document.getElementById("repo-tabs");
+  if (sidebar) sidebar.style.display = "flex";
+  if (typeof document !== "undefined" && document.body && document.body.classList) {
+    document.body.classList.add("has-sidebar");
+  }
+  applySidebarCollapsed();
+  applySidebarTreeStates();
+
+  if (loc.protocol === "file:") {
+    renderSingleRepoTab();
+    return;
+  }
   const reqSeq = ++repoTabsRequestSeq;
   try {
     const res = await fetch("/repos.json?ts=" + Date.now(), { cache: "no-store" });
-    if (!res.ok) return;
+    if (!res.ok) {
+      renderSingleRepoTab();
+      return;
+    }
     const payload = await res.json();
     if (reqSeq !== repoTabsRequestSeq) return;
     const repos = (payload && payload.repos) || [];
-    const sidebar = document.getElementById("repo-sidebar");
-    const nav = document.getElementById("repo-tabs");
     hubMode = Boolean(payload && payload.hub);
-    const showSidebar = Boolean(nav && sidebar && (hubMode || (payload.multi && repos.length > 1)));
+    const isMulti = Boolean(nav && sidebar && (hubMode || (payload.multi && repos.length > 1)));
     clearServerHubReadyHint();
-    if (!showSidebar) {
-      if (sidebar) sidebar.style.display = "none";
-      if (document.body) document.body.classList.remove("has-sidebar");
+    if (!isMulti) {
       multiRepoMode = false;
       hubReposSnapshot = null;
       hubReposSeq = ++readySourceSeq;
+      renderSingleRepoTab();
       updateFavicon();
       return;
     }
@@ -1331,15 +1588,13 @@ async function loadRepoTabs() {
     }
     updateFavicon();
     if (!wasMulti) connectEvents();
-    sidebar.style.display = "flex";
-    if (document.body) document.body.classList.add("has-sidebar");
-    applySidebarCollapsed();
     if (!repos.length) {
       nav.innerHTML = `<div class="note" style="padding:8px 6px">No projects registered yet.</div>`;
+      syncViewTabClasses();
       return;
     }
     nav.innerHTML = repos.map((r) => {
-      const active = r.slug === activeRepoSlug ? " active" : "";
+      const active = activeView !== "usage" && r.slug === activeRepoSlug ? " active" : "";
       const s = r.summary || {};
       const open = Number(s.open ?? 0);
       const ready = Number(s.ready_for_user ?? 0);
@@ -1358,13 +1613,19 @@ async function loadRepoTabs() {
              `<span class="tab-badges">${badges.join("")}</span>` +
              `</button></div>`;
     }).join("");
+    syncViewTabClasses();
   } catch (_e) {
-    /* single-repo or static server without /repos.json */
+    renderSingleRepoTab();
   }
 }
 
 async function switchRepo(slug) {
-  if (!slug || slug === activeRepoSlug) return;
+  if (!slug) return;
+  const wasUsage = activeView === "usage";
+  if (wasUsage) {
+    setActiveView("status", { updateUrl: false });
+  }
+  if (slug === activeRepoSlug && !wasUsage) return;
   activeRepoSlug = slug;
   currentReadyCount = null;
   currentReadyGeneratedAt = "";
@@ -1380,6 +1641,752 @@ async function switchRepo(slug) {
   await loadRepoTabs();
 }
 
+function fmtUsd(val) {
+  const n = Number(val) || 0;
+  if (n === 0) return "$0.00";
+  if (n < 0.01) return `$${n.toFixed(4)}`;
+  return `$${n.toFixed(2)}`;
+}
+
+function fmtTok(val) {
+  const n = Math.round(Number(val) || 0);
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+  return String(n);
+}
+
+function fmtInt(val) {
+  return (Math.round(Number(val) || 0)).toLocaleString();
+}
+
+function calcCacheHitPct(inp, cr, cw) {
+  const denom = (Number(inp) || 0) + (Number(cr) || 0) + (Number(cw) || 0);
+  if (denom <= 0) return 0;
+  return Math.round(((1000 * (Number(cr) || 0)) / denom)) / 10;
+}
+
+function calcSharePct(cost, totalCost, tok, totalTok) {
+  if (totalCost > 0) return Math.round(((1000 * cost) / totalCost)) / 10;
+  if (totalTok > 0) return Math.round(((1000 * tok) / totalTok)) / 10;
+  return 0;
+}
+
+function mergeModelsList(models, totalCost, totalTok) {
+  const byKey = new Map();
+  for (const m of models) {
+    const key = `${m.provider}\0${m.model}`;
+    let cur = byKey.get(key);
+    if (!cur) {
+      cur = {
+        provider: m.provider,
+        model: m.model,
+        turns: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+        total_tokens: 0,
+        cost_usd: 0,
+      };
+      byKey.set(key, cur);
+    }
+    cur.turns += Number(m.turns) || 0;
+    cur.input_tokens += Number(m.input_tokens) || 0;
+    cur.output_tokens += Number(m.output_tokens) || 0;
+    cur.cache_read_tokens += Number(m.cache_read_tokens) || 0;
+    cur.cache_write_tokens += Number(m.cache_write_tokens) || 0;
+    cur.reasoning_tokens += Number(m.reasoning_tokens) || 0;
+    cur.total_tokens += Number(m.total_tokens) || 0;
+    cur.cost_usd += Number(m.cost_usd) || 0;
+  }
+  const out = Array.from(byKey.values()).map((m) => ({
+    ...m,
+    cost_usd: Math.round(m.cost_usd * 1e6) / 1e6,
+    cache_hit_pct: calcCacheHitPct(m.input_tokens, m.cache_read_tokens, m.cache_write_tokens),
+    share_pct: calcSharePct(m.cost_usd, totalCost, m.total_tokens, totalTok),
+  }));
+  out.sort((a, b) => (b.cost_usd - a.cost_usd) || (b.total_tokens - a.total_tokens) || a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+  return out;
+}
+
+function filterModelsByQuery(models, query) {
+  const q = String(query || "").trim().toLowerCase();
+  const matched = q
+    ? (models || []).filter((m) => `${m.provider || ""} ${m.model || ""}`.toLowerCase().includes(q))
+    : (models || []);
+  let cost = 0, tok = 0, inp = 0, out = 0, cr = 0, cw = 0, reas = 0, turns = 0;
+  for (const m of matched) {
+    cost += Number(m.cost_usd) || 0;
+    tok += Number(m.total_tokens) || 0;
+    inp += Number(m.input_tokens) || 0;
+    out += Number(m.output_tokens) || 0;
+    cr += Number(m.cache_read_tokens) || 0;
+    cw += Number(m.cache_write_tokens) || 0;
+    reas += Number(m.reasoning_tokens) || 0;
+    turns += Number(m.turns) || 0;
+  }
+  const roundedCost = Math.round(cost * 1e6) / 1e6;
+  return {
+    models: mergeModelsList(matched, roundedCost, tok),
+    totals: {
+      cost_usd: roundedCost,
+      total_tokens: tok,
+      input_tokens: inp,
+      output_tokens: out,
+      cache_read_tokens: cr,
+      cache_write_tokens: cw,
+      reasoning_tokens: reas,
+      cache_hit_pct: calcCacheHitPct(inp, cr, cw),
+      turns,
+    },
+  };
+}
+
+function filterUsageByModelQuery(raw, query) {
+  if (!raw) return null;
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return raw;
+
+  const projects = [];
+  const globalModelsRaw = [];
+  let totalCost = 0, totalTok = 0, totalInp = 0, totalOut = 0, totalCr = 0, totalCw = 0, totalReas = 0, totalTurns = 0, totalSessions = 0;
+
+  for (const proj of (raw.projects || [])) {
+    const keptSessions = [];
+    for (const sess of (proj.sessions || [])) {
+      const f = filterModelsByQuery(sess.models || [], q);
+      if (!f.models.length) continue;
+      keptSessions.push({
+        ...sess,
+        ...f.totals,
+        models: f.models,
+      });
+    }
+    if (!keptSessions.length) continue;
+
+    let pCost = 0, pTok = 0, pInp = 0, pOut = 0, pCr = 0, pCw = 0, pReas = 0, pTurns = 0;
+    const pModelsRaw = [];
+    for (const s of keptSessions) {
+      pCost += s.cost_usd;
+      pTok += s.total_tokens;
+      pInp += s.input_tokens;
+      pOut += s.output_tokens;
+      pCr += s.cache_read_tokens;
+      pCw += s.cache_write_tokens;
+      pReas += s.reasoning_tokens;
+      pTurns += s.turns;
+      for (const m of s.models) {
+        pModelsRaw.push(m);
+        globalModelsRaw.push(m);
+      }
+    }
+    keptSessions.sort((a, b) => (b.cost_usd - a.cost_usd) || (b.total_tokens - a.total_tokens));
+    projects.push({
+      ...proj,
+      cost_usd: Math.round(pCost * 1e6) / 1e6,
+      total_tokens: pTok,
+      input_tokens: pInp,
+      output_tokens: pOut,
+      cache_read_tokens: pCr,
+      cache_write_tokens: pCw,
+      reasoning_tokens: pReas,
+      cache_hit_pct: calcCacheHitPct(pInp, pCr, pCw),
+      turns: pTurns,
+      sessions_count: keptSessions.length,
+      models: mergeModelsList(pModelsRaw, pCost, pTok),
+      sessions: keptSessions,
+    });
+    totalCost += pCost;
+    totalTok += pTok;
+    totalInp += pInp;
+    totalOut += pOut;
+    totalCr += pCr;
+    totalCw += pCw;
+    totalReas += pReas;
+    totalTurns += pTurns;
+    totalSessions += keptSessions.length;
+  }
+
+  projects.sort((a, b) => (b.cost_usd - a.cost_usd) || (b.total_tokens - a.total_tokens));
+  const roundedCost = Math.round(totalCost * 1e6) / 1e6;
+  return {
+    ...raw,
+    totals: {
+      cost_usd: roundedCost,
+      input_tokens: totalInp,
+      output_tokens: totalOut,
+      cache_read_tokens: totalCr,
+      cache_write_tokens: totalCw,
+      reasoning_tokens: totalReas,
+      total_tokens: totalTok,
+      cache_hit_pct: calcCacheHitPct(totalInp, totalCr, totalCw),
+      turns: totalTurns,
+      sessions: totalSessions,
+      projects: projects.length,
+    },
+    models: mergeModelsList(globalModelsRaw, roundedCost, totalTok),
+    projects,
+  };
+}
+
+function sessionKeyOf(s) {
+  return String((s && (s.session_key || s.session_id)) || "");
+}
+
+function findMatchingSession(sessions, selectedKey) {
+  if (!selectedKey || !Array.isArray(sessions)) return null;
+  const exact = sessions.find((s) => sessionKeyOf(s) === selectedKey);
+  if (exact) return exact;
+  if (String(selectedKey).includes("#")) return null;
+  const byId = sessions.filter((s) => String((s && s.session_id) || "") === selectedKey);
+  return byId.length === 1 ? byId[0] : null;
+}
+
+function sessionDisplayLabel(s) {
+  const name = String((s && s.session_name) || "").trim();
+  if (name) return name;
+  const sid = String((s && s.session_id) || "").trim();
+  return sid || "session";
+}
+
+function shortDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return String(iso).slice(0, 10);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function syncUsageUrl(mode) {
+  if (activeView !== "usage") return;
+  try {
+    if (typeof history === "undefined" || typeof URLSearchParams !== "function") return;
+    const basePath = (window.location && window.location.pathname) || "/";
+    const params = new URLSearchParams((window.location && window.location.search) || "");
+    params.set("view", "usage");
+    params.set("period", usagePeriod);
+    if (usageSelectedProject) params.set("project", usageSelectedProject);
+    else params.delete("project");
+    if (usageSelectedProject && usageSelectedSession) params.set("session", usageSelectedSession);
+    else params.delete("session");
+    const qs = params.toString();
+    const nextUrl = qs ? `${basePath}?${qs}` : basePath;
+    if (mode === "push" && typeof history.pushState === "function") {
+      history.pushState({ view: "usage", period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+    } else if (typeof history.replaceState === "function") {
+      history.replaceState({ view: "usage", period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+    }
+  } catch (_e) {}
+}
+
+function renderUsageSidebarTree(raw) {
+  const filterWrap = document.getElementById("usage-tree-filter-wrap");
+  const listEl = document.getElementById("usage-tree-list");
+  if (!listEl) return;
+
+  if (!raw) {
+    if (filterWrap) filterWrap.style.display = "none";
+    listEl.innerHTML = `<div class="usage-tree-empty">Loading…</div>`;
+    return;
+  }
+
+  const allProjects = (raw && raw.projects) || [];
+  if (filterWrap) {
+    filterWrap.style.display = allProjects.length > 10 ? "block" : "none";
+  }
+
+  const fq = usageSidebarFilter.trim().toLowerCase();
+  const visibleProjects = fq
+    ? allProjects.filter((p) => `${p.project_name || ""} ${p.project_key || ""}`.toLowerCase().includes(fq))
+    : allProjects;
+
+  if (!visibleProjects.length) {
+    listEl.innerHTML = `<div class="usage-tree-empty">${fq ? "No matching projects." : "No usage recorded yet."}</div>`;
+    return;
+  }
+
+  listEl.innerHTML = visibleProjects.map((p) => {
+    const pKey = String(p.project_key || "");
+    const pName = p.project_name || pKey;
+    const isProjExpanded = expandedUsageProjects.has(pKey);
+    const isProjActive = activeView === "usage" && usageSelectedProject === pKey && !usageSelectedSession;
+    const sessions = p.sessions || [];
+    const sessionsHtml = isProjExpanded
+      ? `<div class="usage-tree-sessions">${sessions.length
+          ? sessions.map((s) => {
+              const sKey = sessionKeyOf(s);
+              const isSessActive = activeView === "usage" && usageSelectedProject === pKey && usageSelectedSession === sKey;
+              const sLabel = sessionDisplayLabel(s);
+              return `<button type="button" class="usage-tree-sess-btn${isSessActive ? " active" : ""}" data-usage-sess-proj="${esc(pKey)}" data-usage-sess="${esc(sKey)}" title="${esc(`${sLabel} (${s.session_id || sKey}) · ${fmtUsd(s.cost_usd)}`)}">`
+                + `<span class="usage-tree-label">${esc(sLabel)}</span>`
+                + `<span class="usage-tree-cost">${esc(fmtUsd(s.cost_usd))}</span>`
+                + `</button>`;
+            }).join("")
+          : `<div class="usage-tree-empty">No sessions</div>`
+        }</div>`
+      : "";
+
+    return `<div class="usage-tree-proj">`
+      + `<div class="sb-tree-row">`
+      + `<button type="button" class="sb-chevron" data-usage-proj-toggle="${esc(pKey)}" aria-expanded="${isProjExpanded ? "true" : "false"}" title="${isProjExpanded ? "Collapse sessions" : "Expand sessions"}">${SIDEBAR_CHEVRON_SVG}</button>`
+      + `<button type="button" class="usage-tree-btn${isProjActive ? " active" : ""}" data-usage-proj="${esc(pKey)}" title="${esc(`${pName} (${pKey}) · ${fmtUsd(p.cost_usd)} · ${sessions.length} sessions`)}">`
+      + `<span class="usage-tree-label">${esc(pName)}</span>`
+      + `<span class="usage-tree-cost">${esc(fmtUsd(p.cost_usd))}</span>`
+      + `</button>`
+      + `</div>`
+      + sessionsHtml
+      + `</div>`;
+  }).join("");
+}
+
+function buildUsageBreadcrumbHtml(projLabel, sessLabel) {
+  if (!projLabel) return "";
+  const parts = [
+    `<button type="button" class="usage-crumb-btn" data-usage-crumb="all">Usage</button>`,
+    `<span class="usage-crumb-sep">›</span>`,
+  ];
+  if (!sessLabel) {
+    parts.push(`<span class="usage-crumb-current">${esc(projLabel)}</span>`);
+    parts.push(`<button type="button" class="usage-reset-btn" data-usage-crumb="all">← All Usage</button>`);
+  } else {
+    parts.push(`<button type="button" class="usage-crumb-btn" data-usage-crumb="project">${esc(projLabel)}</button>`);
+    parts.push(`<span class="usage-crumb-sep">›</span>`);
+    parts.push(`<span class="usage-crumb-current">${esc(sessLabel)}</span>`);
+    parts.push(`<button type="button" class="usage-reset-btn" data-usage-crumb="project">← Back to ${esc(projLabel)}</button>`);
+  }
+  return `<div class="usage-breadcrumb" aria-label="Usage breadcrumb">${parts.join("")}</div>`;
+}
+
+function renderModelsTable(models) {
+  if (!models || !models.length) {
+    return `<div class="note" style="padding:12px 16px">No model usage recorded for this selection.</div>`;
+  }
+  const rows = models.map((m) => {
+    const share = Math.max(0, Math.min(100, Number(m.share_pct) || 0));
+    const cacheRW = `${fmtTok(m.cache_read_tokens)} / ${fmtTok(m.cache_write_tokens)}`;
+    const cacheTip = `Cache Read: ${fmtInt(m.cache_read_tokens)} · Cache Write: ${fmtInt(m.cache_write_tokens)}`;
+    const modelLabel = `<code>${esc(m.provider)}</code> / <b>${esc(m.model)}</b>`;
+    return `<tr>
+      <td>${modelLabel}</td>
+      <td class="num-col">${fmtInt(m.turns)}</td>
+      <td class="num-col" title="${fmtInt(m.input_tokens)}">${fmtTok(m.input_tokens)}</td>
+      <td class="num-col" title="${fmtInt(m.output_tokens)}">${fmtTok(m.output_tokens)}</td>
+      <td class="num-col" title="${esc(cacheTip)}">${esc(cacheRW)}</td>
+      <td class="num-col">${Number(m.cache_hit_pct || 0).toFixed(1)}%</td>
+      <td class="num-col usage-cost-val">${esc(fmtUsd(m.cost_usd))}</td>
+      <td class="num-col"><span class="usage-share-wrap"><span class="usage-share-bar"><span class="usage-share-fill" style="width:${share}%"></span></span>${share.toFixed(1)}%</span></td>
+    </tr>`;
+  }).join("");
+  return `<div class="table-wrap"><table class="data">
+    <thead><tr>
+      <th>Provider / Model</th>
+      <th class="num-col">Turns</th>
+      <th class="num-col">Input</th>
+      <th class="num-col">Output</th>
+      <th class="num-col">Cache R/W</th>
+      <th class="num-col">Cache Hit %</th>
+      <th class="num-col">Cost</th>
+      <th class="num-col">Share %</th>
+    </tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+function renderTop5ProjectsTable(projects, totalCost, totalTok) {
+  if (!projects || !projects.length) {
+    return `<div class="usage-empty">${usageSearchQuery.trim()
+      ? `No projects used models matching "${esc(usageSearchQuery.trim())}".`
+      : "No Pi session usage recorded yet for this period."}</div>`;
+  }
+  const top5 = projects.slice(0, 5);
+  const rows = top5.map((p) => {
+    const pKey = String(p.project_key || "");
+    const share = Math.max(0, Math.min(100, calcSharePct(Number(p.cost_usd) || 0, totalCost, Number(p.total_tokens) || 0, totalTok)));
+    return `<tr class="usage-click-row" data-select-project="${esc(pKey)}">
+      <td>
+        <button type="button" class="usage-row-link" data-select-project="${esc(pKey)}">${esc(p.project_name || pKey)}</button>
+        <span class="usage-row-sub">${esc(pKey)}</span>
+      </td>
+      <td class="num-col">${fmtInt(p.sessions_count || 0)}</td>
+      <td class="num-col">${fmtInt(p.turns)}</td>
+      <td class="num-col" title="${fmtInt(p.total_tokens)} tokens">${esc(fmtTok(p.total_tokens))}</td>
+      <td class="num-col">${Number(p.cache_hit_pct || 0).toFixed(1)}%</td>
+      <td class="num-col usage-cost-val">${esc(fmtUsd(p.cost_usd))}</td>
+      <td class="num-col"><span class="usage-share-wrap"><span class="usage-share-bar"><span class="usage-share-fill" style="width:${share}%"></span></span>${share.toFixed(1)}%</span></td>
+    </tr>`;
+  }).join("");
+  const rightHint = projects.length > 5
+    ? `top 5 of ${projects.length} · expand Usage in sidebar for all`
+    : `${projects.length} project${projects.length === 1 ? "" : "s"} · click to open`;
+  return `<div class="usage-panel" data-usage-top-projects="1">
+    <div class="usage-panel-head">
+      <span>Top 5 Projects</span>
+      <span>${rightHint}</span>
+    </div>
+    <div class="table-wrap"><table class="data">
+      <thead><tr>
+        <th>Project</th>
+        <th class="num-col">Sessions</th>
+        <th class="num-col">Turns</th>
+        <th class="num-col">Tokens</th>
+        <th class="num-col">Cache Hit %</th>
+        <th class="num-col">Cost</th>
+        <th class="num-col">Share %</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+  </div>`;
+}
+
+function renderTop5SessionsTable(projKey, projLabel, sessions, projCost, projTok) {
+  if (!sessions || !sessions.length) {
+    return `<div class="usage-empty">No sessions recorded for ${esc(projLabel)} in this period.</div>`;
+  }
+  const top5 = sessions.slice(0, 5);
+  const rows = top5.map((s) => {
+    const sid = String(s.session_id || "");
+    const sKey = sessionKeyOf(s);
+    const share = Math.max(0, Math.min(100, calcSharePct(Number(s.cost_usd) || 0, projCost, Number(s.total_tokens) || 0, projTok)));
+    const lastActive = s.last_ts ? genLocal(s.last_ts) : "—";
+    const subParts = [sid];
+    if (s.session_cwd && s.session_cwd !== projKey) subParts.push(s.session_cwd);
+    return `<tr class="usage-click-row" data-select-session="${esc(sKey)}">
+      <td>
+        <button type="button" class="usage-row-link" data-select-session="${esc(sKey)}">${esc(sessionDisplayLabel(s))}</button>
+        <span class="usage-row-sub">${esc(subParts.join(" · "))}</span>
+      </td>
+      <td class="num-col">${esc(lastActive)}</td>
+      <td class="num-col">${fmtInt(s.turns)}</td>
+      <td class="num-col" title="${fmtInt(s.total_tokens)} tokens">${esc(fmtTok(s.total_tokens))}</td>
+      <td class="num-col">${Number(s.cache_hit_pct || 0).toFixed(1)}%</td>
+      <td class="num-col usage-cost-val">${esc(fmtUsd(s.cost_usd))}</td>
+      <td class="num-col"><span class="usage-share-wrap"><span class="usage-share-bar"><span class="usage-share-fill" style="width:${share}%"></span></span>${share.toFixed(1)}%</span></td>
+    </tr>`;
+  }).join("");
+  const rightHint = sessions.length > 5
+    ? `top 5 of ${sessions.length} · expand project in sidebar for all`
+    : `${sessions.length} session${sessions.length === 1 ? "" : "s"} · click to open`;
+  return `<div class="usage-panel" data-usage-top-sessions="1">
+    <div class="usage-panel-head">
+      <span>Top 5 Sessions — ${esc(projLabel)}</span>
+      <span>${rightHint}</span>
+    </div>
+    <div class="table-wrap"><table class="data">
+      <thead><tr>
+        <th>Session</th>
+        <th class="num-col">Last Active</th>
+        <th class="num-col">Turns</th>
+        <th class="num-col">Tokens</th>
+        <th class="num-col">Cache Hit %</th>
+        <th class="num-col">Cost</th>
+        <th class="num-col">Share %</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+  </div>`;
+}
+
+function renderUsageView(raw) {
+  renderUsageSidebarTree(raw);
+  const container = document.getElementById("usage-content");
+  const syncMeta = document.getElementById("usage-sync-meta");
+  if (!container) return;
+
+  if (!raw) {
+    container.innerHTML = `<div class="usage-empty">Loading Pi usage data…</div>`;
+    return;
+  }
+
+  const stats = raw.db_stats || {};
+  if (syncMeta) {
+    const syncMs = typeof stats.sync_ms === "number" ? `${stats.sync_ms.toFixed(1)}ms` : "0ms";
+    syncMeta.textContent = `${fmtInt(stats.files_indexed || 0)} files · ${syncMs}`;
+    syncMeta.title = `Indexed: ${stats.files_indexed || 0} · Updated this sync: ${stats.files_updated || 0} · Generated: ${genLocal(raw.generated_at)}`;
+  }
+
+  const filtered = filterUsageByModelQuery(raw, usageSearchQuery);
+  const rawProjects = (raw && raw.projects) || [];
+  const filteredProjects = (filtered && filtered.projects) || [];
+  const rawProj = usageSelectedProject
+    ? rawProjects.find((p) => String(p.project_key || "") === usageSelectedProject) || null
+    : null;
+  const scopedProj = usageSelectedProject
+    ? filteredProjects.find((p) => String(p.project_key || "") === usageSelectedProject) || null
+    : null;
+  const rawSess = (rawProj && usageSelectedSession)
+    ? findMatchingSession(rawProj.sessions || [], usageSelectedSession)
+    : null;
+  const scopedSess = (scopedProj && usageSelectedSession)
+    ? findMatchingSession(scopedProj.sessions || [], usageSelectedSession)
+    : null;
+
+  const zeroTotals = { cost_usd: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cache_hit_pct: 0, turns: 0, sessions: 0, projects: 0, sessions_count: 0 };
+  const projDisplayName = rawProj
+    ? (rawProj.project_name || rawProj.project_key)
+    : (usageSelectedProject ? (usageSelectedProject.split(/[\/]/).filter(Boolean).pop() || usageSelectedProject) : "");
+  const sessDisplayName = rawSess ? sessionDisplayLabel(rawSess) : (usageSelectedSession ? usageSelectedSession.slice(0, 16) : "");
+
+  let scopeLabel = "All Projects";
+  let t = (filtered && filtered.totals) || zeroTotals;
+  let models = (filtered && filtered.models) || [];
+  let activitySub = `${fmtInt(t.turns)} turns · ${fmtInt(t.sessions)} sessions · ${fmtInt(t.projects)} projects`;
+  let breadcrumbHtml = "";
+  let sessionStripHtml = "";
+  let topPanelHtml = "";
+  let modelsTitle = `All Models (${models.length})`;
+
+  if (usageSelectedProject && usageSelectedSession) {
+    // Page 3: Session Page
+    scopeLabel = sessDisplayName;
+    breadcrumbHtml = buildUsageBreadcrumbHtml(projDisplayName, sessDisplayName);
+    t = scopedSess || zeroTotals;
+    models = (scopedSess && scopedSess.models) || [];
+    activitySub = `${fmtInt(t.turns)} turns · ${models.length} model${models.length === 1 ? "" : "s"}`;
+    modelsTitle = `Models — ${sessDisplayName} (${models.length})`;
+    sessionStripHtml = `<div class="usage-session-strip">
+      <div class="usage-meta-grid">
+        <span><b>Session:</b> <code>${esc((rawSess && rawSess.session_id) || usageSelectedSession)}</code></span>
+        ${rawSess && rawSess.session_cwd ? `<span><b>CWD:</b> <code>${esc(rawSess.session_cwd)}</code></span>` : ""}
+        ${rawSess && rawSess.first_ts ? `<span><b>First:</b> ${esc(genLocal(rawSess.first_ts))}</span>` : ""}
+        ${rawSess && rawSess.last_ts ? `<span><b>Last:</b> ${esc(genLocal(rawSess.last_ts))}</span>` : ""}
+      </div>
+    </div>`;
+  } else if (usageSelectedProject) {
+    // Page 2: Project Page
+    scopeLabel = projDisplayName;
+    breadcrumbHtml = buildUsageBreadcrumbHtml(projDisplayName, "");
+    t = scopedProj || zeroTotals;
+    models = (scopedProj && scopedProj.models) || [];
+    const projSessions = (scopedProj && scopedProj.sessions) || [];
+    activitySub = `${fmtInt(t.turns)} turns · ${fmtInt(t.sessions_count || projSessions.length)} sessions`;
+    modelsTitle = `Models — ${projDisplayName} (${models.length})`;
+    topPanelHtml = renderTop5SessionsTable(usageSelectedProject, projDisplayName, projSessions, Number(t.cost_usd) || 0, Number(t.total_tokens) || 0);
+  } else {
+    // Page 1: Main Usage Page
+    topPanelHtml = renderTop5ProjectsTable(filteredProjects, Number(t.cost_usd) || 0, Number(t.total_tokens) || 0);
+  }
+
+  const tokenSub = `in ${fmtTok(t.input_tokens)} · out ${fmtTok(t.output_tokens)} · cache R ${fmtTok(t.cache_read_tokens)} / W ${fmtTok(t.cache_write_tokens)}`
+    + (t.reasoning_tokens > 0 ? ` · reasoning ${fmtTok(t.reasoning_tokens)}` : "");
+  const costSub = (t.cost_usd || 0) === 0 && (t.total_tokens || 0) > 0
+    ? "Recorded provider cost ($0.00 / local)"
+    : `${esc(scopeLabel)} · ${esc(raw.period || usagePeriod)}`;
+
+  const kpisHtml = `<div class="usage-kpis">
+    <div class="usage-kpi">
+      <div class="usage-kpi-label">Total Cost</div>
+      <div class="usage-kpi-value cost">${esc(fmtUsd(t.cost_usd))}</div>
+      <div class="usage-kpi-sub">${costSub}</div>
+    </div>
+    <div class="usage-kpi">
+      <div class="usage-kpi-label">Total Tokens</div>
+      <div class="usage-kpi-value" title="${fmtInt(t.total_tokens)} tokens">${esc(fmtTok(t.total_tokens))}</div>
+      <div class="usage-kpi-sub">${esc(tokenSub)}</div>
+    </div>
+    <div class="usage-kpi">
+      <div class="usage-kpi-label">Cache Hit %</div>
+      <div class="usage-kpi-value">${Number(t.cache_hit_pct || 0).toFixed(1)}%</div>
+      <div class="usage-kpi-sub">${esc(fmtTok(t.cache_read_tokens))} cached read tokens</div>
+    </div>
+    <div class="usage-kpi">
+      <div class="usage-kpi-label">Activity</div>
+      <div class="usage-kpi-value">${fmtInt(t.turns)}</div>
+      <div class="usage-kpi-sub">${esc(activitySub)}</div>
+    </div>
+  </div>`;
+
+  const modelsPanelHtml = `<div class="usage-panel">
+    <div class="usage-panel-head">
+      <span>${esc(modelsTitle)}</span>
+      <span>${usageSearchQuery.trim() ? "filtered dynamically" : "sorted by cost &amp; tokens"}</span>
+    </div>
+    ${renderModelsTable(models)}
+  </div>`;
+
+  const missingInPeriod = Boolean(usageSelectedProject && (!rawProj || (usageSelectedSession && !rawSess)));
+  const emptyPeriodNoticeHtml = missingInPeriod
+    ? `<div class="usage-session-strip" data-usage-empty-period="1">
+        <span class="note" style="margin:0;color:var(--warn)">No recorded usage for <b>${esc(scopeLabel)}</b> in <b>${esc(raw.period || usagePeriod)}</b>.</span>
+        <div style="display:flex;gap:8px;align-items:center">
+          ${usagePeriod !== "all" ? `<button type="button" class="usage-back-btn usage-period-btn" data-usage-period="all">Show All Time</button>` : ""}
+          <button type="button" class="usage-back-btn" data-usage-crumb="all">All Projects</button>
+        </div>
+      </div>`
+    : "";
+
+  container.innerHTML = `${breadcrumbHtml}${emptyPeriodNoticeHtml}${sessionStripHtml}${kpisHtml}${topPanelHtml}${modelsPanelHtml}`;
+}
+
+async function fetchUsage(force) {
+  const loc = (typeof window !== "undefined" && window.location) || { protocol: "file:" };
+  const container = document.getElementById("usage-content");
+  if (loc.protocol === "file:") {
+    if (container) container.innerHTML = `<div class="usage-empty">Usage analytics requires the live <code>statuspage_server.py</code> server (<code>GET /api/usage</code>).</div>`;
+    return;
+  }
+  const reqSeq = ++usageRequestSeq;
+  const refreshBtn = document.getElementById("usage-refresh");
+  if (refreshBtn) refreshBtn.disabled = true;
+  if (!usageData && container) {
+    container.innerHTML = `<div class="usage-empty">Loading Pi usage data…</div>`;
+  }
+  try {
+    const qs = `period=${encodeURIComponent(usagePeriod)}${force ? "&refresh=1" : ""}&ts=${Date.now()}`;
+    const res = await fetch(`/api/usage?${qs}`, { cache: "no-store" });
+    const data = await res.json();
+    if (reqSeq !== usageRequestSeq) return;
+    if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+    usageData = data;
+    renderUsageView(usageData);
+  } catch (err) {
+    if (reqSeq !== usageRequestSeq) return;
+    if (container) {
+      container.innerHTML = `<div class="usage-empty">Failed to load usage data: ${esc(err && err.message ? err.message : String(err))}</div>`;
+    }
+  } finally {
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+}
+
+function persistUsageSelection() {
+  writeStorage(ACTIVE_VIEW_KEY, activeView);
+  writeStorage(USAGE_PERIOD_KEY, usagePeriod);
+  writeStorage(USAGE_PROJECT_KEY, usageSelectedProject);
+  writeStorage(USAGE_SESSION_KEY, usageSelectedSession);
+  writeStorage(USAGE_SEARCH_KEY, usageSearchQuery);
+}
+
+function autoExpandActiveUsagePath() {
+  let changed = false;
+  if (usageSelectedProject && !usageTreeOpen) {
+    usageTreeOpen = true;
+    writeStorage(USAGE_TREE_OPEN_KEY, "1");
+    changed = true;
+  }
+  if (usageSelectedProject && usageSelectedSession && !expandedUsageProjects.has(usageSelectedProject)) {
+    expandedUsageProjects.add(usageSelectedProject);
+    persistExpandedUsageProjects();
+    changed = true;
+  }
+  if (changed) applySidebarTreeStates();
+}
+
+function syncViewTabClasses() {
+  const isUsage = activeView === "usage";
+  const sbUsage = document.getElementById("sidebar-usage-tab");
+  if (sbUsage && sbUsage.classList) {
+    sbUsage.classList.toggle("active", isUsage && !usageSelectedProject && !usageSelectedSession);
+  }
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    document.querySelectorAll(".repo-tab[data-repo-slug]").forEach((btn) => {
+      if (btn && btn.classList) {
+        const slug = btn.getAttribute("data-repo-slug");
+        btn.classList.toggle("active", !isUsage && slug === activeRepoSlug);
+      }
+    });
+    document.querySelectorAll('.repo-tab[data-view-tab="status"]').forEach((btn) => {
+      if (btn && btn.classList) btn.classList.toggle("active", !isUsage);
+    });
+    document.querySelectorAll(".usage-period-btn[data-usage-period]").forEach((btn) => {
+      if (btn && btn.classList) {
+        btn.classList.toggle("active", btn.getAttribute("data-usage-period") === usagePeriod);
+      }
+    });
+  }
+  if (usageData) renderUsageSidebarTree(usageData);
+}
+
+function setActiveView(view, opts) {
+  const next = view === "usage" ? "usage" : "status";
+  activeView = next;
+  writeStorage(ACTIVE_VIEW_KEY, activeView);
+  const statusView = document.getElementById("status-view");
+  const usageView = document.getElementById("usage-view");
+  const metaRow = document.getElementById("status-meta-row");
+  const staleEl = document.getElementById("stale");
+  const h1 = document.getElementById("page-title");
+
+  if (next === "usage") {
+    if (statusView) statusView.style.display = "none";
+    if (usageView) usageView.style.display = "flex";
+    if (metaRow) metaRow.style.display = "none";
+    if (staleEl) staleEl.style.display = "none";
+    if (h1) h1.innerHTML = `Pi Usage <span>— tokens &amp; cost</span>`;
+    if (typeof document !== "undefined") document.title = "Pi Usage — Status Page";
+  } else {
+    if (statusView) statusView.style.display = "";
+    if (usageView) usageView.style.display = "none";
+    if (metaRow) metaRow.style.display = "flex";
+    if (staleEl) staleEl.style.display = lastStaleMessage ? "block" : "none";
+    if (h1 && lastStatusTitleHtml) h1.innerHTML = lastStatusTitleHtml;
+    if (typeof document !== "undefined" && lastStatusDocTitle) document.title = lastStatusDocTitle;
+  }
+
+  syncViewTabClasses();
+  const updateUrl = !opts || opts.updateUrl !== false;
+  if (updateUrl) {
+    try {
+      if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+        const params = typeof URLSearchParams === "function" ? new URLSearchParams((window.location && window.location.search) || "") : null;
+        if (params) {
+          const basePath = (window.location && window.location.pathname) || "/";
+          if (next === "usage") {
+            params.set("view", "usage");
+            params.set("period", usagePeriod);
+            if (usageSelectedProject) params.set("project", usageSelectedProject);
+            else params.delete("project");
+            if (usageSelectedProject && usageSelectedSession) params.set("session", usageSelectedSession);
+            else params.delete("session");
+          } else {
+            params.delete("view");
+            params.delete("period");
+            params.delete("project");
+            params.delete("session");
+            if (activeRepoSlug && !/^\/r\/[^/]+/.test(basePath)) params.set("repo", activeRepoSlug);
+          }
+          const qs = params.toString();
+          const nextUrl = qs ? `${basePath}?${qs}` : basePath;
+          if (opts && opts.pushHistory && typeof history.pushState === "function") {
+            history.pushState({ view: next, period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+          } else {
+            history.replaceState({ view: next, period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+          }
+        }
+      }
+    } catch (_e) {}
+  }
+
+  if (next === "usage") {
+    if (usageData && !(opts && opts.forceFetch)) {
+      renderUsageView(usageData);
+    }
+    if (!usageData || (opts && opts.forceFetch !== false)) {
+      fetchUsage(Boolean(opts && opts.refresh));
+    }
+  }
+}
+
+function navigateUsageScope(projectKey, sessionId, opts) {
+  usageSelectedProject = projectKey || "";
+  usageSelectedSession = usageSelectedProject ? (sessionId || "") : "";
+  persistUsageSelection();
+  if (!opts || opts.autoExpand !== false) {
+    autoExpandActiveUsagePath();
+  }
+  if (activeView !== "usage") {
+    setActiveView("usage", { pushHistory: true, forceFetch: !usageData });
+  } else {
+    syncViewTabClasses();
+    syncUsageUrl(opts && opts.replaceUrl ? "replace" : "push");
+    if (usageData) renderUsageView(usageData);
+    else fetchUsage(false);
+  }
+}
+
 // Guarded: SSR pre-renderer runs under node where document is stubbed.
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("click", async (event) => {
@@ -1388,6 +2395,98 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
       const next = readStorage(SIDEBAR_COLLAPSED_KEY) === "1" ? "0" : "1";
       writeStorage(SIDEBAR_COLLAPSED_KEY, next);
       applySidebarCollapsed();
+      return;
+    }
+    const reposToggle = event.target instanceof Element ? event.target.closest("#repos-section-toggle") : null;
+    if (reposToggle) {
+      reposSectionOpen = !reposSectionOpen;
+      writeStorage(REPOS_SECTION_OPEN_KEY, reposSectionOpen ? "1" : "0");
+      applySidebarTreeStates();
+      return;
+    }
+    const usageTreeToggle = event.target instanceof Element ? event.target.closest("#usage-tree-toggle") : null;
+    if (usageTreeToggle) {
+      usageTreeOpen = !usageTreeOpen;
+      writeStorage(USAGE_TREE_OPEN_KEY, usageTreeOpen ? "1" : "0");
+      applySidebarTreeStates();
+      if (usageTreeOpen && !usageData) {
+        renderUsageSidebarTree(null);
+        await fetchUsage(false);
+      } else if (usageTreeOpen && usageData) {
+        renderUsageSidebarTree(usageData);
+      }
+      return;
+    }
+    const projTreeToggle = event.target instanceof Element ? event.target.closest("[data-usage-proj-toggle]") : null;
+    if (projTreeToggle) {
+      const pKey = projTreeToggle.getAttribute("data-usage-proj-toggle") || "";
+      if (pKey) {
+        if (expandedUsageProjects.has(pKey)) expandedUsageProjects.delete(pKey);
+        else expandedUsageProjects.add(pKey);
+        persistExpandedUsageProjects();
+        if (usageData) renderUsageSidebarTree(usageData);
+      }
+      return;
+    }
+    const sidebarProjBtn = event.target instanceof Element ? event.target.closest("[data-usage-proj]") : null;
+    if (sidebarProjBtn) {
+      navigateUsageScope(sidebarProjBtn.getAttribute("data-usage-proj") || "", "", { autoExpand: false });
+      return;
+    }
+    const sidebarSessBtn = event.target instanceof Element ? event.target.closest("[data-usage-sess]") : null;
+    if (sidebarSessBtn) {
+      navigateUsageScope(
+        sidebarSessBtn.getAttribute("data-usage-sess-proj") || "",
+        sidebarSessBtn.getAttribute("data-usage-sess") || "",
+        { autoExpand: true },
+      );
+      return;
+    }
+    const viewBtn = event.target instanceof Element ? event.target.closest("[data-view-tab]") : null;
+    if (viewBtn) {
+      const targetView = viewBtn.getAttribute("data-view-tab");
+      if (targetView === "usage") {
+        navigateUsageScope("", "", { autoExpand: false });
+      } else {
+        setActiveView("status", { pushHistory: true });
+      }
+      return;
+    }
+    const periodBtn = event.target instanceof Element ? event.target.closest(".usage-period-btn[data-usage-period]") : null;
+    if (periodBtn) {
+      const nextPeriod = periodBtn.getAttribute("data-usage-period");
+      if (nextPeriod && nextPeriod !== usagePeriod) {
+        usagePeriod = nextPeriod;
+        persistUsageSelection();
+        syncViewTabClasses();
+        syncUsageUrl("push");
+        await fetchUsage(false);
+      }
+      return;
+    }
+    const crumbBtn = event.target instanceof Element ? event.target.closest("[data-usage-crumb]") : null;
+    if (crumbBtn) {
+      const targetCrumb = crumbBtn.getAttribute("data-usage-crumb");
+      if (targetCrumb === "all") {
+        navigateUsageScope("", "", { autoExpand: false });
+      } else if (targetCrumb === "project") {
+        navigateUsageScope(usageSelectedProject, "", { autoExpand: false });
+      }
+      return;
+    }
+    const selectProjEl = event.target instanceof Element ? event.target.closest("[data-select-project]") : null;
+    if (selectProjEl) {
+      navigateUsageScope(selectProjEl.getAttribute("data-select-project") || "", "", { autoExpand: true });
+      return;
+    }
+    const selectSessEl = event.target instanceof Element ? event.target.closest("[data-select-session]") : null;
+    if (selectSessEl) {
+      navigateUsageScope(usageSelectedProject, selectSessEl.getAttribute("data-select-session") || "", { autoExpand: true });
+      return;
+    }
+    const usageRefreshBtn = event.target instanceof Element ? event.target.closest("#usage-refresh") : null;
+    if (usageRefreshBtn) {
+      await fetchUsage(true);
       return;
     }
     const tab = event.target instanceof Element ? event.target.closest(".repo-tab[data-repo-slug]") : null;
@@ -1467,6 +2566,20 @@ document.addEventListener("toggle", (event) => {
   if (rendering) return;
   savePanel(event.target);
 }, true);
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("input", (event) => {
+    const t = event.target;
+    if (!t) return;
+    if (t.id === "usage-search") {
+      usageSearchQuery = String(t.value || "");
+      writeStorage(USAGE_SEARCH_KEY, usageSearchQuery);
+      if (usageData) renderUsageView(usageData);
+    } else if (t.id === "usage-sidebar-filter") {
+      usageSidebarFilter = String(t.value || "");
+      if (usageData) renderUsageSidebarTree(usageData);
+    }
+  });
+}
 document.addEventListener("click", (event) => {
   const summary = event.target instanceof Element ? event.target.closest("summary") : null;
   const panel = summary ? summary.parentElement : null;
@@ -1476,6 +2589,97 @@ document.addEventListener("click", (event) => {
 
 render(INITIAL);
 lastGenerated = (INITIAL || {}).generated_at || null;
+function hydratePersistedTreeStates() {
+  const savedReposOpen = readStorage(REPOS_SECTION_OPEN_KEY);
+  reposSectionOpen = savedReposOpen === null ? true : savedReposOpen !== "0";
+  usageTreeOpen = readStorage(USAGE_TREE_OPEN_KEY) === "1";
+  expandedUsageProjects.clear();
+  try {
+    const rawExpanded = readStorage(USAGE_EXPANDED_PROJECTS_KEY);
+    const parsed = rawExpanded ? JSON.parse(rawExpanded) : [];
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (typeof item === "string" && item) expandedUsageProjects.add(item);
+      }
+    }
+  } catch (_e) {}
+  usageSearchQuery = readStorage(USAGE_SEARCH_KEY) || "";
+  const searchEl = document.getElementById("usage-search");
+  if (searchEl && "value" in searchEl) searchEl.value = usageSearchQuery;
+}
+
+function applyUrlAndStorageState(fromPopstate) {
+  const loc = (typeof window !== "undefined" && window.location) || { search: "" };
+  const params = typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "") : null;
+  const urlView = params ? params.get("view") : null;
+  const urlRepo = params ? params.get("repo") : null;
+  const urlPeriod = params ? params.get("period") : null;
+  const hasUrlProject = Boolean(params && params.has("project"));
+  const hasUrlSession = Boolean(params && params.has("session"));
+
+  if (urlPeriod === "today" || urlPeriod === "7d" || urlPeriod === "30d" || urlPeriod === "all") {
+    usagePeriod = urlPeriod;
+  } else {
+    const savedPeriod = readStorage(USAGE_PERIOD_KEY);
+    if (savedPeriod === "today" || savedPeriod === "7d" || savedPeriod === "30d" || savedPeriod === "all") {
+      usagePeriod = savedPeriod;
+    } else {
+      usagePeriod = "today";
+    }
+  }
+
+  let resolvedView = "status";
+  if (urlView === "usage" || hasUrlProject) {
+    resolvedView = "usage";
+  } else if (urlView === "status" || urlRepo) {
+    resolvedView = "status";
+  } else if (!fromPopstate && readStorage(ACTIVE_VIEW_KEY) === "usage") {
+    resolvedView = "usage";
+  }
+
+  if (hasUrlProject) {
+    usageSelectedProject = (params && params.get("project")) || "";
+    usageSelectedSession = usageSelectedProject ? ((params && params.get("session")) || "") : "";
+  } else if (urlView === "usage" && fromPopstate) {
+    usageSelectedProject = "";
+    usageSelectedSession = "";
+  } else if (!fromPopstate && !urlView) {
+    usageSelectedProject = readStorage(USAGE_PROJECT_KEY) || "";
+    usageSelectedSession = usageSelectedProject ? (readStorage(USAGE_SESSION_KEY) || "") : "";
+  } else if (urlView === "usage" && !hasUrlProject && !hasUrlSession) {
+    usageSelectedProject = "";
+    usageSelectedSession = "";
+  }
+
+  if (resolvedView === "usage" && usageSelectedProject) {
+    autoExpandActiveUsagePath();
+  }
+  return resolvedView;
+}
+
+(() => {
+  hydratePersistedTreeStates();
+  applySidebarTreeStates();
+  const initialView = applyUrlAndStorageState(false);
+  if (initialView === "usage") {
+    setActiveView("usage", { updateUrl: false, forceFetch: true });
+  } else {
+    syncViewTabClasses();
+    if (usageTreeOpen) fetchUsage(false);
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("popstate", () => {
+      const prevPeriod = usagePeriod;
+      const nextView = applyUrlAndStorageState(true);
+      if (nextView === "usage") {
+        const needFetch = !usageData || usagePeriod !== prevPeriod;
+        setActiveView("usage", { updateUrl: false, forceFetch: needFetch });
+      } else if (activeView !== "status") {
+        setActiveView("status", { updateUrl: false });
+      }
+    });
+  }
+})();
 connectEvents();
 loadRepoTabs();
 setInterval(() => checkAge(lastGenerated), 60000);

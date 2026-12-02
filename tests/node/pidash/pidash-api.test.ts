@@ -300,8 +300,9 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(handled, false);
   });
 
-  it("registers all 14 runtime endpoints plus preserved /api/podman-build-status", () => {
-    assert.equal(PIDASH_API_ROUTES.size, 15);
+  it("registers all 15 runtime endpoints plus preserved /api/podman-build-status", () => {
+    assert.equal(PIDASH_API_ROUTES.size, 16);
+    assert.equal(PIDASH_API_ROUTES.has("/api/usage"), true);
     assert.equal(PIDASH_API_ROUTES.has("/api/podman-build-status"), true);
     assert.equal(PIDASH_API_ROUTES.has("/api/lsp"), false);
   });
