@@ -12,6 +12,7 @@
 import * as path from "node:path";
 import { createRequire } from "node:module";
 import { createAsyncDebugLogWriter, createDaemonServer, parseBindArgFromArgv, resolveUiDir } from "./daemon-shared.ts";
+import { isLocalHostClient } from "../extensions/shared/lan-host.ts";
 import type { SessionInfo } from "../extensions/shared/types.ts";
 import {
   applyPiAsyncStatusFrame,
@@ -19,12 +20,13 @@ import {
   buildSessionUpdatedBroadcast,
   clearPendingUiRequests,
   createAsyncAgentRegistry,
+  decodePidashBridgeIdentity,
   disconnectPidashSession,
   dismissAllViewAsks,
   handlePidashBrowserMessage,
   handlePidashBrowserWatch,
+  isCwdWithinBridgeWorkspace,
   isInteractiveUiRequest,
-  isLoopbackAddress,
   processPiPendingUiEvent,
   reconcileActiveAsyncAgents,
   registerPidashSession,
@@ -34,6 +36,7 @@ import {
   syncSessionRunningAsyncAgents,
   updatePidashSession,
   type PiClient,
+  type PidashBridgeIdentity,
 } from "./pidash-session-state.ts";
 import { setupDiscordBot } from "./pidash-discord.ts";
 import { createPidashApiRouter } from "./pidash-api.ts";
@@ -72,6 +75,10 @@ const asyncWss = new WebSocket.Server({ noServer: true });
 let asyncRegistry: ReturnType<typeof createAsyncAgentRegistry>;
 // Per-browser remote address (used to gate destructive worktree mutations to localhost)
 const browserRemoteAddrMap = new WeakMap<any, string>();
+// Per-Pi-socket host-verified Podman bridge identity (populated on /ws/pi connect)
+const piBridgeIdentityMap = new WeakMap<any, PidashBridgeIdentity>();
+// Pi sockets rejected during bridge identity verification
+const rejectedPiWsSet = new WeakSet<any>();
 // Per-session learned git repository root (used to scope minimal worktrees-changed notices)
 const sessionRepoRootMap = new Map<string, string>();
 // Per-session live running sync subagents (bounded, populated from `async-status` frames)
@@ -108,8 +115,16 @@ function broadcastAuthorizedBrowsers(session: SessionInfo, eventOrRaw: object | 
 }
 
 function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClient: (c: any) => void, rawMsg?: string): void {
+  if (rejectedPiWsSet.has(ws)) return;
   if (parsed.type === "register") {
-    const piClient = registerPidashSession(piClients, ws, parsed, broadcastToBrowsers);
+    const bridgeIdentity = piBridgeIdentityMap.get(ws) ?? null;
+    const piClient = registerPidashSession(piClients, ws, parsed, broadcastToBrowsers, { bridgeIdentity });
+    if (!piClient) {
+      log(`rejected unauthorized /ws/pi register: sessionId=${String(parsed.sessionId || "")} container=${bridgeIdentity?.containerName ?? "none"}`);
+      rejectedPiWsSet.add(ws);
+      try { ws.close(1008, "unauthorized session registration"); } catch {}
+      return;
+    }
     setPiClient(piClient);
     log(`session registered: ${piClient.session.sessionId}, cwd: ${parsed.cwd}`);
     // replaying flag cleared when extension sends replay_complete
@@ -175,7 +190,13 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
 
   // Session switch (e.g., /resume) — update session info
   if (parsed.type === "session_switch" && piClient) {
-    if (parsed.cwd) piClient.session.cwd = parsed.cwd;
+    if (parsed.cwd) {
+      if (piClient.bridgeWorkspacePath && !isCwdWithinBridgeWorkspace(parsed.cwd, piClient.bridgeWorkspacePath)) {
+        activityLog.warn(`bridged session_switch cwd outside workspace ignored: session=${piClient.session.sessionId} cwd=${parsed.cwd}`);
+      } else {
+        piClient.session.cwd = parsed.cwd;
+      }
+    }
     if (parsed.branch) piClient.session.branch = parsed.branch;
     if (parsed.sessionFile) piClient.session.sessionFile = parsed.sessionFile;
     if (parsed.model !== undefined) piClient.session.model = parsed.model;
@@ -259,7 +280,12 @@ function handlePiMessage(ws: any, parsed: any, getPiClient: () => any, setPiClie
   // #968: settings files are shared across sessions — a settings write must
   // fan out to EVERY connected browser, not just watchers of the writing
   // session (Qodo R3: shared settings stayed stale across sessions).
+  // Bridged containers never have host settings write authority.
   if (parsed.type === "settings-broadcast" && parsed.payload) {
+    if (piBridgeIdentityMap.has(ws)) {
+      activityLog.warn("ignored settings-broadcast from bridged Podman peer");
+      return;
+    }
     broadcastToBrowsers(parsed.payload);
     return;
   }
@@ -412,6 +438,19 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
 
   extraApiRoutes: pidashApiRouter,
 
+  onPiConnect: (ws, req) => {
+    const decoded = decodePidashBridgeIdentity(req, { listenAddress });
+    if (!decoded.ok) {
+      log(`rejected /ws/pi connection with invalid bridge identity: ${decoded.reason}`);
+      rejectedPiWsSet.add(ws);
+      try { ws.close(1008, "invalid bridge identity"); } catch {}
+      return;
+    }
+    if (decoded.identity) {
+      piBridgeIdentityMap.set(ws, decoded.identity);
+    }
+  },
+
   onPiMessage: handlePiMessage,
 
   onPiClose: (piClient, ws) => {
@@ -460,8 +499,8 @@ const { piClients, browserClients, browserWatchMap, broadcastToBrowsers, sendToM
 
   extraUpgrades: (pathname, req, socket, head) => {
     if (pathname === "/ws/async") {
-      if (!isLoopbackAddress(req.socket?.remoteAddress)) {
-        log(`rejected non-loopback /ws/async upgrade from ${req.socket?.remoteAddress || "unknown"}`);
+      if (!isLocalHostClient(req.socket?.remoteAddress, listenAddress, req.socket?.localAddress)) {
+        log(`rejected non-local /ws/async upgrade from ${req.socket?.remoteAddress || "unknown"}`);
         socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         socket.destroy();
         return true;

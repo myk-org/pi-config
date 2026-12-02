@@ -42,7 +42,10 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 import {
+  DEFAULT_BIND_ADDRESS,
   formatHostForUrl,
+  isLoopbackOrigin,
+  isValidDaemonHostHeader,
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
@@ -99,8 +102,6 @@ import {
 
 const log = createLogger("pidash-api");
 
-const LOOPBACK_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i;
-const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 const SKILL_MAINTENANCE_MARKER_RE = /^\s*skill-maintenance\s*:\s*auto(?:\s+#.*|\s*)$/;
 const TRAIL_STALE_SKEW_MS = 5_000;
 const HEALTH_PROBE_TIMEOUT_MS = 300;
@@ -166,10 +167,7 @@ function tryRealPath(target: string): string {
 }
 
 export function isLoopbackHostHeader(host: string | undefined): boolean {
-  if (typeof host !== "string") return false;
-  const trimmed = host.trim();
-  if (!trimmed) return false;
-  return LOOPBACK_HOST_RE.test(trimmed);
+  return isValidDaemonHostHeader(host, DEFAULT_BIND_ADDRESS);
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown, extraHeaders?: Record<string, string>): void {
@@ -185,7 +183,7 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown, extraH
 
 function applyLoopbackCorsHeaders(req: IncomingMessage, res: ServerResponse, port: number): void {
   const origin = req.headers.origin || "";
-  const allowedOrigin = LOOPBACK_ORIGIN_RE.test(origin) ? origin : `http://127.0.0.1:${port}`;
+  const allowedOrigin = isLoopbackOrigin(origin) ? origin : `http://127.0.0.1:${port}`;
   res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
   res.setHeader("Access-Control-Allow-Methods", "GET");
   res.setHeader("Cache-Control", "no-store");
@@ -2301,7 +2299,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
 
     // Cross-origin defense: reject any non-loopback Origin header
     const originHeader = req.headers.origin;
-    if (typeof originHeader === "string" && originHeader.length > 0 && !LOOPBACK_ORIGIN_RE.test(originHeader)) {
+    if (typeof originHeader === "string" && originHeader.length > 0 && !isLoopbackOrigin(originHeader)) {
       log.warn("rejected non-loopback Origin header on /api request", {
         path: url.pathname,
         origin: originHeader,

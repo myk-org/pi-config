@@ -143,9 +143,9 @@ if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
 fi
 
 # 4. Launch Pi in RPC + COMS mode with Node stdin-holder keeping stdin open & draining stdout.
-#    No socat: PI_PIDASH_HOST reaches host.containers.internal directly, and when PI_PIDIFF_BRIDGE_SOCK
-#    is mounted from the host supervisor, a lightweight Node loopback TCP→UDS proxy forwards
-#    127.0.0.1:$PI_PIDIFF_PORT inside the container to the host's 127.0.0.1-only pidiff-server.
+#    No socat: when PI_PIDASH_BRIDGE_SOCK and/or PI_PIDIFF_BRIDGE_SOCK are mounted from the host
+#    supervisor, lightweight Node loopback TCP→UDS proxies forward 127.0.0.1:$PI_PIDASH_PORT and
+#    127.0.0.1:$PI_PIDIFF_PORT inside the container to the host daemons regardless of host bind IP.
 #    Pi is spawned in its own process group (`detached: true`) so SIGTERM/SIGINT and exit teardown
 #    reap detached child/grandchild process groups cleanly (escalating to SIGKILL after grace window).
 exec node -e '
@@ -178,9 +178,23 @@ const REAP_GRACE_MS = parseReapGraceMs(process.env.PI_PEER_REAP_GRACE_MS);
 const DESCENDANT_SCAN_MS = parseScanIntervalMs(process.env.PI_PEER_DESCENDANT_SCAN_MS);
 const REAP_POLL_MS = 25;
 
-const bridgeSock = (process.env.PI_PIDIFF_BRIDGE_SOCK || "").trim();
-const bridgePort = Number.parseInt((process.env.PI_PIDIFF_PORT || "").trim(), 10);
-let bridgeServer = null;
+const bridgeSpecs = [
+  {
+    name: "pidash",
+    sock: (process.env.PI_PIDASH_BRIDGE_SOCK || "").trim(),
+    port: Number.parseInt((process.env.PI_PIDASH_PORT || "").trim(), 10),
+    stripEnvKeys: ["PI_PIDASH_PORT", "PI_PIDASH_HOST", "PI_PIDASH_BRIDGE_SOCK"],
+  },
+  {
+    name: "pidiff",
+    sock: (process.env.PI_PIDIFF_BRIDGE_SOCK || "").trim(),
+    port: Number.parseInt((process.env.PI_PIDIFF_PORT || "").trim(), 10),
+    stripEnvKeys: ["PI_PIDIFF_PORT", "PI_PIDIFF_HOST", "PI_PIDIFF_BRIDGE_SOCK"],
+  },
+];
+const bridgeServers = [];
+const activeBridgeSockets = new Set();
+const failedBridgeEnvKeys = new Set();
 let launched = false;
 let child = null;
 let childPid = 0;
@@ -191,6 +205,17 @@ let escalationTimer = null;
 let scanTimer = null;
 // Map<pid, starttime> prevents signaling recycled PIDs across long peer lifetimes.
 const trackedDescendants = new Map();
+
+function closeAllBridges() {
+  for (const sock of activeBridgeSockets) {
+    try { sock.destroy(); } catch {}
+  }
+  activeBridgeSockets.clear();
+  while (bridgeServers.length > 0) {
+    const srv = bridgeServers.pop();
+    try { srv.close(); } catch {}
+  }
+}
 
 function readProcStat(pid) {
   if (pid <= 1 || pid === process.pid) return null;
@@ -319,10 +344,7 @@ function reapRemainingAndExit(exitCode) {
     clearTimeout(escalationTimer);
     escalationTimer = null;
   }
-  if (bridgeServer) {
-    try { bridgeServer.close(); } catch {}
-    bridgeServer = null;
-  }
+  closeAllBridges();
   refreshDescendants();
   if (!anySurvivorsAlive()) {
     process.exit(exitCode);
@@ -358,7 +380,7 @@ for (const sig of ["SIGTERM", "SIGINT"]) {
     shutdownSignal = sig;
     shutdownDeadline = Date.now() + REAP_GRACE_MS;
     if (!child) {
-      if (bridgeServer) { try { bridgeServer.close(); } catch {} }
+      closeAllBridges();
       process.exit(sig === "SIGINT" ? 130 : 143);
       return;
     }
@@ -374,15 +396,13 @@ for (const sig of ["SIGTERM", "SIGINT"]) {
   });
 }
 
-function launchPi(bridgeFailed = false) {
+function launchPi() {
   if (launched || shutdownSignal) return;
   launched = true;
   const childEnv = { ...process.env, RTK_TELEMETRY_DISABLED: "1" };
-  if (bridgeFailed) {
-    // Strip broken bridge endpoint vars so Pi does not target an occupied or unbound local port.
-    delete childEnv.PI_PIDIFF_PORT;
-    delete childEnv.PI_PIDIFF_HOST;
-    delete childEnv.PI_PIDIFF_BRIDGE_SOCK;
+  // Strip any bridge endpoint vars whose loopback proxy failed to bind so Pi never targets an occupied/unbound port.
+  for (const key of failedBridgeEnvKeys) {
+    delete childEnv[key];
   }
   child = spawn("pi", args, { stdio: ["pipe", "pipe", "inherit"], env: childEnv, detached: true });
   childPid = typeof child.pid === "number" ? child.pid : 0;
@@ -401,34 +421,58 @@ function launchPi(bridgeFailed = false) {
   });
 }
 
-if (bridgeSock && Number.isInteger(bridgePort) && bridgePort > 0 && bridgePort <= 65535) {
-  bridgeServer = net.createServer((localSock) => {
-    const uds = net.connect(bridgeSock);
-    const done = () => {
-      if (!localSock.destroyed) localSock.destroy();
-      if (!uds.destroyed) uds.destroy();
+function startLoopbackBridge(spec) {
+  if (!spec.sock || !Number.isInteger(spec.port) || spec.port <= 0 || spec.port > 65535) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
     };
-    localSock.on("error", done);
-    uds.on("error", done);
-    localSock.on("close", done);
-    uds.on("close", done);
-    localSock.pipe(uds);
-    uds.pipe(localSock);
-  });
-  const onStartupError = (err) => {
-    process.stderr.write(`[entrypoint] warning: pidiff bridge failed: ${err.message}\n`);
-    bridgeServer = null;
-    launchPi(true);
-  };
-  bridgeServer.once("error", onStartupError);
-  bridgeServer.listen(bridgePort, "127.0.0.1", () => {
-    bridgeServer.off("error", onStartupError);
-    bridgeServer.on("error", (err) => {
-      process.stderr.write(`[entrypoint] warning: pidiff bridge error: ${err.message}\n`);
+    const srv = net.createServer((localSock) => {
+      const uds = net.connect(spec.sock);
+      activeBridgeSockets.add(localSock);
+      activeBridgeSockets.add(uds);
+      const done = () => {
+        activeBridgeSockets.delete(localSock);
+        activeBridgeSockets.delete(uds);
+        if (!localSock.destroyed) localSock.destroy();
+        if (!uds.destroyed) uds.destroy();
+      };
+      localSock.on("error", done);
+      uds.on("error", done);
+      localSock.on("close", done);
+      uds.on("close", done);
+      localSock.pipe(uds);
+      uds.pipe(localSock);
     });
-    launchPi(false);
+    const onStartupError = (err) => {
+      process.stderr.write(`[entrypoint] warning: ${spec.name} bridge failed: ${err.message}\n`);
+      for (const key of spec.stripEnvKeys) failedBridgeEnvKeys.add(key);
+      try { srv.close(); } catch {}
+      finish();
+    };
+    srv.once("error", onStartupError);
+    srv.listen(spec.port, "127.0.0.1", () => {
+      srv.off("error", onStartupError);
+      if (shutdownSignal || exiting) {
+        try { srv.close(); } catch {}
+        finish();
+        return;
+      }
+      bridgeServers.push(srv);
+      srv.on("error", (err) => {
+        process.stderr.write(`[entrypoint] warning: ${spec.name} bridge error: ${err.message}\n`);
+      });
+      finish();
+    });
   });
-} else {
-  launchPi(false);
 }
+
+Promise.all(bridgeSpecs.map(startLoopbackBridge)).then(() => {
+  launchPi();
+});
 '

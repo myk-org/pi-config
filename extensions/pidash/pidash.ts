@@ -686,6 +686,7 @@ export function registerPidash(
     PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
     PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
     PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
+    PI_PIDASH_BRIDGE_SOCK: process.env.PI_PIDASH_BRIDGE_SOCK,
     PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
     PI_COMS_PARENT_SESSION_ID: process.env.PI_COMS_PARENT_SESSION_ID,
   };
@@ -700,14 +701,23 @@ export function registerPidash(
 
   const projectCwd = process.cwd();
   const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDASH_HOST || "").trim());
+  const hasPidashBridge = Boolean((registrationEnv.PI_PIDASH_BRIDGE_SOCK || "").trim());
   const getPidashCwd = (ctx?: any): string => (typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : projectCwd);
-  const getPidashPort = (ctx?: any): number => Number(getSetting(getPidashCwd(ctx), "pidash_port")) || 19190;
+  const getPidashPort = (ctx?: any): number => {
+    if (hasPidashBridge) {
+      const bridgePort = Number.parseInt((registrationEnv.PI_PIDASH_PORT || "").trim(), 10);
+      if (Number.isInteger(bridgePort) && bridgePort > 0 && bridgePort <= 65535) return bridgePort;
+    }
+    return Number(getSetting(getPidashCwd(ctx), "pidash_port")) || 19190;
+  };
   const getPidashBind = (ctx?: any): string =>
     parseBindAddress(getSetting(getPidashCwd(ctx), "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
-  const getPidashHost = (ctx?: any): string =>
-    hasExplicitHostEnv
+  const getPidashHost = (ctx?: any): string => {
+    if (hasPidashBridge) return "127.0.0.1";
+    return hasExplicitHostEnv
       ? resolvePidashHost(registrationEnv)
       : resolvePidashConnectHost(getPidashBind(ctx), registrationEnv);
+  };
   const isPidashEnabled = (ctx?: any): boolean => Boolean(getSetting(getPidashCwd(ctx), "pidash_enable"));
 
   // ── Closure state ──────────────────────────────────────────────────
@@ -1463,10 +1473,11 @@ export function registerPidash(
     createWebSocket: opts.createWebSocketFn,
     shouldConnectCtx: (ctx) => isPidashEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidash-server; supervised
-    // COMS RPC peers, live subagent children (#1610), and containerized peers (`PI_PIDASH_HOST=...`)
-    // attach without spawning locally.
+    // COMS RPC peers, live subagent children (#1610), and containerized peers (`PI_PIDASH_HOST=...`
+    // or `PI_PIDASH_BRIDGE_SOCK=...`) attach without spawning locally.
     shouldAutoSpawn: (ctx) =>
       !isSubagentChild &&
+      !hasPidashBridge &&
       isPidashEnabled(ctx) &&
       ctx?.mode === "tui" &&
       (!hasExplicitHostEnv || isLocalDaemonHost(getPidashHost(ctx))),
