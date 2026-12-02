@@ -1833,8 +1833,11 @@ function resolveUsageCutoffDay(period: UsagePeriod, nowMs: number): string | nul
   if (period === "all") return null;
   const daysBack = period === "today" ? 0 : period === "7d" ? 6 : 29;
   const d = new Date(nowMs);
-  const utcDay = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - daysBack);
-  return new Date(utcDay).toISOString().slice(0, 10);
+  const localDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() - daysBack);
+  const y = String(localDay.getFullYear()).padStart(4, "0");
+  const m = String(localDay.getMonth() + 1).padStart(2, "0");
+  const day = String(localDay.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 function resolveUsageDbPath(deps: PidashApiDeps): string {
@@ -1925,11 +1928,12 @@ function finalizeUsageModels(
 export function collectUsage(
   deps: PidashApiDeps,
   periodParam: string | null,
-): { ok: true; data: UsagePayload } | { ok: false; error: string } {
+): { ok: true; data: UsagePayload } | { ok: false; status: number; error: string } {
   const rawPeriod = (periodParam ?? "all").trim().toLowerCase() || "all";
   if (!VALID_USAGE_PERIODS.has(rawPeriod)) {
     return {
       ok: false,
+      status: 400,
       error: `Invalid period: ${JSON.stringify(rawPeriod)}; expected one of all, today, 7d, 30d`,
     };
   }
@@ -2255,8 +2259,9 @@ export function collectUsage(
       log.debug("usage_db_missing_tables", { dbPath });
       return { ok: true, data: emptyPayload(false) };
     }
-    log.warn("usage_db_read_failed", { dbPath, error: String(err?.message ?? err) });
-    return { ok: true, data: emptyPayload(false) };
+    const errMsg = String(err?.message ?? err);
+    log.warn("usage_db_read_failed", { dbPath, error: errMsg });
+    return { ok: false, status: 500, error: `Failed to read usage database: ${errMsg}` };
   }
 }
 
@@ -2322,7 +2327,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
       if (pathname === "/api/usage") {
         const result = collectUsage(deps, url.searchParams.get("period"));
         if (!result.ok) {
-          sendJson(res, 400, { error: result.error });
+          sendJson(res, result.status, { error: result.error });
           return;
         }
         sendJson(res, 200, result.data);

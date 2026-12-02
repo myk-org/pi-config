@@ -1194,6 +1194,8 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/usage":
+            if self._reject_unless_loopback():
+                return
             qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
             period_vals = qs.get("period")
             period = (period_vals[0].strip().lower() if period_vals else "all") or "all"

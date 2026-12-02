@@ -2,15 +2,18 @@
 """Incremental delta SQLite indexer and query engine for Pi session usage.
 
 Scans ``<PI_CODING_AGENT_DIR or ~/.pi/agent>/sessions/*/*.jsonl`` using
-``(inode, mtime_ns, size, byte_offset)`` tracking so unchanged files incur
-zero file I/O and growing files only parse newly appended complete lines.
+``(inode, mtime_ns, size, byte_offset, prefix_hash)`` tracking so unchanged
+files incur zero file I/O, growing files only parse newly appended complete
+lines, and in-place rewrites trigger a clean full re-index.
 
 Standard library only (``sqlite3``, WAL mode, owner-only ``0o700``/``0o600``
-permissions). Safe under concurrent readers/writers.
+permissions, cross-process ``fcntl.flock`` lock). Safe under concurrent
+readers and writers.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -18,19 +21,28 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger("statuspage_usage_db")
 
 VALID_PERIODS = frozenset({"all", "today", "7d", "30d"})
 DEFAULT_SYNC_DEBOUNCE_SECONDS = 0.5
 _BUSY_TIMEOUT_MS = 5000
+_HEAD_SAMPLE_BYTES = 512
+_TAIL_SAMPLE_BYTES = 256
 
 _WORKTREE_PATH_RE = re.compile(r"^(?P<parent>.+?)[/\\]\.worktrees[/\\][^/\\]+(?:[/\\].*)?$")
 _ENCODED_WORKTREE_RE = re.compile(r"^(?P<parent>.+?)-+\.worktrees-+.+$")
-_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _SYNC_LOCKS_GUARD = threading.Lock()
 _SYNC_LOCKS: dict[str, threading.Lock] = {}
@@ -60,6 +72,28 @@ def _get_sync_lock(db_key: str) -> threading.Lock:
             lock = threading.Lock()
             _SYNC_LOCKS[db_key] = lock
         return lock
+
+
+@contextmanager
+def _interprocess_sync_lock(db_path: Path) -> Generator[None]:
+    """Serialize sync writers across processes without holding a SQLite write lock during I/O."""
+    _ensure_secure_permissions(db_path)
+    lock_path = Path(f"{db_path}.sync.lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError as exc:
+            log.debug("chmod_sync_lock_failed path=%s error=%s", lock_path, exc)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _ensure_secure_permissions(db_path: Path) -> None:
@@ -108,6 +142,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             mtime_ns INTEGER NOT NULL,
             size INTEGER NOT NULL,
             byte_offset INTEGER NOT NULL DEFAULT 0,
+            prefix_hash TEXT NOT NULL DEFAULT '',
             project_key TEXT NOT NULL,
             project_name TEXT NOT NULL,
             session_id TEXT NOT NULL DEFAULT '',
@@ -138,6 +173,25 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_indexed_files_project_key ON indexed_files(project_key);
         """
     )
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(indexed_files)").fetchall()}
+    if "prefix_hash" not in cols:
+        conn.execute("ALTER TABLE indexed_files ADD COLUMN prefix_hash TEXT NOT NULL DEFAULT ''")
+
+
+def _compute_prefix_hash(file_path: str, byte_offset: int) -> str:
+    """Hash head + tail boundary bytes up to ``byte_offset`` to detect in-place rewrites."""
+    if byte_offset <= 0:
+        return ""
+    h = hashlib.sha256()
+    with open(file_path, "rb") as fh:
+        head_len = min(byte_offset, _HEAD_SAMPLE_BYTES)
+        h.update(fh.read(head_len))
+        if byte_offset > _HEAD_SAMPLE_BYTES:
+            tail_start = max(_HEAD_SAMPLE_BYTES, byte_offset - _TAIL_SAMPLE_BYTES)
+            fh.seek(tail_start)
+            h.update(b"\x00")
+            h.update(fh.read(byte_offset - tail_start))
+    return h.hexdigest()
 
 
 def normalize_project(cwd: str, fallback_dir_name: str = "") -> tuple[str, str]:
@@ -208,7 +262,6 @@ def _normalize_timestamp(raw: Any) -> str:
         if s:
             return s
     elif isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
-        # Epoch ms or epoch s
         secs = raw / 1000.0 if raw > 1e11 else float(raw)
         try:
             return datetime.fromtimestamp(secs, tz=UTC).isoformat(timespec="seconds")
@@ -217,13 +270,26 @@ def _normalize_timestamp(raw: Any) -> str:
     return ""
 
 
+def _local_today() -> date:
+    return datetime.now().astimezone().date()
+
+
 def _day_from_ts(ts: str, fallback_mtime_s: float) -> str:
-    if ts and _ISO_DAY_RE.match(ts):
-        return ts[:10]
+    """Convert a Pi entry timestamp to the host's local ``YYYY-MM-DD`` calendar day."""
+    if ts:
+        if _ISO_DAY_RE.match(ts):
+            return ts
+        try:
+            parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                return parsed.astimezone().strftime("%Y-%m-%d")
+            return parsed.strftime("%Y-%m-%d")
+        except ValueError:
+            pass
     try:
-        return datetime.fromtimestamp(fallback_mtime_s, tz=UTC).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(fallback_mtime_s).astimezone().strftime("%Y-%m-%d")
     except (OSError, OverflowError, ValueError):
-        return datetime.now(UTC).strftime("%Y-%m-%d")
+        return _local_today().isoformat()
 
 
 def _extract_usage_from_entry(
@@ -257,11 +323,22 @@ def _extract_usage_from_entry(
     return None
 
 
-def _discover_session_files(sessions_dir: Path) -> list[tuple[str, str, os.stat_result]]:
-    """Return ``[(file_path_str, parent_dir_name, stat_result), ...]`` using ``os.scandir``."""
+def _discover_session_files(
+    sessions_dir: Path,
+) -> tuple[list[tuple[str, str, os.stat_result]], list[str], bool]:
+    """Scan ``sessions_dir`` via ``os.scandir``.
+
+    Returns ``(discovered_files, failed_subdirs, root_scan_failed)`` so transient
+    I/O errors never cause previously indexed rows to be pruned.
+    """
+    if not sessions_dir.exists():
+        return [], [], False
     if not sessions_dir.is_dir():
-        return []
+        log.warning("sessions_path_not_directory path=%s", sessions_dir)
+        return [], [], True
+
     discovered: list[tuple[str, str, os.stat_result]] = []
+    failed_subdirs: list[str] = []
     try:
         with os.scandir(sessions_dir) as root_it:
             for entry in root_it:
@@ -277,19 +354,31 @@ def _discover_session_files(sessions_dir: Path) -> list[tuple[str, str, os.stat_
                                         if not fentry.is_file(follow_symlinks=False):
                                             continue
                                         st = fentry.stat(follow_symlinks=False)
-                                    except OSError:
+                                    except OSError as exc:
+                                        log.warning("stat_session_file_failed path=%s error=%s", fentry.path, exc)
+                                        failed_subdirs.append(fentry.path)
                                         continue
                                     discovered.append((fentry.path, parent_name, st))
                         except OSError as exc:
-                            log.debug("scandir_subdir_failed path=%s error=%s", entry.path, exc)
+                            log.warning("scandir_subdir_failed path=%s error=%s", entry.path, exc)
+                            failed_subdirs.append(entry.path)
                     elif entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False):
                         st = entry.stat(follow_symlinks=False)
                         discovered.append((entry.path, "", st))
-                except OSError:
-                    continue
+                except OSError as exc:
+                    log.warning("scandir_entry_failed path=%s error=%s", entry.path, exc)
+                    failed_subdirs.append(entry.path)
     except OSError as exc:
         log.warning("scandir_sessions_failed path=%s error=%s", sessions_dir, exc)
-    return discovered
+        return [], failed_subdirs, True
+    return discovered, failed_subdirs, False
+
+
+def _is_under_failed_path(file_path: str, failed_paths: list[str]) -> bool:
+    for failed in failed_paths:
+        if file_path == failed or file_path.startswith(failed.rstrip(os.sep) + os.sep):
+            return True
+    return False
 
 
 def _parse_file_delta(
@@ -298,16 +387,15 @@ def _parse_file_delta(
     st: os.stat_result,
     start_offset: int,
     meta: dict[str, str],
-) -> tuple[int, bool, dict[tuple[str, str, str], list[Any]], dict[str, str]]:
+) -> tuple[int, dict[tuple[str, str, str], list[Any]], dict[str, str]]:
     """Read complete ``\\n``-terminated lines from ``start_offset`` and return delta buckets.
 
-    Returns ``(new_offset, had_partial_trailing_line, deltas, updated_meta)``.
+    Returns ``(new_offset, deltas, updated_meta)``.
     Each delta value is ``[turns, input, output, cache_read, cache_write, reasoning, total, cost_usd]``.
     """
     deltas: dict[tuple[str, str, str], list[Any]] = {}
     updated_meta = dict(meta)
     new_offset = start_offset
-    had_partial = False
     mtime_s = st.st_mtime_ns / 1_000_000_000.0
 
     with open(file_path, "rb") as fh:
@@ -320,7 +408,6 @@ def _parse_file_delta(
                 break
             if not raw_line.endswith(b"\n"):
                 # Incomplete trailing write — leave unconsumed for the next sync pass.
-                had_partial = True
                 break
             new_offset += len(raw_line)
             line_num += 1
@@ -424,7 +511,7 @@ def _parse_file_delta(
     if not updated_meta["session_id"]:
         updated_meta["session_id"] = Path(file_path).stem
 
-    return new_offset, had_partial, deltas, updated_meta
+    return new_offset, deltas, updated_meta
 
 
 def sync_usage_db(
@@ -442,216 +529,277 @@ def sync_usage_db(
     resolved_sessions = (
         Path(sessions_dir).expanduser().resolve() if sessions_dir is not None else default_sessions_dir().resolve()
     )
-    lock = _get_sync_lock(str(resolved_db))
+    thread_lock = _get_sync_lock(str(resolved_db))
     cache_key = (str(resolved_db), str(resolved_sessions))
 
-    with lock:
+    with thread_lock:
         if not force and debounce_seconds > 0:
             cached = _LAST_SYNC_STATS.get(cache_key)
             if cached is not None and (time.monotonic() - cached[0]) < debounce_seconds and resolved_db.is_file():
                 return dict(cached[1])
 
         started = time.perf_counter()
-        conn = _connect(resolved_db, readonly=False)
-        try:
-            existing: dict[str, tuple[Any, ...]] = {}
-            for row in conn.execute(
-                """
-                SELECT path, inode, mtime_ns, size, byte_offset,
-                       project_key, project_name, session_id, session_cwd,
-                       session_name, first_ts, last_ts
-                FROM indexed_files
-                """
-            ):
-                existing[row[0]] = row
+        with _interprocess_sync_lock(resolved_db):
+            conn = _connect(resolved_db, readonly=False)
+            try:
+                existing: dict[str, tuple[Any, ...]] = {}
+                for row in conn.execute(
+                    """
+                    SELECT path, inode, mtime_ns, size, byte_offset, prefix_hash,
+                           project_key, project_name, session_id, session_cwd,
+                           session_name, first_ts, last_ts
+                    FROM indexed_files
+                    """
+                ):
+                    existing[row[0]] = row
 
-            discovered = _discover_session_files(resolved_sessions)
-            discovered_paths = {p for p, _parent, _st in discovered}
-            deleted_paths = [p for p in existing if p not in discovered_paths]
-
-            pending_updates: list[
-                tuple[bool, str, int, int, int, int, dict[str, str], dict[tuple[str, str, str], list[Any]]]
-            ] = []
-
-            for file_path, parent_dir_name, st in discovered:
-                prev = existing.get(file_path)
-                if prev is not None and prev[1] == st.st_ino and prev[2] == st.st_mtime_ns and prev[3] == st.st_size:
-                    # Unchanged file: zero bytes read.
-                    continue
-
-                if prev is not None and prev[1] == st.st_ino and st.st_size >= prev[4]:
-                    # Growing or mtime-touched same inode: read only from previous byte_offset.
-                    is_full_reindex = False
-                    start_offset = int(prev[4])
-                    base_meta = {
-                        "project_key": str(prev[5] or ""),
-                        "project_name": str(prev[6] or ""),
-                        "session_id": str(prev[7] or ""),
-                        "session_cwd": str(prev[8] or ""),
-                        "session_name": str(prev[9] or ""),
-                        "first_ts": str(prev[10] or ""),
-                        "last_ts": str(prev[11] or ""),
-                    }
+                discovered, failed_subdirs, root_scan_failed = _discover_session_files(resolved_sessions)
+                discovered_paths = {p for p, _parent, _st in discovered}
+                if root_scan_failed:
+                    deleted_paths: list[str] = []
                 else:
-                    # New file, replaced inode, or truncated/shrunk file: re-index from 0.
-                    is_full_reindex = True
-                    start_offset = 0
-                    pk, pn = normalize_project("", parent_dir_name)
-                    base_meta = {
-                        "project_key": pk,
-                        "project_name": pn,
-                        "session_id": Path(file_path).stem,
-                        "session_cwd": "",
-                        "session_name": "",
-                        "first_ts": "",
-                        "last_ts": "",
-                    }
+                    deleted_paths = [
+                        p
+                        for p in existing
+                        if p not in discovered_paths and not _is_under_failed_path(p, failed_subdirs)
+                    ]
 
-                if not is_full_reindex and st.st_size == start_offset:
-                    # Only mtime changed, no new bytes.
+                pending_updates: list[
+                    tuple[
+                        bool,
+                        int,
+                        str,
+                        int,
+                        int,
+                        int,
+                        int,
+                        str,
+                        dict[str, str],
+                        dict[tuple[str, str, str], list[Any]],
+                    ]
+                ] = []
+
+                for file_path, parent_dir_name, st in discovered:
+                    prev = existing.get(file_path)
+                    if (
+                        prev is not None
+                        and prev[1] == st.st_ino
+                        and prev[2] == st.st_mtime_ns
+                        and prev[3] == st.st_size
+                    ):
+                        # Unchanged file (including idle files with a partial trailing line): 0 bytes read.
+                        continue
+
+                    can_append = prev is not None and prev[1] == st.st_ino and st.st_size >= int(prev[4])
+                    if can_append and prev is not None:
+                        prev_offset = int(prev[4])
+                        prev_hash = str(prev[5] or "")
+                        if prev_offset > 0:
+                            try:
+                                current_prefix_hash = _compute_prefix_hash(file_path, prev_offset)
+                            except OSError as exc:
+                                log.warning("read_session_file_failed path=%s error=%s", file_path, exc)
+                                continue
+                            if not prev_hash or current_prefix_hash != prev_hash:
+                                # Same-inode in-place rewrite detected: re-index from offset 0.
+                                can_append = False
+
+                    if can_append and prev is not None:
+                        is_full_reindex = False
+                        start_offset = int(prev[4])
+                        base_meta = {
+                            "project_key": str(prev[6] or ""),
+                            "project_name": str(prev[7] or ""),
+                            "session_id": str(prev[8] or ""),
+                            "session_cwd": str(prev[9] or ""),
+                            "session_name": str(prev[10] or ""),
+                            "first_ts": str(prev[11] or ""),
+                            "last_ts": str(prev[12] or ""),
+                        }
+                    else:
+                        is_full_reindex = True
+                        start_offset = 0
+                        pk, pn = normalize_project("", parent_dir_name)
+                        base_meta = {
+                            "project_key": pk,
+                            "project_name": pn,
+                            "session_id": Path(file_path).stem,
+                            "session_cwd": "",
+                            "session_name": "",
+                            "first_ts": "",
+                            "last_ts": "",
+                        }
+
+                    if not is_full_reindex and st.st_size == start_offset:
+                        # Only mtime changed, prefix verified unchanged, no new bytes.
+                        pending_updates.append((
+                            False,
+                            start_offset,
+                            file_path,
+                            st.st_ino,
+                            st.st_mtime_ns,
+                            st.st_size,
+                            start_offset,
+                            str(prev[5] or "") if prev is not None else "",
+                            base_meta,
+                            {},
+                        ))
+                        continue
+
+                    try:
+                        new_offset, deltas, updated_meta = _parse_file_delta(
+                            file_path, parent_dir_name, st, start_offset, base_meta
+                        )
+                        new_prefix_hash = _compute_prefix_hash(file_path, new_offset)
+                    except OSError as exc:
+                        log.warning("read_session_file_failed path=%s error=%s", file_path, exc)
+                        continue
+
+                    # Always store real st.st_size so idle files with a crashed partial trailing line
+                    # match (inode, mtime_ns, size) on subsequent passes with 0 I/O, while byte_offset
+                    # stays at new_offset so the line is picked up once more bytes are appended.
                     pending_updates.append((
-                        False,
+                        is_full_reindex,
+                        start_offset,
                         file_path,
                         st.st_ino,
                         st.st_mtime_ns,
                         st.st_size,
-                        start_offset,
-                        base_meta,
-                        {},
-                    ))
-                    continue
-
-                try:
-                    new_offset, had_partial, deltas, updated_meta = _parse_file_delta(
-                        file_path, parent_dir_name, st, start_offset, base_meta
-                    )
-                except OSError as exc:
-                    log.debug("read_session_file_failed path=%s error=%s", file_path, exc)
-                    continue
-
-                # If there was an incomplete trailing line, store size=new_offset so the next
-                # pass detects st.st_size != size and retries once the line finishes writing.
-                stored_size = new_offset if had_partial else st.st_size
-                pending_updates.append((
-                    is_full_reindex,
-                    file_path,
-                    st.st_ino,
-                    st.st_mtime_ns,
-                    stored_size,
-                    new_offset,
-                    updated_meta,
-                    deltas,
-                ))
-
-            if pending_updates or deleted_paths:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    if deleted_paths:
-                        conn.executemany(
-                            "DELETE FROM indexed_files WHERE path = ?",
-                            [(p,) for p in deleted_paths],
-                        )
-
-                    for (
-                        is_full_reindex,
-                        file_path,
-                        inode,
-                        mtime_ns,
-                        stored_size,
-                        byte_offset,
-                        meta,
+                        new_offset,
+                        new_prefix_hash,
+                        updated_meta,
                         deltas,
-                    ) in pending_updates:
-                        if is_full_reindex:
-                            conn.execute("DELETE FROM usage_buckets WHERE file_path = ?", (file_path,))
+                    ))
 
-                        conn.execute(
-                            """
-                            INSERT INTO indexed_files (
-                                path, inode, mtime_ns, size, byte_offset,
-                                project_key, project_name, session_id, session_cwd,
-                                session_name, first_ts, last_ts
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(path) DO UPDATE SET
-                                inode = excluded.inode,
-                                mtime_ns = excluded.mtime_ns,
-                                size = excluded.size,
-                                byte_offset = excluded.byte_offset,
-                                project_key = excluded.project_key,
-                                project_name = excluded.project_name,
-                                session_id = excluded.session_id,
-                                session_cwd = excluded.session_cwd,
-                                session_name = excluded.session_name,
-                                first_ts = excluded.first_ts,
-                                last_ts = excluded.last_ts
-                            """,
-                            (
-                                file_path,
-                                inode,
-                                mtime_ns,
-                                stored_size,
-                                byte_offset,
-                                meta["project_key"],
-                                meta["project_name"],
-                                meta["session_id"],
-                                meta["session_cwd"],
-                                meta["session_name"],
-                                meta["first_ts"],
-                                meta["last_ts"],
-                            ),
-                        )
-
-                        if deltas:
+                files_actually_updated = 0
+                if pending_updates or deleted_paths:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        if deleted_paths:
                             conn.executemany(
-                                """
-                                INSERT INTO usage_buckets (
-                                    file_path, day, provider, model, turns,
-                                    input_tokens, output_tokens, cache_read_tokens,
-                                    cache_write_tokens, reasoning_tokens, total_tokens, cost_usd
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                ON CONFLICT(file_path, day, provider, model) DO UPDATE SET
-                                    turns = turns + excluded.turns,
-                                    input_tokens = input_tokens + excluded.input_tokens,
-                                    output_tokens = output_tokens + excluded.output_tokens,
-                                    cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
-                                    cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
-                                    reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
-                                    total_tokens = total_tokens + excluded.total_tokens,
-                                    cost_usd = cost_usd + excluded.cost_usd
-                                """,
-                                [
-                                    (
-                                        file_path,
-                                        day,
-                                        provider,
-                                        model,
-                                        vals[0],
-                                        vals[1],
-                                        vals[2],
-                                        vals[3],
-                                        vals[4],
-                                        vals[5],
-                                        vals[6],
-                                        vals[7],
-                                    )
-                                    for (day, provider, model), vals in deltas.items()
-                                ],
+                                "DELETE FROM indexed_files WHERE path = ?",
+                                [(p,) for p in deleted_paths],
                             )
-                    conn.execute("COMMIT")
-                except Exception:
-                    conn.execute("ROLLBACK")
-                    raise
-                _chmod_db_files(resolved_db)
 
-            files_indexed_row = conn.execute("SELECT COUNT(*) FROM indexed_files").fetchone()
-            files_indexed = int(files_indexed_row[0]) if files_indexed_row else 0
-        finally:
-            conn.close()
+                        for (
+                            is_full_reindex,
+                            expected_start_offset,
+                            file_path,
+                            inode,
+                            mtime_ns,
+                            stored_size,
+                            byte_offset,
+                            prefix_hash,
+                            meta,
+                            deltas,
+                        ) in pending_updates:
+                            if not is_full_reindex:
+                                # Re-verify live DB offset inside BEGIN IMMEDIATE as defense-in-depth
+                                # against any external writer racing our incremental delta.
+                                live_row = conn.execute(
+                                    "SELECT inode, byte_offset FROM indexed_files WHERE path = ?",
+                                    (file_path,),
+                                ).fetchone()
+                                if (
+                                    live_row is None
+                                    or int(live_row[0]) != inode
+                                    or int(live_row[1]) != expected_start_offset
+                                ):
+                                    log.warning("stale_delta_skipped path=%s", file_path)
+                                    continue
+                            else:
+                                conn.execute("DELETE FROM usage_buckets WHERE file_path = ?", (file_path,))
+
+                            conn.execute(
+                                """
+                                INSERT INTO indexed_files (
+                                    path, inode, mtime_ns, size, byte_offset, prefix_hash,
+                                    project_key, project_name, session_id, session_cwd,
+                                    session_name, first_ts, last_ts
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(path) DO UPDATE SET
+                                    inode = excluded.inode,
+                                    mtime_ns = excluded.mtime_ns,
+                                    size = excluded.size,
+                                    byte_offset = excluded.byte_offset,
+                                    prefix_hash = excluded.prefix_hash,
+                                    project_key = excluded.project_key,
+                                    project_name = excluded.project_name,
+                                    session_id = excluded.session_id,
+                                    session_cwd = excluded.session_cwd,
+                                    session_name = excluded.session_name,
+                                    first_ts = excluded.first_ts,
+                                    last_ts = excluded.last_ts
+                                """,
+                                (
+                                    file_path,
+                                    inode,
+                                    mtime_ns,
+                                    stored_size,
+                                    byte_offset,
+                                    prefix_hash,
+                                    meta["project_key"],
+                                    meta["project_name"],
+                                    meta["session_id"],
+                                    meta["session_cwd"],
+                                    meta["session_name"],
+                                    meta["first_ts"],
+                                    meta["last_ts"],
+                                ),
+                            )
+
+                            if deltas:
+                                conn.executemany(
+                                    """
+                                    INSERT INTO usage_buckets (
+                                        file_path, day, provider, model, turns,
+                                        input_tokens, output_tokens, cache_read_tokens,
+                                        cache_write_tokens, reasoning_tokens, total_tokens, cost_usd
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    ON CONFLICT(file_path, day, provider, model) DO UPDATE SET
+                                        turns = turns + excluded.turns,
+                                        input_tokens = input_tokens + excluded.input_tokens,
+                                        output_tokens = output_tokens + excluded.output_tokens,
+                                        cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+                                        cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+                                        reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+                                        total_tokens = total_tokens + excluded.total_tokens,
+                                        cost_usd = cost_usd + excluded.cost_usd
+                                    """,
+                                    [
+                                        (
+                                            file_path,
+                                            day,
+                                            provider,
+                                            model,
+                                            vals[0],
+                                            vals[1],
+                                            vals[2],
+                                            vals[3],
+                                            vals[4],
+                                            vals[5],
+                                            vals[6],
+                                            vals[7],
+                                        )
+                                        for (day, provider, model), vals in deltas.items()
+                                    ],
+                                )
+                            files_actually_updated += 1
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+                    _chmod_db_files(resolved_db)
+
+                files_indexed_row = conn.execute("SELECT COUNT(*) FROM indexed_files").fetchone()
+                files_indexed = int(files_indexed_row[0]) if files_indexed_row else 0
+            finally:
+                conn.close()
 
         sync_ms = round((time.perf_counter() - started) * 1000.0, 2)
         stats = {
             "files_indexed": files_indexed,
-            "files_updated": len(pending_updates),
+            "files_updated": files_actually_updated,
             "files_pruned": len(deleted_paths),
             "sync_ms": sync_ms,
         }
@@ -659,7 +807,7 @@ def sync_usage_db(
         log.debug(
             "usage_sync_complete files_indexed=%d files_updated=%d files_pruned=%d sync_ms=%.2f",
             files_indexed,
-            len(pending_updates),
+            files_actually_updated,
             len(deleted_paths),
             sync_ms,
         )
@@ -686,7 +834,7 @@ def _period_cutoff_day(period: str, *, today: date | None = None) -> str | None:
         raise ValueError(f"invalid period: {period!r}; expected one of all, today, 7d, 30d")
     if period == "all":
         return None
-    ref_day = today if today is not None else datetime.now(UTC).date()
+    ref_day = today if today is not None else _local_today()
     if period == "today":
         return ref_day.isoformat()
     if period == "7d":

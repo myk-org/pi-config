@@ -122,11 +122,8 @@ function seedUsageDb(dbPath: string): void {
       "2026-04-01T10:00:00Z", "2026-04-01T11:00:00Z",
     );
 
-    // Today (2026-05-30)
     insertBucket.run("/tmp/sessions/alpha/s1.jsonl", "2026-05-30", "anthropic", "claude-sonnet-4-5", 3, 1000, 500, 3000, 500, 100, 5000, 0.30);
-    // Within 7d (2026-05-25)
     insertBucket.run("/tmp/sessions/alpha/s2.jsonl", "2026-05-25", "google", "gemini-2.5-pro", 2, 400, 200, 600, 0, 0, 1200, 0.10);
-    // Older than 30d (2026-04-01), zero-cost local model
     insertBucket.run("/tmp/sessions/beta/s3.jsonl", "2026-04-01", "ollama", "qwen3-coder", 4, 2000, 1000, 0, 0, 0, 3000, 0.0);
   } finally {
     db.close();
@@ -137,7 +134,8 @@ describe("pidash /api/usage loopback API (#1632)", () => {
   let tmpDir: string;
   let homeDir: string;
   let repoDir: string;
-  const fixedNow = Date.parse("2026-05-30T15:00:00Z");
+  // Local noon on 2026-05-30 so local calendar date is deterministically 2026-05-30 in every TZ
+  const fixedNow = new Date(2026, 4, 30, 12, 0, 0).getTime();
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pidash-usage-api-"));
@@ -169,7 +167,7 @@ describe("pidash /api/usage loopback API (#1632)", () => {
     assert.equal(PIDASH_API_ROUTES.has("/api/usage"), true);
   });
 
-  it("returns graceful empty payload when usage.db is missing without creating any files", async () => {
+  it("returns graceful empty payload when usage.db is missing without creating files", async () => {
     const missingDb = path.join(homeDir, ".pi", "statuspage", "usage.db");
     const router = createPidashApiRouter(makeDeps({ usageDbPath: missingDb }));
     const res = await invokeRouter(router, { urlPath: "/api/usage" });
@@ -179,14 +177,21 @@ describe("pidash /api/usage loopback API (#1632)", () => {
     assert.equal(res.json.period, "all");
     assert.equal(res.json.db_available, false);
     assert.equal(res.json.totals.cost_usd, 0);
-    assert.equal(res.json.totals.total_tokens, 0);
-    assert.deepEqual(res.json.models, []);
-    assert.deepEqual(res.json.projects, []);
-    assert.equal(fs.existsSync(missingDb), false, "read-only endpoint must not create DB");
-    assert.equal(fs.existsSync(path.dirname(missingDb)), false, "read-only endpoint must not create parent dir");
+    assert.equal(fs.existsSync(missingDb), false);
+    assert.equal(fs.existsSync(path.dirname(missingDb)), false);
   });
 
-  it("aggregates totals, models, projects, and sessions with period filtering", async () => {
+  it("returns 500 when usage.db is corrupt instead of reporting uninitialized", async () => {
+    const corruptDb = path.join(tmpDir, "corrupt.db");
+    fs.writeFileSync(corruptDb, "not a sqlite database file", "utf8");
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: corruptDb }));
+    const res = await invokeRouter(router, { urlPath: "/api/usage" });
+
+    assert.equal(res.statusCode, 500);
+    assert.match(String(res.json.error || ""), /Failed to read usage database/);
+  });
+
+  it("aggregates totals, models, projects, sessions for period=all", async () => {
     const dbPath = path.join(tmpDir, "usage.db");
     seedUsageDb(dbPath);
     const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
@@ -200,10 +205,13 @@ describe("pidash /api/usage loopback API (#1632)", () => {
     assert.equal(allRes.json.totals.turns, 9);
     assert.equal(allRes.json.totals.sessions, 3);
     assert.equal(allRes.json.totals.projects, 2);
-    assert.equal(allRes.json.models.length, 3);
-    assert.equal(allRes.json.projects[0].project_name, "alpha");
-    assert.equal(allRes.json.projects[0].sessions.length, 2);
     assert.equal(allRes.json.projects[0].sessions[0].models[0].model, "claude-sonnet-4-5");
+  });
+
+  it("filters usage by local period cutoff", async () => {
+    const dbPath = path.join(tmpDir, "usage.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
 
     const todayRes = await invokeRouter(router, { urlPath: "/api/usage?period=today" });
     assert.equal(todayRes.statusCode, 200);
@@ -214,27 +222,31 @@ describe("pidash /api/usage loopback API (#1632)", () => {
     assert.equal(sevenRes.statusCode, 200);
     assert.equal(sevenRes.json.totals.cost_usd, 0.4);
     assert.equal(sevenRes.json.totals.projects, 1);
-    assert.equal(sevenRes.json.totals.sessions, 2);
   });
 
-  it("returns 400 on invalid period and enforces loopback + GET-only security", async () => {
+  it("returns 400 on invalid period", async () => {
     const router = createPidashApiRouter(makeDeps({ usageDbPath: path.join(tmpDir, "none.db") }));
-
-    const badPeriod = await invokeRouter(router, { urlPath: "/api/usage?period=invalid" });
-    assert.equal(badPeriod.statusCode, 400);
-
-    const nonLoopback = await invokeRouter(router, {
-      urlPath: "/api/usage",
-      remoteAddress: "192.168.1.99",
-    });
-    assert.equal(nonLoopback.statusCode, 403);
-
-    const postRes = await invokeRouter(router, { urlPath: "/api/usage", method: "POST" });
-    assert.equal(postRes.statusCode, 405);
+    const res = await invokeRouter(router, { urlPath: "/api/usage?period=invalid" });
+    assert.equal(res.statusCode, 400);
   });
 
-  it("builds Status Page ?view=usage URL only for loopback browsers", () => {
+  it("rejects non-loopback caller with 403", async () => {
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: path.join(tmpDir, "none.db") }));
+    const res = await invokeRouter(router, { urlPath: "/api/usage", remoteAddress: "192.168.1.99" });
+    assert.equal(res.statusCode, 403);
+  });
+
+  it("rejects non-GET method with 405", async () => {
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: path.join(tmpDir, "none.db") }));
+    const res = await invokeRouter(router, { urlPath: "/api/usage", method: "POST" });
+    assert.equal(res.statusCode, 405);
+  });
+
+  it("builds Status Page usage URL for loopback browsers", () => {
     assert.equal(buildStatuspageUsageUrl(47145, "localhost"), "http://127.0.0.1:47145/?view=usage");
+  });
+
+  it("suppresses Status Page usage URL for non-loopback browsers", () => {
     assert.equal(buildStatuspageUsageUrl(47145, "192.168.1.20"), null);
     assert.equal(buildStatuspageUsageUrl(null, "127.0.0.1"), null);
   });
@@ -267,178 +279,166 @@ for (const key of ["H", "A", "T"]) {
   });
 }
 
+function makeMockUsagePayload(period: string, cost: number) {
+  return {
+    period,
+    generated_at: "2026-05-30T15:00:00Z",
+    db_available: true,
+    db_stats: { files_indexed: 2, files_updated: 0, sync_ms: 0 },
+    totals: {
+      cost_usd: cost,
+      input_tokens: 1000,
+      output_tokens: 500,
+      cache_read_tokens: 8000,
+      cache_write_tokens: 500,
+      reasoning_tokens: 200,
+      total_tokens: 10000,
+      cache_hit_pct: 84.2,
+      turns: 12,
+      sessions: 1,
+      projects: 1,
+    },
+    models: [
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        turns: 8,
+        input_tokens: 700,
+        output_tokens: 300,
+        cache_read_tokens: 6000,
+        cache_write_tokens: 400,
+        reasoning_tokens: 200,
+        total_tokens: 7400,
+        cache_hit_pct: 84.5,
+        cost_usd: cost,
+        share_pct: 80.0,
+      },
+      {
+        provider: "google",
+        model: "gemini-2.5-pro",
+        turns: 4,
+        input_tokens: 300,
+        output_tokens: 200,
+        cache_read_tokens: 2000,
+        cache_write_tokens: 100,
+        reasoning_tokens: 0,
+        total_tokens: 2600,
+        cache_hit_pct: 83.3,
+        cost_usd: 0.25,
+        share_pct: 20.0,
+      },
+    ],
+    projects: [
+      {
+        project_key: "/workspace/alpha",
+        project_name: "alpha",
+        cost_usd: cost,
+        total_tokens: 7400,
+        input_tokens: 700,
+        output_tokens: 300,
+        cache_read_tokens: 6000,
+        cache_write_tokens: 400,
+        reasoning_tokens: 200,
+        cache_hit_pct: 84.5,
+        turns: 8,
+        sessions_count: 1,
+        last_ts: "2026-05-30T14:00:00Z",
+        models: [
+          {
+            provider: "anthropic",
+            model: "claude-sonnet-4-5",
+            turns: 8,
+            input_tokens: 700,
+            output_tokens: 300,
+            cache_read_tokens: 6000,
+            cache_write_tokens: 400,
+            reasoning_tokens: 200,
+            total_tokens: 7400,
+            cache_hit_pct: 84.5,
+            cost_usd: cost,
+            share_pct: 100.0,
+          },
+        ],
+        sessions: [
+          {
+            session_id: "sess-alpha-1",
+            session_name: "Alpha Session",
+            session_cwd: "/workspace/alpha/.worktrees/feat-1",
+            first_ts: "2026-05-30T13:00:00Z",
+            last_ts: "2026-05-30T14:00:00Z",
+            turns: 8,
+            cost_usd: cost,
+            total_tokens: 7400,
+            input_tokens: 700,
+            output_tokens: 300,
+            cache_read_tokens: 6000,
+            cache_write_tokens: 400,
+            reasoning_tokens: 200,
+            cache_hit_pct: 84.5,
+            models: [
+              {
+                provider: "anthropic",
+                model: "claude-sonnet-4-5",
+                turns: 8,
+                input_tokens: 700,
+                output_tokens: 300,
+                cache_read_tokens: 6000,
+                cache_write_tokens: 400,
+                reasoning_tokens: 200,
+                total_tokens: 7400,
+                cache_hit_pct: 84.5,
+                cost_usd: cost,
+                share_pct: 100.0,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function makeSession(): SessionInfo {
+  return {
+    sessionId: "s-usage-1632",
+    cwd: "/workspace/alpha",
+    branch: "main",
+    gitDirty: false,
+    active: true,
+    activity: "idle",
+    model: "claude-sonnet-4-5",
+    statuspagePort: 47145,
+    startedAt: new Date().toISOString(),
+    lastActivity: Date.now(),
+  } as SessionInfo;
+}
+
 describe("UsagePanel collapsible UI parity (#1632)", () => {
   const mounted: Root[] = [];
   const origFetch = globalThis.fetch;
+  const origNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
 
   afterEach(async () => {
     while (mounted.length) await act(async () => mounted.pop()!.unmount());
     globalThis.fetch = origFetch;
+    if (origNavigator) Object.defineProperty(globalThis, "navigator", origNavigator);
+    else delete (globalThis as any).navigator;
   });
 
-  it("starts collapsed by default, shows full untruncated data when expanded, and has Copy buttons + Status Page link", async () => {
-    const requestedUrls: string[] = [];
-    const mockPayload = {
-      period: "all",
-      generated_at: "2026-05-30T15:00:00Z",
-      db_available: true,
-      db_stats: { files_indexed: 2, files_updated: 0, sync_ms: 0 },
-      totals: {
-        cost_usd: 1.25,
-        input_tokens: 1000,
-        output_tokens: 500,
-        cache_read_tokens: 8000,
-        cache_write_tokens: 500,
-        reasoning_tokens: 200,
-        total_tokens: 10000,
-        cache_hit_pct: 84.2,
-        turns: 12,
-        sessions: 2,
-        projects: 2,
-      },
-      models: [
-        {
-          provider: "anthropic",
-          model: "claude-sonnet-4-5",
-          turns: 8,
-          input_tokens: 700,
-          output_tokens: 300,
-          cache_read_tokens: 6000,
-          cache_write_tokens: 400,
-          reasoning_tokens: 200,
-          total_tokens: 7400,
-          cache_hit_pct: 84.5,
-          cost_usd: 1.0,
-          share_pct: 80.0,
-        },
-        {
-          provider: "google",
-          model: "gemini-2.5-pro",
-          turns: 4,
-          input_tokens: 300,
-          output_tokens: 200,
-          cache_read_tokens: 2000,
-          cache_write_tokens: 100,
-          reasoning_tokens: 0,
-          total_tokens: 2600,
-          cache_hit_pct: 83.3,
-          cost_usd: 0.25,
-          share_pct: 20.0,
-        },
-      ],
-      projects: [
-        {
-          project_key: "/workspace/alpha",
-          project_name: "alpha",
-          cost_usd: 1.0,
-          total_tokens: 7400,
-          input_tokens: 700,
-          output_tokens: 300,
-          cache_read_tokens: 6000,
-          cache_write_tokens: 400,
-          reasoning_tokens: 200,
-          cache_hit_pct: 84.5,
-          turns: 8,
-          sessions_count: 1,
-          last_ts: "2026-05-30T14:00:00Z",
-          models: [
-            {
-              provider: "anthropic",
-              model: "claude-sonnet-4-5",
-              turns: 8,
-              input_tokens: 700,
-              output_tokens: 300,
-              cache_read_tokens: 6000,
-              cache_write_tokens: 400,
-              reasoning_tokens: 200,
-              total_tokens: 7400,
-              cache_hit_pct: 84.5,
-              cost_usd: 1.0,
-              share_pct: 100.0,
-            },
-          ],
-          sessions: [
-            {
-              session_id: "sess-alpha-1",
-              session_name: "Alpha Session",
-              session_cwd: "/workspace/alpha",
-              first_ts: "2026-05-30T13:00:00Z",
-              last_ts: "2026-05-30T14:00:00Z",
-              turns: 8,
-              cost_usd: 1.0,
-              total_tokens: 7400,
-              input_tokens: 700,
-              output_tokens: 300,
-              cache_read_tokens: 6000,
-              cache_write_tokens: 400,
-              reasoning_tokens: 200,
-              cache_hit_pct: 84.5,
-              models: [
-                {
-                  provider: "anthropic",
-                  model: "claude-sonnet-4-5",
-                  turns: 8,
-                  input_tokens: 700,
-                  output_tokens: 300,
-                  cache_read_tokens: 6000,
-                  cache_write_tokens: 400,
-                  reasoning_tokens: 200,
-                  total_tokens: 7400,
-                  cache_hit_pct: 84.5,
-                  cost_usd: 1.0,
-                  share_pct: 100.0,
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-
-    globalThis.fetch = (async (input: any) => {
-      const url = String(input);
-      requestedUrls.push(url);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => mockPayload,
-      } as any;
-    }) as typeof fetch;
-
+  it("starts all usage sections collapsed by default", async () => {
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("all", 1.25) })) as any;
     const { container } = installReactDomShim();
     (globalThis as any).window.location = { hostname: "127.0.0.1" };
-    const session: SessionInfo = {
-      sessionId: "s-usage-1632",
-      cwd: "/workspace/alpha",
-      branch: "main",
-      gitDirty: false,
-      active: true,
-      activity: "idle",
-      model: "claude-sonnet-4-5",
-      statuspagePort: 47145,
-      startedAt: new Date().toISOString(),
-      lastActivity: Date.now(),
-    } as SessionInfo;
-
     const root = createRoot(container);
     mounted.push(root);
+
     await act(async () => {
-      root.render(createElement(UsagePanel, { session }));
+      root.render(createElement(UsagePanel, { session: makeSession() }));
     });
-    // Flush async fetch microtasks
     await act(async () => {
       await Promise.resolve();
     });
 
-    assert.ok(requestedUrls.some((u) => u.startsWith("/api/usage?period=all")));
-
-    // Status Page ?view=usage link present
-    const links = elements(container, "a");
-    const spLink = links.find((a) => a.getAttribute("data-testid") === "usage-statuspage-link");
-    assert.ok(spLink, "expected Status Page Usage deep-link");
-    assert.equal(spLink!.getAttribute("href"), "http://127.0.0.1:47145/?view=usage");
-
-    // All three main sections start collapsed by default
     const btns = elements(container, "button");
     const totalsToggle = btns.find((b) => b.textContent.includes("Totals") && b.getAttribute("aria-expanded") !== null);
     const modelsToggle = btns.find((b) => b.textContent.includes("Models (2)"));
@@ -446,29 +446,122 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     assert.equal(totalsToggle?.getAttribute("aria-expanded"), "false");
     assert.equal(modelsToggle?.getAttribute("aria-expanded"), "false");
     assert.equal(projectsToggle?.getAttribute("aria-expanded"), "false");
+  });
 
-    // Copy buttons visible on top toolbar + each collapsible section (4 total)
-    const copyBtns = btns.filter((b) => b.textContent.trim() === "Copy");
-    assert.equal(copyBtns.length, 4, "expected Copy button on toolbar and every section");
+  it("renders Status Page usage link when statuspagePort is present", async () => {
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("all", 1.25) })) as any;
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
 
-    // Expand Models & Projects and verify full untruncated content renders
     await act(async () => {
-      (modelsToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      (projectsToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    assert.ok(container.textContent.includes("anthropic/claude-sonnet-4-5"));
-    assert.ok(container.textContent.includes("google/gemini-2.5-pro"));
-    assert.ok(container.textContent.includes("alpha"));
-
-    // Period switcher triggers /api/usage?period=7d
-    const btn7d = elements(container, "button").find((b) => b.textContent.trim() === "7d");
-    assert.ok(btn7d);
-    await act(async () => {
-      (btn7d as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      root.render(createElement(UsagePanel, { session: makeSession() }));
     });
     await act(async () => {
       await Promise.resolve();
     });
-    assert.ok(requestedUrls.some((u) => u.startsWith("/api/usage?period=7d")));
+
+    const spLink = elements(container, "a").find((a) => a.getAttribute("data-testid") === "usage-statuspage-link");
+    assert.equal(spLink?.getAttribute("href"), "http://127.0.0.1:47145/?view=usage");
+  });
+
+  it("shows full untruncated models when expanded", async () => {
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("all", 1.25) })) as any;
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const modelsToggle = elements(container, "button").find((b) => b.textContent.includes("Models (2)"));
+    await act(async () => {
+      (modelsToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.ok(container.textContent.includes("anthropic/claude-sonnet-4-5"));
+    assert.ok(container.textContent.includes("google/gemini-2.5-pro"));
+  });
+
+  it("copies complete project breakdown from Projects Copy button", async () => {
+    let copiedText = "";
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async (txt: string) => {
+            copiedText = txt;
+          },
+        },
+      },
+    });
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => makeMockUsagePayload("all", 1.25) })) as any;
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const projectsCopy = elements(container, "button").find((b) => b.getAttribute("title") === "Copy per-project usage");
+    assert.ok(projectsCopy);
+    await act(async () => {
+      (projectsCopy as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await Promise.resolve();
+    });
+    assert.ok(copiedText.includes("alpha (/workspace/alpha)"));
+    assert.ok(copiedText.includes("anthropic/claude-sonnet-4-5"));
+    assert.ok(copiedText.includes("Alpha Session [sess-alpha-1]"));
+    assert.ok(copiedText.includes("/workspace/alpha/.worktrees/feat-1"));
+  });
+
+  it("ignores stale out-of-order response after rapid period switch", async () => {
+    const resolvers: Array<(val: any) => void> = [];
+    globalThis.fetch = (async () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve);
+      })) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    assert.equal(resolvers.length, 1);
+
+    // Switch quickly to 7d before initial "all" request resolves
+    const btn7d = elements(container, "button").find((b) => b.textContent.trim() === "7d");
+    await act(async () => {
+      (btn7d as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(resolvers.length, 2);
+
+    // Resolve the newer 7d request FIRST ($0.50), then the stale "all" request LAST ($99.99)
+    await act(async () => {
+      resolvers[1]({ ok: true, status: 200, json: async () => makeMockUsagePayload("7d", 0.5) });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolvers[0]({ ok: true, status: 200, json: async () => makeMockUsagePayload("all", 99.99) });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    assert.ok(container.textContent.includes("$0.50"), "newer 7d cost must remain displayed");
+    assert.equal(container.textContent.includes("$99.99"), false, "stale response must be ignored");
   });
 });

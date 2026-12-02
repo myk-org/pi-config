@@ -265,8 +265,8 @@ __SHARED_THEME_CSS__
   }
   .usage-search:focus { border-color: var(--info); }
   .usage-refresh-btn {
-    padding: 5px 10px; border-radius: 6px; border: 1px solid #2f4d3a; background: #17331f;
-    color: #3fb950; font: 600 12px var(--mono); cursor: pointer;
+    padding: 5px 10px; border-radius: 6px; border: 1px solid var(--ok); background: var(--ok-soft);
+    color: var(--ok); font: 600 12px var(--mono); cursor: pointer;
   }
   .usage-refresh-btn:disabled { opacity: 0.6; cursor: wait; }
   .usage-sync-meta { font: 11px var(--mono); color: var(--text-3); }
@@ -305,7 +305,7 @@ __SHARED_THEME_CSS__
   .usage-row-title { font-weight: 600; font-size: 14px; color: var(--text-1); overflow-wrap: anywhere; }
   .usage-row-sub { font: 11px var(--mono); color: var(--text-3); overflow-wrap: anywhere; }
   .usage-row-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--text-2); }
-  .usage-cost-badge { font: 600 12px var(--mono); color: var(--ok); background: var(--ok-soft); border: 1px solid #1f4d2b; border-radius: 999px; padding: 2px 8px; }
+  .usage-cost-badge { font: 600 12px var(--mono); color: var(--ok); background: var(--ok-soft); border: 1px solid var(--ok); border-radius: 999px; padding: 2px 8px; }
   .usage-session { background: var(--surface-0); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; overflow: hidden; }
   .usage-session:last-child { margin-bottom: 0; }
   .usage-session > summary.usage-head {
@@ -1962,14 +1962,15 @@ function setActiveView(view, opts) {
       if (typeof history !== "undefined" && typeof history.replaceState === "function") {
         const params = typeof URLSearchParams === "function" ? new URLSearchParams((window.location && window.location.search) || "") : null;
         if (params) {
+          const basePath = (window.location && window.location.pathname) || "/";
           if (next === "usage") {
             params.set("view", "usage");
           } else {
             params.delete("view");
-            if (activeRepoSlug) params.set("repo", activeRepoSlug);
+            if (activeRepoSlug && !/^\/r\/[^/]+/.test(basePath)) params.set("repo", activeRepoSlug);
           }
           const qs = params.toString();
-          history.replaceState(null, "", qs ? `/?${qs}` : "/");
+          history.replaceState(null, "", qs ? `${basePath}?${qs}` : basePath);
         }
       }
     } catch (_e) {}

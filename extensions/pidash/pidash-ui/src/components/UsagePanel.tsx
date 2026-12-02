@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { createLogger } from "@/lib/create-logger";
@@ -133,10 +133,34 @@ function formatModelsCopy(models: UsageModelRow[]): string {
 function formatProjectsCopy(projects: UsageProjectRow[]): string {
   if (!projects.length) return "No project usage recorded.";
   return projects
-    .map(
-      (p) =>
+    .map((p) => {
+      const lines = [
         `${p.project_name} (${p.project_key}): ${fmtUsd(p.cost_usd)} | ${p.total_tokens.toLocaleString()} tok | cache ${p.cache_hit_pct.toFixed(1)}% | ${p.turns} turns | ${p.sessions_count} sessions`,
-    )
+      ];
+      if (p.models.length > 0) {
+        lines.push(`  Models (${p.models.length}):`);
+        for (const m of p.models) {
+          lines.push(
+            `    - ${m.provider}/${m.model}: ${fmtUsd(m.cost_usd)} (${m.share_pct.toFixed(1)}%) | ${m.total_tokens.toLocaleString()} tok | cache ${m.cache_hit_pct.toFixed(1)}% | ${m.turns} turns`,
+          );
+        }
+      }
+      if (p.sessions.length > 0) {
+        lines.push(`  Sessions (${p.sessions.length}):`);
+        for (const s of p.sessions) {
+          const label = s.session_name || s.session_id;
+          lines.push(
+            `    - ${label} [${s.session_id}]${s.session_cwd ? ` (${s.session_cwd})` : ""}: ${fmtUsd(s.cost_usd)} | ${s.total_tokens.toLocaleString()} tok | cache ${s.cache_hit_pct.toFixed(1)}% | ${s.turns} turns`,
+          );
+          for (const sm of s.models) {
+            lines.push(
+              `      * ${sm.provider}/${sm.model}: ${fmtUsd(sm.cost_usd)} | ${sm.total_tokens.toLocaleString()} tok | ${sm.turns} turns`,
+            );
+          }
+        }
+      }
+      return lines.join("\n");
+    })
     .join("\n");
 }
 
@@ -164,13 +188,25 @@ export function UsagePanel({ session, notify }: Props) {
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(() => new Set());
   const [expandedSessions, setExpandedSessions] = useState<Set<string>>(() => new Set());
 
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
   const fetchUsage = useCallback(
     async (targetPeriod: UsagePeriod) => {
+      abortRef.current?.abort();
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      abortRef.current = controller;
+      const reqSeq = ++requestSeqRef.current;
+
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch(`/api/usage?period=${encodeURIComponent(targetPeriod)}`, { cache: "no-store" });
+        const res = await fetch(`/api/usage?period=${encodeURIComponent(targetPeriod)}`, {
+          cache: "no-store",
+          signal: controller?.signal,
+        });
         const body = await res.json();
+        if (reqSeq !== requestSeqRef.current) return;
         if (!res.ok) {
           throw new Error(body?.error || `HTTP ${res.status}`);
         }
@@ -181,11 +217,14 @@ export function UsagePanel({ session, notify }: Props) {
           models: Array.isArray(body?.models) ? body.models.length : 0,
         });
       } catch (err: any) {
+        if (reqSeq !== requestSeqRef.current || err?.name === "AbortError") return;
         const msg = String(err?.message ?? err ?? "Failed to load usage");
         log.warn("failed to load /api/usage", { period: targetPeriod, error: msg });
         setError(msg);
       } finally {
-        setLoading(false);
+        if (reqSeq === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [],
@@ -193,6 +232,9 @@ export function UsagePanel({ session, notify }: Props) {
 
   useEffect(() => {
     void fetchUsage(period);
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [period, fetchUsage]);
 
   useEffect(() => {
