@@ -810,3 +810,32 @@ def test_verify_statuspage_fails_when_usage_tree_missing(tmp_path: Path) -> None
         rendered.replace('id="usage-tree-toggle"', 'id="removed-toggle"'), encoding="utf-8"
     )
     assert verify_statuspage.main(["--out", str(out_dir)]) == 1
+
+
+def test_duplicate_session_ids_receive_unique_session_keys(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    (sessions_dir / "--workspace-dup--").mkdir(parents=True)
+    (sessions_dir / "--workspace-dup-.worktrees-wt1--").mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    (sessions_dir / "--workspace-dup--" / "a.jsonl").write_text(
+        _session_header("shared-session-uuid-1234567890", "/workspace/dup", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.50
+        ),
+        encoding="utf-8",
+    )
+    (sessions_dir / "--workspace-dup-.worktrees-wt1--" / "b.jsonl").write_text(
+        _session_header("shared-session-uuid-1234567890", "/workspace/dup/.worktrees/wt1", "2026-05-10T10:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T10:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.20
+        ),
+        encoding="utf-8",
+    )
+
+    data = usage_db.sync_and_query_usage(period="all", db_path=db_path, sessions_dir=sessions_dir, force=True)
+    sessions = data["projects"][0]["sessions"]
+    assert len(sessions) == 2
+    assert sessions[0]["session_key"] != sessions[1]["session_key"]
+    assert sessions[0]["session_key"].startswith("shared-session-uuid-1234567890#")
+    assert sessions[1]["session_key"].startswith("shared-session-uuid-1234567890#")

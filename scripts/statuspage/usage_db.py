@@ -1112,12 +1112,21 @@ def query_usage(
     total_sessions_count = 0
 
     for proj in projects_acc.values():
-        sessions_list: list[dict[str, Any]] = []
+        sid_counts: dict[str, int] = {}
         for sess in proj["sessions"].values():
+            sid = str(sess["session_id"])
+            sid_counts[sid] = sid_counts.get(sid, 0) + 1
+        sessions_list: list[dict[str, Any]] = []
+        for fpath, sess in proj["sessions"].items():
+            sid = str(sess["session_id"])
+            s_key = (
+                sid if sid_counts.get(sid, 0) <= 1 else f"{sid}#{hashlib.sha256(fpath.encode('utf-8')).hexdigest()[:8]}"
+            )
             s_cost = round(float(sess["cost_usd"]), 6)
             s_models = _finalize_models(sess["models"], s_cost, int(sess["total_tokens"]))
             sessions_list.append({
-                "session_id": sess["session_id"],
+                "session_key": s_key,
+                "session_id": sid,
                 "session_name": sess["session_name"],
                 "session_cwd": sess["session_cwd"],
                 "first_ts": sess["first_ts"],

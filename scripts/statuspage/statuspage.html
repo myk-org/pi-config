@@ -1827,11 +1827,22 @@ function filterUsageByModelQuery(raw, query) {
   };
 }
 
+function sessionKeyOf(s) {
+  return String((s && (s.session_key || s.session_id)) || "");
+}
+
+function findMatchingSession(sessions, selectedKey) {
+  if (!selectedKey || !Array.isArray(sessions)) return null;
+  return sessions.find((s) => sessionKeyOf(s) === selectedKey)
+    || sessions.find((s) => String((s && s.session_id) || "") === selectedKey)
+    || null;
+}
+
 function sessionDisplayLabel(s) {
   const name = String((s && s.session_name) || "").trim();
   if (name) return name;
   const sid = String((s && s.session_id) || "").trim();
-  return sid ? sid.slice(0, 16) : "session";
+  return sid || "session";
 }
 
 function shortDate(iso) {
@@ -1901,10 +1912,10 @@ function renderUsageSidebarTree(raw) {
     const sessionsHtml = isProjExpanded
       ? `<div class="usage-tree-sessions">${sessions.length
           ? sessions.map((s) => {
-              const sid = String(s.session_id || "");
-              const isSessActive = activeView === "usage" && usageSelectedProject === pKey && usageSelectedSession === sid;
+              const sKey = sessionKeyOf(s);
+              const isSessActive = activeView === "usage" && usageSelectedProject === pKey && usageSelectedSession === sKey;
               const sLabel = sessionDisplayLabel(s);
-              return `<button type="button" class="usage-tree-sess-btn${isSessActive ? " active" : ""}" data-usage-sess-proj="${esc(pKey)}" data-usage-sess="${esc(sid)}" title="${esc(`${sLabel} (${sid}) · ${fmtUsd(s.cost_usd)}`)}">`
+              return `<button type="button" class="usage-tree-sess-btn${isSessActive ? " active" : ""}" data-usage-sess-proj="${esc(pKey)}" data-usage-sess="${esc(sKey)}" title="${esc(`${sLabel} (${s.session_id || sKey}) · ${fmtUsd(s.cost_usd)}`)}">`
                 + `<span class="usage-tree-label">${esc(sLabel)}</span>`
                 + `<span class="usage-tree-cost">${esc(fmtUsd(s.cost_usd))}</span>`
                 + `</button>`;
@@ -2032,13 +2043,14 @@ function renderTop5SessionsTable(projKey, projLabel, sessions, projCost, projTok
   const top5 = sessions.slice(0, 5);
   const rows = top5.map((s) => {
     const sid = String(s.session_id || "");
+    const sKey = sessionKeyOf(s);
     const share = Math.max(0, Math.min(100, calcSharePct(Number(s.cost_usd) || 0, projCost, Number(s.total_tokens) || 0, projTok)));
     const lastActive = s.last_ts ? genLocal(s.last_ts) : "—";
     const subParts = [sid];
     if (s.session_cwd && s.session_cwd !== projKey) subParts.push(s.session_cwd);
-    return `<tr class="usage-click-row" data-select-session="${esc(sid)}">
+    return `<tr class="usage-click-row" data-select-session="${esc(sKey)}">
       <td>
-        <button type="button" class="usage-row-link" data-select-session="${esc(sid)}">${esc(sessionDisplayLabel(s))}</button>
+        <button type="button" class="usage-row-link" data-select-session="${esc(sKey)}">${esc(sessionDisplayLabel(s))}</button>
         <span class="usage-row-sub">${esc(subParts.join(" · "))}</span>
       </td>
       <td class="num-col">${esc(lastActive)}</td>
@@ -2100,10 +2112,10 @@ function renderUsageView(raw) {
     ? filteredProjects.find((p) => String(p.project_key || "") === usageSelectedProject) || null
     : null;
   const rawSess = (rawProj && usageSelectedSession)
-    ? (rawProj.sessions || []).find((s) => String(s.session_id || "") === usageSelectedSession) || null
+    ? findMatchingSession(rawProj.sessions || [], usageSelectedSession)
     : null;
   const scopedSess = (scopedProj && usageSelectedSession)
-    ? (scopedProj.sessions || []).find((s) => String(s.session_id || "") === usageSelectedSession) || null
+    ? findMatchingSession(scopedProj.sessions || [], usageSelectedSession)
     : null;
 
   const zeroTotals = { cost_usd: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cache_hit_pct: 0, turns: 0, sessions: 0, projects: 0, sessions_count: 0 };

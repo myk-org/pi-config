@@ -1752,6 +1752,7 @@ export interface UsageModelSummary extends UsageModelAcc {
 }
 
 export interface UsageSessionSummary {
+  session_key: string;
   session_id: string;
   session_name: string;
   session_cwd: string;
@@ -2180,10 +2181,19 @@ export function collectUsage(
     let totalSessions = 0;
 
     for (const proj of projectsAcc.values()) {
-      const sessionsOut: UsageSessionSummary[] = [];
+      const sidCounts = new Map<string, number>();
       for (const sess of proj.sessions.values()) {
+        sidCounts.set(sess.session_id, (sidCounts.get(sess.session_id) ?? 0) + 1);
+      }
+      const sessionsOut: UsageSessionSummary[] = [];
+      for (const [fPath, sess] of proj.sessions.entries()) {
+        const sKey =
+          (sidCounts.get(sess.session_id) ?? 0) <= 1
+            ? sess.session_id
+            : `${sess.session_id}#${createHash("sha256").update(fPath).digest("hex").slice(0, 8)}`;
         const sCost = roundUsageCost(sess.cost_usd);
         sessionsOut.push({
+          session_key: sKey,
           session_id: sess.session_id,
           session_name: sess.session_name,
           session_cwd: sess.session_cwd,

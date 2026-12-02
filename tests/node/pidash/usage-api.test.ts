@@ -708,4 +708,86 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     assert.ok(container.textContent.includes("Beta Run"));
     assert.equal(globalThis.localStorage.getItem("pidash.usage.project"), "/workspace/beta");
   });
+
+  it("displays full untruncated session ids for unnamed sessions", async () => {
+    const longId = "01a23716-9b79-7280-a7df-522805855bd5";
+    const payload = makeMockUsagePayload("today", 1.25);
+    payload.projects[0].sessions[0].session_name = "";
+    payload.projects[0].sessions[0].session_id = longId;
+    (payload.projects[0].sessions[0] as any).session_key = longId;
+
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => payload })) as any;
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const treeToggle = elements(container, "button").find((b) => b.textContent.includes("Projects Tree (1)"));
+    await act(async () => {
+      (treeToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const projExpand = elements(container, "button").find((b) => b.getAttribute("aria-label") === "Toggle sessions for alpha");
+    await act(async () => {
+      (projExpand as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.ok(container.textContent.includes(longId), "expanded tree must show full untruncated session id");
+  });
+
+  it("selects distinct copied sessions sharing the same session_id via session_key", async () => {
+    const sharedId = "dup-session-id-9999999999999999";
+    const payload = makeMockUsagePayload("today", 1.5);
+    payload.projects[0].sessions = [
+      {
+        ...payload.projects[0].sessions[0],
+        session_id: sharedId,
+        session_name: "Copy One",
+        cost_usd: 1.0,
+      },
+      {
+        ...payload.projects[0].sessions[0],
+        session_id: sharedId,
+        session_name: "Copy Two",
+        cost_usd: 0.5,
+      },
+    ];
+    (payload.projects[0].sessions[0] as any).session_key = `${sharedId}#aaaaaaaa`;
+    (payload.projects[0].sessions[1] as any).session_key = `${sharedId}#bbbbbbbb`;
+
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => payload })) as any;
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const treeToggle = elements(container, "button").find((b) => b.textContent.includes("Projects Tree (1)"));
+    await act(async () => {
+      (treeToggle as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const projExpand = elements(container, "button").find((b) => b.getAttribute("aria-label") === "Toggle sessions for alpha");
+    await act(async () => {
+      (projExpand as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const copyTwoBtn = elements(container, "button").find((b) => b.textContent.includes("Copy Two"));
+    assert.ok(copyTwoBtn);
+    await act(async () => {
+      (copyTwoBtn as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    assert.ok(container.textContent.includes("$0.50"), "selecting second duplicate session must show its $0.50 cost");
+    assert.equal(globalThis.localStorage.getItem("pidash.usage.session"), `${sharedId}#bbbbbbbb`);
+  });
 });

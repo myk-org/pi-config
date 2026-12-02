@@ -26,6 +26,7 @@ export interface UsageModelRow {
 }
 
 export interface UsageSessionRow {
+  session_key?: string;
   session_id: string;
   session_name: string;
   session_cwd: string;
@@ -178,10 +179,14 @@ function fmtTok(val: number): string {
   return String(n);
 }
 
+function sessionKeyOf(s: UsageSessionRow): string {
+  return s.session_key || s.session_id;
+}
+
 function sessionLabel(s: UsageSessionRow): string {
   const name = (s.session_name || "").trim();
   if (name) return name;
-  return s.session_id ? s.session_id.slice(0, 16) : "session";
+  return s.session_id || "session";
 }
 
 function formatTotalsCopy(scopeTitle: string, period: UsagePeriod, t: ScopedTotals): string {
@@ -370,7 +375,11 @@ export function UsagePanel({ session, notify }: Props) {
 
   const activeSession = useMemo(() => {
     if (!activeProject || !selectedSessionId) return null;
-    return activeProject.sessions.find((s) => s.session_id === selectedSessionId) ?? null;
+    return (
+      activeProject.sessions.find((s) => sessionKeyOf(s) === selectedSessionId) ??
+      activeProject.sessions.find((s) => s.session_id === selectedSessionId) ??
+      null
+    );
   }, [activeProject, selectedSessionId]);
 
   const toggleProjectExpand = (projectKey: string) => {
@@ -408,8 +417,7 @@ export function UsagePanel({ session, notify }: Props) {
 
   const sessionDisplayName = useMemo(() => {
     if (activeSession) return sessionLabel(activeSession);
-    if (!selectedSessionId) return "";
-    return selectedSessionId.slice(0, 16);
+    return selectedSessionId;
   }, [activeSession, selectedSessionId]);
 
   const scoped = useMemo(() => {
@@ -743,7 +751,7 @@ export function UsagePanel({ session, notify }: Props) {
                 {selectedProjectKey && selectedSessionId ? (
                   <div className="p-2.5 space-y-1 font-mono text-[11px] text-muted-foreground">
                     <div className="break-all">
-                      <span className="text-foreground font-semibold">id:</span> {selectedSessionId}
+                      <span className="text-foreground font-semibold">id:</span> {activeSession?.session_id ?? selectedSessionId}
                     </div>
                     {activeSession?.session_cwd && (
                       <div className="break-all">
@@ -765,24 +773,30 @@ export function UsagePanel({ session, notify }: Props) {
                   (activeProject?.sessions ?? []).length === 0 ? (
                     <div className="p-2.5 text-muted-foreground text-[11px]">No sessions recorded in this period.</div>
                   ) : (
-                    (activeProject?.sessions ?? []).slice(0, 5).map((s) => (
-                      <button
-                        key={s.session_id}
-                        type="button"
-                        onClick={() => selectSession(selectedProjectKey, s.session_id)}
-                        className="w-full text-left p-2.5 hover:bg-accent/20 transition-colors space-y-0.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-foreground break-all">{sessionLabel(s)}</span>
-                          <span className="font-mono text-[11px] text-green-500 shrink-0">{fmtUsd(s.cost_usd)}</span>
-                        </div>
-                        <div className="font-mono text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
-                          <span>{s.turns} turns</span>
-                          <span>{s.total_tokens.toLocaleString()} tok</span>
-                          <span>cache {s.cache_hit_pct.toFixed(1)}%</span>
-                        </div>
-                      </button>
-                    ))
+                    (activeProject?.sessions ?? []).slice(0, 5).map((s) => {
+                      const sKey = sessionKeyOf(s);
+                      return (
+                        <button
+                          key={sKey}
+                          type="button"
+                          onClick={() => selectSession(selectedProjectKey, sKey)}
+                          className="w-full text-left p-2.5 hover:bg-accent/20 transition-colors space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-foreground break-all">{sessionLabel(s)}</span>
+                            <span className="font-mono text-[11px] text-green-500 shrink-0">{fmtUsd(s.cost_usd)}</span>
+                          </div>
+                          {s.session_name && (
+                            <div className="font-mono text-[10px] text-muted-foreground break-all">{s.session_id}</div>
+                          )}
+                          <div className="font-mono text-[10px] text-muted-foreground flex flex-wrap gap-x-2">
+                            <span>{s.turns} turns</span>
+                            <span>{s.total_tokens.toLocaleString()} tok</span>
+                            <span>cache {s.cache_hit_pct.toFixed(1)}%</span>
+                          </div>
+                        </button>
+                      );
+                    })
                   )
                 ) : data.projects.length === 0 ? (
                   <div className="p-2.5 text-muted-foreground text-[11px]">No project usage recorded in this period.</div>
@@ -928,22 +942,28 @@ export function UsagePanel({ session, notify }: Props) {
                           {isExpanded && (
                             <div className="pl-5 space-y-0.5">
                               {p.sessions.map((s) => {
+                                const sKey = sessionKeyOf(s);
                                 const isSessActive =
-                                  selectedProjectKey === p.project_key && selectedSessionId === s.session_id;
+                                  selectedProjectKey === p.project_key && selectedSessionId === sKey;
                                 return (
                                   <button
-                                    key={s.session_id}
+                                    key={sKey}
                                     type="button"
-                                    onClick={() => selectSession(p.project_key, s.session_id)}
+                                    onClick={() => selectSession(p.project_key, sKey)}
                                     className={cn(
-                                      "w-full flex items-center justify-between gap-2 px-1.5 py-0.5 rounded text-left font-mono text-[10px] transition-colors",
+                                      "w-full flex flex-col gap-0.5 px-1.5 py-0.5 rounded text-left font-mono text-[10px] transition-colors",
                                       isSessActive
                                         ? "bg-primary/15 text-foreground font-semibold"
                                         : "text-muted-foreground hover:text-foreground hover:bg-accent/20",
                                     )}
                                   >
-                                    <span className="break-all">{sessionLabel(s)}</span>
-                                    <span className="text-green-500 shrink-0">{fmtUsd(s.cost_usd)}</span>
+                                    <div className="flex items-center justify-between gap-2 w-full">
+                                      <span className="break-all">{sessionLabel(s)}</span>
+                                      <span className="text-green-500 shrink-0">{fmtUsd(s.cost_usd)}</span>
+                                    </div>
+                                    {s.session_name && (
+                                      <span className="text-[9px] text-muted-foreground/80 break-all">{s.session_id}</span>
+                                    )}
                                   </button>
                                 );
                               })}
