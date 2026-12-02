@@ -34,17 +34,44 @@ export function parseBindAddress(raw: unknown): string | null {
   return trimmed;
 }
 
-/** True when `addr` is a loopback address (`127.0.0.0/8`, `::1`, `::ffff:127.x`, or `localhost`). */
-export function isLoopbackBindAddress(addr: string | undefined | null): boolean {
-  if (!addr) return false;
+/**
+ * Canonicalize an IP string for equality comparisons: strips optional IPv6 brackets,
+ * compresses IPv6 spellings to RFC 5952 canonical form via the built-in WHATWG URL
+ * parser, and unwraps IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1` / `::ffff:7f00:1`)
+ * into dotted IPv4.
+ */
+export function normalizeIpAddress(addr: string | undefined | null): string {
+  if (!addr) return "";
   let normalized = addr.trim().toLowerCase();
   if (normalized.startsWith("[") && normalized.endsWith("]")) {
     normalized = normalized.slice(1, -1);
   }
   if (normalized.startsWith("::ffff:")) {
-    normalized = normalized.slice(7);
+    const tail = normalized.slice(7);
+    if (net.isIPv4(tail)) return tail;
   }
-  if (normalized === "localhost" || normalized === "::1" || normalized === "0:0:0:0:0:0:0:1") {
+  if (net.isIPv6(normalized)) {
+    try {
+      const canon = new URL(`http://[${normalized}]/`).hostname.slice(1, -1).toLowerCase();
+      const v4Mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canon);
+      if (v4Mapped) {
+        const hi = Number.parseInt(v4Mapped[1], 16);
+        const lo = Number.parseInt(v4Mapped[2], 16);
+        return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      }
+      return canon;
+    } catch {
+      return normalized;
+    }
+  }
+  return normalized;
+}
+
+/** True when `addr` is a loopback address (`127.0.0.0/8`, `::1`, `::ffff:127.x`, or `localhost`). */
+export function isLoopbackBindAddress(addr: string | undefined | null): boolean {
+  const normalized = normalizeIpAddress(addr);
+  if (!normalized) return false;
+  if (normalized === "localhost" || normalized === "::1") {
     return true;
   }
   return net.isIPv4(normalized) && normalized.startsWith("127.");
@@ -52,12 +79,8 @@ export function isLoopbackBindAddress(addr: string | undefined | null): boolean 
 
 /** True when `addr` is an all-interfaces wildcard bind (`0.0.0.0`, `::`, `0:0:0:0:0:0:0:0`). */
 export function isWildcardBindAddress(addr: string | undefined | null): boolean {
-  if (!addr) return false;
-  let normalized = addr.trim().toLowerCase();
-  if (normalized.startsWith("[") && normalized.endsWith("]")) {
-    normalized = normalized.slice(1, -1);
-  }
-  return normalized === "0.0.0.0" || normalized === "::" || normalized === "0:0:0:0:0:0:0:0";
+  const normalized = normalizeIpAddress(addr);
+  return normalized === "0.0.0.0" || normalized === "::";
 }
 
 /** Format an IP/host for placement inside a URL authority (brackets IPv6 addresses). */
@@ -77,27 +100,15 @@ export function formatHostForUrl(host: string): string {
  * - Any concrete non-loopback IPv4/IPv6 bind → that exact normalized IP
  */
 export function resolveLocalProbeHost(bind: string | undefined | null): string {
-  const normalized = parseBindAddress(bind) ?? DEFAULT_BIND_ADDRESS;
-  if (isWildcardBindAddress(normalized)) {
-    return normalized.includes(":") ? "::1" : "127.0.0.1";
-  }
-  if (normalized.toLowerCase() === "0:0:0:0:0:0:0:1") {
+  const parsed = parseBindAddress(bind) ?? DEFAULT_BIND_ADDRESS;
+  const canonical = normalizeIpAddress(parsed);
+  if (canonical === "::" || canonical === "::1") {
     return "::1";
   }
-  return normalized;
-}
-
-/** Normalize an IP string by stripping optional IPv6 brackets and `::ffff:` IPv4-mapped prefix. */
-export function normalizeIpAddress(addr: string | undefined | null): string {
-  if (!addr) return "";
-  let normalized = addr.trim().toLowerCase();
-  if (normalized.startsWith("[") && normalized.endsWith("]")) {
-    normalized = normalized.slice(1, -1);
+  if (canonical === "0.0.0.0") {
+    return "127.0.0.1";
   }
-  if (normalized.startsWith("::ffff:")) {
-    normalized = normalized.slice(7);
-  }
-  return normalized;
+  return canonical || parsed;
 }
 
 /**

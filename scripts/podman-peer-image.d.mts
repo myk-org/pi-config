@@ -394,6 +394,8 @@ export declare function startHostPidashBridge(
   pidashPort?: number,
   opts?: {
     tmpDir?: string;
+    containerName?: string;
+    workspacePath?: string;
     sourceCwd?: string;
     bind?: string | null;
     homeDir?: string;

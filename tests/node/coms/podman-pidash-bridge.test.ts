@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import net from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -29,10 +29,19 @@ import {
   startHostPidashBridge,
   startHostPidiffBridge,
 } from "../../../scripts/podman-peer-image.mjs";
-import { resolveLocalProbeHost as resolveLocalProbeHostTs } from "../../../extensions/shared/lan-host.ts";
+import {
+  isLocalHostClient,
+  normalizeIpAddress,
+  resolveLocalProbeHost as resolveLocalProbeHostTs,
+} from "../../../extensions/shared/lan-host.ts";
 import { createDaemonServer } from "../../../scripts/daemon-shared.ts";
 import { createPidashApiRouter } from "../../../scripts/pidash-api.ts";
-import { handlePidashBrowserMessage } from "../../../scripts/pidash-session-state.ts";
+import {
+  decodePidashBridgeIdentity,
+  handlePidashBrowserMessage,
+  registerPidashSession,
+  type PiClient,
+} from "../../../scripts/pidash-session-state.ts";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
@@ -96,9 +105,11 @@ async function startMockDaemon(
   browserWss: WebSocketServer;
   port: number;
   seenHosts: string[];
+  seenPiHeaders: Array<Record<string, string | string[] | undefined>>;
   close: () => Promise<void>;
 }> {
   const seenHosts: string[] = [];
+  const seenPiHeaders: Array<Record<string, string | string[] | undefined>> = [];
   const server = createServer((req, res) => {
     seenHosts.push(String(req.headers.host || ""));
     if (req.url === "/api/health") {
@@ -132,6 +143,7 @@ async function startMockDaemon(
   server.on("upgrade", (req, socket, head) => {
     seenHosts.push(String(req.headers.host || ""));
     if (req.url === "/ws/pi") {
+      seenPiHeaders.push({ ...req.headers });
       piWss.handleUpgrade(req, socket, head, (ws) => piWss.emit("connection", ws, req));
     } else if (req.url === "/ws/async") {
       asyncWss.handleUpgrade(req, socket, head, (ws) => asyncWss.emit("connection", ws, req));
@@ -153,6 +165,7 @@ async function startMockDaemon(
     browserWss,
     port: addr.port,
     seenHosts,
+    seenPiHeaders,
     close: async () => {
       for (const wss of [piWss, asyncWss, browserWss]) {
         for (const client of wss.clients) {
@@ -283,6 +296,9 @@ describe("Dynamic bind-aware host dial target resolution (#1633)", () => {
         ["10.8.0.5", "10.8.0.5"],
         ["fd00::42", "fd00::42"],
         ["[fd00::42]", "fd00::42"],
+        ["fd00:0000:0000:0000:0000:0000:0000:0042", "fd00::42"],
+        ["0000:0000:0000:0000:0000:0000:0000:0001", "::1"],
+        ["0000:0000:0000:0000:0000:0000:0000:0000", "::1"],
       ];
       for (const [bind, expectedHost] of cases) {
         assert.equal(resolveLocalProbeHostMjs(bind), resolveLocalProbeHostTs(bind), `TS/MJS parity for bind=${bind}`);
@@ -377,9 +393,15 @@ describe("Dynamic bind-aware host dial target resolution (#1633)", () => {
 });
 
 describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)", () => {
-  it("enforces 0o700 dir / 0o600 bridge.sock perms, forwards /api/health, /ws/pi, /ws/async, rejects /ws/browser and /api/*, and cleans up on close", async () => {
+  it("enforces 0o700 dir / 0o600 bridge.sock perms, forwards /api/health and /ws/pi with host identity headers, rejects /ws/async, /ws/browser and /api/*, and cleans up on close", async () => {
+    const wsDir = makeTempDir("podman-pidash-ws-");
+    const containerName = "pi-peer-demo-dash-a1b2c3d4";
     const daemon = await startMockDaemon("127.0.0.1", "dash-a");
-    const bridge = await startHostPidashBridge(daemon.port, { bind: "127.0.0.1" });
+    const bridge = await startHostPidashBridge(daemon.port, {
+      bind: "127.0.0.1",
+      containerName,
+      workspacePath: wsDir,
+    });
     const { proxy, port: proxyPort } = await startTcpToUdsProxy(bridge.socketPath);
     try {
       assert.equal(statSync(bridge.bridgeDir).mode & 0o777, 0o700);
@@ -391,25 +413,38 @@ describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)"
       assert.equal(healthRes.status, 200);
       assert.deepEqual(await healthRes.json(), { status: "ok", tag: "dash-a", bind: "127.0.0.1" });
 
-      // /ws/pi allowed
-      const piWs = new WebSocket(`ws://127.0.0.1:${proxyPort}/ws/pi`);
+      // /ws/pi allowed; forged container/workspace headers are stripped and replaced with host-verified values
+      const piWs = new WebSocket(`ws://127.0.0.1:${proxyPort}/ws/pi`, {
+        headers: {
+          "X-Pi-Pidash-Bridge-Container": "pi-peer-forged-00000000",
+          "X-Pi-Pidash-Bridge-Workspace": "b64u:L2ZvcmdlZA",
+        },
+      });
       const piReply = await new Promise<string>((res, rej) => {
         piWs.once("open", () => piWs.send("hello"));
         piWs.once("message", (d) => res(d.toString()));
         piWs.once("error", rej);
       });
       assert.equal(piReply, "dash-a:pi:hello");
+      assert.equal(daemon.seenPiHeaders.length, 1);
+      assert.equal(daemon.seenPiHeaders[0]["x-pi-pidash-bridge-container"], containerName);
+      assert.equal(
+        daemon.seenPiHeaders[0]["x-pi-pidash-bridge-workspace"],
+        `b64u:${Buffer.from(realpathSync(wsDir), "utf8").toString("base64url")}`,
+      );
       piWs.close();
 
-      // /ws/async allowed
-      const asyncWs = new WebSocket(`ws://127.0.0.1:${proxyPort}/ws/async`);
-      const asyncReply = await new Promise<string>((res, rej) => {
-        asyncWs.once("open", () => asyncWs.send("job-1"));
-        asyncWs.once("message", (d) => res(d.toString()));
-        asyncWs.once("error", rej);
-      });
-      assert.equal(asyncReply, "dash-a:async:job-1");
-      asyncWs.close();
+      // /ws/async rejected with 403 so containers cannot exhaust or pollute host async registry
+      const asyncResp = await sendRawUdsHttp(
+        bridge.socketPath,
+        "GET /ws/async HTTP/1.1\r\n" +
+        "Host: 127.0.0.1\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+        "Sec-WebSocket-Version: 13\r\n\r\n",
+      );
+      assert.match(asyncResp, /^HTTP\/1\.1 403 Forbidden/);
 
       // /ws/browser rejected with 403
       const browserResp = await sendRawUdsHttp(
@@ -443,8 +478,136 @@ describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)"
       await new Promise<void>((r) => proxy.close(() => r()));
       bridge.close();
       await daemon.close();
+      rmSync(wsDir, { recursive: true, force: true });
       assert.equal(existsSync(bridge.bridgeDir), false);
     }
+  });
+
+  it("blocks bridged containers from hijacking host sessions, escaping workspace, or downgrading supervisedPeer", () => {
+    const sessions = new Map<string, PiClient>();
+    const broadcasts: object[] = [];
+    const hostWs = { id: "host-ws" };
+    const peerWs = { id: "peer-ws" };
+    const otherPeerWs = { id: "other-peer-ws" };
+
+    // Register a normal host session first
+    const hostClient = registerPidashSession(
+      sessions,
+      hostWs,
+      { type: "register", pid: 100, cwd: "/host/repo", sessionId: "100:/host/repo" },
+      (e) => broadcasts.push(e),
+    );
+    assert.equal(hostClient.bridgeContainerName, undefined);
+
+    const peerIdentity = {
+      containerName: "pi-peer-demo-worker-12345678",
+      workspacePath: "/sandboxes/pi-peer-demo-worker-12345678/workspace",
+    };
+
+    // 1. Bridged container trying to hijack host sessionId -> rejected, host session untouched
+    const hijackRes = registerPidashSession(
+      sessions,
+      peerWs,
+      { type: "register", pid: 100, cwd: "/host/repo", sessionId: "100:/host/repo", supervisedPeer: false },
+      (e) => broadcasts.push(e),
+      { bridgeIdentity: peerIdentity },
+    );
+    assert.equal(hijackRes, null);
+    assert.equal(sessions.get("100:/host/repo")?.ws, hostWs);
+
+    // 2. Bridged container registering with valid workspace cwd but forged host sessionId -> rejected
+    const unscopedRes = registerPidashSession(
+      sessions,
+      peerWs,
+      {
+        type: "register",
+        pid: 100,
+        cwd: peerIdentity.workspacePath,
+        sessionId: "100:/host/repo",
+      },
+      (e) => broadcasts.push(e),
+      { bridgeIdentity: peerIdentity },
+    );
+    assert.equal(unscopedRes, null);
+    assert.equal(sessions.get("100:/host/repo")?.ws, hostWs);
+
+    // 3. Valid bridged peer registration pins containerName, supervisedPeer=true, localhostOnly=true even if payload sends false
+    const peerSessionId = `42:${peerIdentity.workspacePath}`;
+    const peerClient = registerPidashSession(
+      sessions,
+      peerWs,
+      {
+        type: "register",
+        pid: 42,
+        cwd: peerIdentity.workspacePath,
+        sessionId: peerSessionId,
+        supervisedPeer: false,
+        localhostOnly: false,
+        containerName: "pi-peer-forged-99999999",
+      },
+      (e) => broadcasts.push(e),
+      { bridgeIdentity: peerIdentity },
+    );
+    assert.ok(peerClient);
+    assert.equal(peerClient.bridgeContainerName, peerIdentity.containerName);
+    assert.equal(peerClient.session.containerName, peerIdentity.containerName);
+    assert.equal(peerClient.session.supervisedPeer, true);
+    assert.equal(peerClient.session.localhostOnly, true);
+
+    // 4. Another container cannot take over peerSessionId
+    const crossContainer = registerPidashSession(
+      sessions,
+      otherPeerWs,
+      { type: "register", pid: 42, cwd: peerIdentity.workspacePath, sessionId: peerSessionId },
+      (e) => broadcasts.push(e),
+      { bridgeIdentity: { containerName: "pi-peer-demo-other-87654321" } },
+    );
+    assert.equal(crossContainer, null);
+    assert.equal(sessions.get(peerSessionId)?.ws, peerWs);
+
+    // 5. decodePidashBridgeIdentity rejects non-local senders and malformed headers
+    const nonLocal = decodePidashBridgeIdentity(
+      {
+        headers: { "x-pi-pidash-bridge-container": peerIdentity.containerName },
+        socket: { remoteAddress: "192.168.1.99", localAddress: "192.168.1.50" },
+      },
+      { listenAddress: "192.168.1.50" },
+    );
+    assert.equal(nonLocal.ok, false);
+
+    const validLocal = decodePidashBridgeIdentity(
+      {
+        headers: {
+          "x-pi-pidash-bridge-container": peerIdentity.containerName,
+          "x-pi-pidash-bridge-workspace": `b64u:${Buffer.from(peerIdentity.workspacePath, "utf8").toString("base64url")}`,
+        },
+        socket: { remoteAddress: "127.0.0.1", localAddress: "127.0.0.1" },
+      },
+      { listenAddress: "127.0.0.1" },
+    );
+    assert.deepEqual(validLocal, { ok: true, identity: peerIdentity });
+  });
+
+  it("matches expanded IPv6 bind spellings against compressed OS socket addresses in isLocalHostClient", () => {
+    assert.equal(normalizeIpAddress("fd00:0000:0000:0000:0000:0000:0000:0042"), "fd00::42");
+    assert.equal(normalizeIpAddress("2001:0db8:0000:0000::0001"), "2001:db8::1");
+    assert.equal(normalizeIpAddress("0000:0000:0000:0000:0000:0000:0000:0001"), "::1");
+    assert.equal(normalizeIpAddress("::ffff:7f00:0001"), "127.0.0.1");
+
+    // Same-host worker connecting to expanded IPv6 listenAddress -> accepted
+    assert.equal(
+      isLocalHostClient("fd00::42", "fd00:0000:0000:0000:0000:0000:0000:0042", "fd00::42"),
+      true,
+    );
+    assert.equal(
+      isLocalHostClient("2001:db8::1", "[2001:0db8:0000:0000::0001]", "2001:db8::1"),
+      true,
+    );
+    // Remote IPv6 peer -> still rejected
+    assert.equal(
+      isLocalHostClient("fd00::99", "fd00:0000:0000:0000:0000:0000:0000:0042", "fd00::42"),
+      false,
+    );
   });
 
   it("survives live host pidash_bind and pidash_port rebinds (127.0.0.1 -> 127.0.0.2) without restarting the bridge", async (t) => {

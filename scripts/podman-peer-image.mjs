@@ -1650,13 +1650,31 @@ function parseBindAddress(raw) {
   return trimmed;
 }
 
-function isWildcardBindAddress(addr) {
-  if (!addr) return false;
+function normalizeIpAddress(addr) {
+  if (!addr) return "";
   let normalized = addr.trim().toLowerCase();
   if (normalized.startsWith("[") && normalized.endsWith("]")) {
     normalized = normalized.slice(1, -1);
   }
-  return normalized === "0.0.0.0" || normalized === "::" || normalized === "0:0:0:0:0:0:0:0";
+  if (normalized.startsWith("::ffff:")) {
+    const tail = normalized.slice(7);
+    if (net.isIPv4(tail)) return tail;
+  }
+  if (net.isIPv6(normalized)) {
+    try {
+      const canon = new URL(`http://[${normalized}]/`).hostname.slice(1, -1).toLowerCase();
+      const v4Mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canon);
+      if (v4Mapped) {
+        const hi = Number.parseInt(v4Mapped[1], 16);
+        const lo = Number.parseInt(v4Mapped[2], 16);
+        return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      }
+      return canon;
+    } catch {
+      return normalized;
+    }
+  }
+  return normalized;
 }
 
 function formatHostForUrl(host) {
@@ -1669,14 +1687,15 @@ function formatHostForUrl(host) {
 
 /** Mirror of `extensions/shared/lan-host.ts#resolveLocalProbeHost` for plain-Node host bridges. */
 export function resolveLocalProbeHost(bind) {
-  const normalized = parseBindAddress(bind) ?? DEFAULT_BIND_ADDRESS;
-  if (isWildcardBindAddress(normalized)) {
-    return normalized.includes(":") ? "::1" : "127.0.0.1";
-  }
-  if (normalized.toLowerCase() === "0:0:0:0:0:0:0:1") {
+  const parsed = parseBindAddress(bind) ?? DEFAULT_BIND_ADDRESS;
+  const canonical = normalizeIpAddress(parsed);
+  if (canonical === "::" || canonical === "::1") {
     return "::1";
   }
-  return normalized;
+  if (canonical === "0.0.0.0") {
+    return "127.0.0.1";
+  }
+  return canonical || parsed;
 }
 
 function parseValidPort(raw) {
@@ -1910,6 +1929,8 @@ const BRIDGE_HEADER_TIMEOUT_MS = 5000;
 const BRIDGE_HEADER_END = Buffer.from("\r\n\r\n");
 const BRIDGE_GET_REQ_LINE_RE = /^GET (\/[^\s?#]*) HTTP\/1\.1$/;
 const BRIDGE_WORKSPACE_HEADER = "x-pi-pidiff-bridge-workspace";
+const PIDASH_BRIDGE_CONTAINER_HEADER = "x-pi-pidash-bridge-container";
+const PIDASH_BRIDGE_WORKSPACE_HEADER = "x-pi-pidash-bridge-workspace";
 
 /**
  * Validate and sanitize an initial HTTP/1.1 request arriving over a per-container
@@ -2202,16 +2223,28 @@ export async function startHostPidiffBridge(pidiffPort, opts = {}) {
 
 /**
  * Start a host-side application-aware Unix-domain-socket bridge dedicated to ONE rootless
- * Podman container for PiDash (`<bridgeDir>/bridge.sock`), forwarding ONLY `GET /api/health`,
- * `GET /ws/pi`, and `GET /ws/async` to the live host `pidash` daemon resolved dynamically
- * per connection via `resolveLocalProbeHost(pidash_bind)` + `pidash_port` (surviving live
- * `pidash_bind` / `pidash_port` rebinds without container restart) while rejecting `/ws/browser`
- * and `/api/*` state routes with 403.
+ * Podman container for PiDash (`<bridgeDir>/bridge.sock`), forwarding ONLY `GET /api/health`
+ * and `GET /ws/pi` (bound via host-injected `X-Pi-Pidash-Bridge-Container` and
+ * `X-Pi-Pidash-Bridge-Workspace` headers so the container cannot hijack host sessions or
+ * downgrade its supervised-peer classification) to the live host `pidash` daemon resolved
+ * dynamically per connection via `resolveLocalProbeHost(pidash_bind)` + `pidash_port`
+ * (surviving live `pidash_bind` / `pidash_port` rebinds without container restart) while
+ * rejecting `/ws/async`, `/ws/browser`, and `/api/*` state routes with 403.
  */
 export async function startHostPidashBridge(pidashPort = DEFAULT_PIDASH_PORT, opts = {}) {
   const validFallbackPort = parseValidPort(pidashPort);
   if (validFallbackPort === null) {
     throw new Error(`Invalid pidashPort for host bridge: ${pidashPort}`);
+  }
+  const extraWsHeaders = [];
+  if (isValidPeerContainerName(opts.containerName)) {
+    extraWsHeaders.push(`X-Pi-Pidash-Bridge-Container: ${opts.containerName}`);
+  }
+  const rawWorkspace = typeof opts.workspacePath === "string" ? opts.workspacePath.trim() : "";
+  const boundWorkspacePath =
+    rawWorkspace && !/[\r\n\x00]/.test(rawWorkspace) ? safeRealPath(rawWorkspace) : "";
+  if (boundWorkspacePath) {
+    extraWsHeaders.push(`X-Pi-Pidash-Bridge-Workspace: b64u:${Buffer.from(boundWorkspacePath, "utf8").toString("base64url")}`);
   }
   const cachedRoots = typeof opts.sourceCwd === "string" && opts.sourceCwd.trim()
     ? resolveProjectPiSourceRoots(opts.sourceCwd, opts.execFileSync ?? execFileSync)
@@ -2230,10 +2263,10 @@ export async function startHostPidashBridge(pidashPort = DEFAULT_PIDASH_PORT, op
   return createHostHttpWsBridge({
     dirPrefix: "pi-pdash-",
     socketName: "bridge.sock",
-    allowedPaths: new Set(["/api/health", "/ws/pi", "/ws/async"]),
-    wsPaths: new Set(["/ws/pi", "/ws/async"]),
-    stripHeaders: new Set(["origin"]),
-    extraWsHeaders: [],
+    allowedPaths: new Set(["/api/health", "/ws/pi"]),
+    wsPaths: new Set(["/ws/pi"]),
+    stripHeaders: new Set([PIDASH_BRIDGE_CONTAINER_HEADER, PIDASH_BRIDGE_WORKSPACE_HEADER, "origin"]),
+    extraWsHeaders,
     resolveTarget,
     logPrefix: "podman_pidash_bridge",
     tmpDir: opts.tmpDir,

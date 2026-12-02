@@ -419,6 +419,8 @@ async function startPodmanPeer() {
       sourceCwd: workspaceSourceCwd,
       homeDir: os.homedir(),
       env: process.env,
+      containerName,
+      workspacePath,
       logger: log,
     });
   } catch (err) {
