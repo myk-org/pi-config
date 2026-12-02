@@ -61,6 +61,14 @@ describe("dream prompt", () => {
     assert.match(prompt, /\bMANDATORY\b/);
     assert.match(prompt, /single quotes|double quotes/i);
   });
+
+  it("includes Step 3c procedure-candidates.jsonl queue for Dreaming review (#1636)", () => {
+    assert.ok(prompt.includes(`3c. Procedure queue (${topicsDir}/../procedure-candidates.jsonl, if present):`));
+    assert.match(prompt, /discard one-off or task-scoped items/i);
+    assert.match(prompt, /create\/update \.pi\/skills\/<name>\/SKILL\.md \(step 7\)/);
+    assert.match(prompt, /promotions\.md \(step 9\)/);
+    assert.match(prompt, /drop oldest if >100 lines/);
+  });
 });
 
 interface ParsedShippedSkill {

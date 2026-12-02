@@ -85,6 +85,12 @@ export function buildDreamPrompt(
     `   standing preferences from verbatim user sentences (#961) into preferences.md; discard the rest.\n` +
     `   Then RE-READ the file and rewrite keeping ONLY entries appended after your first read (concurrent\n` +
     `   appends — never truncate); drop oldest if >200 lines.\n` +
+    `3c. Procedure queue (${topicsDir}/../procedure-candidates.jsonl, if present): review queued\n` +
+    `   multi-step workflow candidates alongside past sessions; discard one-off or task-scoped items\n` +
+    `   (e.g. closing a single ticket or routine PR steps). ONLY for genuinely reusable recurring\n` +
+    `   workflows, create/update .pi/skills/<name>/SKILL.md (step 7) or record a skill candidate in\n` +
+    `   promotions.md (step 9). Then RE-READ the file and rewrite keeping ONLY entries appended after\n` +
+    `   your first read (concurrent appends — never truncate); drop oldest if >100 lines.\n` +
     `4. Past sessions: read ${topicsDir}/../.dream-watermark (if present) and process only newer .jsonl\n` +
     `   files in the pi sessions dir per step 3 (max 5 sessions/cycle).\n` +
     `5. Reorganize each topic file (<20 entries/topic): remove duplicates, near-duplicates, stale\n` +

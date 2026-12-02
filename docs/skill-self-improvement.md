@@ -89,6 +89,15 @@ deliberately not reported — the action is the signal, and the provenance recor
 external, user-global, or symlinked skill paths are not snapshotted and do not appear in the turn-end notice.
 If the provenance write fails, the line says so instead of claiming the change was recorded.
 
+## Post-Task Skill & Overlay Curator (Dreaming Queue)
+
+When a session completes a reusable multi-step workflow (`>= 3` distinct verified completed tasks via `TaskUpdate` / `TaskBulkUpdate`, or an owner-revised workflow detected from task subject/description revisions, reopened tasks, user completion notes, or direct `evaluateProcedureCandidate` evaluation), skill maintenance sanitizes the candidate and quietly appends it to `.pi/memory/procedure-candidates.jsonl` for background Dreaming review — emitting **zero** TUI toast notifications:
+
+- **Sanitized before queueing (fail-closed):** `sanitizeProcedureText` strips personal home paths (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`, and active `homeDir` → `~`), built-in credentials and inline secret key/value pairs including composite names like `AWS_ACCESS_KEY_ID` (via `extensions/shared/redaction-spans.ts` + `extensions/shared/secret-patterns.mjs`), email addresses (`<email>`), UUIDs (`<id>`), session IDs/ULIDs (`<session-id>`), and ticket/issue references (`<ticket>`) in a single bounded span pass, failing closed to `[REDACTED:TRUNCATED]` if a flood exceeds the span or regex match cap while keeping SSH git remotes, `$ENV_VAR` templates, and standard tokens (`UTF-8`, `SHA-256`, `ISO-8601`) intact.
+- **Verified, deduplicated task tracking:** real task subjects are cached from `TaskCreate` / `TaskBulkCreate` / `TaskList` / `TaskGet` / `TaskUpdate` / `TaskBulkUpdate`; refused or missing updates are ignored, completions are deduplicated by `taskId`, and completed steps reset immediately after queueing a candidate so subsequent tasks do not repeat stale entries.
+- **Silent bounded Dreaming queue:** `appendProcedureCandidate` writes compact JSONL records (`timestamp`, `kind`, `suggestedName`, `title`, `steps`, `reason`, optional `overlayFor`) to `.pi/memory/procedure-candidates.jsonl` (`0o600`, capped at 100 entries, fail-soft, no `ctx.ui.notify` toast).
+- **Dreaming consolidation (Step 3c):** during background dreaming, Step 3c reviews `.pi/memory/procedure-candidates.jsonl` alongside past sessions, discards one-off or task-scoped items (such as closing a single ticket or routine PR steps), and only creates/updates `.pi/skills/<name>/SKILL.md` or records a `skill` candidate in `promotions.md` for genuinely reusable recurring workflows.
+
 ## Related Pages
 
 - [Background Memory Consolidation (Dreaming)](background-dreaming.html) — the dream pass, which creates

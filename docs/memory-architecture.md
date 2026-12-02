@@ -260,10 +260,14 @@ Regex extraction fires on phrase, not meaning, so detected statements are queued
 `.pi/memory/preference-candidates.jsonl` (full sentence, source session) — the extractor no longer
 lands memories directly (#961). Questions ("Do I always need to…?"), one-off permission grants
 ("you can merge this PR"), and task-scoped instructions ("when done, I want an html report",
-"when bumping to 1.4.0, drop the vendor dir") are filtered out before queueing. Dreaming reviews
-the queue each cycle: durable standing preferences are distilled into clean one-line entries,
-everything else is discarded, and the queue is truncated. The LLM path (`memory_add` + guardrails)
+"when bumping to 1.4.0, drop the vendor dir") are filtered out before queueing. Dreaming reviews the queue each cycle: durable standing preferences are distilled into clean one-line entries,
+everything else is discarded, and the queue is rewritten keeping only concurrently appended entries. The LLM path (`memory_add` + guardrails)
 remains available for immediate capture.
+
+Similarly, `skill-maintenance.ts` silently queues sanitized multi-step or owner-revised workflow candidates into
+`.pi/memory/procedure-candidates.jsonl` (capped at 100 entries, `0o600`, zero TUI toasts) for Dreaming Step 3c
+to evaluate alongside past sessions — discarding one-off/task-scoped tasks and promoting only genuinely reusable
+recurring workflows into `.pi/skills/<name>/SKILL.md` or `.pi/memory/promotions.md`.
 
 ### The write path guards against bad memories
 

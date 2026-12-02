@@ -32,6 +32,7 @@ import {
   markedSkillsInText,
   openAdoptSkillOverlay,
   provenancePath,
+  readProcedureCandidates,
   registerSkillMaintenance,
   skillsFromCommands,
   snapshotSkillTree,
@@ -1073,6 +1074,12 @@ describe("registerSkillMaintenance", () => {
       0,
     );
     assert.equal(ctx.notifications.length, 0);
+
+    // Sanitized candidates were quietly queued to .pi/memory/procedure-candidates.jsonl for Dreaming
+    const queued = readProcedureCandidates(cwd);
+    assert.ok(queued.length >= 1, "expected at least one queued procedure candidate");
+    assert.equal(queued[0].overlayFor, "adopted-s");
+    assert.equal(queued[0].title, "Step one revised");
 
     // Skill-failure steer nudge still works unchanged
     emit("tool_result", { toolCallId: "err-1", toolName: "bash", input: { command: "false" }, isError: true }, ctx);
