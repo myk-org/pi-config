@@ -25,6 +25,7 @@ import {
 } from "../shared/redaction-spans.js";
 import { BUILTIN_CREDENTIAL_RULES, isIgnoredEnvName } from "../shared/secret-patterns.mjs";
 import { TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
+import { syncSleep } from "../shared/file-lock.js";
 import { fileLog } from "../shared/file-logger.js";
 import { hasInteractiveTui, isBrowserDispatch } from "../shared/live-ctx.js";
 import {
@@ -34,7 +35,7 @@ import {
   type OverlayNotice,
 } from "./overlay-dashboard.js";
 import { truncateJsonlFile, withFileLock } from "./state-jsonl.js";
-import { getProjectDataDir, realpathNearestExisting, resolveMainCheckoutRoot } from "./utils.js";
+import { getProjectDataDir, getProjectMemoryDir, realpathNearestExisting, resolveMainCheckoutRoot } from "./utils.js";
 
 const log = createLogger("skill-maintenance");
 const errMsg = (err: unknown): string => String((err as Error)?.message ?? err).slice(0, 200);
@@ -43,6 +44,10 @@ export const MARKER_KEY = "skill-maintenance";
 export const MARKER_VALUE = "auto";
 export const MARKER_LINE = `${MARKER_KEY}: ${MARKER_VALUE}`;
 export const PROVENANCE_FILE = "skill-review.jsonl";
+export const PROCEDURE_CANDIDATES_FILE = "procedure-candidates.jsonl";
+export const PROCEDURE_CANDIDATES_MAX_ENTRIES = 100;
+const PROCEDURE_LOCK_RETRY_ATTEMPTS = 5;
+const PROCEDURE_LOCK_BACKOFF_MS = 25;
 export const MIN_PROCEDURE_STEPS = 3;
 export const MAINTAINER_INSTRUCTION =
   "**IMPORTANT — keep this skill true:** this skill is adopted and it is your responsibility to fix or improve it " +
@@ -1255,6 +1260,212 @@ export function formatProcedureProposalNotice(proposal: ProcedureProposal): stri
   return proposal.hint;
 }
 
+export interface ProcedureCandidateRecord {
+  timestamp: string;
+  kind: ProcedureProposalKind;
+  suggestedName: string;
+  title: string;
+  steps: string[];
+  reason: ProcedureProposalReason;
+  overlayFor?: string;
+}
+
+export function procedureCandidateQueuePath(cwd: string): string {
+  return path.join(getProjectMemoryDir(cwd), PROCEDURE_CANDIDATES_FILE);
+}
+
+function withProcedureQueueLock(file: string, fn: () => void): boolean {
+  for (let attempt = 1; attempt <= PROCEDURE_LOCK_RETRY_ATTEMPTS; attempt++) {
+    if (withFileLock(file, fn)) return true;
+    if (attempt < PROCEDURE_LOCK_RETRY_ATTEMPTS) {
+      syncSleep(PROCEDURE_LOCK_BACKOFF_MS * attempt);
+    }
+  }
+  return false;
+}
+
+function writeQueueLinesAtomic(file: string, lines: readonly string[]): void {
+  if (lines.length === 0) {
+    try {
+      fs.unlinkSync(file);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
+    return;
+  }
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, lines.join("\n") + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore cleanup error */ }
+    throw err;
+  }
+}
+
+/**
+ * Silently queue a sanitized procedure candidate to `.pi/memory/procedure-candidates.jsonl`
+ * for background Dreaming review (issue #1636).
+ *
+ * Strictly locked via `withFileLock` (with bounded retry/backoff) so concurrent appends and
+ * `drainProcedureCandidates` never race against snapshot+rename rewrites, and the 100-entry
+ * cap (`0o600`) is always enforced. Fail-soft: returns `false` on lock or I/O failure without
+ * throwing or emitting TUI notifications.
+ */
+export function appendProcedureCandidate(cwd: string, proposal: ProcedureProposal): boolean {
+  try {
+    const file = procedureCandidateQueuePath(cwd);
+    const record: ProcedureCandidateRecord = {
+      timestamp: new Date().toISOString(),
+      kind: proposal.kind,
+      suggestedName: proposal.suggestedName,
+      title: proposal.title,
+      steps: [...proposal.steps],
+      reason: proposal.reason,
+      ...(proposal.overlayFor ? { overlayFor: proposal.overlayFor } : {}),
+    };
+    const payload = JSON.stringify(record) + "\n";
+
+    let writeError: unknown = null;
+    const locked = withProcedureQueueLock(file, () => {
+      try {
+        fs.appendFileSync(file, payload, { mode: 0o600 });
+        const lines = fs.readFileSync(file, "utf-8").split("\n").filter((l) => l.trim().length > 0);
+        if (lines.length > PROCEDURE_CANDIDATES_MAX_ENTRIES) {
+          writeQueueLinesAtomic(file, lines.slice(-PROCEDURE_CANDIDATES_MAX_ENTRIES));
+        }
+      } catch (err) {
+        writeError = err;
+      }
+    });
+
+    if (!locked) {
+      log.warn("procedure_candidate_lock_failed", { attempts: PROCEDURE_LOCK_RETRY_ATTEMPTS });
+      return false;
+    }
+    if (writeError !== null) {
+      throw writeError;
+    }
+    return true;
+  } catch (err) {
+    log.warn("procedure_candidate_queue_failed", { reason: errMsg(err) });
+    return false;
+  }
+}
+
+/** Snapshot raw non-empty JSONL lines currently queued before a Dream run starts. */
+export function snapshotProcedureQueueLines(cwd: string): string[] {
+  try {
+    const file = path.join(resolveMainCheckoutRoot(cwd), ".pi", "memory", PROCEDURE_CANDIDATES_FILE);
+    if (!fs.existsSync(file)) return [];
+    let snapshot: string[] = [];
+    const locked = withProcedureQueueLock(file, () => {
+      if (!fs.existsSync(file)) return;
+      snapshot = fs.readFileSync(file, "utf-8").split("\n").filter((l) => l.trim().length > 0);
+    });
+    if (!locked) {
+      // Fall back to a read-only snapshot if contended; drain matches exact lines under lock.
+      snapshot = fs.readFileSync(file, "utf-8").split("\n").filter((l) => l.trim().length > 0);
+    }
+    return snapshot;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Drain processed procedure-candidate lines under the shared queue lock after Dreaming finishes,
+ * preserving every entry appended concurrently during the Dream run (capped at 100 entries).
+ */
+export function drainProcedureCandidates(cwd: string, processedLines: readonly string[]): number {
+  if (processedLines.length === 0) return 0;
+  try {
+    const file = path.join(resolveMainCheckoutRoot(cwd), ".pi", "memory", PROCEDURE_CANDIDATES_FILE);
+    if (!fs.existsSync(file)) return 0;
+
+    let drained = 0;
+    let drainError: unknown = null;
+    const locked = withProcedureQueueLock(file, () => {
+      try {
+        if (!fs.existsSync(file)) return;
+        const current = fs.readFileSync(file, "utf-8").split("\n").filter((l) => l.trim().length > 0);
+        const toDrop = new Map<string, number>();
+        for (const line of processedLines) {
+          toDrop.set(line, (toDrop.get(line) ?? 0) + 1);
+        }
+        const remaining: string[] = [];
+        for (const line of current) {
+          const count = toDrop.get(line) ?? 0;
+          if (count > 0) {
+            if (count === 1) toDrop.delete(line);
+            else toDrop.set(line, count - 1);
+            drained++;
+          } else {
+            remaining.push(line);
+          }
+        }
+        if (drained > 0 || remaining.length > PROCEDURE_CANDIDATES_MAX_ENTRIES) {
+          writeQueueLinesAtomic(file, remaining.slice(-PROCEDURE_CANDIDATES_MAX_ENTRIES));
+        }
+      } catch (err) {
+        drainError = err;
+      }
+    });
+
+    if (!locked) {
+      log.warn("procedure_candidate_drain_lock_failed", { attempts: PROCEDURE_LOCK_RETRY_ATTEMPTS });
+      return 0;
+    }
+    if (drainError !== null) {
+      throw drainError;
+    }
+    return drained;
+  } catch (err) {
+    log.warn("procedure_candidate_drain_failed", { reason: errMsg(err) });
+    return 0;
+  }
+}
+
+/** Read queued procedure candidates from `.pi/memory/procedure-candidates.jsonl` (skipping malformed lines). */
+export function readProcedureCandidates(cwd: string): ProcedureCandidateRecord[] {
+  try {
+    const file = path.join(resolveMainCheckoutRoot(cwd), ".pi", "memory", PROCEDURE_CANDIDATES_FILE);
+    if (!fs.existsSync(file)) return [];
+    const entries: ProcedureCandidateRecord[] = [];
+    for (const line of fs.readFileSync(file, "utf-8").split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as Partial<ProcedureCandidateRecord>;
+        if (
+          typeof parsed.suggestedName === "string" &&
+          typeof parsed.title === "string" &&
+          Array.isArray(parsed.steps) &&
+          (parsed.kind === "new-skill" || parsed.kind === "overlay") &&
+          (parsed.reason === "multi-step" || parsed.reason === "owner-revised")
+        ) {
+          entries.push({
+            timestamp: String(parsed.timestamp ?? ""),
+            kind: parsed.kind,
+            suggestedName: parsed.suggestedName,
+            title: parsed.title,
+            steps: parsed.steps.map(String),
+            reason: parsed.reason,
+            ...(typeof parsed.overlayFor === "string" && parsed.overlayFor
+              ? { overlayFor: parsed.overlayFor }
+              : {}),
+          });
+        }
+      } catch {
+        // skip malformed line
+      }
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
 // ── registration ────────────────────────────────────────────────────────────
 
 function pathFromInput(input: unknown): string | null {
@@ -1625,9 +1836,18 @@ export function registerSkillMaintenance(pi: ExtensionAPI): void {
           loadedSkills: liveSkills,
         });
         if (proposal) {
-          completedTasks.clear();
-          workflowRevised = false;
-          ctx?.ui?.notify?.(formatProcedureProposalNotice(proposal), "info");
+          const queued = appendProcedureCandidate(ctx.cwd, proposal);
+          if (queued) {
+            completedTasks.clear();
+            workflowRevised = false;
+          }
+          log.debug("procedure_candidate_queued", {
+            queued,
+            kind: proposal.kind,
+            suggestedName: proposal.suggestedName,
+            overlayFor: proposal.overlayFor ?? null,
+            stepCount: proposal.steps.length,
+          });
         }
       }
     }

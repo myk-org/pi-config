@@ -32,6 +32,7 @@ import {
   markedSkillsInText,
   openAdoptSkillOverlay,
   provenancePath,
+  readProcedureCandidates,
   registerSkillMaintenance,
   skillsFromCommands,
   snapshotSkillTree,
@@ -981,6 +982,161 @@ describe("registerSkillMaintenance", () => {
     assert.equal(res.ok, false);
     assert.match(res.message, /package skill/i);
     assert.equal(isMarkedSkill(fs.readFileSync(pkgTarget, "utf-8")), false);
+  });
+
+  it("emits zero Reusable skill candidate notifications when completing 3+ tasks (#1636)", () => {
+    invalidateSkillMaintenanceCache();
+    const { cwd, root } = project();
+    const adoptedFile = writeSkill(root, "adopted-s", MARKED);
+    const skills = [makeSkillInfo("adopted-s", adoptedFile, "project")];
+
+    const { pi, emit } = createMockPi(() => toCommands(skills));
+    registerSkillMaintenance(pi);
+    const ctx = makeCtx(cwd);
+
+    emit("session_start", {}, ctx);
+    emit("input", { text: "Run /skill:adopted-s" }, ctx);
+    emit("turn_start", { turnIndex: 1 }, ctx);
+    emit(
+      "tool_result",
+      {
+        toolCallId: "tc-1",
+        toolName: "TaskBulkCreate",
+        input: { tasks: [] },
+        content: [{ type: "text", text: "Created 3 tasks:\n#1: Step one\n#2: Step two\n#3: Step three" }],
+        isError: false,
+      },
+      ctx,
+    );
+    emit(
+      "tool_result",
+      {
+        toolCallId: "tu-1",
+        toolName: "TaskUpdate",
+        input: { taskId: "1", subject: "Step one revised" },
+        content: [{ type: "text", text: "Updated task #1 subject" }],
+        isError: false,
+      },
+      ctx,
+    );
+    emit(
+      "tool_result",
+      {
+        toolCallId: "tu-2",
+        toolName: "TaskUpdate",
+        input: { taskId: "1", status: "completed" },
+        content: [{ type: "text", text: "Updated task #1 status" }],
+        isError: false,
+      },
+      ctx,
+    );
+    emit(
+      "tool_result",
+      {
+        toolCallId: "tbu-1",
+        toolName: "TaskBulkUpdate",
+        input: {
+          updates: [
+            { taskId: "2", status: "completed" },
+            { taskId: "3", status: "completed" },
+          ],
+        },
+        content: [{ type: "text", text: "Updated 2 task(s):\n#2: status\n#3: status\nAll tasks completed" }],
+        isError: false,
+      },
+      ctx,
+    );
+    emit(
+      "tool_result",
+      {
+        toolCallId: "tg-1",
+        toolName: "TaskGet",
+        input: { taskId: "4" },
+        content: [
+          {
+            type: "text",
+            text: "Task #4: Owner step\nStatus: completed\nCompleted by: user\nCompletion note: Verified",
+          },
+        ],
+        isError: false,
+      },
+      ctx,
+    );
+
+    assert.equal(ctx.notifications.length, 0);
+    const queued = readProcedureCandidates(cwd);
+    assert.ok(queued.length >= 1, "expected queued procedure candidate");
+    assert.equal(queued[0].overlayFor, "adopted-s");
+    assert.equal(queued[0].title, "Step one revised");
+    emit("turn_end", {}, ctx);
+  });
+
+  it("keeps skill-failure steer nudges active after completing 3+ tasks (#1636)", () => {
+    invalidateSkillMaintenanceCache();
+    const { cwd, root } = project();
+    const adoptedFile = writeSkill(root, "adopted-s", MARKED);
+    const skills = [makeSkillInfo("adopted-s", adoptedFile, "project")];
+
+    const { pi, messages, emit } = createMockPi(() => toCommands(skills));
+    registerSkillMaintenance(pi);
+    const ctx = makeCtx(cwd);
+
+    emit("session_start", {}, ctx);
+    emit("input", { text: "Run /skill:adopted-s" }, ctx);
+    emit("turn_start", { turnIndex: 1 }, ctx);
+    for (const id of ["1", "2", "3"]) {
+      emit(
+        "tool_result",
+        {
+          toolCallId: `tu-${id}`,
+          toolName: "TaskUpdate",
+          input: { taskId: id, status: "completed", subject: `Step ${id}` },
+          content: [{ type: "text", text: `Updated task #${id} status` }],
+          isError: false,
+        },
+        ctx,
+      );
+    }
+
+    emit("tool_result", { toolCallId: "err-1", toolName: "bash", input: { command: "false" }, isError: true }, ctx);
+    const nudges = messages.filter((m) => m.msg.customType === "skill-maintenance-nudge");
+    assert.equal(nudges.length, 1);
+    assert.match(nudges[0].msg.content, /adopted-s/);
+    emit("turn_end", {}, ctx);
+  });
+
+  it("keeps /adopt-skill listing unmarked skills after completing 3+ tasks (#1636)", async () => {
+    invalidateSkillMaintenanceCache();
+    const { cwd, root } = project();
+    const unmarkedFile = writeSkill(root, "unmarked-s", UNMARKED);
+    const skills = [makeSkillInfo("unmarked-s", unmarkedFile, "project")];
+
+    const { pi, commands, emit } = createMockPi(() => toCommands(skills));
+    registerSkillMaintenance(pi);
+    const ctx = makeCtx(cwd);
+
+    emit("session_start", {}, ctx);
+    emit("turn_start", { turnIndex: 1 }, ctx);
+    for (const id of ["1", "2", "3"]) {
+      emit(
+        "tool_result",
+        {
+          toolCallId: `tu-${id}`,
+          toolName: "TaskUpdate",
+          input: { taskId: id, status: "completed", subject: `Step ${id}` },
+          content: [{ type: "text", text: `Updated task #${id} status` }],
+          isError: false,
+        },
+        ctx,
+      );
+    }
+
+    const adoptCmd = commands.get("adopt-skill");
+    assert.ok(adoptCmd);
+    const adoptNotices: string[] = [];
+    await adoptCmd.handler("", { cwd, hasUI: false, ui: { notify: (m: string) => adoptNotices.push(m) } });
+    assert.match(adoptNotices[0] ?? "", /unmarked-s/);
+    emit("turn_end", {}, ctx);
   });
 });
 

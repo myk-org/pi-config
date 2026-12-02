@@ -37,6 +37,7 @@ import {
 import { rebuildAndOrganize } from "./situation-report.js";
 import { runPromotionPass } from "./memory-promotion.js";
 import { mergeProvenancePending } from "./memory-provenance.js";
+import { drainProcedureCandidates, snapshotProcedureQueueLines } from "./skill-maintenance.js";
 import { formatLintSummary, loadLastLintSummary, runMemoryLint } from "./memory-lint.js";
 import { getProjectMemoryDir, getProjectDataDir, shouldSkipOneshotShutdownDream } from "./utils.js";
 import { fileLog } from "../shared/file-logger.js";
@@ -85,6 +86,12 @@ export function buildDreamPrompt(
     `   standing preferences from verbatim user sentences (#961) into preferences.md; discard the rest.\n` +
     `   Then RE-READ the file and rewrite keeping ONLY entries appended after your first read (concurrent\n` +
     `   appends — never truncate); drop oldest if >200 lines.\n` +
+    `3c. Procedure queue (${topicsDir}/../procedure-candidates.jsonl, if present): review queued\n` +
+    `   multi-step workflow candidates alongside past sessions; discard one-off or task-scoped items\n` +
+    `   (e.g. closing a single ticket or routine PR steps). ONLY for genuinely reusable recurring\n` +
+    `   workflows, create/update .pi/skills/<name>/SKILL.md (step 7) or record a skill candidate in\n` +
+    `   promotions.md (step 9). Do NOT edit or rewrite procedure-candidates.jsonl — onComplete drains\n` +
+    `   processed entries under the shared queue lock (preserving concurrent appends, capped at 100).\n` +
     `4. Past sessions: read ${topicsDir}/../.dream-watermark (if present) and process only newer .jsonl\n` +
     `   files in the pi sessions dir per step 3 (max 5 sessions/cycle).\n` +
     `5. Reorganize each topic file (<20 entries/topic): remove duplicates, near-duplicates, stale\n` +
@@ -134,7 +141,7 @@ export function registerDreaming(
       name?: string;
       parentModelId?: string;
       parentProvider?: string;
-      onComplete?: () => void;
+      onComplete?: (result?: { text: string; isError: boolean }) => void;
     },
   ) => { id: string; error?: string },
 ): void {
@@ -200,6 +207,7 @@ export function registerDreaming(
     // Snapshot before the dream touches anything: whatever it removes that is learned
     // knowledge rather than re-derivable history is put back below (issue #1010).
     const topicsBeforeDream = snapshotTopicLines(topicsDir);
+    const procedureLinesBeforeDream = snapshotProcedureQueueLines(cwd);
     const dreamStartedAt = Date.now();
     let dreamId = "";
     const { id, error } = spawnAsyncAgent(
@@ -212,7 +220,7 @@ export function registerDreaming(
         name: "Dream",
         parentModelId: dreamModelId,
         parentProvider: dreamProvider,
-        onComplete: () => {
+        onComplete: (result?: { text: string; isError: boolean }) => {
           if (!dreamId || currentDreamId === dreamId) {
             dreamInFlight = false;
             currentDreamId = "";
@@ -258,6 +266,23 @@ export function registerDreaming(
             if (n > 0) fileLog("dreaming", "info", "dreaming", `merged provenance for ${n} entries`);
           } catch (err) {
             fileLog("dreaming", "error", "dreaming", "provenance merge failed", err);
+          }
+          try {
+            if (result?.isError) {
+              if (procedureLinesBeforeDream.length > 0) {
+                fileLog(
+                  "dreaming",
+                  "warn",
+                  "dreaming",
+                  `preserving ${procedureLinesBeforeDream.length} queued procedure candidates after failed dream run`,
+                );
+              }
+            } else if (procedureLinesBeforeDream.length > 0) {
+              const drained = drainProcedureCandidates(cwd, procedureLinesBeforeDream);
+              if (drained > 0) fileLog("dreaming", "info", "dreaming", `drained ${drained} procedure candidates`);
+            }
+          } catch (err) {
+            fileLog("dreaming", "error", "dreaming", "procedure queue drain failed", err);
           }
           try {
             runPromotionPass(cwd);
