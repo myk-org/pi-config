@@ -111,7 +111,9 @@ describe("performShutdown (#1126)", () => {
       ["closeStreams", "server.close", "server.closeAllConnections", "waitForIdleRequests:20", "disposeStore"],
       "the force-drop happens before the idle wait, and teardown continues",
     );
-    assert.ok(elapsed >= 20, `the wait honours its timeout (took ${elapsed}ms)`);
+    // Node/libuv timers can wake 1ms early and Date.now() truncates sub-ms fractions,
+    // so a 20ms timeout can measure 19ms on CI hosts.
+    assert.ok(elapsed >= 15, `the wait honours its timeout (took ${elapsed}ms)`);
     assert.ok(elapsed < 5_000, `a stuck connection must not hang shutdown (took ${elapsed}ms)`);
     assert.deepEqual(lines, [
       "[sidecar] SHUTDOWN_START: reason=watchdog",
