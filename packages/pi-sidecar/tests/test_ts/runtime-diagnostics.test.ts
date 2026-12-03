@@ -267,22 +267,10 @@ describe("collectServiceDiagnostics", () => {
     assert.deepEqual(collectServiceDiagnostics({}), []);
   });
 
-  it("preserves Pi 1.7.0 services.diagnostics warnings without duplicating modelRuntime.getError()", () => {
+  it("preserves Pi 1.8.0+ services.diagnostics warnings", () => {
     const rawError = "Invalid models.json schema:\n  - providers.acme.models.0.contextWindow: must be number";
     const result = collectServiceDiagnostics({
       diagnostics: [{ type: "warning", message: `models.json error: ${rawError}` }],
-      modelRuntime: { getError: () => rawError },
-    });
-    assert.deepEqual(result, [
-      { type: "warning", message: `models.json error: ${rawError}` },
-    ]);
-  });
-
-  it("backfills modelRuntime.getError() as a warning when services.diagnostics omits it", () => {
-    const rawError = "Invalid models.json schema:\n  - providers.acme.models.0.contextWindow: must be number";
-    const result = collectServiceDiagnostics({
-      diagnostics: [],
-      modelRuntime: { getError: () => rawError },
     });
     assert.deepEqual(result, [
       { type: "warning", message: `models.json error: ${rawError}` },

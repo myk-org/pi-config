@@ -20,7 +20,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import { buildSubagentChildSpec } from "./subagent-child-spec.js";
-import { appendModelUsageRecords, type ModelUsageSummary } from "./usage-recording.js";
+import { appendModelUsageRecords, normalizeUsage, type ModelUsageSummary } from "./usage-recording.js";
 import {
   djb2Hash,
   extractVersionedReleaseInfo,
@@ -722,15 +722,43 @@ export function registerAsyncAgents(
   pi.registerMessageRenderer<AsyncAgentResultDetails>("async-agent-result", renderAsyncAgentResultMessage);
   log.debug("registered_message_renderer", { customType: "async-agent-result" });
 
-  function recordAsyncJobUsage(job: AsyncJob, data: { usageRecords?: ModelUsageSummary[] }): void {
-    if (job.persistSession || job.usageRecorded) return;
-    if (!Array.isArray(data?.usageRecords) || data.usageRecords.length === 0) return;
+  function persistUsageRecordedToStatus(job: AsyncJob): void {
+    if (!job.workerDir) return;
+    try {
+      const statusPath = path.join(job.workerDir, "status.json");
+      if (!fs.existsSync(statusPath)) return;
+      const existing = JSON.parse(fs.readFileSync(statusPath, "utf-8"));
+      if (existing && typeof existing === "object" && existing.usageRecorded !== true) {
+        existing.usageRecorded = true;
+        fs.writeFileSync(statusPath, JSON.stringify(existing), { mode: 0o600 });
+      }
+    } catch (err) {
+      log.debug("persist_usage_recorded_failed", { job: job.id, error: String(err) });
+    }
+  }
+
+  function recordAsyncJobUsage(job: AsyncJob, data: { usageRecords?: ModelUsageSummary[] }): boolean {
+    if (job.persistSession || job.usageRecorded) return true;
+    if (!Array.isArray(data?.usageRecords) || data.usageRecords.length === 0) return true;
+    const eligible = data.usageRecords.filter((rec) => rec && normalizeUsage(rec.usage) !== null);
+    if (eligible.length === 0) return true;
     const kind = job.usageKind ?? (job.cronTaskId ? "cron" : "subagent");
-    appendModelUsageRecords(pi, data.usageRecords, {
+    const appended = appendModelUsageRecords(pi, eligible, {
       kind,
       note: job.name || job.agent,
     });
-    job.usageRecorded = true;
+    if (appended === eligible.length) {
+      job.usageRecorded = true;
+      persistUsageRecordedToStatus(job);
+      return true;
+    }
+    log.warn("async_usage_record_incomplete", {
+      job: job.id,
+      kind,
+      appended,
+      expected: eligible.length,
+    });
+    return false;
   }
 
   function resultOutputPath(job: Pick<AsyncJob, "agent" | "id" | "workerDir">): string {
@@ -1177,6 +1205,7 @@ export function registerAsyncAgents(
                   job.exitCode = data.exitCode;
                   job.durationMs = data.durationMs;
                   job.updatedAt = Date.now();
+                  recordAsyncJobUsage(job, data);
                   log.debug("poller_zombie_ingest", job.id, "status", job.status, "output_len", job.output?.length);
                   const zombieSideEffectsOk = job.agent.startsWith("code-reviewer-")
                     ? recordReviewerResultSafe(job, countFindings(typeof data.output === "string" ? data.output : ""))
@@ -1308,6 +1337,7 @@ export function registerAsyncAgents(
             job.exitCode = data.exitCode;
             job.durationMs = data.durationMs;
             if (data.success !== undefined) job.status = data.success ? "complete" : "failed";
+            recordAsyncJobUsage(job, data);
             log.debug(`deliver: late-ingested result for ${job.id}`);
           } catch (e: any) { log.debug(`deliver: no result file to ingest for ${job.id}: ${e?.message}`); }
         }
@@ -1596,6 +1626,7 @@ export function registerAsyncAgents(
         existing.state = job.status;
         existing.exitCode = job.exitCode;
         existing.durationMs = job.durationMs;
+        if (job.usageRecorded) existing.usageRecorded = true;
         fs.writeFileSync(statusPath, JSON.stringify(existing), { mode: 0o600 });
       } catch (e: any) { log.error(`status.json output persist failed for ${job.id}: ${e?.message}`); }
 
@@ -2065,6 +2096,7 @@ export function registerAsyncAgents(
             projectCwd: marker.projectCwd || ctx.cwd || undefined,
             sessionId: marker.sessionId || undefined,
             persistSession: marker.persistSession === true || undefined,
+            usageRecorded: status.usageRecorded === true || undefined,
             usageKind:
               marker.usageKind === "subagent" || marker.usageKind === "cron" || marker.usageKind === "dream"
                 ? marker.usageKind

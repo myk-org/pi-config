@@ -859,50 +859,10 @@ def test_duplicate_session_ids_receive_unique_session_keys(tmp_path: Path) -> No
     assert today_key == all_keys["/workspace/dup/.worktrees/wt1"]
 
 
-def test_usage_db_tracks_per_kind_breakdown_and_migrates_legacy_schema(tmp_path: Path) -> None:
+def test_usage_db_tracks_per_kind_breakdown(tmp_path: Path) -> None:
     sessions_dir = tmp_path / "sessions"
     (sessions_dir / "--workspace-kinds--").mkdir(parents=True)
     db_path = tmp_path / "usage.db"
-
-    # Seed a legacy usage_buckets table without the `kind` column to verify automatic migration.
-    conn = sqlite3.connect(str(db_path))
-    conn.executescript(
-        """
-        CREATE TABLE indexed_files (
-            path TEXT PRIMARY KEY,
-            inode INTEGER NOT NULL,
-            mtime_ns INTEGER NOT NULL,
-            size INTEGER NOT NULL,
-            byte_offset INTEGER NOT NULL DEFAULT 0,
-            prefix_hash TEXT NOT NULL DEFAULT '',
-            project_key TEXT NOT NULL,
-            project_name TEXT NOT NULL,
-            session_id TEXT NOT NULL DEFAULT '',
-            session_cwd TEXT NOT NULL DEFAULT '',
-            session_name TEXT NOT NULL DEFAULT '',
-            first_ts TEXT NOT NULL DEFAULT '',
-            last_ts TEXT NOT NULL DEFAULT ''
-        );
-        CREATE TABLE usage_buckets (
-            file_path TEXT NOT NULL,
-            day TEXT NOT NULL,
-            provider TEXT NOT NULL,
-            model TEXT NOT NULL,
-            turns INTEGER NOT NULL DEFAULT 0,
-            input_tokens INTEGER NOT NULL DEFAULT 0,
-            output_tokens INTEGER NOT NULL DEFAULT 0,
-            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-            reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-            total_tokens INTEGER NOT NULL DEFAULT 0,
-            cost_usd REAL NOT NULL DEFAULT 0.0,
-            PRIMARY KEY (file_path, day, provider, model)
-        );
-        INSERT INTO indexed_files (path, inode, mtime_ns, size, project_key, project_name)
-        VALUES ('/stale/old.jsonl', 1, 1, 10, '/stale', 'stale');
-        """
-    )
-    conn.close()
 
     subagent_entry = (
         json.dumps({
@@ -973,8 +933,76 @@ def test_usage_db_tracks_per_kind_breakdown_and_migrates_legacy_schema(tmp_path:
     assert kinds["advisor"]["cost_usd"] == pytest.approx(0.05)
     assert [k["kind"] for k in data["kinds"]] == ["assistant", "subagent", "advisor"]
 
-    # Project and session levels also expose per-kind breakdown.
     proj_kinds = {k["kind"]: k for k in data["projects"][0]["kinds"]}
     sess_kinds = {k["kind"]: k for k in data["projects"][0]["sessions"][0]["kinds"]}
     assert set(proj_kinds.keys()) == {"assistant", "subagent", "advisor"}
     assert set(sess_kinds.keys()) == {"assistant", "subagent", "advisor"}
+
+
+def test_usage_db_migrates_legacy_schema_without_kind_column(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    (sessions_dir / "--workspace-legacy--").mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE indexed_files (
+            path TEXT PRIMARY KEY,
+            inode INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            byte_offset INTEGER NOT NULL DEFAULT 0,
+            prefix_hash TEXT NOT NULL DEFAULT '',
+            project_key TEXT NOT NULL,
+            project_name TEXT NOT NULL,
+            session_id TEXT NOT NULL DEFAULT '',
+            session_cwd TEXT NOT NULL DEFAULT '',
+            session_name TEXT NOT NULL DEFAULT '',
+            first_ts TEXT NOT NULL DEFAULT '',
+            last_ts TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE usage_buckets (
+            file_path TEXT NOT NULL,
+            day TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            turns INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (file_path, day, provider, model)
+        );
+        INSERT INTO indexed_files (path, inode, mtime_ns, size, project_key, project_name)
+        VALUES ('/stale/old.jsonl', 1, 1, 10, '/stale', 'stale');
+        """
+    )
+    conn.close()
+
+    (sessions_dir / "--workspace-legacy--" / "session.jsonl").write_text(
+        _session_header("sess-legacy", "/workspace/legacy", "2026-05-10T09:00:00Z")
+        + _assistant_turn(
+            ts="2026-05-10T09:01:00Z",
+            provider="anthropic",
+            model="claude-sonnet-4-5",
+            inp=100,
+            out=50,
+            cost_total=0.25,
+        ),
+        encoding="utf-8",
+    )
+
+    data = usage_db.sync_and_query_usage(period="all", db_path=db_path, sessions_dir=sessions_dir, force=True)
+    assert data["totals"]["cost_usd"] == pytest.approx(0.25)
+    assert [k["kind"] for k in data["kinds"]] == ["assistant"]
+
+    conn = sqlite3.connect(str(db_path))
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(usage_buckets)").fetchall()}
+    stale = conn.execute("SELECT path FROM indexed_files WHERE path = '/stale/old.jsonl'").fetchall()
+    conn.close()
+    assert "kind" in cols
+    assert stale == []

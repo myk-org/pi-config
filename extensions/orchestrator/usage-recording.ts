@@ -71,8 +71,17 @@ export function normalizeUsage(raw: unknown): Usage | null {
   const costCacheRead = finiteNonNegative(rawCost?.cacheRead);
   const costCacheWrite = finiteNonNegative(rawCost?.cacheWrite);
   const derivedCost = costInput + costOutput + costCacheRead + costCacheWrite;
-  const reportedCost = finiteNonNegative(rawCost?.total);
-  const costTotal = reportedCost > 0 ? reportedCost : derivedCost;
+  const hasReportedCost =
+    typeof rawCost?.total === "number" && Number.isFinite(rawCost.total) && rawCost.total >= 0;
+  const reportedCost = hasReportedCost ? (rawCost!.total as number) : 0;
+  const totalFromProvider = rawCost?.totalFromProvider === true;
+  // Preserve an authoritative provider-billed $0.00 (e.g. waived/free call) instead of
+  // overwriting it with positive catalog component estimates.
+  const costTotal = totalFromProvider && hasReportedCost
+    ? reportedCost
+    : reportedCost > 0
+      ? reportedCost
+      : derivedCost;
 
   if (totalTokens === 0 && costTotal === 0) return null;
 
@@ -82,7 +91,7 @@ export function normalizeUsage(raw: unknown): Usage | null {
     cacheRead: costCacheRead,
     cacheWrite: costCacheWrite,
     total: costTotal,
-    ...(rawCost?.totalFromProvider === true ? { totalFromProvider: true } : {}),
+    ...(totalFromProvider ? { totalFromProvider: true } : {}),
   };
 
   return {
@@ -202,7 +211,6 @@ export function appendSessionUsage(
     note?: string;
   },
 ): boolean {
-  if (!pi || typeof pi.appendUsage !== "function") return false;
   const usage = normalizeUsage(record.usage);
   if (!usage) return false;
 
@@ -210,6 +218,18 @@ export function appendSessionUsage(
   const provider = normalizeLabel(record.provider);
   const model = normalizeLabel(record.model);
   const note = typeof record.note === "string" && record.note.trim() ? record.note.trim() : undefined;
+
+  if (!pi) return false;
+  if (typeof pi.appendUsage !== "function") {
+    log.warn("append_usage_unavailable", {
+      kind,
+      provider,
+      model,
+      totalTokens: usage.totalTokens,
+      costTotal: usage.cost.total,
+    });
+    return false;
+  }
 
   const payload: UsageRecord = {
     kind,

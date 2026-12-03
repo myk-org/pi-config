@@ -152,7 +152,7 @@ describe("detectMalformedStopReason", () => {
     assert.equal(reason, "UNEXPECTED_TOOL_CALL");
   });
 
-  it("skips MALFORMED_RESPONSE on native google-generative-ai and google-vertex (Pi 1.8.0 retries natively)", () => {
+  it("skips MALFORMED_RESPONSE on native google-generative-ai", () => {
     assert.equal(
       detectMalformedStopReason([
         {
@@ -165,6 +165,9 @@ describe("detectMalformedStopReason", () => {
       ]),
       null,
     );
+  });
+
+  it("skips MALFORMED_RESPONSE on native google-vertex", () => {
     assert.equal(
       detectMalformedStopReason([
         {
@@ -178,7 +181,7 @@ describe("detectMalformedStopReason", () => {
     );
   });
 
-  it("still recovers MALFORMED_FUNCTION_CALL and UNEXPECTED_TOOL_CALL on native Google adapters", () => {
+  it("recovers MALFORMED_FUNCTION_CALL on native Google adapters", () => {
     assert.equal(
       detectMalformedStopReason([
         {
@@ -190,6 +193,9 @@ describe("detectMalformedStopReason", () => {
       ]),
       "MALFORMED_FUNCTION_CALL",
     );
+  });
+
+  it("recovers UNEXPECTED_TOOL_CALL on native Google adapters", () => {
     assert.equal(
       detectMalformedStopReason([
         {

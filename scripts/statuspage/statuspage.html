@@ -2259,17 +2259,25 @@ function renderUsageView(raw) {
     ${renderModelsTable(models)}
   </div>`;
 
-  lastRenderedKindsCopy = formatKindsCopyText(kinds);
-  const kindsHint = usageSearchQuery.trim() ? "all sources in scope (unfiltered)" : "sorted by cost &amp; tokens";
+  const searchActive = Boolean(usageSearchQuery.trim());
+  const effectiveKinds = searchActive ? [] : kinds;
+  lastRenderedKindsCopy = searchActive
+    ? "Source breakdown is unavailable while filtering by model. Clear the model filter to view per-source spend."
+    : formatKindsCopyText(effectiveKinds);
+  const kindsPanelBody = searchActive
+    ? `<div class="usage-empty">Source breakdown is unavailable while filtering by model — clear the model filter to view per-source spend.</div>`
+    : renderKindsTable(effectiveKinds);
+  const effectiveKindsTitle = searchActive ? kindsTitle.replace(/\(\d+\)$/, "(filtered)") : kindsTitle;
+  const kindsHint = searchActive ? "clear model filter to view" : "sorted by cost &amp; tokens";
   const kindsPanelHtml = `<details class="usage-panel" data-usage-kinds="1">
     <summary class="usage-panel-head" style="cursor:pointer;list-style:none">
-      <span>▸ ${esc(kindsTitle)}</span>
+      <span>▸ ${esc(effectiveKindsTitle)}</span>
       <span style="display:inline-flex;align-items:center;gap:8px">
         <span>${kindsHint}</span>
         <button type="button" class="usage-refresh-btn" data-copy-usage-kinds="1" title="Copy per-source usage">Copy</button>
       </span>
     </summary>
-    ${renderKindsTable(kinds)}
+    ${kindsPanelBody}
   </details>`;
 
   const missingInPeriod = Boolean(usageSelectedProject && (!rawProj || (usageSelectedSession && !rawSess)));

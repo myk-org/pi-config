@@ -733,10 +733,9 @@ export function snapshotLegacyAmbientProviders(
 
 export type { AgentSessionRuntimeDiagnostic };
 
-/** Minimal shape accepted by `collectServiceDiagnostics()` for Pi 1.6.x and 1.7.0+ compatibility. */
+/** Minimal shape accepted by `collectServiceDiagnostics()` on Pi 1.8.0+. */
 export interface ServiceDiagnosticsSource {
   diagnostics?: readonly unknown[];
-  modelRuntime?: { getError?: () => string | undefined };
   resourceLoader?: {
     getExtensions?: () => { errors?: ReadonlyArray<{ path: string; error: string }> };
   };
@@ -777,13 +776,10 @@ export function redactDiagnosticSecrets(value: string): string {
 }
 
 /**
- * Collect startup diagnostics from `createAgentSessionServices()` defensively.
+ * Collect startup diagnostics from `createAgentSessionServices()`.
  *
- * - Works when `services.diagnostics` is absent or empty (older SDKs / stubs).
- * - Preserves Pi 1.7.0+ `services.diagnostics` warnings (including upstream #12523
- *   invalid `models.json` warnings) without duplicating them.
- * - Backfills `services.modelRuntime.getError()` as a warning on Pi 1.6.x where
- *   `createAgentSessionServices()` does not yet populate `models.json` diagnostics.
+ * - Preserves Pi 1.8.0+ `services.diagnostics` warnings (including invalid
+ *   `models.json` warnings) and drops malformed entries.
  * - Appends extension load errors and scrubs inline secrets from all messages.
  */
 export function collectServiceDiagnostics(
@@ -808,25 +804,6 @@ export function collectServiceDiagnostics(
     }
   }
 
-  let backfilledModelsJsonWarning = false;
-  const modelsJsonError =
-    typeof services.modelRuntime?.getError === "function"
-      ? services.modelRuntime.getError()
-      : undefined;
-  if (typeof modelsJsonError === "string" && modelsJsonError.trim().length > 0) {
-    const modelsJsonMessage = redactDiagnostic(`models.json error: ${modelsJsonError}`, redactDiagnosticSecrets);
-    const alreadyReported = serviceDiagnostics.some(
-      (diag) => diag.type === "warning" && diag.message === modelsJsonMessage,
-    );
-    if (!alreadyReported) {
-      serviceDiagnostics.push({
-        type: "warning",
-        message: modelsJsonMessage,
-      });
-      backfilledModelsJsonWarning = true;
-    }
-  }
-
   const rawExtensionErrors = services.resourceLoader?.getExtensions?.()?.errors;
   const extensionErrors: AgentSessionRuntimeDiagnostic[] = Array.isArray(rawExtensionErrors)
     ? rawExtensionErrors.map(({ path, error }) => ({
@@ -838,7 +815,6 @@ export function collectServiceDiagnostics(
   const diagnostics = [...serviceDiagnostics, ...extensionErrors];
   internalRuntimeDiagnosticsLog.debug("Collected service diagnostics", {
     serviceCount: serviceDiagnostics.length,
-    backfilledModelsJsonWarning,
     extensionErrorCount: extensionErrors.length,
     totalCount: diagnostics.length,
   });
