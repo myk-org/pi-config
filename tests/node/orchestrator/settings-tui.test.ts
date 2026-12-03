@@ -1341,11 +1341,11 @@ describe("StringListSubmenu behavior", () => {
     let submitted: string | undefined;
     const c = new StringListSubmenu("t", ["a", "b"], theme, (v) => { submitted = v; });
     c.handleInput(DOWN); // select "b"
-    c.handleInput(ENTER); // edit — Input prefills "b" with the cursor at position 0
-    for (const ch of "b2") c.handleInput(ch); // typed text inserts BEFORE the prefill
+    c.handleInput(ENTER); // edit — Pi 1.8.0+ Input prefills "b" with cursor at end (#12676)
+    for (const ch of "2") c.handleInput(ch); // typed text appends after the prefill
     c.handleInput(ENTER);
     c.handleInput(ESC);
-    assert.deepEqual(JSON.parse(submitted!), ["a", "b2b"]);
+    assert.deepEqual(JSON.parse(submitted!), ["a", "b2"]);
   });
 
   it("Esc inside the editor cancels back to the list without marking dirty", () => {

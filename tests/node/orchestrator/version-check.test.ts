@@ -72,8 +72,8 @@ afterEach(() => {
 });
 
 describe("minimum Pi version", () => {
-  it("requires Pi 1.7.0", () => {
-    assert.equal(MIN_PI_VERSION, "1.7.0");
+  it("requires Pi 1.8.0", () => {
+    assert.equal(MIN_PI_VERSION, "1.8.0");
   });
 });
 
@@ -129,12 +129,12 @@ describe("getPiVersion (process-authoritative & cached)", () => {
     );
   });
 
-  it("ignores an unrelated stale pi binary on PATH when running Pi 1.7.0 through a wrapper", async () => {
-    const wrapperDir = makeTempDir("pi-wrapper-170-");
+  it("ignores an unrelated stale pi binary on PATH when running Pi 1.8.0 through a wrapper", async () => {
+    const wrapperDir = makeTempDir("pi-wrapper-180-");
     const wrapperPath = path.join(wrapperDir, "custom-pi-wrapper.js");
-    const fakePiModule = path.join(wrapperDir, "fake-pi-170.mjs");
+    const fakePiModule = path.join(wrapperDir, "fake-pi-180.mjs");
     fs.writeFileSync(wrapperPath, "// wrapper without @earendil-works/pi-coding-agent package.json\n", "utf-8");
-    fs.writeFileSync(fakePiModule, 'export const VERSION = "1.7.0";\n', "utf-8");
+    fs.writeFileSync(fakePiModule, 'export const VERSION = "1.8.0";\n', "utf-8");
     cleanupFns.push(() => fs.rmSync(wrapperDir, { recursive: true, force: true }));
 
     putStalePiOnPath("1.5.0");
@@ -147,11 +147,11 @@ describe("getPiVersion (process-authoritative & cached)", () => {
       path.resolve("extensions/shared/pi-version.ts"),
     )) as typeof import("../../../extensions/shared/pi-version.ts");
 
-    assert.equal(loaded.getPiVersion({ packageDir: null, argv1: wrapperPath }), "1.7.0");
+    assert.equal(loaded.getPiVersion({ packageDir: null, argv1: wrapperPath }), "1.8.0");
     assert.equal(loaded.checkMinPiVersion(MIN_PI_VERSION, { packageDir: null, argv1: wrapperPath }).ok, true);
   });
 
-  it("rejects an older host Pi via jiti alias even when local node_modules has Pi 1.7.0", async () => {
+  it("rejects an older host Pi via jiti alias even when local node_modules has Pi 1.8.0", async () => {
     const wrapperDir = makeTempDir("pi-wrapper-161-");
     const wrapperPath = path.join(wrapperDir, "custom-pi-wrapper.js");
     const fakeOlderPiModule = path.join(wrapperDir, "fake-pi-161.mjs");
@@ -170,7 +170,7 @@ describe("getPiVersion (process-authoritative & cached)", () => {
     assert.equal(loaded.getPiVersion({ packageDir: null, argv1: wrapperPath }), "1.6.1");
     assert.throws(
       () => loaded.assertMinPiVersionOnLoad("wrapper-ext", { packageDir: null, argv1: wrapperPath }),
-      /pi-config requires Pi >= 1\.7\.0, but Pi 1\.6\.1 is installed/,
+      /pi-config requires Pi >= 1\.8\.0, but Pi 1\.6\.1 is installed/,
     );
   });
 
@@ -182,7 +182,7 @@ describe("getPiVersion (process-authoritative & cached)", () => {
 
     putStalePiOnPath("9.9.9");
     // In native ESM (outside Pi's jiti loader), neither PI_PACKAGE_DIR nor argv[1] matches,
-    // so local node_modules/@earendil-works/pi-coding-agent (1.7.0) must NOT be treated as the host Pi.
+    // so local node_modules/@earendil-works/pi-coding-agent (1.8.0) must NOT be treated as the host Pi.
     assert.equal(getPiVersion({ packageDir: null, argv1: wrapperPath }), null);
   });
 
@@ -223,18 +223,18 @@ describe("checkMinPiVersion", () => {
   });
 
   it("rejects an older stable version below the floor", () => {
-    setPiVersionResolverForTests(() => "1.6.1");
+    setPiVersionResolverForTests(() => "1.7.0");
     const older = checkMinPiVersion();
-    assert.equal(older.installed, "1.6.1");
-    assert.equal(older.required, "1.7.0");
+    assert.equal(older.installed, "1.7.0");
+    assert.equal(older.required, "1.8.0");
     assert.equal(older.ok, false);
   });
 
   it("rejects a prerelease of the floor version", () => {
-    setPiVersionResolverForTests(() => "1.7.0-beta.1");
+    setPiVersionResolverForTests(() => "1.8.0-beta.1");
     const pre = checkMinPiVersion();
-    assert.equal(pre.installed, "1.7.0-beta.1");
-    assert.equal(pre.required, "1.7.0");
+    assert.equal(pre.installed, "1.8.0-beta.1");
+    assert.equal(pre.required, "1.8.0");
     assert.equal(pre.ok, false);
   });
 
@@ -242,17 +242,17 @@ describe("checkMinPiVersion", () => {
     setPiVersionResolverForTests(() => null);
     const unknown = checkMinPiVersion();
     assert.equal(unknown.installed, null);
-    assert.equal(unknown.required, "1.7.0");
+    assert.equal(unknown.required, "1.8.0");
     assert.equal(unknown.ok, false);
   });
 
   it("accepts the exact floor version", () => {
-    setPiVersionResolverForTests(() => "1.7.0");
+    setPiVersionResolverForTests(() => "1.8.0");
     assert.equal(checkMinPiVersion().ok, true);
   });
 
   it("accepts a newer stable version above the floor", () => {
-    setPiVersionResolverForTests(() => "1.7.1");
+    setPiVersionResolverForTests(() => "1.8.1");
     assert.equal(checkMinPiVersion().ok, true);
   });
 
@@ -367,12 +367,12 @@ describe("load-time minimum Pi version guard across all standalone extensions", 
   ];
 
   for (const [name, loadExtension] of standaloneEntrypoints) {
-    it(`${name}: throws a clear upgrade error before calling Pi 1.7.0 APIs when Pi is 1.6.1`, () => {
-      setPiVersionResolverForTests(() => "1.6.1");
-      // Empty mock API proves the guard runs BEFORE any missing Pi 1.7.0 API TypeError.
+    it(`${name}: throws a clear upgrade error before calling Pi 1.8.0 APIs when Pi is 1.7.0`, () => {
+      setPiVersionResolverForTests(() => "1.7.0");
+      // Empty mock API proves the guard runs BEFORE any missing Pi 1.8.0 API TypeError.
       assert.throws(
         () => loadExtension({}),
-        /pi-config requires Pi >= 1\.7\.0, but Pi 1\.6\.1 is installed.*pi update/,
+        /pi-config requires Pi >= 1\.8\.0, but Pi 1\.7\.0 is installed.*pi update/,
       );
     });
 
@@ -380,13 +380,13 @@ describe("load-time minimum Pi version guard across all standalone extensions", 
       setPiVersionResolverForTests(() => null);
       assert.throws(
         () => loadExtension({}),
-        /pi-config requires Pi >= 1\.7\.0, but the running Pi version could not be determined.*pi update/,
+        /pi-config requires Pi >= 1\.8\.0, but the running Pi version could not be determined.*pi update/,
       );
     });
   }
 
   it("assertMinPiVersionOnLoad succeeds cleanly when running Pi meets MIN_PI_VERSION", () => {
-    setPiVersionResolverForTests(() => "1.7.0");
+    setPiVersionResolverForTests(() => "1.8.0");
     assert.doesNotThrow(() => assertMinPiVersionOnLoad("test-ext"));
   });
 });

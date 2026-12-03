@@ -152,6 +152,71 @@ describe("detectMalformedStopReason", () => {
     assert.equal(reason, "UNEXPECTED_TOOL_CALL");
   });
 
+  it("skips MALFORMED_RESPONSE on native google-generative-ai and google-vertex (Pi 1.8.0 retries natively)", () => {
+    assert.equal(
+      detectMalformedStopReason([
+        {
+          role: "assistant",
+          api: "google-generative-ai",
+          stopReason: "error",
+          rawStopReason: "MALFORMED_RESPONSE",
+          errorMessage: "Provider stopped with: MALFORMED_RESPONSE",
+        },
+      ]),
+      null,
+    );
+    assert.equal(
+      detectMalformedStopReason([
+        {
+          role: "assistant",
+          api: "google-vertex",
+          stopReason: "error",
+          errorMessage: "Provider stopped with: MALFORMED_RESPONSE",
+        },
+      ]),
+      null,
+    );
+  });
+
+  it("still recovers MALFORMED_FUNCTION_CALL and UNEXPECTED_TOOL_CALL on native Google adapters", () => {
+    assert.equal(
+      detectMalformedStopReason([
+        {
+          role: "assistant",
+          api: "google-generative-ai",
+          stopReason: "error",
+          rawStopReason: "MALFORMED_FUNCTION_CALL",
+        },
+      ]),
+      "MALFORMED_FUNCTION_CALL",
+    );
+    assert.equal(
+      detectMalformedStopReason([
+        {
+          role: "assistant",
+          api: "google-vertex",
+          stopReason: "error",
+          rawStopReason: "UNEXPECTED_TOOL_CALL",
+        },
+      ]),
+      "UNEXPECTED_TOOL_CALL",
+    );
+  });
+
+  it("still recovers MALFORMED_RESPONSE on non-Google adapters", () => {
+    assert.equal(
+      detectMalformedStopReason([
+        {
+          role: "assistant",
+          api: "openai-completions",
+          stopReason: "error",
+          rawStopReason: "MALFORMED_RESPONSE",
+        },
+      ]),
+      "MALFORMED_RESPONSE",
+    );
+  });
+
   it("ignores assistant message with stopReason aborted", () => {
     const reason = detectMalformedStopReason([
       {

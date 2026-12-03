@@ -478,18 +478,6 @@ Agent system prompt here.
 
 Project agents included by default (`agentScope` defaults to `"both"`).
 
-### Image Generation
-
-Image generation uses Pi's native `codemode` image API (`models.getAvailableOfType("image")` + `models.generateImages(model, context, options?)` + `image()`),
-reusing the session's configured provider credentials and usage tracking with zero extra top-level tool schema tokens when unused.
-In Pi 1.7.0+, `models.generateImages()` accepts an optional third `{ aspectRatio, size }` argument for OpenRouter image models,
-and Radius image and classifier models are included in the built-in catalog.
-Images are generated only on explicit user request; the model does not generate images unprompted.
-`pi-config` activates `codemode` automatically on `session_start` in default sessions unless explicitly excluded.
-
-The legacy `extensions/image-gen/` extension (`generate_image`) and `image_model` setting were retired in favor of native `codemode` image models;
-existing `image_model` entries in `pi-config-settings.json` are ignored safely. See [Image Generation](docs/image-generation.md).
-
 ### Trail-code code map (on by default)
 
 Trail-code is the local code map behind the `trail_*` tools. It is **on by
@@ -979,7 +967,7 @@ files change. `npm run typecheck:tests` checks the test tree alone.
 
 ## Prerequisites
 
-- [pi](https://github.com/badlogic/pi-mono) (minimum version: **1.7.0**). Pidash uses Pi's `ui_prompt_start` and `ui_prompt_end` events to show prompt wait separately from agent work.
+- [pi](https://github.com/badlogic/pi-mono) (minimum version: **1.8.0**). Pidash uses Pi's `ui_prompt_start` and `ui_prompt_end` events to show prompt wait separately from agent work.
 - `gh` CLI (for GitHub operations)
 - `uv` (for Python execution)
 - `myk-pi-tools` (optional, for `/pr-review` and `/release`)

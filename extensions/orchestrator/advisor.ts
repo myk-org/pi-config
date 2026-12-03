@@ -27,6 +27,7 @@ import type { ExtensionAPI, SessionBoundaryDraft } from "@earendil-works/pi-codi
 import { resolveStorePath } from "../pitasks/task-store.js";
 import { isHeadlessChildSession } from "../shared/live-ctx.js";
 import { createLogger } from "../shared/logger.js";
+import { appendSessionUsage } from "./usage-recording.js";
 import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import {
   consumeHumanRelayedPrompt,
@@ -1098,6 +1099,15 @@ export function registerAdvisor(pi: ExtensionAPI, opts: AdvisorOptions = {}): vo
         const outputTokens = typeof usage?.output === "number" ? usage.output : undefined;
         const totalTokens = typeof usage?.totalTokens === "number" ? usage.totalTokens : undefined;
         const costUsd = typeof usage?.cost?.total === "number" ? usage.cost.total : undefined;
+        if (usage) {
+          appendSessionUsage(pi, {
+            kind: "advisor",
+            provider,
+            model: modelId,
+            usage,
+            note: triggerReason,
+          });
+        }
 
         if (response?.stopReason === "error" || response?.stopReason === "aborted") {
           const errorMsg = response.errorMessage || `provider stopReason=${response.stopReason}`;

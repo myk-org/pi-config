@@ -639,7 +639,7 @@ describe("File-locked background pre-warm", () => {
       statusPath,
       logPath,
       packageRoot: REPO_ROOT,
-      piVersion: "1.7.0",
+      piVersion: "1.8.0",
       execFileSync: (_cmd: string, args: string[]) => {
         if (args[0] === "--version") return "podman version 6.2.0";
         if (args[0] === "image" && args[1] === "exists") throw new Error("not found");
@@ -661,7 +661,7 @@ describe("File-locked background pre-warm", () => {
     const res = resolveImageForSpawn({
       homeDir: dir,
       packageRoot: REPO_ROOT,
-      piVersion: "1.7.0",
+      piVersion: "1.8.0",
       execFileSync: (_cmd: string, args: string[]) => {
         if (args[0] === "--version") return "podman version 6.2.0";
         if (args[0] === "image" && args[1] === "exists") throw new Error("not found");
@@ -684,7 +684,7 @@ describe("File-locked background pre-warm", () => {
     const res = await resolveImageForSpawnAsync({
       homeDir: dir,
       packageRoot: REPO_ROOT,
-      piVersion: "1.7.0",
+      piVersion: "1.8.0",
       execFile: async (_cmd: string, args: string[]) => {
         if (args[0] === "--version") return { stdout: "podman version 6.2.0" };
         if (args[0] === "image" && args[1] === "exists") return { stdout: "" };
@@ -701,7 +701,7 @@ describe("File-locked background pre-warm", () => {
     const res = resolveImageForSpawn({
       homeDir: dir,
       packageRoot: REPO_ROOT,
-      piVersion: "1.7.0",
+      piVersion: "1.8.0",
       execFileSync: (_cmd: string, args: string[]) => {
         if (args[0] === "--version") return "podman version 6.2.0";
         if (args[0] === "image" && args[1] === "exists") throw new Error("not found");
@@ -1290,7 +1290,7 @@ describe("CLI symlink entrypoint detection", () => {
           linkedScript,
           "build",
           "--base-image", "registry.fedoraproject.org/fedora:latest",
-          "--pi-version", "1.7.0",
+          "--pi-version", "1.8.0",
           "--lock-path", lockPath,
           "--status-path", statusPath,
           "--log-path", logPath,

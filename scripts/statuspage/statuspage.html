@@ -1996,6 +1996,52 @@ function renderModelsTable(models) {
   </table></div>`;
 }
 
+function renderKindsTable(kinds) {
+  if (!kinds || !kinds.length) {
+    return `<div class="usage-empty">No usage source breakdown recorded for this scope.</div>`;
+  }
+  const rows = kinds.map((k) => {
+    const share = Math.max(0, Math.min(100, Number(k.share_pct) || 0));
+    const cacheRW = `${fmtTok(k.cache_read_tokens)} / ${fmtTok(k.cache_write_tokens)}`;
+    const cacheTip = `Cache Read: ${fmtInt(k.cache_read_tokens)} · Cache Write: ${fmtInt(k.cache_write_tokens)}`;
+    return `<tr>
+      <td><code>${esc(k.kind)}</code></td>
+      <td class="num-col">${fmtInt(k.turns)}</td>
+      <td class="num-col" title="${fmtInt(k.input_tokens)}">${fmtTok(k.input_tokens)}</td>
+      <td class="num-col" title="${fmtInt(k.output_tokens)}">${fmtTok(k.output_tokens)}</td>
+      <td class="num-col" title="${esc(cacheTip)}">${esc(cacheRW)}</td>
+      <td class="num-col">${Number(k.cache_hit_pct || 0).toFixed(1)}%</td>
+      <td class="num-col usage-cost-val">${esc(fmtUsd(k.cost_usd))}</td>
+      <td class="num-col"><span class="usage-share-wrap"><span class="usage-share-bar"><span class="usage-share-fill" style="width:${share}%"></span></span>${share.toFixed(1)}%</span></td>
+    </tr>`;
+  }).join("");
+  return `<div class="table-wrap"><table class="data">
+    <thead><tr>
+      <th>Source (Kind)</th>
+      <th class="num-col">Turns</th>
+      <th class="num-col">Input</th>
+      <th class="num-col">Output</th>
+      <th class="num-col">Cache R/W</th>
+      <th class="num-col">Cache Hit %</th>
+      <th class="num-col">Cost</th>
+      <th class="num-col">Share %</th>
+    </tr></thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
+}
+
+let lastRenderedKindsCopy = "";
+
+function formatKindsCopyText(kinds) {
+  if (!kinds || !kinds.length) return "No usage source breakdown recorded.";
+  return kinds
+    .map(
+      (k) =>
+        `${k.kind}: ${fmtUsd(k.cost_usd)} (${Number(k.share_pct || 0).toFixed(1)}%) | ${fmtInt(k.total_tokens)} tok (in ${fmtInt(k.input_tokens)}, out ${fmtInt(k.output_tokens)}, cache R ${fmtInt(k.cache_read_tokens)} / W ${fmtInt(k.cache_write_tokens)}, hit ${Number(k.cache_hit_pct || 0).toFixed(1)}%) | ${fmtInt(k.turns)} turns`,
+    )
+    .join("\n");
+}
+
 function renderTop5ProjectsTable(projects, totalCost, totalTok) {
   if (!projects || !projects.length) {
     return `<div class="usage-empty">${usageSearchQuery.trim()
@@ -2133,11 +2179,13 @@ function renderUsageView(raw) {
   let scopeLabel = "All Projects";
   let t = (filtered && filtered.totals) || zeroTotals;
   let models = (filtered && filtered.models) || [];
+  let kinds = (raw && raw.kinds) || [];
   let activitySub = `${fmtInt(t.turns)} turns · ${fmtInt(t.sessions)} sessions · ${fmtInt(t.projects)} projects`;
   let breadcrumbHtml = "";
   let sessionStripHtml = "";
   let topPanelHtml = "";
   let modelsTitle = `All Models (${models.length})`;
+  let kindsTitle = `By Source (${kinds.length})`;
 
   if (usageSelectedProject && usageSelectedSession) {
     // Page 3: Session Page
@@ -2145,8 +2193,10 @@ function renderUsageView(raw) {
     breadcrumbHtml = buildUsageBreadcrumbHtml(projDisplayName, sessDisplayName);
     t = scopedSess || zeroTotals;
     models = (scopedSess && scopedSess.models) || [];
+    kinds = (rawSess && rawSess.kinds) || [];
     activitySub = `${fmtInt(t.turns)} turns · ${models.length} model${models.length === 1 ? "" : "s"}`;
     modelsTitle = `Models — ${sessDisplayName} (${models.length})`;
+    kindsTitle = `By Source — ${sessDisplayName} (${kinds.length})`;
     sessionStripHtml = `<div class="usage-session-strip">
       <div class="usage-meta-grid">
         <span><b>Session:</b> <code>${esc((rawSess && rawSess.session_id) || usageSelectedSession)}</code></span>
@@ -2161,9 +2211,11 @@ function renderUsageView(raw) {
     breadcrumbHtml = buildUsageBreadcrumbHtml(projDisplayName, "");
     t = scopedProj || zeroTotals;
     models = (scopedProj && scopedProj.models) || [];
+    kinds = (rawProj && rawProj.kinds) || [];
     const projSessions = (scopedProj && scopedProj.sessions) || [];
     activitySub = `${fmtInt(t.turns)} turns · ${fmtInt(t.sessions_count || projSessions.length)} sessions`;
     modelsTitle = `Models — ${projDisplayName} (${models.length})`;
+    kindsTitle = `By Source — ${projDisplayName} (${kinds.length})`;
     topPanelHtml = renderTop5SessionsTable(usageSelectedProject, projDisplayName, projSessions, Number(t.cost_usd) || 0, Number(t.total_tokens) || 0);
   } else {
     // Page 1: Main Usage Page
@@ -2207,6 +2259,19 @@ function renderUsageView(raw) {
     ${renderModelsTable(models)}
   </div>`;
 
+  lastRenderedKindsCopy = formatKindsCopyText(kinds);
+  const kindsHint = usageSearchQuery.trim() ? "all sources in scope (unfiltered)" : "sorted by cost &amp; tokens";
+  const kindsPanelHtml = `<details class="usage-panel" data-usage-kinds="1">
+    <summary class="usage-panel-head" style="cursor:pointer;list-style:none">
+      <span>▸ ${esc(kindsTitle)}</span>
+      <span style="display:inline-flex;align-items:center;gap:8px">
+        <span>${kindsHint}</span>
+        <button type="button" class="usage-refresh-btn" data-copy-usage-kinds="1" title="Copy per-source usage">Copy</button>
+      </span>
+    </summary>
+    ${renderKindsTable(kinds)}
+  </details>`;
+
   const missingInPeriod = Boolean(usageSelectedProject && (!rawProj || (usageSelectedSession && !rawSess)));
   const emptyPeriodNoticeHtml = missingInPeriod
     ? `<div class="usage-session-strip" data-usage-empty-period="1">
@@ -2218,7 +2283,7 @@ function renderUsageView(raw) {
       </div>`
     : "";
 
-  container.innerHTML = `${breadcrumbHtml}${emptyPeriodNoticeHtml}${sessionStripHtml}${kpisHtml}${topPanelHtml}${modelsPanelHtml}`;
+  container.innerHTML = `${breadcrumbHtml}${emptyPeriodNoticeHtml}${sessionStripHtml}${kpisHtml}${topPanelHtml}${modelsPanelHtml}${kindsPanelHtml}`;
 }
 
 async function fetchUsage(force) {
@@ -2390,6 +2455,20 @@ function navigateUsageScope(projectKey, sessionId, opts) {
 // Guarded: SSR pre-renderer runs under node where document is stubbed.
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("click", async (event) => {
+    const copyKindsBtn = event.target instanceof Element ? event.target.closest("[data-copy-usage-kinds]") : null;
+    if (copyKindsBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(lastRenderedKindsCopy || "No usage source breakdown recorded.");
+          const orig = copyKindsBtn.textContent;
+          copyKindsBtn.textContent = "Copied";
+          setTimeout(() => { copyKindsBtn.textContent = orig || "Copy"; }, 1200);
+        }
+      } catch (_e) {}
+      return;
+    }
     const toggleBtn = event.target instanceof Element ? event.target.closest("#sidebar-toggle") : null;
     if (toggleBtn) {
       const next = readStorage(SIDEBAR_COLLAPSED_KEY) === "1" ? "0" : "1";

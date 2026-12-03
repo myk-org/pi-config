@@ -157,6 +157,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             day TEXT NOT NULL,
             provider TEXT NOT NULL,
             model TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'assistant',
             turns INTEGER NOT NULL DEFAULT 0,
             input_tokens INTEGER NOT NULL DEFAULT 0,
             output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -165,7 +166,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             reasoning_tokens INTEGER NOT NULL DEFAULT 0,
             total_tokens INTEGER NOT NULL DEFAULT 0,
             cost_usd REAL NOT NULL DEFAULT 0.0,
-            PRIMARY KEY (file_path, day, provider, model),
+            PRIMARY KEY (file_path, day, provider, model, kind),
             FOREIGN KEY (file_path) REFERENCES indexed_files(path) ON DELETE CASCADE
         );
 
@@ -176,6 +177,42 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(indexed_files)").fetchall()}
     if "prefix_hash" not in cols:
         conn.execute("ALTER TABLE indexed_files ADD COLUMN prefix_hash TEXT NOT NULL DEFAULT ''")
+
+    bucket_cols = {row[1] for row in conn.execute("PRAGMA table_info(usage_buckets)").fetchall()}
+    if "kind" not in bucket_cols:
+        # Upgrade legacy PK (file_path, day, provider, model) to include kind and
+        # clear indexed_files so the next sync re-scans files with exact kind attribution.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DROP TABLE usage_buckets")
+            conn.execute("DELETE FROM indexed_files")
+            conn.execute(
+                """
+                CREATE TABLE usage_buckets (
+                    file_path TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'assistant',
+                    turns INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    PRIMARY KEY (file_path, day, provider, model, kind),
+                    FOREIGN KEY (file_path) REFERENCES indexed_files(path) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_buckets_day ON usage_buckets(day)")
+            conn.execute("COMMIT")
+            log.info("migrated_usage_buckets_add_kind_column")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
 
 def _compute_prefix_hash(file_path: str, byte_offset: int) -> str:
@@ -294,8 +331,8 @@ def _day_from_ts(ts: str, fallback_mtime_s: float) -> str:
 
 def _extract_usage_from_entry(
     obj: dict[str, Any],
-) -> tuple[str, str, dict[str, Any], str] | None:
-    """Extract ``(provider, model, usage_dict, timestamp)`` from a Pi session entry."""
+) -> tuple[str, str, str, dict[str, Any], str] | None:
+    """Extract ``(provider, model, kind, usage_dict, timestamp)`` from a Pi session entry."""
     entry_type = obj.get("type")
     if entry_type == "message":
         msg = obj.get("message")
@@ -309,7 +346,7 @@ def _extract_usage_from_entry(
         provider = str(msg.get("provider") or "unknown").strip() or "unknown"
         model = str(msg.get("model") or "unknown").strip() or "unknown"
         ts = _normalize_timestamp(obj.get("timestamp") or msg.get("timestamp"))
-        return provider, model, usage, ts
+        return provider, model, "assistant", usage, ts
 
     if entry_type == "usage":
         usage = obj.get("usage")
@@ -317,8 +354,9 @@ def _extract_usage_from_entry(
             return None
         provider = str(obj.get("provider") or "unknown").strip() or "unknown"
         model = str(obj.get("model") or "unknown").strip() or "unknown"
+        kind = str(obj.get("kind") or "usage").strip() or "usage"
         ts = _normalize_timestamp(obj.get("timestamp"))
-        return provider, model, usage, ts
+        return provider, model, kind, usage, ts
 
     return None
 
@@ -387,13 +425,13 @@ def _parse_file_delta(
     st: os.stat_result,
     start_offset: int,
     meta: dict[str, str],
-) -> tuple[int, dict[tuple[str, str, str], list[Any]], dict[str, str]]:
+) -> tuple[int, dict[tuple[str, str, str, str], list[Any]], dict[str, str]]:
     """Read complete ``\\n``-terminated lines from ``start_offset`` and return delta buckets.
 
     Returns ``(new_offset, deltas, updated_meta)``.
     Each delta value is ``[turns, input, output, cache_read, cache_write, reasoning, total, cost_usd]``.
     """
-    deltas: dict[tuple[str, str, str], list[Any]] = {}
+    deltas: dict[tuple[str, str, str, str], list[Any]] = {}
     updated_meta = dict(meta)
     new_offset = start_offset
     mtime_s = st.st_mtime_ns / 1_000_000_000.0
@@ -464,7 +502,7 @@ def _parse_file_delta(
             extracted = _extract_usage_from_entry(obj)
             if extracted is None:
                 continue
-            provider, model, usage, ts = extracted
+            provider, model, kind, usage, ts = extracted
             input_tok = _safe_int(usage.get("input"))
             output_tok = _safe_int(usage.get("output"))
             cache_read_tok = _safe_int(usage.get("cacheRead"))
@@ -481,7 +519,7 @@ def _parse_file_delta(
                 if not updated_meta["last_ts"] or ts > updated_meta["last_ts"]:
                     updated_meta["last_ts"] = ts
 
-            key = (day, provider, model)
+            key = (day, provider, model, kind)
             bucket = deltas.get(key)
             if bucket is None:
                 deltas[key] = [
@@ -575,7 +613,7 @@ def sync_usage_db(
                         int,
                         str,
                         dict[str, str],
-                        dict[tuple[str, str, str], list[Any]],
+                        dict[tuple[str, str, str, str], list[Any]],
                     ]
                 ] = []
 
@@ -752,11 +790,11 @@ def sync_usage_db(
                                 conn.executemany(
                                     """
                                     INSERT INTO usage_buckets (
-                                        file_path, day, provider, model, turns,
+                                        file_path, day, provider, model, kind, turns,
                                         input_tokens, output_tokens, cache_read_tokens,
                                         cache_write_tokens, reasoning_tokens, total_tokens, cost_usd
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    ON CONFLICT(file_path, day, provider, model) DO UPDATE SET
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    ON CONFLICT(file_path, day, provider, model, kind) DO UPDATE SET
                                         turns = turns + excluded.turns,
                                         input_tokens = input_tokens + excluded.input_tokens,
                                         output_tokens = output_tokens + excluded.output_tokens,
@@ -772,6 +810,7 @@ def sync_usage_db(
                                             day,
                                             provider,
                                             model,
+                                            kind,
                                             vals[0],
                                             vals[1],
                                             vals[2],
@@ -781,7 +820,7 @@ def sync_usage_db(
                                             vals[6],
                                             vals[7],
                                         )
-                                        for (day, provider, model), vals in deltas.items()
+                                        for (day, provider, model, kind), vals in deltas.items()
                                     ],
                                 )
                             files_actually_updated += 1
@@ -911,6 +950,72 @@ def _add_model_acc(
         acc["cost_usd"] += cost
 
 
+def _add_kind_acc(
+    kind_map: dict[str, dict[str, Any]],
+    kind: str,
+    turns: int,
+    inp: int,
+    out: int,
+    cr: int,
+    cw: int,
+    reas: int,
+    tot: int,
+    cost: float,
+) -> None:
+    acc = kind_map.get(kind)
+    if acc is None:
+        kind_map[kind] = {
+            "turns": turns,
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_tokens": cr,
+            "cache_write_tokens": cw,
+            "reasoning_tokens": reas,
+            "total_tokens": tot,
+            "cost_usd": cost,
+        }
+    else:
+        acc["turns"] += turns
+        acc["input_tokens"] += inp
+        acc["output_tokens"] += out
+        acc["cache_read_tokens"] += cr
+        acc["cache_write_tokens"] += cw
+        acc["reasoning_tokens"] += reas
+        acc["total_tokens"] += tot
+        acc["cost_usd"] += cost
+
+
+def _finalize_kinds(
+    kind_map: dict[str, dict[str, Any]],
+    total_cost_usd: float,
+    total_tokens: int,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for kind, acc in kind_map.items():
+        inp = int(acc["input_tokens"])
+        out = int(acc["output_tokens"])
+        cr = int(acc["cache_read_tokens"])
+        cw = int(acc["cache_write_tokens"])
+        reas = int(acc["reasoning_tokens"])
+        tot = int(acc["total_tokens"])
+        cost_usd = round(float(acc["cost_usd"]), 6)
+        rows.append({
+            "kind": kind,
+            "turns": int(acc["turns"]),
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_tokens": cr,
+            "cache_write_tokens": cw,
+            "reasoning_tokens": reas,
+            "total_tokens": tot,
+            "cache_hit_pct": _cache_hit_pct(inp, cr, cw),
+            "cost_usd": cost_usd,
+            "share_pct": _share_pct(cost_usd, total_cost_usd, tot, total_tokens),
+        })
+    rows.sort(key=lambda r: (-r["cost_usd"], -r["total_tokens"], r["kind"]))
+    return rows
+
+
 def query_usage(
     *,
     period: str = "all",
@@ -948,6 +1053,7 @@ def query_usage(
                 "projects": 0,
             },
             "models": [],
+            "kinds": [],
             "projects": [],
         }
 
@@ -957,38 +1063,43 @@ def query_usage(
             row = conn.execute("SELECT COUNT(*) FROM indexed_files").fetchone()
             stats_out["files_indexed"] = int(row[0]) if row else 0
 
+        bucket_cols = {r[1] for r in conn.execute("PRAGMA table_info(usage_buckets)").fetchall()}
+        has_kind_col = "kind" in bucket_cols
+        kind_select = "b.kind" if has_kind_col else "'assistant'"
+        group_by = "f.path, b.provider, b.model, b.kind" if has_kind_col else "f.path, b.provider, b.model"
+
         if cutoff_day is not None:
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     f.path, f.project_key, f.project_name,
                     f.session_id, f.session_cwd, f.session_name,
                     f.first_ts, f.last_ts,
-                    b.provider, b.model,
+                    b.provider, b.model, {kind_select},
                     SUM(b.turns), SUM(b.input_tokens), SUM(b.output_tokens),
                     SUM(b.cache_read_tokens), SUM(b.cache_write_tokens),
                     SUM(b.reasoning_tokens), SUM(b.total_tokens), SUM(b.cost_usd)
                 FROM usage_buckets b
                 JOIN indexed_files f ON f.path = b.file_path
                 WHERE b.day >= ?
-                GROUP BY f.path, b.provider, b.model
+                GROUP BY {group_by}
                 """,
                 (cutoff_day,),
             ).fetchall()
         else:
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     f.path, f.project_key, f.project_name,
                     f.session_id, f.session_cwd, f.session_name,
                     f.first_ts, f.last_ts,
-                    b.provider, b.model,
+                    b.provider, b.model, {kind_select},
                     SUM(b.turns), SUM(b.input_tokens), SUM(b.output_tokens),
                     SUM(b.cache_read_tokens), SUM(b.cache_write_tokens),
                     SUM(b.reasoning_tokens), SUM(b.total_tokens), SUM(b.cost_usd)
                 FROM usage_buckets b
                 JOIN indexed_files f ON f.path = b.file_path
-                GROUP BY f.path, b.provider, b.model
+                GROUP BY {group_by}
                 """
             ).fetchall()
     finally:
@@ -1003,6 +1114,7 @@ def query_usage(
     total_tok = 0
     total_cost = 0.0
     global_models: dict[tuple[str, str], dict[str, Any]] = {}
+    global_kinds: dict[str, dict[str, Any]] = {}
     projects_acc: dict[str, dict[str, Any]] = {}
 
     for row in rows:
@@ -1017,6 +1129,7 @@ def query_usage(
             last_ts,
             provider,
             model,
+            kind,
             turns,
             inp,
             out,
@@ -1026,6 +1139,7 @@ def query_usage(
             tot,
             cost,
         ) = row
+        kind_s = str(kind or "assistant").strip() or "assistant"
         turns_i = int(turns or 0)
         inp_i = int(inp or 0)
         out_i = int(out or 0)
@@ -1045,6 +1159,7 @@ def query_usage(
         total_cost += cost_f
 
         _add_model_acc(global_models, provider, model, turns_i, inp_i, out_i, cr_i, cw_i, reas_i, tot_i, cost_f)
+        _add_kind_acc(global_kinds, kind_s, turns_i, inp_i, out_i, cr_i, cw_i, reas_i, tot_i, cost_f)
 
         proj = projects_acc.get(project_key)
         if proj is None:
@@ -1061,6 +1176,7 @@ def query_usage(
                 "cost_usd": 0.0,
                 "last_ts": "",
                 "models": {},
+                "kinds": {},
                 "sessions": {},
             }
             projects_acc[project_key] = proj
@@ -1076,6 +1192,7 @@ def query_usage(
         if last_ts and (not proj["last_ts"] or last_ts > proj["last_ts"]):
             proj["last_ts"] = last_ts
         _add_model_acc(proj["models"], provider, model, turns_i, inp_i, out_i, cr_i, cw_i, reas_i, tot_i, cost_f)
+        _add_kind_acc(proj["kinds"], kind_s, turns_i, inp_i, out_i, cr_i, cw_i, reas_i, tot_i, cost_f)
 
         sess = proj["sessions"].get(file_path)
         if sess is None:
@@ -1094,6 +1211,7 @@ def query_usage(
                 "total_tokens": 0,
                 "cost_usd": 0.0,
                 "models": {},
+                "kinds": {},
             }
             proj["sessions"][file_path] = sess
 
@@ -1106,6 +1224,7 @@ def query_usage(
         sess["total_tokens"] += tot_i
         sess["cost_usd"] += cost_f
         _add_model_acc(sess["models"], provider, model, turns_i, inp_i, out_i, cr_i, cw_i, reas_i, tot_i, cost_f)
+        _add_kind_acc(sess["kinds"], kind_s, turns_i, inp_i, out_i, cr_i, cw_i, reas_i, tot_i, cost_f)
 
     total_cost_rounded = round(total_cost, 6)
     projects_out: list[dict[str, Any]] = []
@@ -1119,6 +1238,7 @@ def query_usage(
             s_key = f"{sid}#{hashlib.sha256(fpath.encode('utf-8')).hexdigest()[:8]}"
             s_cost = round(float(sess["cost_usd"]), 6)
             s_models = _finalize_models(sess["models"], s_cost, int(sess["total_tokens"]))
+            s_kinds = _finalize_kinds(sess["kinds"], s_cost, int(sess["total_tokens"]))
             sessions_list.append({
                 "session_key": s_key,
                 "session_id": sid,
@@ -1138,12 +1258,14 @@ def query_usage(
                     int(sess["input_tokens"]), int(sess["cache_read_tokens"]), int(sess["cache_write_tokens"])
                 ),
                 "models": s_models,
+                "kinds": s_kinds,
             })
         sessions_list.sort(key=lambda s: (s["cost_usd"], s["total_tokens"], s["last_ts"]), reverse=True)
         total_sessions_count += len(sessions_list)
 
         p_cost = round(float(proj["cost_usd"]), 6)
         p_models = _finalize_models(proj["models"], p_cost, int(proj["total_tokens"]))
+        p_kinds = _finalize_kinds(proj["kinds"], p_cost, int(proj["total_tokens"]))
         projects_out.append({
             "project_key": proj["project_key"],
             "project_name": proj["project_name"],
@@ -1161,6 +1283,7 @@ def query_usage(
             "sessions_count": len(sessions_list),
             "last_ts": proj["last_ts"],
             "models": p_models,
+            "kinds": p_kinds,
             "sessions": sessions_list,
         })
 
@@ -1184,6 +1307,7 @@ def query_usage(
             "projects": len(projects_out),
         },
         "models": _finalize_models(global_models, total_cost_rounded, total_tok),
+        "kinds": _finalize_kinds(global_kinds, total_cost_rounded, total_tok),
         "projects": projects_out,
     }
 

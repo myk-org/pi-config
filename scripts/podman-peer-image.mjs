@@ -24,7 +24,7 @@ const execFileAsync = promisify(execFile);
 export const DEFAULT_BASE_IMAGE = "registry.fedoraproject.org/fedora:45";
 export const IMAGE_REPO = "localhost/pi-peer";
 /** Kept in sync with `extensions/shared/pi-version.ts`. */
-export const MIN_PI_VERSION = "1.7.0";
+export const MIN_PI_VERSION = "1.8.0";
 export const DEFAULT_PODMAN_CPUS = 4;
 export const MIN_PODMAN_CPUS = 1;
 export const MAX_PODMAN_CPUS = 128;
