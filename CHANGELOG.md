@@ -1,5 +1,27 @@
 # Changelog
 
+## [8.0.0] - 2026-12-03
+
+- **Breaking: minimum Pi version 1.8.0** — Raised `MIN_PI_VERSION` to `1.8.0` across all
+  extensions, Podman peer image helpers, and package metadata without pre-floor compatibility shims
+  (#1642).
+- **Off-transcript session usage recording (`pi.appendUsage()`)** — Added
+  `extensions/orchestrator/usage-recording.ts` and wired ephemeral sync subagents, async/cron/dream
+  workers (across watcher, poller zombie, and late-delivery paths with persisted reload protection),
+  and background advisor spend into Pi's native session usage while skipping `persistSession: true`
+  runs to prevent double-counting (#1642).
+- **Per-source (`kind`) usage breakdown across SQLite, PiDash, and Status Page** — Added `kind`
+  attribution with automatic legacy DB migration in `scripts/statuspage/usage_db.py`, exposed
+  `kinds[]` on loopback `GET /api/usage` (`scripts/pidash-api.ts`), and added collapsible
+  `By Source` sections with Copy buttons in PiDash `UsagePanel` and Status Page (#1642).
+- **Deduplicate native Google `MALFORMED_RESPONSE` retry** — Skipped follow-up retries in
+  `extensions/orchestrator/malformed-response-recovery.ts` on native `google-generative-ai` and
+  `google-vertex` adapters (now retried natively by Pi 1.8.0+) while preserving recovery for
+  `MALFORMED_FUNCTION_CALL`, `UNEXPECTED_TOOL_CALL`, and non-Google adapters (#1642).
+- **Remove Pi-native `image-gen` and `builtin:mcp` mirrors** — Deleted Pi-native `image-gen`
+  rules/docs/README mirrors and trimmed `docs/mcp-servers.md` to `pi-config`-specific migration,
+  PiDash, and Podman integration only (#1642).
+
 ## [7.3.0] - 2026-12-02
 
 - **Always-visible Status Page `Usage` tab with incremental SQLite & PiDash parity** — Added
