@@ -101,9 +101,9 @@ describe("performShutdown (#1126)", () => {
     const order: string[] = [];
     const { deps, calls } = fakeDeps(order, { hang: true, timeoutMs: 20, reason: "watchdog" });
 
-    const started = Date.now();
+    const started = performance.now();
     const lines = await shutdownWithLogs(deps);
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
 
     assert.deepEqual(calls, ["server.close", "server.closeAllConnections"], "exactly one force-drop, not a loop");
     assert.deepEqual(
@@ -111,10 +111,9 @@ describe("performShutdown (#1126)", () => {
       ["closeStreams", "server.close", "server.closeAllConnections", "waitForIdleRequests:20", "disposeStore"],
       "the force-drop happens before the idle wait, and teardown continues",
     );
-    // Node/libuv timers can wake 1ms early and Date.now() truncates sub-ms fractions,
-    // so a 20ms timeout can measure 19ms on CI hosts.
-    assert.ok(elapsed >= 15, `the wait honours its timeout (took ${elapsed}ms)`);
-    assert.ok(elapsed < 5_000, `a stuck connection must not hang shutdown (took ${elapsed}ms)`);
+    // Monotonic clock avoids Date.now() ms-boundary truncation while tolerating up to 2ms of libuv timer coalescing.
+    assert.ok(elapsed >= 18, `the wait honours its timeout (took ${elapsed.toFixed(1)}ms)`);
+    assert.ok(elapsed < 5_000, `a stuck connection must not hang shutdown (took ${elapsed.toFixed(1)}ms)`);
     assert.deepEqual(lines, [
       "[sidecar] SHUTDOWN_START: reason=watchdog",
       "[sidecar] SHUTDOWN_CLOSE_TIMEOUT: reason=watchdog, waited_ms=20",
