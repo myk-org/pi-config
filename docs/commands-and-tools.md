@@ -343,7 +343,7 @@ reliable notifications are not covered; there is no polling fallback or replay o
 | `ask_user` | Ask the user a question with selectable options; returns the choice or free text. Its prompt guidelines require it instead of plain-text questions. When `auto_afk_minutes > 0`, unanswered prompts discard cleanly on timeout (without terminating the turn) and enter session AFK mode; while AFK mode is active (`/afk` or auto-AFK), `ask_user` returns immediate non-blocking deferral text without opening UI or notifying | `question`, `options[]` (optional) |
 | `list_models` | List available provider/model pairs for `subagent(model=...)` | `provider` (optional filter) |
 
-More detail: [Managing Custom Agents](managing-custom-agents.html) for `subagent`, [Automating Code Reviews](automating-code-reviews.html) for `review_status`, and [Image Generation](image-generation.html) for generating images via Pi's native `codemode` `models.generateImages()` (including Pi 1.7.0+ `{ aspectRatio, size }` options and Radius support).
+More detail: [Managing Custom Agents](managing-custom-agents.html) for `subagent` and [Automating Code Reviews](automating-code-reviews.html) for `review_status`.
 
 ### trail_* (7 tools, on by default)
 

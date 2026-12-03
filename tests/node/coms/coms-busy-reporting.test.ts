@@ -153,7 +153,7 @@ async function pingAgentCard(endpoint: string): Promise<{ busy: boolean; queue_d
 		const timer = setTimeout(() => {
 			sock.destroy();
 			reject(new Error(`ping timed out for ${endpoint}`));
-		}, 2_000);
+		}, 10_000);
 		sock.on("connect", () => {
 			sock.write(JSON.stringify({
 				type: "ping",

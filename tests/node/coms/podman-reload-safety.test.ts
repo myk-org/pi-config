@@ -314,7 +314,7 @@ describe("Podman TS/MJS parity (#1568)", () => {
       };
       const opts = {
         homeDir: tmpHome,
-        piVersion: "1.7.0",
+        piVersion: "1.8.0",
         containerfileContent: "FROM fedora:45\n",
         installPyContent: "# install\n",
         installSourcesContent: "# sources\n",
@@ -340,7 +340,7 @@ describe("Podman TS/MJS parity (#1568)", () => {
       };
       const res = await tsHelpers.startBackgroundPeerImageBuildAsync({
         homeDir: tmpHome,
-        piVersion: "1.7.0",
+        piVersion: "1.8.0",
         containerfileContent: "FROM fedora:45\n",
         installPyContent: "# install\n",
         installSourcesContent: "# sources\n",
@@ -392,7 +392,7 @@ describe("Podman TS/MJS parity (#1568)", () => {
       const res = await tsHelpers.resolveImageForSpawnAsync({
         homeDir: tmpHome,
         logPath: customLogPath,
-        piVersion: "1.7.0",
+        piVersion: "1.8.0",
         containerfileContent: "FROM fedora:45\n",
         installPyContent: "# install\n",
         installSourcesContent: "# sources\n",
@@ -414,16 +414,16 @@ describe("Podman TS/MJS parity (#1568)", () => {
     const prevPkgDir = process.env.PI_PACKAGE_DIR;
     try {
       const pkgJsonPath = path.join(tmpPkgDir, "package.json");
-      fs.writeFileSync(pkgJsonPath, JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.7.0" }));
+      fs.writeFileSync(pkgJsonPath, JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.8.0" }));
       process.env.PI_PACKAGE_DIR = tmpPkgDir;
       tsHelpers.clearCachedHostPiVersion();
 
       const first = await tsHelpers.detectHostPiVersionAsync();
-      assert.equal(first, "1.7.0");
+      assert.equal(first, "1.8.0");
 
       fs.writeFileSync(pkgJsonPath, JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.8.2" }));
       const cached = await tsHelpers.detectHostPiVersionAsync();
-      assert.equal(cached, "1.7.0");
+      assert.equal(cached, "1.8.0");
 
       tsHelpers.clearCachedHostPiVersion();
       const refreshed = await tsHelpers.detectHostPiVersionAsync();
@@ -474,7 +474,7 @@ describe("Podman TS/MJS parity (#1568)", () => {
       const res = await tsHelpers.startBackgroundPeerImageBuildAsync({
         homeDir: tmpHome,
         logPath: customLogPath,
-        piVersion: "1.7.0",
+        piVersion: "1.8.0",
         containerfileContent: "FROM fedora:45\n",
         installPyContent: "# install\n",
         installSourcesContent: "# sources\n",
@@ -503,7 +503,7 @@ describe("Podman TS/MJS parity (#1568)", () => {
       const res = await tsHelpers.startBackgroundPeerImageBuildAsync({
         homeDir: tmpHome,
         logPath: customLogPath,
-        piVersion: "1.7.0",
+        piVersion: "1.8.0",
         containerfileContent: "FROM fedora:45\n",
         installPyContent: "# install\n",
         installSourcesContent: "# sources\n",
@@ -536,7 +536,7 @@ describe("Podman TS/MJS parity (#1568)", () => {
 
   it("matches target image resolution with scripts/podman-peer-image.mjs", async () => {
     const opts = {
-      piVersion: "1.7.0",
+      piVersion: "1.8.0",
       containerfileContent: "FROM fedora:45\n",
       installPyContent: "# install\n",
       installSourcesContent: "# sources\n",

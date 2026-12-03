@@ -85,6 +85,7 @@ pi-config/
 │   │   ├── auto-compact.ts              # Opt-in percentage-based LLM auto-compaction trigger on agent_settled (`auto_compact_threshold_pct`, #1486)
 │   │   ├── magic-keywords.ts            # Per-turn thinking magic keywords (`ultrathink` / `chillax`) with strict prose-only parser and single-turn restore (#1418)
 │   │   ├── advisor.ts                   # Opt-in background read-only advisor/watchdog model (`advisor_enabled`, `advisor_model` provider/model-id, `advisor_interval_turns`) (#1419)
+│   │   ├── usage-recording.ts           # Off-transcript session usage recording via Pi 1.8.0+ `pi.appendUsage()` for ephemeral subagents, async/cron/dream workers, and advisor (#1641)
 │   │   ├── snapshots.ts                 # Git-backed per-turn shadow-tree snapshots with `/undo` and `/redo` commands (`turn_snapshots`) (#1449)
 │   │   ├── qa-overlay.ts                # `/qa` human Q&A reader overlay (`qa_overlay_shortcut`), 1-key `pasteToEditor()` quoting (`r`, `1`–`9`), and 1-line buried-answer widget hint (#1453)
 │   │   ├── state-db.ts                  # Shared node:sqlite WAL state store (.pi/data/state.db, Float32 BLOB embeddings, legacy JSONL migration)

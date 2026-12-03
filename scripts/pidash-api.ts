@@ -1749,6 +1749,32 @@ export interface UsageModelSummary extends UsageModelAcc {
   share_pct: number;
 }
 
+export interface UsageKindSummary {
+  kind: string;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_pct: number;
+  cost_usd: number;
+  share_pct: number;
+}
+
+interface UsageKindAcc {
+  kind: string;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+}
+
 export interface UsageSessionSummary {
   session_key: string;
   session_id: string;
@@ -1766,6 +1792,7 @@ export interface UsageSessionSummary {
   reasoning_tokens: number;
   cache_hit_pct: number;
   models: UsageModelSummary[];
+  kinds: UsageKindSummary[];
 }
 
 export interface UsageProjectSummary {
@@ -1783,6 +1810,7 @@ export interface UsageProjectSummary {
   sessions_count: number;
   last_ts: string;
   models: UsageModelSummary[];
+  kinds: UsageKindSummary[];
   sessions: UsageSessionSummary[];
 }
 
@@ -1809,6 +1837,7 @@ export interface UsagePayload {
     projects: number;
   };
   models: UsageModelSummary[];
+  kinds: UsageKindSummary[];
   projects: UsageProjectSummary[];
 }
 
@@ -1919,6 +1948,67 @@ function finalizeUsageModels(
   return rows;
 }
 
+function addUsageKindAcc(
+  map: Map<string, UsageKindAcc>,
+  kind: string,
+  turns: number,
+  inputTokens: number,
+  outputTokens: number,
+  cacheReadTokens: number,
+  cacheWriteTokens: number,
+  reasoningTokens: number,
+  totalTokens: number,
+  costUsd: number,
+): void {
+  const existing = map.get(kind);
+  if (!existing) {
+    map.set(kind, {
+      kind,
+      turns,
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cache_read_tokens: cacheReadTokens,
+      cache_write_tokens: cacheWriteTokens,
+      reasoning_tokens: reasoningTokens,
+      total_tokens: totalTokens,
+      cost_usd: costUsd,
+    });
+  } else {
+    existing.turns += turns;
+    existing.input_tokens += inputTokens;
+    existing.output_tokens += outputTokens;
+    existing.cache_read_tokens += cacheReadTokens;
+    existing.cache_write_tokens += cacheWriteTokens;
+    existing.reasoning_tokens += reasoningTokens;
+    existing.total_tokens += totalTokens;
+    existing.cost_usd += costUsd;
+  }
+}
+
+function finalizeUsageKinds(
+  map: Map<string, UsageKindAcc>,
+  totalCostUsd: number,
+  totalTokens: number,
+): UsageKindSummary[] {
+  const rows: UsageKindSummary[] = [];
+  for (const acc of map.values()) {
+    const costUsd = roundUsageCost(acc.cost_usd);
+    rows.push({
+      ...acc,
+      cost_usd: costUsd,
+      cache_hit_pct: computeCacheHitPct(acc.input_tokens, acc.cache_read_tokens, acc.cache_write_tokens),
+      share_pct: computeSharePct(costUsd, totalCostUsd, acc.total_tokens, totalTokens),
+    });
+  }
+  rows.sort(
+    (a, b) =>
+      b.cost_usd - a.cost_usd ||
+      b.total_tokens - a.total_tokens ||
+      a.kind.localeCompare(b.kind),
+  );
+  return rows;
+}
+
 /**
  * Strictly read-only query against the Status Page incremental SQLite usage DB
  * (`~/.pi/statuspage/usage.db` or `PI_STATUSPAGE_USAGE_DB`). Never creates files
@@ -1960,6 +2050,7 @@ export function collectUsage(
       projects: 0,
     },
     models: [],
+    kinds: [],
     projects: [],
   });
 
@@ -1974,6 +2065,14 @@ export function collectUsage(
       const countRow = db.prepare("SELECT COUNT(*) AS cnt FROM indexed_files").get() as { cnt?: number } | undefined;
       const filesIndexed = Number(countRow?.cnt ?? 0) || 0;
 
+      const bucketCols = new Set(
+        (db.prepare("PRAGMA table_info(usage_buckets)").all() as Array<{ name?: unknown }>)
+          .map((c) => String(c.name ?? "")),
+      );
+      const hasKindCol = bucketCols.has("kind");
+      const kindSelect = hasKindCol ? "b.kind AS kind" : "'assistant' AS kind";
+      const groupBy = hasKindCol ? "f.path, b.provider, b.model, b.kind" : "f.path, b.provider, b.model";
+
       const sql = cutoffDay
         ? `
           SELECT
@@ -1987,6 +2086,7 @@ export function collectUsage(
             f.last_ts AS last_ts,
             b.provider AS provider,
             b.model AS model,
+            ${kindSelect},
             SUM(b.turns) AS turns,
             SUM(b.input_tokens) AS input_tokens,
             SUM(b.output_tokens) AS output_tokens,
@@ -1998,7 +2098,7 @@ export function collectUsage(
           FROM usage_buckets b
           JOIN indexed_files f ON f.path = b.file_path
           WHERE b.day >= ?
-          GROUP BY f.path, b.provider, b.model
+          GROUP BY ${groupBy}
         `
         : `
           SELECT
@@ -2012,6 +2112,7 @@ export function collectUsage(
             f.last_ts AS last_ts,
             b.provider AS provider,
             b.model AS model,
+            ${kindSelect},
             SUM(b.turns) AS turns,
             SUM(b.input_tokens) AS input_tokens,
             SUM(b.output_tokens) AS output_tokens,
@@ -2022,7 +2123,7 @@ export function collectUsage(
             SUM(b.cost_usd) AS cost_usd
           FROM usage_buckets b
           JOIN indexed_files f ON f.path = b.file_path
-          GROUP BY f.path, b.provider, b.model
+          GROUP BY ${groupBy}
         `;
 
       const stmt = db.prepare(sql);
@@ -2043,6 +2144,7 @@ export function collectUsage(
     let totalTok = 0;
     let totalCost = 0;
     const globalModels = new Map<string, UsageModelAcc>();
+    const globalKinds = new Map<string, UsageKindAcc>();
     const projectsAcc = new Map<
       string,
       {
@@ -2058,6 +2160,7 @@ export function collectUsage(
         cost_usd: number;
         last_ts: string;
         models: Map<string, UsageModelAcc>;
+        kinds: Map<string, UsageKindAcc>;
         sessions: Map<
           string,
           {
@@ -2075,6 +2178,7 @@ export function collectUsage(
             total_tokens: number;
             cost_usd: number;
             models: Map<string, UsageModelAcc>;
+            kinds: Map<string, UsageKindAcc>;
           }
         >;
       }
@@ -2091,6 +2195,7 @@ export function collectUsage(
       const lastTs = String(row.last_ts ?? "");
       const provider = String(row.provider ?? "unknown");
       const model = String(row.model ?? "unknown");
+      const kind = String(row.kind ?? "assistant").trim() || "assistant";
       const turns = Number(row.turns ?? 0) || 0;
       const inp = Number(row.input_tokens ?? 0) || 0;
       const out = Number(row.output_tokens ?? 0) || 0;
@@ -2110,6 +2215,7 @@ export function collectUsage(
       totalCost += cost;
 
       addUsageModelAcc(globalModels, provider, model, turns, inp, out, cr, cw, reas, tot, cost);
+      addUsageKindAcc(globalKinds, kind, turns, inp, out, cr, cw, reas, tot, cost);
 
       let proj = projectsAcc.get(projectKey);
       if (!proj) {
@@ -2126,6 +2232,7 @@ export function collectUsage(
           cost_usd: 0,
           last_ts: "",
           models: new Map(),
+          kinds: new Map(),
           sessions: new Map(),
         };
         projectsAcc.set(projectKey, proj);
@@ -2141,6 +2248,7 @@ export function collectUsage(
       proj.cost_usd += cost;
       if (lastTs && (!proj.last_ts || lastTs > proj.last_ts)) proj.last_ts = lastTs;
       addUsageModelAcc(proj.models, provider, model, turns, inp, out, cr, cw, reas, tot, cost);
+      addUsageKindAcc(proj.kinds, kind, turns, inp, out, cr, cw, reas, tot, cost);
 
       let sess = proj.sessions.get(filePath);
       if (!sess) {
@@ -2159,6 +2267,7 @@ export function collectUsage(
           total_tokens: 0,
           cost_usd: 0,
           models: new Map(),
+          kinds: new Map(),
         };
         proj.sessions.set(filePath, sess);
       }
@@ -2172,6 +2281,7 @@ export function collectUsage(
       sess.total_tokens += tot;
       sess.cost_usd += cost;
       addUsageModelAcc(sess.models, provider, model, turns, inp, out, cr, cw, reas, tot, cost);
+      addUsageKindAcc(sess.kinds, kind, turns, inp, out, cr, cw, reas, tot, cost);
     }
 
     const totalCostRounded = roundUsageCost(totalCost);
@@ -2201,6 +2311,7 @@ export function collectUsage(
           reasoning_tokens: sess.reasoning_tokens,
           cache_hit_pct: computeCacheHitPct(sess.input_tokens, sess.cache_read_tokens, sess.cache_write_tokens),
           models: finalizeUsageModels(sess.models, sCost, sess.total_tokens),
+          kinds: finalizeUsageKinds(sess.kinds, sCost, sess.total_tokens),
         });
       }
       sessionsOut.sort(
@@ -2224,6 +2335,7 @@ export function collectUsage(
         sessions_count: sessionsOut.length,
         last_ts: proj.last_ts,
         models: finalizeUsageModels(proj.models, pCost, proj.total_tokens),
+        kinds: finalizeUsageKinds(proj.kinds, pCost, proj.total_tokens),
         sessions: sessionsOut,
       });
     }
@@ -2253,6 +2365,7 @@ export function collectUsage(
           projects: projectsOut.length,
         },
         models: finalizeUsageModels(globalModels, totalCostRounded, totalTok),
+        kinds: finalizeUsageKinds(globalKinds, totalCostRounded, totalTok),
         projects: projectsOut,
       },
     };

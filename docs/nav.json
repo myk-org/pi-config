@@ -36,7 +36,6 @@
       "name": "Agents & Integrations",
       "pages": [
         "inter-agent-communication",
-        "image-generation",
         "neovim-integration",
         "discord-bot"
       ]

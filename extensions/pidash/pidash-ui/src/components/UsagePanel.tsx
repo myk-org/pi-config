@@ -25,6 +25,20 @@ export interface UsageModelRow {
   share_pct: number;
 }
 
+export interface UsageKindRow {
+  kind: string;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_pct: number;
+  cost_usd: number;
+  share_pct: number;
+}
+
 export interface UsageSessionRow {
   session_key?: string;
   session_id: string;
@@ -42,6 +56,7 @@ export interface UsageSessionRow {
   reasoning_tokens: number;
   cache_hit_pct: number;
   models: UsageModelRow[];
+  kinds?: UsageKindRow[];
 }
 
 export interface UsageProjectRow {
@@ -59,6 +74,7 @@ export interface UsageProjectRow {
   sessions_count: number;
   last_ts: string;
   models: UsageModelRow[];
+  kinds?: UsageKindRow[];
   sessions: UsageSessionRow[];
 }
 
@@ -85,6 +101,7 @@ export interface UsageApiResponse {
     projects: number;
   };
   models: UsageModelRow[];
+  kinds?: UsageKindRow[];
   projects: UsageProjectRow[];
 }
 
@@ -209,6 +226,16 @@ function formatModelsCopy(models: UsageModelRow[]): string {
     .join("\n");
 }
 
+function formatKindsCopy(kinds: UsageKindRow[]): string {
+  if (!kinds.length) return "No usage source breakdown recorded.";
+  return kinds
+    .map(
+      (k) =>
+        `${k.kind}: ${fmtUsd(k.cost_usd)} (${k.share_pct.toFixed(1)}%) | ${k.total_tokens.toLocaleString()} tok (in ${k.input_tokens.toLocaleString()}, out ${k.output_tokens.toLocaleString()}, cache R ${k.cache_read_tokens.toLocaleString()} / W ${k.cache_write_tokens.toLocaleString()}, hit ${k.cache_hit_pct.toFixed(1)}%) | ${k.turns} turns`,
+    )
+    .join("\n");
+}
+
 function formatSessionsCopy(sessions: UsageSessionRow[]): string {
   if (!sessions.length) return "No sessions recorded.";
   return sessions
@@ -287,6 +314,7 @@ export function UsagePanel({ session, notify }: Props) {
   const [totalsOpen, setTotalsOpen] = useState(false);
   const [topOpen, setTopOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [kindsOpen, setKindsOpen] = useState(false);
   const [treeOpen, setTreeOpen] = useState(false);
   const [expandedProjects, setExpandedProjects] = useState<Set<string>>(loadSavedExpandedProjects);
 
@@ -442,6 +470,7 @@ export function UsagePanel({ session, notify }: Props) {
         scopeTitle: `${projectDisplayName} › ${sessionDisplayName}`,
         totals,
         models: activeSession?.models ?? [],
+        kinds: activeSession?.kinds ?? [],
       };
     }
     if (selectedProjectKey) {
@@ -464,12 +493,14 @@ export function UsagePanel({ session, notify }: Props) {
         scopeTitle: projectDisplayName,
         totals,
         models: activeProject?.models ?? [],
+        kinds: activeProject?.kinds ?? [],
       };
     }
     return {
       scopeTitle: "All Projects",
       totals: data.totals,
       models: data.models,
+      kinds: data.kinds ?? [],
     };
   }, [data, selectedProjectKey, selectedSessionId, activeProject, activeSession, projectDisplayName, sessionDisplayName]);
 
@@ -532,6 +563,7 @@ export function UsagePanel({ session, notify }: Props) {
         "",
         `Models (${scoped.models.length}):`,
         formatModelsCopy(scoped.models),
+        ...(scoped.kinds.length > 0 ? ["", `By Source (${scoped.kinds.length}):`, formatKindsCopy(scoped.kinds)] : []),
       ].join("\n");
     }
     if (selectedProjectKey) {
@@ -541,6 +573,7 @@ export function UsagePanel({ session, notify }: Props) {
         "",
         `Models (${scoped.models.length}):`,
         formatModelsCopy(scoped.models),
+        ...(scoped.kinds.length > 0 ? ["", `By Source (${scoped.kinds.length}):`, formatKindsCopy(scoped.kinds)] : []),
         "",
         `Sessions (${sessions.length}):`,
         formatSessionsCopy(sessions),
@@ -551,6 +584,7 @@ export function UsagePanel({ session, notify }: Props) {
       "",
       `Models (${scoped.models.length}):`,
       formatModelsCopy(scoped.models),
+      ...(scoped.kinds.length > 0 ? ["", `By Source (${scoped.kinds.length}):`, formatKindsCopy(scoped.kinds)] : []),
       "",
       `Projects (${data.projects.length}):`,
       treeCopyText,
@@ -922,6 +956,55 @@ export function UsagePanel({ session, notify }: Props) {
                         <span>out {fmtTok(m.output_tokens)}</span>
                         <span>
                           cache {fmtTok(m.cache_read_tokens)}/{fmtTok(m.cache_write_tokens)} ({m.cache_hit_pct.toFixed(1)}%)
+                        </span>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Section 3b: Scoped Per-Source (Kind) Breakdown (collapsed by default, untruncated) */}
+          <div className="border border-border rounded-md bg-card/40 overflow-hidden" data-testid="usage-section-kinds">
+            <div className="flex items-center justify-between gap-2 px-2.5 py-2 bg-muted/20">
+              <button
+                type="button"
+                onClick={() => setKindsOpen((v) => !v)}
+                aria-expanded={kindsOpen}
+                className="flex items-center gap-1.5 flex-1 min-w-0 text-left font-medium text-foreground"
+              >
+                {kindsOpen ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+                <span>By Source ({scoped.kinds.length})</span>
+              </button>
+              <CopyButton
+                text={formatKindsCopy(scoped.kinds)}
+                title="Copy per-source usage"
+                onCopied={() => notify?.("Copied per-source usage")}
+              />
+            </div>
+            {kindsOpen && (
+              <div className="border-t border-border divide-y divide-border/60">
+                {scoped.kinds.length === 0 ? (
+                  <div className="p-2.5 text-muted-foreground text-[11px]">No source breakdown recorded.</div>
+                ) : (
+                  scoped.kinds.map((k) => (
+                    <div key={k.kind} className="p-2.5 space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-medium text-foreground break-all">
+                          {k.kind}
+                        </span>
+                        <span className="font-mono text-[11px] text-green-500 shrink-0">
+                          {fmtUsd(k.cost_usd)} ({k.share_pct.toFixed(1)}%)
+                        </span>
+                      </div>
+                      <div className="font-mono text-[10px] text-muted-foreground flex flex-wrap gap-x-2 gap-y-0.5">
+                        <span>{k.turns.toLocaleString()} turns</span>
+                        <span>{k.total_tokens.toLocaleString()} tok</span>
+                        <span>in {fmtTok(k.input_tokens)}</span>
+                        <span>out {fmtTok(k.output_tokens)}</span>
+                        <span>
+                          cache {fmtTok(k.cache_read_tokens)}/{fmtTok(k.cache_write_tokens)} ({k.cache_hit_pct.toFixed(1)}%)
                         </span>
                       </div>
                     </div>

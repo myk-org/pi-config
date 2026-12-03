@@ -859,4 +859,106 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     assert.ok(container.textContent.includes("Show All Time"));
     assert.equal(globalThis.localStorage.getItem("pidash.usage.project"), "/workspace/inactive-today");
   });
+
+  it("exposes per-kind usage breakdown on /api/usage and renders collapsible By Source section in UsagePanel", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-usage-kinds-"));
+    try {
+      const dbPath = path.join(tmpDir, "usage.db");
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE indexed_files (
+          path TEXT PRIMARY KEY,
+          inode INTEGER NOT NULL,
+          mtime_ns INTEGER NOT NULL,
+          size INTEGER NOT NULL,
+          byte_offset INTEGER NOT NULL DEFAULT 0,
+          prefix_hash TEXT NOT NULL DEFAULT '',
+          project_key TEXT NOT NULL,
+          project_name TEXT NOT NULL,
+          session_id TEXT NOT NULL DEFAULT '',
+          session_cwd TEXT NOT NULL DEFAULT '',
+          session_name TEXT NOT NULL DEFAULT '',
+          first_ts TEXT NOT NULL DEFAULT '',
+          last_ts TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE usage_buckets (
+          file_path TEXT NOT NULL,
+          day TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          model TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'assistant',
+          turns INTEGER NOT NULL DEFAULT 0,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+          reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+          total_tokens INTEGER NOT NULL DEFAULT 0,
+          cost_usd REAL NOT NULL DEFAULT 0.0,
+          PRIMARY KEY (file_path, day, provider, model, kind)
+        );
+        INSERT INTO indexed_files VALUES (
+          '/tmp/s1.jsonl', 1, 1, 100, 100, '', '/workspace/alpha', 'alpha',
+          'sess-k1', '/workspace/alpha', 'Kinds Session', '2026-05-10T09:00:00Z', '2026-05-10T09:05:00Z'
+        );
+        INSERT INTO usage_buckets VALUES
+          ('/tmp/s1.jsonl', '2026-05-10', 'anthropic', 'claude-sonnet-4-5', 'assistant', 2, 400, 100, 0, 0, 0, 500, 0.70),
+          ('/tmp/s1.jsonl', '2026-05-10', 'anthropic', 'claude-sonnet-4-5', 'subagent', 1, 200, 50, 0, 0, 0, 250, 0.25),
+          ('/tmp/s1.jsonl', '2026-05-10', 'google', 'gemini-2.5-flash', 'advisor', 1, 100, 20, 0, 0, 0, 120, 0.05);
+      `);
+      db.close();
+
+      const router = createPidashApiRouter({
+        getPort: () => 18281,
+        getSessions: () => [],
+        getStartedAt: () => Date.now(),
+        getPiClients: () => new Map(),
+        getBrowserCount: () => 0,
+        getAsyncAgents: () => new Map(),
+        usageDbPath: dbPath,
+      } as unknown as PidashApiDeps);
+      const res = await invokeRouter(router, {
+        urlPath: "/api/usage?period=all",
+        method: "GET",
+        remoteAddress: "127.0.0.1",
+        host: "127.0.0.1:18281",
+      });
+      assert.equal(res.handled, true);
+      assert.equal(res.statusCode, 200);
+      assert.deepEqual(res.json.kinds.map((k: any) => k.kind), ["assistant", "subagent", "advisor"]);
+      assert.equal(res.json.projects[0].kinds.length, 3);
+      assert.equal(res.json.projects[0].sessions[0].kinds.length, 3);
+
+      // Render UsagePanel and confirm By Source is collapsed by default with a Copy button.
+      globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => res.json })) as any;
+      const { container } = installReactDomShim();
+      (globalThis as any).window.location = { hostname: "127.0.0.1" };
+      const root = createRoot(container);
+      mounted.push(root);
+
+      await act(async () => {
+        root.render(createElement(UsagePanel, { session: makeSession() }));
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const kindsSection = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-section-kinds");
+      assert.ok(kindsSection, "By Source section must render");
+      const toggleBtn = elements(kindsSection, "button").find((b) => b.textContent.includes("By Source (3)"));
+      assert.ok(toggleBtn);
+      assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+      const copyBtn = elements(kindsSection, "button").find((b) => b.getAttribute("title") === "Copy per-source usage");
+      assert.ok(copyBtn, "By Source section must have a visible Copy button");
+
+      await act(async () => {
+        (toggleBtn as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      assert.equal(toggleBtn.getAttribute("aria-expanded"), "true");
+      assert.ok(kindsSection.textContent.includes("subagent"));
+      assert.ok(kindsSection.textContent.includes("advisor"));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

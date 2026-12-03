@@ -139,6 +139,7 @@ export function registerDreaming(
     options?: {
       fireAndForget?: boolean;
       name?: string;
+      usageKind?: "subagent" | "cron" | "dream";
       parentModelId?: string;
       parentProvider?: string;
       onComplete?: (result?: { text: string; isError: boolean }) => void;
@@ -218,6 +219,7 @@ export function registerDreaming(
       {
         fireAndForget: true,
         name: "Dream",
+        usageKind: "dream",
         parentModelId: dreamModelId,
         parentProvider: dreamProvider,
         onComplete: (result?: { text: string; isError: boolean }) => {

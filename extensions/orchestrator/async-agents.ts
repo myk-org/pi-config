@@ -20,6 +20,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
 import { buildSubagentChildSpec } from "./subagent-child-spec.js";
+import { appendModelUsageRecords, normalizeUsage, type ModelUsageSummary } from "./usage-recording.js";
 import {
   djb2Hash,
   extractVersionedReleaseInfo,
@@ -123,6 +124,10 @@ export interface AsyncJob {
   sessionId?: string;
   /** Whether the child was spawned with a persisted Pi session (omitting `--no-session`). */
   persistSession?: boolean;
+  /** Usage attribution kind for `pi.appendUsage()` ("subagent", "cron", or "dream"). */
+  usageKind?: "subagent" | "cron" | "dream";
+  /** True once this job's usage has been appended to the parent session (guards against duplicate records). */
+  usageRecorded?: boolean;
   model?: string;
   restoredPid?: number;
   /** Who killed this job, if it was killed. Drives the attribution suffix in delivery headers. */
@@ -696,7 +701,7 @@ export function registerAsyncAgents(
     discoverAgents?: (cwd: string, scope: "both") => Pick<AgentDiscoveryResult, "agents">;
   } = {},
 ): {
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] };
   reviveAsyncJob: (jobRef: AsyncStatusJobView | string) => Promise<ReviveJobResult>;
   /** The full job record: callers read `taskStorePath` and the delivery flags off it. */
@@ -716,6 +721,45 @@ export function registerAsyncAgents(
 
   pi.registerMessageRenderer<AsyncAgentResultDetails>("async-agent-result", renderAsyncAgentResultMessage);
   log.debug("registered_message_renderer", { customType: "async-agent-result" });
+
+  function persistUsageRecordedToStatus(job: AsyncJob): void {
+    if (!job.workerDir) return;
+    try {
+      const statusPath = path.join(job.workerDir, "status.json");
+      if (!fs.existsSync(statusPath)) return;
+      const existing = JSON.parse(fs.readFileSync(statusPath, "utf-8"));
+      if (existing && typeof existing === "object" && existing.usageRecorded !== true) {
+        existing.usageRecorded = true;
+        fs.writeFileSync(statusPath, JSON.stringify(existing), { mode: 0o600 });
+      }
+    } catch (err) {
+      log.debug("persist_usage_recorded_failed", { job: job.id, error: String(err) });
+    }
+  }
+
+  function recordAsyncJobUsage(job: AsyncJob, data: { usageRecords?: ModelUsageSummary[] }): boolean {
+    if (job.persistSession || job.usageRecorded) return true;
+    if (!Array.isArray(data?.usageRecords) || data.usageRecords.length === 0) return true;
+    const eligible = data.usageRecords.filter((rec) => rec && normalizeUsage(rec.usage) !== null);
+    if (eligible.length === 0) return true;
+    const kind = job.usageKind ?? (job.cronTaskId ? "cron" : "subagent");
+    const appended = appendModelUsageRecords(pi, eligible, {
+      kind,
+      note: job.name || job.agent,
+    });
+    if (appended === eligible.length) {
+      job.usageRecorded = true;
+      persistUsageRecordedToStatus(job);
+      return true;
+    }
+    log.warn("async_usage_record_incomplete", {
+      job: job.id,
+      kind,
+      appended,
+      expected: eligible.length,
+    });
+    return false;
+  }
 
   function resultOutputPath(job: Pick<AsyncJob, "agent" | "id" | "workerDir">): string {
     const workerOutputPath = path.join(job.workerDir, "output.log");
@@ -1161,6 +1205,7 @@ export function registerAsyncAgents(
                   job.exitCode = data.exitCode;
                   job.durationMs = data.durationMs;
                   job.updatedAt = Date.now();
+                  recordAsyncJobUsage(job, data);
                   log.debug("poller_zombie_ingest", job.id, "status", job.status, "output_len", job.output?.length);
                   const zombieSideEffectsOk = job.agent.startsWith("code-reviewer-")
                     ? recordReviewerResultSafe(job, countFindings(typeof data.output === "string" ? data.output : ""))
@@ -1292,6 +1337,7 @@ export function registerAsyncAgents(
             job.exitCode = data.exitCode;
             job.durationMs = data.durationMs;
             if (data.success !== undefined) job.status = data.success ? "complete" : "failed";
+            recordAsyncJobUsage(job, data);
             log.debug(`deliver: late-ingested result for ${job.id}`);
           } catch (e: any) { log.debug(`deliver: no result file to ingest for ${job.id}: ${e?.message}`); }
         }
@@ -1494,6 +1540,7 @@ export function registerAsyncAgents(
           job.output = data.output;
           job.exitCode = data.exitCode;
           job.durationMs = data.durationMs;
+          recordAsyncJobUsage(job, data);
           preserveReviewerOutput(job, typeof data.output === "string" ? data.output : JSON.stringify(data.output ?? ""));
           log.info("ingest_late_result", { job: job.id, agent: job.agent });
           await deliverJobResult(job);
@@ -1518,6 +1565,7 @@ export function registerAsyncAgents(
       job.exitCode = data.exitCode;
       job.durationMs = data.durationMs;
       job.updatedAt = Date.now();
+      recordAsyncJobUsage(job, data);
       preserveReviewerOutput(job, typeof data.output === "string" ? data.output : JSON.stringify(data.output ?? ""));
 
       // Notify terminal per-agent (lightweight, non-conversational) — skip on quiet [NOOP] runs
@@ -1578,6 +1626,7 @@ export function registerAsyncAgents(
         existing.state = job.status;
         existing.exitCode = job.exitCode;
         existing.durationMs = job.durationMs;
+        if (job.usageRecorded) existing.usageRecorded = true;
         fs.writeFileSync(statusPath, JSON.stringify(existing), { mode: 0o600 });
       } catch (e: any) { log.error(`status.json output persist failed for ${job.id}: ${e?.message}`); }
 
@@ -1616,7 +1665,7 @@ export function registerAsyncAgents(
     task: string,
     cwd: string,
     agents: AgentConfig[],
-    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState },
+    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState },
   ): { id: string; error?: string; model?: string } {
     const agent = agents.find(a => a.name === agentName);
     if (!agent) return { id: "", error: `Unknown agent: "${agentName}"` };
@@ -1677,12 +1726,14 @@ export function registerAsyncAgents(
     // before falling back to the current live context so persisted transcripts resume cleanly.
     const parentSessionId = resolvedSessionId || "";
 
+    const usageKind = options?.usageKind ?? (options?.cronTaskId ? "cron" : "subagent");
     // Persist effective session metadata AFTER reviewer persistence rules resolve so restored
     // jobs retain accurate `persistSession` and `sessionId` for revival.
     fs.writeFileSync(path.join(workerDir, "session.json"), JSON.stringify({
       resultsDir: ASYNC_RESULTS_DIR,
       fireAndForget: options?.fireAndForget || false,
       cronTaskId: options?.cronTaskId || null,
+      usageKind,
       quietOnNoop: options?.quietOnNoop === true,
       parentPid: process.pid,
       parentStartTime,
@@ -1801,6 +1852,7 @@ export function registerAsyncAgents(
       projectCwd: resolvedProjectCwd || undefined,
       sessionId: resolvedSessionId || undefined,
       persistSession,
+      usageKind,
       model: effectiveModel,
     };
     asyncState.jobs.set(id, job);
@@ -2044,6 +2096,11 @@ export function registerAsyncAgents(
             projectCwd: marker.projectCwd || ctx.cwd || undefined,
             sessionId: marker.sessionId || undefined,
             persistSession: marker.persistSession === true || undefined,
+            usageRecorded: status.usageRecorded === true || undefined,
+            usageKind:
+              marker.usageKind === "subagent" || marker.usageKind === "cron" || marker.usageKind === "dream"
+                ? marker.usageKind
+                : (typeof marker.cronTaskId === "string" && marker.cronTaskId ? "cron" : undefined),
             model: status.model || marker.model || undefined,
             restoredPid: typeof status.pid === "number" ? status.pid : undefined,
           };
@@ -2270,6 +2327,7 @@ export function registerAsyncAgents(
         projectCwd: stored?.projectCwd ?? getLiveAsyncCtx()?.cwd ?? cwd,
         sessionId: targetSessionId,
         persistSession: hadSession,
+        usageKind: stored?.usageKind,
         explicit: (stored?.model ?? view?.model) ? { model: stored?.model ?? view?.model } : undefined,
       });
 

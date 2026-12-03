@@ -12,6 +12,7 @@ import { getSetting } from "./project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { extractAsyncFallbackOutput } from "./async-status-parse.js";
 import { archiveReviewerOutput } from "./reviewer-output-archive.js";
+import { createModelUsageAccumulator } from "./usage-recording.js";
 
 const log = createLogger("async_agents");
 
@@ -85,6 +86,7 @@ async function run(config: RunConfig): Promise<void> {
   };
   writeJson(statusPath, status);
   let lastUsage: any = null;
+  const usageAcc = createModelUsageAccumulator();
 
   const outputStream = fs.createWriteStream(outputPath, { flags: "w", mode: 0o600 });
 
@@ -181,7 +183,10 @@ async function run(config: RunConfig): Promise<void> {
             for (const p of ev.message.content || []) {
               if (p.type === "text") finalOutput = p.text;
             }
-            if (ev.message.usage) lastUsage = ev.message.usage;
+            if (ev.message.usage) {
+              lastUsage = ev.message.usage;
+              usageAcc.add(ev.message, { model: config.model });
+            }
           }
 
           // Forward events to pidash
@@ -222,6 +227,10 @@ async function run(config: RunConfig): Promise<void> {
       if (ev.type === "message_end" && ev.message?.role === "assistant") {
         for (const p of ev.message.content || []) {
           if (p.type === "text") finalOutput = p.text;
+        }
+        if (ev.message.usage) {
+          lastUsage = ev.message.usage;
+          usageAcc.add(ev.message, { model: config.model });
         }
       }
     } catch (e: any) { log.error(`final line parse failed: ${e?.message || e}`); }
@@ -303,6 +312,10 @@ async function run(config: RunConfig): Promise<void> {
                   for (const p of ev.message.content || []) {
                     if (p.type === "text") retryOutput = p.text;
                   }
+                  if (ev.message.usage) {
+                    lastUsage = ev.message.usage;
+                    usageAcc.add(ev.message, { model: config.model });
+                  }
                 }
               } catch { /* skip */ }
             }
@@ -348,6 +361,7 @@ async function run(config: RunConfig): Promise<void> {
     sessionId: config.sessionId,
     workerDir: config.workerDir,
     lastUsage: lastUsage || null,
+    usageRecords: usageAcc.toRecords(),
     contextWindow: config.contextWindow || 0,
   });
 }

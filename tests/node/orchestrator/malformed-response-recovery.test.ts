@@ -152,6 +152,77 @@ describe("detectMalformedStopReason", () => {
     assert.equal(reason, "UNEXPECTED_TOOL_CALL");
   });
 
+  it("skips MALFORMED_RESPONSE on native google-generative-ai", () => {
+    assert.equal(
+      detectMalformedStopReason([
+        {
+          role: "assistant",
+          api: "google-generative-ai",
+          stopReason: "error",
+          rawStopReason: "MALFORMED_RESPONSE",
+          errorMessage: "Provider stopped with: MALFORMED_RESPONSE",
+        },
+      ]),
+      null,
+    );
+  });
+
+  it("skips MALFORMED_RESPONSE on native google-vertex", () => {
+    assert.equal(
+      detectMalformedStopReason([
+        {
+          role: "assistant",
+          api: "google-vertex",
+          stopReason: "error",
+          errorMessage: "Provider stopped with: MALFORMED_RESPONSE",
+        },
+      ]),
+      null,
+    );
+  });
+
+  it("recovers MALFORMED_FUNCTION_CALL on native Google adapters", () => {
+    assert.equal(
+      detectMalformedStopReason([
+        {
+          role: "assistant",
+          api: "google-generative-ai",
+          stopReason: "error",
+          rawStopReason: "MALFORMED_FUNCTION_CALL",
+        },
+      ]),
+      "MALFORMED_FUNCTION_CALL",
+    );
+  });
+
+  it("recovers UNEXPECTED_TOOL_CALL on native Google adapters", () => {
+    assert.equal(
+      detectMalformedStopReason([
+        {
+          role: "assistant",
+          api: "google-vertex",
+          stopReason: "error",
+          rawStopReason: "UNEXPECTED_TOOL_CALL",
+        },
+      ]),
+      "UNEXPECTED_TOOL_CALL",
+    );
+  });
+
+  it("still recovers MALFORMED_RESPONSE on non-Google adapters", () => {
+    assert.equal(
+      detectMalformedStopReason([
+        {
+          role: "assistant",
+          api: "openai-completions",
+          stopReason: "error",
+          rawStopReason: "MALFORMED_RESPONSE",
+        },
+      ]),
+      "MALFORMED_RESPONSE",
+    );
+  });
+
   it("ignores assistant message with stopReason aborted", () => {
     const reason = detectMalformedStopReason([
       {

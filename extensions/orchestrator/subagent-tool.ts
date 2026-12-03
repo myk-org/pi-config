@@ -15,6 +15,12 @@ import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
+import {
+  appendModelUsageRecords,
+  createModelUsageAccumulator,
+  type ModelUsageSummary,
+  type PiAppendUsageTarget,
+} from "./usage-recording.js";
 import { sendSystemNote } from "../shared/system-note.js";
 import { publishedTaskStore } from "../shared/session-bridge.js";
 import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
@@ -233,6 +239,8 @@ export interface SingleResult {
   messages: Message[];
   stderr: string;
   usage: UsageStats;
+  usageByModel?: ModelUsageSummary[];
+  provider?: string;
   model?: string;
   stopReason?: string;
   durationMs?: number;
@@ -441,6 +449,7 @@ export async function runSingleAgent(
   persistSession?: boolean,
   explicit?: { model?: string; provider?: string },
   displayName?: string,
+  appendUsagePi?: PiAppendUsageTarget,
 ): Promise<SingleResult> {
   const agent = agents.find((a) => a.name === agentName);
   if (!agent) {
@@ -486,6 +495,7 @@ export async function runSingleAgent(
   let tmpFile: string | null = null;
 
   const startTime = Date.now();
+  const usageAcc = createModelUsageAccumulator();
   const cur: SingleResult = {
     agent: agentName,
     agentSource: agent.source,
@@ -607,7 +617,9 @@ export async function runSingleAgent(
               cur.usage.cacheWrite += u.cacheWrite || 0;
               cur.usage.cost += u.cost?.total || 0;
               cur.usage.contextTokens = u.totalTokens || 0;
+              usageAcc.add(msg, { provider: parentProvider, model: cur.model || effectiveModel });
             }
+            if (!cur.provider && msg.provider) cur.provider = msg.provider;
             if (!cur.model && msg.model) cur.model = msg.model;
             if (msg.stopReason) cur.stopReason = msg.stopReason;
             if (msg.errorMessage) cur.errorMessage = msg.errorMessage;
@@ -677,6 +689,15 @@ export async function runSingleAgent(
     }
     return cur;
   } finally {
+    const usageRecords = usageAcc.toRecords();
+    if (usageRecords.length > 0) {
+      cur.usageByModel = usageRecords;
+      appendModelUsageRecords(appendUsagePi, usageRecords, {
+        kind: "subagent",
+        note: displayName || agentName,
+        skip: persistSession === true,
+      });
+    }
     // A zero exit is not success on its own: a JSON child can report an error/aborted stop
     // reason and still exit 0, which would leave the row saying "complete".
     const failedByChild = cur.stopReason === "error" || cur.stopReason === "aborted";
@@ -1248,6 +1269,7 @@ export function registerSubagentTool(
         params.persistSession,
         explicit,
         (s as any).name,
+        pi,
       );
       activeAgents.delete(s.agent);
       updateWorking();
@@ -1413,6 +1435,7 @@ export function registerSubagentTool(
           params.persistSession,
           taskExplicit,
           t.name,
+          pi,
         );
         all[i] = r;
         activeAgents.delete(t.name || t.agent);
@@ -1517,6 +1540,7 @@ export function registerSubagentTool(
       params.persistSession,
       explicit,
       params.name,
+      pi,
     );
     const actualSeconds = Math.round((Date.now() - syncStartTime) / 1000);
     // A registry stop is the user killing a runaway child, not an overrun: penalising it would

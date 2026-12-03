@@ -66,8 +66,8 @@ describe("extractPiVersionToken", () => {
 });
 
 describe("MIN_PI_VERSION", () => {
-  it("requires Pi 1.7.0", () => {
-    assert.equal(MIN_PI_VERSION, "1.7.0");
+  it("requires Pi 1.8.0", () => {
+    assert.equal(MIN_PI_VERSION, "1.8.0");
   });
 
   it("is a valid x.y.z version string", () => {
@@ -90,14 +90,14 @@ describe("MIN_PI_VERSION", () => {
 });
 
 describe("assertPiVersionFloor", () => {
-  it("requires the installed SDK to meet the 1.7.0 floor", () => {
+  it("requires the installed SDK to meet the 1.8.0 floor", () => {
     // This environment may intentionally retain an older SDK. The package
     // metadata enforces the floor for consumers; exercise the comparator here.
     const installed = getInstalledPiVersion();
     assert.ok(installed, "precondition: installed version must resolve");
     assert.equal(compareVersions("0.86.9", MIN_PI_VERSION) < 0, true);
-    assert.equal(compareVersions("1.7.0", MIN_PI_VERSION) >= 0, true);
-    assert.equal(compareVersions("1.6.1", MIN_PI_VERSION) >= 0, false);
+    assert.equal(compareVersions("1.8.0", MIN_PI_VERSION) >= 0, true);
+    assert.equal(compareVersions("1.7.0", MIN_PI_VERSION) >= 0, false);
     if (compareVersions(installed!, MIN_PI_VERSION) >= 0) {
       assert.doesNotThrow(() => assertPiVersionFloor());
     } else {
@@ -107,11 +107,11 @@ describe("assertPiVersionFloor", () => {
 
   it("throws a targeted npm install upgrade hint when the installed SDK is below MIN_PI_VERSION", () => {
     assert.throws(
-      () => assertPiVersionFloor({ getInstalledVersion: () => "1.6.1", getPathVersion: () => null }),
+      () => assertPiVersionFloor({ getInstalledVersion: () => "1.7.0", getPathVersion: () => null }),
       (err: unknown) => {
         assert.ok(err instanceof Error);
-        assert.match(err.message, /1\.6\.1 is below the required floor 1\.7\.0/);
-        assert.match(err.message, /npm install @earendil-works\/pi-coding-agent@\^1\.7\.0/);
+        assert.match(err.message, /1\.7\.0 is below the required floor 1\.8\.0/);
+        assert.match(err.message, /npm install @earendil-works\/pi-coding-agent@\^1\.8\.0/);
         return true;
       },
     );

@@ -9,12 +9,11 @@ declare const require: NodeRequire | undefined;
 /**
  * Minimum pi version required by this pi-config version.
  *
- * 1.7.0: `--agent-dir`, `createAgentSessionServices()` diagnostics,
- * `models.generateImages()` `{ aspectRatio, size }` + Radius catalog,
- * idle RPC `ctx.shutdown()`, and native Pi 1.7 `ExtensionAPI` guarantees
+ * 1.8.0: `pi.appendUsage()` off-transcript usage accounting, native Google
+ * `MALFORMED_RESPONSE` retries, and Pi 1.8 `ExtensionAPI` guarantees
  * (no pre-floor compatibility shims).
  */
-export const MIN_PI_VERSION = "1.7.0";
+export const MIN_PI_VERSION = "1.8.0";
 
 const PI_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const SEMVER_RE = /^\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -236,7 +235,7 @@ export function formatMinPiVersionError(versionCheck: { installed: string | null
 }
 
 /**
- * Enforce `MIN_PI_VERSION` at extension load before registering any Pi 1.7.0+ APIs.
+ * Enforce `MIN_PI_VERSION` at extension load before registering any Pi 1.8.0+ APIs.
  * Fails closed both when installed Pi is below `MIN_PI_VERSION` and when the running
  * Pi version cannot be determined, so older installs get an actionable upgrade error
  * regardless of which standalone extension Pi loads first.

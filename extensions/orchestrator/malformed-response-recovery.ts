@@ -30,6 +30,16 @@ export const RECOVERABLE_MALFORMED_REASONS = new Set([
   "UNEXPECTED_TOOL_CALL",
 ]);
 
+/**
+ * Pi 1.8.0+ natively retries transient `MALFORMED_RESPONSE` stops on native
+ * Google adapters (#12622), so skip follow-up retries for that exact pair to
+ * avoid stacking extra turns on top of upstream retries.
+ */
+const NATIVE_MALFORMED_RESPONSE_RETRY_APIS = new Set([
+  "google-generative-ai",
+  "google-vertex",
+]);
+
 const MALFORMED_REASON_RE = /\b(MALFORMED_RESPONSE|MALFORMED_FUNCTION_CALL|UNEXPECTED_TOOL_CALL)\b/i;
 
 function findLastTurnAssistantMessage(messages: readonly any[] | undefined): any | null {
@@ -47,17 +57,29 @@ export function detectMalformedStopReason(messages: readonly any[] | undefined):
   const msg = findLastTurnAssistantMessage(messages);
   if (!msg || msg.stopReason !== "error") return null;
 
+  let reason: string | null = null;
   if (typeof msg.rawStopReason === "string") {
     const normalized = msg.rawStopReason.trim().toUpperCase();
-    if (RECOVERABLE_MALFORMED_REASONS.has(normalized)) return normalized;
+    if (RECOVERABLE_MALFORMED_REASONS.has(normalized)) reason = normalized;
   }
 
-  if (typeof msg.errorMessage === "string") {
+  if (!reason && typeof msg.errorMessage === "string") {
     const match = msg.errorMessage.match(MALFORMED_REASON_RE);
-    if (match) return match[1].toUpperCase();
+    if (match) reason = match[1].toUpperCase();
   }
 
-  return null;
+  if (!reason) return null;
+
+  if (
+    reason === "MALFORMED_RESPONSE" &&
+    typeof msg.api === "string" &&
+    NATIVE_MALFORMED_RESPONSE_RETRY_APIS.has(msg.api.trim().toLowerCase())
+  ) {
+    log.debug("malformed_response_skip_native_google_retry", { api: msg.api });
+    return null;
+  }
+
+  return reason;
 }
 
 export function registerMalformedResponseRecovery(
