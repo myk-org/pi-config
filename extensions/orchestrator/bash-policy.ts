@@ -9961,8 +9961,142 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
 
       const { stripped: withoutQuotedHeredocs, quotedHeredocs } = extractQuotedHeredocs(script);
 
+      const paramTransformRe = /\$\{[A-Za-z_][A-Za-z0-9_]*[#%/:,^]/;
+      const isPiSettingsFragmentVal = (val: string): boolean => {
+        if (/pi-config(?!\/)|settings\.json/i.test(val)) return true;
+        // A `.pi` path component is a settings fragment when it ends at `.pi`/`.pi/`/`.pi/.`,
+        // traverses via `..`, starts a `pi*` entry right under `.pi/`, or contains dynamic
+        // expansion/globs directly under `.pi/`. Concrete deeper paths such as
+        // `$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py` or
+        // `.pi/tmp/httpd.log` are not settings fragments.
+        return /\.pi(?:\/?(?:$|[\s"'`;|&)])|\/\.+(?:$|\/|[\s"'`;|&)])|\/[^\s"'`;|&)]*\.\.|\/pi|\/[^/\s"'`;|&)]*[$*?[{`])/i.test(
+          val,
+        );
+      };
+      const isProvablySafePiTmpTarget = (target: string): boolean => {
+        if (/\.\.|[*?[{`]|pi-config-settings/i.test(target)) return false;
+        const m = /^(?:(?:~|\$HOME|\$\{HOME\}|\$PWD|\$\{PWD\}|\.)\/|\/[^\s$*?[{}]*\/)?\.pi\/tmp\/([^/\s]+)$/i.exec(
+          target,
+        );
+        if (!m) return false;
+        const filename = m[1]!;
+        if (!filename.includes("$")) return true;
+        return /^[A-Za-z0-9_-](?:[A-Za-z0-9_.-]|\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*))*\.(?:log|txt|out|err|pid|tmp)$/i.test(
+          filename,
+        );
+      };
+      const hasUnclosedCmdSubst = (val: string): boolean => {
+        if (!val.includes("$(")) return false;
+        let depth = 0;
+        for (let i = 0; i < val.length; i++) {
+          if (val[i] === "$" && val[i + 1] === "(") {
+            depth++;
+            i++;
+          } else if (val[i] === ")" && depth > 0) {
+            depth--;
+          }
+        }
+        return depth > 0;
+      };
+      const extractRedirectTargetsFromText = (text: string): string[] => {
+        const targets: string[] = [];
+        let quote: "'" | '"' | null = null;
+        for (let i = 0; i < text.length; i++) {
+          const ch = text[i]!;
+          if (quote !== null) {
+            if (quote === '"' && ch === "\\" && i + 1 < text.length) {
+              i++;
+              continue;
+            }
+            if (ch === quote) quote = null;
+            continue;
+          }
+          if (ch === "\\" && i + 1 < text.length) {
+            i++;
+            continue;
+          }
+          if (ch === "'" || ch === '"') {
+            quote = ch;
+            continue;
+          }
+          if (ch === ">") {
+            if (text[i + 1] === "(") continue;
+            let j = i + 1;
+            if (text[j] === ">" || text[j] === "|") j++;
+            while (j < text.length && /\s/.test(text[j]!)) j++;
+            // Skip pure fd duplications (`2>&1`, `2>&-`)
+            if (text[j] === "&" && /[0-9-]/.test(text[j + 1] ?? "")) {
+              i = j;
+              continue;
+            }
+            const wordStart = j;
+            let wq: "'" | '"' | null = null;
+            while (j < text.length) {
+              const wc = text[j]!;
+              if (wq !== null) {
+                if (wq === '"' && wc === "\\" && j + 1 < text.length) {
+                  j += 2;
+                  continue;
+                }
+                if (wc === wq) wq = null;
+                j++;
+                continue;
+              }
+              if (wc === "\\" && j + 1 < text.length) {
+                j += 2;
+                continue;
+              }
+              if (wc === "'" || wc === '"') {
+                wq = wc;
+                j++;
+                continue;
+              }
+              if (/[\s;|&)<>]/.test(wc)) break;
+              j++;
+            }
+            if (j > wordStart) {
+              targets.push(collapseFragments(text.slice(wordStart, j).replace(/["']/g, "")));
+            }
+            i = j - 1;
+          }
+        }
+        return targets;
+      };
+      const extractWriteTargets = (
+        expandedSeg: string,
+        expandedTokens: string[],
+        effectiveCmdIdx: number,
+        cmdWord: string,
+      ): string[] => {
+        const targets = extractRedirectTargetsFromText(expandedSeg);
+        if (expandedSeg.includes("$(") || expandedSeg.includes("`")) {
+          for (const sub of extractSubshells(expandedSeg)) {
+            targets.push(...extractRedirectTargetsFromText(sub));
+          }
+        }
+        if (cmdWord === "tee" || cmdWord === "sponge") {
+          let afterDoubleDash = false;
+          for (let i = effectiveCmdIdx + 1; i < expandedTokens.length; i++) {
+            const tok = expandedTokens[i]!;
+            if (!afterDoubleDash && tok === "--") {
+              afterDoubleDash = true;
+              continue;
+            }
+            if (!afterDoubleDash && tok.startsWith("-")) continue;
+            if (/^(?:\d*[<>]{1,3}|&>>?)$/.test(tok)) {
+              i++;
+              continue;
+            }
+            if (/^(?:\d*[<>]|&>)/.test(tok)) continue;
+            targets.push(collapseFragments(tok.replace(/["']/g, "")));
+          }
+        }
+        return targets;
+      };
+
       const vars = new Map(parentVars);
-      let sawPiFragmentVar = false;
+      let sawPiPathVar = [...parentVars.values()].some((v) => /\.pi\b/i.test(v));
+      let sawPiFragmentVar = [...parentVars.values()].some(isPiSettingsFragmentVal);
       let sawStateDbFragmentVar = false;
       let pipeBuffer: string[] = [];
       const priorFileWriteTexts: string[] = [];
@@ -9996,7 +10130,10 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
             }
             posArgs.forEach((val, idx) => {
               vars.set(String(idx + 1), val);
-              if (/\.pi\b|pi-config|settings\.json/i.test(val)) sawPiFragmentVar = true;
+              if (/\.pi\b/i.test(val)) sawPiPathVar = true;
+              if (isPiSettingsFragmentVal(val) || (sawPiPathVar && paramTransformRe.test(val))) {
+                sawPiFragmentVar = true;
+              }
               if (/\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(val)) sawStateDbFragmentVar = true;
             });
             if (posArgs.length > 0) {
@@ -10014,9 +10151,28 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
           }
           const am = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
           if (!am) break;
-          const val = collapseFragments(expandShellVars(stripOuterQuotesSimple(am[2]!), vars));
+          const rawRhs = stripOuterQuotesSimple(am[2]!);
+          const val = collapseFragments(expandShellVars(rawRhs, vars));
+          if (hasUnclosedCmdSubst(rawRhs)) {
+            // `tokenize` splits `VAR=$(cmd arg ...)` on whitespace; avoid storing a truncated
+            // `$(cmd` stub that would corrupt later `$VAR` references, and inspect the full
+            // expanded segment text for settings/state fragments instead.
+            vars.delete(am[1]!);
+            const fullExpandedSeg = collapseFragments(expandShellVars(seg.text, vars));
+            if (/\.pi\b/i.test(fullExpandedSeg)) sawPiPathVar = true;
+            if (isPiSettingsFragmentVal(fullExpandedSeg) || (sawPiPathVar && paramTransformRe.test(fullExpandedSeg))) {
+              sawPiFragmentVar = true;
+            }
+            if (/\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(fullExpandedSeg)) {
+              sawStateDbFragmentVar = true;
+            }
+            continue;
+          }
           vars.set(am[1]!, val);
-          if (/\.pi\b|pi-config|settings\.json/i.test(val)) sawPiFragmentVar = true;
+          if (/\.pi\b/i.test(val)) sawPiPathVar = true;
+          if (isPiSettingsFragmentVal(val) || (sawPiPathVar && paramTransformRe.test(rawRhs))) {
+            sawPiFragmentVar = true;
+          }
           if (/\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(val)) sawStateDbFragmentVar = true;
         }
 
@@ -10098,15 +10254,36 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
         ) {
           return "settings";
         }
-        // Fail closed when a shell redirect (`>` / `>>` / `tee` / `sponge`) writes into `.pi/` via
-        // unresolved variables or globs after an earlier `.pi`/settings fragment assignment.
-        if (
-          sawPiFragmentVar &&
-          /(?:>>?|>\|)\s*["']?[^\s"'`;|&)]*(?:\.pi\/|\$)|(?:^|[\s;&|(])(?:tee|sponge)(?:\s+-[A-Za-z-]+)*\s+["']?[^\s"'`;|&)]*(?:\.pi\/|\$)/i.test(
-            expandedSeg,
-          )
-        ) {
-          return "settings";
+        // Fail closed when a shell redirect (`>` / `>>` / `tee` / `sponge`) writes via `.pi/`
+        // traversal, a direct dynamic/glob child of `.pi/`, parameter transformation on a `.pi`
+        // path var, or unresolved variables after an earlier `.pi`/settings fragment assignment
+        // (while allowing provably confined `.pi/tmp/` log targets).
+        const writeTargets = extractWriteTargets(
+          expandedSeg,
+          expandedTokens,
+          effectiveCmdIdx,
+          cmdWord,
+        );
+        for (const clean of writeTargets) {
+          if (
+            /\.pi\/[^\s"'`;|&)]*\.\./i.test(clean) ||
+            /\.pi\/[^/\s"'`;|&)]*[$*?[{`]/i.test(clean)
+          ) {
+            enfLog.debug("protected_settings_dynamic_pi_redirect_blocked", "target", clean);
+            return "settings";
+          }
+          if (sawPiPathVar && paramTransformRe.test(clean)) {
+            enfLog.debug("protected_settings_param_transform_redirect_blocked", "target", clean);
+            return "settings";
+          }
+          if (
+            sawPiFragmentVar &&
+            /(?:\.pi\/|\$)/i.test(clean) &&
+            !isProvablySafePiTmpTarget(clean)
+          ) {
+            enfLog.debug("protected_settings_fragment_var_redirect_blocked", "target", clean);
+            return "settings";
+          }
         }
 
         // Track actual data emitted into the current pipeline or written to disk via active shell
