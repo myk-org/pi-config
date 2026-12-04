@@ -437,11 +437,11 @@ describe("extensions/statuspage", () => {
     }
   });
 
-  it("auto-registers a real git repository outside os.tmpdir() on session_start", async () => {
-    const repoCwd = process.cwd();
-    const expectedRoot = findGitRepoRoot(repoCwd);
-    assert.ok(expectedRoot, "current checkout must be a real git repository");
-    assert.equal(isInsideTempDir(expectedRoot), false);
+  it("auto-registers a git repository outside os.tmpdir() on session_start", async () => {
+    // Use a synthetic non-temp path so CI runners whose checkout lives under /tmp still pass.
+    const repoRoot = "/workspace/real-project";
+    assert.equal(isInsideTempDir(repoRoot), false);
+    assert.equal(isInsideTempDir("/tmp-other/real-project"), false);
 
     const { pi, handlers, emitted } = makeFakePi();
     const registered: string[] = [];
@@ -453,16 +453,17 @@ describe("extensions/statuspage", () => {
         registered.push(root);
         return { ok: true, slug: slugifyRepoLabel(label) };
       },
+      resolveRepoRootFn: () => repoRoot,
     });
 
     const onStart = handlers.get("session_start")![0];
-    const { ctx } = makeFakeCtx(repoCwd);
+    const { ctx } = makeFakeCtx(repoRoot);
     onStart({ reason: "startup" }, ctx);
     await new Promise((r) => setTimeout(r, 20));
 
-    assert.deepEqual(registered, [expectedRoot]);
+    assert.deepEqual(registered, [repoRoot]);
     const info = emitted.find((e) => e.name === "statuspage:info")?.data as any;
-    assert.equal(info?.slug, slugifyRepoLabel(path.basename(expectedRoot)));
+    assert.equal(info?.slug, "real-project");
   });
 
   it("keeps /statuspage usable in a non-git directory without registering that cwd", async () => {
