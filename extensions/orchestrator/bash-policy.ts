@@ -9981,14 +9981,6 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
         const piTokens = val.match(/[^\s"'`;|&)]*\.pi[^\s"'`;|&)]*/gi) ?? [];
         return piTokens.length === 0 || !piTokens.every(isSafeReadOnlyPiToolPath);
       };
-      const isProvablySafePiTmpTarget = (target: string): boolean => {
-        // Strictly literal path directly inside `.pi/tmp/` (zero variables `$`, zero `..`,
-        // zero globs, zero subdirs) — cannot escape `.pi/tmp/` at runtime.
-        if (/\.\.|[$*?[{`]|pi-config-settings/i.test(target)) return false;
-        return /^(?:(?:~|\.)\/|\/[^\s$*?[{}]*\/)?\.pi\/tmp\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/i.test(
-          target,
-        );
-      };
       const isSafeNonSettingsPiTmpLogTarget = (target: string): boolean => {
         if (/\.\.|[*?[{`]|pi-config-settings/i.test(target)) return false;
         const m = /^(?:(?:~|\$HOME|\$\{HOME\}|\$PWD|\$\{PWD\}|\.)\/|\/[^\s$*?[{}]*\/)?\.pi\/tmp\/([^/\s]+)$/i.exec(
@@ -10273,10 +10265,9 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
           return "settings";
         }
         // Fail closed when a shell redirect (`>` / `>>` / `tee` / `sponge`) writes via `.pi/`
-        // traversal, a direct dynamic/glob child of `.pi/`, `.pi/data/`, `.pi/run/`, or `.pi/tmp/`,
-        // parameter transformation on a `.pi` path var, or unresolved variables after an earlier
-        // `.pi`/settings/state fragment assignment (only strictly literal `.pi/tmp/<name>` targets
-        // with zero `$` are exempted once a fragment var is armed).
+        // traversal, any dynamic/glob path under `.pi/` (except direct non-settings `.pi/tmp/*.log`
+        // log targets when no fragment var is armed), parameter transformation on a `.pi` path var,
+        // or any `.pi/`/`$` target after an earlier `.pi`/settings/state fragment assignment.
         const writeTargets = extractWriteTargets(
           expandedSeg,
           expandedTokens,
@@ -10285,16 +10276,15 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
         );
         for (const clean of writeTargets) {
           if (
-            /\.pi\/(?:data|run)\/[^/\s"'`;|&)]*[$*?[{`]/i.test(clean) ||
-            (sawStateDbFragmentVar && /(?:\.pi\/|\$)/i.test(clean) && !isProvablySafePiTmpTarget(clean))
+            /\.pi\/(?:data|run)\/[^\s"'`;|&)]*[$*?[{`]/i.test(clean) ||
+            (sawStateDbFragmentVar && /(?:\.pi\/|\$)/i.test(clean))
           ) {
             enfLog.debug("protected_state_db_dynamic_redirect_blocked", "target", clean);
             return "state_db";
           }
           if (
             /\.pi\/[^\s"'`;|&)]*\.\./i.test(clean) ||
-            /\.pi\/[^/\s"'`;|&)]*[$*?[{`]/i.test(clean) ||
-            (/\.pi\/tmp\/[^/\s"'`;|&)]*[$*?[{`]/i.test(clean) && !isSafeNonSettingsPiTmpLogTarget(clean))
+            (/\.pi\/[^\s"'`;|&)]*[$*?[{`]/i.test(clean) && !isSafeNonSettingsPiTmpLogTarget(clean))
           ) {
             enfLog.debug("protected_settings_dynamic_pi_redirect_blocked", "target", clean);
             return "settings";
@@ -10303,11 +10293,7 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
             enfLog.debug("protected_settings_param_transform_redirect_blocked", "target", clean);
             return "settings";
           }
-          if (
-            sawPiFragmentVar &&
-            /(?:\.pi\/|\$)/i.test(clean) &&
-            !isProvablySafePiTmpTarget(clean)
-          ) {
+          if (sawPiFragmentVar && /(?:\.pi\/|\$)/i.test(clean)) {
             enfLog.debug("protected_settings_fragment_var_redirect_blocked", "target", clean);
             return "settings";
           }

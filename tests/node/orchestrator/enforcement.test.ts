@@ -5169,6 +5169,9 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       `echo x > ".pi/tmp/$X"`,
       `P=.pi; echo x > ".pi/tmp/x$F.log"`,
       `D=.pi/tmp; echo x > "$D/x$F.log"`,
+      `P=.pi; printf x > .pi/tmp/x`,
+      `echo x > ".pi/tmp/sub/$F"`,
+      `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"; F=$(printf '../../pi-%s-%s.%s' config settings json); echo x > ".pi/tmp/sub/$F"`,
     ]) {
       const res = await runBash(cmd);
       assert.equal(res?.block, true, `variable-fragment settings write must be blocked: ${cmd}`);
@@ -5181,6 +5184,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       `D=.pi/data; echo x > "$D/$X"`,
       `D=.pi/run; echo x > "$D/$X"`,
       `echo x > ".pi/data/$X"`,
+      `echo x > ".pi/data/sub/$X"`,
       `echo x > ".pi/run/$X"`,
     ]) {
       const res = await runBash(cmd);
