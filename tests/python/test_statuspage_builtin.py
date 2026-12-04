@@ -3039,20 +3039,19 @@ def test_verify_statuspage_rejects_missing_chevron_mask_or_rotation(
     rendered, verify_rc = _render_and_verify(monkeypatch, out_dir, payload)
     assert verify_rc == 0
 
-    (out_dir / "index.html").write_text(
-        rendered.replace("mask-image: var(--chevron-svg);", "/* mask removed */"),
-        encoding="utf-8",
-    )
+    unmasked = rendered.replace("mask-image: var(--chevron-svg);", "/* mask removed */")
+    assert unmasked != rendered
+    (out_dir / "index.html").write_text(unmasked, encoding="utf-8")
     assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/chevrons-regress"]) == 1
 
-    (out_dir / "index.html").write_text(
-        rendered.replace(
-            "details.usage-panel[open] > summary.usage-panel-head::before { transform: rotate(90deg); }",
-            "details.usage-panel[open] > summary.usage-panel-head::before { transform: none; }",
-            1,
-        ),
-        encoding="utf-8",
+    stationary_usage = rendered.replace(
+        ",\n  details.usage-panel[open] > summary.usage-panel-head::before { transform: rotate(90deg); }",
+        " { transform: rotate(90deg); }\n"
+        "  details.usage-panel[open] > summary.usage-panel-head::before { transform: none; }",
+        1,
     )
+    assert stationary_usage != rendered
+    (out_dir / "index.html").write_text(stationary_usage, encoding="utf-8")
     assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/chevrons-regress"]) == 1
 
 
