@@ -307,14 +307,14 @@ export PI_ADVISOR_INTERVAL_TURNS=5
 | `agent_overrides` | object | `{}` | none | Per-agent provider, model, and thinking level overrides. | Highest-precedence settings layer for subagent model and thinking routing across bundled and custom user/project agents. |
 | `provider` | string or `null` | inherited | none | Provider override for a named agent. | `null` skips frontmatter and `agent_provider`, inheriting the parent provider directly. |
 | `model` | string or `null` | inherited | none | Model override for a named agent. | `null` skips frontmatter and `agent_model`, inheriting the parent model directly. |
-| `thinking` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` or `null` | inherited | none | Thinking level override passed via `--thinking` when spawning the subagent. | `null` skips `thinking:` frontmatter and inherits the parent/default behavior. If the configured level is unsupported by the resolved target model (for example `xhigh`/`max` on a model without those levels, or a reasoning level on a non-reasoning model), Pi logs a structured `subagent` warning and falls back to the parent session's active thinking level clamped to the target model's supported levels. |
+| `thinking` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` or `null` | inherited | none | Thinking level override passed via `--thinking` when spawning the subagent. | `null` skips `thinking:` frontmatter and inherits the parent session's active thinking level (clamped to the target model's supported levels). If the configured level is unsupported by the resolved target model (for example `xhigh`/`max` on a model without those levels, or a reasoning level on a non-reasoning model), Pi logs a structured `subagent` warning and falls back to the parent session's active thinking level clamped to the target model's supported levels (or omits `--thinking` when no target model metadata or parent thinking level is available). |
 
 | Resolution priority | Model / Provider | Thinking level |
 |---|---|---|
-| 1 | Explicit call override (`subagent(model=...)`) | Explicit call override (if provided) |
-| 2 | `agent_overrides[name]` (`null` → parent) | `agent_overrides[name].thinking` (`null` → inherit parent/default) |
-| 3 | Agent frontmatter (`provider`, `model`) | Agent frontmatter (`thinking`) |
-| 4 | `agent_provider` / `agent_model` | Parent/default (no `--thinking` flag emitted) |
+| 1 | Explicit call override (`subagent(model=...)`) | `agent_overrides[name].thinking` (`null` → inherit parent session) |
+| 2 | `agent_overrides[name]` (`null` → parent) | Agent frontmatter (`thinking`) |
+| 3 | Agent frontmatter (`provider`, `model`) | Parent session active thinking level (clamped to target model) |
+| 4 | `agent_provider` / `agent_model` | — |
 | 5 | Parent session provider/model | — |
 
 ```json

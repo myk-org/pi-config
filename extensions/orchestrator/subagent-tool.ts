@@ -454,7 +454,7 @@ export async function runSingleAgent(
   parentModelId?: string,
   parentProvider?: string,
   persistSession?: boolean,
-  explicit?: { model?: string; provider?: string; thinking?: ThinkingLevel },
+  explicit?: { model?: string; provider?: string },
   displayName?: string,
   appendUsagePi?: PiAppendUsageTarget,
   thinkingContext?: SubagentThinkingContext,
@@ -765,7 +765,7 @@ export async function validateTaskId(taskId: string, _cwd: string, sessionId?: s
 
 export function registerSubagentTool(
   pi: ExtensionAPI,
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; name?: string; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; persistSession?: boolean; explicit?: { model?: string; provider?: string; thinking?: ThinkingLevel }; chain?: AsyncChainState; onComplete?: (result: { text: string; isError: boolean }) => void }) => { id: string; error?: string; model?: string },
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; name?: string; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState; onComplete?: (result: { text: string; isError: boolean }) => void }) => { id: string; error?: string; model?: string },
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] },
 ): void {
   // Only the orchestrator (top-level pi) can spawn subagents.
@@ -1226,7 +1226,7 @@ export function registerSubagentTool(
     parentModelId: string | undefined,
     parentProvider: string | undefined,
     sessionId?: string,
-    explicit?: { model?: string; provider?: string; thinking?: ThinkingLevel },
+    explicit?: { model?: string; provider?: string },
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
   ) {
@@ -1354,7 +1354,7 @@ export function registerSubagentTool(
     parentModelId: string | undefined,
     parentProvider: string | undefined,
     sessionId?: string,
-    explicit?: { model?: string; provider?: string; thinking?: ThinkingLevel },
+    explicit?: { model?: string; provider?: string },
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
   ) {
@@ -1519,7 +1519,7 @@ export function registerSubagentTool(
     parentModelId: string | undefined,
     parentProvider: string | undefined,
     sessionId?: string,
-    explicit?: { model?: string; provider?: string; thinking?: ThinkingLevel },
+    explicit?: { model?: string; provider?: string },
     projectCwd?: string,
     thinkingContext?: SubagentThinkingContext,
   ) {

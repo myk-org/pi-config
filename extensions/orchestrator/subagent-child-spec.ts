@@ -55,7 +55,7 @@ export interface SubagentChildSpecOptions {
   parentPidashSessionId?: string;
   /** Explicit opt-out from attaching this subagent child to PiDash (never auto-set for Dream or fireAndForget workers) (#1610, #1618). */
   disablePidash?: boolean;
-  explicit?: { model?: string; provider?: string; thinking?: ThinkingLevel };
+  explicit?: { model?: string; provider?: string };
   extraEnv?: Record<string, string | undefined>;
   /** Override CLI argv inspected for `--agent-dir` propagation (defaults to `process.argv.slice(2)`). */
   argv?: readonly string[];
@@ -184,8 +184,11 @@ function resolveTargetModelForThinking(
   parentModel: Model<Api> | undefined,
 ): Model<Api> | undefined {
   if (targetModel) return targetModel;
+  // Without an explicit effectiveModel pinned on the child CLI (--model), the child chooses
+  // its own default model (e.g. cron dispatch), so never validate against an unrelated parentModel.
+  if (!effectiveModel) return undefined;
 
-  if (effectiveModel && modelRegistry) {
+  if (modelRegistry) {
     if (effectiveProvider) {
       const exact = modelRegistry.find?.(effectiveProvider, effectiveModel);
       if (exact) return exact;
@@ -201,13 +204,12 @@ function resolveTargetModelForThinking(
     }
   }
 
-  if (parentModel) {
-    if (
-      !effectiveModel ||
-      (parentModel.id === effectiveModel && (!effectiveProvider || String(parentModel.provider) === effectiveProvider))
-    ) {
-      return parentModel;
-    }
+  if (
+    parentModel &&
+    parentModel.id === effectiveModel &&
+    (!effectiveProvider || String(parentModel.provider) === effectiveProvider)
+  ) {
+    return parentModel;
   }
 
   return undefined;
@@ -219,26 +221,49 @@ function resolveEffectiveThinkingLevel(
   parentThinkingLevel: ThinkingLevel | undefined,
   meta: { agentName: string; effectiveProvider: string | undefined; effectiveModel: string | undefined },
 ): ThinkingLevel | undefined {
-  if (requestedThinking === undefined) return undefined;
-  if (!targetModel) return requestedThinking;
+  const validParentThinking = isThinkingLevel(parentThinkingLevel) ? parentThinkingLevel : undefined;
+
+  // Inherit path (unset or explicit null in agent_overrides): propagate clamped parent
+  // session thinking level when both targetModel and parentThinkingLevel are known so
+  // fresh child sessions do not restore a stale last-thinking-level.json preference.
+  if (requestedThinking === undefined) {
+    if (targetModel && validParentThinking !== undefined) {
+      return clampThinkingLevel(targetModel, validParentThinking);
+    }
+    return undefined;
+  }
+
+  // Target model metadata unavailable (registry miss, alias, or unpinned cron child):
+  // "off" is universally supported; never pass an unverified reasoning level unchecked.
+  if (!targetModel) {
+    if (requestedThinking === "off") return "off";
+    log.warn("subagent_thinking_unverified_model_fallback", {
+      agent: meta.agentName,
+      provider: meta.effectiveProvider ?? null,
+      model: meta.effectiveModel ?? null,
+      requestedThinking,
+      parentThinkingLevel: validParentThinking ?? null,
+      fallbackThinking: null,
+    });
+    return undefined;
+  }
 
   const supportedLevels = getSupportedThinkingLevels(targetModel);
   if (supportedLevels.includes(requestedThinking)) {
     return requestedThinking;
   }
 
-  const fallbackInput: ThinkingLevel = isThinkingLevel(parentThinkingLevel)
-    ? parentThinkingLevel
-    : requestedThinking;
-  const fallbackThinking = clampThinkingLevel(targetModel, fallbackInput);
+  const fallbackThinking = validParentThinking !== undefined
+    ? clampThinkingLevel(targetModel, validParentThinking)
+    : undefined;
   log.warn("subagent_thinking_unsupported_fallback", {
     agent: meta.agentName,
     provider: meta.effectiveProvider ?? null,
     model: meta.effectiveModel ?? null,
     requestedThinking,
     supportedLevels,
-    parentThinkingLevel: parentThinkingLevel ?? null,
-    fallbackThinking,
+    parentThinkingLevel: validParentThinking ?? null,
+    fallbackThinking: fallbackThinking ?? null,
   });
   return fallbackThinking;
 }

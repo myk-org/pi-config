@@ -207,19 +207,6 @@ describe("resolveAgentModelProvider thinking priority", () => {
     assert.equal(res.thinking, undefined);
   });
 
-  it("prefers explicit thinking over agent_overrides", () => {
-    writeSettings({ agent_overrides: { worker: { thinking: "low" } } });
-    const res = resolveAgentModelProvider(
-      "worker",
-      { thinking: "medium" },
-      "m1",
-      "p1",
-      cwd,
-      { thinking: "xhigh" },
-    );
-    assert.equal(res.thinking, "xhigh");
-  });
-
   it("omits thinking key when unresolved", () => {
     const res = resolveAgentModelProvider("worker", {}, "m1", "p1", cwd);
     assert.equal("thinking" in res, false);
@@ -299,7 +286,7 @@ describe("buildSubagentChildSpec thinking emission and fallback", () => {
     assert.equal(spec.args[idx + 1], "xhigh");
   });
 
-  it("omits --thinking when no override or frontmatter thinking is configured", () => {
+  it("propagates clamped parentThinkingLevel when no override or frontmatter is set", () => {
     const spec = buildSubagentChildSpec({
       mode: "sync",
       agentName: "worker",
@@ -311,11 +298,13 @@ describe("buildSubagentChildSpec thinking emission and fallback", () => {
       parentThinkingLevel: "high",
     });
 
-    assert.equal(spec.effectiveThinking, undefined);
-    assert.equal(spec.args.includes("--thinking"), false);
+    assert.equal(spec.effectiveThinking, "high");
+    const idx = spec.args.indexOf("--thinking");
+    assert.ok(idx >= 0);
+    assert.equal(spec.args[idx + 1], "high");
   });
 
-  it("omits --thinking when agent_overrides sets thinking to null", () => {
+  it("propagates clamped parentThinkingLevel when agent_overrides sets thinking to null", () => {
     writeSettings({ agent_overrides: { worker: { thinking: null } } });
     const spec = buildSubagentChildSpec({
       mode: "sync",
@@ -328,6 +317,102 @@ describe("buildSubagentChildSpec thinking emission and fallback", () => {
       parentThinkingLevel: "medium",
     });
 
+    assert.equal(spec.effectiveThinking, "medium");
+    const idx = spec.args.indexOf("--thinking");
+    assert.ok(idx >= 0);
+    assert.equal(spec.args[idx + 1], "medium");
+  });
+
+  it("omits --thinking when unset and parentThinkingLevel is absent", () => {
+    const spec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "worker",
+      agent: { systemPrompt: "Work" },
+      task: "do work",
+      cwd,
+      persistSession: false,
+      targetModel: makeModel({ reasoning: true }),
+    });
+
+    assert.equal(spec.effectiveThinking, undefined);
+    assert.equal(spec.args.includes("--thinking"), false);
+  });
+
+  it("omits --thinking when requested level is unsupported and parentThinkingLevel is absent", () => {
+    writeSettings({ agent_overrides: { worker: { thinking: "xhigh" } } });
+    const standardModel = makeModel({
+      id: "claude-sonnet-4-5",
+      provider: "anthropic",
+      reasoning: true,
+    });
+    const spec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "worker",
+      agent: { systemPrompt: "Work" },
+      task: "do work",
+      cwd,
+      persistSession: false,
+      targetModel: standardModel,
+    });
+
+    assert.equal(spec.effectiveThinking, undefined);
+    assert.equal(spec.args.includes("--thinking"), false);
+  });
+
+  it("omits --thinking when requested reasoning level cannot be verified against a targetModel", () => {
+    writeSettings({ agent_overrides: { worker: { thinking: "xhigh" } } });
+    const spec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "worker",
+      agent: { systemPrompt: "Work" },
+      task: "do work",
+      cwd,
+      persistSession: false,
+      parentThinkingLevel: "medium",
+    });
+
+    assert.equal(spec.effectiveThinking, undefined);
+    assert.equal(spec.args.includes("--thinking"), false);
+  });
+
+  it("emits --thinking off even when targetModel metadata is unavailable", () => {
+    writeSettings({ agent_overrides: { worker: { thinking: "off" } } });
+    const spec = buildSubagentChildSpec({
+      mode: "sync",
+      agentName: "worker",
+      agent: { systemPrompt: "Work" },
+      task: "do work",
+      cwd,
+      persistSession: false,
+    });
+
+    assert.equal(spec.effectiveThinking, "off");
+    const idx = spec.args.indexOf("--thinking");
+    assert.ok(idx >= 0);
+    assert.equal(spec.args[idx + 1], "off");
+  });
+
+  it("does not validate against parentModel when effectiveModel is unpinned (cron dispatch)", () => {
+    writeSettings({ agent_overrides: { worker: { thinking: "xhigh" } } });
+    const parentXhighModel = makeModel({
+      id: "claude-opus-4-6",
+      provider: "anthropic",
+      reasoning: true,
+      thinkingLevelMap: { xhigh: "xhigh" },
+    });
+    const spec = buildSubagentChildSpec({
+      mode: "async",
+      agentName: "worker",
+      agent: { systemPrompt: "Cron worker" },
+      task: "run cron",
+      cwd,
+      persistSession: false,
+      // Cron omits parentModelId/parentProvider so child has no --model flag
+      parentModel: parentXhighModel,
+      parentThinkingLevel: "high",
+    });
+
+    assert.equal(spec.args.includes("--model"), false);
     assert.equal(spec.effectiveThinking, undefined);
     assert.equal(spec.args.includes("--thinking"), false);
   });
@@ -453,8 +538,13 @@ describe("buildSubagentChildSpec thinking emission and fallback", () => {
     assert.equal(spec.args[idx + 1], "low");
   });
 
-  it("emits requested --thinking when no targetModel metadata is available", () => {
-    writeSettings({ agent_overrides: { worker: { thinking: "high" } } });
+  it("validates against parentModel when effectiveModel matches parentModelId", () => {
+    writeSettings({ agent_overrides: { worker: { thinking: "xhigh" } } });
+    const parentModel = makeModel({
+      id: "claude-sonnet-4-5",
+      provider: "anthropic",
+      reasoning: true,
+    });
     const spec = buildSubagentChildSpec({
       mode: "sync",
       agentName: "worker",
@@ -462,12 +552,16 @@ describe("buildSubagentChildSpec thinking emission and fallback", () => {
       task: "do work",
       cwd,
       persistSession: false,
+      parentModelId: "claude-sonnet-4-5",
+      parentProvider: "anthropic",
+      parentModel,
+      parentThinkingLevel: "low",
     });
 
-    assert.equal(spec.effectiveThinking, "high");
+    assert.equal(spec.effectiveThinking, "low");
     const idx = spec.args.indexOf("--thinking");
     assert.ok(idx >= 0);
-    assert.equal(spec.args[idx + 1], "high");
+    assert.equal(spec.args[idx + 1], "low");
   });
 });
 

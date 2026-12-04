@@ -181,7 +181,7 @@ This gets you productive faster than inventing a brand-new prompt structure.
 
 Use this when one agent needs a different model or thinking level from the rest of your session (for example, `low` for fast CLI specialists or `high`/`xhigh` for deeper analysis). You can also edit `provider`, `model`, and `thinking` interactively in `/pi-config-settings` or PiDash.
 
-If the configured `thinking` level is not supported by the resolved target model (for example `xhigh` or `max` on a model that only supports up to `high`, or a reasoning level on a non-reasoning model), Pi logs a warning under `subagent` and falls back to the parent session's active thinking level clamped to the target model's supported levels. See [Configuration & Settings](configuration.html) for details.
+If the configured `thinking` level is not supported by the resolved target model (for example `xhigh` or `max` on a model that only supports up to `high`, or a reasoning level on a non-reasoning model), Pi logs a warning under `subagent` and falls back to the parent session's active thinking level clamped to the target model's supported levels (or omits `--thinking` when the target model cannot be verified in the registry or no parent thinking level is available). See [Configuration & Settings](configuration.html) for details.
 
 ### Force an agent to inherit the parent session model or thinking level
 
