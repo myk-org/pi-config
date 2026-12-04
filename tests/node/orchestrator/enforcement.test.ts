@@ -5388,6 +5388,40 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
     assert.equal(res?.block, true, cmd);
     assert.match(res?.reason ?? "", /state\.db/i);
   });
+
+  it("allows arithmetic expansion mentioning tee with settings identifier (#1669)", async () => {
+    for (const cmd of [
+      `echo $((tee + pi-config-settings))`,
+      `echo $(( (1 + 2) + tee + pi-config-settings ))`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.notEqual(res?.block, true, `arithmetic expansion must be allowed: ${cmd}\n${res?.reason}`);
+    }
+  });
+
+  it("blocks command substitution nested inside arithmetic expansion writing settings (#1669)", async () => {
+    const cmd = `echo $(( $(tee /tmp/ok .pi/pi-config-settings.json) + 1 ))`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /pi-config-settings/);
+  });
+
+  it("blocks subshell inside command substitution writing settings (#1669)", async () => {
+    const cmd = `echo $((tee /tmp/ok .pi/pi-config-settings.json); echo done)`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /pi-config-settings/);
+  });
+
+  it("allows deeply nested command substitution reads mentioning pi-config-settings.json (#1669)", async () => {
+    for (const cmd of [
+      `echo $(echo $(echo $(echo $(echo .pi/pi-config-settings.json))))`,
+      `echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo .pi/pi-config-settings.json)))))))))))))`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.notEqual(res?.block, true, `nested read must be allowed: ${cmd}\n${res?.reason}`);
+    }
+  });
   // ── Issue #1073: session scope + per-pattern explanation ────────
 
   /** Grant one statement for `sessionId` through the real prompt path. */

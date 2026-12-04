@@ -2245,6 +2245,8 @@ function stripHeredocBodiesPreservingOpeners(
   return { stripped: out, expandedSubs };
 }
 
+const MAX_WRITE_INSPECT_DEPTH = 12;
+
 /**
  * Extract active `$(...)`, `<(...)`, `>(...)`, and backtick substitutions while
  * preserving inner quotes so quoted `tee`/`sponge` targets stay visible.
@@ -2256,7 +2258,9 @@ function stripHeredocBodiesPreservingOpeners(
 function extractCommandSubstitutionsPreservingQuotes(
   text: string,
   honorOuterQuotes = true,
+  depth = 0,
 ): string[] {
+  if (depth > MAX_WRITE_INSPECT_DEPTH) return [];
   const results: string[] = [];
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < text.length; i++) {
@@ -2283,12 +2287,35 @@ function extractCommandSubstitutionsPreservingQuotes(
       text[i + 1] === "(" &&
       (ch === "$" || (honorOuterQuotes && quote === null && (ch === "<" || ch === ">")))
     ) {
-      const close = scanBalancedParen(text, i + 1, {
+      const scanOpts: BalancedParenScanOptions = {
         honorHeredocs: true,
         honorAnsiC: true,
         honorBacktick: true,
         recurseDoubleQuote: true,
-      });
+      };
+      // Distinguish arithmetic expansion `$((expr))` from command substitution
+      // `$( (subshell); ... )`: only when the inner `(` closes right before the
+      // outer `)` is it arithmetic, where only nested `$(...)`/backticks execute.
+      if (ch === "$" && text[i + 2] === "(") {
+        const outerClose = scanBalancedParen(text, i + 1, scanOpts);
+        const innerClose = scanBalancedParen(text, i + 2, scanOpts);
+        if (
+          (outerClose !== null && innerClose === outerClose - 1) ||
+          (outerClose === null && innerClose === null)
+        ) {
+          const expr =
+            innerClose !== null ? text.slice(i + 3, innerClose) : text.slice(i + 3);
+          if (expr.includes("$(") || expr.includes("`")) {
+            results.push(...extractCommandSubstitutionsPreservingQuotes(expr, true, depth + 1));
+          }
+          if (outerClose !== null) {
+            i = outerClose;
+            continue;
+          }
+          break;
+        }
+      }
+      const close = scanBalancedParen(text, i + 1, scanOpts);
       if (close !== null) {
         results.push(text.slice(i + 2, close));
         i = close;
@@ -2499,7 +2526,7 @@ function inspectResolvedWriteTokens(
   regexes: { redirectStructural: RegExp; redirectQuoted: RegExp; target: RegExp },
   depth: number,
 ): boolean {
-  if (depth > 4) return tokens.some((t) => regexes.target.test(t));
+  if (depth > MAX_WRITE_INSPECT_DEPTH) return false;
   const resolved = resolveWriteSegmentCommand(tokens);
   if (!resolved) return false;
 
@@ -2560,7 +2587,7 @@ function bashWritesToPathInternal(
   if (regexes.redirectStructural.test(maskedCommand) || regexes.redirectQuoted.test(command)) {
     return true;
   }
-  if (depth > 4) return regexes.target.test(command);
+  if (depth > MAX_WRITE_INSPECT_DEPTH) return false;
 
   const decoded = preprocessAnsiCQuotes(command);
   const { stripped: withoutHeredocs, expandedSubs } = stripHeredocBodiesPreservingOpeners(decoded);
