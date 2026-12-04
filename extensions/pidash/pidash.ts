@@ -44,6 +44,7 @@ import {
 import { markBrowserDispatch } from "../shared/ui-bridge.js";
 import {
   DEFAULT_BIND_ADDRESS,
+  formatHostForUrl,
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../shared/lan-host.js";
@@ -1589,7 +1590,8 @@ export function registerPidash(
   const updatePidashFooterStatus = (ctx: any, port: number): void => {
     if (!ctx?.hasUI || !isLiveExtensionCtx(ctx)) return;
     try {
-      const link = hyperlink("pi-dash", `http://localhost:${port}`);
+      const linkHost = formatHostForUrl(getPidashHost(ctx));
+      const link = hyperlink("pi-dash", `http://${linkHost}:${port}`);
       ctx.ui.setStatus("9-pidash", ctx.ui.theme.fg("accent", link));
       setSlotTooltip("pidash", (theme, termRows, termCols) => {
         const bind = getPidashBind(ctx);

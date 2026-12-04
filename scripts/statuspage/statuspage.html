@@ -551,6 +551,74 @@ const INITIAL = __DATA__;
 let currentData = INITIAL;
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
+function normalizeHostForCheck(host) {
+  let h = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return "";
+  if (h.startsWith("::ffff:")) {
+    const tail = h.slice(7);
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return tail;
+  }
+  if (h.includes(":")) {
+    try {
+      const canon = new URL(`http://[${h}]/`).hostname.slice(1, -1).toLowerCase();
+      const m = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canon);
+      if (m) {
+        const hi = parseInt(m[1], 16), lo = parseInt(m[2], 16);
+        return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      }
+      return canon;
+    } catch {
+      return h;
+    }
+  }
+  return h;
+}
+function isLoopbackHostname(host) {
+  const h = normalizeHostForCheck(host);
+  return h === "localhost" || h === "::1" || /^127(?:\.\d{1,3}){3}$/.test(h);
+}
+function isWildcardBind(addr) {
+  const h = normalizeHostForCheck(addr);
+  return h === "0.0.0.0" || h === "::";
+}
+function formatAuthorityHost(host) {
+  const h = String(host || "").trim();
+  if (!h) return "";
+  return h.includes(":") && !(h.startsWith("[") && h.endsWith("]")) ? `[${h}]` : h;
+}
+function rewriteLoopbackDaemonUrl(rawUrl, port, targetBind) {
+  const base = String(rawUrl || (port ? `http://127.0.0.1:${port}` : "")).trim();
+  if (!base) return "";
+  const browserHost = (typeof window !== "undefined" && window.location && typeof window.location.hostname === "string")
+    ? window.location.hostname.trim()
+    : "";
+  const cleanBind = String(targetBind || "").trim().replace(/^\[|\]$/g, "");
+  try {
+    const parsed = new URL(base);
+    if (cleanBind && !/[\s/?#@\\]/.test(cleanBind)) {
+      if (isLoopbackHostname(cleanBind)) {
+        if (browserHost && !isLoopbackHostname(browserHost)) return "";
+        const canonBind = normalizeHostForCheck(cleanBind);
+        parsed.hostname = formatAuthorityHost(canonBind || cleanBind);
+        return parsed.toString().replace(/\/+$/, "");
+      }
+      if (!isWildcardBind(cleanBind)) {
+        parsed.hostname = formatAuthorityHost(cleanBind);
+        return parsed.toString().replace(/\/+$/, "");
+      }
+    }
+    if (browserHost && !/[\s/?#@\\]/.test(browserHost) && isLoopbackHostname(parsed.hostname)) {
+      const normBrowser = normalizeHostForCheck(browserHost);
+      if (!isLoopbackHostname(browserHost) || normBrowser === "::1") {
+        parsed.hostname = formatAuthorityHost(browserHost);
+      }
+    }
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return base.replace(/\/+$/, "");
+  }
+}
+
 // A pill is a badge, never a paragraph: cap the label and keep the full text in the tooltip.
 // Cut at the first separator that fits (em dash, then middot), and hard-slice if neither does.
 const PILL_MAX = 46;
@@ -864,7 +932,7 @@ function comsPeersSection(peers, daemons) {
   if (!peers || !peers.length) return "";
   const busy = peers.filter((p) => p.busy).length;
   const pidash = daemons && daemons.pidash;
-  const pidashUrl = ((pidash && pidash.running && (pidash.url || (pidash.port ? `http://127.0.0.1:${pidash.port}` : ""))) || "").replace(/\/+$/, "");
+  const pidashUrl = pidash && pidash.running ? rewriteLoopbackDaemonUrl(pidash.url, pidash.port, pidash.bind) : "";
   const rows = peers.map((p) => {
     const statePill = p.busy ? pill(true, "busy", "info") : pill(false, "idle", "mute");
     const prCell = p.pr ? `<code>#${esc(String(p.pr))}</code>` : `<span class="note">—</span>`;
@@ -1056,9 +1124,7 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
     : "";
 
   const pidiff = daemons && daemons.pidiff;
-  const pidiffBase = (pidiff && pidiff.running && (pidiff.url || (pidiff.port ? `http://127.0.0.1:${pidiff.port}` : "")))
-    ? String(pidiff.url || `http://127.0.0.1:${pidiff.port}`).replace(/\/+$/, "")
-    : "";
+  const pidiffBase = pidiff && pidiff.running ? rewriteLoopbackDaemonUrl(pidiff.url, pidiff.port, pidiff.bind) : "";
   const wt = pr.worktree || {};
   const hostWtPath = (wt.available && wt.path) ? wt.path : (pr.worktree_path || "");
   const isSandboxDiff = !!(pr.peer_sandbox && pr.peer_cwd);
@@ -1225,7 +1291,7 @@ function render(data) {
   const pidashLink = document.getElementById("pidash-link");
   if (pidashLink) {
     const pd = daemons && daemons.pidash;
-    const pdUrl = pd && pd.running && (pd.url || (pd.port ? `http://127.0.0.1:${pd.port}` : ""));
+    const pdUrl = pd && pd.running ? rewriteLoopbackDaemonUrl(pd.url, pd.port, pd.bind) : "";
     if (pdUrl) {
       pidashLink.href = pdUrl;
       pidashLink.style.display = "inline-block";

@@ -748,31 +748,74 @@ def test_statuspage_server_rejects_invalid_usage_period(tmp_path: Path) -> None:
         thread.join(timeout=2)
 
 
-def test_statuspage_server_rejects_non_loopback_usage_requests(tmp_path: Path) -> None:
-    stop_event = threading.Event()
-    # Even when bound non-loopback (0.0.0.0), /api/usage enforces loopback Host/Origin/client!
-    server = statuspage_server.StatusPageHTTPServer(
+def test_statuspage_server_usage_honors_configured_bind(tmp_path: Path) -> None:
+    # 1. Bound to loopback (127.0.0.1): /api/usage strictly rejects non-loopback Host/Origin
+    lb_stop = threading.Event()
+    lb_server = statuspage_server.StatusPageHTTPServer(
+        ("127.0.0.1", 0),
+        statuspage_server.StatusPageHandler,
+        targets=[],
+        multi_repo=True,
+        hub_mode=True,
+        stop_event=lb_stop,
+        usage_db_path=tmp_path / "usage-lb.db",
+        usage_sessions_dir=tmp_path / "sessions-lb",
+    )
+    lb_thread = threading.Thread(target=lb_server.serve_forever, daemon=True)
+    lb_thread.start()
+    try:
+        bad_req = Request(
+            f"http://127.0.0.1:{lb_server.server_port}/api/usage",
+            headers={"Host": f"192.168.1.50:{lb_server.server_port}"},
+        )
+        with pytest.raises(HTTPError) as host_exc:
+            urlopen(bad_req, timeout=5)
+        assert host_exc.value.code == 403
+    finally:
+        lb_stop.set()
+        lb_server.shutdown()
+        lb_server.server_close()
+        lb_thread.join(timeout=2)
+
+    # 2. Bound non-loopback (0.0.0.0): /api/usage allows IP Host + same-origin, blocks DNS-rebinding & cross-origin
+    lan_stop = threading.Event()
+    lan_server = statuspage_server.StatusPageHTTPServer(
         ("0.0.0.0", 0),
         statuspage_server.StatusPageHandler,
         targets=[],
         multi_repo=True,
         hub_mode=True,
-        stop_event=stop_event,
-        usage_db_path=tmp_path / "usage.db",
-        usage_sessions_dir=tmp_path / "sessions",
+        stop_event=lan_stop,
+        usage_db_path=tmp_path / "usage-lan.db",
+        usage_sessions_dir=tmp_path / "sessions-lan",
     )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    lan_thread = threading.Thread(target=lan_server.serve_forever, daemon=True)
+    lan_thread.start()
     try:
-        bad_req = Request(f"http://127.0.0.1:{server.server_port}/api/usage", headers={"Host": "192.168.1.50:47145"})
-        with pytest.raises(HTTPError) as host_exc:
-            urlopen(bad_req, timeout=5)
-        assert host_exc.value.code == 403
+        port = lan_server.server_port
+        ok_req = Request(
+            f"http://127.0.0.1:{port}/api/usage?period=all",
+            headers={"Host": f"192.168.1.50:{port}", "Origin": f"http://192.168.1.50:{port}"},
+        )
+        with urlopen(ok_req, timeout=5) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+            assert data["period"] == "all"
+
+        for bad_headers in (
+            {"Host": f"rebind.evil.com:{port}"},
+            {"Host": f"192.168.1.50:{port}", "Origin": "https://evil.example"},
+            {"Host": f"192.168.1.50:{port}", "Origin": "http://localhost:3000"},
+        ):
+            bad_req = Request(f"http://127.0.0.1:{port}/api/usage", headers=bad_headers)
+            with pytest.raises(HTTPError) as exc:
+                urlopen(bad_req, timeout=5)
+            assert exc.value.code == 403
     finally:
-        stop_event.set()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
+        lan_stop.set()
+        lan_server.shutdown()
+        lan_server.server_close()
+        lan_thread.join(timeout=2)
 
 
 def test_statuspage_fallback_html_includes_usage_tree() -> None:

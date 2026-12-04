@@ -475,6 +475,13 @@ describe("port probing (findFreePort, isPortFree, resolveSpawnPort)", () => {
     assert.strictEqual(await resolveSpawnPort(free), free);
   });
 
+  it("findFreePort and isPortFree honor an explicit non-default bind address", async () => {
+    const port = await findFreePort("listen", "0.0.0.0");
+    assert.ok(port > 0 && port < 65536);
+    assert.strictEqual(await isPortFree(port, "0.0.0.0"), true);
+    assert.strictEqual(await resolveSpawnPort(port, "0.0.0.0"), port);
+  });
+
   it("resolveSpawnPort allocates a new port when the preferred port is occupied", async () => {
     const blocker = net.createServer();
     const busy = await new Promise<number>((resolve) => {

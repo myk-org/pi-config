@@ -198,6 +198,53 @@ export function isLoopbackOrigin(origin: string | undefined | null): boolean {
 }
 
 /**
+ * Validate a browser `Origin` header against the daemon's configured `listenAddress`
+ * without artificial RFC 1918 IP-range scoping:
+ * - Absent/empty `origin`: allowed (`true`).
+ * - Loopback `origin`: allowed (`true`).
+ * - When bound to loopback (`127.0.0.0/8`, `::1`): non-loopback origins are rejected.
+ * - When bound non-loopback (`0.0.0.0`, `::`, concrete IP): accepts same-origin `http(s)://`
+ *   requests whose IP/localhost authority matches `hostHeader` (with no userinfo/path/query/fragment).
+ */
+export function isAllowedDaemonOrigin(
+  origin: string | undefined | null,
+  hostHeader: string | undefined,
+  listenAddress: string,
+): boolean {
+  if (!origin) return true;
+  if (isLoopbackOrigin(origin)) {
+    // A loopback Origin is only same-machine when the target Host is also loopback
+    // (never allow a remote LAN client's localhost page to reach a LAN-addressed daemon).
+    if (hostHeader) {
+      return isValidDaemonHostHeader(hostHeader, DEFAULT_BIND_ADDRESS);
+    }
+    return isLoopbackBindAddress(listenAddress);
+  }
+  if (isLoopbackBindAddress(listenAddress)) return false;
+  if (!hostHeader || !isValidDaemonHostHeader(hostHeader, listenAddress)) return false;
+  const trimmed = origin.trim();
+  if (!/^https?:\/\/[^/?#@]+$/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+      return false;
+    }
+    const originHostClean = parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+      ? parsed.hostname.slice(1, -1)
+      : parsed.hostname;
+    if (originHostClean.toLowerCase() !== "localhost" && parseBindAddress(originHostClean) === null) {
+      return false;
+    }
+    const normalizedHost = hostHeader.trim().toLowerCase();
+    const rawAuthority = trimmed.replace(/^https?:\/\//i, "").toLowerCase();
+    return parsed.host.toLowerCase() === normalizedHost || rawAuthority === normalizedHost;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Resolve the host's first non-internal IPv4 address from network interfaces.
  * Prefers non-link-local addresses over `169.254.x.x` link-local fallbacks.
  */

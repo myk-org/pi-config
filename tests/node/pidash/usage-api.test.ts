@@ -22,16 +22,18 @@ import { elements, installReactDomShim, type FakeElement } from "./react-dom-shi
 
 function invokeRouter(
   router: ReturnType<typeof createPidashApiRouter>,
-  opts: { urlPath: string; method?: string; remoteAddress?: string; host?: string },
+  opts: { urlPath: string; method?: string; remoteAddress?: string; host?: string; origin?: string },
 ): Promise<{ handled: boolean; statusCode: number; json: any }> {
   return new Promise((resolve) => {
     let statusCode = 0;
     let body = "";
     let ended = false;
+    const headers: Record<string, string> = { host: opts.host ?? "127.0.0.1:19190" };
+    if (opts.origin !== undefined) headers.origin = opts.origin;
     const req = {
       method: opts.method ?? "GET",
       url: opts.urlPath,
-      headers: { host: opts.host ?? "127.0.0.1:19190" },
+      headers,
       socket: { remoteAddress: opts.remoteAddress ?? "127.0.0.1" },
     } as unknown as IncomingMessage;
     const res = {
@@ -250,8 +252,34 @@ describe("pidash /api/usage loopback API (#1632)", () => {
     );
   });
 
-  it("suppresses Status Page usage URL for non-loopback browsers", () => {
-    assert.equal(buildStatuspageUsageUrl(47145, "192.168.1.20"), null);
+  it("allows non-loopback /api/usage when pidash_bind is non-loopback while blocking DNS rebinding", async () => {
+    const dbPath = path.join(tmpDir, "usage-lan.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath, getBind: () => "0.0.0.0" }));
+
+    const okRes = await invokeRouter(router, {
+      urlPath: "/api/usage?period=all",
+      remoteAddress: "192.168.1.99",
+      host: "192.168.1.20:19190",
+      origin: "http://192.168.1.20:19190",
+    });
+    assert.equal(okRes.statusCode, 200);
+    assert.equal(okRes.json.db_available, true);
+
+    const badHost = await invokeRouter(router, {
+      urlPath: "/api/usage",
+      remoteAddress: "192.168.1.99",
+      host: "rebind.evil.com:19190",
+    });
+    assert.equal(badHost.statusCode, 403);
+  });
+
+  it("rewrites Status Page usage URL for non-loopback LAN and IPv6 browsers", () => {
+    assert.equal(buildStatuspageUsageUrl(47145, "192.168.1.20"), "http://192.168.1.20:47145/?view=usage");
+    assert.equal(buildStatuspageUsageUrl(47145, "2001:db8::1"), "http://[2001:db8::1]:47145/?view=usage");
+    assert.equal(buildStatuspageUsageUrl(47145, "::1"), "http://[::1]:47145/?view=usage");
+    assert.equal(buildStatuspageUsageUrl(47145, "192.168.1.20", undefined, "127.0.0.1"), null);
+    assert.equal(buildStatuspageUsageUrl(47145, "192.168.1.20", undefined, "100.64.9.9"), "http://100.64.9.9:47145/?view=usage");
     assert.equal(buildStatuspageUsageUrl(null, "127.0.0.1"), null);
   });
 
@@ -717,10 +745,14 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
 
   it("ignores stale out-of-order response after rapid period switch", async () => {
     const resolvers: Array<(val: any) => void> = [];
-    globalThis.fetch = (async () =>
-      new Promise((resolve) => {
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith("/api/daemons")) {
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      return new Promise((resolve) => {
         resolvers.push(resolve);
-      })) as any;
+      });
+    }) as any;
 
     const { container } = installReactDomShim();
     (globalThis as any).window.location = { hostname: "127.0.0.1" };
@@ -1337,7 +1369,10 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       date_range: { from: null, to: null },
       active_days: ["2026-05-10"],
     };
-    globalThis.fetch = (async () => {
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith("/api/daemons")) {
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
       callCount += 1;
       if (callCount === 1) {
         return { ok: true, status: 200, json: async () => allPayload };

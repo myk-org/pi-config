@@ -23,6 +23,7 @@ import {
 } from "../shared/daemon-manager.js";
 import {
   DEFAULT_BIND_ADDRESS,
+  formatHostForUrl,
   parseBindAddress,
   resolveLocalProbeHost,
 } from "../shared/lan-host.js";
@@ -133,7 +134,7 @@ export function isPidiffConnectableCtx(
 export interface PidiffRegisterOptions {
   reconnectPollIntervalMs?: number;
   /** Test injection seams for spawn/readiness isolation & live settings restart tests. */
-  resolveSpawnPortFn?: (preferred: number | null | undefined) => Promise<number>;
+  resolveSpawnPortFn?: (preferred: number | null | undefined, bind?: string) => Promise<number>;
   spawnServerFn?: (port: number, cwd: string, bind?: string) => void;
   stopDaemonFn?: () => void;
   probeHealthFn?: (port: number) => Promise<boolean>;
@@ -191,7 +192,8 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
     try {
       if (ctx?.hasUI && activePort) {
         const portSnapshot = activePort;
-        const link = hyperlink("pi-diff", `http://localhost:${portSnapshot}`);
+        const linkHost = formatHostForUrl(getPidiffHost(ctx));
+        const link = hyperlink("pi-diff", `http://${linkHost}:${portSnapshot}`);
         const label = ICON_DIFF ? `${ICON_DIFF} ${link}` : link;
         ctx.ui.setStatus("8-diff", ctx.ui.theme.fg("accent", label));
         setSlotTooltip("pidiff", (theme, termRows, termCols) => {
@@ -319,12 +321,13 @@ export function registerPidiff(pi: ExtensionAPI, opts: PidiffRegisterOptions = {
       const preferred = mode === "restart"
         ? (preferredPort || null)
         : (getScopedActivePort() || readLockfile(myLockDir, myLegacyLockDir)?.port || null);
-      const port = await resolvePortForSpawn(preferred);
+      const effectiveBind = getPidiffBind(ctx);
+      const port = await resolvePortForSpawn(preferred, effectiveBind);
       if (currentRepoKey !== myRepoKey) {
         log.info("pidiff_spawn_superseded_on_repo_change", { from: myRepoKey, to: currentRepoKey });
         return 0;
       }
-      spawnPidiffServer(port, ctx.cwd, getPidiffBind(ctx));
+      spawnPidiffServer(port, ctx.cwd, effectiveBind);
       writeLockfile(myLockDir, port, null, debugLog);
       return port;
     },

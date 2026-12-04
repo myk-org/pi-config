@@ -1778,7 +1778,9 @@ def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path:
     assert matched[0]["changed_files"] == 4
 
 
-def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(tmp_path: Path) -> None:
+def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import http.client
     import importlib.util
     import threading
@@ -1862,19 +1864,241 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(tmp_pa
             resp.read()
             conn.close()
 
-        # Mutating POST /refresh, /register, /unregister, /api/repos remain strictly loopback Host/Origin only!
-        for mut_path in ("/refresh", "/register", "/unregister", "/api/repos"):
+        # POST /refresh and POST /r/<slug>/refresh honor non-loopback bind with anti-DNS-rebinding + same-origin checks
+        with monkeypatch.context() as mp:
+            mp.setattr(srv_mod, "regenerate_target", lambda _target, **_kw: (0, "ok", "2026-05-01T00:00:00+00:00"))
+            for refresh_path in ("/refresh", "/r/demo/refresh"):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    refresh_path,
+                    body=b"{}",
+                    headers={"Host": f"203.0.113.5:{port}", "Origin": f"http://203.0.113.5:{port}"},
+                )
+                resp = conn.getresponse()
+                assert resp.status == 200, f"expected 200 on same-origin POST {refresh_path}, got {resp.status}"
+                resp.read()
+                conn.close()
+
+            # DNS-rebound Host, cross-origin Origin, and localhost Origin on LAN Host still blocked on POST /refresh
+            for bad_headers in (
+                {"Host": f"rebind.evil.com:{port}"},
+                {"Host": f"203.0.113.5:{port}", "Origin": "https://evil.example"},
+                {"Host": f"203.0.113.5:{port}", "Origin": f"http://203.0.113.5:{port}/extra"},
+                {"Host": f"203.0.113.5:{port}", "Origin": "http://localhost:3000"},
+                {"Host": f"203.0.113.5:{port}", "Origin": "http://127.0.0.1:8080"},
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("POST", "/refresh", body=b"{}", headers=bad_headers)
+                resp = conn.getresponse()
+                assert resp.status == 403, f"expected 403 on POST /refresh with {bad_headers}, got {resp.status}"
+                resp.read()
+                conn.close()
+
+        # Mutating hub routes (/register, /unregister, /api/repos) remain strictly loopback Host/Origin only!
+        for mut_path in ("/register", "/unregister", "/api/repos"):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             conn.request("POST", mut_path, body=b"{}", headers={"Host": f"203.0.113.5:{port}"})
             resp = conn.getresponse()
             assert resp.status == 403, f"expected 403 on non-loopback Host POST {mut_path}, got {resp.status}"
             resp.read()
             conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("DELETE", "/api/repos/demo", headers={"Host": f"203.0.113.5:{port}"})
+        resp = conn.getresponse()
+        assert resp.status == 403
+        resp.read()
+        conn.close()
     finally:
         stop_event.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+    # When bound to loopback (127.0.0.1), POST /refresh strictly rejects non-loopback Host/Origin!
+    lb_stop = threading.Event()
+    lb_server = srv_mod.StatusPageHTTPServer(
+        ("127.0.0.1", 0),
+        srv_mod.StatusPageHandler,
+        targets=[target],
+        multi_repo=False,
+        stop_event=lb_stop,
+        hub_mode=False,
+    )
+    lb_thread = threading.Thread(target=lb_server.serve_forever, daemon=True)
+    lb_thread.start()
+    try:
+        lb_port = lb_server.server_port
+        conn = http.client.HTTPConnection("127.0.0.1", lb_port, timeout=5)
+        conn.request(
+            "POST",
+            "/refresh",
+            body=b"{}",
+            headers={"Host": f"192.168.10.198:{lb_port}", "Origin": f"http://192.168.10.198:{lb_port}"},
+        )
+        resp = conn.getresponse()
+        assert resp.status == 403
+        resp.read()
+        conn.close()
+    finally:
+        lb_stop.set()
+        lb_server.shutdown()
+        lb_server.server_close()
+        lb_thread.join(timeout=5)
+
+
+def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() -> None:
+    """Status Page JS rewrites loopback PiDash/PiDiff daemon URLs to window.location.hostname."""
+    import subprocess
+
+    html_src = (REPO_ROOT / "scripts" / "statuspage" / "statuspage.html").read_text(encoding="utf-8")
+    m = re.search(r"<script>([\s\S]*?)</script>", html_src)
+    assert m, "expected inline <script> in statuspage.html"
+    payload = _make_payload(
+        "acme/lan-links",
+        [
+            {
+                "number": 42,
+                "title": "Test PR",
+                "branch": "fix/demo",
+                "head_short": "abc1234",
+                "worktree_path": "/repo/.worktrees/fix-demo",
+                "worktree": {"available": True, "path": "/repo/.worktrees/fix-demo"},
+            }
+        ],
+    )
+    payload["daemons"] = {
+        "pidash": {"running": True, "healthy": True, "port": 19190, "url": "http://127.0.0.1:19190"},
+        "pidiff": {"running": True, "healthy": True, "port": 19290, "url": "http://localhost:19290"},
+    }
+    payload["coms_peers"] = [
+        {"name": "peer-1", "busy": False, "session_id": "s1", "project": "acme", "model": "m1"},
+    ]
+    script_body = m.group(1).replace("__DATA__", json.dumps(payload))
+
+    def _run_with_hostname(hostname: str, script: str = script_body) -> dict[str, str]:
+        harness = (
+            "const nodes = {};\n"
+            "const makeNode = (id) => ({ id, innerHTML: '', textContent: '', className: '', href: '', "
+            "attributes: {}, style: {}, "
+            "setAttribute(n, v) { this.attributes[n] = String(v); if (n === 'href') this.href = String(v); }, "
+            "getAttribute(n) { "
+            "return Object.prototype.hasOwnProperty.call(this.attributes, n) ? this.attributes[n] : null; }, "
+            "addEventListener: () => {} });\n"
+            "global.document = { getElementById: (id) => (nodes[id] ||= makeNode(id)), "
+            "addEventListener: () => {}, removeEventListener: () => {}, querySelectorAll: () => [], title: '' };\n"
+            f"global.window = {{ location: {{ protocol: 'http:', hostname: {json.dumps(hostname)}, "
+            "pathname: '/', search: '', hash: '', href: 'http://test/' }, "
+            "addEventListener: () => {}, removeEventListener: () => {} };\n"
+            "global.location = global.window.location;\n"
+            "global.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };\n"
+            "global.EventSource = function() { "
+            "return { addEventListener: () => {}, close: () => {}, readyState: 2 }; };\n"
+            "global.EventSource.CLOSED = 2;\n"
+            "global.setInterval = () => 0; global.clearInterval = () => {};\n"
+            "global.setTimeout = () => 0; global.clearTimeout = () => {};\n"
+            "global.fetch = () => new Promise(() => {});\n"
+            "const fs = require('node:fs');\n"
+            "new Function(fs.readFileSync(0, 'utf8'))();\n"
+            "process.stdout.write(JSON.stringify({\n"
+            "  pidash_href: (nodes['pidash-link'] || {}).href || '',\n"
+            "  pidash_display: ((nodes['pidash-link'] || {}).style || {}).display || '',\n"
+            "  coms_peers: (nodes['coms-peers'] || {}).innerHTML || '',\n"
+            "  prs: (nodes.prs || {}).innerHTML || '',\n"
+            "}));\n"
+        )
+        proc = subprocess.run(
+            ["node", "-e", harness],
+            input=script,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        return json.loads(proc.stdout)
+
+    lan = _run_with_hostname("192.168.10.198")
+    assert lan["pidash_href"] == "http://192.168.10.198:19190"
+    assert "http://192.168.10.198:19190/?session=s1&amp;peer=peer-1&amp;project=acme" in lan["coms_peers"]
+    assert "http://192.168.10.198:19290/?worktree=" in lan["prs"]
+
+    ipv6 = _run_with_hostname("2001:db8::1")
+    assert ipv6["pidash_href"] == "http://[2001:db8::1]:19190"
+    assert "http://[2001:db8::1]:19190/?session=s1" in ipv6["coms_peers"]
+    assert "http://[2001:db8::1]:19290/?worktree=" in ipv6["prs"]
+
+    ipv6_lb = _run_with_hostname("::1")
+    assert ipv6_lb["pidash_href"] == "http://[::1]:19190"
+    assert "http://[::1]:19290/?worktree=" in ipv6_lb["prs"]
+
+    local = _run_with_hostname("localhost")
+    assert local["pidash_href"] == "http://127.0.0.1:19190"
+    assert "http://localhost:19290/?worktree=" in local["prs"]
+
+    # Bind-aware resolution: loopback-bound daemon hidden on remote browser; concrete bind IP respected
+    payload_binds = json.loads(json.dumps(payload))
+    payload_binds["daemons"] = {
+        "pidash": {
+            "running": True,
+            "healthy": True,
+            "port": 19190,
+            "bind": "127.0.0.1",
+            "url": "http://127.0.0.1:19190",
+        },
+        "pidiff": {
+            "running": True,
+            "healthy": True,
+            "port": 19290,
+            "bind": "100.64.9.9",
+            "url": "http://127.0.0.1:19290",
+        },
+    }
+    binds_out = _run_with_hostname("192.168.10.198", m.group(1).replace("__DATA__", json.dumps(payload_binds)))
+    assert binds_out["pidash_display"] == "none"
+    assert "http://100.64.9.9:19290/?worktree=" in binds_out["prs"]
+
+    # Expanded IPv6 loopback and IPv4-mapped loopback binds are also hidden on remote browsers
+    for lb_bind in ("0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"):
+        payload_lb = json.loads(json.dumps(payload))
+        payload_lb["daemons"] = {
+            "pidash": {
+                "running": True,
+                "healthy": True,
+                "port": 19190,
+                "bind": lb_bind,
+                "url": "http://127.0.0.1:19190",
+            },
+            "pidiff": {
+                "running": True,
+                "healthy": True,
+                "port": 19290,
+                "bind": lb_bind,
+                "url": "http://127.0.0.1:19290",
+            },
+        }
+        lb_out = _run_with_hostname("192.168.10.198", m.group(1).replace("__DATA__", json.dumps(payload_lb)))
+        assert lb_out["pidash_display"] == "none"
+        assert "19290" not in lb_out["prs"]
+
+
+def test_collect_daemons_fallback_preserves_pidiff_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fallback /api/sessions diffPort retains pidiff.bind reported by /api/daemons."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    monkeypatch.setattr(
+        sp,
+        "_fetch_pidash_json",
+        lambda _path: {
+            "pidash": {"running": True, "healthy": True, "port": 19190, "bind": "0.0.0.0"},
+            "pidiff": {"running": False, "healthy": False, "port": None, "bind": "127.0.0.1"},
+        },
+    )
+    sessions = [{"active": True, "cwd": str(repo_dir.resolve()), "diffPort": 19290}]
+    daemons = sp.collect_daemons(str(repo_dir), sessions_data=sessions)
+    assert daemons is not None
+    assert daemons["pidiff"]["port"] == 19290
+    assert daemons["pidiff"]["bind"] == "127.0.0.1"
 
 
 def test_statuspage_inlines_shared_dark_theme_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -7,7 +7,11 @@ import type { PanelTab } from "@/components/SidePanel";
 import { formatCompactTotal, formatExactTotal } from "@/lib/format-total";
 import { createLogger } from "@/lib/create-logger";
 import { supportsReasoning, THINKING_LEVELS } from "@/lib/model-capabilities";
-import { buildStatuspageUrl, deriveStatuspageRepoSlug } from "@/lib/pidash-ux-helpers";
+import {
+  buildStatuspageUrl,
+  deriveStatuspageRepoSlug,
+  resolveCrossDaemonHost,
+} from "@/lib/pidash-ux-helpers";
 export { buildStatuspageUrl, deriveStatuspageRepoSlug };
 
 const log = createLogger("InfoBar");
@@ -45,15 +49,23 @@ interface ProjectSession {
   modified?: string;
 }
 
-/** Build the pidiff deep-link URL targeting the active session's worktree and branch. */
+/** Build the pidiff deep-link URL targeting the active session's worktree and branch (null if unreachable remotely). */
 export function buildPidiffUrl(
   session: Pick<SessionInfo, "diffPort" | "sessionId" | "cwd" | "branch">,
-): string {
+  browserHostname?: string | null,
+  targetBind?: string | null,
+): string | null {
   const parts: string[] = [];
   if (session.sessionId) parts.push(`session=${encodeURIComponent(session.sessionId)}`);
   if (session.cwd) parts.push(`worktree=${encodeURIComponent(session.cwd)}`);
   if (session.branch) parts.push(`branch=${encodeURIComponent(session.branch)}`);
-  return `http://localhost:${session.diffPort}/${parts.length ? `?${parts.join("&")}` : ""}`;
+  const effectiveHostname =
+    browserHostname !== undefined
+      ? browserHostname
+      : (typeof window !== "undefined" ? window.location?.hostname : undefined);
+  const host = resolveCrossDaemonHost(effectiveHostname, "localhost", targetBind);
+  if (!host) return null;
+  return `http://${host}:${session.diffPort}/${parts.length ? `?${parts.join("&")}` : ""}`;
 }
 
 
@@ -82,9 +94,11 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
   }>({ count: 0, tasks: [] });
   const [podmanBuild, setPodmanBuild] = useState<{ state: string; targetTag?: string | null; logPath?: string } | null>(null);
   const [daemonStatuspagePort, setDaemonStatuspagePort] = useState<number | null>(null);
+  const [daemonStatuspageBind, setDaemonStatuspageBind] = useState<string | null>(null);
+  const [daemonPidiffBind, setDaemonPidiffBind] = useState<string | null>(null);
+  const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
 
   useEffect(() => {
-    if (session.statuspagePort) return;
     let cancelled = false;
     const query = session.cwd ? `?cwd=${encodeURIComponent(session.cwd)}` : "";
     fetch(`/api/daemons${query}`, { cache: "no-store" })
@@ -97,17 +111,24 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         } else {
           setDaemonStatuspagePort(null);
         }
+        setDaemonStatuspageBind(typeof sp?.bind === "string" && sp.bind ? sp.bind : null);
+        const pd = data?.pidiff;
+        setDaemonPidiffBind(typeof pd?.bind === "string" && pd.bind ? pd.bind : null);
       })
       .catch(() => {
-        if (!cancelled) setDaemonStatuspagePort(null);
+        if (!cancelled) {
+          setDaemonStatuspagePort(null);
+          setDaemonStatuspageBind(null);
+          setDaemonPidiffBind(null);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [session.statuspagePort, session.cwd]);
+  }, [session.statuspagePort, session.diffPort, session.cwd]);
 
-  const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
-  const statuspageUrl = buildStatuspageUrl(session, daemonStatuspagePort, browserHostname);
+  const statuspageUrl = buildStatuspageUrl(session, daemonStatuspagePort, browserHostname, daemonStatuspageBind);
+  const pidiffUrl = session.diffPort ? buildPidiffUrl(session, browserHostname, daemonPidiffBind) : null;
   const filterRef = useRef<HTMLInputElement>(null);
   const thinkingButtonRef = useRef<HTMLButtonElement>(null);
   const thinkingOptionRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -694,10 +715,10 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
           </button>
         )}
 
-        {/* Diff viewer — mount only when diffPort is active. */}
-        {session.diffPort && (
+        {/* Diff viewer — mount only when diffPort is active and reachable from this browser host. */}
+        {pidiffUrl && (
           <a
-            href={buildPidiffUrl(session)}
+            href={pidiffUrl}
             target="_blank"
             rel="noreferrer"
             className="flex items-center gap-0.5 text-primary hover:underline shrink-0 border-l border-border pl-2.5"
@@ -716,7 +737,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
             rel="noreferrer"
             className={cn(
               "flex items-center gap-0.5 text-primary hover:underline shrink-0",
-              !session.diffPort && "border-l border-border pl-2.5",
+              !pidiffUrl && "border-l border-border pl-2.5",
             )}
             title="Open the built-in PR & work Status Page for this repository"
           >

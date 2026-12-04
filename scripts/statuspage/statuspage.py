@@ -2275,6 +2275,7 @@ def collect_daemons(repo_path: str, *, sessions_data: Any = _UNSET) -> dict[str,
             "running": running,
             "healthy": bool(raw.get("healthy")),
             "port": port,
+            "bind": str(raw.get("bind") or ""),
             "url": f"http://127.0.0.1:{port}" if running and port else "",
         }
 
@@ -2295,6 +2296,7 @@ def collect_daemons(repo_path: str, *, sessions_data: Any = _UNSET) -> dict[str,
                         "running": True,
                         "healthy": True,
                         "port": dport,
+                        "bind": str(pidiff_info.get("bind") or ""),
                         "url": f"http://127.0.0.1:{dport}",
                     }
                     break

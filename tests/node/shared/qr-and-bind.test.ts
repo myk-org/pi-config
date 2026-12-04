@@ -277,6 +277,8 @@ describe("per-service *_bind settings, PiDash API, and daemon origin/loopback gu
     assert.equal(isValidDaemonHostHeader("rebind.evil.com:19190", "0.0.0.0"), false);
     assert.equal(isAllowedBrowserOrigin("http://rebind.evil.com:19190", "rebind.evil.com:19190", "0.0.0.0"), false);
     assert.equal(isAllowedBrowserOrigin("https://evil.example", "100.64.1.2:19190", "0.0.0.0"), false);
+    assert.equal(isAllowedBrowserOrigin("http://localhost:3000", "192.168.10.198:19190", "0.0.0.0"), false);
+    assert.equal(isAllowedBrowserOrigin("http://127.0.0.1:8080", "192.168.10.198:19190", "0.0.0.0"), false);
   });
 
   it("allows 127.0.0.0/8 loopback browser origins when bound to alternate loopback addresses like 127.0.0.2 while rejecting non-loopback/malformed origins", () => {
