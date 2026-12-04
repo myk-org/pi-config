@@ -919,7 +919,7 @@ describe("SessionSidebar Coms peer display name (#1481)", () => {
     assert.equal(label, "Release verification");
   });
 
-  it("renders comsName inside SessionSidebar Coms section rows", async () => {
+  it("renders comsName for supervised peer rows in SessionSidebar", async () => {
     installLocalStorageStub();
     const { container } = installReactDomShim();
     const sessions: SessionInfo[] = [
@@ -934,6 +934,7 @@ describe("SessionSidebar Coms peer display name (#1481)", () => {
         name: "Gemini 4 Neon",
         comsProject: "pi-config",
         comsName: "peer-1479-pidash-data",
+        supervisedPeer: true,
         startedAt: new Date().toISOString(),
         lastActivity: Date.now(),
       } as SessionInfo,
