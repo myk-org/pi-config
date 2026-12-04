@@ -5422,6 +5422,20 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       assert.notEqual(res?.block, true, `nested read must be allowed: ${cmd}\n${res?.reason}`);
     }
   });
+
+  it("blocks deeply nested command substitution running tee targeting pi-config-settings.json (#1669)", async () => {
+    const cmd = `${"echo $(".repeat(15)}tee /tmp/ok .pi/pi-config-settings.json${")".repeat(15)}`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /pi-config-settings/);
+  });
+
+  it("blocks deeply nested command substitution running tee targeting .pi/data/state.db (#1669)", async () => {
+    const cmd = `${"echo $(".repeat(15)}tee /tmp/ok .pi/data/state.db${")".repeat(15)}`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /state\.db/i);
+  });
   // ── Issue #1073: session scope + per-pattern explanation ────────
 
   /** Grant one statement for `sessionId` through the real prompt path. */
