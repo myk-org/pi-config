@@ -698,7 +698,9 @@ export function SessionSidebar({
           const name = group.name;
           const isDuplicateName = (groupNameCounts.get(name) ?? 0) > 1;
           const parentSegment = isDuplicateName
-            ? group.id.split(/[\\/]|__/).filter(Boolean).slice(-2, -1)[0] || ""
+            ? (group.id.includes("/") || group.id.includes("\\")
+                ? group.id.split(/[\\/]/).filter(Boolean).slice(-2, -1)[0]
+                : group.id.split("__").filter(Boolean).slice(-2, -1)[0]) || ""
             : "";
           const groupKey = groupCollapseKey(group);
           const isExpanded = !collapsedProjects.has(groupKey);

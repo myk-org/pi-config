@@ -43,6 +43,8 @@ const IN_PROCESS_COMS_STRIP_KEYS = [
 	"PI_PIDASH_BRIDGE_SOCK",
 	"PI_PIDASH_BRIDGE_URL",
 	"PI_PIDASH_BRIDGE_TOKEN",
+	"PI_PIDASH_HOST",
+	"PI_PIDASH_PORT",
 ] as const;
 
 function applyExtra(env: NodeJS.ProcessEnv, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

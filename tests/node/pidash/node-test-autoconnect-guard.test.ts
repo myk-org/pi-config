@@ -347,6 +347,115 @@ describe("NODE_TEST_CONTEXT PiDash auto-connect guard (#1653)", () => {
     }
   });
 
+  it("ignores an inherited non-loopback PI_PIDASH_HOST when given an explicit isolated test port", async () => {
+    const dir = makeTempDir("pidash-guard-explicit-host-");
+    const server = createServer((_req, res) => { res.end(JSON.stringify({ status: "ok" })); });
+    const sockets = new WebSocketServer({ server, path: "/ws/pi" });
+    const restoreEnv = saveAndSetEnv({
+      NODE_TEST_CONTEXT: "child-v8",
+      PI_SUBAGENT_CHILD: undefined,
+      PI_PIDASH_DISABLE: undefined,
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_PIDASH_BRIDGE_SOCK: undefined,
+      PI_PIDASH_HOST: "host.containers.internal",
+      PI_PIDASH_PORT: "19190",
+    });
+    const { pi, emit } = createHarness();
+    const ctx = {
+      mode: "rpc",
+      hasUI: false,
+      cwd: dir,
+      model: null,
+      sessionManager: { getEntries: () => [], getSessionFile: () => "" },
+    };
+
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+
+      setGlobalSettingsPath(join(dir, "empty-global.json"));
+      clearSettingsCache();
+
+      const regPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("timed out waiting for loopback register")), 3000);
+        timer.unref();
+        sockets.once("connection", (ws) => {
+          ws.on("message", (raw) => {
+            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            if (parsed.type === "register") {
+              clearTimeout(timer);
+              resolve(parsed);
+            }
+          });
+        });
+      });
+
+      registerPidash(pi, {
+        port: addr.port,
+        fetchGitStatus: async () => ({ branch: "main", dirty: false, changes: 0 }),
+      });
+
+      emit("session_start", { reason: "startup" }, ctx);
+      const reg = await regPromise;
+      assert.equal(reg.supervisedPeer, true);
+    } finally {
+      emit("session_shutdown", {}, ctx);
+      for (const c of sockets.clients) c.terminate();
+      await new Promise<void>((resolve) => sockets.close(() => resolve()));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+      restoreEnv();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks auto-connection to a non-loopback PI_PIDASH_HOST under NODE_TEST_CONTEXT", async () => {
+    const dir = makeTempDir("pidash-guard-nonloopback-");
+    const restoreEnv = saveAndSetEnv({
+      NODE_TEST_CONTEXT: "child-v8",
+      PI_SUBAGENT_CHILD: undefined,
+      PI_PIDASH_DISABLE: undefined,
+      PI_COMS_SUPERVISED_PEER: "1",
+      PI_PIDASH_BRIDGE_SOCK: undefined,
+      PI_PIDASH_HOST: "host.containers.internal",
+      PI_PIDASH_PORT: "42222",
+    });
+    const { pi, emit } = createHarness();
+    let probeCalls = 0;
+    const ctx = {
+      mode: "rpc",
+      hasUI: false,
+      cwd: dir,
+      model: null,
+      sessionManager: { getEntries: () => [], getSessionFile: () => "" },
+    };
+
+    try {
+      const settingsPath = join(dir, "settings.json");
+      writeFileSync(settingsPath, JSON.stringify({ pidash_enable: true, pidash_port: 42222 }));
+      setGlobalSettingsPath(settingsPath);
+      clearSettingsCache();
+
+      registerPidash(pi, {
+        reconnectPollIntervalMs: 25,
+        probeHealthFn: async () => { probeCalls++; return true; },
+        createWebSocketFn: () => { throw new Error("unexpected websocket dial"); },
+      });
+
+      emit("session_start", { reason: "startup" }, ctx);
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(probeCalls, 0);
+    } finally {
+      emit("session_shutdown", {}, ctx);
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+      restoreEnv();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("allows an isolated UDS bridge socket located inside os.tmpdir()", () => {
     const dir = makeTempDir("pidash-guard-tmp-bridge-");
     try {

@@ -120,36 +120,79 @@ describe("isolated-env helpers (#1626)", () => {
 		}
 	});
 
-	it("withIsolatedComsEnv scrubs Podman container and PiDash bridge env vars and restores idempotently", () => {
+	it("withIsolatedComsEnv scrubs Podman container env vars", () => {
 		const saved = {
 			PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
 			PI_COMS_PARENT_SESSION_ID: process.env.PI_COMS_PARENT_SESSION_ID,
-			PI_PIDASH_BRIDGE_SOCK: process.env.PI_PIDASH_BRIDGE_SOCK,
-			PI_PIDASH_BRIDGE_URL: process.env.PI_PIDASH_BRIDGE_URL,
-			PI_PIDASH_BRIDGE_TOKEN: process.env.PI_PIDASH_BRIDGE_TOKEN,
 			PI_COMS_DIR: process.env.PI_COMS_DIR,
 		};
 		process.env.PI_COMS_CONTAINER_NAME = "pi-peer-live-test";
 		process.env.PI_COMS_PARENT_SESSION_ID = "100:/live/repo";
+		process.env.PI_COMS_DIR = "/live/coms";
+		let restore: (() => void) | undefined;
+		try {
+			const isolatedDir = makeTempDir("isolated-coms-");
+			restore = withIsolatedComsEnv(isolatedDir);
+			assert.equal(process.env.PI_COMS_CONTAINER_NAME, undefined);
+			assert.equal(process.env.PI_COMS_PARENT_SESSION_ID, undefined);
+			assert.equal(process.env.PI_COMS_DIR, isolatedDir);
+		} finally {
+			restore?.();
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
+
+	it("withIsolatedComsEnv scrubs PiDash bridge env vars", () => {
+		const saved = {
+			PI_PIDASH_BRIDGE_SOCK: process.env.PI_PIDASH_BRIDGE_SOCK,
+			PI_PIDASH_BRIDGE_URL: process.env.PI_PIDASH_BRIDGE_URL,
+			PI_PIDASH_BRIDGE_TOKEN: process.env.PI_PIDASH_BRIDGE_TOKEN,
+			PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
+			PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
+			PI_COMS_DIR: process.env.PI_COMS_DIR,
+		};
 		process.env.PI_PIDASH_BRIDGE_SOCK = "/opt/pidash-bridge/bridge.sock";
 		process.env.PI_PIDASH_BRIDGE_URL = "http://127.0.0.1:19190";
 		process.env.PI_PIDASH_BRIDGE_TOKEN = "bridge-secret";
+		process.env.PI_PIDASH_HOST = "host.containers.internal";
+		process.env.PI_PIDASH_PORT = "19190";
 		process.env.PI_COMS_DIR = "/live/coms";
+		let restore: (() => void) | undefined;
 		try {
-			const isolatedDir = makeTempDir("isolated-coms-");
-			const restore = withIsolatedComsEnv(isolatedDir);
-			assert.equal(process.env.PI_COMS_CONTAINER_NAME, undefined);
-			assert.equal(process.env.PI_COMS_PARENT_SESSION_ID, undefined);
+			const isolatedDir = makeTempDir("isolated-coms-pidash-");
+			restore = withIsolatedComsEnv(isolatedDir);
 			assert.equal(process.env.PI_PIDASH_BRIDGE_SOCK, undefined);
 			assert.equal(process.env.PI_PIDASH_BRIDGE_URL, undefined);
 			assert.equal(process.env.PI_PIDASH_BRIDGE_TOKEN, undefined);
-			assert.equal(process.env.PI_COMS_DIR, isolatedDir);
+			assert.equal(process.env.PI_PIDASH_HOST, undefined);
+			assert.equal(process.env.PI_PIDASH_PORT, undefined);
+		} finally {
+			restore?.();
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
+
+	it("withIsolatedComsEnv restores scrubbed env vars idempotently", () => {
+		const saved = {
+			PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
+			PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
+			PI_COMS_DIR: process.env.PI_COMS_DIR,
+		};
+		process.env.PI_COMS_CONTAINER_NAME = "pi-peer-live-test";
+		process.env.PI_PIDASH_HOST = "127.0.0.1";
+		process.env.PI_COMS_DIR = "/live/coms";
+		try {
+			const isolatedDir = makeTempDir("isolated-coms-restore-");
+			const restore = withIsolatedComsEnv(isolatedDir);
 			restore();
 			assert.equal(process.env.PI_COMS_CONTAINER_NAME, "pi-peer-live-test");
-			assert.equal(process.env.PI_COMS_PARENT_SESSION_ID, "100:/live/repo");
-			assert.equal(process.env.PI_PIDASH_BRIDGE_SOCK, "/opt/pidash-bridge/bridge.sock");
-			assert.equal(process.env.PI_PIDASH_BRIDGE_URL, "http://127.0.0.1:19190");
-			assert.equal(process.env.PI_PIDASH_BRIDGE_TOKEN, "bridge-secret");
+			assert.equal(process.env.PI_PIDASH_HOST, "127.0.0.1");
 			assert.equal(process.env.PI_COMS_DIR, "/live/coms");
 			// Idempotent second call must not overwrite later changes.
 			process.env.PI_COMS_DIR = "/later/coms";

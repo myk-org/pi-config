@@ -125,15 +125,6 @@ export function deriveComsProjectFromCwd(cwd: string | undefined | null): string
   return cleaned.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
 }
 
-/** True when a session's `comsProject` matches its own local folder (either full-path slug or basename). */
-export function isSessionOwnComsProject(session: Pick<SessionInfo, "cwd" | "comsProject">): boolean {
-  const comsProject = session.comsProject?.trim();
-  if (!comsProject) return false;
-  const derived = deriveComsProjectFromCwd(session.cwd);
-  const base = cwdBasename(session.cwd);
-  return comsProject === derived || comsProject === base;
-}
-
 function sessionSortLabel(
   session: Pick<SessionInfo, "sessionId" | "name" | "cwd" | "model" | "comsName" | "supervisedPeer" | "subagentChild" | "subagentAgent" | "subagentName">,
 ): string {
@@ -554,7 +545,14 @@ export function partitionSidebarSessions(
     if (exactSlug && !projectByDerivedSlug.has(exactSlug)) {
       projectByDerivedSlug.set(exactSlug, target);
     }
-    if (explicitSlug && !projectByDerivedSlug.has(explicitSlug)) {
+    // Only register explicit COMS slugs in the 1:1 derived-slug map when they are full
+    // non-basename slugs (or the group itself has no filesystem path); basename-style
+    // slugs stay in `projectsByBasename` so distinct roots sharing a folder name stay separate.
+    if (
+      explicitSlug &&
+      (explicitSlug !== target.name || target.projectKey === explicitSlug) &&
+      !projectByDerivedSlug.has(explicitSlug)
+    ) {
       projectByDerivedSlug.set(explicitSlug, target);
     }
     const strippedCwd = stripWorktreePathSuffix(normalizeProjectPath(target.cwd));
@@ -678,14 +676,24 @@ export function partitionSidebarSessions(
     }
     const comsSlug = peer.comsProject?.trim() || undefined;
     const normRoot = normalizeProjectPath(peer.projectRoot);
+    const hasMatchingRoot = Boolean(normRoot && projectRootMatchesComsProject(normRoot, comsSlug));
     const strippedPeerCwd = !extractSandboxContainerName(peer.cwd)
       ? stripWorktreePathSuffix(normalizeProjectPath(peer.cwd))
       : "";
+    const slugMeta = resolveOwningProjectMeta(comsSlug);
+    const compatibleSlugMeta =
+      slugMeta &&
+      (!hasMatchingRoot ||
+        slugMeta.projectKey === normRoot ||
+        slugMeta.projectRoot === normRoot ||
+        (!slugMeta.projectKey.includes("/") && !slugMeta.projectKey.includes("\\")))
+        ? slugMeta
+        : null;
     const projectMeta =
-      resolveOwningProjectMeta(comsSlug) ??
-      (normRoot && projectRootMatchesComsProject(normRoot, comsSlug)
+      (hasMatchingRoot
         ? (localProjectsByKey.get(normRoot) ?? resolveOwningProjectMeta(deriveComsProjectFromCwd(normRoot)))
         : null) ??
+      compatibleSlugMeta ??
       (strippedPeerCwd && (!comsSlug || projectRootMatchesComsProject(strippedPeerCwd, comsSlug))
         ? localProjectsByKey.get(strippedPeerCwd) ?? null
         : null);

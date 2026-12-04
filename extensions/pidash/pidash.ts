@@ -758,6 +758,8 @@ export function resolveIsolatedNodeTestPidashPort(opts: {
 export interface PidashRegisterOptions {
   /** Explicit isolated test port (allows connecting under NODE_TEST_CONTEXT). */
   port?: number;
+  /** Explicit isolated test host (defaults to 127.0.0.1 when `port` is set under NODE_TEST_CONTEXT). */
+  host?: string;
   reconnectPollIntervalMs?: number;
   periodicStatusTickMs?: number;
   rpcStatusIntervalMs?: number;
@@ -805,6 +807,8 @@ export function registerPidash(
   };
   const projectCwd = process.cwd();
   const isNodeTest = registrationEnv.NODE_TEST_CONTEXT !== undefined;
+  const explicitTestHost = (opts.host || "").trim();
+  const explicitTestPort = parseValidPidashPort(opts.port);
   const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDASH_HOST || "").trim());
   const rawBridgeSock = (registrationEnv.PI_PIDASH_BRIDGE_SOCK || "").trim();
   const hasRawPidashBridge = Boolean(rawBridgeSock);
@@ -817,15 +821,35 @@ export function registerPidash(
       explicitPort: opts.port,
       env: registrationEnv,
     });
+  const getPidashBind = (ctx?: any): string =>
+    parseBindAddress(getSetting(getPidashCwd(ctx), "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
+  const getPidashHost = (ctx?: any): string => {
+    if (explicitTestHost) return explicitTestHost;
+    if (isNodeTest && explicitTestPort !== null) return "127.0.0.1";
+    if (useBridgeEndpoint) return "127.0.0.1";
+    return hasExplicitHostEnv
+      ? resolvePidashHost(registrationEnv)
+      : resolvePidashConnectHost(getPidashBind(ctx), registrationEnv);
+  };
   const canConnectCtx = (ctx: unknown): boolean => {
     if (!isPidashConnectableCtx(ctx, registrationEnv)) return false;
-    if (isNodeTest && resolveNodeTestPort(ctx) === null) {
-      log.debug("pidash_autoconnect_blocked_in_node_test", {
-        cwd: getPidashCwd(ctx),
-        hasBridgeSock: hasRawPidashBridge,
-        hasBridgeUrl: Boolean((registrationEnv.PI_PIDASH_BRIDGE_URL || "").trim()),
-      });
-      return false;
+    if (isNodeTest) {
+      if (resolveNodeTestPort(ctx) === null) {
+        log.debug("pidash_autoconnect_blocked_in_node_test", {
+          cwd: getPidashCwd(ctx),
+          hasBridgeSock: hasRawPidashBridge,
+          hasBridgeUrl: Boolean((registrationEnv.PI_PIDASH_BRIDGE_URL || "").trim()),
+        });
+        return false;
+      }
+      const resolvedHost = getPidashHost(ctx);
+      if (!explicitTestHost && !isLocalDaemonHost(resolvedHost)) {
+        log.debug("pidash_autoconnect_blocked_non_loopback_host_in_node_test", {
+          cwd: getPidashCwd(ctx),
+          host: resolvedHost,
+        });
+        return false;
+      }
     }
     return true;
   };
@@ -838,8 +862,7 @@ export function registerPidash(
   currentPiEvents = pi.events;
 
   const getPidashPort = (ctx?: any): number => {
-    const explicit = parseValidPidashPort(opts.port);
-    if (explicit !== null) return explicit;
+    if (explicitTestPort !== null) return explicitTestPort;
     if (isNodeTest) {
       const testPort = resolveNodeTestPort(ctx);
       if (testPort !== null) return testPort;
@@ -849,14 +872,6 @@ export function registerPidash(
       if (bridgePort !== null) return bridgePort;
     }
     return Number(getSetting(getPidashCwd(ctx), "pidash_port")) || DEFAULT_PIDASH_PORT;
-  };
-  const getPidashBind = (ctx?: any): string =>
-    parseBindAddress(getSetting(getPidashCwd(ctx), "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
-  const getPidashHost = (ctx?: any): string => {
-    if (useBridgeEndpoint) return "127.0.0.1";
-    return hasExplicitHostEnv
-      ? resolvePidashHost(registrationEnv)
-      : resolvePidashConnectHost(getPidashBind(ctx), registrationEnv);
   };
   const isPidashEnabled = (ctx?: any): boolean => Boolean(getSetting(getPidashCwd(ctx), "pidash_enable"));
 
