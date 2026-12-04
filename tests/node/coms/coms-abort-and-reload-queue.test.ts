@@ -1403,4 +1403,165 @@ describe("COMS reload queue persistence (#1430)", () => {
 		assert.equal((await sender.tools.get("coms_get").execute("g1-sig-inf-check", { msg_id: mQueued })).details.error, "session_closed");
 		assert.equal(existsSync(handoffPath), false);
 	});
+
+	it("terminates on SIGTERM when reload guard cleanup stalls on an unresponsive sender", async () => {
+		if (process.platform === "win32") return;
+		const { workspace, comsDir } = makeWorkspace();
+		const project = "p-1430-sigterm-stall";
+		const receiverSessionId = "r-sigterm-stall-1430";
+		const stalledSock = join(workspace, "stalled-reload-sender.sock");
+		// Accept and never respond so notifyClosedReloadItems hits its bounded timeout on SIGTERM.
+		await createTrackedServer(stalledSock, () => {});
+
+		const readyMarker = join(workspace, "sigterm-stall-ready");
+		const persistedMarker = join(workspace, "sigterm-stall-persisted");
+		const goReloadMarker = join(workspace, "sigterm-stall-reload");
+		const handoffPath = new ComsRegistry(comsDir).reloadQueuePath(project, receiverSessionId);
+
+		const childScript = `
+			import { existsSync, writeFileSync } from "node:fs";
+			import { createComsPeerRuntime } from "./extensions/coms/coms-p2p.js";
+			const pi = {
+				registerFlag() {},
+				getFlag() { return undefined; },
+				registerTool() {},
+				registerCommand() {},
+				registerShortcut() {},
+				registerMessageRenderer() {},
+				getActiveTools() { return []; },
+				getAllTools() { return []; },
+				setActiveTools() {},
+				on() {},
+				sendMessage() {},
+				events: { emit() {}, on() { return () => {}; } },
+			};
+			const runtime = createComsPeerRuntime(pi, {
+				deferred: true,
+				comsDir: ${JSON.stringify(comsDir)},
+				sessionId: ${JSON.stringify(receiverSessionId)},
+				allowSubagentChild: true,
+				registerSignalHandlers: true,
+			});
+			const ctx = {
+				cwd: ${JSON.stringify(workspace)},
+				mode: "tui",
+				hasUI: false,
+				model: { id: "test-model" },
+				ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme() { return { success: true }; }, setTitle() {} },
+				sessionManager: { getSessionId: () => ${JSON.stringify(receiverSessionId)}, getEntries: () => [], getBranch: () => [] },
+			};
+			await runtime.start(ctx, { flags: { cname: "sigterm-stall-recv", project: ${JSON.stringify(project)} } });
+			writeFileSync(${JSON.stringify(readyMarker)}, "ready");
+			while (!existsSync(${JSON.stringify(goReloadMarker)})) {
+				await new Promise((r) => setTimeout(r, 15));
+			}
+			await runtime.stop({ reason: "reload" });
+			writeFileSync(${JSON.stringify(persistedMarker)}, "persisted");
+			setInterval(() => {}, 1_000);
+		`;
+		const child = spawnTestChild(workspace, comsDir, childScript);
+
+		await child.waitForFile(readyMarker, 20_000, "readyMarker");
+		const recvSock = new ComsRegistry(comsDir).makeEndpoint(receiverSessionId);
+		await sendRawEnvelope(recvSock, {
+			type: "prompt",
+			msg_id: "msg-stalled-reload-1",
+			sender_session: "stalled-reload-session",
+			sender_endpoint: stalledSock,
+			sender_name: "stalled-reload-sender",
+			sender_cwd: workspace,
+			hops: 0,
+			timestamp: new Date().toISOString(),
+			prompt: "stalled sender on sigterm",
+		});
+		writeFileSync(goReloadMarker, "go");
+		await child.waitForFile(persistedMarker, 10_000, "persistedMarker");
+		assert.equal(existsSync(handoffPath), true);
+
+		child.proc.kill("SIGTERM");
+		const exited = await child.waitForExit(10_000);
+		assert.equal(exited.error, undefined, child.diagnostics());
+		assert.equal(exited.signal, "SIGTERM", child.diagnostics());
+		assert.equal(existsSync(handoffPath), false);
+	});
+
+	it("defers process exit to an external SIGTERM listener after reload guard cleanup", async () => {
+		if (process.platform === "win32") return;
+		const { workspace, comsDir } = makeWorkspace();
+		const project = "p-1430-sigterm-ext";
+		const receiverSessionId = "r-sigterm-ext-1430";
+		const sender = await startPeer({ name: "sender", sessionId: "s-sigterm-ext-1430", project, cwd: workspace, comsDir });
+		const readyMarker = join(workspace, "sigterm-ext-ready");
+		const persistedMarker = join(workspace, "sigterm-ext-persisted");
+		const goReloadMarker = join(workspace, "sigterm-ext-reload");
+		const externalCountFile = join(workspace, "sigterm-ext-count");
+		const handoffPath = new ComsRegistry(comsDir).reloadQueuePath(project, receiverSessionId);
+
+		const childScript = `
+			import { existsSync, writeFileSync } from "node:fs";
+			import { createComsPeerRuntime } from "./extensions/coms/coms-p2p.js";
+			let externalHits = 0;
+			process.on("SIGTERM", () => {
+				externalHits++;
+				writeFileSync(${JSON.stringify(externalCountFile)}, String(externalHits));
+				// Give reload guard cleanup time to run, then exit cleanly as the host listener.
+				setTimeout(() => process.exit(42), 300);
+			});
+			const pi = {
+				registerFlag() {},
+				getFlag() { return undefined; },
+				registerTool() {},
+				registerCommand() {},
+				registerShortcut() {},
+				registerMessageRenderer() {},
+				getActiveTools() { return []; },
+				getAllTools() { return []; },
+				setActiveTools() {},
+				on() {},
+				sendMessage() {},
+				events: { emit() {}, on() { return () => {}; } },
+			};
+			const runtime = createComsPeerRuntime(pi, {
+				deferred: true,
+				comsDir: ${JSON.stringify(comsDir)},
+				sessionId: ${JSON.stringify(receiverSessionId)},
+				allowSubagentChild: true,
+				registerSignalHandlers: true,
+			});
+			const ctx = {
+				cwd: ${JSON.stringify(workspace)},
+				mode: "tui",
+				hasUI: false,
+				model: { id: "test-model" },
+				ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme() { return { success: true }; }, setTitle() {} },
+				sessionManager: { getSessionId: () => ${JSON.stringify(receiverSessionId)}, getEntries: () => [], getBranch: () => [] },
+			};
+			await runtime.start(ctx, { flags: { cname: "sigterm-ext-recv", project: ${JSON.stringify(project)} } });
+			writeFileSync(${JSON.stringify(readyMarker)}, "ready");
+			while (!existsSync(${JSON.stringify(goReloadMarker)})) {
+				await new Promise((r) => setTimeout(r, 15));
+			}
+			await runtime.stop({ reason: "reload" });
+			writeFileSync(${JSON.stringify(persistedMarker)}, "persisted");
+			setInterval(() => {}, 1_000);
+		`;
+		const child = spawnTestChild(workspace, comsDir, childScript);
+
+		await child.waitForFile(readyMarker, 20_000, "readyMarker");
+		const sent = await sender.tools.get("coms_send").execute("s1", { target: "sigterm-ext-recv", prompt: "external listener sigterm" });
+		const m1 = sent.details.msg_id as string;
+		writeFileSync(goReloadMarker, "go");
+		await child.waitForFile(persistedMarker, 10_000, "persistedMarker");
+
+		child.proc.kill("SIGTERM");
+		const exited = await child.waitForExit(10_000);
+		assert.equal(exited.error, undefined, child.diagnostics());
+		assert.equal(exited.code, 42, child.diagnostics());
+		assert.equal(exited.signal, null, child.diagnostics());
+		assert.equal(readFileSync(externalCountFile, "utf-8"), "1");
+
+		await waitUntil(async () => (await sender.tools.get("coms_get").execute("g1-sig-ext", { msg_id: m1 })).details.status === "complete");
+		assert.equal((await sender.tools.get("coms_get").execute("g1-sig-ext-check", { msg_id: m1 })).details.error, "session_closed");
+		assert.equal(existsSync(handoffPath), false);
+	});
 });
