@@ -15,11 +15,14 @@ filters stay focused on real overrides.
 
 On interactive top-level `session_start`, `ensureGlobalSettingsDefaults()` inserts any
 `settings-keys.json` keys missing from `~/.pi/pi-config-settings.json` with their schema defaults
-under the cross-process settings lock without modifying or deleting existing keys. It skips
-completely when 0 keys are missing (zero disk or backup churn), when the existing file is malformed
-JSON (logs a warning and leaves the file untouched), or when running as a subagent child
-(`PI_SUBAGENT_CHILD=1`), supervised COMS peer (`PI_COMS_SUPERVISED_PEER=1`), headless session, or
-test process pointing at a real `HOME`.
+under the cross-process settings lock without modifying or deleting existing keys. Untouched seeded
+defaults are tracked in a versioned sibling `.seeded.json` provenance file so strictly newer
+package releases can refresh untouched defaults while same-version or older processes never rewrite
+existing keys and user edits always clear provenance before writing. It skips completely when 0
+keys need seeding, refreshing, or provenance repair (zero disk or backup churn), when the existing
+settings file is malformed JSON (logs a warning and leaves the file untouched), or when running as
+a subagent child (`PI_SUBAGENT_CHILD=1`), supervised COMS peer (`PI_COMS_SUPERVISED_PEER=1`),
+headless session, or test process pointing at a real `HOME`.
 
 `pi-config-settings.json` is the only settings filename read or written (issue #1086). A legacy
 `pi-config-settings.jsonc` used to win over the `.json` file, which silently hid settings written to
