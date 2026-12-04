@@ -24,6 +24,7 @@ import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import { resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import { buildPreviewTooltipContent, wrapHoverPreview } from "../shared/tui-tooltip.js";
+import { dispatchWidgetShortcutInput } from "../shared/widget-visibility.js";
 import {
   activateAfk,
   buildAfkAskUserSkippedMessage,
@@ -575,6 +576,10 @@ export function registerAskUser(
                 ((minimized || mode === "select") && matchesKey(data, Key.tab));
               if (isPeekToggle) {
                 toggleMinimized();
+                return;
+              }
+              if (dispatchWidgetShortcutInput(data, ctx)) {
+                tui.requestRender();
                 return;
               }
               if (minimized) {
