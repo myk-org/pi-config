@@ -990,10 +990,16 @@ describe("podman-peer-entrypoint dual PiDash + PiDiff loopback TCP->UDS proxy (#
 });
 
 describe("Any-subnet PiDash browser exposure & loopback security invariants (#1633)", () => {
-  it("accepts HTTP + read-only /api/* + /ws/browser across arbitrary subnets (LAN, Tailscale, VPN, public IPv4, IPv6) on 0.0.0.0 while rejecting DNS rebinding, cross-origin, and non-loopback settings-set", async () => {
+  async function withSubnetDaemon(
+    fn: (
+      boundPort: number,
+      httpWithHeaders: (pathName: string, headers: Record<string, string>) => Promise<{ status: number; body: string }>,
+    ) => Promise<void>,
+  ): Promise<void> {
     const uiDir = makeTempDir("pidash-subnet-ui-");
     writeFileSync(join(uiDir, "index.html"), "<!doctype html><html><body>pidash-ok</body></html>");
 
+    let boundPort = 0;
     const apiRouter = createPidashApiRouter({
       getPort: () => boundPort,
       getBind: () => "0.0.0.0",
@@ -1004,7 +1010,6 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
       getStartupError: () => null,
     });
 
-    let boundPort = 0;
     const daemon = createDaemonServer({
       port: 0,
       uiDir,
@@ -1041,7 +1046,17 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
       });
 
     try {
-      // Arbitrary non-RFC1918 & RFC1918 subnets: LAN, Tailscale 100.x, VPN 10.x, non-RFC1918 203.0.113.9, IPv6
+      await fn(boundPort, httpWithHeaders);
+    } finally {
+      await new Promise<void>((r) => daemon.browserWss.close(() => r()));
+      await new Promise<void>((r) => daemon.piWss.close(() => r()));
+      await new Promise<void>((r) => daemon.server.close(() => r()));
+      rmSync(uiDir, { recursive: true, force: true });
+    }
+  }
+
+  it("accepts HTTP and /ws/browser across arbitrary subnets on 0.0.0.0", async () => {
+    await withSubnetDaemon(async (boundPort, httpWithHeaders) => {
       const subnetAuthorities = [
         `192.168.1.50:${boundPort}`,
         `100.64.12.34:${boundPort}`,
@@ -1049,7 +1064,6 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
         `203.0.113.9:${boundPort}`,
         `[fd00::42]:${boundPort}`,
       ];
-
       for (const authority of subnetAuthorities) {
         const origin = `http://${authority}`;
         const httpRes = await httpWithHeaders("/api/health", { Host: authority, Origin: origin });
@@ -1058,7 +1072,6 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
         const uiRes = await httpWithHeaders("/", { Host: authority, Origin: origin });
         assert.equal(uiRes.status, 200, `expected UI 200 for ${authority}`);
 
-        // Browser WebSocket upgrade from same subnet Origin + Host succeeds
         const ws = new WebSocket(`ws://127.0.0.1:${boundPort}/ws/browser`, {
           headers: { Host: authority, Origin: origin },
         });
@@ -1067,20 +1080,26 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
           ws.once("error", rej);
         });
         ws.close();
-
-        // Read-only /api/version honors non-loopback bind for same-origin IP literals (#1660)
-        const apiRes = await httpWithHeaders("/api/version", { Host: authority, Origin: origin });
-        assert.equal(apiRes.status, 200, `expected /api/version 200 for same-origin ${authority}`);
-
-        // Cross-origin & localhost-origin reads against LAN Host are rejected with 403
-        const localhostOriginApi = await httpWithHeaders("/api/version", {
-          Host: authority,
-          Origin: "http://localhost:3000",
-        });
-        assert.equal(localhostOriginApi.status, 403, `expected /api/version 403 for localhost Origin on ${authority}`);
       }
+    });
+  });
 
-      // DNS-rebinding domain Host / Origin rejected with 403 on both /api/health and /api/version
+  it("serves read-only /api/version for same-origin IP literals on 0.0.0.0", async () => {
+    await withSubnetDaemon(async (boundPort, httpWithHeaders) => {
+      for (const authority of [
+        `192.168.1.50:${boundPort}`,
+        `100.64.12.34:${boundPort}`,
+        `203.0.113.9:${boundPort}`,
+        `[fd00::42]:${boundPort}`,
+      ]) {
+        const apiRes = await httpWithHeaders("/api/version", { Host: authority, Origin: `http://${authority}` });
+        assert.equal(apiRes.status, 200, `expected /api/version 200 for same-origin ${authority}`);
+      }
+    });
+  });
+
+  it("rejects DNS-rebinding Host, cross-origin Origin, and localhost Origin on LAN Host", async () => {
+    await withSubnetDaemon(async (boundPort, httpWithHeaders) => {
       const evilHttp = await httpWithHeaders("/api/health", {
         Host: `rebind.evil.test:${boundPort}`,
         Origin: `http://rebind.evil.test:${boundPort}`,
@@ -1099,7 +1118,12 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
       });
       assert.equal(crossOriginApi.status, 403);
 
-      // Cross-origin IP mismatch rejected on /ws/browser upgrade
+      const localhostOriginApi = await httpWithHeaders("/api/version", {
+        Host: `192.168.1.50:${boundPort}`,
+        Origin: "http://localhost:3000",
+      });
+      assert.equal(localhostOriginApi.status, 403);
+
       const crossOriginErr = await new Promise<number>((resolvePromise, reject) => {
         const ws = new WebSocket(`ws://127.0.0.1:${boundPort}/ws/browser`, {
           headers: { Host: `100.64.12.34:${boundPort}`, Origin: `http://100.64.99.99:${boundPort}` },
@@ -1108,26 +1132,22 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
         ws.once("open", () => { ws.close(); reject(new Error("expected 403 on cross-origin")); });
       });
       assert.equal(crossOriginErr, 403);
+    });
+  });
 
-      // Non-loopback browser settings-set remains strictly blocked
-      const sent: string[] = [];
-      const ok = handlePidashBrowserMessage({
-        ws: { send: (m: string) => sent.push(m) },
-        parsed: { type: "pidash-command", sessionId: "s1", command: "settings-set", scope: "global", key: "pidash_bind", value: "0.0.0.0" },
-        piClients: new Map([["s1", { ws: { send: () => {} }, session: { sessionId: "s1", active: true } } as any]]),
-        watchedSessionId: "s1",
-        remoteAddress: "100.64.12.34",
-        onLog: () => {},
-      });
-      assert.equal(ok, false);
-      assert.equal(sent.length, 1);
-      assert.equal(JSON.parse(sent[0]).type, "settings-error");
-    } finally {
-      await new Promise<void>((r) => daemon.browserWss.close(() => r()));
-      await new Promise<void>((r) => daemon.piWss.close(() => r()));
-      await new Promise<void>((r) => daemon.server.close(() => r()));
-      rmSync(uiDir, { recursive: true, force: true });
-    }
+  it("blocks non-loopback browser settings-set commands", () => {
+    const sent: string[] = [];
+    const ok = handlePidashBrowserMessage({
+      ws: { send: (m: string) => sent.push(m) },
+      parsed: { type: "pidash-command", sessionId: "s1", command: "settings-set", scope: "global", key: "pidash_bind", value: "0.0.0.0" },
+      piClients: new Map([["s1", { ws: { send: () => {} }, session: { sessionId: "s1", active: true } } as any]]),
+      watchedSessionId: "s1",
+      remoteAddress: "100.64.12.34",
+      onLog: () => {},
+    });
+    assert.equal(ok, false);
+    assert.equal(sent.length, 1);
+    assert.equal(JSON.parse(sent[0]).type, "settings-error");
   });
 });
 

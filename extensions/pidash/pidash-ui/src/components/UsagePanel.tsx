@@ -7,7 +7,6 @@ import {
   buildCalendarMonthCells,
   buildStatuspageUsageUrl,
   formatUsageRangeLabel,
-  isLoopbackBrowserHost,
   isValidIsoDay,
   nextDateRangeOnDayClick,
 } from "@/lib/pidash-ux-helpers";
@@ -491,7 +490,6 @@ export function UsagePanel({ session, notify }: Props) {
   }, [calendarOpen, currentScopeKey, period, fromDay, toDay, selectedProjectKey, selectedSessionId, fetchUsage]);
 
   useEffect(() => {
-    if (session.statuspagePort && isLoopbackBrowserHost(browserHostname)) return;
     let cancelled = false;
     const query = session.cwd ? `?cwd=${encodeURIComponent(session.cwd)}` : "";
     fetch(`/api/daemons${query}`, { cache: "no-store" })
@@ -515,7 +513,7 @@ export function UsagePanel({ session, notify }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [session.statuspagePort, session.cwd, browserHostname]);
+  }, [session.statuspagePort, session.cwd]);
 
   const activeProject = useMemo(() => {
     if (!data || !selectedProjectKey) return null;

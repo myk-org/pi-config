@@ -2296,6 +2296,7 @@ def collect_daemons(repo_path: str, *, sessions_data: Any = _UNSET) -> dict[str,
                         "running": True,
                         "healthy": True,
                         "port": dport,
+                        "bind": str(pidiff_info.get("bind") or ""),
                         "url": f"http://127.0.0.1:{dport}",
                     }
                     break

@@ -536,13 +536,35 @@ const INITIAL = __DATA__;
 let currentData = INITIAL;
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
+function normalizeHostForCheck(host) {
+  let h = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return "";
+  if (h.startsWith("::ffff:")) {
+    const tail = h.slice(7);
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return tail;
+  }
+  if (h.includes(":")) {
+    try {
+      const canon = new URL(`http://[${h}]/`).hostname.slice(1, -1).toLowerCase();
+      const m = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canon);
+      if (m) {
+        const hi = parseInt(m[1], 16), lo = parseInt(m[2], 16);
+        return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      }
+      return canon;
+    } catch {
+      return h;
+    }
+  }
+  return h;
+}
 function isLoopbackHostname(host) {
-  const h = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const h = normalizeHostForCheck(host);
   return h === "localhost" || h === "::1" || /^127(?:\.\d{1,3}){3}$/.test(h);
 }
 function isWildcardBind(addr) {
-  const h = String(addr || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "0.0.0.0" || h === "::" || h === "0:0:0:0:0:0:0:0";
+  const h = normalizeHostForCheck(addr);
+  return h === "0.0.0.0" || h === "::";
 }
 function formatAuthorityHost(host) {
   const h = String(host || "").trim();
@@ -561,7 +583,8 @@ function rewriteLoopbackDaemonUrl(rawUrl, port, targetBind) {
     if (cleanBind && !/[\s/?#@\\]/.test(cleanBind)) {
       if (isLoopbackHostname(cleanBind)) {
         if (browserHost && !isLoopbackHostname(browserHost)) return "";
-        parsed.hostname = formatAuthorityHost(cleanBind);
+        const canonBind = normalizeHostForCheck(cleanBind);
+        parsed.hostname = formatAuthorityHost(canonBind || cleanBind);
         return parsed.toString().replace(/\/+$/, "");
       }
       if (!isWildcardBind(cleanBind)) {
@@ -570,7 +593,7 @@ function rewriteLoopbackDaemonUrl(rawUrl, port, targetBind) {
       }
     }
     if (browserHost && !/[\s/?#@\\]/.test(browserHost) && isLoopbackHostname(parsed.hostname)) {
-      const normBrowser = browserHost.toLowerCase().replace(/^\[|\]$/g, "");
+      const normBrowser = normalizeHostForCheck(browserHost);
       if (!isLoopbackHostname(browserHost) || normBrowser === "::1") {
         parsed.hostname = formatAuthorityHost(browserHost);
       }

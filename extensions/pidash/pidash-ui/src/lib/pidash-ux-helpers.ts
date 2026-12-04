@@ -1054,22 +1054,46 @@ export function isLoopbackBrowserHost(hostname?: string | null): boolean {
   return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1" || normalized === "[::1]";
 }
 
+function normalizeHostForCheck(host: string): string {
+  const bare = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!bare) return "";
+  if (bare.startsWith("::ffff:")) {
+    const tail = bare.slice(7);
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return tail;
+  }
+  if (bare.includes(":")) {
+    try {
+      const canon = new URL(`http://[${bare}]/`).hostname.slice(1, -1).toLowerCase();
+      const v4Mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canon);
+      if (v4Mapped) {
+        const hi = Number.parseInt(v4Mapped[1], 16);
+        const lo = Number.parseInt(v4Mapped[2], 16);
+        return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      }
+      return canon;
+    } catch {
+      return bare;
+    }
+  }
+  return bare;
+}
+
 function isWildcardBindHost(addr: string): boolean {
-  const h = addr.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "0.0.0.0" || h === "::" || h === "0:0:0:0:0:0:0:0";
+  const h = normalizeHostForCheck(addr);
+  return h === "0.0.0.0" || h === "::";
 }
 
 function isLoopbackHostValue(host: string): boolean {
-  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const h = normalizeHostForCheck(host);
   return h === "localhost" || h === "::1" || /^127(?:\.\d{1,3}){3}$/.test(h);
 }
 
 /**
  * Resolve the target host for cross-daemon UI links (Status Page, PiDiff).
  * - When `targetBind` is provided:
- *   - Loopback `targetBind` (`127.x`, `::1`, `localhost`): returns `null` for non-loopback browsers
- *     (the target daemon is unreachable remotely), `"[::1]"` for `::1`, and `defaultHost` (or the
- *     concrete `127.x` IP) for IPv4 loopback.
+ *   - Loopback `targetBind` (`127.x`, `::1`, `0:0:0:0:0:0:0:1`, `::ffff:127.x`, `localhost`):
+ *     returns `null` for non-loopback browsers (the target daemon is unreachable remotely),
+ *     `"[::1]"` for IPv6 loopback, and `defaultHost` (or the concrete `127.x` IP) for IPv4 loopback.
  *   - Concrete non-loopback `targetBind` (e.g. a Tailscale/LAN IP): returns that exact IP (bracketed
  *     for IPv6) rather than blindly substituting `browserHostname`.
  *   - Wildcard `targetBind` (`0.0.0.0`, `::`): falls through to `browserHostname`.
@@ -1092,10 +1116,10 @@ export function resolveCrossDaemonHost(
   if (bareBind && !/[\s/?#@\\]/.test(bareBind)) {
     if (isLoopbackHostValue(bareBind)) {
       if (bareBrowser && !isLoopbackHostValue(bareBrowser)) return null;
-      const lowerBind = bareBind.toLowerCase();
-      if (lowerBind === "::1") return "[::1]";
-      if (lowerBind === "localhost" || lowerBind === "127.0.0.1") return defaultHost;
-      return bareBind;
+      const canonBind = normalizeHostForCheck(bareBind);
+      if (canonBind === "::1") return "[::1]";
+      if (canonBind === "localhost" || canonBind === "127.0.0.1") return defaultHost;
+      return canonBind || bareBind;
     }
     if (!isWildcardBindHost(bareBind)) {
       return bareBind.includes(":") ? `[${bareBind}]` : bareBind;
@@ -1103,8 +1127,9 @@ export function resolveCrossDaemonHost(
   }
 
   if (!bareBrowser) return defaultHost;
-  const lower = bareBrowser.toLowerCase();
-  if (lower === "localhost" || lower === "127.0.0.1") return defaultHost;
+  const canonBrowser = normalizeHostForCheck(bareBrowser);
+  if (canonBrowser === "localhost" || canonBrowser === "127.0.0.1") return defaultHost;
+  if (canonBrowser === "::1") return "[::1]";
   if (bareBrowser.includes(":")) return `[${bareBrowser}]`;
   return bareBrowser;
 }

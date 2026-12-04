@@ -208,9 +208,27 @@ describe("pidash statuspage parity", () => {
       buildStatuspageUrl({ statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" }, null, "localhost"),
       "http://127.0.0.1:47145/?repo=demo",
     );
-    // Bind-aware resolution: loopback target hidden on LAN browser; concrete bind IP respected
+    // Bind-aware resolution: loopback targets (including expanded IPv6 & IPv4-mapped) hidden on LAN browser
     assert.equal(
       buildStatuspageUrl({ statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" }, null, "192.168.1.50", "127.0.0.1"),
+      null,
+    );
+    assert.equal(
+      buildStatuspageUrl(
+        { statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" },
+        null,
+        "192.168.1.50",
+        "0:0:0:0:0:0:0:1",
+      ),
+      null,
+    );
+    assert.equal(
+      buildStatuspageUrl(
+        { statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" },
+        null,
+        "192.168.1.50",
+        "::ffff:127.0.0.1",
+      ),
       null,
     );
     assert.equal(

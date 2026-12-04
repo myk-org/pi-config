@@ -745,10 +745,14 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
 
   it("ignores stale out-of-order response after rapid period switch", async () => {
     const resolvers: Array<(val: any) => void> = [];
-    globalThis.fetch = (async () =>
-      new Promise((resolve) => {
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith("/api/daemons")) {
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      return new Promise((resolve) => {
         resolvers.push(resolve);
-      })) as any;
+      });
+    }) as any;
 
     const { container } = installReactDomShim();
     (globalThis as any).window.location = { hostname: "127.0.0.1" };
@@ -1365,7 +1369,10 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
       date_range: { from: null, to: null },
       active_days: ["2026-05-10"],
     };
-    globalThis.fetch = (async () => {
+    globalThis.fetch = (async (url: any) => {
+      if (String(url).startsWith("/api/daemons")) {
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
       callCount += 1;
       if (callCount === 1) {
         return { ok: true, status: 200, json: async () => allPayload };

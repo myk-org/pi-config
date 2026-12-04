@@ -2058,6 +2058,48 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
     assert binds_out["pidash_display"] == "none"
     assert "http://100.64.9.9:19290/?worktree=" in binds_out["prs"]
 
+    # Expanded IPv6 loopback and IPv4-mapped loopback binds are also hidden on remote browsers
+    for lb_bind in ("0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"):
+        payload_lb = json.loads(json.dumps(payload))
+        payload_lb["daemons"] = {
+            "pidash": {
+                "running": True,
+                "healthy": True,
+                "port": 19190,
+                "bind": lb_bind,
+                "url": "http://127.0.0.1:19190",
+            },
+            "pidiff": {
+                "running": True,
+                "healthy": True,
+                "port": 19290,
+                "bind": lb_bind,
+                "url": "http://127.0.0.1:19290",
+            },
+        }
+        lb_out = _run_with_hostname("192.168.10.198", m.group(1).replace("__DATA__", json.dumps(payload_lb)))
+        assert lb_out["pidash_display"] == "none"
+        assert "19290" not in lb_out["prs"]
+
+
+def test_collect_daemons_fallback_preserves_pidiff_bind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fallback /api/sessions diffPort retains pidiff.bind reported by /api/daemons."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    monkeypatch.setattr(
+        sp,
+        "_fetch_pidash_json",
+        lambda _path: {
+            "pidash": {"running": True, "healthy": True, "port": 19190, "bind": "0.0.0.0"},
+            "pidiff": {"running": False, "healthy": False, "port": None, "bind": "127.0.0.1"},
+        },
+    )
+    sessions = [{"active": True, "cwd": str(repo_dir.resolve()), "diffPort": 19290}]
+    daemons = sp.collect_daemons(str(repo_dir), sessions_data=sessions)
+    assert daemons is not None
+    assert daemons["pidiff"]["port"] == 19290
+    assert daemons["pidiff"]["bind"] == "127.0.0.1"
+
 
 def test_statuspage_inlines_shared_dark_theme_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Generated statuspage HTML embeds extensions/shared/ui/theme-tokens.css with zero drift."""

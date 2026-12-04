@@ -10,7 +10,6 @@ import { supportsReasoning, THINKING_LEVELS } from "@/lib/model-capabilities";
 import {
   buildStatuspageUrl,
   deriveStatuspageRepoSlug,
-  isLoopbackBrowserHost,
   resolveCrossDaemonHost,
 } from "@/lib/pidash-ux-helpers";
 export { buildStatuspageUrl, deriveStatuspageRepoSlug };
@@ -100,7 +99,6 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
   const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
 
   useEffect(() => {
-    if (session.statuspagePort && isLoopbackBrowserHost(browserHostname)) return;
     let cancelled = false;
     const query = session.cwd ? `?cwd=${encodeURIComponent(session.cwd)}` : "";
     fetch(`/api/daemons${query}`, { cache: "no-store" })
@@ -127,7 +125,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
     return () => {
       cancelled = true;
     };
-  }, [session.statuspagePort, session.cwd, browserHostname]);
+  }, [session.statuspagePort, session.diffPort, session.cwd]);
 
   const statuspageUrl = buildStatuspageUrl(session, daemonStatuspagePort, browserHostname, daemonStatuspageBind);
   const pidiffUrl = session.diffPort ? buildPidiffUrl(session, browserHostname, daemonPidiffBind) : null;
