@@ -2040,13 +2040,6 @@ export function updateSettingsTransaction(
         return { ok: true, file: filePath, changed: false };
       }
 
-      if (scope === "global") {
-        clearSeededProvenanceKeysLocked(
-          filePath,
-          prepared.map((m) => m.key),
-        );
-      }
-
       writeSettingsFile(filePath, current, {
         ...options,
         lockHeld: true,
@@ -2092,126 +2085,9 @@ export function updateSetting(
 
 // ── Startup global defaults seeding ─────────────────────────────────
 
-/** Sibling provenance file recording untouched defaults inserted by `ensureGlobalSettingsDefaults()`. */
-export function settingsSeededProvenancePath(filePath: string): string {
-  return `${filePath}.seeded.json`;
-}
-
-function parseSemverTuple(version: string): [number, number, number] | null {
-  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
-  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
-}
-
-function isNewerSemver(candidate: string, baseline: string): boolean {
-  const a = parseSemverTuple(candidate);
-  const b = parseSemverTuple(baseline);
-  if (!a || !b) return false;
-  for (let i = 0; i < 3; i++) {
-    if (a[i] !== b[i]) return a[i] > b[i];
-  }
-  return false;
-}
-
-const PACKAGE_VERSION: string = (() => {
-  try {
-    const pkg = JSON.parse(
-      readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json"), "utf8"),
-    ) as { version?: unknown };
-    return typeof pkg.version === "string" && parseSemverTuple(pkg.version) ? pkg.version : "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
-})();
-
-interface SeededProvenanceRecord {
-  version: string;
-  defaults: Record<string, unknown>;
-}
-
-type SeededProvenanceState =
-  | { status: "missing" }
-  | { status: "ok"; record: SeededProvenanceRecord }
-  | { status: "corrupt" };
-
-function isSettingValueEqual(def: SettingsKeyDef, a: unknown, b: unknown): boolean {
-  return def.type === "tool_permissions"
-    ? isOrderSensitiveDeepEqual(a, b)
-    : isDeepStrictEqual(a, b);
-}
-
-function readSeededDefaultsState(seededPath: string): SeededProvenanceState {
-  if (!existsSync(seededPath)) return { status: "missing" };
-  try {
-    const parsed = JSON.parse(readFileSync(seededPath, "utf-8"));
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      !Array.isArray(parsed) &&
-      typeof (parsed as { version?: unknown }).version === "string" &&
-      parseSemverTuple((parsed as { version: string }).version) !== null &&
-      typeof (parsed as { defaults?: unknown }).defaults === "object" &&
-      (parsed as { defaults?: unknown }).defaults !== null &&
-      !Array.isArray((parsed as { defaults?: unknown }).defaults)
-    ) {
-      const rec = parsed as SeededProvenanceRecord;
-      return { status: "ok", record: { version: rec.version, defaults: { ...rec.defaults } } };
-    }
-    log.warn("global_settings_seeded_provenance_corrupt", { seededPath });
-  } catch (error) {
-    log.warn("global_settings_seeded_provenance_corrupt", {
-      seededPath,
-      error: error instanceof Error ? error.message.slice(0, 120) : String(error),
-    });
-  }
-  return { status: "corrupt" };
-}
-
-function writeSeededDefaultsRecordLocked(seededPath: string, record: SeededProvenanceRecord): void {
-  const content = JSON.stringify(record, null, 2) + "\n";
-  const tmpPath = `${seededPath}.${process.pid}.${Date.now().toString(36)}`;
-  try {
-    writeFileSync(tmpPath, content, { encoding: "utf-8", mode: 0o600, flag: "wx" });
-    renameSync(tmpPath, seededPath);
-  } catch (error) {
-    try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath);
-    } catch {
-      /* ignore cleanup failure */
-    }
-    throw error;
-  }
-}
-
-/**
- * Remove mutated keys from the sibling provenance file BEFORE writing global settings.
- * Propagates I/O errors so a global edit can never persist with stale provenance that
- * would later revert the user's change.
- */
-function clearSeededProvenanceKeysLocked(filePath: string, keys: readonly string[]): void {
-  const seededPath = settingsSeededProvenancePath(filePath);
-  if (!existsSync(seededPath)) return;
-  const state = readSeededDefaultsState(seededPath);
-  if (state.status === "missing") return;
-  if (state.status === "corrupt") {
-    unlinkSync(seededPath);
-    return;
-  }
-  let changed = false;
-  for (const key of keys) {
-    if (key in state.record.defaults) {
-      delete state.record.defaults[key];
-      changed = true;
-    }
-  }
-  if (changed) {
-    writeSeededDefaultsRecordLocked(seededPath, state.record);
-  }
-}
-
 export interface EnsureGlobalSettingsDefaultsResult {
   seeded: boolean;
   addedCount: number;
-  updatedCount?: number;
   skippedReason?:
     | "subagent_child"
     | "supervised_peer"
@@ -2228,22 +2104,16 @@ export interface EnsureGlobalSettingsDefaultsOptions {
   interactive?: boolean;
   /** Environment variables to inspect (default: `process.env`). */
   env?: NodeJS.ProcessEnv;
-  /** Override running package semver (tests). Defaults to `package.json` version. */
-  currentVersion?: string;
 }
 
 /**
  * Seed any `settings-keys.json` keys missing from `~/.pi/pi-config-settings.json`
- * with their schema defaults under the cross-process settings lock.
- *
- * Untouched seeded defaults are tracked in a versioned sibling `.seeded.json` file so
- * strictly newer package releases (`currentVersion > seeded.version`) can refresh untouched
- * seeded values without freezing users on old defaults, while same-version or older
- * processes never modify existing keys and never downgrade provenance.
+ * with their schema defaults under the cross-process settings lock without modifying
+ * or deleting any existing key.
  *
  * Strictly skips when running as a subagent child, supervised COMS peer, non-interactive
- * session, `NODE_TEST_CONTEXT` pointing at real `HOME`, corrupt/malformed global JSON,
- * or when 0 keys need seeding, refreshing, or provenance repair (zero disk/backup churn).
+ * session, `NODE_TEST_CONTEXT` pointing at real `HOME`, corrupt/malformed existing JSON,
+ * or when 0 keys are missing (zero disk/backup churn).
  */
 export function ensureGlobalSettingsDefaults(
   options: EnsureGlobalSettingsDefaultsOptions = {},
@@ -2251,15 +2121,15 @@ export function ensureGlobalSettingsDefaults(
   const env = options.env ?? process.env;
   if (env.PI_SUBAGENT_CHILD === "1") {
     log.debug("global_settings_defaults_skipped", { reason: "subagent_child" });
-    return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "subagent_child" };
+    return { seeded: false, addedCount: 0, skippedReason: "subagent_child" };
   }
   if (env.PI_COMS_SUPERVISED_PEER === "1") {
     log.debug("global_settings_defaults_skipped", { reason: "supervised_peer" });
-    return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "supervised_peer" };
+    return { seeded: false, addedCount: 0, skippedReason: "supervised_peer" };
   }
   if (options.interactive === false) {
     log.debug("global_settings_defaults_skipped", { reason: "non_interactive" });
-    return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "non_interactive" };
+    return { seeded: false, addedCount: 0, skippedReason: "non_interactive" };
   }
 
   const isTestEnv = env.NODE_TEST_CONTEXT !== undefined || process.env.NODE_TEST_CONTEXT !== undefined;
@@ -2267,7 +2137,7 @@ export function ensureGlobalSettingsDefaults(
     const home = env.HOME || homedir();
     if (!isInsideTempTree(home)) {
       log.debug("global_settings_defaults_skipped", { reason: "test_real_home" });
-      return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "test_real_home" };
+      return { seeded: false, addedCount: 0, skippedReason: "test_real_home" };
     }
   }
 
@@ -2280,34 +2150,19 @@ export function ensureGlobalSettingsDefaults(
 
   if (isTestEnv && !isInsideTempTree(filePath)) {
     log.debug("global_settings_defaults_skipped", { reason: "test_real_home", filePath });
-    return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "test_real_home", filePath };
+    return { seeded: false, addedCount: 0, skippedReason: "test_real_home", filePath };
   }
-
-  const currentVersion = options.currentVersion ?? PACKAGE_VERSION;
-  const seededPath = settingsSeededProvenancePath(filePath);
 
   if (existsSync(filePath)) {
     const pre = readSettingsFile(filePath);
     if (pre === null) {
       log.warn("global_settings_defaults_skipped_corrupt", { filePath });
-      return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "corrupt", filePath };
+      return { seeded: false, addedCount: 0, skippedReason: "corrupt", filePath };
     }
-    const seededPre = readSeededDefaultsState(seededPath);
     const hasMissing = Object.keys(SETTINGS_KEYS).some((key) => !(key in pre));
-    const canRefresh = seededPre.status === "ok" && isNewerSemver(currentVersion, seededPre.record.version);
-    const hasStaleSeeded =
-      canRefresh &&
-      Object.entries(SETTINGS_KEYS).some(
-        ([key, def]) =>
-          key in pre &&
-          key in seededPre.record.defaults &&
-          isSettingValueEqual(def, pre[key], seededPre.record.defaults[key]) &&
-          !isDefaultSettingValue(def, pre[key]),
-      );
-    const needsRepair = seededPre.status === "corrupt";
-    if (!hasMissing && !hasStaleSeeded && !needsRepair) {
+    if (!hasMissing) {
       log.debug("global_settings_defaults_up_to_date", { filePath });
-      return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "up_to_date", filePath };
+      return { seeded: false, addedCount: 0, skippedReason: "up_to_date", filePath };
     }
   }
 
@@ -2318,74 +2173,33 @@ export function ensureGlobalSettingsDefaults(
       const current = readSettingsFile(filePath);
       if (current === null) {
         log.warn("global_settings_defaults_skipped_corrupt", { filePath });
-        return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "corrupt", filePath };
+        return { seeded: false, addedCount: 0, skippedReason: "corrupt", filePath };
       }
-
-      const seededState = readSeededDefaultsState(seededPath);
-      const isCorruptProvenance = seededState.status === "corrupt";
-      const seededDefaults: Record<string, unknown> =
-        seededState.status === "ok" ? { ...seededState.record.defaults } : {};
-      const priorVersion = seededState.status === "ok" ? seededState.record.version : null;
-      const allowRefresh = priorVersion !== null && isNewerSemver(currentVersion, priorVersion);
-      const nextVersion =
-        priorVersion !== null && isNewerSemver(priorVersion, currentVersion) ? priorVersion : currentVersion;
-
       let addedCount = 0;
-      let updatedCount = 0;
-
       for (const [key, def] of Object.entries(SETTINGS_KEYS)) {
         if (!(key in current)) {
           current[key] = cloneDefaultValue(def);
-          seededDefaults[key] = cloneDefaultValue(def);
           addedCount++;
-        } else if (isCorruptProvenance) {
-          // Rebuild damaged provenance conservatively from keys currently matching schema defaults
-          if (isDefaultSettingValue(def, current[key])) {
-            seededDefaults[key] = cloneDefaultValue(def);
-          }
-        } else if (allowRefresh && key in seededDefaults) {
-          if (isSettingValueEqual(def, current[key], seededDefaults[key])) {
-            if (!isDefaultSettingValue(def, current[key])) {
-              current[key] = cloneDefaultValue(def);
-              seededDefaults[key] = cloneDefaultValue(def);
-              updatedCount++;
-            }
-          } else {
-            delete seededDefaults[key];
-          }
         }
       }
-      for (const key of Object.keys(seededDefaults)) {
-        if (!(key in SETTINGS_KEYS)) delete seededDefaults[key];
-      }
-
-      if (addedCount === 0 && updatedCount === 0 && !isCorruptProvenance) {
+      if (addedCount === 0) {
         log.debug("global_settings_defaults_up_to_date", { filePath });
-        return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "up_to_date", filePath };
+        return { seeded: false, addedCount: 0, skippedReason: "up_to_date", filePath };
       }
-
-      if (addedCount > 0 || updatedCount > 0) {
-        writeSettingsFile(filePath, current, { lockHeld: true, scope: "global" });
-      }
-      writeSeededDefaultsRecordLocked(seededPath, { version: nextVersion, defaults: seededDefaults });
-
-      if (addedCount > 0 || updatedCount > 0) {
-        log.info("global_settings_defaults_seeded", { addedCount, updatedCount });
-        return { seeded: true, addedCount, updatedCount, filePath };
-      }
-      log.info("global_settings_seeded_provenance_repaired", { filePath });
-      return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "up_to_date", filePath };
+      writeSettingsFile(filePath, current, { lockHeld: true, scope: "global" });
+      log.info("global_settings_defaults_seeded", { addedCount });
+      return { seeded: true, addedCount, filePath };
     });
   } catch (error) {
     if (error instanceof SettingsFileCorruptError) {
       log.warn("global_settings_defaults_skipped_corrupt", { filePath, error: error.message });
-      return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "corrupt", filePath };
+      return { seeded: false, addedCount: 0, skippedReason: "corrupt", filePath };
     }
     log.warn("global_settings_defaults_seed_failed", {
       filePath,
       error: error instanceof Error ? error.message : String(error),
     });
-    return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "write_error", filePath };
+    return { seeded: false, addedCount: 0, skippedReason: "write_error", filePath };
   }
 }
 
