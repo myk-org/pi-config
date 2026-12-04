@@ -2134,10 +2134,18 @@ const TEE_WRAPPER_VALUE_OPTIONS: Record<string, Set<string>> = {
   sudo: new Set([...WRAPPER_VALUE_OPTIONS, "-D"]),
   env: new Set([...ENV_VALUE_OPTIONS, "-P"]),
   nice: new Set(["-n", "--adjustment"]),
+  ionice: new Set(["-c", "--class", "-n", "--classdata", "-p", "-P", "-u"]),
   stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
   timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
   exec: new Set(["-a"]),
+  xargs: new Set([
+    "-a", "--arg-file", "-d", "--delimiter", "-E", "--eof",
+    "-I", "--replace", "-J", "-L", "--max-lines", "-n", "--max-args",
+    "-P", "--max-procs", "-R", "-s", "--max-chars", "-S", "--process-slot-var",
+  ]),
 };
+
+const FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 
 function getBashWritesRegexes(
   targetSrc: string,
@@ -2163,11 +2171,14 @@ function getBashWritesRegexes(
  * inside unquoted (expanding) heredoc bodies. Also collapses unquoted line
  * continuations (`\\\n`) outside single quotes.
  */
-function stripHeredocBodiesPreservingOpeners(script: string): string {
+function stripHeredocBodiesPreservingOpeners(
+  script: string,
+): { stripped: string; expandedSubs: string[] } {
   if (!script.includes("<<") && !script.includes("\\\n") && !script.includes("\\\r\n")) {
-    return script;
+    return { stripped: script, expandedSubs: [] };
   }
   let out = "";
+  const expandedSubs: string[] = [];
   let quote: "'" | '"' | null = null;
   const pending: HeredocSpec[] = [];
   for (let i = 0; i < script.length; i++) {
@@ -2210,36 +2221,47 @@ function stripHeredocBodiesPreservingOpeners(script: string): string {
     }
     if (ch === "\n" && pending.length > 0) {
       out += "\n";
-      const expandedSubs: string[] = [];
+      const bodies: string[][] = pending.map(() => []);
       const { next } = skipHeredocBody(script, i + 1, pending, {
         stripCr: true,
         onBodyLine: (line, hIdx) => {
-          if (pending[hIdx]?.expand && (line.includes("$(") || line.includes("`"))) {
-            expandedSubs.push(...extractCommandSubstitutionsPreservingQuotes(line));
-          }
+          if (pending[hIdx]?.expand) bodies[hIdx]!.push(line);
         },
       });
-      if (expandedSubs.length > 0) out += `${expandedSubs.join("\n")}\n`;
+      // Inside an unquoted (expanding) heredoc, single and double quotes are
+      // literal text and do NOT suppress `$(...)` or backtick execution.
+      for (let hIdx = 0; hIdx < pending.length; hIdx++) {
+        if (!pending[hIdx]?.expand || bodies[hIdx]!.length === 0) continue;
+        const bodyText = bodies[hIdx]!.join("\n");
+        if (!bodyText.includes("$(") && !bodyText.includes("`")) continue;
+        expandedSubs.push(...extractCommandSubstitutionsPreservingQuotes(bodyText, false));
+      }
       pending.length = 0;
       i = next - 1;
       continue;
     }
     out += ch;
   }
-  return out;
+  return { stripped: out, expandedSubs };
 }
 
 /**
- * Extract active `$(...)`, `<(...)`, `>(...)`, and backtick substitutions from a
- * segment while skipping single-quoted literals and preserving quotes inside the
- * extracted bodies so quoted `tee`/`sponge` targets stay visible.
+ * Extract active `$(...)`, `<(...)`, `>(...)`, and backtick substitutions while
+ * preserving inner quotes so quoted `tee`/`sponge` targets stay visible.
+ * When `honorOuterQuotes` is true (normal shell code), single-quoted literals
+ * are skipped and `<(...)`/`>(...)` only match outside quotes. When false
+ * (expanding heredoc bodies), quotes are literal characters and do not suppress
+ * `$(...)` or backtick substitutions.
  */
-function extractCommandSubstitutionsPreservingQuotes(text: string): string[] {
+function extractCommandSubstitutionsPreservingQuotes(
+  text: string,
+  honorOuterQuotes = true,
+): string[] {
   const results: string[] = [];
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
-    if (quote === "'") {
+    if (honorOuterQuotes && quote === "'") {
       if (ch === "'") quote = null;
       continue;
     }
@@ -2247,17 +2269,19 @@ function extractCommandSubstitutionsPreservingQuotes(text: string): string[] {
       i++;
       continue;
     }
-    if (ch === '"') {
-      quote = quote === '"' ? null : '"';
-      continue;
-    }
-    if (ch === "'" && quote === null) {
-      quote = "'";
-      continue;
+    if (honorOuterQuotes) {
+      if (ch === '"') {
+        quote = quote === '"' ? null : '"';
+        continue;
+      }
+      if (ch === "'" && quote === null) {
+        quote = "'";
+        continue;
+      }
     }
     if (
       text[i + 1] === "(" &&
-      (ch === "$" || (quote === null && (ch === "<" || ch === ">")))
+      (ch === "$" || (honorOuterQuotes && quote === null && (ch === "<" || ch === ">")))
     ) {
       const close = scanBalancedParen(text, i + 1, {
         honorHeredocs: true,
@@ -2270,6 +2294,11 @@ function extractCommandSubstitutionsPreservingQuotes(text: string): string[] {
         i = close;
         continue;
       }
+      // Callers that pre-split with `unquotedSegments` can pass a fragment
+      // whose `$(...)` was split at an inner separator; inspect the tail
+      // rather than silently dropping it.
+      results.push(text.slice(i + 2));
+      break;
     }
     if (ch === "`") {
       const close = scanBacktickEnd(text, i);
@@ -2278,6 +2307,8 @@ function extractCommandSubstitutionsPreservingQuotes(text: string): string[] {
         i = close;
         continue;
       }
+      results.push(text.slice(i + 1));
+      break;
     }
   }
   return results;
@@ -2336,7 +2367,7 @@ function resolveWriteSegmentCommand(
       continue;
     }
 
-    if (WRAPPER_WORDS.has(bare) || bare === "env") {
+    if (WRAPPER_WORDS.has(bare) || bare === "env" || bare === "ionice" || bare === "xargs") {
       const valOpts = TEE_WRAPPER_VALUE_OPTIONS[bare];
       i++;
       while (i < tokens.length && tokens[i]!.startsWith("-") && tokens[i] !== "--") {
@@ -2462,6 +2493,64 @@ function extractNestedShellScriptsForWrites(
   return [];
 }
 
+function inspectResolvedWriteTokens(
+  tokens: string[],
+  rawSegText: string | null,
+  regexes: { redirectStructural: RegExp; redirectQuoted: RegExp; target: RegExp },
+  depth: number,
+): boolean {
+  if (depth > 4) return tokens.some((t) => regexes.target.test(t));
+  const resolved = resolveWriteSegmentCommand(tokens);
+  if (!resolved) return false;
+
+  if (
+    (resolved.word === "tee" || resolved.word === "sponge") &&
+    teeOrSpongeWritesToTarget(resolved.tokens, resolved.idx, regexes.target)
+  ) {
+    enfLog.debug("bash_writes_to_path_tee_sponge_match", resolved.word);
+    return true;
+  }
+
+  if (resolved.word === "find") {
+    for (let i = resolved.idx + 1; i < resolved.tokens.length; i++) {
+      if (!FIND_EXEC_FLAGS.has(resolved.tokens[i]!)) continue;
+      const execTokens: string[] = [];
+      for (i = i + 1; i < resolved.tokens.length; i++) {
+        const t = resolved.tokens[i]!;
+        if (t === ";" || t === "+") break;
+        execTokens.push(t);
+      }
+      if (
+        execTokens.length > 0 &&
+        inspectResolvedWriteTokens(execTokens, null, regexes, depth + 1)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (SHELL_WORDS.has(resolved.word)) {
+    const innerScripts = extractNestedShellScriptsForWrites(
+      resolved.tokens,
+      resolved.idx,
+      resolved.word,
+    );
+    for (const inner of innerScripts) {
+      if (bashWritesToPathInternal(inner, maskQuotedRegions(inner), regexes, depth + 1)) {
+        return true;
+      }
+    }
+    // Preserve existing executableText redirect check for shell forms not
+    // represented as simple `-c`/`eval` arguments.
+    if (rawSegText !== null && regexes.redirectStructural.test(executableText(rawSegText))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function bashWritesToPathInternal(
   command: string,
   maskedCommand: string,
@@ -2474,55 +2563,36 @@ function bashWritesToPathInternal(
   if (depth > 4) return regexes.target.test(command);
 
   const decoded = preprocessAnsiCQuotes(command);
-  const withoutHeredocs = stripHeredocBodiesPreservingOpeners(decoded);
+  const { stripped: withoutHeredocs, expandedSubs } = stripHeredocBodiesPreservingOpeners(decoded);
+  for (const sub of expandedSubs) {
+    if (bashWritesToPathInternal(sub, maskQuotedRegions(sub), regexes, depth + 1)) {
+      return true;
+    }
+  }
   const withoutComments = stripUnquotedShellComments(withoutHeredocs);
+
+  // Extract command/process substitutions BEFORE segment splitting so separators
+  // inside `$(...)` / backticks / `<(...)` / `>(...)` (e.g. `echo $(tee f; echo ok)`)
+  // do not split into unbalanced fragments.
+  if (
+    withoutComments.includes("$(") ||
+    withoutComments.includes("`") ||
+    withoutComments.includes("<(") ||
+    withoutComments.includes(">(")
+  ) {
+    for (const sub of extractCommandSubstitutionsPreservingQuotes(withoutComments, true)) {
+      if (bashWritesToPathInternal(sub, maskQuotedRegions(sub), regexes, depth + 1)) {
+        return true;
+      }
+    }
+  }
 
   for (const seg of unquotedSegments(withoutComments)) {
     const segText = seg.text.trim();
     if (!segText) continue;
 
-    const tokens = tokenize(segText);
-    const resolved = resolveWriteSegmentCommand(tokens);
-
-    if (resolved) {
-      if (
-        (resolved.word === "tee" || resolved.word === "sponge") &&
-        teeOrSpongeWritesToTarget(resolved.tokens, resolved.idx, regexes.target)
-      ) {
-        enfLog.debug("bash_writes_to_path_tee_sponge_match", resolved.word);
-        return true;
-      }
-
-      if (SHELL_WORDS.has(resolved.word)) {
-        const innerScripts = extractNestedShellScriptsForWrites(
-          resolved.tokens,
-          resolved.idx,
-          resolved.word,
-        );
-        for (const inner of innerScripts) {
-          if (bashWritesToPathInternal(inner, maskQuotedRegions(inner), regexes, depth + 1)) {
-            return true;
-          }
-        }
-        // Preserve existing executableText redirect check for shell forms not
-        // represented as simple `-c`/`eval` arguments.
-        if (regexes.redirectStructural.test(executableText(seg.text))) {
-          return true;
-        }
-      }
-    }
-
-    if (
-      segText.includes("$(") ||
-      segText.includes("`") ||
-      segText.includes("<(") ||
-      segText.includes(">(")
-    ) {
-      for (const sub of extractCommandSubstitutionsPreservingQuotes(segText)) {
-        if (bashWritesToPathInternal(sub, maskQuotedRegions(sub), regexes, depth + 1)) {
-          return true;
-        }
-      }
+    if (inspectResolvedWriteTokens(tokenize(segText), seg.text, regexes, depth)) {
+      return true;
     }
   }
 

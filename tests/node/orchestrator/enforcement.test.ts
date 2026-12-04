@@ -5340,6 +5340,54 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
     const res = await runBash(cmd);
     assert.notEqual(res?.block, true, `trailing comment must be allowed: ${cmd}\n${res?.reason}`);
   });
+
+  it("blocks xargs-wrapped tee writing pi-config-settings.json (#1669)", async () => {
+    for (const cmd of [
+      `echo x | xargs tee .pi/pi-config-settings.json`,
+      `echo x | xargs -I {} /usr/bin/tee /tmp/ok .pi/pi-config-settings.json`,
+      `echo x | xargs -0 -n 1 -- tee -a /tmp/ok .pi/pi-config-settings.json`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("allows xargs echo mentioning pi-config-settings.json (#1669)", async () => {
+    const cmd = `echo x | xargs echo tee /tmp/ok .pi/pi-config-settings.json`;
+    const res = await runBash(cmd);
+    assert.notEqual(res?.block, true, `xargs echo must be allowed: ${cmd}\n${res?.reason}`);
+  });
+
+  it("blocks single-quoted substitution inside an expanding heredoc writing pi-config-settings.json (#1669)", async () => {
+    for (const cmd of [
+      `cat <<EOF\n'$(tee .pi/pi-config-settings.json)'\nEOF`,
+      `cat <<EOF\n'$(echo {} > .pi/pi-config-settings.json)'\nEOF`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks command substitution with internal separator writing pi-config-settings.json (#1669)", async () => {
+    for (const cmd of [
+      `echo $(tee .pi/pi-config-settings.json; echo done)`,
+      `echo $(tee /tmp/ok .pi/pi-config-settings.json; echo done)`,
+      `echo "x $(tee /tmp/ok '.pi/pi-config-settings.json'; echo done)"`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks command substitution with internal separator writing .pi/data/state.db (#1669)", async () => {
+    const cmd = `echo $(tee /tmp/ok .pi/data/state.db; echo done)`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /state\.db/i);
+  });
   // ── Issue #1073: session scope + per-pattern explanation ────────
 
   /** Grant one statement for `sessionId` through the real prompt path. */
@@ -5750,6 +5798,22 @@ describe("git identity guard (#995)", () => {
     ]) {
       assert.equal(bashWritesToPath(c, maskQuotedRegions(c), src), false, c);
     }
+  });
+
+  it("blocks find -exec tee targeting .git/config via bashWritesToPath (#1669)", () => {
+    const src = gitIdentityConfigSrc();
+    for (const c of [
+      "find . -maxdepth 1 -exec tee .git/config \\;",
+      "find . -exec /usr/bin/tee /tmp/ok .git/config +",
+    ]) {
+      assert.equal(bashWritesToPath(c, maskQuotedRegions(c), src), true, c);
+    }
+  });
+
+  it("allows find -exec echo mentioning .git/config via bashWritesToPath (#1669)", () => {
+    const src = gitIdentityConfigSrc();
+    const c = "find . -exec echo tee /tmp/ok .git/config \\;";
+    assert.equal(bashWritesToPath(c, maskQuotedRegions(c), src), false, c);
   });
 
   // Through the hook, not just the helper: a forged identity is refused, and a
