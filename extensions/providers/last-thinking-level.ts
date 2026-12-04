@@ -14,21 +14,14 @@ import { dirname, join } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import { createLogger } from "../shared/logger.js";
 import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
+import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "../shared/thinking-levels.js";
 
 const log = createLogger("providers");
 const STATE_VERSION = 2;
 
-export const THINKING_LEVELS = [
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-] as const;
+export { isThinkingLevel, THINKING_LEVELS };
 
-export type SavedThinkingLevel = (typeof THINKING_LEVELS)[number];
+export type SavedThinkingLevel = ThinkingLevel;
 export type ThinkingLevelState = {
   version: 2;
   fallback?: SavedThinkingLevel;
@@ -36,10 +29,6 @@ export type ThinkingLevelState = {
 };
 
 export type RuntimeModel = Pick<Model<any>, "id" | "provider" | "reasoning" | "thinkingLevelMap">;
-
-export function isThinkingLevel(value: unknown): value is SavedThinkingLevel {
-  return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
-}
 
 export function modelThinkingKey(model: { id?: unknown; provider?: unknown } | undefined): string | undefined {
   const key = typeof model?.provider === "string" && typeof model.id === "string"

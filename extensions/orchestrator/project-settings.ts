@@ -44,6 +44,7 @@ import { fileURLToPath } from "node:url";
 import stripJsonComments from "strip-json-comments";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { parseBindAddress } from "../shared/lan-host.js";
+import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "../shared/thinking-levels.js";
 type SettingsKeysSchema = typeof import("../../settings-keys.json");
 
 // ── Injected bootstrap logger (avoids cycle with extensions/shared/logger.ts) ──
@@ -71,7 +72,11 @@ export function setSettingsLogger(logger: Partial<SettingsLogger>): void {
 // ── Schema & derived types (directly from settings-keys.json) ───────
 
 export type SettingKey = keyof SettingsKeysSchema;
-export type AgentOverrideEntry = { provider?: string | null; model?: string | null };
+export type AgentOverrideEntry = {
+  provider?: string | null;
+  model?: string | null;
+  thinking?: ThinkingLevel | null;
+};
 export type AgentOverrides = Record<string, AgentOverrideEntry>;
 export type ToolPermissionAction = "allow" | "ask" | "deny";
 export type ToolPermissionRuleValue = ToolPermissionAction | Record<string, ToolPermissionAction>;
@@ -627,18 +632,18 @@ function validateAgentOverrides(
   mode: "strict" | "lenient",
 ): ValidationResult<AgentOverrides> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return { ok: false, error: `${key} must be an object mapping agent name to {provider?, model?}` };
+    return { ok: false, error: `${key} must be an object mapping agent name to {provider?, model?, thinking?}` };
   }
   const rawEntries = Object.entries(value as Record<string, unknown>);
   const overrides: AgentOverrides = {};
   for (const [name, val] of rawEntries) {
     if (typeof val !== "object" || val === null || Array.isArray(val)) {
       if (mode === "strict") {
-        return { ok: false, error: `${key}.${name} must be an object with {provider?, model?}` };
+        return { ok: false, error: `${key}.${name} must be an object with {provider?, model?, thinking?}` };
       }
       continue;
     }
-    const v = val as { provider?: unknown; model?: unknown };
+    const v = val as { provider?: unknown; model?: unknown; thinking?: unknown };
     const entry: AgentOverrideEntry = {};
     if (v.provider === null) {
       entry.provider = null;
@@ -658,7 +663,30 @@ function validateAgentOverrides(
         return { ok: false, error: `${key}.${name}.model must be a string or null` };
       }
     }
-    if (entry.provider !== undefined || entry.model !== undefined) {
+    if (v.thinking === null) {
+      entry.thinking = null;
+    } else if (typeof v.thinking === "string") {
+      const trimmed = v.thinking.trim();
+      if (isThinkingLevel(trimmed)) {
+        entry.thinking = trimmed;
+      } else if (mode === "strict") {
+        return {
+          ok: false,
+          error: `${key}.${name}.thinking must be one of: ${THINKING_LEVELS.join(", ")}, or null`,
+        };
+      } else {
+        log.warn("agent_overrides_invalid_thinking_dropped", { key, agent: name, thinking: trimmed });
+      }
+    } else if (v.thinking !== undefined) {
+      if (mode === "strict") {
+        return {
+          ok: false,
+          error: `${key}.${name}.thinking must be one of: ${THINKING_LEVELS.join(", ")}, or null`,
+        };
+      }
+      log.warn("agent_overrides_invalid_thinking_dropped", { key, agent: name });
+    }
+    if (entry.provider !== undefined || entry.model !== undefined || entry.thinking !== undefined) {
       overrides[name] = entry;
     } else if (mode === "strict") {
       overrides[name] = entry;

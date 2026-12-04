@@ -1086,3 +1086,63 @@ def test_enforce_agent_routing_rejects_invalid_project_value(_isolated_settings:
         encoding="utf-8",
     )
     assert get_setting("enforce_agent_routing", cwd=_isolated_settings) == "overrides"
+
+
+@pytest.mark.parametrize("level", ["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_agent_overrides_accepts_valid_thinking_level(
+    _isolated_settings: Path,
+    level: str,
+) -> None:
+    proj_dir = _isolated_settings / ".pi"
+    proj_dir.mkdir(exist_ok=True)
+    (proj_dir / "pi-config-settings.json").write_text(
+        json.dumps({"agent_overrides": {"worker": {"thinking": level}}}),
+        encoding="utf-8",
+    )
+    assert get_setting("agent_overrides", cwd=_isolated_settings) == {"worker": {"thinking": level}}
+
+
+def test_agent_overrides_preserves_null_thinking(_isolated_settings: Path) -> None:
+    proj_dir = _isolated_settings / ".pi"
+    proj_dir.mkdir(exist_ok=True)
+    (proj_dir / "pi-config-settings.json").write_text(
+        json.dumps({"agent_overrides": {"worker": {"thinking": None}}}),
+        encoding="utf-8",
+    )
+    assert get_setting("agent_overrides", cwd=_isolated_settings) == {"worker": {"thinking": None}}
+
+
+def test_agent_overrides_drops_invalid_thinking_preserving_siblings(
+    _isolated_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    proj_dir = _isolated_settings / ".pi"
+    proj_dir.mkdir(exist_ok=True)
+    (proj_dir / "pi-config-settings.json").write_text(
+        json.dumps({
+            "agent_overrides": {
+                "worker": {"provider": "anthropic", "model": "claude-sonnet-4-5", "thinking": "turbo"},
+            }
+        }),
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
+        result = get_setting("agent_overrides", cwd=_isolated_settings)
+    assert result == {"worker": {"provider": "anthropic", "model": "claude-sonnet-4-5"}}
+    assert any("agent_overrides_invalid_thinking_dropped" in rec.message for rec in caplog.records)
+
+
+def test_agent_overrides_ignores_entry_with_only_invalid_thinking(
+    _isolated_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    proj_dir = _isolated_settings / ".pi"
+    proj_dir.mkdir(exist_ok=True)
+    (proj_dir / "pi-config-settings.json").write_text(
+        json.dumps({"agent_overrides": {"worker": {"thinking": 123}}}),
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
+        result = get_setting("agent_overrides", cwd=_isolated_settings)
+    assert result == {}
+    assert any("agent_overrides_invalid_thinking_dropped" in rec.message for rec in caplog.records)

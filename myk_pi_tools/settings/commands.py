@@ -385,6 +385,8 @@ def _parse_review_loop_max_cycles(raw: Any) -> int | None:
 
 
 _MISSING = object()
+THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+_THINKING_LEVELS_SET: frozenset[str] = frozenset(THINKING_LEVELS)
 
 
 def _parse_agent_overrides(raw: Any) -> dict[str, Any] | None:
@@ -410,6 +412,17 @@ def _parse_agent_overrides(raw: Any) -> dict[str, Any] | None:
             trimmed = model.strip()
             if trimmed:
                 entry["model"] = trimmed
+        thinking = val.get("thinking", _MISSING)
+        if thinking is None:
+            entry["thinking"] = None
+        elif isinstance(thinking, str):
+            trimmed = thinking.strip()
+            if trimmed in _THINKING_LEVELS_SET:
+                entry["thinking"] = trimmed
+            else:
+                log.warning("agent_overrides_invalid_thinking_dropped agent=%s thinking=%r", name, trimmed)
+        elif thinking is not _MISSING:
+            log.warning("agent_overrides_invalid_thinking_dropped agent=%s type=%s", name, type(thinking).__name__)
         if entry:
             overrides[str(name)] = entry
     return overrides if overrides else None

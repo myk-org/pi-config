@@ -1,4 +1,5 @@
 import { createLogger } from "./create-logger";
+import { THINKING_LEVELS } from "./model-capabilities";
 import type { SettingsKey } from "@/types";
 
 const log = createLogger("settings-edit");
@@ -76,8 +77,33 @@ export function parseTypedSetting(raw: string, def: SettingsKey): { value: unkno
           error:
             t === "tool_permissions"
               ? 'must be a JSON object: {"fetch_content": {"*": "ask", "github.com": "allow"}}'
-              : 'must be a JSON object: {"agent": {"model": "..."}}',
+              : 'must be a JSON object: {"agent": {"provider": "...", "model": "...", "thinking": "low"}}',
         };
+      }
+      if (t === "agent_overrides") {
+        for (const [name, entry] of Object.entries(parsed as Record<string, unknown>)) {
+          if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+            return { value: null, error: `${def.key}.${name} must be an object with {provider?, model?, thinking?}` };
+          }
+          const e = entry as { provider?: unknown; model?: unknown; thinking?: unknown };
+          if (e.provider !== undefined && e.provider !== null && typeof e.provider !== "string") {
+            return { value: null, error: `${def.key}.${name}.provider must be a string or null` };
+          }
+          if (e.model !== undefined && e.model !== null && typeof e.model !== "string") {
+            return { value: null, error: `${def.key}.${name}.model must be a string or null` };
+          }
+          if (e.thinking !== undefined && e.thinking !== null) {
+            if (
+              typeof e.thinking !== "string" ||
+              !(THINKING_LEVELS as readonly string[]).includes(e.thinking.trim())
+            ) {
+              return {
+                value: null,
+                error: `${def.key}.${name}.thinking must be one of: ${THINKING_LEVELS.join(", ")}, or null`,
+              };
+            }
+          }
+        }
       }
       return { value: parsed };
     } catch {

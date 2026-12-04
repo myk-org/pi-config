@@ -4,8 +4,15 @@
  * Used by both sync (`subagent-tool.ts`) and async (`async-agents.ts`) spawn paths.
  */
 
+import {
+  clampThinkingLevel,
+  getSupportedThinkingLevels,
+  type Api,
+  type Model,
+} from "@earendil-works/pi-ai";
 import { createLogger } from "../shared/logger.js";
 import { withPropagatedPiAgentDirEnv } from "../shared/pi-agent-dir.js";
+import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import type { AgentConfig } from "./agents.js";
 import { getSettingDynamic, SETTINGS_KEYS, tryResolveMainCheckoutRoot } from "./project-settings.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
@@ -18,15 +25,29 @@ const log = createLogger("subagent");
 /** Precomputed setting key names — avoids calling Object.keys(SETTINGS_KEYS) on every spawn. */
 export const SETTINGS_KEY_NAMES: readonly string[] = Object.keys(SETTINGS_KEYS);
 
+export interface SubagentModelRegistryLike {
+  find?: (provider: string, modelId: string) => Model<Api> | undefined;
+  getAvailable?: () => Model<Api>[];
+  getAll?: () => Model<Api>[];
+}
+
 export interface SubagentChildSpecOptions {
   mode: "sync" | "async";
   agentName: string;
-  agent: Pick<AgentConfig, "model" | "provider" | "tools" | "systemPrompt">;
+  agent: Pick<AgentConfig, "model" | "provider" | "thinking" | "tools" | "systemPrompt">;
   task: string;
   cwd: string;
   persistSession: boolean;
   parentModelId?: string;
   parentProvider?: string;
+  /** Parent session active Model object (used to resolve thinking capability when inheriting parent model). */
+  parentModel?: Model<Api>;
+  /** Resolved target Model object (optional override for capability checks, e.g. in tests). */
+  targetModel?: Model<Api>;
+  /** Model registry for looking up the resolved target Model's supported thinking levels. */
+  modelRegistry?: SubagentModelRegistryLike;
+  /** Parent session active thinking level (used as clamped fallback when requested thinking is unsupported). */
+  parentThinkingLevel?: ThinkingLevel;
   parentSessionId?: string;
   /** Optional display name supplied when spawning the subagent (propagated as `PI_SUBAGENT_NAME`). */
   displayName?: string;
@@ -44,6 +65,8 @@ export interface SubagentChildSpecOptions {
 export interface SubagentChildSpec {
   effectiveModel: string | undefined;
   effectiveProvider: string | undefined;
+  /** Effective thinking level passed via `--thinking` (undefined when inheriting without explicit override). */
+  effectiveThinking?: ThinkingLevel;
   /** Pi CLI args up to (not including) `--append-system-prompt` and `Task: ...`. */
   args: string[];
   /** Resolved system prompt text (empty string when absent or empty after conditional evaluation). */
@@ -153,8 +176,100 @@ function resolveSubagentProjectIdentity(
   return { projectRoot: undefined, projectSlug: rawSlug };
 }
 
+function resolveTargetModelForThinking(
+  effectiveProvider: string | undefined,
+  effectiveModel: string | undefined,
+  targetModel: Model<Api> | undefined,
+  modelRegistry: SubagentModelRegistryLike | undefined,
+  parentModel: Model<Api> | undefined,
+): Model<Api> | undefined {
+  if (targetModel) return targetModel;
+  // Without an explicit effectiveModel pinned on the child CLI (--model), the child chooses
+  // its own default model (e.g. cron dispatch), so never validate against an unrelated parentModel.
+  if (!effectiveModel) return undefined;
+
+  if (modelRegistry) {
+    if (effectiveProvider) {
+      const exact = modelRegistry.find?.(effectiveProvider, effectiveModel);
+      if (exact) return exact;
+    }
+    const pool = modelRegistry.getAvailable?.() ?? modelRegistry.getAll?.() ?? [];
+    if (effectiveProvider) {
+      const found = pool.find((m) => String(m.provider) === effectiveProvider && m.id === effectiveModel);
+      if (found) return found;
+    } else {
+      if (parentModel && parentModel.id === effectiveModel) return parentModel;
+      const found = pool.find((m) => m.id === effectiveModel);
+      if (found) return found;
+    }
+  }
+
+  if (
+    parentModel &&
+    parentModel.id === effectiveModel &&
+    (!effectiveProvider || String(parentModel.provider) === effectiveProvider)
+  ) {
+    return parentModel;
+  }
+
+  return undefined;
+}
+
+function resolveEffectiveThinkingLevel(
+  requestedThinking: ThinkingLevel | undefined,
+  targetModel: Model<Api> | undefined,
+  parentThinkingLevel: ThinkingLevel | undefined,
+  meta: { agentName: string; effectiveProvider: string | undefined; effectiveModel: string | undefined },
+): ThinkingLevel | undefined {
+  const validParentThinking = isThinkingLevel(parentThinkingLevel) ? parentThinkingLevel : undefined;
+
+  // Inherit path (unset or explicit null in agent_overrides): propagate clamped parent
+  // session thinking level when both targetModel and parentThinkingLevel are known so
+  // fresh child sessions do not restore a stale last-thinking-level.json preference.
+  if (requestedThinking === undefined) {
+    if (targetModel && validParentThinking !== undefined) {
+      return clampThinkingLevel(targetModel, validParentThinking);
+    }
+    return undefined;
+  }
+
+  // Target model metadata unavailable (registry miss, alias, or unpinned cron child):
+  // "off" is universally supported; never pass an unverified reasoning level unchecked.
+  if (!targetModel) {
+    if (requestedThinking === "off") return "off";
+    log.warn("subagent_thinking_unverified_model_fallback", {
+      agent: meta.agentName,
+      provider: meta.effectiveProvider ?? null,
+      model: meta.effectiveModel ?? null,
+      requestedThinking,
+      parentThinkingLevel: validParentThinking ?? null,
+      fallbackThinking: null,
+    });
+    return undefined;
+  }
+
+  const supportedLevels = getSupportedThinkingLevels(targetModel);
+  if (supportedLevels.includes(requestedThinking)) {
+    return requestedThinking;
+  }
+
+  const fallbackThinking = validParentThinking !== undefined
+    ? clampThinkingLevel(targetModel, validParentThinking)
+    : undefined;
+  log.warn("subagent_thinking_unsupported_fallback", {
+    agent: meta.agentName,
+    provider: meta.effectiveProvider ?? null,
+    model: meta.effectiveModel ?? null,
+    requestedThinking,
+    supportedLevels,
+    parentThinkingLevel: validParentThinking ?? null,
+    fallbackThinking: fallbackThinking ?? null,
+  });
+  return fallbackThinking;
+}
+
 /**
- * Assemble model/provider, Pi CLI flags, resolved system prompt, and child env
+ * Assemble model/provider/thinking, Pi CLI flags, resolved system prompt, and child env
  * for either a sync or async subagent invocation.
  */
 export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): SubagentChildSpec {
@@ -167,6 +282,10 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     persistSession,
     parentModelId,
     parentProvider,
+    parentModel,
+    targetModel,
+    modelRegistry,
+    parentThinkingLevel,
     parentSessionId = "",
     displayName,
     parentPidashSessionId,
@@ -176,13 +295,31 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     onWarn,
   } = opts;
 
-  const { model: effectiveModel, provider: effectiveProvider } = resolveAgentModelProvider(
+  const {
+    model: effectiveModel,
+    provider: effectiveProvider,
+    thinking: requestedThinking,
+  } = resolveAgentModelProvider(
     agentName,
     agent,
     parentModelId,
     parentProvider,
     cwd,
     explicit,
+  );
+
+  const resolvedTargetModel = resolveTargetModelForThinking(
+    effectiveProvider,
+    effectiveModel,
+    targetModel,
+    modelRegistry,
+    parentModel,
+  );
+  const effectiveThinking = resolveEffectiveThinkingLevel(
+    requestedThinking,
+    resolvedTargetModel,
+    parentThinkingLevel,
+    { agentName, effectiveProvider, effectiveModel },
   );
 
   const args: string[] = mode === "async"
@@ -205,6 +342,7 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
 
   if (effectiveModel) args.push("--model", effectiveModel);
   if (effectiveProvider) args.push("--provider", effectiveProvider);
+  if (effectiveThinking) args.push("--thinking", effectiveThinking);
   args.push(...trailToolsArgs(agent.tools, cwd));
 
   let resolvedPrompt = "";
@@ -273,9 +411,17 @@ export function buildSubagentChildSpec(opts: SubagentChildSpecOptions): Subagent
     disablePidash,
     model: effectiveModel,
     provider: effectiveProvider,
+    thinking: effectiveThinking ?? null,
     persistSession,
     hasPrompt: Boolean(resolvedPrompt),
   });
 
-  return { effectiveModel, effectiveProvider, args, resolvedPrompt, env };
+  return {
+    effectiveModel,
+    effectiveProvider,
+    ...(effectiveThinking !== undefined ? { effectiveThinking } : {}),
+    args,
+    resolvedPrompt,
+    env,
+  };
 }
