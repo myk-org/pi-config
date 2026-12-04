@@ -1973,8 +1973,14 @@ function formatUsageRangeLabel(raw) {
   return (raw && raw.period) || usagePeriod;
 }
 
+function currentScopedActiveDays() {
+  if (!usageData || !Array.isArray(usageData.active_days)) return [];
+  if (usageActiveDaysScopeKey !== currentUsageScopeKey()) return [];
+  return usageData.active_days;
+}
+
 function syncCalendarMonthToAnchor() {
-  const activeDays = (usageData && Array.isArray(usageData.active_days)) ? usageData.active_days : [];
+  const activeDays = currentScopedActiveDays();
   const latestActive = activeDays.length ? activeDays[activeDays.length - 1] : "";
   const anchor = (isValidIsoDay(usageFromDay) && usageFromDay)
     || (isValidIsoDay(usageToDay) && usageToDay)
@@ -2031,7 +2037,7 @@ function renderUsageCalendar() {
   const grid = document.getElementById("usage-cal-grid");
   if (!grid) return;
 
-  const activeSet = new Set((usageData && Array.isArray(usageData.active_days)) ? usageData.active_days : []);
+  const activeSet = new Set(currentScopedActiveDays());
   const todayStr = localTodayIso();
   const firstDow = new Date(Date.UTC(usageCalYear, usageCalMonth, 1)).getUTCDay();
   const daysInMonth = new Date(Date.UTC(usageCalYear, usageCalMonth + 1, 0)).getUTCDate();
@@ -2575,8 +2581,12 @@ async function fetchUsage(force) {
     const data = await res.json();
     if (reqSeq !== usageRequestSeq) return;
     if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+    const prevScopeKey = usageActiveDaysScopeKey;
     usageData = data;
     usageActiveDaysScopeKey = scopeKey;
+    if (usageCalendarOpen && scopeKey !== prevScopeKey && !hasCustomDateRange()) {
+      syncCalendarMonthToAnchor();
+    }
     renderUsageView(usageData);
   } catch (err) {
     if (reqSeq !== usageRequestSeq) return;
@@ -3194,7 +3204,13 @@ function applyUrlAndStorageState(fromPopstate) {
       const prevTo = usageToDay;
       const nextView = applyUrlAndStorageState(true);
       if (nextView === "usage") {
-        const needFetch = !usageData || usagePeriod !== prevPeriod || usageFromDay !== prevFrom || usageToDay !== prevTo;
+        const scopeMismatch = usageCalendarOpen && usageActiveDaysScopeKey !== currentUsageScopeKey();
+        const needFetch =
+          !usageData
+          || usagePeriod !== prevPeriod
+          || usageFromDay !== prevFrom
+          || usageToDay !== prevTo
+          || scopeMismatch;
         setActiveView("usage", { updateUrl: false, forceFetch: needFetch });
       } else if (activeView !== "status") {
         setActiveView("status", { updateUrl: false });

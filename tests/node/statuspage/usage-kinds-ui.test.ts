@@ -418,4 +418,23 @@ describe("Status Page Usage calendar picker (#1645)", () => {
       dom.window.close();
     }
   });
+
+  it("refetches scoped active_days on popstate navigation while calendar is open", async () => {
+    const { dom, fetchedUrls } = await mountStatuspageUsageDom({
+      url: "http://127.0.0.1:47145/?view=usage&period=all",
+    });
+    try {
+      dom.window.document.getElementById("usage-calendar-trigger").click();
+      await new Promise((r) => setTimeout(r, 20));
+      const countBefore = fetchedUrls.length;
+      dom.window.history.pushState({}, "", "/?view=usage&period=all&project=%2Fworkspace%2Fdemo");
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await new Promise((r) => setTimeout(r, 40));
+
+      const afterUrls = fetchedUrls.slice(countBefore);
+      assert.ok(afterUrls.some((u) => u.includes("active_days_project=%2Fworkspace%2Fdemo")));
+    } finally {
+      dom.window.close();
+    }
+  });
 });

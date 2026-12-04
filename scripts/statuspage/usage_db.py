@@ -1353,7 +1353,7 @@ def query_usage(
         for fpath, sess in proj["sessions"].items():
             sid = str(sess["session_id"])
             # Period-invariant per-file key so switching periods never maps one copy to another.
-            s_key = f"{sid}#{hashlib.sha256(fpath.encode('utf-8')).hexdigest()[:8]}"
+            s_key = _session_key_for_file(sid, fpath)
             s_cost = round(float(sess["cost_usd"]), 6)
             s_models = _finalize_models(sess["models"], s_cost, int(sess["total_tokens"]))
             s_kinds = _finalize_kinds(sess["kinds"], s_cost, int(sess["total_tokens"]))

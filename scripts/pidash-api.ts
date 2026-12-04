@@ -2043,11 +2043,6 @@ function finalizeUsageKinds(
   return rows;
 }
 
-/**
- * Strictly read-only query against the Status Page incremental SQLite usage DB
- * (`~/.pi/statuspage/usage.db` or `PI_STATUSPAGE_USAGE_DB`). Never creates files
- * or mutates the DB; returns a graceful empty payload when the DB does not exist.
- */
 function sessionKeyForFile(sessionId: string, filePath: string): string {
   return `${sessionId}#${createHash("sha256").update(filePath).digest("hex").slice(0, 8)}`;
 }
@@ -2113,6 +2108,11 @@ function queryUsageActiveDays(
   return Array.from(daySet).sort();
 }
 
+/**
+ * Strictly read-only query against the Status Page incremental SQLite usage DB
+ * (`~/.pi/statuspage/usage.db` or `PI_STATUSPAGE_USAGE_DB`). Never creates files
+ * or mutates the DB; returns a graceful empty payload when the DB does not exist.
+ */
 export function collectUsage(
   deps: PidashApiDeps,
   periodParam: string | null,
@@ -2418,7 +2418,7 @@ export function collectUsage(
       const sessionsOut: UsageSessionSummary[] = [];
       for (const [fPath, sess] of proj.sessions.entries()) {
         // Period-invariant per-file key so switching periods never maps one copy to another.
-        const sKey = `${sess.session_id}#${createHash("sha256").update(fPath).digest("hex").slice(0, 8)}`;
+        const sKey = sessionKeyForFile(sess.session_id, fPath);
         const sCost = roundUsageCost(sess.cost_usd);
         sessionsOut.push({
           session_key: sKey,

@@ -362,6 +362,7 @@ export function UsagePanel({ session, notify }: Props) {
   });
   const [treeFilter, setTreeFilter] = useState("");
   const [data, setData] = useState<UsageApiResponse | null>(null);
+  const [activeDaysScopeKey, setActiveDaysScopeKey] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [daemonStatuspagePort, setDaemonStatuspagePort] = useState<number | null>(null);
@@ -433,8 +434,18 @@ export function UsagePanel({ session, notify }: Props) {
         if (!res.ok) {
           throw new Error(body?.error || `HTTP ${res.status}`);
         }
+        const prevScopeKey = activeDaysScopeKeyRef.current;
         activeDaysScopeKeyRef.current = scopeKey;
+        setActiveDaysScopeKey(scopeKey);
         setData(body as UsageApiResponse);
+        if (scopeKey !== prevScopeKey && !targetFrom && !targetTo) {
+          const days = Array.isArray(body?.active_days) ? body.active_days : [];
+          const latest = days.length > 0 ? days[days.length - 1] : "";
+          if (isValidIsoDay(latest)) {
+            const [y, m] = latest.split("-").map(Number);
+            setCalMonth({ year: y, month: m - 1 });
+          }
+        }
         log.debug("loaded usage data", {
           period: targetPeriod,
           from: targetFrom || null,
@@ -620,7 +631,13 @@ export function UsagePanel({ session, notify }: Props) {
     },
   );
 
-  const activeDaysSet = useMemo(() => new Set(data?.active_days ?? []), [data?.active_days]);
+  const scopedActiveDays = useMemo(() => {
+    if (!data || !Array.isArray(data.active_days)) return [];
+    if (activeDaysScopeKey !== currentScopeKey) return [];
+    return data.active_days;
+  }, [data, activeDaysScopeKey, currentScopeKey]);
+
+  const activeDaysSet = useMemo(() => new Set(scopedActiveDays), [scopedActiveDays]);
   const calendarCells = useMemo(() => buildCalendarMonthCells(calMonth.year, calMonth.month), [calMonth.year, calMonth.month]);
   const activeRangeLabel = useMemo(
     () => formatUsageRangeLabel(data?.period ?? period, data?.date_range ?? { from: fromDay || null, to: toDay || null }),
@@ -632,20 +649,18 @@ export function UsagePanel({ session, notify }: Props) {
     return fromDay ? `From ${fromDay}` : `Until ${toDay}`;
   }, [hasCustomRange, fromDay, toDay]);
   const calendarCopyText = useMemo(() => {
-    const activeList = data?.active_days ?? [];
     return [
       `Selected Range: ${activeRangeLabel}`,
-      `Active Usage Days (${activeList.length}): ${activeList.length > 0 ? activeList.join(", ") : "none"}`,
+      `Active Usage Days (${scopedActiveDays.length}): ${scopedActiveDays.length > 0 ? scopedActiveDays.join(", ") : "none"}`,
     ].join("\n");
-  }, [activeRangeLabel, data?.active_days]);
+  }, [activeRangeLabel, scopedActiveDays]);
 
   const toggleCalendarOpen = () => {
     setCalendarOpen((prev) => {
       const next = !prev;
       setCalError(null);
       if (next) {
-        const activeList = data?.active_days ?? [];
-        const latestActive = activeList.length > 0 ? activeList[activeList.length - 1] : "";
+        const latestActive = scopedActiveDays.length > 0 ? scopedActiveDays[scopedActiveDays.length - 1] : "";
         const anchor =
           (isValidIsoDay(fromDay) ? fromDay : "") ||
           (isValidIsoDay(toDay) ? toDay : "") ||

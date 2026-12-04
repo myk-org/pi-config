@@ -1329,4 +1329,57 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
 
     assert.ok(requestedUrls.some((u) => u.includes("active_days_project=%2Fworkspace%2Falpha")));
   });
+
+  it("hides stale scope active_days after a failed scope-change fetch", async () => {
+    let callCount = 0;
+    const allPayload = {
+      ...makeMockUsagePayload("today", 1.25),
+      date_range: { from: null, to: null },
+      active_days: ["2026-05-10"],
+    };
+    globalThis.fetch = (async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return { ok: true, status: 200, json: async () => allPayload };
+      }
+      return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+    }) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Open calendar in All Projects scope (marks 2026-05-10 active).
+    const trigger = elements(container, "button").find((b) => b.getAttribute("data-testid") === "usage-calendar-trigger");
+    await act(async () => {
+      (trigger as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const dayBefore = elements(container, "button").find((b) => b.getAttribute("data-cal-day") === "2026-05-10");
+    assert.equal(dayBefore?.getAttribute("data-active-day"), "true");
+
+    // Drill into alpha project while calendar is open; scope fetch fails (HTTP 500).
+    const topBtn = elements(container, "button").find((b) => b.textContent.includes("Top 5 Projects"));
+    await act(async () => {
+      (topBtn as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const projBtn = elements(container, "button").find((b) => b.textContent.includes("alpha"));
+    await act(async () => {
+      (projBtn as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Previous All-Projects active_days must not remain marked on alpha after failed scope fetch.
+    const dayAfter = elements(container, "button").find((b) => b.getAttribute("data-cal-day") === "2026-05-10");
+    assert.equal(dayAfter?.getAttribute("data-active-day"), "false");
+  });
 });
