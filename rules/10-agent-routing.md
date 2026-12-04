@@ -35,10 +35,10 @@ Route by intent, not just tool:
   env `PI_ENFORCE_AGENT_ROUTING`). Under `"overrides"`, direct top-level orchestrator `bash` invocations of `test-runner` (`pytest`, `tox`, `prek`, `pre-commit`,
   `npm test`, `npm run test`, `npx tsx --test`, `node --test`, `vitest`, `jest`, `go test`, `cargo test`, `mvn test`, `gradle test`), `github-expert` (`gh ...`),
   and mutating `git-expert` subcommands (`commit`, `push`, `pull`, `fetch`, `checkout`, `switch`, `branch` mutations, `merge`, `rebase`, `worktree` mutations,
-  `add`, `reset`, `cherry-pick`, `tag` mutations, `stash` mutations) are blocked whenever that specialist has a non-null `agent_overrides` entry or `agent_model`
-  is set (under `"all"`, always blocked for top-level orchestrator). Read-only `git` commands (`status`, `diff`, `log`, `rev-parse`, `show`, `ls-files`,
-  `branch --show-current`/`-a`/`-l`/`--list`, `worktree list`, `tag -l`/`--list`, `stash list`/`show`), subagents (`PI_SUBAGENT_CHILD=1`), `myk-pi-tools`,
-  `statuspage.py`, `.dev/deploy-*.sh`, and `enforcement_allowed_commands` entries remain allowed.
+  `add`, `reset`, `cherry-pick`, `rm`, `restore`, `revert`, `update-index`, `mv`, `am`, `clean`, `tag` mutations, `stash` mutations) are blocked whenever that
+  specialist has a non-null `agent_overrides` entry or `agent_model` is set (under `"all"`, always blocked for top-level orchestrator). Read-only `git` commands
+  (`status`, `diff`, `log`, `rev-parse`, `show`, `ls-files`, `branch --show-current`/`-a`/`-l`/`--list`, `worktree list`, `tag -l`/`--list`, `stash list`/`show`),
+  subagents (`PI_SUBAGENT_CHILD=1`), `myk-pi-tools`, `statuspage.py`, `.dev/deploy-*.sh`, and `enforcement_allowed_commands` entries remain allowed.
 - **External library/framework docs (MANDATORY):** never fetch directly — delegate to `docs-fetcher` (uses `llms.txt` first). Skip for stdlib-only or docs already fetched
   in this conversation.
 

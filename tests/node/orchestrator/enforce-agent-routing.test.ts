@@ -14,6 +14,7 @@ import {
   evaluateBashPolicy,
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
+import { executeAction } from "../../../extensions/orchestrator/enforcement-rules.js";
 import {
   SETTINGS_KEYS,
   clearSettingsCache,
@@ -372,6 +373,13 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     "git add extensions/orchestrator/bash-policy.ts",
     "git reset --soft HEAD~1",
     "git cherry-pick abc1234",
+    "git rm foo.ts",
+    "git restore foo.ts",
+    "git revert HEAD",
+    "git update-index --assume-unchanged foo.ts",
+    "git mv a.ts b.ts",
+    "git am patch.mbox",
+    "git clean -fd",
     "git tag v1.0.0",
     "git tag -a v1.0.0 -m 'release'",
     "git tag -d v1.0.0",
@@ -447,6 +455,85 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     const res = checkSpecialistDelegationBlock("rtk pytest -q", repoDir);
     assert.ok(res && "block" in res);
     assert.match(res.reason, /test-runner/);
+  });
+
+  it("blocks git staging wrapped with rtk", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock("rtk git add file.ts", repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /git-expert/);
+  });
+
+  it("blocks git staging wrapped with path-qualified rtk", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock("/usr/local/bin/rtk proxy git add file.ts", repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /git-expert/);
+  });
+
+  it("blocks git staging hidden after quoted closing paren inside substitution", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock('echo "$(printf \')\'; git add file.ts)"', repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /git-expert/);
+  });
+
+  it("allows escaped dollar substitution inside double quotes", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    assert.equal(checkSpecialistDelegationBlock('echo "\\$(git add file.ts)"', repoDir), undefined);
+  });
+
+  it("allows escaped backtick substitution inside double quotes", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    assert.equal(checkSpecialistDelegationBlock('echo "\\`pytest -q\\`"', repoDir), undefined);
+  });
+
+  it("blocks deeply chained eval test invocations", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock("eval eval eval eval pytest -q", repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /test-runner/);
+  });
+
+  it("blocks deeply nested bash -c test invocations", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock(
+      'bash -c "bash -c \\"bash -c \'bash -c pytest\'\\""',
+      repoDir,
+    );
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /test-runner/);
+  });
+
+  it("blocks python -m pytest even when an argument names statuspage.py", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock("python -m pytest /tmp/statuspage.py", repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /test-runner/);
+  });
+
+  it("blocks uv run pytest even when an argument names statuspage.py", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock("uv run pytest scripts/statuspage/statuspage.py", repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /test-runner/);
+  });
+
+  it("accepts comma-separated enforcement_allowed_commands in executeAction", () => {
+    writeProjectSettings({
+      enforcement_allowed_commands: "pytest, echo allowlist-ok",
+    });
+    const res = executeAction("echo allowlist-ok", repoDir);
+    assert.equal(res.success, true);
+    assert.match(res.output, /allowlist-ok/);
+  });
+
+  it("steers block reason to enforce_agent_routing rather than enforcement_allowed_commands", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock("pytest -q", repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /enforce_agent_routing/);
+    assert.doesNotMatch(res.reason, /enforcement_allowed_commands/);
   });
 
   it("blocks mutating git chained after read-only git status", () => {

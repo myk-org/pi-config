@@ -2758,6 +2758,13 @@ const MUTATING_GIT_SUBCOMMANDS = new Set([
   "add",
   "reset",
   "cherry-pick",
+  "rm",
+  "restore",
+  "revert",
+  "update-index",
+  "mv",
+  "am",
+  "clean",
 ]);
 
 const GIT_BRANCH_MUTATING_FLAGS = new Set([
@@ -2877,18 +2884,49 @@ const NPM_VALUE_FLAGS = new Set([
 
 const DEPLOY_SCRIPT_RE = /(?:^|\/)\.dev\/deploy-[^/\s]*\.sh$/;
 const SAFE_HELPER_SCRIPT_RE = /(?:^|\/)statuspage\.py$/;
-const SCRIPT_EXEC_RUNNERS = new Set(["bash", "sh", "zsh", "dash", "ksh", "python", "python3", "uv"]);
+
+function firstShellScriptOperand(tokens: string[]): string | null {
+  for (let i = 1; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok === "--") return tokens[i + 1] ?? null;
+    if (/^-[a-zA-Z]*c/.test(tok)) return null;
+    if (tok === "-o" || tok === "+o") {
+      i++;
+      continue;
+    }
+    if (tok.startsWith("-") || tok.startsWith("+")) continue;
+    return tok;
+  }
+  return null;
+}
+
+function firstPythonScriptOperand(tokens: string[]): string | null {
+  for (let i = 1; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok === "-m" || tok === "-c") return null;
+    if (tok === "--") return tokens[i + 1] ?? null;
+    if (tok === "-W" || tok === "-X") {
+      i++;
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    return tok;
+  }
+  return null;
+}
 
 function isSafeExemptCommand(tokens: string[]): boolean {
   if (tokens.length === 0) return false;
   const cmdBase = basename(tokens[0]!).toLowerCase();
   if (cmdBase === "myk-pi-tools" || cmdBase.startsWith("myk-pi-tools@")) return true;
   if (DEPLOY_SCRIPT_RE.test(tokens[0]!) || SAFE_HELPER_SCRIPT_RE.test(tokens[0]!)) return true;
-  if (SCRIPT_EXEC_RUNNERS.has(cmdBase) || /^python3\.\d+$/.test(cmdBase)) {
-    for (let i = 1; i < tokens.length; i++) {
-      const tok = tokens[i]!;
-      if (DEPLOY_SCRIPT_RE.test(tok) || SAFE_HELPER_SCRIPT_RE.test(tok)) return true;
-    }
+  if (SHELL_NAMES.has(cmdBase)) {
+    const script = firstShellScriptOperand(tokens);
+    return script !== null && DEPLOY_SCRIPT_RE.test(script);
+  }
+  if (/^python(?:3(?:\.\d+)?)?$/.test(cmdBase)) {
+    const script = firstPythonScriptOperand(tokens);
+    return script !== null && SAFE_HELPER_SCRIPT_RE.test(script);
   }
   return false;
 }
@@ -2913,6 +2951,10 @@ function unwrapTransparentCommand(tokens: string[]): string[] {
     if (idx >= normalized.length) return [];
 
     const head = basename(normalized[idx]!).toLowerCase();
+    if (head === "rtk") {
+      idx = skipRtkPrefix(normalized, idx);
+      continue;
+    }
     if (head === "env") {
       idx++;
       while (idx < normalized.length) {
@@ -3283,7 +3325,6 @@ function classifySpecialistTokens(
   segmentText: string,
 ): SpecialistCommandMatch | null {
   if (rawCommandTokens.length === 0) return null;
-  if (isSafeExemptCommand(rawCommandTokens)) return null;
 
   const resolvedTokens = unwrapRunnerCommand(rawCommandTokens);
   if (resolvedTokens.length === 0) return null;
@@ -3542,8 +3583,143 @@ function classifySpecialistTokens(
   return null;
 }
 
+const MAX_DELEGATION_SCAN_DEPTH = 8;
+
+/**
+ * Quote-aware and backslash-escape-aware extractor for executable command and
+ * process substitutions (`$(...)`, `<(...)`, `>(...)`, `` `...` ``).
+ * - Single-quoted spans are completely inert.
+ * - Backslash-escaped `\$`, `` \` ``, `\<`, `\>` (outside or inside double quotes) are literal text, not substitutions.
+ * - Parentheses inside quoted strings within `$(...)` (e.g. `$(printf ')'; git add f)`) do not prematurely close extraction.
+ */
+function extractExecutableSubstitutions(script: string): string[] {
+  const results: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < script.length) {
+      i++;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') {
+        inDouble = false;
+        continue;
+      }
+      if (ch === "$" && script[i + 1] === "(") {
+        const close = scanBalancedParen(script, i + 1, {
+          honorComments: true,
+          honorHeredocs: true,
+          honorAnsiC: true,
+          honorBacktick: true,
+          recurseDoubleQuote: true,
+          unquotedEscapes: true,
+        });
+        if (close !== null) {
+          results.push(script.slice(i + 2, close));
+          i = close;
+          continue;
+        }
+      }
+      if (ch === "`") {
+        const close = scanBacktickEnd(script, i);
+        if (close !== null) {
+          results.push(script.slice(i + 1, close).replace(/\\([$`\\"])/g, "$1"));
+          i = close;
+          continue;
+        }
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if ((ch === "$" || ch === "<" || ch === ">") && script[i + 1] === "(") {
+      const close = scanBalancedParen(script, i + 1, {
+        honorComments: true,
+        honorHeredocs: true,
+        honorAnsiC: true,
+        honorBacktick: true,
+        recurseDoubleQuote: true,
+        unquotedEscapes: true,
+      });
+      if (close !== null) {
+        results.push(script.slice(i + 2, close));
+        i = close;
+        continue;
+      }
+    }
+    if (ch === "`") {
+      const close = scanBacktickEnd(script, i);
+      if (close !== null) {
+        results.push(script.slice(i + 1, close));
+        i = close;
+        continue;
+      }
+    }
+  }
+
+  return results;
+}
+
+function tokenizeDelegationWords(text: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let has = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote) {
+      if (quote === '"' && ch === "\\" && i + 1 < text.length) {
+        const next = text[i + 1]!;
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          current += next;
+          i++;
+          continue;
+        }
+      }
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      has = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      current += text[i + 1]!;
+      i++;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (has) tokens.push(current);
+      current = "";
+      has = false;
+      continue;
+    }
+    current += ch;
+    has = true;
+  }
+  if (has) tokens.push(current);
+  return tokens;
+}
+
 function collectSpecialistMatches(script: string, depth = 0): SpecialistCommandMatch[] {
-  if (depth > 3 || !script.trim()) return [];
+  if (!script.trim()) return [];
+  const canRecurse = depth < MAX_DELEGATION_SCAN_DEPTH;
   const withoutHeredocs = stripHeredocBodies(script);
   const withoutComments = stripUnquotedShellComments(withoutHeredocs);
   const collapsed = withoutComments.replace(/\\\r?\n/g, " ");
@@ -3553,21 +3729,21 @@ function collectSpecialistMatches(script: string, depth = 0): SpecialistCommandM
     const segText = seg.text.trim();
     if (!segText) continue;
 
-    // Inspect command substitutions (`$(...)` / backticks) inside the segment outside single quotes.
-    if (/[$<>]\(|`/.test(segText)) {
-      for (const sub of extractSubshells(segText)) {
+    // Inspect executable command/process substitutions (`$(...)` / backticks) respecting quotes and escapes.
+    if (canRecurse && (/[$<>]\(|`/.test(segText))) {
+      for (const sub of extractExecutableSubstitutions(segText)) {
         matches.push(...collectSpecialistMatches(sub, depth + 1));
       }
     }
 
-    const tokens = tokenize(segText);
+    const tokens = tokenizeDelegationWords(segText);
     if (tokens.length === 0) continue;
     const rawCommandTokens = unwrapTransparentCommand(tokens);
     if (rawCommandTokens.length === 0) continue;
 
     const head = basename(rawCommandTokens[0]!).toLowerCase();
     // Descend into `bash -c <script>` / `sh -c <script>` / `eval <script>`
-    if (SHELL_NAMES.has(head)) {
+    if (canRecurse && SHELL_NAMES.has(head)) {
       let descended = false;
       for (let i = 1; i < rawCommandTokens.length - 1; i++) {
         const tok = rawCommandTokens[i]!;
@@ -3583,9 +3759,28 @@ function collectSpecialistMatches(script: string, depth = 0): SpecialistCommandM
       }
       if (descended) continue;
     } else if (head === "eval" && rawCommandTokens.length > 1) {
-      const innerArgs = rawCommandTokens.slice(1).filter((t, i) => !(i === 0 && t === "--"));
+      // Collapse consecutive leading `eval` invocations iteratively so `eval eval eval eval pytest`
+      // never exhausts the recursion depth budget.
+      let innerArgs = rawCommandTokens.slice(1);
+      while (innerArgs.length > 0) {
+        if (innerArgs[0] === "--") {
+          innerArgs = innerArgs.slice(1);
+          break;
+        }
+        if (basename(innerArgs[0]!).toLowerCase() === "eval") {
+          innerArgs = innerArgs.slice(1);
+          continue;
+        }
+        break;
+      }
       if (innerArgs.length > 0) {
-        matches.push(...collectSpecialistMatches(innerArgs.join(" "), depth + 1));
+        if (canRecurse) {
+          matches.push(...collectSpecialistMatches(innerArgs.join(" "), depth + 1));
+        } else {
+          const unwrapped = unwrapTransparentCommand(innerArgs);
+          const hit = classifySpecialistTokens(unwrapped, innerArgs.join(" "));
+          if (hit) matches.push(hit);
+        }
         continue;
       }
     }
@@ -3600,7 +3795,7 @@ function collectSpecialistMatches(script: string, depth = 0): SpecialistCommandM
 function parseEnforcementAllowedEntries(rawSetting: unknown): string[] {
   if (typeof rawSetting !== "string" || !rawSetting.trim()) return [];
   return rawSetting
-    .split(",")
+    .split(/,|(?<!\btest):/)
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
 }
@@ -3705,7 +3900,7 @@ export function checkSpecialistDelegationBlock(
       reason:
         `\u26d4 Direct \`${match.matchedCommand}\` is blocked by enforce_agent_routing="${mode}". ` +
         `Delegate to subagent(agent="${match.specialist}", task="...", cwd="${cwd}") instead ` +
-        `(or adjust enforce_agent_routing / enforcement_allowed_commands via /pi-config-settings).`,
+        `(or change enforce_agent_routing / agent_overrides via /pi-config-settings).`,
     };
   }
 

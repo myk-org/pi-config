@@ -455,10 +455,10 @@ export function executeAction(
   cwd: string,
 ): ActionResult {
   // Optional allowlist — if enforcement_allowed_commands setting is set,
-  // only permit exact-match commands (colon-separated)
+  // only permit exact-match commands (comma- or colon-separated)
   const allowedEnv = getSetting(cwd, "enforcement_allowed_commands") as string;
   if (allowedEnv) {
-    const allowlist = allowedEnv.split(":").map(s => s.trim()).filter(Boolean);
+    const allowlist = allowedEnv.split(/[:,]/).map(s => s.trim()).filter(Boolean);
     // Exact match only — no prefix matching to prevent shell chaining bypass
     // Both sides trimmed to avoid whitespace mismatches from storage
     const commandTrimmed = command.trim();
