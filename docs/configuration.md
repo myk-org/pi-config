@@ -138,6 +138,22 @@ export PI_DCO=true
 
 See [Managing Custom Agents](managing-custom-agents.html) for details.
 
+### `enforce_agent_routing`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `enforce_agent_routing` | string (`"off"`, `"overrides"`, `"all"`) | `"overrides"` | `PI_ENFORCE_AGENT_ROUTING` | Mechanically blocks direct top-level orchestrator `bash` invocations for mapped CLI specialists (`test-runner`, `github-expert`, and mutating `git-expert` commands). | `"overrides"` blocks only specialists with a non-null `agent_overrides` entry (provider or model) or whenever `agent_model` is set; `"all"` blocks all mapped CLI specialists regardless of overrides; `"off"` disables mechanical blocking (prompt-only routing). Read-only `git` commands (`status`, `diff`, `log`, `rev-parse`, `show`, `ls-files`, `branch --show-current`/`-a`/`-l`/`--list`, `worktree list`, `tag -l`/`--list`, `stash list`/`show`), subagent child processes (`PI_SUBAGENT_CHILD=1`), `myk-pi-tools`, `statuspage.py`, `.dev/deploy-*.sh`, and `enforcement_allowed_commands` entries are never blocked. |
+
+```json
+{
+  "enforce_agent_routing": "overrides"
+}
+```
+
+```bash
+export PI_ENFORCE_AGENT_ROUTING=all
+```
+
 ## Review & PR Keys
 
 ### `comment_signature`

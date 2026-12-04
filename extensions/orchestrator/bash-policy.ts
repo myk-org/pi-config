@@ -16,6 +16,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { isValidPeerContainerName } from "../coms/podman-peer-helpers.js";
 import { escapeRegExp, getProjectDataDir, realpathNearestExisting, sanitizeModelId } from "./utils.js";
 import {
+  type AgentOverrides,
   getGlobalSettingsPath,
   getSetting,
   getSettingsPath,
@@ -2717,6 +2718,997 @@ export function checkTempFileEnforcement(command: string, cwd: string): Enforcem
       };
     }
   }
+  return undefined;
+}
+
+// ── Specialist Agent Routing Delegation Gate (#1648) ────────────────────────
+
+type MappedSpecialistAgent = "test-runner" | "github-expert" | "git-expert";
+
+interface SpecialistCommandMatch {
+  specialist: MappedSpecialistAgent;
+  matchedCommand: string;
+  /** Tokens starting at the unwrapped executable (e.g. ["pytest", "-q"] or ["git", "commit", ...]). */
+  resolvedTokens: string[];
+  /** Tokens of the segment after env/shell-keyword prefixes (before uv/python unwrapping). */
+  rawCommandTokens: string[];
+  /** Raw trimmed segment text. */
+  segmentText: string;
+}
+
+const DIRECT_TEST_RUNNER_BINS = new Set([
+  "pytest",
+  "py.test",
+  "tox",
+  "prek",
+  "pre-commit",
+  "vitest",
+  "jest",
+]);
+
+const MUTATING_GIT_SUBCOMMANDS = new Set([
+  "commit",
+  "push",
+  "pull",
+  "fetch",
+  "checkout",
+  "switch",
+  "merge",
+  "rebase",
+  "add",
+  "reset",
+  "cherry-pick",
+]);
+
+const GIT_BRANCH_MUTATING_FLAGS = new Set([
+  "-d",
+  "-D",
+  "--delete",
+  "-m",
+  "-M",
+  "--move",
+  "-c",
+  "-C",
+  "--copy",
+  "-u",
+  "--set-upstream-to",
+  "--unset-upstream",
+  "--edit-description",
+  "--create-reflog",
+  "-f",
+  "--force",
+]);
+
+const GIT_BRANCH_LIST_VALUE_FLAGS = new Set([
+  "--contains",
+  "--no-contains",
+  "--merged",
+  "--no-merged",
+  "--points-at",
+  "--sort",
+  "--format",
+  "--color",
+  "--column",
+  "--abbrev",
+]);
+
+const GIT_TAG_MUTATING_FLAGS = new Set([
+  "-d",
+  "--delete",
+  "-a",
+  "--annotate",
+  "-s",
+  "--sign",
+  "-f",
+  "--force",
+  "-m",
+  "--message",
+  "-F",
+  "--file",
+  "-u",
+  "--local-user",
+]);
+
+const UV_RUN_VALUE_FLAGS = new Set([
+  "--group",
+  "--with",
+  "--with-editable",
+  "--with-requirements",
+  "--python",
+  "-p",
+  "--directory",
+  "--project",
+  "--package",
+  "--extra",
+  "--env-file",
+  "--index",
+  "--default-index",
+  "--index-url",
+  "--extra-index-url",
+  "--find-links",
+  "-f",
+  "--cache-dir",
+  "--config-file",
+  "--color",
+  "--script",
+  "--from",
+  "--python-preference",
+  "--python-fetch",
+  "--resolution",
+  "--prerelease",
+  "--fork-strategy",
+  "--index-strategy",
+  "--keyring-provider",
+  "--exclude-newer",
+  "--link-mode",
+]);
+
+const NODE_VALUE_FLAGS = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "-C",
+  "--conditions",
+  "--tsconfig",
+  "-e",
+  "--eval",
+  "-p",
+  "--print",
+  "--env-file",
+  "--env-file-if-exists",
+  "--input-type",
+  "--title",
+  "--redirect-warnings",
+  "--inspect-port",
+]);
+
+const NPM_VALUE_FLAGS = new Set([
+  "--prefix",
+  "-C",
+  "--workspace",
+  "-w",
+  "--loglevel",
+  "--registry",
+  "--userconfig",
+  "--cache",
+]);
+
+const DEPLOY_SCRIPT_RE = /(?:^|\/)\.dev\/deploy-[^/\s]*\.sh$/;
+const SAFE_HELPER_SCRIPT_RE = /(?:^|\/)statuspage\.py$/;
+const SCRIPT_EXEC_RUNNERS = new Set(["bash", "sh", "zsh", "dash", "ksh", "python", "python3", "uv"]);
+
+function isSafeExemptCommand(tokens: string[]): boolean {
+  if (tokens.length === 0) return false;
+  const cmdBase = basename(tokens[0]!).toLowerCase();
+  if (cmdBase === "myk-pi-tools" || cmdBase.startsWith("myk-pi-tools@")) return true;
+  if (DEPLOY_SCRIPT_RE.test(tokens[0]!) || SAFE_HELPER_SCRIPT_RE.test(tokens[0]!)) return true;
+  if (SCRIPT_EXEC_RUNNERS.has(cmdBase) || /^python3\.\d+$/.test(cmdBase)) {
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (DEPLOY_SCRIPT_RE.test(tok) || SAFE_HELPER_SCRIPT_RE.test(tok)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strip transparent shell/execution wrappers (`env`, `command`, `exec`, `nohup`,
+ * `time`, `nice`, `timeout`, `sudo`, `rtk`, inline `VAR=val`, shell keywords)
+ * and return the slice starting at the real executable token.
+ */
+function unwrapTransparentCommand(tokens: string[]): string[] {
+  let idx = 0;
+  // Normalize glued subshell grouping parens on the leading token, e.g. `(pytest)` -> `pytest`.
+  const normalized = tokens.map((tok, i) => {
+    let t = tok;
+    if (i === 0) t = t.replace(/^[({]+/, "");
+    if (i === tokens.length - 1) t = t.replace(/[)}]+$/, "");
+    return t;
+  }).filter(Boolean);
+
+  for (let guard = 0; guard < 16 && idx < normalized.length; guard++) {
+    idx += skipToCommandWord(normalized.slice(idx));
+    if (idx >= normalized.length) return [];
+
+    const head = basename(normalized[idx]!).toLowerCase();
+    if (head === "env") {
+      idx++;
+      while (idx < normalized.length) {
+        const tok = normalized[idx]!;
+        if (tok === "--") {
+          idx++;
+          break;
+        }
+        if (tok === "-u" || tok === "-C" || tok === "-P" || tok === "--unset" || tok === "--chdir") {
+          idx += 2;
+          continue;
+        }
+        if (tok === "-S" || tok === "--split-string") {
+          const splitArg = normalized[idx + 1];
+          if (splitArg !== undefined) {
+            const expanded = [...tokenize(splitArg), ...normalized.slice(idx + 2)];
+            return unwrapTransparentCommand(expanded);
+          }
+          idx++;
+          continue;
+        }
+        if (tok.startsWith("-") && tok !== "-") {
+          idx++;
+          continue;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (head === "command") {
+      const next = normalized[idx + 1] ?? "";
+      // `command -v foo` / `command -V foo` is a lookup, not an execution.
+      if (/^-[vV]$/.test(next)) return [];
+      idx++;
+      while (idx < normalized.length && normalized[idx]!.startsWith("-")) {
+        if (normalized[idx] === "--") {
+          idx++;
+          break;
+        }
+        idx++;
+      }
+      continue;
+    }
+    if (head === "exec" || head === "nohup") {
+      idx++;
+      while (idx < normalized.length && normalized[idx]!.startsWith("-")) {
+        if (normalized[idx] === "--") {
+          idx++;
+          break;
+        }
+        if (head === "exec" && normalized[idx] === "-a") {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
+      continue;
+    }
+    if (head === "time") {
+      idx++;
+      while (idx < normalized.length && normalized[idx]!.startsWith("-")) {
+        if (normalized[idx] === "--") {
+          idx++;
+          break;
+        }
+        idx++;
+      }
+      continue;
+    }
+    if (head === "nice") {
+      idx++;
+      while (idx < normalized.length && normalized[idx]!.startsWith("-")) {
+        const tok = normalized[idx]!;
+        if (tok === "--") {
+          idx++;
+          break;
+        }
+        if (tok === "-n" || tok === "--adjustment") {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
+      continue;
+    }
+    if (head === "timeout") {
+      idx++;
+      while (idx < normalized.length && normalized[idx]!.startsWith("-")) {
+        const tok = normalized[idx]!;
+        if (tok === "--") {
+          idx++;
+          break;
+        }
+        if (tok === "-k" || tok === "-s" || tok === "--kill-after" || tok === "--signal") {
+          idx += 2;
+          continue;
+        }
+        idx++;
+      }
+      // Skip the duration operand.
+      if (idx < normalized.length) idx++;
+      continue;
+    }
+    if (head === "sudo") {
+      idx++;
+      while (idx < normalized.length) {
+        const tok = normalized[idx]!;
+        if (tok === "--") {
+          idx++;
+          break;
+        }
+        if (WRAPPER_VALUE_OPTIONS.has(tok) || tok === "-D") {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith("-") && tok !== "-") {
+          idx++;
+          continue;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+
+  return normalized.slice(idx);
+}
+
+/**
+ * Unwrap Python/project task runners (`uv run`, `uvx`, `poetry run`, `pipenv run`,
+ * `pdm run`, `hatch run`, `python -m <mod>`) into the underlying command tokens.
+ */
+function unwrapRunnerCommand(tokens: string[]): string[] {
+  if (tokens.length === 0) return tokens;
+  const cmd = basename(tokens[0]!).toLowerCase();
+
+  if (cmd === "uv" && tokens[1] === "run") {
+    let i = 2;
+    while (i < tokens.length) {
+      const tok = tokens[i]!;
+      if (tok === "--") {
+        i++;
+        break;
+      }
+      if (tok === "-m" || tok === "--module") {
+        const mod = tokens[i + 1];
+        if (!mod) return [];
+        const modBase = mod.toLowerCase();
+        if (modBase === "pytest" || modBase === "tox" || modBase === "pre_commit" || modBase === "prek") {
+          return [modBase === "pre_commit" ? "pre-commit" : modBase, ...tokens.slice(i + 2)];
+        }
+        return tokens;
+      }
+      if (UV_RUN_VALUE_FLAGS.has(tok)) {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith("-") && tok !== "-") {
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (i < tokens.length) {
+      return unwrapRunnerCommand(tokens.slice(i));
+    }
+    return tokens;
+  }
+
+  if (cmd === "uvx") {
+    let i = 1;
+    while (i < tokens.length) {
+      const tok = tokens[i]!;
+      if (tok === "--") {
+        i++;
+        break;
+      }
+      if (UV_RUN_VALUE_FLAGS.has(tok)) {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith("-") && tok !== "-") {
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (i < tokens.length) {
+      const target = tokens[i]!;
+      // Strip optional `@version` suffix (e.g. `pytest@latest`) for binary classification.
+      const normalizedTarget = target.includes("@") && !target.startsWith("@")
+        ? target.slice(0, target.indexOf("@"))
+        : target;
+      return [normalizedTarget, ...tokens.slice(i + 1)];
+    }
+    return tokens;
+  }
+
+  if ((cmd === "poetry" || cmd === "pipenv" || cmd === "pdm" || cmd === "hatch") && tokens[1] === "run") {
+    return unwrapRunnerCommand(tokens.slice(2));
+  }
+
+  if (/^python(?:3(?:\.\d+)?)?$/.test(cmd)) {
+    let i = 1;
+    while (i < tokens.length) {
+      const tok = tokens[i]!;
+      if (tok === "-m") {
+        const mod = tokens[i + 1]?.toLowerCase();
+        if (mod === "pytest" || mod === "tox" || mod === "pre_commit" || mod === "prek") {
+          return [mod === "pre_commit" ? "pre-commit" : mod, ...tokens.slice(i + 2)];
+        }
+        return tokens;
+      }
+      if (tok === "-c" || tok === "--") return tokens;
+      if (tok === "-W" || tok === "-X") {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        i++;
+        continue;
+      }
+      break;
+    }
+  }
+
+  return tokens;
+}
+
+function classifyMutatingGitCommand(tokens: string[]): string | null {
+  let i = 1;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (tok === "--") return null;
+    if (
+      GLOBAL_VALUE_OPTIONS.has(tok) ||
+      GLOBAL_LONG_VALUE_OPTIONS.has(tok) ||
+      tok === "--super-prefix" ||
+      tok === "--config-env"
+    ) {
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (i >= tokens.length) return null;
+
+  const sub = tokens[i]!.toLowerCase();
+  const args = tokens.slice(i + 1);
+
+  if (MUTATING_GIT_SUBCOMMANDS.has(sub)) {
+    return `git ${sub}`;
+  }
+
+  if (sub === "branch") {
+    if (args.length === 0) return null;
+    let hasExplicitListMode = false;
+    let hasPositional = false;
+    for (let j = 0; j < args.length; j++) {
+      const a = args[j]!;
+      if (a === "--") {
+        if (j + 1 < args.length) hasPositional = true;
+        break;
+      }
+      if (a === "--show-current" || a === "-a" || a === "--all" || a === "-r" || a === "--remotes" || a === "-l" || a === "--list") {
+        hasExplicitListMode = true;
+        continue;
+      }
+      if (a === "-v" || a === "-vv" || a === "--verbose" || a === "-q" || a === "--quiet" || a === "--no-color" || a === "--no-column") {
+        continue;
+      }
+      if (
+        GIT_BRANCH_MUTATING_FLAGS.has(a) ||
+        a.startsWith("--set-upstream-to=") ||
+        a.startsWith("--delete=") ||
+        /^-[a-zA-Z]*[dDmMcCuf]/.test(a)
+      ) {
+        return "git branch";
+      }
+      if (GIT_BRANCH_LIST_VALUE_FLAGS.has(a)) {
+        hasExplicitListMode = true;
+        if (j + 1 < args.length && !args[j + 1]!.startsWith("-")) j++;
+        continue;
+      }
+      if (a.startsWith("--contains=") || a.startsWith("--no-contains=") || a.startsWith("--merged=") || a.startsWith("--no-merged=") || a.startsWith("--points-at=") || a.startsWith("--sort=") || a.startsWith("--format=") || a.startsWith("--color=") || a.startsWith("--column=")) {
+        hasExplicitListMode = true;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        // Unknown flag (e.g. --track / --no-track / -t) — treat as potentially mutating unless list-only.
+        if (a === "--no-merged" || a === "--merged") {
+          hasExplicitListMode = true;
+          continue;
+        }
+        return "git branch";
+      }
+      hasPositional = true;
+    }
+    if (hasPositional && !hasExplicitListMode) return "git branch";
+    return null;
+  }
+
+  if (sub === "worktree") {
+    const action = args.find((a) => !a.startsWith("-"))?.toLowerCase();
+    if (action === "list") return null;
+    return action ? `git worktree ${action}` : "git worktree";
+  }
+
+  if (sub === "tag") {
+    if (args.length === 0) return null;
+    let hasListOrVerify = false;
+    let hasPositional = false;
+    for (let j = 0; j < args.length; j++) {
+      const a = args[j]!;
+      if (a === "--") {
+        if (j + 1 < args.length) hasPositional = true;
+        break;
+      }
+      if (
+        GIT_TAG_MUTATING_FLAGS.has(a) ||
+        a.startsWith("--message=") ||
+        a.startsWith("--file=") ||
+        a.startsWith("--local-user=") ||
+        /^-[a-zA-Z]*[dasfmFu]/.test(a)
+      ) {
+        return "git tag";
+      }
+      if (a === "-l" || a === "--list" || a === "-v" || a === "--verify") {
+        hasListOrVerify = true;
+        continue;
+      }
+      if (a === "-n" || a === "--sort" || a === "--format" || a === "--contains" || a === "--no-contains" || a === "--merged" || a === "--no-merged" || a === "--points-at" || a === "--color") {
+        hasListOrVerify = true;
+        if (a !== "-n" && j + 1 < args.length && !args[j + 1]!.startsWith("-")) j++;
+        continue;
+      }
+      if (a.startsWith("-")) continue;
+      hasPositional = true;
+    }
+    if (hasPositional && !hasListOrVerify) return "git tag";
+    return null;
+  }
+
+  if (sub === "stash") {
+    const action = args.find((a) => !a.startsWith("-"))?.toLowerCase();
+    if (action === "list" || action === "show") return null;
+    return action ? `git stash ${action}` : "git stash";
+  }
+
+  return null;
+}
+
+function classifySpecialistTokens(
+  rawCommandTokens: string[],
+  segmentText: string,
+): SpecialistCommandMatch | null {
+  if (rawCommandTokens.length === 0) return null;
+  if (isSafeExemptCommand(rawCommandTokens)) return null;
+
+  const resolvedTokens = unwrapRunnerCommand(rawCommandTokens);
+  if (resolvedTokens.length === 0) return null;
+  if (isSafeExemptCommand(resolvedTokens)) return null;
+
+  const cmd = basename(resolvedTokens[0]!).toLowerCase();
+  const args = resolvedTokens.slice(1);
+
+  // 1. github-expert: gh ...
+  if (cmd === "gh") {
+    const sub = args.find((a) => !a.startsWith("-"));
+    return {
+      specialist: "github-expert",
+      matchedCommand: sub ? `gh ${sub}` : "gh",
+      resolvedTokens,
+      rawCommandTokens,
+      segmentText,
+    };
+  }
+
+  // 2. git-expert: mutating git subcommands (read-only git stays allowed)
+  if (cmd === "git") {
+    const mutating = classifyMutatingGitCommand(resolvedTokens);
+    if (mutating) {
+      return {
+        specialist: "git-expert",
+        matchedCommand: mutating,
+        resolvedTokens,
+        rawCommandTokens,
+        segmentText,
+      };
+    }
+    return null;
+  }
+
+  // 3. test-runner
+  if (DIRECT_TEST_RUNNER_BINS.has(cmd)) {
+    const firstArg = args[0];
+    if (firstArg === "--help" || firstArg === "-h" || firstArg === "--version" || firstArg === "-V") {
+      return null;
+    }
+    return {
+      specialist: "test-runner",
+      matchedCommand: cmd,
+      resolvedTokens,
+      rawCommandTokens,
+      segmentText,
+    };
+  }
+
+  if (cmd === "npm") {
+    let i = 0;
+    while (i < args.length) {
+      const tok = args[i]!;
+      if (tok === "--") break;
+      if (NPM_VALUE_FLAGS.has(tok)) {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        i++;
+        continue;
+      }
+      const sub = tok.toLowerCase();
+      if (sub === "test" || sub === "t" || sub === "tst") {
+        return {
+          specialist: "test-runner",
+          matchedCommand: "npm test",
+          resolvedTokens,
+          rawCommandTokens,
+          segmentText,
+        };
+      }
+      if (sub === "run" || sub === "run-script") {
+        let j = i + 1;
+        while (j < args.length && args[j]!.startsWith("-")) j++;
+        const script = args[j]?.toLowerCase();
+        if (script === "test" || (script !== undefined && script.startsWith("test:"))) {
+          return {
+            specialist: "test-runner",
+            matchedCommand: `npm run ${args[j]}`,
+            resolvedTokens,
+            rawCommandTokens,
+            segmentText,
+          };
+        }
+      }
+      break;
+    }
+    return null;
+  }
+
+  if (cmd === "npx") {
+    let i = 0;
+    while (i < args.length) {
+      const tok = args[i]!;
+      if (tok === "--") {
+        i++;
+        break;
+      }
+      if (tok === "-p" || tok === "--package") {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    const pkg = args[i] ? basename(args[i]!).toLowerCase() : "";
+    const pkgArgs = args.slice(i + 1);
+    if (pkg === "vitest" || pkg === "jest") {
+      return {
+        specialist: "test-runner",
+        matchedCommand: `npx ${pkg}`,
+        resolvedTokens,
+        rawCommandTokens,
+        segmentText,
+      };
+    }
+    if (pkg === "tsx") {
+      for (let j = 0; j < pkgArgs.length; j++) {
+        const a = pkgArgs[j]!;
+        if (a === "--") break;
+        if (a === "--test") {
+          return {
+            specialist: "test-runner",
+            matchedCommand: "npx tsx --test",
+            resolvedTokens,
+            rawCommandTokens,
+            segmentText,
+          };
+        }
+        if (NODE_VALUE_FLAGS.has(a)) {
+          j++;
+          continue;
+        }
+        if (!a.startsWith("-")) break;
+      }
+    }
+    return null;
+  }
+
+  if (cmd === "node" || cmd === "nodejs") {
+    for (let j = 0; j < args.length; j++) {
+      const a = args[j]!;
+      if (a === "--") break;
+      if (a === "--test") {
+        return {
+          specialist: "test-runner",
+          matchedCommand: "node --test",
+          resolvedTokens,
+          rawCommandTokens,
+          segmentText,
+        };
+      }
+      if (NODE_VALUE_FLAGS.has(a)) {
+        j++;
+        continue;
+      }
+      if (!a.startsWith("-")) break;
+    }
+    return null;
+  }
+
+  if (cmd === "go") {
+    const sub = args.find((a) => !a.startsWith("-"))?.toLowerCase();
+    if (sub === "test") {
+      return {
+        specialist: "test-runner",
+        matchedCommand: "go test",
+        resolvedTokens,
+        rawCommandTokens,
+        segmentText,
+      };
+    }
+    return null;
+  }
+
+  if (cmd === "cargo") {
+    let i = 0;
+    while (i < args.length) {
+      const tok = args[i]!;
+      if (tok.startsWith("+")) {
+        i++;
+        continue;
+      }
+      if (tok === "-C" || tok === "--manifest-path" || tok === "--color" || tok === "--config") {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        i++;
+        continue;
+      }
+      const sub = tok.toLowerCase();
+      if (sub === "test" || sub === "nextest") {
+        return {
+          specialist: "test-runner",
+          matchedCommand: `cargo ${sub}`,
+          resolvedTokens,
+          rawCommandTokens,
+          segmentText,
+        };
+      }
+      break;
+    }
+    return null;
+  }
+
+  if (cmd === "mvn" || cmd === "mvnw") {
+    for (let i = 0; i < args.length; i++) {
+      const tok = args[i]!;
+      if (tok === "-f" || tok === "--file" || tok === "-pl" || tok === "--projects" || tok === "-s" || tok === "--settings" || tok === "-P" || tok === "--activate-profiles") {
+        i++;
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+      const goal = tok.toLowerCase();
+      if (goal === "test" || goal === "surefire:test") {
+        return {
+          specialist: "test-runner",
+          matchedCommand: "mvn test",
+          resolvedTokens,
+          rawCommandTokens,
+          segmentText,
+        };
+      }
+    }
+    return null;
+  }
+
+  if (cmd === "gradle" || cmd === "gradlew") {
+    for (let i = 0; i < args.length; i++) {
+      const tok = args[i]!;
+      if (tok === "-p" || tok === "--project-dir" || tok === "-b" || tok === "--build-file" || tok === "-c" || tok === "--settings-file" || tok === "-x" || tok === "--exclude-task") {
+        i++;
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+      const task = tok.toLowerCase();
+      if (task === "test" || task.endsWith(":test")) {
+        return {
+          specialist: "test-runner",
+          matchedCommand: "gradle test",
+          resolvedTokens,
+          rawCommandTokens,
+          segmentText,
+        };
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function collectSpecialistMatches(script: string, depth = 0): SpecialistCommandMatch[] {
+  if (depth > 3 || !script.trim()) return [];
+  const withoutHeredocs = stripHeredocBodies(script);
+  const withoutComments = stripUnquotedShellComments(withoutHeredocs);
+  const collapsed = withoutComments.replace(/\\\r?\n/g, " ");
+  const matches: SpecialistCommandMatch[] = [];
+
+  for (const seg of unquotedSegments(collapsed)) {
+    const segText = seg.text.trim();
+    if (!segText) continue;
+
+    // Inspect command substitutions (`$(...)` / backticks) inside the segment outside single quotes.
+    if (/[$<>]\(|`/.test(segText)) {
+      for (const sub of extractSubshells(segText)) {
+        matches.push(...collectSpecialistMatches(sub, depth + 1));
+      }
+    }
+
+    const tokens = tokenize(segText);
+    if (tokens.length === 0) continue;
+    const rawCommandTokens = unwrapTransparentCommand(tokens);
+    if (rawCommandTokens.length === 0) continue;
+
+    const head = basename(rawCommandTokens[0]!).toLowerCase();
+    // Descend into `bash -c <script>` / `sh -c <script>` / `eval <script>`
+    if (SHELL_NAMES.has(head)) {
+      let descended = false;
+      for (let i = 1; i < rawCommandTokens.length - 1; i++) {
+        const tok = rawCommandTokens[i]!;
+        if (tok === "--") break;
+        if (/^-[a-zA-Z]*c$/.test(tok)) {
+          const inner = rawCommandTokens[i + 1]!;
+          if (inner) {
+            matches.push(...collectSpecialistMatches(inner, depth + 1));
+            descended = true;
+          }
+          break;
+        }
+      }
+      if (descended) continue;
+    } else if (head === "eval" && rawCommandTokens.length > 1) {
+      const innerArgs = rawCommandTokens.slice(1).filter((t, i) => !(i === 0 && t === "--"));
+      if (innerArgs.length > 0) {
+        matches.push(...collectSpecialistMatches(innerArgs.join(" "), depth + 1));
+        continue;
+      }
+    }
+
+    const hit = classifySpecialistTokens(rawCommandTokens, segText);
+    if (hit) matches.push(hit);
+  }
+
+  return matches;
+}
+
+function parseEnforcementAllowedEntries(rawSetting: unknown): string[] {
+  if (typeof rawSetting !== "string" || !rawSetting.trim()) return [];
+  return rawSetting
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+function tokenPrefixMatches(tokens: string[], allowedTokens: string[]): boolean {
+  if (allowedTokens.length === 0 || tokens.length < allowedTokens.length) return false;
+  for (let i = 0; i < allowedTokens.length; i++) {
+    const actual = i === 0 ? basename(tokens[i]!) : tokens[i]!;
+    const expected = i === 0 ? basename(allowedTokens[i]!) : allowedTokens[i]!;
+    if (actual !== expected) return false;
+  }
+  return true;
+}
+
+function isMatchAllowedByEscapeHatch(
+  match: SpecialistCommandMatch,
+  fullCommandTrimmed: string,
+  allowedEntries: string[],
+): boolean {
+  if (allowedEntries.length === 0) return false;
+  for (const entry of allowedEntries) {
+    if (fullCommandTrimmed === entry || match.segmentText === entry) return true;
+    const entryTokens = tokenize(entry);
+    if (entryTokens.length === 0) continue;
+    if (
+      tokenPrefixMatches(match.rawCommandTokens, entryTokens) ||
+      tokenPrefixMatches(match.resolvedTokens, entryTokens)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSpecialistActiveForRouting(
+  specialist: MappedSpecialistAgent,
+  mode: string,
+  agentModel: string,
+  agentOverrides: AgentOverrides,
+): boolean {
+  if (mode === "all") return true;
+  if (mode !== "overrides") return false;
+  if (agentModel.length > 0) return true;
+  const entry = agentOverrides?.[specialist];
+  if (!entry || typeof entry !== "object") return false;
+  const hasProvider = typeof entry.provider === "string" && entry.provider.trim().length > 0;
+  const hasModel = typeof entry.model === "string" && entry.model.trim().length > 0;
+  return hasProvider || hasModel;
+}
+
+/**
+ * Code-tier specialist delegation gate (`enforce_agent_routing`, issue #1648).
+ * Blocks top-level orchestrator `bash` invocations of mapped CLI specialists
+ * (`test-runner`, `github-expert`, mutating `git-expert`) so configured
+ * `agent_overrides` / `agent_model` savings and context isolation are enforced.
+ *
+ * - Skipped inside subagents (`PI_SUBAGENT_CHILD === "1"`).
+ * - Mode `"off"` always allows.
+ * - Mode `"overrides"` (default) enforces only for specialists explicitly
+ *   configured in `agent_overrides` (non-null provider or model) or when
+ *   `agent_model` is set.
+ * - Mode `"all"` enforces for all mapped CLI specialists.
+ * - Respects `enforcement_allowed_commands` escape hatch.
+ */
+export function checkSpecialistDelegationBlock(
+  command: string,
+  cwd: string,
+  options?: { isSubagentChild?: boolean },
+): EnforcementResult {
+  const isSubagentChild = options?.isSubagentChild ?? process.env.PI_SUBAGENT_CHILD === "1";
+  if (isSubagentChild) return undefined;
+
+  const mode = String(getSetting(cwd, "enforce_agent_routing") ?? "overrides").trim();
+  if (mode === "off" || (mode !== "overrides" && mode !== "all")) return undefined;
+
+  const matches = collectSpecialistMatches(command);
+  if (matches.length === 0) return undefined;
+
+  const agentModel = String(getSetting(cwd, "agent_model") ?? "").trim();
+  const agentOverrides = (getSetting(cwd, "agent_overrides") ?? {}) as AgentOverrides;
+  const allowedEntries = parseEnforcementAllowedEntries(getSetting(cwd, "enforcement_allowed_commands"));
+  const fullCommandTrimmed = command.trim();
+
+  for (const match of matches) {
+    if (!isSpecialistActiveForRouting(match.specialist, mode, agentModel, agentOverrides)) {
+      continue;
+    }
+    if (isMatchAllowedByEscapeHatch(match, fullCommandTrimmed, allowedEntries)) {
+      enfLog.debug("specialist_delegation_exempted", {
+        specialist: match.specialist,
+        matchedCommand: match.matchedCommand,
+      });
+      continue;
+    }
+    enfLog.info("specialist_delegation_blocked", {
+      specialist: match.specialist,
+      matchedCommand: match.matchedCommand,
+      mode,
+    });
+    return {
+      block: true,
+      reason:
+        `\u26d4 Direct \`${match.matchedCommand}\` is blocked by enforce_agent_routing="${mode}". ` +
+        `Delegate to subagent(agent="${match.specialist}", task="...", cwd="${cwd}") instead ` +
+        `(or adjust enforce_agent_routing / enforcement_allowed_commands via /pi-config-settings).`,
+    };
+  }
+
   return undefined;
 }
 
@@ -9238,6 +10230,12 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
         "never set user.name/user.email, GIT_AUTHOR_*/GIT_COMMITTER_*, --author, or `git config user.*`. " +
         "If the identity is wrong, tell the user to fix their own git config.",
     };
+  }
+
+  // Specialist agent routing delegation gate (issue #1648, top-level orchestrator only).
+  const delegationCheck = checkSpecialistDelegationBlock(command, input.cwd, { isSubagentChild });
+  if (delegationCheck && "block" in delegationCheck) {
+    return { action: "block", reason: delegationCheck.reason };
   }
 
   // Enforce git commit/push only via git-expert agent.

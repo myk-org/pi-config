@@ -1129,6 +1129,20 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(data.settings.every((s: any) => s.category === "Coms"), true);
   });
 
+  it("exposes enforce_agent_routing enum metadata under Enforcement category on /api/settings", async () => {
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/settings?cwd=${encodeURIComponent(tmpRoot)}&category=Enforcement`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    const routing = data.settings.find((s: any) => s.key === "enforce_agent_routing");
+    assert.ok(routing);
+    assert.equal(routing.effective, "overrides");
+    assert.equal(routing.env_var, "PI_ENFORCE_AGENT_ROUTING");
+    assert.deepEqual(routing.enum, ["off", "overrides", "all"]);
+  });
+
   // ── 8. GET /api/memory ────────────────────────────────────────────
 
   it("returns topic count, budget percentage, dream watermark, pending promotions on /api/memory", async () => {

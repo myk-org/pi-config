@@ -639,4 +639,68 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.equal(modelInput!.value, "newer-unsaved-edit");
     assert.ok(view.notices.some((n) => n.level === "error" && n.msg.includes("Failed to save advisor_model")));
   });
+
+  it("renders select dropdown options for enum settings", async () => {
+    const view = await mountWithPayload({
+      type: "settings-data",
+      scope: "project",
+      settingsPath: "/repo/.pi/pi-config-settings.json",
+      keys: [
+        {
+          key: "enforce_agent_routing",
+          type: "string",
+          enum: ["off", "overrides", "all"],
+          default: "overrides",
+          effective: "overrides",
+          source: "D",
+          description: "Enforce specialist delegation for mapped CLI commands",
+          group: "Enforcement",
+        },
+      ],
+    });
+    const select = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "enforce_agent_routing",
+    ) as HTMLSelectElement | undefined;
+    assert.ok(select);
+    assert.deepEqual(
+      Array.from(select!.options).map((o) => o.textContent.trim()),
+      ["off", "overrides", "all"],
+    );
+  });
+
+  it("sends settings-set when enum select changes", async () => {
+    const view = await mountWithPayload({
+      type: "settings-data",
+      scope: "project",
+      settingsPath: "/repo/.pi/pi-config-settings.json",
+      keys: [
+        {
+          key: "enforce_agent_routing",
+          type: "string",
+          enum: ["off", "overrides", "all"],
+          default: "overrides",
+          effective: "overrides",
+          source: "D",
+          description: "Enforce specialist delegation for mapped CLI commands",
+          group: "Enforcement",
+        },
+      ],
+    });
+    const select = elements(view.container, "select").find(
+      (el) => el.getAttribute("aria-label") === "enforce_agent_routing",
+    ) as HTMLSelectElement | undefined;
+    assert.ok(select);
+
+    await act(async () => {
+      (select as any).value = "all";
+      const reactPropsKey = Object.keys(select!).find((k) => k.startsWith("__reactProps$"));
+      if (reactPropsKey && typeof (select as any)[reactPropsKey]?.onChange === "function") {
+        (select as any)[reactPropsKey].onChange({ target: select, currentTarget: select });
+      }
+    });
+
+    const saveCmd = view.sent.find((c) => c.command === "settings-set");
+    assert.ok(saveCmd);
+    assert.deepEqual(saveCmd!.extra, { scope: "project", key: "enforce_agent_routing", value: "all" });
+  });
 });

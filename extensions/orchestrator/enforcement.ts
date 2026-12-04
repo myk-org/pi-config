@@ -13,6 +13,7 @@ import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-nam
 import { createBridgedUi, hasInteractiveTui } from "../shared/ui-bridge.js";
 import { buildAfkDeferredApprovalNote, getAfkState } from "./afk-state.js";
 import {
+  checkSpecialistDelegationBlock,
   clearDangerousSessionApprovals,
   evaluateBashPolicy,
   evaluateFileWritePolicy,
@@ -50,7 +51,7 @@ import { resolveWorktreeRoot } from "./utils.js";
 
 const log = createLogger("enforcement");
 
-export { isBumpVersionBranch, getCachedBranch };
+export { checkSpecialistDelegationBlock, isBumpVersionBranch, getCachedBranch };
 
 /** Cached trailer selection for comma-separated commit_trailer values (reset on session_start). */
 let cachedTrailerSelection: string | null = null;
