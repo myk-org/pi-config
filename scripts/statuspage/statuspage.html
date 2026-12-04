@@ -395,9 +395,10 @@ __SHARED_THEME_CSS__
   .usage-panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
   .usage-panel-head {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    padding-top: 12px; padding-right: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border);
     font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--text-3);
   }
+  div.usage-panel-head { padding-left: 16px; }
   .usage-session-strip {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
     padding: 12px 16px; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px;

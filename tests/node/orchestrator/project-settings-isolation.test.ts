@@ -193,6 +193,18 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     assert.equal(guarded.TMP, undefined);
   });
 
+  it("buildGuardedEnv strips PI_AGENT_NAME so subagent policies do not leak into unit tests (#1674)", () => {
+    const guarded = buildGuardedEnv({
+      PATH: process.env.PATH,
+      PI_AGENT_NAME: "git-expert",
+      PI_SUBAGENT_CHILD: "1",
+      PI_SUBAGENT_NAME: "git-expert",
+    });
+    assert.equal(guarded.PI_AGENT_NAME, undefined);
+    assert.equal(guarded.PI_SUBAGENT_CHILD, undefined);
+    assert.equal(guarded.PI_SUBAGENT_NAME, undefined);
+  });
+
   it("usesNodeImportTsx detects node --import tsx flags (#1670)", () => {
     assert.equal(usesNodeImportTsx("node", ["--import", "tsx", "--test"]), true);
     assert.equal(usesNodeImportTsx("node", ["--import=tsx", "--test"]), true);
