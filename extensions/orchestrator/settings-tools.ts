@@ -83,6 +83,14 @@ const JSON_STRING_SETTING_TYPES: ReadonlySet<SettingsKeyDef["type"]> = new Set([
   "string_list",
 ]);
 
+function isSameProviderValue(hadOld: boolean, oldValue: unknown, newValue: unknown): boolean {
+  if (!hadOld) return false;
+  if (typeof oldValue === "string" && typeof newValue === "string") {
+    return oldValue.trim() === newValue.trim();
+  }
+  return oldValue === newValue;
+}
+
 /** Security-sensitive schema keys that trigger an explicit warning banner in the approval prompt. */
 export const PROTECTED_SETTING_KEYS: ReadonlySet<string> = new Set([
   "dangerous_command_allowlist",
@@ -293,7 +301,7 @@ export function buildSettingsApprovalPrompt(params: {
   lines.push(`Scope:  ${scope} (${scopeFile})`);
   lines.push(`Action: ${action}`);
 
-  const isNoOpProviderSet = action === "set" && hadOld && oldValue === newValue;
+  const isNoOpProviderSet = action === "set" && isSameProviderValue(hadOld, oldValue, newValue);
   const pairedKey = isNoOpProviderSet ? undefined : (pairedModelState?.key ?? PAIRED_MODEL_KEYS[key]);
   if (pairedKey) {
     const pairedDef = SETTINGS_KEYS[pairedKey];
@@ -438,14 +446,37 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
 
   // Serialize concurrent settings_set calls in FIFO invocation order so sibling calls in one
   // turn never overlap ctx.ui.select() dialogs or read stale pre-write snapshots (e.g. provider + model).
+  // Queued callers honor AbortSignal immediately without blocking on an unanswered earlier prompt.
   let setExecutionChain: Promise<void> = Promise.resolve();
-  const runSerializedSet = async <T>(fn: () => Promise<T>): Promise<T> => {
+  const runSerializedSet = async <T>(
+    signal: AbortSignal | undefined,
+    onAbort: () => T,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    if (signal?.aborted) return onAbort();
     const prev = setExecutionChain;
     let release!: () => void;
     setExecutionChain = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await prev;
+    if (signal) {
+      let onSignalAbort: (() => void) | undefined;
+      const abortedWhileQueued = await new Promise<boolean>((resolve) => {
+        onSignalAbort = () => resolve(true);
+        signal.addEventListener("abort", onSignalAbort, { once: true });
+        prev.then(
+          () => resolve(false),
+          () => resolve(false),
+        );
+      });
+      if (onSignalAbort) signal.removeEventListener("abort", onSignalAbort);
+      if (abortedWhileQueued || signal.aborted) {
+        prev.then(release, release);
+        return onAbort();
+      }
+    } else {
+      await prev;
+    }
     try {
       return await fn();
     } finally {
@@ -478,7 +509,10 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
       ),
     }),
     async execute(_callId, params, signal, _onUpdate, ctx) {
-      return await runSerializedSet(async () => {
+      return await runSerializedSet(
+        signal,
+        () => errorResult("Cancelled: settings_set request was aborted."),
+        async () => {
         if (signal?.aborted) {
           return errorResult("Cancelled: settings_set request was aborted.");
         }
@@ -567,7 +601,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
 
           const hadOld = key in current;
           const oldValue = hadOld ? current[key] : undefined;
-          const isNoOpProviderSet = action === "set" && hadOld && oldValue === validatedValue;
+          const isNoOpProviderSet = action === "set" && isSameProviderValue(hadOld, oldValue, validatedValue);
 
           const pairedModelState =
             pairedModelKey && !isNoOpProviderSet
