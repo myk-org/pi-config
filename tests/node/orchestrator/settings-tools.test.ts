@@ -875,4 +875,227 @@ describe("settings_set tool (#1473)", () => {
     const parsed = JSON.parse(res.content[0].text);
     assert.equal(parsed.changed, false);
   });
+
+  it("serializes concurrent provider and model settings_set calls in FIFO order", async () => {
+    writeFileSync(
+      join(projectDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({
+        internal_operations_provider: "google",
+        internal_operations_model: "gemini-4-hydrogen",
+      }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { tools } = createToolHarness();
+    let activeSelects = 0;
+    let maxOverlap = 0;
+    const promptOrder: string[] = [];
+    const ctx = {
+      cwd: projectDir,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        select: async (title: string) => {
+          activeSelects += 1;
+          maxOverlap = Math.max(maxOverlap, activeSelects);
+          const keyLine = title.split("\n").find((l) => l.startsWith("Key:")) ?? "";
+          promptOrder.push(keyLine);
+          // Delay first prompt slightly so unserialized calls would race and invert order.
+          await new Promise((r) => setTimeout(r, keyLine.includes("provider") ? 35 : 5));
+          activeSelects -= 1;
+          return SETTINGS_APPROVAL_APPROVE;
+        },
+      },
+    };
+
+    const [provRes, modelRes] = await Promise.all([
+      tools.get("settings_set").execute(
+        "s11a",
+        { action: "set", key: "internal_operations_provider", scope: "project", value: "EnMaaS" },
+        undefined,
+        undefined,
+        ctx,
+      ),
+      tools.get("settings_set").execute(
+        "s11b",
+        {
+          action: "set",
+          key: "internal_operations_model",
+          scope: "project",
+          value: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        },
+        undefined,
+        undefined,
+        ctx,
+      ),
+    ]);
+
+    assert.equal(provRes.isError, undefined);
+    assert.equal(modelRes.isError, undefined);
+    assert.equal(maxOverlap, 1, "approval prompts must never overlap");
+    assert.match(promptOrder[0], /internal_operations_provider/);
+    assert.match(promptOrder[1], /internal_operations_model/);
+
+    const onDisk = JSON.parse(readFileSync(join(projectDir, ".pi", "pi-config-settings.json"), "utf8"));
+    assert.equal(onDisk.internal_operations_provider, "EnMaaS");
+    assert.equal(onDisk.internal_operations_model, "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017");
+  });
+
+  it("continues FIFO queue after a throwing approval prompt", async () => {
+    const { tools } = createToolHarness();
+    let callNum = 0;
+    const ctx = {
+      cwd: projectDir,
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        select: async () => {
+          callNum += 1;
+          if (callNum === 1) throw new Error("boom");
+          return SETTINGS_APPROVAL_APPROVE;
+        },
+      },
+    };
+
+    await assert.rejects(() =>
+      tools.get("settings_set").execute("s12a", { action: "set", key: "dco", scope: "project", value: true }, undefined, undefined, ctx),
+    );
+    const second = await tools.get("settings_set").execute(
+      "s12b",
+      { action: "set", key: "dco", scope: "project", value: true },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(second.isError, undefined);
+    const onDisk = JSON.parse(readFileSync(join(projectDir, ".pi", "pi-config-settings.json"), "utf8"));
+    assert.equal(onDisk.dco, true);
+  });
+
+  it("preserves paired model key when re-setting provider to its current value", async () => {
+    writeFileSync(
+      join(projectDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({
+        internal_operations_provider: "EnMaaS",
+        internal_operations_model: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { tools } = createToolHarness();
+    let seenPrompt = "";
+    const res = await tools.get("settings_set").execute(
+      "s13",
+      { action: "set", key: "internal_operations_provider", scope: "project", value: "EnMaaS" },
+      undefined,
+      undefined,
+      {
+        cwd: projectDir,
+        hasUI: true,
+        mode: "tui",
+        ui: {
+          select: async (title: string) => {
+            seenPrompt = title;
+            return SETTINGS_APPROVAL_APPROVE;
+          },
+        },
+      },
+    );
+
+    assert.equal(res.isError, undefined);
+    assert.doesNotMatch(seenPrompt, /also clears internal_operations_model/);
+    const parsed = JSON.parse(res.content[0].text);
+    assert.equal("cleared_paired_key" in parsed, false);
+    const onDisk = JSON.parse(readFileSync(join(projectDir, ".pi", "pi-config-settings.json"), "utf8"));
+    assert.equal(onDisk.internal_operations_model, "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017");
+  });
+
+  it("accepts a JSON-encoded string for agent_overrides", async () => {
+    const { tools } = createToolHarness();
+    const overrides = {
+      "git-expert": { provider: "EnMaaS", model: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017" },
+      "api-documenter": { provider: "EnMaaS", model: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017" },
+    };
+    const res = await tools.get("settings_set").execute(
+      "s14",
+      { action: "set", key: "agent_overrides", scope: "project", value: JSON.stringify(overrides) },
+      undefined,
+      undefined,
+      {
+        cwd: projectDir,
+        hasUI: true,
+        mode: "tui",
+        ui: { select: async () => SETTINGS_APPROVAL_APPROVE },
+      },
+    );
+
+    assert.equal(res.isError, undefined);
+    const onDisk = JSON.parse(readFileSync(join(projectDir, ".pi", "pi-config-settings.json"), "utf8"));
+    assert.deepEqual(onDisk.agent_overrides, overrides);
+  });
+
+  it("accepts a JSON-encoded string for tool_permissions", async () => {
+    const { tools } = createToolHarness();
+    const perms = { bash: "ask", fetch_content: { "github.com": "allow" } };
+    const res = await tools.get("settings_set").execute(
+      "s15",
+      { action: "set", key: "tool_permissions", scope: "project", value: JSON.stringify(perms) },
+      undefined,
+      undefined,
+      {
+        cwd: projectDir,
+        hasUI: true,
+        mode: "tui",
+        ui: { select: async () => SETTINGS_APPROVAL_APPROVE },
+      },
+    );
+
+    assert.equal(res.isError, undefined);
+    const onDisk = JSON.parse(readFileSync(join(projectDir, ".pi", "pi-config-settings.json"), "utf8"));
+    assert.deepEqual(onDisk.tool_permissions, perms);
+  });
+
+  it("accepts a JSON-encoded string for string_list", async () => {
+    const { tools } = createToolHarness();
+    const checks = ["tox", "pre-commit.ci - pr"];
+    const res = await tools.get("settings_set").execute(
+      "s16",
+      { action: "set", key: "statuspage_required_checks", scope: "project", value: JSON.stringify(checks) },
+      undefined,
+      undefined,
+      {
+        cwd: projectDir,
+        hasUI: true,
+        mode: "tui",
+        ui: { select: async () => SETTINGS_APPROVAL_APPROVE },
+      },
+    );
+
+    assert.equal(res.isError, undefined);
+    const onDisk = JSON.parse(readFileSync(join(projectDir, ".pi", "pi-config-settings.json"), "utf8"));
+    assert.deepEqual(onDisk.statuspage_required_checks, checks);
+  });
+
+  it("rejects malformed JSON string for agent_overrides", async () => {
+    const { tools } = createToolHarness();
+    let prompted = false;
+    const res = await tools.get("settings_set").execute(
+      "s17",
+      { action: "set", key: "agent_overrides", scope: "project", value: "{bad json" },
+      undefined,
+      undefined,
+      {
+        cwd: projectDir,
+        hasUI: true,
+        mode: "tui",
+        ui: { select: async () => { prompted = true; return SETTINGS_APPROVAL_APPROVE; } },
+      },
+    );
+
+    assert.equal(res.isError, true);
+    assert.equal(prompted, false);
+    assert.match(res.content[0].text, /must be valid JSON/);
+  });
 });
