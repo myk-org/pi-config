@@ -3306,7 +3306,7 @@ describe("commit-trailer check behind git global options (#1131)", () => {
     const dir = makeTempDir("rl-trailer-c-");
     execFileSync("git", ["init", "-q", "-b", "feature"], { cwd: dir, env: isolatedGitEnv() });
     mkdirSync(join(dir, ".pi"), { recursive: true });
-    writeFileSync(getSettingsPath(dir), JSON.stringify({ commit_trailer: "Assisted-by" }));
+    writeFileSync(join(dir, ".pi", "pi-config-settings.json"), JSON.stringify({ commit_trailer: "Assisted-by" }));
     return dir;
   };
 
@@ -4120,7 +4120,7 @@ describe("dangerous command allowlist (issue #949)", () => {
   const BARE_SHELL_RE = DANGEROUS[DANGEROUS.length - 1] as RegExp;
 
   const writeSettings = (cwd: string, data: Record<string, unknown>) => {
-    const file = getSettingsPath(cwd);
+    const file = join(cwd, ".pi", "pi-config-settings.json");
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, JSON.stringify(data, null, 2));
   };
@@ -4217,7 +4217,7 @@ describe("dangerous command allowlist (issue #949)", () => {
 
   it("a corrupt settings file is treated as empty, never throws", () => {
     const cwd = mkCwd();
-    const file = getSettingsPath(cwd);
+    const file = join(cwd, ".pi", "pi-config-settings.json");
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, "not json {");
     assert.ok(!findDangerousAllowlistEntry(cwd, "sudo reboot"));
@@ -4245,7 +4245,7 @@ describe("dangerous command allowlist (issue #949)", () => {
   // by the next approval write — earlier entries stay on disk for repair.
   it("'always allow' never overwrites a corrupt settings file", () => {
     const cwd = mkCwd();
-    const file = getSettingsPath(cwd);
+    const file = join(cwd, ".pi", "pi-config-settings.json");
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, "not json {");
     addDangerousAllowlistEntry(cwd, "sudo zsh");
@@ -4373,7 +4373,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
     hooks.get("tool_call")!({ type: "tool_call", toolName: "bash", input: { command } }, mkCtx(hasUI, sessionId));
 
   const seedSettings = (allowlist: string[]) => {
-    const file = getSettingsPath(cwd);
+    const file = join(cwd, ".pi", "pi-config-settings.json");
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, JSON.stringify({ dangerous_command_allowlist: allowlist }, null, 2));
   };
@@ -4711,7 +4711,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
   it("an UNKNOWN trust verdict (git unavailable) writes NOTHING — run-once only", async () => {
     const tdir = makeTempDir("rl-trust-unknown-");
     mkdirSync(join(tdir, ".pi"), { recursive: true });
-    writeFileSync(getSettingsPath(tdir), "{}");
+    writeFileSync(join(tdir, ".pi", "pi-config-settings.json"), "{}");
     const savedPath = process.env.PATH;
     const savedGlobal: string | null = null;
     const globalFile = join(tdir, "global-settings.json");
@@ -4770,7 +4770,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       const env = isolatedGitEnv();
       execFileSync("git", ["init", "-q"], { cwd, env });
       mkdirSync(join(cwd, ".pi"), { recursive: true });
-      writeFileSync(getSettingsPath(cwd), JSON.stringify({ dangerous_command_allowlist: ["sudo reboot"] }));
+      writeFileSync(join(cwd, ".pi", "pi-config-settings.json"), JSON.stringify({ dangerous_command_allowlist: ["sudo reboot"] }));
       execFileSync("git", ["add", "-f", getSettingsPath(cwd)], { cwd, env });
       setTrackedVerdictTtlForTests(250);
       clearTrackedSettingsCache();
@@ -4804,7 +4804,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       const env = isolatedGitEnv();
       execFileSync("git", ["init", "-q"], { cwd: tdir, env });
       mkdirSync(join(tdir, ".pi"), { recursive: true });
-      writeFileSync(getSettingsPath(tdir), "{}");
+      writeFileSync(join(tdir, ".pi", "pi-config-settings.json"), "{}");
       execFileSync("git", ["add", "-f", getSettingsPath(tdir)], { cwd: tdir, env });
       clearTrackedSettingsCache();
       // NO setGlobalSettingsPath here — the sandbox must engage by itself.
@@ -4856,7 +4856,7 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
     const env = isolatedGitEnv();
     execFileSync("git", ["init", "-q"], { cwd: tdir, env });
     mkdirSync(join(tdir, ".pi"), { recursive: true });
-    writeFileSync(getSettingsPath(tdir), "{}");
+    writeFileSync(join(tdir, ".pi", "pi-config-settings.json"), "{}");
     execFileSync("git", ["add", "-f", getSettingsPath(tdir)], { cwd: tdir, env });
     const savedGlobal: string | null = null;
     const globalFile = join(tdir, "global-settings.json");
@@ -5036,7 +5036,8 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
   // Qodo PR #950 R3 finding 26: a symlinked directory alias of .pi must not
   // slip past the write/edit guard.
   it("a symlinked alias of the settings dir cannot bypass the write guard", async () => {
-    const settingsFile = getSettingsPath(cwd);
+    const settingsFile = join(cwd, ".pi", "pi-config-settings.json");
+    assert.equal(getSettingsPath(cwd), settingsFile);
     mkdirSync(dirname(settingsFile), { recursive: true });
     writeFileSync(settingsFile, "{}"); // so realpath resolves
     symlinkSync(dirname(settingsFile), join(cwd, "alias"));

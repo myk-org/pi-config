@@ -7,7 +7,15 @@
  * `QODO_HOME` / `PI_LOG*` / `DISCORD_BOT_TOKEN` values.
  */
 import path from "node:path";
-import { TEST_RUN_ROOT } from "./temp-dirs.js";
+import { isInsideGitRepo, TEST_RUN_ROOT, TEST_TMP_BASE } from "./temp-dirs.js";
+
+function mergeGitCeilingDirectories(existing: string | undefined, extraDirs: string[]): string {
+	const entries = new Set((existing ?? "").split(path.delimiter).filter(Boolean));
+	for (const dir of extraDirs) {
+		if (dir) entries.add(dir);
+	}
+	return Array.from(entries).join(path.delimiter);
+}
 
 const GIT_OVERRIDE_KEYS = [
 	"GIT_CONFIG_COUNT",
@@ -75,6 +83,10 @@ export function isolatedGitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	env.GIT_CONFIG_SYSTEM = "/dev/null";
 	env.GIT_CONFIG_NOSYSTEM = "1";
 	env.GIT_TERMINAL_PROMPT = "0";
+	env.GIT_CEILING_DIRECTORIES = mergeGitCeilingDirectories(env.GIT_CEILING_DIRECTORIES, [
+		TEST_TMP_BASE,
+		TEST_RUN_ROOT,
+	]);
 	env.XDG_CONFIG_HOME = path.join(TEST_RUN_ROOT, "git-xdg");
 	env.GIT_AUTHOR_NAME = "Test User";
 	env.GIT_AUTHOR_EMAIL = "test@example.com";
@@ -106,6 +118,17 @@ export function isolatedChildEnv(homeDir: string, extra?: NodeJS.ProcessEnv): No
 	env.XDG_CONFIG_HOME = path.join(homeDir, ".config");
 	env.XDG_DATA_HOME = path.join(homeDir, ".local", "share");
 	env.XDG_CACHE_HOME = path.join(homeDir, ".cache");
+	env.GIT_CEILING_DIRECTORIES = mergeGitCeilingDirectories(env.GIT_CEILING_DIRECTORIES, [
+		TEST_TMP_BASE,
+		TEST_RUN_ROOT,
+		homeDir,
+	]);
+	for (const tmpKey of ["TMPDIR", "TEMP", "TMP"] as const) {
+		const val = env[tmpKey];
+		if (val && isInsideGitRepo(val)) {
+			delete env[tmpKey];
+		}
+	}
 	return applyExtra(env, extra);
 }
 

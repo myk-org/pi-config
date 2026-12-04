@@ -560,7 +560,8 @@ describe("before_agent_start injection", () => {
     // DB finding recorded at the repo-relative path the diff reports — copied
     // to wherever getProjectDataDir resolves (the shared main-checkout root)
     const dbCwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
-    const dataDir = getProjectDataDir(nested);
+    const dataDir = path.join(repo, ".pi", "data");
+    assert.equal(getProjectDataDir(nested), dataDir);
     fs.mkdirSync(dataDir, { recursive: true });
     fs.copyFileSync(path.join(dbCwd, ".pi", "data", "reviews.db"), path.join(dataDir, "reviews.db"));
     const sections: Record<string, string> = {};
@@ -776,7 +777,8 @@ describe("subagent dispatch rewrite", () => {
     // DB finding recorded at the root-relative path, copied to where
     // getProjectDataDir resolves for the nested cwd (the worktree root)
     const dbCwd = cwdWithDb([[{ path: "src/api.py", body: "root-level api finding on the module" }]]);
-    const dataDir = getProjectDataDir(nested);
+    const dataDir = path.join(repo, ".pi", "data");
+    assert.equal(getProjectDataDir(nested), dataDir);
     fs.mkdirSync(dataDir, { recursive: true });
     fs.copyFileSync(path.join(dbCwd, ".pi", "data", "reviews.db"), path.join(dataDir, "reviews.db"));
     fs.mkdirSync(path.join(repo, "src"), { recursive: true });
@@ -883,7 +885,8 @@ describe("review-learning per-turn cache invalidation (#1197)", () => {
       stdio: "ignore", env: isolatedGitEnv()
     });
     const dbCwd = cwdWithDb([[{ path: "src/api.py", body: "Original cached finding" }]]);
-    const dataDir = getProjectDataDir(repo);
+    const dataDir = path.join(repo, ".pi", "data");
+    assert.equal(getProjectDataDir(repo), dataDir);
     fs.mkdirSync(dataDir, { recursive: true });
     const dbPath = path.join(dataDir, "reviews.db");
     fs.copyFileSync(path.join(dbCwd, ".pi", "data", "reviews.db"), dbPath);
