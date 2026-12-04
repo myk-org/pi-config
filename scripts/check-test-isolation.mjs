@@ -21,7 +21,11 @@
  *      / `spawn("git", ...)` / `execSync("git ...")` in Node tests without
  *      `isolatedGitEnv` / `isolatedChildEnv` / isolated `GIT_CONFIG_GLOBAL`.
  *   5. `real-repo-write`: writing or creating fixtures directly under
- *      `process.cwd()/.pi/` or `REPO_ROOT / ...` instead of `makeTempDir(...)` / `tmp_path`.
+ *      `process.cwd()/.pi/` or `REPO_ROOT / ...`, or mutating paths returned by
+ *      repo/settings resolvers (`getSettingsPath`, `getGlobalSettingsPath`,
+ *      `getFilePathForScope`, `resolveMainCheckoutRoot`, `tryResolveMainCheckoutRoot`,
+ *      `getProjectDataDir`, `getProjectMemoryDir`, `getProjectTmpDir`) instead of
+ *      staging explicit paths inside `makeTempDir(...)` / `tmp_path`.
  *   6. `unisolated-coms-dir`: writing `.pi/pi-config-settings.json` with
  *      `coms_dir` without clearing `PI_COMS_CONTAINER_NAME` / using `withIsolatedComsEnv`.
  *
@@ -66,6 +70,9 @@ const PY_EXTENSIONS = new Set([".py"]);
 const DECLARATION_SUFFIXES = [".d.ts", ".d.mts", ".d.cts"];
 const EXCLUDED_PATH_PREFIXES = ["packages/pi-sidecar/tests/e2e/"];
 const SCANNED_TEST_PATH_RE = /^(?:tests\/|packages\/[^/]+\/tests?\/)/;
+
+const JS_RESOLVED_PROJECT_PATH_RE =
+  /\b(?:getSettingsPath|getGlobalSettingsPath|getFilePathForScope|resolveMainCheckoutRoot|tryResolveMainCheckoutRoot|getProjectDataDir|getProjectMemoryDir|getProjectTmpDir)\s*\(/;
 
 const HARDCODED_HOME_LITERAL_SRC =
   String.raw`(?:\/home\/[^/\s"'` + "`" + String.raw`\\]+(?:\/[^"'` + "`" + String.raw`]*)?|\/Users\/[^/\s"'` + "`" + String.raw`\\]+(?:\/[^"'` + "`" + String.raw`]*)?|~\/\.(?:pi|config|gitconfig|qodo|ssh)(?:\/[^"'` + "`" + String.raw`]*)?)`;
@@ -843,6 +850,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
       hasComsIsolation: false,
       homedirVars: new Set(),
       realRepoVars: new Set(),
+      resolvedProjectVars: new Set(),
       hardcodedHomeVars: new Set(),
       projectSettingsVars: new Set(),
       isolatedGitEnvVars,
@@ -860,6 +868,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
   const lineHomeIsolatedAtEnd = new Array(codeLines.length).fill(false);
   const lineHomedirVars = new Array(codeLines.length);
   const lineRealRepoVars = new Array(codeLines.length);
+  const lineResolvedProjectVars = new Array(codeLines.length);
   const lineHardcodedHomeVars = new Array(codeLines.length);
   const lineProjectSettingsVars = new Array(codeLines.length);
   const lineIsolatedGitEnvVars = new Array(codeLines.length);
@@ -986,6 +995,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
 
       declScope.homedirVars.delete(varName);
       declScope.realRepoVars.delete(varName);
+      declScope.resolvedProjectVars.delete(varName);
       declScope.hardcodedHomeVars.delete(varName);
       declScope.projectSettingsVars.delete(varName);
       declScope.isolatedGitEnvVars.delete(varName);
@@ -999,6 +1009,12 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
         /`\$\{REPO_ROOT\}\//.test(rhs)
       ) {
         declScope.realRepoVars.add(varName);
+      }
+      if (
+        JS_RESOLVED_PROJECT_PATH_RE.test(rhs) ||
+        matchesAnyIdentifier(stripStringContents(rhs), unionScopeProp(declScopeId, "resolvedProjectVars"))
+      ) {
+        declScope.resolvedProjectVars.add(varName);
       }
       if (JS_HARDCODED_HOME_PATH_ARG_RE.test(rhs.trim())) {
         declScope.hardcodedHomeVars.add(varName);
@@ -1027,6 +1043,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
     lineHomeIsolatedAtEnd[i] = isScopeOrAncestor(endScopeId, "hasHomeIsolation");
     lineHomedirVars[i] = unionScopeProp(endScopeId, "homedirVars");
     lineRealRepoVars[i] = unionScopeProp(endScopeId, "realRepoVars");
+    lineResolvedProjectVars[i] = unionScopeProp(endScopeId, "resolvedProjectVars");
     lineHardcodedHomeVars[i] = unionScopeProp(endScopeId, "hardcodedHomeVars");
     lineProjectSettingsVars[i] = unionScopeProp(endScopeId, "projectSettingsVars");
     lineIsolatedGitEnvVars[i] = unionScopeProp(endScopeId, "isolatedGitEnvVars");
@@ -1208,7 +1225,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
       }
     }
 
-    // Rule 5: writing under process.cwd()/.pi or REPO_ROOT
+    // Rule 5: writing under process.cwd()/.pi, REPO_ROOT, or resolved repo/settings paths
     const writesCwdPi = /\bprocess\.cwd\s*\(\s*\)/.test(targetArg) && /["'`]\.pi\b/.test(targetArg);
     const writesRepoRoot =
       /\bREPO_ROOT\b/.test(targetArgNoStrings) &&
@@ -1219,11 +1236,20 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
       !writesCwdPi &&
       !writesRepoRoot &&
       matchesAnyIdentifier(targetArgNoStrings, lineRealRepoVars[callLine - 1]);
+    const writesResolvedProjectPath =
+      JS_RESOLVED_PROJECT_PATH_RE.test(targetArgNoStrings) ||
+      matchesAnyIdentifier(targetArgNoStrings, lineResolvedProjectVars[callLine - 1]);
     if (writesCwdPi || writesRepoRoot || writesTrackedRepoVar) {
       addViolation(
         RULES.REAL_REPO_WRITE,
         callLine,
         `${opName}() writes directly under process.cwd()/.pi or REPO_ROOT; stage fixtures in makeTempDir() instead`,
+      );
+    } else if (writesResolvedProjectPath) {
+      addViolation(
+        RULES.REAL_REPO_WRITE,
+        callLine,
+        `${opName}() mutates a path returned by a repo/settings resolver (which can resolve to the real checkout when TMPDIR is inside the repo); write to an explicit path inside makeTempDir() instead`,
       );
     }
 

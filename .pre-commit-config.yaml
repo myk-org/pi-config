@@ -85,14 +85,50 @@ repos:
         # early-return, failing the subagent tests from an agent session. Strip
         # all of them so the gate behaves the same for every committer.
         entry: >-
-          bash -c 'test -f node_modules/.bin/tsx || { echo "node-tests: run npm install first"; exit 1; }; env -u GIT_INDEX_FILE -u GIT_PREFIX -u GIT_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_NAME npx tsx --test "tests/node/**/*.test.ts"'
+          bash -c 'test -f node_modules/.bin/tsx || { echo "node-tests: run npm install first"; exit 1; };
+          _snap() { node -e "const fs=require(\"fs\"),c=require(\"crypto\"),os=require(\"os\"),p=require(\"path\"),cp=require(\"child_process\");
+            const files=new Set([p.resolve(\".pi/pi-config-settings.json\"),p.join(os.homedir(),\".pi/pi-config-settings.json\")]);
+            try { const gd=cp.execFileSync(\"git\",[\"rev-parse\",\"--path-format=absolute\",\"--git-common-dir\"],{encoding:\"utf8\",stdio:[\"ignore\",\"pipe\",\"ignore\"]}).trim();
+              if(gd) files.add(p.join(p.dirname(gd),\".pi/pi-config-settings.json\")); } catch {}
+            const out={};
+            for(const f of [...files].sort()){ out[f]=fs.existsSync(f)?c.createHash(\"sha256\").update(fs.readFileSync(f)).digest(\"hex\"):\"MISSING\"; }
+            console.log(JSON.stringify(out));"; };
+          BEFORE=$(_snap);
+          env -u TMPDIR -u TEMP -u TMP -u GIT_INDEX_FILE -u GIT_PREFIX -u GIT_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_NAME npx tsx --test "tests/node/**/*.test.ts";
+          RC=$?;
+          AFTER=$(_snap);
+          if [ "$BEFORE" != "$AFTER" ]; then
+            echo "ERROR: node-tests mutated real settings file(s)!";
+            echo "  BEFORE: $BEFORE";
+            echo "  AFTER:  $AFTER";
+            exit 1;
+          fi;
+          exit $RC'
         pass_filenames: false
         files: \.(ts|tsx|mts)$|(^|/)(package\.json|tsconfig\.typecheck\.json)$
       - id: sidecar-tests
         name: npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts
         language: system
         entry: >-
-          bash -c 'test -f node_modules/.bin/tsx || { echo "sidecar-tests: run npm install first"; exit 1; }; env -u GIT_INDEX_FILE -u GIT_PREFIX -u GIT_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_NAME npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts'
+          bash -c 'test -f node_modules/.bin/tsx || { echo "sidecar-tests: run npm install first"; exit 1; };
+          _snap() { node -e "const fs=require(\"fs\"),c=require(\"crypto\"),os=require(\"os\"),p=require(\"path\"),cp=require(\"child_process\");
+            const files=new Set([p.resolve(\".pi/pi-config-settings.json\"),p.join(os.homedir(),\".pi/pi-config-settings.json\")]);
+            try { const gd=cp.execFileSync(\"git\",[\"rev-parse\",\"--path-format=absolute\",\"--git-common-dir\"],{encoding:\"utf8\",stdio:[\"ignore\",\"pipe\",\"ignore\"]}).trim();
+              if(gd) files.add(p.join(p.dirname(gd),\".pi/pi-config-settings.json\")); } catch {}
+            const out={};
+            for(const f of [...files].sort()){ out[f]=fs.existsSync(f)?c.createHash(\"sha256\").update(fs.readFileSync(f)).digest(\"hex\"):\"MISSING\"; }
+            console.log(JSON.stringify(out));"; };
+          BEFORE=$(_snap);
+          env -u TMPDIR -u TEMP -u TMP -u GIT_INDEX_FILE -u GIT_PREFIX -u GIT_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_NAME npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts;
+          RC=$?;
+          AFTER=$(_snap);
+          if [ "$BEFORE" != "$AFTER" ]; then
+            echo "ERROR: sidecar-tests mutated real settings file(s)!";
+            echo "  BEFORE: $BEFORE";
+            echo "  AFTER:  $AFTER";
+            exit 1;
+          fi;
+          exit $RC'
         pass_filenames: false
         # extensions/shared/ is consumed by the sidecar: its changes must be
         # covered by the sidecar suite, not just by tests/node.

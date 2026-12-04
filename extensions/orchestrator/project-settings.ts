@@ -39,7 +39,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { cpus as osCpus, homedir, tmpdir, totalmem as osTotalmem } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import stripJsonComments from "strip-json-comments";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -154,10 +154,32 @@ export function nearestRealPath(target: string): string {
   }
 }
 
+function isWithinDir(targetPath: string, baseDir: string): boolean {
+  const realBase = nearestRealPath(baseDir);
+  const realTarget = nearestRealPath(targetPath);
+  return realTarget === realBase || realTarget.startsWith(realBase + sep);
+}
+
 function isInsideTempTree(targetPath: string): boolean {
-  const base = nearestRealPath(tmpdir());
-  const target = nearestRealPath(targetPath);
-  return target === base || target.startsWith(base + sep);
+  return isWithinDir(targetPath, tmpdir());
+}
+
+/**
+ * Under `node:test` (`NODE_TEST_CONTEXT`), when `cwd` lives inside a temp tree
+ * (such as `os.tmpdir()` or `/tmp`), return the deepest matching temp root so
+ * git discovery cannot walk upward out of a test temp directory into the real
+ * repository (for example when `TMPDIR` points inside `.pi/tmp/`).
+ */
+function getTempTreeCeiling(resolvedCwd: string): string | null {
+  if (process.env.NODE_TEST_CONTEXT === undefined) return null;
+  const candidates = Array.from(new Set([nearestRealPath(tmpdir()), nearestRealPath("/tmp")]));
+  let deepest: string | null = null;
+  for (const base of candidates) {
+    if (isWithinDir(resolvedCwd, base) && (deepest === null || base.length > deepest.length)) {
+      deepest = base;
+    }
+  }
+  return deepest;
 }
 
 // ── Canonical repository root resolution (cached, cycle-free) ───────
@@ -175,7 +197,20 @@ export function setRepoRootResolverForTests(resolver: ((cwd: string) => string) 
   clearSettingsCache();
 }
 
-function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
+function tryResolveMainCheckoutRootUncached(cwd: string, ceilingDir: string | null = null): string | null {
+  const withinCeiling = (candidate: string): boolean =>
+    ceilingDir === null || isWithinDir(candidate, ceilingDir);
+
+  const gitEnv =
+    ceilingDir !== null
+      ? {
+          ...process.env,
+          GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES
+            ? `${ceilingDir}${delimiter}${process.env.GIT_CEILING_DIRECTORIES}`
+            : ceilingDir,
+        }
+      : undefined;
+
   const runGit = (args: string[]): string | null => {
     try {
       const out = execFileSync("git", args, {
@@ -183,6 +218,7 @@ function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
         encoding: "utf8",
         timeout: 3000,
         stdio: ["ignore", "pipe", "ignore"],
+        ...(gitEnv ? { env: gitEnv } : {}),
       }).trim();
       return out && !out.startsWith("fatal") ? out : null;
     } catch {
@@ -193,12 +229,18 @@ function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
     runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"]) ??
     runGit(["rev-parse", "--git-common-dir"]);
   if (common !== null) {
-    return dirname(resolve(cwd, common));
+    const resolvedRoot = dirname(resolve(cwd, common));
+    if (!withinCeiling(resolvedRoot)) {
+      log.warn("test_repo_root_escape_blocked", { cwd, resolvedRoot, ceilingDir });
+      return null;
+    }
+    return resolvedRoot;
   }
 
   // Fallback for fake/offline repos or linked worktrees when git CLI fails
   let current = resolve(cwd);
   for (;;) {
+    if (!withinCeiling(current)) break;
     const dotGit = join(current, ".git");
     if (existsSync(dotGit)) {
       try {
@@ -209,7 +251,12 @@ function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
           if (!gitDir.split(sep).join("/").includes("/.git/modules/")) {
             const commonFile = join(gitDir, "commondir");
             if (existsSync(commonFile)) {
-              return dirname(resolve(gitDir, readFileSync(commonFile, "utf8").trim()));
+              const commonRoot = dirname(resolve(gitDir, readFileSync(commonFile, "utf8").trim()));
+              if (!withinCeiling(commonRoot)) {
+                log.warn("test_repo_root_escape_blocked", { cwd, resolvedRoot: commonRoot, ceilingDir });
+                return null;
+              }
+              return commonRoot;
             }
           }
         }
@@ -218,6 +265,7 @@ function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
       }
       return current;
     }
+    if (ceilingDir !== null && nearestRealPath(current) === ceilingDir) break;
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
@@ -233,19 +281,21 @@ function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
  */
 export function tryResolveMainCheckoutRoot(cwd: string): string | null {
   const resolvedCwd = resolve(cwd);
-  const cached = mainCheckoutRootCache.get(resolvedCwd);
+  const ceilingDir = getTempTreeCeiling(resolvedCwd);
+  const cacheKey = ceilingDir ? `${resolvedCwd}\0${ceilingDir}` : resolvedCwd;
+  const cached = mainCheckoutRootCache.get(cacheKey);
   if (cached !== undefined) {
     // Promote to MRU so hot roots like process.cwd() are never evicted by temp-dir bursts.
-    mainCheckoutRootCache.delete(resolvedCwd);
-    mainCheckoutRootCache.set(resolvedCwd, cached);
+    mainCheckoutRootCache.delete(cacheKey);
+    mainCheckoutRootCache.set(cacheKey, cached);
     return cached === "" ? null : cached;
   }
-  const root = tryResolveMainCheckoutRootUncached(resolvedCwd);
+  const root = tryResolveMainCheckoutRootUncached(resolvedCwd, ceilingDir);
   if (mainCheckoutRootCache.size >= REPO_ROOT_CACHE_MAX) {
     const oldest = mainCheckoutRootCache.keys().next().value;
     if (oldest !== undefined) mainCheckoutRootCache.delete(oldest);
   }
-  mainCheckoutRootCache.set(resolvedCwd, root ?? "");
+  mainCheckoutRootCache.set(cacheKey, root ?? "");
   return root;
 }
 
