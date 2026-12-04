@@ -553,11 +553,30 @@ function getReloadQueueGuardRegistry(): ReloadQueueGuardRegistry {
 				created.signalListenersBound = false;
 			}
 			const keys = [...created.entries.keys()];
-			void Promise.allSettled(
-				keys.map((key) => expireReloadQueueGuard(key, `signal_${signal}`)),
-			).finally(() => {
+			let guardTimeout: NodeJS.Timeout | undefined;
+			void Promise.race([
+				Promise.allSettled(
+					keys.map((key) => expireReloadQueueGuard(key, `signal_${signal}`)),
+				),
+				new Promise<void>((resolve) => {
+					guardTimeout = setTimeout(() => {
+						log.warn("reload_queue_signal_cleanup_timeout", { signal, count: keys.length });
+						resolve();
+					}, 750);
+					guardTimeout.unref?.();
+				}),
+			]).finally(() => {
+				if (guardTimeout) clearTimeout(guardTimeout);
 				created.signalCleanupInFlight = false;
-				if (process.listenerCount(signal) === 0) {
+				const externalListeners = process.listeners(signal).filter(
+					(fn) => fn !== created.onSigint && fn !== created.onSigterm,
+				);
+				if (externalListeners.length === 0) {
+					if (created.signalListenersBound) {
+						process.off("SIGINT", created.onSigint);
+						process.off("SIGTERM", created.onSigterm);
+						created.signalListenersBound = false;
+					}
 					try {
 						process.kill(process.pid, signal);
 					} catch {
@@ -6102,6 +6121,14 @@ Do not respond to this message.`;
 						registerSignalHandlers,
 					);
 					lastReloadHandoff = { project: ident.project, sessionId: ident.coms_session_id };
+					// Release this runtime's signal handlers synchronously after the reload guard
+					// is registered so handleSigterm/handleSigint never coexist with the guard
+					// while shutdown awaits I/O (while preserving them if persistence throws).
+					if (signalsBound) {
+						process.off("SIGINT", handleSigint);
+						process.off("SIGTERM", handleSigterm);
+						signalsBound = false;
+					}
 				} catch (err: any) {
 					log.error("reload_queue_persist_failed", {
 						sessionId: ident.coms_session_id,
