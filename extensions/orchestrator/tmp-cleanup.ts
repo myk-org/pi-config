@@ -256,7 +256,7 @@ function rawSizeSetting(cwd: string): unknown {
   if (projectVal !== undefined) return projectVal;
 
   const envVal = process.env.PI_PROJECT_TMP_MAX_SIZE;
-  if (envVal !== undefined && envVal.trim() !== "") return envVal.trim();
+  if (envVal !== undefined && envVal !== "") return envVal;
 
   const globalVal = readSettingsObject(getGlobalSettingsPath()).project_tmp_max_size;
   if (globalVal !== undefined) return globalVal;

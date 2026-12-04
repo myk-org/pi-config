@@ -327,6 +327,25 @@ describe("runProjectTmpSweep", () => {
     }
   });
 
+  it("whitespace-only PI_PROJECT_TMP_MAX_SIZE is treated as invalid instead of falling through to global", async () => {
+    const globalDir = makeTempDir("tmp-cleanup-global-ws-");
+    const globalFile = path.join(globalDir, "pi-config-settings.json");
+    try {
+      fs.writeFileSync(globalFile, JSON.stringify({ project_tmp_max_size: "1M" }));
+      setGlobalSettingsPath(globalFile);
+      clearSettingsCache();
+      process.env.PI_PROJECT_TMP_MAX_SIZE = "   ";
+      makeEntry("old.bin", 4 * MB, 90);
+      const result = await runProjectTmpSweep(project, { tmpDir });
+      assert.equal(result.skipped, "invalid_max_size");
+      assert.equal(fs.existsSync(path.join(tmpDir, "old.bin")), true);
+    } finally {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+      fs.rmSync(globalDir, { recursive: true, force: true });
+    }
+  });
+
   it("an invalid size deletes nothing", async () => {
     process.env.PI_PROJECT_TMP_MAX_SIZE = "2Q";
     makeEntry("old.bin", 4 * MB, 90);

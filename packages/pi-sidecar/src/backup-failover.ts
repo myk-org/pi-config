@@ -686,8 +686,14 @@ export function readSidecarBackupFailoverConfig(opts?: {
   if (typeof seedRaw?.backup_model_failover_enabled === "boolean") {
     enabled = seedRaw.backup_model_failover_enabled;
   } else if (typeof env.PI_BACKUP_MODEL_FAILOVER_ENABLED === "string" && env.PI_BACKUP_MODEL_FAILOVER_ENABLED.trim() !== "") {
-    enabled = ["true", "1", "yes", "on"].includes(env.PI_BACKUP_MODEL_FAILOVER_ENABLED.trim().toLowerCase());
-  } else if (typeof globalRaw?.backup_model_failover_enabled === "boolean") {
+    const normalized = env.PI_BACKUP_MODEL_FAILOVER_ENABLED.trim().toLowerCase();
+    if (["true", "1", "yes", "on"].includes(normalized)) {
+      enabled = true;
+    } else if (["false", "0", "no", "off"].includes(normalized)) {
+      enabled = false;
+    }
+  }
+  if (enabled === undefined && typeof globalRaw?.backup_model_failover_enabled === "boolean") {
     enabled = globalRaw.backup_model_failover_enabled;
   }
 

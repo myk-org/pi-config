@@ -204,6 +204,29 @@ describe("pi-sidecar backup-failover (#1580)", () => {
     }
   });
 
+  it("falls through to global backup_model_failover_enabled when env flag is invalid", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-sidecar-failover-"));
+    try {
+      const globalFile = join(dir, "pi-config-settings.json");
+      writeFileSync(
+        globalFile,
+        JSON.stringify({
+          backup_model_failover_enabled: true,
+          backup_models: ["google/gemini-2.5-flash"],
+        }),
+      );
+      const cfg = readSidecarBackupFailoverConfig({
+        globalSettingsPath: globalFile,
+        settingsSeed: {},
+        env: { PI_BACKUP_MODEL_FAILOVER_ENABLED: "not-a-bool" },
+      });
+      assert.equal(cfg.enabled, true);
+      assert.deepEqual(cfg.backupModels, ["google/gemini-2.5-flash"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("matches extensions/providers/backup-failover.ts across error corpus", () => {
     const corpus = [
       "HTTP 429 Too Many Requests",

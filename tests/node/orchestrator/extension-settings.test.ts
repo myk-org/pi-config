@@ -28,6 +28,7 @@ import {
 	setGlobalSettingsPath,
 	setSettingsLogger,
 	settingsBackupPath,
+	settingsSeededProvenancePath,
 	updateSetting,
 	validateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
@@ -987,6 +988,45 @@ describe("ensureGlobalSettingsDefaults (#1647)", () => {
 		assert.equal(result.seeded, false);
 		assert.equal(result.skippedReason, "non_interactive");
 		assert.equal(existsSync(globalFile), false);
+	});
+
+	it("refreshes untouched seeded default when schema default changes", () => {
+		const first = ensureGlobalSettingsDefaults();
+		assert.equal(first.seeded, true);
+		const seededPath = settingsSeededProvenancePath(globalFile);
+		const seededMap = JSON.parse(readFileSync(seededPath, "utf8")) as Record<string, unknown>;
+		const stored = JSON.parse(readFileSync(globalFile, "utf8")) as Record<string, unknown>;
+		// Simulate an older release whose seeded default for dream_interval_hours was 99
+		stored.dream_interval_hours = 99;
+		seededMap.dream_interval_hours = 99;
+		writeFileSync(globalFile, JSON.stringify(stored, null, 2));
+		writeFileSync(seededPath, JSON.stringify(seededMap, null, 2));
+
+		const refreshed = ensureGlobalSettingsDefaults();
+		assert.equal(refreshed.seeded, true);
+		assert.equal(refreshed.addedCount, 0);
+		assert.equal(refreshed.updatedCount, 1);
+		const after = JSON.parse(readFileSync(globalFile, "utf8")) as Record<string, unknown>;
+		assert.equal(after.dream_interval_hours, SETTINGS_KEYS.dream_interval_hours.default);
+	});
+
+	it("preserves user-edited global value even when provenance previously recorded a seeded default", () => {
+		const first = ensureGlobalSettingsDefaults();
+		assert.equal(first.seeded, true);
+		const seededPath = settingsSeededProvenancePath(globalFile);
+		const seededMap = JSON.parse(readFileSync(seededPath, "utf8")) as Record<string, unknown>;
+		const stored = JSON.parse(readFileSync(globalFile, "utf8")) as Record<string, unknown>;
+		// Simulate user editing dream_interval_hours to 12 while older provenance recorded 99
+		stored.dream_interval_hours = 12;
+		seededMap.dream_interval_hours = 99;
+		writeFileSync(globalFile, JSON.stringify(stored, null, 2));
+		writeFileSync(seededPath, JSON.stringify(seededMap, null, 2));
+
+		const result = ensureGlobalSettingsDefaults();
+		assert.equal(result.seeded, false);
+		assert.equal(result.skippedReason, "up_to_date");
+		const after = JSON.parse(readFileSync(globalFile, "utf8")) as Record<string, unknown>;
+		assert.equal(after.dream_interval_hours, 12);
 	});
 
 	it("skips seeding under NODE_TEST_CONTEXT against real HOME without override", () => {

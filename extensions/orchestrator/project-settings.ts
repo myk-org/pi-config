@@ -2047,6 +2047,12 @@ export function updateSettingsTransaction(
         scope,
         cwd,
       });
+      if (scope === "global") {
+        clearSeededProvenanceKeysLocked(
+          filePath,
+          prepared.map((m) => m.key),
+        );
+      }
       return { ok: true, file: filePath, changed: true };
     });
   } catch (error) {
@@ -2085,9 +2091,73 @@ export function updateSetting(
 
 // ── Startup global defaults seeding ─────────────────────────────────
 
+/** Sibling provenance file recording untouched defaults inserted by `ensureGlobalSettingsDefaults()`. */
+export function settingsSeededProvenancePath(filePath: string): string {
+  return `${filePath}.seeded.json`;
+}
+
+function isSettingValueEqual(def: SettingsKeyDef, a: unknown, b: unknown): boolean {
+  return def.type === "tool_permissions"
+    ? isOrderSensitiveDeepEqual(a, b)
+    : isDeepStrictEqual(a, b);
+}
+
+function readSeededDefaultsMap(seededPath: string): Record<string, unknown> {
+  if (!existsSync(seededPath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(seededPath, "utf-8"));
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    log.warn("global_settings_seeded_provenance_corrupt", { seededPath });
+  } catch (error) {
+    log.warn("global_settings_seeded_provenance_corrupt", {
+      seededPath,
+      error: error instanceof Error ? error.message.slice(0, 120) : String(error),
+    });
+  }
+  return {};
+}
+
+function writeSeededDefaultsMapLocked(seededPath: string, data: Record<string, unknown>): void {
+  const content = JSON.stringify(data, null, 2) + "\n";
+  const tmpPath = `${seededPath}.${process.pid}.${Date.now().toString(36)}`;
+  try {
+    writeFileSync(tmpPath, content, { encoding: "utf-8", mode: 0o600, flag: "wx" });
+    renameSync(tmpPath, seededPath);
+  } catch (error) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      /* ignore cleanup failure */
+    }
+    log.warn("global_settings_seeded_provenance_write_failed", {
+      seededPath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function clearSeededProvenanceKeysLocked(filePath: string, keys: readonly string[]): void {
+  const seededPath = settingsSeededProvenancePath(filePath);
+  if (!existsSync(seededPath)) return;
+  const seededMap = readSeededDefaultsMap(seededPath);
+  let changed = false;
+  for (const key of keys) {
+    if (key in seededMap) {
+      delete seededMap[key];
+      changed = true;
+    }
+  }
+  if (changed) {
+    writeSeededDefaultsMapLocked(seededPath, seededMap);
+  }
+}
+
 export interface EnsureGlobalSettingsDefaultsResult {
   seeded: boolean;
   addedCount: number;
+  updatedCount?: number;
   skippedReason?:
     | "subagent_child"
     | "supervised_peer"
@@ -2108,11 +2178,13 @@ export interface EnsureGlobalSettingsDefaultsOptions {
 
 /**
  * Seed any `settings-keys.json` keys missing from `~/.pi/pi-config-settings.json`
- * with their schema defaults under the cross-process settings lock.
+ * with their schema defaults under the cross-process settings lock, and refresh
+ * untouched seeded defaults (tracked in the sibling `.seeded.json` provenance map)
+ * if a newer release updates a schema default.
  *
  * Strictly skips when running as a subagent child, supervised COMS peer, non-interactive
  * session, `NODE_TEST_CONTEXT` pointing at real `HOME`, corrupt/malformed existing JSON,
- * or when 0 keys are missing (zero disk/backup churn).
+ * or when 0 keys need seeding or refreshing (zero disk/backup churn).
  */
 export function ensureGlobalSettingsDefaults(
   options: EnsureGlobalSettingsDefaultsOptions = {},
@@ -2120,15 +2192,15 @@ export function ensureGlobalSettingsDefaults(
   const env = options.env ?? process.env;
   if (env.PI_SUBAGENT_CHILD === "1") {
     log.debug("global_settings_defaults_skipped", { reason: "subagent_child" });
-    return { seeded: false, addedCount: 0, skippedReason: "subagent_child" };
+    return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "subagent_child" };
   }
   if (env.PI_COMS_SUPERVISED_PEER === "1") {
     log.debug("global_settings_defaults_skipped", { reason: "supervised_peer" });
-    return { seeded: false, addedCount: 0, skippedReason: "supervised_peer" };
+    return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "supervised_peer" };
   }
   if (options.interactive === false) {
     log.debug("global_settings_defaults_skipped", { reason: "non_interactive" });
-    return { seeded: false, addedCount: 0, skippedReason: "non_interactive" };
+    return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "non_interactive" };
   }
 
   const isTestEnv = env.NODE_TEST_CONTEXT !== undefined || process.env.NODE_TEST_CONTEXT !== undefined;
@@ -2136,7 +2208,7 @@ export function ensureGlobalSettingsDefaults(
     const home = env.HOME || homedir();
     if (!isInsideTempTree(home)) {
       log.debug("global_settings_defaults_skipped", { reason: "test_real_home" });
-      return { seeded: false, addedCount: 0, skippedReason: "test_real_home" };
+      return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "test_real_home" };
     }
   }
 
@@ -2149,19 +2221,29 @@ export function ensureGlobalSettingsDefaults(
 
   if (isTestEnv && !isInsideTempTree(filePath)) {
     log.debug("global_settings_defaults_skipped", { reason: "test_real_home", filePath });
-    return { seeded: false, addedCount: 0, skippedReason: "test_real_home", filePath };
+    return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "test_real_home", filePath };
   }
+
+  const seededPath = settingsSeededProvenancePath(filePath);
 
   if (existsSync(filePath)) {
     const pre = readSettingsFile(filePath);
     if (pre === null) {
       log.warn("global_settings_defaults_skipped_corrupt", { filePath });
-      return { seeded: false, addedCount: 0, skippedReason: "corrupt", filePath };
+      return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "corrupt", filePath };
     }
+    const seededPre = existsSync(seededPath) ? readSeededDefaultsMap(seededPath) : {};
     const hasMissing = Object.keys(SETTINGS_KEYS).some((key) => !(key in pre));
-    if (!hasMissing) {
+    const hasStaleSeeded = Object.entries(SETTINGS_KEYS).some(
+      ([key, def]) =>
+        key in pre &&
+        key in seededPre &&
+        isSettingValueEqual(def, pre[key], seededPre[key]) &&
+        !isDefaultSettingValue(def, pre[key]),
+    );
+    if (!hasMissing && !hasStaleSeeded) {
       log.debug("global_settings_defaults_up_to_date", { filePath });
-      return { seeded: false, addedCount: 0, skippedReason: "up_to_date", filePath };
+      return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "up_to_date", filePath };
     }
   }
 
@@ -2172,33 +2254,50 @@ export function ensureGlobalSettingsDefaults(
       const current = readSettingsFile(filePath);
       if (current === null) {
         log.warn("global_settings_defaults_skipped_corrupt", { filePath });
-        return { seeded: false, addedCount: 0, skippedReason: "corrupt", filePath };
+        return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "corrupt", filePath };
       }
+      const seededMap = readSeededDefaultsMap(seededPath);
       let addedCount = 0;
+      let updatedCount = 0;
       for (const [key, def] of Object.entries(SETTINGS_KEYS)) {
         if (!(key in current)) {
           current[key] = cloneDefaultValue(def);
+          seededMap[key] = cloneDefaultValue(def);
           addedCount++;
+        } else if (key in seededMap) {
+          if (isSettingValueEqual(def, current[key], seededMap[key])) {
+            if (!isDefaultSettingValue(def, current[key])) {
+              current[key] = cloneDefaultValue(def);
+              seededMap[key] = cloneDefaultValue(def);
+              updatedCount++;
+            }
+          } else {
+            delete seededMap[key];
+          }
         }
       }
-      if (addedCount === 0) {
+      for (const key of Object.keys(seededMap)) {
+        if (!(key in SETTINGS_KEYS)) delete seededMap[key];
+      }
+      if (addedCount === 0 && updatedCount === 0) {
         log.debug("global_settings_defaults_up_to_date", { filePath });
-        return { seeded: false, addedCount: 0, skippedReason: "up_to_date", filePath };
+        return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "up_to_date", filePath };
       }
       writeSettingsFile(filePath, current, { lockHeld: true, scope: "global" });
-      log.info("global_settings_defaults_seeded", { addedCount });
-      return { seeded: true, addedCount, filePath };
+      writeSeededDefaultsMapLocked(seededPath, seededMap);
+      log.info("global_settings_defaults_seeded", { addedCount, updatedCount });
+      return { seeded: true, addedCount, updatedCount, filePath };
     });
   } catch (error) {
     if (error instanceof SettingsFileCorruptError) {
       log.warn("global_settings_defaults_skipped_corrupt", { filePath, error: error.message });
-      return { seeded: false, addedCount: 0, skippedReason: "corrupt", filePath };
+      return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "corrupt", filePath };
     }
     log.warn("global_settings_defaults_seed_failed", {
       filePath,
       error: error instanceof Error ? error.message : String(error),
     });
-    return { seeded: false, addedCount: 0, skippedReason: "write_error", filePath };
+    return { seeded: false, addedCount: 0, updatedCount: 0, skippedReason: "write_error", filePath };
   }
 }
 
