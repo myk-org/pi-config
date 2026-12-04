@@ -16,9 +16,14 @@ import {
   writeSettingsFile,
 } from "../../../extensions/orchestrator/project-settings.js";
 import {
+  buildGuardedEnv,
   collectGuardedSettingsPaths,
   runGuardedTests,
+  usesNodeImportTsx,
 } from "../../../scripts/run-guarded-tests.mjs";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { isInsideGitRepo, makeTempDir, resolveTestTmpBase } from "../helpers/temp-dirs.js";
 
@@ -173,5 +178,87 @@ describe("test temp-tree repo-root ceiling (issue #1659)", () => {
     );
     assert.equal(failCode, 1);
     assert.match(errOut, /mutated real settings file/);
+  });
+
+  it("buildGuardedEnv pins TMPDIR to /tmp and strips oversized TEMP/TMP (#1670)", () => {
+    const longDir = "/tmp/" + "x".repeat(90);
+    const guarded = buildGuardedEnv({
+      PATH: process.env.PATH,
+      TMPDIR: longDir,
+      TEMP: longDir,
+      TMP: longDir,
+    });
+    assert.equal(guarded.TMPDIR, "/tmp");
+    assert.equal(guarded.TEMP, undefined);
+    assert.equal(guarded.TMP, undefined);
+  });
+
+  it("usesNodeImportTsx detects node --import tsx forms and ignores post-separator or non-node args (#1670)", () => {
+    assert.equal(usesNodeImportTsx("node", ["--import", "tsx", "--test"]), true);
+    assert.equal(usesNodeImportTsx("node", ["--import=tsx", "--test"]), true);
+    assert.equal(usesNodeImportTsx("/usr/local/bin/node", ["--import", "tsx/esm", "a.ts"]), true);
+    assert.equal(usesNodeImportTsx(process.execPath, ["--import", "./preload.mjs", "--import", "tsx"]), true);
+    assert.equal(usesNodeImportTsx("node", ["--", "--import", "tsx"]), false);
+    assert.equal(usesNodeImportTsx("npx", ["--import", "tsx"]), false);
+    assert.equal(usesNodeImportTsx("node", ["--test", "a.mjs"]), false);
+  });
+
+  it("runGuardedTests validates node_modules/tsx for node --import tsx and runs real tsx under >80 byte ambient TMPDIR (#1670)", () => {
+    const base = makeTempDir("issue-1670-guarded-tsx-");
+    const emptyRepo = path.join(base, "no-tsx-repo");
+    const fakeHome = path.join(base, "home");
+    const longTmp = path.join(base, "dir-a-".repeat(8), "dir-b-".repeat(8));
+    mkdirSync(emptyRepo, { recursive: true });
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(longTmp, { recursive: true });
+    assert.ok(Buffer.byteLength(longTmp, "utf8") > 80);
+
+    // Missing node_modules/tsx fails fast for `node --import tsx` without spawning.
+    let errMissingNode = "";
+    const codeMissingNode = runGuardedTests(
+      ["node", "--import", "tsx", "--test", "tests/node/**/*.test.ts"],
+      {
+        cwd: emptyRepo,
+        homeDir: fakeHome,
+        guardedPaths: [],
+        stderr: { write: (s: string) => { errMissingNode += s; return true; } },
+        stdio: "ignore",
+      },
+    );
+    assert.equal(codeMissingNode, 1);
+    assert.match(errMissingNode, /node_modules\/tsx missing/);
+
+    // Missing node_modules/.bin/tsx still fails fast for `npx tsx`.
+    let errMissingNpx = "";
+    const codeMissingNpx = runGuardedTests(
+      ["npx", "tsx", "--test", "tests/node/**/*.test.ts"],
+      {
+        cwd: emptyRepo,
+        homeDir: fakeHome,
+        guardedPaths: [],
+        stderr: { write: (s: string) => { errMissingNpx += s; return true; } },
+        stdio: "ignore",
+      },
+    );
+    assert.equal(codeMissingNpx, 1);
+    assert.match(errMissingNpx, /node_modules\/\.bin\/tsx missing/);
+
+    // Real tsx CLI and `node --import tsx` succeed under an oversized (>80 byte) ambient TMPDIR.
+    const longAmbientEnv = { ...process.env, TMPDIR: longTmp, TEMP: longTmp, TMP: longTmp };
+    let errReal = "";
+    const captureErr = { write: (s: string) => { errReal += s; return true; } };
+
+    const nodeImportCode = runGuardedTests(
+      [process.execPath, "--import", "tsx", "-e", "const n: number = 42; if (n !== 42) process.exit(1);"],
+      { cwd: REPO_ROOT, homeDir: fakeHome, env: longAmbientEnv, guardedPaths: [], stderr: captureErr, stdio: "ignore" },
+    );
+    assert.equal(nodeImportCode, 0, `node --import tsx failed under long TMPDIR: ${errReal}`);
+
+    const tsxBin = path.join(REPO_ROOT, "node_modules", ".bin", "tsx");
+    const tsxCliCode = runGuardedTests(
+      [tsxBin, "-e", "const s: string = 'ok'; if (s !== 'ok') process.exit(1);"],
+      { cwd: REPO_ROOT, homeDir: fakeHome, env: longAmbientEnv, guardedPaths: [], stderr: captureErr, stdio: "ignore" },
+    );
+    assert.equal(tsxCliCode, 0, `tsx CLI failed under long TMPDIR: ${errReal}`);
   });
 });

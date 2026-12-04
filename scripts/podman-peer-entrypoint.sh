@@ -25,6 +25,30 @@ PEER_HOME="${PI_PEER_HOME:-/home/peer}"
 export HOME="$PEER_HOME"
 export XDG_CONFIG_HOME="$PEER_HOME/.config"
 unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+
+# Prevent Linux AF_UNIX sun_path > 107 bytes EINVAL (e.g. tsx IPC pipes at
+# <TMPDIR>/tsx-<uid>/<pid>.pipe) when an oversized TMPDIR/TEMP/TMP is inherited.
+_normalize_tmp_env() {
+  local LC_ALL=C
+  local max_bytes=70
+  local normalized=0
+  local var val
+  for var in TMPDIR TEMP TMP; do
+    val="${!var-}"
+    if [ -n "$val" ] && [ "${#val}" -gt "$max_bytes" ]; then
+      if [ "$var" = "TMPDIR" ]; then
+        export TMPDIR="/tmp"
+      else
+        unset "$var"
+      fi
+      normalized=1
+    fi
+  done
+  if [ "$normalized" -eq 1 ] && [ -z "${TMPDIR:-}" ]; then
+    export TMPDIR="/tmp"
+  fi
+}
+_normalize_tmp_env
 GITCONFIG_SEED="${PI_PEER_GITCONFIG_SEED:-/opt/gitconfig.seed}"
 HOST_GITIGNORE="${PI_PEER_GLOBAL_GITIGNORE:-/opt/gitignore.global}"
 HOST_QODO_DIR="${PI_PEER_HOST_QODO_DIR:-/opt/host-qodo}"

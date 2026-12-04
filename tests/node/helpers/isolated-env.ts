@@ -7,7 +7,7 @@
  * `QODO_HOME` / `PI_LOG*` / `DISCORD_BOT_TOKEN` values.
  */
 import path from "node:path";
-import { isInsideGitRepo, TEST_RUN_ROOT, TEST_TMP_BASE } from "./temp-dirs.js";
+import { normalizeTmpEnv, TEST_RUN_ROOT, TEST_TMP_BASE } from "./temp-dirs.js";
 
 function mergeGitCeilingDirectories(existing: string | undefined, extraDirs: string[]): string {
 	const entries = new Set((existing ?? "").split(path.delimiter).filter(Boolean));
@@ -92,6 +92,7 @@ export function isolatedGitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	env.GIT_AUTHOR_EMAIL = "test@example.com";
 	env.GIT_COMMITTER_NAME = "Test User";
 	env.GIT_COMMITTER_EMAIL = "test@example.com";
+	normalizeTmpEnv(env);
 	return applyExtra(env, extra);
 }
 
@@ -123,12 +124,7 @@ export function isolatedChildEnv(homeDir: string, extra?: NodeJS.ProcessEnv): No
 		TEST_RUN_ROOT,
 		homeDir,
 	]);
-	for (const tmpKey of ["TMPDIR", "TEMP", "TMP"] as const) {
-		const val = env[tmpKey];
-		if (val && isInsideGitRepo(val)) {
-			delete env[tmpKey];
-		}
-	}
+	normalizeTmpEnv(env);
 	return applyExtra(env, extra);
 }
 

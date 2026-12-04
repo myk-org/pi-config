@@ -14,6 +14,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  isOversizedTmpDir,
+  makeTempDir,
+  MAX_SAFE_TMPDIR_BYTES,
+  normalizeTmpEnv,
+  resolveTestTmpBase,
+} from "./temp-dirs.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -70,4 +77,67 @@ it("removes the run root when a process exits inside a test, before after()", ()
   const runRoot = out.split("\n").pop() ?? "";
   assert.ok(runRoot.includes("run-"), `child reported its run root: ${out}`);
   assert.equal(fs.existsSync(runRoot), false, "run root must not survive an abrupt exit");
+});
+
+it("detects and normalizes oversized (>70 UTF-8 bytes) TMPDIR/TEMP/TMP (#1670)", () => {
+  const exact70 = "/tmp/" + "a".repeat(MAX_SAFE_TMPDIR_BYTES - 5);
+  const over70 = "/tmp/" + "a".repeat(MAX_SAFE_TMPDIR_BYTES - 4);
+  const long85 = "/tmp/" + "b".repeat(80);
+  // 36 two-byte UTF-8 chars (72 bytes) + "/tmp/" (5 bytes) = 77 bytes, but only 41 JS chars.
+  const utf8Over70 = "/tmp/" + "é".repeat(36);
+
+  assert.equal(Buffer.byteLength(exact70, "utf8"), 70);
+  assert.equal(isOversizedTmpDir(exact70), false);
+  assert.equal(isOversizedTmpDir(over70), true);
+  assert.equal(isOversizedTmpDir(utf8Over70), true);
+
+  assert.equal(resolveTestTmpBase({}, exact70), path.join(exact70, "pi-config-tests"));
+  assert.equal(resolveTestTmpBase({}, long85), path.join("/tmp", "pi-config-tests"));
+
+  const env1: NodeJS.ProcessEnv = { TMPDIR: long85, TEMP: long85, TMP: long85 };
+  normalizeTmpEnv(env1);
+  assert.equal(env1.TMPDIR, "/tmp");
+  assert.equal(env1.TEMP, undefined);
+  assert.equal(env1.TMP, undefined);
+
+  const env2: NodeJS.ProcessEnv = { TEMP: long85 };
+  normalizeTmpEnv(env2);
+  assert.equal(env2.TMPDIR, "/tmp");
+  assert.equal(env2.TEMP, undefined);
+
+  const env3: NodeJS.ProcessEnv = { TMPDIR: exact70, TMP: long85 };
+  normalizeTmpEnv(env3);
+  assert.equal(env3.TMPDIR, exact70);
+  assert.equal(env3.TMP, undefined);
+});
+
+it("normalizes an oversized (>80 byte) ambient TMPDIR on import under node --import tsx (#1670)", () => {
+  const base = makeTempDir("long-tmpdir-import-");
+  const longDir = path.join(base, "a".repeat(45), "b".repeat(45));
+  const resultFile = path.join(base, "result.json");
+  fs.mkdirSync(longDir, { recursive: true });
+  assert.ok(Buffer.byteLength(longDir, "utf8") > 80);
+
+  const script = `
+    import fs from "node:fs";
+    import os from "node:os";
+    import { TEST_RUN_ROOT } from "./temp-dirs.ts";
+    fs.writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ tmpdirEnv: process.env.TMPDIR, osTmp: os.tmpdir(), runRoot: TEST_RUN_ROOT }));
+  `;
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, TMPDIR: longDir, TEMP: longDir, TMP: longDir };
+  delete childEnv.NODE_TEST_CONTEXT;
+  execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+    cwd: HERE,
+    encoding: "utf-8",
+    env: childEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const parsed = JSON.parse(fs.readFileSync(resultFile, "utf-8")) as {
+    tmpdirEnv: string;
+    osTmp: string;
+    runRoot: string;
+  };
+  assert.equal(parsed.tmpdirEnv, "/tmp");
+  assert.equal(parsed.osTmp, "/tmp");
+  assert.ok(parsed.runRoot.startsWith(path.join("/tmp", "pi-config-tests", "run-")));
 });

@@ -75,7 +75,7 @@ repos:
       # them — no CI workflow exists in this repo and the gate only typechecked
       # (Qodo 775217d5). Scoped to .ts changes so docs-only commits stay fast.
       - id: node-tests
-        name: npx tsx --test tests/node/**/*.test.ts
+        name: node --import tsx --test --test-concurrency=4 tests/node/**/*.test.ts
         language: system
         # Git exports GIT_INDEX_FILE (a RELATIVE .git/index) and GIT_PREFIX into
         # hooks; tests that create temp worktrees inherit them and fail with
@@ -84,15 +84,17 @@ repos:
         # `git config --global`. PI_SUBAGENT_CHILD makes the subagent tool
         # early-return, failing the subagent tests from an agent session. Podman
         # peer / PiDash bridge env vars can leak unit-test sessions to the live
-        # host PiDash server (#1653). Strip all of them so the gate behaves the
-        # same for every committer.
-        entry: node scripts/run-guarded-tests.mjs npx tsx --test "tests/node/**/*.test.ts"
+        # host PiDash server (#1653). Uses `node --import tsx` with bounded
+        # concurrency (matching tox.toml) to avoid tsx IPC wrapper contention
+        # and AF_UNIX sun_path EINVAL on long TMPDIR paths (#1670). Strip all of
+        # them so the gate behaves the same for every committer.
+        entry: node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "tests/node/**/*.test.ts"
         pass_filenames: false
         files: \.(ts|tsx|mts)$|(^|/)(package\.json|tsconfig\.typecheck\.json)$
       - id: sidecar-tests
-        name: npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts
+        name: node --import tsx --test --test-concurrency=4 packages/pi-sidecar/tests/test_ts/*.test.ts
         language: system
-        entry: node scripts/run-guarded-tests.mjs npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts
+        entry: node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "packages/pi-sidecar/tests/test_ts/*.test.ts"
         pass_filenames: false
         # extensions/shared/ is consumed by the sidecar: its changes must be
         # covered by the sidecar suite, not just by tests/node.

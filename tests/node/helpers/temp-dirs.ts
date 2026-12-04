@@ -44,11 +44,55 @@ export function isInsideGitRepo(dir: string): boolean {
 }
 
 /**
+ * Maximum safe byte length for `TMPDIR`/`TEMP`/`TMP` on POSIX systems.
+ * Linux caps `AF_UNIX` `sockaddr_un.sun_path` at 108 bytes (107 + NUL); `tsx`
+ * binds `<TMPDIR>/tsx-<uid>/<pid>.pipe` (~25–35 bytes), so > 70 bytes risks
+ * `listen EINVAL` (issue #1670).
+ */
+export const MAX_SAFE_TMPDIR_BYTES = 70;
+
+/** Return true when `dir` exceeds the safe Linux AF_UNIX `sun_path` temp-dir ceiling. */
+export function isOversizedTmpDir(dir: string): boolean {
+  return Buffer.byteLength(dir, "utf8") > MAX_SAFE_TMPDIR_BYTES;
+}
+
+/** Return true when `dir` is unsafe for test temp dirs (inside a git repo or > 70 UTF-8 bytes). */
+export function isUnsafeTmpDir(dir: string): boolean {
+  return isInsideGitRepo(dir) || isOversizedTmpDir(dir);
+}
+
+/**
+ * Normalize repo-internal or oversized (`> 70` UTF-8 bytes) `TMPDIR`/`TEMP`/`TMP`
+ * entries in `env` to `/tmp` (deleting unsafe `TEMP`/`TMP`).
+ */
+export function normalizeTmpEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  osTmpDir?: string,
+): NodeJS.ProcessEnv {
+  let normalized = false;
+  for (const key of ["TMPDIR", "TEMP", "TMP"] as const) {
+    const val = env[key];
+    if (val && isUnsafeTmpDir(val)) {
+      if (key === "TMPDIR") env.TMPDIR = "/tmp";
+      else delete env[key];
+      normalized = true;
+    }
+  }
+  const effectiveOsTmp = osTmpDir ?? (env === process.env ? os.tmpdir() : undefined);
+  if (normalized || (effectiveOsTmp !== undefined && isUnsafeTmpDir(effectiveOsTmp))) {
+    if (!env.TMPDIR || isUnsafeTmpDir(env.TMPDIR)) {
+      env.TMPDIR = "/tmp";
+    }
+  }
+  return env;
+}
+
+/**
  * Resolve a safe base directory for test temp dirs that never lives inside a
- * git repository (issue #1659). When `TMPDIR` points inside `.pi/tmp/` of a
- * checkout or worktree (directly or via symlink), `os.tmpdir()` sits inside the
- * repo and uninitialized temp dirs would let `git rev-parse` walk up into the
- * real repository.
+ * git repository (issue #1659) and never exceeds the AF_UNIX `sun_path` ceiling
+ * (issue #1670). When `TMPDIR` points inside `.pi/tmp/` of a checkout or
+ * worktree (directly or via symlink) or exceeds `MAX_SAFE_TMPDIR_BYTES`,
+ * `os.tmpdir()` falls back to `/tmp`.
  */
 export function resolveTestTmpBase(
   env: NodeJS.ProcessEnv = process.env,
@@ -58,24 +102,16 @@ export function resolveTestTmpBase(
   if (override && !isInsideGitRepo(override)) {
     return override;
   }
-  if (!isInsideGitRepo(osTmpDir)) {
+  if (!isUnsafeTmpDir(osTmpDir)) {
     return path.join(osTmpDir, "pi-config-tests");
   }
   return path.join("/tmp", "pi-config-tests");
 }
 
-// If the process inherited a repo-internal TMPDIR/TEMP/TMP, normalize it to `/tmp`
-// so `os.tmpdir()` agrees with `TEST_TMP_BASE` (including `isInsideTempTree()` in
-// `project-settings.ts`).
-if (isInsideGitRepo(os.tmpdir())) {
-  process.env.TMPDIR = "/tmp";
-  for (const key of ["TEMP", "TMP"] as const) {
-    const val = process.env[key];
-    if (val && isInsideGitRepo(val)) {
-      delete process.env[key];
-    }
-  }
-}
+// If the process inherited a repo-internal or oversized (>70 byte) TMPDIR/TEMP/TMP,
+// normalize it to `/tmp` so `os.tmpdir()` agrees with `TEST_TMP_BASE` (including
+// `isInsideTempTree()` in `project-settings.ts`) and `tsx` IPC pipes never hit EINVAL.
+normalizeTmpEnv(process.env, os.tmpdir());
 
 /** Container for every run; one entry per active test process (never inside a git checkout). */
 export const TEST_TMP_BASE = resolveTestTmpBase();

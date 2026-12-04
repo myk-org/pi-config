@@ -440,6 +440,83 @@ exit 0
     }
   });
 
+  it("normalizes oversized (>70 UTF-8 bytes) TMPDIR/TEMP/TMP to /tmp for spawned pi (#1670)", () => {
+    const dir = makeTempDir("podman-tmpdir-norm-");
+    const peerHome = join(dir, "home");
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "workspace");
+    const outFile = join(dir, "tmp-env.txt");
+    mkdirSync(peerHome, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    const stubPi = join(binDir, "pi");
+    writeFileSync(
+      stubPi,
+      `#!/usr/bin/env bash
+printf 'TMPDIR=%s|TEMP=%s|TMP=%s' "\${TMPDIR-UNSET}" "\${TEMP-UNSET}" "\${TMP-UNSET}" > "${outFile}"
+exit 0
+`,
+    );
+    chmodSync(stubPi, 0o755);
+
+    const longTmp = "/tmp/" + "x".repeat(85);
+    const utf8Over70 = "/tmp/" + "é".repeat(36); // 77 UTF-8 bytes, 41 chars
+
+    try {
+      // Case 1: oversized ASCII TMPDIR/TEMP/TMP -> TMPDIR=/tmp, TEMP/TMP unset.
+      const res1 = spawnSync("bash", [ENTRYPOINT_PATH], {
+        cwd: workDir,
+        encoding: "utf8",
+        timeout: 8000,
+        env: makeEntrypointTestEnv(dir, binDir, peerHome, { TMPDIR: longTmp, TEMP: longTmp, TMP: longTmp }),
+      });
+      assert.equal(res1.status, 0, res1.stderr);
+      assert.equal(readFileSync(outFile, "utf8"), "TMPDIR=/tmp|TEMP=UNSET|TMP=UNSET");
+
+      // Case 2: unset TMPDIR + oversized TEMP -> TEMP unset and TMPDIR=/tmp.
+      const env2 = makeEntrypointTestEnv(dir, binDir, peerHome, { TEMP: longTmp });
+      delete env2.TMPDIR;
+      delete env2.TMP;
+      const res2 = spawnSync("bash", [ENTRYPOINT_PATH], {
+        cwd: workDir,
+        encoding: "utf8",
+        timeout: 8000,
+        env: env2,
+      });
+      assert.equal(res2.status, 0, res2.stderr);
+      assert.equal(readFileSync(outFile, "utf8"), "TMPDIR=/tmp|TEMP=UNSET|TMP=UNSET");
+
+      // Case 3: multi-byte UTF-8 path >70 bytes (even when <70 chars) -> TMPDIR=/tmp.
+      const env3 = makeEntrypointTestEnv(dir, binDir, peerHome, { TMPDIR: utf8Over70 });
+      delete env3.TEMP;
+      delete env3.TMP;
+      const res3 = spawnSync("bash", [ENTRYPOINT_PATH], {
+        cwd: workDir,
+        encoding: "utf8",
+        timeout: 8000,
+        env: env3,
+      });
+      assert.equal(res3.status, 0, res3.stderr);
+      assert.equal(readFileSync(outFile, "utf8"), "TMPDIR=/tmp|TEMP=UNSET|TMP=UNSET");
+
+      // Case 4: short safe TMPDIR (<=70 bytes) is preserved.
+      const env4 = makeEntrypointTestEnv(dir, binDir, peerHome, { TMPDIR: "/tmp/short-ok" });
+      delete env4.TEMP;
+      delete env4.TMP;
+      const res4 = spawnSync("bash", [ENTRYPOINT_PATH], {
+        cwd: workDir,
+        encoding: "utf8",
+        timeout: 8000,
+        env: env4,
+      });
+      assert.equal(res4.status, 0, res4.stderr);
+      assert.equal(readFileSync(outFile, "utf8"), "TMPDIR=/tmp/short-ok|TEMP=UNSET|TMP=UNSET");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("traps SIGTERM during bash setup phase, kills active setup job, and exits 143", async () => {
     const dir = makeTempDir("podman-setup-term-");
     const peerHome = join(dir, "home");
