@@ -740,7 +740,7 @@ export function collectSettings(cwd: string, categoryParam: string | null, onlyO
     const breakdown = buildSettingBreakdown(cwd, key, layers);
     if (!breakdown) continue;
     if (categoryFilter && breakdown.category.toLowerCase() !== categoryFilter) continue;
-    if (onlyOverrides && breakdown.set_in.length === 0) continue;
+    if (onlyOverrides && breakdown.source === "D") continue;
     settings.push(breakdown);
   }
 
@@ -2546,7 +2546,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           const agents = collectAgents(deps, sessionParam);
           const crons = collectCrons(cwd);
           const settingsAll = collectSettings(cwd, null, null);
-          const settingsOverrides = settingsAll.settings.filter((s) => s.set_in.length > 0);
+          const settingsOverrides = settingsAll.settings.filter((s) => s.source !== "D");
           const memory = collectMemory(cwd);
           const review = collectReview(cwd);
           const trail = collectTrail(cwd, sessionParam);

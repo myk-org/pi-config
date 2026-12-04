@@ -6,13 +6,15 @@
  */
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 import {
 	SETTINGS_KEYS,
 	clearSettingsCache,
 	detectSource,
+	ensureGlobalSettingsDefaults,
 	getSetting,
 	getSettingDynamic,
 	getSettingsPath,
@@ -22,6 +24,7 @@ import {
 	readSettingsObject,
 	resolveMainCheckoutRoot,
 	resolveSetting,
+	resolveSettingForScope,
 	setGlobalSettingsPath,
 	setSettingsLogger,
 	settingsBackupPath,
@@ -200,10 +203,11 @@ describe("extension settings", () => {
 		assert.equal(getSetting(tmp, "pidash_port"), 19190);
 	});
 
-	it("pidash_port global wins over env", () => {
+	it("pidash_port env wins over global", () => {
 		writeGlobalSettings({ pidash_port: 7777 });
 		process.env.PI_PIDASH_PORT = "8888";
-		assert.equal(getSetting(tmp, "pidash_port"), 7777);
+		assert.equal(getSetting(tmp, "pidash_port"), 8888);
+		assert.equal(resolveSetting(tmp, "pidash_port")?.source, "E");
 	});
 
 	it("internal_operations_model from settings wins over env", () => {
@@ -333,11 +337,12 @@ describe("extension settings", () => {
 		assert.equal(getSetting(tmp, "review_loop_max_cycles"), 2);
 	});
 
-	it("review_loop_max_cycles global wins over env", () => {
+	it("review_loop_max_cycles env wins over global", () => {
 		writeGlobalSettings({ review_loop_max_cycles: 6 });
 		process.env.PI_REVIEW_LOOP_MAX_CYCLES = "9";
 		clearSettingsCache();
-		assert.equal(getSetting(tmp, "review_loop_max_cycles"), 6);
+		assert.equal(getSetting(tmp, "review_loop_max_cycles"), 9);
+		assert.equal(resolveSetting(tmp, "review_loop_max_cycles")?.source, "E");
 	});
 
 	describe("agent model settings", () => {
@@ -747,5 +752,249 @@ describe("Deep settings store — unified schema, cache, and atomic persistence 
 		const updateRes = updateSetting(tmp, "global", "dco", false);
 		assert.equal(updateRes.ok, true);
 		assert.equal(getSetting(tmp, "dco"), false);
+	});
+});
+
+describe("settings precedence P > E > G > D (#1647)", () => {
+	let tmp: string;
+	let globalTmp: string;
+	const savedEnv: Record<string, string | undefined> = {};
+
+	function setEnv(k: string, v: string | undefined) {
+		if (!(k in savedEnv)) savedEnv[k] = process.env[k];
+		if (v === undefined) delete process.env[k];
+		else process.env[k] = v;
+	}
+
+	beforeEach(() => {
+		tmp = makeTempDir("ext-settings-prec-proj-");
+		globalTmp = makeTempDir("ext-settings-prec-global-");
+		mkdirSync(join(tmp, ".git"), { recursive: true });
+		mkdirSync(join(tmp, ".pi"), { recursive: true });
+		setGlobalSettingsPath(join(globalTmp, "pi-config-settings.json"));
+		clearSettingsCache();
+		for (const k of ["PI_DCO", "PI_PIDASH_PORT", "PI_PIDASH_BIND", "PI_COMS_PEER_SANDBOX"]) {
+			setEnv(k, undefined);
+		}
+	});
+
+	afterEach(() => {
+		setGlobalSettingsPath(null);
+		clearSettingsCache();
+		for (const [k, v] of Object.entries(savedEnv)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+		for (const k of Object.keys(savedEnv)) delete savedEnv[k];
+		rmSync(tmp, { recursive: true, force: true });
+		rmSync(globalTmp, { recursive: true, force: true });
+	});
+
+	it("project overrides env for regular keys", () => {
+		writeFileSync(join(tmp, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_port: 19001 }));
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_port: 19003 }));
+		setEnv("PI_PIDASH_PORT", "19002");
+		clearSettingsCache();
+
+		const resolved = resolveSetting(tmp, "pidash_port");
+		assert.equal(resolved?.value, 19001);
+		assert.equal(resolved?.source, "P");
+		assert.equal(detectSource("pidash_port", SETTINGS_KEYS.pidash_port, tmp), "P");
+	});
+
+	it("env overrides global for regular keys", () => {
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_port: 19003 }));
+		setEnv("PI_PIDASH_PORT", "19002");
+		clearSettingsCache();
+
+		const resolved = resolveSetting(tmp, "pidash_port");
+		assert.equal(resolved?.value, 19002);
+		assert.equal(resolved?.source, "E");
+		assert.equal(detectSource("pidash_port", SETTINGS_KEYS.pidash_port, tmp), "E");
+	});
+
+	it("global overrides default when project and env are unset", () => {
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_port: 19003 }));
+		clearSettingsCache();
+
+		const resolved = resolveSetting(tmp, "pidash_port");
+		assert.equal(resolved?.value, 19003);
+		assert.equal(resolved?.source, "G");
+		assert.equal(detectSource("pidash_port", SETTINGS_KEYS.pidash_port, tmp), "G");
+	});
+
+	it("invalid env falls through to global value", () => {
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_port: 19003 }));
+		setEnv("PI_PIDASH_PORT", "not-a-port");
+		clearSettingsCache();
+
+		const resolved = resolveSetting(tmp, "pidash_port");
+		assert.equal(resolved?.value, 19003);
+		assert.equal(resolved?.source, "G");
+	});
+
+	it("global_only key resolves env over global while skipping project", () => {
+		writeFileSync(join(tmp, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_bind: "0.0.0.0" }));
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_bind: "100.64.1.2" }));
+		setEnv("PI_PIDASH_BIND", "127.0.0.2");
+		clearSettingsCache();
+
+		const resolved = resolveSetting(tmp, "pidash_bind");
+		assert.equal(resolved?.value, "127.0.0.2");
+		assert.equal(resolved?.source, "E");
+		assert.equal(detectSource("pidash_bind", SETTINGS_KEYS.pidash_bind, tmp), "E");
+	});
+
+	it("global_only key falls through to global when env is unset", () => {
+		writeFileSync(join(tmp, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_bind: "0.0.0.0" }));
+		writeFileSync(join(globalTmp, "pi-config-settings.json"), JSON.stringify({ pidash_bind: "100.64.1.2" }));
+		clearSettingsCache();
+
+		const resolved = resolveSetting(tmp, "pidash_bind");
+		assert.equal(resolved?.value, "100.64.1.2");
+		assert.equal(resolved?.source, "G");
+	});
+
+	it("reports source D when global value matches schema default", () => {
+		writeFileSync(
+			join(globalTmp, "pi-config-settings.json"),
+			JSON.stringify({ dco: false, pidash_port: 19190, dangerous_command_allowlist: [] }),
+		);
+		clearSettingsCache();
+
+		assert.equal(resolveSetting(tmp, "dco")?.source, "D");
+		assert.equal(resolveSetting(tmp, "pidash_port")?.source, "D");
+		assert.equal(resolveSetting(tmp, "dangerous_command_allowlist")?.source, "D");
+		assert.equal(resolveSettingForScope(tmp, "dco", "global")?.source, "D");
+		assert.equal(resolveSettingForScope(tmp, "dco", "project")?.source, "D");
+		assert.equal(detectSource("dco", SETTINGS_KEYS.dco, tmp), "D");
+	});
+});
+
+describe("ensureGlobalSettingsDefaults (#1647)", () => {
+	let globalTmp: string;
+	let globalFile: string;
+	const savedEnv: Record<string, string | undefined> = {};
+
+	function setEnv(k: string, v: string | undefined) {
+		if (!(k in savedEnv)) savedEnv[k] = process.env[k];
+		if (v === undefined) delete process.env[k];
+		else process.env[k] = v;
+	}
+
+	beforeEach(() => {
+		globalTmp = makeTempDir("ext-settings-seed-global-");
+		globalFile = join(globalTmp, "pi-config-settings.json");
+		setGlobalSettingsPath(globalFile);
+		clearSettingsCache();
+		setEnv("PI_SUBAGENT_CHILD", undefined);
+		setEnv("PI_COMS_SUPERVISED_PEER", undefined);
+	});
+
+	afterEach(() => {
+		setGlobalSettingsPath(null);
+		setSettingsLogger({});
+		clearSettingsCache();
+		for (const [k, v] of Object.entries(savedEnv)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+		for (const k of Object.keys(savedEnv)) delete savedEnv[k];
+		rmSync(globalTmp, { recursive: true, force: true });
+	});
+
+	it("creates missing global file with all schema defaults", () => {
+		const infoLogs: Array<{ msg: string; ctx?: object }> = [];
+		setSettingsLogger({ info: (msg, ctx) => infoLogs.push({ msg, ctx }) });
+
+		const result = ensureGlobalSettingsDefaults();
+		assert.equal(result.seeded, true);
+		assert.equal(result.addedCount, Object.keys(SETTINGS_KEYS).length);
+		assert.equal(existsSync(globalFile), true);
+
+		const written = JSON.parse(readFileSync(globalFile, "utf8")) as Record<string, unknown>;
+		for (const [key, def] of Object.entries(SETTINGS_KEYS)) {
+			assert.equal(key in written, true, `missing seeded key ${key}`);
+			assert.deepEqual(written[key], def.default, `default mismatch for ${key}`);
+		}
+		assert.ok(
+			infoLogs.some(
+				(e) => e.msg === "global_settings_defaults_seeded" && (e.ctx as { addedCount?: number })?.addedCount === Object.keys(SETTINGS_KEYS).length,
+			),
+		);
+	});
+
+	it("adds only missing defaults to partial global file while preserving existing values", () => {
+		writeFileSync(
+			globalFile,
+			JSON.stringify({ dco: true, pidash_port: 22222, custom_future_key: "preserve-me" }),
+		);
+
+		const result = ensureGlobalSettingsDefaults();
+		assert.equal(result.seeded, true);
+		assert.equal(result.addedCount, Object.keys(SETTINGS_KEYS).length - 2);
+
+		const written = JSON.parse(readFileSync(globalFile, "utf8")) as Record<string, unknown>;
+		assert.equal(written.dco, true);
+		assert.equal(written.pidash_port, 22222);
+		assert.equal(written.custom_future_key, "preserve-me");
+		assert.equal(written.advisor_enabled, SETTINGS_KEYS.advisor_enabled.default);
+	});
+
+	it("skips write completely when zero keys are missing", () => {
+		const first = ensureGlobalSettingsDefaults();
+		assert.equal(first.seeded, true);
+		const mtimeBefore = statSync(globalFile, { bigint: true }).mtimeNs;
+		assert.equal(existsSync(settingsBackupPath(globalFile, 1)), false);
+
+		const second = ensureGlobalSettingsDefaults();
+		assert.equal(second.seeded, false);
+		assert.equal(second.addedCount, 0);
+		assert.equal(second.skippedReason, "up_to_date");
+		assert.equal(statSync(globalFile, { bigint: true }).mtimeNs, mtimeBefore);
+		assert.equal(existsSync(settingsBackupPath(globalFile, 1)), false);
+	});
+
+	it("leaves malformed global file untouched", () => {
+		const broken = "{ invalid json";
+		writeFileSync(globalFile, broken);
+		const warnLogs: string[] = [];
+		setSettingsLogger({ warn: (msg) => warnLogs.push(msg) });
+
+		const result = ensureGlobalSettingsDefaults();
+		assert.equal(result.seeded, false);
+		assert.equal(result.skippedReason, "corrupt");
+		assert.equal(readFileSync(globalFile, "utf8"), broken);
+		assert.ok(warnLogs.some((m) => m.includes("global_settings_defaults_skipped_corrupt")));
+	});
+
+	it("skips seeding for subagent child processes", () => {
+		const result = ensureGlobalSettingsDefaults({ env: { ...process.env, PI_SUBAGENT_CHILD: "1" } });
+		assert.equal(result.seeded, false);
+		assert.equal(result.skippedReason, "subagent_child");
+		assert.equal(existsSync(globalFile), false);
+	});
+
+	it("skips seeding for supervised COMS peers", () => {
+		const result = ensureGlobalSettingsDefaults({ env: { ...process.env, PI_COMS_SUPERVISED_PEER: "1" } });
+		assert.equal(result.seeded, false);
+		assert.equal(result.skippedReason, "supervised_peer");
+		assert.equal(existsSync(globalFile), false);
+	});
+
+	it("skips seeding for non-interactive sessions", () => {
+		const result = ensureGlobalSettingsDefaults({ interactive: false });
+		assert.equal(result.seeded, false);
+		assert.equal(result.skippedReason, "non_interactive");
+		assert.equal(existsSync(globalFile), false);
+	});
+
+	it("skips seeding under NODE_TEST_CONTEXT against real HOME without override", () => {
+		setGlobalSettingsPath(null);
+		const result = ensureGlobalSettingsDefaults({
+			env: { HOME: homedir(), NODE_TEST_CONTEXT: "child-v8" },
+		});
+		assert.equal(result.seeded, false);
+		assert.equal(result.skippedReason, "test_real_home");
 	});
 });

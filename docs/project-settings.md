@@ -7,8 +7,19 @@ covers the machinery underneath: the schema source, the CLI, prompt injection, a
 ## Settings Files and Resolution
 
 Settings live in `.pi/pi-config-settings.json` at the repository root; a global fallback lives at
-`~/.pi/pi-config-settings.json`. Values resolve project file → global file → environment variable →
-default.
+`~/.pi/pi-config-settings.json`. Values resolve project file → environment variable → global file →
+default (`global_only` keys skip the project layer and resolve environment variable → global file →
+default). When a global value is deep-equal to the schema default and neither project nor env
+overrides it, resolvers report source `D` rather than `G` so TUI/PiDash badges and `only_overrides`
+filters stay focused on real overrides.
+
+On interactive top-level `session_start`, `ensureGlobalSettingsDefaults()` inserts any
+`settings-keys.json` keys missing from `~/.pi/pi-config-settings.json` with their schema defaults
+under the cross-process settings lock without modifying or deleting existing keys. It skips
+completely when 0 keys are missing (zero disk or backup churn), when the existing file is malformed
+JSON (logs a warning and leaves the file untouched), or when running as a subagent child
+(`PI_SUBAGENT_CHILD=1`), supervised COMS peer (`PI_COMS_SUPERVISED_PEER=1`), headless session, or
+test process pointing at a real `HOME`.
 
 `pi-config-settings.json` is the only settings filename read or written (issue #1086). A legacy
 `pi-config-settings.jsonc` used to win over the `.json` file, which silently hid settings written to
@@ -60,7 +71,7 @@ For what it looks like from the user side, see [Configuration & Settings](config
 
 - **Two scopes:** `project` (writes to `<repo>/.pi/pi-config-settings.json`) and `global` (writes to `~/.pi/pi-config-settings.json`). Press Tab to switch.
 - **Global-only keys:** On the `Project` tab, settings with `global_only: true` (such as `coms_peer_sandbox` and `coms_max_concurrent_peers`) render dimmed with a `(global-only)` label; attempting to edit or delete them shows an inline warning banner inside the overlay instead of writing to project scope or hiding the error behind the overlay.
-- **Source indicators:** Each setting shows its source: `P` (project file), `G` (global file), `E` (env var), `D` (default).
+- **Source indicators:** Each setting shows its source in precedence order: `P` (project file), `E` (env var), `G` (global file override differing from default), `D` (default or default-matching global value).
 - **Smart pickers:** Provider and model fields use fuzzy-searchable `SelectList` from `ctx.modelRegistry`.
 - **Agent overrides:** Nested per-agent provider/model editor.
 - **Secret masking:** Keys matching `token|secret|password|auth` are masked in the list and never prefilled in the editor.

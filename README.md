@@ -388,7 +388,8 @@ cp pi-config-settings.example.json .pi/pi-config-settings.json
 `pi-config-settings.json` is the only settings filename read, project and global.
 See [`pi-config-settings.example.json`](pi-config-settings.example.json) for all available settings with descriptions.
 
-Resolution order: project file → global `~/.pi/pi-config-settings.json` → env var → default.
+Resolution order: project file → env var → global `~/.pi/pi-config-settings.json` → default (`global_only` keys skip project and resolve env var → global → default).
+Interactive top-level startup seeds missing `settings-keys.json` defaults into `~/.pi/pi-config-settings.json` without modifying existing values.
 
 See `docs/configuration.md` for the full settings table.
 
@@ -777,7 +778,7 @@ PI_PIDIFF_ENABLE=false pi
 | `myk-pi-tools reviews store-session` | Store Qodo pr-review-session findings JSON into the reviews DB (idempotent; run at loop convergence) |
 | `myk-pi-tools memory` | Project memory commands — persistent per-repo learning |
 | `myk-pi-tools coderabbit` | CodeRabbit commands (check, trigger, retry) |
-| `myk-pi-tools settings get [key ...]` | Resolve settings (project → global → env → default). No args = all keys |
+| `myk-pi-tools settings get [key ...]` | Resolve settings (project → env → global → default). No args = all keys |
 
 ### Scoped releases
 

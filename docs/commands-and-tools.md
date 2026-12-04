@@ -90,7 +90,7 @@ More detail: [Neovim Integration](neovim-integration.html).
 
 Full-screen interactive settings editor with a scrollable left category sidebar, cross-category search, strict Project/Global scope isolation, per-key editing, and delete.
 
-- **Arguments:** none — `Tab` toggles Project/Global scope inside the TUI (Global shows only Global/Default values; Project shows Project overrides plus inherited Global/Env/Default values)
+- **Arguments:** none — `Tab` toggles Project/Global scope inside the TUI (Global shows only Global overrides `G` and defaults `D`; Project shows Project overrides `P` plus inherited Env `E`, Global `G`, and Default `D` values in `P > E > G > D` order)
 - **Keys in the TUI:** in the items pane, `←` switches to the category sidebar, `↑↓` navigate settings, typing searches across all categories, `Enter` edits, and `Del` removes from the current scope; in the sidebar, `↑↓` or `j`/`k` navigate categories, `→`/`l`/`Enter` return to items, and `/` jumps to search. `Tab` switches Project/Global scope and `Esc` clears search or closes from either pane.
 
 ```text
@@ -333,7 +333,7 @@ reliable notifications are not covered; there is no polling fallback or replay o
 | `session_status` | Return the unified `/status` snapshot (async agents, crons, git branch/dirty state, worktrees, context %, loaded resources) | none |
 | `worktree_status` | List git worktrees (branch, dirty counts, open PR, active COMS peers) or prune stale worktree metadata and unregistered `.pi/`/`graft`-only ghost directories under `.worktrees/` | `action` (`list`, `prune`) |
 | `daemon_manage` | Check status or start/stop/restart local `pidash` and `pidiff` daemons (handles disabled daemons cleanly) | `name` (`pidash`, `pidiff`), `action` (`status`, `start`, `stop`, `restart`) |
-| `settings_get` | Inspect effective and per-scope (`env`/`project`/`global`/`default`) pi-config settings (`codemode`, `runtime` namespace, read-only) | `key` (optional), `category` (optional), `only_overrides` (optional bool) |
+| `settings_get` | Inspect effective (`P > E > G > D`) and per-scope (`project`/`env`/`global`/`default`) pi-config settings (`codemode`, `runtime` namespace, read-only; default-matching global values report `source: "D"` and are excluded by `only_overrides`) | `key` (optional), `category` (optional), `only_overrides` (optional bool) |
 | `settings_set` | Approval-gated `set`/`reset` of a validated setting in `global` or `project` scope (`model-only`, never in `codemode`, fails closed when headless) | `action` (`set`, `reset`), `key`, `scope` (`global`, `project`), `value` (required for `set`) |
 | `skill_adopt` | List unmarked adoptable skills or adopt a named skill with `skill-maintenance: auto` | `action` (`list`, `adopt`), `name` (required for `adopt`) |
 | `cron_manage` | Manage scheduled tasks (`add`, `list`, `edit`, `pause`, `resume`, `remove`); `persist=true` keeps a task across Pi sessions in the project | `action` (`add`, `list`, `edit`, `pause`, `resume`, `remove`), `persist`, `description`, `task`, `model` (`""` on `edit` clears pinned model), `interval_seconds` (min 10), `at_hour` (0–23), `at_minute` (0–59, requires `at_hour` unless editing a daily cron), `id` |

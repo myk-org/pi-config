@@ -14,6 +14,7 @@ import {
   getFilePathForScope,
   getHostResources,
   getSettingEnvValue,
+  isDefaultSettingValue,
   parseSettingInput,
   readSettingsFile,
   type HostResources,
@@ -193,12 +194,12 @@ export function buildSettingBreakdown(
   if (hasProject) {
     source = "P";
     effectiveRaw = resolvedLayers.project[key];
-  } else if (hasGlobal) {
-    source = "G";
-    effectiveRaw = resolvedLayers.global[key];
   } else if (hasEnv) {
     source = "E";
     effectiveRaw = envRaw;
+  } else if (hasGlobal) {
+    effectiveRaw = resolvedLayers.global[key];
+    source = isDefaultSettingValue(def, effectiveRaw) ? "D" : "G";
   } else {
     source = "D";
     effectiveRaw = defaultVal;
@@ -206,8 +207,8 @@ export function buildSettingBreakdown(
 
   const setIn: Array<"project" | "global" | "env"> = [];
   if (hasProject) setIn.push("project");
-  if (hasGlobal) setIn.push("global");
   if (hasEnv) setIn.push("env");
+  if (hasGlobal) setIn.push("global");
 
   return {
     key,

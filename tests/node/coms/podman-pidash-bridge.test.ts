@@ -314,15 +314,11 @@ describe("Dynamic bind-aware host dial target resolution (#1633)", () => {
     }
   });
 
-  it("applies project -> global -> env -> default precedence for pidash_port and global -> env -> default for bind", () => {
-    const dir = makeTempDir("podman-settings-prec-");
-    const repoDir = join(dir, "repo");
+  it("resolves pidash_bind with env over global", () => {
+    const dir = makeTempDir("podman-bind-env-over-global-");
     const globalSettings = join(dir, "global.json");
     try {
-      mkdirSync(repoDir, { recursive: true });
-      initGitRepo(repoDir);
-
-      // Env fallback when files absent
+      writeFileSync(globalSettings, JSON.stringify({ pidash_bind: "192.168.10.20" }));
       assert.equal(
         resolveHostDaemonBind("pidash_bind", "PI_PIDASH_BIND", {
           globalSettingsPath: globalSettings,
@@ -330,6 +326,37 @@ describe("Dynamic bind-aware host dial target resolution (#1633)", () => {
         }),
         "100.64.1.2",
       );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to global pidash_bind when env is unset", () => {
+    const dir = makeTempDir("podman-bind-global-fallback-");
+    const globalSettings = join(dir, "global.json");
+    try {
+      writeFileSync(globalSettings, JSON.stringify({ pidash_bind: "192.168.10.20" }));
+      assert.equal(
+        resolveHostDaemonBind("pidash_bind", "PI_PIDASH_BIND", {
+          globalSettingsPath: globalSettings,
+          env: {},
+        }),
+        "192.168.10.20",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves pidash_port with env over global", () => {
+    const dir = makeTempDir("podman-port-env-over-global-");
+    const repoDir = join(dir, "repo");
+    const globalSettings = join(dir, "global.json");
+    try {
+      mkdirSync(repoDir, { recursive: true });
+      initGitRepo(repoDir);
+      writeFileSync(globalSettings, JSON.stringify({ pidash_bind: "192.168.10.20", pidash_port: 19992 }));
+
       assert.deepEqual(
         resolveHostPidashTarget(repoDir, {
           globalSettingsPath: globalSettings,
@@ -337,26 +364,48 @@ describe("Dynamic bind-aware host dial target resolution (#1633)", () => {
         }),
         { bind: "0.0.0.0", host: "127.0.0.1", port: 19991 },
       );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
-      // Global overrides env
-      writeFileSync(globalSettings, JSON.stringify({ pidash_bind: "192.168.10.20", pidash_port: 19992 }));
-      assert.deepEqual(
-        resolveHostPidashTarget(repoDir, {
-          globalSettingsPath: globalSettings,
-          env: { PI_PIDASH_BIND: "0.0.0.0", PI_PIDASH_PORT: "19991" },
-        }),
-        { bind: "192.168.10.20", host: "192.168.10.20", port: 19992 },
-      );
-
-      // Project pidash_port overrides global pidash_port (while pidash_bind stays global-only)
+  it("resolves pidash_port with project over env", () => {
+    const dir = makeTempDir("podman-port-project-over-env-");
+    const repoDir = join(dir, "repo");
+    const globalSettings = join(dir, "global.json");
+    try {
       mkdirSync(join(repoDir, ".pi"), { recursive: true });
+      initGitRepo(repoDir);
+      writeFileSync(globalSettings, JSON.stringify({ pidash_bind: "192.168.10.20", pidash_port: 19992 }));
       writeFileSync(join(repoDir, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_port: 19993 }));
+
       assert.deepEqual(
         resolveHostPidashTarget(repoDir, {
           globalSettingsPath: globalSettings,
           env: { PI_PIDASH_PORT: "19991" },
         }),
         { bind: "192.168.10.20", host: "192.168.10.20", port: 19993 },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to global pidash_port when project and env are unset", () => {
+    const dir = makeTempDir("podman-port-global-fallback-");
+    const repoDir = join(dir, "repo");
+    const globalSettings = join(dir, "global.json");
+    try {
+      mkdirSync(repoDir, { recursive: true });
+      initGitRepo(repoDir);
+      writeFileSync(globalSettings, JSON.stringify({ pidash_bind: "192.168.10.20", pidash_port: 19992 }));
+
+      assert.deepEqual(
+        resolveHostPidashTarget(repoDir, {
+          globalSettingsPath: globalSettings,
+          env: {},
+        }),
+        { bind: "192.168.10.20", host: "192.168.10.20", port: 19992 },
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });
