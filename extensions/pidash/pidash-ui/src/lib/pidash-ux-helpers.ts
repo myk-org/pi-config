@@ -1033,15 +1033,95 @@ export function buildStatuspageUrl(
     : `http://127.0.0.1:${port}/`;
 }
 
+const USAGE_ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Strictly validate a `YYYY-MM-DD` calendar date string. */
+export function isValidIsoDay(value?: string | null): boolean {
+  if (!value || !USAGE_ISO_DAY_RE.test(value)) return false;
+  const [y, m, d] = value.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === m && dt.getUTCDate() === d;
+}
+
+/** Format a concise human-readable label for either a preset period or a custom `from`/`to` range. */
+export function formatUsageRangeLabel(
+  period: string,
+  dateRange?: { from?: string | null; to?: string | null } | null,
+): string {
+  const from = dateRange?.from && isValidIsoDay(dateRange.from) ? dateRange.from : "";
+  const to = dateRange?.to && isValidIsoDay(dateRange.to) ? dateRange.to : "";
+  if (from && to) return from === to ? from : `${from} → ${to}`;
+  if (from) return `from ${from}`;
+  if (to) return `until ${to}`;
+  return period || "all";
+}
+
+export interface CalendarMonthCell {
+  /** Empty string for leading weekday filler slots; `YYYY-MM-DD` for real month days. */
+  day: string;
+  dayNum: number;
+}
+
+/** Build the leading-padded 7-column calendar cells for a given `(year, monthIndex0)` month. */
+export function buildCalendarMonthCells(year: number, monthIndex0: number): CalendarMonthCell[] {
+  const firstDow = new Date(Date.UTC(year, monthIndex0, 1)).getUTCDay();
+  const daysInMonth = new Date(Date.UTC(year, monthIndex0 + 1, 0)).getUTCDate();
+  const ymPrefix = `${String(year).padStart(4, "0")}-${String(monthIndex0 + 1).padStart(2, "0")}`;
+  const cells: CalendarMonthCell[] = [];
+  for (let i = 0; i < firstDow; i++) {
+    cells.push({ day: "", dayNum: 0 });
+  }
+  for (let d = 1; d <= daysInMonth; d++) {
+    cells.push({ day: `${ymPrefix}-${String(d).padStart(2, "0")}`, dayNum: d });
+  }
+  return cells;
+}
+
+/**
+ * Pure two-click calendar range transition:
+ * - First click selects a single day (`from === to === clickedDay`) and arms `pickingEnd`.
+ * - Second click extends to the ordered range `[min, max]` and disarms `pickingEnd`.
+ */
+export function nextDateRangeOnDayClick(
+  current: { from: string; to: string; pickingEnd: boolean },
+  clickedDay: string,
+): { from: string; to: string; pickingEnd: boolean } {
+  if (!isValidIsoDay(clickedDay)) return current;
+  if (current.pickingEnd && isValidIsoDay(current.from)) {
+    return clickedDay < current.from
+      ? { from: clickedDay, to: current.from, pickingEnd: false }
+      : { from: current.from, to: clickedDay, pickingEnd: false };
+  }
+  return { from: clickedDay, to: clickedDay, pickingEnd: true };
+}
+
 export function buildStatuspageUsageUrl(
   statuspagePort?: number | null,
   browserHostname?: string | null,
-  scope?: { period?: string | null; project?: string | null; session?: string | null },
+  scope?: {
+    period?: string | null;
+    from?: string | null;
+    to?: string | null;
+    project?: string | null;
+    session?: string | null;
+  },
 ): string | null {
   if (!isLoopbackBrowserHost(browserHostname)) return null;
   if (!statuspagePort) return null;
   const params = new URLSearchParams({ view: "usage" });
-  if (scope?.period) params.set("period", scope.period);
+  const rawFrom = (scope?.from ?? "").trim();
+  const rawTo = (scope?.to ?? "").trim();
+  const hasValidRange =
+    Boolean(rawFrom || rawTo) &&
+    (!rawFrom || isValidIsoDay(rawFrom)) &&
+    (!rawTo || isValidIsoDay(rawTo)) &&
+    !(rawFrom && rawTo && rawFrom > rawTo);
+  if (hasValidRange) {
+    if (rawFrom) params.set("from", rawFrom);
+    if (rawTo) params.set("to", rawTo);
+  } else if (scope?.period) {
+    params.set("period", scope.period);
+  }
   if (scope?.project) {
     params.set("project", scope.project);
     if (scope.session) params.set("session", scope.session);

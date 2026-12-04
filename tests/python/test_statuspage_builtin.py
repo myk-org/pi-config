@@ -2970,3 +2970,15 @@ def test_statuspage_settings_project_overrides_env(tmp_path: Path, monkeypatch: 
 
     resolved = sp._load_pi_config_statuspage_settings(repo)
     assert resolved["ai_reviewer"] == "both"
+
+
+def test_statuspage_template_includes_usage_calendar_controls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = _make_payload("acme/cal-ui", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-cal-ui", payload)
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert 'id="usage-calendar-trigger"' in dom
+    assert 'id="usage-calendar-popover"' in dom
+    assert 'id="usage-date-from"' in dom
+    assert 'id="usage-date-to"' in dom
+    assert 'id="usage-date-clear"' in dom

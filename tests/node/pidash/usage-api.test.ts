@@ -254,6 +254,148 @@ describe("pidash /api/usage loopback API (#1632)", () => {
     assert.equal(buildStatuspageUsageUrl(47145, "192.168.1.20"), null);
     assert.equal(buildStatuspageUsageUrl(null, "127.0.0.1"), null);
   });
+
+  it("forwards custom from/to range on Status Page usage URL", () => {
+    assert.equal(
+      buildStatuspageUsageUrl(47145, "localhost", {
+        period: "today",
+        from: "2026-05-10",
+        to: "2026-05-15",
+        project: "/workspace/alpha",
+      }),
+      "http://127.0.0.1:47145/?view=usage&from=2026-05-10&to=2026-05-15&project=%2Fworkspace%2Falpha",
+    );
+  });
+
+  it("filters /api/usage by single-day from/to bounds", async () => {
+    const dbPath = path.join(tmpDir, "usage-single.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
+
+    const res = await invokeRouter(router, { urlPath: "/api/usage?from=2026-05-25&to=2026-05-25" });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json.period, "custom");
+    assert.deepEqual(res.json.date_range, { from: "2026-05-25", to: "2026-05-25" });
+    assert.ok(Math.abs(res.json.totals.cost_usd - 0.10) < 1e-6);
+    assert.equal(res.json.totals.total_tokens, 1200);
+  });
+
+  it("filters /api/usage by bounded from/to range", async () => {
+    const dbPath = path.join(tmpDir, "usage-range.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
+
+    const res = await invokeRouter(router, { urlPath: "/api/usage?from=2026-05-25&to=2026-05-30" });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json.period, "custom");
+    assert.deepEqual(res.json.date_range, { from: "2026-05-25", to: "2026-05-30" });
+    assert.ok(Math.abs(res.json.totals.cost_usd - 0.40) < 1e-6);
+    assert.equal(res.json.totals.total_tokens, 6200);
+  });
+
+  it("filters /api/usage by open-ended from bound", async () => {
+    const dbPath = path.join(tmpDir, "usage-open-from.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
+
+    const res = await invokeRouter(router, { urlPath: "/api/usage?from=2026-05-30" });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json.date_range, { from: "2026-05-30", to: null });
+    assert.ok(Math.abs(res.json.totals.cost_usd - 0.30) < 1e-6);
+    assert.equal(res.json.totals.total_tokens, 5000);
+  });
+
+  it("filters /api/usage by open-ended to bound", async () => {
+    const dbPath = path.join(tmpDir, "usage-open-to.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
+
+    const res = await invokeRouter(router, { urlPath: "/api/usage?to=2026-05-25" });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json.date_range, { from: null, to: "2026-05-25" });
+    assert.ok(Math.abs(res.json.totals.cost_usd - 0.10) < 1e-6);
+    assert.equal(res.json.totals.total_tokens, 4200);
+  });
+
+  it("returns sorted active_days across full database", async () => {
+    const dbPath = path.join(tmpDir, "usage-active-days.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
+
+    const res = await invokeRouter(router, { urlPath: "/api/usage?from=2026-05-25&to=2026-05-25" });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json.active_days, ["2026-04-01", "2026-05-25", "2026-05-30"]);
+  });
+
+  it("returns 400 on malformed from date", async () => {
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: path.join(tmpDir, "none.db") }));
+    const res = await invokeRouter(router, { urlPath: "/api/usage?from=2026-5-1" });
+    assert.equal(res.statusCode, 400);
+  });
+
+  it("returns 400 on impossible calendar date", async () => {
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: path.join(tmpDir, "none.db") }));
+    const res = await invokeRouter(router, { urlPath: "/api/usage?to=2026-02-30" });
+    assert.equal(res.statusCode, 400);
+  });
+
+  it("returns 400 when from exceeds to", async () => {
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: path.join(tmpDir, "none.db") }));
+    const res = await invokeRouter(router, { urlPath: "/api/usage?from=2026-05-30&to=2026-05-01" });
+    assert.equal(res.statusCode, 400);
+  });
+
+  it("scopes active_days to active_days_project", async () => {
+    const dbPath = path.join(tmpDir, "usage-scope-proj.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
+
+    const res = await invokeRouter(router, {
+      urlPath: "/api/usage?period=all&active_days_project=%2Fworkspace%2Fbeta",
+    });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json.active_days, ["2026-04-01"]);
+    assert.equal(res.json.projects.length, 2);
+  });
+
+  it("scopes active_days to active_days_session", async () => {
+    const dbPath = path.join(tmpDir, "usage-scope-sess.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
+
+    const res = await invokeRouter(router, {
+      urlPath: "/api/usage?period=all&active_days_project=%2Fworkspace%2Falpha&active_days_session=sess-2",
+    });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json.active_days, ["2026-05-25"]);
+  });
+
+  it("logs usage_query_complete debug summary", async () => {
+    const dbPath = path.join(tmpDir, "usage-log.db");
+    seedUsageDb(dbPath);
+    const debugCalls: Array<{ msg: string; meta: any }> = [];
+    const router = createPidashApiRouter(
+      makeDeps({
+        usageDbPath: dbPath,
+        logger: {
+          debug: (msg: string, meta?: any) => debugCalls.push({ msg, meta }),
+          info: () => {},
+          warn: () => {},
+          error: () => {},
+        },
+      }),
+    );
+
+    const res = await invokeRouter(router, { urlPath: "/api/usage?from=2026-05-25&to=2026-05-30" });
+    assert.equal(res.statusCode, 200);
+    const entry = debugCalls.find((c) => c.msg === "usage_query_complete");
+    assert.ok(entry, "Expected usage_query_complete debug log");
+    assert.equal(entry.meta.period, "custom");
+    assert.equal(entry.meta.from, "2026-05-25");
+    assert.equal(entry.meta.to, "2026-05-30");
+    assert.equal(entry.meta.rows, 2);
+    assert.equal(entry.meta.activeDays, 3);
+  });
 });
 
 // ── PiDash UI UsagePanel parity tests ───────────────────────────────
@@ -960,5 +1102,284 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("keeps UsagePanel calendar picker collapsed by default", async () => {
+    const payload = {
+      ...makeMockUsagePayload("today", 1.25),
+      date_range: { from: null, to: null },
+      active_days: ["2026-05-10", "2026-05-15"],
+    };
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => payload })) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const trigger = elements(container, "button").find((b) => b.getAttribute("data-testid") === "usage-calendar-trigger");
+    assert.ok(trigger, "Expected calendar trigger button");
+    assert.equal(trigger.getAttribute("aria-expanded"), "false");
+    const popover = elements(container, "div").find((d) => d.getAttribute("data-testid") === "usage-calendar-popover");
+    assert.equal(popover, undefined, "Calendar picker must be collapsed by default");
+  });
+
+  it("marks active_days inside expanded UsagePanel calendar grid", async () => {
+    const payload = {
+      ...makeMockUsagePayload("today", 1.25),
+      date_range: { from: null, to: null },
+      active_days: ["2026-05-10", "2026-05-15"],
+    };
+    globalThis.fetch = (async () => ({ ok: true, status: 200, json: async () => payload })) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const trigger = elements(container, "button").find((b) => b.getAttribute("data-testid") === "usage-calendar-trigger");
+    assert.ok(trigger);
+    await act(async () => {
+      (trigger as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    const day10 = elements(container, "button").find((b) => b.getAttribute("data-cal-day") === "2026-05-10");
+    const day11 = elements(container, "button").find((b) => b.getAttribute("data-cal-day") === "2026-05-11");
+    assert.ok(day10);
+    assert.ok(day11);
+    assert.equal(day10.getAttribute("data-active-day"), "true");
+    assert.equal(day11.getAttribute("data-active-day"), "false");
+  });
+
+  it("selects single day on first UsagePanel calendar click", async () => {
+    const requestedUrls: string[] = [];
+    const payload = {
+      ...makeMockUsagePayload("today", 1.25),
+      date_range: { from: null, to: null },
+      active_days: ["2026-05-10", "2026-05-15"],
+    };
+    globalThis.fetch = (async (url: string) => {
+      requestedUrls.push(String(url));
+      return { ok: true, status: 200, json: async () => payload };
+    }) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const trigger = elements(container, "button").find((b) => b.getAttribute("data-testid") === "usage-calendar-trigger");
+    await act(async () => {
+      (trigger as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const day10 = elements(container, "button").find((b) => b.getAttribute("data-cal-day") === "2026-05-10");
+    assert.ok(day10);
+    await act(async () => {
+      (day10 as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    assert.ok(requestedUrls.includes("/api/usage?from=2026-05-10&to=2026-05-10"));
+    assert.equal(globalThis.localStorage.getItem("pidash.usage.from"), "2026-05-10");
+    assert.equal(globalThis.localStorage.getItem("pidash.usage.to"), "2026-05-10");
+  });
+
+  it("selects date range on second UsagePanel calendar click", async () => {
+    const requestedUrls: string[] = [];
+    const payload = {
+      ...makeMockUsagePayload("today", 1.25),
+      date_range: { from: null, to: null },
+      active_days: ["2026-05-10", "2026-05-15"],
+    };
+    globalThis.fetch = (async (url: string) => {
+      requestedUrls.push(String(url));
+      return { ok: true, status: 200, json: async () => payload };
+    }) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: { ...makeSession(), statuspagePort: 47145 } }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const trigger = elements(container, "button").find((b) => b.getAttribute("data-testid") === "usage-calendar-trigger");
+    await act(async () => {
+      (trigger as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const day10 = elements(container, "button").find((b) => b.getAttribute("data-cal-day") === "2026-05-10");
+    const day15 = elements(container, "button").find((b) => b.getAttribute("data-cal-day") === "2026-05-15");
+    assert.ok(day10 && day15);
+    await act(async () => {
+      (day10 as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      (day15 as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    assert.ok(requestedUrls.includes("/api/usage?from=2026-05-10&to=2026-05-15"));
+    const spLink = elements(container, "a").find((a) => a.getAttribute("data-testid") === "usage-statuspage-link");
+    assert.ok(spLink);
+    assert.equal(
+      spLink.getAttribute("href"),
+      "http://127.0.0.1:47145/?view=usage&from=2026-05-10&to=2026-05-15",
+    );
+  });
+
+  it("clears UsagePanel custom date range via Clear button", async () => {
+    globalThis.localStorage.setItem("pidash.usage.from", "2026-05-10");
+    globalThis.localStorage.setItem("pidash.usage.to", "2026-05-15");
+    const requestedUrls: string[] = [];
+    const payload = {
+      ...makeMockUsagePayload("custom", 1.25),
+      date_range: { from: "2026-05-10", to: "2026-05-15" },
+      active_days: ["2026-05-10", "2026-05-15"],
+    };
+    globalThis.fetch = (async (url: string) => {
+      requestedUrls.push(String(url));
+      return { ok: true, status: 200, json: async () => payload };
+    }) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    assert.ok(requestedUrls.includes("/api/usage?from=2026-05-10&to=2026-05-15"));
+    const trigger = elements(container, "button").find((b) => b.getAttribute("data-testid") === "usage-calendar-trigger");
+    await act(async () => {
+      (trigger as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const clearBtn = elements(container, "button").find((b) => b.getAttribute("data-testid") === "usage-date-clear");
+    assert.ok(clearBtn);
+    await act(async () => {
+      (clearBtn as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    assert.equal(globalThis.localStorage.getItem("pidash.usage.from"), "");
+    assert.equal(globalThis.localStorage.getItem("pidash.usage.to"), "");
+    assert.ok(requestedUrls.includes("/api/usage?period=today"));
+  });
+
+  it("requests project-scoped active_days when opening UsagePanel calendar in project scope", async () => {
+    globalThis.localStorage.setItem("pidash.usage.project", "/workspace/alpha");
+    const requestedUrls: string[] = [];
+    const payload = {
+      ...makeMockUsagePayload("today", 1.25),
+      date_range: { from: null, to: null },
+      active_days: ["2026-05-10"],
+    };
+    globalThis.fetch = (async (url: string) => {
+      requestedUrls.push(String(url));
+      return { ok: true, status: 200, json: async () => payload };
+    }) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    assert.ok(requestedUrls.some((u) => u.includes("active_days_project=%2Fworkspace%2Falpha")));
+  });
+
+  it("hides stale scope active_days after a failed scope-change fetch", async () => {
+    let callCount = 0;
+    const allPayload = {
+      ...makeMockUsagePayload("today", 1.25),
+      date_range: { from: null, to: null },
+      active_days: ["2026-05-10"],
+    };
+    globalThis.fetch = (async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return { ok: true, status: 200, json: async () => allPayload };
+      }
+      return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+    }) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Open calendar in All Projects scope (marks 2026-05-10 active).
+    const trigger = elements(container, "button").find((b) => b.getAttribute("data-testid") === "usage-calendar-trigger");
+    await act(async () => {
+      (trigger as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const dayBefore = elements(container, "button").find((b) => b.getAttribute("data-cal-day") === "2026-05-10");
+    assert.equal(dayBefore?.getAttribute("data-active-day"), "true");
+
+    // Drill into alpha project while calendar is open; scope fetch fails (HTTP 500).
+    const topBtn = elements(container, "button").find((b) => b.textContent.includes("Top 5 Projects"));
+    await act(async () => {
+      (topBtn as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const projBtn = elements(container, "button").find((b) => b.textContent.includes("alpha"));
+    await act(async () => {
+      (projBtn as FakeElement).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Previous All-Projects active_days must not remain marked on alpha after failed scope fetch.
+    const dayAfter = elements(container, "button").find((b) => b.getAttribute("data-cal-day") === "2026-05-10");
+    assert.equal(dayAfter?.getAttribute("data-active-day"), "false");
   });
 });
