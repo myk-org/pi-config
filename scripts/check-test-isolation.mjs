@@ -985,10 +985,24 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
       }
     }
 
+    // Collect RHS text for single-line or multi-line declarations/reassignments
+    const collectMultilineRhs = (initialRhs, lineIdx) => {
+      let combined = initialRhs;
+      if (combined.trim() === "" || /[=(,?:]$/.test(combined.trim())) {
+        for (let k = lineIdx + 1; k < Math.min(codeLines.length, lineIdx + 5); k += 1) {
+          const nextLine = codeLines[k];
+          combined += " " + nextLine;
+          if (/[;)]/.test(nextLine) && !/[=(,?:]$/.test(nextLine.trim())) break;
+        }
+      }
+      return combined;
+    };
+
     // Scoped variable declarations
-    const varAssign = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.+)$/.exec(line);
+    const varAssign = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.*)$/.exec(line);
     if (varAssign && !isInsideInlineQuote(line, varAssign.index)) {
-      const [, varName, rhs] = varAssign;
+      const [, varName, rawRhs] = varAssign;
+      const rhs = collectMultilineRhs(rawRhs, i);
       const declScopeId = scopeAtColumn(i, varAssign.index);
       const declScope = scopes[declScopeId];
       const homeIsoHere = isScopeOrAncestor(declScopeId, "hasHomeIsolation");
@@ -1036,6 +1050,19 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
       if (bareGitAssign && !isInsideInlineQuote(line, bareGitAssign.index)) {
         const sc = scopes[scopeAtColumn(i, bareGitAssign.index)];
         sc.isolatedGitEnvVars.add(bareGitAssign[1]);
+      }
+      const bareAssign = /(?:^|[;{}])\s*([A-Za-z_$][\w$]*)\s*=(?!=)\s*(.*)$/.exec(line);
+      if (bareAssign && !isInsideInlineQuote(line, bareAssign.index)) {
+        const [, varName, rawRhs] = bareAssign;
+        const rhs = collectMultilineRhs(rawRhs, i);
+        const assignScopeId = scopeAtColumn(i, bareAssign.index);
+        const sc = scopes[assignScopeId];
+        if (
+          JS_RESOLVED_PROJECT_PATH_RE.test(rhs) ||
+          matchesAnyIdentifier(stripStringContents(rhs), unionScopeProp(assignScopeId, "resolvedProjectVars"))
+        ) {
+          sc.resolvedProjectVars.add(varName);
+        }
       }
     }
 
