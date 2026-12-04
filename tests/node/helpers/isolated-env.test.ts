@@ -54,8 +54,15 @@ describe("isolated-env helpers (#1626)", () => {
 			QODO_HOME: process.env.QODO_HOME,
 			PI_AGENT_DIR: process.env.PI_AGENT_DIR,
 			PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+			PI_COMS_SUPERVISED_PEER: process.env.PI_COMS_SUPERVISED_PEER,
 			PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
+			PI_COMS_PARENT_SESSION_ID: process.env.PI_COMS_PARENT_SESSION_ID,
 			PI_COMS_DIR: process.env.PI_COMS_DIR,
+			PI_PIDASH_BRIDGE_SOCK: process.env.PI_PIDASH_BRIDGE_SOCK,
+			PI_PIDASH_BRIDGE_URL: process.env.PI_PIDASH_BRIDGE_URL,
+			PI_PIDASH_BRIDGE_TOKEN: process.env.PI_PIDASH_BRIDGE_TOKEN,
+			PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
+			PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
 			DISCORD_BOT_TOKEN: process.env.DISCORD_BOT_TOKEN,
 			GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
 			GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT,
@@ -65,8 +72,15 @@ describe("isolated-env helpers (#1626)", () => {
 		process.env.QODO_HOME = "/host/.qodo";
 		process.env.PI_AGENT_DIR = "/host/.pi/agent";
 		process.env.PI_CODING_AGENT_DIR = "/host/.pi/agent";
+		process.env.PI_COMS_SUPERVISED_PEER = "1";
 		process.env.PI_COMS_CONTAINER_NAME = "pi-peer-host-x";
+		process.env.PI_COMS_PARENT_SESSION_ID = "100:/host/repo";
 		process.env.PI_COMS_DIR = "/host/.pi/coms";
+		process.env.PI_PIDASH_BRIDGE_SOCK = "/opt/pidash-bridge/bridge.sock";
+		process.env.PI_PIDASH_BRIDGE_URL = "http://127.0.0.1:19190";
+		process.env.PI_PIDASH_BRIDGE_TOKEN = "bridge-secret";
+		process.env.PI_PIDASH_HOST = "127.0.0.1";
+		process.env.PI_PIDASH_PORT = "19190";
 		process.env.DISCORD_BOT_TOKEN = "secret";
 		process.env.GIT_CONFIG_GLOBAL = "/host/.gitconfig";
 		process.env.GIT_CONFIG_COUNT = "2";
@@ -82,8 +96,15 @@ describe("isolated-env helpers (#1626)", () => {
 			assert.equal(env.QODO_HOME, undefined);
 			assert.equal(env.PI_AGENT_DIR, undefined);
 			assert.equal(env.PI_CODING_AGENT_DIR, undefined);
+			assert.equal(env.PI_COMS_SUPERVISED_PEER, undefined);
 			assert.equal(env.PI_COMS_CONTAINER_NAME, undefined);
+			assert.equal(env.PI_COMS_PARENT_SESSION_ID, undefined);
 			assert.equal(env.PI_COMS_DIR, undefined);
+			assert.equal(env.PI_PIDASH_BRIDGE_SOCK, undefined);
+			assert.equal(env.PI_PIDASH_BRIDGE_URL, undefined);
+			assert.equal(env.PI_PIDASH_BRIDGE_TOKEN, undefined);
+			assert.equal(env.PI_PIDASH_HOST, undefined);
+			assert.equal(env.PI_PIDASH_PORT, undefined);
 			assert.equal(env.DISCORD_BOT_TOKEN, undefined);
 			assert.equal(env.GIT_CONFIG_GLOBAL, undefined);
 			assert.equal(env.GIT_CONFIG_COUNT, undefined);
@@ -99,28 +120,89 @@ describe("isolated-env helpers (#1626)", () => {
 		}
 	});
 
-	it("withIsolatedComsEnv clears PI_COMS_CONTAINER_NAME, sets PI_COMS_DIR, and restores idempotently", () => {
-		const savedContainer = process.env.PI_COMS_CONTAINER_NAME;
-		const savedComsDir = process.env.PI_COMS_DIR;
+	it("withIsolatedComsEnv scrubs Podman container env vars", () => {
+		const saved = {
+			PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
+			PI_COMS_PARENT_SESSION_ID: process.env.PI_COMS_PARENT_SESSION_ID,
+			PI_COMS_DIR: process.env.PI_COMS_DIR,
+		};
 		process.env.PI_COMS_CONTAINER_NAME = "pi-peer-live-test";
+		process.env.PI_COMS_PARENT_SESSION_ID = "100:/live/repo";
 		process.env.PI_COMS_DIR = "/live/coms";
+		let restore: (() => void) | undefined;
 		try {
 			const isolatedDir = makeTempDir("isolated-coms-");
-			const restore = withIsolatedComsEnv(isolatedDir);
+			restore = withIsolatedComsEnv(isolatedDir);
 			assert.equal(process.env.PI_COMS_CONTAINER_NAME, undefined);
+			assert.equal(process.env.PI_COMS_PARENT_SESSION_ID, undefined);
 			assert.equal(process.env.PI_COMS_DIR, isolatedDir);
+		} finally {
+			restore?.();
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
+
+	it("withIsolatedComsEnv scrubs PiDash bridge env vars", () => {
+		const saved = {
+			PI_PIDASH_BRIDGE_SOCK: process.env.PI_PIDASH_BRIDGE_SOCK,
+			PI_PIDASH_BRIDGE_URL: process.env.PI_PIDASH_BRIDGE_URL,
+			PI_PIDASH_BRIDGE_TOKEN: process.env.PI_PIDASH_BRIDGE_TOKEN,
+			PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
+			PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
+			PI_COMS_DIR: process.env.PI_COMS_DIR,
+		};
+		process.env.PI_PIDASH_BRIDGE_SOCK = "/opt/pidash-bridge/bridge.sock";
+		process.env.PI_PIDASH_BRIDGE_URL = "http://127.0.0.1:19190";
+		process.env.PI_PIDASH_BRIDGE_TOKEN = "bridge-secret";
+		process.env.PI_PIDASH_HOST = "host.containers.internal";
+		process.env.PI_PIDASH_PORT = "19190";
+		process.env.PI_COMS_DIR = "/live/coms";
+		let restore: (() => void) | undefined;
+		try {
+			const isolatedDir = makeTempDir("isolated-coms-pidash-");
+			restore = withIsolatedComsEnv(isolatedDir);
+			assert.equal(process.env.PI_PIDASH_BRIDGE_SOCK, undefined);
+			assert.equal(process.env.PI_PIDASH_BRIDGE_URL, undefined);
+			assert.equal(process.env.PI_PIDASH_BRIDGE_TOKEN, undefined);
+			assert.equal(process.env.PI_PIDASH_HOST, undefined);
+			assert.equal(process.env.PI_PIDASH_PORT, undefined);
+		} finally {
+			restore?.();
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
+
+	it("withIsolatedComsEnv restores scrubbed env vars idempotently", () => {
+		const saved = {
+			PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
+			PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
+			PI_COMS_DIR: process.env.PI_COMS_DIR,
+		};
+		process.env.PI_COMS_CONTAINER_NAME = "pi-peer-live-test";
+		process.env.PI_PIDASH_HOST = "127.0.0.1";
+		process.env.PI_COMS_DIR = "/live/coms";
+		try {
+			const isolatedDir = makeTempDir("isolated-coms-restore-");
+			const restore = withIsolatedComsEnv(isolatedDir);
 			restore();
 			assert.equal(process.env.PI_COMS_CONTAINER_NAME, "pi-peer-live-test");
+			assert.equal(process.env.PI_PIDASH_HOST, "127.0.0.1");
 			assert.equal(process.env.PI_COMS_DIR, "/live/coms");
 			// Idempotent second call must not overwrite later changes.
 			process.env.PI_COMS_DIR = "/later/coms";
 			restore();
 			assert.equal(process.env.PI_COMS_DIR, "/later/coms");
 		} finally {
-			if (savedContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
-			else process.env.PI_COMS_CONTAINER_NAME = savedContainer;
-			if (savedComsDir === undefined) delete process.env.PI_COMS_DIR;
-			else process.env.PI_COMS_DIR = savedComsDir;
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
 		}
 	});
 

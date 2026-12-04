@@ -37,6 +37,7 @@ Single extension that provides:
 | **`ask_user` tool** | Structured user input with options and free-text — used by workflows |
 | **Python/pip enforcement** | Auto-fixes `python`/`python3` → `uv run python`; blocks `pip`/`pip3` — requires `uv` |
 | **Git protection** | Blocks commits/pushes to main/master, merged branches, `--no-verify`, `git add .` |
+| **Specialist agent routing enforcement** | `enforce_agent_routing` (`overrides` default / `all` / `off`, env `PI_ENFORCE_AGENT_ROUTING`) mechanically blocks direct top-level orchestrator `bash` runs of `test-runner` commands, `gh` (`github-expert`), and mutating `git` subcommands (`git-expert`) while keeping read-only `git`, subagents, helper CLIs, and `enforcement_allowed_commands` allowed |
 | **Remote script exec block** | Blocks `curl \| bash`, `eval $(curl)`, etc. Allows safe `VAR=$(curl ...)` variable assignments |
 | **Dangerous command gate** | Confirms `rm -rf`, `sudo`, `mkfs`, etc. and explains why each statement fired and what can be lost. `Allow for this session` keeps an approval in memory (never in settings, survives `/reload`, dies with the session); "Always allow this exact command" stores a pattern in the `dangerous_command_allowlist` setting (wildcards supported) — see [Safety Enforcements](docs/safety-enforcements.md#pre-approve-a-recurring-dangerous-command) |
 | **Restricted folders** | `restricted_folders` (agent-edit protected, global+project union) enforces symlink-safe, boundary-safe approval prompts for `read`/`write`/`edit`/search/`bash` access (fails closed when headless), with tiered grants (`Approve Once`, `Approve File`, `Approve Directory` direct children only; session or persistent SQLite in `.pi/data/state.db`) and `/forget-approvals` |
@@ -388,7 +389,8 @@ cp pi-config-settings.example.json .pi/pi-config-settings.json
 `pi-config-settings.json` is the only settings filename read, project and global.
 See [`pi-config-settings.example.json`](pi-config-settings.example.json) for all available settings with descriptions.
 
-Resolution order: project file → global `~/.pi/pi-config-settings.json` → env var → default.
+Resolution order: project file → env var → global `~/.pi/pi-config-settings.json` → default (`global_only` keys skip project and resolve env var → global → default).
+Interactive top-level startup seeds missing `settings-keys.json` defaults into `~/.pi/pi-config-settings.json` without modifying existing values.
 
 See `docs/configuration.md` for the full settings table.
 
@@ -616,8 +618,8 @@ Pidash is a web-based dashboard that runs alongside the TUI, accessible from any
 **Features:**
 
 - Multi-session dashboard with browser tab title sync (`[!]` prefix when waiting for input), inline waiting-for-input highlights and collapsed-group attention badges,
-  and a scrollable sidebar grouped by **Pinned**, project folders (with same-project supervised COMS peers nested under their parent LLM),
-  cross-project **Coms** (hidden when empty), and collapsible **Archived** (auto-unarchives on send)
+  and a scrollable sidebar grouped by **Pinned**, project folders (strictly **Project → Session → nested async agents & nested peers → peer's nested async agents**,
+  with parent-absent peers grouped under their project), and collapsible **Archived** (auto-unarchives on send)
 - Live conversation streaming (user, assistant, tool, thinking)
 - Send messages from browser to pi
 - Model and thinking level switching from browser
@@ -777,7 +779,7 @@ PI_PIDIFF_ENABLE=false pi
 | `myk-pi-tools reviews store-session` | Store Qodo pr-review-session findings JSON into the reviews DB (idempotent; run at loop convergence) |
 | `myk-pi-tools memory` | Project memory commands — persistent per-repo learning |
 | `myk-pi-tools coderabbit` | CodeRabbit commands (check, trigger, retry) |
-| `myk-pi-tools settings get [key ...]` | Resolve settings (project → global → env → default). No args = all keys |
+| `myk-pi-tools settings get [key ...]` | Resolve settings (project → env → global → default). No args = all keys |
 
 ### Scoped releases
 

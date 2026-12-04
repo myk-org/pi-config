@@ -12,9 +12,10 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { Message } from "@earendil-works/pi-ai";
+import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
+import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import {
   appendModelUsageRecords,
   createModelUsageAccumulator,
@@ -86,7 +87,7 @@ import { autoMarkInProgress, autoCompleteTask, resolveTaskStorePath, type AsyncK
 import { getSetting } from "./project-settings.js";
 import { checkSyncLimit } from "./sync-limit.js";
 import { resolveAgentModelProvider } from "./resolve-agent-model.js";
-import { buildSubagentChildSpec } from "./subagent-child-spec.js";
+import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
 import { parseModelOverride, mergeModelOverride } from "./parse-model-override.js";
 import { clockHHMM, formatElapsedDuration, getPiInvocation, getProjectTmpDir } from "./utils.js";
 
@@ -435,6 +436,12 @@ type OnUpdate = (partial: AgentToolResult<SubagentDetails>) => void;
 
 // ── runSingleAgent ───────────────────────────────────────────────────────
 
+export interface SubagentThinkingContext {
+  parentThinkingLevel?: ThinkingLevel;
+  parentModel?: Model<Api>;
+  modelRegistry?: SubagentModelRegistryLike;
+}
+
 export async function runSingleAgent(
   agents: AgentConfig[],
   agentName: string,
@@ -450,6 +457,7 @@ export async function runSingleAgent(
   explicit?: { model?: string; provider?: string },
   displayName?: string,
   appendUsagePi?: PiAppendUsageTarget,
+  thinkingContext?: SubagentThinkingContext,
 ): Promise<SingleResult> {
   const agent = agents.find((a) => a.name === agentName);
   if (!agent) {
@@ -483,6 +491,9 @@ export async function runSingleAgent(
     persistSession: persistSession === true,
     parentModelId,
     parentProvider,
+    parentModel: thinkingContext?.parentModel,
+    modelRegistry: thinkingContext?.modelRegistry,
+    parentThinkingLevel: thinkingContext?.parentThinkingLevel,
     displayName,
     parentPidashSessionId: `${process.pid}:${process.cwd()}`,
     explicit,
@@ -754,7 +765,7 @@ export async function validateTaskId(taskId: string, _cwd: string, sessionId?: s
 
 export function registerSubagentTool(
   pi: ExtensionAPI,
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; name?: string; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState; onComplete?: (result: { text: string; isError: boolean }) => void }) => { id: string; error?: string; model?: string },
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; name?: string; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState; onComplete?: (result: { text: string; isError: boolean }) => void }) => { id: string; error?: string; model?: string },
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] },
 ): void {
   // Only the orchestrator (top-level pi) can spawn subagents.
@@ -764,6 +775,18 @@ export function registerSubagentTool(
   // #968 part B: the project-agent approval is bridged — answerable from
   // TUI or pidash browser, first answer wins.
   const bridgedUi = createBridgedUi(pi);
+
+  function getSafeParentThinkingLevel(): ThinkingLevel | undefined {
+    try {
+      const current = pi.getThinkingLevel?.();
+      return isThinkingLevel(current) ? current : undefined;
+    } catch (err) {
+      log.debug("subagent_get_thinking_level_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return undefined;
+    }
+  }
 
   // ── Extracted execute helpers (closure over pi, spawnAsyncAgent, killAsyncAgent) ──
 
@@ -868,6 +891,9 @@ export function registerSubagentTool(
         name,
         parentModelId,
         parentProvider,
+        parentModel: ctx?.model,
+        modelRegistry: ctx?.modelRegistry,
+        parentThinkingLevel: getSafeParentThinkingLevel(),
         taskId: s.taskId,
         projectCwd: ctx?.cwd,
         sessionId: ctx?.sessionManager?.getSessionId?.(),
@@ -1000,6 +1026,9 @@ export function registerSubagentTool(
           name: (t as any).name,
           parentModelId,
           parentProvider,
+          parentModel: ctx?.model,
+          modelRegistry: ctx?.modelRegistry,
+          parentThinkingLevel: getSafeParentThinkingLevel(),
           groupId,
           taskId: (t as any).taskId,
           projectCwd: ctx?.cwd,
@@ -1085,6 +1114,9 @@ export function registerSubagentTool(
       name: params.name,
       parentModelId,
       parentProvider,
+      parentModel: ctx?.model,
+      modelRegistry: ctx?.modelRegistry,
+      parentThinkingLevel: getSafeParentThinkingLevel(),
       taskId: params.taskId,
       projectCwd: ctx?.cwd,
       sessionId: ctx?.sessionManager?.getSessionId?.(),
@@ -1196,6 +1228,7 @@ export function registerSubagentTool(
     sessionId?: string,
     explicit?: { model?: string; provider?: string },
     projectCwd?: string,
+    thinkingContext?: SubagentThinkingContext,
   ) {
     const results: SingleResult[] = [];
     let prev = "";
@@ -1270,6 +1303,7 @@ export function registerSubagentTool(
         explicit,
         (s as any).name,
         pi,
+        thinkingContext,
       );
       activeAgents.delete(s.agent);
       updateWorking();
@@ -1322,6 +1356,7 @@ export function registerSubagentTool(
     sessionId?: string,
     explicit?: { model?: string; provider?: string },
     projectCwd?: string,
+    thinkingContext?: SubagentThinkingContext,
   ) {
     if (params.tasks.length > MAX_PARALLEL_TASKS)
       return {
@@ -1436,6 +1471,7 @@ export function registerSubagentTool(
           taskExplicit,
           t.name,
           pi,
+          thinkingContext,
         );
         all[i] = r;
         activeAgents.delete(t.name || t.agent);
@@ -1485,6 +1521,7 @@ export function registerSubagentTool(
     sessionId?: string,
     explicit?: { model?: string; provider?: string },
     projectCwd?: string,
+    thinkingContext?: SubagentThinkingContext,
   ) {
     if (!params.cwd) {
       return {
@@ -1541,6 +1578,7 @@ export function registerSubagentTool(
       explicit,
       params.name,
       pi,
+      thinkingContext,
     );
     const actualSeconds = Math.round((Date.now() - syncStartTime) / 1000);
     // A registry stop is the user killing a runaway child, not an overrun: penalising it would
@@ -1960,20 +1998,25 @@ export function registerSubagentTool(
 
       const sessionId = ctx.sessionManager?.getSessionId?.();
       const projectCwd = ctx?.cwd;
+      const thinkingContext: SubagentThinkingContext = {
+        parentThinkingLevel: getSafeParentThinkingLevel(),
+        parentModel: ctx.model as Model<Api> | undefined,
+        modelRegistry: ctx.modelRegistry as SubagentModelRegistryLike | undefined,
+      };
 
       // Chain mode
       if (params.chain && params.chain.length > 0) {
-        return await executeChain(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd);
+        return await executeChain(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext);
       }
 
       // Parallel mode
       if (params.tasks && params.tasks.length > 0) {
-        return await executeParallel(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd);
+        return await executeParallel(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext);
       }
 
       // Single mode
       if (params.agent && params.task) {
-        return await executeSingle(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd);
+        return await executeSingle(params, agents, mkd, signal, onUpdate, activeAgents, updateWorking, parentModelId, parentProvider, sessionId, explicit, projectCwd, thinkingContext);
       }
 
       return {

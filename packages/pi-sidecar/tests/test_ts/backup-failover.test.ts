@@ -111,11 +111,18 @@ describe("pi-sidecar backup-failover (#1580)", () => {
     }
   });
 
-  it("reads config with precedence global pi-config-settings > settingsSeed > env > default", () => {
+  it("resolves env over seeded global defaults for backup failover", () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-sidecar-failover-"));
     try {
       const globalFile = join(dir, "pi-config-settings.json");
-
+      writeFileSync(
+        globalFile,
+        JSON.stringify({
+          backup_model_failover_enabled: false,
+          backup_models: [],
+          backup_model_failover_cooldown_minutes: 10,
+        }),
+      );
       const fromEnv = readSidecarBackupFailoverConfig({
         globalSettingsPath: globalFile,
         settingsSeed: {},
@@ -130,7 +137,23 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         backupModels: ["anthropic/claude-sonnet-4-5", "openai/gpt-4o"],
         cooldownMinutes: 20,
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
+  it("resolves settingsSeed over env and global", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-sidecar-failover-"));
+    try {
+      const globalFile = join(dir, "pi-config-settings.json");
+      writeFileSync(
+        globalFile,
+        JSON.stringify({
+          backup_model_failover_enabled: true,
+          backup_models: ["google/gemini-2.5-flash"],
+          backup_model_failover_cooldown_minutes: 45,
+        }),
+      );
       const fromSeed = readSidecarBackupFailoverConfig({
         globalSettingsPath: globalFile,
         settingsSeed: {
@@ -149,7 +172,15 @@ describe("pi-sidecar backup-failover (#1580)", () => {
         backupModels: ["google/gemini-2.5-pro"],
         cooldownMinutes: 0,
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
+  it("falls back to global pi-config-settings when settingsSeed and env are unset", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-sidecar-failover-"));
+    try {
+      const globalFile = join(dir, "pi-config-settings.json");
       writeFileSync(
         globalFile,
         JSON.stringify({
@@ -160,14 +191,37 @@ describe("pi-sidecar backup-failover (#1580)", () => {
       );
       const fromGlobal = readSidecarBackupFailoverConfig({
         globalSettingsPath: globalFile,
-        settingsSeed: { backup_model_failover_enabled: false, backup_models: ["openai/gpt-4o"] },
-        env: { PI_BACKUP_MODEL_FAILOVER_ENABLED: "false" },
+        settingsSeed: {},
+        env: {},
       });
       assert.deepEqual(fromGlobal, {
         enabled: true,
         backupModels: ["google/gemini-2.5-flash"],
         cooldownMinutes: 45,
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls through to global backup_model_failover_enabled when env flag is invalid", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-sidecar-failover-"));
+    try {
+      const globalFile = join(dir, "pi-config-settings.json");
+      writeFileSync(
+        globalFile,
+        JSON.stringify({
+          backup_model_failover_enabled: true,
+          backup_models: ["google/gemini-2.5-flash"],
+        }),
+      );
+      const cfg = readSidecarBackupFailoverConfig({
+        globalSettingsPath: globalFile,
+        settingsSeed: {},
+        env: { PI_BACKUP_MODEL_FAILOVER_ENABLED: "not-a-bool" },
+      });
+      assert.equal(cfg.enabled, true);
+      assert.deepEqual(cfg.backupModels, ["google/gemini-2.5-flash"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -97,6 +97,7 @@ export const PROTECTED_SETTING_KEYS: ReadonlySet<string> = new Set([
   "restricted_folders",
   "tool_permissions",
   "orchestrator_edit_write_block",
+  "enforce_agent_routing",
   "allow_push_to_protected_branches",
   "secret_obfuscation",
   "untrusted_tool_fencing",
@@ -344,7 +345,7 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
     namespace: TOOL_NAMESPACES.runtime,
     annotations: READ_ONLY_LOCAL_ANNOTATIONS,
     description:
-      "Inspect pi-config settings (effective value, per-scope env/project/global/default breakdown, active source P/G/E/D, global_only flag, and description). Query a single key, filter by category, or pass only_overrides=true to list all non-default overrides.",
+      "Inspect pi-config settings (effective value, per-scope project/env/global/default breakdown, active source P/E/G/D, global_only flag, and description). Query a single key, filter by category, or pass only_overrides=true to list all non-default overrides.",
     parameters: Type.Object({
       key: Type.Optional(
         Type.String({

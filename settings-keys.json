@@ -143,6 +143,18 @@
     "default": false,
     "group": "Enforcement"
   },
+  "enforce_agent_routing": {
+    "description": "Mechanically block direct orchestrator bash commands for mapped CLI specialists (test-runner, github-expert, mutating git-expert): off (prompt-only), overrides (only specialists configured via agent_overrides or agent_model), or all",
+    "type": "string",
+    "enum": [
+      "off",
+      "overrides",
+      "all"
+    ],
+    "env": "PI_ENFORCE_AGENT_ROUTING",
+    "default": "overrides",
+    "group": "Enforcement"
+  },
   "pidash_enable": {
     "description": "Enable pidash browser dashboard",
     "type": "bool_enable",
@@ -296,7 +308,7 @@
     "group": "Provider"
   },
   "agent_overrides": {
-    "description": "Per-agent model/provider overrides",
+    "description": "Per-agent provider, model, and thinking level overrides",
     "type": "agent_overrides",
     "default": {},
     "group": "Provider"

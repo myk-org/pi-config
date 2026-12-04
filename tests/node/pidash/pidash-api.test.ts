@@ -1105,6 +1105,54 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(dreamHours.scopes.default, 3);
   });
 
+  it("omits default-matching global values on /api/settings when only_overrides=true", async () => {
+    const projDir = path.join(tmpRoot, "settings-default-global-proj");
+    fs.mkdirSync(path.join(projDir, ".git"), { recursive: true });
+    fs.writeFileSync(
+      globalSettingsFile,
+      JSON.stringify({
+        dco: false,
+        advisor_enabled: true,
+      }),
+    );
+    clearSettingsCache();
+
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&only_overrides=true`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    const keys = data.settings.map((s: any) => s.key);
+    assert.equal(keys.includes("dco"), false);
+    assert.equal(keys.includes("advisor_enabled"), true);
+  });
+
+  it("resolves env over global on /api/settings", async () => {
+    const projDir = path.join(tmpRoot, "settings-env-over-global-proj");
+    fs.mkdirSync(path.join(projDir, ".git"), { recursive: true });
+    fs.writeFileSync(globalSettingsFile, JSON.stringify({ dco: true }));
+    const prevDco = process.env.PI_DCO;
+    process.env.PI_DCO = "false";
+    clearSettingsCache();
+    try {
+      const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+      const { response } = await invokeRouter(router, {
+        urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=Git`,
+      });
+      assert.equal(response.statusCode, 200);
+      const data = response.json();
+      const dco = data.settings.find((s: any) => s.key === "dco");
+      assert.ok(dco);
+      assert.equal(dco.effective, false);
+      assert.equal(dco.source, "E");
+    } finally {
+      if (prevDco === undefined) delete process.env.PI_DCO;
+      else process.env.PI_DCO = prevDco;
+      clearSettingsCache();
+    }
+  });
+
   it("exposes terminal_only true for untrusted_tool_fencing on /api/settings", async () => {
     const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
     const { response } = await invokeRouter(router, {
@@ -1127,6 +1175,20 @@ describe("pidash loopback /api/* surface", () => {
     const data = response.json();
     assert.ok(data.count > 0);
     assert.equal(data.settings.every((s: any) => s.category === "Coms"), true);
+  });
+
+  it("exposes enforce_agent_routing enum metadata under Enforcement category on /api/settings", async () => {
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/settings?cwd=${encodeURIComponent(tmpRoot)}&category=Enforcement`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    const routing = data.settings.find((s: any) => s.key === "enforce_agent_routing");
+    assert.ok(routing);
+    assert.equal(routing.effective, "overrides");
+    assert.equal(routing.env_var, "PI_ENFORCE_AGENT_ROUTING");
+    assert.deepEqual(routing.enum, ["off", "overrides", "all"]);
   });
 
   // ── 8. GET /api/memory ────────────────────────────────────────────

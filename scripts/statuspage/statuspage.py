@@ -498,11 +498,33 @@ def _read_json_object(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _apply_statuspage_settings_file(resolved: dict[str, Any], settings_path: Path) -> None:
+    raw = _read_json_object(settings_path)
+    if not raw:
+        return
+    ai = _normalize_ai_reviewer_mode(raw.get("statuspage_ai_reviewer"))
+    if ai:
+        resolved["ai_reviewer"] = ai
+    e2e = raw.get("statuspage_e2e_gate")
+    if isinstance(e2e, str) and e2e.strip().lower() in E2E_GATE_MODES:
+        resolved["e2e_gate"] = e2e.strip().lower()
+    stage = raw.get("statuspage_stage_branch")
+    if isinstance(stage, str) and stage.strip():
+        resolved["stage_branch"] = stage.strip()
+    req = raw.get("statuspage_required_checks")
+    if isinstance(req, list):
+        resolved["required_checks"] = [str(item).strip() for item in req if isinstance(item, str) and item.strip()]
+
+
 def _load_pi_config_statuspage_settings(repo_path: str | Path) -> dict[str, Any]:
-    """Read Layer 2 Status Page settings from env → global → project pi-config-settings.json."""
+    """Read Layer 2 Status Page settings with precedence Project > Env > Global > Default."""
     resolved: dict[str, Any] = {}
 
-    # Lowest precedence: environment variables (matches project-settings.ts order: P > G > E > D).
+    # Lowest of the three override layers: global ~/.pi/pi-config-settings.json.
+    global_file = Path.home() / ".pi" / "pi-config-settings.json"
+    _apply_statuspage_settings_file(resolved, global_file)
+
+    # Middle layer: environment variables override global (matches project-settings.ts order: P > E > G > D).
     env_ai = _normalize_ai_reviewer_mode(os.environ.get("PI_STATUSPAGE_AI_REVIEWER"))
     if env_ai:
         resolved["ai_reviewer"] = env_ai
@@ -513,24 +535,9 @@ def _load_pi_config_statuspage_settings(repo_path: str | Path) -> dict[str, Any]
     if env_stage:
         resolved["stage_branch"] = env_stage
 
-    global_file = Path.home() / ".pi" / "pi-config-settings.json"
+    # Highest layer: project .pi/pi-config-settings.json overrides both env and global.
     project_file = Path(repo_path) / ".pi" / "pi-config-settings.json"
-    for settings_path in (global_file, project_file):
-        raw = _read_json_object(settings_path)
-        if not raw:
-            continue
-        ai = _normalize_ai_reviewer_mode(raw.get("statuspage_ai_reviewer"))
-        if ai:
-            resolved["ai_reviewer"] = ai
-        e2e = raw.get("statuspage_e2e_gate")
-        if isinstance(e2e, str) and e2e.strip().lower() in E2E_GATE_MODES:
-            resolved["e2e_gate"] = e2e.strip().lower()
-        stage = raw.get("statuspage_stage_branch")
-        if isinstance(stage, str) and stage.strip():
-            resolved["stage_branch"] = stage.strip()
-        req = raw.get("statuspage_required_checks")
-        if isinstance(req, list):
-            resolved["required_checks"] = [str(item).strip() for item in req if isinstance(item, str) and item.strip()]
+    _apply_statuspage_settings_file(resolved, project_file)
 
     return resolved
 

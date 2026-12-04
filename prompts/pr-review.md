@@ -48,7 +48,9 @@ Create all 14 tasks upfront via `TaskCreate`, then immediately wire `addBlockedB
 
 ### Phase 0: PR Detection — Task 1
 
-Let `<TARGET>` be `$(gh pr view --json number --jq '.number')` when raw arguments are empty, otherwise `<cleaned_arguments>`:
+When `enforce_agent_routing` is active, delegate `gh` CLI commands in this workflow (`gh pr view`, `gh api`) to `github-expert` (or run `myk-pi-tools` directly in main bash).
+
+Let `<TARGET>` be the current PR number (via `github-expert` running `gh pr view --json number --jq '.number'`) when raw arguments are empty, otherwise `<cleaned_arguments>`:
 
 1. Fetch PR metadata:
 
@@ -58,7 +60,7 @@ Let `<TARGET>` be `$(gh pr view --json number --jq '.number')` when raw argument
 
    Store all returned fields: `owner`, `repo`, `pr_number`, `author`, `head_sha`, `base_ref`, `title`, `state`, `labels`, `assignees`, `is_fork`, `head_repo`, `body`.
 
-2. Fetch latest commit timestamp (always query `{owner}/{repo}` — resolves fork PRs via `refs/pull/*/head`):
+2. Fetch latest commit timestamp via `github-expert` (always query `{owner}/{repo}` — resolves fork PRs via `refs/pull/*/head`):
 
    ```bash
    gh api /repos/{owner}/{repo}/commits/{head_sha} --jq '.commit.committer.date'
@@ -84,7 +86,7 @@ Auto-complete Task 3 immediately — reviewers read `AGENTS.md` directly from `R
 
 ### Phase 1c: Check Past Review Comments — Task 4
 
-1. Get `{current_github_user}` via `gh api user --jq '.login'`, then run 3 fetches:
+1. Get `{current_github_user}` via `github-expert` (`gh api user --jq '.login'`), then run 3 fetches:
 
    ```bash
    # 1) Our own threads (resolved + unresolved) — used for resolved/unresolved categorization below
@@ -152,7 +154,7 @@ ${PROJECT_TMP_DIR}/resolved-external.json` (upserted by `thread_id`):
    Past comment statuses fold into Phase 4's combined findings (not a separate summary).
 
 6. **Detect `[AUTHOR-QUESTION]` items (MANDATORY):**
-   Scan both (a) `${PROJECT_TMP_DIR}/all-unresolved/` review threads and (b) `gh api /repos/{owner}/{repo}/issues/{pr_number}/comments --paginate` issue comments:
+   Scan both (a) `${PROJECT_TMP_DIR}/all-unresolved/` review threads and (b) issue comments fetched via `github-expert` (`gh api /repos/{owner}/{repo}/issues/{pr_number}/comments --paginate`):
    - Skip our own comments and bots (Qodo, CodeRabbit, GitHub Actions, dependabot, etc.).
    - Match ONLY explicit `@{current_github_user}` mentions (never `?` or loose heuristics) with NO subsequent reply from `{current_github_user}` (`reply.created_at >
      mention.created_at` — use `created_at` only, never `updated_at`).
@@ -292,7 +294,7 @@ Present ALL findings grouped by severity (`CRITICAL`, `WARNING`, `SUGGESTION`) i
      ```
 
    - **General PR issue comment (no `thread_id`, has `comment_id`):** write raw markdown to `${PROJECT_TMP_DIR}/author-reply-body.md`, encode safely with `jq -Rs '{body:
-     .}'` (never string-interpolate JSON), and post:
+     .}'` (never string-interpolate JSON), and delegate the `gh api` post to `github-expert`:
 
      ```bash
      cat > ${PROJECT_TMP_DIR}/author-reply-body.md << 'REPLY_EOF'

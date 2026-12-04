@@ -14,10 +14,17 @@ import {
   fuzzyFilter,
 } from "@earendil-works/pi-tui";
 import type { Component } from "@earendil-works/pi-tui";
-import type { SettingsKeyDef } from "./project-settings.js";
+import type { AgentOverrideEntry, AgentOverrides, SettingsKeyDef } from "./project-settings.js";
 import { createLogger } from "../shared/logger.js";
+import { isThinkingLevel, THINKING_LEVELS } from "../shared/thinking-levels.js";
 
 const stringListLog = createLogger("settings_tui");
+
+const THINKING_PICKER_ITEMS: SelectItem[] = [
+  { value: "", label: "(inherit)", description: "Inherit agent frontmatter or parent session" },
+  ...THINKING_LEVELS.map((level) => ({ value: level, label: level })),
+  { value: "null", label: "null (inherit parent)", description: "Skip frontmatter and inherit parent session" },
+];
 
 // ── Input submenu component ─────────────────────────────────────────
 
@@ -312,7 +319,7 @@ export class SelectSubmenu implements Component {
 // ── Agent overrides editor ──────────────────────────────────────────
 
 export class AgentOverridesSubmenu implements Component {
-  private overrides: Record<string, { provider?: string | null; model?: string | null }>;
+  private overrides: AgentOverrides;
   private dirty: boolean;
   private agentNames: string[];
   private selectedIndex: number;
@@ -321,7 +328,7 @@ export class AgentOverridesSubmenu implements Component {
   private theme: Theme;
   private mode: "list" | "edit-agent" | "edit-field" | "edit-picker";
   private editingAgent: string;
-  private editFieldIndex: number; // 0=provider, 1=model
+  private editFieldIndex: number; // 0=provider, 1=model, 2=thinking
   private editInput: Input;
   private pickerSubmenu: PickerSubmenu | null;
   private providerItems: SelectItem[];
@@ -331,7 +338,7 @@ export class AgentOverridesSubmenu implements Component {
 
   constructor(
     label: string,
-    currentOverrides: Record<string, { provider?: string | null; model?: string | null }>,
+    currentOverrides: AgentOverrides,
     availableAgents: string[],
     theme: Theme,
     done: (value?: string) => void,
@@ -384,6 +391,9 @@ export class AgentOverridesSubmenu implements Component {
           if (override.model !== undefined) {
             parts.push(`model: ${t.fg("success", String(override.model ?? "parent"))}`);
           }
+          if (override.thinking !== undefined) {
+            parts.push(`thinking: ${t.fg("success", String(override.thinking ?? "inherit"))}`);
+          }
           info = parts.join(t.fg("dim", ", ")) || t.fg("dim", "(default)");
         }
         lines.push(truncateToWidth(`  ${cursor} ${name}${t.fg("dim", ":")} ${info}`, width));
@@ -398,9 +408,10 @@ export class AgentOverridesSubmenu implements Component {
 
     } else if (this.mode === "edit-agent") {
       const agent = this.editingAgent;
-      const override = this.overrides[agent] || {};
+      const override: AgentOverrideEntry = this.overrides[agent] || {};
       const providerVal = override.provider === null ? "null (use parent)" : override.provider || "(not set)";
       const modelVal = override.model === null ? "null (use parent)" : override.model || "(not set)";
+      const thinkingVal = override.thinking === null ? "null (inherit parent)" : override.thinking || "(inherit)";
 
       lines.push(truncateToWidth(`  ${t.fg("text", "Agent:")} ${t.fg("accent", agent)}`, width));
       lines.push("");
@@ -408,6 +419,7 @@ export class AgentOverridesSubmenu implements Component {
       const fields = [
         { label: "Provider", value: providerVal },
         { label: "Model", value: modelVal },
+        { label: "Thinking", value: thinkingVal },
       ];
       for (let i = 0; i < fields.length; i++) {
         const cursor = i === this.editFieldIndex ? t.fg("accent", "❯") : " ";
@@ -417,7 +429,7 @@ export class AgentOverridesSubmenu implements Component {
       }
 
       lines.push("");
-      lines.push(truncateToWidth(`  ${t.fg("dim", "↑↓ select field · Enter edit · d delete both · Esc back")}`, width));
+      lines.push(truncateToWidth(`  ${t.fg("dim", "↑↓ select field · Enter edit · d delete all · Esc back")}`, width));
 
     } else if (this.mode === "edit-picker" && this.pickerSubmenu) {
       return this.pickerSubmenu.render(width);
@@ -461,14 +473,33 @@ export class AgentOverridesSubmenu implements Component {
         return;
       }
       if (matchesKey(data, Key.up)) {
-        this.editFieldIndex = 0;
+        this.editFieldIndex = Math.max(0, this.editFieldIndex - 1);
         return;
       }
       if (matchesKey(data, Key.down)) {
-        this.editFieldIndex = 1;
+        this.editFieldIndex = Math.min(2, this.editFieldIndex + 1);
         return;
       }
       if (matchesKey(data, Key.enter)) {
+        if (this.editFieldIndex === 2) {
+          const currentThinking = this.overrides[this.editingAgent]?.thinking;
+          const initialValue = currentThinking === null ? "null" : currentThinking ?? "";
+          this.pickerSubmenu = new PickerSubmenu(
+            `Select thinking for ${this.editingAgent}`,
+            THINKING_PICKER_ITEMS,
+            this.theme,
+            (val?: string) => {
+              if (val !== undefined) {
+                this.applyOverride(this.editingAgent, "thinking", val);
+              }
+              this.pickerSubmenu = null;
+              this.mode = "edit-agent";
+            },
+            initialValue,
+          );
+          this.mode = "edit-picker";
+          return;
+        }
         const field = this.editFieldIndex === 0 ? "provider" : "model";
         let items = this.editFieldIndex === 0 ? this.providerItems : this.modelItems;
         // When editing model, filter by agent's provider override if set
@@ -576,7 +607,7 @@ export class AgentOverridesSubmenu implements Component {
     this.selectedIndex = 0;
   }
 
-  private applyOverride(agent: string, field: "provider" | "model", val: string): void {
+  private applyOverride(agent: string, field: "provider" | "model" | "thinking", val: string): void {
     const trimmed = val.trim();
     this.dirty = true;
     if (!this.overrides[agent]) this.overrides[agent] = {};
@@ -588,6 +619,10 @@ export class AgentOverridesSubmenu implements Component {
       }
     } else if (trimmed === "null") {
       this.overrides[agent]![field] = null;
+    } else if (field === "thinking") {
+      if (isThinkingLevel(trimmed)) {
+        this.overrides[agent]!.thinking = trimmed;
+      }
     } else {
       this.overrides[agent]![field] = trimmed;
     }

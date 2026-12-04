@@ -16,6 +16,16 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
 - Trigger types: `bash_contains`, `bash_regex`, `tool_name`, `file_modified`
 - Actions: `block`, `warn`, `run_after <cmd>`
 - Verifiers: `tool_called <tool> before <command>` at `turn_end`
+- Specialist agent routing delegation gate (`checkSpecialistDelegationBlock` in `bash-policy.ts`, wired through
+  `evaluateBashPolicy` / `enforcement.ts`): governed by `enforce_agent_routing` (`"overrides"` default, `"all"`, or
+  `"off"`, env `PI_ENFORCE_AGENT_ROUTING`). For top-level orchestrator `bash` calls only (skipped when
+  `PI_SUBAGENT_CHILD === "1"` and respecting `enforcement_allowed_commands`), performs shell-token-aware matching across
+  compound commands, wrappers, and env prefixes (never false-positiving on quoted strings, comments, heredocs,
+  `myk-pi-tools`, `statuspage.py`, or `.dev/deploy-*.sh`) to block direct `test-runner` test commands, `github-expert`
+  `gh` invocations, and mutating `git-expert` subcommands while keeping read-only `git` commands allowed. Under
+  `"overrides"`, blocks only specialists explicitly configured via non-null `agent_overrides` or when `agent_model` is
+  set; under `"all"`, blocks all mapped CLI specialists. Logs deflections via `createLogger("enforcement")`
+  (`specialist_delegation_blocked`)
 - Remote script exec blocks (`checkRemoteExecBlock` in `bash-policy.ts`): blocks `curl \| bash`,
   `eval $(curl)`, nested `$(bash -c "$(curl)")`, prefix assignments (`VAR=$(curl) cmd`), and path-prefixed exec
   (`/bin/bash -c`), while allowing a safe `VAR=$(curl ...)` capture followed by an unrelated interpreter/`eval` call

@@ -40,7 +40,7 @@ import {
   setSlot,
   setSlotTooltip,
 } from "../orchestrator/status-bar.js";
-import { resolveRepoRoot } from "../orchestrator/utils.js";
+import { tryResolveMainCheckoutRoot } from "../orchestrator/utils.js";
 
 const log = createLogger("statuspage");
 
@@ -83,6 +83,7 @@ export interface StatuspageRegisterOptions {
   registerRepoFn?: (port: number, repoRoot: string, label: string) => Promise<{ ok: boolean; slug?: string; url?: string }>;
   waitReadyFn?: (port: number, maxWaitSeconds: number) => Promise<boolean>;
   resolveRepoRootFn?: (cwd: string) => string | null;
+  tempRoots?: readonly string[];
   sleepFn?: (ms: number) => Promise<void>;
   settingsDebounceMs?: number;
 }
@@ -271,10 +272,71 @@ export function registerRepoWithStatuspage(
   });
 }
 
-function defaultResolveRepoRoot(cwd: string): string | null {
+/** Default OS temp roots: `osTmpDir` plus POSIX `/tmp` on non-Windows platforms. */
+export function defaultTempRoots(
+  platform: NodeJS.Platform = process.platform,
+  osTmpDir: string = os.tmpdir(),
+): string[] {
+  return platform === "win32" ? [osTmpDir] : [osTmpDir, "/tmp"];
+}
+
+function collectTempRoots(extraRoots?: readonly string[], platform: NodeJS.Platform = process.platform): string[] {
+  const source = extraRoots ?? defaultTempRoots(platform);
+  const roots = new Set<string>();
+  for (const candidate of source) {
+    if (!candidate) continue;
+    const resolved = path.resolve(candidate);
+    roots.add(resolved);
+    try {
+      roots.add(fs.realpathSync(resolved));
+    } catch {
+      /* ignore unavailable realpath */
+    }
+  }
+  return [...roots];
+}
+
+function isPathWithinRoot(targetPath: string, rootPath: string): boolean {
+  const rel = path.relative(rootPath, targetPath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/** True when `dirPath` (or its resolved realpath) equals or sits inside `os.tmpdir()` / `/tmp` (or `tempRoots`). */
+export function isInsideTempDir(dirPath: string, tempRoots?: readonly string[]): boolean {
+  if (!dirPath || !dirPath.trim()) return false;
+  const candidates = new Set<string>([path.resolve(dirPath)]);
   try {
-    execFileSync("git", ["rev-parse", "--git-dir"], { cwd, stdio: "ignore", timeout: 2000 });
-    return resolveRepoRoot(cwd);
+    candidates.add(fs.realpathSync(dirPath));
+  } catch {
+    /* path may not exist on disk */
+  }
+  const normalizedRoots = collectTempRoots(tempRoots);
+  for (const candidate of candidates) {
+    for (const root of normalizedRoots) {
+      if (isPathWithinRoot(candidate, root)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Verify `cwd` is an existing directory recognized by Git (`git rev-parse --git-common-dir`)
+ * and resolve it to the main checkout root via the canonical `tryResolveMainCheckoutRoot` helper
+ * (falling back to the live `--git-common-dir` parent if the shared cache holds a stale negative entry).
+ */
+export function findGitRepoRoot(cwd: string): string | null {
+  if (!cwd || !cwd.trim()) return null;
+  const resolved = path.resolve(cwd);
+  try {
+    if (!fs.statSync(resolved).isDirectory()) return null;
+    const common = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      cwd: resolved,
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!common || common.startsWith("fatal")) return null;
+    return tryResolveMainCheckoutRoot(resolved) ?? path.dirname(path.resolve(resolved, common));
   } catch {
     return null;
   }
@@ -350,7 +412,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     opts.registerRepoFn ??
     ((port: number, repoRoot: string, label: string) =>
       registerRepoWithStatuspage(port, repoRoot, label, resolveProbeHost(lastCtx)));
-  const resolveRoot = opts.resolveRepoRootFn ?? defaultResolveRepoRoot;
+  const resolveRoot = opts.resolveRepoRootFn ?? findGitRepoRoot;
   const sleep = opts.sleepFn ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const waitReady =
     opts.waitReadyFn ??
@@ -428,11 +490,28 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     return null;
   }
 
+  function resolveEligibleRepoRoot(cwd: string): string | null {
+    if (isInsideTempDir(cwd, opts.tempRoots)) {
+      log.debug("statuspage_skip_auto_register_temp_dir", { cwd });
+      return null;
+    }
+    const root = resolveRoot(cwd);
+    if (!root) {
+      log.debug("statuspage_skip_auto_register_non_git", { cwd });
+      return null;
+    }
+    if (isInsideTempDir(root, opts.tempRoots)) {
+      log.debug("statuspage_skip_auto_register_temp_dir", { cwd, root });
+      return null;
+    }
+    return root;
+  }
+
   async function ensureRegistered(
     port: number,
     cwd: string,
   ): Promise<{ attempted: boolean; ok: boolean; slug: string | null }> {
-    const root = resolveRoot(cwd);
+    const root = resolveEligibleRepoRoot(cwd);
     if (!root) return { attempted: false, ok: true, slug: null };
     const label = path.basename(root);
     const res = await registerRepo(port, root, label);
@@ -473,7 +552,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}${regNote}` };
     }
 
-    const repoRoot = resolveRoot(cwd);
+    const repoRoot = resolveEligibleRepoRoot(cwd);
     const configuredPort = resolveConfiguredPort(ctx);
     const configuredBind = resolveConfiguredBind(ctx);
     if (notifyProgress && ctx?.hasUI && isLiveExtensionCtx(ctx)) {
@@ -546,7 +625,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     }
     activePort = running.health.port;
     if (!activeSlug) {
-      const root = resolveRoot(cwd);
+      const root = resolveEligibleRepoRoot(cwd);
       activeSlug = root ? slugifyRepoLabel(path.basename(root)) : null;
     }
     updateTuiSlot(ctx);
@@ -671,7 +750,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
           emitInfo();
           return;
         }
-        if (allowAutoSpawn && isInteractiveTui && resolveRoot(cwd)) {
+        if (allowAutoSpawn && isInteractiveTui && resolveEligibleRepoRoot(cwd)) {
           await startDaemon(ctx, false, gen);
         } else if (!shutDown && gen === sessionGen) {
           clearActiveState(ctx);

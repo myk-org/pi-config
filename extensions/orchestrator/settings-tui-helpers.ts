@@ -14,6 +14,7 @@ import {
   getFilePathForScope,
   getHostResources,
   getSettingEnvValue,
+  isDefaultSettingValue,
   parseSettingInput,
   readSettingsFile,
   type HostResources,
@@ -153,6 +154,7 @@ export interface SettingBreakdown {
   key: string;
   category: string;
   type: string;
+  enum?: string[];
   description: string;
   global_only: boolean;
   terminal_only: boolean;
@@ -184,6 +186,7 @@ export function buildSettingBreakdown(
 
   const hasProject = !def.global_only && resolvedLayers.project[key] !== undefined;
   const hasGlobal = resolvedLayers.global[key] !== undefined;
+  const hasGlobalOverride = hasGlobal && !isDefaultSettingValue(def, resolvedLayers.global[key]);
   const envRaw = getSettingEnvValue(key);
   const hasEnv = envRaw !== undefined;
   const defaultVal = cloneDefaultValue(def);
@@ -193,12 +196,12 @@ export function buildSettingBreakdown(
   if (hasProject) {
     source = "P";
     effectiveRaw = resolvedLayers.project[key];
-  } else if (hasGlobal) {
-    source = "G";
-    effectiveRaw = resolvedLayers.global[key];
   } else if (hasEnv) {
     source = "E";
     effectiveRaw = envRaw;
+  } else if (hasGlobalOverride) {
+    source = "G";
+    effectiveRaw = resolvedLayers.global[key];
   } else {
     source = "D";
     effectiveRaw = defaultVal;
@@ -206,13 +209,14 @@ export function buildSettingBreakdown(
 
   const setIn: Array<"project" | "global" | "env"> = [];
   if (hasProject) setIn.push("project");
-  if (hasGlobal) setIn.push("global");
   if (hasEnv) setIn.push("env");
+  if (hasGlobalOverride) setIn.push("global");
 
   return {
     key,
     category: def.group || "Other",
     type: def.type,
+    ...(Array.isArray(def.enum) && def.enum.length > 0 ? { enum: [...def.enum] } : {}),
     description: def.description,
     global_only: def.global_only === true,
     terminal_only: TERMINAL_ONLY_SETTING_KEYS.has(key),

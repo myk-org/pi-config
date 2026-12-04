@@ -446,6 +446,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
               String(draftVal ?? "") !== storedStr &&
               !(typeof draftVal === "boolean" && def.stored === draftVal);
             const isBool = def.type === "bool" || def.type === "bool_enable";
+            const isEnum = Array.isArray(def.enum) && def.enum.length > 0;
             // Strictly scope-aware boolean state: draft > stored > scope effective > default
             const effectiveBoolBase =
               def.stored !== undefined
@@ -454,6 +455,14 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                   ? def.effective === true
                   : def.default === true;
             const boolEffective = typeof draftVal === "boolean" ? draftVal : effectiveBoolBase;
+            const enumEffective =
+              def.key in draft
+                ? displayValue(draftVal)
+                : def.stored !== undefined
+                  ? displayValue(def.stored)
+                  : scope === "project" && def.effective !== undefined
+                    ? displayValue(def.effective)
+                    : displayValue(def.default);
             const badge = sourceBadgeMeta(def.source ?? (isSet ? (scope === "project" ? "P" : "G") : "D"));
             const terminalOnlyBlocked = Boolean(def.terminalOnly);
             const globalOnlyBlocked = Boolean(def.globalOnly && scope === "project" && !terminalOnlyBlocked);
@@ -529,6 +538,11 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                       )}
                     </div>
                     <div className="text-[10px] text-muted-foreground break-words mt-0.5">{def.description}</div>
+                    {def.type === "agent_overrides" && (
+                      <div className="text-[10px] text-muted-foreground/85 break-all mt-0.5 font-mono">
+                        {`{"<agent>": {"provider"?: "...", "model"?: "...", "thinking"?: "off|minimal|low|medium|high|xhigh|max|null"}}`}
+                      </div>
+                    )}
                     <div className="text-[10px] text-muted-foreground/85 mt-0.5 break-all">
                       default: {displayValue(def.default) || "—"}
                       {def.env && <> · env: <code>{def.env}</code></>}
@@ -572,6 +586,69 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                     >
                       {boolEffective ? "enabled" : "disabled"}
                     </button>
+                  ) : isEnum ? (
+                    <select
+                      aria-label={def.key}
+                      className={cn(
+                        "flex-1 min-w-0 px-2 py-1 text-[11px] rounded bg-background border outline-none font-mono",
+                        errors[def.key] ? "border-red-500" : dirty ? "border-primary" : "border-border",
+                        editBlocked && "opacity-50 cursor-not-allowed text-muted-foreground",
+                      )}
+                      value={enumEffective}
+                      onMouseDown={(e) => {
+                        if (terminalOnlyBlocked) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          log.debug("terminal_only enum blocked in browser", { key: def.key });
+                          return;
+                        }
+                        if (globalOnlyBlocked) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          log.debug("global_only enum blocked in project scope", { key: def.key });
+                          setGlobalOnlyHintKey(def.key);
+                        }
+                      }}
+                      onClick={(e) => {
+                        if (terminalOnlyBlocked) {
+                          e.stopPropagation();
+                          return;
+                        }
+                        if (globalOnlyBlocked) {
+                          e.stopPropagation();
+                          setGlobalOnlyHintKey(def.key);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (terminalOnlyBlocked) return;
+                        if (globalOnlyBlocked && e.key !== "Tab" && e.key !== "Escape") {
+                          e.preventDefault();
+                          log.debug("global_only enum keydown blocked in project scope", { key: def.key });
+                          setGlobalOnlyHintKey(def.key);
+                        }
+                      }}
+                      onChange={(e) => {
+                        if (terminalOnlyBlocked) return;
+                        if (globalOnlyBlocked) {
+                          setGlobalOnlyHintKey(def.key);
+                          return;
+                        }
+                        const nextVal = e.target.value;
+                        if (!def.enum?.includes(nextVal)) return;
+                        setDraftValue(def.key, nextVal);
+                        armPending(def.key, "save", nextVal, true);
+                        sendCmd("settings-set", { scope, key: def.key, value: nextVal });
+                      }}
+                      disabled={terminalOnlyBlocked || savingKey === def.key}
+                      aria-disabled={editBlocked || savingKey === def.key}
+                      title={blockedTitle}
+                    >
+                      {def.enum!.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
                   ) : (
                     <input
                       className={cn(
@@ -655,7 +732,7 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                   </div>
                 )}
 
-                {!isBool && (dirty || errors[def.key]) && (
+                {!isBool && !isEnum && (dirty || errors[def.key]) && (
                   <div className="flex items-center gap-2 justify-end flex-wrap">
                     {errors[def.key] && <span className="text-[10px] text-red-400 break-words">{errors[def.key]}</span>}
                     {dirty && !errors[def.key] && !editBlocked && (

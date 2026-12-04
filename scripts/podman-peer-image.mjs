@@ -1754,24 +1754,25 @@ function resolveEffectiveGlobalSettingsPath(opts = {}) {
 
 /**
  * Resolve a host daemon's configured global bind address (`pidash_bind` or `pidiff_bind`):
- * explicit `opts.bind` → global `~/.pi/pi-config-settings.json` → env var → `127.0.0.1`.
+ * explicit `opts.bind` → env var → global `~/.pi/pi-config-settings.json` → `127.0.0.1`.
  */
 export function resolveHostDaemonBind(settingKey, envKey, opts = {}) {
   const explicit = parseBindAddress(opts.bind);
   if (explicit) return explicit;
+  const env = opts.env ?? process.env;
+  const fromEnv = parseBindAddress(env?.[envKey]);
+  if (fromEnv) return fromEnv;
   const globalPath = resolveEffectiveGlobalSettingsPath(opts);
   const globalObj = globalPath ? readBoundedJsonObject(globalPath) : null;
   const fromGlobal = parseBindAddress(globalObj?.[settingKey]);
   if (fromGlobal) return fromGlobal;
-  const env = opts.env ?? process.env;
-  const fromEnv = parseBindAddress(env?.[envKey]);
-  if (fromEnv) return fromEnv;
   return DEFAULT_BIND_ADDRESS;
 }
 
 /**
  * Dynamically resolve the host PiDash dial target `{ bind, host, port }` from live host
  * settings/env so host UDS→TCP bridges survive live `pidash_bind` / `pidash_port` rebinds.
+ * Port precedence: project → env (`PI_PIDASH_PORT`) → global → `fallbackPort` → default.
  */
 export function resolveHostPidashTarget(sourceCwd = "", opts = {}) {
   const bind = resolveHostDaemonBind("pidash_bind", "PI_PIDASH_BIND", opts);
@@ -1793,12 +1794,12 @@ export function resolveHostPidashTarget(sourceCwd = "", opts = {}) {
     }
   }
   if (port === null) {
+    port = parseValidPort(env?.PI_PIDASH_PORT);
+  }
+  if (port === null) {
     const globalPath = resolveEffectiveGlobalSettingsPath(opts);
     const globalObj = globalPath ? readBoundedJsonObject(globalPath) : null;
     port = parseValidPort(globalObj?.pidash_port);
-  }
-  if (port === null) {
-    port = parseValidPort(env?.PI_PIDASH_PORT);
   }
   if (port === null) {
     port = parseValidPort(opts.fallbackPort);

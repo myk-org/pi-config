@@ -14,10 +14,87 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-/** Container for every run; one entry per active test process. */
-export const TEST_TMP_BASE = process.env.PI_TEST_TMP_BASE ?? path.join(os.tmpdir(), "pi-config-tests");
+/** Resolve symlinks along the deepest existing ancestor of `targetPath`. */
+function nearestRealPath(targetPath: string): string {
+  const absolute = path.resolve(targetPath);
+  const tail: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** Return true when `dir` (resolving symlinks) or any ancestor contains a `.git` entry. */
+export function isInsideGitRepo(dir: string): boolean {
+  let current = nearestRealPath(dir);
+  for (;;) {
+    if (fs.existsSync(path.join(current, ".git"))) return true;
+    const parent = path.dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+/**
+ * Resolve a safe base directory for test temp dirs that never lives inside a
+ * git repository (issue #1659). When `TMPDIR` points inside `.pi/tmp/` of a
+ * checkout or worktree (directly or via symlink), `os.tmpdir()` sits inside the
+ * repo and uninitialized temp dirs would let `git rev-parse` walk up into the
+ * real repository.
+ */
+export function resolveTestTmpBase(
+  env: NodeJS.ProcessEnv = process.env,
+  osTmpDir: string = os.tmpdir(),
+): string {
+  const override = env.PI_TEST_TMP_BASE?.trim();
+  if (override && !isInsideGitRepo(override)) {
+    return override;
+  }
+  if (!isInsideGitRepo(osTmpDir)) {
+    return path.join(osTmpDir, "pi-config-tests");
+  }
+  return path.join("/tmp", "pi-config-tests");
+}
+
+// If the process inherited a repo-internal TMPDIR/TEMP/TMP, normalize it to `/tmp`
+// so `os.tmpdir()` agrees with `TEST_TMP_BASE` (including `isInsideTempTree()` in
+// `project-settings.ts`).
+if (isInsideGitRepo(os.tmpdir())) {
+  process.env.TMPDIR = "/tmp";
+  for (const key of ["TEMP", "TMP"] as const) {
+    const val = process.env[key];
+    if (val && isInsideGitRepo(val)) {
+      delete process.env[key];
+    }
+  }
+}
+
+/** Container for every run; one entry per active test process (never inside a git checkout). */
+export const TEST_TMP_BASE = resolveTestTmpBase();
 /** This process's run root — the single directory a run adds under /tmp. */
 export const TEST_RUN_ROOT = path.join(TEST_TMP_BASE, `run-${process.pid}`);
+
+// Stop `git` from ever walking up past the test temp tree into an enclosing repository.
+{
+  const ceilings = new Set(
+    (process.env.GIT_CEILING_DIRECTORIES ?? "")
+      .split(path.delimiter)
+      .filter(Boolean),
+  );
+  ceilings.add(TEST_TMP_BASE);
+  ceilings.add(TEST_RUN_ROOT);
+  const currentTmp = os.tmpdir();
+  if (currentTmp) ceilings.add(currentTmp);
+  process.env.GIT_CEILING_DIRECTORIES = Array.from(ceilings).join(path.delimiter);
+}
 
 /** Every dir this file created, in creation order. Dirs made before the first test (module
  *  setup) or inside `before()` belong to the file and live until its teardown; dirs made

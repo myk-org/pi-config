@@ -47,6 +47,11 @@ def _isolate_host_environment(
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    existing_ceilings = [c for c in os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep) if c]
+    for ceiling in (str(tmp_path_factory.getbasetemp()), str(base)):
+        if ceiling not in existing_ceilings:
+            existing_ceilings.append(ceiling)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", os.pathsep.join(existing_ceilings))
     monkeypatch.setenv("PI_LOG_TRAIL_INSTALL", "off")
 
     for var in _CLEARED_ENV_VARS:

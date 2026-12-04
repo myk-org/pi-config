@@ -82,17 +82,17 @@ repos:
         # "index file open failed: Not a directory". Caller GIT_CONFIG_* overrides
         # (such as GIT_CONFIG_GLOBAL=/dev/null) can also break tests that run
         # `git config --global`. PI_SUBAGENT_CHILD makes the subagent tool
-        # early-return, failing the subagent tests from an agent session. Strip
-        # all of them so the gate behaves the same for every committer.
-        entry: >-
-          bash -c 'test -f node_modules/.bin/tsx || { echo "node-tests: run npm install first"; exit 1; }; env -u GIT_INDEX_FILE -u GIT_PREFIX -u GIT_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_NAME npx tsx --test "tests/node/**/*.test.ts"'
+        # early-return, failing the subagent tests from an agent session. Podman
+        # peer / PiDash bridge env vars can leak unit-test sessions to the live
+        # host PiDash server (#1653). Strip all of them so the gate behaves the
+        # same for every committer.
+        entry: node scripts/run-guarded-tests.mjs npx tsx --test "tests/node/**/*.test.ts"
         pass_filenames: false
         files: \.(ts|tsx|mts)$|(^|/)(package\.json|tsconfig\.typecheck\.json)$
       - id: sidecar-tests
         name: npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts
         language: system
-        entry: >-
-          bash -c 'test -f node_modules/.bin/tsx || { echo "sidecar-tests: run npm install first"; exit 1; }; env -u GIT_INDEX_FILE -u GIT_PREFIX -u GIT_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_NAME npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts'
+        entry: node scripts/run-guarded-tests.mjs npx tsx --test packages/pi-sidecar/tests/test_ts/*.test.ts
         pass_filenames: false
         # extensions/shared/ is consumed by the sidecar: its changes must be
         # covered by the sidecar suite, not just by tests/node.
