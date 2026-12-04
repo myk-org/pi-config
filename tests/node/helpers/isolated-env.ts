@@ -33,9 +33,26 @@ const CHILD_STRIP_KEYS = [
 	"QODO_HOME",
 	"PI_AGENT_DIR",
 	"PI_CODING_AGENT_DIR",
+	"PI_COMS_SUPERVISED_PEER",
 	"PI_COMS_CONTAINER_NAME",
+	"PI_COMS_PARENT_SESSION_ID",
 	"PI_COMS_DIR",
+	"PI_PIDASH_BRIDGE_SOCK",
+	"PI_PIDASH_BRIDGE_URL",
+	"PI_PIDASH_BRIDGE_TOKEN",
+	"PI_PIDASH_HOST",
+	"PI_PIDASH_PORT",
 	"DISCORD_BOT_TOKEN",
+] as const;
+
+const IN_PROCESS_COMS_STRIP_KEYS = [
+	"PI_COMS_CONTAINER_NAME",
+	"PI_COMS_PARENT_SESSION_ID",
+	"PI_PIDASH_BRIDGE_SOCK",
+	"PI_PIDASH_BRIDGE_URL",
+	"PI_PIDASH_BRIDGE_TOKEN",
+	"PI_PIDASH_HOST",
+	"PI_PIDASH_PORT",
 ] as const;
 
 function applyExtra(env: NodeJS.ProcessEnv, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -116,20 +133,27 @@ export function isolatedChildEnv(homeDir: string, extra?: NodeJS.ProcessEnv): No
 }
 
 /**
- * Isolate in-process COMS tests from live host/Podman `PI_COMS_CONTAINER_NAME` and `PI_COMS_DIR`.
+ * Isolate in-process COMS tests from live host/Podman container & PiDash bridge env vars
+ * (`PI_COMS_CONTAINER_NAME`, `PI_COMS_PARENT_SESSION_ID`, `PI_PIDASH_BRIDGE_*`, and `PI_COMS_DIR`).
+ * Preserves `PI_COMS_SUPERVISED_PEER` so in-process tests that set it before workspace setup keep it.
  * Returns an idempotent restore callback to invoke in `afterEach` / `finally`.
  */
 export function withIsolatedComsEnv(comsDir: string): () => void {
-	const prevContainer = process.env.PI_COMS_CONTAINER_NAME;
+	const prevStripped = new Map<string, string | undefined>();
+	for (const key of IN_PROCESS_COMS_STRIP_KEYS) {
+		prevStripped.set(key, process.env[key]);
+		delete process.env[key];
+	}
 	const prevComsDir = process.env.PI_COMS_DIR;
-	delete process.env.PI_COMS_CONTAINER_NAME;
 	process.env.PI_COMS_DIR = comsDir;
 	let restored = false;
 	return () => {
 		if (restored) return;
 		restored = true;
-		if (prevContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
-		else process.env.PI_COMS_CONTAINER_NAME = prevContainer;
+		for (const [key, val] of prevStripped) {
+			if (val === undefined) delete process.env[key];
+			else process.env[key] = val;
+		}
 		if (prevComsDir === undefined) delete process.env.PI_COMS_DIR;
 		else process.env.PI_COMS_DIR = prevComsDir;
 	};
