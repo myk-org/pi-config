@@ -98,6 +98,8 @@ function buildUsagePayload() {
   ];
   return {
     period: "all",
+    date_range: { from: null, to: null },
+    active_days: ["2026-05-10", "2026-05-15"],
     generated_at: "2026-12-03T12:00:00Z",
     db_stats: { files_indexed: 1, files_updated: 0, sync_ms: 1.2 },
     totals: {
@@ -158,7 +160,7 @@ function buildUsagePayload() {
   };
 }
 
-async function mountStatuspageUsageDom() {
+async function mountStatuspageUsageDom(opts?: { url?: string }) {
   let html = readFileSync(STATUSPAGE_HTML, "utf8")
     .replace("__SHARED_THEME_CSS__", "")
     .replace("__FAVICON__", "")
@@ -175,10 +177,11 @@ async function mountStatuspageUsageDom() {
     .replace("__DATA__", JSON.stringify({ repo: "myk-org/pi-config", prs: [], summary: {} }).replace(/<\//g, "<\\/"));
 
   const copied: string[] = [];
+  const fetchedUrls: string[] = [];
   const usagePayload = buildUsagePayload();
 
   const dom = new JSDOM(html, {
-    url: "http://127.0.0.1:47145/?view=usage&period=all",
+    url: opts?.url ?? "http://127.0.0.1:47145/?view=usage&period=all",
     runScripts: "dangerously",
     beforeParse(window: Record<string, unknown>) {
       window.EventSource = class MockEventSource {
@@ -194,9 +197,23 @@ async function mountStatuspageUsageDom() {
         },
       };
       window.fetch = async (rawUrl: string) => {
-        const clean = String(rawUrl).split("?")[0];
+        const urlStr = String(rawUrl);
+        fetchedUrls.push(urlStr);
+        const clean = urlStr.split("?")[0];
         if (clean === "/api/usage") {
-          return { ok: true, status: 200, json: async () => usagePayload };
+          const parsed = new URL(urlStr, "http://127.0.0.1:47145");
+          const from = parsed.searchParams.get("from");
+          const to = parsed.searchParams.get("to");
+          const period = parsed.searchParams.get("period") || "all";
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ...usagePayload,
+              period: from || to ? "custom" : period,
+              date_range: { from: from || null, to: to || null },
+            }),
+          };
         }
         if (clean === "/repos.json") {
           return { ok: true, status: 200, json: async () => ({ multi: false, hub: false, repos: [] }) };
@@ -207,7 +224,7 @@ async function mountStatuspageUsageDom() {
   });
 
   await new Promise((r) => setTimeout(r, 40));
-  return { dom, copied };
+  return { dom, copied, fetchedUrls };
 }
 
 describe("Status Page Usage By Source panel (#1641)", () => {
@@ -267,6 +284,155 @@ describe("Status Page Usage By Source panel (#1641)", () => {
       assert.equal(copied.length, 1);
       assert.match(copied[0], /unavailable while filtering by model/i);
       assert.equal(copied[0].includes("$0.80"), false);
+    } finally {
+      dom.window.close();
+    }
+  });
+});
+
+describe("Status Page Usage calendar picker (#1645)", () => {
+  it("keeps calendar popover hidden by default", async () => {
+    const { dom } = await mountStatuspageUsageDom();
+    try {
+      const pop = dom.window.document.getElementById("usage-calendar-popover");
+      assert.ok(pop);
+      assert.equal(pop.style.display, "none");
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("marks active_days inside calendar popover", async () => {
+    const { dom } = await mountStatuspageUsageDom();
+    try {
+      const trigger = dom.window.document.getElementById("usage-calendar-trigger");
+      assert.ok(trigger);
+      trigger.click();
+      await new Promise((r) => setTimeout(r, 20));
+
+      const day10 = dom.window.document.querySelector('[data-cal-day="2026-05-10"]');
+      const day11 = dom.window.document.querySelector('[data-cal-day="2026-05-11"]');
+      assert.ok(day10);
+      assert.ok(day11);
+      assert.equal(day10.getAttribute("data-active-day"), "1");
+      assert.equal(day11.getAttribute("data-active-day"), "0");
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("selects single day via calendar click", async () => {
+    const { dom, fetchedUrls } = await mountStatuspageUsageDom();
+    try {
+      dom.window.document.getElementById("usage-calendar-trigger").click();
+      await new Promise((r) => setTimeout(r, 20));
+      dom.window.document.querySelector('[data-cal-day="2026-05-10"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.ok(fetchedUrls.some((u) => u.includes("from=2026-05-10") && u.includes("to=2026-05-10")));
+      assert.match(dom.window.location.search, /from=2026-05-10/);
+      assert.match(dom.window.location.search, /to=2026-05-10/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("selects date range via second calendar click", async () => {
+    const { dom, fetchedUrls } = await mountStatuspageUsageDom();
+    try {
+      dom.window.document.getElementById("usage-calendar-trigger").click();
+      await new Promise((r) => setTimeout(r, 20));
+      dom.window.document.querySelector('[data-cal-day="2026-05-10"]').click();
+      await new Promise((r) => setTimeout(r, 20));
+      dom.window.document.querySelector('[data-cal-day="2026-05-15"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.ok(fetchedUrls.some((u) => u.includes("from=2026-05-10") && u.includes("to=2026-05-15")));
+      assert.match(dom.window.location.search, /from=2026-05-10/);
+      assert.match(dom.window.location.search, /to=2026-05-15/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("hydrates date range from URL query params", async () => {
+    const { dom, fetchedUrls } = await mountStatuspageUsageDom({
+      url: "http://127.0.0.1:47145/?view=usage&from=2026-05-10&to=2026-05-15",
+    });
+    try {
+      assert.ok(fetchedUrls.some((u) => u.includes("from=2026-05-10") && u.includes("to=2026-05-15")));
+      const trigger = dom.window.document.getElementById("usage-calendar-trigger");
+      assert.match(trigger.textContent || "", /2026-05-10 → 2026-05-15/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("clears custom date range via Clear button", async () => {
+    const { dom, fetchedUrls } = await mountStatuspageUsageDom({
+      url: "http://127.0.0.1:47145/?view=usage&from=2026-05-10&to=2026-05-15",
+    });
+    try {
+      dom.window.document.getElementById("usage-calendar-trigger").click();
+      await new Promise((r) => setTimeout(r, 20));
+      dom.window.document.getElementById("usage-date-clear").click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(dom.window.location.search.includes("from="), false);
+      assert.equal(dom.window.location.search.includes("to="), false);
+      assert.ok(fetchedUrls.some((u) => u.includes("period=today")));
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("updates date range via direct date inputs", async () => {
+    const { dom, fetchedUrls } = await mountStatuspageUsageDom();
+    try {
+      dom.window.document.getElementById("usage-calendar-trigger").click();
+      await new Promise((r) => setTimeout(r, 20));
+      const fromEl = dom.window.document.getElementById("usage-date-from");
+      const toEl = dom.window.document.getElementById("usage-date-to");
+      fromEl.value = "2026-05-10";
+      fromEl.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+      toEl.value = "2026-05-15";
+      toEl.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.ok(fetchedUrls.some((u) => u.includes("from=2026-05-10") && u.includes("to=2026-05-15")));
+      assert.match(dom.window.location.search, /from=2026-05-10/);
+      assert.match(dom.window.location.search, /to=2026-05-15/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("requests project-scoped active_days when opening calendar in project scope", async () => {
+    const { dom, fetchedUrls } = await mountStatuspageUsageDom({
+      url: "http://127.0.0.1:47145/?view=usage&period=all&project=%2Fworkspace%2Fdemo",
+    });
+    try {
+      assert.ok(fetchedUrls.some((u) => u.includes("active_days_project=%2Fworkspace%2Fdemo")));
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("refetches scoped active_days on popstate navigation while calendar is open", async () => {
+    const { dom, fetchedUrls } = await mountStatuspageUsageDom({
+      url: "http://127.0.0.1:47145/?view=usage&period=all",
+    });
+    try {
+      dom.window.document.getElementById("usage-calendar-trigger").click();
+      await new Promise((r) => setTimeout(r, 20));
+      const countBefore = fetchedUrls.length;
+      dom.window.history.pushState({}, "", "/?view=usage&period=all&project=%2Fworkspace%2Fdemo");
+      dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+      await new Promise((r) => setTimeout(r, 40));
+
+      const afterUrls = fetchedUrls.slice(countBefore);
+      assert.ok(afterUrls.some((u) => u.includes("active_days_project=%2Fworkspace%2Fdemo")));
     } finally {
       dom.window.close();
     }
