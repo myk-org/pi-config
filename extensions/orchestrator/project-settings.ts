@@ -168,7 +168,10 @@ function isWithinDir(targetPath: string, baseDir: string): boolean {
 function isInsideTempTree(targetPath: string): boolean {
   if (isWithinDir(targetPath, tmpdir())) return true;
   if (process.env.NODE_TEST_CONTEXT !== undefined) {
-    return isWithinDir(targetPath, "/tmp/pi-config-tests");
+    if (isWithinDir(targetPath, "/tmp/pi-config-tests")) return true;
+    if (typeof process.getuid === "function") {
+      return isWithinDir(targetPath, `/tmp/pi-config-tests-${process.getuid()}`);
+    }
   }
   return false;
 }

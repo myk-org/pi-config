@@ -259,17 +259,13 @@ describe("isolated-env helpers (#1626)", () => {
 		}
 	});
 
-	it("isolatedChildEnv and isolatedGitEnv normalize oversized (>80 byte) TMPDIR/TEMP/TMP and run tsx without EINVAL (#1670)", () => {
-		const homeDir = makeTempDir("isolated-long-tmp-");
+	it("isolatedChildEnv normalizes oversized (>80 byte) TMPDIR/TEMP/TMP to /tmp (#1670)", () => {
+		const homeDir = makeTempDir("isolated-long-tmp-child-");
 		const longDir = path.join(homeDir, "segment-one-".repeat(4), "segment-two-".repeat(4));
 		fs.mkdirSync(longDir, { recursive: true });
 		assert.ok(Buffer.byteLength(longDir, "utf8") > 80);
 
-		const saved = {
-			TMPDIR: process.env.TMPDIR,
-			TEMP: process.env.TEMP,
-			TMP: process.env.TMP,
-		};
+		const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
 		process.env.TMPDIR = longDir;
 		process.env.TEMP = longDir;
 		process.env.TMP = longDir;
@@ -278,17 +274,61 @@ describe("isolated-env helpers (#1626)", () => {
 			assert.equal(childEnv.TMPDIR, "/tmp");
 			assert.equal(childEnv.TEMP, undefined);
 			assert.equal(childEnv.TMP, undefined);
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
 
+	it("isolatedGitEnv normalizes oversized (>80 byte) TMPDIR/TEMP/TMP to /tmp (#1670)", () => {
+		const homeDir = makeTempDir("isolated-long-tmp-git-");
+		const longDir = path.join(homeDir, "segment-one-".repeat(4), "segment-two-".repeat(4));
+		fs.mkdirSync(longDir, { recursive: true });
+
+		const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+		process.env.TMPDIR = longDir;
+		process.env.TEMP = longDir;
+		process.env.TMP = longDir;
+		try {
 			const gitEnv = isolatedGitEnv();
 			assert.equal(gitEnv.TMPDIR, "/tmp");
 			assert.equal(gitEnv.TEMP, undefined);
 			assert.equal(gitEnv.TMP, undefined);
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
 
-			// Explicit caller override via `extra` still wins.
+	it("isolatedChildEnv preserves explicit TMPDIR overrides passed in extra (#1670)", () => {
+		const homeDir = makeTempDir("isolated-long-tmp-extra-");
+		const saved = { TMPDIR: process.env.TMPDIR };
+		process.env.TMPDIR = "/tmp/" + "x".repeat(85);
+		try {
 			const overridden = isolatedChildEnv(homeDir, { TMPDIR: "/tmp/custom-ok" });
 			assert.equal(overridden.TMPDIR, "/tmp/custom-ok");
+		} finally {
+			if (saved.TMPDIR === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = saved.TMPDIR;
+		}
+	});
 
-			// Real tsx CLI subprocess (creates <TMPDIR>/tsx-<uid>/<pid>.pipe) must succeed without EINVAL.
+	it("runs real tsx CLI under isolatedChildEnv when ambient TMPDIR exceeds 80 bytes (#1670)", () => {
+		const homeDir = makeTempDir("isolated-long-tmp-tsx-");
+		const longDir = path.join(homeDir, "segment-one-".repeat(4), "segment-two-".repeat(4));
+		fs.mkdirSync(longDir, { recursive: true });
+		assert.ok(Buffer.byteLength(longDir, "utf8") > 80);
+
+		const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+		process.env.TMPDIR = longDir;
+		process.env.TEMP = longDir;
+		process.env.TMP = longDir;
+		try {
+			const childEnv = isolatedChildEnv(homeDir);
 			const tsxBin = path.join(REPO_ROOT, "node_modules", ".bin", "tsx");
 			const out = execFileSync(tsxBin, ["-e", "const ok: string = 'tsx-ok'; console.log(ok);"], {
 				cwd: REPO_ROOT,

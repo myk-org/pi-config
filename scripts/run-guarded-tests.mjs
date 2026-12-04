@@ -29,6 +29,11 @@ const log = createLogger("run-guarded-tests");
  */
 export const MAX_SAFE_TMPDIR_BYTES = 70;
 
+/** Return true when `dir` exceeds the safe Linux AF_UNIX `sun_path` temp-dir ceiling. */
+export function isOversizedTmpDir(dir) {
+  return Buffer.byteLength(dir, "utf8") > MAX_SAFE_TMPDIR_BYTES;
+}
+
 export const SETTINGS_FILENAMES = Object.freeze([
   "pi-config-settings.json",
   "pi-config-settings.jsonc",
@@ -175,8 +180,12 @@ export function runGuardedTests(argv, options = {}) {
 
   for (const key of ["TMPDIR", "TEMP", "TMP"]) {
     const val = env[key];
-    if (typeof val === "string" && Buffer.byteLength(val, "utf8") > MAX_SAFE_TMPDIR_BYTES) {
-      log.debug("guarded_tests_normalized_oversized_tmpdir", { key, bytes: Buffer.byteLength(val, "utf8") });
+    if (typeof val === "string" && isOversizedTmpDir(val)) {
+      log.warn("guarded_tests_normalized_oversized_tmpdir", {
+        key,
+        bytes: Buffer.byteLength(val, "utf8"),
+        fallback: "/tmp",
+      });
     }
   }
 
