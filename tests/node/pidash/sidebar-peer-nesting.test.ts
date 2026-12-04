@@ -1,7 +1,8 @@
 /**
- * #1527 — Focused single-behavior unit tests for parent-nested supervised COMS peers,
- * cross-project-only Coms sidebar section, disconnect metadata preservation,
- * comsName display priority, auto-expand on selection, and parentSessionId propagation.
+ * #1527 / #1653 — Focused single-behavior unit tests for parent-nested supervised COMS peers,
+ * project-group peer fallback (no separate Coms or unattached sidebar section), peer async-agent
+ * nesting, disconnect metadata preservation, comsName display priority, auto-expand on selection,
+ * and parentSessionId propagation.
  */
 import { after, afterEach, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -18,7 +19,6 @@ import type { Root } from "../../../extensions/pidash/pidash-ui/node_modules/rea
 import {
   deriveComsProjectFromCwd,
   flattenSidebarSessions,
-  isSessionOwnComsProject,
   partitionSidebarSessions,
   sessionRowDisplayLabel,
 } from "../../../extensions/pidash/pidash-ui/src/lib/pidash-ux-helpers.ts";
@@ -111,27 +111,6 @@ describe("sidebar peer nesting helpers (#1527)", () => {
     assert.equal(deriveComsProjectFromCwd("/home/myakove/git/pi-config/"), "home__myakove__git__pi-config");
   });
 
-  it("recognizes matching full-path comsProject as own project", () => {
-    assert.equal(
-      isSessionOwnComsProject({ cwd: "/home/myakove/git/pi-config", comsProject: "home__myakove__git__pi-config" }),
-      true,
-    );
-  });
-
-  it("recognizes matching basename comsProject as own project", () => {
-    assert.equal(
-      isSessionOwnComsProject({ cwd: "/home/myakove/git/pi-config", comsProject: "pi-config" }),
-      true,
-    );
-  });
-
-  it("classifies mismatched comsProject as cross-project", () => {
-    assert.equal(
-      isSessionOwnComsProject({ cwd: "/home/myakove/git/rootcoz", comsProject: "home__myakove__git__pi-config" }),
-      false,
-    );
-  });
-
   it("nests a supervised worktree peer under its spawning parentSessionId", () => {
     const parent = makeSession("100:/home/dev/git/pi-config", {
       cwd: "/home/dev/git/pi-config",
@@ -153,7 +132,6 @@ describe("sidebar peer nesting helpers (#1527)", () => {
     assert.equal(parts.groups[0].nodes.length, 1);
     assert.deepEqual(parts.groups[0].nodes[0].children.map((c) => c.sessionId), [peer.sessionId]);
     assert.deepEqual(parts.groups[0].projectPeers, []);
-    assert.deepEqual(parts.coms, []);
   });
 
   it("falls back to owning project folder by comsProject for Podman workspace peer when parent exited", () => {
@@ -176,7 +154,6 @@ describe("sidebar peer nesting helpers (#1527)", () => {
 
     assert.deepEqual(parts.groups.map((g) => g.name), ["pi-config"]);
     assert.deepEqual(parts.groups[0].projectPeers.map((p) => p.sessionId), [podmanPeer.sessionId]);
-    assert.deepEqual(parts.coms, []);
   });
 
   it("keeps disconnected supervised peer nested inside owning project without creating stray workspace folder", () => {
@@ -197,10 +174,9 @@ describe("sidebar peer nesting helpers (#1527)", () => {
 
     assert.deepEqual(parts.groups.map((g) => g.name), ["pi-config"]);
     assert.deepEqual(parts.groups[0].nodes[0].children.map((c) => c.sessionId), [stoppedPeer.sessionId]);
-    assert.deepEqual(parts.coms, []);
   });
 
-  it("keeps same-project interactive sessions in their own folders with empty Coms section", () => {
+  it("keeps same-project interactive sessions in their own project folders", () => {
     const piConfig = makeSession("s-pi", {
       cwd: "/home/dev/git/pi-config",
       comsProject: "home__dev__git__pi-config",
@@ -215,10 +191,9 @@ describe("sidebar peer nesting helpers (#1527)", () => {
     const parts = partitionSidebarSessions([piConfig, rootcoz], { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS });
 
     assert.deepEqual(parts.groups.map((g) => g.name), ["pi-config", "rootcoz"]);
-    assert.deepEqual(parts.coms, []);
   });
 
-  it("routes unattached supervised peer to cross-project Coms section without creating top-level folder", () => {
+  it("nests a parent-absent peer under a project group derived from comsProject", () => {
     const localParent = makeSession("s-pi", {
       cwd: "/home/dev/git/pi-config",
       comsProject: "home__dev__git__pi-config",
@@ -232,13 +207,41 @@ describe("sidebar peer nesting helpers (#1527)", () => {
 
     const parts = partitionSidebarSessions([localParent, remotePeer], { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS });
 
-    assert.deepEqual(parts.groups.map((g) => g.name), ["pi-config"]);
-    assert.equal(parts.coms.length, 1);
-    assert.equal(parts.coms[0].project, "home__dev__git__other-repo");
-    assert.deepEqual(parts.coms[0].sessions.map((s) => s.sessionId), ["s-remote"]);
+    assert.deepEqual(parts.groups.map((g) => g.name), ["other-repo", "pi-config"]);
+    const otherGroup = parts.groups.find((g) => g.name === "other-repo");
+    assert.ok(otherGroup);
+    assert.deepEqual(otherGroup.projectPeers.map((s) => s.sessionId), ["s-remote"]);
   });
 
-  it("routes cross-project interactive session to bottom Coms section", () => {
+  it("nests a parent-absent peer under a project group derived from projectRoot", () => {
+    const remotePeer = makeSession("s-root-peer", {
+      cwd: "/home/dev/.pi/sandboxes/pi-peer-other/workspace",
+      projectRoot: "/home/dev/git/other-repo",
+      comsName: "peer-root-worker",
+      supervisedPeer: true,
+    });
+
+    const parts = partitionSidebarSessions([remotePeer], { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS });
+
+    assert.deepEqual(parts.groups.map((g) => g.name), ["other-repo"]);
+    assert.equal(parts.groups[0].id, "/home/dev/git/other-repo");
+    assert.deepEqual(parts.groups[0].projectPeers.map((s) => s.sessionId), ["s-root-peer"]);
+  });
+
+  it("nests a parent-absent peer without projectRoot or comsProject under its cwd basename project group", () => {
+    const barePeer = makeSession("s-bare-peer", {
+      cwd: "/home/dev/git/solo-repo/.worktrees/wt-1",
+      comsName: "peer-bare",
+      supervisedPeer: true,
+    });
+
+    const parts = partitionSidebarSessions([barePeer], { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS });
+
+    assert.deepEqual(parts.groups.map((g) => g.name), ["solo-repo"]);
+    assert.deepEqual(parts.groups[0].projectPeers.map((s) => s.sessionId), ["s-bare-peer"]);
+  });
+
+  it("keeps a cross-project interactive session in its own project group without duplicating it", () => {
     const crossSession = makeSession("s-cross", {
       cwd: "/home/dev/git/rootcoz",
       comsProject: "home__dev__git__pi-config",
@@ -248,9 +251,7 @@ describe("sidebar peer nesting helpers (#1527)", () => {
     const parts = partitionSidebarSessions([crossSession], { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS });
 
     assert.deepEqual(parts.groups.map((g) => g.name), ["rootcoz"]);
-    assert.equal(parts.coms.length, 1);
-    assert.equal(parts.coms[0].project, "home__dev__git__pi-config");
-    assert.deepEqual(parts.coms[0].sessions.map((s) => s.sessionId), ["s-cross"]);
+    assert.deepEqual(flattenSidebarSessions(parts).map((s) => s.sessionId), ["s-cross"]);
   });
 
   it("flattens sidebar sessions in visual order without duplicates", () => {
@@ -269,22 +270,22 @@ describe("sidebar peer nesting helpers (#1527)", () => {
       comsName: "peer-fallback",
       supervisedPeer: true,
     });
-    const unattached = makeSession("s-unattached", {
+    const remotePeer = makeSession("s-remote", {
       cwd: "/home/dev/.pi/sandboxes/sb-2/workspace",
-      comsProject: "other-project",
+      comsProject: "z-other-project",
       comsName: "peer-other",
       supervisedPeer: true,
     });
     const archived = makeSession("s-arch", { cwd: "/home/dev/git/old" });
 
-    const parts = partitionSidebarSessions([archived, unattached, fallbackPeer, child, parent, pinned], {
+    const parts = partitionSidebarSessions([archived, remotePeer, fallbackPeer, child, parent, pinned], {
       pinnedIds: new Set(["s-pin"]),
       archivedIds: new Set(["s-arch"]),
     });
 
     assert.deepEqual(
       flattenSidebarSessions(parts).map((s) => s.sessionId),
-      ["s-pin", "s-parent", "s-child", "s-fallback", "s-unattached", "s-arch"],
+      ["s-pin", "s-parent", "s-child", "s-fallback", "s-remote", "s-arch"],
     );
   });
 
@@ -308,7 +309,7 @@ describe("sidebar peer nesting helpers (#1527)", () => {
     assert.equal(label, "peer-1527-pidash-dedup");
   });
 
-  it("routes cross-project peer to Coms when parent uses a foreign COMS namespace", () => {
+  it("nests cross-project peer under its own project group when parent uses a foreign COMS namespace", () => {
     const parentInA = makeSession("s-parent-a", {
       cwd: "/home/dev/git/project-a",
       comsProject: "namespace-b",
@@ -323,15 +324,15 @@ describe("sidebar peer nesting helpers (#1527)", () => {
 
     const parts = partitionSidebarSessions([parentInA, peerInB], { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS });
 
-    assert.deepEqual(parts.groups.map((g) => g.name), ["project-a"]);
-    assert.deepEqual(parts.groups[0].nodes[0].children, []);
-    assert.deepEqual(parts.groups[0].projectPeers, []);
-    assert.equal(parts.coms.length, 1);
-    assert.equal(parts.coms[0].project, "namespace-b");
-    assert.ok(parts.coms[0].sessions.some((s) => s.sessionId === "s-peer-b"));
+    assert.deepEqual(parts.groups.map((g) => g.name), ["namespace-b", "project-a"]);
+    const groupA = parts.groups.find((g) => g.name === "project-a");
+    const groupB = parts.groups.find((g) => g.name === "namespace-b");
+    assert.deepEqual(groupA?.nodes[0].children, []);
+    assert.deepEqual(groupA?.projectPeers, []);
+    assert.deepEqual(groupB?.projectPeers.map((s) => s.sessionId), ["s-peer-b"]);
   });
 
-  it("routes parent-absent cross-project peer to Coms when an interactive session joined that namespace", () => {
+  it("nests parent-absent cross-project peer under its own project group instead of joining unrelated session folder", () => {
     const sessionInA = makeSession("s-a", {
       cwd: "/home/dev/git/project-a",
       comsProject: "namespace-b",
@@ -345,9 +346,10 @@ describe("sidebar peer nesting helpers (#1527)", () => {
 
     const parts = partitionSidebarSessions([sessionInA, peerInB], { pinnedIds: EMPTY_IDS, archivedIds: EMPTY_IDS });
 
-    assert.deepEqual(parts.groups[0].projectPeers, []);
-    assert.equal(parts.coms.length, 1);
-    assert.ok(parts.coms[0].sessions.some((s) => s.sessionId === "s-peer-b"));
+    const groupA = parts.groups.find((g) => g.name === "project-a");
+    const groupB = parts.groups.find((g) => g.name === "namespace-b");
+    assert.deepEqual(groupA?.projectPeers, []);
+    assert.deepEqual(groupB?.projectPeers.map((s) => s.sessionId), ["s-peer-b"]);
   });
 
   it("keeps same-project peer in local project folder when its only interactive owner is pinned", () => {
@@ -371,7 +373,6 @@ describe("sidebar peer nesting helpers (#1527)", () => {
     assert.deepEqual(parts.pinned.map((s) => s.sessionId), ["s-pinned-parent"]);
     assert.deepEqual(parts.groups.map((g) => g.name), ["pi-config"]);
     assert.deepEqual(parts.groups[0].projectPeers.map((s) => s.sessionId), ["s-peer"]);
-    assert.deepEqual(parts.coms, []);
   });
 
   it("keeps same-project peer in local project folder when its only interactive owner is archived", () => {
@@ -394,7 +395,32 @@ describe("sidebar peer nesting helpers (#1527)", () => {
     assert.deepEqual(parts.archived.map((s) => s.sessionId), ["s-archived-parent"]);
     assert.deepEqual(parts.groups.map((g) => g.name), ["pi-config"]);
     assert.deepEqual(parts.groups[0].projectPeers.map((s) => s.sessionId), ["s-peer"]);
-    assert.deepEqual(parts.coms, []);
+  });
+
+  it("separates parent-absent peers with distinct projectRoots sharing a basename comsProject", () => {
+    const peerA = makeSession("s-peer-a", {
+      cwd: "/home/dev/.pi/sandboxes/sb-a/workspace",
+      projectRoot: "/work/a/app",
+      comsProject: "app",
+      comsName: "peer-a",
+      supervisedPeer: true,
+    });
+    const peerB = makeSession("s-peer-b", {
+      cwd: "/home/dev/.pi/sandboxes/sb-b/workspace",
+      projectRoot: "/work/b/app",
+      comsProject: "app",
+      comsName: "peer-b",
+      supervisedPeer: true,
+    });
+
+    const parts = partitionSidebarSessions([peerA, peerB], {
+      pinnedIds: EMPTY_IDS,
+      archivedIds: EMPTY_IDS,
+    });
+
+    assert.deepEqual(parts.groups.map((g) => g.id), ["/work/a/app", "/work/b/app"]);
+    assert.deepEqual(parts.groups[0].projectPeers.map((s) => s.sessionId), ["s-peer-a"]);
+    assert.deepEqual(parts.groups[1].projectPeers.map((s) => s.sessionId), ["s-peer-b"]);
   });
 
   it("separates fallback peers across distinct projects sharing the same folder basename", () => {
@@ -422,7 +448,6 @@ describe("sidebar peer nesting helpers (#1527)", () => {
     assert.deepEqual(parts.groups.map((g) => g.id), ["/work/alice/app", "/work/bob/app"]);
     assert.deepEqual(parts.groups[0].projectPeers.map((s) => s.sessionId), ["s-peer-alice"]);
     assert.deepEqual(parts.groups[1].projectPeers.map((s) => s.sessionId), ["s-peer-bob"]);
-    assert.deepEqual(parts.coms, []);
   });
 });
 
@@ -671,10 +696,72 @@ describe("SessionSidebar component hierarchy (#1527)", () => {
     assert.match(stoppedRow.getAttribute("class") ?? "", /\bopacity-65\b/);
   });
 
-  it("auto-expands a collapsed cross-project Coms section when selecting an unattached peer", async () => {
+  it("never renders a separate Coms or unattached section even for parent-absent peers", async () => {
+    installMockStorage({ "pidash-coms-section-open": "true" });
+    const remotePeer = makeSession("s-remote", {
+      cwd: "/home/dev/.pi/sandboxes/sb-remote/workspace",
+      comsProject: "other-proj",
+      comsName: "peer-remote",
+      supervisedPeer: true,
+    });
+    const barePeer = makeSession("s-bare", {
+      cwd: "/home/dev/git/bare-proj",
+      comsName: "peer-bare",
+      supervisedPeer: true,
+    });
+
+    const { container } = await renderSidebar({ sessions: [remotePeer, barePeer] });
+
+    const comsSection = elements(container, "div").find((el) => el.getAttribute("data-section") === "coms");
+    assert.equal(comsSection, undefined);
+    assert.equal((container.textContent ?? "").includes("unattached"), false);
+    const projectGroups = elements(container, "div")
+      .map((el) => el.getAttribute("data-project-group"))
+      .filter(Boolean);
+    assert.deepEqual(projectGroups, ["bare-proj", "other-proj"]);
+  });
+
+  it("nests a peer async subagent at depth 2 beneath its parent-absent peer inside the project group", async () => {
+    installMockStorage();
+    const remotePeer = makeSession("s-remote-peer", {
+      cwd: "/home/dev/.pi/sandboxes/sb-remote/workspace",
+      comsProject: "home__dev__git__other-repo",
+      comsName: "peer-remote",
+      supervisedPeer: true,
+    });
+    const peerSubagent = makeSession("s-remote-sub", {
+      cwd: "/home/dev/.pi/sandboxes/sb-remote/workspace",
+      subagentChild: true,
+      subagentAgent: "ts-expert",
+      subagentName: "Peer Subagent",
+      parentSessionId: "s-remote-peer",
+    });
+
+    const { container } = await renderSidebar({ sessions: [remotePeer, peerSubagent] });
+
+    const comsSection = elements(container, "div").find((el) => el.getAttribute("data-section") === "coms");
+    assert.equal(comsSection, undefined);
+    const subRow = elements(container, "div").find((el) => el.getAttribute("data-session-id") === "s-remote-sub");
+    assert.ok(subRow);
+    assert.equal(subRow.getAttribute("data-nested-under"), "s-remote-peer");
+    assert.equal(subRow.getAttribute("data-nest-depth"), "2");
+  });
+
+  it("preserves full parent directory names containing double underscores for duplicate project labels", async () => {
+    installMockStorage();
+    const alice = makeSession("s-alice", { cwd: "/work/alice__team/app", name: "Alice" });
+    const bob = makeSession("s-bob", { cwd: "/work/bob__team/app", name: "Bob" });
+
+    const { container } = await renderSidebar({ sessions: [alice, bob] });
+
+    const text = container.textContent ?? "";
+    assert.equal(text.includes("(alice__team)"), true);
+    assert.equal(text.includes("(bob__team)"), true);
+  });
+
+  it("auto-expands a collapsed peer-only project group when selecting a parent-absent peer", async () => {
     installMockStorage({
-      "pidash-coms-section-open": "false",
-      "pidash-collapsed-projects-v2": JSON.stringify(["coms:other-proj"]),
+      "pidash-collapsed-projects-v2": JSON.stringify(["dir:other-proj"]),
     });
     const remotePeer = makeSession("s-remote", {
       cwd: "/home/dev/.pi/sandboxes/sb-remote/workspace",

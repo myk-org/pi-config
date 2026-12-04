@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -2933,6 +2934,45 @@ def test_open_worktree_pr_by_other_author_excluded_from_prs_and_no_pr(
     assert data["no_pr"] == []
 
 
+def test_statuspage_settings_env_overrides_global(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    (home / ".pi").mkdir(parents=True)
+    repo.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    (home / ".pi" / "pi-config-settings.json").write_text(
+        json.dumps({"statuspage_ai_reviewer": "qodo", "statuspage_e2e_gate": "required"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_STATUSPAGE_AI_REVIEWER", "coderabbit")
+    monkeypatch.delenv("PI_STATUSPAGE_E2E_GATE", raising=False)
+    monkeypatch.delenv("PI_STATUSPAGE_STAGE_BRANCH", raising=False)
+
+    resolved = sp._load_pi_config_statuspage_settings(repo)
+    assert resolved["ai_reviewer"] == "coderabbit"
+    assert resolved["e2e_gate"] == "required"
+
+
+def test_statuspage_settings_project_overrides_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    (home / ".pi").mkdir(parents=True)
+    (repo / ".pi").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    (home / ".pi" / "pi-config-settings.json").write_text(
+        json.dumps({"statuspage_ai_reviewer": "qodo"}),
+        encoding="utf-8",
+    )
+    (repo / ".pi" / "pi-config-settings.json").write_text(
+        json.dumps({"statuspage_ai_reviewer": "both"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_STATUSPAGE_AI_REVIEWER", "coderabbit")
+
+    resolved = sp._load_pi_config_statuspage_settings(repo)
+    assert resolved["ai_reviewer"] == "both"
+
+
 def test_statuspage_template_includes_usage_calendar_controls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     payload = _make_payload("acme/cal-ui", [])
     rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-cal-ui", payload)
@@ -2943,3 +2983,326 @@ def test_statuspage_template_includes_usage_calendar_controls(tmp_path: Path, mo
     assert 'id="usage-date-from"' in dom
     assert 'id="usage-date-to"' in dom
     assert 'id="usage-date-clear"' in dom
+
+
+# ── Git-Only Repo Registration & Stale Repo Auto-Pruning (#1652) ──────────
+
+
+def _post_json(port: int, path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request(
+        "POST",
+        path,
+        body=json.dumps(payload),
+        headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+    )
+    resp = conn.getresponse()
+    body = json.loads(resp.read().decode("utf-8"))
+    conn.close()
+    return resp.status, body
+
+
+def test_statuspage_post_repos_rejects_non_git_directory(tmp_path: Path) -> None:
+    """POST /api/repos returns HTTP 400 when repo_path is not inside a git repository."""
+    non_git = tmp_path / "plain-dir"
+    non_git.mkdir()
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        status, body = _post_json(port, "/api/repos", {"repo_path": str(non_git), "refresh": False})
+        assert status == 400
+        assert "not a git repository" in body["error"]
+        assert server.snapshot_targets() == []
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_post_repos_rejects_missing_directory(tmp_path: Path) -> None:
+    """POST /api/repos returns HTTP 400 when repo_path does not exist on disk."""
+    missing = tmp_path / "does-not-exist"
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        status, body = _post_json(port, "/api/repos", {"repo_path": str(missing), "refresh": False})
+        assert status == 400
+        assert "does not exist" in body["error"]
+        assert server.snapshot_targets() == []
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_post_repos_resolves_subdirectory_to_git_root(tmp_path: Path) -> None:
+    """POST /api/repos accepts a subdirectory inside a git repo and normalizes to the git root."""
+    repo = tmp_path / "my-repo"
+    _init_git_repo(repo)
+    subdir = repo / "nested" / "pkg"
+    subdir.mkdir(parents=True)
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        status, body = _post_json(port, "/api/repos", {"repo_path": str(subdir), "refresh": False})
+        assert status == 201
+        assert body["ok"] is True
+        assert Path(body["repo"]["path"]) == repo.resolve()
+        assert body["repo"]["slug"] == "my-repo"
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_cli_register_rejects_non_git_directory(tmp_path: Path) -> None:
+    """CLI --register exits non-zero without creating a registry entry for a non-git directory."""
+    non_git = tmp_path / "plain-cli-dir"
+    non_git.mkdir()
+    reg_path = tmp_path / "repos.json"
+    rc = sp_srv.main(["--registry", str(reg_path), "--register", str(non_git), "--port", "0", "--no-lockfile"])
+    assert rc == 1
+    assert not reg_path.exists()
+
+
+def test_statuspage_hub_startup_prunes_deleted_repo_from_registry(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Hub startup load prunes deleted or non-git entries from repos.json, persists atomically, and logs info."""
+    live_repo = tmp_path / "live-repo"
+    _init_git_repo(live_repo)
+    deleted_repo = tmp_path / "deleted-repo"
+    non_git = tmp_path / "non-git-repo"
+    non_git.mkdir()
+    reg_path = tmp_path / "repos.json"
+    reg_path.write_text(
+        json.dumps({
+            "repos": [
+                {"slug": "live-repo", "label": "live-repo", "repo_path": str(live_repo)},
+                {"slug": "deleted-repo", "label": "deleted-repo", "repo_path": str(deleted_repo)},
+                {"slug": "non-git-repo", "label": "non-git-repo", "repo_path": str(non_git)},
+            ]
+        }),
+        encoding="utf-8",
+    )
+
+    parser = sp_srv.build_parser()
+    args = parser.parse_args(["--hub", "--registry", str(reg_path)])
+    with caplog.at_level(logging.INFO, logger="statuspage_server"):
+        targets, multi_repo = sp_srv.build_targets(args)
+
+    assert multi_repo is True
+    assert [t.repo_path for t in targets] == [live_repo.resolve()]
+    persisted = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert [r["repo_path"] for r in persisted["repos"]] == [str(live_repo.resolve())]
+    assert any("pruned_stale_repos" in rec.getMessage() for rec in caplog.records)
+
+
+def test_statuspage_get_repos_json_prunes_deleted_repo_dir(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """GET /repos.json auto-prunes a registered repo whose directory was deleted from disk."""
+    keep_repo = tmp_path / "keep-repo"
+    gone_repo = tmp_path / "gone-repo"
+    _init_git_repo(keep_repo)
+    _init_git_repo(gone_repo)
+    reg_path = tmp_path / "repos.json"
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        server.register_repo(keep_repo, label="keep-repo", out_dir=tmp_path / "out-keep")
+        server.register_repo(gone_repo, label="gone-repo", out_dir=tmp_path / "out-gone")
+        shutil.rmtree(gone_repo)
+
+        with caplog.at_level(logging.INFO, logger="statuspage_server"):
+            status, _ctype, raw = _http_get_text(port, "/repos.json")
+
+        assert status == 200
+        payload = json.loads(raw)
+        assert [r["slug"] for r in payload["repos"]] == ["keep-repo"]
+        persisted = json.loads(reg_path.read_text(encoding="utf-8"))
+        assert [r["slug"] for r in persisted["repos"]] == ["keep-repo"]
+        assert any("pruned_stale_repos" in rec.getMessage() for rec in caplog.records)
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_get_repos_json_prunes_repo_missing_dot_git(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """GET /repos.json auto-prunes a registered directory after its .git metadata is removed."""
+    repo = tmp_path / "uninitialized-repo"
+    _init_git_repo(repo)
+    reg_path = tmp_path / "repos.json"
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        server.register_repo(repo, label="uninitialized-repo", out_dir=tmp_path / "out-uninit")
+        shutil.rmtree(repo / ".git")
+
+        with caplog.at_level(logging.INFO, logger="statuspage_server"):
+            status, _ctype, raw = _http_get_text(port, "/repos.json")
+
+        assert status == 200
+        payload = json.loads(raw)
+        assert payload["repos"] == []
+        persisted = json.loads(reg_path.read_text(encoding="utf-8"))
+        assert persisted["repos"] == []
+        assert any("pruned_stale_repos" in rec.getMessage() for rec in caplog.records)
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_hub_startup_prunes_nested_repo_without_rewriting_to_parent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Startup pruning drops a nested repo whose own .git was removed instead of rewriting it to the parent repo."""
+    outer = tmp_path / "outer-repo"
+    _init_git_repo(outer)
+    inner = outer / "inner-repo"
+    _init_git_repo(inner)
+    shutil.rmtree(inner / ".git")
+
+    reg_path = tmp_path / "repos.json"
+    reg_path.write_text(
+        json.dumps({"repos": [{"slug": "inner-repo", "label": "inner-repo", "repo_path": str(inner)}]}),
+        encoding="utf-8",
+    )
+
+    parser = sp_srv.build_parser()
+    args = parser.parse_args(["--hub", "--registry", str(reg_path)])
+    with caplog.at_level(logging.INFO, logger="statuspage_server"):
+        targets, _multi = sp_srv.build_targets(args)
+
+    assert targets == []
+    persisted = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert persisted["repos"] == []
+    assert any("pruned_stale_repos" in rec.getMessage() for rec in caplog.records)
+
+
+def test_statuspage_post_repos_resolves_linked_worktree_to_main_checkout(tmp_path: Path) -> None:
+    """POST /api/repos maps a linked git worktree (and subdir inside it) to the main checkout root."""
+    main_repo = tmp_path / "main-repo"
+    _init_git_repo(main_repo)
+    worktree_dir = tmp_path / "main-repo-wt"
+    subprocess.run(
+        ["git", "-C", str(main_repo), "worktree", "add", "-b", "feat/wt-test", str(worktree_dir)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    wt_subdir = worktree_dir / "sub"
+    wt_subdir.mkdir()
+
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        status, body = _post_json(port, "/api/repos", {"repo_path": str(wt_subdir), "refresh": False})
+        assert status == 201
+        assert Path(body["repo"]["path"]) == main_repo.resolve()
+        assert body["repo"]["slug"] == "main-repo"
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_remote_register_subdir_preserves_existing_repo_label(tmp_path: Path) -> None:
+    """CLI --register targeting a subdirectory does not rename an existing hub repo entry."""
+    repo = tmp_path / "alpha-repo"
+    _init_git_repo(repo)
+    subdir = repo / "scripts"
+    subdir.mkdir()
+
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        server.register_repo(repo, label="alpha-repo", out_dir=tmp_path / "out-alpha")
+        handled, lines = sp_srv._try_register_remote(port, [str(subdir)])
+        assert handled is True
+        assert any("already registered" in line for line in lines)
+        targets = server.snapshot_targets()
+        assert len(targets) == 1
+        assert targets[0].label == "alpha-repo"
+        assert targets[0].repo_path == repo.resolve()
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_post_repos_rejects_empty_dot_git_directory(tmp_path: Path) -> None:
+    """POST /api/repos returns HTTP 400 for a fake directory containing an empty .git folder."""
+    fake_repo = tmp_path / "fake-git"
+    (fake_repo / ".git").mkdir(parents=True)
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        status, body = _post_json(port, "/api/repos", {"repo_path": str(fake_repo), "refresh": False})
+        assert status == 400
+        assert "not a git repository" in body["error"]
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_prune_logs_warning_when_registry_save_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """GET /repos.json keeps the pruned in-memory list and logs a warning if saving repos.json fails."""
+    repo = tmp_path / "vanishing-repo"
+    _init_git_repo(repo)
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        server.register_repo(repo, label="vanishing-repo", out_dir=tmp_path / "out-vanish")
+        shutil.rmtree(repo)
+
+        def fail_save(_path: Path, _targets: list[Any]) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(sp_srv, "_save_registry", fail_save)
+        with caplog.at_level(logging.WARNING, logger="statuspage_server"):
+            status, _ctype, raw = _http_get_text(port, "/repos.json")
+
+        assert status == 200
+        assert json.loads(raw)["repos"] == []
+        assert any("failed_to_persist_pruned_registry" in rec.getMessage() for rec in caplog.records)
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_statuspage_prune_keeps_repo_on_transient_os_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """GET /repos.json retains a registered repo when os.stat fails with a transient permission/IO error."""
+    repo = tmp_path / "transient-repo"
+    _init_git_repo(repo)
+    server, stop_event, thread, port = _start_statuspage_hub_server(tmp_path)
+    try:
+        server.register_repo(repo, label="transient-repo", out_dir=tmp_path / "out-trans")
+        real_stat = os.stat
+        resolved_repo = repo.resolve()
+
+        def flaky_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if Path(path) == resolved_repo:
+                raise PermissionError("temporarily unreachable mount")
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", flaky_stat)
+        with caplog.at_level(logging.WARNING, logger="statuspage_server"):
+            status, _ctype, raw = _http_get_text(port, "/repos.json")
+
+        assert status == 200
+        assert [r["slug"] for r in json.loads(raw)["repos"]] == ["transient-repo"]
+        assert any("skipping_prune_transient_error" in rec.getMessage() for rec in caplog.records)
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

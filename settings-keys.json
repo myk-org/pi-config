@@ -308,7 +308,7 @@
     "group": "Provider"
   },
   "agent_overrides": {
-    "description": "Per-agent model/provider overrides",
+    "description": "Per-agent provider, model, and thinking level overrides",
     "type": "agent_overrides",
     "default": {},
     "group": "Provider"

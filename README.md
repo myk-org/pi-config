@@ -389,7 +389,8 @@ cp pi-config-settings.example.json .pi/pi-config-settings.json
 `pi-config-settings.json` is the only settings filename read, project and global.
 See [`pi-config-settings.example.json`](pi-config-settings.example.json) for all available settings with descriptions.
 
-Resolution order: project file → global `~/.pi/pi-config-settings.json` → env var → default.
+Resolution order: project file → env var → global `~/.pi/pi-config-settings.json` → default (`global_only` keys skip project and resolve env var → global → default).
+Interactive top-level startup seeds missing `settings-keys.json` defaults into `~/.pi/pi-config-settings.json` without modifying existing values.
 
 See `docs/configuration.md` for the full settings table.
 
@@ -617,8 +618,8 @@ Pidash is a web-based dashboard that runs alongside the TUI, accessible from any
 **Features:**
 
 - Multi-session dashboard with browser tab title sync (`[!]` prefix when waiting for input), inline waiting-for-input highlights and collapsed-group attention badges,
-  and a scrollable sidebar grouped by **Pinned**, project folders (with same-project supervised COMS peers nested under their parent LLM),
-  cross-project **Coms** (hidden when empty), and collapsible **Archived** (auto-unarchives on send)
+  and a scrollable sidebar grouped by **Pinned**, project folders (strictly **Project → Session → nested async agents & nested peers → peer's nested async agents**,
+  with parent-absent peers grouped under their project), and collapsible **Archived** (auto-unarchives on send)
 - Live conversation streaming (user, assistant, tool, thinking)
 - Send messages from browser to pi
 - Model and thinking level switching from browser
@@ -778,7 +779,7 @@ PI_PIDIFF_ENABLE=false pi
 | `myk-pi-tools reviews store-session` | Store Qodo pr-review-session findings JSON into the reviews DB (idempotent; run at loop convergence) |
 | `myk-pi-tools memory` | Project memory commands — persistent per-repo learning |
 | `myk-pi-tools coderabbit` | CodeRabbit commands (check, trigger, retry) |
-| `myk-pi-tools settings get [key ...]` | Resolve settings (project → global → env → default). No args = all keys |
+| `myk-pi-tools settings get [key ...]` | Resolve settings (project → env → global → default). No args = all keys |
 
 ### Scoped releases
 

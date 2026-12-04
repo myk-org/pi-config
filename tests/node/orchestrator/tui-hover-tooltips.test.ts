@@ -598,18 +598,31 @@ describe("Part 2 — Hover tooltips across ALL 4 fullscreen overlays", () => {
       assert.ok(globalOnlyTip.lines.join("\n").includes("(n/a — global-only)"));
       assert.ok(globalOnlyTip.lines.join("\n").includes("global:  off"));
 
-      // Global editScope marks global/default active, never a project override
+      // Global editScope marks global active when non-default, never a project override
       const globalScopeTip = buildSettingRowTooltip("dco", tmpDir, mockTheme, {
         editScope: "global",
         snapshot: {
-          project: { dco: true },
-          global: { dco: false },
+          project: { dco: false },
+          global: { dco: true },
         },
       });
       assert.ok(globalScopeTip);
       const gsLines = globalScopeTip.lines;
       assert.ok(gsLines.some((l) => l.includes("global:") && l.includes("← active")));
       assert.ok(!gsLines.some((l) => l.includes("project:") && l.includes("← active")));
+
+      // Global editScope marks default active when global value equals schema default
+      const globalDefaultTip = buildSettingRowTooltip("dco", tmpDir, mockTheme, {
+        editScope: "global",
+        snapshot: {
+          project: { dco: true },
+          global: { dco: false },
+        },
+      });
+      assert.ok(globalDefaultTip);
+      const gdLines = globalDefaultTip.lines;
+      assert.ok(gdLines.some((l) => l.includes("default:") && l.includes("← active")));
+      assert.ok(!gdLines.some((l) => l.includes("project:") && l.includes("← active")));
 
       overlay.dispose();
       assert.equal(fake.activeOverlays().length, 0);

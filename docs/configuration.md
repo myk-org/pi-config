@@ -23,7 +23,7 @@ Both settings files use the same name, `pi-config-settings.json` — plain JSON.
 
 | Parameter | Type | Default | Description | Effect |
 |---|---|---|---|---|
-| Path | string | none | `~/.pi/pi-config-settings.json` in the current user's home directory. | Fallback settings source for all projects when a key is not set in the project file. |
+| Path | string | none | `~/.pi/pi-config-settings.json` in the current user's home directory. | Fallback settings source for all projects when a key is not overridden by project settings or environment variables. On interactive top-level `session_start`, missing keys from `settings-keys.json` are seeded once with their schema defaults under lock without touching existing keys or malformed files (skipped for subagents, supervised COMS peers, headless sessions, and when no keys are missing). |
 
 ```json
 {
@@ -36,18 +36,18 @@ Both settings files use the same name, `pi-config-settings.json` — plain JSON.
 
 | Parameter | Type | Default | Description | Effect |
 |---|---|---|---|---|
-| Resolution order | ordered list | built-in default last | Settings resolve in this order: project file → global file → environment variable → default. | Determines which value is used when the same key appears in multiple places. |
+| Resolution order | ordered list | built-in default last | Settings resolve in this order: project file → environment variable → global file → default (`global_only` keys skip the project layer and resolve environment variable → global file → default). | Determines which value is used when the same key appears in multiple places. A global value equal to the schema default reports source `D` so badges and `only_overrides` show only real overrides. |
 
 ```text
-project file -> global file -> environment variable -> default
+project file -> environment variable -> global file -> default
 ```
 
 ### Editing settings without a text editor
 
 | Parameter | Type | Default | Description | Effect |
 |---|---|---|---|---|
-| `/pi-config-settings` | slash command | none | Opens an interactive settings TUI with a scrollable left category sidebar, cross-category search, and strict Project/Global scope isolation (`Tab`). | Global scope shows and edits strictly Global values (`G`/`D`, never leaking Project overrides); Project scope shows Project overrides (`P`) plus inherited `G`/`E`/`D` values. |
-| `settings_get` | LLM tool (`codemode`, `runtime` namespace) | read-only | Query a single `key`, filter by `category`, or set `only_overrides: true`. | Returns exact effective value, per-scope (`env`/`project`/`global`/`default`) values, active `source`, `global_only`, and description. |
+| `/pi-config-settings` | slash command | none | Opens an interactive settings TUI with a scrollable left category sidebar, cross-category search, and strict Project/Global scope isolation (`Tab`). | Global scope shows and edits strictly Global values (`G` when differing from default, `D` when unset or equal to default — never leaking Project overrides); Project scope shows Project overrides (`P`) plus inherited `E`/`G`/`D` values. |
+| `settings_get` | LLM tool (`codemode`, `runtime` namespace) | read-only | Query a single `key`, filter by `category`, or set `only_overrides: true`. | Returns exact effective value, per-scope (`project`/`env`/`global`/`default`) values, active `source` (`P`/`E`/`G`/`D`; default-matching global values report `D` and are omitted when `only_overrides: true`), `global_only`, and description. |
 | `settings_set` | LLM tool (`model-only`, `destructiveHint: true`) | approval-gated | Update (`action: "set"`) or unset (`action: "reset"`) a setting in `global` or `project` scope. | Validates against `settings-keys.json`, enforces `global_only`, prompts in the local interactive terminal via `ctx.ui.select(..., { blockedKind: "permission" })` (never bridged over unauthenticated browser WebSockets) with a complete un-truncated diff and security banner on protected keys, verifies no concurrent edit occurred before writing, clears paired model keys when providers change, and fails closed in headless/browser/subagent sessions. Direct file edits to `pi-config-settings.json` remain hard-blocked. |
 
 ```text
@@ -300,18 +300,22 @@ export PI_ADVISOR_INTERVAL_TURNS=5
 
 ### `agent_overrides`
 
+`agent_overrides` applies to **all discovered agents** — bundled agents as well as custom user (`~/.pi/agent/agents/`) and project (`.pi/agents/`) agents, keyed by the agent's `name:` frontmatter.
+
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `agent_overrides` | object | `{}` | none | Per-agent provider/model overrides. | Highest-precedence settings layer for subagent model routing. |
-| `provider` | string or `null` | inherited | none | Provider override for a named agent. | `null` means inherit the parent provider directly. |
-| `model` | string or `null` | inherited | none | Model override for a named agent. | `null` means inherit the parent model directly. |
+| `agent_overrides` | object | `{}` | none | Per-agent provider, model, and thinking level overrides. | Highest-precedence settings layer for subagent model and thinking routing across bundled and custom user/project agents. |
+| `provider` | string or `null` | inherited | none | Provider override for a named agent. | `null` skips frontmatter and `agent_provider`, inheriting the parent provider directly. |
+| `model` | string or `null` | inherited | none | Model override for a named agent. | `null` skips frontmatter and `agent_model`, inheriting the parent model directly. |
+| `thinking` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` or `null` | inherited | none | Thinking level override passed via `--thinking` when spawning the subagent. | `null` skips `thinking:` frontmatter and inherits the parent session's active thinking level (clamped to the target model's supported levels). If the configured level is unsupported by the resolved target model (for example `xhigh`/`max` on a model without those levels, or a reasoning level on a non-reasoning model), Pi logs a structured `subagent` warning and falls back to the parent session's active thinking level clamped to the target model's supported levels (or omits `--thinking` when no target model metadata or parent thinking level is available). |
 
-| Resolution priority | Source |
-|---|---|
-| 1 | `agent_overrides[name]` |
-| 2 | Agent frontmatter (`provider`, `model`) |
-| 3 | `agent_provider` / `agent_model` |
-| 4 | Parent session provider/model |
+| Resolution priority | Model / Provider | Thinking level |
+|---|---|---|
+| 1 | Explicit call override (`subagent(model=...)`) | `agent_overrides[name].thinking` (`null` → inherit parent session) |
+| 2 | `agent_overrides[name]` (`null` → parent) | Agent frontmatter (`thinking`) |
+| 3 | Agent frontmatter (`provider`, `model`) | Parent session active thinking level (clamped to target model) |
+| 4 | `agent_provider` / `agent_model` | — |
+| 5 | Parent session provider/model | — |
 
 ```json
 {
@@ -320,11 +324,16 @@ export PI_ADVISOR_INTERVAL_TURNS=5
   "agent_overrides": {
     "debugger": {
       "provider": null,
-      "model": null
+      "model": null,
+      "thinking": null
     },
     "reviewer": {
       "provider": "anthropic",
-      "model": "claude-sonnet"
+      "model": "claude-sonnet",
+      "thinking": "high"
+    },
+    "my-custom-agent": {
+      "thinking": "low"
     }
   }
 }

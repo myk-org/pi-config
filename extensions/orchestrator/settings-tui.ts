@@ -31,6 +31,7 @@ import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earend
 import {
   EMPTY_VALUE_SENTINEL,
   SETTINGS_KEYS,
+  type AgentOverrides,
   type SettingsKeyDef,
   type SettingSource,
   type SettingsScope,
@@ -230,8 +231,8 @@ export function buildSettingRowTooltip(
     ? fg("dim", "(n/a — global-only)")
     : fmtLayer(projectRaw);
   const envLabel = def.env ? `env (${def.env})` : "env";
-  lines.push(`${fg("warning", "E")} ${fg("muted", `${envLabel}:`)} ${fmtLayer(envVal)}${markActive("E")}`);
   lines.push(`${fg("success", "P")} ${fg("muted", "project:")} ${projectText}${markActive("P")}`);
+  lines.push(`${fg("warning", "E")} ${fg("muted", `${envLabel}:`)} ${fmtLayer(envVal)}${markActive("E")}`);
   lines.push(`${fg("accent", "G")} ${fg("muted", "global:")}  ${fmtLayer(globalRaw)}${markActive("G")}`);
   lines.push(`${fg("dim", "D")} ${fg("muted", "default:")} ${fmtLayer(defaultVal)}${markActive("D")}`);
 
@@ -465,11 +466,11 @@ export function buildCategoryItems(
             const raw = readSettingsFile(scopeFile);
             const scopeOverrides =
               raw && typeof raw[key] === "object" && raw[key] !== null && !Array.isArray(raw[key])
-                ? (raw[key] as Record<string, { provider?: string | null; model?: string | null }>)
+                ? (raw[key] as AgentOverrides)
                 : {};
             log.debug("settings_agent_overrides_open", editScope, Object.keys(scopeOverrides).length);
             return new AgentOverridesSubmenu(
-              "Agent overrides — per-agent provider/model",
+              "Agent overrides — per-agent provider/model/thinking",
               scopeOverrides,
               availableAgents,
               theme,
@@ -1291,7 +1292,7 @@ export class SettingsOverlay implements Component {
     }
 
     // ── Footer legend + context-aware hints ──
-    const legend = `  ${theme.fg("success", "P")}=${theme.fg("dim", "project")}  ${theme.fg("accent", "G")}=${theme.fg("dim", "global")}  ${theme.fg("warning", "E")}=${theme.fg("dim", "env")}  ${theme.fg("dim", "D")}=${theme.fg("dim", "default")}`;
+    const legend = `  ${theme.fg("success", "P")}=${theme.fg("dim", "project")}  ${theme.fg("warning", "E")}=${theme.fg("dim", "env")}  ${theme.fg("accent", "G")}=${theme.fg("dim", "global")}  ${theme.fg("dim", "D")}=${theme.fg("dim", "default")}`;
     lines.push(truncateToWidth(legend, width));
     const hints = this.focusPane === "sidebar"
       ? `  ↑↓/jk category · →/l/Enter items · / search · Tab: ${otherScope} · Esc close`

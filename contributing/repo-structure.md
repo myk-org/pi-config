@@ -73,7 +73,7 @@ pi-config/
 │   │   ├── markdown-transformer.ts  # Display-only markdown transforms (memory badges, coms headers, review findings, settings, task/async status)
 │   │   ├── parse-model-override.ts  # Parse provider/model-id override strings for subagent model param
 │   │   ├── pi-config-review-state.ts # Review state machine (review loop enforcement)
-│   │   ├── resolve-agent-model.ts   # Resolve effective model/provider for an agent (priority chain)
+│   │   ├── resolve-agent-model.ts   # Resolve effective model/provider/thinking for an agent (priority chain)
 │   │   ├── review-ui.ts             # Review loop TUI — status bar indicator + transcript status cards
 │   │   ├── review-learning.ts      # Distill addressed review findings into memory lessons after `reviews address` (issue #918)
 │   │   ├── pr-retro.ts             # Opt-in post-merge PR retrospective trigger (gated on `pr_retro_on_merge`, issue #1343)
@@ -180,6 +180,7 @@ pi-config/
 │   │   ├── tui-tooltip.ts           # Shared zero-dep floating TUI hover/click-pin tooltip controller (`TuiTooltipController`, `renderTooltipBox`, `wrapHoverPreview`) backed by Pi non-capturing overlays (#1614)
 │   │   ├── qr-unicode.ts            # Shared zero-dep QR Code Byte-mode encoder (ECC Level L, Versions 1–6, GF(256) 0x11d RS, BCH(15,5), 8-mask) & Unicode half-block ANSI renderer (#1614)
 │   │   ├── lan-host.ts              # Shared daemon bind-address validator (`parseBindAddress`), LAN IPv4 discovery (`resolveLanIpv4`), and reachable-URL builder (`resolveReachableUrl`) used by daemon servers, Discord bot, and footer QR tooltips (#1614)
+│   │   ├── thinking-levels.ts       # Zero-dependency canonical Pi thinking levels (`THINKING_LEVELS`, `ThinkingLevel`, `isThinkingLevel`) shared across settings, frontmatter, subagents, providers, and TUI (#1657)
 │   │   ├── widget-visibility.ts     # Shared collapse/expand widget state (expanded/collapsed, header-always-visible), globalThis reload persistence, shortcut validation/registration, and ui:toggle-all-widgets bridge
 │   │   └── ui/                      # Shared UI components, canonical dark theme CSS (`theme-tokens.css` shared by pidash-ui, pidiff-ui, and statuspage), and browser helpers (cn, createBrowserLogger, useSharedWebSocket)
 │   └── providers/                  # Default model restore, thinking-level persistence & opt-in backup-model failover extension
@@ -248,6 +249,7 @@ pi-config/
 ├── scripts/                         # Utility scripts
 │   ├── check-architecture.mjs       # TypeScript AST architecture boundary gate (`npm run check:arch`, issue #1581)
 │   ├── check-test-isolation.mjs     # Zero-dependency static unit-test sandbox isolation gate (`npm run check:test-isolation`, issue #1627)
+│   ├── run-guarded-tests.mjs        # Pre-commit test wrapper stripping host/TMPDIR env and verifying real settings files remain untouched (issue #1659)
 │   ├── httpd.py                     # HTTP file server for file preview (used by rules/45-file-preview.md)
 │   ├── pidash-server.ts             # Pidash daemon (WebSocket hub for all pi sessions + Discord bot)
 │   ├── pidash-api.ts                # Loopback-only read-only HTTP JSON /api/* surface for pidash (15 endpoints + /api/podman-build-status)

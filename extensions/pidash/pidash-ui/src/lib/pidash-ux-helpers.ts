@@ -125,15 +125,6 @@ export function deriveComsProjectFromCwd(cwd: string | undefined | null): string
   return cleaned.replace(/^[\\/]+/, "").replace(/[\\/]+/g, "__");
 }
 
-/** True when a session's `comsProject` matches its own local folder (either full-path slug or basename). */
-export function isSessionOwnComsProject(session: Pick<SessionInfo, "cwd" | "comsProject">): boolean {
-  const comsProject = session.comsProject?.trim();
-  if (!comsProject) return false;
-  const derived = deriveComsProjectFromCwd(session.cwd);
-  const base = cwdBasename(session.cwd);
-  return comsProject === derived || comsProject === base;
-}
-
 function sessionSortLabel(
   session: Pick<SessionInfo, "sessionId" | "name" | "cwd" | "model" | "comsName" | "supervisedPeer" | "subagentChild" | "subagentAgent" | "subagentName">,
 ): string {
@@ -157,7 +148,7 @@ function normalizeLabelToken(value: string | undefined | null): string {
  * - Prefers `comsName` whenever `preferComsName` is true OR `session.supervisedPeer` is true
  *   (unless explicitly overridden with `preferComsName: false`) and the session title is empty
  *   or merely repeats the model name (e.g. "Gemini 4 Neon"), so supervised peers remain
- *   distinguishable across nested rows, Pinned, Archived, and cross-project Coms (#1481, #1527).
+ *   distinguishable across nested rows, Pinned, Archived, and project peer groups (#1481, #1527).
  */
 export function sessionRowDisplayLabel(
   session: Pick<SessionInfo, "name" | "model" | "comsName" | "supervisedPeer" | "subagentChild" | "subagentAgent" | "subagentName">,
@@ -416,16 +407,9 @@ export interface SidebarProjectGroup {
   sessions: SessionInfo[];
 }
 
-export interface SidebarComsGroup {
-  project: string;
-  sessions: SessionInfo[];
-}
-
 export interface SidebarSessionPartitions {
   pinned: SessionInfo[];
   groups: SidebarProjectGroup[];
-  /** Strictly cross-project or unattached COMS peers (empty when all sessions belong to local projects). */
-  coms: SidebarComsGroup[];
   archived: SessionInfo[];
   /** Live subagent children grouped by their spawning `parentSessionId` (Main LLM or Supervised Peer) (#1610). */
   subagentsByParent: Map<string, SessionInfo[]>;
@@ -444,14 +428,27 @@ function peerBelongsToParentProject(
   return false;
 }
 
+function peerProjectGroupLabel(comsProject: string): string {
+  const segments = comsProject.split("__").filter(Boolean);
+  return segments.pop() || comsProject;
+}
+
+function projectRootMatchesComsProject(
+  normalizedRoot: string,
+  comsProject: string | undefined,
+): boolean {
+  const slug = comsProject?.trim();
+  if (!slug) return true;
+  return slug === deriveComsProjectFromCwd(normalizedRoot) || slug === cwdBasename(normalizedRoot);
+}
+
 /**
- * Partition sessions into sidebar buckets without duplicating local peers or waiting-for-input sessions (#1527):
+ * Partition sessions into sidebar buckets without duplicating local peers or waiting-for-input sessions (#1527, #1653):
  * - `pinned`: non-archived pinned sessions.
- * - `groups`: distinct local project folders (keyed by canonical project path) containing interactive sessions,
- *   with same-project supervised peers nested directly under their spawning `parentSessionId` (or under the
- *   owning project folder via cwd-derived `comsProject` fallback when the parent is absent, pinned, or archived).
- * - `coms`: strictly cross-project or unattached peers (supervised peers whose `comsProject` matches no local
- *   project's cwd identity, plus interactive sessions participating in a different COMS namespace than their local folder).
+ * - `groups`: distinct project folders (keyed by canonical project path or COMS project slug) containing
+ *   interactive sessions with supervised peers nested directly under their spawning `parentSessionId`,
+ *   or under their owning project group (`projectRoot` / `comsProject` / `cwd` basename) when the parent
+ *   is absent, pinned, or archived. Never emits a separate Coms or unattached section.
  * - `archived`: all archived sessions (for the collapsible Archived footer section).
  */
 export function partitionSidebarSessions(
@@ -538,24 +535,30 @@ export function partitionSidebarSessions(
   const projectsByBasename = new Map<string, Map<string, LocalProjectMeta>>();
   const localProjectsByKey = new Map<string, LocalProjectMeta>();
 
-  const registerLocalOwner = (s: SessionInfo, regularNode?: SidebarSessionNode) => {
-    const projectKey = normalizeProjectPath(s.cwd) || s.sessionId;
-    const name = cwdBasename(s.cwd) || s.cwd;
-    const normalizedRoot = normalizeProjectPath(s.projectRoot) || undefined;
-    ownerBySessionId.set(s.sessionId, { session: s, projectKey, name, cwd: s.cwd, regularNode });
-    const existingMeta = localProjectsByKey.get(projectKey);
-    const meta: LocalProjectMeta = existingMeta ?? { projectKey, name, cwd: s.cwd, projectRoot: normalizedRoot };
-    if (!meta.projectRoot && normalizedRoot) meta.projectRoot = normalizedRoot;
-    localProjectsByKey.set(projectKey, meta);
+  const registerProjectMeta = (meta: LocalProjectMeta, explicitSlug?: string) => {
+    const existingMeta = localProjectsByKey.get(meta.projectKey);
+    const target = existingMeta ?? meta;
+    if (!target.projectRoot && meta.projectRoot) target.projectRoot = meta.projectRoot;
+    localProjectsByKey.set(meta.projectKey, target);
 
-    const exactSlug = deriveComsProjectFromCwd(s.cwd);
+    const exactSlug = deriveComsProjectFromCwd(target.cwd);
     if (exactSlug && !projectByDerivedSlug.has(exactSlug)) {
-      projectByDerivedSlug.set(exactSlug, meta);
+      projectByDerivedSlug.set(exactSlug, target);
     }
-    const strippedCwd = stripWorktreePathSuffix(normalizeProjectPath(s.cwd));
+    // Only register explicit COMS slugs in the 1:1 derived-slug map when they are full
+    // non-basename slugs (or the group itself has no filesystem path); basename-style
+    // slugs stay in `projectsByBasename` so distinct roots sharing a folder name stay separate.
+    if (
+      explicitSlug &&
+      (explicitSlug !== target.name || target.projectKey === explicitSlug) &&
+      !projectByDerivedSlug.has(explicitSlug)
+    ) {
+      projectByDerivedSlug.set(explicitSlug, target);
+    }
+    const strippedCwd = stripWorktreePathSuffix(normalizeProjectPath(target.cwd));
     const rootSlugCandidates = [
-      normalizedRoot ? deriveComsProjectFromCwd(normalizedRoot) : "",
-      strippedCwd && strippedCwd !== normalizeProjectPath(s.cwd) ? deriveComsProjectFromCwd(strippedCwd) : "",
+      target.projectRoot ? deriveComsProjectFromCwd(target.projectRoot) : "",
+      strippedCwd && strippedCwd !== normalizeProjectPath(target.cwd) ? deriveComsProjectFromCwd(strippedCwd) : "",
     ];
     for (const slug of rootSlugCandidates) {
       if (!slug || slug === exactSlug) continue;
@@ -564,11 +567,11 @@ export function partitionSidebarSessions(
         byRoot = new Map();
         projectsByRootSlug.set(slug, byRoot);
       }
-      if (!byRoot.has(projectKey)) byRoot.set(projectKey, meta);
+      if (!byRoot.has(target.projectKey)) byRoot.set(target.projectKey, target);
     }
     const baseCandidates = [
-      name,
-      normalizedRoot ? cwdBasename(normalizedRoot) : "",
+      target.name,
+      target.projectRoot ? cwdBasename(target.projectRoot) : "",
       strippedCwd ? cwdBasename(strippedCwd) : "",
     ];
     for (const base of baseCandidates) {
@@ -578,8 +581,16 @@ export function partitionSidebarSessions(
         byKey = new Map();
         projectsByBasename.set(base, byKey);
       }
-      if (!byKey.has(projectKey)) byKey.set(projectKey, meta);
+      if (!byKey.has(target.projectKey)) byKey.set(target.projectKey, target);
     }
+  };
+
+  const registerLocalOwner = (s: SessionInfo, regularNode?: SidebarSessionNode) => {
+    const projectKey = normalizeProjectPath(s.cwd) || s.sessionId;
+    const name = cwdBasename(s.cwd) || s.cwd;
+    const normalizedRoot = normalizeProjectPath(s.projectRoot) || undefined;
+    ownerBySessionId.set(s.sessionId, { session: s, projectKey, name, cwd: s.cwd, regularNode });
+    registerProjectMeta({ projectKey, name, cwd: s.cwd, projectRoot: normalizedRoot });
   };
 
   for (const group of groups) {
@@ -628,11 +639,28 @@ export function partitionSidebarSessions(
     return null;
   };
 
-  const comsMap = new Map<string, SessionInfo[]>();
-  const addToComs = (projectKey: string, session: SessionInfo) => {
-    const bucket = comsMap.get(projectKey) ?? [];
-    bucket.push(session);
-    comsMap.set(projectKey, bucket);
+  const resolvePeerProjectFallback = (peer: SessionInfo): LocalProjectMeta => {
+    const comsSlug = peer.comsProject?.trim() || "";
+    const normRoot = normalizeProjectPath(peer.projectRoot);
+    if (normRoot && projectRootMatchesComsProject(normRoot, comsSlug)) {
+      return {
+        projectKey: normRoot,
+        name: cwdBasename(normRoot) || normRoot,
+        cwd: normRoot,
+        projectRoot: normRoot,
+      };
+    }
+    if (comsSlug) {
+      return {
+        projectKey: comsSlug,
+        name: peerProjectGroupLabel(comsSlug),
+        cwd: comsSlug,
+      };
+    }
+    const baseCwd = stripWorktreePathSuffix(normalizeProjectPath(peer.cwd));
+    const projectKey = baseCwd || peer.sessionId;
+    const name = cwdBasename(baseCwd) || peer.cwd || peer.sessionId;
+    return { projectKey, name, cwd: baseCwd || peer.cwd };
   };
 
   for (const peer of regularSupervised) {
@@ -646,13 +674,38 @@ export function partitionSidebarSessions(
       }
       continue;
     }
-    const projectMeta = resolveOwningProjectMeta(peer.comsProject);
+    const comsSlug = peer.comsProject?.trim() || undefined;
+    const normRoot = normalizeProjectPath(peer.projectRoot);
+    const hasMatchingRoot = Boolean(normRoot && projectRootMatchesComsProject(normRoot, comsSlug));
+    const strippedPeerCwd = !extractSandboxContainerName(peer.cwd)
+      ? stripWorktreePathSuffix(normalizeProjectPath(peer.cwd))
+      : "";
+    const slugMeta = resolveOwningProjectMeta(comsSlug);
+    const compatibleSlugMeta =
+      slugMeta &&
+      (!hasMatchingRoot ||
+        slugMeta.projectKey === normRoot ||
+        slugMeta.projectRoot === normRoot ||
+        (!slugMeta.projectKey.includes("/") && !slugMeta.projectKey.includes("\\")))
+        ? slugMeta
+        : null;
+    const projectMeta =
+      (hasMatchingRoot
+        ? (localProjectsByKey.get(normRoot) ?? resolveOwningProjectMeta(deriveComsProjectFromCwd(normRoot)))
+        : null) ??
+      compatibleSlugMeta ??
+      (strippedPeerCwd && (!comsSlug || projectRootMatchesComsProject(strippedPeerCwd, comsSlug))
+        ? localProjectsByKey.get(strippedPeerCwd) ?? null
+        : null);
     if (projectMeta) {
       const group = ensureProjectGroup(projectMeta.projectKey, projectMeta.name, projectMeta.cwd);
       group.projectPeers.push(peer);
       continue;
     }
-    addToComs(peer.comsProject?.trim() || "unattached", peer);
+    const synthesized = resolvePeerProjectFallback(peer);
+    const group = ensureProjectGroup(synthesized.projectKey, synthesized.name, synthesized.cwd);
+    registerProjectMeta(synthesized, comsSlug);
+    group.projectPeers.push(peer);
   }
 
   // Attach live subagent children under their direct spawning parent (Main LLM OR Supervised Peer),
@@ -862,25 +915,9 @@ export function partitionSidebarSessions(
     return a.id.localeCompare(b.id);
   });
 
-  // Include non-pinned, non-archived interactive sessions only when genuinely cross-project.
-  for (const s of regularInteractive) {
-    const comsProject = s.comsProject?.trim();
-    if (!comsProject) continue;
-    if (isSessionOwnComsProject(s)) continue;
-    addToComs(comsProject, s);
-  }
-
-  const coms: SidebarComsGroup[] = [...comsMap.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([project, list]) => {
-      list.sort(sortByActiveThenLabel);
-      return { project, sessions: list };
-    });
-
   return {
     pinned,
     groups,
-    coms,
     archived,
     subagentsByParent,
     orphanSubagents,
@@ -907,7 +944,6 @@ export function flattenSidebarSessions(partitions: SidebarSessionPartitions): Se
   };
   pushWithSubagents(partitions.pinned);
   for (const g of partitions.groups) pushUnique(g.sessions);
-  for (const c of partitions.coms) pushWithSubagents(c.sessions);
   pushUnique(partitions.orphanSubagents);
   pushWithSubagents(partitions.archived);
   return out;

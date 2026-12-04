@@ -15,9 +15,9 @@
  * via `setSettingsLogger`.
  *
  * Resolution order:
- * 1. Project `.pi/pi-config-settings.json`
- * 2. Global `~/.pi/pi-config-settings.json`
- * 3. Environment variable declared in `settings-keys.json`
+ * 1. Project `.pi/pi-config-settings.json` (skipped for `global_only` keys)
+ * 2. Environment variable declared in `settings-keys.json`
+ * 3. Global `~/.pi/pi-config-settings.json`
  * 4. Default value declared in `settings-keys.json`
  */
 
@@ -39,11 +39,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { cpus as osCpus, homedir, tmpdir, totalmem as osTotalmem } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import stripJsonComments from "strip-json-comments";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { parseBindAddress } from "../shared/lan-host.js";
+import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "../shared/thinking-levels.js";
 type SettingsKeysSchema = typeof import("../../settings-keys.json");
 
 // ── Injected bootstrap logger (avoids cycle with extensions/shared/logger.ts) ──
@@ -71,7 +72,11 @@ export function setSettingsLogger(logger: Partial<SettingsLogger>): void {
 // ── Schema & derived types (directly from settings-keys.json) ───────
 
 export type SettingKey = keyof SettingsKeysSchema;
-export type AgentOverrideEntry = { provider?: string | null; model?: string | null };
+export type AgentOverrideEntry = {
+  provider?: string | null;
+  model?: string | null;
+  thinking?: ThinkingLevel | null;
+};
 export type AgentOverrides = Record<string, AgentOverrideEntry>;
 export type ToolPermissionAction = "allow" | "ask" | "deny";
 export type ToolPermissionRuleValue = ToolPermissionAction | Record<string, ToolPermissionAction>;
@@ -154,10 +159,36 @@ export function nearestRealPath(target: string): string {
   }
 }
 
+function isWithinDir(targetPath: string, baseDir: string): boolean {
+  const realBase = nearestRealPath(baseDir);
+  const realTarget = nearestRealPath(targetPath);
+  return realTarget === realBase || realTarget.startsWith(realBase + sep);
+}
+
 function isInsideTempTree(targetPath: string): boolean {
-  const base = nearestRealPath(tmpdir());
-  const target = nearestRealPath(targetPath);
-  return target === base || target.startsWith(base + sep);
+  if (isWithinDir(targetPath, tmpdir())) return true;
+  if (process.env.NODE_TEST_CONTEXT !== undefined) {
+    return isWithinDir(targetPath, "/tmp/pi-config-tests");
+  }
+  return false;
+}
+
+/**
+ * Under `node:test` (`NODE_TEST_CONTEXT`), when `cwd` lives inside a temp tree
+ * (such as `os.tmpdir()` or `/tmp`), return the deepest matching temp root so
+ * git discovery cannot walk upward out of a test temp directory into the real
+ * repository (for example when `TMPDIR` points inside `.pi/tmp/`).
+ */
+function getTempTreeCeiling(resolvedCwd: string): string | null {
+  if (process.env.NODE_TEST_CONTEXT === undefined) return null;
+  const candidates = Array.from(new Set([nearestRealPath(tmpdir()), nearestRealPath("/tmp")]));
+  let deepest: string | null = null;
+  for (const base of candidates) {
+    if (isWithinDir(resolvedCwd, base) && (deepest === null || base.length > deepest.length)) {
+      deepest = base;
+    }
+  }
+  return deepest;
 }
 
 // ── Canonical repository root resolution (cached, cycle-free) ───────
@@ -175,7 +206,20 @@ export function setRepoRootResolverForTests(resolver: ((cwd: string) => string) 
   clearSettingsCache();
 }
 
-function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
+function tryResolveMainCheckoutRootUncached(cwd: string, ceilingDir: string | null = null): string | null {
+  const withinCeiling = (candidate: string): boolean =>
+    ceilingDir === null || isWithinDir(candidate, ceilingDir);
+
+  const gitEnv =
+    ceilingDir !== null
+      ? {
+          ...process.env,
+          GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES
+            ? `${ceilingDir}${delimiter}${process.env.GIT_CEILING_DIRECTORIES}`
+            : ceilingDir,
+        }
+      : undefined;
+
   const runGit = (args: string[]): string | null => {
     try {
       const out = execFileSync("git", args, {
@@ -183,6 +227,7 @@ function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
         encoding: "utf8",
         timeout: 3000,
         stdio: ["ignore", "pipe", "ignore"],
+        ...(gitEnv ? { env: gitEnv } : {}),
       }).trim();
       return out && !out.startsWith("fatal") ? out : null;
     } catch {
@@ -193,12 +238,18 @@ function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
     runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"]) ??
     runGit(["rev-parse", "--git-common-dir"]);
   if (common !== null) {
-    return dirname(resolve(cwd, common));
+    const resolvedRoot = dirname(resolve(cwd, common));
+    if (!withinCeiling(resolvedRoot)) {
+      log.warn("test_repo_root_escape_blocked", { cwd, resolvedRoot, ceilingDir });
+      return null;
+    }
+    return resolvedRoot;
   }
 
   // Fallback for fake/offline repos or linked worktrees when git CLI fails
   let current = resolve(cwd);
   for (;;) {
+    if (!withinCeiling(current)) break;
     const dotGit = join(current, ".git");
     if (existsSync(dotGit)) {
       try {
@@ -209,7 +260,12 @@ function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
           if (!gitDir.split(sep).join("/").includes("/.git/modules/")) {
             const commonFile = join(gitDir, "commondir");
             if (existsSync(commonFile)) {
-              return dirname(resolve(gitDir, readFileSync(commonFile, "utf8").trim()));
+              const commonRoot = dirname(resolve(gitDir, readFileSync(commonFile, "utf8").trim()));
+              if (!withinCeiling(commonRoot)) {
+                log.warn("test_repo_root_escape_blocked", { cwd, resolvedRoot: commonRoot, ceilingDir });
+                return null;
+              }
+              return commonRoot;
             }
           }
         }
@@ -218,6 +274,7 @@ function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
       }
       return current;
     }
+    if (ceilingDir !== null && nearestRealPath(current) === ceilingDir) break;
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
@@ -233,19 +290,21 @@ function tryResolveMainCheckoutRootUncached(cwd: string): string | null {
  */
 export function tryResolveMainCheckoutRoot(cwd: string): string | null {
   const resolvedCwd = resolve(cwd);
-  const cached = mainCheckoutRootCache.get(resolvedCwd);
+  const ceilingDir = getTempTreeCeiling(resolvedCwd);
+  const cacheKey = ceilingDir ? `${resolvedCwd}\0${ceilingDir}` : resolvedCwd;
+  const cached = mainCheckoutRootCache.get(cacheKey);
   if (cached !== undefined) {
     // Promote to MRU so hot roots like process.cwd() are never evicted by temp-dir bursts.
-    mainCheckoutRootCache.delete(resolvedCwd);
-    mainCheckoutRootCache.set(resolvedCwd, cached);
+    mainCheckoutRootCache.delete(cacheKey);
+    mainCheckoutRootCache.set(cacheKey, cached);
     return cached === "" ? null : cached;
   }
-  const root = tryResolveMainCheckoutRootUncached(resolvedCwd);
+  const root = tryResolveMainCheckoutRootUncached(resolvedCwd, ceilingDir);
   if (mainCheckoutRootCache.size >= REPO_ROOT_CACHE_MAX) {
     const oldest = mainCheckoutRootCache.keys().next().value;
     if (oldest !== undefined) mainCheckoutRootCache.delete(oldest);
   }
-  mainCheckoutRootCache.set(resolvedCwd, root ?? "");
+  mainCheckoutRootCache.set(cacheKey, root ?? "");
   return root;
 }
 
@@ -573,18 +632,18 @@ function validateAgentOverrides(
   mode: "strict" | "lenient",
 ): ValidationResult<AgentOverrides> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return { ok: false, error: `${key} must be an object mapping agent name to {provider?, model?}` };
+    return { ok: false, error: `${key} must be an object mapping agent name to {provider?, model?, thinking?}` };
   }
   const rawEntries = Object.entries(value as Record<string, unknown>);
   const overrides: AgentOverrides = {};
   for (const [name, val] of rawEntries) {
     if (typeof val !== "object" || val === null || Array.isArray(val)) {
       if (mode === "strict") {
-        return { ok: false, error: `${key}.${name} must be an object with {provider?, model?}` };
+        return { ok: false, error: `${key}.${name} must be an object with {provider?, model?, thinking?}` };
       }
       continue;
     }
-    const v = val as { provider?: unknown; model?: unknown };
+    const v = val as { provider?: unknown; model?: unknown; thinking?: unknown };
     const entry: AgentOverrideEntry = {};
     if (v.provider === null) {
       entry.provider = null;
@@ -604,7 +663,30 @@ function validateAgentOverrides(
         return { ok: false, error: `${key}.${name}.model must be a string or null` };
       }
     }
-    if (entry.provider !== undefined || entry.model !== undefined) {
+    if (v.thinking === null) {
+      entry.thinking = null;
+    } else if (typeof v.thinking === "string") {
+      const trimmed = v.thinking.trim();
+      if (isThinkingLevel(trimmed)) {
+        entry.thinking = trimmed;
+      } else if (mode === "strict") {
+        return {
+          ok: false,
+          error: `${key}.${name}.thinking must be one of: ${THINKING_LEVELS.join(", ")}, or null`,
+        };
+      } else {
+        log.warn("agent_overrides_invalid_thinking_dropped", { key, agent: name, thinking: trimmed });
+      }
+    } else if (v.thinking !== undefined) {
+      if (mode === "strict") {
+        return {
+          ok: false,
+          error: `${key}.${name}.thinking must be one of: ${THINKING_LEVELS.join(", ")}, or null`,
+        };
+      }
+      log.warn("agent_overrides_invalid_thinking_dropped", { key, agent: name });
+    }
+    if (entry.provider !== undefined || entry.model !== undefined || entry.thinking !== undefined) {
       overrides[name] = entry;
     } else if (mode === "strict") {
       overrides[name] = entry;
@@ -1378,6 +1460,13 @@ export function cloneDefaultValue(def: SettingsKeyDef): AnySettingValue {
         : (def.default as AnySettingValue);
 }
 
+/** Return true when `value` is deep-equal to the setting's schema default. */
+export function isDefaultSettingValue(def: SettingsKeyDef, value: unknown): boolean {
+  return def.type === "tool_permissions"
+    ? isOrderSensitiveDeepEqual(value, def.default)
+    : isDeepStrictEqual(value, def.default);
+}
+
 /** Return the parsed environment-variable value for `key`, or `undefined` when unset/invalid. */
 export function getSettingEnvValue(key: string): AnySettingValue | undefined {
   const def = SETTINGS_KEYS[key];
@@ -1386,8 +1475,12 @@ export function getSettingEnvValue(key: string): AnySettingValue | undefined {
 }
 
 /**
- * Resolve a setting value and its winning source (`P` | `G` | `E` | `D`) through the
+ * Resolve a setting value and its winning source (`P` | `E` | `G` | `D`) through the
  * single coordinated cache and schema validator. Returns `null` for unknown keys.
+ *
+ * Precedence: Project (`P`, skipped for `global_only`) > Env (`E`) > Global (`G`) > Default (`D`).
+ * A Global value deep-equal to `def.default` reports `source: "D"` so seeded global defaults
+ * never masquerade as user overrides.
  *
  * Pass `{ audit: true }` only from low-frequency bootstrap callers (e.g. `file-logger.ts`,
  * cached 30s per logger) so hot `getSetting` calls never append to the bypass logger.
@@ -1410,17 +1503,21 @@ export function resolveSetting(
     }
   }
 
-  const globalLayer = readCachedLayer("global", cwd);
-  const globalVal = (globalLayer.parsed as Record<string, unknown>)[key];
-  if (globalVal !== undefined) {
-    if (audit) log.debug("resolved setting", { key, source: "global", path: globalLayer.file });
-    return { value: globalVal as AnySettingValue, source: "G", path: globalLayer.file };
-  }
-
   const envVal = parseEnvSetting(key, def);
   if (envVal !== undefined) {
     if (audit) log.debug("resolved setting", { key, source: "environment" });
     return { value: envVal as AnySettingValue, source: "E" };
+  }
+
+  const globalLayer = readCachedLayer("global", cwd);
+  const globalVal = (globalLayer.parsed as Record<string, unknown>)[key];
+  if (globalVal !== undefined) {
+    if (isDefaultSettingValue(def, globalVal)) {
+      if (audit) log.debug("resolved setting", { key, source: "default", path: globalLayer.file });
+      return { value: cloneDefaultValue(def), source: "D" };
+    }
+    if (audit) log.debug("resolved setting", { key, source: "global", path: globalLayer.file });
+    return { value: globalVal as AnySettingValue, source: "G", path: globalLayer.file };
   }
 
   if (audit) log.debug("resolved setting", { key, source: "default" });
@@ -1430,10 +1527,12 @@ export function resolveSetting(
 /**
  * Resolve a setting strictly for the requested editor scope (`global` vs `project`).
  *
- * - `global`: inspects ONLY the Global layer (`G` when set in global, `D` + default when unset —
- *   NEVER leaks Project `P` overrides).
- * - `project`: inspects Project first (`P` when set), then inherited Global (`G`), Env (`E`),
- *   and schema Default (`D`). For `global_only` keys, skips the Project layer.
+ * - `global`: inspects ONLY the Global layer (`G` when set in global and differing from
+ *   `def.default`, `D` + default when unset or equal to `def.default` — NEVER leaks Project `P`
+ *   overrides).
+ * - `project`: inspects Project first (`P` when set), then Env (`E`), inherited Global (`G` when
+ *   differing from `def.default`, else `D`), and schema Default (`D`). For `global_only` keys,
+ *   skips the Project layer.
  */
 export function resolveSettingForScope(
   cwd: string,
@@ -1447,7 +1546,7 @@ export function resolveSettingForScope(
   if (scope === "global") {
     const globalParsed = snapshot ? snapshot.global : readCachedLayer("global", cwd).parsed;
     const globalVal = globalParsed ? (globalParsed as Record<string, unknown>)[key] : undefined;
-    if (globalVal !== undefined) {
+    if (globalVal !== undefined && !isDefaultSettingValue(def, globalVal)) {
       return { value: globalVal as AnySettingValue, source: "G", path: getGlobalSettingsPath() };
     }
     return { value: cloneDefaultValue(def), source: "D" };
@@ -1461,15 +1560,15 @@ export function resolveSettingForScope(
     }
   }
 
-  const globalParsed = snapshot ? snapshot.global : readCachedLayer("global", cwd).parsed;
-  const globalVal = globalParsed ? (globalParsed as Record<string, unknown>)[key] : undefined;
-  if (globalVal !== undefined) {
-    return { value: globalVal as AnySettingValue, source: "G", path: getGlobalSettingsPath() };
-  }
-
   const envVal = parseEnvSetting(key, def);
   if (envVal !== undefined) {
     return { value: envVal as AnySettingValue, source: "E" };
+  }
+
+  const globalParsed = snapshot ? snapshot.global : readCachedLayer("global", cwd).parsed;
+  const globalVal = globalParsed ? (globalParsed as Record<string, unknown>)[key] : undefined;
+  if (globalVal !== undefined && !isDefaultSettingValue(def, globalVal)) {
+    return { value: globalVal as AnySettingValue, source: "G", path: getGlobalSettingsPath() };
   }
 
   return { value: cloneDefaultValue(def), source: "D" };
@@ -1477,7 +1576,7 @@ export function resolveSettingForScope(
 
 /**
  * Get a typed setting value for any key defined in `settings-keys.json`.
- * Resolution: project file → global ~/.pi/pi-config-settings.json → env var → default.
+ * Resolution: project file → env var → global ~/.pi/pi-config-settings.json → default.
  */
 export function getSetting<K extends SettingKey>(cwd: string, key: K): SettingValue<K> {
   const resolved = resolveSetting(cwd, key);
@@ -1522,12 +1621,14 @@ export function detectSource(
     if (project && (project as Record<string, unknown>)[key] !== undefined) return "P";
   }
 
+  if (parseEnvSetting(key, def) !== undefined) return "E";
+
   const global = snapshot
     ? snapshot.global
     : (existsSync(getGlobalSettingsPath()) ? parseSettingsFile(getGlobalSettingsPath()) : null);
-  if (global && (global as Record<string, unknown>)[key] !== undefined) return "G";
+  const globalVal = global ? (global as Record<string, unknown>)[key] : undefined;
+  if (globalVal !== undefined && !isDefaultSettingValue(def, globalVal)) return "G";
 
-  if (parseEnvSetting(key, def) !== undefined) return "E";
   return "D";
 }
 
@@ -2062,6 +2163,126 @@ export function updateSetting(
     [{ key, value, expected: options.expected }],
     { dedupeBackup: options.dedupeBackup },
   );
+}
+
+// ── Startup global defaults seeding ─────────────────────────────────
+
+export interface EnsureGlobalSettingsDefaultsResult {
+  seeded: boolean;
+  addedCount: number;
+  skippedReason?:
+    | "subagent_child"
+    | "supervised_peer"
+    | "non_interactive"
+    | "test_real_home"
+    | "corrupt"
+    | "up_to_date"
+    | "write_error";
+  filePath?: string;
+}
+
+export interface EnsureGlobalSettingsDefaultsOptions {
+  /** Whether the caller is an interactive top-level TUI session (default: true). */
+  interactive?: boolean;
+  /** Environment variables to inspect (default: `process.env`). */
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Seed any `settings-keys.json` keys missing from `~/.pi/pi-config-settings.json`
+ * with their schema defaults under the cross-process settings lock without modifying
+ * or deleting any existing key.
+ *
+ * Strictly skips when running as a subagent child, supervised COMS peer, non-interactive
+ * session, `NODE_TEST_CONTEXT` pointing at real `HOME`, corrupt/malformed existing JSON,
+ * or when 0 keys are missing (zero disk/backup churn).
+ */
+export function ensureGlobalSettingsDefaults(
+  options: EnsureGlobalSettingsDefaultsOptions = {},
+): EnsureGlobalSettingsDefaultsResult {
+  const env = options.env ?? process.env;
+  if (env.PI_SUBAGENT_CHILD === "1") {
+    log.debug("global_settings_defaults_skipped", { reason: "subagent_child" });
+    return { seeded: false, addedCount: 0, skippedReason: "subagent_child" };
+  }
+  if (env.PI_COMS_SUPERVISED_PEER === "1") {
+    log.debug("global_settings_defaults_skipped", { reason: "supervised_peer" });
+    return { seeded: false, addedCount: 0, skippedReason: "supervised_peer" };
+  }
+  if (options.interactive === false) {
+    log.debug("global_settings_defaults_skipped", { reason: "non_interactive" });
+    return { seeded: false, addedCount: 0, skippedReason: "non_interactive" };
+  }
+
+  const isTestEnv = env.NODE_TEST_CONTEXT !== undefined || process.env.NODE_TEST_CONTEXT !== undefined;
+  if (isTestEnv && !globalSettingsPathOverride) {
+    const home = env.HOME || homedir();
+    if (!isInsideTempTree(home)) {
+      log.debug("global_settings_defaults_skipped", { reason: "test_real_home" });
+      return { seeded: false, addedCount: 0, skippedReason: "test_real_home" };
+    }
+  }
+
+  const filePath = globalSettingsPathOverride
+    ? globalSettingsPathOverride
+    : options.env?.HOME
+      ? (findSettingsFile(join(options.env.HOME, ".pi"), { scope: "global" }) ??
+          join(options.env.HOME, ".pi", SETTINGS_FILENAMES[0]))
+      : getGlobalSettingsPath();
+
+  if (isTestEnv && !isInsideTempTree(filePath)) {
+    log.debug("global_settings_defaults_skipped", { reason: "test_real_home", filePath });
+    return { seeded: false, addedCount: 0, skippedReason: "test_real_home", filePath };
+  }
+
+  if (existsSync(filePath)) {
+    const pre = readSettingsFile(filePath);
+    if (pre === null) {
+      log.warn("global_settings_defaults_skipped_corrupt", { filePath });
+      return { seeded: false, addedCount: 0, skippedReason: "corrupt", filePath };
+    }
+    const hasMissing = Object.keys(SETTINGS_KEYS).some((key) => !(key in pre));
+    if (!hasMissing) {
+      log.debug("global_settings_defaults_up_to_date", { filePath });
+      return { seeded: false, addedCount: 0, skippedReason: "up_to_date", filePath };
+    }
+  }
+
+  try {
+    const dir = dirname(filePath);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return withSettingsFileLock(filePath, (): EnsureGlobalSettingsDefaultsResult => {
+      const current = readSettingsFile(filePath);
+      if (current === null) {
+        log.warn("global_settings_defaults_skipped_corrupt", { filePath });
+        return { seeded: false, addedCount: 0, skippedReason: "corrupt", filePath };
+      }
+      let addedCount = 0;
+      for (const [key, def] of Object.entries(SETTINGS_KEYS)) {
+        if (!(key in current)) {
+          current[key] = cloneDefaultValue(def);
+          addedCount++;
+        }
+      }
+      if (addedCount === 0) {
+        log.debug("global_settings_defaults_up_to_date", { filePath });
+        return { seeded: false, addedCount: 0, skippedReason: "up_to_date", filePath };
+      }
+      writeSettingsFile(filePath, current, { lockHeld: true, scope: "global" });
+      log.info("global_settings_defaults_seeded", { addedCount });
+      return { seeded: true, addedCount, filePath };
+    });
+  } catch (error) {
+    if (error instanceof SettingsFileCorruptError) {
+      log.warn("global_settings_defaults_skipped_corrupt", { filePath, error: error.message });
+      return { seeded: false, addedCount: 0, skippedReason: "corrupt", filePath };
+    }
+    log.warn("global_settings_defaults_seed_failed", {
+      filePath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { seeded: false, addedCount: 0, skippedReason: "write_error", filePath };
+  }
 }
 
 // ── Pi extension hook ───────────────────────────────────────────────

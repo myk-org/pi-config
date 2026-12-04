@@ -645,6 +645,58 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     assert.equal(passCapture.logs.some((e) => e.level === "info" && e.event === "test_isolation_check_passed"), true);
   });
 
+  it("flags direct and variable-aliased fs mutations on repo/settings path resolvers (issue #1659)", () => {
+    const root = createFixtureRoot({
+      "tests/node/bad-direct.test.ts":
+        'import { writeFileSync } from "node:fs";\nwriteFileSync(getSettingsPath(dir), "{}");\n',
+      "tests/node/bad-var.test.ts":
+        'import { mkdirSync, writeFileSync } from "node:fs";\nconst f = getSettingsPath(dir);\nmkdirSync(path.dirname(f), { recursive: true });\nwriteFileSync(f, "{}");\n',
+      "tests/node/bad-data-dir.test.ts":
+        'import { copyFileSync } from "node:fs";\nconst d = getProjectDataDir(dir);\ncopyFileSync(src, path.join(d, "reviews.db"));\n',
+      "tests/node/good-explicit.test.ts":
+        'import { readFileSync, writeFileSync } from "node:fs";\nconst f = path.join(dir, ".pi", "pi-config-settings.json");\nwriteFileSync(f, "{}");\nassert.equal(getSettingsPath(dir), f);\nreadFileSync(getSettingsPath(dir), "utf-8");\n',
+    });
+
+    const direct = runCli(["--root", root, "tests/node/bad-direct.test.ts"]);
+    assert.equal(direct.status, 1);
+    assert.match(direct.stderr, /bad-direct\.test\.ts:2: \[real-repo-write\]/);
+
+    const viaVar = runCli(["--root", root, "tests/node/bad-var.test.ts"]);
+    assert.equal(viaVar.status, 1);
+    assert.match(viaVar.stderr, /bad-var\.test\.ts:3: \[real-repo-write\]/);
+    assert.match(viaVar.stderr, /bad-var\.test\.ts:4: \[real-repo-write\]/);
+
+    const dataDir = runCli(["--root", root, "tests/node/bad-data-dir.test.ts"]);
+    assert.equal(dataDir.status, 1);
+    assert.match(dataDir.stderr, /bad-data-dir\.test\.ts:3: \[real-repo-write\]/);
+
+    const good = runCli(["--root", root, "tests/node/good-explicit.test.ts"]);
+    assert.equal(good.status, 0, good.stderr);
+  });
+
+  it("flags reassigned and multi-line resolver-derived variables (issue #1659 Qodo R1)", () => {
+    const root = createFixtureRoot({
+      "tests/node/bad-reassign.test.ts":
+        'import { writeFileSync } from "node:fs";\nlet f = "";\nf = getSettingsPath(dir);\nwriteFileSync(f, "{}");\n',
+      "tests/node/bad-multiline-decl.test.ts":
+        'import { writeFileSync } from "node:fs";\nconst f =\n  getSettingsPath(dir);\nwriteFileSync(f, "{}");\n',
+      "tests/node/bad-multiline-reassign.test.ts":
+        'import { mkdirSync } from "node:fs";\nlet d;\nd =\n  getProjectDataDir(dir);\nmkdirSync(d, { recursive: true });\n',
+    });
+
+    const reassign = runCli(["--root", root, "tests/node/bad-reassign.test.ts"]);
+    assert.equal(reassign.status, 1);
+    assert.match(reassign.stderr, /bad-reassign\.test\.ts:4: \[real-repo-write\]/);
+
+    const multilineDecl = runCli(["--root", root, "tests/node/bad-multiline-decl.test.ts"]);
+    assert.equal(multilineDecl.status, 1);
+    assert.match(multilineDecl.stderr, /bad-multiline-decl\.test\.ts:4: \[real-repo-write\]/);
+
+    const multilineReassign = runCli(["--root", root, "tests/node/bad-multiline-reassign.test.ts"]);
+    assert.equal(multilineReassign.status, 1);
+    assert.match(multilineReassign.stderr, /bad-multiline-reassign\.test\.ts:5: \[real-repo-write\]/);
+  });
+
   it("emits structured error log on failure", () => {
     const dirtyRoot = createFixtureRoot({
       "tests/node/b.test.ts": 'fs.writeFileSync("/home/alice/.pi/x", "1");\n',

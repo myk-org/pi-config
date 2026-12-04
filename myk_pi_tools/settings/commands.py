@@ -385,6 +385,8 @@ def _parse_review_loop_max_cycles(raw: Any) -> int | None:
 
 
 _MISSING = object()
+THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+_THINKING_LEVELS_SET: frozenset[str] = frozenset(THINKING_LEVELS)
 
 
 def _parse_agent_overrides(raw: Any) -> dict[str, Any] | None:
@@ -410,6 +412,17 @@ def _parse_agent_overrides(raw: Any) -> dict[str, Any] | None:
             trimmed = model.strip()
             if trimmed:
                 entry["model"] = trimmed
+        thinking = val.get("thinking", _MISSING)
+        if thinking is None:
+            entry["thinking"] = None
+        elif isinstance(thinking, str):
+            trimmed = thinking.strip()
+            if trimmed in _THINKING_LEVELS_SET:
+                entry["thinking"] = trimmed
+            else:
+                log.warning("agent_overrides_invalid_thinking_dropped agent=%s thinking=%r", name, trimmed)
+        elif thinking is not _MISSING:
+            log.warning("agent_overrides_invalid_thinking_dropped agent=%s type=%s", name, type(thinking).__name__)
         if entry:
             overrides[str(name)] = entry
     return overrides if overrides else None
@@ -664,68 +677,68 @@ def _parse_review_loop_max_cycles_env(name: str) -> int | None:
     return _parse_review_loop_max_cycles(val)
 
 
-def _resolve_env_or_default(key: str, meta: dict[str, Any]) -> SettingValue:
-    """Resolve env → default for one key using JSON type metadata."""
+def _default_value(meta: dict[str, Any]) -> SettingValue:
+    """Return a fresh copy of the schema default for one setting."""
+    typ = meta["type"]
+    default: SettingValue = meta["default"]
+    if typ == "string_list":
+        return list(default) if isinstance(default, list) else []
+    if typ in ("agent_overrides", "tool_permissions"):
+        return dict(default) if isinstance(default, dict) else {}
+    return default
+
+
+def _resolve_env(key: str, meta: dict[str, Any]) -> SettingValue | None:
+    """Resolve the validated environment-variable value for one key, or None when unset/invalid."""
     typ = meta["type"]
     default: SettingValue = meta["default"]
     env_name: str | None = meta.get("env")
 
     if typ == "bool_or_string":
-        env_val = _parse_commit_trailer_env(env_name or "PI_COMMIT_TRAILER")
-        return env_val if env_val is not None else default
+        return _parse_commit_trailer_env(env_name or "PI_COMMIT_TRAILER")
 
     if typ == "bool_enable":
         if env_name is not None:
-            enabled = _parse_enable_env(env_name)
-            if enabled is not None:
-                return enabled
-        return default
+            return _parse_enable_env(env_name)
+        return None
 
     if typ == "bool":
         if env_name is not None:
-            env_bool = _parse_bool_env(env_name, default=bool(default))
-            if env_bool is not None:
-                return env_bool
-        return default
+            return _parse_bool_env(env_name, default=bool(default))
+        return None
 
     if typ == "int" and meta.get("strict_digits"):
         if env_name is not None:
-            env_cycles = _parse_review_loop_max_cycles_env(env_name)
-            if env_cycles is not None:
-                return env_cycles
-        return default
+            return _parse_review_loop_max_cycles_env(env_name)
+        return None
 
     if typ == "int":
         if env_name is not None:
             env_val = os.environ.get(env_name)
             if env_val is not None and env_val != "":
                 if not re.fullmatch(r"-?\d+", env_val.strip()):
-                    return default
+                    return None
                 try:
                     n = int(env_val.strip(), 10)
                 except (ValueError, TypeError):
-                    return default
+                    return None
                 if meta.get("allow_zero") and n == 0:
                     return 0
                 min_val = meta.get("min", 0)
                 max_val = meta.get("max", 2**53)
                 if min_val <= n <= max_val:
                     return n
-        return default
+        return None
 
     if typ == "number":
         if env_name is not None:
-            env_num = _parse_num_env(env_name)
-            if env_num is not None:
-                return env_num
-        return default
+            return _parse_num_env(env_name)
+        return None
 
     if typ == "port":
         if env_name is not None:
-            env_port = _parse_port_env(env_name, meta.get("min", 0))
-            if env_port is not None:
-                return env_port
-        return default
+            return _parse_port_env(env_name, meta.get("min", 0))
+        return None
 
     if typ == "string":
         if env_name is not None:
@@ -733,16 +746,14 @@ def _resolve_env_or_default(key: str, meta: dict[str, Any]) -> SettingValue:
             if env is not None and env != "":
                 trimmed = env.strip()
                 if key == "coms_peer_sandbox_memory":
-                    parsed_mem = _parse_podman_memory(trimmed)
-                    return parsed_mem if parsed_mem is not None else default
+                    return _parse_podman_memory(trimmed)
                 if key in _BIND_ADDRESS_KEYS:
-                    parsed_bind = _parse_bind_address(trimmed)
-                    return parsed_bind if parsed_bind is not None else default
+                    return _parse_bind_address(trimmed)
                 enum_vals = meta.get("enum")
                 if isinstance(enum_vals, list) and enum_vals and trimmed not in enum_vals:
-                    return default
+                    return None
                 return trimmed
-        return default
+        return None
 
     if typ == "string_list":
         if env_name is not None:
@@ -759,15 +770,10 @@ def _resolve_env_or_default(key: str, meta: dict[str, Any]) -> SettingValue:
                         items = None
                 if items is None:
                     items = [part.strip() for part in trimmed.split(",") if part.strip()]
-                parsed_list = _parse_string_list_items(key, items)
-                if parsed_list is not None:
-                    return parsed_list
-        return list(default) if isinstance(default, list) else []
+                return _parse_string_list_items(key, items)
+        return None
 
-    if typ in ("agent_overrides", "tool_permissions"):
-        return default if isinstance(default, dict) else {}
-
-    return default
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -776,7 +782,6 @@ class _SettingsContext:
     project_path: Path
     project: dict[str, Any]
     global_settings: dict[str, Any]
-    merged: dict[str, Any]
 
 
 def _load_settings_context(cwd: Path | None = None) -> _SettingsContext:
@@ -796,35 +801,49 @@ def _load_settings_context(cwd: Path | None = None) -> _SettingsContext:
         project_path=project_path,
         project=project,
         global_settings=global_settings,
-        merged={**global_settings, **project},
     )
 
 
-def _resolve_key(key: str, ctx: _SettingsContext) -> SettingValue:
-    """Resolve one setting from a pre-loaded settings context."""
-    meta = SETTINGS_KEYS[key]
+def _extract_file_value(source: dict[str, Any], key: str, meta: dict[str, Any]) -> SettingValue | None:
+    """Return a validated value for `key` from one parsed settings dict, or None when absent/invalid."""
+    if key not in source:
+        return None
     typ = meta["type"]
-    source = ctx.global_settings if meta.get("global_only") else ctx.merged
-
-    if key in source:
-        value = source[key]
-        if typ == "port":
-            min_port = meta.get("min", 0)
-            if isinstance(value, int) and not isinstance(value, bool) and min_port <= value <= 65535:
-                return value
-            # Invalid in merged — fall through to env/default
-        elif typ in ("agent_overrides", "tool_permissions"):
-            return value if isinstance(value, dict) else {}
-        elif typ == "string":
-            return value if isinstance(value, str) else ""
-        else:
+    value = source[key]
+    if typ == "port":
+        min_port = meta.get("min", 0)
+        if isinstance(value, int) and not isinstance(value, bool) and min_port <= value <= 65535:
             return value
+        return None
+    if typ in ("agent_overrides", "tool_permissions"):
+        return value if isinstance(value, dict) else {}
+    if typ == "string":
+        return value if isinstance(value, str) else ""
+    return value
 
-    return _resolve_env_or_default(key, meta)
+
+def _resolve_key(key: str, ctx: _SettingsContext) -> SettingValue:
+    """Resolve one setting: project (skipped for global_only) → env → global → default."""
+    meta = SETTINGS_KEYS[key]
+
+    if not meta.get("global_only"):
+        project_val = _extract_file_value(ctx.project, key, meta)
+        if project_val is not None:
+            return project_val
+
+    env_val = _resolve_env(key, meta)
+    if env_val is not None:
+        return env_val
+
+    global_val = _extract_file_value(ctx.global_settings, key, meta)
+    if global_val is not None:
+        return global_val
+
+    return _default_value(meta)
 
 
 def get_setting(key: str, cwd: Path | None = None) -> SettingValue:
-    """Resolve one setting: project → global → env → default."""
+    """Resolve one setting: project → env → global → default."""
     if key not in SETTINGS_KEYS:
         raise ValueError(f"Unknown settings key: {key}")
     ctx = _load_settings_context(cwd)
@@ -855,7 +874,7 @@ def settings_get(keys: tuple[str, ...]) -> None:
     """Get resolved setting values as compact JSON.
 
     Resolution order matches TypeScript getSetting:
-    project .pi/pi-config-settings.json → ~/.pi/pi-config-settings.json → env → default.
+    project .pi/pi-config-settings.json → env → ~/.pi/pi-config-settings.json → default.
 
     Examples:
 
