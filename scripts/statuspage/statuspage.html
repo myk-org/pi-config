@@ -1670,6 +1670,23 @@ async function loadRepoTabs() {
     if (!wasMulti) connectEvents();
     if (!repos.length) {
       nav.innerHTML = `<div class="note" style="padding:8px 6px">No projects registered yet.</div>`;
+      lastGenerated = null;
+      currentData = {
+        generated_at: "",
+        repo: "Projects",
+        prs: [],
+        no_pr: [],
+        scratch: [],
+        merged: [],
+        coms_peers: [],
+        running_agents: [],
+        open_issues: [],
+        stage: null,
+        attention: [],
+        summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
+      };
+      setStale("");
+      render();
       syncViewTabClasses();
       return;
     }

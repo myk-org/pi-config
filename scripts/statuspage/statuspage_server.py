@@ -38,6 +38,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -218,7 +219,7 @@ def _coms_slugs(repo_dir: Path) -> list[str]:
 def _resolve_git_dir(repo_dir: Path) -> Path | None:
     dot_git = repo_dir / ".git"
     if dot_git.is_dir():
-        return dot_git
+        return dot_git if (dot_git / "HEAD").is_file() else None
     if dot_git.is_file():
         try:
             first_line = dot_git.read_text(encoding="utf-8").strip()
@@ -226,8 +227,91 @@ def _resolve_git_dir(repo_dir: Path) -> Path | None:
             return None
         if first_line.startswith("gitdir:"):
             raw = first_line.removeprefix("gitdir:").strip()
+            if not raw:
+                return None
             candidate = Path(raw)
-            return candidate if candidate.is_absolute() else (repo_dir / candidate).resolve()
+            resolved = candidate if candidate.is_absolute() else (repo_dir / candidate).resolve()
+            return resolved if (resolved / "HEAD").is_file() else None
+    return None
+
+
+def _classify_repo_root(repo_dir: Path) -> str:
+    """Classify a registered git root as ``valid``, ``stale`` (missing/non-git), or ``transient_error``."""
+    try:
+        st = os.stat(repo_dir)
+    except (FileNotFoundError, NotADirectoryError):
+        return "stale"
+    except OSError:
+        return "transient_error"
+    if not stat.S_ISDIR(st.st_mode):
+        return "stale"
+
+    dot_git = repo_dir / ".git"
+    try:
+        git_st = os.stat(dot_git)
+    except (FileNotFoundError, NotADirectoryError):
+        return "stale"
+    except OSError:
+        return "transient_error"
+
+    if stat.S_ISDIR(git_st.st_mode):
+        try:
+            head_st = os.stat(dot_git / "HEAD")
+        except (FileNotFoundError, NotADirectoryError):
+            return "stale"
+        except OSError:
+            return "transient_error"
+        return "valid" if stat.S_ISREG(head_st.st_mode) else "stale"
+
+    if stat.S_ISREG(git_st.st_mode):
+        try:
+            first_line = dot_git.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return "stale"
+        except OSError:
+            return "transient_error"
+        if not first_line.startswith("gitdir:"):
+            return "stale"
+        raw = first_line.removeprefix("gitdir:").strip()
+        if not raw:
+            return "stale"
+        candidate = Path(raw)
+        resolved = candidate if candidate.is_absolute() else (repo_dir / candidate).resolve()
+        try:
+            head_st = os.stat(resolved / "HEAD")
+        except (FileNotFoundError, NotADirectoryError):
+            return "stale"
+        except OSError:
+            return "transient_error"
+        return "valid" if stat.S_ISREG(head_st.st_mode) else "stale"
+
+    return "stale"
+
+
+def _find_git_root(path: Path) -> Path | None:
+    """Resolve ``path`` (an existing dir inside a git repo) to its main checkout root, or ``None``."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return None
+    if not resolved.is_dir():
+        return None
+    for candidate in (resolved, *resolved.parents):
+        git_dir = _resolve_git_dir(candidate)
+        if git_dir is None:
+            continue
+        if (candidate / ".git").is_file() and "/.git/modules/" not in git_dir.as_posix():
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file():
+                try:
+                    raw_common = commondir_file.read_text(encoding="utf-8").strip()
+                    if raw_common:
+                        common_path = (git_dir / raw_common).resolve()
+                        if common_path.name == ".git" and common_path.is_dir():
+                            return common_path.parent
+                except OSError:
+                    pass
+        return candidate
     return None
 
 
@@ -585,6 +669,61 @@ def _save_registry(path: Path, targets: list[RepoTarget]) -> None:
     os.replace(tmp, path)
 
 
+def _load_hub_targets(
+    reg_path: Path,
+    *,
+    skip_qodo: bool = False,
+) -> tuple[list[RepoTarget], set[str], set[Path]]:
+    """Load hub targets from ``reg_path``, auto-pruning deleted or non-git entries atomically."""
+    used_slugs: set[str] = set()
+    seen_paths: set[Path] = set()
+    targets: list[RepoTarget] = []
+    pruned_paths: list[str] = []
+    changed = False
+
+    for saved in _load_registry(reg_path):
+        saved_path = Path(saved["repo_path"]).resolve()
+        state = _classify_repo_root(saved_path)
+        if state == "stale":
+            pruned_paths.append(str(saved_path))
+            changed = True
+            continue
+        if state == "transient_error":
+            log.warning("skipping_prune_transient_error path=%s", saved_path)
+        if saved_path in seen_paths:
+            changed = True
+            continue
+        seen_paths.add(saved_path)
+        label = saved.get("label") or saved_path.name
+        slug = _slugify(label, used_slugs)
+        out_dir = (
+            Path(saved["out_dir"]).resolve()
+            if saved.get("out_dir")
+            else (saved_path / ".pi" / "tmp" / "statuspage").resolve()
+        )
+        if state == "valid":
+            out_dir.mkdir(parents=True, exist_ok=True)
+        targets.append(
+            RepoTarget(
+                slug=slug,
+                label=label,
+                repo_path=saved_path,
+                out_dir=out_dir,
+                config_path=None,
+                skip_qodo=skip_qodo,
+            )
+        )
+
+    if pruned_paths:
+        log.info("pruned_stale_repos count=%d paths=%s", len(pruned_paths), pruned_paths)
+    if changed and reg_path.is_file():
+        try:
+            _save_registry(reg_path, targets)
+        except OSError as exc:
+            log.warning("failed_to_persist_pruned_registry path=%s error=%s", reg_path, exc)
+    return targets, used_slugs, seen_paths
+
+
 def watch_targets(
     targets_source: list[RepoTarget] | Callable[[], list[RepoTarget]],
     *,
@@ -774,7 +913,10 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         usage_sessions_dir: Path | None = None,
     ) -> None:
         self.targets_lock = threading.RLock()
-        self.targets = list(targets)
+        loaded_targets = list(targets)
+        if hub_mode and not loaded_targets and registry_path is not None and registry_path.is_file():
+            loaded_targets, _used, _seen = _load_hub_targets(registry_path, skip_qodo=default_skip_qodo)
+        self.targets = loaded_targets
         self.targets_by_slug = {t.slug: t for t in self.targets}
         self.multi_repo = multi_repo or hub_mode
         self.hub_mode = hub_mode
@@ -803,6 +945,35 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         with self.targets_lock:
             return self.targets_by_slug.get(slug)
 
+    def prune_stale_targets(self) -> list[str]:
+        """Remove registered repos whose directory no longer exists or is no longer a git repository."""
+        with self.targets_lock:
+            kept: list[RepoTarget] = []
+            pruned_slugs: list[str] = []
+            pruned_paths: list[str] = []
+            for target in self.targets:
+                state = _classify_repo_root(target.repo_path)
+                if state == "stale":
+                    pruned_slugs.append(target.slug)
+                    pruned_paths.append(str(target.repo_path))
+                else:
+                    if state == "transient_error":
+                        log.warning("skipping_prune_transient_error slug=%s path=%s", target.slug, target.repo_path)
+                    kept.append(target)
+            if not pruned_slugs:
+                return []
+            self.targets = kept
+            self.targets_by_slug = {t.slug: t for t in kept}
+            self.out_dir = str(self.targets[0].out_dir) if self.targets else ""
+            self.repos_version += 1
+            if self.registry_path is not None:
+                try:
+                    _save_registry(self.registry_path, self.targets)
+                except OSError as exc:
+                    log.warning("failed_to_persist_pruned_registry path=%s error=%s", self.registry_path, exc)
+        log.info("pruned_stale_repos count=%d slugs=%s paths=%s", len(pruned_slugs), pruned_slugs, pruned_paths)
+        return pruned_slugs
+
     def register_repo(
         self,
         repo_path: Path,
@@ -812,9 +983,13 @@ class StatusPageHTTPServer(ThreadingHTTPServer):
         config_path: Path | None = None,
         skip_qodo: bool | None = None,
     ) -> tuple[RepoTarget, bool]:
-        resolved_repo = repo_path.resolve()
-        if not resolved_repo.is_dir() or _resolve_git_dir(resolved_repo) is None:
-            raise ValueError(f"not a git repository: {resolved_repo}")
+        resolved_input = repo_path.resolve()
+        if not resolved_input.is_dir():
+            raise ValueError(f"directory does not exist: {resolved_input}")
+        git_root = _find_git_root(resolved_input)
+        if git_root is None:
+            raise ValueError(f"not a git repository: {resolved_input}")
+        resolved_repo = git_root
         resolved_out = (
             out_dir.resolve() if out_dir is not None else (resolved_repo / ".pi" / "tmp" / "statuspage").resolve()
         )
@@ -1238,6 +1413,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/repos.json":
+            self.server.prune_stale_targets()
             targets = self.server.snapshot_targets()
             self._send_json(
                 200,
@@ -1371,8 +1547,12 @@ def _try_register_remote(port: int, specs: list[str]) -> tuple[bool, list[str]]:
 
     lines: list[str] = []
     for spec in specs:
+        explicit_label = "=" in spec.strip() and not Path(spec.strip()).exists()
         label, repo_path = _parse_repo_spec(spec)
-        body = json.dumps({"repo_path": str(repo_path), "label": label}).encode("utf-8")
+        payload: dict[str, str] = {"repo_path": str(repo_path)}
+        if explicit_label:
+            payload["label"] = label
+        body = json.dumps(payload).encode("utf-8")
         req = Request(
             f"{base}/api/repos",
             data=body,
@@ -1408,32 +1588,20 @@ def build_targets(args: argparse.Namespace) -> tuple[list[RepoTarget], bool]:
         reg_path = (
             Path(args.registry).expanduser().resolve() if getattr(args, "registry", "") else DEFAULT_REGISTRY_PATH
         )
-        for saved in _load_registry(reg_path):
-            saved_path = Path(saved["repo_path"]).resolve()
-            if saved_path in seen_paths or not saved_path.is_dir() or _resolve_git_dir(saved_path) is None:
-                continue
-            seen_paths.add(saved_path)
-            label = saved.get("label") or saved_path.name
-            slug = _slugify(label, used_slugs)
-            out_dir = (
-                Path(saved["out_dir"]).resolve()
-                if saved.get("out_dir")
-                else (saved_path / ".pi" / "tmp" / "statuspage").resolve()
-            )
-            out_dir.mkdir(parents=True, exist_ok=True)
-            targets.append(
-                RepoTarget(
-                    slug=slug,
-                    label=label,
-                    repo_path=saved_path,
-                    out_dir=out_dir,
-                    config_path=None,
-                    skip_qodo=bool(args.skip_qodo),
-                )
-            )
+        targets, used_slugs, seen_paths = _load_hub_targets(reg_path, skip_qodo=bool(args.skip_qodo))
 
     for spec in raw_dirs:
+        explicit_label = "=" in spec.strip() and not Path(spec.strip()).exists()
         label, repo_path = _parse_repo_spec(spec)
+        if hub_mode:
+            if not repo_path.is_dir():
+                raise ValueError(f"directory does not exist: {repo_path}")
+            git_root = _find_git_root(repo_path)
+            if git_root is None:
+                raise ValueError(f"not a git repository: {repo_path}")
+            repo_path = git_root
+            if not explicit_label:
+                label = repo_path.name
         if repo_path in seen_paths:
             continue
         seen_paths.add(repo_path)
@@ -1482,7 +1650,12 @@ def main(argv: list[str] | None = None) -> int:
     registry_path = (
         Path(args.registry).expanduser().resolve() if args.registry else (DEFAULT_REGISTRY_PATH if hub_mode else None)
     )
-    targets, multi_repo = build_targets(args)
+    try:
+        targets, multi_repo = build_targets(args)
+    except ValueError as exc:
+        log.warning("invalid_repo_target error=%s", exc)
+        print(f"statuspage: {exc}", file=sys.stderr, flush=True)
+        return 1
     if registry_path is not None:
         _save_registry(registry_path, targets)
     stop_event = threading.Event()
