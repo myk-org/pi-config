@@ -15,11 +15,13 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import type { AgentConfig, AgentDiscoveryResult } from "./agents.js";
-import { buildSubagentChildSpec } from "./subagent-child-spec.js";
+import { buildSubagentChildSpec, type SubagentModelRegistryLike } from "./subagent-child-spec.js";
 import { appendModelUsageRecords, normalizeUsage, type ModelUsageSummary } from "./usage-recording.js";
 import {
   djb2Hash,
@@ -701,7 +703,7 @@ export function registerAsyncAgents(
     discoverAgents?: (cwd: string, scope: "both") => Pick<AgentDiscoveryResult, "agents">;
   } = {},
 ): {
-  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
+  spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string; thinking?: ThinkingLevel }; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
   killAsyncAgent: (target: string, origin?: AsyncKillOrigin) => { killed: string[]; errors: string[] };
   reviveAsyncJob: (jobRef: AsyncStatusJobView | string) => Promise<ReviveJobResult>;
   /** The full job record: callers read `taskStorePath` and the delivery flags off it. */
@@ -1665,7 +1667,7 @@ export function registerAsyncAgents(
     task: string,
     cwd: string,
     agents: AgentConfig[],
-    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState },
+    options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string; thinking?: ThinkingLevel }; chain?: AsyncChainState },
   ): { id: string; error?: string; model?: string } {
     const agent = agents.find(a => a.name === agentName);
     if (!agent) return { id: "", error: `Unknown agent: "${agentName}"` };
@@ -1752,6 +1754,17 @@ export function registerAsyncAgents(
       extraEnv.PI_REVIEW_BASE_BRANCH = baseBranch;
       extraEnv.PI_HAS_PR = hasPr;
     }
+    let resolvedParentThinkingLevel: ThinkingLevel | undefined = options?.parentThinkingLevel;
+    if (resolvedParentThinkingLevel === undefined) {
+      try {
+        const current = pi.getThinkingLevel?.();
+        if (isThinkingLevel(current)) resolvedParentThinkingLevel = current;
+      } catch (err) {
+        log.debug("async_spawn_get_thinking_level_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     const spec = buildSubagentChildSpec({
       mode: "async",
       agentName,
@@ -1761,6 +1774,9 @@ export function registerAsyncAgents(
       persistSession,
       parentModelId: options?.parentModelId,
       parentProvider: options?.parentProvider,
+      parentModel: options?.parentModel ?? (liveCtx?.model as Model<Api> | undefined),
+      modelRegistry: options?.modelRegistry ?? (liveCtx?.modelRegistry as SubagentModelRegistryLike | undefined),
+      parentThinkingLevel: resolvedParentThinkingLevel,
       parentSessionId,
       displayName: options?.name,
       parentPidashSessionId: `${process.pid}:${process.cwd()}`,

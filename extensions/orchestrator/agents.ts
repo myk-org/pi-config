@@ -12,6 +12,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
+import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 
 const log = createLogger("agents");
 
@@ -26,6 +27,7 @@ export interface AgentConfig {
 	tools?: string[];
 	model?: string;
 	provider?: string;
+	thinking?: ThinkingLevel;
 	systemPrompt: string;
 	source: "user" | "project" | "package";
 	filePath: string;
@@ -283,12 +285,35 @@ function loadAgentsFromDir(dir: string, source: "user" | "project" | "package"):
 			.map((t: string) => t.trim())
 			.filter(Boolean);
 
+		let thinking: ThinkingLevel | undefined;
+		if (frontmatter.thinking !== undefined) {
+			const rawThinking = typeof frontmatter.thinking === "string" ? frontmatter.thinking.trim() : "";
+			if (rawThinking !== "") {
+				if (isThinkingLevel(rawThinking)) {
+					thinking = rawThinking;
+				} else {
+					log.warn("agent_frontmatter_invalid_thinking", {
+						agent: frontmatter.name,
+						filePath,
+						thinking: rawThinking,
+					});
+				}
+			} else if (typeof frontmatter.thinking !== "string") {
+				log.warn("agent_frontmatter_invalid_thinking", {
+					agent: frontmatter.name,
+					filePath,
+					thinking: String(frontmatter.thinking),
+				});
+			}
+		}
+
 		agents.push({
 			name: frontmatter.name,
 			description: frontmatter.description,
 			tools: tools && tools.length > 0 ? tools : undefined,
 			model: typeof frontmatter.model === "string" ? frontmatter.model.trim() || undefined : undefined,
 			provider: typeof frontmatter.provider === "string" ? frontmatter.provider.trim() || undefined : undefined,
+			...(thinking !== undefined ? { thinking } : {}),
 			systemPrompt: included.body,
 			source,
 			filePath,

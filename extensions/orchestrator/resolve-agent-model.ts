@@ -1,20 +1,23 @@
 /**
- * Resolve effective model/provider for an agent.
+ * Resolve effective model/provider/thinking for an agent.
  * Each field resolved independently through priority chain:
- * explicit > agent_overrides[name] > agent frontmatter > agent_provider/agent_model setting > parent
- * null in overrides = skip settings, use parent directly.
+ * - model/provider: explicit > agent_overrides[name] > agent frontmatter > agent_provider/agent_model setting > parent
+ *   (null in overrides = skip settings & frontmatter, use parent directly)
+ * - thinking: explicit > agent_overrides[name] > agent frontmatter > undefined
+ *   (null in overrides = skip frontmatter, inherit parent/default)
  */
 
+import { isThinkingLevel, type ThinkingLevel } from "../shared/thinking-levels.js";
 import { getSetting } from "./project-settings.js";
 
 export function resolveAgentModelProvider(
   agentName: string,
-  agent: { model?: string; provider?: string },
+  agent: { model?: string; provider?: string; thinking?: ThinkingLevel },
   parentModelId: string | undefined,
   parentProvider: string | undefined,
   cwd: string,
-  explicit?: { model?: string; provider?: string },
-): { model: string | undefined; provider: string | undefined } {
+  explicit?: { model?: string; provider?: string; thinking?: ThinkingLevel },
+): { model: string | undefined; provider: string | undefined; thinking?: ThinkingLevel } {
   const overrides = getSetting(cwd, "agent_overrides");
   const override = overrides[agentName];
 
@@ -39,5 +42,21 @@ export function resolveAgentModelProvider(
     return agent.provider || getSetting(cwd, "agent_provider") || parentProvider || undefined;
   }
 
-  return { model: resolveModel(), provider: resolveProvider() };
+  // Thinking priority: explicit > agent_overrides[name] > agent frontmatter > undefined
+  // null in overrides = skip frontmatter, inherit parent/default.
+  function resolveThinking(): ThinkingLevel | undefined {
+    if (explicit?.thinking && isThinkingLevel(explicit.thinking)) return explicit.thinking;
+    if (override) {
+      if (override.thinking === null) return undefined;
+      if (override.thinking && isThinkingLevel(override.thinking)) return override.thinking;
+    }
+    return agent.thinking && isThinkingLevel(agent.thinking) ? agent.thinking : undefined;
+  }
+
+  const thinking = resolveThinking();
+  return {
+    model: resolveModel(),
+    provider: resolveProvider(),
+    ...(thinking !== undefined ? { thinking } : {}),
+  };
 }

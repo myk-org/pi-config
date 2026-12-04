@@ -538,6 +538,11 @@ export function SettingsPanel({ sendCmd, onMessage, notify, cwd }: Props) {
                       )}
                     </div>
                     <div className="text-[10px] text-muted-foreground break-words mt-0.5">{def.description}</div>
+                    {def.type === "agent_overrides" && (
+                      <div className="text-[10px] text-muted-foreground/85 break-all mt-0.5 font-mono">
+                        {`{"<agent>": {"provider"?: "...", "model"?: "...", "thinking"?: "off|minimal|low|medium|high|xhigh|max|null"}}`}
+                      </div>
+                    )}
                     <div className="text-[10px] text-muted-foreground/85 mt-0.5 break-all">
                       default: {displayValue(def.default) || "—"}
                       {def.env && <> · env: <code>{def.env}</code></>}

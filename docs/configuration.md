@@ -300,18 +300,22 @@ export PI_ADVISOR_INTERVAL_TURNS=5
 
 ### `agent_overrides`
 
+`agent_overrides` applies to **all discovered agents** — bundled agents as well as custom user (`~/.pi/agent/agents/`) and project (`.pi/agents/`) agents, keyed by the agent's `name:` frontmatter.
+
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `agent_overrides` | object | `{}` | none | Per-agent provider/model overrides. | Highest-precedence settings layer for subagent model routing. |
-| `provider` | string or `null` | inherited | none | Provider override for a named agent. | `null` means inherit the parent provider directly. |
-| `model` | string or `null` | inherited | none | Model override for a named agent. | `null` means inherit the parent model directly. |
+| `agent_overrides` | object | `{}` | none | Per-agent provider, model, and thinking level overrides. | Highest-precedence settings layer for subagent model and thinking routing across bundled and custom user/project agents. |
+| `provider` | string or `null` | inherited | none | Provider override for a named agent. | `null` skips frontmatter and `agent_provider`, inheriting the parent provider directly. |
+| `model` | string or `null` | inherited | none | Model override for a named agent. | `null` skips frontmatter and `agent_model`, inheriting the parent model directly. |
+| `thinking` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` or `null` | inherited | none | Thinking level override passed via `--thinking` when spawning the subagent. | `null` skips `thinking:` frontmatter and inherits the parent/default behavior. If the configured level is unsupported by the resolved target model (for example `xhigh`/`max` on a model without those levels, or a reasoning level on a non-reasoning model), Pi logs a structured `subagent` warning and falls back to the parent session's active thinking level clamped to the target model's supported levels. |
 
-| Resolution priority | Source |
-|---|---|
-| 1 | `agent_overrides[name]` |
-| 2 | Agent frontmatter (`provider`, `model`) |
-| 3 | `agent_provider` / `agent_model` |
-| 4 | Parent session provider/model |
+| Resolution priority | Model / Provider | Thinking level |
+|---|---|---|
+| 1 | Explicit call override (`subagent(model=...)`) | Explicit call override (if provided) |
+| 2 | `agent_overrides[name]` (`null` → parent) | `agent_overrides[name].thinking` (`null` → inherit parent/default) |
+| 3 | Agent frontmatter (`provider`, `model`) | Agent frontmatter (`thinking`) |
+| 4 | `agent_provider` / `agent_model` | Parent/default (no `--thinking` flag emitted) |
+| 5 | Parent session provider/model | — |
 
 ```json
 {
@@ -320,11 +324,16 @@ export PI_ADVISOR_INTERVAL_TURNS=5
   "agent_overrides": {
     "debugger": {
       "provider": null,
-      "model": null
+      "model": null,
+      "thinking": null
     },
     "reviewer": {
       "provider": "anthropic",
-      "model": "claude-sonnet"
+      "model": "claude-sonnet",
+      "thinking": "high"
+    },
+    "my-custom-agent": {
+      "thinking": "low"
     }
   }
 }

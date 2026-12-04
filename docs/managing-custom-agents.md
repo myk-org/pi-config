@@ -57,7 +57,7 @@ Use these fields:
 - `description` — a short summary of what the agent is for
 - `tools` — a comma-separated allowlist such as `read, bash` or `read, write, edit, bash`
 
-You can also add optional `provider` and `model` frontmatter if you want that agent to prefer a specific backend.
+You can also add optional `provider`, `model`, and `thinking` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) frontmatter if you want that agent to prefer a specific backend or reasoning level.
 
 > **Note:** Project agents under `.pi/agents/` are confirmed with you before the first dispatch in a session. Set `confirmProjectAgents: false` on a `subagent` call to skip the prompt.
 
@@ -158,9 +158,9 @@ If your new agent is “like the existing one, but stricter,” copy the shape o
 
 This gets you productive faster than inventing a brand-new prompt structure.
 
-### Pin a provider or model for one agent
+### Pin a provider, model, or thinking level for one agent
 
-If one specialist works better on a specific backend, set defaults in project settings:
+`agent_overrides` applies to **both bundled agents and your own custom user (`~/.pi/agent/agents/`) and project (`.pi/agents/`) agents** — key each entry by the agent's `name:` frontmatter:
 
 ```json
 {
@@ -169,15 +169,21 @@ If one specialist works better on a specific backend, set defaults in project se
   "agent_overrides": {
     "test-runner": {
       "provider": "anthropic",
-      "model": "claude-sonnet-4-5"
+      "model": "claude-sonnet-4-5",
+      "thinking": "low"
+    },
+    "my-custom-auditor": {
+      "thinking": "high"
     }
   }
 }
 ```
 
-Use this when one agent needs a different model from the rest of your session. See [Configuration & Settings](configuration.html) for details.
+Use this when one agent needs a different model or thinking level from the rest of your session (for example, `low` for fast CLI specialists or `high`/`xhigh` for deeper analysis). You can also edit `provider`, `model`, and `thinking` interactively in `/pi-config-settings` or PiDash.
 
-### Force an agent to inherit the parent session model
+If the configured `thinking` level is not supported by the resolved target model (for example `xhigh` or `max` on a model that only supports up to `high`, or a reasoning level on a non-reasoning model), Pi logs a warning under `subagent` and falls back to the parent session's active thinking level clamped to the target model's supported levels. See [Configuration & Settings](configuration.html) for details.
+
+### Force an agent to inherit the parent session model or thinking level
 
 You can explicitly clear an override with `null`:
 
@@ -186,13 +192,14 @@ You can explicitly clear an override with `null`:
   "agent_overrides": {
     "reviewer": {
       "provider": null,
-      "model": null
+      "model": null,
+      "thinking": null
     }
   }
 }
 ```
 
-This is useful when you want most agents pinned, but one specialist should always follow the current session.
+This skips agent frontmatter (`provider`, `model`, `thinking`) and default `agent_provider`/`agent_model` settings so that specialist always follows the current session.
 
 ### Prefer workflow agents for long or structured jobs
 
@@ -203,7 +210,7 @@ If the agent needs multiple phases, parallel reviewers, scheduled runs, or backg
 - **Pi does not pick the new agent:** Confirm the file is a `.md` under `.pi/agents/` or `~/.pi/agent/agents/`, and that the frontmatter includes both `name:` and `description:`. Agents are discovered on every `subagent` call, so no session restart is needed — but rules are assembled at session start, so rule changes do need one.
 - **Pi picks the wrong specialist:** Make your routing rule more explicit. If the task is really workflow-only, dispatch it from a slash command instead of relying on everyday chat.
 - **The agent has too much authority:** Reduce the `tools:` list first. Many specialists only need `read` and `bash`.
-- **The agent uses the wrong model:** Check `provider:` / `model:` frontmatter and your `agent_provider`, `agent_model`, and `agent_overrides` settings. See [Configuration & Settings](configuration.html) for details.
+- **The agent uses the wrong model or thinking level:** Check `provider:` / `model:` / `thinking:` frontmatter and your `agent_provider`, `agent_model`, and `agent_overrides` settings (unsupported thinking levels automatically warn and fall back to the parent session's clamped thinking level). See [Configuration & Settings](configuration.html) for details.
 - **A project agent is never offered:** It is listed only when `agentScope` includes `project` (the default is `both`), and the first use in a session asks for confirmation.
 - **A project-level agent is not found from a subdirectory:** Subdirectories are fine — `.pi/agents/` is resolved by walking up from the working directory. The usual causes are that no `.pi/agents/` directory exists in any ancestor, or that the file is silently skipped because its frontmatter is missing `name:` or `description:` (both are required).
 

@@ -31,6 +31,7 @@ import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earend
 import {
   EMPTY_VALUE_SENTINEL,
   SETTINGS_KEYS,
+  type AgentOverrides,
   type SettingsKeyDef,
   type SettingSource,
   type SettingsScope,
@@ -465,11 +466,11 @@ export function buildCategoryItems(
             const raw = readSettingsFile(scopeFile);
             const scopeOverrides =
               raw && typeof raw[key] === "object" && raw[key] !== null && !Array.isArray(raw[key])
-                ? (raw[key] as Record<string, { provider?: string | null; model?: string | null }>)
+                ? (raw[key] as AgentOverrides)
                 : {};
             log.debug("settings_agent_overrides_open", editScope, Object.keys(scopeOverrides).length);
             return new AgentOverridesSubmenu(
-              "Agent overrides — per-agent provider/model",
+              "Agent overrides — per-agent provider/model/thinking",
               scopeOverrides,
               availableAgents,
               theme,
