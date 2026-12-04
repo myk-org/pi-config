@@ -9962,18 +9962,34 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
       const { stripped: withoutQuotedHeredocs, quotedHeredocs } = extractQuotedHeredocs(script);
 
       const paramTransformRe = /\$\{[A-Za-z_][A-Za-z0-9_]*[#%/:,^]/;
+      const isSafeReadOnlyPiToolPath = (token: string): boolean => {
+        const piIdx = token.search(/\.pi\b/i);
+        if (piIdx === -1) return false;
+        const fromPi = token.slice(piIdx);
+        if (/\.\.|[*?[{`$]|pi-config-settings|state\.db|approval[-_]?hmac[-_]?key/i.test(fromPi)) {
+          return false;
+        }
+        // Only exempt concrete literal script/asset file paths under `.pi/agent/npm/`
+        // (e.g. `$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py`).
+        return /(?:^|\/)\.pi\/agent\/npm\/[A-Za-z0-9_.@/-]+\.[A-Za-z0-9]+$/i.test(token);
+      };
       const isPiSettingsFragmentVal = (val: string): boolean => {
         if (/pi-config(?!\/)|settings\.json/i.test(val)) return true;
-        // A `.pi` path component is a settings fragment when it ends at `.pi`/`.pi/`/`.pi/.`,
-        // traverses via `..`, starts a `pi*` entry right under `.pi/`, or contains dynamic
-        // expansion/globs directly under `.pi/`. Concrete deeper paths such as
-        // `$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py` or
-        // `.pi/tmp/httpd.log` are not settings fragments.
-        return /\.pi(?:\/?(?:$|[\s"'`;|&)])|\/\.+(?:$|\/|[\s"'`;|&)])|\/[^\s"'`;|&)]*\.\.|\/pi|\/[^/\s"'`;|&)]*[$*?[{`])/i.test(
-          val,
-        );
+        if (!/\.pi\b/i.test(val)) return false;
+        // Fail closed on every `.pi` reference (including `.pi`, `.pi/tmp`, `.pi/data`, `.pi/run`)
+        // unless every `.pi`-bearing token in `val` is a concrete literal file under `.pi/agent/npm/`.
+        const piTokens = val.match(/[^\s"'`;|&)]*\.pi[^\s"'`;|&)]*/gi) ?? [];
+        return piTokens.length === 0 || !piTokens.every(isSafeReadOnlyPiToolPath);
       };
       const isProvablySafePiTmpTarget = (target: string): boolean => {
+        // Strictly literal path directly inside `.pi/tmp/` (zero variables `$`, zero `..`,
+        // zero globs, zero subdirs) — cannot escape `.pi/tmp/` at runtime.
+        if (/\.\.|[$*?[{`]|pi-config-settings/i.test(target)) return false;
+        return /^(?:(?:~|\.)\/|\/[^\s$*?[{}]*\/)?\.pi\/tmp\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/i.test(
+          target,
+        );
+      };
+      const isSafeNonSettingsPiTmpLogTarget = (target: string): boolean => {
         if (/\.\.|[*?[{`]|pi-config-settings/i.test(target)) return false;
         const m = /^(?:(?:~|\$HOME|\$\{HOME\}|\$PWD|\$\{PWD\}|\.)\/|\/[^\s$*?[{}]*\/)?\.pi\/tmp\/([^/\s]+)$/i.exec(
           target,
@@ -10097,7 +10113,9 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
       const vars = new Map(parentVars);
       let sawPiPathVar = [...parentVars.values()].some((v) => /\.pi\b/i.test(v));
       let sawPiFragmentVar = [...parentVars.values()].some(isPiSettingsFragmentVal);
-      let sawStateDbFragmentVar = false;
+      let sawStateDbFragmentVar = [...parentVars.values()].some((v) =>
+        /\.pi\/(?:data|run)|state\.db|restricted_folder_approvals|tool_host_approvals/i.test(v),
+      );
       let pipeBuffer: string[] = [];
       const priorFileWriteTexts: string[] = [];
 
@@ -10255,9 +10273,10 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
           return "settings";
         }
         // Fail closed when a shell redirect (`>` / `>>` / `tee` / `sponge`) writes via `.pi/`
-        // traversal, a direct dynamic/glob child of `.pi/`, parameter transformation on a `.pi`
-        // path var, or unresolved variables after an earlier `.pi`/settings fragment assignment
-        // (while allowing provably confined `.pi/tmp/` log targets).
+        // traversal, a direct dynamic/glob child of `.pi/`, `.pi/data/`, `.pi/run/`, or `.pi/tmp/`,
+        // parameter transformation on a `.pi` path var, or unresolved variables after an earlier
+        // `.pi`/settings/state fragment assignment (only strictly literal `.pi/tmp/<name>` targets
+        // with zero `$` are exempted once a fragment var is armed).
         const writeTargets = extractWriteTargets(
           expandedSeg,
           expandedTokens,
@@ -10266,8 +10285,16 @@ export async function evaluateBashPolicy(input: BashPolicyInput): Promise<BashPo
         );
         for (const clean of writeTargets) {
           if (
+            /\.pi\/(?:data|run)\/[^/\s"'`;|&)]*[$*?[{`]/i.test(clean) ||
+            (sawStateDbFragmentVar && /(?:\.pi\/|\$)/i.test(clean) && !isProvablySafePiTmpTarget(clean))
+          ) {
+            enfLog.debug("protected_state_db_dynamic_redirect_blocked", "target", clean);
+            return "state_db";
+          }
+          if (
             /\.pi\/[^\s"'`;|&)]*\.\./i.test(clean) ||
-            /\.pi\/[^/\s"'`;|&)]*[$*?[{`]/i.test(clean)
+            /\.pi\/[^/\s"'`;|&)]*[$*?[{`]/i.test(clean) ||
+            (/\.pi\/tmp\/[^/\s"'`;|&)]*[$*?[{`]/i.test(clean) && !isSafeNonSettingsPiTmpLogTarget(clean))
           ) {
             enfLog.debug("protected_settings_dynamic_pi_redirect_blocked", "target", clean);
             return "settings";

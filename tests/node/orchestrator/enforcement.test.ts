@@ -5165,10 +5165,27 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"; D="\${HTTPD%/agent/*}"; echo {} > "$D/$SETTINGS"`,
       `X="$(echo '{}' > .pi/$SETTINGS)"`,
       `PI_DIR=.pi; echo {} | tee /tmp/a.log "$PI_DIR/$SETTINGS"`,
+      `D=.pi/tmp; echo x > "$D/$X"`,
+      `echo x > ".pi/tmp/$X"`,
+      `P=.pi; echo x > ".pi/tmp/x$F.log"`,
+      `D=.pi/tmp; echo x > "$D/x$F.log"`,
     ]) {
       const res = await runBash(cmd);
       assert.equal(res?.block, true, `variable-fragment settings write must be blocked: ${cmd}`);
       assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks dynamic redirects into .pi/data or .pi/run targeting state.db (#1664)", async () => {
+    for (const cmd of [
+      `D=.pi/data; echo x > "$D/$X"`,
+      `D=.pi/run; echo x > "$D/$X"`,
+      `echo x > ".pi/data/$X"`,
+      `echo x > ".pi/run/$X"`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, `dynamic state storage redirect must be blocked: ${cmd}`);
+      assert.match(res?.reason ?? "", /state\.db/i);
     }
   });
   // ── Issue #1073: session scope + per-pattern explanation ────────
