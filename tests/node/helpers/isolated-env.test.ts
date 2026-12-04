@@ -344,4 +344,17 @@ describe("isolated-env helpers (#1626)", () => {
 			}
 		}
 	});
+
+	it("isolatedChildEnv strips PI_AGENT_NAME so subagent role does not leak into child tests (#1674)", () => {
+		const homeDir = makeTempDir("isolated-child-agent-name-");
+		const saved = process.env.PI_AGENT_NAME;
+		process.env.PI_AGENT_NAME = "git-expert";
+		try {
+			const env = isolatedChildEnv(homeDir);
+			assert.equal(env.PI_AGENT_NAME, undefined);
+		} finally {
+			if (saved === undefined) delete process.env.PI_AGENT_NAME;
+			else process.env.PI_AGENT_NAME = saved;
+		}
+	});
 });
