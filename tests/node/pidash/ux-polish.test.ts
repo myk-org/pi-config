@@ -570,18 +570,19 @@ describe("SessionSidebar UI sections (#1448, #1499)", () => {
     assert.equal(badge.textContent?.trim(), "1");
   });
 
-  it("shows an attention count badge on a collapsed Coms section header", async () => {
+  it("shows an attention count badge on a collapsed peer-only project header", async () => {
     installMockStorage();
     const { container } = installReactDomShim();
     const root = createRoot(container);
     mounted.push(root);
 
     const sessions = [
-      makeSession("s-coms-wait", {
+      makeSession("s-peer-wait", {
         name: "Waiting Peer",
-        cwd: "/work/repo",
+        cwd: "/work/sandboxes/pi-peer-1/workspace",
         comsProject: "team-proj",
         comsName: "peer-1",
+        supervisedPeer: true,
         activity: "waiting_for_input",
       }),
     ];
@@ -599,13 +600,15 @@ describe("SessionSidebar UI sections (#1448, #1499)", () => {
       onToggleArchive: () => {},
     })));
 
-    const comsHeader = elements(container, "div").find(
-      (el) => el.getAttribute("role") === "button" && (el.textContent ?? "").includes("Coms"),
+    const comsSection = elements(container, "div").find((el) => el.getAttribute("data-section") === "coms");
+    assert.equal(comsSection, undefined);
+    const projectHeader = elements(container, "div").find(
+      (el) => el.getAttribute("role") === "button" && (el.textContent ?? "").includes("team-proj"),
     );
-    assert.ok(comsHeader);
-    await act(async () => comsHeader.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    assert.equal(comsHeader.getAttribute("aria-expanded"), "false");
-    const badge = elements(comsHeader, "span").find((el) => el.getAttribute("data-attention-badge") === "true");
+    assert.ok(projectHeader);
+    await act(async () => projectHeader.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    assert.equal(projectHeader.getAttribute("aria-expanded"), "false");
+    const badge = elements(projectHeader, "span").find((el) => el.getAttribute("data-attention-badge") === "true");
     assert.ok(badge);
     assert.equal(badge.textContent?.trim(), "1");
   });
@@ -677,46 +680,6 @@ describe("SessionSidebar UI sections (#1448, #1499)", () => {
     assert.match(cls, /\boverflow-x-hidden\b/);
     const renderedRows = elements(scrollList, "div").filter((el) => Boolean(el.getAttribute("data-session-id")));
     assert.equal(renderedRows.length, 20);
-  });
-
-  it("shows an attention count badge on a collapsed Coms sub-project header", async () => {
-    installMockStorage();
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-
-    const sessions = [
-      makeSession("s-coms-sub", {
-        name: "Subproject Peer",
-        cwd: "/work/repo",
-        comsProject: "team-proj",
-        comsName: "peer-1",
-        activity: "waiting_for_input",
-      }),
-    ];
-
-    await act(async () => root.render(createElement(SessionSidebar, {
-      sessions,
-      activeSessionId: null,
-      connected: true,
-      onSelect: () => {},
-      collapsed: false,
-      onToggle: () => {},
-      pinnedSessionIds: new Set(),
-      archivedSessionIds: new Set(),
-      onTogglePin: () => {},
-      onToggleArchive: () => {},
-    })));
-
-    const subHeader = elements(container, "div").find(
-      (el) => el.getAttribute("role") === "button" && (el.textContent ?? "").includes("team-proj"),
-    );
-    assert.ok(subHeader);
-    await act(async () => subHeader.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    assert.equal(subHeader.getAttribute("aria-expanded"), "false");
-    const badge = elements(subHeader, "span").find((el) => el.getAttribute("data-attention-badge") === "true");
-    assert.ok(badge);
-    assert.equal(badge.textContent?.trim(), "1");
   });
 
   it("expands a collapsed directory group when a waiting session inside it becomes selected", async () => {

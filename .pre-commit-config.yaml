@@ -82,10 +82,12 @@ repos:
         # "index file open failed: Not a directory". Caller GIT_CONFIG_* overrides
         # (such as GIT_CONFIG_GLOBAL=/dev/null) can also break tests that run
         # `git config --global`. PI_SUBAGENT_CHILD makes the subagent tool
-        # early-return, failing the subagent tests from an agent session. Strip
-        # all of them so the gate behaves the same for every committer.
+        # early-return, failing the subagent tests from an agent session. Podman
+        # peer / PiDash bridge env vars can leak unit-test sessions to the live
+        # host PiDash server (#1653). Strip all of them so the gate behaves the
+        # same for every committer.
         entry: >-
-          bash -c 'test -f node_modules/.bin/tsx || { echo "node-tests: run npm install first"; exit 1; }; env -u GIT_INDEX_FILE -u GIT_PREFIX -u GIT_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_NAME npx tsx --test "tests/node/**/*.test.ts"'
+          bash -c 'test -f node_modules/.bin/tsx || { echo "node-tests: run npm install first"; exit 1; }; env -u GIT_INDEX_FILE -u GIT_PREFIX -u GIT_DIR -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_NAME -u PI_COMS_SUPERVISED_PEER -u PI_COMS_CONTAINER_NAME -u PI_COMS_PARENT_SESSION_ID -u PI_PIDASH_BRIDGE_SOCK -u PI_PIDASH_BRIDGE_URL -u PI_PIDASH_BRIDGE_TOKEN -u PI_PIDASH_HOST -u PI_PIDASH_PORT -u PI_PIDIFF_BRIDGE_SOCK -u PI_PIDIFF_HOST -u PI_PIDIFF_PORT npx tsx --test "tests/node/**/*.test.ts"'
         pass_filenames: false
         files: \.(ts|tsx|mts)$|(^|/)(package\.json|tsconfig\.typecheck\.json)$
       - id: sidecar-tests

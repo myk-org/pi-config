@@ -11,6 +11,7 @@
 
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -24,7 +25,12 @@ import {
   spawnDaemon as spawnDaemonGeneric,
   subscribeDaemonSettingsChanged,
 } from "../shared/daemon-manager.js";
-import { clearSettingsCache, getSetting, tryResolveMainCheckoutRoot } from "../orchestrator/project-settings.js";
+import {
+  clearSettingsCache,
+  getSetting,
+  resolveSettingForScope,
+  tryResolveMainCheckoutRoot,
+} from "../orchestrator/project-settings.js";
 import { buildDaemonQrTooltip, clearSlotTooltip, setSlotTooltip } from "../orchestrator/status-bar.js";
 import { extractQaFromSession, jumpToQaPair } from "../orchestrator/qa-overlay.js";
 import { shouldSkipOneshotRegister } from "../shared/oneshot.js";
@@ -647,7 +653,111 @@ export function isPidashConnectableCtx(
   return mode === "rpc" && env.PI_COMS_SUPERVISED_PEER === "1";
 }
 
+const DEFAULT_PIDASH_PORT = 19190;
+const INITIAL_TMPDIR = nearestRealPath(os.tmpdir());
+const INITIAL_PIDASH_PORT = (process.env.PI_PIDASH_PORT || "").trim();
+const INITIAL_PIDASH_BRIDGE_SOCK = (process.env.PI_PIDASH_BRIDGE_SOCK || "").trim();
+
+function nearestRealPath(targetPath: string): string {
+  const absolute = path.resolve(targetPath);
+  const tail: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return absolute;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isInsideTempTree(targetPath: string): boolean {
+  const target = nearestRealPath(targetPath);
+  if (target === INITIAL_TMPDIR || target.startsWith(INITIAL_TMPDIR + path.sep)) return true;
+  const current = nearestRealPath(os.tmpdir());
+  return target === current || target.startsWith(current + path.sep);
+}
+
+function parseValidPidashPort(raw: unknown): number | null {
+  const n = typeof raw === "number" ? raw : Number.parseInt(String(raw ?? "").trim(), 10);
+  return Number.isInteger(n) && n > 0 && n <= 65535 ? n : null;
+}
+
+/**
+ * Under `node:test` (`NODE_TEST_CONTEXT !== undefined`), resolve an explicitly isolated
+ * test PiDash port — or return `null` to refuse auto-connecting to the live host PiDash
+ * server or Podman bridge (#1653).
+ */
+export function resolveIsolatedNodeTestPidashPort(opts: {
+  cwd: string;
+  explicitPort?: number;
+  env?: NodeJS.ProcessEnv;
+  initialPidashPort?: string;
+  initialBridgeSock?: string;
+}): number | null {
+  const env = opts.env ?? process.env;
+  if (env.NODE_TEST_CONTEXT === undefined) return null;
+
+  const explicit = parseValidPidashPort(opts.explicitPort);
+  if (explicit !== null) return explicit;
+
+  const initPort = (opts.initialPidashPort ?? INITIAL_PIDASH_PORT).trim();
+  const initBridgeSock = (opts.initialBridgeSock ?? INITIAL_PIDASH_BRIDGE_SOCK).trim();
+  const bridgeSock = (env.PI_PIDASH_BRIDGE_SOCK || "").trim();
+  const hasBridgeUrlOrToken = Boolean(
+    (env.PI_PIDASH_BRIDGE_URL || "").trim() || (env.PI_PIDASH_BRIDGE_TOKEN || "").trim(),
+  );
+  const rawEnvPort = (env.PI_PIDASH_PORT || "").trim();
+  const parsedEnvPort = parseValidPidashPort(rawEnvPort);
+
+  // 1. Explicit isolated test UDS bridge inside os.tmpdir() (e.g. startHostPidashBridge tests).
+  if (bridgeSock && isInsideTempTree(bridgeSock)) {
+    if (
+      parsedEnvPort !== null &&
+      parsedEnvPort !== DEFAULT_PIDASH_PORT &&
+      (!initBridgeSock || isInsideTempTree(initBridgeSock) || rawEnvPort !== initPort)
+    ) {
+      return parsedEnvPort;
+    }
+    return null;
+  }
+
+  // 2. Explicit isolated project or global settings file inside os.tmpdir().
+  for (const scope of ["project", "global"] as const) {
+    const resolved = resolveSettingForScope(opts.cwd, "pidash_port", scope);
+    if (
+      resolved &&
+      (resolved.source === "P" || resolved.source === "G") &&
+      resolved.path &&
+      isInsideTempTree(resolved.path)
+    ) {
+      const configured = parseValidPidashPort(resolved.value);
+      if (configured !== null && configured !== DEFAULT_PIDASH_PORT) {
+        return configured;
+      }
+    }
+  }
+
+  // 3. Explicit non-default PI_PIDASH_PORT set by the test (never ambient bridge URL/token or inherited port).
+  if (hasBridgeUrlOrToken) return null;
+  if (parsedEnvPort === null || parsedEnvPort === DEFAULT_PIDASH_PORT) return null;
+  if (bridgeSock) {
+    // Non-temp PI_PIDASH_BRIDGE_SOCK is the live Podman bridge; only allow if inherited at
+    // process start and the test explicitly overwrote PI_PIDASH_PORT to a different ephemeral port.
+    if (!initBridgeSock || rawEnvPort === initPort) return null;
+    return parsedEnvPort;
+  }
+  if (initPort && rawEnvPort === initPort) return null;
+  return parsedEnvPort;
+}
+
 export interface PidashRegisterOptions {
+  /** Explicit isolated test port (allows connecting under NODE_TEST_CONTEXT). */
+  port?: number;
   reconnectPollIntervalMs?: number;
   periodicStatusTickMs?: number;
   rpcStatusIntervalMs?: number;
@@ -673,6 +783,7 @@ export function registerPidash(
   const isSubagentChild = process.env.PI_SUBAGENT_CHILD === "1";
   if (!isSubagentChild && shouldSkipOneshotRegister(log)) return;
   const registrationEnv: NodeJS.ProcessEnv = {
+    NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT,
     PI_SUBAGENT_CHILD: process.env.PI_SUBAGENT_CHILD,
     PI_PIDASH_DISABLE: process.env.PI_PIDASH_DISABLE,
     PI_AGENT_NAME: process.env.PI_AGENT_NAME,
@@ -687,10 +798,37 @@ export function registerPidash(
     PI_PIDASH_HOST: process.env.PI_PIDASH_HOST,
     PI_PIDASH_PORT: process.env.PI_PIDASH_PORT,
     PI_PIDASH_BRIDGE_SOCK: process.env.PI_PIDASH_BRIDGE_SOCK,
+    PI_PIDASH_BRIDGE_URL: process.env.PI_PIDASH_BRIDGE_URL,
+    PI_PIDASH_BRIDGE_TOKEN: process.env.PI_PIDASH_BRIDGE_TOKEN,
     PI_COMS_CONTAINER_NAME: process.env.PI_COMS_CONTAINER_NAME,
     PI_COMS_PARENT_SESSION_ID: process.env.PI_COMS_PARENT_SESSION_ID,
   };
-  const canConnectCtx = (ctx: unknown): boolean => isPidashConnectableCtx(ctx, registrationEnv);
+  const projectCwd = process.cwd();
+  const isNodeTest = registrationEnv.NODE_TEST_CONTEXT !== undefined;
+  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDASH_HOST || "").trim());
+  const rawBridgeSock = (registrationEnv.PI_PIDASH_BRIDGE_SOCK || "").trim();
+  const hasRawPidashBridge = Boolean(rawBridgeSock);
+  const hasIsolatedTestBridge = Boolean(rawBridgeSock) && isInsideTempTree(rawBridgeSock);
+  const useBridgeEndpoint = hasRawPidashBridge && (!isNodeTest || hasIsolatedTestBridge);
+  const getPidashCwd = (ctx?: any): string => (typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : projectCwd);
+  const resolveNodeTestPort = (ctx?: any): number | null =>
+    resolveIsolatedNodeTestPidashPort({
+      cwd: getPidashCwd(ctx),
+      explicitPort: opts.port,
+      env: registrationEnv,
+    });
+  const canConnectCtx = (ctx: unknown): boolean => {
+    if (!isPidashConnectableCtx(ctx, registrationEnv)) return false;
+    if (isNodeTest && resolveNodeTestPort(ctx) === null) {
+      log.debug("pidash_autoconnect_blocked_in_node_test", {
+        cwd: getPidashCwd(ctx),
+        hasBridgeSock: hasRawPidashBridge,
+        hasBridgeUrl: Boolean((registrationEnv.PI_PIDASH_BRIDGE_URL || "").trim()),
+      });
+      return false;
+    }
+    return true;
+  };
   const fetchGitStatus = opts.fetchGitStatus ?? getGitStatus;
   const fetchWorktreeSummary = opts.fetchWorktreeSummary ?? getWorktreeSummary;
   const periodicStatusTickMs = opts.periodicStatusTickMs ?? TUI_PERIODIC_STATUS_INTERVAL_MS;
@@ -699,21 +837,23 @@ export function registerPidash(
   const stopPidashDaemon = opts.stopDaemonFn ?? (() => killDaemon("pidash-server", debugLog));
   currentPiEvents = pi.events;
 
-  const projectCwd = process.cwd();
-  const hasExplicitHostEnv = Boolean((registrationEnv.PI_PIDASH_HOST || "").trim());
-  const hasPidashBridge = Boolean((registrationEnv.PI_PIDASH_BRIDGE_SOCK || "").trim());
-  const getPidashCwd = (ctx?: any): string => (typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : projectCwd);
   const getPidashPort = (ctx?: any): number => {
-    if (hasPidashBridge) {
-      const bridgePort = Number.parseInt((registrationEnv.PI_PIDASH_PORT || "").trim(), 10);
-      if (Number.isInteger(bridgePort) && bridgePort > 0 && bridgePort <= 65535) return bridgePort;
+    const explicit = parseValidPidashPort(opts.port);
+    if (explicit !== null) return explicit;
+    if (isNodeTest) {
+      const testPort = resolveNodeTestPort(ctx);
+      if (testPort !== null) return testPort;
     }
-    return Number(getSetting(getPidashCwd(ctx), "pidash_port")) || 19190;
+    if (useBridgeEndpoint) {
+      const bridgePort = parseValidPidashPort(registrationEnv.PI_PIDASH_PORT);
+      if (bridgePort !== null) return bridgePort;
+    }
+    return Number(getSetting(getPidashCwd(ctx), "pidash_port")) || DEFAULT_PIDASH_PORT;
   };
   const getPidashBind = (ctx?: any): string =>
     parseBindAddress(getSetting(getPidashCwd(ctx), "pidash_bind")) ?? DEFAULT_BIND_ADDRESS;
   const getPidashHost = (ctx?: any): string => {
-    if (hasPidashBridge) return "127.0.0.1";
+    if (useBridgeEndpoint) return "127.0.0.1";
     return hasExplicitHostEnv
       ? resolvePidashHost(registrationEnv)
       : resolvePidashConnectHost(getPidashBind(ctx), registrationEnv);
@@ -1473,11 +1613,12 @@ export function registerPidash(
     createWebSocket: opts.createWebSocketFn,
     shouldConnectCtx: (ctx) => isPidashEnabled(ctx) && canConnectCtx(ctx),
     // Only interactive TUI sessions targeting the local host auto-spawn pidash-server; supervised
-    // COMS RPC peers, live subagent children (#1610), and containerized peers (`PI_PIDASH_HOST=...`
-    // or `PI_PIDASH_BRIDGE_SOCK=...`) attach without spawning locally.
+    // COMS RPC peers, live subagent children (#1610), containerized peers (`PI_PIDASH_HOST=...`
+    // or `PI_PIDASH_BRIDGE_SOCK=...`), and `node:test` runs (#1653) never auto-spawn locally.
     shouldAutoSpawn: (ctx) =>
+      !isNodeTest &&
       !isSubagentChild &&
-      !hasPidashBridge &&
+      !hasRawPidashBridge &&
       isPidashEnabled(ctx) &&
       ctx?.mode === "tui" &&
       (!hasExplicitHostEnv || isLocalDaemonHost(getPidashHost(ctx))),

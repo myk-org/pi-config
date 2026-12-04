@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { GitBranch, Circle, Pause, PanelLeftClose, ChevronRight, ChevronDown, Folder, Settings, Pencil, Plus, MessagesSquare, Sun, Moon, Pin, PinOff, Archive, ArchiveRestore } from "lucide-react";
+import { GitBranch, Circle, Pause, PanelLeftClose, ChevronRight, ChevronDown, Folder, Settings, Pencil, Plus, Sun, Moon, Pin, PinOff, Archive, ArchiveRestore } from "lucide-react";
 import { Badge } from "@ui/badge";
 import { Button } from "@ui/button";
 import { NotificationSettings } from "@/components/NotificationSettings";
@@ -75,7 +75,6 @@ const COLLAPSED_STORAGE_KEY = "pidash-collapsed-projects-v2";
 const LEGACY_COLLAPSED_STORAGE_KEY = "pidash-collapsed-projects";
 
 const dirKey = (name: string) => `dir:${name}`;
-const comsKey = (project: string) => `coms:${project}`;
 const PEER_SESSION_KEY_PREFIX = "peers:session:";
 const projectPeersKey = (projectIdOrName: string) => `peers:project:${projectIdOrName}`;
 const parentPeersKey = (sessionId: string) => `${PEER_SESSION_KEY_PREFIX}${sessionId}`;
@@ -136,21 +135,8 @@ export function SessionSidebar({
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [archivedSectionOpen, setArchivedSectionOpen] = useState(false);
-  // Coms section: collapsible bottom view reserved strictly for cross-project or
-  // unattached peers (hidden completely when empty).
-  const [comsSectionOpen, setComsSectionOpen] = useState<boolean>(() => {
-    try { return localStorage.getItem("pidash-coms-section-open") !== "false"; } catch { return true; }
-  });
-  const toggleComsSection = () => {
-    setComsSectionOpen((prev) => {
-      const next = !prev;
-      log.debug("coms section toggled", { open: next });
-      try { localStorage.setItem("pidash-coms-section-open", String(next)); } catch {}
-      return next;
-    });
-  };
   const [theme, setThemeState] = useState<Theme>(() => loadTheme());
-  const { pinned, groups: sortedGroups, coms: sortedComsProjects, archived, subagentsByParent, orphanSubagents } = useMemo(
+  const { pinned, groups: sortedGroups, archived, subagentsByParent, orphanSubagents } = useMemo(
     () => partitionSidebarSessions(sessions, {
       pinnedIds: pinnedSessionIds ?? EMPTY_SESSION_IDS,
       archivedIds: archivedSessionIds ?? EMPTY_SESSION_IDS,
@@ -219,7 +205,7 @@ export function SessionSidebar({
   }, [sessions]);
 
   // Reveal a newly selected session (e.g. via Ctrl+1..9 or SessionSwitcher) when its
-  // owning directory group, parent peers list, project fallback peers list, Coms section,
+  // owning directory group, parent peers list, project fallback peers list,
   // or Archived section is collapsed, without fighting manual collapse while selected.
   const lastRevealedSessionIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -281,31 +267,6 @@ export function SessionSidebar({
       return;
     }
 
-    const owningComs = sortedComsProjects.find((c) =>
-      c.sessions.some(
-        (s) =>
-          s.sessionId === activeSessionId ||
-          (subagentsByParent.get(s.sessionId)?.some((sub) => sub.sessionId === activeSessionId) ?? false),
-      ),
-    );
-    if (owningComs) {
-      lastRevealedSessionIdRef.current = activeSessionId;
-      setComsSectionOpen((prev) => {
-        if (prev) return prev;
-        log.debug("auto-expanded coms section for selected session", { sessionId: activeSessionId, project: owningComs.project });
-        return true;
-      });
-      const projectComsKey = comsKey(owningComs.project);
-      setCollapsedProjects((prev) => {
-        if (!prev.has(projectComsKey)) return prev;
-        log.debug("auto-expanded coms sub-project for selected session", { sessionId: activeSessionId, project: owningComs.project });
-        const next = new Set(prev);
-        next.delete(projectComsKey);
-        return next;
-      });
-      return;
-    }
-
     if (orphanSubagents.some((s) => s.sessionId === activeSessionId)) {
       lastRevealedSessionIdRef.current = activeSessionId;
       setOrphanSubagentsOpen(true);
@@ -315,7 +276,7 @@ export function SessionSidebar({
     if (pinned.some((s) => s.sessionId === activeSessionId)) {
       lastRevealedSessionIdRef.current = activeSessionId;
     }
-  }, [activeSessionId, archived, pinned, sortedGroups, sortedComsProjects, subagentsByParent, orphanSubagents, groupCollapseKey, projectPeersCollapseKey, setCollapsedProjects]);
+  }, [activeSessionId, archived, pinned, sortedGroups, subagentsByParent, orphanSubagents, groupCollapseKey, projectPeersCollapseKey, setCollapsedProjects]);
 
   if (collapsed) return null;
 
@@ -334,7 +295,7 @@ export function SessionSidebar({
     );
   };
 
-  /** One session row — shared by Pinned, directory groups (including nested peers & subagents), Coms, and Archived. */
+  /** One session row — shared by Pinned, directory groups (including nested peers & subagents), and Archived. */
   const renderSession = (
     s: SessionInfo,
     opts: {
@@ -652,16 +613,6 @@ export function SessionSidebar({
   };
 
 
-  // ── Cross-project / unattached Coms summary counts ──────────────────
-  const comsEntries = sortedComsProjects.map((entry) => ({
-    project: entry.project,
-    sessions: entry.sessions,
-    busy: entry.sessions.filter((s) => isSessionBusy(s)).length,
-    waiting: entry.sessions.filter((s) => isSessionWaitingForInput(s, extraAttentionIds)).length,
-  }));
-  const comsMemberCount = comsEntries.reduce((n, info) => n + info.sessions.length, 0);
-  const comsBusyCount = comsEntries.reduce((n, info) => n + info.busy, 0);
-  const comsWaitingCount = comsEntries.reduce((n, info) => n + info.waiting, 0);
   const archivedWaitingCount = archived.filter((s) => isSessionWaitingForInput(s, extraAttentionIds)).length;
 
   const toggleProject = (key: string) => {
@@ -747,7 +698,7 @@ export function SessionSidebar({
           const name = group.name;
           const isDuplicateName = (groupNameCounts.get(name) ?? 0) > 1;
           const parentSegment = isDuplicateName
-            ? group.id.split(/[\\/]/).filter(Boolean).slice(-2, -1)[0] || ""
+            ? group.id.split(/[\\/]|__/).filter(Boolean).slice(-2, -1)[0] || ""
             : "";
           const groupKey = groupCollapseKey(group);
           const isExpanded = !collapsedProjects.has(groupKey);
@@ -930,78 +881,6 @@ export function SessionSidebar({
             </div>
           );
         })}
-        {/* Coms section — strictly cross-project or unattached peers; hidden completely when empty (#1527). */}
-        {comsEntries.length > 0 && (
-          <div className="border-t border-border mt-1" data-section="coms">
-            <div
-              className="flex items-center gap-1.5 px-3 py-2 cursor-pointer text-sm font-semibold text-muted-foreground hover:bg-accent/30 focus:outline-none focus:ring-1 focus:ring-primary focus:ring-inset"
-              onClick={toggleComsSection}
-              onKeyDown={(e) => {
-                if (e.key !== "Enter" && e.key !== " ") return;
-                e.preventDefault();
-                toggleComsSection();
-              }}
-              role="button"
-              tabIndex={0}
-              aria-expanded={comsSectionOpen}
-              title={`${comsMemberCount} cross-project/unattached peer${comsMemberCount === 1 ? "" : "s"} in ${comsEntries.length} coms project${comsEntries.length === 1 ? "" : "s"}`}
-            >
-              {comsSectionOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
-              <MessagesSquare className="h-3 w-3 shrink-0" />
-              <span className="truncate">Coms</span>
-              <span className="ml-auto flex items-center gap-1 text-[10px] font-normal shrink-0">
-                {!comsSectionOpen && renderAttentionBadge(comsWaitingCount)}
-                <span>{comsMemberCount}</span>
-                {comsBusyCount > 0 && <span className="text-green-600 dark:text-green-400">●{comsBusyCount}</span>}
-              </span>
-            </div>
-            {comsSectionOpen && comsEntries.map((info) => {
-              const projectKey = comsKey(info.project);
-              const isProjectOpen = !collapsedProjects.has(projectKey);
-              return (
-                <div key={projectKey}>
-                  <div
-                    className="flex items-center gap-1.5 pl-5 pr-3 py-1.5 cursor-pointer text-xs font-medium text-muted-foreground hover:bg-accent/30 focus:outline-none focus:ring-1 focus:ring-primary focus:ring-inset"
-                    onClick={() => toggleProject(projectKey)}
-                    onKeyDown={(e) => {
-                      if (e.key !== "Enter" && e.key !== " ") return;
-                      e.preventDefault();
-                      toggleProject(projectKey);
-                    }}
-                    role="button"
-                    tabIndex={0}
-                    aria-expanded={isProjectOpen}
-                  >
-                    {isProjectOpen ? <ChevronDown className="h-3 w-3 shrink-0" /> : <ChevronRight className="h-3 w-3 shrink-0" />}
-                    <span aria-hidden="true" className="text-cyan-700 dark:text-cyan-400/90 shrink-0">◆</span>
-                    <span className="truncate">{info.project}</span>
-                    <span className="ml-auto flex items-center gap-1 text-[10px] font-normal shrink-0">
-                      {!isProjectOpen && renderAttentionBadge(info.waiting)}
-                      <span>{info.sessions.length}</span>
-                    </span>
-                  </div>
-                  {isProjectOpen && info.sessions.map((s) => {
-                    const subs = subagentsByParent.get(s.sessionId) ?? [];
-                    return (
-                      <div key={`coms:${info.project}:${s.sessionId}`}>
-                        {renderSession(s, { showLocation: true, keyPrefix: `coms:${info.project}`, preferComsName: true })}
-                        {subs.map((sub) =>
-                          renderSession(sub, {
-                            keyPrefix: `coms:${info.project}`,
-                            nested: true,
-                            nestDepth: 1,
-                            nestedUnder: s.sessionId,
-                          }),
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })}
-          </div>
-        )}
-
         {orphanSubagents.length > 0 && (
           <div className="border-t border-border mt-1" data-section="subagents">
             <div
