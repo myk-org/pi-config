@@ -42,9 +42,22 @@ _VAR_REF_RE = re.compile(r"^var\(\s*(--[a-z0-9-]+)(?:\s*,\s*([^)]+))?\s*\)$", re
 _SIDEBAR_CHEVRON_PATH = "M6 3.5L10.5 8L6 12.5"
 
 
-def _collapse_chevron_ok(css: str, html: str) -> bool:
+def _collapse_chevron_ok(css: str, dom: str, html: str) -> bool:
     """Verify a single left-aligned 14x14 stroked SVG chevron rule serves every collapsible head."""
-    if "\\25B8" in css or "\\25b8" in css or "▸" in html:
+    if "\\25B8" in css or "\\25b8" in css or "▸" in css:
+        return False
+    if re.search(
+        r'<summary\s+class="(?:head|group-head|legend-head|usage-panel-head)[^"]*"[^>]*>'
+        r'(?:\s*<span\s+class="toggle-zone"[^>]*></span>)?\s*▸',
+        dom,
+    ):
+        return False
+    kinds_match = re.search(
+        r'<details\s+class="usage-panel"\s+data-usage-kinds="1">.*?</details>',
+        html,
+        flags=re.DOTALL,
+    )
+    if kinds_match is None or "▸" in kinds_match.group(0):
         return False
     if len(re.findall(re.escape(_SIDEBAR_CHEVRON_PATH), css)) != 1:
         return False
@@ -56,9 +69,25 @@ def _collapse_chevron_ok(css: str, html: str) -> bool:
     }
     stripped = re.sub(r"/\*[\s\S]*?\*/", "", css)
     for match in re.finditer(r"([^{}@;]+)\{([^{}]*)\}", stripped):
-        selectors = {s.strip() for s in match.group(1).split(",") if s.strip()}
+        selectors = {re.sub(r"\s+", " ", s.strip()) for s in match.group(1).split(",") if s.strip()}
         if required_selectors <= selectors:
             body = match.group(2)
+            has_webkit_mask = bool(
+                re.search(
+                    r"-webkit-mask-image\s*:\s*(?:var\(--chevron-svg\)|url\([^;]*"
+                    + re.escape(_SIDEBAR_CHEVRON_PATH)
+                    + r"[^;]*\))",
+                    body,
+                )
+            )
+            has_mask = bool(
+                re.search(
+                    r"(?<![\w-])mask-image\s*:\s*(?:var\(--chevron-svg\)|url\([^;]*"
+                    + re.escape(_SIDEBAR_CHEVRON_PATH)
+                    + r"[^;]*\))",
+                    body,
+                )
+            )
             return (
                 _SIDEBAR_CHEVRON_PATH in body
                 and "stroke-width='2'" in body
@@ -66,10 +95,32 @@ def _collapse_chevron_ok(css: str, html: str) -> bool:
                 and "stroke-linejoin='round'" in body
                 and "width: 14px" in body
                 and "height: 14px" in body
-                and "left:" in body
-                and "right:" not in body
+                and bool(re.search(r"\bbackground-color\s*:\s*currentColor\b", body, re.IGNORECASE))
+                and has_webkit_mask
+                and has_mask
+                and bool(re.search(r"(?<![\w-])left\s*:", body))
+                and not re.search(r"(?<![\w-])right\s*:", body)
             )
     return False
+
+
+def _collapse_open_rotation_ok(css: str) -> bool:
+    """Verify every collapsible head selector declares a 90deg open rotation."""
+    required_open = {
+        "details.card[open] > summary.head::before",
+        "details.group[open] > summary.group-head::before",
+        "details.legend-card[open] > summary.legend-head::before",
+        "details.usage-panel[open] > summary.usage-panel-head::before",
+    }
+    stripped = re.sub(r"/\*[\s\S]*?\*/", "", css)
+    rotated: set[str] = set()
+    for match in re.finditer(r"([^{}@;]+)\{([^{}]*)\}", stripped):
+        if re.search(r"\btransform\s*:\s*[^;]*rotate\(\s*90deg\s*\)", match.group(2), re.IGNORECASE):
+            for sel in match.group(1).split(","):
+                normalized = re.sub(r"\s+", " ", sel.strip())
+                if normalized:
+                    rotated.add(normalized)
+    return required_open <= rotated
 
 
 def _strip_light_media_blocks(css: str) -> str:
@@ -338,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
         (
             "exactly one collapse affordance rule, shared by every collapsible head",
-            _collapse_chevron_ok(css, html),
+            _collapse_chevron_ok(css, dom, html),
         ),
         (
             "every collapsible head has a non-link toggle zone",
@@ -354,10 +405,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
         (
             "every collapsible head rotates the same affordance when open",
-            "details.group[open] > summary.group-head::before" in css
-            and "details.card[open] > summary.head::before" in css
-            and "details.legend-card[open] > summary.legend-head::before" in css
-            and "details.usage-panel[open] > summary.usage-panel-head::before" in css,
+            _collapse_open_rotation_ok(css),
         ),
         (
             "the legend is collapsible and closed by default",
