@@ -76,6 +76,21 @@ const PAIRED_MODEL_KEYS: Readonly<Record<string, string>> = {
   internal_operations_provider: "internal_operations_model",
 };
 
+/** Structured setting types that also accept JSON-encoded string values in `settings_set`. */
+const JSON_STRING_SETTING_TYPES: ReadonlySet<SettingsKeyDef["type"]> = new Set([
+  "agent_overrides",
+  "tool_permissions",
+  "string_list",
+]);
+
+function isSameProviderValue(hadOld: boolean, oldValue: unknown, newValue: unknown): boolean {
+  if (!hadOld) return false;
+  if (typeof oldValue === "string" && typeof newValue === "string") {
+    return oldValue.trim() === newValue.trim();
+  }
+  return oldValue === newValue;
+}
+
 /** Security-sensitive schema keys that trigger an explicit warning banner in the approval prompt. */
 export const PROTECTED_SETTING_KEYS: ReadonlySet<string> = new Set([
   "dangerous_command_allowlist",
@@ -286,7 +301,8 @@ export function buildSettingsApprovalPrompt(params: {
   lines.push(`Scope:  ${scope} (${scopeFile})`);
   lines.push(`Action: ${action}`);
 
-  const pairedKey = pairedModelState?.key ?? PAIRED_MODEL_KEYS[key];
+  const isNoOpProviderSet = action === "set" && isSameProviderValue(hadOld, oldValue, newValue);
+  const pairedKey = isNoOpProviderSet ? undefined : (pairedModelState?.key ?? PAIRED_MODEL_KEYS[key]);
   if (pairedKey) {
     const pairedDef = SETTINGS_KEYS[pairedKey];
     const pairedOldStr = pairedModelState && pairedDef
@@ -428,13 +444,53 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
     },
   });
 
+  // Serialize concurrent settings_set calls in FIFO invocation order so sibling calls in one
+  // turn never overlap ctx.ui.select() dialogs or read stale pre-write snapshots (e.g. provider + model).
+  // Queued callers honor AbortSignal immediately without blocking on an unanswered earlier prompt.
+  let setExecutionChain: Promise<void> = Promise.resolve();
+  const runSerializedSet = async <T>(
+    signal: AbortSignal | undefined,
+    onAbort: () => T,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    if (signal?.aborted) return onAbort();
+    const prev = setExecutionChain;
+    let release!: () => void;
+    setExecutionChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (signal) {
+      let onSignalAbort: (() => void) | undefined;
+      const abortedWhileQueued = await new Promise<boolean>((resolve) => {
+        onSignalAbort = () => resolve(true);
+        signal.addEventListener("abort", onSignalAbort, { once: true });
+        prev.then(
+          () => resolve(false),
+          () => resolve(false),
+        );
+      });
+      if (onSignalAbort) signal.removeEventListener("abort", onSignalAbort);
+      if (abortedWhileQueued || signal.aborted) {
+        prev.then(release, release);
+        return onAbort();
+      }
+    } else {
+      await prev;
+    }
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
   pi.registerTool({
     name: "settings_set",
     label: "Update Setting",
     exposure: "model-only",
     annotations: DESTRUCTIVE_LOCAL_ANNOTATIONS,
     description:
-      "Update ('set') or clear ('reset') a pi-config setting in 'global' or 'project' scope with code-enforced local terminal approval. Direct edits to pi-config-settings.json remain blocked; always use this tool when the user asks to change a setting. Fails closed in headless, browser-dispatched, and subagent sessions.",
+      "Update ('set') or clear ('reset') a pi-config setting in 'global' or 'project' scope with code-enforced local terminal approval. Direct edits to pi-config-settings.json remain blocked; always use this tool when the user asks to change a setting. Concurrent calls execute strictly in FIFO order so paired provider+model updates apply cleanly. For structured settings (agent_overrides, tool_permissions, string_list), pass a JSON-encoded string (preferred to avoid untyped-object schema corruption) or a structured value. Fails closed in headless, browser-dispatched, and subagent sessions.",
     parameters: Type.Object({
       action: Type.Union([Type.Literal("set"), Type.Literal("reset")], {
         description: "'set' to store a validated value in the target scope; 'reset' to remove the key from the target scope.",
@@ -447,107 +503,291 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
       }),
       value: Type.Optional(
         Type.Unknown({
-          description: "New value to store (required for action='set'; omit for action='reset').",
+          description:
+            "New value to store (required for action='set'; omit for action='reset'). For structured keys (agent_overrides, tool_permissions, string_list), a JSON-encoded string is accepted and preferred.",
         }),
       ),
     }),
-    async execute(_callId, params, _signal, _onUpdate, ctx) {
-      const cwd = ctx.cwd || process.cwd();
-      const action = params.action;
-      const scope = params.scope;
-      const key = typeof params.key === "string" ? params.key.trim() : "";
-
-      if (action !== "set" && action !== "reset") {
-        return errorResult(`Invalid action "${String(action)}". Must be "set" or "reset".`);
-      }
-      if (scope !== "global" && scope !== "project") {
-        return errorResult(`Invalid scope "${String(scope)}". Must be "global" or "project".`);
-      }
-
-      const def = SETTINGS_KEYS[key];
-      if (!def) {
-        log.warn("settings_set_unknown_key", { key });
-        return errorResult(`Unknown setting key "${key}". Call settings_get() to inspect valid keys.`);
-      }
-
-      if (def.global_only && scope === "project") {
-        log.warn("settings_set_global_only_rejected", { key, scope });
-        return errorResult(`Refused: "${key}" is global-only and cannot be modified in project scope. Use scope="global".`);
-      }
-
-      let validatedValue: unknown;
-      if (action === "set") {
-        if (params.value === undefined || params.value === null) {
-          return errorResult(`Invalid value: "value" is required when action="set" (use action="reset" to unset "${key}").`);
+    async execute(_callId, params, signal, _onUpdate, ctx) {
+      return await runSerializedSet(
+        signal,
+        () => errorResult("Cancelled: settings_set request was aborted."),
+        async () => {
+        if (signal?.aborted) {
+          return errorResult("Cancelled: settings_set request was aborted.");
         }
-        const validated = validateSetting(key, params.value);
-        if (!validated.ok) {
-          log.warn("settings_set_validation_failed", { key, scope, error: validated.error });
-          return errorResult(`Invalid value for "${key}": ${validated.error}`);
+        const cwd = ctx.cwd || process.cwd();
+        const action = params.action;
+        const scope = params.scope;
+        const key = typeof params.key === "string" ? params.key.trim() : "";
+
+        if (action !== "set" && action !== "reset") {
+          return errorResult(`Invalid action "${String(action)}". Must be "set" or "reset".`);
         }
-        validatedValue = validated.value;
-      } else if (params.value !== undefined) {
-        return errorResult(`Invalid parameters: "value" must be omitted when action="reset".`);
-      }
-
-      // Require a trusted local interactive TUI terminal — never bridge settings_set approvals
-      // over unauthenticated dashboard WebSockets, and fail closed in headless/subagent/non-TUI contexts.
-      const mode = (ctx as any).mode;
-      const isLocalTui =
-        hasInteractiveTui(ctx) &&
-        typeof ctx.ui?.select === "function" &&
-        !isBrowserDispatch(ctx);
-      if (!isLocalTui) {
-        log.warn("settings_set_local_tui_required", {
-          key,
-          scope,
-          action,
-          hasUI: Boolean(ctx.hasUI),
-          mode: mode ?? null,
-          browserDispatch: isBrowserDispatch(ctx),
-          subagent: process.env.PI_SUBAGENT_CHILD === "1",
-          supervisedComsPeer: process.env.PI_COMS_SUPERVISED_PEER === "1",
-        });
-        return errorResult(
-          `Refused: settings_set requires a local interactive terminal UI (TUI) for explicit user approval (headless, browser-dispatched, and subagent sessions cannot modify settings).`,
-        );
-      }
-
-      const scopeFile = getFilePathForScope(scope, cwd);
-      const pairedModelKey = PAIRED_MODEL_KEYS[key];
-
-      let reconfirmNote: string | undefined;
-      for (let attempt = 0; attempt <= MAX_CONFLICT_REPROMPTS; attempt++) {
-        const current = readSettingsFile(scopeFile);
-        if (current === null) {
-          log.warn("settings_set_corrupt_file", { key, scope, scopeFile });
-          return errorResult(`Refused: settings file is malformed (${scopeFile}). Fix it before modifying settings.`);
+        if (scope !== "global" && scope !== "project") {
+          return errorResult(`Invalid scope "${String(scope)}". Must be "global" or "project".`);
         }
 
-        const hadOld = key in current;
-        const oldValue = hadOld ? current[key] : undefined;
+        const def = SETTINGS_KEYS[key];
+        if (!def) {
+          log.warn("settings_set_unknown_key", { key });
+          return errorResult(`Unknown setting key "${key}". Call settings_get() to inspect valid keys.`);
+        }
 
-        const pairedModelState = pairedModelKey
-          ? {
-              key: pairedModelKey,
-              hadOld: pairedModelKey in current,
-              oldValue: pairedModelKey in current ? current[pairedModelKey] : undefined,
+        if (def.global_only && scope === "project") {
+          log.warn("settings_set_global_only_rejected", { key, scope });
+          return errorResult(`Refused: "${key}" is global-only and cannot be modified in project scope. Use scope="global".`);
+        }
+
+        let validatedValue: unknown;
+        if (action === "set") {
+          if (params.value === undefined || params.value === null) {
+            return errorResult(`Invalid value: "value" is required when action="set" (use action="reset" to unset "${key}").`);
+          }
+          let candidateValue: unknown = params.value;
+          if (JSON_STRING_SETTING_TYPES.has(def.type) && typeof candidateValue === "string") {
+            try {
+              candidateValue = JSON.parse(candidateValue);
+            } catch {
+              log.warn("settings_set_json_parse_failed", { key, scope, type: def.type });
+              return errorResult(
+                `Invalid value for "${key}": string input for ${def.type} must be valid JSON.`,
+              );
             }
-          : undefined;
+          }
+          const validated = validateSetting(key, candidateValue);
+          if (!validated.ok) {
+            log.warn("settings_set_validation_failed", { key, scope, error: validated.error });
+            return errorResult(`Invalid value for "${key}": ${validated.error}`);
+          }
+          validatedValue = validated.value;
+        } else if (params.value !== undefined) {
+          return errorResult(`Invalid parameters: "value" must be omitted when action="reset".`);
+        }
 
-        if (action === "reset" && !hadOld) {
-          log.debug("settings_set_reset_noop", { key, scope });
-          const resolved = resolveSetting(cwd, key);
-          const payload = {
-            ok: true,
-            changed: false,
+        // Require a trusted local interactive TUI terminal — never bridge settings_set approvals
+        // over unauthenticated dashboard WebSockets, and fail closed in headless/subagent/non-TUI contexts.
+        const mode = (ctx as any).mode;
+        const isLocalTui =
+          hasInteractiveTui(ctx) &&
+          typeof ctx.ui?.select === "function" &&
+          !isBrowserDispatch(ctx);
+        if (!isLocalTui) {
+          log.warn("settings_set_local_tui_required", {
+            key,
+            scope,
+            action,
+            hasUI: Boolean(ctx.hasUI),
+            mode: mode ?? null,
+            browserDispatch: isBrowserDispatch(ctx),
+            subagent: process.env.PI_SUBAGENT_CHILD === "1",
+            supervisedComsPeer: process.env.PI_COMS_SUPERVISED_PEER === "1",
+          });
+          return errorResult(
+            `Refused: settings_set requires a local interactive terminal UI (TUI) for explicit user approval (headless, browser-dispatched, and subagent sessions cannot modify settings).`,
+          );
+        }
+
+        const scopeFile = getFilePathForScope(scope, cwd);
+        const pairedModelKey = PAIRED_MODEL_KEYS[key];
+
+        let reconfirmNote: string | undefined;
+        for (let attempt = 0; attempt <= MAX_CONFLICT_REPROMPTS; attempt++) {
+          const current = readSettingsFile(scopeFile);
+          if (current === null) {
+            log.warn("settings_set_corrupt_file", { key, scope, scopeFile });
+            return errorResult(`Refused: settings file is malformed (${scopeFile}). Fix it before modifying settings.`);
+          }
+
+          const hadOld = key in current;
+          const oldValue = hadOld ? current[key] : undefined;
+          const isNoOpProviderSet = action === "set" && isSameProviderValue(hadOld, oldValue, validatedValue);
+
+          const pairedModelState =
+            pairedModelKey && !isNoOpProviderSet
+              ? {
+                  key: pairedModelKey,
+                  hadOld: pairedModelKey in current,
+                  oldValue: pairedModelKey in current ? current[pairedModelKey] : undefined,
+                }
+              : undefined;
+
+          if (action === "reset" && !hadOld) {
+            log.debug("settings_set_reset_noop", { key, scope });
+            const resolved = resolveSetting(cwd, key);
+            const payload = {
+              ok: true,
+              changed: false,
+              action,
+              key,
+              scope,
+              file: scopeFile,
+              effective: resolved ? sanitizeSettingValueForModel(key, resolved.value, def) : undefined,
+              source: resolved?.source,
+              message: `"${key}" is already unset in ${scope} scope — no changes made.`,
+            };
+            return {
+              content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+              details: payload,
+            };
+          }
+
+          const promptTitle = buildSettingsApprovalPrompt({
             action,
             key,
             scope,
-            file: scopeFile,
-            effective: resolved ? sanitizeSettingValueForModel(key, resolved.value, def) : undefined,
-            source: resolved?.source,
-            message: `"${key}" is already unset in ${scope} scope — no changes made.`,
+            scopeFile,
+            def,
+            hadOld,
+            oldValue,
+            newValue: validatedValue,
+            pairedModelState,
+            reconfirmNote,
+          });
+
+          // Never present a truncated preview — refuse if the complete diff exceeds display bounds.
+          const lineCount = promptTitle.split("\n").length;
+          if (lineCount > MAX_APPROVAL_PROMPT_LINES || promptTitle.length > MAX_APPROVAL_PROMPT_CHARS) {
+            log.warn("settings_set_diff_too_large", {
+              key,
+              scope,
+              action,
+              lineCount,
+              chars: promptTitle.length,
+            });
+            return errorResult(
+              `Refused: change to "${key}" is too large to display completely for approval (${lineCount} lines, ${promptTitle.length} chars). Edit it via /pi-config-settings instead.`,
+            );
+          }
+
+          const currentAfk = getAfkState(ctx);
+          if (currentAfk.afkActive) {
+            log.info("settings_set_denied_afk_active", { key, scope, action });
+            return errorResult(
+              `Cancelled: settings_set requires local interactive approval for "${key}" in ${scope} scope.\n\n${buildAfkDeferredApprovalNote(currentAfk)}`,
+            );
+          }
+
+          // Local-terminal-only select (bypasses unauthenticated PiDash WebSocket bridge).
+          let timedOutMinutes: number | null = null;
+          const ac = new AbortController();
+          const onExternalAbort = () => ac.abort();
+          if (signal) {
+            if (signal.aborted) ac.abort();
+            else signal.addEventListener("abort", onExternalAbort, { once: true });
+          }
+          const autoAfkTimer = startAutoAfkTimer(
+            cwd,
+            (minutes) => {
+              timedOutMinutes = minutes;
+              ac.abort();
+            },
+            { sessionKey: resolveBridgeSessionKey(ctx) },
+          );
+          const unsubInput =
+            autoAfkTimer.active && typeof (ctx.ui as any)?.onTerminalInput === "function"
+              ? (ctx.ui as any).onTerminalInput(() => {
+                  autoAfkTimer.reset();
+                  return undefined;
+                })
+              : undefined;
+          let choice: string | undefined;
+          try {
+            choice = await (ctx.ui.select as any)(
+              promptTitle,
+              [SETTINGS_APPROVAL_DENY, SETTINGS_APPROVAL_APPROVE],
+              autoAfkTimer.active || signal
+                ? { blockedKind: "permission", signal: ac.signal }
+                : { blockedKind: "permission" },
+            );
+          } finally {
+            signal?.removeEventListener("abort", onExternalAbort);
+            autoAfkTimer.dispose();
+            unsubInput?.();
+          }
+
+          if (signal?.aborted) {
+            return errorResult("Cancelled: settings_set request was aborted.");
+          }
+
+          if (timedOutMinutes !== null) {
+            const nextAfk = activateAfk(pi, ctx, "auto", timedOutMinutes);
+            log.info("settings_set_auto_afk_timeout", { key, scope, action, minutes: timedOutMinutes });
+            return errorResult(
+              `Cancelled: approval prompt for "${key}" in ${scope} scope timed out.\n\n${buildAfkDeferredApprovalNote(nextAfk)}`,
+            );
+          }
+
+          if (choice !== SETTINGS_APPROVAL_APPROVE) {
+            log.info("settings_set_denied", { key, scope, action, choice: choice ?? "cancelled" });
+            return errorResult(
+              `Cancelled: user did not approve ${action} for "${key}" in ${scope} scope (${choice ?? "cancelled"}).`,
+            );
+          }
+
+          // Atomic cross-process locked transaction covering both the target key and any paired model clear.
+          const mutations: SettingMutation[] = [
+            {
+              key,
+              value: action === "reset" ? undefined : validatedValue,
+              expected: { exists: hadOld, value: oldValue },
+            },
+          ];
+          if (pairedModelState) {
+            mutations.push({
+              key: pairedModelState.key,
+              value: "",
+              expected: { exists: pairedModelState.hadOld, value: pairedModelState.oldValue },
+            });
+          }
+
+          const result = updateSettingsTransaction(cwd, scope, mutations);
+
+          if (!result.ok) {
+            if (result.reason === "conflict" && attempt < MAX_CONFLICT_REPROMPTS) {
+              log.warn("settings_set_concurrent_modification", { key, scope, attempt: attempt + 1 });
+              reconfirmNote = "Setting changed while awaiting approval — review the updated diff and re-confirm.";
+              continue;
+            }
+            log.error("settings_set_write_failed", { key, scope, action, reason: result.reason, error: result.error });
+            return errorResult(`Failed to ${action} "${key}" in ${scope} scope: ${result.error}`);
+          }
+
+          const clearedPairedKey = pairedModelState?.key;
+          if (clearedPairedKey) {
+            try {
+              pi.events.emit("orchestrator:settings-changed", { key: clearedPairedKey, cwd });
+            } catch {
+              /* ignore listener errors */
+            }
+          }
+
+          try {
+            pi.events.emit("orchestrator:settings-changed", { key, cwd });
+          } catch {
+            /* ignore listener errors */
+          }
+
+          const after = resolveSetting(cwd, key);
+          log.info("settings_set_applied", {
+            key,
+            scope,
+            action,
+            changed: result.changed !== false,
+            protectedKey: PROTECTED_SETTING_KEYS.has(key),
+            ...(clearedPairedKey ? { clearedPairedKey } : {}),
+          });
+
+          const payload = {
+            ok: true,
+            changed: result.changed !== false,
+            action,
+            key,
+            scope,
+            file: result.file,
+            effective: after ? sanitizeSettingValueForModel(key, after.value, def) : undefined,
+            source: after?.source,
+            ...(clearedPairedKey ? { cleared_paired_key: clearedPairedKey } : {}),
           };
           return {
             content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
@@ -555,158 +795,8 @@ export function registerSettingsTools(pi: ExtensionAPI): void {
           };
         }
 
-        const promptTitle = buildSettingsApprovalPrompt({
-          action,
-          key,
-          scope,
-          scopeFile,
-          def,
-          hadOld,
-          oldValue,
-          newValue: validatedValue,
-          pairedModelState,
-          reconfirmNote,
-        });
-
-        // Never present a truncated preview — refuse if the complete diff exceeds display bounds.
-        const lineCount = promptTitle.split("\n").length;
-        if (lineCount > MAX_APPROVAL_PROMPT_LINES || promptTitle.length > MAX_APPROVAL_PROMPT_CHARS) {
-          log.warn("settings_set_diff_too_large", {
-            key,
-            scope,
-            action,
-            lineCount,
-            chars: promptTitle.length,
-          });
-          return errorResult(
-            `Refused: change to "${key}" is too large to display completely for approval (${lineCount} lines, ${promptTitle.length} chars). Edit it via /pi-config-settings instead.`,
-          );
-        }
-
-        const currentAfk = getAfkState(ctx);
-        if (currentAfk.afkActive) {
-          log.info("settings_set_denied_afk_active", { key, scope, action });
-          return errorResult(
-            `Cancelled: settings_set requires local interactive approval for "${key}" in ${scope} scope.\n\n${buildAfkDeferredApprovalNote(currentAfk)}`,
-          );
-        }
-
-        // Local-terminal-only select (bypasses unauthenticated PiDash WebSocket bridge).
-        let timedOutMinutes: number | null = null;
-        const ac = new AbortController();
-        const autoAfkTimer = startAutoAfkTimer(
-          cwd,
-          (minutes) => {
-            timedOutMinutes = minutes;
-            ac.abort();
-          },
-          { sessionKey: resolveBridgeSessionKey(ctx) },
-        );
-        const unsubInput =
-          autoAfkTimer.active && typeof (ctx.ui as any)?.onTerminalInput === "function"
-            ? (ctx.ui as any).onTerminalInput(() => {
-                autoAfkTimer.reset();
-                return undefined;
-              })
-            : undefined;
-        let choice: string | undefined;
-        try {
-          choice = await (ctx.ui.select as any)(
-            promptTitle,
-            [SETTINGS_APPROVAL_DENY, SETTINGS_APPROVAL_APPROVE],
-            autoAfkTimer.active ? { blockedKind: "permission", signal: ac.signal } : { blockedKind: "permission" },
-          );
-        } finally {
-          autoAfkTimer.dispose();
-          unsubInput?.();
-        }
-
-        if (timedOutMinutes !== null) {
-          const nextAfk = activateAfk(pi, ctx, "auto", timedOutMinutes);
-          log.info("settings_set_auto_afk_timeout", { key, scope, action, minutes: timedOutMinutes });
-          return errorResult(
-            `Cancelled: approval prompt for "${key}" in ${scope} scope timed out.\n\n${buildAfkDeferredApprovalNote(nextAfk)}`,
-          );
-        }
-
-        if (choice !== SETTINGS_APPROVAL_APPROVE) {
-          log.info("settings_set_denied", { key, scope, action, choice: choice ?? "cancelled" });
-          return errorResult(
-            `Cancelled: user did not approve ${action} for "${key}" in ${scope} scope (${choice ?? "cancelled"}).`,
-          );
-        }
-
-        // Atomic cross-process locked transaction covering both the target key and any paired model clear.
-        const mutations: SettingMutation[] = [
-          {
-            key,
-            value: action === "reset" ? undefined : validatedValue,
-            expected: { exists: hadOld, value: oldValue },
-          },
-        ];
-        if (pairedModelState) {
-          mutations.push({
-            key: pairedModelState.key,
-            value: "",
-            expected: { exists: pairedModelState.hadOld, value: pairedModelState.oldValue },
-          });
-        }
-
-        const result = updateSettingsTransaction(cwd, scope, mutations);
-
-        if (!result.ok) {
-          if (result.reason === "conflict" && attempt < MAX_CONFLICT_REPROMPTS) {
-            log.warn("settings_set_concurrent_modification", { key, scope, attempt: attempt + 1 });
-            reconfirmNote = "Setting changed while awaiting approval — review the updated diff and re-confirm.";
-            continue;
-          }
-          log.error("settings_set_write_failed", { key, scope, action, reason: result.reason, error: result.error });
-          return errorResult(`Failed to ${action} "${key}" in ${scope} scope: ${result.error}`);
-        }
-
-        const clearedPairedKey = pairedModelState?.key;
-        if (clearedPairedKey) {
-          try {
-            pi.events.emit("orchestrator:settings-changed", { key: clearedPairedKey, cwd });
-          } catch {
-            /* ignore listener errors */
-          }
-        }
-
-        try {
-          pi.events.emit("orchestrator:settings-changed", { key, cwd });
-        } catch {
-          /* ignore listener errors */
-        }
-
-        const after = resolveSetting(cwd, key);
-        log.info("settings_set_applied", {
-          key,
-          scope,
-          action,
-          changed: result.changed !== false,
-          protectedKey: PROTECTED_SETTING_KEYS.has(key),
-          ...(clearedPairedKey ? { clearedPairedKey } : {}),
-        });
-
-        const payload = {
-          ok: true,
-          changed: result.changed !== false,
-          action,
-          key,
-          scope,
-          file: result.file,
-          effective: after ? sanitizeSettingValueForModel(key, after.value, def) : undefined,
-          source: after?.source,
-          ...(clearedPairedKey ? { cleared_paired_key: clearedPairedKey } : {}),
-        };
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
-          details: payload,
-        };
-      }
-
-      return errorResult(`Failed to ${action} "${key}" in ${scope} scope: concurrent edits prevented a safe write.`);
+        return errorResult(`Failed to ${action} "${key}" in ${scope} scope: concurrent edits prevented a safe write.`);
+      });
     },
   });
 }
