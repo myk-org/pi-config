@@ -11,7 +11,7 @@
 
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth, type KeyId } from "@earendil-works/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth, type KeyId } from "@earendil-works/pi-tui";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { resolveRepoRoot } from "../orchestrator/utils.js";
 import { createLogger } from "./logger.js";
@@ -24,6 +24,14 @@ export type WidgetShortcutSettingKey =
   | "widget_tasks_shortcut"
   | "widget_coms_shortcut"
   | "widget_all_shortcut";
+
+const WIDGET_SHORTCUT_SETTING_KEYS: readonly WidgetShortcutSettingKey[] = [
+  "widget_tasks_shortcut",
+  "widget_coms_shortcut",
+  "widget_all_shortcut",
+];
+
+type WidgetShortcutHandler = (ctx: ExtensionContext) => Promise<void> | void;
 
 export const WIDGET_MODE_ORDER: readonly WidgetMode[] = ["expanded", "collapsed"];
 export const TOGGLE_ALL_WIDGETS_EVENT = "ui:toggle-all-widgets";
@@ -50,6 +58,8 @@ interface WidgetVisibilityStore {
   projects: Record<string, ProjectWidgetBucket>;
   /** Accepted shortcut bindings returned by `registerWidgetShortcut` (never unaccepted keys). */
   registeredShortcuts: Partial<Record<WidgetShortcutSettingKey, KeyId | null>>;
+  /** Registered toggle callbacks keyed by setting key for modal prompt input dispatch. */
+  registeredHandlers: Partial<Record<WidgetShortcutSettingKey, WidgetShortcutHandler | null>>;
   /** Deduplication keys for invalid-setting warnings so repaints never flood logs. */
   warnedKeys: Set<string>;
 }
@@ -61,11 +71,13 @@ function getStore(): WidgetVisibilityStore {
     store = {
       projects: {},
       registeredShortcuts: {},
+      registeredHandlers: {},
       warnedKeys: new Set<string>(),
     };
     g[WIDGET_VISIBILITY_SYMBOL] = store;
   } else {
     if (!store.registeredShortcuts) store.registeredShortcuts = {};
+    if (!store.registeredHandlers) store.registeredHandlers = {};
     if (!(store.warnedKeys instanceof Set)) store.warnedKeys = new Set<string>();
   }
   return store;
@@ -323,22 +335,25 @@ export function registerWidgetShortcut(
   settingKey: WidgetShortcutSettingKey,
   cwd: string,
   description: string,
-  handler: (ctx: ExtensionContext) => Promise<void> | void,
+  handler: WidgetShortcutHandler,
 ): KeyId | null {
   const store = getStore();
   const key = getConfiguredShortcut(cwd, settingKey);
   if (!key) {
     store.registeredShortcuts[settingKey] = null;
+    store.registeredHandlers[settingKey] = null;
     log.debug("widget_shortcut_disabled", { settingKey });
     return null;
   }
   try {
     pi.registerShortcut(key, { description, handler });
     store.registeredShortcuts[settingKey] = key;
+    store.registeredHandlers[settingKey] = handler;
     log.debug("widget_shortcut_registered", { settingKey, key });
     return key;
   } catch (err: unknown) {
     store.registeredShortcuts[settingKey] = null;
+    store.registeredHandlers[settingKey] = null;
     log.warn("widget_shortcut_register_failed", {
       settingKey,
       key,
@@ -346,6 +361,53 @@ export function registerWidgetShortcut(
     });
     return null;
   }
+}
+
+/**
+ * Dispatch raw TUI input against active registered widget shortcuts (for modal prompts like `ask_user`
+ * that intercept stdin before Pi's global shortcut table runs). Returns `true` when matched and handled.
+ */
+export function dispatchWidgetShortcutInput(data: string, ctx: any): boolean {
+  if (!data) return false;
+  const store = getStore();
+  for (const settingKey of WIDGET_SHORTCUT_SETTING_KEYS) {
+    const key = store.registeredShortcuts[settingKey];
+    const handler = store.registeredHandlers[settingKey];
+    if (!key || !handler) continue;
+    let matched = false;
+    try {
+      matched = matchesKey(data, key);
+    } catch (err: unknown) {
+      log.warn("widget_shortcut_match_failed", {
+        settingKey,
+        key,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
+    if (!matched) continue;
+    log.debug("widget_shortcut_dispatched", { settingKey, key });
+    try {
+      const result = handler(ctx);
+      if (result && typeof (result as Promise<unknown>).catch === "function") {
+        (result as Promise<unknown>).catch((err: unknown) => {
+          log.warn("widget_shortcut_handler_failed", {
+            settingKey,
+            key,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+    } catch (err: unknown) {
+      log.warn("widget_shortcut_handler_failed", {
+        settingKey,
+        key,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return true;
+  }
+  return false;
 }
 
 // ── Shared COMS header formatters (expanded top border + 1-line collapsed header) ─
