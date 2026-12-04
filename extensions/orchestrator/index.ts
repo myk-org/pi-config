@@ -71,6 +71,7 @@ import { emitIfLive, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
   TOGGLE_ALL_WIDGETS_EVENT,
   registerWidgetShortcut,
+  setWidgetShortcutActive,
   toggleAllWidgets,
 } from "../shared/widget-visibility.js";
 import { registerProviderStreamLog } from "../shared/provider-stream-log.js";
@@ -218,10 +219,12 @@ export default function (pi: ExtensionAPI) {
     unregisterWorkload = publishWorkloadSources({ agents: getAsyncJobs, crons: getCronTasks }, workloadSessionKey);
   };
   publishOwnWorkload();
+  let onAllWidgetsShortcut: ((ctx: any) => void) | undefined;
   // #1084: re-publish on every session transition. The getters themselves are live, but a
   // session switch/reload must not leave peers reading a binding from the previous session.
   pi.on("session_start", (_event, ctx) => {
     log.debug("workload_sources_republish", "session_start");
+    if (onAllWidgetsShortcut) setWidgetShortcutActive("widget_all_shortcut", true, onAllWidgetsShortcut);
     publishOwnWorkload(ctx);
   });
   // A watched-session switch or any other ctx change shows up as a turn in the new ctx, so
@@ -231,6 +234,7 @@ export default function (pi: ExtensionAPI) {
   // or hold open SQLite state DB handles.
   pi.on("session_shutdown", () => {
     log.debug("session_shutdown", "clearing workload sources and closing state DBs");
+    if (onAllWidgetsShortcut) setWidgetShortcutActive("widget_all_shortcut", false, onAllWidgetsShortcut);
     unregisterWorkload?.();
     unregisterWorkload = null;
     closeStateDbs();
@@ -272,18 +276,19 @@ export default function (pi: ExtensionAPI) {
   // Human Q&A reader overlay (/qa, Alt+Q), 1-key quoting, and buried-answer hint (#1453).
   registerQaOverlay(pi);
   if (process.env.PI_SUBAGENT_CHILD !== "1") {
+    onAllWidgetsShortcut = (ctx) => {
+      if (!isLiveExtensionCtx(ctx)) return;
+      const cwd = ctx?.cwd || process.cwd();
+      const modes = toggleAllWidgets(cwd);
+      emitIfLive(pi, TOGGLE_ALL_WIDGETS_EVENT, { modes, cwd });
+      log.info("widget_all_shortcut_toggled", { modes });
+    };
     registerWidgetShortcut(
       pi,
       "widget_all_shortcut",
       process.cwd(),
       "Collapse/expand both tasks and coms widgets",
-      (ctx) => {
-        if (!isLiveExtensionCtx(ctx)) return;
-        const cwd = ctx?.cwd || process.cwd();
-        const modes = toggleAllWidgets(cwd);
-        emitIfLive(pi, TOGGLE_ALL_WIDGETS_EVENT, { modes, cwd });
-        log.info("widget_all_shortcut_toggled", { modes });
-      },
+      onAllWidgetsShortcut,
     );
   }
   // Raw provider stream logging — gated on `log_providers=debug` (#848).

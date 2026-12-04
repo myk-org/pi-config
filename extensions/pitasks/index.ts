@@ -18,6 +18,7 @@ import {
 	getRegisteredWidgetShortcut,
 	getWidgetMode,
 	registerWidgetShortcut,
+	setWidgetShortcutActive,
 	type ToggleAllWidgetsEvent,
 } from "../shared/widget-visibility.js";
 import {
@@ -340,20 +341,21 @@ export default function (pi: ExtensionAPI) {
 	const getBoundAgents = () => publishedWorkloadSources(resolveWorkloadSessionKey())?.agents() ?? [];
 	const widget = new TaskWidget(store, {}, getBoundAgents);
 	widget.setMode(getWidgetMode("tasks", process.cwd()));
+	const onTasksWidgetShortcut = (ctx: any) => {
+		if (shuttingDown || !isLiveExtensionCtx(ctx)) return;
+		currentCtx = ctx;
+		currentUiCtx = ctx.ui;
+		widget.setUICtx(ctx.ui);
+		const next = cycleWidgetMode("tasks", ctx.cwd || process.cwd());
+		widget.setMode(next);
+		log.info("tasks_widget_shortcut_cycled", { mode: next });
+	};
 	const tasksShortcut = registerWidgetShortcut(
 		pi,
 		"widget_tasks_shortcut",
 		process.cwd(),
 		"Collapse/expand tasks widget",
-		(ctx) => {
-			if (shuttingDown || !isLiveExtensionCtx(ctx)) return;
-			currentCtx = ctx;
-			currentUiCtx = ctx.ui;
-			widget.setUICtx(ctx.ui);
-			const next = cycleWidgetMode("tasks", ctx.cwd || process.cwd());
-			widget.setMode(next);
-			log.info("tasks_widget_shortcut_cycled", { mode: next });
-		},
+		onTasksWidgetShortcut,
 	);
 	widget.setShortcutHint(tasksShortcut);
 	let unsubToggleAll: (() => void) | undefined;
@@ -817,6 +819,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		shuttingDown = true;
+		setWidgetShortcutActive("widget_tasks_shortcut", false, onTasksWidgetShortcut);
 		idleSince = null;
 		inAgentRun = false;
 		startedViaBeforeAgentStart = false;
@@ -959,6 +962,7 @@ export default function (pi: ExtensionAPI) {
 		// Re-subscribe after session_shutdown so /new, /resume, and /fork still receive toggle-all and async status updates.
 		subscribeToggleAll();
 		subscribeAsyncStatus();
+		setWidgetShortcutActive("widget_tasks_shortcut", true, onTasksWidgetShortcut);
 		// Always advertise the shortcut binding accepted at registration (never an unbound edit).
 		widget.setShortcutHint(getRegisteredWidgetShortcut("widget_tasks_shortcut"));
 		widget.setMode(getWidgetMode("tasks", sessionCwd));

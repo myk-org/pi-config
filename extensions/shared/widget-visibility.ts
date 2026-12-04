@@ -394,9 +394,7 @@ export function isModalSafeWidgetShortcut(key: KeyId): boolean {
 /**
  * Register a configurable widget shortcut on `pi` if configured and valid.
  * Records the accepted binding (or `null` if disabled/invalid/rejected) in the shared store
- * so widget headers only ever advertise a key that is actually bound, and cleans up the
- * modal-dispatch binding on `session_shutdown` (re-activating on `session_start` for `/new`,
- * `/resume`, `/fork` within the same extension instance).
+ * so widget headers only ever advertise a key that is actually bound.
  */
 export function registerWidgetShortcut(
   pi: ExtensionAPI,
@@ -424,24 +422,6 @@ export function registerWidgetShortcut(
     };
     store.registeredShortcuts[settingKey] = key;
     store.registeredBindings[settingKey] = binding;
-    if (typeof pi.on === "function") {
-      pi.on("session_shutdown", () => {
-        if (getStore() !== store) return;
-        binding.active = false;
-        if (store.registeredBindings[settingKey] === binding) {
-          store.registeredBindings[settingKey] = null;
-          store.registeredShortcuts[settingKey] = null;
-        }
-      });
-      pi.on("session_start", () => {
-        if (getStore() !== store) return;
-        if (!store.registeredBindings[settingKey]) {
-          binding.active = true;
-          store.registeredBindings[settingKey] = binding;
-          store.registeredShortcuts[settingKey] = binding.key;
-        }
-      });
-    }
     log.debug("widget_shortcut_registered", { settingKey, key });
     return key;
   } catch (err: unknown) {
@@ -454,6 +434,25 @@ export function registerWidgetShortcut(
     });
     return null;
   }
+}
+
+/**
+ * Toggle active state of a registered widget shortcut during extension lifecycle transitions
+ * (`session_shutdown` deactivates so removed extensions stop swallowing shortcuts after `/reload`;
+ * `session_start` reactivates on `/new`, `/resume`, `/fork` within the same extension instance).
+ * Passing the owning `handler` prevents a shutting-down instance from clobbering a newer reload.
+ */
+export function setWidgetShortcutActive(
+  settingKey: WidgetShortcutSettingKey,
+  active: boolean,
+  handler?: WidgetShortcutHandler,
+): void {
+  const store = getStore();
+  const binding = store.registeredBindings[settingKey];
+  if (!binding) return;
+  if (handler && binding.handler !== handler) return;
+  binding.active = active;
+  store.registeredShortcuts[settingKey] = active ? binding.key : null;
 }
 
 /**

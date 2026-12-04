@@ -28,6 +28,7 @@ import {
     WIDGET_MODE_CHANGED_EVENT,
     cycleWidgetMode,
     registerWidgetShortcut,
+    setWidgetShortcutActive,
 } from "../shared/widget-visibility.js";
 import { Type } from "typebox";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -483,18 +484,19 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         persistState(pi, PERSIST_KEY, { active, flagValues, extra });
     };
 
+    const onComsWidgetShortcut = (ctx: any) => {
+        if (!isLiveExtensionCtx(ctx)) return;
+        const cwd = ctx?.cwd || process.cwd();
+        const next = cycleWidgetMode("coms", cwd);
+        emitIfLive(pi, WIDGET_MODE_CHANGED_EVENT, { widget: "coms", mode: next, cwd });
+        log.info("coms_widget_shortcut_cycled", { mode: next });
+    };
     registerWidgetShortcut(
         pi,
         "widget_coms_shortcut",
         process.cwd(),
         "Collapse/expand coms widget",
-        (ctx) => {
-            if (!isLiveExtensionCtx(ctx)) return;
-            const cwd = ctx?.cwd || process.cwd();
-            const next = cycleWidgetMode("coms", cwd);
-            emitIfLive(pi, WIDGET_MODE_CHANGED_EVENT, { widget: "coms", mode: next, cwd });
-            log.info("coms_widget_shortcut_cycled", { mode: next });
-        },
+        onComsWidgetShortcut,
     );
 
     let activeSessionKey: string | undefined;
@@ -721,6 +723,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         if (pendingShutdown) {
             try { await pendingShutdown; } catch { /* already logged */ }
         }
+        setWidgetShortcutActive("widget_coms_shortcut", true, onComsWidgetShortcut);
         if (activation) {
             try { await activation; } catch { /* already logged */ }
         }
@@ -963,6 +966,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     });
 
     pi.on("session_shutdown", async (evt: any, ctx: any) => {
+        setWidgetShortcutActive("widget_coms_shortcut", false, onComsWidgetShortcut);
         const run = (async () => {
             clearPodmanBuildTimers();
             if (settingsChangedUnsubscribe) {

@@ -18,6 +18,7 @@ import {
   isModalSafeWidgetShortcut,
   registerWidgetShortcut,
   resetWidgetVisibilityState,
+  setWidgetShortcutActive,
   toggleAllWidgets,
   type WidgetShortcutSettingKey,
 } from "../../../extensions/shared/widget-visibility.js";
@@ -33,25 +34,10 @@ const ENV_KEYS = [
   "PI_COMS_SUPERVISED_PEER",
 ] as const;
 
-function createFakeShortcutPi(): ExtensionAPI & {
-  emitLifecycle: (event: string, payload?: any, ctx?: any) => void;
-} {
-  const listeners = new Map<string, Array<(event: any, ctx: any) => any>>();
+function createFakeShortcutPi(): ExtensionAPI {
   return {
     registerShortcut() {},
-    on(event: string, handler: (event: any, ctx: any) => any) {
-      const list = listeners.get(event) ?? [];
-      list.push(handler);
-      listeners.set(event, list);
-    },
-    emitLifecycle(event: string, payload: any = {}, ctx: any = {}) {
-      for (const fn of listeners.get(event) ?? []) {
-        fn(payload, ctx);
-      }
-    },
-  } as unknown as ExtensionAPI & {
-    emitLifecycle: (event: string, payload?: any, ctx?: any) => void;
-  };
+  } as unknown as ExtensionAPI;
 }
 
 interface AskHarness {
@@ -272,43 +258,43 @@ describe("dispatchWidgetShortcutInput (#1656)", () => {
     assert.deepEqual(invoked, ["coms"]);
   });
 
-  it("stops intercepting a widget shortcut after its extension receives session_shutdown", () => {
+  it("stops intercepting a widget shortcut when deactivated on extension shutdown", () => {
     let calls = 0;
-    const pi = createFakeShortcutPi();
-    registerWidgetShortcut(pi, "widget_tasks_shortcut", tempDir, "tasks", () => {
+    const handler = () => {
       calls++;
-    });
+    };
+    registerWidgetShortcut(createFakeShortcutPi(), "widget_tasks_shortcut", tempDir, "tasks", handler);
 
-    pi.emitLifecycle("session_shutdown");
+    setWidgetShortcutActive("widget_tasks_shortcut", false, handler);
     assert.equal(dispatchWidgetShortcutInput("\x1bt", { cwd: tempDir }), false);
     assert.equal(calls, 0);
   });
 
-  it("restores widget shortcut dispatch when the same extension receives session_start after session_shutdown", () => {
+  it("restores widget shortcut dispatch when reactivated on session start", () => {
     let calls = 0;
-    const pi = createFakeShortcutPi();
-    registerWidgetShortcut(pi, "widget_tasks_shortcut", tempDir, "tasks", () => {
+    const handler = () => {
       calls++;
-    });
+    };
+    registerWidgetShortcut(createFakeShortcutPi(), "widget_tasks_shortcut", tempDir, "tasks", handler);
 
-    pi.emitLifecycle("session_shutdown");
-    pi.emitLifecycle("session_start", { reason: "new" });
+    setWidgetShortcutActive("widget_tasks_shortcut", false, handler);
+    setWidgetShortcutActive("widget_tasks_shortcut", true, handler);
     assert.equal(dispatchWidgetShortcutInput("\x1bt", { cwd: tempDir }), true);
     assert.equal(calls, 1);
   });
 
-  it("preserves a reloaded widget shortcut if an older extension shuts down afterward", () => {
+  it("preserves a reloaded widget shortcut if an older extension handler deactivates afterward", () => {
     const invoked: string[] = [];
-    const oldPi = createFakeShortcutPi();
-    const newPi = createFakeShortcutPi();
-    registerWidgetShortcut(oldPi, "widget_tasks_shortcut", tempDir, "tasks-old", () => {
+    const oldHandler = () => {
       invoked.push("old");
-    });
-    registerWidgetShortcut(newPi, "widget_tasks_shortcut", tempDir, "tasks-new", () => {
+    };
+    const newHandler = () => {
       invoked.push("new");
-    });
+    };
+    registerWidgetShortcut(createFakeShortcutPi(), "widget_tasks_shortcut", tempDir, "tasks-old", oldHandler);
+    registerWidgetShortcut(createFakeShortcutPi(), "widget_tasks_shortcut", tempDir, "tasks-new", newHandler);
 
-    oldPi.emitLifecycle("session_shutdown");
+    setWidgetShortcutActive("widget_tasks_shortcut", false, oldHandler);
     assert.equal(dispatchWidgetShortcutInput("\x1bt", { cwd: tempDir }), true);
     assert.deepEqual(invoked, ["new"]);
   });
