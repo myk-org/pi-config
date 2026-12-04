@@ -15,6 +15,7 @@ import {
   cycleWidgetMode,
   dispatchWidgetShortcutInput,
   getWidgetMode,
+  isModalSafeWidgetShortcut,
   registerWidgetShortcut,
   resetWidgetVisibilityState,
   toggleAllWidgets,
@@ -32,10 +33,25 @@ const ENV_KEYS = [
   "PI_COMS_SUPERVISED_PEER",
 ] as const;
 
-function createFakeShortcutPi(): ExtensionAPI {
+function createFakeShortcutPi(): ExtensionAPI & {
+  emitLifecycle: (event: string, payload?: any, ctx?: any) => void;
+} {
+  const listeners = new Map<string, Array<(event: any, ctx: any) => any>>();
   return {
     registerShortcut() {},
-  } as unknown as ExtensionAPI;
+    on(event: string, handler: (event: any, ctx: any) => any) {
+      const list = listeners.get(event) ?? [];
+      list.push(handler);
+      listeners.set(event, list);
+    },
+    emitLifecycle(event: string, payload: any = {}, ctx: any = {}) {
+      for (const fn of listeners.get(event) ?? []) {
+        fn(payload, ctx);
+      }
+    },
+  } as unknown as ExtensionAPI & {
+    emitLifecycle: (event: string, payload?: any, ctx?: any) => void;
+  };
 }
 
 interface AskHarness {
@@ -216,6 +232,85 @@ describe("dispatchWidgetShortcutInput (#1656)", () => {
 
     assert.equal(dispatchWidgetShortcutInput("\x1bt", { cwd: tempDir }), false);
     assert.equal(calls, 1);
+  });
+
+  it("identifies modal-safe vs modal-unsafe shortcut keys via isModalSafeWidgetShortcut", () => {
+    assert.equal(isModalSafeWidgetShortcut("alt+t"), true);
+    assert.equal(isModalSafeWidgetShortcut("ctrl+shift+c"), true);
+    assert.equal(isModalSafeWidgetShortcut("f6"), true);
+    assert.equal(isModalSafeWidgetShortcut("c"), false);
+    assert.equal(isModalSafeWidgetShortcut("shift+c"), false);
+    assert.equal(isModalSafeWidgetShortcut("enter"), false);
+    assert.equal(isModalSafeWidgetShortcut("shift+enter"), false);
+    assert.equal(isModalSafeWidgetShortcut("escape"), false);
+    assert.equal(isModalSafeWidgetShortcut("tab"), false);
+    assert.equal(isModalSafeWidgetShortcut("ctrl+m"), false);
+    assert.equal(isModalSafeWidgetShortcut("ctrl+c"), false);
+    assert.equal(isModalSafeWidgetShortcut("alt+p"), false);
+  });
+
+  it("resolves duplicate widget shortcut keys using last-registration-wins order", () => {
+    writeFileSync(
+      join(tempDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({
+        widget_tasks_shortcut: "alt+x",
+        widget_coms_shortcut: "alt+x",
+      }),
+    );
+    clearSettingsCache();
+
+    const invoked: string[] = [];
+    const pi = createFakeShortcutPi();
+    registerWidgetShortcut(pi, "widget_tasks_shortcut", tempDir, "tasks", () => {
+      invoked.push("tasks");
+    });
+    registerWidgetShortcut(pi, "widget_coms_shortcut", tempDir, "coms", () => {
+      invoked.push("coms");
+    });
+
+    assert.equal(dispatchWidgetShortcutInput("\x1bx", { cwd: tempDir }), true);
+    assert.deepEqual(invoked, ["coms"]);
+  });
+
+  it("stops intercepting a widget shortcut after its extension receives session_shutdown", () => {
+    let calls = 0;
+    const pi = createFakeShortcutPi();
+    registerWidgetShortcut(pi, "widget_tasks_shortcut", tempDir, "tasks", () => {
+      calls++;
+    });
+
+    pi.emitLifecycle("session_shutdown");
+    assert.equal(dispatchWidgetShortcutInput("\x1bt", { cwd: tempDir }), false);
+    assert.equal(calls, 0);
+  });
+
+  it("restores widget shortcut dispatch when the same extension receives session_start after session_shutdown", () => {
+    let calls = 0;
+    const pi = createFakeShortcutPi();
+    registerWidgetShortcut(pi, "widget_tasks_shortcut", tempDir, "tasks", () => {
+      calls++;
+    });
+
+    pi.emitLifecycle("session_shutdown");
+    pi.emitLifecycle("session_start", { reason: "new" });
+    assert.equal(dispatchWidgetShortcutInput("\x1bt", { cwd: tempDir }), true);
+    assert.equal(calls, 1);
+  });
+
+  it("preserves a reloaded widget shortcut if an older extension shuts down afterward", () => {
+    const invoked: string[] = [];
+    const oldPi = createFakeShortcutPi();
+    const newPi = createFakeShortcutPi();
+    registerWidgetShortcut(oldPi, "widget_tasks_shortcut", tempDir, "tasks-old", () => {
+      invoked.push("old");
+    });
+    registerWidgetShortcut(newPi, "widget_tasks_shortcut", tempDir, "tasks-new", () => {
+      invoked.push("new");
+    });
+
+    oldPi.emitLifecycle("session_shutdown");
+    assert.equal(dispatchWidgetShortcutInput("\x1bt", { cwd: tempDir }), true);
+    assert.deepEqual(invoked, ["new"]);
   });
 });
 
@@ -515,5 +610,79 @@ describe("ask_user widget shortcut forwarding (#1656)", () => {
 
     const res = await h.resultPromise;
     assert.equal(res.content[0].text, "ok");
+  });
+
+  it("does not steal unmodified letter shortcuts while typing in ask_user editor", async () => {
+    writeFileSync(
+      join(tempDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ widget_tasks_shortcut: "c" }),
+    );
+    clearSettingsCache();
+    registerDefaultWidgetShortcuts(tempDir);
+
+    const h = mountAskUser(tempDir, { question: "Notes?" });
+    for (const ch of "cat") h.component.handleInput(ch);
+    h.component.handleInput("\r");
+
+    const res = await h.resultPromise;
+    assert.equal(res.content[0].text, "cat");
+    assert.equal(getWidgetMode("tasks", tempDir), "expanded");
+  });
+
+  it("does not steal unmodified letter shortcuts while filtering in ask_user searchInput", async () => {
+    writeFileSync(
+      join(tempDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ widget_tasks_shortcut: "c" }),
+    );
+    clearSettingsCache();
+    registerDefaultWidgetShortcuts(tempDir);
+
+    const h = mountAskUser(tempDir, {
+      question: "Pick option",
+      options: ["Alpha", "Beta", "Cedar", "Delta", "Epsilon", "Zeta"],
+    });
+    h.component.handleInput("c");
+    const frame = h.component.render(70).join("\n");
+    assert.match(frame, /Cedar/);
+    assert.doesNotMatch(frame, /Alpha/);
+    assert.equal(getWidgetMode("tasks", tempDir), "expanded");
+
+    h.component.handleInput("\r");
+    const res = await h.resultPromise;
+    assert.equal(res.content[0].text, "Cedar");
+  });
+
+  it("does not steal Enter shortcuts so ask_user answers still submit", async () => {
+    writeFileSync(
+      join(tempDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ widget_tasks_shortcut: "enter" }),
+    );
+    clearSettingsCache();
+    registerDefaultWidgetShortcuts(tempDir);
+
+    const h = mountAskUser(tempDir, { question: "Proceed?", options: ["Yes", "No"] });
+    h.component.handleInput("\r");
+
+    const res = await h.resultPromise;
+    assert.equal(res.content[0].text, "Yes");
+    assert.equal(getWidgetMode("tasks", tempDir), "expanded");
+  });
+
+  it("dispatches function key F6 widget shortcut during ask_user", async () => {
+    writeFileSync(
+      join(tempDir, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ widget_tasks_shortcut: "f6" }),
+    );
+    clearSettingsCache();
+    registerDefaultWidgetShortcuts(tempDir);
+
+    const h = mountAskUser(tempDir, { question: "Notes?" });
+    for (const ch of "done") h.component.handleInput(ch);
+    h.component.handleInput("\x1b[17~");
+    assert.equal(getWidgetMode("tasks", tempDir), "collapsed");
+    h.component.handleInput("\r");
+
+    const res = await h.resultPromise;
+    assert.equal(res.content[0].text, "done");
   });
 });

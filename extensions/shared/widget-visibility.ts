@@ -54,12 +54,23 @@ interface ProjectWidgetBucket {
   toggleAllSnapshot: Record<WidgetId, WidgetMode> | null;
 }
 
+interface RegisteredWidgetShortcutBinding {
+  settingKey: WidgetShortcutSettingKey;
+  key: KeyId;
+  handler: WidgetShortcutHandler;
+  /** Monotonic registration sequence so duplicate keys resolve last-registration-wins like Pi's runner. */
+  seq: number;
+  active: boolean;
+}
+
 interface WidgetVisibilityStore {
   projects: Record<string, ProjectWidgetBucket>;
   /** Accepted shortcut bindings returned by `registerWidgetShortcut` (never unaccepted keys). */
   registeredShortcuts: Partial<Record<WidgetShortcutSettingKey, KeyId | null>>;
-  /** Registered toggle callbacks keyed by setting key for modal prompt input dispatch. */
-  registeredHandlers: Partial<Record<WidgetShortcutSettingKey, WidgetShortcutHandler | null>>;
+  /** Active registered shortcut bindings keyed by setting key for modal prompt input dispatch. */
+  registeredBindings: Partial<Record<WidgetShortcutSettingKey, RegisteredWidgetShortcutBinding | null>>;
+  /** Monotonic sequence counter for `registerWidgetShortcut` conflict resolution. */
+  registrationSeq: number;
   /** Deduplication keys for invalid-setting warnings so repaints never flood logs. */
   warnedKeys: Set<string>;
 }
@@ -71,13 +82,15 @@ function getStore(): WidgetVisibilityStore {
     store = {
       projects: {},
       registeredShortcuts: {},
-      registeredHandlers: {},
+      registeredBindings: {},
+      registrationSeq: 0,
       warnedKeys: new Set<string>(),
     };
     g[WIDGET_VISIBILITY_SYMBOL] = store;
   } else {
     if (!store.registeredShortcuts) store.registeredShortcuts = {};
-    if (!store.registeredHandlers) store.registeredHandlers = {};
+    if (!store.registeredBindings) store.registeredBindings = {};
+    if (typeof store.registrationSeq !== "number") store.registrationSeq = 0;
     if (!(store.warnedKeys instanceof Set)) store.warnedKeys = new Set<string>();
   }
   return store;
@@ -325,10 +338,65 @@ export function getRegisteredWidgetShortcut(settingKey: WidgetShortcutSettingKey
   return store.registeredShortcuts[settingKey] ?? null;
 }
 
+const MODAL_UNSAFE_BASE_KEYS = new Set<string>([
+  "escape",
+  "esc",
+  "enter",
+  "return",
+  "tab",
+  "space",
+  "backspace",
+  "delete",
+  "insert",
+  "clear",
+  "home",
+  "end",
+  "pageUp",
+  "pageDown",
+  "up",
+  "down",
+  "left",
+  "right",
+]);
+
+/** Raw terminal control-byte aliases for Ctrl+C, Backspace, Tab, Newline, Enter, and Escape. */
+const MODAL_UNSAFE_CTRL_ONLY_KEYS = new Set<string>(["c", "h", "i", "j", "m", "["]);
+
+/**
+ * Return `true` when a normalized shortcut key is safe to intercept inside modal prompts like
+ * `ask_user` without stealing typed characters or dialog navigation/submit/cancel controls.
+ */
+export function isModalSafeWidgetShortcut(key: KeyId): boolean {
+  const mods = new Set<string>();
+  let rest = String(key);
+  while (true) {
+    const plusIdx = rest.indexOf("+");
+    if (plusIdx <= 0) break;
+    const candidate = rest.slice(0, plusIdx).toLowerCase();
+    if (!MODIFIERS.has(candidate)) break;
+    mods.add(candidate);
+    rest = rest.slice(plusIdx + 1);
+  }
+  if (!rest) return false;
+  // Function keys F1-F12 never insert text and are not dialog navigation/submit controls.
+  if (/^f(?:[1-9]|1[0-2])$/i.test(rest)) return true;
+  // Require a non-shift modifier so unmodified or shift-only letters/symbols stay available for text entry.
+  const hasNonShiftMod = mods.has("alt") || mods.has("ctrl") || mods.has("super");
+  if (!hasNonShiftMod) return false;
+  // Never intercept dialog navigation/submit/cancel base keys even with modifiers.
+  if (MODAL_UNSAFE_BASE_KEYS.has(rest)) return false;
+  // Never intercept Ctrl-only control-byte aliases (Ctrl+C/H/I/J/M/[) or ask_user's Alt+P peek toggle.
+  if (mods.size === 1 && mods.has("ctrl") && MODAL_UNSAFE_CTRL_ONLY_KEYS.has(rest.toLowerCase())) return false;
+  if (mods.size === 1 && mods.has("alt") && rest.toLowerCase() === "p") return false;
+  return true;
+}
+
 /**
  * Register a configurable widget shortcut on `pi` if configured and valid.
  * Records the accepted binding (or `null` if disabled/invalid/rejected) in the shared store
- * so widget headers only ever advertise a key that is actually bound.
+ * so widget headers only ever advertise a key that is actually bound, and cleans up the
+ * modal-dispatch binding on `session_shutdown` (re-activating on `session_start` for `/new`,
+ * `/resume`, `/fork` within the same extension instance).
  */
 export function registerWidgetShortcut(
   pi: ExtensionAPI,
@@ -341,19 +409,44 @@ export function registerWidgetShortcut(
   const key = getConfiguredShortcut(cwd, settingKey);
   if (!key) {
     store.registeredShortcuts[settingKey] = null;
-    store.registeredHandlers[settingKey] = null;
+    store.registeredBindings[settingKey] = null;
     log.debug("widget_shortcut_disabled", { settingKey });
     return null;
   }
   try {
     pi.registerShortcut(key, { description, handler });
+    const binding: RegisteredWidgetShortcutBinding = {
+      settingKey,
+      key,
+      handler,
+      seq: ++store.registrationSeq,
+      active: true,
+    };
     store.registeredShortcuts[settingKey] = key;
-    store.registeredHandlers[settingKey] = handler;
+    store.registeredBindings[settingKey] = binding;
+    if (typeof pi.on === "function") {
+      pi.on("session_shutdown", () => {
+        if (getStore() !== store) return;
+        binding.active = false;
+        if (store.registeredBindings[settingKey] === binding) {
+          store.registeredBindings[settingKey] = null;
+          store.registeredShortcuts[settingKey] = null;
+        }
+      });
+      pi.on("session_start", () => {
+        if (getStore() !== store) return;
+        if (!store.registeredBindings[settingKey]) {
+          binding.active = true;
+          store.registeredBindings[settingKey] = binding;
+          store.registeredShortcuts[settingKey] = binding.key;
+        }
+      });
+    }
     log.debug("widget_shortcut_registered", { settingKey, key });
     return key;
   } catch (err: unknown) {
     store.registeredShortcuts[settingKey] = null;
-    store.registeredHandlers[settingKey] = null;
+    store.registeredBindings[settingKey] = null;
     log.warn("widget_shortcut_register_failed", {
       settingKey,
       key,
@@ -365,49 +458,55 @@ export function registerWidgetShortcut(
 
 /**
  * Dispatch raw TUI input against active registered widget shortcuts (for modal prompts like `ask_user`
- * that intercept stdin before Pi's global shortcut table runs). Returns `true` when matched and handled.
+ * that intercept stdin before Pi's global shortcut table runs). Resolves duplicate keys with
+ * last-registration-wins semantics matching Pi's extension runner, skips modal-unsafe bindings
+ * (unmodified characters and dialog controls), and returns `true` when matched and handled.
  */
 export function dispatchWidgetShortcutInput(data: string, ctx: any): boolean {
   if (!data) return false;
   const store = getStore();
+  let winner: RegisteredWidgetShortcutBinding | null = null;
   for (const settingKey of WIDGET_SHORTCUT_SETTING_KEYS) {
-    const key = store.registeredShortcuts[settingKey];
-    const handler = store.registeredHandlers[settingKey];
-    if (!key || !handler) continue;
+    const binding = store.registeredBindings[settingKey];
+    if (!binding || !binding.active || !binding.key || !binding.handler) continue;
+    if (!isModalSafeWidgetShortcut(binding.key)) continue;
     let matched = false;
     try {
-      matched = matchesKey(data, key);
+      matched = matchesKey(data, binding.key);
     } catch (err: unknown) {
       log.warn("widget_shortcut_match_failed", {
         settingKey,
-        key,
+        key: binding.key,
         error: err instanceof Error ? err.message : String(err),
       });
       continue;
     }
     if (!matched) continue;
-    log.debug("widget_shortcut_dispatched", { settingKey, key });
-    try {
-      const result = handler(ctx);
-      if (result && typeof (result as Promise<unknown>).catch === "function") {
-        (result as Promise<unknown>).catch((err: unknown) => {
-          log.warn("widget_shortcut_handler_failed", {
-            settingKey,
-            key,
-            error: err instanceof Error ? err.message : String(err),
-          });
+    if (!winner || binding.seq > winner.seq) {
+      winner = binding;
+    }
+  }
+  if (!winner) return false;
+  log.debug("widget_shortcut_dispatched", { settingKey: winner.settingKey, key: winner.key });
+  try {
+    const result = winner.handler(ctx);
+    if (result && typeof (result as Promise<unknown>).catch === "function") {
+      (result as Promise<unknown>).catch((err: unknown) => {
+        log.warn("widget_shortcut_handler_failed", {
+          settingKey: winner.settingKey,
+          key: winner.key,
+          error: err instanceof Error ? err.message : String(err),
         });
-      }
-    } catch (err: unknown) {
-      log.warn("widget_shortcut_handler_failed", {
-        settingKey,
-        key,
-        error: err instanceof Error ? err.message : String(err),
       });
     }
-    return true;
+  } catch (err: unknown) {
+    log.warn("widget_shortcut_handler_failed", {
+      settingKey: winner.settingKey,
+      key: winner.key,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
-  return false;
+  return true;
 }
 
 // ── Shared COMS header formatters (expanded top border + 1-line collapsed header) ─
