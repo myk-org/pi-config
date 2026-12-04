@@ -2933,6 +2933,45 @@ def test_open_worktree_pr_by_other_author_excluded_from_prs_and_no_pr(
     assert data["no_pr"] == []
 
 
+def test_statuspage_settings_env_overrides_global(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    (home / ".pi").mkdir(parents=True)
+    repo.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    (home / ".pi" / "pi-config-settings.json").write_text(
+        json.dumps({"statuspage_ai_reviewer": "qodo", "statuspage_e2e_gate": "required"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_STATUSPAGE_AI_REVIEWER", "coderabbit")
+    monkeypatch.delenv("PI_STATUSPAGE_E2E_GATE", raising=False)
+    monkeypatch.delenv("PI_STATUSPAGE_STAGE_BRANCH", raising=False)
+
+    resolved = sp._load_pi_config_statuspage_settings(repo)
+    assert resolved["ai_reviewer"] == "coderabbit"
+    assert resolved["e2e_gate"] == "required"
+
+
+def test_statuspage_settings_project_overrides_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    (home / ".pi").mkdir(parents=True)
+    (repo / ".pi").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    (home / ".pi" / "pi-config-settings.json").write_text(
+        json.dumps({"statuspage_ai_reviewer": "qodo"}),
+        encoding="utf-8",
+    )
+    (repo / ".pi" / "pi-config-settings.json").write_text(
+        json.dumps({"statuspage_ai_reviewer": "both"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_STATUSPAGE_AI_REVIEWER", "coderabbit")
+
+    resolved = sp._load_pi_config_statuspage_settings(repo)
+    assert resolved["ai_reviewer"] == "both"
+
+
 def test_statuspage_template_includes_usage_calendar_controls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     payload = _make_payload("acme/cal-ui", [])
     rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-cal-ui", payload)

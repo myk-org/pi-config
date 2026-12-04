@@ -49,10 +49,13 @@ describe("settings_get tool (#1473)", () => {
   let projectDir: string;
   let globalDir: string;
   let prevDcoEnv: string | undefined;
+  let prevBindEnv: string | undefined;
 
   beforeEach(() => {
     prevDcoEnv = process.env.PI_DCO;
+    prevBindEnv = process.env.PI_PIDASH_BIND;
     delete process.env.PI_DCO;
+    delete process.env.PI_PIDASH_BIND;
     projectDir = makeTempDir("settings-tools-get-proj-");
     mkdirSync(join(projectDir, ".git"), { recursive: true });
     mkdirSync(join(projectDir, ".pi"), { recursive: true });
@@ -64,6 +67,8 @@ describe("settings_get tool (#1473)", () => {
   afterEach(() => {
     if (prevDcoEnv === undefined) delete process.env.PI_DCO;
     else process.env.PI_DCO = prevDcoEnv;
+    if (prevBindEnv === undefined) delete process.env.PI_PIDASH_BIND;
+    else process.env.PI_PIDASH_BIND = prevBindEnv;
     setGlobalSettingsPath(null);
     clearSettingsCache();
     rmSync(projectDir, { recursive: true, force: true });
@@ -124,6 +129,61 @@ describe("settings_get tool (#1473)", () => {
     assert.ok(parsed.settings.every((s: any) => s.source !== "D"));
   });
 
+  it("omits default-matching global values when only_overrides is true", async () => {
+    writeFileSync(
+      join(globalDir, "pi-config-settings.json"),
+      JSON.stringify({ dco: false, advisor_enabled: true }),
+      "utf8",
+    );
+    clearSettingsCache();
+
+    const { tools } = createToolHarness();
+    const res = await tools.get("settings_get").execute("c3b", { only_overrides: true }, undefined, undefined, { cwd: projectDir });
+    const parsed = JSON.parse(res.content[0].text);
+    const keys = parsed.settings.map((s: any) => s.key);
+    assert.equal(keys.includes("dco"), false);
+    assert.equal(keys.includes("advisor_enabled"), true);
+  });
+
+  it("reports source D when global value matches schema default", async () => {
+    writeFileSync(join(globalDir, "pi-config-settings.json"), JSON.stringify({ dco: false }), "utf8");
+    clearSettingsCache();
+
+    const { tools } = createToolHarness();
+    const res = await tools.get("settings_get").execute("c3c", { key: "dco" }, undefined, undefined, { cwd: projectDir });
+    const parsed = JSON.parse(res.content[0].text);
+    assert.equal(parsed.setting.effective, false);
+    assert.equal(parsed.setting.source, "D");
+    assert.equal(parsed.setting.scopes.global, false);
+    assert.deepEqual(parsed.setting.set_in, []);
+  });
+
+  it("resolves env over global for regular keys", async () => {
+    writeFileSync(join(globalDir, "pi-config-settings.json"), JSON.stringify({ dco: true }), "utf8");
+    process.env.PI_DCO = "false";
+    clearSettingsCache();
+
+    const { tools } = createToolHarness();
+    const res = await tools.get("settings_get").execute("c3d", { key: "dco" }, undefined, undefined, { cwd: projectDir });
+    const parsed = JSON.parse(res.content[0].text);
+    assert.equal(parsed.setting.effective, false);
+    assert.equal(parsed.setting.source, "E");
+  });
+
+  it("resolves env over global for global_only keys while ignoring project", async () => {
+    writeFileSync(join(projectDir, ".pi", "pi-config-settings.json"), JSON.stringify({ pidash_bind: "0.0.0.0" }), "utf8");
+    writeFileSync(join(globalDir, "pi-config-settings.json"), JSON.stringify({ pidash_bind: "100.64.1.2" }), "utf8");
+    process.env.PI_PIDASH_BIND = "127.0.0.2";
+    clearSettingsCache();
+
+    const { tools } = createToolHarness();
+    const res = await tools.get("settings_get").execute("c3e", { key: "pidash_bind" }, undefined, undefined, { cwd: projectDir });
+    const parsed = JSON.parse(res.content[0].text);
+    assert.equal(parsed.setting.effective, "127.0.0.2");
+    assert.equal(parsed.setting.source, "E");
+    assert.equal(parsed.setting.scopes.project, null);
+  });
+
   it("returns error for an unknown setting key", async () => {
     const { tools } = createToolHarness();
     const res = await tools.get("settings_get").execute("c4", { key: "no_such_key" }, undefined, undefined, { cwd: projectDir });
@@ -161,10 +221,13 @@ describe("settings_set tool (#1473)", () => {
   let projectDir: string;
   let globalDir: string;
   let prevSubagentChild: string | undefined;
+  let prevSupervisedPeer: string | undefined;
 
   beforeEach(() => {
     prevSubagentChild = process.env.PI_SUBAGENT_CHILD;
+    prevSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_COMS_SUPERVISED_PEER;
     projectDir = makeTempDir("settings-tools-set-proj-");
     mkdirSync(join(projectDir, ".git"), { recursive: true });
     mkdirSync(join(projectDir, ".pi"), { recursive: true });
@@ -176,6 +239,8 @@ describe("settings_set tool (#1473)", () => {
   afterEach(() => {
     if (prevSubagentChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = prevSubagentChild;
+    if (prevSupervisedPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+    else process.env.PI_COMS_SUPERVISED_PEER = prevSupervisedPeer;
     setGlobalSettingsPath(null);
     clearSettingsCache();
     rmSync(projectDir, { recursive: true, force: true });

@@ -23,7 +23,7 @@ Both settings files use the same name, `pi-config-settings.json` — plain JSON.
 
 | Parameter | Type | Default | Description | Effect |
 |---|---|---|---|---|
-| Path | string | none | `~/.pi/pi-config-settings.json` in the current user's home directory. | Fallback settings source for all projects when a key is not set in the project file. |
+| Path | string | none | `~/.pi/pi-config-settings.json` in the current user's home directory. | Fallback settings source for all projects when a key is not overridden by project settings or environment variables. On interactive top-level `session_start`, missing keys from `settings-keys.json` are seeded once with their schema defaults under lock without touching existing keys or malformed files (skipped for subagents, supervised COMS peers, headless sessions, and when no keys are missing). |
 
 ```json
 {
@@ -36,18 +36,18 @@ Both settings files use the same name, `pi-config-settings.json` — plain JSON.
 
 | Parameter | Type | Default | Description | Effect |
 |---|---|---|---|---|
-| Resolution order | ordered list | built-in default last | Settings resolve in this order: project file → global file → environment variable → default. | Determines which value is used when the same key appears in multiple places. |
+| Resolution order | ordered list | built-in default last | Settings resolve in this order: project file → environment variable → global file → default (`global_only` keys skip the project layer and resolve environment variable → global file → default). | Determines which value is used when the same key appears in multiple places. A global value equal to the schema default reports source `D` so badges and `only_overrides` show only real overrides. |
 
 ```text
-project file -> global file -> environment variable -> default
+project file -> environment variable -> global file -> default
 ```
 
 ### Editing settings without a text editor
 
 | Parameter | Type | Default | Description | Effect |
 |---|---|---|---|---|
-| `/pi-config-settings` | slash command | none | Opens an interactive settings TUI with a scrollable left category sidebar, cross-category search, and strict Project/Global scope isolation (`Tab`). | Global scope shows and edits strictly Global values (`G`/`D`, never leaking Project overrides); Project scope shows Project overrides (`P`) plus inherited `G`/`E`/`D` values. |
-| `settings_get` | LLM tool (`codemode`, `runtime` namespace) | read-only | Query a single `key`, filter by `category`, or set `only_overrides: true`. | Returns exact effective value, per-scope (`env`/`project`/`global`/`default`) values, active `source`, `global_only`, and description. |
+| `/pi-config-settings` | slash command | none | Opens an interactive settings TUI with a scrollable left category sidebar, cross-category search, and strict Project/Global scope isolation (`Tab`). | Global scope shows and edits strictly Global values (`G` when differing from default, `D` when unset or equal to default — never leaking Project overrides); Project scope shows Project overrides (`P`) plus inherited `E`/`G`/`D` values. |
+| `settings_get` | LLM tool (`codemode`, `runtime` namespace) | read-only | Query a single `key`, filter by `category`, or set `only_overrides: true`. | Returns exact effective value, per-scope (`project`/`env`/`global`/`default`) values, active `source` (`P`/`E`/`G`/`D`; default-matching global values report `D` and are omitted when `only_overrides: true`), `global_only`, and description. |
 | `settings_set` | LLM tool (`model-only`, `destructiveHint: true`) | approval-gated | Update (`action: "set"`) or unset (`action: "reset"`) a setting in `global` or `project` scope. | Validates against `settings-keys.json`, enforces `global_only`, prompts in the local interactive terminal via `ctx.ui.select(..., { blockedKind: "permission" })` (never bridged over unauthenticated browser WebSockets) with a complete un-truncated diff and security banner on protected keys, verifies no concurrent edit occurred before writing, clears paired model keys when providers change, and fails closed in headless/browser/subagent sessions. Direct file edits to `pi-config-settings.json` remain hard-blocked. |
 
 ```text

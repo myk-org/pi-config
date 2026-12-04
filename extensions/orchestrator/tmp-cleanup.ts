@@ -247,14 +247,20 @@ function acquireLock(lockPath: string): (() => void) | null {
 
 /**
  * The settings getter skips a wrong-typed value and returns the default, which here
- * would re-enable deletion — so read the raw file value too. A numeric `0` meant as
- * "off" then means off, and any other type is unparsable (deletes nothing).
+ * would re-enable deletion — so read the raw value in `Project > Env > Global` order.
+ * A numeric `0` meant as "off" then means off, any invalid value deletes nothing, and
+ * `PI_PROJECT_TMP_MAX_SIZE` overrides a global/seeded default cleanly.
  */
 function rawSizeSetting(cwd: string): unknown {
-  for (const file of [getSettingsPath(cwd), getGlobalSettingsPath()]) {
-    const value = readSettingsObject(file).project_tmp_max_size;
-    if (value !== undefined) return value;
-  }
+  const projectVal = readSettingsObject(getSettingsPath(cwd)).project_tmp_max_size;
+  if (projectVal !== undefined) return projectVal;
+
+  const envVal = process.env.PI_PROJECT_TMP_MAX_SIZE;
+  if (envVal !== undefined && envVal !== "") return envVal;
+
+  const globalVal = readSettingsObject(getGlobalSettingsPath()).project_tmp_max_size;
+  if (globalVal !== undefined) return globalVal;
+
   return undefined;
 }
 

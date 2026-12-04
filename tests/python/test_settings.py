@@ -990,12 +990,69 @@ def test_daemon_bind_settings_defaults_validation_and_global_only(
     monkeypatch.setenv(env_name, "not an ip\n0.0.0.0")
     assert get_setting(key, cwd=_isolated_settings) == "127.0.0.1"
 
-    # Valid global file overrides env
+    # Valid env override wins over global file (Env > Global > Default)
     monkeypatch.setenv(env_name, "0.0.0.0")
     global_dir = Path.home() / ".pi"
     global_dir.mkdir(parents=True, exist_ok=True)
     (global_dir / "pi-config-settings.json").write_text(json.dumps({key: "100.64.1.2"}), encoding="utf-8")
+    assert get_setting(key, cwd=_isolated_settings) == "0.0.0.0"
+
+    # Global file applies when env is unset
+    monkeypatch.delenv(env_name, raising=False)
     assert get_setting(key, cwd=_isolated_settings) == "100.64.1.2"
+
+
+def test_project_overrides_env(_isolated_settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    proj_dir = _isolated_settings / ".pi"
+    proj_dir.mkdir(exist_ok=True)
+    (proj_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19001}), encoding="utf-8")
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19003}), encoding="utf-8")
+    monkeypatch.setenv("PI_PIDASH_PORT", "19002")
+
+    assert get_setting("pidash_port", cwd=_isolated_settings) == 19001
+
+
+def test_env_overrides_global(_isolated_settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19003}), encoding="utf-8")
+    monkeypatch.setenv("PI_PIDASH_PORT", "19002")
+
+    assert get_setting("pidash_port", cwd=_isolated_settings) == 19002
+
+
+def test_global_overrides_default(_isolated_settings: Path) -> None:
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19003}), encoding="utf-8")
+
+    assert get_setting("pidash_port", cwd=_isolated_settings) == 19003
+
+
+def test_invalid_env_falls_through_to_global(_isolated_settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19003}), encoding="utf-8")
+    monkeypatch.setenv("PI_PIDASH_PORT", "not-a-port")
+
+    assert get_setting("pidash_port", cwd=_isolated_settings) == 19003
+
+
+def test_global_only_env_overrides_global_ignoring_project(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj_dir = _isolated_settings / ".pi"
+    proj_dir.mkdir(exist_ok=True)
+    (proj_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_bind": "0.0.0.0"}), encoding="utf-8")
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_bind": "100.64.1.2"}), encoding="utf-8")
+    monkeypatch.setenv("PI_PIDASH_BIND", "127.0.0.2")
+
+    assert get_setting("pidash_bind", cwd=_isolated_settings) == "127.0.0.2"
 
 
 def test_enforce_agent_routing_default(_isolated_settings: Path) -> None:

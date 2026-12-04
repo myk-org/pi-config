@@ -23,7 +23,7 @@ import { registerEnforcement } from "./enforcement.js";
 import { registerMalformedResponseRecovery } from "./malformed-response-recovery.js";
 import { registerStreamLoopGuard } from "./stream-loop-guard.js";
 import { registerToolArgGuard } from "./tool-arg-guard.js";
-import { registerProjectSettings } from "./project-settings.js";
+import { ensureGlobalSettingsDefaults, registerProjectSettings } from "./project-settings.js";
 import { registerRules } from "./rules.js";
 import { registerSessionValidation } from "./session-validation.js";
 import { registerTmpCleanup } from "./tmp-cleanup.js";
@@ -67,7 +67,7 @@ import { registerSnapshots } from "./snapshots.js";
 import { registerQaOverlay } from "./qa-overlay.js";
 import { assertMinPiVersionOnLoad, ensureGitSshTimeout, isRunningInContainer, terminalNotify } from "./utils.js";
 import { createLogger } from "../shared/logger.js";
-import { emitIfLive, isLiveExtensionCtx } from "../shared/live-ctx.js";
+import { emitIfLive, hasInteractiveTui, isLiveExtensionCtx } from "../shared/live-ctx.js";
 import {
   TOGGLE_ALL_WIDGETS_EVENT,
   registerWidgetShortcut,
@@ -91,11 +91,19 @@ export default function (pi: ExtensionAPI) {
   assertMinPiVersionOnLoad("orchestrator");
 
   // Set global session ID FIRST so all fileLog callers get per-session files.
+  // Seed missing schema defaults into ~/.pi/pi-config-settings.json once per interactive TUI startup.
+  let seededGlobalDefaults = false;
   pi.on("session_start", (_event, ctx) => {
     const reason = (_event as any)?.reason ?? "unknown";
     const sid = ctx.sessionManager?.getSessionId?.();
     log.info("session_start", reason, sid ?? "?");
     if (sid) setGlobalSessionId(sid);
+    if (!seededGlobalDefaults && hasInteractiveTui(ctx)) {
+      const seedResult = ensureGlobalSettingsDefaults({ interactive: true });
+      if (seedResult.skippedReason !== "write_error") {
+        seededGlobalDefaults = true;
+      }
+    }
   });
 
   // ── Pidash command handler bridge ──────────────────────────────────
