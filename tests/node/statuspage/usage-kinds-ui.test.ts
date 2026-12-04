@@ -407,4 +407,15 @@ describe("Status Page Usage calendar picker (#1645)", () => {
       dom.window.close();
     }
   });
+
+  it("requests project-scoped active_days when opening calendar in project scope", async () => {
+    const { dom, fetchedUrls } = await mountStatuspageUsageDom({
+      url: "http://127.0.0.1:47145/?view=usage&period=all&project=%2Fworkspace%2Fdemo",
+    });
+    try {
+      assert.ok(fetchedUrls.some((u) => u.includes("active_days_project=%2Fworkspace%2Fdemo")));
+    } finally {
+      dom.window.close();
+    }
+  });
 });

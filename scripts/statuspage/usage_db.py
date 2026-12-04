@@ -1046,11 +1046,80 @@ def _finalize_kinds(
     return rows
 
 
+def _session_key_for_file(session_id: str, file_path: str) -> str:
+    return f"{session_id}#{hashlib.sha256(file_path.encode('utf-8')).hexdigest()[:8]}"
+
+
+def _query_active_days(
+    conn: sqlite3.Connection,
+    *,
+    project_key: str | None = None,
+    session_selector: str | None = None,
+) -> list[str]:
+    """Return sorted ``YYYY-MM-DD`` active days without full-table joins.
+
+    - Unscoped: loose index scan over covering ``idx_usage_buckets_day`` (``O(D * log N)``).
+    - Scoped to project/session: index lookup on ``idx_indexed_files_project_key`` followed
+      by PK-prefix lookup ``usage_buckets(file_path, day)``.
+    """
+    norm_project = (project_key or "").strip()
+    norm_session = (session_selector or "").strip() if norm_project else ""
+
+    if not norm_project:
+        # Loose index scan: 1 B-tree seek per distinct day on covering idx_usage_buckets_day.
+        rows = conn.execute(
+            """
+            WITH RECURSIVE active_days_cte(d) AS (
+                SELECT MIN(day) FROM usage_buckets WHERE day > ''
+                UNION ALL
+                SELECT (SELECT MIN(day) FROM usage_buckets WHERE day > active_days_cte.d)
+                FROM active_days_cte
+                WHERE d IS NOT NULL
+            )
+            SELECT d FROM active_days_cte WHERE d IS NOT NULL
+            """
+        ).fetchall()
+        return [str(r[0]) for r in rows if r and isinstance(r[0], str) and _ISO_DAY_RE.match(r[0])]
+
+    file_rows = conn.execute(
+        "SELECT path, session_id FROM indexed_files WHERE project_key = ?",
+        (norm_project,),
+    ).fetchall()
+    if norm_session:
+        if "#" in norm_session:
+            file_paths = [
+                str(fp) for fp, sid in file_rows if _session_key_for_file(str(sid or ""), str(fp)) == norm_session
+            ]
+        else:
+            file_paths = [str(fp) for fp, sid in file_rows if str(sid or "") == norm_session]
+    else:
+        file_paths = [str(fp) for fp, _sid in file_rows]
+
+    if not file_paths:
+        return []
+
+    day_set: set[str] = set()
+    chunk_size = 500
+    for start in range(0, len(file_paths), chunk_size):
+        chunk = file_paths[start : start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT DISTINCT day FROM usage_buckets WHERE file_path IN ({placeholders}) AND day > ''",
+            tuple(chunk),
+        ).fetchall()
+        for r in rows:
+            if r and isinstance(r[0], str) and _ISO_DAY_RE.match(r[0]):
+                day_set.add(r[0])
+    return sorted(day_set)
+
+
 def query_usage(
     *,
     period: str = "all",
     from_day: str | None = None,
     to_day: str | None = None,
+    active_days_project: str | None = None,
+    active_days_session: str | None = None,
     db_path: Path | str | None = None,
     db_stats: dict[str, Any] | None = None,
     today: date | None = None,
@@ -1106,16 +1175,11 @@ def query_usage(
         kind_select = "b.kind" if has_kind_col else "'assistant'"
         group_by = "f.path, b.provider, b.model, b.kind" if has_kind_col else "f.path, b.provider, b.model"
 
-        active_day_rows = conn.execute(
-            """
-            SELECT DISTINCT b.day
-            FROM usage_buckets b
-            JOIN indexed_files f ON f.path = b.file_path
-            WHERE b.day != ''
-            ORDER BY b.day ASC
-            """
-        ).fetchall()
-        active_days = [str(r[0]) for r in active_day_rows if r and isinstance(r[0], str) and _ISO_DAY_RE.match(r[0])]
+        active_days = _query_active_days(
+            conn,
+            project_key=active_days_project,
+            session_selector=active_days_session,
+        )
 
         where_clauses: list[str] = []
         params: list[Any] = []
@@ -1373,6 +1437,8 @@ def sync_and_query_usage(
     period: str = "all",
     from_day: str | None = None,
     to_day: str | None = None,
+    active_days_project: str | None = None,
+    active_days_session: str | None = None,
     db_path: Path | str | None = None,
     sessions_dir: Path | str | None = None,
     force: bool = False,
@@ -1394,6 +1460,8 @@ def sync_and_query_usage(
         period=normalized_period,
         from_day=norm_from,
         to_day=norm_to,
+        active_days_project=active_days_project,
+        active_days_session=active_days_session,
         db_path=db_path,
         db_stats=stats,
         today=today,

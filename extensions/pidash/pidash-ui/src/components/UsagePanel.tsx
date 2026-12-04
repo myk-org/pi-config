@@ -376,7 +376,11 @@ export function UsagePanel({ session, notify }: Props) {
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const activeDaysScopeKeyRef = useRef<string>("");
   const hasCustomRange = Boolean(fromDay || toDay);
+  const currentScopeKey = selectedProjectKey
+    ? `${selectedProjectKey}\0${selectedSessionId || ""}`
+    : "";
 
   useEffect(() => {
     writeLocal(STORAGE_PERIOD_KEY, period);
@@ -392,62 +396,85 @@ export function UsagePanel({ session, notify }: Props) {
     writeLocal(STORAGE_SESSION_KEY, selectedProjectKey ? selectedSessionId : "");
   }, [selectedProjectKey, selectedSessionId]);
 
-  const fetchUsage = useCallback(async (targetPeriod: UsagePeriod, targetFrom: string, targetTo: string) => {
-    abortRef.current?.abort();
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    abortRef.current = controller;
-    const reqSeq = ++requestSeqRef.current;
+  const fetchUsage = useCallback(
+    async (
+      targetPeriod: UsagePeriod,
+      targetFrom: string,
+      targetTo: string,
+      targetProject = "",
+      targetSession = "",
+    ) => {
+      abortRef.current?.abort();
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      abortRef.current = controller;
+      const reqSeq = ++requestSeqRef.current;
+      const scopeKey = targetProject ? `${targetProject}\0${targetSession || ""}` : "";
 
-    setLoading(true);
-    setError(null);
-    try {
-      const qs = new URLSearchParams();
-      if (targetFrom || targetTo) {
-        if (targetFrom) qs.set("from", targetFrom);
-        if (targetTo) qs.set("to", targetTo);
-      } else {
-        qs.set("period", targetPeriod);
+      setLoading(true);
+      setError(null);
+      try {
+        const qs = new URLSearchParams();
+        if (targetFrom || targetTo) {
+          if (targetFrom) qs.set("from", targetFrom);
+          if (targetTo) qs.set("to", targetTo);
+        } else {
+          qs.set("period", targetPeriod);
+        }
+        if (targetProject) {
+          qs.set("active_days_project", targetProject);
+          if (targetSession) qs.set("active_days_session", targetSession);
+        }
+        const res = await fetch(`/api/usage?${qs.toString()}`, {
+          cache: "no-store",
+          signal: controller?.signal,
+        });
+        const body = await res.json();
+        if (reqSeq !== requestSeqRef.current) return;
+        if (!res.ok) {
+          throw new Error(body?.error || `HTTP ${res.status}`);
+        }
+        activeDaysScopeKeyRef.current = scopeKey;
+        setData(body as UsageApiResponse);
+        log.debug("loaded usage data", {
+          period: targetPeriod,
+          from: targetFrom || null,
+          to: targetTo || null,
+          activeDaysProject: targetProject || null,
+          activeDaysSession: targetSession || null,
+          projects: body?.totals?.projects ?? 0,
+          models: Array.isArray(body?.models) ? body.models.length : 0,
+        });
+      } catch (err: any) {
+        if (reqSeq !== requestSeqRef.current || err?.name === "AbortError") return;
+        const msg = String(err?.message ?? err ?? "Failed to load usage");
+        log.warn("failed to load /api/usage", {
+          period: targetPeriod,
+          from: targetFrom || null,
+          to: targetTo || null,
+          error: msg,
+        });
+        setError(msg);
+      } finally {
+        if (reqSeq === requestSeqRef.current) {
+          setLoading(false);
+        }
       }
-      const res = await fetch(`/api/usage?${qs.toString()}`, {
-        cache: "no-store",
-        signal: controller?.signal,
-      });
-      const body = await res.json();
-      if (reqSeq !== requestSeqRef.current) return;
-      if (!res.ok) {
-        throw new Error(body?.error || `HTTP ${res.status}`);
-      }
-      setData(body as UsageApiResponse);
-      log.debug("loaded usage data", {
-        period: targetPeriod,
-        from: targetFrom || null,
-        to: targetTo || null,
-        projects: body?.totals?.projects ?? 0,
-        models: Array.isArray(body?.models) ? body.models.length : 0,
-      });
-    } catch (err: any) {
-      if (reqSeq !== requestSeqRef.current || err?.name === "AbortError") return;
-      const msg = String(err?.message ?? err ?? "Failed to load usage");
-      log.warn("failed to load /api/usage", {
-        period: targetPeriod,
-        from: targetFrom || null,
-        to: targetTo || null,
-        error: msg,
-      });
-      setError(msg);
-    } finally {
-      if (reqSeq === requestSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
-    void fetchUsage(period, fromDay, toDay);
+    void fetchUsage(period, fromDay, toDay, selectedProjectKey, selectedProjectKey ? selectedSessionId : "");
     return () => {
       abortRef.current?.abort();
     };
   }, [period, fromDay, toDay, fetchUsage]);
+
+  useEffect(() => {
+    if (!calendarOpen) return;
+    if (activeDaysScopeKeyRef.current === currentScopeKey) return;
+    void fetchUsage(period, fromDay, toDay, selectedProjectKey, selectedProjectKey ? selectedSessionId : "");
+  }, [calendarOpen, currentScopeKey, period, fromDay, toDay, selectedProjectKey, selectedSessionId, fetchUsage]);
 
   useEffect(() => {
     if (session.statuspagePort) return;
@@ -820,7 +847,9 @@ export function UsagePanel({ session, notify }: Props) {
           )}
           <button
             type="button"
-            onClick={() => void fetchUsage(period, fromDay, toDay)}
+            onClick={() =>
+              void fetchUsage(period, fromDay, toDay, selectedProjectKey, selectedProjectKey ? selectedSessionId : "")
+            }
             disabled={loading}
             title="Refresh usage data"
             className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-50"

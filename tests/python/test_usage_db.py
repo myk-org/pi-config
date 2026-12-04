@@ -1167,3 +1167,100 @@ def test_statuspage_server_usage_rejects_inverted_range(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_query_usage_active_days_uses_covering_index_without_join(tmp_path: Path) -> None:
+    db_path, _ = _seed_multiday_usage_db(tmp_path)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        plan_rows = conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            WITH RECURSIVE active_days_cte(d) AS (
+                SELECT MIN(day) FROM usage_buckets WHERE day > ''
+                UNION ALL
+                SELECT (SELECT MIN(day) FROM usage_buckets WHERE day > active_days_cte.d)
+                FROM active_days_cte
+                WHERE d IS NOT NULL
+            )
+            SELECT d FROM active_days_cte WHERE d IS NOT NULL
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    plan_text = "\n".join(str(row) for row in plan_rows)
+    assert "COVERING INDEX idx_usage_buckets_day" in plan_text
+    assert "indexed_files" not in plan_text
+
+
+def test_query_usage_scopes_active_days_to_project(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    (sessions_dir / "--workspace-alpha--").mkdir(parents=True)
+    (sessions_dir / "--workspace-beta--").mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+    local_tz = datetime.now().astimezone().tzinfo
+    assert local_tz is not None
+    ts_a = datetime(2026, 5, 10, 12, 0, 0, tzinfo=local_tz).isoformat()
+    ts_b = datetime(2026, 5, 22, 12, 0, 0, tzinfo=local_tz).isoformat()
+
+    (sessions_dir / "--workspace-alpha--" / "a.jsonl").write_text(
+        _session_header("sess-a", "/workspace/alpha", ts_a)
+        + _assistant_turn(ts=ts_a, provider="anthropic", model="m1", inp=100, out=50, cost_total=1.0),
+        encoding="utf-8",
+    )
+    (sessions_dir / "--workspace-beta--" / "b.jsonl").write_text(
+        _session_header("sess-b", "/workspace/beta", ts_b)
+        + _assistant_turn(ts=ts_b, provider="anthropic", model="m1", inp=100, out=50, cost_total=2.0),
+        encoding="utf-8",
+    )
+    usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
+
+    alpha_data = usage_db.query_usage(period="all", active_days_project="/workspace/alpha", db_path=db_path)
+    assert alpha_data["active_days"] == ["2026-05-10"]
+    assert len(alpha_data["projects"]) == 2
+
+
+def test_query_usage_scopes_active_days_to_session(tmp_path: Path) -> None:
+    sessions_dir = tmp_path / "sessions"
+    proj_dir = sessions_dir / "--workspace-multi--"
+    proj_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+    local_tz = datetime.now().astimezone().tzinfo
+    assert local_tz is not None
+    ts_1 = datetime(2026, 5, 11, 12, 0, 0, tzinfo=local_tz).isoformat()
+    ts_2 = datetime(2026, 5, 19, 12, 0, 0, tzinfo=local_tz).isoformat()
+
+    (proj_dir / "s1.jsonl").write_text(
+        _session_header("sess-1", "/workspace/multi", ts_1)
+        + _assistant_turn(ts=ts_1, provider="anthropic", model="m1", inp=100, out=50, cost_total=1.0),
+        encoding="utf-8",
+    )
+    (proj_dir / "s2.jsonl").write_text(
+        _session_header("sess-2", "/workspace/multi", ts_2)
+        + _assistant_turn(ts=ts_2, provider="anthropic", model="m1", inp=100, out=50, cost_total=2.0),
+        encoding="utf-8",
+    )
+    all_data = usage_db.sync_and_query_usage(period="all", db_path=db_path, sessions_dir=sessions_dir, force=True)
+    s1_key = next(s["session_key"] for s in all_data["projects"][0]["sessions"] if s["session_id"] == "sess-1")
+
+    sess_data = usage_db.query_usage(
+        period="all",
+        active_days_project="/workspace/multi",
+        active_days_session=s1_key,
+        db_path=db_path,
+    )
+    assert sess_data["active_days"] == ["2026-05-11"]
+
+
+def test_query_usage_logs_debug_summary(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    db_path, _ = _seed_multiday_usage_db(tmp_path)
+    with caplog.at_level(logging.DEBUG, logger="statuspage_usage_db"):
+        usage_db.query_usage(from_day="2026-05-12", to_day="2026-05-15", db_path=db_path)
+    assert any(
+        "usage_query_complete" in rec.message
+        and "period=custom" in rec.message
+        and "from=2026-05-12" in rec.message
+        and "to=2026-05-15" in rec.message
+        and "active_days=4" in rec.message
+        for rec in caplog.records
+    )

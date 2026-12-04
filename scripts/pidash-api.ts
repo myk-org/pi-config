@@ -150,6 +150,7 @@ export interface PidashApiDeps {
   probeLocalHttp?: (port: number, urlPath: string, timeoutMs: number, host?: string) => Promise<{ ok: boolean; status: number; body: any } | null>;
   execVersionCmd?: (cmd: string, args: string[], timeoutMs: number) => Promise<string | null>;
   readPodmanBuildStatus?: () => unknown;
+  logger?: Pick<typeof log, "debug" | "info" | "warn" | "error">;
 }
 
 // ── Shared helpers ──────────────────────────────────────────────────
@@ -2047,12 +2048,79 @@ function finalizeUsageKinds(
  * (`~/.pi/statuspage/usage.db` or `PI_STATUSPAGE_USAGE_DB`). Never creates files
  * or mutates the DB; returns a graceful empty payload when the DB does not exist.
  */
+function sessionKeyForFile(sessionId: string, filePath: string): string {
+  return `${sessionId}#${createHash("sha256").update(filePath).digest("hex").slice(0, 8)}`;
+}
+
+function queryUsageActiveDays(
+  db: DatabaseSync,
+  activeDaysProject?: string | null,
+  activeDaysSession?: string | null,
+): string[] {
+  const normProject = (activeDaysProject ?? "").trim();
+  const normSession = normProject ? (activeDaysSession ?? "").trim() : "";
+
+  if (!normProject) {
+    // Loose index scan over covering idx_usage_buckets_day (O(D * log N), zero table/join I/O).
+    const rows = db
+      .prepare(
+        `
+        WITH RECURSIVE active_days_cte(d) AS (
+          SELECT MIN(day) FROM usage_buckets WHERE day > ''
+          UNION ALL
+          SELECT (SELECT MIN(day) FROM usage_buckets WHERE day > active_days_cte.d)
+          FROM active_days_cte
+          WHERE d IS NOT NULL
+        )
+        SELECT d FROM active_days_cte WHERE d IS NOT NULL
+        `,
+      )
+      .all() as Array<{ d?: unknown }>;
+    return rows.map((r) => String(r.d ?? "")).filter((d) => ISO_DAY_RE.test(d));
+  }
+
+  const fileRows = db
+    .prepare("SELECT path, session_id FROM indexed_files WHERE project_key = ?")
+    .all(normProject) as Array<{ path?: unknown; session_id?: unknown }>;
+  const matchingPaths: string[] = [];
+  for (const r of fileRows) {
+    const fp = String(r.path ?? "");
+    const sid = String(r.session_id ?? "");
+    if (!fp) continue;
+    if (!normSession) {
+      matchingPaths.push(fp);
+    } else if (normSession.includes("#")) {
+      if (sessionKeyForFile(sid, fp) === normSession) matchingPaths.push(fp);
+    } else if (sid === normSession) {
+      matchingPaths.push(fp);
+    }
+  }
+  if (matchingPaths.length === 0) return [];
+
+  const daySet = new Set<string>();
+  const chunkSize = 500;
+  for (let start = 0; start < matchingPaths.length; start += chunkSize) {
+    const chunk = matchingPaths.slice(start, start + chunkSize);
+    const placeholders = chunk.map(() => "?").join(",");
+    const rows = db
+      .prepare(`SELECT DISTINCT day FROM usage_buckets WHERE file_path IN (${placeholders}) AND day > ''`)
+      .all(...chunk) as Array<{ day?: unknown }>;
+    for (const r of rows) {
+      const d = String(r.day ?? "");
+      if (ISO_DAY_RE.test(d)) daySet.add(d);
+    }
+  }
+  return Array.from(daySet).sort();
+}
+
 export function collectUsage(
   deps: PidashApiDeps,
   periodParam: string | null,
   fromParam?: string | null,
   toParam?: string | null,
+  scopeOpts?: { activeDaysProject?: string | null; activeDaysSession?: string | null },
 ): { ok: true; data: UsagePayload } | { ok: false; status: number; error: string } {
+  const apiLog = deps.logger ?? log;
   const rawPeriod = (periodParam ?? "all").trim().toLowerCase() || "all";
   if (!VALID_USAGE_PERIODS.has(rawPeriod)) {
     return {
@@ -2131,20 +2199,7 @@ export function collectUsage(
       const kindSelect = hasKindCol ? "b.kind AS kind" : "'assistant' AS kind";
       const groupBy = hasKindCol ? "f.path, b.provider, b.model, b.kind" : "f.path, b.provider, b.model";
 
-      const activeDayRows = db
-        .prepare(
-          `
-          SELECT DISTINCT b.day AS day
-          FROM usage_buckets b
-          JOIN indexed_files f ON f.path = b.file_path
-          WHERE b.day != ''
-          ORDER BY b.day ASC
-          `,
-        )
-        .all() as Array<{ day?: unknown }>;
-      const activeDays = activeDayRows
-        .map((r) => String(r.day ?? ""))
-        .filter((d) => ISO_DAY_RE.test(d));
+      const activeDays = queryUsageActiveDays(db, scopeOpts?.activeDaysProject, scopeOpts?.activeDaysSession);
 
       const whereClauses: string[] = [];
       const sqlParams: string[] = [];
@@ -2198,7 +2253,7 @@ export function collectUsage(
     if (!queryRes) {
       return { ok: true, data: emptyPayload(false) };
     }
-    log.debug("usage_query_complete", {
+    apiLog.debug("usage_query_complete", {
       period: effectivePeriod,
       from: normFrom,
       to: normTo,
@@ -2518,6 +2573,10 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           url.searchParams.get("period"),
           url.searchParams.get("from"),
           url.searchParams.get("to"),
+          {
+            activeDaysProject: url.searchParams.get("active_days_project"),
+            activeDaysSession: url.searchParams.get("active_days_session"),
+          },
         );
         if (!result.ok) {
           sendJson(res, result.status, { error: result.error });

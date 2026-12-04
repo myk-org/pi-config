@@ -1351,6 +1351,7 @@ let usageTreeOpen = false;
 let reposSectionOpen = true;
 const expandedUsageProjects = new Set();
 let usageData = null;
+let usageActiveDaysScopeKey = "";
 let usageRequestSeq = 0;
 let lastStatusTitleHtml = "";
 let lastStatusDocTitle = "";
@@ -2066,11 +2067,20 @@ function renderUsageCalendar() {
   grid.innerHTML = cells.join("");
 }
 
+function currentUsageScopeKey() {
+  return usageSelectedProject
+    ? `${usageSelectedProject}\0${usageSelectedSession || ""}`
+    : "";
+}
+
 function setUsageCalendarOpen(open) {
   usageCalendarOpen = Boolean(open);
   if (usageCalendarOpen) {
     usageCalError = "";
     syncCalendarMonthToAnchor();
+    if (!usageData || usageActiveDaysScopeKey !== currentUsageScopeKey()) {
+      fetchUsage(false);
+    }
   } else {
     usageCalPickPhase = 0;
     usageCalError = "";
@@ -2545,12 +2555,19 @@ async function fetchUsage(force) {
     container.innerHTML = `<div class="usage-empty">Loading Pi usage data…</div>`;
   }
   try {
+    const scopeKey = currentUsageScopeKey();
     const qp = [];
     if (hasCustomDateRange()) {
       if (usageFromDay) qp.push(`from=${encodeURIComponent(usageFromDay)}`);
       if (usageToDay) qp.push(`to=${encodeURIComponent(usageToDay)}`);
     } else {
       qp.push(`period=${encodeURIComponent(usagePeriod)}`);
+    }
+    if (usageSelectedProject) {
+      qp.push(`active_days_project=${encodeURIComponent(usageSelectedProject)}`);
+      if (usageSelectedSession) {
+        qp.push(`active_days_session=${encodeURIComponent(usageSelectedSession)}`);
+      }
     }
     if (force) qp.push("refresh=1");
     qp.push(`ts=${Date.now()}`);
@@ -2559,6 +2576,7 @@ async function fetchUsage(force) {
     if (reqSeq !== usageRequestSeq) return;
     if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
     usageData = data;
+    usageActiveDaysScopeKey = scopeKey;
     renderUsageView(usageData);
   } catch (err) {
     if (reqSeq !== usageRequestSeq) return;
@@ -2720,11 +2738,12 @@ function navigateUsageScope(projectKey, sessionId, opts) {
     autoExpandActiveUsagePath();
   }
   if (activeView !== "usage") {
-    setActiveView("usage", { pushHistory: true, forceFetch: !usageData });
+    setActiveView("usage", { pushHistory: true, forceFetch: !usageData || usageActiveDaysScopeKey !== currentUsageScopeKey() });
   } else {
     syncViewTabClasses();
     syncUsageUrl(opts && opts.replaceUrl ? "replace" : "push");
-    if (usageData) renderUsageView(usageData);
+    const scopeMismatch = usageCalendarOpen && usageActiveDaysScopeKey !== currentUsageScopeKey();
+    if (usageData && !scopeMismatch) renderUsageView(usageData);
     else fetchUsage(false);
   }
 }

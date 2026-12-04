@@ -1209,6 +1209,10 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             from_day = (from_vals[0].strip() if from_vals else "") or None
             to_vals = qs.get("to")
             to_day = (to_vals[0].strip() if to_vals else "") or None
+            scope_proj_vals = qs.get("active_days_project")
+            active_days_project = (scope_proj_vals[0].strip() if scope_proj_vals else "") or None
+            scope_sess_vals = qs.get("active_days_session")
+            active_days_session = (scope_sess_vals[0].strip() if scope_sess_vals else "") or None
             refresh_vals = qs.get("refresh")
             force_refresh = bool(refresh_vals and refresh_vals[0].strip().lower() in ("1", "true", "yes"))
             try:
@@ -1217,6 +1221,8 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     period=period,
                     from_day=from_day,
                     to_day=to_day,
+                    active_days_project=active_days_project,
+                    active_days_session=active_days_session,
                     db_path=getattr(self.server, "usage_db_path", None),
                     sessions_dir=getattr(self.server, "usage_sessions_dir", None),
                     force=force_refresh,

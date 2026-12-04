@@ -344,6 +344,58 @@ describe("pidash /api/usage loopback API (#1632)", () => {
     const res = await invokeRouter(router, { urlPath: "/api/usage?from=2026-05-30&to=2026-05-01" });
     assert.equal(res.statusCode, 400);
   });
+
+  it("scopes active_days to active_days_project", async () => {
+    const dbPath = path.join(tmpDir, "usage-scope-proj.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
+
+    const res = await invokeRouter(router, {
+      urlPath: "/api/usage?period=all&active_days_project=%2Fworkspace%2Fbeta",
+    });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json.active_days, ["2026-04-01"]);
+    assert.equal(res.json.projects.length, 2);
+  });
+
+  it("scopes active_days to active_days_session", async () => {
+    const dbPath = path.join(tmpDir, "usage-scope-sess.db");
+    seedUsageDb(dbPath);
+    const router = createPidashApiRouter(makeDeps({ usageDbPath: dbPath }));
+
+    const res = await invokeRouter(router, {
+      urlPath: "/api/usage?period=all&active_days_project=%2Fworkspace%2Falpha&active_days_session=sess-2",
+    });
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json.active_days, ["2026-05-25"]);
+  });
+
+  it("logs usage_query_complete debug summary", async () => {
+    const dbPath = path.join(tmpDir, "usage-log.db");
+    seedUsageDb(dbPath);
+    const debugCalls: Array<{ msg: string; meta: any }> = [];
+    const router = createPidashApiRouter(
+      makeDeps({
+        usageDbPath: dbPath,
+        logger: {
+          debug: (msg: string, meta?: any) => debugCalls.push({ msg, meta }),
+          info: () => {},
+          warn: () => {},
+          error: () => {},
+        },
+      }),
+    );
+
+    const res = await invokeRouter(router, { urlPath: "/api/usage?from=2026-05-25&to=2026-05-30" });
+    assert.equal(res.statusCode, 200);
+    const entry = debugCalls.find((c) => c.msg === "usage_query_complete");
+    assert.ok(entry, "Expected usage_query_complete debug log");
+    assert.equal(entry.meta.period, "custom");
+    assert.equal(entry.meta.from, "2026-05-25");
+    assert.equal(entry.meta.to, "2026-05-30");
+    assert.equal(entry.meta.rows, 2);
+    assert.equal(entry.meta.activeDays, 3);
+  });
 });
 
 // ── PiDash UI UsagePanel parity tests ───────────────────────────────
@@ -1248,5 +1300,33 @@ describe("UsagePanel collapsible UI parity (#1632)", () => {
     assert.equal(globalThis.localStorage.getItem("pidash.usage.from"), "");
     assert.equal(globalThis.localStorage.getItem("pidash.usage.to"), "");
     assert.ok(requestedUrls.includes("/api/usage?period=today"));
+  });
+
+  it("requests project-scoped active_days when opening UsagePanel calendar in project scope", async () => {
+    globalThis.localStorage.setItem("pidash.usage.project", "/workspace/alpha");
+    const requestedUrls: string[] = [];
+    const payload = {
+      ...makeMockUsagePayload("today", 1.25),
+      date_range: { from: null, to: null },
+      active_days: ["2026-05-10"],
+    };
+    globalThis.fetch = (async (url: string) => {
+      requestedUrls.push(String(url));
+      return { ok: true, status: 200, json: async () => payload };
+    }) as any;
+
+    const { container } = installReactDomShim();
+    (globalThis as any).window.location = { hostname: "127.0.0.1" };
+    const root = createRoot(container);
+    mounted.push(root);
+
+    await act(async () => {
+      root.render(createElement(UsagePanel, { session: makeSession() }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    assert.ok(requestedUrls.some((u) => u.includes("active_days_project=%2Fworkspace%2Falpha")));
   });
 });

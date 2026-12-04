@@ -78,7 +78,7 @@ In addition to `GET /api/health` and `GET /api/sessions`, `pidash` exposes 15 re
 | `GET /api/security` | `cwd=<repo>` | Read-only policy posture counts/flags only (`secret_obfuscation`, `untrusted_tool_fencing`, `restricted_folders`, `tool_permissions`, `turn_snapshots`, `advisor`; never secret values or paths) |
 | `GET /api/version` | — | Installed `pi`, `MIN_PI_VERSION`, `pi-orchestrator-config`, `myk-pi-tools`, and Node versions |
 | `GET /api/status` | `cwd=<repo>`, `project=<slug\|*>` | Combined JSON snapshot aggregating sessions (including live `subagentChild` metadata and count) and all 13 domains in one request |
-| `GET /api/usage` | `period=all\|today\|7d\|30d`, `from=YYYY-MM-DD`, `to=YYYY-MM-DD` | Read-only Pi token & cost usage totals, `date_range`, sorted `active_days`, per-model, per-source (`kinds`), per-project (worktrees collapsed), and per-session breakdown from `~/.pi/statuspage/usage.db` (fail-closed `400` on invalid dates or `from > to`; graceful empty payload if uninitialized) |
+| `GET /api/usage` | `period=all\|today\|7d\|30d`, `from=YYYY-MM-DD`, `to=YYYY-MM-DD`, `active_days_project=<key>`, `active_days_session=<key\|id>` | Read-only Pi token & cost usage totals, `date_range`, sorted `active_days` (optionally scoped to a project/session), per-model, per-source (`kinds`), per-project (worktrees collapsed), and per-session breakdown from `~/.pi/statuspage/usage.db` (fail-closed `400` on invalid dates or `from > to`; graceful empty payload if uninitialized) |
 | `GET /api/podman-build-status` | — | Current rootless Podman peer image pre-warm build status |
 
 **Security guarantees:**
