@@ -262,6 +262,29 @@ describe("Status Page Usage By Source panel (#1641)", () => {
     }
   });
 
+  it("uses the shared left-aligned stroked SVG chevron with zero legacy triangles (#1655)", async () => {
+    const { dom } = await mountStatuspageUsageDom();
+    try {
+      const details = dom.window.document.querySelector('details[data-usage-kinds="1"]');
+      assert.ok(details, "Expected collapsible By Source <details> panel");
+      const summary = details.querySelector("summary.usage-panel-head");
+      assert.ok(summary, "Expected summary.usage-panel-head");
+      assert.ok(summary.querySelector("span.toggle-zone"), "Expected left toggle-zone inside By Source summary");
+      assert.equal((summary.textContent || "").includes("▸"), false, "Must not render literal ▸ triangle");
+
+      const styleText = Array.from(dom.window.document.querySelectorAll("style") as Iterable<{ textContent?: string | null }>)
+        .map((el) => el.textContent || "")
+        .join("\n");
+      assert.equal(styleText.includes("\\25B8"), false, "Must not retain \\25B8 CSS triangle");
+      assert.equal(styleText.includes("▸"), false, "Must not retain literal ▸ triangle in CSS");
+      assert.match(styleText, /summary\.head::before[\s\S]*summary\.usage-panel-head::before/);
+      assert.match(styleText, /M6 3\.5L10\.5 8L6 12\.5/);
+      assert.match(styleText, /details\.usage-panel\[open\]\s*>\s*summary\.usage-panel-head::before/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
   it("omits unfiltered source totals when a model search filter is active", async () => {
     const { dom, copied } = await mountStatuspageUsageDom();
     try {

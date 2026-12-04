@@ -39,6 +39,37 @@ _EXPECTED_DARK_TOKENS: dict[str, str] = {
 }
 
 _VAR_REF_RE = re.compile(r"^var\(\s*(--[a-z0-9-]+)(?:\s*,\s*([^)]+))?\s*\)$", re.IGNORECASE)
+_SIDEBAR_CHEVRON_PATH = "M6 3.5L10.5 8L6 12.5"
+
+
+def _collapse_chevron_ok(css: str, html: str) -> bool:
+    """Verify a single left-aligned 14x14 stroked SVG chevron rule serves every collapsible head."""
+    if "\\25B8" in css or "\\25b8" in css or "▸" in html:
+        return False
+    if len(re.findall(re.escape(_SIDEBAR_CHEVRON_PATH), css)) != 1:
+        return False
+    required_selectors = {
+        "summary.head::before",
+        "summary.group-head::before",
+        "summary.legend-head::before",
+        "summary.usage-panel-head::before",
+    }
+    stripped = re.sub(r"/\*[\s\S]*?\*/", "", css)
+    for match in re.finditer(r"([^{}@;]+)\{([^{}]*)\}", stripped):
+        selectors = {s.strip() for s in match.group(1).split(",") if s.strip()}
+        if required_selectors <= selectors:
+            body = match.group(2)
+            return (
+                _SIDEBAR_CHEVRON_PATH in body
+                and "stroke-width='2'" in body
+                and "stroke-linecap='round'" in body
+                and "stroke-linejoin='round'" in body
+                and "width: 14px" in body
+                and "height: 14px" in body
+                and "left:" in body
+                and "right:" not in body
+            )
+    return False
 
 
 def _strip_light_media_blocks(css: str) -> str:
@@ -266,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     cr_pairs = [(kind, text) for kind, text in pill_pairs if text.startswith("CodeRabbit")]
     cr_pills = [text for _kind, text in cr_pairs]
     title_rule = re.search(r"(?<![\w-])\.title\s*\{([^}]*)\}", css)
+    toggle_zone_rule = re.search(r"\.toggle-zone\s*\{([^}]*)\}", css)
 
     groups = re.findall(
         r'<details class="group" data-key="[^"]*" open><summary class="group-head ([^"]*)"[^>]*>'
@@ -306,14 +338,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
         (
             "exactly one collapse affordance rule, shared by every collapsible head",
-            len(re.findall(r'content: "\\25B8"', css)) == 1
-            and "summary.group-head::after" in css
-            and "summary.legend-head::after" in css,
+            _collapse_chevron_ok(css, html),
         ),
         (
             "every collapsible head has a non-link toggle zone",
             len(re.findall(r'<span class="toggle-zone"', dom))
-            == len(re.findall(r'<summary class="(?:head|group-head|legend-head)', dom)),
+            == len(re.findall(r'<summary class="(?:head|group-head|legend-head)', dom))
+            and toggle_zone_rule is not None
+            and "left: 0" in toggle_zone_rule.group(1)
+            and "right:" not in toggle_zone_rule.group(1),
         ),
         (
             "no stray caret spans left in the DOM (a second arrow)",
@@ -321,9 +354,10 @@ def main(argv: list[str] | None = None) -> int:
         ),
         (
             "every collapsible head rotates the same affordance when open",
-            "details.group[open] > summary.group-head::after" in css
-            and "details.card[open] > summary.head::after" in css
-            and "details.legend-card[open] > summary.legend-head::after" in css,
+            "details.group[open] > summary.group-head::before" in css
+            and "details.card[open] > summary.head::before" in css
+            and "details.legend-card[open] > summary.legend-head::before" in css
+            and "details.usage-panel[open] > summary.usage-panel-head::before" in css,
         ),
         (
             "the legend is collapsible and closed by default",

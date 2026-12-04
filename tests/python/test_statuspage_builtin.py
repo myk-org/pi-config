@@ -2943,3 +2943,48 @@ def test_statuspage_template_includes_usage_calendar_controls(tmp_path: Path, mo
     assert 'id="usage-date-from"' in dom
     assert 'id="usage-date-to"' in dom
     assert 'id="usage-date-clear"' in dom
+
+
+def test_statuspage_collapse_chevrons_match_left_aligned_sidebar_svg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All collapsible heads share the left-aligned 14x14 stroked sidebar SVG chevron with zero legacy triangles."""
+    payload = _make_payload("acme/chevrons", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-chevrons", payload)
+    assert verify_rc == 0
+    css = rendered.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert "\\25B8" not in rendered
+    assert "\\25b8" not in rendered
+    assert "▸" not in rendered
+    assert len(re.findall(r"M6 3\.5L10\.5 8L6 12\.5", css)) == 1
+    for selector in (
+        "summary.head::before",
+        "summary.group-head::before",
+        "summary.legend-head::before",
+        "summary.usage-panel-head::before",
+    ):
+        assert selector in css
+    for open_selector in (
+        "details.card[open] > summary.head::before",
+        "details.group[open] > summary.group-head::before",
+        "details.legend-card[open] > summary.legend-head::before",
+        "details.usage-panel[open] > summary.usage-panel-head::before",
+    ):
+        assert open_selector in css
+    toggle_zone = re.search(r"\.toggle-zone\s*\{([^}]*)\}", css)
+    assert toggle_zone is not None
+    assert "left: 0" in toggle_zone.group(1)
+    assert "right:" not in toggle_zone.group(1)
+
+
+def test_verify_statuspage_rejects_legacy_triangle_chevron(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """verify_statuspage.py fails if a literal ▸ triangle reappears anywhere in the page."""
+    out_dir = tmp_path / "out-chevron-fail"
+    payload = _make_payload("acme/chevrons-fail", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, out_dir, payload)
+    assert verify_rc == 0
+    (out_dir / "index.html").write_text(
+        rendered.replace("Legend — what the pills mean", "▸ Legend — what the pills mean", 1),
+        encoding="utf-8",
+    )
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/chevrons-fail"]) == 1
