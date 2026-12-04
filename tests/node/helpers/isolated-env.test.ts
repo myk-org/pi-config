@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import { describe, it } from "node:test";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { isolatedChildEnv, isolatedGitEnv, withIsolatedComsEnv, withIsolatedHome } from "./isolated-env.js";
 import { makeTempDir, TEST_RUN_ROOT } from "./temp-dirs.js";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 describe("isolated-env helpers (#1626)", () => {
 	it("isolatedGitEnv sets git config isolation and strips caller GIT_CONFIG_* / repo overrides", () => {
@@ -251,6 +256,92 @@ describe("isolated-env helpers (#1626)", () => {
 			else process.env.HOME = savedHome;
 			if (savedUserProfile === undefined) delete process.env.USERPROFILE;
 			else process.env.USERPROFILE = savedUserProfile;
+		}
+	});
+
+	it("isolatedChildEnv normalizes oversized (>80 byte) TMPDIR/TEMP/TMP to /tmp (#1670)", () => {
+		const homeDir = makeTempDir("isolated-long-tmp-child-");
+		const longDir = path.join(homeDir, "segment-one-".repeat(4), "segment-two-".repeat(4));
+		fs.mkdirSync(longDir, { recursive: true });
+		assert.ok(Buffer.byteLength(longDir, "utf8") > 80);
+
+		const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+		process.env.TMPDIR = longDir;
+		process.env.TEMP = longDir;
+		process.env.TMP = longDir;
+		try {
+			const childEnv = isolatedChildEnv(homeDir);
+			assert.equal(childEnv.TMPDIR, "/tmp");
+			assert.equal(childEnv.TEMP, undefined);
+			assert.equal(childEnv.TMP, undefined);
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
+
+	it("isolatedGitEnv normalizes oversized (>80 byte) TMPDIR/TEMP/TMP to /tmp (#1670)", () => {
+		const homeDir = makeTempDir("isolated-long-tmp-git-");
+		const longDir = path.join(homeDir, "segment-one-".repeat(4), "segment-two-".repeat(4));
+		fs.mkdirSync(longDir, { recursive: true });
+
+		const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+		process.env.TMPDIR = longDir;
+		process.env.TEMP = longDir;
+		process.env.TMP = longDir;
+		try {
+			const gitEnv = isolatedGitEnv();
+			assert.equal(gitEnv.TMPDIR, "/tmp");
+			assert.equal(gitEnv.TEMP, undefined);
+			assert.equal(gitEnv.TMP, undefined);
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
+	});
+
+	it("isolatedChildEnv preserves explicit TMPDIR overrides passed in extra (#1670)", () => {
+		const homeDir = makeTempDir("isolated-long-tmp-extra-");
+		const saved = { TMPDIR: process.env.TMPDIR };
+		process.env.TMPDIR = "/tmp/" + "x".repeat(85);
+		try {
+			const overridden = isolatedChildEnv(homeDir, { TMPDIR: "/tmp/custom-ok" });
+			assert.equal(overridden.TMPDIR, "/tmp/custom-ok");
+		} finally {
+			if (saved.TMPDIR === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = saved.TMPDIR;
+		}
+	});
+
+	it("runs real tsx CLI under isolatedChildEnv when ambient TMPDIR exceeds 80 bytes (#1670)", () => {
+		const homeDir = makeTempDir("isolated-long-tmp-tsx-");
+		const longDir = path.join(homeDir, "segment-one-".repeat(4), "segment-two-".repeat(4));
+		fs.mkdirSync(longDir, { recursive: true });
+		assert.ok(Buffer.byteLength(longDir, "utf8") > 80);
+
+		const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+		process.env.TMPDIR = longDir;
+		process.env.TEMP = longDir;
+		process.env.TMP = longDir;
+		try {
+			const childEnv = isolatedChildEnv(homeDir);
+			const tsxBin = path.join(REPO_ROOT, "node_modules", ".bin", "tsx");
+			const out = execFileSync(tsxBin, ["-e", "const ok: string = 'tsx-ok'; console.log(ok);"], {
+				cwd: REPO_ROOT,
+				env: childEnv,
+				encoding: "utf-8",
+				timeout: 15_000,
+			}).trim();
+			assert.equal(out, "tsx-ok");
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
 		}
 	});
 });

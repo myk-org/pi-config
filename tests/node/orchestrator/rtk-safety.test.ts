@@ -32,7 +32,7 @@ import {
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
-import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
+import { makeFileTempDir, makeTempDir, MAX_SAFE_TMPDIR_BYTES } from "../helpers/temp-dirs.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const ENTRYPOINT_PATH = join(REPO_ROOT, "scripts", "podman-peer-entrypoint.sh");
@@ -438,6 +438,86 @@ exit 0
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("keeps podman-peer-entrypoint.sh max_bytes aligned with MAX_SAFE_TMPDIR_BYTES (#1670)", () => {
+    const src = readFileSync(ENTRYPOINT_PATH, "utf8");
+    const match = /\blocal max_bytes=(\d+)\b/.exec(src);
+    assert.ok(match, "expected `local max_bytes=<N>` in scripts/podman-peer-entrypoint.sh");
+    assert.equal(Number(match[1]), MAX_SAFE_TMPDIR_BYTES);
+  });
+
+  function runEntrypointTmpCapture(envMutation: (env: NodeJS.ProcessEnv) => void): string {
+    const dir = makeTempDir("podman-tmpdir-norm-");
+    const peerHome = join(dir, "home");
+    const binDir = join(dir, "bin");
+    const workDir = join(dir, "workspace");
+    const outFile = join(dir, "tmp-env.txt");
+    mkdirSync(peerHome, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    const stubPi = join(binDir, "pi");
+    writeFileSync(
+      stubPi,
+      `#!/usr/bin/env bash
+printf 'TMPDIR=%s|TEMP=%s|TMP=%s' "\${TMPDIR-UNSET}" "\${TEMP-UNSET}" "\${TMP-UNSET}" > "${outFile}"
+exit 0
+`,
+    );
+    chmodSync(stubPi, 0o755);
+
+    const env = makeEntrypointTestEnv(dir, binDir, peerHome);
+    delete env.TMPDIR;
+    delete env.TEMP;
+    delete env.TMP;
+    envMutation(env);
+
+    const res = spawnSync("bash", [ENTRYPOINT_PATH], {
+      cwd: workDir,
+      encoding: "utf8",
+      timeout: 8000,
+      env,
+    });
+    try {
+      assert.equal(res.status, 0, res.stderr);
+      return readFileSync(outFile, "utf8");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("normalizes oversized ASCII TMPDIR/TEMP/TMP to /tmp for spawned pi (#1670)", () => {
+    const longTmp = "/tmp/" + "x".repeat(85);
+    const out = runEntrypointTmpCapture((env) => {
+      env.TMPDIR = longTmp;
+      env.TEMP = longTmp;
+      env.TMP = longTmp;
+    });
+    assert.equal(out, "TMPDIR=/tmp|TEMP=UNSET|TMP=UNSET");
+  });
+
+  it("sets TMPDIR=/tmp when TMPDIR is unset with oversized TEMP (#1670)", () => {
+    const longTmp = "/tmp/" + "x".repeat(85);
+    const out = runEntrypointTmpCapture((env) => {
+      env.TEMP = longTmp;
+    });
+    assert.equal(out, "TMPDIR=/tmp|TEMP=UNSET|TMP=UNSET");
+  });
+
+  it("normalizes multi-byte UTF-8 TMPDIR exceeding 70 bytes to /tmp (#1670)", () => {
+    const utf8Over70 = "/tmp/" + "é".repeat(36); // 77 UTF-8 bytes, 41 chars
+    const out = runEntrypointTmpCapture((env) => {
+      env.TMPDIR = utf8Over70;
+    });
+    assert.equal(out, "TMPDIR=/tmp|TEMP=UNSET|TMP=UNSET");
+  });
+
+  it("preserves short TMPDIR within the 70-byte limit for spawned pi (#1670)", () => {
+    const out = runEntrypointTmpCapture((env) => {
+      env.TMPDIR = "/tmp/short-ok";
+    });
+    assert.equal(out, "TMPDIR=/tmp/short-ok|TEMP=UNSET|TMP=UNSET");
   });
 
   it("traps SIGTERM during bash setup phase, kills active setup job, and exits 143", async () => {

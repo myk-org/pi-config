@@ -13,6 +13,9 @@ import { after, afterEach, beforeEach } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isOversizedTmpDir, MAX_SAFE_TMPDIR_BYTES } from "../../../scripts/run-guarded-tests.mjs";
+
+export { isOversizedTmpDir, MAX_SAFE_TMPDIR_BYTES };
 
 /** Resolve symlinks along the deepest existing ancestor of `targetPath`. */
 function nearestRealPath(targetPath: string): string {
@@ -43,42 +46,89 @@ export function isInsideGitRepo(dir: string): boolean {
   }
 }
 
+/** Return true when `dir` is unsafe for test temp dirs (inside a git repo or > 70 UTF-8 bytes). */
+export function isUnsafeTmpDir(dir: string): boolean {
+  return isInsideGitRepo(dir) || isOversizedTmpDir(dir);
+}
+
+/**
+ * Normalize repo-internal or oversized (`> 70` UTF-8 bytes) `TMPDIR`/`TEMP`/`TMP`
+ * entries in `env` to `/tmp` (deleting unsafe `TEMP`/`TMP`).
+ */
+export function normalizeTmpEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  osTmpDir?: string,
+): NodeJS.ProcessEnv {
+  let normalized = false;
+  for (const key of ["TMPDIR", "TEMP", "TMP"] as const) {
+    const val = env[key];
+    if (val && isUnsafeTmpDir(val)) {
+      if (key === "TMPDIR") env.TMPDIR = "/tmp";
+      else delete env[key];
+      normalized = true;
+    }
+  }
+  const effectiveOsTmp = osTmpDir ?? (env === process.env ? os.tmpdir() : undefined);
+  if (normalized || (effectiveOsTmp !== undefined && isUnsafeTmpDir(effectiveOsTmp))) {
+    if (!env.TMPDIR || isUnsafeTmpDir(env.TMPDIR)) {
+      env.TMPDIR = "/tmp";
+    }
+  }
+  return env;
+}
+
+function getCurrentUid(): number | null {
+  return typeof process.getuid === "function" ? process.getuid() : null;
+}
+
+function userScopedTmpBase(rootDir: string, uid: number | null = getCurrentUid()): string {
+  return path.join(rootDir, uid !== null ? `pi-config-tests-${uid}` : "pi-config-tests");
+}
+
+function isUsableOwnedDir(dir: string, uid: number | null = getCurrentUid()): boolean {
+  try {
+    const st = fs.lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (uid !== null && st.uid !== uid) return false;
+    fs.accessSync(dir, fs.constants.W_OK | fs.constants.X_OK);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+  }
+}
+
 /**
  * Resolve a safe base directory for test temp dirs that never lives inside a
- * git repository (issue #1659). When `TMPDIR` points inside `.pi/tmp/` of a
- * checkout or worktree (directly or via symlink), `os.tmpdir()` sits inside the
- * repo and uninitialized temp dirs would let `git rev-parse` walk up into the
- * real repository.
+ * git repository (issue #1659), never exceeds the AF_UNIX `sun_path` ceiling
+ * (issue #1670), and never collides with another host user's `/tmp/pi-config-tests`.
  */
 export function resolveTestTmpBase(
   env: NodeJS.ProcessEnv = process.env,
   osTmpDir: string = os.tmpdir(),
+  uid: number | null = getCurrentUid(),
 ): string {
   const override = env.PI_TEST_TMP_BASE?.trim();
   if (override && !isInsideGitRepo(override)) {
     return override;
   }
-  if (!isInsideGitRepo(osTmpDir)) {
-    return path.join(osTmpDir, "pi-config-tests");
+  if (!isUnsafeTmpDir(osTmpDir)) {
+    const shared = path.join(osTmpDir, "pi-config-tests");
+    if (isUsableOwnedDir(shared, uid)) {
+      return shared;
+    }
+    return userScopedTmpBase(osTmpDir, uid);
   }
-  return path.join("/tmp", "pi-config-tests");
+  return userScopedTmpBase("/tmp", uid);
 }
 
-// If the process inherited a repo-internal TMPDIR/TEMP/TMP, normalize it to `/tmp`
-// so `os.tmpdir()` agrees with `TEST_TMP_BASE` (including `isInsideTempTree()` in
-// `project-settings.ts`).
-if (isInsideGitRepo(os.tmpdir())) {
-  process.env.TMPDIR = "/tmp";
-  for (const key of ["TEMP", "TMP"] as const) {
-    const val = process.env[key];
-    if (val && isInsideGitRepo(val)) {
-      delete process.env[key];
-    }
-  }
-}
+// If the process inherited a repo-internal or oversized (>70 byte) TMPDIR/TEMP/TMP,
+// normalize it to `/tmp` so `os.tmpdir()` agrees with `TEST_TMP_BASE` (including
+// `isInsideTempTree()` in `project-settings.ts`) and `tsx` IPC pipes never hit EINVAL.
+const INITIAL_OS_TMPDIR = os.tmpdir();
+normalizeTmpEnv(process.env, INITIAL_OS_TMPDIR);
 
 /** Container for every run; one entry per active test process (never inside a git checkout). */
-export const TEST_TMP_BASE = resolveTestTmpBase();
+export const TEST_TMP_BASE = resolveTestTmpBase(process.env, INITIAL_OS_TMPDIR);
 /** This process's run root — the single directory a run adds under /tmp. */
 export const TEST_RUN_ROOT = path.join(TEST_TMP_BASE, `run-${process.pid}`);
 

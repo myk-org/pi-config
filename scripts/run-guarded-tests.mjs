@@ -22,6 +22,18 @@ import { createLogger } from "../extensions/shared/install-logger.mjs";
 
 const log = createLogger("run-guarded-tests");
 
+/**
+ * Maximum safe byte length for `TMPDIR`/`TEMP`/`TMP` on POSIX systems.
+ * Linux caps `AF_UNIX` `sockaddr_un.sun_path` at 108 bytes (107 + NUL); `tsx`
+ * binds `<TMPDIR>/tsx-<uid>/<pid>.pipe`, so > 70 bytes risks `listen EINVAL` (#1670).
+ */
+export const MAX_SAFE_TMPDIR_BYTES = 70;
+
+/** Return true when `dir` exceeds the safe Linux AF_UNIX `sun_path` temp-dir ceiling. */
+export function isOversizedTmpDir(dir) {
+  return Buffer.byteLength(dir, "utf8") > MAX_SAFE_TMPDIR_BYTES;
+}
+
 export const SETTINGS_FILENAMES = Object.freeze([
   "pi-config-settings.json",
   "pi-config-settings.jsonc",
@@ -110,7 +122,35 @@ export function buildGuardedEnv(baseEnv = process.env) {
   for (const key of STRIP_ENV_KEYS) {
     delete env[key];
   }
+  // Pin TMPDIR to `/tmp` on POSIX so child processes (such as `tsx` IPC pipes at
+  // `<TMPDIR>/tsx-<uid>/<pid>.pipe`) never inherit an oversized (>70 byte) or
+  // repo-internal temp directory (issues #1659, #1670).
+  if (process.platform !== "win32") {
+    env.TMPDIR = "/tmp";
+  }
   return env;
+}
+
+/** Return true when `cmd` is a Node binary invoked with `--import tsx` (or `tsx/*`). */
+export function usesNodeImportTsx(cmd, args) {
+  const base = path.basename(String(cmd || "")).toLowerCase();
+  if (base !== "node" && base !== "node.exe" && cmd !== process.execPath) {
+    return false;
+  }
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if (arg === "--import") {
+      const next = args[i + 1];
+      if (next === "tsx" || (typeof next === "string" && next.startsWith("tsx/"))) {
+        return true;
+      }
+      i++;
+    } else if (arg === "--import=tsx" || arg.startsWith("--import=tsx/")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Execute `<cmd> [...args]` with scrubbed env and fail if any guarded settings file changed. */
@@ -128,8 +168,25 @@ export function runGuardedTests(argv, options = {}) {
 
   const [cmd, ...args] = argv;
   if (cmd === "npx" && args[0] === "tsx" && !fs.existsSync(path.join(cwd, "node_modules", ".bin", "tsx"))) {
+    log.error("guarded_tests_missing_tsx", { cwd, mode: "npx-tsx" });
     stderr.write("run-guarded-tests: node_modules/.bin/tsx missing — run npm install first\n");
     return 1;
+  }
+  if (usesNodeImportTsx(cmd, args) && !fs.existsSync(path.join(cwd, "node_modules", "tsx"))) {
+    log.error("guarded_tests_missing_tsx", { cwd, mode: "node-import-tsx" });
+    stderr.write("run-guarded-tests: node_modules/tsx missing — run npm install first\n");
+    return 1;
+  }
+
+  for (const key of ["TMPDIR", "TEMP", "TMP"]) {
+    const val = env[key];
+    if (typeof val === "string" && isOversizedTmpDir(val)) {
+      log.warn("guarded_tests_normalized_oversized_tmpdir", {
+        key,
+        bytes: Buffer.byteLength(val, "utf8"),
+        fallback: "/tmp",
+      });
+    }
   }
 
   const guardedPaths = options.guardedPaths ?? collectGuardedSettingsPaths(cwd, homeDir);
