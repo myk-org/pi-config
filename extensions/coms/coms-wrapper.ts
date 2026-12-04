@@ -716,14 +716,19 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         return last;
     };
 
+    let widgetShortcutEpoch = 0;
+
     // Single session_start handler: awaits prior shutdown teardown, prunes stale registry entries,
     // handles reload reactivation (honoring explicit coms_stop and coms_auto_start=false), resets
     // state on fresh startup/new/resume/fork, and supports both `pi --coms` and `coms_auto_start`.
     pi.on("session_start", async (evt: any, ctx: any) => {
-        if (pendingShutdown) {
+        const startEpoch = ++widgetShortcutEpoch;
+        while (pendingShutdown) {
             try { await pendingShutdown; } catch { /* already logged */ }
         }
-        setWidgetShortcutActive("widget_coms_shortcut", true, onComsWidgetShortcut);
+        if (widgetShortcutEpoch === startEpoch) {
+            setWidgetShortcutActive("widget_coms_shortcut", true, onComsWidgetShortcut);
+        }
         if (activation) {
             try { await activation; } catch { /* already logged */ }
         }
@@ -966,6 +971,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
     });
 
     pi.on("session_shutdown", async (evt: any, ctx: any) => {
+        widgetShortcutEpoch++;
         setWidgetShortcutActive("widget_coms_shortcut", false, onComsWidgetShortcut);
         const run = (async () => {
             clearPodmanBuildTimers();

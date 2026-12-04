@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
 import { registerAskUser } from "../../../extensions/orchestrator/ask-user.js";
 import {
   clearSettingsCache,
@@ -670,5 +671,81 @@ describe("ask_user widget shortcut forwarding (#1656)", () => {
 
     const res = await h.resultPromise;
     assert.equal(res.content[0].text, "done");
+  });
+
+  it("keeps widget_coms_shortcut inactive when a second session_shutdown arrives during COMS session_start", async () => {
+    const lifecycle = new Map<string, Array<(...args: any[]) => any>>();
+    const pi = {
+      on(event: string, fn: (...args: any[]) => any) {
+        const list = lifecycle.get(event) ?? [];
+        list.push(fn);
+        lifecycle.set(event, list);
+      },
+      registerTool() {},
+      registerCommand() {},
+      registerShortcut() {},
+      registerFlag() {},
+      getFlag() { return undefined; },
+      registerMessageRenderer() {},
+      registerEntryRenderer() {},
+      registerMarkdownTransformer() {},
+      registerToolRenderer() {},
+      sendMessage() {},
+      appendEntry() {},
+      getActiveTools() { return []; },
+      getAllTools() { return []; },
+      setActiveTools() {},
+      getCommands() { return []; },
+      events: {
+        on() { return () => {}; },
+        emit() {},
+      },
+    } as unknown as ExtensionAPI;
+
+    const { runtime } = registerComs(pi, {
+      comsDir: join(tempDir, "coms"),
+      allowSubagentChild: true,
+      registerSignalHandlers: false,
+    });
+
+    const origStop = runtime.stop.bind(runtime);
+    let releaseFirstStop!: () => void;
+    let stopCalls = 0;
+    (runtime as any).stop = async (...args: any[]) => {
+      stopCalls++;
+      if (stopCalls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstStop = resolve;
+        });
+      }
+      return origStop(...args);
+    };
+
+    const fakeCtx = {
+      cwd: tempDir,
+      hasUI: false,
+      ui: { notify() {}, setStatus() {}, setWidget() {} },
+      sessionManager: { getSessionId: () => "sess-coms-race", getEntries: () => [] },
+    };
+
+    try {
+      const shutdownHandler = (lifecycle.get("session_shutdown") ?? [])[0];
+      const startHandler = (lifecycle.get("session_start") ?? [])[0];
+      assert.ok(shutdownHandler);
+      assert.ok(startHandler);
+
+      // Start shutdown #1 (suspended on releaseFirstStop), then start session_start (awaits shutdown #1).
+      const shutdown1 = shutdownHandler({}, fakeCtx);
+      const startPromise = startHandler({ reason: "new" }, fakeCtx);
+      // While session_start is suspended awaiting shutdown #1, a later shutdown #2 arrives.
+      const shutdown2 = shutdownHandler({}, fakeCtx);
+
+      releaseFirstStop();
+      await Promise.all([shutdown1, shutdown2, startPromise]);
+
+      assert.equal(dispatchWidgetShortcutInput("\x1bc", fakeCtx), false);
+    } finally {
+      await origStop();
+    }
   });
 });
