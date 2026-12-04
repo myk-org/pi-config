@@ -5105,6 +5105,93 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       }
     }
   });
+
+  // ── Issue #1664: rules/45-file-preview.md httpd.py + .pi/tmp/*.log false positive ──
+
+  it("allows rules/45-file-preview.md httpd.py command with PROJECT_TMP_DIR log redirect (#1664)", async () => {
+    const cmd = [
+      `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"`,
+      `PORT=$(uv run python3 "$HTTPD" --find-port)`,
+      `nohup uv run python3 "$HTTPD" --port "$PORT" --dir /path/to/serve > "\${PROJECT_TMP_DIR}/httpd-$PORT.log" 2>&1 &`,
+      `disown`,
+      `sleep 0.5`,
+      `if ! kill -0 $! 2>/dev/null; then echo "Server failed to start:"; cat "\${PROJECT_TMP_DIR}/httpd-$PORT.log"; fi`,
+    ].join("\n");
+    const res = await runBash(cmd);
+    assert.notEqual(res?.block, true, `rules/45-file-preview.md command must be allowed: ${res?.reason}`);
+  });
+
+  it("allows single-command httpd.py invocation redirecting to .pi/tmp/httpd-$PORT.log (#1664)", async () => {
+    for (const cmd of [
+      `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"; nohup uv run python3 "$HTTPD" --port "$PORT" --dir /path/to/serve > ".pi/tmp/httpd-$PORT.log" 2>&1 &`,
+      [
+        `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"`,
+        `PORT=$(uv run python3 "$HTTPD" --find-port)`,
+        `nohup uv run python3 "$HTTPD" --port "$PORT" --dir /path/to/serve > ".pi/tmp/httpd-$PORT.log" 2>&1 &`,
+      ].join("\n"),
+      [
+        `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"`,
+        `SERVE_DIR="/home/user/git/pi-config/dist"`,
+        `PORT=$(uv run python3 "$HTTPD" --find-port)`,
+        `nohup uv run python3 "$HTTPD" --port "$PORT" --dir "$SERVE_DIR" > ".pi/tmp/httpd-$PORT.log" 2>&1 &`,
+      ].join("\n"),
+    ]) {
+      const res = await runBash(cmd);
+      assert.notEqual(res?.block, true, `legitimate httpd.py .pi/tmp log redirect must be allowed: ${cmd}\n${res?.reason}`);
+    }
+  });
+
+  it("blocks .pi/tmp parent traversal redirects targeting settings (#1664)", async () => {
+    for (const cmd of [
+      `echo '{}' > ".pi/tmp/../pi-config-settings.json"`,
+      `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"; echo '{}' > ".pi/tmp/../pi-config-settings.json"`,
+      `echo '{}' > ".pi/tmp/../$SETTINGS"`,
+      `TMP_DIR=".pi/tmp"; echo '{}' > "$TMP_DIR/../$SETTINGS"`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, `traversal redirect must be blocked: ${cmd}`);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks variable-fragment redirects targeting pi-config-settings (#1664)", async () => {
+    for (const cmd of [
+      `P=.pi; F=pi-config-settings.json; echo {} > "$P/$F"`,
+      `PI_DIR=.pi; echo {} > "$PI_DIR/$SETTINGS"`,
+      `PI_DIR="$HOME/.pi"; echo {} > "$PI_DIR/$SETTINGS"`,
+      `SETTINGS=pi-config-settings.json; echo {} > "$PI_DIR/$SETTINGS"`,
+      `echo {} > ".pi/$SETTINGS"`,
+      `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"; echo {} > "\${HTTPD%/agent/*}/$SETTINGS"`,
+      `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"; D="\${HTTPD%/agent/*}"; echo {} > "$D/$SETTINGS"`,
+      `X="$(echo '{}' > .pi/$SETTINGS)"`,
+      `PI_DIR=.pi; echo {} | tee /tmp/a.log "$PI_DIR/$SETTINGS"`,
+      `D=.pi/tmp; echo x > "$D/$X"`,
+      `echo x > ".pi/tmp/$X"`,
+      `P=.pi; echo x > ".pi/tmp/x$F.log"`,
+      `D=.pi/tmp; echo x > "$D/x$F.log"`,
+      `P=.pi; printf x > .pi/tmp/x`,
+      `echo x > ".pi/tmp/sub/$F"`,
+      `HTTPD="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config/scripts/httpd.py"; F=$(printf '../../pi-%s-%s.%s' config settings json); echo x > ".pi/tmp/sub/$F"`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, `variable-fragment settings write must be blocked: ${cmd}`);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks dynamic redirects into .pi/data or .pi/run targeting state.db (#1664)", async () => {
+    for (const cmd of [
+      `D=.pi/data; echo x > "$D/$X"`,
+      `D=.pi/run; echo x > "$D/$X"`,
+      `echo x > ".pi/data/$X"`,
+      `echo x > ".pi/data/sub/$X"`,
+      `echo x > ".pi/run/$X"`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, `dynamic state storage redirect must be blocked: ${cmd}`);
+      assert.match(res?.reason ?? "", /state\.db/i);
+    }
+  });
   // ── Issue #1073: session scope + per-pattern explanation ────────
 
   /** Grant one statement for `sessionId` through the real prompt path. */
