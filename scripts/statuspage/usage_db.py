@@ -868,6 +868,36 @@ def _share_pct(cost_usd: float, total_cost_usd: float, tokens: int, total_tokens
     return 0.0
 
 
+def _validate_iso_day(raw: str | None, param_name: str) -> str | None:
+    """Validate an optional ``YYYY-MM-DD`` calendar date string (fail-closed)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid {param_name} date: {raw!r}; expected YYYY-MM-DD")
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if not _ISO_DAY_RE.match(cleaned):
+        raise ValueError(f"invalid {param_name} date: {raw!r}; expected YYYY-MM-DD")
+    try:
+        date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"invalid {param_name} date: {raw!r}; expected a valid calendar date YYYY-MM-DD") from exc
+    return cleaned
+
+
+def _validate_date_range(
+    from_day: str | None,
+    to_day: str | None,
+) -> tuple[str | None, str | None]:
+    """Validate optional ``from_day`` and ``to_day`` bounds and enforce ``from <= to``."""
+    norm_from = _validate_iso_day(from_day, "from")
+    norm_to = _validate_iso_day(to_day, "to")
+    if norm_from is not None and norm_to is not None and norm_from > norm_to:
+        raise ValueError(f"invalid date range: from ({norm_from}) must be <= to ({norm_to})")
+    return norm_from, norm_to
+
+
 def _period_cutoff_day(period: str, *, today: date | None = None) -> str | None:
     if period not in VALID_PERIODS:
         raise ValueError(f"invalid period: {period!r}; expected one of all, today, 7d, 30d")
@@ -1016,9 +1046,80 @@ def _finalize_kinds(
     return rows
 
 
+def _session_key_for_file(session_id: str, file_path: str) -> str:
+    return f"{session_id}#{hashlib.sha256(file_path.encode('utf-8')).hexdigest()[:8]}"
+
+
+def _query_active_days(
+    conn: sqlite3.Connection,
+    *,
+    project_key: str | None = None,
+    session_selector: str | None = None,
+) -> list[str]:
+    """Return sorted ``YYYY-MM-DD`` active days without full-table joins.
+
+    - Unscoped: loose index scan over covering ``idx_usage_buckets_day`` (``O(D * log N)``).
+    - Scoped to project/session: index lookup on ``idx_indexed_files_project_key`` followed
+      by PK-prefix lookup ``usage_buckets(file_path, day)``.
+    """
+    norm_project = (project_key or "").strip()
+    norm_session = (session_selector or "").strip() if norm_project else ""
+
+    if not norm_project:
+        # Loose index scan: 1 B-tree seek per distinct day on covering idx_usage_buckets_day.
+        rows = conn.execute(
+            """
+            WITH RECURSIVE active_days_cte(d) AS (
+                SELECT MIN(day) FROM usage_buckets WHERE day > ''
+                UNION ALL
+                SELECT (SELECT MIN(day) FROM usage_buckets WHERE day > active_days_cte.d)
+                FROM active_days_cte
+                WHERE d IS NOT NULL
+            )
+            SELECT d FROM active_days_cte WHERE d IS NOT NULL
+            """
+        ).fetchall()
+        return [str(r[0]) for r in rows if r and isinstance(r[0], str) and _ISO_DAY_RE.match(r[0])]
+
+    file_rows = conn.execute(
+        "SELECT path, session_id FROM indexed_files WHERE project_key = ?",
+        (norm_project,),
+    ).fetchall()
+    if norm_session:
+        if "#" in norm_session:
+            file_paths = [
+                str(fp) for fp, sid in file_rows if _session_key_for_file(str(sid or ""), str(fp)) == norm_session
+            ]
+        else:
+            file_paths = [str(fp) for fp, sid in file_rows if str(sid or "") == norm_session]
+    else:
+        file_paths = [str(fp) for fp, _sid in file_rows]
+
+    if not file_paths:
+        return []
+
+    day_set: set[str] = set()
+    chunk_size = 500
+    for start in range(0, len(file_paths), chunk_size):
+        chunk = file_paths[start : start + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT DISTINCT day FROM usage_buckets WHERE file_path IN ({placeholders}) AND day > ''",
+            tuple(chunk),
+        ).fetchall()
+        for r in rows:
+            if r and isinstance(r[0], str) and _ISO_DAY_RE.match(r[0]):
+                day_set.add(r[0])
+    return sorted(day_set)
+
+
 def query_usage(
     *,
     period: str = "all",
+    from_day: str | None = None,
+    to_day: str | None = None,
+    active_days_project: str | None = None,
+    active_days_session: str | None = None,
     db_path: Path | str | None = None,
     db_stats: dict[str, Any] | None = None,
     today: date | None = None,
@@ -1026,6 +1127,10 @@ def query_usage(
     """Query aggregated usage totals, models, projects, and sessions from SQLite."""
     normalized_period = (period or "all").strip().lower()
     cutoff_day = _period_cutoff_day(normalized_period, today=today)
+    norm_from, norm_to = _validate_date_range(from_day, to_day)
+    has_custom_range = norm_from is not None or norm_to is not None
+    effective_period = "custom" if has_custom_range else normalized_period
+    date_range_out: dict[str, str | None] = {"from": norm_from, "to": norm_to}
     resolved_db = Path(db_path).expanduser().resolve() if db_path is not None else default_db_path().resolve()
 
     stats_out = {
@@ -1036,7 +1141,9 @@ def query_usage(
 
     if not resolved_db.is_file():
         return {
-            "period": normalized_period,
+            "period": effective_period,
+            "date_range": date_range_out,
+            "active_days": [],
             "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "db_stats": stats_out,
             "totals": {
@@ -1068,40 +1175,51 @@ def query_usage(
         kind_select = "b.kind" if has_kind_col else "'assistant'"
         group_by = "f.path, b.provider, b.model, b.kind" if has_kind_col else "f.path, b.provider, b.model"
 
-        if cutoff_day is not None:
-            rows = conn.execute(
-                f"""
-                SELECT
-                    f.path, f.project_key, f.project_name,
-                    f.session_id, f.session_cwd, f.session_name,
-                    f.first_ts, f.last_ts,
-                    b.provider, b.model, {kind_select},
-                    SUM(b.turns), SUM(b.input_tokens), SUM(b.output_tokens),
-                    SUM(b.cache_read_tokens), SUM(b.cache_write_tokens),
-                    SUM(b.reasoning_tokens), SUM(b.total_tokens), SUM(b.cost_usd)
-                FROM usage_buckets b
-                JOIN indexed_files f ON f.path = b.file_path
-                WHERE b.day >= ?
-                GROUP BY {group_by}
-                """,
-                (cutoff_day,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"""
-                SELECT
-                    f.path, f.project_key, f.project_name,
-                    f.session_id, f.session_cwd, f.session_name,
-                    f.first_ts, f.last_ts,
-                    b.provider, b.model, {kind_select},
-                    SUM(b.turns), SUM(b.input_tokens), SUM(b.output_tokens),
-                    SUM(b.cache_read_tokens), SUM(b.cache_write_tokens),
-                    SUM(b.reasoning_tokens), SUM(b.total_tokens), SUM(b.cost_usd)
-                FROM usage_buckets b
-                JOIN indexed_files f ON f.path = b.file_path
-                GROUP BY {group_by}
-                """
-            ).fetchall()
+        active_days = _query_active_days(
+            conn,
+            project_key=active_days_project,
+            session_selector=active_days_session,
+        )
+
+        where_clauses: list[str] = []
+        params: list[Any] = []
+        if has_custom_range:
+            if norm_from is not None:
+                where_clauses.append("b.day >= ?")
+                params.append(norm_from)
+            if norm_to is not None:
+                where_clauses.append("b.day <= ?")
+                params.append(norm_to)
+        elif cutoff_day is not None:
+            where_clauses.append("b.day >= ?")
+            params.append(cutoff_day)
+
+        where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+        rows = conn.execute(
+            f"""
+            SELECT
+                f.path, f.project_key, f.project_name,
+                f.session_id, f.session_cwd, f.session_name,
+                f.first_ts, f.last_ts,
+                b.provider, b.model, {kind_select},
+                SUM(b.turns), SUM(b.input_tokens), SUM(b.output_tokens),
+                SUM(b.cache_read_tokens), SUM(b.cache_write_tokens),
+                SUM(b.reasoning_tokens), SUM(b.total_tokens), SUM(b.cost_usd)
+            FROM usage_buckets b
+            JOIN indexed_files f ON f.path = b.file_path
+            {where_sql}
+            GROUP BY {group_by}
+            """,
+            tuple(params),
+        ).fetchall()
+        log.debug(
+            "usage_query_complete period=%s from=%s to=%s rows=%d active_days=%d",
+            effective_period,
+            norm_from,
+            norm_to,
+            len(rows),
+            len(active_days),
+        )
     finally:
         conn.close()
 
@@ -1235,7 +1353,7 @@ def query_usage(
         for fpath, sess in proj["sessions"].items():
             sid = str(sess["session_id"])
             # Period-invariant per-file key so switching periods never maps one copy to another.
-            s_key = f"{sid}#{hashlib.sha256(fpath.encode('utf-8')).hexdigest()[:8]}"
+            s_key = _session_key_for_file(sid, fpath)
             s_cost = round(float(sess["cost_usd"]), 6)
             s_models = _finalize_models(sess["models"], s_cost, int(sess["total_tokens"]))
             s_kinds = _finalize_kinds(sess["kinds"], s_cost, int(sess["total_tokens"]))
@@ -1290,7 +1408,9 @@ def query_usage(
     projects_out.sort(key=lambda p: (-p["cost_usd"], -p["total_tokens"], p["project_name"]))
 
     return {
-        "period": normalized_period,
+        "period": effective_period,
+        "date_range": date_range_out,
+        "active_days": active_days,
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "db_stats": stats_out,
         "totals": {
@@ -1315,20 +1435,34 @@ def query_usage(
 def sync_and_query_usage(
     *,
     period: str = "all",
+    from_day: str | None = None,
+    to_day: str | None = None,
+    active_days_project: str | None = None,
+    active_days_session: str | None = None,
     db_path: Path | str | None = None,
     sessions_dir: Path | str | None = None,
     force: bool = False,
     debounce_seconds: float = DEFAULT_SYNC_DEBOUNCE_SECONDS,
     today: date | None = None,
 ) -> dict[str, Any]:
-    """Validate ``period``, run incremental delta sync, and return aggregated usage JSON."""
+    """Validate period/date bounds, run incremental delta sync, and return aggregated usage JSON."""
     normalized_period = (period or "all").strip().lower()
     if normalized_period not in VALID_PERIODS:
         raise ValueError(f"invalid period: {period!r}; expected one of all, today, 7d, 30d")
+    norm_from, norm_to = _validate_date_range(from_day, to_day)
     stats = sync_usage_db(
         db_path=db_path,
         sessions_dir=sessions_dir,
         force=force,
         debounce_seconds=debounce_seconds,
     )
-    return query_usage(period=normalized_period, db_path=db_path, db_stats=stats, today=today)
+    return query_usage(
+        period=normalized_period,
+        from_day=norm_from,
+        to_day=norm_to,
+        active_days_project=active_days_project,
+        active_days_session=active_days_session,
+        db_path=db_path,
+        db_stats=stats,
+        today=today,
+    )

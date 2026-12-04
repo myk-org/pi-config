@@ -18,7 +18,7 @@
  *   12. GET /api/security?cwd=<repo>
  *   13. GET /api/version
  *   14. GET /api/status?cwd=<repo>&project=<slug|*>
- *   15. GET /api/usage?period=all|today|7d|30d
+ *   15. GET /api/usage?period=all|today|7d|30d&from=YYYY-MM-DD&to=YYYY-MM-DD
  *   +   GET /api/podman-build-status
  *
  * Security & runtime invariants:
@@ -150,6 +150,7 @@ export interface PidashApiDeps {
   probeLocalHttp?: (port: number, urlPath: string, timeoutMs: number, host?: string) => Promise<{ ok: boolean; status: number; body: any } | null>;
   execVersionCmd?: (cmd: string, args: string[], timeoutMs: number) => Promise<string | null>;
   readPodmanBuildStatus?: () => unknown;
+  logger?: Pick<typeof log, "debug" | "info" | "warn" | "error">;
 }
 
 // ── Shared helpers ──────────────────────────────────────────────────
@@ -1814,8 +1815,15 @@ export interface UsageProjectSummary {
   sessions: UsageSessionSummary[];
 }
 
+export interface UsageDateRange {
+  from: string | null;
+  to: string | null;
+}
+
 export interface UsagePayload {
-  period: UsagePeriod;
+  period: UsagePeriod | "custom";
+  date_range: UsageDateRange;
+  active_days: string[];
   generated_at: string;
   db_available: boolean;
   db_stats: {
@@ -1855,6 +1863,32 @@ function computeSharePct(costUsd: number, totalCostUsd: number, tokens: number, 
   if (totalCostUsd > 0) return Math.round((1000 * costUsd) / totalCostUsd) / 10;
   if (totalTokens > 0) return Math.round((1000 * tokens) / totalTokens) / 10;
   return 0;
+}
+
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseIsoDayParam(
+  raw: string | null | undefined,
+  paramName: "from" | "to",
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (raw === null || raw === undefined) return { ok: true, value: null };
+  const cleaned = raw.trim();
+  if (!cleaned) return { ok: true, value: null };
+  if (!ISO_DAY_RE.test(cleaned)) {
+    return { ok: false, error: `Invalid ${paramName} date: ${JSON.stringify(raw)}; expected YYYY-MM-DD` };
+  }
+  const [yStr, mStr, dStr] = cleaned.split("-");
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== m || dt.getUTCDate() !== d) {
+    return {
+      ok: false,
+      error: `Invalid ${paramName} date: ${JSON.stringify(raw)}; expected a valid calendar date YYYY-MM-DD`,
+    };
+  }
+  return { ok: true, value: cleaned };
 }
 
 function resolveUsageCutoffDay(period: UsagePeriod, nowMs: number): string | null {
@@ -2009,6 +2043,71 @@ function finalizeUsageKinds(
   return rows;
 }
 
+function sessionKeyForFile(sessionId: string, filePath: string): string {
+  return `${sessionId}#${createHash("sha256").update(filePath).digest("hex").slice(0, 8)}`;
+}
+
+function queryUsageActiveDays(
+  db: DatabaseSync,
+  activeDaysProject?: string | null,
+  activeDaysSession?: string | null,
+): string[] {
+  const normProject = (activeDaysProject ?? "").trim();
+  const normSession = normProject ? (activeDaysSession ?? "").trim() : "";
+
+  if (!normProject) {
+    // Loose index scan over covering idx_usage_buckets_day (O(D * log N), zero table/join I/O).
+    const rows = db
+      .prepare(
+        `
+        WITH RECURSIVE active_days_cte(d) AS (
+          SELECT MIN(day) FROM usage_buckets WHERE day > ''
+          UNION ALL
+          SELECT (SELECT MIN(day) FROM usage_buckets WHERE day > active_days_cte.d)
+          FROM active_days_cte
+          WHERE d IS NOT NULL
+        )
+        SELECT d FROM active_days_cte WHERE d IS NOT NULL
+        `,
+      )
+      .all() as Array<{ d?: unknown }>;
+    return rows.map((r) => String(r.d ?? "")).filter((d) => ISO_DAY_RE.test(d));
+  }
+
+  const fileRows = db
+    .prepare("SELECT path, session_id FROM indexed_files WHERE project_key = ?")
+    .all(normProject) as Array<{ path?: unknown; session_id?: unknown }>;
+  const matchingPaths: string[] = [];
+  for (const r of fileRows) {
+    const fp = String(r.path ?? "");
+    const sid = String(r.session_id ?? "");
+    if (!fp) continue;
+    if (!normSession) {
+      matchingPaths.push(fp);
+    } else if (normSession.includes("#")) {
+      if (sessionKeyForFile(sid, fp) === normSession) matchingPaths.push(fp);
+    } else if (sid === normSession) {
+      matchingPaths.push(fp);
+    }
+  }
+  if (matchingPaths.length === 0) return [];
+
+  const daySet = new Set<string>();
+  const chunkSize = 500;
+  for (let start = 0; start < matchingPaths.length; start += chunkSize) {
+    const chunk = matchingPaths.slice(start, start + chunkSize);
+    const placeholders = chunk.map(() => "?").join(",");
+    const rows = db
+      .prepare(`SELECT DISTINCT day FROM usage_buckets WHERE file_path IN (${placeholders}) AND day > ''`)
+      .all(...chunk) as Array<{ day?: unknown }>;
+    for (const r of rows) {
+      const d = String(r.day ?? "");
+      if (ISO_DAY_RE.test(d)) daySet.add(d);
+    }
+  }
+  return Array.from(daySet).sort();
+}
+
 /**
  * Strictly read-only query against the Status Page incremental SQLite usage DB
  * (`~/.pi/statuspage/usage.db` or `PI_STATUSPAGE_USAGE_DB`). Never creates files
@@ -2017,7 +2116,11 @@ function finalizeUsageKinds(
 export function collectUsage(
   deps: PidashApiDeps,
   periodParam: string | null,
+  fromParam?: string | null,
+  toParam?: string | null,
+  scopeOpts?: { activeDaysProject?: string | null; activeDaysSession?: string | null },
 ): { ok: true; data: UsagePayload } | { ok: false; status: number; error: string } {
+  const apiLog = deps.logger ?? log;
   const rawPeriod = (periodParam ?? "all").trim().toLowerCase() || "all";
   if (!VALID_USAGE_PERIODS.has(rawPeriod)) {
     return {
@@ -2026,13 +2129,36 @@ export function collectUsage(
       error: `Invalid period: ${JSON.stringify(rawPeriod)}; expected one of all, today, 7d, 30d`,
     };
   }
+  const parsedFrom = parseIsoDayParam(fromParam, "from");
+  if (!parsedFrom.ok) {
+    return { ok: false, status: 400, error: parsedFrom.error };
+  }
+  const parsedTo = parseIsoDayParam(toParam, "to");
+  if (!parsedTo.ok) {
+    return { ok: false, status: 400, error: parsedTo.error };
+  }
+  const normFrom = parsedFrom.value;
+  const normTo = parsedTo.value;
+  if (normFrom !== null && normTo !== null && normFrom > normTo) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Invalid date range: from (${normFrom}) must be <= to (${normTo})`,
+    };
+  }
+
+  const hasCustomRange = normFrom !== null || normTo !== null;
   const period = rawPeriod as UsagePeriod;
+  const effectivePeriod: UsagePeriod | "custom" = hasCustomRange ? "custom" : period;
+  const dateRange: UsageDateRange = { from: normFrom, to: normTo };
   const nowMs = (deps.now ?? Date.now)();
   const generatedAt = new Date(nowMs).toISOString();
   const dbPath = resolveUsageDbPath(deps);
 
   const emptyPayload = (dbAvailable: boolean): UsagePayload => ({
-    period,
+    period: effectivePeriod,
+    date_range: dateRange,
+    active_days: [],
     generated_at: generatedAt,
     db_available: dbAvailable,
     db_stats: { files_indexed: 0, files_updated: 0, sync_ms: 0 },
@@ -2058,7 +2184,7 @@ export function collectUsage(
     return { ok: true, data: emptyPayload(false) };
   }
 
-  const cutoffDay = resolveUsageCutoffDay(period, nowMs);
+  const cutoffDay = hasCustomRange ? null : resolveUsageCutoffDay(period, nowMs);
 
   try {
     const queryRes = withReadOnlySqlite(dbPath, (db) => {
@@ -2073,67 +2199,67 @@ export function collectUsage(
       const kindSelect = hasKindCol ? "b.kind AS kind" : "'assistant' AS kind";
       const groupBy = hasKindCol ? "f.path, b.provider, b.model, b.kind" : "f.path, b.provider, b.model";
 
-      const sql = cutoffDay
-        ? `
-          SELECT
-            f.path AS file_path,
-            f.project_key AS project_key,
-            f.project_name AS project_name,
-            f.session_id AS session_id,
-            f.session_cwd AS session_cwd,
-            f.session_name AS session_name,
-            f.first_ts AS first_ts,
-            f.last_ts AS last_ts,
-            b.provider AS provider,
-            b.model AS model,
-            ${kindSelect},
-            SUM(b.turns) AS turns,
-            SUM(b.input_tokens) AS input_tokens,
-            SUM(b.output_tokens) AS output_tokens,
-            SUM(b.cache_read_tokens) AS cache_read_tokens,
-            SUM(b.cache_write_tokens) AS cache_write_tokens,
-            SUM(b.reasoning_tokens) AS reasoning_tokens,
-            SUM(b.total_tokens) AS total_tokens,
-            SUM(b.cost_usd) AS cost_usd
-          FROM usage_buckets b
-          JOIN indexed_files f ON f.path = b.file_path
-          WHERE b.day >= ?
-          GROUP BY ${groupBy}
-        `
-        : `
-          SELECT
-            f.path AS file_path,
-            f.project_key AS project_key,
-            f.project_name AS project_name,
-            f.session_id AS session_id,
-            f.session_cwd AS session_cwd,
-            f.session_name AS session_name,
-            f.first_ts AS first_ts,
-            f.last_ts AS last_ts,
-            b.provider AS provider,
-            b.model AS model,
-            ${kindSelect},
-            SUM(b.turns) AS turns,
-            SUM(b.input_tokens) AS input_tokens,
-            SUM(b.output_tokens) AS output_tokens,
-            SUM(b.cache_read_tokens) AS cache_read_tokens,
-            SUM(b.cache_write_tokens) AS cache_write_tokens,
-            SUM(b.reasoning_tokens) AS reasoning_tokens,
-            SUM(b.total_tokens) AS total_tokens,
-            SUM(b.cost_usd) AS cost_usd
-          FROM usage_buckets b
-          JOIN indexed_files f ON f.path = b.file_path
-          GROUP BY ${groupBy}
-        `;
+      const activeDays = queryUsageActiveDays(db, scopeOpts?.activeDaysProject, scopeOpts?.activeDaysSession);
+
+      const whereClauses: string[] = [];
+      const sqlParams: string[] = [];
+      if (hasCustomRange) {
+        if (normFrom !== null) {
+          whereClauses.push("b.day >= ?");
+          sqlParams.push(normFrom);
+        }
+        if (normTo !== null) {
+          whereClauses.push("b.day <= ?");
+          sqlParams.push(normTo);
+        }
+      } else if (cutoffDay) {
+        whereClauses.push("b.day >= ?");
+        sqlParams.push(cutoffDay);
+      }
+
+      const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+      const sql = `
+        SELECT
+          f.path AS file_path,
+          f.project_key AS project_key,
+          f.project_name AS project_name,
+          f.session_id AS session_id,
+          f.session_cwd AS session_cwd,
+          f.session_name AS session_name,
+          f.first_ts AS first_ts,
+          f.last_ts AS last_ts,
+          b.provider AS provider,
+          b.model AS model,
+          ${kindSelect},
+          SUM(b.turns) AS turns,
+          SUM(b.input_tokens) AS input_tokens,
+          SUM(b.output_tokens) AS output_tokens,
+          SUM(b.cache_read_tokens) AS cache_read_tokens,
+          SUM(b.cache_write_tokens) AS cache_write_tokens,
+          SUM(b.reasoning_tokens) AS reasoning_tokens,
+          SUM(b.total_tokens) AS total_tokens,
+          SUM(b.cost_usd) AS cost_usd
+        FROM usage_buckets b
+        JOIN indexed_files f ON f.path = b.file_path
+        ${whereSql}
+        GROUP BY ${groupBy}
+      `;
 
       const stmt = db.prepare(sql);
-      const rows = (cutoffDay ? stmt.all(cutoffDay) : stmt.all()) as Array<Record<string, unknown>>;
-      return { filesIndexed, rows };
+      const rows = (sqlParams.length > 0 ? stmt.all(...sqlParams) : stmt.all()) as Array<Record<string, unknown>>;
+      return { filesIndexed, activeDays, rows };
     });
 
     if (!queryRes) {
       return { ok: true, data: emptyPayload(false) };
     }
+    apiLog.debug("usage_query_complete", {
+      period: effectivePeriod,
+      from: normFrom,
+      to: normTo,
+      rows: queryRes.rows.length,
+      activeDays: queryRes.activeDays.length,
+    });
 
     let totalTurns = 0;
     let totalInp = 0;
@@ -2292,7 +2418,7 @@ export function collectUsage(
       const sessionsOut: UsageSessionSummary[] = [];
       for (const [fPath, sess] of proj.sessions.entries()) {
         // Period-invariant per-file key so switching periods never maps one copy to another.
-        const sKey = `${sess.session_id}#${createHash("sha256").update(fPath).digest("hex").slice(0, 8)}`;
+        const sKey = sessionKeyForFile(sess.session_id, fPath);
         const sCost = roundUsageCost(sess.cost_usd);
         sessionsOut.push({
           session_key: sKey,
@@ -2347,7 +2473,9 @@ export function collectUsage(
     return {
       ok: true,
       data: {
-        period,
+        period: effectivePeriod,
+        date_range: dateRange,
+        active_days: queryRes.activeDays,
         generated_at: generatedAt,
         db_available: true,
         db_stats: { files_indexed: queryRes.filesIndexed, files_updated: 0, sync_ms: 0 },
@@ -2440,7 +2568,16 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
       }
 
       if (pathname === "/api/usage") {
-        const result = collectUsage(deps, url.searchParams.get("period"));
+        const result = collectUsage(
+          deps,
+          url.searchParams.get("period"),
+          url.searchParams.get("from"),
+          url.searchParams.get("to"),
+          {
+            activeDaysProject: url.searchParams.get("active_days_project"),
+            activeDaysSession: url.searchParams.get("active_days_session"),
+          },
+        );
         if (!result.ok) {
           sendJson(res, result.status, { error: result.error });
           return;
