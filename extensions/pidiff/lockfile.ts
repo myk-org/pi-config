@@ -12,6 +12,7 @@ import * as net from "node:net";
 import * as path from "node:path";
 import { checkHealth } from "../shared/daemon-manager.js";
 import { isPidAlive, syncSleep } from "../shared/file-lock.js";
+import { DEFAULT_BIND_ADDRESS, parseBindAddress } from "../shared/lan-host.js";
 import { createLogger } from "../shared/logger.js";
 
 const log = createLogger("pidiff");
@@ -70,16 +71,17 @@ function readRegularPidFile(pidFile: string): number | null {
 
 // ── Port discovery & probing ────────────────────────────────────────
 
-/** Find a free TCP port by binding to port 0. */
-export function findFreePort(op = "listen"): Promise<number> {
+/** Find a free TCP port by binding to port 0 on `bind` (default `127.0.0.1`). */
+export function findFreePort(op = "listen", bind = DEFAULT_BIND_ADDRESS): Promise<number> {
+  const host = parseBindAddress(bind) ?? DEFAULT_BIND_ADDRESS;
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
-    srv.listen(0, "127.0.0.1", () => {
+    srv.listen(0, host, () => {
       const addr = srv.address();
       if (typeof addr !== "object" || addr === null) {
         // Unexpected address shape — the port-0 fallback below silently picks
         // an arbitrary port, so leave a diagnostic for operators (Qodo PR #954).
-        log.warn("find_free_port_unexpected_address", { op, address: String(addr) });
+        log.warn("find_free_port_unexpected_address", { op, host, address: String(addr) });
       }
       const port = typeof addr === "object" && addr !== null ? addr.port : 0;
       srv.close(() => resolve(port));
@@ -88,33 +90,37 @@ export function findFreePort(op = "listen"): Promise<number> {
   });
 }
 
-/** Return true if `port` can be bound on 127.0.0.1. */
-export function isPortFree(port: number): Promise<boolean> {
+/** Return true if `port` can be bound on `bind` (default `127.0.0.1`). */
+export function isPortFree(port: number, bind = DEFAULT_BIND_ADDRESS): Promise<boolean> {
+  const host = parseBindAddress(bind) ?? DEFAULT_BIND_ADDRESS;
   return new Promise((resolve) => {
     const srv = net.createServer();
     srv.once("error", () => {
       try { srv.close(); } catch {}
       resolve(false);
     });
-    srv.listen(port, "127.0.0.1", () => {
+    srv.listen(port, host, () => {
       srv.close(() => resolve(true));
     });
   });
 }
 
-/** Reuse preferred port if free; otherwise allocate a new one. */
-export async function resolveSpawnPort(preferred: number | null | undefined): Promise<number> {
+/** Reuse preferred port if free on `bind`; otherwise allocate a new one. */
+export async function resolveSpawnPort(
+  preferred: number | null | undefined,
+  bind = DEFAULT_BIND_ADDRESS,
+): Promise<number> {
   if (!preferred) {
-    const port = await findFreePort();
+    const port = await findFreePort("listen", bind);
     log.debug(`allocated new port: ${port}`);
     return port;
   }
-  if (await isPortFree(preferred)) {
+  if (await isPortFree(preferred, bind)) {
     log.debug(`reusing lockfile port: ${preferred}`);
     return preferred;
   }
   log.debug(`lockfile port ${preferred} in use, allocating new port`);
-  const port = await findFreePort();
+  const port = await findFreePort("listen", bind);
   log.debug(`allocated new port: ${port}`);
   return port;
 }

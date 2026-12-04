@@ -388,6 +388,21 @@ describe("InfoBar pidiff deep-link URL (#1501)", () => {
     );
   });
 
+  it("rewrites pidiff URL host to non-loopback LAN and IPv6 browser hostnames", () => {
+    assert.equal(
+      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "main" }, "192.168.10.198"),
+      "http://192.168.10.198:19290/?session=42%3A%2Frepo&worktree=%2Frepo&branch=main",
+    );
+    assert.equal(
+      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "2001:db8::1"),
+      "http://[2001:db8::1]:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
+    );
+    assert.equal(
+      buildPidiffUrl({ diffPort: 19290, sessionId: "42:/repo", cwd: "/repo", branch: "" }, "::1"),
+      "http://[::1]:19290/?session=42%3A%2Frepo&worktree=%2Frepo",
+    );
+  });
+
   it("renders diff anchor without branch query param when branch is absent", async () => {
     const view = await renderInfoBar(session({
       sessionId: "99:/repo",

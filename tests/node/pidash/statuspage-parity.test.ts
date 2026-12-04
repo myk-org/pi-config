@@ -187,10 +187,22 @@ describe("pidash statuspage parity", () => {
     assert.equal(buildStatuspageUrl({ statuspagePort: null, statuspageSlug: null, cwd: "/tmp/demo" }, null), null);
   });
 
-  it("suppresses loopback Status Page URL for non-loopback LAN browser hosts", () => {
+  it("rewrites loopback Status Page URL to non-loopback LAN and IPv6 browser hosts", () => {
     assert.equal(
       buildStatuspageUrl({ statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" }, null, "192.168.1.50"),
-      null,
+      "http://192.168.1.50:47145/?repo=demo",
+    );
+    assert.equal(
+      buildStatuspageUrl({ statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" }, null, "2001:db8::1"),
+      "http://[2001:db8::1]:47145/?repo=demo",
+    );
+    assert.equal(
+      buildStatuspageUrl({ statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" }, null, "[2001:db8::1]"),
+      "http://[2001:db8::1]:47145/?repo=demo",
+    );
+    assert.equal(
+      buildStatuspageUrl({ statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" }, null, "::1"),
+      "http://[::1]:47145/?repo=demo",
     );
     assert.equal(
       buildStatuspageUrl({ statuspagePort: 47145, statuspageSlug: "demo", cwd: "/tmp/demo" }, null, "localhost"),

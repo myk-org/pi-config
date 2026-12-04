@@ -294,6 +294,67 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(response.statusCode, 403);
   });
 
+  it("allows read-only GET /api/* from non-loopback clients when pidash_bind is non-loopback", async () => {
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { getBind: () => "0.0.0.0" }));
+    const { response } = await invokeRouter(router, {
+      urlPath: "/api/version",
+      remoteAddress: "192.168.10.50",
+      host: "192.168.10.198:19190",
+      origin: "http://192.168.10.198:19190",
+    });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers["access-control-allow-origin"], "http://192.168.10.198:19190");
+    assert.equal(response.headers["cache-control"], "no-store");
+  });
+
+  it("rejects DNS-rebinding Host and cross-origin Origin on /api/* when pidash_bind is non-loopback", async () => {
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { getBind: () => "0.0.0.0" }));
+
+    const badHost = await invokeRouter(router, {
+      urlPath: "/api/version",
+      remoteAddress: "192.168.10.50",
+      host: "rebind.evil.com:19190",
+    });
+    assert.equal(badHost.response.statusCode, 403);
+
+    const badOrigin = await invokeRouter(router, {
+      urlPath: "/api/version",
+      remoteAddress: "192.168.10.50",
+      host: "192.168.10.198:19190",
+      origin: "https://evil.example",
+    });
+    assert.equal(badOrigin.response.statusCode, 403);
+
+    const mismatchPort = await invokeRouter(router, {
+      urlPath: "/api/version",
+      remoteAddress: "192.168.10.50",
+      host: "192.168.10.198:19190",
+      origin: "http://192.168.10.198:9999",
+    });
+    assert.equal(mismatchPort.response.statusCode, 403);
+
+    const pathOrigin = await invokeRouter(router, {
+      urlPath: "/api/version",
+      remoteAddress: "192.168.10.50",
+      host: "192.168.10.198:19190",
+      origin: "http://192.168.10.198:19190/extra",
+    });
+    assert.equal(pathOrigin.response.statusCode, 403);
+  });
+
+  it("returns 405 on non-GET /api/* requests even when pidash_bind is non-loopback", async () => {
+    const router = createPidashApiRouter(makeBaseDeps(tmpRoot, { getBind: () => "0.0.0.0" }));
+    const { response } = await invokeRouter(router, {
+      urlPath: "/api/version",
+      method: "POST",
+      remoteAddress: "192.168.10.50",
+      host: "192.168.10.198:19190",
+      origin: "http://192.168.10.198:19190",
+    });
+    assert.equal(response.statusCode, 405);
+    assert.equal(response.headers.allow, "GET");
+  });
+
   it("returns false for unknown paths outside the 14 routes", async () => {
     const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
     const { handled } = await invokeRouter(router, { urlPath: "/api/unknown" });

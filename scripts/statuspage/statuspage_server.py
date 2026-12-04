@@ -572,6 +572,8 @@ def _is_allowed_readonly_origin(origin: str | None, host: str | None) -> bool:
         return False
     if parsed.scheme.lower() not in ("http", "https"):
         return False
+    if parsed.path or parsed.query or parsed.fragment:
+        return False
     if not _is_ip_or_localhost_host(parsed.netloc):
         return False
     return parsed.netloc.lower() == host.strip().lower()
@@ -1094,17 +1096,17 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         return False
 
     def _reject_for_readonly_get(self) -> bool:
-        """Allow read-only GETs from IP/localhost Host when bound non-loopback; enforce loopback when bound loopback."""
+        """Honor configured bind with IP/localhost Host + same-origin checks; loopback-only when bound loopback."""
         if getattr(self.server, "is_loopback_bind", True):
             return self._reject_unless_loopback()
         host = self.headers.get("Host")
         if host is not None and not _is_ip_or_localhost_host(host):
-            log.warning("rejected DNS-rebound Host header on read-only GET host=%s", host)
+            log.warning("rejected DNS-rebound Host header host=%s", host)
             self._send_json(403, {"error": "forbidden host"})
             return True
         origin = self.headers.get("Origin")
         if origin and not _is_allowed_readonly_origin(origin, host):
-            log.warning("rejected cross-origin read-only GET origin=%s host=%s", origin, host)
+            log.warning("rejected cross-origin request origin=%s host=%s", origin, host)
             self._send_json(403, {"error": "forbidden origin"})
             return True
         return False
@@ -1274,9 +1276,14 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "only DELETE /api/repos/<slug> is supported"})
 
     def do_POST(self) -> None:
-        if self._reject_unless_loopback():
-            return
         route = urlsplit(self.path).path.rstrip("/")
+        prefixed = self._resolve_prefixed(route)
+        is_refresh_route = route == "/refresh" or (prefixed is not None and prefixed[1].rstrip("/") == "/refresh")
+        if is_refresh_route:
+            if self._reject_for_readonly_get():
+                return
+        elif self._reject_unless_loopback():
+            return
         if route == "/api/repos":
             body = self._read_json_body()
             if body is None:
@@ -1327,7 +1334,6 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             )
             return
 
-        prefixed = self._resolve_prefixed(route)
         if prefixed is not None:
             prefixed_target, sub = prefixed
             if prefixed_target is None:
@@ -1369,8 +1375,6 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/usage":
-            if self._reject_unless_loopback():
-                return
             qs = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
             period_vals = qs.get("period")
             period = (period_vals[0].strip().lower() if period_vals else "all") or "all"

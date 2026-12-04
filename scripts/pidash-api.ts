@@ -1,5 +1,5 @@
 /**
- * Loopback-only read-only HTTP JSON API surface for PiDash (`/api/*`).
+ * Read-only HTTP JSON API surface for PiDash (`/api/*`).
  *
  * Exposes 15 authoritative read-only endpoints (plus preserved `/api/podman-build-status`)
  * for external scripts, status bars, and dashboards without requiring them to scrape
@@ -22,8 +22,10 @@
  *   +   GET /api/podman-build-status
  *
  * Security & runtime invariants:
- * - Strictly loopback-only (`isLoopbackAddress`, valid loopback `Host` header to prevent
- *   DNS rebinding, and loopback-only `Origin` header when present — HTTP 403 otherwise).
+ * - Honors `pidash_bind` (`deps.getBind?.()`, default `127.0.0.1`): strictly loopback-only
+ *   when bound loopback (`isLoopbackAddress`, loopback `Host`, loopback `Origin`); when
+ *   bound non-loopback (`0.0.0.0`, `::`, or concrete LAN/Tailscale IP), allows clients on
+ *   that bind while enforcing anti-DNS-rebinding IP/localhost `Host` and same-origin `Origin`.
  * - Strictly GET-only (HTTP 405 with `Allow: GET` for non-GET methods, including OPTIONS).
  * - Strictly read-only: SQLite databases opened with `{ readOnly: true }`, zero LLM/MCP/
  *   external network calls, zero directory/DB/marker creation or
@@ -44,8 +46,10 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_BIND_ADDRESS,
   formatHostForUrl,
-  isLoopbackOrigin,
+  isAllowedDaemonOrigin,
+  isLoopbackBindAddress,
   isValidDaemonHostHeader,
+  parseBindAddress,
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
@@ -182,9 +186,17 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown, extraH
   res.end(payload);
 }
 
-function applyLoopbackCorsHeaders(req: IncomingMessage, res: ServerResponse, port: number): void {
+function applyApiCorsHeaders(
+  req: IncomingMessage,
+  res: ServerResponse,
+  port: number,
+  listenAddress: string,
+): void {
   const origin = req.headers.origin || "";
-  const allowedOrigin = isLoopbackOrigin(origin) ? origin : `http://127.0.0.1:${port}`;
+  const allowedOrigin =
+    origin && isAllowedDaemonOrigin(origin, req.headers.host, listenAddress)
+      ? origin
+      : `http://127.0.0.1:${port}`;
   res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
   res.setHeader("Access-Control-Allow-Methods", "GET");
   res.setHeader("Cache-Control", "no-store");
@@ -2516,8 +2528,11 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
   return function handlePidashApiRoute(url: URL, req: IncomingMessage, res: ServerResponse): boolean {
     if (!PIDASH_API_ROUTES.has(url.pathname)) return false;
 
+    const listenAddress = parseBindAddress(deps.getBind?.()) ?? DEFAULT_BIND_ADDRESS;
+    const loopbackOnly = isLoopbackBindAddress(listenAddress);
+
     const remoteAddress = req.socket?.remoteAddress;
-    if (!isLoopbackAddress(remoteAddress)) {
+    if (loopbackOnly && !isLoopbackAddress(remoteAddress)) {
       log.warn("rejected non-loopback /api request", {
         path: url.pathname,
         method: req.method,
@@ -2527,29 +2542,44 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
       return true;
     }
 
-    // DNS-rebinding defense: reject any non-loopback Host header
+    // DNS-rebinding defense: loopback Host when bound loopback; IP/localhost literal when bound non-loopback
     const hostHeader = req.headers.host;
-    if (hostHeader !== undefined && !isLoopbackHostHeader(hostHeader)) {
-      log.warn("rejected non-loopback Host header on /api request", {
+    if (hostHeader !== undefined && !isValidDaemonHostHeader(hostHeader, listenAddress)) {
+      log.warn("rejected invalid Host header on /api request", {
         path: url.pathname,
         host: hostHeader,
+        listenAddress,
       });
-      sendJson(res, 403, { error: "Forbidden: non-loopback Host header rejected" });
+      sendJson(res, 403, {
+        error: loopbackOnly
+          ? "Forbidden: non-loopback Host header rejected"
+          : "Forbidden: invalid Host header rejected",
+      });
       return true;
     }
 
-    // Cross-origin defense: reject any non-loopback Origin header
+    // Cross-origin defense: loopback Origin when bound loopback; same-origin IP/localhost when bound non-loopback
     const originHeader = req.headers.origin;
-    if (typeof originHeader === "string" && originHeader.length > 0 && !isLoopbackOrigin(originHeader)) {
-      log.warn("rejected non-loopback Origin header on /api request", {
+    if (
+      typeof originHeader === "string" &&
+      originHeader.length > 0 &&
+      !isAllowedDaemonOrigin(originHeader, hostHeader, listenAddress)
+    ) {
+      log.warn("rejected invalid Origin header on /api request", {
         path: url.pathname,
         origin: originHeader,
+        host: hostHeader ?? "missing",
+        listenAddress,
       });
-      sendJson(res, 403, { error: "Forbidden: non-loopback Origin header rejected" });
+      sendJson(res, 403, {
+        error: loopbackOnly
+          ? "Forbidden: non-loopback Origin header rejected"
+          : "Forbidden: cross-origin Origin header rejected",
+      });
       return true;
     }
 
-    applyLoopbackCorsHeaders(req, res, deps.getPort());
+    applyApiCorsHeaders(req, res, deps.getPort(), listenAddress);
 
     if (req.method !== "GET") {
       log.debug("rejected non-GET /api request", { path: url.pathname, method: req.method });

@@ -11,9 +11,8 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_BIND_ADDRESS,
+  isAllowedDaemonOrigin,
   isLocalHostClient,
-  isLoopbackBindAddress,
-  isLoopbackOrigin,
   isValidDaemonHostHeader,
   parseBindAddress,
 } from "../extensions/shared/lan-host.ts";
@@ -218,23 +217,7 @@ export function isAllowedBrowserOrigin(
 ): boolean {
   if (!origin) return true;
   if (customOriginPattern) return customOriginPattern.test(origin);
-  if (isLoopbackOrigin(origin)) return true;
-  if (isLoopbackBindAddress(listenAddress)) return false;
-  if (!hostHeader || !isValidDaemonHostHeader(hostHeader, listenAddress)) return false;
-  try {
-    const parsed = new URL(origin);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    // Reject DNS-rebound domain origins: Origin hostname must be localhost or a valid IP literal matching Host.
-    const originHostClean = parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
-      ? parsed.hostname.slice(1, -1)
-      : parsed.hostname;
-    if (originHostClean.toLowerCase() !== "localhost" && parseBindAddress(originHostClean) === null) {
-      return false;
-    }
-    return parsed.host.toLowerCase() === hostHeader.trim().toLowerCase();
-  } catch {
-    return false;
-  }
+  return isAllowedDaemonOrigin(origin, hostHeader, listenAddress);
 }
 
 export interface DaemonServerOptions {

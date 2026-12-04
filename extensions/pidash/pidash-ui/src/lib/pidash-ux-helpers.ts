@@ -1047,26 +1047,48 @@ export function deriveStatuspageRepoSlug(
   return leaf.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || null;
 }
 
-/** True when the browser hostname is local loopback (Status Page is strictly loopback-only). */
+/** True when the browser hostname is local loopback. */
 export function isLoopbackBrowserHost(hostname?: string | null): boolean {
   if (!hostname) return true;
   const normalized = hostname.trim().toLowerCase();
   return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1" || normalized === "[::1]";
 }
 
-/** Build the Status Page deep-link URL targeting the active session's repository (loopback browsers only). */
+/**
+ * Resolve the target host for cross-daemon UI links (Status Page, PiDiff).
+ * Keeps `defaultHost` on empty or IPv4/localhost loopback browsers, and rewrites
+ * loopback targets to the browser's current hostname (bracketed for IPv6) so
+ * LAN/Tailscale/phone browsers follow links on the same host.
+ */
+export function resolveCrossDaemonHost(
+  browserHostname?: string | null,
+  defaultHost = "127.0.0.1",
+): string {
+  const trimmed = (browserHostname ?? "").trim();
+  if (!trimmed || /[\s/?#@\\]/.test(trimmed)) return defaultHost;
+  const bare = trimmed.startsWith("[") && trimmed.endsWith("]")
+    ? trimmed.slice(1, -1)
+    : trimmed;
+  if (!bare) return defaultHost;
+  const lower = bare.toLowerCase();
+  if (lower === "localhost" || lower === "127.0.0.1") return defaultHost;
+  if (bare.includes(":")) return `[${bare}]`;
+  return bare;
+}
+
+/** Build the Status Page deep-link URL targeting the active session's repository. */
 export function buildStatuspageUrl(
   session: { statuspagePort?: number | null; statuspageSlug?: string | null; cwd?: string | null },
   fallbackPort?: number | null,
   browserHostname?: string | null,
 ): string | null {
-  if (!isLoopbackBrowserHost(browserHostname)) return null;
   const port = session.statuspagePort || fallbackPort || null;
   if (!port) return null;
+  const host = resolveCrossDaemonHost(browserHostname, "127.0.0.1");
   const slug = deriveStatuspageRepoSlug(session);
   return slug
-    ? `http://127.0.0.1:${port}/?repo=${encodeURIComponent(slug)}`
-    : `http://127.0.0.1:${port}/`;
+    ? `http://${host}:${port}/?repo=${encodeURIComponent(slug)}`
+    : `http://${host}:${port}/`;
 }
 
 const USAGE_ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -1142,8 +1164,8 @@ export function buildStatuspageUsageUrl(
     session?: string | null;
   },
 ): string | null {
-  if (!isLoopbackBrowserHost(browserHostname)) return null;
   if (!statuspagePort) return null;
+  const host = resolveCrossDaemonHost(browserHostname, "127.0.0.1");
   const params = new URLSearchParams({ view: "usage" });
   const rawFrom = (scope?.from ?? "").trim();
   const rawTo = (scope?.to ?? "").trim();
@@ -1162,7 +1184,7 @@ export function buildStatuspageUsageUrl(
     params.set("project", scope.project);
     if (scope.session) params.set("session", scope.session);
   }
-  return `http://127.0.0.1:${statuspagePort}/?${params.toString()}`;
+  return `http://${host}:${statuspagePort}/?${params.toString()}`;
 }
 
 /**

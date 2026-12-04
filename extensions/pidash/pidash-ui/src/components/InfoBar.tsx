@@ -7,7 +7,7 @@ import type { PanelTab } from "@/components/SidePanel";
 import { formatCompactTotal, formatExactTotal } from "@/lib/format-total";
 import { createLogger } from "@/lib/create-logger";
 import { supportsReasoning, THINKING_LEVELS } from "@/lib/model-capabilities";
-import { buildStatuspageUrl, deriveStatuspageRepoSlug } from "@/lib/pidash-ux-helpers";
+import { buildStatuspageUrl, deriveStatuspageRepoSlug, resolveCrossDaemonHost } from "@/lib/pidash-ux-helpers";
 export { buildStatuspageUrl, deriveStatuspageRepoSlug };
 
 const log = createLogger("InfoBar");
@@ -48,12 +48,18 @@ interface ProjectSession {
 /** Build the pidiff deep-link URL targeting the active session's worktree and branch. */
 export function buildPidiffUrl(
   session: Pick<SessionInfo, "diffPort" | "sessionId" | "cwd" | "branch">,
+  browserHostname?: string | null,
 ): string {
   const parts: string[] = [];
   if (session.sessionId) parts.push(`session=${encodeURIComponent(session.sessionId)}`);
   if (session.cwd) parts.push(`worktree=${encodeURIComponent(session.cwd)}`);
   if (session.branch) parts.push(`branch=${encodeURIComponent(session.branch)}`);
-  return `http://localhost:${session.diffPort}/${parts.length ? `?${parts.join("&")}` : ""}`;
+  const effectiveHostname =
+    browserHostname !== undefined
+      ? browserHostname
+      : (typeof window !== "undefined" ? window.location?.hostname : undefined);
+  const host = resolveCrossDaemonHost(effectiveHostname, "localhost");
+  return `http://${host}:${session.diffPort}/${parts.length ? `?${parts.join("&")}` : ""}`;
 }
 
 
@@ -697,7 +703,7 @@ export function InfoBar({ session, model, tokens, send, onMessage, activePanel, 
         {/* Diff viewer — mount only when diffPort is active. */}
         {session.diffPort && (
           <a
-            href={buildPidiffUrl(session)}
+            href={buildPidiffUrl(session, browserHostname)}
             target="_blank"
             rel="noreferrer"
             className="flex items-center gap-0.5 text-primary hover:underline shrink-0 border-l border-border pl-2.5"
