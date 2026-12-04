@@ -12,7 +12,7 @@
  */
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { execFile, spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -141,6 +141,191 @@ async function waitUntil(pred: () => boolean | Promise<boolean>, timeoutMs = 4_0
 		await new Promise((r) => setTimeout(r, 10));
 	}
 	throw new Error("waitUntil timed out");
+}
+
+interface ChildExitResult {
+	code: number | null;
+	signal: NodeJS.Signals | null;
+	error?: Error;
+}
+
+interface ManagedTestChild {
+	proc: ChildProcess;
+	waitForFile: (filePath: string, timeoutMs: number, label: string) => Promise<void>;
+	waitForExit: (timeoutMs?: number) => Promise<ChildExitResult>;
+	diagnostics: () => string;
+}
+
+function appendBounded(current: string, chunk: Buffer | string, maxLen = 16_384): string {
+	const next = current + (typeof chunk === "string" ? chunk : chunk.toString("utf-8"));
+	return next.length > maxLen ? next.slice(-maxLen) : next;
+}
+
+function spawnTestChild(workspace: string, comsDir: string, script: string): ManagedTestChild {
+	const proc = spawn(
+		process.execPath,
+		["--import", "tsx", "--input-type=module", "-e", script],
+		{
+			cwd: process.cwd(),
+			env: isolatedChildEnv(workspace, { PI_COMS_DIR: comsDir }),
+			stdio: ["ignore", "pipe", "pipe"],
+		},
+	);
+	let stdout = "";
+	let stderr = "";
+	proc.stdout?.on("data", (chunk: Buffer) => { stdout = appendBounded(stdout, chunk); });
+	proc.stderr?.on("data", (chunk: Buffer) => { stderr = appendBounded(stderr, chunk); });
+
+	let settled = false;
+	let exitResult: ChildExitResult | null = null;
+	let resolveExit!: (res: ChildExitResult) => void;
+	const exitSettled = new Promise<ChildExitResult>((resolve) => {
+		resolveExit = resolve;
+	});
+	const settle = (res: ChildExitResult) => {
+		if (settled) return;
+		settled = true;
+		exitResult = res;
+		resolveExit(res);
+	};
+	proc.once("exit", (code, signal) => settle({ code, signal }));
+	proc.once("error", (error) => settle({ code: null, signal: null, error }));
+
+	const formatExit = (res: ChildExitResult | null): string => {
+		if (!res) return "still running";
+		if (res.error) return `spawn error: ${res.error.message}`;
+		return `code=${String(res.code)} signal=${String(res.signal)}`;
+	};
+	const diagnostics = (): string => {
+		const parts: string[] = [];
+		if (stderr.trim()) parts.push(`stderr:\n${stderr.trim()}`);
+		if (stdout.trim()) parts.push(`stdout:\n${stdout.trim()}`);
+		return parts.length > 0 ? `[${parts.join(" | ")}]` : "[no child output]";
+	};
+
+	activePeers.push({
+		shutdown: async () => {
+			if (!settled) {
+				try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+				await Promise.race([
+					exitSettled,
+					new Promise<void>((resolve) => {
+						const t = setTimeout(resolve, 2_000);
+						t.unref?.();
+					}),
+				]);
+			}
+			try { proc.stdout?.destroy(); } catch { /* ignore */ }
+			try { proc.stderr?.destroy(); } catch { /* ignore */ }
+		},
+	});
+
+	return {
+		proc,
+		diagnostics,
+		async waitForFile(filePath: string, timeoutMs: number, label: string): Promise<void> {
+			const deadline = Date.now() + timeoutMs;
+			while (Date.now() < deadline) {
+				if (existsSync(filePath)) return;
+				if (settled) {
+					if (existsSync(filePath)) return;
+					throw new Error(`Child exited before ${label} (${formatExit(exitResult)}) ${diagnostics()}`);
+				}
+				const remaining = Math.max(1, Math.min(15, deadline - Date.now()));
+				let timer: NodeJS.Timeout | undefined;
+				await Promise.race([
+					new Promise<void>((resolve) => {
+						timer = setTimeout(resolve, remaining);
+						timer.unref?.();
+					}),
+					exitSettled,
+				]);
+				if (timer) clearTimeout(timer);
+			}
+			if (existsSync(filePath)) return;
+			throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label} (${formatExit(exitResult)}) ${diagnostics()}`);
+		},
+		async waitForExit(timeoutMs = 15_000): Promise<ChildExitResult> {
+			let timer: NodeJS.Timeout | undefined;
+			const outcome = await Promise.race([
+				exitSettled.then((res) => ({ timedOut: false as const, res })),
+				new Promise<{ timedOut: true }>((resolve) => {
+					timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+					timer.unref?.();
+				}),
+			]);
+			if (timer) clearTimeout(timer);
+			if (outcome.timedOut) {
+				try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+				throw new Error(`Child did not exit within ${timeoutMs}ms ${diagnostics()}`);
+			}
+			return outcome.res;
+		},
+	};
+}
+
+async function createTrackedServer(
+	socketPath: string,
+	onConnection: (sock: net.Socket) => void,
+): Promise<net.Server> {
+	const openSockets = new Set<net.Socket>();
+	const server = net.createServer((sock) => {
+		openSockets.add(sock);
+		sock.once("close", () => { openSockets.delete(sock); });
+		sock.once("error", () => { try { sock.destroy(); } catch { /* ignore */ } });
+		onConnection(sock);
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(socketPath, () => {
+			server.removeListener("error", reject);
+			resolve();
+		});
+	});
+	activePeers.push({
+		shutdown: async () => {
+			for (const sock of openSockets) {
+				try { sock.destroy(); } catch { /* ignore */ }
+			}
+			openSockets.clear();
+			(server as net.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+			let timer: NodeJS.Timeout | undefined;
+			await Promise.race([
+				new Promise<void>((resolve) => {
+					try { server.close(() => resolve()); } catch { resolve(); }
+				}),
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, 2_000);
+					timer.unref?.();
+				}),
+			]);
+			if (timer) clearTimeout(timer);
+			server.unref();
+		},
+	});
+	return server;
+}
+
+async function sendRawEnvelope(socketPath: string, payload: Record<string, unknown>, timeoutMs = 5_000): Promise<void> {
+	await new Promise<void>((resolve, reject) => {
+		let settled = false;
+		const s = net.createConnection({ path: socketPath }, () => {
+			s.write(JSON.stringify(payload) + "\n");
+		});
+		const finish = (err?: Error) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			try { s.destroy(); } catch { /* ignore */ }
+			if (err) reject(err);
+			else resolve();
+		};
+		const timer = setTimeout(() => finish(new Error(`sendRawEnvelope timed out after ${timeoutMs}ms`)), timeoutMs);
+		timer.unref?.();
+		s.once("data", () => finish());
+		s.once("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
+		s.once("close", () => finish(new Error("sendRawEnvelope closed before ack")));
+	});
 }
 
 async function startPeer(opts: {
@@ -796,20 +981,16 @@ describe("COMS reload queue persistence (#1430)", () => {
 			await runtime.stop({ reason: "reload" });
 			process.exit(0);
 		`;
-		const childPromise = new Promise<void>((resolve, reject) => {
-			execFile(
-				process.execPath,
-				["--import", "tsx", "--input-type=module", "-e", childScript],
-				{ cwd: process.cwd(), env: isolatedChildEnv(workspace, { PI_COMS_DIR: comsDir }), timeout: 30_000 },
-				(err) => (err ? reject(err) : resolve()),
-			);
-		});
+		const child = spawnTestChild(workspace, comsDir, childScript);
 
-		await waitUntil(() => existsSync(readyMarker), 20_000);
+		await child.waitForFile(readyMarker, 20_000, "readyMarker");
 		const sent = await sender.tools.get("coms_send").execute("s1", { target: "exit-recv", prompt: "interrupted by process.exit" });
 		const m1 = sent.details.msg_id as string;
 		writeFileSync(exitMarker, "go");
-		await childPromise;
+		const exited = await child.waitForExit(15_000);
+		assert.equal(exited.error, undefined, child.diagnostics());
+		assert.equal(exited.code, 0, child.diagnostics());
+		assert.equal(exited.signal, null, child.diagnostics());
 
 		await waitUntil(async () => (await sender.tools.get("coms_get").execute("g1-exit", { msg_id: m1 })).details.status === "complete");
 		assert.equal((await sender.tools.get("coms_get").execute("g1-check", { msg_id: m1 })).details.error, "session_closed");
@@ -965,11 +1146,9 @@ describe("COMS reload queue persistence (#1430)", () => {
 		const project = "p-1430-noack";
 		const receiverSessionId = "r-noack-1430";
 		const silentSock = join(workspace, "silent-sender.sock");
-		const server = net.createServer((sock) => {
+		await createTrackedServer(silentSock, (sock) => {
 			sock.once("data", () => { sock.end(); });
 		});
-		await new Promise<void>((resolve) => server.listen(silentSock, resolve));
-		activePeers.push({ shutdown: () => new Promise<void>((resolve) => server.close(() => resolve())) });
 
 		const readyMarker = join(workspace, "noack-ready");
 		const exitMarker = join(workspace, "noack-exit");
@@ -1013,36 +1192,26 @@ describe("COMS reload queue persistence (#1430)", () => {
 			await runtime.stop({ reason: "reload" });
 			process.exit(0);
 		`;
-		const childPromise = new Promise<void>((resolve, reject) => {
-			execFile(
-				process.execPath,
-				["--import", "tsx", "--input-type=module", "-e", childScript],
-				{ cwd: process.cwd(), env: isolatedChildEnv(workspace, { PI_COMS_DIR: comsDir }), timeout: 30_000 },
-				(err) => (err ? reject(err) : resolve()),
-			);
-		});
+		const child = spawnTestChild(workspace, comsDir, childScript);
 
-		await waitUntil(() => existsSync(readyMarker), 20_000);
+		await child.waitForFile(readyMarker, 20_000, "readyMarker");
 		const recvSock = new ComsRegistry(comsDir).makeEndpoint(receiverSessionId);
-		await new Promise<void>((resolve, reject) => {
-			const s = net.createConnection({ path: recvSock }, () => {
-				s.write(JSON.stringify({
-					type: "prompt",
-					msg_id: "msg-noack-1",
-					sender_session: "silent-session",
-					sender_endpoint: silentSock,
-					sender_name: "silent-sender",
-					sender_cwd: workspace,
-					hops: 0,
-					timestamp: new Date().toISOString(),
-					prompt: "needs ack",
-				}) + "\n");
-			});
-			s.once("data", () => { s.destroy(); resolve(); });
-			s.once("error", reject);
+		await sendRawEnvelope(recvSock, {
+			type: "prompt",
+			msg_id: "msg-noack-1",
+			sender_session: "silent-session",
+			sender_endpoint: silentSock,
+			sender_name: "silent-sender",
+			sender_cwd: workspace,
+			hops: 0,
+			timestamp: new Date().toISOString(),
+			prompt: "needs ack",
 		});
 		writeFileSync(exitMarker, "go");
-		await childPromise;
+		const exited = await child.waitForExit(15_000);
+		assert.equal(exited.error, undefined, child.diagnostics());
+		assert.equal(exited.code, 0, child.diagnostics());
+		assert.equal(exited.signal, null, child.diagnostics());
 
 		const handoffPath = new ComsRegistry(comsDir).reloadQueuePath(project, receiverSessionId);
 		assert.equal(existsSync(handoffPath), true);
@@ -1120,28 +1289,118 @@ describe("COMS reload queue persistence (#1430)", () => {
 			writeFileSync(${JSON.stringify(persistedMarker)}, "persisted");
 			setInterval(() => {}, 1_000);
 		`;
-		const child = spawn(
-			process.execPath,
-			["--import", "tsx", "--input-type=module", "-e", childScript],
-			{ cwd: process.cwd(), env: isolatedChildEnv(workspace, { PI_COMS_DIR: comsDir }), stdio: "ignore" },
-		);
-		const exitInfo = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-			child.once("exit", (code, signal) => resolve({ code, signal }));
-		});
-		activePeers.push({ shutdown: async () => { try { child.kill("SIGKILL"); } catch { /* ignore */ } } });
+		const child = spawnTestChild(workspace, comsDir, childScript);
 
-		await waitUntil(() => existsSync(readyMarker), 20_000);
+		await child.waitForFile(readyMarker, 20_000, "readyMarker");
 		const sent = await sender.tools.get("coms_send").execute("s1", { target: "sigterm-recv", prompt: "sigterm mid reload" });
 		const m1 = sent.details.msg_id as string;
 		writeFileSync(goReloadMarker, "go");
-		await waitUntil(() => existsSync(persistedMarker), 10_000);
+		await child.waitForFile(persistedMarker, 10_000, "persistedMarker");
 
-		child.kill("SIGTERM");
-		const exited = await exitInfo;
-		assert.equal(exited.signal, "SIGTERM");
+		child.proc.kill("SIGTERM");
+		const exited = await child.waitForExit(10_000);
+		assert.equal(exited.error, undefined, child.diagnostics());
+		assert.equal(exited.signal, "SIGTERM", child.diagnostics());
 
 		await waitUntil(async () => (await sender.tools.get("coms_get").execute("g1-sig", { msg_id: m1 })).details.status === "complete");
 		assert.equal((await sender.tools.get("coms_get").execute("g1-check", { msg_id: m1 })).details.error, "session_closed");
 		assert.equal(existsSync(new ComsRegistry(comsDir).reloadQueuePath(project, receiverSessionId)), false);
+	});
+
+	it("terminates on SIGTERM arriving while reload shutdown is notifying delivered inbounds", async () => {
+		if (process.platform === "win32") return;
+		const { workspace, comsDir } = makeWorkspace();
+		const project = "p-1430-sigterm-inflight";
+		const receiverSessionId = "r-sigterm-inflight-1430";
+		const sender = await startPeer({ name: "sender", sessionId: "s-sigterm-inf-1430", project, cwd: workspace, comsDir });
+		const silentSock = join(workspace, "stalled-sender.sock");
+		// Accept and hold connections open without replying so reload's waitingInbounds notify awaits its 500ms timeout.
+		await createTrackedServer(silentSock, () => {});
+
+		const readyMarker = join(workspace, "sigterm-inf-ready");
+		const deliveredMarker = join(workspace, "sigterm-inf-delivered");
+		const goReloadMarker = join(workspace, "sigterm-inf-reload");
+		const handoffPath = new ComsRegistry(comsDir).reloadQueuePath(project, receiverSessionId);
+
+		const childScript = `
+			import { existsSync, writeFileSync } from "node:fs";
+			import { createComsPeerRuntime } from "./extensions/coms/coms-p2p.js";
+			const handlers = new Map();
+			const messages = [];
+			const pi = {
+				registerFlag() {},
+				getFlag() { return undefined; },
+				registerTool() {},
+				registerCommand() {},
+				registerShortcut() {},
+				registerMessageRenderer() {},
+				getActiveTools() { return []; },
+				getAllTools() { return []; },
+				setActiveTools() {},
+				on(name, fn) { handlers.set(name, fn); },
+				sendMessage(m) { messages.push(m); },
+				events: { emit() {}, on() { return () => {}; } },
+			};
+			const runtime = createComsPeerRuntime(pi, {
+				deferred: true,
+				comsDir: ${JSON.stringify(comsDir)},
+				sessionId: ${JSON.stringify(receiverSessionId)},
+				allowSubagentChild: true,
+				registerSignalHandlers: true,
+			});
+			const ctx = {
+				cwd: ${JSON.stringify(workspace)},
+				mode: "tui",
+				hasUI: false,
+				model: { id: "test-model" },
+				ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme() { return { success: true }; }, setTitle() {} },
+				sessionManager: { getSessionId: () => ${JSON.stringify(receiverSessionId)}, getEntries: () => [], getBranch: () => [] },
+			};
+			await runtime.start(ctx, { flags: { cname: "sigterm-inf-recv", project: ${JSON.stringify(project)} } });
+			writeFileSync(${JSON.stringify(readyMarker)}, "ready");
+			while (!messages.some((m) => m?.details?.msg_id === "msg-delivered-stalled")) {
+				await new Promise((r) => setTimeout(r, 10));
+			}
+			const first = messages.find((m) => m?.details?.msg_id === "msg-delivered-stalled");
+			await handlers.get("message_start")({ message: { role: "custom", ...first } });
+			writeFileSync(${JSON.stringify(deliveredMarker)}, "delivered");
+			while (!existsSync(${JSON.stringify(goReloadMarker)})) {
+				await new Promise((r) => setTimeout(r, 10));
+			}
+			void runtime.stop({ reason: "reload" });
+			setInterval(() => {}, 1_000);
+		`;
+		const child = spawnTestChild(workspace, comsDir, childScript);
+
+		await child.waitForFile(readyMarker, 20_000, "readyMarker");
+		const recvSock = new ComsRegistry(comsDir).makeEndpoint(receiverSessionId);
+		await sendRawEnvelope(recvSock, {
+			type: "prompt",
+			msg_id: "msg-delivered-stalled",
+			sender_session: "stalled-session",
+			sender_endpoint: silentSock,
+			sender_name: "stalled-sender",
+			sender_cwd: workspace,
+			hops: 0,
+			timestamp: new Date().toISOString(),
+			prompt: "delivered active inbound",
+		});
+		await child.waitForFile(deliveredMarker, 10_000, "deliveredMarker");
+
+		const sent = await sender.tools.get("coms_send").execute("s1", { target: "sigterm-inf-recv", prompt: "queued behind delivered" });
+		const mQueued = sent.details.msg_id as string;
+
+		writeFileSync(goReloadMarker, "go");
+		// Once handoffPath exists, reload shutdown has persisted mQueued and is awaiting the 500ms waitingInbounds notification.
+		await child.waitForFile(handoffPath, 10_000, "handoffPath");
+
+		child.proc.kill("SIGTERM");
+		const exited = await child.waitForExit(10_000);
+		assert.equal(exited.error, undefined, child.diagnostics());
+		assert.equal(exited.signal, "SIGTERM", child.diagnostics());
+
+		await waitUntil(async () => (await sender.tools.get("coms_get").execute("g1-sig-inf", { msg_id: mQueued })).details.status === "complete");
+		assert.equal((await sender.tools.get("coms_get").execute("g1-sig-inf-check", { msg_id: mQueued })).details.error, "session_closed");
+		assert.equal(existsSync(handoffPath), false);
 	});
 });

@@ -553,11 +553,30 @@ function getReloadQueueGuardRegistry(): ReloadQueueGuardRegistry {
 				created.signalListenersBound = false;
 			}
 			const keys = [...created.entries.keys()];
-			void Promise.allSettled(
-				keys.map((key) => expireReloadQueueGuard(key, `signal_${signal}`)),
-			).finally(() => {
+			let guardTimeout: NodeJS.Timeout | undefined;
+			void Promise.race([
+				Promise.allSettled(
+					keys.map((key) => expireReloadQueueGuard(key, `signal_${signal}`)),
+				),
+				new Promise<void>((resolve) => {
+					guardTimeout = setTimeout(() => {
+						log.warn("reload_queue_signal_cleanup_timeout", { signal, count: keys.length });
+						resolve();
+					}, 750);
+					guardTimeout.unref?.();
+				}),
+			]).finally(() => {
+				if (guardTimeout) clearTimeout(guardTimeout);
 				created.signalCleanupInFlight = false;
-				if (process.listenerCount(signal) === 0) {
+				const externalListeners = process.listeners(signal).filter(
+					(fn) => fn !== created.onSigint && fn !== created.onSigterm,
+				);
+				if (externalListeners.length === 0) {
+					if (created.signalListenersBound) {
+						process.off("SIGINT", created.onSigint);
+						process.off("SIGTERM", created.onSigterm);
+						created.signalListenersBound = false;
+					}
 					try {
 						process.kill(process.pid, signal);
 					} catch {
@@ -648,7 +667,7 @@ async function notifyClosedReloadItems(
 				response: null,
 				error: "session_closed",
 				queued_msg_ids: [],
-			}).catch((err) => {
+			}, 500).catch((err) => {
 				log.error("reload_queue_notify_closed_failed", {
 					msg_id: ib.msg_id,
 					sender: ib.sender_endpoint,
@@ -907,16 +926,32 @@ function readOneLine(socket: net.Socket): Promise<string> {
 	});
 }
 
-function sendEnvelope(endpoint: string, envelope: Envelope | Pong | { type: string; msg_id?: string; [k: string]: any }): Promise<any> {
+function sendEnvelope(
+	endpoint: string,
+	envelope: Envelope | Pong | { type: string; msg_id?: string; [k: string]: any },
+	timeoutMs?: number,
+): Promise<any> {
 	return new Promise((resolve, reject) => {
 		const sock = net.createConnection({ path: endpoint });
 		let settled = false;
+		let timer: NodeJS.Timeout | undefined;
+		const clearTimer = () => {
+			if (timer) {
+				clearTimeout(timer);
+				timer = undefined;
+			}
+		};
 		const fail = (err: Error) => {
 			if (settled) return;
 			settled = true;
+			clearTimer();
 			try { sock.destroy(); } catch { /* ignore */ }
 			reject(err);
 		};
+		if (timeoutMs && timeoutMs > 0) {
+			timer = setTimeout(() => fail(new Error("send_timeout")), timeoutMs);
+			timer.unref?.();
+		}
 		sock.once("error", fail);
 		sock.once("connect", async () => {
 			try {
@@ -929,6 +964,7 @@ function sendEnvelope(endpoint: string, envelope: Envelope | Pong | { type: stri
 				log.debug("coms_envelope_sent", { type: envelope.type, has_msg_id: !!envelope.msg_id });
 				if (settled) return;
 				settled = true;
+				clearTimer();
 				if (parsed && parsed.type === "nack") {
 					reject(new Error(parsed.error || "nack"));
 				} else {
@@ -6091,6 +6127,13 @@ Do not respond to this message.`;
 				persistCandidate(ib);
 			}
 			if (persistedInbounds.length > 0) {
+				// Release this runtime's signal handlers before registering the reload guard
+				// so handleSigterm/handleSigint never coexist with the guard while shutdown awaits I/O.
+				if (signalsBound) {
+					process.off("SIGINT", handleSigint);
+					process.off("SIGTERM", handleSigterm);
+					signalsBound = false;
+				}
 				try {
 					persistReloadQueue(
 						registry,
@@ -6189,7 +6232,7 @@ Do not respond to this message.`;
 						response: null,
 						error: "session_closed",
 						queued_msg_ids: [],
-					}).catch((err) => {
+					}, 500).catch((err) => {
 						log.debug("shutdown_notify_inbound_failed", ib.msg_id, err instanceof Error ? err.message : String(err));
 					}),
 				)),
