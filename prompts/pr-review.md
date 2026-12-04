@@ -294,7 +294,7 @@ Present ALL findings grouped by severity (`CRITICAL`, `WARNING`, `SUGGESTION`) i
      ```
 
    - **General PR issue comment (no `thread_id`, has `comment_id`):** write raw markdown to `${PROJECT_TMP_DIR}/author-reply-body.md`, encode safely with `jq -Rs '{body:
-     .}'` (never string-interpolate JSON), and post:
+     .}'` (never string-interpolate JSON), and delegate the `gh api` post to `github-expert`:
 
      ```bash
      cat > ${PROJECT_TMP_DIR}/author-reply-body.md << 'REPLY_EOF'

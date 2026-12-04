@@ -3725,16 +3725,17 @@ function collectSpecialistMatches(script: string, depth = 0): SpecialistCommandM
   const collapsed = withoutComments.replace(/\\\r?\n/g, " ");
   const matches: SpecialistCommandMatch[] = [];
 
+  // Inspect executable command/process substitutions (`$(...)`, `<(...)`, `>(...)`, backticks)
+  // BEFORE `unquotedSegments` splits on `)` so unquoted substitutions keep their closing paren.
+  if (canRecurse && /[$<>]\(|`/.test(collapsed)) {
+    for (const sub of extractExecutableSubstitutions(collapsed)) {
+      matches.push(...collectSpecialistMatches(sub, depth + 1));
+    }
+  }
+
   for (const seg of unquotedSegments(collapsed)) {
     const segText = seg.text.trim();
     if (!segText) continue;
-
-    // Inspect executable command/process substitutions (`$(...)` / backticks) respecting quotes and escapes.
-    if (canRecurse && (/[$<>]\(|`/.test(segText))) {
-      for (const sub of extractExecutableSubstitutions(segText)) {
-        matches.push(...collectSpecialistMatches(sub, depth + 1));
-      }
-    }
 
     const tokens = tokenizeDelegationWords(segText);
     if (tokens.length === 0) continue;

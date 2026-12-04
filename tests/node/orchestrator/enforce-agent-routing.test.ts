@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { join } from "node:path";
 import {
   checkSpecialistDelegationBlock,
@@ -24,6 +25,7 @@ import {
 } from "../../../extensions/orchestrator/project-settings.js";
 import { PROTECTED_SETTING_KEYS } from "../../../extensions/orchestrator/settings-tools.js";
 import { buildSettingBreakdown } from "../../../extensions/orchestrator/settings-tui-helpers.js";
+import { createPidashApiRouter } from "../../../scripts/pidash-api.ts";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -550,6 +552,27 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     assert.match(res.reason, /github-expert/);
   });
 
+  it("blocks test-runner inside unquoted command substitution", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock("echo $(pytest -q)", repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /test-runner/);
+  });
+
+  it("blocks test-runner inside unquoted process substitution", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock("cat <(pytest -q)", repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /test-runner/);
+  });
+
+  it("blocks git mutation inside unquoted command substitution", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock("echo $(git add file.ts)", repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /git-expert/);
+  });
+
   it("blocks specialist command inside bash -c script", () => {
     writeProjectSettings({ enforce_agent_routing: "all" });
     const res = checkSpecialistDelegationBlock('bash -c "pytest -q"', repoDir);
@@ -649,5 +672,41 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     );
     assert.equal(result?.block, true);
     assert.match(result?.reason ?? "", /subagent\(agent="github-expert"/);
+  });
+
+  it("serves enforce_agent_routing over live loopback HTTP /api/settings", async () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    let port = 0;
+    const router = createPidashApiRouter({
+      getPort: () => port,
+      getPiClients: () => new Map(),
+      getBrowserCount: () => 0,
+      getAsyncAgents: () => [],
+      defaultCwd: repoDir,
+    });
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+      if (!router(url, req, res)) {
+        res.statusCode = 404;
+        res.end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    port = (server.address() as { port: number }).port;
+    try {
+      const resp = await fetch(
+        `http://127.0.0.1:${port}/api/settings?cwd=${encodeURIComponent(repoDir)}&category=Enforcement`,
+      );
+      assert.equal(resp.status, 200);
+      const body = (await resp.json()) as { settings: Array<Record<string, unknown>> };
+      const entry = body.settings.find((s) => s.key === "enforce_agent_routing");
+      assert.ok(entry);
+      assert.equal(entry.effective, "all");
+      assert.equal(entry.source, "P");
+      assert.deepEqual(entry.enum, ["off", "overrides", "all"]);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 });
