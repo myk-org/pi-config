@@ -272,8 +272,16 @@ export function registerRepoWithStatuspage(
   });
 }
 
-function collectTempRoots(extraRoots?: readonly string[]): string[] {
-  const source = extraRoots ?? [os.tmpdir(), "/tmp"];
+/** Default OS temp roots: `osTmpDir` plus POSIX `/tmp` on non-Windows platforms. */
+export function defaultTempRoots(
+  platform: NodeJS.Platform = process.platform,
+  osTmpDir: string = os.tmpdir(),
+): string[] {
+  return platform === "win32" ? [osTmpDir] : [osTmpDir, "/tmp"];
+}
+
+function collectTempRoots(extraRoots?: readonly string[], platform: NodeJS.Platform = process.platform): string[] {
+  const source = extraRoots ?? defaultTempRoots(platform);
   const roots = new Set<string>();
   for (const candidate of source) {
     if (!candidate) continue;
@@ -312,16 +320,23 @@ export function isInsideTempDir(dirPath: string, tempRoots?: readonly string[]):
 }
 
 /**
- * Verify `cwd` is an existing directory recognized by Git (`git rev-parse --git-dir`)
- * and resolve it to the main checkout root via the canonical `tryResolveMainCheckoutRoot` helper.
+ * Verify `cwd` is an existing directory recognized by Git (`git rev-parse --git-common-dir`)
+ * and resolve it to the main checkout root via the canonical `tryResolveMainCheckoutRoot` helper
+ * (falling back to the live `--git-common-dir` parent if the shared cache holds a stale negative entry).
  */
 export function findGitRepoRoot(cwd: string): string | null {
   if (!cwd || !cwd.trim()) return null;
   const resolved = path.resolve(cwd);
   try {
     if (!fs.statSync(resolved).isDirectory()) return null;
-    execFileSync("git", ["rev-parse", "--git-dir"], { cwd: resolved, stdio: "ignore", timeout: 2000 });
-    return tryResolveMainCheckoutRoot(resolved);
+    const common = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      cwd: resolved,
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!common || common.startsWith("fatal")) return null;
+    return tryResolveMainCheckoutRoot(resolved) ?? path.dirname(path.resolve(resolved, common));
   } catch {
     return null;
   }

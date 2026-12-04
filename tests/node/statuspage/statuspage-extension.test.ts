@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   buildStatuspageRepoUrl,
+  defaultTempRoots,
   findGitRepoRoot,
   isInsideTempDir,
   readStatuspageLockfile,
@@ -18,6 +19,7 @@ import { registerDaemonManageTool } from "../../../extensions/shared/daemon-mana
 import {
   clearSettingsCache,
   setGlobalSettingsPath,
+  tryResolveMainCheckoutRoot,
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { isolatedGitEnv } from "../helpers/isolated-env.ts";
 
@@ -441,6 +443,22 @@ describe("extensions/statuspage", () => {
     assert.equal(isInsideTempDir("/workspace/real-project"), false);
     assert.equal(isInsideTempDir("/tmp-other/real-project"), false);
     assert.equal(isInsideTempDir("/tmp/ephemeral-project"), true);
+  });
+
+  it("omits POSIX /tmp from default temp roots on win32", () => {
+    assert.deepEqual(defaultTempRoots("win32", "C:\\Users\\dev\\AppData\\Local\\Temp"), [
+      "C:\\Users\\dev\\AppData\\Local\\Temp",
+    ]);
+    assert.deepEqual(defaultTempRoots("linux", "/var/tmp/custom"), ["/var/tmp/custom", "/tmp"]);
+  });
+
+  it("resolves a newly initialized git repository even after a cached non-git lookup", () => {
+    const freshDir = path.join(tmpDir, "freshly-inited");
+    fs.mkdirSync(freshDir);
+    // Prime the shared negative cache before `git init`.
+    assert.equal(tryResolveMainCheckoutRoot(freshDir), null);
+    execFileSync("git", ["init", "-q"], { cwd: freshDir, env: isolatedGitEnv(), stdio: "ignore" });
+    assert.equal(findGitRepoRoot(freshDir), fs.realpathSync(freshDir));
   });
 
   it("auto-registers a real git repository outside temp roots on session_start", async () => {
