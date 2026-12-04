@@ -990,7 +990,7 @@ describe("podman-peer-entrypoint dual PiDash + PiDiff loopback TCP->UDS proxy (#
 });
 
 describe("Any-subnet PiDash browser exposure & loopback security invariants (#1633)", () => {
-  it("accepts HTTP + /ws/browser across arbitrary subnets (LAN, Tailscale, VPN, public IPv4, IPv6) on 0.0.0.0 while rejecting DNS rebinding and keeping /api/* & settings-set loopback-only", async () => {
+  it("accepts HTTP + read-only /api/* + /ws/browser across arbitrary subnets (LAN, Tailscale, VPN, public IPv4, IPv6) on 0.0.0.0 while rejecting DNS rebinding, cross-origin, and non-loopback settings-set", async () => {
     const uiDir = makeTempDir("pidash-subnet-ui-");
     writeFileSync(join(uiDir, "index.html"), "<!doctype html><html><body>pidash-ok</body></html>");
 
@@ -1068,17 +1068,36 @@ describe("Any-subnet PiDash browser exposure & loopback security invariants (#16
         });
         ws.close();
 
-        // Loopback-only /api/version rejects non-loopback Host/Origin with 403
+        // Read-only /api/version honors non-loopback bind for same-origin IP literals (#1660)
         const apiRes = await httpWithHeaders("/api/version", { Host: authority, Origin: origin });
-        assert.equal(apiRes.status, 403, `expected /api/version 403 for non-loopback host ${authority}`);
+        assert.equal(apiRes.status, 200, `expected /api/version 200 for same-origin ${authority}`);
+
+        // Cross-origin & localhost-origin reads against LAN Host are rejected with 403
+        const localhostOriginApi = await httpWithHeaders("/api/version", {
+          Host: authority,
+          Origin: "http://localhost:3000",
+        });
+        assert.equal(localhostOriginApi.status, 403, `expected /api/version 403 for localhost Origin on ${authority}`);
       }
 
-      // DNS-rebinding domain Host / Origin rejected with 403
+      // DNS-rebinding domain Host / Origin rejected with 403 on both /api/health and /api/version
       const evilHttp = await httpWithHeaders("/api/health", {
         Host: `rebind.evil.test:${boundPort}`,
         Origin: `http://rebind.evil.test:${boundPort}`,
       });
       assert.equal(evilHttp.status, 403);
+
+      const evilApi = await httpWithHeaders("/api/version", {
+        Host: `rebind.evil.test:${boundPort}`,
+        Origin: `http://rebind.evil.test:${boundPort}`,
+      });
+      assert.equal(evilApi.status, 403);
+
+      const crossOriginApi = await httpWithHeaders("/api/version", {
+        Host: `100.64.12.34:${boundPort}`,
+        Origin: `http://100.64.99.99:${boundPort}`,
+      });
+      assert.equal(crossOriginApi.status, 403);
 
       // Cross-origin IP mismatch rejected on /ws/browser upgrade
       const crossOriginErr = await new Promise<number>((resolvePromise, reject) => {

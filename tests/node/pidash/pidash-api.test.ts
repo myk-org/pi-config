@@ -340,6 +340,24 @@ describe("pidash loopback /api/* surface", () => {
       origin: "http://192.168.10.198:19190/extra",
     });
     assert.equal(pathOrigin.response.statusCode, 403);
+
+    // Localhost page on another LAN client must NOT read LAN-addressed PiDash /api/*
+    const loopbackOriginOnLanHost = await invokeRouter(router, {
+      urlPath: "/api/version",
+      remoteAddress: "192.168.10.50",
+      host: "192.168.10.198:19190",
+      origin: "http://localhost:3000",
+    });
+    assert.equal(loopbackOriginOnLanHost.response.statusCode, 403);
+    assert.equal(loopbackOriginOnLanHost.response.headers["access-control-allow-origin"], undefined);
+
+    const remoteLoopbackOriginSpoofedHost = await invokeRouter(router, {
+      urlPath: "/api/version",
+      remoteAddress: "192.168.10.50",
+      host: "127.0.0.1:19190",
+      origin: "http://localhost:3000",
+    });
+    assert.equal(remoteLoopbackOriginSpoofedHost.response.statusCode, 403);
   });
 
   it("returns 405 on non-GET /api/* requests even when pidash_bind is non-loopback", async () => {

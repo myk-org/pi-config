@@ -563,7 +563,8 @@ def _is_allowed_readonly_origin(origin: str | None, host: str | None) -> bool:
     if not origin:
         return True
     if _is_loopback_origin(origin):
-        return True
+        # A loopback Origin is only same-machine when the target Host is also loopback.
+        return _is_loopback_host(host) if host is not None else False
     if not host or not _is_ip_or_localhost_host(host):
         return False
     try:
@@ -1105,8 +1106,12 @@ class StatusPageHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": "forbidden host"})
             return True
         origin = self.headers.get("Origin")
-        if origin and not _is_allowed_readonly_origin(origin, host):
-            log.warning("rejected cross-origin request origin=%s host=%s", origin, host)
+        client_ip = self.client_address[0] if self.client_address else ""
+        if origin and (
+            (_is_loopback_origin(origin) and not _is_loopback_client(client_ip))
+            or not _is_allowed_readonly_origin(origin, host)
+        ):
+            log.warning("rejected cross-origin request origin=%s host=%s client=%s", origin, host, client_ip)
             self._send_json(403, {"error": "forbidden origin"})
             return True
         return False

@@ -48,6 +48,7 @@ import {
   formatHostForUrl,
   isAllowedDaemonOrigin,
   isLoopbackBindAddress,
+  isLoopbackOrigin,
   isValidDaemonHostHeader,
   parseBindAddress,
   resolveLocalProbeHost,
@@ -193,8 +194,10 @@ function applyApiCorsHeaders(
   listenAddress: string,
 ): void {
   const origin = req.headers.origin || "";
+  const isRemoteLoopbackOrigin =
+    Boolean(origin) && !isLoopbackAddress(req.socket?.remoteAddress) && isLoopbackOrigin(origin);
   const allowedOrigin =
-    origin && isAllowedDaemonOrigin(origin, req.headers.host, listenAddress)
+    origin && !isRemoteLoopbackOrigin && isAllowedDaemonOrigin(origin, req.headers.host, listenAddress)
       ? origin
       : `http://127.0.0.1:${port}`;
   res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
@@ -2560,10 +2563,15 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
 
     // Cross-origin defense: loopback Origin when bound loopback; same-origin IP/localhost when bound non-loopback
     const originHeader = req.headers.origin;
+    const isRemoteLoopbackOrigin =
+      typeof originHeader === "string" &&
+      originHeader.length > 0 &&
+      !isLoopbackAddress(remoteAddress) &&
+      isLoopbackOrigin(originHeader);
     if (
       typeof originHeader === "string" &&
       originHeader.length > 0 &&
-      !isAllowedDaemonOrigin(originHeader, hostHeader, listenAddress)
+      (isRemoteLoopbackOrigin || !isAllowedDaemonOrigin(originHeader, hostHeader, listenAddress))
     ) {
       log.warn("rejected invalid Origin header on /api request", {
         path: url.pathname,

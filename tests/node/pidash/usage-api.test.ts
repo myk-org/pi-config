@@ -278,6 +278,8 @@ describe("pidash /api/usage loopback API (#1632)", () => {
     assert.equal(buildStatuspageUsageUrl(47145, "192.168.1.20"), "http://192.168.1.20:47145/?view=usage");
     assert.equal(buildStatuspageUsageUrl(47145, "2001:db8::1"), "http://[2001:db8::1]:47145/?view=usage");
     assert.equal(buildStatuspageUsageUrl(47145, "::1"), "http://[::1]:47145/?view=usage");
+    assert.equal(buildStatuspageUsageUrl(47145, "192.168.1.20", undefined, "127.0.0.1"), null);
+    assert.equal(buildStatuspageUsageUrl(47145, "192.168.1.20", undefined, "100.64.9.9"), "http://100.64.9.9:47145/?view=usage");
     assert.equal(buildStatuspageUsageUrl(null, "127.0.0.1"), null);
   });
 

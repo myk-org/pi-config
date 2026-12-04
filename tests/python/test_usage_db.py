@@ -805,6 +805,7 @@ def test_statuspage_server_usage_honors_configured_bind(tmp_path: Path) -> None:
         for bad_headers in (
             {"Host": f"rebind.evil.com:{port}"},
             {"Host": f"192.168.1.50:{port}", "Origin": "https://evil.example"},
+            {"Host": f"192.168.1.50:{port}", "Origin": "http://localhost:3000"},
         ):
             bad_req = Request(f"http://127.0.0.1:{port}/api/usage", headers=bad_headers)
             with pytest.raises(HTTPError) as exc:

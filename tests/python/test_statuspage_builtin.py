@@ -1880,11 +1880,13 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
                 resp.read()
                 conn.close()
 
-            # DNS-rebound Host and cross-origin Origin still blocked on POST /refresh
+            # DNS-rebound Host, cross-origin Origin, and localhost Origin on LAN Host still blocked on POST /refresh
             for bad_headers in (
                 {"Host": f"rebind.evil.com:{port}"},
                 {"Host": f"203.0.113.5:{port}", "Origin": "https://evil.example"},
                 {"Host": f"203.0.113.5:{port}", "Origin": f"http://203.0.113.5:{port}/extra"},
+                {"Host": f"203.0.113.5:{port}", "Origin": "http://localhost:3000"},
+                {"Host": f"203.0.113.5:{port}", "Origin": "http://127.0.0.1:8080"},
             ):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request("POST", "/refresh", body=b"{}", headers=bad_headers)
@@ -1975,7 +1977,7 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
     ]
     script_body = m.group(1).replace("__DATA__", json.dumps(payload))
 
-    def _run_with_hostname(hostname: str) -> dict[str, str]:
+    def _run_with_hostname(hostname: str, script: str = script_body) -> dict[str, str]:
         harness = (
             "const nodes = {};\n"
             "const makeNode = (id) => ({ id, innerHTML: '', textContent: '', className: '', href: '', "
@@ -2001,13 +2003,14 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
             "new Function(fs.readFileSync(0, 'utf8'))();\n"
             "process.stdout.write(JSON.stringify({\n"
             "  pidash_href: (nodes['pidash-link'] || {}).href || '',\n"
+            "  pidash_display: ((nodes['pidash-link'] || {}).style || {}).display || '',\n"
             "  coms_peers: (nodes['coms-peers'] || {}).innerHTML || '',\n"
             "  prs: (nodes.prs || {}).innerHTML || '',\n"
             "}));\n"
         )
         proc = subprocess.run(
             ["node", "-e", harness],
-            input=script_body,
+            input=script,
             text=True,
             capture_output=True,
             check=True,
@@ -2032,6 +2035,28 @@ def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() ->
     local = _run_with_hostname("localhost")
     assert local["pidash_href"] == "http://127.0.0.1:19190"
     assert "http://localhost:19290/?worktree=" in local["prs"]
+
+    # Bind-aware resolution: loopback-bound daemon hidden on remote browser; concrete bind IP respected
+    payload_binds = json.loads(json.dumps(payload))
+    payload_binds["daemons"] = {
+        "pidash": {
+            "running": True,
+            "healthy": True,
+            "port": 19190,
+            "bind": "127.0.0.1",
+            "url": "http://127.0.0.1:19190",
+        },
+        "pidiff": {
+            "running": True,
+            "healthy": True,
+            "port": 19290,
+            "bind": "100.64.9.9",
+            "url": "http://127.0.0.1:19290",
+        },
+    }
+    binds_out = _run_with_hostname("192.168.10.198", m.group(1).replace("__DATA__", json.dumps(payload_binds)))
+    assert binds_out["pidash_display"] == "none"
+    assert "http://100.64.9.9:19290/?worktree=" in binds_out["prs"]
 
 
 def test_statuspage_inlines_shared_dark_theme_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

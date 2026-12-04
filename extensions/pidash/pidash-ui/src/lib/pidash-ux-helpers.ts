@@ -1054,26 +1054,59 @@ export function isLoopbackBrowserHost(hostname?: string | null): boolean {
   return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1" || normalized === "[::1]";
 }
 
+function isWildcardBindHost(addr: string): boolean {
+  const h = addr.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "0.0.0.0" || h === "::" || h === "0:0:0:0:0:0:0:0";
+}
+
+function isLoopbackHostValue(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || /^127(?:\.\d{1,3}){3}$/.test(h);
+}
+
 /**
  * Resolve the target host for cross-daemon UI links (Status Page, PiDiff).
- * Keeps `defaultHost` on empty or IPv4/localhost loopback browsers, and rewrites
- * loopback targets to the browser's current hostname (bracketed for IPv6) so
- * LAN/Tailscale/phone browsers follow links on the same host.
+ * - When `targetBind` is provided:
+ *   - Loopback `targetBind` (`127.x`, `::1`, `localhost`): returns `null` for non-loopback browsers
+ *     (the target daemon is unreachable remotely), `"[::1]"` for `::1`, and `defaultHost` (or the
+ *     concrete `127.x` IP) for IPv4 loopback.
+ *   - Concrete non-loopback `targetBind` (e.g. a Tailscale/LAN IP): returns that exact IP (bracketed
+ *     for IPv6) rather than blindly substituting `browserHostname`.
+ *   - Wildcard `targetBind` (`0.0.0.0`, `::`): falls through to `browserHostname`.
+ * - When `targetBind` is omitted or wildcard: preserves `defaultHost` on empty or IPv4/localhost
+ *   loopback browsers, and rewrites to `browserHostname` (bracketed for IPv6) otherwise.
  */
 export function resolveCrossDaemonHost(
   browserHostname?: string | null,
   defaultHost = "127.0.0.1",
-): string {
-  const trimmed = (browserHostname ?? "").trim();
-  if (!trimmed || /[\s/?#@\\]/.test(trimmed)) return defaultHost;
-  const bare = trimmed.startsWith("[") && trimmed.endsWith("]")
-    ? trimmed.slice(1, -1)
-    : trimmed;
-  if (!bare) return defaultHost;
-  const lower = bare.toLowerCase();
+  targetBind?: string | null,
+): string | null {
+  const rawBind = (targetBind ?? "").trim();
+  const bareBind = rawBind.startsWith("[") && rawBind.endsWith("]") ? rawBind.slice(1, -1) : rawBind;
+  const trimmedBrowser = (browserHostname ?? "").trim();
+  const validBrowser = trimmedBrowser && !/[\s/?#@\\]/.test(trimmedBrowser) ? trimmedBrowser : "";
+  const bareBrowser = validBrowser.startsWith("[") && validBrowser.endsWith("]")
+    ? validBrowser.slice(1, -1)
+    : validBrowser;
+
+  if (bareBind && !/[\s/?#@\\]/.test(bareBind)) {
+    if (isLoopbackHostValue(bareBind)) {
+      if (bareBrowser && !isLoopbackHostValue(bareBrowser)) return null;
+      const lowerBind = bareBind.toLowerCase();
+      if (lowerBind === "::1") return "[::1]";
+      if (lowerBind === "localhost" || lowerBind === "127.0.0.1") return defaultHost;
+      return bareBind;
+    }
+    if (!isWildcardBindHost(bareBind)) {
+      return bareBind.includes(":") ? `[${bareBind}]` : bareBind;
+    }
+  }
+
+  if (!bareBrowser) return defaultHost;
+  const lower = bareBrowser.toLowerCase();
   if (lower === "localhost" || lower === "127.0.0.1") return defaultHost;
-  if (bare.includes(":")) return `[${bare}]`;
-  return bare;
+  if (bareBrowser.includes(":")) return `[${bareBrowser}]`;
+  return bareBrowser;
 }
 
 /** Build the Status Page deep-link URL targeting the active session's repository. */
@@ -1081,10 +1114,12 @@ export function buildStatuspageUrl(
   session: { statuspagePort?: number | null; statuspageSlug?: string | null; cwd?: string | null },
   fallbackPort?: number | null,
   browserHostname?: string | null,
+  targetBind?: string | null,
 ): string | null {
   const port = session.statuspagePort || fallbackPort || null;
   if (!port) return null;
-  const host = resolveCrossDaemonHost(browserHostname, "127.0.0.1");
+  const host = resolveCrossDaemonHost(browserHostname, "127.0.0.1", targetBind);
+  if (!host) return null;
   const slug = deriveStatuspageRepoSlug(session);
   return slug
     ? `http://${host}:${port}/?repo=${encodeURIComponent(slug)}`
@@ -1163,9 +1198,11 @@ export function buildStatuspageUsageUrl(
     project?: string | null;
     session?: string | null;
   },
+  targetBind?: string | null,
 ): string | null {
   if (!statuspagePort) return null;
-  const host = resolveCrossDaemonHost(browserHostname, "127.0.0.1");
+  const host = resolveCrossDaemonHost(browserHostname, "127.0.0.1", targetBind);
+  if (!host) return null;
   const params = new URLSearchParams({ view: "usage" });
   const rawFrom = (scope?.from ?? "").trim();
   const rawTo = (scope?.to ?? "").trim();

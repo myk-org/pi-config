@@ -212,7 +212,14 @@ export function isAllowedDaemonOrigin(
   listenAddress: string,
 ): boolean {
   if (!origin) return true;
-  if (isLoopbackOrigin(origin)) return true;
+  if (isLoopbackOrigin(origin)) {
+    // A loopback Origin is only same-machine when the target Host is also loopback
+    // (never allow a remote LAN client's localhost page to reach a LAN-addressed daemon).
+    if (hostHeader) {
+      return isValidDaemonHostHeader(hostHeader, DEFAULT_BIND_ADDRESS);
+    }
+    return isLoopbackBindAddress(listenAddress);
+  }
   if (isLoopbackBindAddress(listenAddress)) return false;
   if (!hostHeader || !isValidDaemonHostHeader(hostHeader, listenAddress)) return false;
   const trimmed = origin.trim();

@@ -7,6 +7,7 @@ import {
   buildCalendarMonthCells,
   buildStatuspageUsageUrl,
   formatUsageRangeLabel,
+  isLoopbackBrowserHost,
   isValidIsoDay,
   nextDateRangeOnDayClick,
 } from "@/lib/pidash-ux-helpers";
@@ -366,6 +367,8 @@ export function UsagePanel({ session, notify }: Props) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [daemonStatuspagePort, setDaemonStatuspagePort] = useState<number | null>(null);
+  const [daemonStatuspageBind, setDaemonStatuspageBind] = useState<string | null>(null);
+  const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
 
   // All sections collapsed by default (DoD #4).
   const [totalsOpen, setTotalsOpen] = useState(false);
@@ -488,7 +491,7 @@ export function UsagePanel({ session, notify }: Props) {
   }, [calendarOpen, currentScopeKey, period, fromDay, toDay, selectedProjectKey, selectedSessionId, fetchUsage]);
 
   useEffect(() => {
-    if (session.statuspagePort) return;
+    if (session.statuspagePort && isLoopbackBrowserHost(browserHostname)) return;
     let cancelled = false;
     const query = session.cwd ? `?cwd=${encodeURIComponent(session.cwd)}` : "";
     fetch(`/api/daemons${query}`, { cache: "no-store" })
@@ -501,14 +504,18 @@ export function UsagePanel({ session, notify }: Props) {
         } else {
           setDaemonStatuspagePort(null);
         }
+        setDaemonStatuspageBind(typeof sp?.bind === "string" && sp.bind ? sp.bind : null);
       })
       .catch(() => {
-        if (!cancelled) setDaemonStatuspagePort(null);
+        if (!cancelled) {
+          setDaemonStatuspagePort(null);
+          setDaemonStatuspageBind(null);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [session.statuspagePort, session.cwd]);
+  }, [session.statuspagePort, session.cwd, browserHostname]);
 
   const activeProject = useMemo(() => {
     if (!data || !selectedProjectKey) return null;
@@ -618,7 +625,6 @@ export function UsagePanel({ session, notify }: Props) {
     };
   }, [data, selectedProjectKey, selectedSessionId, activeProject, activeSession, projectDisplayName, sessionDisplayName]);
 
-  const browserHostname = typeof window !== "undefined" ? window.location?.hostname : undefined;
   const statuspageUsageUrl = buildStatuspageUsageUrl(
     session.statuspagePort || daemonStatuspagePort || null,
     browserHostname,
@@ -629,6 +635,7 @@ export function UsagePanel({ session, notify }: Props) {
       project: selectedProjectKey || null,
       session: selectedProjectKey && selectedSessionId ? selectedSessionId : null,
     },
+    daemonStatuspageBind,
   );
 
   const scopedActiveDays = useMemo(() => {
