@@ -13,6 +13,7 @@
   "dream_auto_enable": true,
   "dream_interval_hours": 3,
   "orchestrator_edit_write_block": false,
+  "enforce_agent_routing": "overrides",
   "trail_enable": true,
   "pidash_enable": true,
   "pidiff_enable": true,

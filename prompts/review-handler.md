@@ -188,10 +188,10 @@ with `"rate_limited": true`). Check `"approved"` and `"rate_limited"` in the ret
   - **Dual-mode (`--autorabbit --autoqodo`) rate-limit early-exit / fallback waiver:** whenever `--source qodo` returns `"approved": true` and either `--source coderabbit`
     already exited early with `"rate_limited": true` (with `--no-wait-rate-limit`) OR `--source coderabbit` is still running (including fallback dual mode without
     `--no-wait-rate-limit`):
-    1. **Run fresh checks at current HEAD:** read PR head SHA and merge state freshly (`gh pr view <pr_number> --json headRefOid,mergeStateStatus`), run a fresh review fetch
-       (`uvx myk-pi-tools@latest reviews fetch --output-dir ${PROJECT_TMP_DIR}`) to inspect ALL actionable CodeRabbit items including review-body findings (never rely on
-       GraphQL threads alone), run a fresh GitHub GraphQL unresolved-thread count across ALL reviewers (human, Qodo, and CodeRabbit), and run `uvx myk-pi-tools@latest
-       coderabbit check <owner/repo> <pr_number>` (~1s) to inspect the canonical `CodeRabbit` check-run at current `headRefOid`.
+    1. **Run fresh checks at current HEAD:** read PR head SHA and merge state freshly via `github-expert` (`gh pr view <pr_number> --json headRefOid,mergeStateStatus`),
+       run a fresh review fetch (`uvx myk-pi-tools@latest reviews fetch --output-dir ${PROJECT_TMP_DIR}`) to inspect ALL actionable CodeRabbit items including
+       review-body findings (never rely on GraphQL threads alone), run a fresh GitHub GraphQL unresolved-thread count across ALL reviewers (human, Qodo, and CodeRabbit),
+       and run `uvx myk-pi-tools@latest coderabbit check <owner/repo> <pr_number>` (~1s) to inspect the canonical `CodeRabbit` check-run at current `headRefOid`.
     2. **Verify ALL five hold:** (a) explicit exact-HEAD Qodo approval (`qodo_cli_state.approved == true` AND `qodo_cli_state.commit_sha == headRefOid` — do NOT treat
        timestamp-only sticky-comment fallback approval with `qodo_cli_state == null` as exact-HEAD proof), (b) fresh `reviews fetch` reports `0` actionable CodeRabbit
        findings (including review-body findings), (c) fresh unresolved-thread count across every reviewer (human, Qodo, CodeRabbit) is known and strictly `0`, (d) `coderabbit
