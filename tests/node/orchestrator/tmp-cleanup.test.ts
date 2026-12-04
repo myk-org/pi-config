@@ -13,6 +13,7 @@ import {
   runProjectTmpSweep,
   sweepProjectTmp,
 } from "../../../extensions/orchestrator/tmp-cleanup.js";
+import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 
@@ -304,6 +305,25 @@ describe("runProjectTmpSweep", () => {
       assert.equal(result.skipped, "disabled");
     } finally {
       fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it("PI_PROJECT_TMP_MAX_SIZE overrides a seeded global project_tmp_max_size", async () => {
+    const globalDir = makeTempDir("tmp-cleanup-global-");
+    const globalFile = path.join(globalDir, "pi-config-settings.json");
+    try {
+      fs.writeFileSync(globalFile, JSON.stringify({ project_tmp_max_size: "2G" }));
+      setGlobalSettingsPath(globalFile);
+      clearSettingsCache();
+      process.env.PI_PROJECT_TMP_MAX_SIZE = "0";
+      makeEntry("old.bin", 4 * MB, 90);
+      const result = await runProjectTmpSweep(project, { tmpDir });
+      assert.equal(result.skipped, "disabled");
+      assert.equal(fs.existsSync(path.join(tmpDir, "old.bin")), true);
+    } finally {
+      setGlobalSettingsPath(null);
+      clearSettingsCache();
+      fs.rmSync(globalDir, { recursive: true, force: true });
     }
   });
 

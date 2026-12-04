@@ -155,6 +155,7 @@ describe("settings_get tool (#1473)", () => {
     assert.equal(parsed.setting.effective, false);
     assert.equal(parsed.setting.source, "D");
     assert.equal(parsed.setting.scopes.global, false);
+    assert.deepEqual(parsed.setting.set_in, []);
   });
 
   it("resolves env over global for regular keys", async () => {

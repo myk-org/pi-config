@@ -99,8 +99,10 @@ export default function (pi: ExtensionAPI) {
     log.info("session_start", reason, sid ?? "?");
     if (sid) setGlobalSessionId(sid);
     if (!seededGlobalDefaults && hasInteractiveTui(ctx)) {
-      seededGlobalDefaults = true;
-      ensureGlobalSettingsDefaults({ interactive: true });
+      const seedResult = ensureGlobalSettingsDefaults({ interactive: true });
+      if (seedResult.skippedReason !== "write_error") {
+        seededGlobalDefaults = true;
+      }
     }
   });
 

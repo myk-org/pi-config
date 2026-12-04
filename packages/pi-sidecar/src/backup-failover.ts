@@ -666,10 +666,10 @@ export function canReturnToPrimaryModel(
  * Resolve startup backup-model failover configuration for `pi-sidecar`.
  *
  * Precedence (per key):
- * 1. Global `~/.pi/pi-config-settings.json` (or `globalSettingsPath`)
- * 2. Deployment `<agentDir>/settings.json` (`settingsSeed`)
- * 3. Environment variables (`PI_BACKUP_MODEL_FAILOVER_ENABLED`, `PI_BACKUP_MODELS`,
+ * 1. Deployment `<agentDir>/settings.json` (`settingsSeed`)
+ * 2. Environment variables (`PI_BACKUP_MODEL_FAILOVER_ENABLED`, `PI_BACKUP_MODELS`,
  *    `PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES`)
+ * 3. Global `~/.pi/pi-config-settings.json` (or `globalSettingsPath`)
  * 4. Defaults: `{ enabled: false, backupModels: [], cooldownMinutes: 10 }` (strictly opt-in).
  */
 export function readSidecarBackupFailoverConfig(opts?: {
@@ -683,34 +683,34 @@ export function readSidecarBackupFailoverConfig(opts?: {
   const seedRaw = opts?.settingsSeed;
 
   let enabled: boolean | undefined;
-  if (typeof globalRaw?.backup_model_failover_enabled === "boolean") {
-    enabled = globalRaw.backup_model_failover_enabled;
-  } else if (typeof seedRaw?.backup_model_failover_enabled === "boolean") {
+  if (typeof seedRaw?.backup_model_failover_enabled === "boolean") {
     enabled = seedRaw.backup_model_failover_enabled;
   } else if (typeof env.PI_BACKUP_MODEL_FAILOVER_ENABLED === "string" && env.PI_BACKUP_MODEL_FAILOVER_ENABLED.trim() !== "") {
     enabled = ["true", "1", "yes", "on"].includes(env.PI_BACKUP_MODEL_FAILOVER_ENABLED.trim().toLowerCase());
+  } else if (typeof globalRaw?.backup_model_failover_enabled === "boolean") {
+    enabled = globalRaw.backup_model_failover_enabled;
   }
 
   let backupModels: string[] | undefined;
-  if (globalRaw && "backup_models" in globalRaw) {
-    backupModels = normalizeBackupModelsList(globalRaw.backup_models);
-  }
-  if (backupModels === undefined && seedRaw && "backup_models" in seedRaw) {
+  if (seedRaw && "backup_models" in seedRaw) {
     backupModels = normalizeBackupModelsList(seedRaw.backup_models);
   }
   if (backupModels === undefined) {
     backupModels = parseEnvBackupModels(env.PI_BACKUP_MODELS);
   }
+  if (backupModels === undefined && globalRaw && "backup_models" in globalRaw) {
+    backupModels = normalizeBackupModelsList(globalRaw.backup_models);
+  }
 
   let cooldownMinutes: number | undefined;
-  if (globalRaw && "backup_model_failover_cooldown_minutes" in globalRaw) {
-    cooldownMinutes = parseCooldownMinutesValue(globalRaw.backup_model_failover_cooldown_minutes);
-  }
-  if (cooldownMinutes === undefined && seedRaw && "backup_model_failover_cooldown_minutes" in seedRaw) {
+  if (seedRaw && "backup_model_failover_cooldown_minutes" in seedRaw) {
     cooldownMinutes = parseCooldownMinutesValue(seedRaw.backup_model_failover_cooldown_minutes);
   }
   if (cooldownMinutes === undefined && typeof env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES === "string") {
     cooldownMinutes = parseCooldownMinutesValue(env.PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES);
+  }
+  if (cooldownMinutes === undefined && globalRaw && "backup_model_failover_cooldown_minutes" in globalRaw) {
+    cooldownMinutes = parseCooldownMinutesValue(globalRaw.backup_model_failover_cooldown_minutes);
   }
 
   return {

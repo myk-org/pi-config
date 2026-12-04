@@ -185,6 +185,7 @@ export function buildSettingBreakdown(
 
   const hasProject = !def.global_only && resolvedLayers.project[key] !== undefined;
   const hasGlobal = resolvedLayers.global[key] !== undefined;
+  const hasGlobalOverride = hasGlobal && !isDefaultSettingValue(def, resolvedLayers.global[key]);
   const envRaw = getSettingEnvValue(key);
   const hasEnv = envRaw !== undefined;
   const defaultVal = cloneDefaultValue(def);
@@ -197,9 +198,9 @@ export function buildSettingBreakdown(
   } else if (hasEnv) {
     source = "E";
     effectiveRaw = envRaw;
-  } else if (hasGlobal) {
+  } else if (hasGlobalOverride) {
+    source = "G";
     effectiveRaw = resolvedLayers.global[key];
-    source = isDefaultSettingValue(def, effectiveRaw) ? "D" : "G";
   } else {
     source = "D";
     effectiveRaw = defaultVal;
@@ -208,7 +209,7 @@ export function buildSettingBreakdown(
   const setIn: Array<"project" | "global" | "env"> = [];
   if (hasProject) setIn.push("project");
   if (hasEnv) setIn.push("env");
-  if (hasGlobal) setIn.push("global");
+  if (hasGlobalOverride) setIn.push("global");
 
   return {
     key,
