@@ -5,6 +5,8 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   buildStatuspageRepoUrl,
+  findGitRepoRoot,
+  isInsideTempDir,
   readStatuspageLockfile,
   registerStatuspage,
   slugifyRepoLabel,
@@ -73,15 +75,18 @@ describe("extensions/statuspage", () => {
   let origEnvEnable: string | undefined;
   let origEnvPort: string | undefined;
   let origSubagent: string | undefined;
+  let origSupervisedPeer: string | undefined;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-ext-test-"));
     origEnvEnable = process.env.PI_STATUSPAGE_ENABLE;
     origEnvPort = process.env.PI_STATUSPAGE_PORT;
     origSubagent = process.env.PI_SUBAGENT_CHILD;
+    origSupervisedPeer = process.env.PI_COMS_SUPERVISED_PEER;
     delete process.env.PI_STATUSPAGE_ENABLE;
     delete process.env.PI_STATUSPAGE_PORT;
     delete process.env.PI_SUBAGENT_CHILD;
+    delete process.env.PI_COMS_SUPERVISED_PEER;
     setGlobalSettingsPath(path.join(tmpDir, "global-settings.json"));
     clearSettingsCache();
   });
@@ -93,6 +98,8 @@ describe("extensions/statuspage", () => {
     else process.env.PI_STATUSPAGE_PORT = origEnvPort;
     if (origSubagent === undefined) delete process.env.PI_SUBAGENT_CHILD;
     else process.env.PI_SUBAGENT_CHILD = origSubagent;
+    if (origSupervisedPeer === undefined) delete process.env.PI_COMS_SUPERVISED_PEER;
+    else process.env.PI_COMS_SUPERVISED_PEER = origSupervisedPeer;
     setGlobalSettingsPath(null);
     clearSettingsCache();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -157,11 +164,11 @@ describe("extensions/statuspage", () => {
         slug: slugifyRepoLabel(label),
         url: buildStatuspageRepoUrl(port, slugifyRepoLabel(label)),
       }),
-      resolveRepoRootFn: () => "/tmp/acme-app",
+      resolveRepoRootFn: () => "/workspace/acme-app",
     });
     registerDaemonManageTool(pi);
 
-    const { ctx, statuses } = makeFakeCtx(tmpDir);
+    const { ctx, statuses } = makeFakeCtx("/workspace/acme-app");
     const res = await tools.get("daemon_manage").execute("c1", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
 
     assert.equal(res.details.ok, true);
@@ -188,10 +195,10 @@ describe("extensions/statuspage", () => {
         running = false;
         return true;
       },
-      resolveRepoRootFn: () => "/tmp/acme-app",
+      resolveRepoRootFn: () => "/workspace/acme-app",
     });
 
-    const { ctx, statuses, notifications } = makeFakeCtx(tmpDir);
+    const { ctx, statuses, notifications } = makeFakeCtx("/workspace/acme-app");
     await commands.get("statuspage").handler("stop", ctx);
 
     assert.deepEqual(stoppedPids, [99999]);
@@ -213,11 +220,11 @@ describe("extensions/statuspage", () => {
         repos: 0,
       }),
       registerRepoFn: async () => ({ ok: false }),
-      resolveRepoRootFn: () => "/tmp/unregistered-repo",
+      resolveRepoRootFn: () => "/workspace/unregistered-repo",
     });
     registerDaemonManageTool(pi);
 
-    const { ctx } = makeFakeCtx(tmpDir);
+    const { ctx } = makeFakeCtx("/workspace/unregistered-repo");
     const res = await tools.get("daemon_manage").execute("c2", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
 
     assert.equal(res.details.ok, true);
@@ -257,11 +264,11 @@ describe("extensions/statuspage", () => {
       spawnServerFn: () => {},
       waitReadyFn: async () => false,
       registerRepoFn: async (port) => ({ ok: true, slug: "demo", url: `http://127.0.0.1:${port}/?repo=demo` }),
-      resolveRepoRootFn: () => "/tmp/demo",
+      resolveRepoRootFn: () => "/workspace/demo",
     });
     registerDaemonManageTool(pi);
 
-    const { ctx, statuses } = makeFakeCtx(tmpDir);
+    const { ctx, statuses } = makeFakeCtx("/workspace/demo");
     await tools.get("daemon_manage").execute("c3", { name: "statuspage", action: "start" }, undefined, undefined, ctx);
     assert.ok(statuses.get("9b-statuspage"));
 
@@ -291,8 +298,8 @@ describe("extensions/statuspage", () => {
     });
 
     const onStart = handlers.get("session_start")![0];
-    const first = makeFakeCtx("/tmp/repo-old");
-    const second = makeFakeCtx("/tmp/repo-new");
+    const first = makeFakeCtx("/workspace/repo-old");
+    const second = makeFakeCtx("/workspace/repo-new");
     onStart({}, first.ctx);
     await new Promise((r) => setTimeout(r, 10));
     onStart({}, second.ctx);
@@ -304,5 +311,147 @@ describe("extensions/statuspage", () => {
 
     const infos = emitted.filter((e) => e.name === "statuspage:info").map((e) => (e.data as any)?.slug);
     assert.deepEqual(infos, ["repo-new"]);
+  });
+
+  it("skips auto-registering a non-git directory on session_start", async () => {
+    const { pi, handlers, emitted } = makeFakePi();
+    const registered: string[] = [];
+
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "sp.lock"),
+      probeHealthFn: async (port) => ({ ok: true, status: "ok", port, pid: 100, hub: true, repos: 1 }),
+      registerRepoFn: async (_port, root) => {
+        registered.push(root);
+        return { ok: true, slug: slugifyRepoLabel(path.basename(root)) };
+      },
+      resolveRepoRootFn: () => null,
+    });
+
+    const onStart = handlers.get("session_start")![0];
+    const { ctx } = makeFakeCtx("/workspace/not-a-git-repo");
+    onStart({ reason: "startup" }, ctx);
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.deepEqual(registered, []);
+    const info = emitted.find((e) => e.name === "statuspage:info")?.data as any;
+    assert.equal(info?.port, 47145);
+    assert.equal(info?.slug, null);
+  });
+
+  it("skips auto-registering a temp directory under os.tmpdir() even with .git", async () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-tmp-git-"));
+    try {
+      fs.mkdirSync(path.join(tmpRepo, ".git"));
+      assert.equal(isInsideTempDir(tmpRepo), true);
+      assert.equal(findGitRepoRoot(tmpRepo), path.resolve(tmpRepo));
+
+      const { pi, handlers, emitted } = makeFakePi();
+      const registered: string[] = [];
+
+      registerStatuspage(pi, {
+        lockfilePath: path.join(tmpDir, "sp.lock"),
+        probeHealthFn: async (port) => ({ ok: true, status: "ok", port, pid: 100, hub: true, repos: 1 }),
+        registerRepoFn: async (_port, root) => {
+          registered.push(root);
+          return { ok: true, slug: slugifyRepoLabel(path.basename(root)) };
+        },
+      });
+
+      const onStart = handlers.get("session_start")![0];
+      const { ctx } = makeFakeCtx(tmpRepo);
+      onStart({ reason: "startup" }, ctx);
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.deepEqual(registered, []);
+      const info = emitted.find((e) => e.name === "statuspage:info")?.data as any;
+      assert.equal(info?.port, 47145);
+      assert.equal(info?.slug, null);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("skips auto-spawning statuspage on session_start inside a temp directory with .git", async () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-tmp-spawn-"));
+    try {
+      fs.mkdirSync(path.join(tmpRepo, ".git"));
+      const { pi, handlers } = makeFakePi();
+      let spawned = false;
+
+      registerStatuspage(pi, {
+        lockfilePath: path.join(tmpDir, "sp.lock"),
+        probeHealthFn: async () => null,
+        spawnServerFn: () => {
+          spawned = true;
+        },
+      });
+
+      const onStart = handlers.get("session_start")![0];
+      const { ctx } = makeFakeCtx(tmpRepo);
+      onStart({ reason: "startup" }, ctx);
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(spawned, false);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-registers a real git repository outside os.tmpdir() on session_start", async () => {
+    const repoCwd = process.cwd();
+    const expectedRoot = findGitRepoRoot(repoCwd);
+    assert.ok(expectedRoot, "current checkout must be a real git repository");
+    assert.equal(isInsideTempDir(expectedRoot), false);
+
+    const { pi, handlers, emitted } = makeFakePi();
+    const registered: string[] = [];
+
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "sp.lock"),
+      probeHealthFn: async (port) => ({ ok: true, status: "ok", port, pid: 100, hub: true, repos: 1 }),
+      registerRepoFn: async (_port, root, label) => {
+        registered.push(root);
+        return { ok: true, slug: slugifyRepoLabel(label) };
+      },
+    });
+
+    const onStart = handlers.get("session_start")![0];
+    const { ctx } = makeFakeCtx(repoCwd);
+    onStart({ reason: "startup" }, ctx);
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.deepEqual(registered, [expectedRoot]);
+    const info = emitted.find((e) => e.name === "statuspage:info")?.data as any;
+    assert.equal(info?.slug, slugifyRepoLabel(path.basename(expectedRoot)));
+  });
+
+  it("keeps /statuspage usable in a non-git directory without registering that cwd", async () => {
+    const { pi, commands } = makeFakePi();
+    const registered: string[] = [];
+    const spawnedRoots: Array<string | null> = [];
+    let running = false;
+
+    registerStatuspage(pi, {
+      lockfilePath: path.join(tmpDir, "sp.lock"),
+      probeHealthFn: async (port) =>
+        running ? { ok: true, status: "ok", port, pid: 100, hub: true, repos: 0 } : null,
+      spawnServerFn: (_port, repoRoot) => {
+        spawnedRoots.push(repoRoot);
+        running = true;
+      },
+      waitReadyFn: async () => true,
+      registerRepoFn: async (_port, root) => {
+        registered.push(root);
+        return { ok: true, slug: slugifyRepoLabel(path.basename(root)) };
+      },
+      resolveRepoRootFn: () => null,
+    });
+
+    const { ctx, notifications } = makeFakeCtx("/workspace/not-a-git-repo");
+    await commands.get("statuspage").handler("", ctx);
+
+    assert.deepEqual(spawnedRoots, [null]);
+    assert.deepEqual(registered, []);
+    assert.ok(notifications.some((n) => n.msg.includes("http://127.0.0.1:47145") && !n.msg.includes("?repo=")));
   });
 });

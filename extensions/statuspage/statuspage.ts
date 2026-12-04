@@ -8,7 +8,7 @@
  * - Event publication (`statuspage:info`) so PiDash can render a direct repo deep-link
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -40,7 +40,6 @@ import {
   setSlot,
   setSlotTooltip,
 } from "../orchestrator/status-bar.js";
-import { resolveRepoRoot } from "../orchestrator/utils.js";
 
 const log = createLogger("statuspage");
 
@@ -271,13 +270,98 @@ export function registerRepoWithStatuspage(
   });
 }
 
-function defaultResolveRepoRoot(cwd: string): string | null {
+function collectTempRoots(): string[] {
+  const roots = new Set<string>();
+  for (const candidate of [os.tmpdir(), "/tmp"]) {
+    if (!candidate) continue;
+    const resolved = path.resolve(candidate);
+    roots.add(resolved);
+    try {
+      roots.add(fs.realpathSync(resolved));
+    } catch {
+      /* ignore unavailable realpath */
+    }
+  }
+  return [...roots];
+}
+
+function isPathWithinRoot(targetPath: string, rootPath: string): boolean {
+  const rel = path.relative(rootPath, targetPath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/** True when `dirPath` (or its resolved realpath) equals or sits inside `os.tmpdir()` or `/tmp`. */
+export function isInsideTempDir(dirPath: string): boolean {
+  if (!dirPath || !dirPath.trim()) return false;
+  const candidates = new Set<string>([path.resolve(dirPath)]);
   try {
-    execFileSync("git", ["rev-parse", "--git-dir"], { cwd, stdio: "ignore", timeout: 2000 });
-    return resolveRepoRoot(cwd);
+    candidates.add(fs.realpathSync(dirPath));
+  } catch {
+    /* path may not exist on disk */
+  }
+  const tempRoots = collectTempRoots();
+  for (const candidate of candidates) {
+    for (const root of tempRoots) {
+      if (isPathWithinRoot(candidate, root)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Walk `cwd` and its ancestors for a valid `.git` directory or `gitdir:` file,
+ * resolving linked worktrees to their main checkout root. Returns `null` when
+ * `cwd` does not exist or is not inside a git repository.
+ */
+export function findGitRepoRoot(cwd: string): string | null {
+  if (!cwd || !cwd.trim()) return null;
+  const resolved = path.resolve(cwd);
+  try {
+    if (!fs.statSync(resolved).isDirectory()) return null;
   } catch {
     return null;
   }
+  let current = resolved;
+  for (;;) {
+    const dotGit = path.join(current, ".git");
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.statSync(dotGit);
+    } catch {
+      stat = null;
+    }
+    if (stat) {
+      if (stat.isDirectory()) return current;
+      if (stat.isFile()) {
+        try {
+          const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, "utf8"));
+          const rawTarget = match?.[1]?.trim();
+          if (!rawTarget) return null;
+          const gitDir = path.resolve(current, rawTarget);
+          if (!fs.statSync(gitDir).isDirectory()) return null;
+          if (!gitDir.split(path.sep).join("/").includes("/.git/modules/")) {
+            const commonFile = path.join(gitDir, "commondir");
+            if (fs.existsSync(commonFile)) {
+              const rawCommon = fs.readFileSync(commonFile, "utf8").trim();
+              if (rawCommon) {
+                const commonDir = path.resolve(gitDir, rawCommon);
+                if (path.basename(commonDir) === ".git" && fs.statSync(commonDir).isDirectory()) {
+                  return path.dirname(commonDir);
+                }
+              }
+            }
+          }
+          return current;
+        } catch {
+          return null;
+        }
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
 }
 
 function defaultSpawnServer(
@@ -350,7 +434,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     opts.registerRepoFn ??
     ((port: number, repoRoot: string, label: string) =>
       registerRepoWithStatuspage(port, repoRoot, label, resolveProbeHost(lastCtx)));
-  const resolveRoot = opts.resolveRepoRootFn ?? defaultResolveRepoRoot;
+  const resolveRoot = opts.resolveRepoRootFn ?? findGitRepoRoot;
   const sleep = opts.sleepFn ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const waitReady =
     opts.waitReadyFn ??
@@ -428,11 +512,28 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     return null;
   }
 
+  function resolveEligibleRepoRoot(cwd: string): string | null {
+    if (isInsideTempDir(cwd)) {
+      log.debug("statuspage_skip_auto_register_temp_dir", { cwd });
+      return null;
+    }
+    const root = resolveRoot(cwd);
+    if (!root) {
+      log.debug("statuspage_skip_auto_register_non_git", { cwd });
+      return null;
+    }
+    if (isInsideTempDir(root)) {
+      log.debug("statuspage_skip_auto_register_temp_dir", { cwd, root });
+      return null;
+    }
+    return root;
+  }
+
   async function ensureRegistered(
     port: number,
     cwd: string,
   ): Promise<{ attempted: boolean; ok: boolean; slug: string | null }> {
-    const root = resolveRoot(cwd);
+    const root = resolveEligibleRepoRoot(cwd);
     if (!root) return { attempted: false, ok: true, slug: null };
     const label = path.basename(root);
     const res = await registerRepo(port, root, label);
@@ -473,7 +574,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       return { ok: true, running: true, port: activePort, text: `statuspage is already running at ${url}${regNote}` };
     }
 
-    const repoRoot = resolveRoot(cwd);
+    const repoRoot = resolveEligibleRepoRoot(cwd);
     const configuredPort = resolveConfiguredPort(ctx);
     const configuredBind = resolveConfiguredBind(ctx);
     if (notifyProgress && ctx?.hasUI && isLiveExtensionCtx(ctx)) {
@@ -546,7 +647,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
     }
     activePort = running.health.port;
     if (!activeSlug) {
-      const root = resolveRoot(cwd);
+      const root = resolveEligibleRepoRoot(cwd);
       activeSlug = root ? slugifyRepoLabel(path.basename(root)) : null;
     }
     updateTuiSlot(ctx);
@@ -671,7 +772,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
           emitInfo();
           return;
         }
-        if (allowAutoSpawn && isInteractiveTui && resolveRoot(cwd)) {
+        if (allowAutoSpawn && isInteractiveTui && resolveEligibleRepoRoot(cwd)) {
           await startDaemon(ctx, false, gen);
         } else if (!shutDown && gen === sessionGen) {
           clearActiveState(ctx);
