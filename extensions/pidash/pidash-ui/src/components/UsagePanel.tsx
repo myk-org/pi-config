@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
+import { Calendar, ChevronDown, ChevronLeft, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { createLogger } from "@/lib/create-logger";
 import { CopyButton } from "./CopyButton";
-import { buildStatuspageUsageUrl } from "@/lib/pidash-ux-helpers";
+import {
+  buildCalendarMonthCells,
+  buildStatuspageUsageUrl,
+  formatUsageRangeLabel,
+  isValidIsoDay,
+  nextDateRangeOnDayClick,
+} from "@/lib/pidash-ux-helpers";
 import type { SessionInfo } from "@/types";
 
 const log = createLogger("UsagePanel");
@@ -79,7 +85,12 @@ export interface UsageProjectRow {
 }
 
 export interface UsageApiResponse {
-  period: UsagePeriod;
+  period: UsagePeriod | "custom";
+  date_range?: {
+    from: string | null;
+    to: string | null;
+  };
+  active_days?: string[];
   generated_at: string;
   db_available: boolean;
   db_stats: {
@@ -134,9 +145,43 @@ const ZERO_TOTALS: ScopedTotals = {
 };
 
 const STORAGE_PERIOD_KEY = "pidash.usage.period";
+const STORAGE_FROM_KEY = "pidash.usage.from";
+const STORAGE_TO_KEY = "pidash.usage.to";
 const STORAGE_PROJECT_KEY = "pidash.usage.project";
 const STORAGE_SESSION_KEY = "pidash.usage.session";
 const STORAGE_EXPANDED_PROJECTS_KEY = "pidash.usage.expandedProjects";
+
+const MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+const WEEKDAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+
+function localTodayIso(): string {
+  const d = new Date();
+  return `${String(d.getFullYear()).padStart(4, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function loadSavedDateRange(): { from: string; to: string } {
+  const rawFrom = (readLocal(STORAGE_FROM_KEY) ?? "").trim();
+  const rawTo = (readLocal(STORAGE_TO_KEY) ?? "").trim();
+  const valid =
+    Boolean(rawFrom || rawTo) &&
+    (!rawFrom || isValidIsoDay(rawFrom)) &&
+    (!rawTo || isValidIsoDay(rawTo)) &&
+    !(rawFrom && rawTo && rawFrom > rawTo);
+  return valid ? { from: rawFrom, to: rawTo } : { from: "", to: "" };
+}
 
 const PERIODS: Array<{ id: UsagePeriod; label: string }> = [
   { id: "today", label: "Today" },
@@ -206,9 +251,9 @@ function sessionLabel(s: UsageSessionRow): string {
   return s.session_id || "session";
 }
 
-function formatTotalsCopy(scopeTitle: string, period: UsagePeriod, t: ScopedTotals): string {
+function formatTotalsCopy(scopeTitle: string, rangeLabel: string, t: ScopedTotals): string {
   return [
-    `Pi Usage — ${scopeTitle} (${period})`,
+    `Pi Usage — ${scopeTitle} (${rangeLabel})`,
     `Cost: ${fmtUsd(t.cost_usd)}`,
     `Total Tokens: ${t.total_tokens.toLocaleString()} (in ${t.input_tokens.toLocaleString()}, out ${t.output_tokens.toLocaleString()}, cache R ${t.cache_read_tokens.toLocaleString()}, cache W ${t.cache_write_tokens.toLocaleString()}${t.reasoning_tokens > 0 ? `, reasoning ${t.reasoning_tokens.toLocaleString()}` : ""})`,
     `Cache Hit: ${t.cache_hit_pct.toFixed(1)}%`,
@@ -299,6 +344,17 @@ interface Props {
  */
 export function UsagePanel({ session, notify }: Props) {
   const [period, setPeriod] = useState<UsagePeriod>(loadSavedPeriod);
+  const initialRange = useMemo(loadSavedDateRange, []);
+  const [fromDay, setFromDay] = useState<string>(initialRange.from);
+  const [toDay, setToDay] = useState<string>(initialRange.to);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [calPickingEnd, setCalPickingEnd] = useState(false);
+  const [calError, setCalError] = useState<string | null>(null);
+  const [calMonth, setCalMonth] = useState<{ year: number; month: number }>(() => {
+    const anchor = initialRange.from || initialRange.to || localTodayIso();
+    const [y, m] = anchor.split("-").map(Number);
+    return { year: y, month: m - 1 };
+  });
   const [selectedProjectKey, setSelectedProjectKey] = useState<string>(() => readLocal(STORAGE_PROJECT_KEY) ?? "");
   const [selectedSessionId, setSelectedSessionId] = useState<string>(() => {
     const savedProj = readLocal(STORAGE_PROJECT_KEY) ?? "";
@@ -320,17 +376,23 @@ export function UsagePanel({ session, notify }: Props) {
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const hasCustomRange = Boolean(fromDay || toDay);
 
   useEffect(() => {
     writeLocal(STORAGE_PERIOD_KEY, period);
   }, [period]);
 
   useEffect(() => {
+    writeLocal(STORAGE_FROM_KEY, fromDay);
+    writeLocal(STORAGE_TO_KEY, toDay);
+  }, [fromDay, toDay]);
+
+  useEffect(() => {
     writeLocal(STORAGE_PROJECT_KEY, selectedProjectKey);
     writeLocal(STORAGE_SESSION_KEY, selectedProjectKey ? selectedSessionId : "");
   }, [selectedProjectKey, selectedSessionId]);
 
-  const fetchUsage = useCallback(async (targetPeriod: UsagePeriod) => {
+  const fetchUsage = useCallback(async (targetPeriod: UsagePeriod, targetFrom: string, targetTo: string) => {
     abortRef.current?.abort();
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     abortRef.current = controller;
@@ -339,7 +401,14 @@ export function UsagePanel({ session, notify }: Props) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/usage?period=${encodeURIComponent(targetPeriod)}`, {
+      const qs = new URLSearchParams();
+      if (targetFrom || targetTo) {
+        if (targetFrom) qs.set("from", targetFrom);
+        if (targetTo) qs.set("to", targetTo);
+      } else {
+        qs.set("period", targetPeriod);
+      }
+      const res = await fetch(`/api/usage?${qs.toString()}`, {
         cache: "no-store",
         signal: controller?.signal,
       });
@@ -351,13 +420,20 @@ export function UsagePanel({ session, notify }: Props) {
       setData(body as UsageApiResponse);
       log.debug("loaded usage data", {
         period: targetPeriod,
+        from: targetFrom || null,
+        to: targetTo || null,
         projects: body?.totals?.projects ?? 0,
         models: Array.isArray(body?.models) ? body.models.length : 0,
       });
     } catch (err: any) {
       if (reqSeq !== requestSeqRef.current || err?.name === "AbortError") return;
       const msg = String(err?.message ?? err ?? "Failed to load usage");
-      log.warn("failed to load /api/usage", { period: targetPeriod, error: msg });
+      log.warn("failed to load /api/usage", {
+        period: targetPeriod,
+        from: targetFrom || null,
+        to: targetTo || null,
+        error: msg,
+      });
       setError(msg);
     } finally {
       if (reqSeq === requestSeqRef.current) {
@@ -367,11 +443,11 @@ export function UsagePanel({ session, notify }: Props) {
   }, []);
 
   useEffect(() => {
-    void fetchUsage(period);
+    void fetchUsage(period, fromDay, toDay);
     return () => {
       abortRef.current?.abort();
     };
-  }, [period, fetchUsage]);
+  }, [period, fromDay, toDay, fetchUsage]);
 
   useEffect(() => {
     if (session.statuspagePort) return;
@@ -510,10 +586,113 @@ export function UsagePanel({ session, notify }: Props) {
     browserHostname,
     {
       period,
+      from: fromDay || null,
+      to: toDay || null,
       project: selectedProjectKey || null,
       session: selectedProjectKey && selectedSessionId ? selectedSessionId : null,
     },
   );
+
+  const activeDaysSet = useMemo(() => new Set(data?.active_days ?? []), [data?.active_days]);
+  const calendarCells = useMemo(() => buildCalendarMonthCells(calMonth.year, calMonth.month), [calMonth.year, calMonth.month]);
+  const activeRangeLabel = useMemo(
+    () => formatUsageRangeLabel(data?.period ?? period, data?.date_range ?? { from: fromDay || null, to: toDay || null }),
+    [data?.period, data?.date_range, period, fromDay, toDay],
+  );
+  const calendarTriggerLabel = useMemo(() => {
+    if (!hasCustomRange) return "Dates";
+    if (fromDay && toDay) return fromDay === toDay ? fromDay : `${fromDay} → ${toDay}`;
+    return fromDay ? `From ${fromDay}` : `Until ${toDay}`;
+  }, [hasCustomRange, fromDay, toDay]);
+  const calendarCopyText = useMemo(() => {
+    const activeList = data?.active_days ?? [];
+    return [
+      `Selected Range: ${activeRangeLabel}`,
+      `Active Usage Days (${activeList.length}): ${activeList.length > 0 ? activeList.join(", ") : "none"}`,
+    ].join("\n");
+  }, [activeRangeLabel, data?.active_days]);
+
+  const toggleCalendarOpen = () => {
+    setCalendarOpen((prev) => {
+      const next = !prev;
+      setCalError(null);
+      if (next) {
+        const activeList = data?.active_days ?? [];
+        const latestActive = activeList.length > 0 ? activeList[activeList.length - 1] : "";
+        const anchor =
+          (isValidIsoDay(fromDay) ? fromDay : "") ||
+          (isValidIsoDay(toDay) ? toDay : "") ||
+          (isValidIsoDay(latestActive) ? latestActive : "") ||
+          localTodayIso();
+        const [y, m] = anchor.split("-").map(Number);
+        setCalMonth({ year: y, month: m - 1 });
+      } else {
+        setCalPickingEnd(false);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectPreset = (nextPeriod: UsagePeriod) => {
+    setPeriod(nextPeriod);
+    setFromDay("");
+    setToDay("");
+    setCalPickingEnd(false);
+    setCalError(null);
+  };
+
+  const handleCalendarDayClick = (clickedDay: string) => {
+    setCalError(null);
+    const next = nextDateRangeOnDayClick({ from: fromDay, to: toDay, pickingEnd: calPickingEnd }, clickedDay);
+    setFromDay(next.from);
+    setToDay(next.to);
+    setCalPickingEnd(next.pickingEnd);
+  };
+
+  const handleDateInputChange = (which: "from" | "to", value: string) => {
+    const cleaned = value.trim();
+    const nextFrom = which === "from" ? cleaned : fromDay;
+    const nextTo = which === "to" ? cleaned : toDay;
+    if (cleaned && !isValidIsoDay(cleaned)) {
+      setCalError(`Invalid ${which} date (expected YYYY-MM-DD)`);
+      return;
+    }
+    if (nextFrom && nextTo && nextFrom > nextTo) {
+      setCalError("From date must be on or before To date");
+      return;
+    }
+    setCalError(null);
+    setCalPickingEnd(false);
+    setFromDay(nextFrom);
+    setToDay(nextTo);
+    const anchor = cleaned || nextFrom || nextTo;
+    if (anchor && isValidIsoDay(anchor)) {
+      const [y, m] = anchor.split("-").map(Number);
+      setCalMonth({ year: y, month: m - 1 });
+    }
+  };
+
+  const handleClearDateRange = () => {
+    setFromDay("");
+    setToDay("");
+    setCalPickingEnd(false);
+    setCalError(null);
+  };
+
+  const shiftCalMonth = (delta: number) => {
+    setCalMonth((prev) => {
+      let nextMonth = prev.month + delta;
+      let nextYear = prev.year;
+      if (nextMonth < 0) {
+        nextMonth = 11;
+        nextYear -= 1;
+      } else if (nextMonth > 11) {
+        nextMonth = 0;
+        nextYear += 1;
+      }
+      return { year: nextYear, month: nextMonth };
+    });
+  };
 
   const visibleTreeProjects = useMemo(() => {
     const all = data?.projects ?? [];
@@ -557,7 +736,7 @@ export function UsagePanel({ session, notify }: Props) {
         activeSession?.last_ts ? `Last: ${activeSession.last_ts}` : "",
       ].filter(Boolean);
       return [
-        formatTotalsCopy(scoped.scopeTitle, data.period, scoped.totals),
+        formatTotalsCopy(scoped.scopeTitle, activeRangeLabel, scoped.totals),
         "",
         ...metaLines,
         "",
@@ -569,7 +748,7 @@ export function UsagePanel({ session, notify }: Props) {
     if (selectedProjectKey) {
       const sessions = activeProject?.sessions ?? [];
       return [
-        formatTotalsCopy(scoped.scopeTitle, data.period, scoped.totals),
+        formatTotalsCopy(scoped.scopeTitle, activeRangeLabel, scoped.totals),
         "",
         `Models (${scoped.models.length}):`,
         formatModelsCopy(scoped.models),
@@ -580,7 +759,7 @@ export function UsagePanel({ session, notify }: Props) {
       ].join("\n");
     }
     return [
-      formatTotalsCopy(scoped.scopeTitle, data.period, scoped.totals),
+      formatTotalsCopy(scoped.scopeTitle, activeRangeLabel, scoped.totals),
       "",
       `Models (${scoped.models.length}):`,
       formatModelsCopy(scoped.models),
@@ -589,21 +768,23 @@ export function UsagePanel({ session, notify }: Props) {
       `Projects (${data.projects.length}):`,
       treeCopyText,
     ].join("\n");
-  }, [data, scoped, selectedProjectKey, selectedSessionId, activeProject, activeSession, sessionDisplayName, treeCopyText]);
+  }, [data, scoped, activeRangeLabel, selectedProjectKey, selectedSessionId, activeProject, activeSession, sessionDisplayName, treeCopyText]);
+
+  const todayIso = localTodayIso();
 
   return (
     <div className="p-3 space-y-3 text-xs overflow-x-hidden" data-testid="usage-panel">
-      {/* Header toolbar: period selector (default: Today), Refresh, Copy All */}
+      {/* Header toolbar: period selector (default: Today), calendar picker, Refresh, Copy All */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-border">
-        <div className="flex items-center gap-1" role="group" aria-label="Usage period">
+        <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Usage period">
           {PERIODS.map((p) => (
             <button
               key={p.id}
               type="button"
-              onClick={() => setPeriod(p.id)}
+              onClick={() => handleSelectPreset(p.id)}
               className={cn(
                 "px-2 py-0.5 rounded text-[11px] font-medium border transition-colors",
-                period === p.id
+                !hasCustomRange && period === p.id
                   ? "bg-primary/15 text-foreground border-primary/50"
                   : "bg-muted/30 text-muted-foreground border-border hover:text-foreground",
               )}
@@ -611,6 +792,22 @@ export function UsagePanel({ session, notify }: Props) {
               {p.label}
             </button>
           ))}
+          <button
+            type="button"
+            data-testid="usage-calendar-trigger"
+            aria-expanded={calendarOpen}
+            onClick={toggleCalendarOpen}
+            title="Pick a single day or date range"
+            className={cn(
+              "inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border transition-colors",
+              hasCustomRange
+                ? "bg-primary/15 text-foreground border-primary/50"
+                : "bg-muted/30 text-muted-foreground border-border hover:text-foreground",
+            )}
+          >
+            <Calendar className="h-3 w-3 shrink-0" />
+            <span>{calendarTriggerLabel}</span>
+          </button>
         </div>
         <div className="flex items-center gap-1.5">
           {data && scoped && (
@@ -623,7 +820,7 @@ export function UsagePanel({ session, notify }: Props) {
           )}
           <button
             type="button"
-            onClick={() => void fetchUsage(period)}
+            onClick={() => void fetchUsage(period, fromDay, toDay)}
             disabled={loading}
             title="Refresh usage data"
             className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-50"
@@ -633,6 +830,145 @@ export function UsagePanel({ session, notify }: Props) {
           </button>
         </div>
       </div>
+
+      {/* Collapsible calendar day & date-range picker (collapsed by default) */}
+      {calendarOpen && (
+        <div
+          className="border border-border rounded-md bg-card/60 p-2.5 space-y-2"
+          data-testid="usage-calendar-popover"
+        >
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                aria-label="Previous month"
+                onClick={() => shiftCalMonth(-1)}
+                className="p-1 rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground"
+              >
+                <ChevronLeft className="h-3 w-3" />
+              </button>
+              <span className="font-mono text-[11px] font-semibold text-foreground px-1" data-testid="usage-cal-month-label">
+                {MONTH_NAMES[calMonth.month]} {calMonth.year}
+              </span>
+              <button
+                type="button"
+                aria-label="Next month"
+                onClick={() => shiftCalMonth(1)}
+                className="p-1 rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground"
+              >
+                <ChevronRight className="h-3 w-3" />
+              </button>
+            </div>
+            <CopyButton
+              text={calendarCopyText}
+              title="Copy date range and active days"
+              onCopied={() => notify?.("Copied usage date range")}
+            />
+          </div>
+
+          <div className="grid grid-cols-7 gap-0.5 text-center font-mono text-[10px] text-muted-foreground">
+            {WEEKDAYS.map((wd) => (
+              <span key={wd} className="py-0.5">
+                {wd}
+              </span>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-7 gap-0.5" data-testid="usage-cal-grid">
+            {calendarCells.map((cell, idx) => {
+              if (!cell.day) {
+                return <span key={`empty-${idx}`} className="h-6" aria-hidden="true" />;
+              }
+              const hasUsage = activeDaysSet.has(cell.day);
+              const isSelected = cell.day === fromDay || cell.day === toDay;
+              const isInRange =
+                !isSelected &&
+                Boolean(
+                  (fromDay && toDay && cell.day > fromDay && cell.day < toDay) ||
+                    (fromDay && !toDay && cell.day > fromDay) ||
+                    (!fromDay && toDay && cell.day < toDay),
+                );
+              const isToday = cell.day === todayIso;
+              return (
+                <button
+                  key={cell.day}
+                  type="button"
+                  data-cal-day={cell.day}
+                  data-active-day={hasUsage ? "true" : "false"}
+                  aria-pressed={isSelected}
+                  title={hasUsage ? `${cell.day} (has recorded usage)` : cell.day}
+                  onClick={() => handleCalendarDayClick(cell.day)}
+                  className={cn(
+                    "relative h-6 rounded font-mono text-[10px] border transition-colors flex items-center justify-center",
+                    isSelected
+                      ? "bg-primary text-primary-foreground border-primary font-bold"
+                      : isInRange
+                        ? "bg-primary/20 text-foreground border-primary/30"
+                        : isToday
+                          ? "border-border text-foreground bg-muted/30"
+                          : "border-transparent text-muted-foreground hover:bg-muted/40 hover:text-foreground",
+                    hasUsage && !isSelected && "text-foreground font-semibold",
+                  )}
+                >
+                  <span>{cell.dayNum}</span>
+                  {hasUsage && (
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "absolute bottom-0.5 left-1/2 -translate-x-1/2 h-1 w-1 rounded-full",
+                        isSelected ? "bg-primary-foreground" : "bg-green-500",
+                      )}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 pt-2 border-t border-border">
+            <label className="flex flex-col gap-0.5 text-[10px] font-mono text-muted-foreground">
+              <span>From</span>
+              <input
+                type="date"
+                aria-label="From date"
+                data-testid="usage-date-from"
+                value={fromDay}
+                onChange={(e) => handleDateInputChange("from", e.target.value)}
+                className="px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[11px]"
+              />
+            </label>
+            <label className="flex flex-col gap-0.5 text-[10px] font-mono text-muted-foreground">
+              <span>To</span>
+              <input
+                type="date"
+                aria-label="To date"
+                data-testid="usage-date-to"
+                value={toDay}
+                onChange={(e) => handleDateInputChange("to", e.target.value)}
+                className="px-1.5 py-0.5 rounded border border-border bg-background text-foreground font-mono text-[11px]"
+              />
+            </label>
+          </div>
+
+          {calError && (
+            <div className="text-[10px] font-mono text-red-400" data-testid="usage-cal-error">
+              {calError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-muted-foreground">
+            <span>{calPickingEnd ? "Click a 2nd day for range" : "Click 1 day or 2 for range"}</span>
+            <button
+              type="button"
+              data-testid="usage-date-clear"
+              onClick={handleClearDateRange}
+              className="px-1.5 py-0.5 rounded border border-border bg-muted/40 text-muted-foreground hover:text-foreground"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Breadcrumb when viewing a Project or Session node */}
       {selectedProjectKey && (
@@ -715,14 +1051,14 @@ export function UsagePanel({ session, notify }: Props) {
                 className="flex flex-wrap items-center justify-between gap-2 p-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px]"
               >
                 <span>
-                  No recorded usage for <b>{scoped.scopeTitle}</b> in <b>{data.period}</b>.
+                  No recorded usage for <b>{scoped.scopeTitle}</b> in <b>{activeRangeLabel}</b>.
                 </span>
                 <div className="flex items-center gap-1.5">
-                  {period !== "all" && (
+                  {(period !== "all" || hasCustomRange) && (
                     <button
                       type="button"
                       className="px-1.5 py-0.5 rounded border border-amber-500/40 bg-background/40 hover:bg-background/70 text-[10px]"
-                      onClick={() => setPeriod("all")}
+                      onClick={() => handleSelectPreset("all")}
                     >
                       Show All Time
                     </button>
@@ -755,7 +1091,7 @@ export function UsagePanel({ session, notify }: Props) {
                 </span>
               </button>
               <CopyButton
-                text={formatTotalsCopy(scoped.scopeTitle, data.period, scoped.totals)}
+                text={formatTotalsCopy(scoped.scopeTitle, activeRangeLabel, scoped.totals)}
                 title="Copy usage totals"
                 onCopied={() => notify?.("Copied usage totals")}
               />

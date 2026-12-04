@@ -1006,3 +1006,164 @@ def test_usage_db_migrates_legacy_schema_without_kind_column(tmp_path: Path) -> 
     conn.close()
     assert "kind" in cols
     assert stale == []
+
+
+def _seed_multiday_usage_db(tmp_path: Path) -> tuple[Path, Path]:
+    sessions_dir = tmp_path / "sessions"
+    proj_dir = sessions_dir / "--workspace-cal--"
+    proj_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+
+    local_tz = datetime.now().astimezone().tzinfo
+    assert local_tz is not None
+    ts_d1 = datetime(2026, 5, 10, 12, 0, 0, tzinfo=local_tz).isoformat()
+    ts_d2 = datetime(2026, 5, 12, 12, 0, 0, tzinfo=local_tz).isoformat()
+    ts_d3 = datetime(2026, 5, 15, 12, 0, 0, tzinfo=local_tz).isoformat()
+    ts_d4 = datetime(2026, 5, 20, 12, 0, 0, tzinfo=local_tz).isoformat()
+
+    (proj_dir / "cal.jsonl").write_text(
+        _session_header("sess-cal", "/workspace/cal", ts_d1)
+        + _assistant_turn(ts=ts_d1, provider="anthropic", model="m1", inp=100, out=50, cost_total=1.0)
+        + _assistant_turn(ts=ts_d2, provider="anthropic", model="m1", inp=100, out=50, cost_total=2.0)
+        + _assistant_turn(ts=ts_d3, provider="anthropic", model="m1", inp=100, out=50, cost_total=4.0)
+        + _assistant_turn(ts=ts_d4, provider="anthropic", model="m1", inp=100, out=50, cost_total=8.0),
+        encoding="utf-8",
+    )
+    usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
+    return db_path, sessions_dir
+
+
+def test_query_usage_single_day_range(tmp_path: Path) -> None:
+    db_path, _ = _seed_multiday_usage_db(tmp_path)
+    data = usage_db.query_usage(from_day="2026-05-12", to_day="2026-05-12", db_path=db_path)
+    assert data["period"] == "custom"
+    assert data["date_range"] == {"from": "2026-05-12", "to": "2026-05-12"}
+    assert data["totals"]["cost_usd"] == pytest.approx(2.0)
+    assert data["totals"]["turns"] == 1
+
+
+def test_query_usage_bounded_date_range(tmp_path: Path) -> None:
+    db_path, _ = _seed_multiday_usage_db(tmp_path)
+    data = usage_db.query_usage(from_day="2026-05-12", to_day="2026-05-15", db_path=db_path)
+    assert data["period"] == "custom"
+    assert data["date_range"] == {"from": "2026-05-12", "to": "2026-05-15"}
+    assert data["totals"]["cost_usd"] == pytest.approx(6.0)
+    assert data["totals"]["turns"] == 2
+
+
+def test_query_usage_open_ended_from_range(tmp_path: Path) -> None:
+    db_path, _ = _seed_multiday_usage_db(tmp_path)
+    data = usage_db.query_usage(from_day="2026-05-15", db_path=db_path)
+    assert data["period"] == "custom"
+    assert data["date_range"] == {"from": "2026-05-15", "to": None}
+    assert data["totals"]["cost_usd"] == pytest.approx(12.0)
+
+
+def test_query_usage_open_ended_to_range(tmp_path: Path) -> None:
+    db_path, _ = _seed_multiday_usage_db(tmp_path)
+    data = usage_db.query_usage(to_day="2026-05-12", db_path=db_path)
+    assert data["period"] == "custom"
+    assert data["date_range"] == {"from": None, "to": "2026-05-12"}
+    assert data["totals"]["cost_usd"] == pytest.approx(3.0)
+
+
+def test_query_usage_returns_sorted_active_days(tmp_path: Path) -> None:
+    db_path, _ = _seed_multiday_usage_db(tmp_path)
+    data = usage_db.query_usage(from_day="2026-05-12", to_day="2026-05-12", db_path=db_path)
+    assert data["active_days"] == ["2026-05-10", "2026-05-12", "2026-05-15", "2026-05-20"]
+
+
+def test_query_usage_rejects_malformed_date(tmp_path: Path) -> None:
+    db_path = tmp_path / "missing.db"
+    for bad in ("2026-5-1", "not-a-date", "2026-02-30", "2026-13-01"):
+        with pytest.raises(ValueError, match="invalid from date"):
+            usage_db.query_usage(from_day=bad, db_path=db_path)
+        with pytest.raises(ValueError, match="invalid to date"):
+            usage_db.query_usage(to_day=bad, db_path=db_path)
+
+
+def test_query_usage_rejects_inverted_date_range(tmp_path: Path) -> None:
+    db_path = tmp_path / "missing.db"
+    with pytest.raises(ValueError, match="must be <= to"):
+        usage_db.query_usage(from_day="2026-05-20", to_day="2026-05-10", db_path=db_path)
+
+
+def test_statuspage_server_usage_filters_date_range(tmp_path: Path) -> None:
+    db_path, sessions_dir = _seed_multiday_usage_db(tmp_path)
+    stop_event = threading.Event()
+    server = statuspage_server.StatusPageHTTPServer(
+        ("127.0.0.1", 0),
+        statuspage_server.StatusPageHandler,
+        targets=[],
+        multi_repo=True,
+        hub_mode=True,
+        stop_event=stop_event,
+        usage_db_path=db_path,
+        usage_sessions_dir=sessions_dir,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/api/usage?from=2026-05-12&to=2026-05-15"
+        with urlopen(url, timeout=5) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["period"] == "custom"
+        assert data["date_range"] == {"from": "2026-05-12", "to": "2026-05-15"}
+        assert data["active_days"] == ["2026-05-10", "2026-05-12", "2026-05-15", "2026-05-20"]
+        assert data["totals"]["cost_usd"] == pytest.approx(6.0)
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_statuspage_server_usage_rejects_malformed_date(tmp_path: Path) -> None:
+    stop_event = threading.Event()
+    server = statuspage_server.StatusPageHTTPServer(
+        ("127.0.0.1", 0),
+        statuspage_server.StatusPageHandler,
+        targets=[],
+        multi_repo=True,
+        hub_mode=True,
+        stop_event=stop_event,
+        usage_db_path=tmp_path / "usage.db",
+        usage_sessions_dir=tmp_path / "sessions",
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(HTTPError) as exc_info:
+            urlopen(f"http://127.0.0.1:{server.server_port}/api/usage?from=2026-02-30", timeout=5)
+        assert exc_info.value.code == 400
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_statuspage_server_usage_rejects_inverted_range(tmp_path: Path) -> None:
+    stop_event = threading.Event()
+    server = statuspage_server.StatusPageHTTPServer(
+        ("127.0.0.1", 0),
+        statuspage_server.StatusPageHandler,
+        targets=[],
+        multi_repo=True,
+        hub_mode=True,
+        stop_event=stop_event,
+        usage_db_path=tmp_path / "usage.db",
+        usage_sessions_dir=tmp_path / "sessions",
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(HTTPError) as exc_info:
+            urlopen(f"http://127.0.0.1:{server.server_port}/api/usage?from=2026-05-20&to=2026-05-10", timeout=5)
+        assert exc_info.value.code == 400
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

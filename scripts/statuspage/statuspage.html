@@ -291,6 +291,53 @@ __SHARED_THEME_CSS__
   }
   .usage-period-btn:hover { color: var(--text-1); border-color: var(--info); }
   .usage-period-btn.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
+  .usage-cal-wrap { position: relative; display: inline-flex; align-items: center; }
+  .usage-cal-trigger { display: inline-flex; align-items: center; gap: 5px; }
+  .usage-cal-popover {
+    position: absolute; top: calc(100% + 6px); left: 0; z-index: 40; width: 280px;
+    padding: 12px; border-radius: 10px; border: 1px solid var(--border-strong);
+    background: var(--surface-1); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .usage-cal-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .usage-cal-month { font: 600 12px var(--mono); color: var(--text-1); }
+  .usage-cal-nav {
+    padding: 2px 8px; border-radius: 5px; border: 1px solid var(--border); background: var(--surface-2);
+    color: var(--text-2); font: 600 12px var(--mono); cursor: pointer;
+  }
+  .usage-cal-nav:hover { color: var(--text-1); border-color: var(--info); }
+  .usage-cal-weekdays, .usage-cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; }
+  .usage-cal-weekdays span { text-align: center; font: 600 10px var(--mono); color: var(--text-3); padding: 2px 0; }
+  .usage-cal-empty { height: 28px; }
+  .usage-cal-day {
+    position: relative; height: 28px; border-radius: 6px; border: 1px solid transparent;
+    background: transparent; color: var(--text-2); font: 500 11px var(--mono); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; padding: 0;
+  }
+  .usage-cal-day:hover { background: var(--surface-hover); color: var(--text-1); border-color: var(--border-strong); }
+  .usage-cal-day.is-today { border-color: var(--border-strong); color: var(--text-1); }
+  .usage-cal-day.has-usage { color: var(--text-1); font-weight: 700; }
+  .usage-cal-day.has-usage::after {
+    content: ""; position: absolute; bottom: 2px; left: 50%; transform: translateX(-50%);
+    width: 4px; height: 4px; border-radius: 999px; background: var(--ok);
+  }
+  .usage-cal-day.in-range { background: var(--info-soft); color: var(--text-1); }
+  .usage-cal-day.selected { background: var(--info); color: #ffffff; border-color: var(--info); font-weight: 700; }
+  .usage-cal-day.selected.has-usage::after { background: #ffffff; }
+  .usage-cal-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .usage-cal-field { display: flex; flex-direction: column; gap: 3px; font: 600 10px var(--mono); color: var(--text-3); }
+  .usage-cal-field input[type="date"] {
+    padding: 4px 6px; border-radius: 5px; border: 1px solid var(--border-strong);
+    background: var(--surface-0); color: var(--text-1); font: 11px var(--mono); width: 100%; box-sizing: border-box;
+  }
+  .usage-cal-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .usage-cal-hint { font: 10px var(--mono); color: var(--text-3); }
+  .usage-cal-error { font: 600 11px var(--mono); color: var(--bad); }
+  .usage-cal-clear {
+    padding: 3px 8px; border-radius: 5px; border: 1px solid var(--border-strong); background: var(--surface-2);
+    color: var(--text-2); font: 600 11px var(--mono); cursor: pointer;
+  }
+  .usage-cal-clear:hover { color: var(--text-1); border-color: var(--info); }
   .usage-controls-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 240px; justify-content: flex-end; }
   .usage-search {
     flex: 1 1 180px; max-width: 280px; min-width: 140px; padding: 6px 10px; border-radius: 6px;
@@ -445,6 +492,29 @@ __SHARED_THEME_CSS__
         <button type="button" class="usage-period-btn" data-usage-period="7d">7d</button>
         <button type="button" class="usage-period-btn" data-usage-period="30d">30d</button>
         <button type="button" class="usage-period-btn" data-usage-period="all">All Time</button>
+        <div class="usage-cal-wrap" id="usage-calendar-wrap">
+          <button type="button" id="usage-calendar-trigger" class="usage-period-btn usage-cal-trigger" aria-expanded="false" aria-controls="usage-calendar-popover" title="Pick a single day or custom date range">📅 Dates</button>
+          <div id="usage-calendar-popover" class="usage-cal-popover" style="display:none" role="dialog" aria-label="Usage date range picker">
+            <div class="usage-cal-head">
+              <button type="button" id="usage-cal-prev" class="usage-cal-nav" aria-label="Previous month">‹</button>
+              <span id="usage-cal-month-label" class="usage-cal-month"></span>
+              <button type="button" id="usage-cal-next" class="usage-cal-nav" aria-label="Next month">›</button>
+            </div>
+            <div class="usage-cal-weekdays" aria-hidden="true">
+              <span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span>
+            </div>
+            <div id="usage-cal-grid" class="usage-cal-grid"></div>
+            <div class="usage-cal-inputs">
+              <label class="usage-cal-field">From<input type="date" id="usage-date-from" aria-label="From date"></label>
+              <label class="usage-cal-field">To<input type="date" id="usage-date-to" aria-label="To date"></label>
+            </div>
+            <div id="usage-cal-error" class="usage-cal-error" style="display:none"></div>
+            <div class="usage-cal-foot">
+              <span id="usage-cal-hint" class="usage-cal-hint">Click 1 day or 2 for range</span>
+              <button type="button" id="usage-date-clear" class="usage-cal-clear">Clear</button>
+            </div>
+          </div>
+        </div>
       </div>
       <div class="usage-controls-right">
         <input id="usage-search" class="usage-search" type="search" placeholder="Filter models…" aria-label="Filter models">
@@ -1266,6 +1336,13 @@ let hubReposSnapshot = null;
 let lastFaviconReady = null;
 let activeView = "status";
 let usagePeriod = "today";
+let usageFromDay = "";
+let usageToDay = "";
+let usageCalendarOpen = false;
+let usageCalYear = new Date().getFullYear();
+let usageCalMonth = new Date().getMonth(); // 0-11
+let usageCalPickPhase = 0; // 0 = next click picks single day; 1 = next click completes range
+let usageCalError = "";
 let usageSearchQuery = "";
 let usageSidebarFilter = "";
 let usageSelectedProject = "";
@@ -1284,6 +1361,8 @@ const REPOS_SECTION_OPEN_KEY = "work-status-repos-open";
 const USAGE_TREE_OPEN_KEY = "work-status-usage-tree-open";
 const USAGE_EXPANDED_PROJECTS_KEY = "work-status-usage-expanded-projects";
 const USAGE_PERIOD_KEY = "work-status-usage-period";
+const USAGE_FROM_KEY = "work-status-usage-from";
+const USAGE_TO_KEY = "work-status-usage-to";
 const USAGE_PROJECT_KEY = "work-status-usage-project";
 const USAGE_SESSION_KEY = "work-status-usage-session";
 const USAGE_SEARCH_KEY = "work-status-usage-search";
@@ -1861,6 +1940,144 @@ function shortDate(iso) {
   return `${y}-${m}-${day}`;
 }
 
+const ISO_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const CAL_MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+
+function isValidIsoDay(val) {
+  if (typeof val !== "string" || !ISO_DAY_PATTERN.test(val)) return false;
+  const parts = val.split("-").map(Number);
+  const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  return dt.getUTCFullYear() === parts[0] && dt.getUTCMonth() + 1 === parts[1] && dt.getUTCDate() === parts[2];
+}
+
+function localTodayIso() {
+  const d = new Date();
+  return `${String(d.getFullYear()).padStart(4, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function hasCustomDateRange() {
+  return Boolean(usageFromDay || usageToDay);
+}
+
+function formatUsageRangeLabel(raw) {
+  const dr = (raw && raw.date_range) || null;
+  const f = (dr && dr.from) || (hasCustomDateRange() ? usageFromDay : "");
+  const t = (dr && dr.to) || (hasCustomDateRange() ? usageToDay : "");
+  if (f && t) return f === t ? f : `${f} → ${t}`;
+  if (f) return `from ${f}`;
+  if (t) return `until ${t}`;
+  return (raw && raw.period) || usagePeriod;
+}
+
+function syncCalendarMonthToAnchor() {
+  const activeDays = (usageData && Array.isArray(usageData.active_days)) ? usageData.active_days : [];
+  const latestActive = activeDays.length ? activeDays[activeDays.length - 1] : "";
+  const anchor = (isValidIsoDay(usageFromDay) && usageFromDay)
+    || (isValidIsoDay(usageToDay) && usageToDay)
+    || (isValidIsoDay(latestActive) && latestActive)
+    || localTodayIso();
+  const parts = anchor.split("-").map(Number);
+  usageCalYear = parts[0];
+  usageCalMonth = parts[1] - 1;
+}
+
+function syncCalendarTriggerLabel() {
+  const trigger = document.getElementById("usage-calendar-trigger");
+  if (!trigger) return;
+  const active = hasCustomDateRange();
+  if (active) {
+    const label = usageFromDay && usageToDay
+      ? (usageFromDay === usageToDay ? usageFromDay : `${usageFromDay} → ${usageToDay}`)
+      : (usageFromDay ? `From ${usageFromDay}` : `Until ${usageToDay}`);
+    trigger.textContent = `📅 ${label}`;
+  } else {
+    trigger.textContent = "📅 Dates";
+  }
+  if (trigger.classList) trigger.classList.toggle("active", active);
+  trigger.setAttribute("aria-expanded", usageCalendarOpen ? "true" : "false");
+}
+
+function renderUsageCalendar() {
+  syncCalendarTriggerLabel();
+  const pop = document.getElementById("usage-calendar-popover");
+  if (pop) pop.style.display = usageCalendarOpen ? "flex" : "none";
+  if (!usageCalendarOpen) return;
+
+  const monthLabel = document.getElementById("usage-cal-month-label");
+  if (monthLabel) monthLabel.textContent = `${CAL_MONTH_NAMES[usageCalMonth] || ""} ${usageCalYear}`;
+
+  const fromInput = document.getElementById("usage-date-from");
+  if (fromInput && "value" in fromInput && fromInput.value !== usageFromDay) fromInput.value = usageFromDay;
+  const toInput = document.getElementById("usage-date-to");
+  if (toInput && "value" in toInput && toInput.value !== usageToDay) toInput.value = usageToDay;
+
+  const errEl = document.getElementById("usage-cal-error");
+  if (errEl) {
+    errEl.textContent = usageCalError;
+    errEl.style.display = usageCalError ? "block" : "none";
+  }
+
+  const hintEl = document.getElementById("usage-cal-hint");
+  if (hintEl) {
+    hintEl.textContent = usageCalPickPhase === 1
+      ? "Click another day for range"
+      : "Click 1 day or 2 for range";
+  }
+
+  const grid = document.getElementById("usage-cal-grid");
+  if (!grid) return;
+
+  const activeSet = new Set((usageData && Array.isArray(usageData.active_days)) ? usageData.active_days : []);
+  const todayStr = localTodayIso();
+  const firstDow = new Date(Date.UTC(usageCalYear, usageCalMonth, 1)).getUTCDay();
+  const daysInMonth = new Date(Date.UTC(usageCalYear, usageCalMonth + 1, 0)).getUTCDate();
+  const ymPrefix = `${String(usageCalYear).padStart(4, "0")}-${String(usageCalMonth + 1).padStart(2, "0")}`;
+
+  const cells = [];
+  for (let i = 0; i < firstDow; i++) {
+    cells.push(`<span class="usage-cal-empty" aria-hidden="true"></span>`);
+  }
+  for (let d = 1; d <= daysInMonth; d++) {
+    const iso = `${ymPrefix}-${String(d).padStart(2, "0")}`;
+    const hasUsage = activeSet.has(iso);
+    const isStart = Boolean(usageFromDay && iso === usageFromDay);
+    const isEnd = Boolean(usageToDay && iso === usageToDay);
+    const isSelected = isStart || isEnd;
+    const isInRange = Boolean(
+      !isSelected && (
+        (usageFromDay && usageToDay && iso > usageFromDay && iso < usageToDay)
+        || (usageFromDay && !usageToDay && iso > usageFromDay)
+        || (!usageFromDay && usageToDay && iso < usageToDay)
+      )
+    );
+    const classes = ["usage-cal-day"];
+    if (hasUsage) classes.push("has-usage");
+    if (iso === todayStr) classes.push("is-today");
+    if (isSelected) classes.push("selected");
+    else if (isInRange) classes.push("in-range");
+    const title = hasUsage ? `${iso} (has recorded usage)` : iso;
+    cells.push(
+      `<button type="button" class="${classes.join(" ")}" data-cal-day="${iso}" data-active-day="${hasUsage ? "1" : "0"}" title="${esc(title)}" aria-pressed="${isSelected ? "true" : "false"}">${d}</button>`
+    );
+  }
+  grid.innerHTML = cells.join("");
+}
+
+function setUsageCalendarOpen(open) {
+  usageCalendarOpen = Boolean(open);
+  if (usageCalendarOpen) {
+    usageCalError = "";
+    syncCalendarMonthToAnchor();
+  } else {
+    usageCalPickPhase = 0;
+    usageCalError = "";
+  }
+  renderUsageCalendar();
+}
+
 function syncUsageUrl(mode) {
   if (activeView !== "usage") return;
   try {
@@ -1868,17 +2085,35 @@ function syncUsageUrl(mode) {
     const basePath = (window.location && window.location.pathname) || "/";
     const params = new URLSearchParams((window.location && window.location.search) || "");
     params.set("view", "usage");
-    params.set("period", usagePeriod);
+    if (hasCustomDateRange()) {
+      params.delete("period");
+      if (usageFromDay) params.set("from", usageFromDay);
+      else params.delete("from");
+      if (usageToDay) params.set("to", usageToDay);
+      else params.delete("to");
+    } else {
+      params.set("period", usagePeriod);
+      params.delete("from");
+      params.delete("to");
+    }
     if (usageSelectedProject) params.set("project", usageSelectedProject);
     else params.delete("project");
     if (usageSelectedProject && usageSelectedSession) params.set("session", usageSelectedSession);
     else params.delete("session");
     const qs = params.toString();
     const nextUrl = qs ? `${basePath}?${qs}` : basePath;
+    const stateObj = {
+      view: "usage",
+      period: usagePeriod,
+      from: usageFromDay,
+      to: usageToDay,
+      project: usageSelectedProject,
+      session: usageSelectedSession,
+    };
     if (mode === "push" && typeof history.pushState === "function") {
-      history.pushState({ view: "usage", period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+      history.pushState(stateObj, "", nextUrl);
     } else if (typeof history.replaceState === "function") {
-      history.replaceState({ view: "usage", period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+      history.replaceState(stateObj, "", nextUrl);
     }
   } catch (_e) {}
 }
@@ -2222,11 +2457,12 @@ function renderUsageView(raw) {
     topPanelHtml = renderTop5ProjectsTable(filteredProjects, Number(t.cost_usd) || 0, Number(t.total_tokens) || 0);
   }
 
+  const rangeLabel = formatUsageRangeLabel(raw);
   const tokenSub = `in ${fmtTok(t.input_tokens)} · out ${fmtTok(t.output_tokens)} · cache R ${fmtTok(t.cache_read_tokens)} / W ${fmtTok(t.cache_write_tokens)}`
     + (t.reasoning_tokens > 0 ? ` · reasoning ${fmtTok(t.reasoning_tokens)}` : "");
   const costSub = (t.cost_usd || 0) === 0 && (t.total_tokens || 0) > 0
     ? "Recorded provider cost ($0.00 / local)"
-    : `${esc(scopeLabel)} · ${esc(raw.period || usagePeriod)}`;
+    : `${esc(scopeLabel)} · ${esc(rangeLabel)}`;
 
   const kpisHtml = `<div class="usage-kpis">
     <div class="usage-kpi">
@@ -2283,15 +2519,16 @@ function renderUsageView(raw) {
   const missingInPeriod = Boolean(usageSelectedProject && (!rawProj || (usageSelectedSession && !rawSess)));
   const emptyPeriodNoticeHtml = missingInPeriod
     ? `<div class="usage-session-strip" data-usage-empty-period="1">
-        <span class="note" style="margin:0;color:var(--warn)">No recorded usage for <b>${esc(scopeLabel)}</b> in <b>${esc(raw.period || usagePeriod)}</b>.</span>
+        <span class="note" style="margin:0;color:var(--warn)">No recorded usage for <b>${esc(scopeLabel)}</b> in <b>${esc(rangeLabel)}</b>.</span>
         <div style="display:flex;gap:8px;align-items:center">
-          ${usagePeriod !== "all" ? `<button type="button" class="usage-back-btn usage-period-btn" data-usage-period="all">Show All Time</button>` : ""}
+          ${(usagePeriod !== "all" || hasCustomDateRange()) ? `<button type="button" class="usage-back-btn usage-period-btn" data-usage-period="all">Show All Time</button>` : ""}
           <button type="button" class="usage-back-btn" data-usage-crumb="all">All Projects</button>
         </div>
       </div>`
     : "";
 
   container.innerHTML = `${breadcrumbHtml}${emptyPeriodNoticeHtml}${sessionStripHtml}${kpisHtml}${topPanelHtml}${modelsPanelHtml}${kindsPanelHtml}`;
+  renderUsageCalendar();
 }
 
 async function fetchUsage(force) {
@@ -2308,8 +2545,16 @@ async function fetchUsage(force) {
     container.innerHTML = `<div class="usage-empty">Loading Pi usage data…</div>`;
   }
   try {
-    const qs = `period=${encodeURIComponent(usagePeriod)}${force ? "&refresh=1" : ""}&ts=${Date.now()}`;
-    const res = await fetch(`/api/usage?${qs}`, { cache: "no-store" });
+    const qp = [];
+    if (hasCustomDateRange()) {
+      if (usageFromDay) qp.push(`from=${encodeURIComponent(usageFromDay)}`);
+      if (usageToDay) qp.push(`to=${encodeURIComponent(usageToDay)}`);
+    } else {
+      qp.push(`period=${encodeURIComponent(usagePeriod)}`);
+    }
+    if (force) qp.push("refresh=1");
+    qp.push(`ts=${Date.now()}`);
+    const res = await fetch(`/api/usage?${qp.join("&")}`, { cache: "no-store" });
     const data = await res.json();
     if (reqSeq !== usageRequestSeq) return;
     if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
@@ -2328,6 +2573,8 @@ async function fetchUsage(force) {
 function persistUsageSelection() {
   writeStorage(ACTIVE_VIEW_KEY, activeView);
   writeStorage(USAGE_PERIOD_KEY, usagePeriod);
+  writeStorage(USAGE_FROM_KEY, usageFromDay);
+  writeStorage(USAGE_TO_KEY, usageToDay);
   writeStorage(USAGE_PROJECT_KEY, usageSelectedProject);
   writeStorage(USAGE_SESSION_KEY, usageSelectedSession);
   writeStorage(USAGE_SEARCH_KEY, usageSearchQuery);
@@ -2364,12 +2611,14 @@ function syncViewTabClasses() {
     document.querySelectorAll('.repo-tab[data-view-tab="status"]').forEach((btn) => {
       if (btn && btn.classList) btn.classList.toggle("active", !isUsage);
     });
+    const customRangeActive = hasCustomDateRange();
     document.querySelectorAll(".usage-period-btn[data-usage-period]").forEach((btn) => {
       if (btn && btn.classList) {
-        btn.classList.toggle("active", btn.getAttribute("data-usage-period") === usagePeriod);
+        btn.classList.toggle("active", !customRangeActive && btn.getAttribute("data-usage-period") === usagePeriod);
       }
     });
   }
+  syncCalendarTriggerLabel();
   if (usageData) renderUsageSidebarTree(usageData);
 }
 
@@ -2409,7 +2658,17 @@ function setActiveView(view, opts) {
           const basePath = (window.location && window.location.pathname) || "/";
           if (next === "usage") {
             params.set("view", "usage");
-            params.set("period", usagePeriod);
+            if (hasCustomDateRange()) {
+              params.delete("period");
+              if (usageFromDay) params.set("from", usageFromDay);
+              else params.delete("from");
+              if (usageToDay) params.set("to", usageToDay);
+              else params.delete("to");
+            } else {
+              params.set("period", usagePeriod);
+              params.delete("from");
+              params.delete("to");
+            }
             if (usageSelectedProject) params.set("project", usageSelectedProject);
             else params.delete("project");
             if (usageSelectedProject && usageSelectedSession) params.set("session", usageSelectedSession);
@@ -2417,16 +2676,26 @@ function setActiveView(view, opts) {
           } else {
             params.delete("view");
             params.delete("period");
+            params.delete("from");
+            params.delete("to");
             params.delete("project");
             params.delete("session");
             if (activeRepoSlug && !/^\/r\/[^/]+/.test(basePath)) params.set("repo", activeRepoSlug);
           }
           const qs = params.toString();
           const nextUrl = qs ? `${basePath}?${qs}` : basePath;
+          const stateObj = {
+            view: next,
+            period: usagePeriod,
+            from: usageFromDay,
+            to: usageToDay,
+            project: usageSelectedProject,
+            session: usageSelectedSession,
+          };
           if (opts && opts.pushHistory && typeof history.pushState === "function") {
-            history.pushState({ view: next, period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+            history.pushState(stateObj, "", nextUrl);
           } else {
-            history.replaceState({ view: next, period: usagePeriod, project: usageSelectedProject, session: usageSelectedSession }, "", nextUrl);
+            history.replaceState(stateObj, "", nextUrl);
           }
         }
       }
@@ -2539,11 +2808,84 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
       }
       return;
     }
+    const calTrigger = event.target instanceof Element ? event.target.closest("#usage-calendar-trigger") : null;
+    if (calTrigger) {
+      setUsageCalendarOpen(!usageCalendarOpen);
+      return;
+    }
+    const calPrev = event.target instanceof Element ? event.target.closest("#usage-cal-prev") : null;
+    if (calPrev) {
+      usageCalMonth -= 1;
+      if (usageCalMonth < 0) { usageCalMonth = 11; usageCalYear -= 1; }
+      renderUsageCalendar();
+      return;
+    }
+    const calNext = event.target instanceof Element ? event.target.closest("#usage-cal-next") : null;
+    if (calNext) {
+      usageCalMonth += 1;
+      if (usageCalMonth > 11) { usageCalMonth = 0; usageCalYear += 1; }
+      renderUsageCalendar();
+      return;
+    }
+    const calDayBtn = event.target instanceof Element ? event.target.closest("[data-cal-day]") : null;
+    if (calDayBtn) {
+      const clickedDay = calDayBtn.getAttribute("data-cal-day") || "";
+      if (isValidIsoDay(clickedDay)) {
+        usageCalError = "";
+        if (usageCalPickPhase === 1 && usageFromDay) {
+          if (clickedDay < usageFromDay) {
+            usageToDay = usageFromDay;
+            usageFromDay = clickedDay;
+          } else {
+            usageToDay = clickedDay;
+          }
+          usageCalPickPhase = 0;
+        } else {
+          usageFromDay = clickedDay;
+          usageToDay = clickedDay;
+          usageCalPickPhase = 1;
+        }
+        persistUsageSelection();
+        syncViewTabClasses();
+        renderUsageCalendar();
+        syncUsageUrl("push");
+        await fetchUsage(false);
+      }
+      return;
+    }
+    const calClearBtn = event.target instanceof Element ? event.target.closest("#usage-date-clear") : null;
+    if (calClearBtn) {
+      const hadCustom = hasCustomDateRange();
+      usageFromDay = "";
+      usageToDay = "";
+      usageCalPickPhase = 0;
+      usageCalError = "";
+      persistUsageSelection();
+      syncViewTabClasses();
+      renderUsageCalendar();
+      if (hadCustom) {
+        syncUsageUrl("push");
+        await fetchUsage(false);
+      }
+      return;
+    }
+    if (usageCalendarOpen) {
+      const insideCal = event.target instanceof Element && event.target.closest("#usage-calendar-wrap");
+      if (!insideCal) {
+        setUsageCalendarOpen(false);
+      }
+    }
     const periodBtn = event.target instanceof Element ? event.target.closest(".usage-period-btn[data-usage-period]") : null;
     if (periodBtn) {
       const nextPeriod = periodBtn.getAttribute("data-usage-period");
-      if (nextPeriod && nextPeriod !== usagePeriod) {
+      const hadCustom = hasCustomDateRange();
+      if (nextPeriod && (nextPeriod !== usagePeriod || hadCustom)) {
         usagePeriod = nextPeriod;
+        usageFromDay = "";
+        usageToDay = "";
+        usageCalPickPhase = 0;
+        usageCalError = "";
+        if (usageCalendarOpen) setUsageCalendarOpen(false);
         persistUsageSelection();
         syncViewTabClasses();
         syncUsageUrl("push");
@@ -2654,6 +2996,48 @@ document.addEventListener("toggle", (event) => {
   savePanel(event.target);
 }, true);
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && usageCalendarOpen) {
+      setUsageCalendarOpen(false);
+    }
+  });
+  document.addEventListener("change", async (event) => {
+    const t = event.target;
+    if (!t || (t.id !== "usage-date-from" && t.id !== "usage-date-to")) return;
+    const fromEl = document.getElementById("usage-date-from");
+    const toEl = document.getElementById("usage-date-to");
+    const nextFrom = String((fromEl && fromEl.value) || "").trim();
+    const nextTo = String((toEl && toEl.value) || "").trim();
+    if (nextFrom && !isValidIsoDay(nextFrom)) {
+      usageCalError = "Invalid From date (expected YYYY-MM-DD)";
+      renderUsageCalendar();
+      return;
+    }
+    if (nextTo && !isValidIsoDay(nextTo)) {
+      usageCalError = "Invalid To date (expected YYYY-MM-DD)";
+      renderUsageCalendar();
+      return;
+    }
+    if (nextFrom && nextTo && nextFrom > nextTo) {
+      usageCalError = "From date must be on or before To date";
+      const errEl = document.getElementById("usage-cal-error");
+      if (errEl) {
+        errEl.textContent = usageCalError;
+        errEl.style.display = "block";
+      }
+      return;
+    }
+    usageCalError = "";
+    usageFromDay = nextFrom;
+    usageToDay = nextTo;
+    usageCalPickPhase = 0;
+    if (nextFrom || nextTo) syncCalendarMonthToAnchor();
+    persistUsageSelection();
+    syncViewTabClasses();
+    renderUsageCalendar();
+    syncUsageUrl("push");
+    await fetchUsage(false);
+  });
   document.addEventListener("input", (event) => {
     const t = event.target;
     if (!t) return;
@@ -2701,11 +3085,27 @@ function applyUrlAndStorageState(fromPopstate) {
   const urlView = params ? params.get("view") : null;
   const urlRepo = params ? params.get("repo") : null;
   const urlPeriod = params ? params.get("period") : null;
+  const rawUrlFrom = params ? (params.get("from") || "").trim() : "";
+  const rawUrlTo = params ? (params.get("to") || "").trim() : "";
+  const hasUrlRange = Boolean(rawUrlFrom || rawUrlTo);
+  const validUrlRange = hasUrlRange
+    && (!rawUrlFrom || isValidIsoDay(rawUrlFrom))
+    && (!rawUrlTo || isValidIsoDay(rawUrlTo))
+    && !(rawUrlFrom && rawUrlTo && rawUrlFrom > rawUrlTo);
   const hasUrlProject = Boolean(params && params.has("project"));
   const hasUrlSession = Boolean(params && params.has("session"));
 
-  if (urlPeriod === "today" || urlPeriod === "7d" || urlPeriod === "30d" || urlPeriod === "all") {
+  if (validUrlRange) {
+    usageFromDay = rawUrlFrom;
+    usageToDay = rawUrlTo;
+  } else if (urlPeriod === "today" || urlPeriod === "7d" || urlPeriod === "30d" || urlPeriod === "all") {
     usagePeriod = urlPeriod;
+    usageFromDay = "";
+    usageToDay = "";
+  } else if (fromPopstate) {
+    usageFromDay = "";
+    usageToDay = "";
+    usagePeriod = "today";
   } else {
     const savedPeriod = readStorage(USAGE_PERIOD_KEY);
     if (savedPeriod === "today" || savedPeriod === "7d" || savedPeriod === "30d" || savedPeriod === "all") {
@@ -2713,10 +3113,24 @@ function applyUrlAndStorageState(fromPopstate) {
     } else {
       usagePeriod = "today";
     }
+    const savedFrom = (readStorage(USAGE_FROM_KEY) || "").trim();
+    const savedTo = (readStorage(USAGE_TO_KEY) || "").trim();
+    if (
+      (savedFrom || savedTo)
+      && (!savedFrom || isValidIsoDay(savedFrom))
+      && (!savedTo || isValidIsoDay(savedTo))
+      && !(savedFrom && savedTo && savedFrom > savedTo)
+    ) {
+      usageFromDay = savedFrom;
+      usageToDay = savedTo;
+    } else {
+      usageFromDay = "";
+      usageToDay = "";
+    }
   }
 
   let resolvedView = "status";
-  if (urlView === "usage" || hasUrlProject) {
+  if (urlView === "usage" || hasUrlProject || validUrlRange) {
     resolvedView = "usage";
   } else if (urlView === "status" || urlRepo) {
     resolvedView = "status";
@@ -2757,9 +3171,11 @@ function applyUrlAndStorageState(fromPopstate) {
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("popstate", () => {
       const prevPeriod = usagePeriod;
+      const prevFrom = usageFromDay;
+      const prevTo = usageToDay;
       const nextView = applyUrlAndStorageState(true);
       if (nextView === "usage") {
-        const needFetch = !usageData || usagePeriod !== prevPeriod;
+        const needFetch = !usageData || usagePeriod !== prevPeriod || usageFromDay !== prevFrom || usageToDay !== prevTo;
         setActiveView("usage", { updateUrl: false, forceFetch: needFetch });
       } else if (activeView !== "status") {
         setActiveView("status", { updateUrl: false });

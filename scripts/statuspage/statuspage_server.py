@@ -1205,12 +1205,18 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                     {"error": f"invalid period: {period!r}; expected one of all, today, 7d, 30d"},
                 )
                 return
+            from_vals = qs.get("from")
+            from_day = (from_vals[0].strip() if from_vals else "") or None
+            to_vals = qs.get("to")
+            to_day = (to_vals[0].strip() if to_vals else "") or None
             refresh_vals = qs.get("refresh")
             force_refresh = bool(refresh_vals and refresh_vals[0].strip().lower() in ("1", "true", "yes"))
             try:
                 usage_mod = _load_usage_db_mod()
                 payload = usage_mod.sync_and_query_usage(
                     period=period,
+                    from_day=from_day,
+                    to_day=to_day,
                     db_path=getattr(self.server, "usage_db_path", None),
                     sessions_dir=getattr(self.server, "usage_sessions_dir", None),
                     force=force_refresh,
@@ -1219,7 +1225,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": str(exc)})
                 return
             except Exception as exc:
-                log.exception("usage_api_failed period=%s error=%s", period, exc)
+                log.exception("usage_api_failed period=%s from=%s to=%s error=%s", period, from_day, to_day, exc)
                 self._send_json(500, {"error": "failed to query usage"})
                 return
             self._send_json(200, payload)
