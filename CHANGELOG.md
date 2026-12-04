@@ -1,5 +1,54 @@
 # Changelog
 
+## [8.1.0] - 2026-12-04
+
+- **Per-agent thinking level override** — Added per-agent `thinking` override with clamped parent
+  fallback and unverified-model guards (#1661).
+- **Settings precedence & global default seeding** — Switched resolution order to
+  `Project > Env > Global > Default` (`Env > Global > Default` for `global_only`), seeded missing
+  defaults into `~/.pi/pi-config-settings.json` without modifying existing keys, and hid
+  default-matching global values from override views (#1649).
+- **Agent routing bash delegation gate (`enforce_agent_routing`)** — Blocked direct top-level
+  orchestrator shell invocations that bypass routed specialists (`git-expert`, `github-expert`,
+  `test-runner`) with settings, docs, and PiDash parity (#1650).
+- **Usage calendar single-day & date-range picker** — Added `from`/`to` `YYYY-MM-DD` filtering and
+  scope-aware covering-index `active_days` to Status Page and PiDash `UsagePanel` (#1651).
+- **Guarded-runner `PI_AGENT_NAME` isolation & Status Page padding cascade** — Stripped ambient
+  `PI_AGENT_NAME` in `scripts/run-guarded-tests.mjs` and `tests/node/helpers/isolated-env.ts`
+  (preserving explicit overrides) and scoped `padding-left: 16px` to `div.usage-panel-head` so the
+  shared 42px chevron gutter wins across all JSDOM and browser engines (#1675).
+- **Multi-target `tee`/`sponge` write guard** — Inspected all positional targets of `tee`/`sponge`
+  (including `/usr/bin/tee`, `command`/`env`/`xargs`/`find -exec`, expanding heredocs, and
+  arbitrarily nested substitutions) in `bashWritesToPath` (#1673).
+- **COMS reload queue test hangs & `SIGTERM` handoff** — Released runtime signal handlers after
+  `persistReloadQueue()`, bounded reload-guard `SIGTERM` cleanup, and hardened child/socket
+  teardown in `coms-abort-and-reload-queue.test.ts` (#1672).
+- **Oversized `TMPDIR` `tsx` `EINVAL` & pre-commit runner** — Normalized `TMPDIR`/`TEMP`/`TMP`
+  >70 bytes to `/tmp` across guarded runner, test helpers, and Podman entrypoint, and aligned
+  pre-commit hooks to `node --import tsx --test --test-concurrency=4` (#1671).
+- **File-preview `httpd.py` bash-policy false positive** — Exempted concrete read-only
+  `.pi/agent/npm/` script paths and direct `.pi/tmp/*.log` redirects while keeping
+  settings/traversal/dynamic-path guards strict (#1667).
+- **Configured daemon bind & LAN cross-links** — Honored `statuspage_bind`, `pidash_bind`, and
+  `pidiff_bind` across Status Page, PiDash, and PiDiff, blocked loopback `Origin` on non-loopback
+  `Host`, and rewrote loopback cross-daemon URLs with IPv6 canonicalization (#1666).
+- **Status Page collapse chevrons** — Unified all main-page collapsible headers to the left-aligned
+  14×14 stroked `currentColor` SVG mask chevron matching the sidebar (#1665).
+- **`ask_user` widget visibility shortcuts** — Forwarded modal-safe widget toggle shortcuts
+  (`Alt+T`/`Alt+C`/`Alt+W`) while `ask_user` is open, honored last-registration-wins ordering, and
+  guarded shutdown reactivation (#1663).
+- **Unit-test temp-dir isolation & pre-commit guard** — Prevented unit tests from escaping
+  repo-internal `TMPDIR` into real project settings via `GIT_CEILING_DIRECTORIES`, static
+  `[real-repo-write]` checks, and SHA-256 guarded pre-commit runs (#1662).
+- **Status Page git-repo validation & auto-pruning** — Required real git repos, skipped temp dirs,
+  and auto-pruned stale Status Page registry entries (#1654).
+- **PiDash sidebar Coms cleanup & test auto-connect guard** — Removed separate `Coms` sidebar
+  section in PiDash and blocked `NODE_TEST_CONTEXT` processes from auto-connecting to host PiDash
+  (#1658).
+- **Serialized `settings_set` & JSON string support** — Serialized concurrent `settings_set` calls
+  FIFO, skipped paired-model clears on no-op, and accepted JSON-encoded strings for structured
+  settings (#1646).
+
 ## [8.0.0] - 2026-12-03
 
 - **Breaking: minimum Pi version 1.8.0** — Raised `MIN_PI_VERSION` to `1.8.0` across all
