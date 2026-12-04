@@ -2121,15 +2121,42 @@ const CONFIG_READ_FLAGS = new Set(["--get", "--get-all", "--get-regexp", "--list
 /** `git config` flags that remove a key: no value follows, yet the identity moves. */
 const CONFIG_UNSET_FLAGS = new Set(["--unset", "--unset-all"]);
 
-const bashWritesReCache = new Map<string, { structural: RegExp; quoted: RegExp }>();
+const bashWritesReCache = new Map<
+  string,
+  { redirectStructural: RegExp; redirectQuoted: RegExp; target: RegExp }
+>();
 const BASH_WRITES_RE_CACHE_MAX = 32;
 
-function getBashWritesRegexes(targetSrc: string): { structural: RegExp; quoted: RegExp } {
+const STANDALONE_REDIRECT_RE = /^(?:\d*(?:[<>]{1,3}|<<-|>\||<>|[<>]&)|&>>?)$/;
+const ATTACHED_REDIRECT_RE = /^(?:\d*[<>]|&>)/;
+
+const TEE_WRAPPER_VALUE_OPTIONS: Record<string, Set<string>> = {
+  sudo: new Set([...WRAPPER_VALUE_OPTIONS, "-D"]),
+  env: new Set([...ENV_VALUE_OPTIONS, "-P"]),
+  nice: new Set(["-n", "--adjustment"]),
+  ionice: new Set(["-c", "--class", "-n", "--classdata", "-p", "-P", "-u"]),
+  stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
+  timeout: new Set(["-k", "--kill-after", "-s", "--signal"]),
+  exec: new Set(["-a"]),
+  xargs: new Set([
+    "-a", "--arg-file", "-d", "--delimiter", "-E", "--eof",
+    "-I", "--replace", "-J", "-L", "--max-lines", "-n", "--max-args",
+    "-P", "--max-procs", "-R", "-s", "--max-chars", "-S", "--process-slot-var",
+  ]),
+};
+
+const FIND_EXEC_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+
+function getBashWritesRegexes(
+  targetSrc: string,
+): { redirectStructural: RegExp; redirectQuoted: RegExp; target: RegExp } {
   const cached = bashWritesReCache.get(targetSrc);
   if (cached) return cached;
-  const structuralSrc = String.raw`>+\|?\s*\S*${targetSrc}|(?:^|[\s;&|(])(?:tee|sponge)(?:\s+-[A-Za-z-]+)*\s+\S*${targetSrc}`;
-  const quotedSrc = String.raw`>+\s*["'][^"']*${targetSrc}|(?:^|[\s;&|(])(?:tee|sponge)(?:\s+-[A-Za-z-]+)*\s+["'][^"']*${targetSrc}`;
-  const pair = { structural: new RegExp(structuralSrc, "i"), quoted: new RegExp(quotedSrc, "i") };
+  const pair = {
+    redirectStructural: new RegExp(String.raw`>+\|?\s*\S*${targetSrc}`, "i"),
+    redirectQuoted: new RegExp(String.raw`>+\|?\s*["'][^"']*${targetSrc}`, "i"),
+    target: new RegExp(targetSrc, "i"),
+  };
   if (bashWritesReCache.size >= BASH_WRITES_RE_CACHE_MAX) {
     const oldest = bashWritesReCache.keys().next().value;
     if (oldest !== undefined) bashWritesReCache.delete(oldest);
@@ -2139,31 +2166,497 @@ function getBashWritesRegexes(targetSrc: string): { structural: RegExp; quoted: 
 }
 
 /**
- * True when a bash command WRITES into a path matching `targetSrc` (a regex
- * source): a redirect (`>`, `>>`, `>|`) or `tee`/`sponge` taking it as an
- * argument. Deliberately NARROW (user decision on issue #949 R3): broad
- * write-verb co-occurrence taxed legitimate work and any text guard is
- * bypassable anyway — this catches the lazy one-liner.
- *
- * Redirect STRUCTURE is read from the prose-masked command; quoted targets are
- * invisible once masked, so those are matched on the raw command (Qodo #950 R5).
+ * Strip heredoc bodies while preserving everything on each opener line (e.g.
+ * `cat <<'EOF' | tee /tmp/ok target`) and extracting any command substitutions
+ * inside unquoted (expanding) heredoc bodies. Also collapses unquoted line
+ * continuations (`\\\n`) outside single quotes.
  */
-export function bashWritesToPath(command: string, maskedCommand: string, targetSrc: string): boolean {
-  const { structural, quoted } = getBashWritesRegexes(targetSrc);
-  let result = structural.test(maskedCommand) || quoted.test(command);
-  if (!result) {
-    // A nested shell's script is code, not prose, so a redirect inside it
-    // (`bash -c 'echo x >> .git/config'`) still writes the file. Only segments
-    // that RUN a shell are read this way — a quoted argument merely describing
-    // a command stays prose (Qodo, PR #996).
-    for (const seg of unquotedSegments(command)) {
-      if (!runsNestedShell(tokenize(seg.text))) continue;
-      if (structural.test(executableText(seg.text))) {
-        result = true;
+function stripHeredocBodiesPreservingOpeners(
+  script: string,
+): { stripped: string; expandedSubs: string[] } {
+  if (!script.includes("<<") && !script.includes("\\\n") && !script.includes("\\\r\n")) {
+    return { stripped: script, expandedSubs: [] };
+  }
+  let out = "";
+  const expandedSubs: string[] = [];
+  let quote: "'" | '"' | null = null;
+  const pending: HeredocSpec[] = [];
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i]!;
+    if (quote !== "'") {
+      const cont = skipLineContinuation(script, i);
+      if (cont > 0) {
+        i += cont - 1;
+        continue;
+      }
+    }
+    if (quote !== null) {
+      if (quote === '"' && ch === "\\" && i + 1 < script.length) {
+        out += script.slice(i, i + 2);
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      out += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < script.length) {
+      out += script.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "<" && script[i + 1] === "<" && script[i + 2] !== "<") {
+      const opener = matchHeredocOpener(script.slice(i), "executable");
+      if (opener) {
+        pending.push({ delim: opener.delim, expand: opener.expand, stripTabs: opener.stripTabs });
+        out += script.slice(i, i + opener.length);
+        i += opener.length - 1;
+        continue;
+      }
+    }
+    if (ch === "\n" && pending.length > 0) {
+      out += "\n";
+      const bodies: string[][] = pending.map(() => []);
+      const { next } = skipHeredocBody(script, i + 1, pending, {
+        stripCr: true,
+        onBodyLine: (line, hIdx) => {
+          if (pending[hIdx]?.expand) bodies[hIdx]!.push(line);
+        },
+      });
+      // Inside an unquoted (expanding) heredoc, single and double quotes are
+      // literal text and do NOT suppress `$(...)` or backtick execution.
+      for (let hIdx = 0; hIdx < pending.length; hIdx++) {
+        if (!pending[hIdx]?.expand || bodies[hIdx]!.length === 0) continue;
+        const bodyText = bodies[hIdx]!.join("\n");
+        if (!bodyText.includes("$(") && !bodyText.includes("`")) continue;
+        expandedSubs.push(...extractCommandSubstitutionsPreservingQuotes(bodyText, false));
+      }
+      pending.length = 0;
+      i = next - 1;
+      continue;
+    }
+    out += ch;
+  }
+  return { stripped: out, expandedSubs };
+}
+
+/**
+ * Extract active `$(...)`, `<(...)`, `>(...)`, and backtick substitutions while
+ * preserving inner quotes so quoted `tee`/`sponge` targets stay visible.
+ * When `honorOuterQuotes` is true (normal shell code), single-quoted literals
+ * are skipped and `<(...)`/`>(...)` only match outside quotes. When false
+ * (expanding heredoc bodies), quotes are literal characters and do not suppress
+ * `$(...)` or backtick substitutions.
+ */
+function extractCommandSubstitutionsPreservingQuotes(
+  initialText: string,
+  initialHonorOuterQuotes = true,
+): string[] {
+  const results: string[] = [];
+  const worklist: Array<{ text: string; honorOuterQuotes: boolean }> = [
+    { text: initialText, honorOuterQuotes: initialHonorOuterQuotes },
+  ];
+  const scanOpts: BalancedParenScanOptions = {
+    honorHeredocs: true,
+    honorAnsiC: true,
+    honorBacktick: true,
+    recurseDoubleQuote: true,
+  };
+  while (worklist.length > 0) {
+    const { text, honorOuterQuotes } = worklist.pop()!;
+    let quote: "'" | '"' | null = null;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      if (honorOuterQuotes && quote === "'") {
+        if (ch === "'") quote = null;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < text.length) {
+        i++;
+        continue;
+      }
+      if (honorOuterQuotes) {
+        if (ch === '"') {
+          quote = quote === '"' ? null : '"';
+          continue;
+        }
+        if (ch === "'" && quote === null) {
+          quote = "'";
+          continue;
+        }
+      }
+      if (
+        text[i + 1] === "(" &&
+        (ch === "$" || (honorOuterQuotes && quote === null && (ch === "<" || ch === ">")))
+      ) {
+        // Distinguish arithmetic expansion `$((expr))` from command substitution
+        // `$( (subshell); ... )`: only when the inner `(` closes right before the
+        // outer `)` (or both are split open by `unquotedSegments`) is it arithmetic,
+        // where only nested `$(...)`/backticks execute.
+        if (ch === "$" && text[i + 2] === "(") {
+          const outerClose = scanBalancedParen(text, i + 1, scanOpts);
+          const innerClose = scanBalancedParen(text, i + 2, scanOpts);
+          if (
+            (outerClose !== null && innerClose === outerClose - 1) ||
+            (outerClose === null && innerClose === null)
+          ) {
+            const expr =
+              innerClose !== null ? text.slice(i + 3, innerClose) : text.slice(i + 3);
+            if (expr.includes("$(") || expr.includes("`")) {
+              worklist.push({ text: expr, honorOuterQuotes: true });
+            }
+            if (outerClose !== null) {
+              i = outerClose;
+              continue;
+            }
+            break;
+          }
+        }
+        const close = scanBalancedParen(text, i + 1, scanOpts);
+        if (close !== null) {
+          results.push(text.slice(i + 2, close));
+          i = close;
+          continue;
+        }
+        // Callers that pre-split with `unquotedSegments` can pass a fragment
+        // whose `$(...)` was split at an inner separator; inspect the tail
+        // rather than silently dropping it.
+        results.push(text.slice(i + 2));
+        break;
+      }
+      if (ch === "`") {
+        const close = scanBacktickEnd(text, i);
+        if (close !== null) {
+          results.push(text.slice(i + 1, close));
+          i = close;
+          continue;
+        }
+        results.push(text.slice(i + 1));
         break;
       }
     }
   }
+  return results;
+}
+
+/**
+ * Resolve the effective executable word of a tokenized shell segment, peeling
+ * shell keywords, env assignments, leading redirections, and transparent
+ * wrappers (`command`, `env`, `sudo`, `nice`, `stdbuf`, `timeout`, `rtk`, etc.).
+ */
+function resolveWriteSegmentCommand(
+  initialTokens: string[],
+): { tokens: string[]; idx: number; word: string } | null {
+  let tokens = initialTokens;
+  const seenSplits = new Set<string>();
+  let i = 0;
+  while (i < tokens.length) {
+    const raw = tokens[i]!;
+    if (raw === "function") {
+      i += 2;
+      continue;
+    }
+    if (SEGMENT_SKIP.has(raw) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) {
+      i++;
+      continue;
+    }
+    if (STANDALONE_REDIRECT_RE.test(raw)) {
+      i += 2;
+      continue;
+    }
+    if (ATTACHED_REDIRECT_RE.test(raw)) {
+      i++;
+      continue;
+    }
+
+    const cleaned = raw.replace(/^[({]+/, "");
+    const bare = basename(cleaned).toLowerCase();
+    if (!bare) {
+      i++;
+      continue;
+    }
+
+    if (bare === "rtk") {
+      i = skipRtkPrefix(tokens, i);
+      continue;
+    }
+
+    if (bare === "command") {
+      i++;
+      while (i < tokens.length && tokens[i]!.startsWith("-") && tokens[i] !== "--") {
+        // `command -v` / `command -V` only queries the path and never runs the target.
+        if (/^-[a-zA-Z]*[vV]/.test(tokens[i]!)) return null;
+        i++;
+      }
+      if (tokens[i] === "--") i++;
+      continue;
+    }
+
+    if (WRAPPER_WORDS.has(bare) || bare === "env" || bare === "ionice" || bare === "xargs") {
+      const valOpts = TEE_WRAPPER_VALUE_OPTIONS[bare];
+      i++;
+      let replacedTokens = false;
+      while (i < tokens.length && tokens[i]!.startsWith("-") && tokens[i] !== "--") {
+        const flag = tokens[i]!;
+        if (
+          bare === "env" &&
+          (flag === "-S" || flag === "--split-string" || flag.startsWith("--split-string="))
+        ) {
+          const splitStr = flag.includes("=") ? flag.slice(flag.indexOf("=") + 1) : tokens[i + 1];
+          if (splitStr && !seenSplits.has(splitStr)) {
+            seenSplits.add(splitStr);
+            tokens = [
+              ...tokenize(splitStr),
+              ...tokens.slice(flag.includes("=") ? i + 1 : i + 2),
+            ];
+            i = 0;
+            replacedTokens = true;
+            break;
+          }
+          i += flag.includes("=") ? 1 : 2;
+          continue;
+        }
+        if (!flag.includes("=") && valOpts?.has(flag)) {
+          i += 2;
+        } else {
+          i++;
+        }
+      }
+      if (replacedTokens) continue;
+      if (tokens[i] === "--") i++;
+      if (bare === "timeout" && i < tokens.length && !tokens[i]!.startsWith("-")) {
+        i++;
+      }
+      continue;
+    }
+
+    return { tokens, idx: i, word: bare };
+  }
+  return null;
+}
+
+/**
+ * Check every positional filename operand of a `tee` or `sponge` invocation
+ * against `targetRe`, skipping flags before `--` and shell redirections.
+ */
+function teeOrSpongeWritesToTarget(
+  tokens: string[],
+  cmdIdx: number,
+  targetRe: RegExp,
+): boolean {
+  let afterDoubleDash = false;
+  for (let i = cmdIdx + 1; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (STANDALONE_REDIRECT_RE.test(tok)) {
+      i++;
+      continue;
+    }
+    if (ATTACHED_REDIRECT_RE.test(tok)) continue;
+    if (!afterDoubleDash && tok === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && tok.startsWith("-") && tok !== "-") continue;
+    if (targetRe.test(tok)) return true;
+  }
+  return false;
+}
+
+/**
+ * Extract script strings executed by a nested shell invocation (`bash -c`,
+ * `sh -ce`, `eval`, etc.) from a tokenized segment.
+ */
+function extractNestedShellScriptsForWrites(
+  tokens: string[],
+  cmdIdx: number,
+  cmdWord: string,
+): string[] {
+  if (cmdWord === "eval") {
+    const parts: string[] = [];
+    let afterDoubleDash = false;
+    for (let i = cmdIdx + 1; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (STANDALONE_REDIRECT_RE.test(tok)) {
+        i++;
+        continue;
+      }
+      if (ATTACHED_REDIRECT_RE.test(tok)) continue;
+      if (!afterDoubleDash && parts.length === 0 && tok === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      parts.push(tok);
+    }
+    return parts.length > 0 ? [parts.join(" ")] : [];
+  }
+
+  let sawCommandFlag = false;
+  let afterDoubleDash = false;
+  for (let i = cmdIdx + 1; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (STANDALONE_REDIRECT_RE.test(tok)) {
+      i++;
+      continue;
+    }
+    if (ATTACHED_REDIRECT_RE.test(tok)) continue;
+    if (!afterDoubleDash) {
+      if (tok === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (tok === "-o" || tok === "+o") {
+        i++;
+        continue;
+      }
+      if (/^-[a-zA-Z]+$/.test(tok)) {
+        if (tok.includes("c")) sawCommandFlag = true;
+        continue;
+      }
+      if (/^--[a-zA-Z-]+$/.test(tok)) {
+        if (tok === "--command") sawCommandFlag = true;
+        continue;
+      }
+      if (tok.startsWith("+")) continue;
+    }
+    return sawCommandFlag ? [tok] : [];
+  }
+  return [];
+}
+
+function inspectResolvedWriteTokens(
+  initialTokens: string[],
+  initialRawSegText: string | null,
+  regexes: { redirectStructural: RegExp; redirectQuoted: RegExp; target: RegExp },
+  pendingScripts: Array<{ command: string; maskedCommand: string }>,
+): boolean {
+  const tokenWorklist: Array<{ tokens: string[]; rawSegText: string | null }> = [
+    { tokens: initialTokens, rawSegText: initialRawSegText },
+  ];
+  while (tokenWorklist.length > 0) {
+    const { tokens, rawSegText } = tokenWorklist.pop()!;
+    const resolved = resolveWriteSegmentCommand(tokens);
+    if (!resolved) continue;
+
+    if (
+      (resolved.word === "tee" || resolved.word === "sponge") &&
+      teeOrSpongeWritesToTarget(resolved.tokens, resolved.idx, regexes.target)
+    ) {
+      enfLog.debug("bash_writes_to_path_tee_sponge_match", resolved.word);
+      return true;
+    }
+
+    if (resolved.word === "find") {
+      for (let i = resolved.idx + 1; i < resolved.tokens.length; i++) {
+        if (!FIND_EXEC_FLAGS.has(resolved.tokens[i]!)) continue;
+        const execTokens: string[] = [];
+        for (i = i + 1; i < resolved.tokens.length; i++) {
+          const t = resolved.tokens[i]!;
+          if (t === ";" || t === "+") break;
+          execTokens.push(t);
+        }
+        if (execTokens.length > 0) {
+          tokenWorklist.push({ tokens: execTokens, rawSegText: null });
+        }
+      }
+      continue;
+    }
+
+    if (SHELL_WORDS.has(resolved.word)) {
+      const innerScripts = extractNestedShellScriptsForWrites(
+        resolved.tokens,
+        resolved.idx,
+        resolved.word,
+      );
+      for (const inner of innerScripts) {
+        pendingScripts.push({ command: inner, maskedCommand: maskQuotedRegions(inner) });
+      }
+      // Preserve existing executableText redirect check for shell forms not
+      // represented as simple `-c`/`eval` arguments.
+      if (rawSegText !== null && regexes.redirectStructural.test(executableText(rawSegText))) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function bashWritesToPathInternal(
+  initialCommand: string,
+  initialMaskedCommand: string,
+  regexes: { redirectStructural: RegExp; redirectQuoted: RegExp; target: RegExp },
+): boolean {
+  // Iterative worklist (no arbitrary depth cutoff) so deeply nested reads never
+  // false-positive AND deeply nested tee/sponge writes cannot bypass the guard.
+  const pendingScripts: Array<{ command: string; maskedCommand: string }> = [
+    { command: initialCommand, maskedCommand: initialMaskedCommand },
+  ];
+  const seen = new Set<string>();
+
+  while (pendingScripts.length > 0) {
+    const { command, maskedCommand } = pendingScripts.pop()!;
+    if (seen.has(command)) continue;
+    seen.add(command);
+
+    if (regexes.redirectStructural.test(maskedCommand) || regexes.redirectQuoted.test(command)) {
+      return true;
+    }
+
+    const decoded = preprocessAnsiCQuotes(command);
+    const { stripped: withoutHeredocs, expandedSubs } = stripHeredocBodiesPreservingOpeners(decoded);
+    for (const sub of expandedSubs) {
+      pendingScripts.push({ command: sub, maskedCommand: maskQuotedRegions(sub) });
+    }
+    const withoutComments = stripUnquotedShellComments(withoutHeredocs);
+
+    // Extract command/process substitutions BEFORE segment splitting so separators
+    // inside `$(...)` / backticks / `<(...)` / `>(...)` (e.g. `echo $(tee f; echo ok)`)
+    // do not split into unbalanced fragments.
+    if (
+      withoutComments.includes("$(") ||
+      withoutComments.includes("`") ||
+      withoutComments.includes("<(") ||
+      withoutComments.includes(">(")
+    ) {
+      for (const sub of extractCommandSubstitutionsPreservingQuotes(withoutComments, true)) {
+        pendingScripts.push({ command: sub, maskedCommand: maskQuotedRegions(sub) });
+      }
+    }
+
+    for (const seg of unquotedSegments(withoutComments)) {
+      const segText = seg.text.trim();
+      if (!segText) continue;
+
+      if (inspectResolvedWriteTokens(tokenize(segText), seg.text, regexes, pendingScripts)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * True when a bash command WRITES into a path matching `targetSrc` (a regex
+ * source): a redirect (`>`, `>>`, `>|`) or `tee`/`sponge` taking it as any
+ * positional filename operand. Deliberately NARROW (user decision on issue #949
+ * R3): broad write-verb co-occurrence taxed legitimate work and any text guard
+ * is bypassable anyway — this catches the lazy one-liner.
+ *
+ * Redirect STRUCTURE is read from the prose-masked command; quoted targets are
+ * invisible once masked, so those are matched on the raw command (Qodo #950 R5).
+ * `tee`/`sponge` targets are inspected across every positional operand within
+ * their command segment so multi-target invocations (`tee /tmp/ok target`) and
+ * wrapper/flag forms cannot bypass the guard (issue #1669).
+ */
+export function bashWritesToPath(command: string, maskedCommand: string, targetSrc: string): boolean {
+  const regexes = getBashWritesRegexes(targetSrc);
+  const result = bashWritesToPathInternal(command, maskedCommand, regexes);
   enfLog.debug("bash_writes_to_path", targetSrc, result);
   return result;
 }

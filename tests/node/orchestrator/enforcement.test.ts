@@ -5192,6 +5192,250 @@ describe("dangerous command allowlist — gate level (issue #949 / PR #950)", ()
       assert.match(res?.reason ?? "", /state\.db/i);
     }
   });
+
+  // ── Issue #1669: multi-target tee/sponge bypass in bashWritesToPath ──
+
+  it("blocks multi-target tee writing pi-config-settings.json as a non-first positional target (#1669)", async () => {
+    const cmd = `echo '{}' | tee /tmp/ok .pi/pi-config-settings.json`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /pi-config-settings/);
+  });
+
+  it("blocks multi-target tee writing .pi/data/state.db (#1669)", async () => {
+    const cmd = `echo x | tee /tmp/ok .pi/data/state.db`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /state\.db/i);
+  });
+
+  it("blocks multi-target sponge writing .pi/data/state.db (#1669)", async () => {
+    const cmd = `echo x | sponge /tmp/ok .pi/data/state.db`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /state\.db/i);
+  });
+
+  it("blocks multi-target tee with quoted target paths (#1669)", async () => {
+    for (const cmd of [
+      `echo '{}' | tee "/tmp/ok" ".pi/pi-config-settings.json"`,
+      `echo '{}' | tee '/tmp/ok' '.pi/pi-config-settings.json'`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks path-qualified /usr/bin/tee multi-target writes (#1669)", async () => {
+    const cmd = `echo '{}' | /usr/bin/tee /tmp/ok .pi/pi-config-settings.json`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /pi-config-settings/);
+  });
+
+  it("blocks path-qualified /usr/bin/sponge writes (#1669)", async () => {
+    const cmd = `echo '{}' | /usr/bin/sponge .pi/pi-config-settings.json`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /pi-config-settings/);
+  });
+
+  it("blocks command-wrapped multi-target tee writes (#1669)", async () => {
+    for (const cmd of [
+      `echo '{}' | command tee /tmp/ok .pi/pi-config-settings.json`,
+      `echo '{}' | command -p tee /tmp/ok .pi/pi-config-settings.json`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks env-wrapped multi-target tee writes (#1669)", async () => {
+    for (const cmd of [
+      `echo '{}' | env FOO=1 tee /tmp/ok .pi/pi-config-settings.json`,
+      `echo '{}' | env -u BAR /usr/bin/tee /tmp/ok .pi/pi-config-settings.json`,
+      `echo '{}' | env -S "tee /tmp/ok .pi/pi-config-settings.json"`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks multi-target tee with short or long option flags (#1669)", async () => {
+    const cmd = `echo '{}' | tee -a -i --append --output-error=warn /tmp/ok .pi/pi-config-settings.json`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /pi-config-settings/);
+  });
+
+  it("blocks multi-target tee after -- end-of-options separator (#1669)", async () => {
+    for (const cmd of [
+      `echo '{}' | tee -- /tmp/ok .pi/pi-config-settings.json`,
+      `echo '{}' | tee -- -a .pi/pi-config-settings.json`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks multi-target tee inside a nested bash -c shell (#1669)", async () => {
+    for (const cmd of [
+      `bash -c 'echo {} | tee /tmp/ok .pi/pi-config-settings.json'`,
+      `bash -c 'echo {} | tee /tmp/ok ".pi/pi-config-settings.json"'`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("allows quoted prose mentioning multi-target tee (#1669)", async () => {
+    for (const cmd of [
+      `echo "tee /tmp/ok .pi/pi-config-settings.json"`,
+      `echo 'tee /tmp/ok .pi/pi-config-settings.json'`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.notEqual(res?.block, true, `prose must be allowed: ${cmd}\n${res?.reason}`);
+    }
+  });
+
+  it("allows quoted heredoc body mentioning multi-target tee (#1669)", async () => {
+    const cmd = `gh pr create --body "$(cat <<'EOF'\necho {} | tee /tmp/ok .pi/pi-config-settings.json\nEOF\n)"`;
+    const res = await runBash(cmd);
+    assert.notEqual(res?.block, true, `quoted heredoc body must be allowed: ${cmd}\n${res?.reason}`);
+  });
+
+  it("allows subsequent commands after a benign tee separated by shell operators (#1669)", async () => {
+    for (const cmd of [
+      `echo ok | tee /tmp/ok; echo .pi/pi-config-settings.json`,
+      `echo ok | tee /tmp/ok && echo .pi/pi-config-settings.json`,
+      `echo ok | tee /tmp/ok || echo .pi/pi-config-settings.json`,
+      `echo ok | tee /tmp/ok | grep pi-config-settings.json`,
+      `echo ok | tee /tmp/ok & echo .pi/pi-config-settings.json`,
+      `echo ok | tee /tmp/ok\necho .pi/pi-config-settings.json`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.notEqual(res?.block, true, `subsequent command must be allowed: ${cmd}\n${res?.reason}`);
+    }
+  });
+
+  it("allows command -v tee lookup mentioning settings path (#1669)", async () => {
+    const cmd = `command -v tee /tmp/ok .pi/pi-config-settings.json`;
+    const res = await runBash(cmd);
+    assert.notEqual(res?.block, true, `command -v lookup must be allowed: ${cmd}\n${res?.reason}`);
+  });
+
+  it("allows input redirection into tee from settings path (#1669)", async () => {
+    const cmd = `tee /tmp/ok < .pi/pi-config-settings.json`;
+    const res = await runBash(cmd);
+    assert.notEqual(res?.block, true, `input redirect must be allowed: ${cmd}\n${res?.reason}`);
+  });
+
+  it("allows trailing shell comment mentioning settings path after tee (#1669)", async () => {
+    const cmd = `echo ok | tee /tmp/ok # .pi/pi-config-settings.json`;
+    const res = await runBash(cmd);
+    assert.notEqual(res?.block, true, `trailing comment must be allowed: ${cmd}\n${res?.reason}`);
+  });
+
+  it("blocks xargs-wrapped tee writing pi-config-settings.json (#1669)", async () => {
+    for (const cmd of [
+      `echo x | xargs tee .pi/pi-config-settings.json`,
+      `echo x | xargs -I {} /usr/bin/tee /tmp/ok .pi/pi-config-settings.json`,
+      `echo x | xargs -0 -n 1 -- tee -a /tmp/ok .pi/pi-config-settings.json`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("allows xargs echo mentioning pi-config-settings.json (#1669)", async () => {
+    const cmd = `echo x | xargs echo tee /tmp/ok .pi/pi-config-settings.json`;
+    const res = await runBash(cmd);
+    assert.notEqual(res?.block, true, `xargs echo must be allowed: ${cmd}\n${res?.reason}`);
+  });
+
+  it("blocks single-quoted substitution inside an expanding heredoc writing pi-config-settings.json (#1669)", async () => {
+    for (const cmd of [
+      `cat <<EOF\n'$(tee .pi/pi-config-settings.json)'\nEOF`,
+      `cat <<EOF\n'$(echo {} > .pi/pi-config-settings.json)'\nEOF`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks command substitution with internal separator writing pi-config-settings.json (#1669)", async () => {
+    for (const cmd of [
+      `echo $(tee .pi/pi-config-settings.json; echo done)`,
+      `echo $(tee /tmp/ok .pi/pi-config-settings.json; echo done)`,
+      `echo "x $(tee /tmp/ok '.pi/pi-config-settings.json'; echo done)"`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.equal(res?.block, true, cmd);
+      assert.match(res?.reason ?? "", /pi-config-settings/);
+    }
+  });
+
+  it("blocks command substitution with internal separator writing .pi/data/state.db (#1669)", async () => {
+    const cmd = `echo $(tee /tmp/ok .pi/data/state.db; echo done)`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /state\.db/i);
+  });
+
+  it("allows arithmetic expansion mentioning tee with settings identifier (#1669)", async () => {
+    for (const cmd of [
+      `echo $((tee + pi-config-settings))`,
+      `echo $(( (1 + 2) + tee + pi-config-settings ))`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.notEqual(res?.block, true, `arithmetic expansion must be allowed: ${cmd}\n${res?.reason}`);
+    }
+  });
+
+  it("blocks command substitution nested inside arithmetic expansion writing settings (#1669)", async () => {
+    const cmd = `echo $(( $(tee /tmp/ok .pi/pi-config-settings.json) + 1 ))`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /pi-config-settings/);
+  });
+
+  it("blocks subshell inside command substitution writing settings (#1669)", async () => {
+    const cmd = `echo $((tee /tmp/ok .pi/pi-config-settings.json); echo done)`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /pi-config-settings/);
+  });
+
+  it("allows deeply nested command substitution reads mentioning pi-config-settings.json (#1669)", async () => {
+    for (const cmd of [
+      `echo $(echo $(echo $(echo $(echo .pi/pi-config-settings.json))))`,
+      `echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo .pi/pi-config-settings.json)))))))))))))`,
+    ]) {
+      const res = await runBash(cmd);
+      assert.notEqual(res?.block, true, `nested read must be allowed: ${cmd}\n${res?.reason}`);
+    }
+  });
+
+  it("blocks deeply nested command substitution running tee targeting pi-config-settings.json (#1669)", async () => {
+    const cmd = `${"echo $(".repeat(15)}tee /tmp/ok .pi/pi-config-settings.json${")".repeat(15)}`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /pi-config-settings/);
+  });
+
+  it("blocks deeply nested command substitution running tee targeting .pi/data/state.db (#1669)", async () => {
+    const cmd = `${"echo $(".repeat(15)}tee /tmp/ok .pi/data/state.db${")".repeat(15)}`;
+    const res = await runBash(cmd);
+    assert.equal(res?.block, true, cmd);
+    assert.match(res?.reason ?? "", /state\.db/i);
+  });
   // ── Issue #1073: session scope + per-pattern explanation ────────
 
   /** Grant one statement for `sessionId` through the real prompt path. */
@@ -5581,6 +5825,43 @@ describe("git identity guard (#995)", () => {
     for (const c of quiet) {
       assert.equal(bashWritesToPath(c, maskQuotedRegions(c), src), false, c);
     }
+  });
+
+  it("blocks multi-target tee targeting git identity configs via bashWritesToPath (#1669)", () => {
+    const src = gitIdentityConfigSrc();
+    for (const c of [
+      "echo x | tee /tmp/ok .git/config",
+      `echo x | /usr/bin/tee -a --output-error=warn /tmp/ok ${homedir()}/.gitconfig`,
+      "bash -c 'echo x | tee /tmp/ok .git/config'",
+    ]) {
+      assert.equal(bashWritesToPath(c, maskQuotedRegions(c), src), true, c);
+    }
+  });
+
+  it("allows non-writing mentions of git identity configs after tee via bashWritesToPath (#1669)", () => {
+    const src = gitIdentityConfigSrc();
+    for (const c of [
+      "echo x | tee /tmp/ok; echo .git/config",
+      'echo "tee /tmp/ok .git/config"',
+    ]) {
+      assert.equal(bashWritesToPath(c, maskQuotedRegions(c), src), false, c);
+    }
+  });
+
+  it("blocks find -exec tee targeting .git/config via bashWritesToPath (#1669)", () => {
+    const src = gitIdentityConfigSrc();
+    for (const c of [
+      "find . -maxdepth 1 -exec tee .git/config \\;",
+      "find . -exec /usr/bin/tee /tmp/ok .git/config +",
+    ]) {
+      assert.equal(bashWritesToPath(c, maskQuotedRegions(c), src), true, c);
+    }
+  });
+
+  it("allows find -exec echo mentioning .git/config via bashWritesToPath (#1669)", () => {
+    const src = gitIdentityConfigSrc();
+    const c = "find . -exec echo tee /tmp/ok .git/config \\;";
+    assert.equal(bashWritesToPath(c, maskQuotedRegions(c), src), false, c);
   });
 
   // Through the hook, not just the helper: a forged identity is refused, and a
