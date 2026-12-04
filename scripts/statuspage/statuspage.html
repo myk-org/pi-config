@@ -159,24 +159,39 @@ __SHARED_THEME_CSS__
   /* Two lines, always: number = title on the first, every status on the second. */
   .head-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; width: 100%; }
   .head-row.pills { gap: 8px; align-items: flex-start; }
-  /* the whole card width is the click target; the chevron lives in the reserved right gutter */
-  summary.head { cursor: pointer; position: relative; padding-right: 46px; list-style: none; }
+  /* the whole card width is the click target; the chevron lives in the reserved left gutter */
+  summary.head { cursor: pointer; position: relative; padding-left: 42px; list-style: none; }
   summary.head::-webkit-details-marker { display: none; }
-  /* ONE collapse affordance on this page: same glyph, size, gutter and rotation for every panel —
-     card, section and legend. A second mechanism rendered a differently sized mark on the other
-     side of some heads, which reads as two different controls that do two different things. */
-  .toggle-zone { position: absolute; top: 0; right: 0; width: 46px; height: 100%; }
-  summary.head::after, summary.group-head::after, summary.legend-head::after {
-    content: "\25B8"; position: absolute; right: 18px; top: 17px; color: var(--text-3);
-    font-size: 13px; transition: transform 0.15s ease; }
-  summary.group-head, summary.legend-head { position: relative; padding-right: 46px; list-style: none; }
-  summary.group-head::-webkit-details-marker, summary.legend-head::-webkit-details-marker { display: none; }
-  summary.group-head::after { top: 1px; }
-  summary.legend-head::after { top: 12px; }
-  details.group[open] > summary.group-head::after,
-  details.legend-card[open] > summary.legend-head::after { transform: rotate(90deg); }
+  /* ONE collapse affordance on this page: same 14x14 stroked SVG chevron as the sidebar,
+     same left gutter and 90deg open rotation for every collapsible panel — card, section,
+     legend, and Usage By Source. */
+  .toggle-zone { position: absolute; top: 0; left: 0; width: 42px; height: 100%; }
+  summary.head::before, summary.group-head::before, summary.legend-head::before, summary.usage-panel-head::before {
+    content: ""; position: absolute; left: 14px; top: 20px; width: 14px; height: 14px;
+    background-color: currentColor;
+    --chevron-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='14' height='14'%3E%3Cpath d='M6 3.5L10.5 8L6 12.5' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    -webkit-mask-image: var(--chevron-svg);
+    mask-image: var(--chevron-svg);
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    mask-position: center;
+    -webkit-mask-size: 14px 14px;
+    mask-size: 14px 14px;
+    transition: transform 0.15s ease; }
+  summary.group-head, summary.legend-head, summary.usage-panel-head {
+    cursor: pointer; position: relative; padding-left: 42px; list-style: none; }
+  summary.group-head::-webkit-details-marker, summary.legend-head::-webkit-details-marker,
+  summary.usage-panel-head::-webkit-details-marker { display: none; }
+  summary.group-head::before, summary.legend-head::before,
+  summary.usage-panel-head::before { top: 50%; margin-top: -7px; }
+  details.card[open] > summary.head::before,
+  details.group[open] > summary.group-head::before,
+  details.legend-card[open] > summary.legend-head::before,
+  details.usage-panel[open] > summary.usage-panel-head::before { transform: rotate(90deg); }
   details.card[open] > summary.head { border-bottom: 1px solid var(--border); }
-  details.card[open] > summary.head::after { transform: rotate(90deg); }
+  details.usage-panel:not([open]) > summary.usage-panel-head { border-bottom: none; }
+  summary.usage-panel-head:hover { color: var(--text-1); }
   .eq { color: var(--text-3); font: 600 13px/1 var(--mono); }
   .num { font: 600 13px/1 var(--mono); color: var(--text-2); background: var(--surface-2);
          border: 1px solid var(--border-strong); border-radius: 6px; padding: 6px 9px; }
@@ -261,7 +276,7 @@ __SHARED_THEME_CSS__
   .group:first-child { margin-top: 0; }
   .group > .group-head { cursor: pointer; user-select: none; }
   .legend-card > .legend-head { cursor: pointer; user-select: none; list-style: none;
-                                padding: 14px 46px 14px 16px; font: 600 13px var(--mono); color: var(--text-2); }
+                                padding: 14px 16px 14px 42px; font: 600 13px var(--mono); color: var(--text-2); }
   .legend-card > .legend-head::-webkit-details-marker { display: none; }
   .legend-card > .legend-head:hover { color: var(--text-1); }
   .legend-card[open] > .legend-head { border-bottom: 1px solid var(--border); }
@@ -2539,8 +2554,9 @@ function renderUsageView(raw) {
   const effectiveKindsTitle = searchActive ? kindsTitle.replace(/\(\d+\)$/, "(filtered)") : kindsTitle;
   const kindsHint = searchActive ? "clear model filter to view" : "sorted by cost &amp; tokens";
   const kindsPanelHtml = `<details class="usage-panel" data-usage-kinds="1">
-    <summary class="usage-panel-head" style="cursor:pointer;list-style:none">
-      <span>▸ ${esc(effectiveKindsTitle)}</span>
+    <summary class="usage-panel-head" title="click to expand or collapse">
+      <span class="toggle-zone" aria-hidden="true"></span>
+      <span>${esc(effectiveKindsTitle)}</span>
       <span style="display:inline-flex;align-items:center;gap:8px">
         <span>${kindsHint}</span>
         <button type="button" class="usage-refresh-btn" data-copy-usage-kinds="1" title="Copy per-source usage">Copy</button>

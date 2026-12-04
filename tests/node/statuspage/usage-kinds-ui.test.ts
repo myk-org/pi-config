@@ -262,6 +262,55 @@ describe("Status Page Usage By Source panel (#1641)", () => {
     }
   });
 
+  it("renders a left-aligned toggle gutter with no literal triangle on By Source (#1655)", async () => {
+    const { dom } = await mountStatuspageUsageDom();
+    try {
+      const details = dom.window.document.querySelector('details[data-usage-kinds="1"]');
+      assert.ok(details, "Expected collapsible By Source <details> panel");
+      assert.equal(details.open, false, "By Source panel starts collapsed");
+
+      const summary = details.querySelector("summary.usage-panel-head");
+      assert.ok(summary, "Expected summary.usage-panel-head");
+      assert.equal((summary.textContent || "").includes("▸"), false, "Must not render literal ▸ triangle");
+
+      const toggleZone = summary.querySelector("span.toggle-zone");
+      assert.ok(toggleZone, "Expected left toggle-zone inside By Source summary");
+      const summaryStyle = dom.window.getComputedStyle(summary);
+      const zoneStyle = dom.window.getComputedStyle(toggleZone);
+      assert.equal(summaryStyle.position, "relative");
+      assert.equal(summaryStyle.paddingLeft, "42px");
+      assert.equal(summaryStyle.cursor, "pointer");
+      assert.equal(zoneStyle.position, "absolute");
+      assert.equal(zoneStyle.left, "0px");
+
+      // Verify parsed CSSOM stylesheet applies the shared currentColor SVG mask and 90deg open rotation.
+      const rules = Array.from(dom.window.document.styleSheets as Iterable<{ cssRules?: Iterable<any> }>).flatMap(
+        (sheet) => Array.from(sheet.cssRules || []),
+      );
+      const chevronRule = rules.find(
+        (r: any) =>
+          typeof r.selectorText === "string" &&
+          r.selectorText.includes("summary.head::before") &&
+          r.selectorText.includes("summary.usage-panel-head::before"),
+      );
+      assert.ok(chevronRule, "Expected shared ::before chevron CSSOM rule");
+      assert.match(chevronRule.cssText, /mask-image:/);
+      assert.match(chevronRule.cssText, /-webkit-mask-image:/);
+      assert.match(chevronRule.cssText, /background-color:\s*currentColor/i);
+      assert.match(chevronRule.cssText.replace(/\\/g, ""), /M6 3\.5L10\.5 8L6 12\.5/);
+
+      const rotateRule = rules.find(
+        (r: any) =>
+          typeof r.selectorText === "string" &&
+          r.selectorText.includes("details.usage-panel[open] > summary.usage-panel-head::before"),
+      );
+      assert.ok(rotateRule, "Expected open-state rotation CSSOM rule for usage-panel-head");
+      assert.match(rotateRule.style.transform, /rotate\(90deg\)/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
   it("omits unfiltered source totals when a model search filter is active", async () => {
     const { dom, copied } = await mountStatuspageUsageDom();
     try {

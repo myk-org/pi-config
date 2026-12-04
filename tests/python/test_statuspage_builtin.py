@@ -2985,6 +2985,76 @@ def test_statuspage_template_includes_usage_calendar_controls(tmp_path: Path, mo
     assert 'id="usage-date-clear"' in dom
 
 
+def test_verify_statuspage_accepts_pr_title_with_triangle_character(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A PR title containing '▸' passes verification while summary chrome stays free of legacy triangles."""
+    pr = {
+        "number": 1655,
+        "title": "Replace legacy ▸ triangle with stroked SVG chevron",
+        "url": "https://github.com/acme/chevrons/pull/1655",
+        "branch": "fix/issue-1655",
+        "head_short": "abcdef12",
+        "number_badge": "yes",
+        "ready_for_user": True,
+        "mergeable": "MERGEABLE",
+        "merge_state_status": "CLEAN",
+        "ai_reviewer": {"active": False, "provider": "off", "providers": [], "approved": False},
+        "e2e_visible": False,
+        "e2e_blocking": False,
+        "e2e_stale": False,
+        "watched": [],
+        "human_gated": [],
+        "other": [],
+        "local": {},
+        "worktree": {"available": False, "state": "none"},
+    }
+    payload = _make_payload("acme/chevrons", [pr])
+    payload["summary"]["open"] = 1
+    payload["summary"]["ready_for_user"] = 1
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-chevrons", payload)
+    assert verify_rc == 0
+    assert "Replace legacy ▸ triangle with stroked SVG chevron" in rendered
+
+
+def test_verify_statuspage_rejects_legacy_triangle_chevron(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """verify_statuspage.py fails if a literal ▸ triangle reappears on a collapsible summary."""
+    out_dir = tmp_path / "out-chevron-fail"
+    payload = _make_payload("acme/chevrons-fail", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, out_dir, payload)
+    assert verify_rc == 0
+    (out_dir / "index.html").write_text(
+        rendered.replace("Legend — what the pills mean", "▸ Legend — what the pills mean", 1),
+        encoding="utf-8",
+    )
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/chevrons-fail"]) == 1
+
+
+def test_verify_statuspage_rejects_missing_chevron_mask_or_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """verify_statuspage.py rejects an invisible (unmasked) chevron or stationary open-state rule."""
+    out_dir = tmp_path / "out-chevron-regress"
+    payload = _make_payload("acme/chevrons-regress", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, out_dir, payload)
+    assert verify_rc == 0
+
+    unmasked = rendered.replace("mask-image: var(--chevron-svg);", "/* mask removed */")
+    assert unmasked != rendered
+    (out_dir / "index.html").write_text(unmasked, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/chevrons-regress"]) == 1
+
+    stationary_usage = rendered.replace(
+        ",\n  details.usage-panel[open] > summary.usage-panel-head::before { transform: rotate(90deg); }",
+        " { transform: rotate(90deg); }\n"
+        "  details.usage-panel[open] > summary.usage-panel-head::before { transform: none; }",
+        1,
+    )
+    assert stationary_usage != rendered
+    (out_dir / "index.html").write_text(stationary_usage, encoding="utf-8")
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/chevrons-regress"]) == 1
+
+
 # ── Git-Only Repo Registration & Stale Repo Auto-Pruning (#1652) ──────────
 
 
