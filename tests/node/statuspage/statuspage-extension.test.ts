@@ -437,31 +437,37 @@ describe("extensions/statuspage", () => {
     }
   });
 
-  it("auto-registers a git repository outside os.tmpdir() on session_start", async () => {
-    // Use a synthetic non-temp path so CI runners whose checkout lives under /tmp still pass.
-    const repoRoot = "/workspace/real-project";
-    assert.equal(isInsideTempDir(repoRoot), false);
+  it("classifies paths inside vs outside os.tmpdir() without matching sibling /tmp-other prefixes", () => {
+    assert.equal(isInsideTempDir("/workspace/real-project"), false);
     assert.equal(isInsideTempDir("/tmp-other/real-project"), false);
+    assert.equal(isInsideTempDir("/tmp/ephemeral-project"), true);
+  });
+
+  it("auto-registers a real git repository outside temp roots on session_start", async () => {
+    const realRepo = path.join(tmpDir, "real-project");
+    fs.mkdirSync(realRepo);
+    execFileSync("git", ["init", "-q"], { cwd: realRepo, env: isolatedGitEnv(), stdio: "ignore" });
+    const expectedRoot = fs.realpathSync(realRepo);
 
     const { pi, handlers, emitted } = makeFakePi();
     const registered: string[] = [];
 
     registerStatuspage(pi, {
       lockfilePath: path.join(tmpDir, "sp.lock"),
+      tempRoots: [path.join(tmpDir, "isolated-os-tmp")],
       probeHealthFn: async (port) => ({ ok: true, status: "ok", port, pid: 100, hub: true, repos: 1 }),
       registerRepoFn: async (_port, root, label) => {
         registered.push(root);
         return { ok: true, slug: slugifyRepoLabel(label) };
       },
-      resolveRepoRootFn: () => repoRoot,
     });
 
     const onStart = handlers.get("session_start")![0];
-    const { ctx } = makeFakeCtx(repoRoot);
+    const { ctx } = makeFakeCtx(realRepo);
     onStart({ reason: "startup" }, ctx);
     await new Promise((r) => setTimeout(r, 20));
 
-    assert.deepEqual(registered, [repoRoot]);
+    assert.deepEqual(registered, [expectedRoot]);
     const info = emitted.find((e) => e.name === "statuspage:info")?.data as any;
     assert.equal(info?.slug, "real-project");
   });

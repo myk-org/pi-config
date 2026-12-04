@@ -83,6 +83,7 @@ export interface StatuspageRegisterOptions {
   registerRepoFn?: (port: number, repoRoot: string, label: string) => Promise<{ ok: boolean; slug?: string; url?: string }>;
   waitReadyFn?: (port: number, maxWaitSeconds: number) => Promise<boolean>;
   resolveRepoRootFn?: (cwd: string) => string | null;
+  tempRoots?: readonly string[];
   sleepFn?: (ms: number) => Promise<void>;
   settingsDebounceMs?: number;
 }
@@ -271,9 +272,10 @@ export function registerRepoWithStatuspage(
   });
 }
 
-function collectTempRoots(): string[] {
+function collectTempRoots(extraRoots?: readonly string[]): string[] {
+  const source = extraRoots ?? [os.tmpdir(), "/tmp"];
   const roots = new Set<string>();
-  for (const candidate of [os.tmpdir(), "/tmp"]) {
+  for (const candidate of source) {
     if (!candidate) continue;
     const resolved = path.resolve(candidate);
     roots.add(resolved);
@@ -291,8 +293,8 @@ function isPathWithinRoot(targetPath: string, rootPath: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-/** True when `dirPath` (or its resolved realpath) equals or sits inside `os.tmpdir()` or `/tmp`. */
-export function isInsideTempDir(dirPath: string): boolean {
+/** True when `dirPath` (or its resolved realpath) equals or sits inside `os.tmpdir()` / `/tmp` (or `tempRoots`). */
+export function isInsideTempDir(dirPath: string, tempRoots?: readonly string[]): boolean {
   if (!dirPath || !dirPath.trim()) return false;
   const candidates = new Set<string>([path.resolve(dirPath)]);
   try {
@@ -300,9 +302,9 @@ export function isInsideTempDir(dirPath: string): boolean {
   } catch {
     /* path may not exist on disk */
   }
-  const tempRoots = collectTempRoots();
+  const normalizedRoots = collectTempRoots(tempRoots);
   for (const candidate of candidates) {
-    for (const root of tempRoots) {
+    for (const root of normalizedRoots) {
       if (isPathWithinRoot(candidate, root)) return true;
     }
   }
@@ -474,7 +476,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
   }
 
   function resolveEligibleRepoRoot(cwd: string): string | null {
-    if (isInsideTempDir(cwd)) {
+    if (isInsideTempDir(cwd, opts.tempRoots)) {
       log.debug("statuspage_skip_auto_register_temp_dir", { cwd });
       return null;
     }
@@ -483,7 +485,7 @@ export function registerStatuspage(pi: ExtensionAPI, opts: StatuspageRegisterOpt
       log.debug("statuspage_skip_auto_register_non_git", { cwd });
       return null;
     }
-    if (isInsideTempDir(root)) {
+    if (isInsideTempDir(root, opts.tempRoots)) {
       log.debug("statuspage_skip_auto_register_temp_dir", { cwd, root });
       return null;
     }
