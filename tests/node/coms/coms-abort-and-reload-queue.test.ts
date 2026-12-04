@@ -1494,6 +1494,7 @@ describe("COMS reload queue persistence (#1430)", () => {
 		const readyMarker = join(workspace, "sigterm-ext-ready");
 		const persistedMarker = join(workspace, "sigterm-ext-persisted");
 		const goReloadMarker = join(workspace, "sigterm-ext-reload");
+		const releaseExitMarker = join(workspace, "sigterm-ext-release");
 		const externalCountFile = join(workspace, "sigterm-ext-count");
 		const handoffPath = new ComsRegistry(comsDir).reloadQueuePath(project, receiverSessionId);
 
@@ -1504,8 +1505,13 @@ describe("COMS reload queue persistence (#1430)", () => {
 			process.on("SIGTERM", () => {
 				externalHits++;
 				writeFileSync(${JSON.stringify(externalCountFile)}, String(externalHits));
-				// Give reload guard cleanup time to run, then exit cleanly as the host listener.
-				setTimeout(() => process.exit(42), 300);
+				// Stay alive until the parent confirms reload guard cleanup finished, then exit as the host listener.
+				const poll = setInterval(() => {
+					if (existsSync(${JSON.stringify(releaseExitMarker)})) {
+						clearInterval(poll);
+						process.exit(42);
+					}
+				}, 15);
 			});
 			const pi = {
 				registerFlag() {},
@@ -1554,14 +1560,18 @@ describe("COMS reload queue persistence (#1430)", () => {
 		await child.waitForFile(persistedMarker, 10_000, "persistedMarker");
 
 		child.proc.kill("SIGTERM");
+		await child.waitForFile(externalCountFile, 10_000, "externalCountFile");
+		await waitUntil(async () => (await sender.tools.get("coms_get").execute("g1-sig-ext", { msg_id: m1 })).details.status === "complete");
+		assert.equal((await sender.tools.get("coms_get").execute("g1-sig-ext-check", { msg_id: m1 })).details.error, "session_closed");
+		assert.equal(existsSync(handoffPath), false);
+		assert.equal(child.proc.exitCode, null, child.diagnostics());
+		assert.equal(child.proc.signalCode, null, child.diagnostics());
+
+		writeFileSync(releaseExitMarker, "exit");
 		const exited = await child.waitForExit(10_000);
 		assert.equal(exited.error, undefined, child.diagnostics());
 		assert.equal(exited.code, 42, child.diagnostics());
 		assert.equal(exited.signal, null, child.diagnostics());
 		assert.equal(readFileSync(externalCountFile, "utf-8"), "1");
-
-		await waitUntil(async () => (await sender.tools.get("coms_get").execute("g1-sig-ext", { msg_id: m1 })).details.status === "complete");
-		assert.equal((await sender.tools.get("coms_get").execute("g1-sig-ext-check", { msg_id: m1 })).details.error, "session_closed");
-		assert.equal(existsSync(handoffPath), false);
 	});
 });
