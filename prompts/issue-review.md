@@ -50,19 +50,19 @@ If the raw arguments are empty:
 
 1. Detect issue from current branch name (extract issue number from branch like `feat/issue-42-...`
    or `fix/issue-42-...`).
-2. If no issue number in branch, try: `gh issue list --assignee @me --state open --limit 1 --json number --jq '.[0].number'`
+2. If no issue number in branch, delegate to `github-expert`: `gh issue list --assignee @me --state open --limit 1 --json number --jq '.[0].number'`
 3. If still nothing, ask the user for an issue number.
 
 If the raw arguments contain an issue number or URL:
 
 1. Parse the number (e.g., `42`) or extract from URL (e.g., `https://github.com/owner/repo/issues/42`). For URLs, also extract `OWNER_REPO` as `owner/repo`.
 
-Resolve `OWNER_REPO`:
+Resolve `OWNER_REPO` (delegate `gh` commands to `github-expert`):
 
 - URL argument → extract from the URL (`owner/repo`)
 - Auto-detected / bare number → `gh repo view --json owner,name --jq '.owner.login + "/" + .name'`
 
-Fetch issue metadata:
+Fetch issue metadata via `github-expert`:
 
 ```bash
 gh issue view <ISSUE_NUMBER> --repo <OWNER_REPO> --json number,title,body,labels,assignees,state,comments,milestone,author --jq '.'
@@ -193,7 +193,7 @@ For each approved fix:
 1. Build the updated issue body by applying all selected changes to `ISSUE_BODY`
 2. Show the user the diff (original vs updated body) as a preview
 3. Ask for confirmation: "Apply these changes to issue #N?"
-4. If confirmed, update the issue:
+4. If confirmed, delegate the `gh issue edit` update to `github-expert`:
 
 ```bash
 gh issue edit <ISSUE_NUMBER> --repo <OWNER_REPO> --body-file <temp_file_with_new_body>

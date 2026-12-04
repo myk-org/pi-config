@@ -35,13 +35,13 @@ If not found, install from <https://docs.astral.sh/uv/getting-started/installati
 
 If the raw arguments contain a URL, extract owner/repo and PR number from it.
 
-If the raw arguments contain a number, detect the repository:
+If the raw arguments contain a number, delegate to `github-expert` to detect the repository:
 
 ```bash
 gh repo view --json nameWithOwner -q .nameWithOwner
 ```
 
-If the raw arguments are empty, detect PR from current branch:
+If the raw arguments are empty, delegate to `github-expert` to detect the PR and repository from the current branch:
 
 ```bash
 gh pr view --json number,url -q '.number'

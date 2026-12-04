@@ -154,6 +154,7 @@ export interface SettingBreakdown {
   key: string;
   category: string;
   type: string;
+  enum?: string[];
   description: string;
   global_only: boolean;
   terminal_only: boolean;
@@ -215,6 +216,7 @@ export function buildSettingBreakdown(
     key,
     category: def.group || "Other",
     type: def.type,
+    ...(Array.isArray(def.enum) && def.enum.length > 0 ? { enum: [...def.enum] } : {}),
     description: def.description,
     global_only: def.global_only === true,
     terminal_only: TERMINAL_ONLY_SETTING_KEYS.has(key),

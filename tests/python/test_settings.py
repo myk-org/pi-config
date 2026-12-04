@@ -1053,3 +1053,36 @@ def test_global_only_env_overrides_global_ignoring_project(
     monkeypatch.setenv("PI_PIDASH_BIND", "127.0.0.2")
 
     assert get_setting("pidash_bind", cwd=_isolated_settings) == "127.0.0.2"
+
+
+def test_enforce_agent_routing_default(_isolated_settings: Path) -> None:
+    assert SETTINGS_KEYS["enforce_agent_routing"]["enum"] == ["off", "overrides", "all"]
+    assert get_setting("enforce_agent_routing", cwd=_isolated_settings) == "overrides"
+
+
+@pytest.mark.parametrize("mode", ["off", "overrides", "all"])
+def test_enforce_agent_routing_accepts_valid_env_modes(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    monkeypatch.setenv("PI_ENFORCE_AGENT_ROUTING", mode)
+    assert get_setting("enforce_agent_routing", cwd=_isolated_settings) == mode
+
+
+def test_enforce_agent_routing_rejects_invalid_env_mode(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PI_ENFORCE_AGENT_ROUTING", "invalid")
+    assert get_setting("enforce_agent_routing", cwd=_isolated_settings) == "overrides"
+
+
+def test_enforce_agent_routing_rejects_invalid_project_value(_isolated_settings: Path) -> None:
+    proj_dir = _isolated_settings / ".pi"
+    proj_dir.mkdir(exist_ok=True)
+    (proj_dir / "pi-config-settings.json").write_text(
+        json.dumps({"enforce_agent_routing": "bogus"}),
+        encoding="utf-8",
+    )
+    assert get_setting("enforce_agent_routing", cwd=_isolated_settings) == "overrides"
