@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -17,6 +19,7 @@ import {
   clearSettingsCache,
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.ts";
+import { isolatedGitEnv } from "../helpers/isolated-env.ts";
 
 function makeFakePi() {
   const commands = new Map<string, any>();
@@ -341,7 +344,7 @@ describe("extensions/statuspage", () => {
   it("skips auto-registering a temp directory under os.tmpdir() even with .git", async () => {
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-tmp-git-"));
     try {
-      fs.mkdirSync(path.join(tmpRepo, ".git"));
+      execFileSync("git", ["init", "-q"], { cwd: tmpRepo, env: isolatedGitEnv(), stdio: "ignore" });
       assert.equal(isInsideTempDir(tmpRepo), true);
       assert.equal(findGitRepoRoot(tmpRepo), path.resolve(tmpRepo));
 
@@ -374,7 +377,7 @@ describe("extensions/statuspage", () => {
   it("skips auto-spawning statuspage on session_start inside a temp directory with .git", async () => {
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-tmp-spawn-"));
     try {
-      fs.mkdirSync(path.join(tmpRepo, ".git"));
+      execFileSync("git", ["init", "-q"], { cwd: tmpRepo, env: isolatedGitEnv(), stdio: "ignore" });
       const { pi, handlers } = makeFakePi();
       let spawned = false;
 
@@ -394,6 +397,43 @@ describe("extensions/statuspage", () => {
       assert.equal(spawned, false);
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an empty .git directory that git does not recognize", () => {
+    const fakeRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-fake-git-"));
+    try {
+      fs.mkdirSync(path.join(fakeRepo, ".git"));
+      assert.equal(findGitRepoRoot(fakeRepo), null);
+    } finally {
+      fs.rmSync(fakeRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves a linked git worktree to its main checkout root", () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-wt-test-"));
+    try {
+      const mainRepo = path.join(base, "main-repo");
+      const wtDir = path.join(base, "linked-wt");
+      fs.mkdirSync(mainRepo);
+      const gitEnv = isolatedGitEnv({
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      });
+      execFileSync("git", ["init", "-q", "-b", "main"], { cwd: mainRepo, env: gitEnv, stdio: "ignore" });
+      fs.writeFileSync(path.join(mainRepo, "a.txt"), "hi\n", "utf8");
+      execFileSync("git", ["add", "a.txt"], { cwd: mainRepo, env: gitEnv, stdio: "ignore" });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainRepo, env: gitEnv, stdio: "ignore" });
+      execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wt", wtDir], {
+        cwd: mainRepo,
+        env: gitEnv,
+        stdio: "ignore",
+      });
+      assert.equal(findGitRepoRoot(wtDir), path.resolve(mainRepo));
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
     }
   });
 
@@ -453,5 +493,94 @@ describe("extensions/statuspage", () => {
     assert.deepEqual(spawnedRoots, [null]);
     assert.deepEqual(registered, []);
     assert.ok(notifications.some((n) => n.msg.includes("http://127.0.0.1:47145") && !n.msg.includes("?repo=")));
+  });
+
+  it("clears the rendered status report when the last hub repo is pruned", async () => {
+    const _require = createRequire(import.meta.url);
+    const { JSDOM } = _require("jsdom") as {
+      JSDOM: new (
+        html: string,
+        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
+      ) => { window: any };
+    };
+    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
+    const initialData = {
+      generated_at: "2026-12-03T12:00:00Z",
+      repo: "acme/deleted-app",
+      prs: [{ number: 42, title: "Old PR", url: "https://example/42", ready_for_user: true, head_ref: "feat/old" }],
+      no_pr: [],
+      scratch: [],
+      merged: [],
+      coms_peers: [],
+      running_agents: [],
+      open_issues: [],
+      stage: null,
+      attention: [],
+      summary: { open: 1, qodo_approved: 1, failing_check: 0, ready_for_user: 1 },
+    };
+    const html = fs
+      .readFileSync(htmlPath, "utf8")
+      .replace("__TITLE__", "acme/deleted-app — PR status")
+      .replace("__FAVICON__", "")
+      .replace("__SHARED_THEME_CSS__", "")
+      .replace("__HEADING__", "acme/deleted-app PR status")
+      .replace("__META__", "")
+      .replace("__DATA__", JSON.stringify(initialData).replace(/<\//g, "<\\/"))
+      .replace("__PODMAN_BUILD__", "")
+      .replace("__STAGE__", "")
+      .replace("__ATTENTION__", "")
+      .replace("__CARDS__", "")
+      .replace("__NO_PR__", "")
+      .replace("__RUNNING_AGENTS__", "")
+      .replace("__COMS_PEERS__", "")
+      .replace("__OPEN_ISSUES__", "")
+      .replace("__MERGED__", "");
+
+    let currentRepos: Array<Record<string, unknown>> = [
+      { slug: "deleted-app", label: "deleted-app", name: "acme/deleted-app", path: "/workspace/deleted-app", summary: initialData.summary },
+    ];
+    let onReposEvent: (() => void) | null = null;
+
+    const dom = new JSDOM(html, {
+      url: "http://127.0.0.1:47145/",
+      runScripts: "dangerously",
+      beforeParse(window: Record<string, unknown>) {
+        window.EventSource = class MockEventSource {
+          readyState = 1;
+          addEventListener(type: string, fn: () => void) {
+            if (type === "repos") onReposEvent = fn;
+          }
+          close() {}
+        };
+        (window.EventSource as any).CLOSED = 2;
+        window.setInterval = () => 0;
+        window.fetch = async (rawUrl: string) => {
+          const clean = String(rawUrl).split("?")[0];
+          if (clean === "/repos.json") {
+            return { ok: true, status: 200, json: async () => ({ multi: true, hub: true, repos: currentRepos }) };
+          }
+          if (clean === "/r/deleted-app/status.json") {
+            return { ok: true, status: 200, json: async () => initialData };
+          }
+          return { ok: false, status: 404, json: async () => ({}) };
+        };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(dom.window.document.getElementById("page-title").textContent.includes("acme/deleted-app"));
+    assert.ok(dom.window.document.getElementById("prs").textContent.includes("Old PR"));
+    const triggerRepos = onReposEvent as (() => void) | null;
+    assert.ok(triggerRepos, "hub SSE listener should subscribe to repos events");
+
+    currentRepos = [];
+    triggerRepos();
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.ok(dom.window.document.getElementById("repo-tabs").textContent.includes("No projects registered yet."));
+    assert.equal(dom.window.document.getElementById("page-title").textContent.includes("acme/deleted-app"), false);
+    assert.equal(dom.window.document.getElementById("prs").textContent.includes("Old PR"), false);
+    assert.equal(dom.window.document.getElementById("statuspage-favicon")?.getAttribute("data-ready"), "0");
+    dom.window.close();
   });
 });

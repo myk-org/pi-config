@@ -8,7 +8,7 @@
  * - Event publication (`statuspage:info`) so PiDash can render a direct repo deep-link
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -40,6 +40,7 @@ import {
   setSlot,
   setSlotTooltip,
 } from "../orchestrator/status-bar.js";
+import { tryResolveMainCheckoutRoot } from "../orchestrator/utils.js";
 
 const log = createLogger("statuspage");
 
@@ -309,59 +310,19 @@ export function isInsideTempDir(dirPath: string): boolean {
 }
 
 /**
- * Walk `cwd` and its ancestors for a valid `.git` directory or `gitdir:` file,
- * resolving linked worktrees to their main checkout root. Returns `null` when
- * `cwd` does not exist or is not inside a git repository.
+ * Verify `cwd` is an existing directory recognized by Git (`git rev-parse --git-dir`)
+ * and resolve it to the main checkout root via the canonical `tryResolveMainCheckoutRoot` helper.
  */
 export function findGitRepoRoot(cwd: string): string | null {
   if (!cwd || !cwd.trim()) return null;
   const resolved = path.resolve(cwd);
   try {
     if (!fs.statSync(resolved).isDirectory()) return null;
+    execFileSync("git", ["rev-parse", "--git-dir"], { cwd: resolved, stdio: "ignore", timeout: 2000 });
+    return tryResolveMainCheckoutRoot(resolved);
   } catch {
     return null;
   }
-  let current = resolved;
-  for (;;) {
-    const dotGit = path.join(current, ".git");
-    let stat: fs.Stats | null = null;
-    try {
-      stat = fs.statSync(dotGit);
-    } catch {
-      stat = null;
-    }
-    if (stat) {
-      if (stat.isDirectory()) return current;
-      if (stat.isFile()) {
-        try {
-          const match = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, "utf8"));
-          const rawTarget = match?.[1]?.trim();
-          if (!rawTarget) return null;
-          const gitDir = path.resolve(current, rawTarget);
-          if (!fs.statSync(gitDir).isDirectory()) return null;
-          if (!gitDir.split(path.sep).join("/").includes("/.git/modules/")) {
-            const commonFile = path.join(gitDir, "commondir");
-            if (fs.existsSync(commonFile)) {
-              const rawCommon = fs.readFileSync(commonFile, "utf8").trim();
-              if (rawCommon) {
-                const commonDir = path.resolve(gitDir, rawCommon);
-                if (path.basename(commonDir) === ".git" && fs.statSync(commonDir).isDirectory()) {
-                  return path.dirname(commonDir);
-                }
-              }
-            }
-          }
-          return current;
-        } catch {
-          return null;
-        }
-      }
-    }
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  return null;
 }
 
 function defaultSpawnServer(
