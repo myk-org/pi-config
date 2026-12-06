@@ -23,11 +23,14 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -320,6 +323,24 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
+def _load_previous_status(status_path: Path, *, repo: str = "") -> dict[str, Any] | None:
+    """Load the previous ``status.json`` snapshot when present, valid, and matching ``repo``."""
+    if not status_path.is_file():
+        return None
+    try:
+        loaded = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        log.debug("previous status.json unreadable path=%s error=%s", status_path, exc)
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    prev_repo = str(loaded.get("repo") or "").strip()
+    if repo and prev_repo and prev_repo != repo:
+        log.debug("ignoring previous status.json for different repo prev=%s current=%s", prev_repo, repo)
+        return None
+    return loaded
+
+
 def _existing_status_timestamp(status_path: Path) -> tuple[datetime | None, str]:
     """Return the newest valid UTC timestamp across ``fetch_started_at`` and ``generated_at``."""
     if not status_path.is_file():
@@ -348,8 +369,11 @@ def _extract_author_login(raw_author: Any) -> str:
     return str(raw_author or "").strip()
 
 
-def _current_gh_login(listed: Sequence[dict[str, Any]]) -> str:
-    """Resolve the authenticated GitHub login, reusing ``listed`` (already ``--author @me``) when possible."""
+def _current_gh_login(
+    listed: Sequence[dict[str, Any]],
+    fallback_reports: Sequence[dict[str, Any]] = (),
+) -> str:
+    """Resolve the authenticated GitHub login from ``listed``, ``gh api user``, or prior reports."""
     for item in listed:
         if isinstance(item, dict):
             login = _extract_author_login(item.get("author"))
@@ -357,7 +381,14 @@ def _current_gh_login(listed: Sequence[dict[str, Any]]) -> str:
                 return login
     user = gh_json(["api", "user"])
     if isinstance(user, dict):
-        return str(user.get("login") or "").strip()
+        login = str(user.get("login") or "").strip()
+        if login:
+            return login
+    for item in fallback_reports:
+        if isinstance(item, dict):
+            login = _extract_author_login(item.get("author"))
+            if login:
+                return login
     return ""
 
 
@@ -409,14 +440,104 @@ def run(cmd: list[str], timeout: int = 120, stdin: str | None = None, cwd: str |
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
+_GH_MAX_CONCURRENCY = 4
+_GH_SEMAPHORE = threading.Semaphore(_GH_MAX_CONCURRENCY)
+_GH_MAX_RETRIES = 2
+_GH_CALL_TIMEOUT_S = 25
+_GH_BACKOFF_BASE_S = 0.5
+_GH_BACKOFF_CAP_S = 4.0
+_GH_ERROR_MAX_CHARS = 180
+
+_GH_TRANSIENT_RE = re.compile(
+    r"(?:"
+    r"secondary rate limit|api rate limit|rate limit(?:ed| exceeded)?|abuse detection|"
+    r"http\s*403[^\n]*(?:rate|limit|abuse|secondary)|"
+    r"(?:http|status)\s*429\b|too many requests|"
+    r"(?:http|status)\s*5\d\d\b|bad gateway|service unavailable|"
+    r"gateway timeout|internal server error|server error|something went wrong|"
+    r"timeoutexpired|timed out|i/o timeout|deadline exceeded|\btimeout\b|"
+    r"connection reset|connection refused|unexpected eof|tls handshake|"
+    r"temporary failure|broken pipe|econnreset|network is unreachable"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _concise_gh_error(code: int, stderr: str, stdout: str = "") -> str:
+    """Extract a single-line, bounded error reason from a failed ``gh`` invocation."""
+    for stream in (stderr, stdout):
+        for raw_line in stream.splitlines():
+            line = " ".join(raw_line.split())
+            if line:
+                if len(line) > _GH_ERROR_MAX_CHARS:
+                    return line[: _GH_ERROR_MAX_CHARS - 1] + "…"
+                return line
+    return f"gh exited with status {code}"
+
+
+def _is_transient_gh_error(reason: str) -> bool:
+    """Return True for transient GitHub/network/rate-limit failures worth retrying."""
+    return bool(reason and _GH_TRANSIENT_RE.search(reason))
+
+
+def _gh_backoff_delay(attempt: int) -> float:
+    """Bounded exponential backoff with jitter for retry ``attempt`` (0-indexed)."""
+    base = min(_GH_BACKOFF_CAP_S, _GH_BACKOFF_BASE_S * (2**attempt))
+    return base + random.uniform(0.0, base * 0.5)
+
+
+def _gh_json_result(
+    args: list[str],
+    cwd: str | None = None,
+    *,
+    max_retries: int = _GH_MAX_RETRIES,
+    timeout: int = _GH_CALL_TIMEOUT_S,
+) -> tuple[Any | None, str]:
+    """Run ``gh <args>`` with bounded concurrency, per-attempt timeout, and transient retries.
+
+    Returns ``(parsed_json, "")`` on success or ``(None, concise_reason)`` on failure.
+    """
+    attempts = max(1, max_retries + 1)
+    cmd_label = " ".join(args[:3])
+    reason = "gh command failed"
+    for attempt in range(attempts):
+        with _GH_SEMAPHORE:
+            code, out, err = run(["gh", *args], timeout=timeout, cwd=cwd)
+        if code == 0:
+            try:
+                return json.loads(out), ""
+            except json.JSONDecodeError as exc:
+                reason = f"invalid JSON from gh: {exc.msg}"
+                log.warning("gh_json invalid JSON cmd=%s reason=%s", cmd_label, reason)
+                return None, reason
+        reason = _concise_gh_error(code, err, out)
+        transient = _is_transient_gh_error(reason)
+        if transient and attempt < attempts - 1:
+            delay = _gh_backoff_delay(attempt)
+            log.warning(
+                "gh_json transient error cmd=%s attempt=%d/%d retry_in=%.2fs reason=%s",
+                cmd_label,
+                attempt + 1,
+                attempts,
+                delay,
+                reason,
+            )
+            time.sleep(delay)
+            continue
+        log.warning(
+            "gh_json failed cmd=%s attempts=%d transient=%s reason=%s",
+            cmd_label,
+            attempt + 1,
+            transient,
+            reason,
+        )
+        return None, reason
+    return None, reason
+
+
 def gh_json(args: list[str], cwd: str | None = None) -> Any | None:
-    code, out, _ = run(["gh", *args], cwd=cwd)
-    if code != 0:
-        return None
-    try:
-        return json.loads(out)
-    except json.JSONDecodeError:
-        return None
+    data, _reason = _gh_json_result(args, cwd=cwd)
+    return data
 
 
 def _repo_from_git_remote(repo_path: str) -> str:
@@ -1921,8 +2042,12 @@ def coms_cwd_slugs(repo_path: Path) -> list[str]:
     return slugs
 
 
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def _is_pid_alive(pid: Any) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
+    if not _is_positive_int(pid):
         return False
     try:
         os.kill(pid, 0)
@@ -1931,6 +2056,68 @@ def _is_pid_alive(pid: Any) -> bool:
     except OSError:
         return False
     return True
+
+
+def _is_supervised_pidash_peer(raw: dict[str, Any]) -> bool:
+    """Return True for supervised COMS peers in a PiDash /api/peers payload."""
+    supervised = raw.get("supervised")
+    if isinstance(supervised, bool):
+        return supervised
+    # Backwards-compatible fallback for older PiDash payloads that omit `supervised`.
+    return bool(str(raw.get("container") or "").strip())
+
+
+def _load_supervision_records(peers_dir: Path) -> list[dict[str, Any]]:
+    """Read supervision metadata JSON files from ``~/.pi/coms/peers/``."""
+    if not peers_dir.is_dir():
+        return []
+    try:
+        files = sorted(peers_dir.glob("*.json"))
+    except OSError:
+        return []
+    records: list[dict[str, Any]] = []
+    for rec_file in files:
+        try:
+            parsed = json.loads(rec_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            log.debug("ignoring unreadable coms supervision record %s: %s", rec_file, exc)
+            continue
+        if isinstance(parsed, dict):
+            records.append(parsed)
+    return records
+
+
+def _is_supervised_disk_peer(
+    raw: dict[str, Any],
+    *,
+    name: str,
+    project: str,
+    supervision_records: list[dict[str, Any]],
+) -> bool:
+    """Return True only when a disk-fallback COMS agent is a supervised peer."""
+    if isinstance(raw.get("supervised"), bool):
+        return raw["supervised"]
+    if str(raw.get("container") or "").strip():
+        return True
+
+    raw_pid = raw.get("pid") if _is_positive_int(raw.get("pid")) else None
+    raw_host_pid = raw.get("host_pid") if _is_positive_int(raw.get("host_pid")) else None
+    raw_session_id = str(raw.get("pi_session_id") or raw.get("session_id") or raw.get("sessionId") or "").strip()
+
+    for rec in supervision_records:
+        rec_name = str(rec.get("cname") or "").strip()
+        rec_project = str(rec.get("project") or "default").strip() or "default"
+        if rec_name != name or rec_project != project:
+            continue
+        if rec.get("stoppedAt") or rec.get("exitedAt") or rec.get("failedAt"):
+            continue
+        rec_child_pid = rec.get("childPid") if _is_positive_int(rec.get("childPid")) else None
+        rec_session_id = str(rec.get("piSessionId") or rec.get("session") or "").strip()
+        if (rec_child_pid is not None and rec_child_pid in (raw_pid, raw_host_pid)) or (
+            bool(raw_session_id) and rec_session_id == raw_session_id
+        ):
+            return True
+    return False
 
 
 DEFAULT_PIDASH_PORT = 19190
@@ -1990,6 +2177,13 @@ def _collect_coms_peers_from_pidash(slugs: list[str]) -> list[dict[str, Any]] | 
         api_reachable = True
         for raw in data["peers"]:
             if not isinstance(raw, dict) or raw.get("alive") is not True:
+                continue
+            if not _is_supervised_pidash_peer(raw):
+                log.debug(
+                    "skipping non-supervised pidash coms peer %s (project=%s)",
+                    raw.get("name"),
+                    raw.get("project") or slug,
+                )
                 continue
             name = str(raw.get("name") or "")
             if not name or name in seen_names:
@@ -2088,6 +2282,7 @@ def collect_coms_peers(
             return api_peers
 
     base = coms_root if coms_root is not None else (Path.home() / ".pi" / "coms" / "projects")
+    supervision_records = _load_supervision_records(base.parent / "peers")
     seen_files: set[Path] = set()
     peers: list[dict[str, Any]] = []
     for slug in slugs:
@@ -2103,7 +2298,15 @@ def collect_coms_peers(
                 raw = json.loads(agent_file.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if not isinstance(raw, dict) or not _is_pid_alive(raw.get("pid")):
+            if not isinstance(raw, dict):
+                continue
+            pid_to_check = raw.get("host_pid") if _is_positive_int(raw.get("host_pid")) else raw.get("pid")
+            if not _is_pid_alive(pid_to_check):
+                continue
+            name = str(raw.get("name") or raw.get("cname") or agent_file.stem)
+            project = str(raw.get("project") or slug)
+            if not _is_supervised_disk_peer(raw, name=name, project=project, supervision_records=supervision_records):
+                log.debug("skipping non-supervised disk coms peer %s (project=%s)", name, project)
                 continue
             raw_wl = raw.get("workload")
             workload_dict: dict[str, Any] = raw_wl if isinstance(raw_wl, dict) else {}
@@ -2116,8 +2319,8 @@ def collect_coms_peers(
             cwd_val = str(raw.get("cwd") or "").rstrip("/")
             container = str(raw.get("container") or "")
             peer: dict[str, Any] = {
-                "name": str(raw.get("name") or raw.get("cname") or agent_file.stem),
-                "project": str(raw.get("project") or slug),
+                "name": name,
+                "project": project,
                 "session_id": str(raw.get("session_id") or raw.get("sessionId") or ""),
                 "model": str(raw.get("model") or ""),
                 "cwd": cwd_val,
@@ -2209,17 +2412,298 @@ def collect_worktree_health(repo_path: str, *, worktrees_data: Any = _UNSET) -> 
     }
 
 
-def collect_running_agents() -> list[dict[str, Any]]:
-    """Collect active (running/queued) async/sync agents from PiDash /api/agents."""
+_SANDBOX_SOURCE_MAX_BYTES = 65536
+
+
+def _safe_resolve_path(raw: str) -> Path | None:
+    """Resolve an absolute filesystem path, returning None for empty or relative values."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    path = Path(cleaned)
+    if not path.is_absolute():
+        return None
+    try:
+        return path.resolve()
+    except OSError:
+        return Path(os.path.abspath(cleaned))
+
+
+def _configured_sandbox_bases() -> set[Path]:
+    """Return raw and resolved candidate base directories for Podman peer sandboxes."""
+    env_dir = (os.environ.get("PI_COMS_SANDBOX_DIR") or "").strip()
+    raw_base = Path(env_dir).expanduser() if env_dir else Path.home() / ".pi" / "sandboxes"
+    bases = {raw_base, Path(os.path.abspath(str(raw_base)))}
+    try:
+        bases.add(raw_base.resolve())
+    except OSError:
+        pass
+    return bases
+
+
+def _sandbox_dir_for_workspace(cwd: Path) -> tuple[Path, str] | None:
+    """Return ``(sandbox_dir, container_name)`` when ``cwd`` is inside a Podman peer workspace."""
+    configured_bases = _configured_sandbox_bases()
+    for candidate in (cwd, *cwd.parents):
+        if candidate.name != "workspace":
+            continue
+        sandbox_dir = candidate.parent
+        if not sandbox_dir.name.startswith("pi-peer-"):
+            continue
+        parent = sandbox_dir.parent
+        parent_candidates = {parent}
+        try:
+            parent_candidates.add(parent.resolve())
+        except OSError:
+            pass
+        if parent_candidates & configured_bases:
+            return sandbox_dir, sandbox_dir.name
+    return None
+
+
+def _read_sandbox_source_metadata(sandbox_dir: Path) -> dict[str, Any] | None:
+    """Safely read ``<sandbox_dir>/source.json`` without following symlinks or blocking on FIFOs."""
+    source_path = sandbox_dir / "source.json"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(source_path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        log.warning("failed to open sandbox source metadata %s: %s", source_path, exc)
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _SANDBOX_SOURCE_MAX_BYTES:
+            log.warning(
+                "ignoring invalid sandbox source metadata %s (mode=%o size=%d)",
+                source_path,
+                st.st_mode,
+                st.st_size,
+            )
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            raw_text = fh.read(_SANDBOX_SOURCE_MAX_BYTES + 1)
+        if len(raw_text.encode("utf-8")) > _SANDBOX_SOURCE_MAX_BYTES:
+            log.warning("ignoring oversized sandbox source metadata %s", source_path)
+            return None
+        parsed = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        log.warning("failed to read sandbox source metadata %s: %s", source_path, exc)
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not isinstance(parsed, dict):
+        log.warning("ignoring non-object sandbox source metadata %s", source_path)
+        return None
+    return parsed
+
+
+def _first_str(mapping: dict[str, Any], *keys: str) -> str:
+    """Return the first non-empty stripped string value for ``keys`` in ``mapping``."""
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _match_subagent_session(
+    sub_sessions: list[Any],
+    raw_sid: str,
+    target_cwds: set[Path],
+) -> dict[str, Any] | None:
+    """Find the best matching entry in ``subagentSessions`` for a sandboxed agent."""
+    tier2: dict[str, Any] | None = None
+    tier3: dict[str, Any] | None = None
+    for entry in sub_sessions:
+        if not isinstance(entry, dict):
+            continue
+        if raw_sid and _first_str(entry, "sessionId") == raw_sid:
+            return entry
+        entry_cwd = _safe_resolve_path(str(entry.get("cwd") or ""))
+        if entry_cwd is None or entry_cwd not in target_cwds:
+            continue
+        if raw_sid and _first_str(entry, "parentSessionId") == raw_sid:
+            if tier2 is None:
+                tier2 = entry
+        elif tier3 is None:
+            tier3 = entry
+    return tier2 or tier3
+
+
+def _match_pidash_session(
+    sessions: list[Any],
+    raw_sid: str,
+    target_cwds: set[Path],
+) -> dict[str, Any] | None:
+    """Find the best matching entry in ``/api/sessions`` for a sandboxed agent."""
+    exact_inactive: dict[str, Any] | None = None
+    cwd_active: dict[str, Any] | None = None
+    cwd_inactive: dict[str, Any] | None = None
+    for entry in sessions:
+        if not isinstance(entry, dict):
+            continue
+        is_active = bool(entry.get("active"))
+        if raw_sid and _first_str(entry, "sessionId") == raw_sid:
+            if is_active:
+                return entry
+            if exact_inactive is None:
+                exact_inactive = entry
+            continue
+        entry_cwd = _safe_resolve_path(str(entry.get("cwd") or ""))
+        if entry_cwd is None or entry_cwd not in target_cwds:
+            continue
+        if is_active:
+            if cwd_active is None:
+                cwd_active = entry
+        elif cwd_inactive is None:
+            cwd_inactive = entry
+    return exact_inactive or cwd_active or cwd_inactive
+
+
+def collect_running_agents(
+    repo_path: Path | str | None = None,
+    *,
+    worktrees_data: Any = _UNSET,
+    sessions_data: Any = _UNSET,
+) -> list[dict[str, Any]]:
+    """Collect active (running/queued) async/sync agents from PiDash /api/agents.
+
+    When ``repo_path`` is provided, only agents belonging to that repository, its
+    linked git worktrees, or its Podman peer sandboxes are included.
+    """
     data = _fetch_pidash_json("/api/agents")
     if not isinstance(data, dict) or not isinstance(data.get("agents"), list):
         return []
+
+    target_repo: Path | None = Path(repo_path) if repo_path is not None else None
+    repo_resolved: Path | None = None
+    repo_slug_set: set[str] = set()
+    if target_repo is not None:
+        try:
+            repo_resolved = target_repo.resolve()
+        except OSError:
+            repo_resolved = Path(os.path.abspath(str(target_repo)))
+        try:
+            repo_slug_set = set(coms_cwd_slugs(repo_resolved))
+        except OSError:
+            repo_slug_set = set()
+
+    sub_sessions: list[Any] = data["subagentSessions"] if isinstance(data.get("subagentSessions"), list) else []
+    worktree_roots: list[Path] | None = None
+    sessions_loaded = False
+    sessions_list: list[Any] = []
+
+    def _get_worktree_roots(repo: Path) -> list[Path]:
+        nonlocal worktree_roots
+        if worktree_roots is None:
+            branches = _list_worktree_branches(str(repo), worktrees_data=worktrees_data)
+            worktree_roots = [p for raw_wt in branches if (p := _safe_resolve_path(raw_wt)) is not None]
+        return worktree_roots
+
+    def _matches_repo_or_worktree(candidate: Path, repo: Path, resolved: Path) -> bool:
+        if candidate.is_relative_to(resolved):
+            return True
+        return any(candidate.is_relative_to(wt_root) for wt_root in _get_worktree_roots(repo))
+
+    def _matches_slug_or_root(slug: str, root: str, repo: Path, resolved: Path) -> bool:
+        if root:
+            root_resolved = _safe_resolve_path(root)
+            if root_resolved is not None:
+                return _matches_repo_or_worktree(root_resolved, repo, resolved)
+        return bool(slug and slug in repo_slug_set)
+
+    def _get_sessions() -> list[Any]:
+        nonlocal sessions_loaded, sessions_list
+        if not sessions_loaded:
+            sessions_loaded = True
+            fetched = _fetch_pidash_json("/api/sessions") if sessions_data is _UNSET else sessions_data
+            sessions_list = fetched if isinstance(fetched, list) else []
+        return sessions_list
+
+    def _matches_sandbox_agent(
+        raw: dict[str, Any],
+        cwd_resolved: Path,
+        sandbox_dir: Path,
+        container_name: str,
+        repo: Path,
+        resolved: Path,
+    ) -> bool:
+        # 1. Authoritative on-disk <sandbox_dir>/source.json (sourceCwd takes precedence over project name).
+        meta = _read_sandbox_source_metadata(sandbox_dir)
+        if meta is not None:
+            meta_project = _first_str(meta, "project")
+            meta_source_raw = meta.get("sourceCwd")
+            meta_source = _safe_resolve_path(meta_source_raw) if isinstance(meta_source_raw, str) else None
+            if meta_source is not None:
+                return _sandbox_dir_for_workspace(meta_source) is None and _matches_repo_or_worktree(
+                    meta_source, repo, resolved
+                )
+            if meta_project:
+                return meta_project in repo_slug_set
+
+        # 2. Agent payload & subagentSessions metadata from /api/agents.
+        raw_sid = _first_str(raw, "sessionId")
+        target_cwds = {cwd_resolved, sandbox_dir / "workspace"}
+        raw_slug = _first_str(raw, "projectSlug", "project", "comsProject")
+        raw_root = _first_str(raw, "projectRoot")
+        if not raw_slug and not raw_root:
+            sub_entry = _match_subagent_session(sub_sessions, raw_sid, target_cwds)
+            if sub_entry is not None:
+                raw_slug = _first_str(sub_entry, "projectSlug", "project", "comsProject")
+                raw_root = _first_str(sub_entry, "projectRoot")
+        if raw_slug or raw_root:
+            return _matches_slug_or_root(raw_slug, raw_root, repo, resolved)
+
+        # 3. Lazy /api/sessions lookup when 1 and 2 didn't decide.
+        matched_session = _match_pidash_session(_get_sessions(), raw_sid, target_cwds)
+        if matched_session is not None:
+            sess_slug = _first_str(matched_session, "comsProject", "projectSlug")
+            sess_root = _first_str(matched_session, "projectRoot")
+            if sess_slug or sess_root:
+                return _matches_slug_or_root(sess_slug, sess_root, repo, resolved)
+
+        # 4. Fallback container-name slug match (intentionally refuses truncated 20-char prefixes
+        #    because distinct repos under the same parent share identical prefixes like home__user__git).
+        container_lower = container_name.lower()
+        for slug in repo_slug_set:
+            prefix = f"pi-peer-{slug.lower()}"
+            if container_lower == prefix or container_lower.startswith(f"{prefix}-"):
+                return True
+        return False
+
+    def _belongs_to_target_repo(raw: dict[str, Any], repo: Path, resolved: Path) -> bool:
+        cwd_resolved = _safe_resolve_path(str(raw.get("cwd") or ""))
+        if cwd_resolved is None:
+            return False
+        if _matches_repo_or_worktree(cwd_resolved, repo, resolved):
+            return True
+        sandbox_info = _sandbox_dir_for_workspace(cwd_resolved)
+        if sandbox_info is not None:
+            sandbox_dir, container_name = sandbox_info
+            return _matches_sandbox_agent(raw, cwd_resolved, sandbox_dir, container_name, repo, resolved)
+        return False
+
     agents: list[dict[str, Any]] = []
+    active_count = 0
     for raw in data["agents"]:
         if not isinstance(raw, dict):
             continue
         status = str(raw.get("status") or "running").strip().lower()
         if status not in _ACTIVE_AGENT_STATUSES:
+            continue
+        active_count += 1
+        if (
+            target_repo is not None
+            and repo_resolved is not None
+            and not _belongs_to_target_repo(raw, target_repo, repo_resolved)
+        ):
             continue
         elapsed_raw = raw.get("elapsedMs")
         elapsed_ms = (
@@ -2238,6 +2722,8 @@ def collect_running_agents() -> list[dict[str, Any]]:
             "cwd": str(raw.get("cwd") or ""),
         })
     agents.sort(key=lambda a: (a["status"] != "running", a["name"].lower()))
+    if repo_resolved is not None:
+        log.debug("filtered running_agents repo=%s matched=%d active=%d", repo_resolved, len(agents), active_count)
     return agents
 
 
@@ -2589,13 +3075,14 @@ def pr_report(
     skip_qodo: bool = False,
     unpushed: bool = False,
     worktree_reason: str = "",
+    previous_card: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     active_cfg = cfg if cfg is not None else DEFAULT_CONFIG
     default_branch = str(active_cfg.get("default_branch") or "main")
     rules = active_cfg.get("e2e_surface_rules") or DEFAULT_E2E_SURFACE_RULES
     strict_behind = bool(active_cfg.get("strict_behind_blocks"))
 
-    pr = gh_json([
+    pr, pr_err = _gh_json_result([
         "pr",
         "view",
         str(number),
@@ -2604,10 +3091,31 @@ def pr_report(
         "--json",
         "number,title,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,updatedAt,body,state,mergedAt,author,mergeCommit",
     ])
-    if not pr:
+    if not isinstance(pr, dict) or not pr:
+        reason = pr_err or "could not read PR"
+        if isinstance(previous_card, dict) and not previous_card.get("error"):
+            preserved = dict(previous_card)
+            for peer_key in ("peer", "peer_busy", "peer_sandbox", "peer_cwd", "peer_session_id"):
+                preserved.pop(peer_key, None)
+            preserved["stale"] = True
+            preserved["stale_reason"] = reason
+            preserved["ready_for_user"] = False
+            preserved["merge_ready"] = False
+            if preserved.get("number_badge") == "yes":
+                preserved["number_badge"] = "warn"
+            preserved["unpushed"] = unpushed
+            if worktree_reason:
+                preserved["worktree_reason"] = worktree_reason
+            log.warning("pr_report preserving last-known-good card for PR #%s reason=%s", number, reason)
+            return preserved
+        log.warning("pr_report failed with no prior snapshot for PR #%s reason=%s", number, reason)
+        error_msg = f"could not read PR ({reason})" if reason and reason != "could not read PR" else "could not read PR"
         return {
             "number": number,
-            "error": "could not read PR",
+            "error": error_msg,
+            "stale": True,
+            "stale_reason": reason,
+            "ai_reviewer": {"active": False},
             "unpushed": unpushed,
             "worktree_reason": worktree_reason,
         }
@@ -3022,28 +3530,35 @@ def dedupe_branches(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(best.values())
 
 
+def _recently_merged_result(repo: str, limit: int = 8) -> tuple[list[dict[str, Any]] | None, str]:
+    """PRs merged in the last day, newest first, paired with any concise error reason."""
+    if not repo:
+        return [], ""
+    out, err = _gh_json_result([
+        "pr",
+        "list",
+        "--repo",
+        repo,
+        "--state",
+        "merged",
+        "--limit",
+        str(limit),
+        "--search",
+        "merged:>=" + (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d"),
+        "--json",
+        "number,title,url,mergedAt,mergeCommit",
+    ])
+    if out is None:
+        return None, err or "gh pr list (merged) failed"
+    if not isinstance(out, list):
+        return None, "unexpected gh pr list (merged) response"
+    return sorted(out, key=lambda pr: str(pr.get("mergedAt") or ""), reverse=True), ""
+
+
 def recently_merged(repo: str, limit: int = 8) -> list[dict[str, Any]]:
     """PRs merged in the last day, newest first."""
-    if not repo:
-        return []
-    out = (
-        gh_json([
-            "pr",
-            "list",
-            "--repo",
-            repo,
-            "--state",
-            "merged",
-            "--limit",
-            str(limit),
-            "--search",
-            "merged:>=" + (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d"),
-            "--json",
-            "number,title,url,mergedAt,mergeCommit",
-        ])
-        or []
-    )
-    return sorted(out, key=lambda pr: str(pr.get("mergedAt") or ""), reverse=True)
+    rows, _err = _recently_merged_result(repo, limit=limit)
+    return rows or []
 
 
 def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
@@ -3269,6 +3784,8 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
         return bool(pr.get("qodo_approved"))
 
     def reason(pr: dict[str, Any]) -> str:
+        if pr.get("error"):
+            return str(pr["error"])
         gaps: list[str] = []
         ai_info = pr.get("ai_reviewer")
         ai_active = bool(ai_info.get("active")) if isinstance(ai_info, dict) else True
@@ -3338,6 +3855,8 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
             gaps.append("coderabbit: rate-limited")
         if pr.get("unpushed"):
             gaps.append("unpushed local commits")
+        if pr.get("stale"):
+            gaps.append(f"stale: {pr.get('stale_reason') or 'GitHub lookup degraded'}")
         return "; ".join(gaps) or "ready"
 
     gates = payload.get("gates") or {}
@@ -3357,6 +3876,8 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
     header_parts.append(f"ready={total.get('ready_for_user', 0)}")
     header_parts.append(f"failing_check={total.get('failing_check', 0)}")
     lines = [" ".join(header_parts)]
+    if payload.get("forge_warning"):
+        lines.append(f"forge warning (stale): {payload['forge_warning']}")
     if attention:
         picks = ", ".join(
             f"#{e['issue']} ({e.get('kind') or 'decision'})"
@@ -3839,12 +4360,21 @@ def _run_refresh(
 ) -> int:
     """Collect live GitHub/worktree state and atomically write ``status.json`` + ``index.html``."""
     fetch_started_at = _utc_now_iso()
+    status_path = out / "status.json"
+    prev_status = _load_previous_status(status_path, repo=repo)
+    prev_prs_by_num: dict[int, dict[str, Any]] = {}
+    if prev_status is not None and isinstance(prev_status.get("prs"), list):
+        for item in prev_status["prs"]:
+            if isinstance(item, dict) and isinstance(item.get("number"), int) and not item.get("error"):
+                prev_prs_by_num[item["number"]] = item
 
     prs = list(args.only) if args.only else []
     no_pr: list[dict[str, Any]] = []
     scratch: list[dict[str, Any]] = []
     members: list[dict[str, Any]] = []
     listed: list[dict[str, Any]] = []
+    list_failed = False
+    forge_warnings: list[str] = []
 
     if not args.only:
         members = stage_members(repo_path, repo)
@@ -3881,27 +4411,43 @@ def _run_refresh(
         scratch = dedupe_branches(scratch)
 
         if repo:
-            listed = (
-                gh_json([
-                    "pr",
-                    "list",
-                    "--repo",
+            listed_raw, list_err = _gh_json_result([
+                "pr",
+                "list",
+                "--repo",
+                repo,
+                "--author",
+                "@me",
+                "--state",
+                "open",
+                "--json",
+                "number,author",
+                "--limit",
+                "50",
+            ])
+            if listed_raw is None:
+                list_failed = True
+                listed = []
+                reason = list_err or "gh pr list failed"
+                forge_warnings.append(f"open PR list failed: {reason}")
+                log.warning(
+                    "gh pr list failed for repo=%s; preserving %d prior open PR(s) reason=%s",
                     repo,
-                    "--author",
-                    "@me",
-                    "--state",
-                    "open",
-                    "--json",
-                    "number,author",
-                    "--limit",
-                    "50",
-                ])
-                or []
-            )
+                    len(prev_prs_by_num),
+                    reason,
+                )
+            elif isinstance(listed_raw, list):
+                listed = listed_raw
+            else:
+                list_failed = True
+                listed = []
+                forge_warnings.append("open PR list returned unexpected payload")
+                log.warning("gh pr list returned non-list payload for repo=%s", repo)
         listed_numbers = {
             item["number"] for item in listed if isinstance(item, dict) and item.get("number") is not None
         }
-        prs = sorted(set(prs) | listed_numbers | set(args.prs or []))
+        preserved_numbers = set(prev_prs_by_num.keys()) if list_failed else set()
+        prs = sorted(set(prs) | listed_numbers | preserved_numbers | set(args.prs or []))
 
     local_path = out / "local-checks.json"
     local: dict[str, Any] = {}
@@ -3937,6 +4483,7 @@ def _run_refresh(
                         skip_qodo=args.skip_qodo,
                         unpushed=_member_unpushed(by_pr.get(n)),
                         worktree_reason=(by_pr.get(n) or {}).get("reason") or "",
+                        previous_card=prev_prs_by_num.get(n),
                     ),
                     prs,
                 )
@@ -3967,6 +4514,7 @@ def _run_refresh(
         current_user: str | None = None
         kept_reports = []
         gone_for_cleanup: list[dict[str, Any]] = []
+        unreadable_worktrees: list[dict[str, Any]] = []
 
         for r in reports:
             num = r.get("number")
@@ -3986,13 +4534,31 @@ def _run_refresh(
                 kept_reports.append(r)
                 continue
 
-            # Discovered via worktree branch lookup when `gh pr list --author @me` lagged:
+            if list_failed and num in prev_prs_by_num:
+                # Forge list lookup failed: keep previously vetted user PRs on the board.
+                kept_reports.append(r)
+                continue
+
+            if r.get("stale") or r.get("error"):
+                # Cannot verify PR state when gh pr view failed; preserve prior card or keep worktree visible.
+                if num in prev_prs_by_num:
+                    kept_reports.append(r)
+                else:
+                    log.warning(
+                        "suppressing worktree cleanup warning for unreadable PR #%s reason=%s",
+                        num,
+                        r.get("stale_reason") or r.get("error") or "",
+                    )
+                    unreadable_worktrees.append(r)
+                continue
+
+            # Discovered via worktree branch lookup when `gh pr list --author @me` lagged or failed:
             # keep if fresh `pr_report()` confirms state == "OPEN" and matching current author.
             pr_state = str(r.get("state") or "").strip().upper()
             pr_author = str(r.get("author") or "").strip()
             if pr_state == "OPEN" and not r.get("error"):
                 if current_user is None:
-                    current_user = _current_gh_login(listed)
+                    current_user = _current_gh_login(listed, fallback_reports=tuple(prev_prs_by_num.values()))
                 if current_user and pr_author and pr_author.lower() == current_user.lower():
                     log.info(
                         "preserving worktree PR #%s absent from gh pr list (state=OPEN, author=%s)",
@@ -4012,6 +4578,28 @@ def _run_refresh(
             gone_for_cleanup.append(r)
 
         reports = kept_reports
+        if list_failed and reports:
+            kept_branches = {str(r.get("branch") or "") for r in reports if r.get("branch")}
+            if kept_branches:
+                no_pr = [w for w in no_pr if str(w.get("branch") or "") not in kept_branches]
+        if unreadable_worktrees:
+            no_pr.extend(
+                {
+                    "branch": (by_pr.get(r.get("number")) or {}).get("branch") or "",
+                    "detached": False,
+                    "worktree": (by_pr.get(r.get("number")) or {}).get("worktree") or "",
+                    "reason": (
+                        f"PR #{r.get('number')} unreadable "
+                        f"({r.get('stale_reason') or r.get('error') or 'GitHub lookup failed'}) — status unknown"
+                    ),
+                    "head_short": str((by_pr.get(r.get("number")) or {}).get("local_sha") or "")[:8],
+                    "dirty": bool((by_pr.get(r.get("number")) or {}).get("dirty")),
+                    "changed_files": int((by_pr.get(r.get("number")) or {}).get("changed_files") or 0),
+                }
+                for r in unreadable_worktrees
+                if (by_pr.get(r.get("number")) or {}).get("branch")
+            )
+            no_pr = dedupe_branches(no_pr)
         if gone_for_cleanup:
             no_pr.extend(
                 {
@@ -4035,16 +4623,16 @@ def _run_refresh(
 
     pidash_worktrees = _fetch_pidash_worktrees(repo_path)
     worktree_health = collect_worktree_health(repo_path, worktrees_data=pidash_worktrees)
-    running_agents = collect_running_agents()
+    running_agents = collect_running_agents(Path(repo_path), worktrees_data=pidash_worktrees)
     podman_build = collect_podman_build_status()
     daemons = collect_daemons(repo_path)
 
-    coms_peers = collect_coms_peers(Path(repo_path)) if cfg.get("coms_enabled", True) else []
+    coms_enabled = bool(cfg.get("coms_enabled", True))
+    coms_peers = collect_coms_peers(Path(repo_path)) if coms_enabled else []
     match_peers_to_prs(coms_peers, reports, repo_path, worktrees_data=pidash_worktrees)
 
-    open_issues = (
-        collect_open_issues(repo, reports, coms_peers) if cfg.get("open_issues_enabled", True) and not args.only else []
-    )
+    open_issues_enabled = bool(cfg.get("open_issues_enabled", True)) and not bool(args.only)
+    open_issues = collect_open_issues(repo, reports, coms_peers) if open_issues_enabled else []
 
     stage_setting = cfg.get("stage_branch", cfg.get("stage_enabled", "auto"))
     resolved_stage_branch = _resolve_stage_branch(stage_setting, repo_path, out)
@@ -4108,14 +4696,44 @@ def _run_refresh(
         )
     pruned_attention = [e for e in attention if not (isinstance(e, dict) and e.get("issue") in attached)]
 
-    merged_rows = recently_merged(repo) if not args.only else []
-    if freshly_merged and not args.only:
+    merged_enabled = not bool(args.only)
+    merged_rows: list[dict[str, Any]] = []
+    if merged_enabled:
+        fetched_merged, merged_err = _recently_merged_result(repo)
+        if fetched_merged is None:
+            reason = merged_err or "recently merged lookup failed"
+            prev_merged = prev_status.get("merged") if isinstance(prev_status, dict) else None
+            if isinstance(prev_merged, list):
+                merged_rows = [item for item in prev_merged if isinstance(item, dict)]
+            if not list_failed:
+                forge_warnings.append(f"recently merged lookup failed: {reason}")
+            log.warning(
+                "recently_merged failed for repo=%s; preserving %d prior merged entry(ies) reason=%s",
+                repo,
+                len(merged_rows),
+                reason,
+            )
+        else:
+            merged_rows = fetched_merged
+    if freshly_merged and merged_enabled:
         seen_merged = {item.get("number") for item in merged_rows if isinstance(item, dict)}
         for item in freshly_merged:
             if item["number"] not in seen_merged:
                 merged_rows.append(item)
                 seen_merged.add(item["number"])
         merged_rows.sort(key=lambda pr: str(pr.get("mergedAt") or ""), reverse=True)
+
+    stale_prs = [r for r in reports if r.get("stale")]
+    if stale_prs and not forge_warnings:
+        nums = ", ".join(f"#{r.get('number')}" for r in stale_prs[:4])
+        more = f" (+{len(stale_prs) - 4} more)" if len(stale_prs) > 4 else ""
+        first_reason = next(
+            (str(r.get("stale_reason") or "").strip() for r in stale_prs if r.get("stale_reason")),
+            "GitHub lookup failed",
+        )
+        forge_warnings.append(f"PR {nums}{more}: {first_reason}")
+    forge_warning = "; ".join(dict.fromkeys(w for w in forge_warnings if w))
+    is_stale = bool(forge_warning or stale_prs)
 
     payload: dict[str, Any] = {
         "fetch_started_at": fetch_started_at,
@@ -4133,6 +4751,9 @@ def _run_refresh(
             "stage_active": bool(stage_data and stage_data.get("available")),
             "required_checks": list(cfg.get("required_checks") or []),
             "strict_behind_blocks": bool(cfg.get("strict_behind_blocks")),
+            "coms_enabled": coms_enabled,
+            "open_issues_enabled": open_issues_enabled,
+            "merged_enabled": merged_enabled,
         },
         "prs": reports,
         "no_pr": no_pr if not args.only else [],
@@ -4158,8 +4779,11 @@ def _run_refresh(
             "open_issues": len(open_issues),
         },
     }
+    if is_stale:
+        payload["stale"] = True
+    if forge_warning:
+        payload["forge_warning"] = forge_warning
 
-    status_path = out / "status.json"
     existing_dt, existing_raw = _existing_status_timestamp(status_path)
     current_dt = _parse_iso_utc(fetch_started_at)
     write_now = datetime.now(UTC)

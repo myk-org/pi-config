@@ -325,6 +325,10 @@ export interface RegisterComsOptions {
     registerSignalHandlers?: boolean;
     /** Override reload-handoff queue TTL in ms (primarily for isolated tests). */
     reloadQueueTtlMs?: number;
+    /** Override pending spawned-peer wake-up TTL in ms (primarily for isolated tests). */
+    pendingSpawnTtlMs?: number;
+    /** Override debounced stalled-idle peer wake delay in ms (primarily for isolated tests). */
+    stalledIdleWakeMs?: number;
     /** Override per-project auto-start lock acquisition timeout in ms (primarily for isolated tests). */
     autoStartLockTimeoutMs?: number;
     /** Override cross-process spawn cap lock acquisition timeout in ms (primarily for isolated tests). */
@@ -475,6 +479,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         allowSubagentChild: options.allowSubagentChild,
         registerSignalHandlers: options.registerSignalHandlers,
         reloadQueueTtlMs: options.reloadQueueTtlMs,
+        pendingSpawnTtlMs: options.pendingSpawnTtlMs,
+        stalledIdleWakeMs: options.stalledIdleWakeMs,
         onPeersChanged: () => schedulePidashComsSnapshot(),
     });
 
@@ -1182,6 +1188,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             project: row.project,
             cwd: row.cwd || liveCtx?.cwd || process.cwd(),
             session: row.piSessionId ?? undefined,
+            wakeOnJoin: false,
             onSpawnFailure: releaseOwnClaim,
         });
         if (!res.ok) {
@@ -1373,6 +1380,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         cwd?: string | null;
         session?: string | null;
         sandbox?: "off" | "podman" | null;
+        wakeOnJoin?: boolean;
         onSpawnFailure?: () => void;
     }): Promise<{ ok: true; pid: number | null; building?: boolean; message: string } | { ok: false; pid: null; message: string }> => {
         const here = path.dirname(fileURLToPath(import.meta.url));
@@ -1577,6 +1585,14 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             log.warn("coms_peer_spawn_rejected", { message: plan.message });
             return { ok: false, pid: null, message: plan.message };
         }
+        const shouldWakeOnJoin = params.wakeOnJoin !== false && trimmedName.length > 0;
+        let pendingSpawnToken: symbol | null = null;
+        const clearPendingSpawn = () => {
+            if (pendingSpawnToken === null) return;
+            const token = pendingSpawnToken;
+            pendingSpawnToken = null;
+            runtime.clearPendingSpawnedPeer(resolvedProject, trimmedName, token);
+        };
         try {
             const env = withPropagatedPiAgentDirEnv(process.env);
             const configuredComsDir = getRegistry().comsDir;
@@ -1584,14 +1600,21 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             // Propagate spawning session's PiDash sessionId (`${pid}:${cwd}`) so PiDash can
             // nest same-project supervised peers directly beneath their parent LLM (#1527).
             env.PI_COMS_PARENT_SESSION_ID = `${process.pid}:${process.cwd()}`;
+            if (shouldWakeOnJoin) {
+                const spawnInstanceId = randomUUID();
+                env.PI_COMS_SPAWN_INSTANCE_ID = spawnInstanceId;
+                pendingSpawnToken = runtime.markPendingSpawnedPeer(resolvedProject, trimmedName, { instanceId: spawnInstanceId });
+            }
             const child = spawnProcessFn(plan.command[0]!, plan.command.slice(1), { detached: true, stdio: "ignore", env });
             child.on("error", (error: unknown) => {
                 releaseSpawnSlot();
+                clearPendingSpawn();
                 params.onSpawnFailure?.();
                 log.error("coms_peer_spawn_async_error", { cname: params.cname, error: error instanceof Error ? error.message : String(error) });
             });
             child.on("exit", () => {
                 releaseSpawnSlot();
+                clearPendingSpawn();
                 params.onSpawnFailure?.();
             });
             child.unref();
@@ -1609,6 +1632,8 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             };
         } catch (error: unknown) {
             releaseSpawnSlot();
+            clearPendingSpawn();
+            params.onSpawnFailure?.();
             const message = error instanceof Error ? error.message : String(error);
             log.error("coms_peer_spawn_failed", { cname: params.cname, error: message });
             return { ok: false, pid: null, message: `coms peer spawn failed: ${message}` };
@@ -1642,6 +1667,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
             if (liveRow) persistPeerSessionForRevive(liveRow);
             if (executePeerKillEntry(entry)) {
+                runtime.markPeerKilled({ name: entry.name, project: entry.project });
                 for (const slot of readActiveSpawnReservations(getRegistry().peersDir())) {
                     if (slot.name === entry.name && slot.project === entry.project && slot.filePath) {
                         try { unlinkSync(slot.filePath); } catch { /* ignore */ }

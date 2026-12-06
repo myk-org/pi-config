@@ -136,7 +136,14 @@ def _make_dual_reviewer_report(
             return check_runs_payload
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    monkeypatch.setattr(
+        sp,
+        "_gh_json_result",
+        lambda args, cwd=None, **_kw: (
+            (res := fake_gh(args, cwd=cwd)),
+            "" if res is not None else "gh mock returned None",
+        ),
+    )
     monkeypatch.setattr(
         sp,
         "qodo_review",

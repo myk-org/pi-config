@@ -157,6 +157,28 @@ The pidash browser UI is a human clicking, so it counts as `user`. An unrecognis
 runtime value falls back to `user`. The async-status detail header appends
 `· killed by <origin>` for failed jobs.
 
+## Sibling-Completion Coalescing
+
+`deliverJobResult()` (`extensions/orchestrator/async-agents.ts`) coalesces rapid bursts
+of parallel non-`fireAndForget` async completions into a single `async-agent-result`
+`followUp` message (`triggerTurn: true`) instead of waking the LLM once per sibling:
+
+- **Zero delay when idle:** If no other non-`fireAndForget` async job is `running`,
+  `queued`, in-flight in `deliverJobResult`, or ready-to-deliver in the same sweep,
+  the completed job delivers immediately.
+- **Bounded window (`DEFAULT_DELIVERY_COALESCE_MS = 1500ms`):** When sibling jobs are
+  still active, completions buffer under an `unref()`'d timer fixed from the first
+  buffered job (configurable via `runtime.coalesceWindowMs` for deterministic tests).
+- **Early flush:** When the last active sibling finishes (including quiet-noop or
+  deferred exits) or on `session_shutdown` (before clearing `lastCtx`), the buffer
+  flushes immediately.
+- **Atomic post-send bookkeeping:** Combined messages join every job's full result body
+  with `---` and aggregate `AsyncAgentResultDetails` (`coalescedCount`, worst status,
+  max duration, combined summary/warnings). `recordDelivered(job.id)`, `status.json`
+  `delivered: true`, `cron:run-completed`, and `onComplete` chain hooks run only after
+  `pi.sendMessage` succeeds; on failure every job stays `delivered: false` for the
+  reconciliation sweep.
+
 ## Provider Restore & Runtime Lifecycle
 
 - **Saved default-model restore & thinking level (`extensions/providers/`):** `extensions/providers/session-restore.ts`
@@ -196,7 +218,7 @@ instead of assuming sole ownership.
 | `session_shutdown` | `extensions/coms/coms-wrapper.ts` → `coms-p2p.ts` (`ComsPeerRuntime.stop()`) | Unsubscribes the single `pidash:request-commands` listener and calls `runtime.stop()`, which stops watchers/timers, broadcasts `"leaving"` presence, closes P2P socket/server and ping worker, unsubscribes malformed-recovery abort listener, removes `SIGINT`/`SIGTERM` handlers, and clears UI widget/status while preserving persisted reload state. | Reload cleans up old sockets and reactivates directly via `ComsPeerRuntime.start()` on `session_start` (`reason: "reload"`). |
 | `session_shutdown` | `extensions/openai-compatible-discovery/index.ts` | `restoreSources()` aborts in-flight discovery requests, increments `lifecycleGeneration`, unregisters augmented providers. | — |
 | `session_shutdown` | `extensions/orchestrator/index.ts` | Unregisters its session workload slot in `extensions/shared/session-bridge.ts` so torn-down runtimes do not serve coms drilldowns from dead getters. | — |
-| `session_shutdown` | `extensions/orchestrator/async-agents.ts` | Nulls `asyncState.lastCtx`, stops poller interval and FS watcher, unsubscribes sync-run listener, calls `abortAllSyncAgentRuns()`. | — |
+| `session_shutdown` | `extensions/orchestrator/async-agents.ts` | Flushes buffered coalesced deliveries (and clears coalesce timer), nulls `asyncState.lastCtx`, stops poller interval and FS watcher, unsubscribes sync-run listener, calls `abortAllSyncAgentRuns()`. | — |
 | `session_shutdown` | `extensions/orchestrator/cron.ts` | `cleanupRuntime()` clears timers/watchers and releases durable leader locks; unlinks session cron file on `reason` in `["new", "fork", "quit"]`. | Preserves session cron file on `reload`/`resume`. |
 | `session_shutdown` | `extensions/orchestrator/dreaming.ts` | Stops auto-dream timer; spawns `runDreamAsync()` on `quit` (or unset `reason`). | Skipped when `shouldSkipOneshotShutdownDream(lastCtx?.mode)`, `dreamInFlight`, or `reason !== "quit"`. |
 | `session_shutdown` | `extensions/orchestrator/enforcement.ts` | Clears session-scoped dangerous-command approvals (`Symbol.for("pi-config.dangerousSessionApprovals")`). | Preserved when `event.reason === "reload"`. |

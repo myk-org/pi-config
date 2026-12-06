@@ -12,6 +12,8 @@ import {
 	parseRuleFrontmatter,
 	parseRuleScope,
 	matchRuleGlob,
+	matchRuleTool,
+	matchRuleKeyword,
 	matchLazyRule,
 	extractPathsFromText,
 	extractPathsFromToolInput,
@@ -393,7 +395,42 @@ describe("scoped lazy rule parsing (#1415)", () => {
 			alwaysApply: true,
 			globs: [],
 			tools: [],
+			keywords: [],
 		});
+	});
+
+	it("defaults alwaysApply=false when keywords are declared (#1684)", () => {
+		const kwOnly = parseRuleScope({ keywords: '["coms", "peer*", "spawn*"]' });
+		assert.equal(kwOnly.alwaysApply, false);
+		assert.deepEqual(kwOnly.keywords, ["coms", "peer*", "spawn*"]);
+	});
+
+	it("matches tool wildcards with matchRuleTool (#1684)", () => {
+		assert.equal(matchRuleTool("coms_peer_spawn", "coms_*"), true);
+		assert.equal(matchRuleTool("coms_send", "coms_*"), true);
+		assert.equal(matchRuleTool("bash", "coms_*"), false);
+		assert.equal(matchRuleTool("bash", "bash"), true);
+	});
+
+	it("matches keyword boundaries case-insensitively with matchRuleKeyword (#1684)", () => {
+		assert.equal(matchRuleKeyword("Please check COMS status", "coms"), true);
+		assert.equal(matchRuleKeyword("Run /coms in terminal", "coms"), true);
+		assert.equal(matchRuleKeyword("Call coms_send to notify", "coms"), true);
+		assert.equal(matchRuleKeyword("This becomes faster", "coms"), false);
+		assert.equal(matchRuleKeyword("Welcome aboard", "coms"), false);
+
+		assert.equal(matchRuleKeyword("List active peers", "peer*"), true);
+		assert.equal(matchRuleKeyword("Spawn a worker", "spawn*"), true);
+		assert.equal(matchRuleKeyword("spawning agents", "spawn*"), true);
+		assert.equal(matchRuleKeyword("pioneer work", "peer*"), false);
+	});
+
+	it("matches tools+keywords lazy rules on either tool call or prompt keyword (#1684)", () => {
+		const comsLazy = { globs: [], tools: ["coms_*"], keywords: ["coms", "peer*", "spawn*"] };
+		assert.equal(matchLazyRule(comsLazy, { prompt: "Spawn a new worker for #123" }), true);
+		assert.equal(matchLazyRule(comsLazy, { prompt: "Check git status" }), false);
+		assert.equal(matchLazyRule(comsLazy, { toolName: "coms_peer_spawn" }), true);
+		assert.equal(matchLazyRule(comsLazy, { toolName: "read" }), false);
 	});
 
 	it("defaults alwaysApply=false when globs are declared", () => {

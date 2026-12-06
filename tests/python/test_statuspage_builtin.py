@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import importlib.util
 import json
@@ -15,6 +16,8 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -37,6 +40,18 @@ def _load_module(name: str, path: Path) -> Any:
 sp = _load_module("builtin_statuspage", STATUSPAGE_DIR / "statuspage.py")
 sp_srv = _load_module("builtin_statuspage_server", STATUSPAGE_DIR / "statuspage_server.py")
 sp_verify = _load_module("builtin_verify_statuspage", STATUSPAGE_DIR / "verify_statuspage.py")
+
+
+def _patch_gh_json(monkeypatch: pytest.MonkeyPatch, fn: Any) -> None:
+    """Patch ``sp._gh_json_result`` with a simple ``args -> data`` stub."""
+    monkeypatch.setattr(
+        sp,
+        "_gh_json_result",
+        lambda args, cwd=None, **_kw: (
+            (res := fn(args, cwd=cwd)),
+            "" if res is not None else "gh mock returned None",
+        ),
+    )
 
 
 def _init_git_repo(root: Path, *, with_stage: bool = False, stage_name: str = "stage") -> str:
@@ -148,7 +163,7 @@ def test_generic_repo_pr_ready_without_qodo_stage_or_e2e(tmp_path: Path, monkeyp
             return {"check_runs": []}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(
         sp,
@@ -319,7 +334,7 @@ def test_strict_gated_repo_enforces_qodo_exact_head_e2e_and_stage(
             return {"check_runs": [{"name": "can-be-merged", "conclusion": "success", "output": {"text": "ready"}}]}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
     monkeypatch.setattr(
         sp,
         "qodo_review",
@@ -727,7 +742,7 @@ def test_e2e_auto_mode_blocks_when_e2e_tests_skill_present(tmp_path: Path, monke
             return {"check_runs": []}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(
         sp,
@@ -954,7 +969,7 @@ def _build_webhook_report(
             return {"check_runs": []}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: _empty_review_probe())
     monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
@@ -1457,7 +1472,7 @@ def _build_dual_report(
         return None
 
     open_count = 0 if qodo_approved else 1
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(
         sp,
@@ -1778,37 +1793,22 @@ def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path:
     assert matched[0]["changed_files"] == 4
 
 
-def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import http.client
-    import importlib.util
-    import threading
-
-    srv_path = Path(__file__).resolve().parents[2] / "scripts" / "statuspage" / "statuspage_server.py"
-    spec = importlib.util.spec_from_file_location("statuspage_server_bind_test", srv_path)
-    assert spec and spec.loader
-    srv_mod = importlib.util.module_from_spec(spec)
-    sys.modules["statuspage_server_bind_test"] = srv_mod
-    spec.loader.exec_module(srv_mod)
-
-    # CLI validation rejects bad bind addresses cleanly
-    assert srv_mod.main(["--bind", "bad host"]) == 2
-    assert srv_mod._parse_bind_address("0.0.0.0") == "0.0.0.0"
-    assert srv_mod._parse_bind_address("[::1]") == "::1"
-    assert srv_mod._parse_bind_address("100.64.9.9") == "100.64.9.9"
-    assert srv_mod._parse_bind_address("127.0.0.1\n") is None
-
+@contextlib.contextmanager
+def _running_demo_statuspage_server(
+    tmp_path: Path,
+    *,
+    bind_addr: str = "0.0.0.0",
+    handler_cls: Any = None,
+) -> Generator[tuple[int, Path]]:
     out_dir = tmp_path / "out"
-    out_dir.mkdir()
+    out_dir.mkdir(exist_ok=True)
     (out_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
     (out_dir / "status.json").write_text('{"ok": true}', encoding="utf-8")
-
-    target = srv_mod.RepoTarget(slug="demo", label="demo", repo_path=tmp_path, out_dir=out_dir)
+    target = sp_srv.RepoTarget(slug="demo", label="demo", repo_path=tmp_path, out_dir=out_dir)
     stop_event = threading.Event()
-    server = srv_mod.StatusPageHTTPServer(
-        ("0.0.0.0", 0),
-        srv_mod.StatusPageHandler,
+    server = sp_srv.StatusPageHTTPServer(
+        (bind_addr, 0),
+        handler_cls or sp_srv.StatusPageHandler,
         targets=[target],
         multi_repo=False,
         stop_event=stop_event,
@@ -1817,8 +1817,27 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        port = server.server_port
+        yield server.server_port, out_dir
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
+
+def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+
+    # CLI validation rejects bad bind addresses cleanly
+    assert sp_srv.main(["--bind", "bad host"]) == 2
+    assert sp_srv._parse_bind_address("0.0.0.0") == "0.0.0.0"
+    assert sp_srv._parse_bind_address("[::1]") == "::1"
+    assert sp_srv._parse_bind_address("100.64.9.9") == "100.64.9.9"
+    assert sp_srv._parse_bind_address("127.0.0.1\n") is None
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0") as (port, _out_dir):
         # Health includes live bind address
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         conn.request("GET", "/api/health", headers={"Host": f"203.0.113.5:{port}"})
@@ -1866,7 +1885,7 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
 
         # POST /refresh and POST /r/<slug>/refresh honor non-loopback bind with anti-DNS-rebinding + same-origin checks
         with monkeypatch.context() as mp:
-            mp.setattr(srv_mod, "regenerate_target", lambda _target, **_kw: (0, "ok", "2026-05-01T00:00:00+00:00"))
+            mp.setattr(sp_srv, "regenerate_target", lambda _target, **_kw: (0, "ok", "2026-05-01T00:00:00+00:00"))
             for refresh_path in ("/refresh", "/r/demo/refresh"):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request(
@@ -1895,57 +1914,206 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
                 resp.read()
                 conn.close()
 
-        # Mutating hub routes (/register, /unregister, /api/repos) remain strictly loopback Host/Origin only!
-        for mut_path in ("/register", "/unregister", "/api/repos"):
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("POST", mut_path, body=b"{}", headers={"Host": f"203.0.113.5:{port}"})
+    # When bound to loopback (127.0.0.1), ALL routes strictly reject non-loopback Host/Origin
+    with _running_demo_statuspage_server(tmp_path, bind_addr="127.0.0.1") as (lb_port, _out_dir):
+        non_lb_headers = {
+            "Host": f"192.168.10.198:{lb_port}",
+            "Origin": f"http://192.168.10.198:{lb_port}",
+            "Content-Type": "application/json",
+        }
+        for method, req_path, req_body in (
+            ("GET", "/status.json", None),
+            ("POST", "/refresh", b"{}"),
+            ("POST", "/api/repos", json.dumps({"repo_path": str(tmp_path), "refresh": False}).encode("utf-8")),
+            ("DELETE", "/api/repos/demo", None),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", lb_port, timeout=5)
+            conn.request(method, req_path, body=req_body, headers=non_lb_headers)
             resp = conn.getresponse()
-            assert resp.status == 403, f"expected 403 on non-loopback Host POST {mut_path}, got {resp.status}"
+            assert resp.status == 403, f"expected 403 on loopback-bound {method} {req_path}, got {resp.status}"
+            resp.read()
+            conn.close()
+
+
+def test_statuspage_server_non_loopback_repo_api_admission(tmp_path: Path) -> None:
+    """POST /api/repos and DELETE /api/repos/<slug> honor non-loopback bind with Host/Origin checks."""
+    import http.client
+
+    lan_repo = tmp_path / "lan-demo-repo"
+    lan_repo.mkdir()
+    (lan_repo / ".git").mkdir()
+    (lan_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    lan_body = json.dumps({"repo_path": str(lan_repo), "refresh": False}).encode("utf-8")
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0") as (port, _out_dir):
+        for bad_headers in (
+            {"Host": f"rebind.evil.com:{port}", "Content-Type": "application/json"},
+            {
+                "Host": f"rebind.evil.com:{port}",
+                "Origin": f"http://rebind.evil.com:{port}",
+                "Content-Type": "application/json",
+            },
+            {"Host": f"203.0.113.5:{port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
+            {
+                "Host": f"203.0.113.5:{port}",
+                "Origin": f"http://203.0.113.5:{port}/extra",
+                "Content-Type": "application/json",
+            },
+            {"Host": f"203.0.113.5:{port}", "Origin": "http://localhost:3000", "Content-Type": "application/json"},
+            {"Host": f"203.0.113.5:{port}", "Origin": "http://127.0.0.1:8080", "Content-Type": "application/json"},
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/repos", body=lan_body, headers=bad_headers)
+            resp = conn.getresponse()
+            assert resp.status == 403, f"expected 403 on POST /api/repos with {bad_headers}, got {resp.status}"
+            resp.read()
+            conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("DELETE", "/api/repos/demo", headers=bad_headers)
+            resp = conn.getresponse()
+            assert resp.status == 403, f"expected 403 on DELETE /api/repos/demo with {bad_headers}, got {resp.status}"
             resp.read()
             conn.close()
 
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        conn.request("DELETE", "/api/repos/demo", headers={"Host": f"203.0.113.5:{port}"})
-        resp = conn.getresponse()
-        assert resp.status == 403
-        resp.read()
-        conn.close()
-    finally:
-        stop_event.set()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-    # When bound to loopback (127.0.0.1), POST /refresh strictly rejects non-loopback Host/Origin!
-    lb_stop = threading.Event()
-    lb_server = srv_mod.StatusPageHTTPServer(
-        ("127.0.0.1", 0),
-        srv_mod.StatusPageHandler,
-        targets=[target],
-        multi_repo=False,
-        stop_event=lb_stop,
-        hub_mode=False,
-    )
-    lb_thread = threading.Thread(target=lb_server.serve_forever, daemon=True)
-    lb_thread.start()
-    try:
-        lb_port = lb_server.server_port
-        conn = http.client.HTTPConnection("127.0.0.1", lb_port, timeout=5)
         conn.request(
             "POST",
-            "/refresh",
-            body=b"{}",
-            headers={"Host": f"192.168.10.198:{lb_port}", "Origin": f"http://192.168.10.198:{lb_port}"},
+            "/api/repos",
+            body=lan_body,
+            headers={
+                "Host": f"203.0.113.5:{port}",
+                "Origin": f"http://203.0.113.5:{port}",
+                "Content-Type": "application/json",
+            },
         )
         resp = conn.getresponse()
-        assert resp.status == 403
+        reg_body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 201
+        assert reg_body["ok"] is True
+        assert reg_body["repo"]["slug"] == "lan-demo-repo"
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "DELETE",
+            "/api/repos/lan-demo-repo",
+            headers={"Host": f"203.0.113.5:{port}", "Origin": f"http://203.0.113.5:{port}"},
+        )
+        resp = conn.getresponse()
+        del_body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 200
+        assert del_body["ok"] is True
+        assert del_body["removed"] == "lan-demo-repo"
+
+
+def test_statuspage_server_rejects_http_out_dir_and_non_allowlisted_files(tmp_path: Path) -> None:
+    """HTTP POST /api/repos rejects caller-supplied out_dir and GET never serves non-allowlisted files."""
+    import http.client
+
+    lan_repo = tmp_path / "lan-demo-repo"
+    lan_repo.mkdir()
+    (lan_repo / ".git").mkdir()
+    (lan_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    attacker_out = tmp_path / "should-not-be-created"
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0") as (port, out_dir):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/repos",
+            body=json.dumps({"repo_path": str(lan_repo), "out_dir": str(attacker_out), "refresh": False}).encode(
+                "utf-8"
+            ),
+            headers={
+                "Host": f"203.0.113.5:{port}",
+                "Origin": f"http://203.0.113.5:{port}",
+                "Content-Type": "application/json",
+            },
+        )
+        resp = conn.getresponse()
         resp.read()
         conn.close()
-    finally:
-        lb_stop.set()
-        lb_server.shutdown()
-        lb_server.server_close()
-        lb_thread.join(timeout=5)
+        assert resp.status == 400
+        assert not attacker_out.exists()
+
+        (out_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/r/demo/secret.txt", headers={"Host": f"203.0.113.5:{port}"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 404
+
+
+def test_statuspage_server_remote_client_origin_and_loopback_bind_guards(tmp_path: Path) -> None:
+    """Remote clients are blocked from loopback Origins on 0.0.0.0 and blocked entirely on loopback bind."""
+    import http.client
+
+    def _remote_setup(handler_self: Any) -> None:
+        handler_self.client_address = ("192.168.1.50", 54321)
+        sp_srv.StatusPageHandler.setup(handler_self)
+
+    remote_handler_cls = type("_RemoteClientHandler", (sp_srv.StatusPageHandler,), {"setup": _remote_setup})
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0", handler_cls=remote_handler_cls) as (
+        rport,
+        _out_dir,
+    ):
+        conn = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"127.0.0.1:{rport}", "Origin": f"http://127.0.0.1:{rport}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+
+        conn = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"192.168.1.10:{rport}", "Origin": f"http://192.168.1.10:{rport}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="127.0.0.1", handler_cls=remote_handler_cls) as (
+        lrport,
+        _out_dir,
+    ):
+        conn = http.client.HTTPConnection("127.0.0.1", lrport, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"127.0.0.1:{lrport}", "Origin": f"http://127.0.0.1:{lrport}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+
+
+def test_statuspage_server_accepts_non_default_loopback_hosts_and_origins(tmp_path: Path) -> None:
+    """Loopback-bound server accepts non-127.0.0.1 loopback Host/Origin values such as 127.0.0.2 and expanded IPv6."""
+    import http.client
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="127.0.0.1") as (lb_port, _out_dir):
+        for ok_host, ok_origin in (
+            (f"127.0.0.2:{lb_port}", f"http://127.0.0.2:{lb_port}"),
+            (f"[0:0:0:0:0:0:0:1]:{lb_port}", f"http://[0:0:0:0:0:0:0:1]:{lb_port}"),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", lb_port, timeout=5)
+            conn.request("GET", "/status.json", headers={"Host": ok_host, "Origin": ok_origin})
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            assert resp.status == 200, f"expected 200 for loopback Host={ok_host} Origin={ok_origin}, got {resp.status}"
 
 
 def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() -> None:
@@ -2518,7 +2686,7 @@ def _stub_isolated_main_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.setattr(sp, "_fetch_pidash_json", lambda *_a, **_kw: None)
     monkeypatch.setattr(sp, "collect_coms_peers", lambda *_a, **_kw: [])
     monkeypatch.setattr(sp, "collect_open_issues", lambda *_a, **_kw: [])
-    monkeypatch.setattr(sp, "recently_merged", lambda *_a, **_kw: [])
+    monkeypatch.setattr(sp, "_recently_merged_result", lambda *_a, **_kw: ([], ""))
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: {"available": False, "skipped": True})
 
@@ -2807,7 +2975,7 @@ def test_monotonic_fetch_started_at_refuses_older_overwrite(
     _stub_isolated_main_env(monkeypatch, tmp_path)
     monkeypatch.setattr(sp, "_utc_now_iso", lambda: older_fetch_ts)
     monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
-    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: ([], ""))
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/mono", "--out", str(out_dir), "--skip-qodo"])
     captured = capsys.readouterr()
@@ -2840,7 +3008,7 @@ def test_monotonic_guard_checks_generated_at_even_when_fetch_started_at_present(
     _stub_isolated_main_env(monkeypatch, tmp_path)
     monkeypatch.setattr(sp, "_utc_now_iso", lambda: older_fetch_ts)
     monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
-    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: ([], ""))
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/gen-newer", "--out", str(out_dir), "--skip-qodo"])
     captured = capsys.readouterr()
@@ -2871,7 +3039,7 @@ def test_monotonic_guard_falls_back_to_generated_at_when_fetch_started_at_missin
     _stub_isolated_main_env(monkeypatch, tmp_path)
     monkeypatch.setattr(sp, "_utc_now_iso", lambda: older_fetch_ts)
     monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
-    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: ([], ""))
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/legacy-mono", "--out", str(out_dir), "--skip-qodo"])
     captured = capsys.readouterr()
@@ -2901,7 +3069,7 @@ def test_monotonic_guard_recovers_after_backwards_clock_jump(
 
     _stub_isolated_main_env(monkeypatch, tmp_path)
     monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
-    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: ([], ""))
 
     with caplog.at_level(logging.WARNING, logger="statuspage"):
         rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/clock-jump", "--out", str(out_dir), "--skip-qodo"])
@@ -2964,7 +3132,7 @@ def test_freshly_merged_pr_state_excluded_from_prs_and_routed_to_merged(
             }
         return []
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/merged-race", "--out", str(out_dir), "--skip-qodo"])
     assert rc == 0
@@ -3011,7 +3179,7 @@ def test_transient_open_state_with_merged_at_excluded_from_prs(tmp_path: Path, m
             }
         return []
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/merged-at-race", "--out", str(out_dir), "--skip-qodo"])
     assert rc == 0
@@ -3078,7 +3246,7 @@ def test_lagging_pr_list_preserves_open_worktree_pr_for_matching_author(
             return {"check_runs": []}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/lag-list", "--out", str(out_dir), "--skip-qodo"])
     assert rc == 0
@@ -3148,7 +3316,7 @@ def test_open_worktree_pr_by_other_author_excluded_from_prs_and_no_pr(
             return {"check_runs": []}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/other-author", "--out", str(out_dir), "--skip-qodo"])
     assert rc == 0
@@ -3600,3 +3768,1246 @@ def test_statuspage_prune_keeps_repo_on_transient_os_error(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# ── collect_running_agents repository scoping (#1679) ─────────────────────
+
+
+def _agent(
+    cwd: str | None,
+    *,
+    agent_id: str,
+    status: str = "running",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Build one /api/agents row for collect_running_agents tests."""
+    return {"id": agent_id, "name": agent_id, "cwd": cwd, "status": status, "sessionId": session_id}
+
+
+def _stub_pidash(
+    monkeypatch: pytest.MonkeyPatch,
+    agents: list[dict[str, Any]],
+    *,
+    subagent_sessions: list[dict[str, Any]] | None = None,
+    sessions: list[dict[str, Any]] | None = None,
+) -> None:
+    """Route every PiDash endpoint collect_running_agents may hit to deterministic fixtures."""
+
+    def fake_fetch(path: str, _timeout: float = 2.0) -> Any:
+        if path == "/api/agents":
+            return {"agents": agents, "subagentSessions": subagent_sessions or []}
+        if path == "/api/sessions":
+            return sessions
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+
+
+def test_collect_running_agents_repo_path_none_returns_all_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Omitting repo_path (or passing None) keeps every active agent and still drops finished ones."""
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(tmp_path / "repo-a"), agent_id="alpha"),
+            _agent(str(tmp_path / "repo-b"), agent_id="beta", status="queued"),
+            _agent("", agent_id="gamma"),
+            _agent(str(tmp_path / "repo-a"), agent_id="delta", status="completed"),
+            _agent(str(tmp_path / "repo-b"), agent_id="epsilon", status="failed"),
+        ],
+    )
+
+    explicit_none = sp.collect_running_agents(None, sessions_data=[])
+    omitted = sp.collect_running_agents(sessions_data=[])
+
+    assert sorted(a["id"] for a in explicit_none) == ["alpha", "beta", "gamma"]
+    assert sorted(a["id"] for a in omitted) == ["alpha", "beta", "gamma"]
+
+
+def test_collect_running_agents_matches_same_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent whose cwd is the repo root belongs to that repo."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    _stub_pidash(monkeypatch, [_agent(str(repo), agent_id="mine")])
+
+    agents = sp.collect_running_agents(repo, sessions_data=[])
+
+    assert [a["id"] for a in agents] == ["mine"]
+    assert agents[0]["cwd"] == str(repo)
+
+
+def test_collect_running_agents_matches_subpath_inside_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent working in a subdirectory of the repo belongs to that repo."""
+    repo = tmp_path / "my-repo"
+    subdir = repo / "scripts" / "statuspage"
+    subdir.mkdir(parents=True)
+    _stub_pidash(monkeypatch, [_agent(str(subdir), agent_id="nested")])
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["nested"]
+
+
+def test_collect_running_agents_excludes_sibling_prefix_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sibling directory sharing the repo name as a string prefix is not part of the repo."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    sibling = tmp_path / "my-repo-other"
+    sibling.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [_agent(str(repo), agent_id="mine"), _agent(str(sibling), agent_id="sibling")],
+    )
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["mine"]
+
+
+def test_collect_running_agents_excludes_unrelated_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent in a different repository is excluded when repo_path is given."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    unrelated = tmp_path / "rootcoz"
+    unrelated.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [_agent(str(repo), agent_id="mine"), _agent(str(unrelated), agent_id="foreign")],
+    )
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["mine"]
+
+
+@pytest.mark.parametrize("cwd", ["", "   ", None, "relative/subdir"])
+def test_collect_running_agents_excludes_empty_and_relative_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd: str | None
+) -> None:
+    """Agents with an empty, whitespace-only, missing, or relative cwd cannot be scoped to a repo."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [_agent(cwd, agent_id="unscoped"), _agent(str(repo), agent_id="mine")],
+    )
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["mine"]
+
+
+def test_collect_running_agents_matches_linked_git_worktree_and_subpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Linked git worktrees (and subdirectories inside them) count as the same repository."""
+    repo = tmp_path / "main-repo"
+    _init_git_repo(repo)
+    worktree = tmp_path / "wt-1679"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-b", "feat/issue-1679", str(worktree)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    nested = worktree / "nested"
+    nested.mkdir()
+    sibling = tmp_path / "wt-1679-other"
+    sibling.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(repo), agent_id="main"),
+            _agent(str(worktree), agent_id="worktree"),
+            _agent(str(nested), agent_id="worktree-sub"),
+            _agent(str(sibling), agent_id="sibling"),
+        ],
+    )
+
+    agents = sp.collect_running_agents(repo, sessions_data=[])
+
+    assert [a["id"] for a in agents] == ["main", "worktree", "worktree-sub"]
+
+
+def test_collect_running_agents_matches_podman_sandbox_by_container_slug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sandbox workspace is matched by its container name slug, including subdirectories."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("PI_COMS_SANDBOX_DIR", raising=False)
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    workspace = Path.home() / ".pi" / "sandboxes" / f"pi-peer-{slug}-worker-12345678" / "workspace"
+    (workspace / "tests").mkdir(parents=True)
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(workspace), agent_id="sandbox"),
+            _agent(str(workspace / "tests"), agent_id="sandbox-sub"),
+        ],
+    )
+
+    assert sorted(a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])) == ["sandbox", "sandbox-sub"]
+    assert sp.collect_running_agents(other_repo, sessions_data=[]) == []
+
+
+def test_collect_running_agents_podman_sandbox_source_json_matches_truncated_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """source.json attributes a truncated-name sandbox to its owning repo and excludes other repos."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+
+    workspace = base / "pi-peer-home__dev__git-worker-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace.parent / "source.json").write_text(
+        json.dumps({"project": slug, "sourceCwd": str(repo)}), encoding="utf-8"
+    )
+    _stub_pidash(monkeypatch, [_agent(str(workspace), agent_id="source-match")])
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["source-match"]
+    assert sp.collect_running_agents(other_repo, sessions_data=[]) == []
+
+
+def test_collect_running_agents_podman_sandbox_source_json_rejects_foreign_even_with_matching_slug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Authoritative source.json belonging to another repo rejects the agent without container-slug fallback."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    other_slug = sp.coms_cwd_slugs(other_repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+
+    named_workspace = base / f"pi-peer-{slug}-worker-12345678" / "workspace"
+    named_workspace.mkdir(parents=True)
+    (named_workspace.parent / "source.json").write_text(
+        json.dumps({"project": other_slug, "sourceCwd": str(other_repo)}), encoding="utf-8"
+    )
+    _stub_pidash(monkeypatch, [_agent(str(named_workspace), agent_id="source-mismatch")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+
+
+def test_collect_running_agents_podman_sandbox_matches_via_subagent_sessions_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without source.json, subagentSessions metadata attributes a truncated-name sandbox to its repo."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+    workspace = base / "pi-peer-home__dev__git-worker-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(workspace), agent_id="by-root", session_id="sess-root"),
+            _agent(str(workspace), agent_id="by-slug", session_id="sess-slug"),
+            _agent(str(workspace), agent_id="foreign-sub", session_id="sess-foreign-sub"),
+        ],
+        subagent_sessions=[
+            {"sessionId": "sub-root", "parentSessionId": "sess-root", "cwd": str(workspace), "projectRoot": str(repo)},
+            {"sessionId": "sub-slug", "parentSessionId": "sess-slug", "cwd": str(workspace), "projectSlug": slug},
+            {
+                "sessionId": "sub-foreign",
+                "parentSessionId": "sess-foreign-sub",
+                "cwd": str(workspace),
+                "projectRoot": str(other_repo),
+            },
+        ],
+    )
+
+    assert sorted(a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])) == ["by-root", "by-slug"]
+
+
+def test_collect_running_agents_podman_sandbox_matches_via_pidash_sessions_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without source.json or subagentSessions, /api/sessions metadata attributes a truncated-name sandbox."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    other_slug = sp.coms_cwd_slugs(other_repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+    workspace = base / "pi-peer-home__dev__git-worker-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(workspace), agent_id="by-coms", session_id="sess-coms"),
+            _agent(str(workspace), agent_id="by-project-root", session_id="sess-project-root"),
+            _agent(str(workspace), agent_id="foreign-session", session_id="sess-foreign"),
+        ],
+    )
+    sessions = [
+        {"sessionId": "sess-coms", "cwd": str(workspace), "active": True, "comsProject": slug},
+        {"sessionId": "sess-project-root", "cwd": str(workspace), "active": True, "projectRoot": str(repo)},
+        {"sessionId": "sess-foreign", "cwd": str(workspace), "active": True, "comsProject": other_slug},
+    ]
+
+    assert sorted(a["id"] for a in sp.collect_running_agents(repo, sessions_data=sessions)) == [
+        "by-coms",
+        "by-project-root",
+    ]
+
+
+def test_run_refresh_passes_repo_path_to_collect_running_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_run_refresh scopes agent collection to the refreshed repo and shares one worktrees payload."""
+    repo_dir = tmp_path / "agents-repo"
+    _init_git_repo(repo_dir)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "stage_members", lambda _path, _repo: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kwargs: ([], ""))
+    sentinel_worktrees = {"isGitRepo": True, "worktrees": []}
+    monkeypatch.setattr(sp, "_fetch_pidash_worktrees", lambda _path: sentinel_worktrees)
+    recorded: list[tuple[Any, Any]] = []
+
+    def fake_collect(repo_path: Any = None, *, worktrees_data: Any = None) -> list[dict[str, Any]]:
+        recorded.append((repo_path, worktrees_data))
+        return []
+
+    monkeypatch.setattr(sp, "collect_running_agents", fake_collect)
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/agents", "--out", str(out_dir), "--skip-qodo"])
+
+    assert rc == 0
+    assert recorded == [(repo_dir.resolve(), sentinel_worktrees)]
+
+
+def test_empty_sections_render_collapsible_zero_state_cards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty running-agents, coms-peers, open-issues, and merged sections stay visible with — 0 empty notes."""
+    payload = _make_payload("acme/empty-sections", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-empty-sections", payload)
+
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    expected_sections = (
+        ("running-agents", "Running agents — 0", "No running agents."),
+        ("coms-peers", "COMS peers — 0", "No live COMS peers."),
+        ("open-issues", "Open issues — 0", "No open issues."),
+        ("merged", "Recently merged — 0", "No recently merged PRs."),
+    )
+    for data_key, summary_text, note_text in expected_sections:
+        assert f'<details class="card legend-card" data-key="{data_key}">' in dom
+        assert summary_text in dom
+        assert f'<div class="note">{note_text}</div>' in dom
+
+
+def test_verify_statuspage_rejects_missing_empty_section(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """verify_statuspage.py fails if an empty collapsible section is hidden/removed from the DOM."""
+    out_dir = tmp_path / "out-missing-section"
+    payload = _make_payload("acme/missing-section", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, out_dir, payload)
+    assert verify_rc == 0
+
+    (out_dir / "index.html").write_text(
+        rendered.replace('data-key="running-agents"', 'data-key="removed-agents"'), encoding="utf-8"
+    )
+    assert sp_verify.main(["--out", str(out_dir)]) == 1
+
+
+def test_collect_running_agents_source_json_foreign_source_cwd_overrides_matching_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """source.json sourceCwd takes precedence over project name so foreign sandboxes cannot spoof a slug."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    repo_slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+
+    workspace = base / "pi-peer-home__dev__git-spoofed-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace.parent / "source.json").write_text(
+        json.dumps({"project": repo_slug, "sourceCwd": str(other_repo)}), encoding="utf-8"
+    )
+    _stub_pidash(monkeypatch, [_agent(str(workspace), agent_id="spoofed")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+    assert [a["id"] for a in sp.collect_running_agents(other_repo, sessions_data=[])] == ["spoofed"]
+
+
+def test_collect_running_agents_ignores_sandbox_outside_configured_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory shaped like .pi/sandboxes/pi-peer-*/workspace outside the configured base is ignored."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    configured_base = tmp_path / "trusted-sandboxes"
+    configured_base.mkdir()
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(configured_base))
+
+    foreign_workspace = tmp_path / "untrusted" / ".pi" / "sandboxes" / f"pi-peer-{slug}-worker-12345678" / "workspace"
+    foreign_workspace.mkdir(parents=True)
+    _stub_pidash(monkeypatch, [_agent(str(foreign_workspace), agent_id="untrusted")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+
+
+def test_read_sandbox_source_metadata_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    """_read_sandbox_source_metadata uses O_NONBLOCK so a FIFO at source.json never stalls refreshes."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO not supported on this platform")
+    sandbox_dir = tmp_path / "pi-peer-fifo-12345678"
+    sandbox_dir.mkdir()
+    os.mkfifo(sandbox_dir / "source.json")
+
+    assert sp._read_sandbox_source_metadata(sandbox_dir) is None
+
+
+def test_collect_running_agents_logs_debug_filter_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Repo-scoped collect_running_agents logs matched and active counts at DEBUG level."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(repo), agent_id="mine"),
+            _agent(str(other), agent_id="foreign"),
+            _agent(str(repo), agent_id="done", status="completed"),
+        ],
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="statuspage"):
+        agents = sp.collect_running_agents(repo, sessions_data=[])
+
+    assert [a["id"] for a in agents] == ["mine"]
+    expected_msg = f"filtered running_agents repo={repo.resolve()} matched=1 active=2"
+    assert any(expected_msg in rec.getMessage() for rec in caplog.records)
+
+
+def test_disabled_sections_render_not_collected_notes_instead_of_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disabled/skipped coms, open-issues, and merged sections stay visible without falsely claiming — 0."""
+    payload = _make_payload("acme/disabled-sections", [])
+    payload["gates"]["coms_enabled"] = False
+    payload["gates"]["open_issues_enabled"] = False
+    payload["gates"]["merged_enabled"] = False
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-disabled-sections", payload)
+
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert "COMS peers — disabled" in dom
+    assert "COMS peer collection is disabled." in dom
+    assert "Open issues — not collected" in dom
+    assert "Open issue collection is disabled or skipped." in dom
+    assert "Recently merged — not collected" in dom
+    assert "Recently merged PR collection was skipped." in dom
+
+
+# ── COMS peers interactive TUI filtering (#1687) ──────────────────────────
+
+
+def test_collect_coms_peers_pidash_excludes_interactive_tui_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path omits interactive main Pi sessions (`supervised: False`)."""
+    repo = tmp_path / "demo-tui-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "demo-tui-repo",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": False,
+                        "busy": True,
+                        "cwd": str(repo),
+                        "model": "gemini-4-neon",
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    assert sp.collect_coms_peers(repo) == []
+
+
+def test_collect_coms_peers_pidash_keeps_native_supervised_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path retains native supervised peers without a container."""
+    repo = tmp_path / "demo-native-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "native-worker",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": True,
+                        "busy": False,
+                        "cwd": str(repo),
+                        "model": "claude-sonnet",
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    assert [p["name"] for p in peers] == ["native-worker"]
+    assert "container" not in peers[0]
+
+
+def test_collect_coms_peers_pidash_keeps_podman_supervised_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path retains Podman supervised peers and preserves their container name."""
+    repo = tmp_path / "demo-podman-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "podman-worker",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": True,
+                        "busy": True,
+                        "container": "pi-peer-demo-podman-worker-12345678",
+                        "cwd": str(repo),
+                        "model": "gemini-4-neon",
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    assert [p["name"] for p in peers] == ["podman-worker"]
+    assert peers[0]["container"] == "pi-peer-demo-podman-worker-12345678"
+
+
+def test_collect_coms_peers_pidash_legacy_payload_falls_back_to_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Older PiDash /api/peers payloads omitting `supervised` fall back to non-empty `container`."""
+    repo = tmp_path / "legacy-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {"name": "main-tui", "project": slug, "alive": True, "busy": False, "cwd": str(repo)},
+                    {
+                        "name": "legacy-podman",
+                        "project": slug,
+                        "alive": True,
+                        "busy": False,
+                        "container": "pi-peer-legacy-podman",
+                        "cwd": str(repo),
+                    },
+                ],
+            }
+        if url_path == "/api/sessions":
+            return []
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    assert [p["name"] for p in peers] == ["legacy-podman"]
+
+
+def test_collect_coms_peers_pidash_explicit_supervised_false_overrides_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit `supervised: False` excludes a peer even if `container` is populated."""
+    repo = tmp_path / "explicit-false-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "not-supervised",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": False,
+                        "container": "pi-peer-stale",
+                        "cwd": str(repo),
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    assert sp.collect_coms_peers(repo) == []
+
+
+def test_collect_coms_peers_disk_fallback_excludes_interactive_tui_sessions(tmp_path: Path) -> None:
+    """Disk fallback omits live interactive TUI COMS agents with no supervision record or container."""
+    repo = tmp_path / "disk-tui-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_projects = tmp_path / "coms" / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "tui.json").write_text(
+        json.dumps({
+            "coms_session_id": "s-tui",
+            "name": "disk-tui-repo",
+            "pid": os.getpid(),
+            "cwd": str(repo),
+            "origin": "auto",
+            "busy": False,
+        }),
+        encoding="utf-8",
+    )
+
+    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
+
+
+def test_collect_coms_peers_disk_fallback_keeps_native_supervised_peer(tmp_path: Path) -> None:
+    """Disk fallback includes a native supervised peer backed by a live supervision record."""
+    repo = tmp_path / "disk-native-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_dir = tmp_path / "coms"
+    coms_projects = coms_dir / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    peers_dir = coms_dir / "peers"
+    agents_dir.mkdir(parents=True)
+    peers_dir.mkdir(parents=True)
+
+    (agents_dir / "tui.json").write_text(
+        json.dumps({"name": "main-session", "pid": os.getpid(), "cwd": str(repo), "origin": "auto"}),
+        encoding="utf-8",
+    )
+    (agents_dir / "native.json").write_text(
+        json.dumps({"name": "native-worker", "pid": os.getpid(), "cwd": str(repo), "busy": False}),
+        encoding="utf-8",
+    )
+    (peers_dir / f"native-worker@{slug}.json").write_text(
+        json.dumps({"cname": "native-worker", "project": slug, "pid": 999990, "childPid": os.getpid()}),
+        encoding="utf-8",
+    )
+
+    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
+    assert [p["name"] for p in peers] == ["native-worker"]
+
+
+def test_collect_coms_peers_disk_fallback_keeps_podman_supervised_peer(tmp_path: Path) -> None:
+    """Disk fallback includes a live Podman supervised peer identified by its container."""
+    repo = tmp_path / "disk-podman-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_projects = tmp_path / "coms" / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    agents_dir.mkdir(parents=True)
+
+    (agents_dir / "podman.json").write_text(
+        json.dumps({
+            "name": "podman-worker",
+            "pid": 1,
+            "host_pid": os.getpid(),
+            "container": "pi-peer-disk-podman-worker-abcdef12",
+            "cwd": str(repo),
+            "busy": True,
+        }),
+        encoding="utf-8",
+    )
+
+    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
+    assert [p["name"] for p in peers] == ["podman-worker"]
+    assert peers[0]["container"] == "pi-peer-disk-podman-worker-abcdef12"
+
+
+def test_collect_coms_peers_disk_fallback_keeps_explicit_supervised_flag(tmp_path: Path) -> None:
+    """Disk fallback includes an agent that explicitly sets `supervised: True`."""
+    repo = tmp_path / "disk-explicit-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_projects = tmp_path / "coms" / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    agents_dir.mkdir(parents=True)
+
+    (agents_dir / "explicit.json").write_text(
+        json.dumps({"name": "explicit-worker", "pid": os.getpid(), "supervised": True, "cwd": str(repo)}),
+        encoding="utf-8",
+    )
+
+    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
+    assert [p["name"] for p in peers] == ["explicit-worker"]
+
+
+def test_collect_coms_peers_disk_fallback_ignores_retired_supervision_record(tmp_path: Path) -> None:
+    """Disk fallback ignores a retired supervision record whose name matches an interactive TUI session."""
+    repo = tmp_path / "disk-retired-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_dir = tmp_path / "coms"
+    coms_projects = coms_dir / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    peers_dir = coms_dir / "peers"
+    agents_dir.mkdir(parents=True)
+    peers_dir.mkdir(parents=True)
+
+    (agents_dir / "retired-name.json").write_text(
+        json.dumps({"name": "retired-name", "pid": os.getpid(), "cwd": str(repo), "origin": "auto"}),
+        encoding="utf-8",
+    )
+    (peers_dir / f"retired-name@{slug}.json").write_text(
+        json.dumps({
+            "cname": "retired-name",
+            "project": slug,
+            "pid": os.getpid(),
+            "childPid": os.getpid(),
+            "stoppedAt": "2026-01-01T00:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+
+    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
+
+
+def test_collect_coms_peers_disk_fallback_excludes_interactive_sharing_name_with_live_supervisor(
+    tmp_path: Path,
+) -> None:
+    """Disk fallback excludes an interactive agent sharing a name with a live supervisor unless PID/session matches."""
+    repo = tmp_path / "disk-shared-name-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_dir = tmp_path / "coms"
+    coms_projects = coms_dir / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    peers_dir = coms_dir / "peers"
+    agents_dir.mkdir(parents=True)
+    peers_dir.mkdir(parents=True)
+
+    (agents_dir / "interactive.json").write_text(
+        json.dumps({
+            "name": "shared-name",
+            "pid": os.getpid(),
+            "pi_session_id": "tui-sess",
+            "cwd": str(repo),
+            "origin": "auto",
+        }),
+        encoding="utf-8",
+    )
+    (peers_dir / f"shared-name@{slug}.json").write_text(
+        json.dumps({
+            "cname": "shared-name",
+            "project": slug,
+            "pid": os.getppid(),
+            "childPid": 999997,
+            "piSessionId": "supervised-sess",
+        }),
+        encoding="utf-8",
+    )
+
+    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
+
+
+# ── Resilient gh_json(), Last-Known-Good Preservation & Stale UI (#1699) ──
+
+
+def test_gh_json_result_retries_transient_rate_limit(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Transient GitHub secondary rate-limit errors retry with bounded backoff until succeeding."""
+    calls: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        calls.append(cmd)
+        if len(calls) < 3:
+            return 1, "", "HTTP 403: You have exceeded a secondary rate limit. Please wait."
+        return 0, json.dumps({"ok": True}), ""
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    monkeypatch.setattr(sp.time, "sleep", sleeps.append)
+
+    with caplog.at_level(logging.WARNING, logger="statuspage"):
+        data, reason = sp._gh_json_result(["pr", "list", "--repo", "acme/demo"])
+
+    assert data == {"ok": True}
+    assert reason == ""
+    assert len(calls) == 3
+    assert len(sleeps) == 2
+    assert all(0.0 < delay <= sp._GH_BACKOFF_CAP_S * 1.5 for delay in sleeps)
+    assert any("transient error" in rec.message for rec in caplog.records)
+
+
+def test_gh_json_result_uses_bounded_per_attempt_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_gh_json_result passes a bounded per-attempt timeout so retries never stall 3x120s."""
+    seen_timeouts: list[int] = []
+
+    def fake_run(_cmd: list[str], timeout: int = 120, **_kw: Any) -> tuple[int, str, str]:
+        seen_timeouts.append(timeout)
+        return 0, json.dumps({"ok": True}), ""
+
+    monkeypatch.setattr(sp, "run", fake_run)
+
+    data, reason = sp._gh_json_result(["pr", "list"])
+
+    assert data == {"ok": True}
+    assert reason == ""
+    assert seen_timeouts == [sp._GH_CALL_TIMEOUT_S]
+    assert sp._GH_CALL_TIMEOUT_S * (sp._GH_MAX_RETRIES + 1) < 120
+
+
+def test_gh_json_result_exhausts_retries_on_persistent_timeout(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Persistent timeouts exhaust max_retries and return a concise failure reason."""
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_run(_cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        nonlocal calls
+        calls += 1
+        return 1, "", "TimeoutExpired: Command ['gh', 'pr', 'view'] timed out after 25 seconds"
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    monkeypatch.setattr(sp.time, "sleep", sleeps.append)
+
+    with caplog.at_level(logging.WARNING, logger="statuspage"):
+        data, reason = sp._gh_json_result(["pr", "view", "42"], max_retries=2)
+
+    assert data is None
+    assert "TimeoutExpired" in reason
+    assert calls == 3
+    assert len(sleeps) == 2
+    assert any("gh_json failed" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("code", "stdout", "stderr", "expected_snippet"),
+    [
+        (1, "", "HTTP 404: Not Found", "HTTP 404"),
+        (1, "", "HTTP 401: Bad credentials", "HTTP 401"),
+        (1, "", "HTTP 403: Resource not accessible by integration", "Resource not accessible"),
+        (1, "", "Could not resolve to a PullRequest with the number of 502", "number of 502"),
+        (0, "{not valid json", "", "invalid JSON"),
+    ],
+)
+def test_gh_json_result_fails_fast_on_permanent_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    stdout: str,
+    stderr: str,
+    expected_snippet: str,
+) -> None:
+    """Permanent 404/auth/forbidden/bad-JSON failures (even with numeric PR IDs like 502) do not retry."""
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_run(_cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        nonlocal calls
+        calls += 1
+        return code, stdout, stderr
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    monkeypatch.setattr(sp.time, "sleep", sleeps.append)
+
+    data, reason = sp._gh_json_result(["pr", "view", "502"], max_retries=2)
+
+    assert data is None
+    assert expected_snippet in reason
+    assert calls == 1
+    assert sleeps == []
+
+
+def test_gh_json_result_enforces_bounded_concurrency_semaphore(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent _gh_json_result calls never exceed the configured _GH_SEMAPHORE limit."""
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def fake_run(_cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.03)
+        with lock:
+            active -= 1
+        return 0, json.dumps({"ok": True}), ""
+
+    monkeypatch.setattr(sp, "_GH_SEMAPHORE", threading.Semaphore(2))
+    monkeypatch.setattr(sp, "run", fake_run)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda i: sp._gh_json_result(["pr", "view", str(i)]), range(6)))
+
+    assert all(data == {"ok": True} and err == "" for data, err in results)
+    assert max_active <= 2
+
+
+def test_pr_report_preserves_last_known_good_card_on_gh_view_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When gh pr view fails and a prior good card exists, preserve its details with stale metadata."""
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: (None, "HTTP 502: Bad Gateway"))
+    prior = _make_pr_stub(
+        101,
+        title="Existing healthy PR",
+        peer="old-peer",
+        peer_busy=True,
+    )
+
+    card = sp.pr_report("acme/demo", 101, {}, "/tmp/repo", skip_qodo=True, previous_card=prior)
+
+    assert "error" not in card
+    assert card["number"] == 101
+    assert card["title"] == "Existing healthy PR"
+    assert card["stale"] is True
+    assert card["stale_reason"] == "HTTP 502: Bad Gateway"
+    assert "peer" not in card
+
+
+def test_pr_report_demotes_ready_for_user_on_preserved_stale_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A preserved stale PR card is demoted from ready_for_user so unverified PRs never show as ready."""
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: (None, "HTTP 502: Bad Gateway"))
+    prior = _make_pr_stub(101, ready_for_user=True, merge_ready=True, number_badge="yes")
+
+    card = sp.pr_report("acme/demo", 101, {}, "/tmp/repo", skip_qodo=True, previous_card=prior)
+
+    assert card["ready_for_user"] is False
+    assert card["merge_ready"] is False
+    assert card["number_badge"] == "warn"
+
+
+def test_pr_report_emits_error_card_with_reason_when_no_prior_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When gh pr view fails with no prior snapshot, emit an error card including the concise reason."""
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: (None, "HTTP 503: Service Unavailable"))
+
+    card = sp.pr_report("acme/demo", 202, {}, "/tmp/repo", skip_qodo=True, previous_card=None)
+
+    assert card["number"] == 202
+    assert card["error"] == "could not read PR (HTTP 503: Service Unavailable)"
+    assert card["stale"] is True
+    assert card["stale_reason"] == "HTTP 503: Service Unavailable"
+    assert card["ai_reviewer"] == {"active": False}
+
+
+def _run_degraded_list_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict[str, Any]]:
+    """Run statuspage.main against a seeded prior snapshot while all gh calls fail with rate limit."""
+    repo_dir = tmp_path / "degraded-repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    prior_pr = _make_pr_stub(
+        101,
+        title="Healthy open PR",
+        branch="feat/pr-101",
+        head=head,
+        head_short=head[:8],
+        author="alice",
+        ai_reviewer={"active": False, "provider": "off", "providers": [], "approved": False, "verdict": ""},
+        e2e_visible=False,
+        e2e_badge={"kind": "mute", "text": ""},
+        ready_for_user=True,
+        merge_ready=True,
+        number_badge="yes",
+    )
+    prior_payload = _make_payload("acme/degraded", [prior_pr], ai_reviewer="off")
+    prior_payload["merged"] = [
+        {
+            "number": 99,
+            "title": "Previously merged PR",
+            "url": "https://github.com/acme/degraded/pull/99",
+            "mergedAt": "2026-01-01T00:00:00Z",
+            "mergeCommit": None,
+        }
+    ]
+    (out_dir / "status.json").write_text(json.dumps(prior_payload, indent=2) + "\n", encoding="utf-8")
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "_recently_merged_result", lambda *_a, **_kw: (None, "GraphQL: API rate limit exceeded"))
+    monkeypatch.setattr(
+        sp,
+        "stage_members",
+        lambda _p, _r: [
+            {
+                "worktree": str(repo_dir / ".worktrees" / "pr-101"),
+                "branch": "feat/pr-101",
+                "local_sha": head,
+                "remote_sha": head,
+                "pr": 101,
+                "pr_state": "OPEN",
+                "pr_head": head,
+                "reason": "active",
+                "dirty": False,
+                "changed_files": 0,
+            }
+        ],
+    )
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: (None, "GraphQL: API rate limit exceeded"))
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/degraded", "--out", str(out_dir), "--skip-qodo"])
+    assert rc == 0
+    return out_dir, json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+
+
+def test_run_refresh_preserves_prior_open_prs_when_list_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When gh pr list fails, prior open PR cards are preserved as stale and demoted from ready."""
+    out_dir, data = _run_degraded_list_refresh(tmp_path, monkeypatch)
+
+    assert [p["number"] for p in data["prs"]] == [101]
+    assert data["prs"][0]["title"] == "Healthy open PR"
+    assert data["prs"][0]["stale"] is True
+    assert data["prs"][0]["ready_for_user"] is False
+    assert data["summary"]["ready_for_user"] == 0
+    monkeypatch.setattr(sp_verify, "_authored_open_prs", lambda _repo, _path: {101})
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/degraded"]) == 0
+
+
+def test_run_refresh_preserves_prior_merged_when_recently_merged_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When recently_merged fails, prior merged entries from status.json are preserved."""
+    _out_dir, data = _run_degraded_list_refresh(tmp_path, monkeypatch)
+
+    assert [m["number"] for m in data["merged"]] == [99]
+
+
+def test_run_refresh_sets_forge_warning_when_list_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When gh pr list fails, status.json sets stale=True and a concise forge_warning."""
+    _out_dir, data = _run_degraded_list_refresh(tmp_path, monkeypatch)
+
+    assert data["stale"] is True
+    assert "API rate limit exceeded" in data["forge_warning"]
+
+
+def test_run_refresh_suppresses_bogus_cleanup_when_list_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When gh pr list fails, open worktrees are not flagged as 'no longer open — worktree due for cleanup'."""
+    _out_dir, data = _run_degraded_list_refresh(tmp_path, monkeypatch)
+
+    assert data["no_pr"] == []
+
+
+def test_run_refresh_excludes_other_author_worktree_pr_when_list_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When gh pr list fails, a newly discovered worktree PR by another author is still excluded from prs[]."""
+    repo_dir = tmp_path / "degraded-other-author"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    prior_payload = _make_payload(
+        "acme/degraded-other",
+        [_make_pr_stub(101, branch="feat/pr-101", author="alice")],
+        ai_reviewer="off",
+    )
+    (out_dir / "status.json").write_text(json.dumps(prior_payload, indent=2) + "\n", encoding="utf-8")
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        sp,
+        "stage_members",
+        lambda _p, _r: [
+            {
+                "worktree": str(repo_dir / ".worktrees" / "pr-202"),
+                "branch": "feat/teammate-202",
+                "local_sha": head,
+                "remote_sha": head,
+                "pr": 202,
+                "pr_state": "OPEN",
+                "pr_head": head,
+                "reason": "active",
+                "dirty": False,
+                "changed_files": 0,
+            }
+        ],
+    )
+
+    def fake_gh_result(args: list[str], **_kw: Any) -> tuple[Any | None, str]:
+        if args[:2] == ["pr", "list"]:
+            return None, "GraphQL: API rate limit exceeded"
+        if args[:3] == ["pr", "view", "202"]:
+            return {
+                "number": 202,
+                "title": "Teammate PR",
+                "url": "https://github.com/acme/degraded-other/pull/202",
+                "headRefName": "feat/teammate-202",
+                "headRefOid": head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-06-01T12:00:00Z",
+                "body": "",
+                "state": "OPEN",
+                "mergedAt": None,
+                "author": {"login": "bob"},
+                "mergeCommit": None,
+            }, ""
+        if args[:2] == ["pr", "checks"]:
+            return [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}], ""
+        if args[:1] == ["api"]:
+            return {"check_runs": []}, ""
+        return None, "GraphQL: API rate limit exceeded"
+
+    monkeypatch.setattr(sp, "_gh_json_result", fake_gh_result)
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/degraded-other", "--out", str(out_dir), "--skip-qodo"])
+    assert rc == 0
+
+    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert [p["number"] for p in data["prs"]] == [101]
+
+
+def test_current_gh_login_prefers_live_api_user_over_fallback_reports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live `gh api user` overrides stale fallback_reports authors after an account switch."""
+    monkeypatch.setattr(
+        sp,
+        "_gh_json_result",
+        lambda args, **_kw: ({"login": "carol"}, "") if args == ["api", "user"] else (None, "err"),
+    )
+
+    assert sp._current_gh_login([], fallback_reports=[{"author": "alice"}]) == "carol"
+
+
+def test_run_refresh_keeps_unreadable_worktree_pr_visible_without_cleanup_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable worktree PR with no prior card stays visible in no_pr without a bogus cleanup warning."""
+    repo_dir = tmp_path / "unreadable-wt-repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        sp,
+        "stage_members",
+        lambda _p, _r: [
+            {
+                "worktree": str(repo_dir / ".worktrees" / "pr-305"),
+                "branch": "feat/pr-305",
+                "local_sha": head,
+                "remote_sha": head,
+                "pr": 305,
+                "pr_state": "OPEN",
+                "pr_head": head,
+                "reason": "active",
+                "dirty": False,
+                "changed_files": 0,
+            }
+        ],
+    )
+
+    def fake_gh_result(args: list[str], **_kw: Any) -> tuple[Any | None, str]:
+        if args[:2] == ["pr", "list"]:
+            return [], ""
+        return None, "HTTP 503: Service Unavailable"
+
+    monkeypatch.setattr(sp, "_gh_json_result", fake_gh_result)
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/unreadable-wt", "--out", str(out_dir), "--skip-qodo"])
+    assert rc == 0
+
+    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert len(data["no_pr"]) == 1
+    assert data["no_pr"][0]["branch"] == "feat/pr-305"
+    assert "unreadable" in data["no_pr"][0]["reason"]
+    assert "due for cleanup" not in data["no_pr"][0]["reason"]
+
+
+def test_run_refresh_empty_pr_list_on_success_is_not_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful empty gh pr list genuinely clears prior PRs without marking the page stale."""
+    repo_dir = tmp_path / "clean-empty-repo"
+    _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    prior_payload = _make_payload("acme/clean-empty", [_make_pr_stub(101)], ai_reviewer="off")
+    (out_dir / "status.json").write_text(json.dumps(prior_payload, indent=2) + "\n", encoding="utf-8")
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: ([], ""))
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/clean-empty", "--out", str(out_dir), "--skip-qodo"])
+    assert rc == 0
+
+    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert data["prs"] == []
+    assert not data.get("stale")
+    assert not data.get("forge_warning")
+
+
+def test_stale_forge_banner_and_card_pills_render_and_pass_verify_statuspage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forge warning banner and stale PR pills render cleanly in SSR HTML and satisfy verify_statuspage.py."""
+    preserved_pr = _make_pr_stub(
+        301,
+        title="Preserved stale PR",
+        ai_reviewer={"active": False, "provider": "off", "providers": [], "approved": False, "verdict": ""},
+        e2e_visible=False,
+        e2e_badge={"kind": "mute", "text": ""},
+        ready_for_user=False,
+        stale=True,
+        stale_reason="HTTP 403: secondary rate limit",
+    )
+    error_pr = {
+        "number": 302,
+        "error": "could not read PR (HTTP 503: Service Unavailable)",
+        "stale": True,
+        "stale_reason": "HTTP 503: Service Unavailable",
+        "ai_reviewer": {"active": False},
+        "unpushed": False,
+        "worktree_reason": "",
+    }
+    payload = _make_payload("acme/stale-ui", [preserved_pr, error_pr], ai_reviewer="off")
+    payload["stale"] = True
+    payload["forge_warning"] = "open PR list failed: HTTP 403: secondary rate limit"
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-stale-ui", payload)
+    assert verify_rc == 0
+
+    dom = rendered.split("<script>", 1)[0]
+    assert 'class="card forge-warning-banner"' in dom
+    assert "GitHub lookup degraded" in dom
+    assert "HTTP 403: secondary rate limit" in dom
+    assert 'title="Showing last known PR state — HTTP 403: secondary rate limit">stale</span>' in dom
+    assert "could not read PR (HTTP 503: Service Unavailable)" in dom
+    assert 'title="GitHub lookup failed: HTTP 503: Service Unavailable">stale</span>' in dom

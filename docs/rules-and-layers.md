@@ -48,7 +48,7 @@ Two things to be clear about, because this is easy to get wrong:
 - If, after all layers, **no** rule file loads successfully, the orchestrator falls back to a single hardcoded line: `[ORCHESTRATOR RULES] You are a MANAGER. Delegate work to subagents.` This is the only guaranteed behaviour if rules are broken.
 - Rules are injected only for the orchestrator. When `PI_SUBAGENT_CHILD === "1"`, the entire rules block is skipped. Several rule files open with a "if you are a specialist agent, ignore this" scope note for the same reason.
 
-## The twelve package rules
+## The thirteen package rules
 
 | File | What it is for |
 | --- | --- |
@@ -62,7 +62,8 @@ Two things to be clear about, because this is easy to get wrong:
 | `40-critical-rules.md` | Cross-cutting mandates: questions are not instructions, task focus on multi-step workflows, parallel execution, async agent and sync agent time estimates, subagent cwd, multi-PR/multi-branch work, user interaction, technical honesty, web access tooling, and the external code security audit gate. |
 | `45-file-preview.md` | How to make generated HTML or frontend output viewable: save under the project dir, find a free port, launch `httpd.py`, report the URL. |
 | `50-agent-bug-reporting.md` | What to do when the orchestrator finds a logic flaw in an agent defined in this repo: the workflow for filing a bug, the required issue format, and the agents it covers. |
-| `55-coms-protocol.md` | Peer-to-peer inter-agent communication: activation via `/coms start`, the `coms_` tool prefix, inbound and outbound messaging, the message queue, and structured task delegation. Gated by `requires: coms_active` frontmatter, so it is absent unless coms is running. |
+| `55-coms-protocol.md` | Concise always-on COMS core: activation (`coms_start`/`coms_stop`), `coms` `codemode` namespace pointer, inbound reply rule, outbound send rule, peer-spawning discipline, and headless `ask_user` prohibition. Gated by `requires: coms_active` frontmatter, so it is absent unless coms is running. |
+| `56-coms-reference.md` | Detailed COMS reference (peer-spawning table, Podman file-provisioning guide, full tool reference, queue management, and structured remote task delegation). Gated by `requires: coms_active` and scoped as a lazy rule (`alwaysApply: false`, `tools: ["coms_*"]`, `keywords: ["coms", "peer*", "spawn*"]`) so it adds zero tokens to the base prompt until COMS is active and COMS/peers/spawning are mentioned or a `coms_*` tool is called. |
 | `60-task-tracking.md` | Mandatory task list for workflows of 3+ steps: when to create tasks, granularity, lifecycle, side questions, and the async agent `taskId` requirement. |
 
 Note that `25-documentation-updates.md` and `45-file-preview.md` contain little or no conditional syntax — the list of settings the rules actually branch on is much smaller than the number of rules.
@@ -134,7 +135,7 @@ Feature predicates are consulted only for a bare `{{IF:key}}`. Writing `{{IF:com
 
 ### Frontmatter gate and scoped lazy rules
 
-A rule file can start with a YAML frontmatter block between `---` fences to gate loading or defer injection until a matching file or tool is used (#1415):
+A rule file can start with a YAML frontmatter block between `---` fences to gate loading or defer injection until a matching file, tool, or prompt keyword is used (#1415, #1684):
 
 ```markdown
 ---
@@ -145,7 +146,8 @@ alwaysApply: false
 globs:
   - "**/*.py"
   - "Dockerfile*"
-tools: ["bash", "edit", "write"]
+tools: ["bash", "edit", "write", "coms_*"]
+keywords: ["coms", "peer*", "spawn*"]
 ---
 ```
 
@@ -154,21 +156,23 @@ tools: ["bash", "edit", "write"]
 | `enabled` | boolean | `true` | Set to `false` to skip the rule completely (useful for disabling a lower-layer rule by filename override). |
 | `requires_setting` | string | — | Names a settings key; the file loads only when that setting is truthy. Unknown keys warn and exclude the file. |
 | `requires` | string | — | Names a feature predicate (`coms_active`, `interactive_tui`); the file loads only when true. Unknown names warn and exclude the file. |
-| `alwaysApply` | boolean | `true` when neither `globs` nor `tools` is set; `false` otherwise | When `true`, the rule is assembled into the base `orchestrator_rules` system prompt section. When `false`, the rule is held back as a lazy rule. |
+| `alwaysApply` | boolean | `true` when none of `globs`, `tools`, or `keywords` is set; `false` otherwise | When `true`, the rule is assembled into the base `orchestrator_rules` system prompt section. When `false`, the rule is held back as a lazy rule. |
 | `globs` | string or list | `[]` | POSIX glob patterns (inline `[...]` or YAML `- ` block list). Patterns without `/` match both the path and its basename (so `Dockerfile*` matches `docker/Dockerfile.prod`). |
-| `tools` | string or list | `[]` | Exact tool names (e.g. `bash`, `edit`, `write`). |
+| `tools` | string or list | `[]` | Exact tool names or `*` wildcard patterns (e.g. `bash`, `edit`, `write`, `coms_*`). |
+| `keywords` | string or list | `[]` | Case-insensitive prompt keywords with alphanumeric word-boundary guards and optional `*` wildcards over identifier characters (e.g. `coms`, `peer*`, `spawn*`). |
 
 Matching and delivery rules for lazy rules:
 
 - **Backwards compatibility:** rules with no frontmatter (or only `requires` / `requires_setting`) remain `enabled: true` and `alwaysApply: true`.
 - **Override precedence:** project > user > package override by filename runs before frontmatter parsing, so a project rule can change a package rule's scope or disable it with `enabled: false`.
-- **Combining `globs` and `tools`:**
+- **Combining `globs`, `tools`, and `keywords`:**
   - `globs` only → matches when a user prompt mentions a matching file path (`before_agent_start`) or a tool call operates on a matching path (`tool_call` / `tool_result`).
-  - `tools` only → matches when any listed tool is called (`tool_call` / `tool_result`).
+  - `tools` only → matches when any listed tool (exact or `*` glob) is called (`tool_call` / `tool_result`).
   - Both `globs` and `tools` → requires **both** a listed tool and a matching path (AND).
-- **Cache-safe delivery & deduplication:** lazy rules never mutate the cached base `orchestrator_rules` system prompt section. Rules matched on `tool_call` / `tool_result` are appended to the tool result (`<scoped_rules>`) in the same turn; rules matched from prompt paths (or undelivered from a blocked `tool_call`) are delivered in the hidden `orchestrator-turn-context` message on `before_agent_start`. Each lazy rule is injected **once per session** and resets on `session_start` or `session_compact`.
+  - `keywords` → matches when a user prompt mentions a matching keyword (`before_agent_start`). When combined with `tools` and/or `globs`, a rule loads if **either** the prompt keyword matches **or** the tool/glob scope matches (OR).
+- **Cache-safe delivery & deduplication:** lazy rules never mutate the cached base `orchestrator_rules` system prompt section. Rules matched on `tool_call` / `tool_result` are appended to the model-facing tool result (`<scoped_rules>`) in the same turn (nested tool calls inside `codemode` bubble matched rules up via `parentToolCallId` to the outer `codemode` tool result so QuickJS return values are never mutated); rules matched from prompt paths or keywords (or undelivered from a blocked `tool_call`) are delivered in the hidden `orchestrator-turn-context` message on `before_agent_start`. Each lazy rule is injected **once per session** and resets on `session_start` or `session_compact`.
 
-`rules/55-coms-protocol.md` uses `requires: coms_active`, which is why the coms protocol only appears in the prompt once coms is running.
+`rules/55-coms-protocol.md` uses `requires: coms_active` to keep the concise always-on COMS core gated to active COMS sessions, while `rules/56-coms-reference.md` uses `requires: coms_active`, `alwaysApply: false`, `tools: ["coms_*"]`, and `keywords: ["coms", "peer*", "spawn*"]` to lazy-load detailed spawning, Podman provisioning, queue, and remote-task guidance on demand.
 
 Blank lines and `#` comments inside frontmatter are ignored; lists support both inline `[a, b]` syntax and indented `- item` block lists.
 

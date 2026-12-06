@@ -11,9 +11,19 @@ import { describe, it, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { compact, DEFAULT_COMPACTION_SETTINGS } from "@earendil-works/pi-coding-agent";
+import { DatabaseSync } from "node:sqlite";
+import {
+  compact,
+  createExtensionRuntime,
+  DEFAULT_COMPACTION_SETTINGS,
+  ExtensionRunner,
+} from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { clearRulesCache, registerRules } from "../../../extensions/orchestrator/rules.js";
+import { resetSessionBridge, setComsActive } from "../../../extensions/shared/session-bridge.js";
+import { createTrailIntegration } from "../../../extensions/orchestrator/trail.js";
+import { createReviewLearning } from "../../../extensions/orchestrator/review-learning.js";
+import { activateAfk, registerAfkState, resetAllAfkStates } from "../../../extensions/orchestrator/afk-state.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import {
   addMemoryEntry,
@@ -45,6 +55,7 @@ after(() => {
 
 afterEach(() => {
   delete process.env.PI_SUBAGENT_CHILD;
+  resetSessionBridge({ all: true });
   clearRulesCache();
   clearSettingsCache();
   clearMemoryMutationJournal();
@@ -996,6 +1007,552 @@ describe("#1415 path/tool-scoped lazy rule injection", () => {
         ctx,
       );
       assert.ok(tr?.content[1]?.text.includes("# Project Lazy Bash Rule"));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("#1684 COMS core/lazy-reference split", () => {
+  it("keeps rules/55-coms-protocol.md under 2.5 KB with core COMS rules intact", () => {
+    const coreRaw = fs.readFileSync("rules/55-coms-protocol.md", "utf8");
+    const refRaw = fs.readFileSync("rules/56-coms-reference.md", "utf8");
+    assert.ok(
+      Buffer.byteLength(coreRaw, "utf8") < 2500,
+      `expected rules/55-coms-protocol.md < 2500 bytes, got ${Buffer.byteLength(coreRaw, "utf8")}`,
+    );
+    assert.match(coreRaw, /coms_start/);
+    assert.match(coreRaw, /coms_stop/);
+    assert.match(coreRaw, /Never call `coms_send` to reply/);
+    assert.match(coreRaw, /end your turn/);
+    assert.match(coreRaw, /Never spawn a peer without work/);
+    assert.match(coreRaw, /never call `ask_user`/);
+    assert.match(coreRaw, /codemode/);
+
+    // Detailed reference preserves all moved sections
+    assert.match(refRaw, /coms-peer-supervisor\.mjs/);
+    assert.match(refRaw, /Provision extra untracked\/gitignored files into a running Podman peer/);
+    assert.match(refRaw, /clearPrevious=true/);
+    assert.match(refRaw, /coms_tasks_create/);
+    assert.match(refRaw, /coms_origin/);
+  });
+
+  it("omits rules/56-coms-reference.md from base orchestrator_rules until triggered", async () => {
+    const cwd = makeTempDir("coms-lazy-base-");
+    try {
+      setComsActive(true, "sess-1684-base");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1684-base" } };
+
+      const ev = makeBeforeAgentStartEvent(cwd, "Check git status and summarize recent commits");
+      const res = await beforeStart.fn(ev, ctx);
+      const base = ev.systemPromptOptions.sections.orchestrator_rules;
+      assert.ok(base.includes("# Coms Protocol — Core"), "core COMS rule must load when coms_active is true");
+      assert.ok(!base.includes("# Coms Protocol — Detailed Reference"), "detailed COMS reference must stay out of base rules");
+      assert.equal(res, undefined);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("skips rules/56-coms-reference.md when coms_active is false", async () => {
+    const cwd = makeTempDir("coms-lazy-inactive-");
+    try {
+      setComsActive(false, "sess-1684-inactive");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1684-inactive" } };
+
+      const ev = makeBeforeAgentStartEvent(cwd, "Spawn subagents for peer review");
+      const res = await beforeStart.fn(ev, ctx);
+      assert.equal(res, undefined, "inactive COMS sessions must not inject COMS reference");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("lazy-loads rules/56-coms-reference.md on prompt mention", async () => {
+    const cwd = makeTempDir("coms-lazy-prompt-");
+    try {
+      setComsActive(true, "sess-1684-prompt");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1684-prompt" } };
+
+      const ev = makeBeforeAgentStartEvent(cwd, "Spawn a peer to handle issue #1684");
+      const res = await beforeStart.fn(ev, ctx);
+      assert.ok(res?.message?.content.includes("# Coms Protocol — Detailed Reference"));
+      assert.ok(res?.message?.content.includes("clearPrevious=true"));
+      assert.ok(res?.message?.content.includes("Provision extra untracked/gitignored files into a running Podman peer"));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps base orchestrator_rules byte-identical when lazy-loading rules/56-coms-reference.md", async () => {
+    const cwd = makeTempDir("coms-lazy-prefix-");
+    try {
+      setComsActive(true, "sess-1684-prefix");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1684-prefix" } };
+
+      const e1 = makeBeforeAgentStartEvent(cwd, "Summarize the repo layout");
+      await beforeStart.fn(e1, ctx);
+      const base1 = e1.systemPromptOptions.sections.orchestrator_rules;
+
+      const e2 = makeBeforeAgentStartEvent(cwd, "Spawn a peer to handle issue #1684");
+      await beforeStart.fn(e2, ctx);
+      assert.equal(e2.systemPromptOptions.sections.orchestrator_rules, base1, "base prefix must stay byte-identical");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates rules/56-coms-reference.md on subsequent matching prompts", async () => {
+    const cwd = makeTempDir("coms-lazy-dedup-prompt-");
+    try {
+      setComsActive(true, "sess-1684-dedup-prompt");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1684-dedup-prompt" } };
+
+      await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "Spawn a peer to handle issue #1684"), ctx);
+      const second = await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "List all COMS peers again"), ctx);
+      assert.equal(second, undefined, "lazy COMS reference must be deduplicated after delivery");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("lazy-loads rules/56-coms-reference.md on direct coms_* tool invocation", async () => {
+    const cwd = makeTempDir("coms-lazy-direct-");
+    try {
+      setComsActive(true, "sess-1684-direct");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const onToolCall = getHandler(handlers, "tool_call");
+      const onToolResult = getHandler(handlers, "tool_result");
+      const directCtx = { cwd, sessionManager: { getSessionId: () => "sess-1684-direct" } };
+
+      await onToolCall.fn({ type: "tool_call", toolCallId: "tc-coms-1", toolName: "coms_peers", input: {} }, directCtx);
+      const directRes = await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "tc-coms-1",
+          toolName: "coms_peers",
+          input: {},
+          content: [{ type: "text", text: "no peers" }],
+        },
+        directCtx,
+      );
+      assert.ok(directRes?.content[1]?.text.includes("# Coms Protocol — Detailed Reference"));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves nested codemode tool_result unmutated for QuickJS callers", async () => {
+    const cwd = makeTempDir("coms-lazy-nested-");
+    try {
+      setComsActive(true, "sess-1684-nested");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const onToolCall = getHandler(handlers, "tool_call");
+      const onToolResult = getHandler(handlers, "tool_result");
+      const cmCtx = { cwd, sessionManager: { getSessionId: () => "sess-1684-nested" } };
+
+      await onToolCall.fn(
+        { type: "tool_call", toolCallId: "cm-1/1", parentToolCallId: "cm-1", toolName: "coms_peer_spawn", input: { cname: "w1" } },
+        cmCtx,
+      );
+      const nestedRes = await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "cm-1/1",
+          parentToolCallId: "cm-1",
+          toolName: "coms_peer_spawn",
+          input: { cname: "w1" },
+          content: [{ type: "text", text: '{"ok":true}' }],
+        },
+        cmCtx,
+      );
+      assert.equal(nestedRes, undefined, "nested tool_result must remain unmutated for QuickJS callers");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("bubbles nested codemode coms_* lazy rules to the parent tool_result", async () => {
+    const cwd = makeTempDir("coms-lazy-codemode-");
+    try {
+      setComsActive(true, "sess-1684-codemode");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const onToolCall = getHandler(handlers, "tool_call");
+      const onToolResult = getHandler(handlers, "tool_result");
+      const cmCtx = { cwd, sessionManager: { getSessionId: () => "sess-1684-codemode" } };
+
+      await onToolCall.fn(
+        { type: "tool_call", toolCallId: "cm-1/1", parentToolCallId: "cm-1", toolName: "coms_peer_spawn", input: { cname: "w1" } },
+        cmCtx,
+      );
+      await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "cm-1/1",
+          parentToolCallId: "cm-1",
+          toolName: "coms_peer_spawn",
+          input: { cname: "w1" },
+          content: [{ type: "text", text: '{"ok":true}' }],
+        },
+        cmCtx,
+      );
+
+      const outerRes = await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "cm-1",
+          toolName: "codemode",
+          input: { code: "await tools.coms_peer_spawn({ cname: 'w1' })" },
+          content: [{ type: "text", text: "Script completed" }],
+        },
+        cmCtx,
+      );
+      assert.ok(outerRes?.content[1]?.text.includes("# Coms Protocol — Detailed Reference"));
+      assert.ok(outerRes?.content[1]?.text.includes("coms_tasks_create"));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates rules/56-coms-reference.md across repeated codemode calls", async () => {
+    const cwd = makeTempDir("coms-lazy-codemode-dedup-");
+    try {
+      setComsActive(true, "sess-1684-codemode-dedup");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const onToolCall = getHandler(handlers, "tool_call");
+      const onToolResult = getHandler(handlers, "tool_result");
+      const cmCtx = { cwd, sessionManager: { getSessionId: () => "sess-1684-codemode-dedup" } };
+
+      await onToolCall.fn(
+        { type: "tool_call", toolCallId: "cm-1/1", parentToolCallId: "cm-1", toolName: "coms_peer_spawn", input: { cname: "w1" } },
+        cmCtx,
+      );
+      await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "cm-1/1",
+          parentToolCallId: "cm-1",
+          toolName: "coms_peer_spawn",
+          input: { cname: "w1" },
+          content: [{ type: "text", text: '{"ok":true}' }],
+        },
+        cmCtx,
+      );
+      await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "cm-1",
+          toolName: "codemode",
+          input: { code: "await tools.coms_peer_spawn({ cname: 'w1' })" },
+          content: [{ type: "text", text: "Script completed" }],
+        },
+        cmCtx,
+      );
+
+      await onToolCall.fn(
+        { type: "tool_call", toolCallId: "cm-2/1", parentToolCallId: "cm-2", toolName: "coms_send", input: { target: "w1" } },
+        cmCtx,
+      );
+      await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "cm-2/1",
+          parentToolCallId: "cm-2",
+          toolName: "coms_send",
+          input: { target: "w1" },
+          content: [{ type: "text", text: "sent" }],
+        },
+        cmCtx,
+      );
+      const outerRes2 = await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "cm-2",
+          toolName: "codemode",
+          input: { code: "await tools.coms_send({ target: 'w1' })" },
+          content: [{ type: "text", text: "Script completed" }],
+        },
+        cmCtx,
+      );
+      assert.equal(outerRes2, undefined, "already-delivered lazy rule must not re-inject");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// #1685: Multi-handler before_agent_start composition & prompt-cache stability
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("#1685: Multi-handler before_agent_start composition & prompt-cache stability", () => {
+  const silentLogger = {
+    debug() {},
+    info() {},
+    warn() {},
+    error() {},
+    isDebugEnabled: () => false,
+  };
+
+  function seedReviewsDb(cwd: string, items: Array<{ path: string; body: string }>): void {
+    const dataDir = path.join(cwd, ".pi", "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    const db = new DatabaseSync(path.join(dataDir, "reviews.db"));
+    try {
+      db.exec(`
+        CREATE TABLE reviews (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          pr_number INTEGER NOT NULL,
+          owner TEXT NOT NULL,
+          repo TEXT NOT NULL,
+          commit_sha TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE comments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          review_id INTEGER NOT NULL REFERENCES reviews(id),
+          source TEXT NOT NULL,
+          thread_id TEXT,
+          node_id TEXT,
+          comment_id INTEGER,
+          author TEXT,
+          path TEXT,
+          line INTEGER,
+          body TEXT,
+          priority TEXT,
+          status TEXT,
+          reply TEXT,
+          skip_reason TEXT,
+          posted_at TEXT,
+          resolved_at TEXT,
+          type TEXT DEFAULT NULL,
+          quality_label TEXT DEFAULT NULL,
+          code_diff TEXT DEFAULT NULL
+        );
+      `);
+      db.prepare("INSERT INTO reviews (pr_number, owner, repo, commit_sha, created_at) VALUES (1, 'myk-org', 'demo', 'abc', '2026-01-01T00:00:00Z')").run();
+      const insert = db.prepare(
+        "INSERT INTO comments (review_id, source, path, body, status) VALUES (1, 'qodo', ?, ?, 'addressed')",
+      );
+      for (const item of items) insert.run(item.path, item.body);
+    } finally {
+      db.close();
+    }
+  }
+
+  function makeExtensionRunnerHost(cwd: string, sessionId: string) {
+    const extHandlers = new Map<string, Array<(event: any, ctx: any) => any>>();
+    const pi: any = {
+      on(event: string, fn: (event: any, ctx: any) => any) {
+        const list = extHandlers.get(event) ?? [];
+        list.push(fn);
+        extHandlers.set(event, list);
+      },
+      registerTool() {},
+      registerCommand() {},
+      registerMessageRenderer() {},
+      sendMessage() {},
+      appendEntry() {},
+      events: { emit() {}, on() { return () => {}; } },
+    };
+    const extension: any = {
+      path: "orchestrator-multi-handler-test",
+      resolvedPath: "orchestrator-multi-handler-test",
+      handlers: extHandlers,
+      tools: new Map(),
+      messageRenderers: new Map(),
+      commands: new Map(),
+      flags: new Map(),
+      shortcuts: new Map(),
+    };
+    const sessionManager: any = {
+      getSessionId: () => sessionId,
+      getBranch: () => [],
+      getEntries: () => [],
+    };
+    const runner = new ExtensionRunner(
+      [extension],
+      createExtensionRuntime(),
+      cwd,
+      sessionManager,
+      {} as any,
+    );
+    const errors: any[] = [];
+    runner.onError((err) => errors.push(err));
+    runner.setUIContext(
+      {
+        setStatus() {},
+        setWidget() {},
+        notify() {},
+        theme: { fg: (_c: string, v: string) => v },
+      } as any,
+      "tui",
+    );
+    const startCtx = {
+      cwd,
+      sessionManager,
+      isProjectTrusted: () => true,
+      ui: { setStatus() {}, theme: { fg: (_c: string, v: string) => v } },
+    };
+    return { pi, extHandlers, runner, startCtx, errors };
+  }
+
+  afterEach(() => {
+    resetAllAfkStates();
+  });
+
+  it("collects messages from rules, trail, review-learning, and afk-state via Pi ExtensionRunner without overwriting", async () => {
+    const cwd = makeTempDir("multi-before-start-");
+    const pkgRulesDir = makeTempDir("multi-before-start-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      fs.writeFileSync(
+        path.join(pkgRulesDir, "50-py-lazy.md"),
+        '---\nalwaysApply: false\nglobs: ["**/*.py"]\n---\n# Python Scoped Rule\n',
+      );
+      fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+      fs.writeFileSync(path.join(cwd, "src", "api.py"), "x = 1\n");
+      seedReviewsDb(cwd, [{ path: "src/api.py", body: "Missing redaction on endpoint" }]);
+
+      const { pi, extHandlers, runner, startCtx, errors } = makeExtensionRunnerHost(cwd, "sess-1685-compose");
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      createTrailIntegration({
+        enabled: true,
+        worktree: () => cwd,
+        executable: async () => true,
+        graph: async () => "fresh" as const,
+        retrieve: async () => ({ pointers: ["src/auth.ts:12"] }),
+        logger: silentLogger,
+      }).register(pi);
+      createReviewLearning({
+        repoInfo: () => ({ owner: "myk-org", repo: "demo" }),
+        diffPaths: () => [],
+      }).register(pi);
+      registerAfkState(pi);
+
+      for (const h of extHandlers.get("session_start") ?? []) {
+        await h({ reason: "startup" }, startCtx);
+      }
+      activateAfk(pi, startCtx, "manual");
+
+      const combined = await runner.emitBeforeAgentStart(
+        { messageType: "user", prompt: "Fix src/api.py authentication" },
+        { cwd, sections: {} },
+      );
+
+      assert.deepEqual(errors, [], "no before_agent_start handler errors");
+      assert.deepEqual(
+        combined.messages.map((m) => m.customType),
+        [
+          "orchestrator-turn-context",
+          "trail-turn-context",
+          "review-lessons-turn-context",
+          "afk-active-reminder",
+        ],
+        "Pi ExtensionRunner must collect every handler's returned message in order",
+      );
+      for (const msg of combined.messages) {
+        assert.equal(msg.display, false, `${msg.customType} must be non-displayed`);
+      }
+      assert.equal(combined.systemPromptOptions.sections.trail, undefined);
+      assert.equal(combined.systemPromptOptions.sections.review_lessons, undefined);
+      assert.ok(combined.systemPromptOptions.sections.orchestrator_rules?.includes("# Core Rule"));
+      assert.ok(
+        combined.systemPromptOptions.promptGuidelines.some((g) => g.includes("trail_find_code")),
+      );
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(pkgRulesDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps systemPromptOptions.sections and promptGuidelines byte-identical across turns with varying trail hits and review-lesson paths", async () => {
+    const cwd = makeTempDir("multi-cache-stable-");
+    const pkgRulesDir = makeTempDir("multi-cache-stable-pkg-");
+    try {
+      fs.writeFileSync(path.join(pkgRulesDir, "10-core.md"), "# Core Rule\n");
+      fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+      fs.writeFileSync(path.join(cwd, "src", "api.py"), "x = 1\n");
+      fs.writeFileSync(path.join(cwd, "src", "worker.py"), "y = 2\n");
+      seedReviewsDb(cwd, [
+        { path: "src/api.py", body: "Missing redaction on endpoint" },
+        { path: "src/worker.py", body: "Retry loop lacks jitter" },
+      ]);
+
+      let turn = 0;
+      const trailHits = [["src/auth.ts:12"], ["src/billing.ts:44"]];
+      const { pi, extHandlers, runner, startCtx, errors } = makeExtensionRunnerHost(cwd, "sess-1685-stable");
+      registerRules(pi, undefined, { packageRulesDir: pkgRulesDir });
+      createTrailIntegration({
+        enabled: true,
+        worktree: () => cwd,
+        executable: async () => true,
+        graph: async () => "fresh" as const,
+        retrieve: async () => ({ pointers: trailHits[turn++] ?? [] }),
+        logger: silentLogger,
+      }).register(pi);
+      createReviewLearning({
+        repoInfo: () => ({ owner: "myk-org", repo: "demo" }),
+        diffPaths: () => [],
+      }).register(pi);
+
+      for (const h of extHandlers.get("session_start") ?? []) {
+        await h({ reason: "startup" }, startCtx);
+      }
+
+      const turn1 = await runner.emitBeforeAgentStart(
+        { messageType: "user", prompt: "Fix src/api.py authentication" },
+        { cwd, sections: {} },
+      );
+      const turn2 = await runner.emitBeforeAgentStart(
+        { messageType: "user", prompt: "Fix src/worker.py billing" },
+        { cwd, sections: {} },
+      );
+
+      assert.deepEqual(errors, [], "no before_agent_start handler errors");
+
+      assert.deepEqual(
+        turn2.systemPromptOptions.sections,
+        turn1.systemPromptOptions.sections,
+        "systemPromptOptions.sections must stay byte-identical across turns",
+      );
+      assert.deepEqual(
+        turn2.systemPromptOptions.promptGuidelines,
+        turn1.systemPromptOptions.promptGuidelines,
+        "promptGuidelines must stay byte-identical across turns",
+      );
+      assert.equal(turn1.systemPromptOptions.sections.trail, undefined);
+      assert.equal(turn1.systemPromptOptions.sections.review_lessons, undefined);
+
+      const t1Trail = turn1.messages.find((m) => m.customType === "trail-turn-context");
+      const t2Trail = turn2.messages.find((m) => m.customType === "trail-turn-context");
+      const t1Lessons = turn1.messages.find((m) => m.customType === "review-lessons-turn-context");
+      const t2Lessons = turn2.messages.find((m) => m.customType === "review-lessons-turn-context");
+
+      assert.match(String(t1Trail?.content ?? ""), /src\/auth\.ts:12/);
+      assert.match(String(t2Trail?.content ?? ""), /src\/billing\.ts:44/);
+      assert.match(String(t1Lessons?.content ?? ""), /src\/api\.py \(1×\)/);
+      assert.match(String(t2Lessons?.content ?? ""), /src\/worker\.py \(1×\)/);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
       fs.rmSync(pkgRulesDir, { recursive: true, force: true });

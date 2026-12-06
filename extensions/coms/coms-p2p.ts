@@ -21,8 +21,8 @@ import { Type } from "typebox";
 import { assertMinPiVersionOnLoad } from "../shared/pi-version.js";
 import { applyExtensionDefaults } from "./themeMap.js";
 import {
-	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatQueueStr, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsInboundType, sanitizeComsName, createComsInboundTasks, resolvePeerTaskStorePath, shouldEvictOnLeaving, shouldAnnouncePeerLeft, isSessionStillRegistered, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, formatBusyStr, selectSenderBundle, deadPeerCardIds, isPeerTaskCreator, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
-	COMS_INBOUND_CUSTOM_TYPE, COMS_RESPONSE_CUSTOM_TYPE, COMS_PEER_JOINED_CUSTOM_TYPE, COMS_PEER_LEFT_CUSTOM_TYPE,
+	buildBundledContent, buildComsPeersPayload, ulid, hexFg, isValidHex, fallbackColor, comsParseYamlFrontmatter as parseFrontmatter, nowIso, abbreviateModel, findSystemPromptPath, readFrontmatterFromArgv, readTaskSummary, buildInboundContent, renderQueuePart, formatQueueStr, formatComsResponseText, formatComsResponseType, formatComsResponseBody, formatComsInboundType, sanitizeComsName, createComsInboundTasks, resolvePeerTaskStorePath, shouldEvictOnLeaving, shouldAnnouncePeerLeft, isSessionStillRegistered, FALLBACK_PALETTE, type TasksSummary, insertInboundByPriority, shouldAcceptSteer, summarizeBroadcast, formatBusyStr, selectSenderBundle, deadPeerCardIds, isPeerTaskCreator, isPeerCardActive, countUnfinishedComsOriginTasks, type BroadcastTargetResult, resolvePromptOrigin, receivedPromptOrigin, type PromptOrigin, loadPitasks, summarizeTaskList, getComsOriginTask, getComsOriginTasks,
+	COMS_INBOUND_CUSTOM_TYPE, COMS_RESPONSE_CUSTOM_TYPE, COMS_PEER_JOINED_CUSTOM_TYPE, COMS_PEER_LEFT_CUSTOM_TYPE, COMS_PEER_STALLED_CUSTOM_TYPE,
 	type ComsInboundDetails, type ComsResponseDetails, type ComsPeerEventDetails, type ComsPeerCard,
 } from "./coms-shared.js";
 import {
@@ -60,6 +60,7 @@ import {
 	consumeStreamLoopAborted,
 	hasStreamLoopAborted,
 	onMalformedRecoveryAborted,
+	publishHasBusyComsPeers,
 	publishedTaskStore,
 	publishedWorkloadSources,
 	resolveBridgeSessionKey,
@@ -88,6 +89,8 @@ const KEEPALIVE_INTERVAL_MS = 30_000;
 const LINE_CAP_BYTES = 64 * 1024;
 /** #1430: safety TTL for persisted reload-handoff inbound queue files. */
 export const RELOAD_QUEUE_TTL_MS = 60_000;
+/** #1680: bounded TTL for session-initiated peer spawn wake-up markers (covers cold Podman startup). */
+export const PENDING_SPAWN_TTL_MS = 5 * 60 * 1000;
 
 
 // ━━ Public Runtime Types ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -165,6 +168,10 @@ export interface ComsPeerRuntimeOptions {
 	registerSignalHandlers?: boolean;
 	/** Override reload-handoff queue TTL in ms (primarily for isolated tests; default 60s). */
 	reloadQueueTtlMs?: number;
+	/** Override pending spawned-peer wake-up TTL in ms (primarily for isolated tests; default 5m). */
+	pendingSpawnTtlMs?: number;
+	/** Override debounced stalled-idle peer wake delay in ms (default 60_000ms; configurable for deterministic tests). */
+	stalledIdleWakeMs?: number;
 	/** Optional hook called when live peer cards/queue change (used by coms-wrapper to own pidash broadcasts). */
 	onPeersChanged?: () => void;
 }
@@ -188,6 +195,9 @@ export interface ComsPeerRuntime {
 	listLocalInboundQueue(): LocalQueueItem[];
 	killLocalInboundQueueItem(msgId: string): Promise<{ killed: true; msg_id: string; sender_name: string } | { killed: false }>;
 	getPeerCards(): ReadonlyArray<ComsPeerCard>;
+	markPendingSpawnedPeer(project: string, name: string, options?: { instanceId?: string }): symbol;
+	clearPendingSpawnedPeer(project: string, name: string, token?: symbol): void;
+	markPeerKilled(target: { name?: string; project?: string; sessionId?: string }): void;
 	readonly gatedToolNames: ReadonlySet<string>;
 }
 
@@ -272,6 +282,8 @@ interface PresenceEnvelope extends Envelope {
 	type: "presence";
 	status: "leaving";
 	sender_name: string;
+	/** Optional shutdown reason (e.g. `"reload"`) so peers distinguish expected reloads from crashes (#1682). */
+	reason?: string;
 }
 
 /** #924 §6: mid-turn progress signal from the peer processing our prompt.
@@ -1227,6 +1239,9 @@ export function createComsPeerRuntime(
 			listLocalInboundQueue: () => [],
 			killLocalInboundQueueItem: async () => ({ killed: false }),
 			getPeerCards: () => [],
+			markPendingSpawnedPeer: () => Symbol("noop-spawn"),
+			clearPendingSpawnedPeer: () => {},
+			markPeerKilled: () => {},
 			gatedToolNames,
 		};
 	}
@@ -1346,12 +1361,287 @@ export function createComsPeerRuntime(
 	const peerCards: Map<string, AgentCard & { staleCount: number }> = new Map();
 	let welcomeShown = false;
 	const knownPeerSessions: Map<string, string> = new Map(); // session_id → name
+	/** #1682: cached peer TaskStore paths (kept across registry unlink so Peer left can check unfinished tasks). */
+	const peerTaskStorePaths = new Map<string, string>();
+	/** #1682: per-peer debounced stalled-idle wake state (one-shot per idle episode). */
+	interface PeerIdleWakeState {
+		timer: NodeJS.Timeout | null;
+		wokeThisIdleEpisode: boolean;
+		wasActive: boolean;
+		/** Timestamp of last COMS message received while peer was still marked active (covers reply-before-idle race). */
+		lastReplyAt: number;
+	}
+	const DEFAULT_STALLED_IDLE_WAKE_MS = 60_000;
+	const EXPLICIT_KILL_NAME_TTL_MS = 60_000;
+	const stalledIdleWakeMs =
+		typeof options.stalledIdleWakeMs === "number" &&
+		Number.isFinite(options.stalledIdleWakeMs) &&
+		options.stalledIdleWakeMs >= 0
+			? options.stalledIdleWakeMs
+			: DEFAULT_STALLED_IDLE_WAKE_MS;
+	const recentReplyGraceMs = Math.min(5_000, Math.max(100, stalledIdleWakeMs));
+	const peerIdleWakeStates = new Map<string, PeerIdleWakeState>();
+	/** #1682: peers to which this session delegated tasks (used if an oversized task store cannot be parsed synchronously). */
+	const delegatedPeerSessions = new Set<string>();
+	const explicitlyKilledSessions = new Set<string>();
+	const explicitlyKilledNames = new Map<string, number>();
+	let unregisterHasBusyComsPeers: (() => void) | null = null;
+	let busyPeersBridgeSessionKey: string = DEFAULT_BRIDGE_SESSION_KEY;
 	const pendingReplies: Map<string, PendingReply> = new Map();
 	/** Track pending (unresponded) outbound msg_ids per target name. */
 	const pendingOutbound: Map<string, Set<string>> = new Map();
 	const inboundQueue: Map<string, InboundContext> = new Map();
 	/** Destructive recovery is valid only after an explicit, short-lived inspect preview. */
 	const queueRecoveryPreviews = new Map<string, { targetSession: string; itemIds: string[]; expiresAt: number }>();
+	/** #1680: peers spawned by THIS session awaiting their first join notification (keyed by `project::name`). */
+	interface PendingSpawnEntry {
+		expiresAt: number;
+		token: symbol;
+		instanceId?: string;
+	}
+	const pendingSpawnedPeers = new Map<string, PendingSpawnEntry[]>();
+	const crossProjectWatchers = new Map<string, { watcher: fs.FSWatcher; expiryTimer: NodeJS.Timeout | null }>();
+	const pendingSpawnTtlMs =
+		typeof options.pendingSpawnTtlMs === "number" && Number.isFinite(options.pendingSpawnTtlMs) && options.pendingSpawnTtlMs >= 0
+			? options.pendingSpawnTtlMs
+			: PENDING_SPAWN_TTL_MS;
+
+	function pendingSpawnKey(proj: string, peerName: string): string | null {
+		const cleanName = peerName.trim();
+		if (!cleanName) return null;
+		return `${proj.trim() || "default"}::${cleanName}`;
+	}
+
+	function hasPendingSpawnsForProject(proj: string): boolean {
+		const prefix = `${proj}::`;
+		for (const [key, list] of pendingSpawnedPeers) {
+			if (key.startsWith(prefix) && list.length > 0) return true;
+		}
+		return false;
+	}
+
+	function closeCrossProjectWatcher(proj: string): void {
+		const handle = crossProjectWatchers.get(proj);
+		if (!handle) return;
+		crossProjectWatchers.delete(proj);
+		if (handle.expiryTimer) {
+			try { clearTimeout(handle.expiryTimer); } catch { /* ignore */ }
+		}
+		try { handle.watcher.close(); } catch { /* ignore */ }
+		log.debug("cross_project_spawn_watcher_closed", { project: proj });
+	}
+
+	function closeAllCrossProjectWatchers(): void {
+		for (const proj of [...crossProjectWatchers.keys()]) {
+			closeCrossProjectWatcher(proj);
+		}
+	}
+
+	function pruneExpiredPendingSpawns(now = Date.now()): void {
+		for (const [key, list] of pendingSpawnedPeers) {
+			const remaining = list.filter((entry) => entry.expiresAt > now);
+			if (remaining.length === 0) pendingSpawnedPeers.delete(key);
+			else if (remaining.length !== list.length) pendingSpawnedPeers.set(key, remaining);
+		}
+		for (const proj of [...crossProjectWatchers.keys()]) {
+			if (!hasPendingSpawnsForProject(proj)) closeCrossProjectWatcher(proj);
+		}
+	}
+
+	function emitPeerJoinedNotification(
+		entry: RegistryEntry,
+		peerProject: string,
+		wakeSpawner: boolean,
+		crossProject = false,
+	): void {
+		const content = `📡 Peer joined: ${entry.name} (${entry.model})${entry.purpose ? ` — ${entry.purpose}` : ""} [${new Date().toISOString()}]`;
+		const msg = {
+			customType: COMS_PEER_JOINED_CUSTOM_TYPE,
+			content,
+			display: true,
+			details: {
+				peer: entry.name,
+				model: entry.model,
+				...(entry.purpose ? { purpose: entry.purpose } : {}),
+			},
+		};
+		try {
+			if (wakeSpawner) {
+				log.info("peer_joined_wake_spawner", {
+					peer: entry.name,
+					project: peerProject,
+					sessionId: entry.coms_session_id,
+					...(crossProject ? { crossProject: true } : {}),
+				});
+				sendTurnMessage(msg, "(empty message)");
+			} else {
+				pi.sendMessage(msg, { triggerTurn: false });
+			}
+		} catch {}
+		try { pi.events.emit("pidash:coms-peer-event", { customType: COMS_PEER_JOINED_CUSTOM_TYPE, content }); } catch {}
+	}
+
+	function consumePendingSpawnedPeer(proj: string, peerName: string, entryInstanceId?: string | null): boolean {
+		const cleanProject = proj.trim() || "default";
+		const key = pendingSpawnKey(cleanProject, peerName);
+		if (!key) return false;
+		const now = Date.now();
+		pruneExpiredPendingSpawns(now);
+		const list = pendingSpawnedPeers.get(key);
+		if (!list || list.length === 0) return false;
+		const cleanEntryInstanceId = typeof entryInstanceId === "string" && entryInstanceId.trim()
+			? entryInstanceId.trim()
+			: undefined;
+		let matchIdx = -1;
+		if (cleanEntryInstanceId) {
+			matchIdx = list.findIndex((entry) => entry.instanceId === cleanEntryInstanceId);
+		}
+		if (matchIdx === -1) {
+			matchIdx = list.findIndex((entry) => entry.instanceId === undefined);
+		}
+		if (matchIdx === -1) return false;
+		list.splice(matchIdx, 1);
+		if (list.length === 0) pendingSpawnedPeers.delete(key);
+		if (!hasPendingSpawnsForProject(cleanProject)) closeCrossProjectWatcher(cleanProject);
+		return true;
+	}
+
+	function checkExistingCrossProjectSpawns(proj: string): void {
+		if (!identity || shuttingDown || !hasPendingSpawnsForProject(proj)) return;
+		for (const entry of registry.readEntries(proj)) {
+			if (!entry || !entry.coms_session_id || !entry.name) continue;
+			if (entry.coms_session_id === identity.coms_session_id) continue;
+			if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
+				emitPeerJoinedNotification(entry, proj, true, true);
+			}
+		}
+	}
+
+	function refreshCrossProjectWatcherExpiry(proj: string): void {
+		const handle = crossProjectWatchers.get(proj);
+		if (!handle) return;
+		if (handle.expiryTimer) {
+			try { clearTimeout(handle.expiryTimer); } catch { /* ignore */ }
+			handle.expiryTimer = null;
+		}
+		const prefix = `${proj}::`;
+		let maxExpiresAt = 0;
+		for (const [key, list] of pendingSpawnedPeers) {
+			if (!key.startsWith(prefix)) continue;
+			for (const entry of list) {
+				if (entry.expiresAt > maxExpiresAt) maxExpiresAt = entry.expiresAt;
+			}
+		}
+		if (maxExpiresAt <= 0) {
+			closeCrossProjectWatcher(proj);
+			return;
+		}
+		const delay = Math.max(1, maxExpiresAt - Date.now());
+		handle.expiryTimer = setTimeout(() => {
+			pruneExpiredPendingSpawns();
+		}, delay);
+		try { (handle.expiryTimer as any).unref?.(); } catch {}
+	}
+
+	function ensureCrossProjectWatcher(proj: string): void {
+		if (!identity || shuttingDown || proj === identity.project || !hasPendingSpawnsForProject(proj)) return;
+		if (crossProjectWatchers.has(proj)) {
+			refreshCrossProjectWatcherExpiry(proj);
+			return;
+		}
+		try {
+			registry.ensureProjectDirs(proj);
+			const dir = registry.projectAgentsDir(proj);
+			const watcher = fs.watch(dir, (eventType, filename) => {
+				if (!filename || !filename.endsWith(".json") || filename.endsWith(".tmp")) return;
+				if (!identity || shuttingDown) return;
+				const filePath = path.join(dir, filename);
+				if (eventType === "rename" && !fs.existsSync(filePath)) return;
+				try {
+					const entry = JSON.parse(fs.readFileSync(filePath, "utf-8")) as RegistryEntry;
+					if (!entry || !entry.coms_session_id || !entry.name) return;
+					if (eventType === "rename" && !entry.endpoint) return;
+					if (entry.coms_session_id === identity.coms_session_id) return;
+					if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
+						emitPeerJoinedNotification(entry, proj, true, true);
+					}
+				} catch { /* ignore transient/partial read */ }
+			});
+			watcher.on("error", (err) => {
+				log.warn("cross_project_spawn_watcher_error", { project: proj, error: err instanceof Error ? err.message : String(err) });
+				closeCrossProjectWatcher(proj);
+			});
+			crossProjectWatchers.set(proj, { watcher, expiryTimer: null });
+			refreshCrossProjectWatcherExpiry(proj);
+			log.debug("cross_project_spawn_watcher_started", { project: proj, dir });
+		} catch (err) {
+			log.warn("cross_project_spawn_watcher_failed", { project: proj, error: err instanceof Error ? err.message : String(err) });
+		}
+	}
+
+	function syncPendingCrossProjectSpawns(ownProj: string): void {
+		pruneExpiredPendingSpawns();
+		const otherProjects = new Set<string>();
+		for (const [key, list] of pendingSpawnedPeers) {
+			if (list.length === 0) continue;
+			const sepIdx = key.indexOf("::");
+			if (sepIdx <= 0) continue;
+			const proj = key.slice(0, sepIdx);
+			if (proj !== ownProj) otherProjects.add(proj);
+		}
+		for (const proj of otherProjects) {
+			ensureCrossProjectWatcher(proj);
+			checkExistingCrossProjectSpawns(proj);
+		}
+	}
+
+	function markPendingSpawnedPeer(proj: string, peerName: string, markOpts?: { instanceId?: string }): symbol {
+		const token = Symbol(`spawn:${proj}::${peerName}`);
+		const cleanProject = proj.trim() || "default";
+		const key = pendingSpawnKey(cleanProject, peerName);
+		if (!key) return token;
+		const cleanInstanceId = typeof markOpts?.instanceId === "string" && markOpts.instanceId.trim()
+			? markOpts.instanceId.trim()
+			: undefined;
+		const now = Date.now();
+		pruneExpiredPendingSpawns(now);
+		const list = pendingSpawnedPeers.get(key) ?? [];
+		list.push({
+			expiresAt: now + pendingSpawnTtlMs,
+			token,
+			...(cleanInstanceId ? { instanceId: cleanInstanceId } : {}),
+		});
+		pendingSpawnedPeers.set(key, list);
+		log.debug("pending_spawn_marked", {
+			project: cleanProject,
+			peer: peerName.trim(),
+			ttlMs: pendingSpawnTtlMs,
+			hasInstanceId: Boolean(cleanInstanceId),
+		});
+		if (identity && !shuttingDown && cleanProject !== identity.project) {
+			ensureCrossProjectWatcher(cleanProject);
+			checkExistingCrossProjectSpawns(cleanProject);
+		}
+		return token;
+	}
+
+	function clearPendingSpawnedPeer(proj: string, peerName: string, token?: symbol): void {
+		const cleanProject = proj.trim() || "default";
+		const key = pendingSpawnKey(cleanProject, peerName);
+		if (!key) return;
+		const list = pendingSpawnedPeers.get(key);
+		if (!list || list.length === 0) return;
+		if (token === undefined) {
+			pendingSpawnedPeers.delete(key);
+		} else {
+			const remaining = list.filter((entry) => entry.token !== token);
+			if (remaining.length === list.length) return;
+			if (remaining.length === 0) pendingSpawnedPeers.delete(key);
+			else pendingSpawnedPeers.set(key, remaining);
+		}
+		if (!hasPendingSpawnsForProject(cleanProject)) closeCrossProjectWatcher(cleanProject);
+		log.debug("pending_spawn_cleared", { project: cleanProject, peer: peerName.trim() });
+	}
 
 	function pruneQueueRecoveryPreviews(now = Date.now()): void {
 		let removed = 0;
@@ -1678,14 +1968,329 @@ export function createComsPeerRuntime(
 		}
 	}
 
-	function announcePeerLeft(sid: string, fallbackName?: string): boolean {
-		if (!knownPeerSessions.has(sid)) return false;
+	function cancelPeerIdleTimer(state: PeerIdleWakeState | undefined, sid: string, reason: string): void {
+		if (!state?.timer) return;
+		try { clearTimeout(state.timer); } catch { /* ignore */ }
+		state.timer = null;
+		log.debug("peer_stalled_idle_timer_cancelled", { sid, reason });
+	}
+
+	function clearPeerIdleWake(sid: string, reason = "peer_removed"): void {
+		const state = peerIdleWakeStates.get(sid);
+		cancelPeerIdleTimer(state, sid, reason);
+		peerIdleWakeStates.delete(sid);
+	}
+
+	function clearAllPeerIdleWakes(reason = "shutdown"): void {
+		for (const [sid, state] of peerIdleWakeStates.entries()) {
+			cancelPeerIdleTimer(state, sid, reason);
+		}
+		peerIdleWakeStates.clear();
+	}
+
+	function markPeerReplied(sid: string | null | undefined, source: "response" | "prompt"): void {
+		if (!sid) return;
+		const active = isPeerCardActive(peerCards.get(sid));
+		let state = peerIdleWakeStates.get(sid);
+		if (!state) {
+			state = {
+				timer: null,
+				wokeThisIdleEpisode: !active,
+				wasActive: active,
+				lastReplyAt: active ? Date.now() : 0,
+			};
+			peerIdleWakeStates.set(sid, state);
+		} else {
+			cancelPeerIdleTimer(state, sid, source);
+			if (active) {
+				// Record brief reply timestamp instead of permanently suppressing the next idle episode,
+				// so mid-work questions do not hide a later silent stall while agent_end replies right
+				// before busy:false still suppress double wakes (#1682).
+				state.lastReplyAt = Date.now();
+			} else {
+				state.wokeThisIdleEpisode = true;
+				state.lastReplyAt = 0;
+			}
+		}
+		log.debug("peer_stalled_idle_suppressed_by_message", { sid, source, active });
+	}
+
+	function getPeerUnfinishedOwnTaskCount(sid: string): number | null {
+		if (!identity) return 0;
+		let storePath = peerTaskStorePaths.get(sid);
+		if (!storePath) {
+			const regFile = registry.registryFilePath(identity.project, sid);
+			try {
+				const entry = JSON.parse(fs.readFileSync(regFile, "utf-8")) as RegistryEntry;
+				storePath = resolvePeerTaskStorePath(entry);
+				if (storePath) peerTaskStorePaths.set(sid, storePath);
+			} catch { /* missing or unreadable — treat as no known store */ }
+		}
+		const count = countUnfinishedComsOriginTasks(storePath, identity.coms_session_id);
+		if (count === null) {
+			return delegatedPeerSessions.has(sid) ? null : 0;
+		}
+		if (count > 0) delegatedPeerSessions.add(sid);
+		return count;
+	}
+
+	function evaluatePeerIdleWake(sid: string, opts?: { forceTaskCheck?: boolean }): void {
+		if (!identity || shuttingDown || sid === identity.coms_session_id) return;
+		const card = peerCards.get(sid);
+		if (!card) {
+			clearPeerIdleWake(sid, "missing_card");
+			return;
+		}
+		const active = isPeerCardActive(card);
+		let state = peerIdleWakeStates.get(sid);
+		if (!state) {
+			state = { timer: null, wokeThisIdleEpisode: false, wasActive: active, lastReplyAt: 0 };
+			peerIdleWakeStates.set(sid, state);
+		}
+
+		if (active) {
+			const becameActive = !state.wasActive;
+			state.wasActive = true;
+			if (becameActive) {
+				// Re-arm one-shot idle wake only after peer transitions back to active/busy.
+				state.wokeThisIdleEpisode = false;
+				state.lastReplyAt = 0;
+			}
+			const reason = card.busy ? "busy" : (card.workload?.agents ?? 0) > 0 ? "agents" : "queue";
+			cancelPeerIdleTimer(state, sid, reason);
+			return;
+		}
+
+		// Peer is truly idle (!busy && (workload?.agents ?? 0) === 0 && (queue_depth ?? 0) === 0).
+		const becameIdle = state.wasActive;
+		state.wasActive = false;
+		if (becameIdle && state.lastReplyAt > 0) {
+			const sinceReply = Date.now() - state.lastReplyAt;
+			state.lastReplyAt = 0;
+			if (sinceReply <= recentReplyGraceMs) {
+				state.wokeThisIdleEpisode = true;
+				cancelPeerIdleTimer(state, sid, "recent_reply");
+				log.debug("peer_stalled_idle_suppressed_by_recent_reply", { sid, sinceReply });
+				return;
+			}
+		}
+		if (state.wokeThisIdleEpisode) {
+			cancelPeerIdleTimer(state, sid, "already_woke_episode");
+			return;
+		}
+
+		// Avoid re-reading the peer's TaskStore on routine 30s heartbeats while a timer is already armed;
+		// the timer re-verifies remaining tasks before firing, and task_update passes forceTaskCheck.
+		if (state.timer && !opts?.forceTaskCheck) return;
+
+		const unfinishedCount = getPeerUnfinishedOwnTaskCount(sid);
+		if (unfinishedCount === 0) {
+			cancelPeerIdleTimer(state, sid, "tasks_completed");
+			return;
+		}
+
+		if (state.timer) return;
+
+		const gen = sessionGeneration;
+		const peerName = card.name;
+		const timer = setTimeout(() => {
+			const currentState = peerIdleWakeStates.get(sid);
+			if (currentState?.timer === timer) currentState.timer = null;
+			if (shuttingDown || !identity || sessionGeneration !== gen) return;
+			const liveCard = peerCards.get(sid);
+			if (!liveCard) return;
+			if (isPeerCardActive(liveCard)) {
+				log.debug("peer_stalled_idle_wake_aborted", { sid, peer: liveCard.name, reason: "became_active" });
+				return;
+			}
+			if (currentState?.wokeThisIdleEpisode) {
+				log.debug("peer_stalled_idle_wake_aborted", { sid, peer: liveCard.name, reason: "already_woke" });
+				return;
+			}
+			const remaining = getPeerUnfinishedOwnTaskCount(sid);
+			if (remaining === 0) {
+				log.debug("peer_stalled_idle_wake_aborted", { sid, peer: liveCard.name, reason: "tasks_completed" });
+				return;
+			}
+			const name = sanitizeComsName(liveCard.name);
+			const taskSummary = remaining === null
+				? "possible unfinished tasks (task store exceeds size limit)"
+				: `${remaining} unfinished task${remaining === 1 ? "" : "s"}`;
+			const content = `📡 Peer stalled idle: ${name} has ${taskSummary} assigned by you and is idle (0 active agents, queue 0) [${new Date().toISOString()}]`;
+			try {
+				sendTurnMessage(
+					{
+						customType: COMS_PEER_STALLED_CUSTOM_TYPE,
+						content,
+						display: true,
+						details: { peer: name, sid, unfinishedTasks: remaining },
+					},
+					"(empty message)",
+				);
+				if (currentState) currentState.wokeThisIdleEpisode = true;
+				log.info("peer_stalled_idle_wake_fired", { sid, peer: name, unfinishedTasks: remaining, delayMs: stalledIdleWakeMs });
+			} catch (err) {
+				log.warn("peer_stalled_idle_wake_send_failed", {
+					sid,
+					peer: name,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		}, stalledIdleWakeMs);
+		try { (timer as any).unref?.(); } catch { /* ignore */ }
+		state.timer = timer;
+		log.debug("peer_stalled_idle_timer_started", {
+			sid,
+			peer: peerName,
+			unfinishedTasks: unfinishedCount,
+			delayMs: stalledIdleWakeMs,
+		});
+	}
+
+	function markPeerKilled(target: { name?: string; project?: string; sessionId?: string }): void {
+		if (!target) return;
+		if (target.project && identity && target.project !== identity.project) return;
+		let matchedSid = false;
+		if (target.sessionId) {
+			explicitlyKilledSessions.add(target.sessionId);
+			clearPeerIdleWake(target.sessionId, "explicit_kill");
+			matchedSid = true;
+		}
+		if (target.name) {
+			for (const [sid, card] of peerCards.entries()) {
+				if (card.name === target.name) {
+					explicitlyKilledSessions.add(sid);
+					clearPeerIdleWake(sid, "explicit_kill");
+					matchedSid = true;
+				}
+			}
+			for (const [sid, knownName] of knownPeerSessions.entries()) {
+				if (knownName === target.name) {
+					explicitlyKilledSessions.add(sid);
+					clearPeerIdleWake(sid, "explicit_kill");
+					matchedSid = true;
+				}
+			}
+			if (!matchedSid) {
+				explicitlyKilledNames.set(target.name, Date.now() + EXPLICIT_KILL_NAME_TTL_MS);
+			}
+		}
+		log.debug("peer_marked_explicitly_killed", {
+			name: target.name ?? null,
+			project: target.project ?? null,
+			sessionId: target.sessionId ?? null,
+			matchedSid,
+		});
+	}
+
+	function consumeExplicitlyKilled(sid: string, name: string): boolean {
+		if (explicitlyKilledSessions.delete(sid)) return true;
+		const expiresAt = explicitlyKilledNames.get(name);
+		if (expiresAt !== undefined) {
+			explicitlyKilledNames.delete(name);
+			if (expiresAt > Date.now()) return true;
+		}
+		return false;
+	}
+
+	function hasAnyBusySameProjectPeer(): boolean {
+		if (!identity || shuttingDown) return false;
+		for (const [sid, card] of peerCards.entries()) {
+			if (sid === identity.coms_session_id) continue;
+			if (card.staleCount >= 3) continue;
+			if (isPeerCardActive(card)) return true;
+		}
+		return false;
+	}
+
+	function syncHasBusyComsPeersBridge(sessionKey: string): void {
+		if (unregisterHasBusyComsPeers && busyPeersBridgeSessionKey === sessionKey) return;
+		unregisterHasBusyComsPeers?.();
+		busyPeersBridgeSessionKey = sessionKey;
+		unregisterHasBusyComsPeers = publishHasBusyComsPeers(hasAnyBusySameProjectPeer, sessionKey);
+	}
+
+	const PEER_HEARTBEAT_STALE_MS = 90_000;
+	/** Confirm a missing-socket peer actually exited (unlinked registry, dead PID, or stale heartbeat) before announcing departure (#1682). */
+	function isPeerConfirmedExited(sid: string): boolean {
+		if (!identity) return true;
+		const regFile = registry.registryFilePath(identity.project, sid);
+		try {
+			const raw = fs.readFileSync(regFile, "utf-8");
+			const entry = JSON.parse(raw) as RegistryEntry;
+			const heartbeatMs = typeof entry.heartbeat_at === "string" ? Date.parse(entry.heartbeat_at) : Number.NaN;
+			if (Number.isFinite(heartbeatMs) && Date.now() - heartbeatMs > PEER_HEARTBEAT_STALE_MS) {
+				return true;
+			}
+			const checkPid =
+				typeof entry.host_pid === "number" && entry.host_pid > 0
+					? entry.host_pid
+					: !entry.container && typeof entry.pid === "number" && entry.pid > 0
+						? entry.pid
+						: null;
+			if (checkPid !== null) {
+				try {
+					process.kill(checkPid, 0);
+					return false;
+				} catch (err) {
+					return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+				}
+			}
+			return !Number.isFinite(heartbeatMs);
+		} catch (err) {
+			return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+		}
+	}
+
+	function announcePeerLeft(sid: string, fallbackName?: string, opts?: { expectedLeave?: boolean }): boolean {
+		clearPeerIdleWake(sid, "peer_left");
+		if (!knownPeerSessions.has(sid)) {
+			peerTaskStorePaths.delete(sid);
+			delegatedPeerSessions.delete(sid);
+			return false;
+		}
 		const name = knownPeerSessions.get(sid) ?? fallbackName ?? sid;
 		knownPeerSessions.delete(sid);
-		if (!shouldAnnouncePeerLeft(peerCards.values(), name)) return false;
-		const content = `📡 Peer left: ${name} [${new Date().toISOString()}]`;
-		try { pi.sendMessage({ customType: COMS_PEER_LEFT_CUSTOM_TYPE, content, display: true, details: { peer: name } }, { triggerTurn: false }); } catch {}
-		try { pi.events.emit("pidash:coms-peer-event", { customType: COMS_PEER_LEFT_CUSTOM_TYPE, content }); } catch {}
+		const wasExplicitlyKilled = consumeExplicitlyKilled(sid, name);
+		const expectedLeave = opts?.expectedLeave === true;
+		const unfinishedCount: number | null =
+			!shuttingDown && !wasExplicitlyKilled && !expectedLeave && identity
+				? getPeerUnfinishedOwnTaskCount(sid)
+				: 0;
+		peerTaskStorePaths.delete(sid);
+		delegatedPeerSessions.delete(sid);
+		const hasUnfinishedOrUnknown = unfinishedCount === null || unfinishedCount > 0;
+		const shouldWake = !shuttingDown && !wasExplicitlyKilled && !expectedLeave && hasUnfinishedOrUnknown;
+		if (!shouldWake && !shouldAnnouncePeerLeft(peerCards.values(), name)) return false;
+		const taskDetail = unfinishedCount === null
+			? "unfinished tasks unknown — task store exceeds size limit"
+			: `${unfinishedCount} unfinished task${unfinishedCount === 1 ? "" : "s"} assigned by you`;
+		const content = shouldWake
+			? `📡 Peer left: ${name} (${taskDetail}) [${new Date().toISOString()}]`
+			: `📡 Peer left: ${name} [${new Date().toISOString()}]`;
+		const details = shouldWake
+			? { peer: name, unfinishedTasks: unfinishedCount, unexpected: true }
+			: { peer: name };
+		if (shouldWake) {
+			log.info("peer_left_unexpected_wake", { peer: name, sid, unfinishedTasks: unfinishedCount });
+			try {
+				sendTurnMessage(
+					{ customType: COMS_PEER_LEFT_CUSTOM_TYPE, content, display: true, details },
+					"(empty message)",
+				);
+			} catch (err) {
+				log.warn("peer_left_unexpected_wake_send_failed", {
+					peer: name,
+					sid,
+					unfinishedTasks: unfinishedCount,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+		} else {
+			log.debug("peer_left_silent", { peer: name, sid, wasExplicitlyKilled, expectedLeave, shuttingDown, unfinishedTasks: unfinishedCount });
+			try { pi.sendMessage({ customType: COMS_PEER_LEFT_CUSTOM_TYPE, content, display: true, details }, { triggerTurn: false }); } catch {}
+		}
+		try { pi.events.emit("pidash:coms-peer-event", { customType: COMS_PEER_LEFT_CUSTOM_TYPE, content, details }); } catch {}
 		return true;
 	}
 
@@ -2083,6 +2688,7 @@ export function createComsPeerRuntime(
 					log.warn("steer_inject_failed", env.msg_id, err instanceof Error ? err.message : String(err));
 				}
 				if (injected) {
+					markPeerReplied(env.sender_session, "prompt");
 					currentInbound.pendingSteers = (currentInbound.pendingSteers ?? 0) + 1;
 					ackOk(socket, env.msg_id);
 					log.info("steer_injected", env.msg_id, "into", currentInbound.msg_id, "from", env.sender_name, "count", currentInbound.steerCount);
@@ -2171,6 +2777,7 @@ export function createComsPeerRuntime(
 
 		// 3. If already processing another inbound, just queue — turn_end/agent_end will drain FIFO.
 		if (processingInbound) {
+			markPeerReplied(env.sender_session, "prompt");
 			writeLiveRegistry();
 			emitComsQueue();
 			ackOk(socket, env.msg_id);
@@ -2200,6 +2807,7 @@ export function createComsPeerRuntime(
 			nack(socket, env.msg_id, "internal error");
 			return;
 		}
+		markPeerReplied(env.sender_session, "prompt");
 		emitComsQueue();
 
 		// 5. Ack + audit log
@@ -2258,12 +2866,17 @@ export function createComsPeerRuntime(
 			// socket's ack — returning before acking would strand its connection
 			// open until its probe timeout.
 			if (env.error === "bundled" || env.error === "queue_cleared" || env.error === "steered") {
+				const replySid = env.sender_session || pending.target_session;
+				if (replySid) {
+					cancelPeerIdleTimer(peerIdleWakeStates.get(replySid), replySid, `response_${env.error}`);
+				}
 				ackOk(socket, env.msg_id);
 				schedulePendingReplyCleanup(env.msg_id);
 				return;
 			}
 
 			// Auto-deliver response as followUp so the LLM sees it without polling
+			markPeerReplied(env.sender_session || pending.target_session, "response");
 			const targetName = pending.target_name ?? "peer";
 			const selfName = sanitizeComsName(identity?.name ?? "?");
 			const senderName = sanitizeComsName(targetName);
@@ -2481,8 +3094,8 @@ export function createComsPeerRuntime(
 					peerCards.delete(sid);
 					// Also clean up knownPeerSessions and fire notification
 					if (knownPeerSessions.has(sid)) {
-						log.info("presence_leaving_received", "from", env.sender_name, "sid", sid);
-						announcePeerLeft(sid, card.name);
+						log.info("presence_leaving_received", "from", env.sender_name, "sid", sid, "reason", env.reason ?? "unknown");
+						announcePeerLeft(sid, card.name, { expectedLeave: env.reason === "reload" });
 					}
 					break;
 				}
@@ -2497,6 +3110,9 @@ export function createComsPeerRuntime(
 	function handleTaskUpdate(socket: net.Socket, env: TaskUpdateEnvelope): void {
 		ackOk(socket, env.msg_id);
 		log.debug("task_update_in", env.task_id, env.status, "from", env.sender_name);
+		if (env.sender_session && peerIdleWakeStates.get(env.sender_session)?.timer) {
+			evaluatePeerIdleWake(env.sender_session, { forceTaskCheck: true });
+		}
 	}
 
 	// ━━ queue_manage handler ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -2857,6 +3473,14 @@ export function createComsPeerRuntime(
 		peerCards.clear();
 		welcomeShown = false;
 		knownPeerSessions.clear();
+		clearAllPeerIdleWakes("start");
+		peerTaskStorePaths.clear();
+		delegatedPeerSessions.clear();
+		explicitlyKilledSessions.clear();
+		explicitlyKilledNames.clear();
+		unregisterHasBusyComsPeers?.();
+		unregisterHasBusyComsPeers = null;
+		busyPeersBridgeSessionKey = DEFAULT_BRIDGE_SESSION_KEY;
 
 		// 1. Resolve identity from explicit start flags > CLI flags > frontmatter > defaults.
 		const flags = readEffectiveCliFlags(startOptions?.flags);
@@ -3015,7 +3639,9 @@ export function createComsPeerRuntime(
 		registerPoolVisibilityListeners();
 		deferredRecoveryInboundId = null;
 		deferredRecoveryCtx = null;
-		subscribeMalformedRecoveryAborted(resolveComsRecoverySessionKey(ctx, piSessionId));
+		const startBridgeKey = resolveComsRecoverySessionKey(ctx, piSessionId);
+		subscribeMalformedRecoveryAborted(startBridgeKey);
+		syncHasBusyComsPeersBridge(startBridgeKey);
 		try {
 			ctx.ui.setStatus("coms", `📡 ${name}@${project}`);
 			installPoolWidget(ctx);
@@ -3032,6 +3658,7 @@ export function createComsPeerRuntime(
 
 		// Seed peerCards from existing registry entries
 		const existingPeers = registry.readEntries(project);
+		const bootWakeEntries: RegistryEntry[] = [];
 		for (const entry of existingPeers) {
 			if (entry.coms_session_id === identity.coms_session_id) continue;
 			if (entry.explicit) continue;
@@ -3050,6 +3677,12 @@ export function createComsPeerRuntime(
 				container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 			});
 			knownPeerSessions.set(entry.coms_session_id, entry.name);
+			const seededStorePath = resolvePeerTaskStorePath(entry);
+			if (seededStorePath) peerTaskStorePaths.set(entry.coms_session_id, seededStorePath);
+			evaluatePeerIdleWake(entry.coms_session_id);
+			if (!shuttingDown && consumePendingSpawnedPeer(project, entry.name, entry.instance_id)) {
+				bootWakeEntries.push(entry);
+			}
 		}
 		log.info("boot_seed", "peers", peerCards.size);
 		if (peerCards.size > 0) {
@@ -3094,10 +3727,19 @@ Do not respond to this message.`;
 
 		// Show welcome if peers found on boot
 		showWelcomeIfNeeded();
+		if (!shuttingDown) {
+			for (const entry of bootWakeEntries) {
+				emitPeerJoinedNotification(entry, project, true);
+			}
+			syncPendingCrossProjectSpawns(project);
+		}
 
 		const upsertPeerFromEntry = (entry: RegistryEntry, opts: { refreshOnUpdate: boolean; requireEndpoint: boolean }): void => {
 			if (!entry || !entry.coms_session_id) return;
 			if (opts.requireEndpoint && !entry.endpoint) return;
+			const resolvedStorePath = resolvePeerTaskStorePath(entry);
+			if (resolvedStorePath) peerTaskStorePaths.set(entry.coms_session_id, resolvedStorePath);
+			else if (entry.task_store_path === null) peerTaskStorePaths.delete(entry.coms_session_id);
 			if (peerCards.has(entry.coms_session_id)) {
 				const existing = peerCards.get(entry.coms_session_id)!;
 				existing.endpoint = entry.endpoint || existing.endpoint;
@@ -3114,6 +3756,7 @@ Do not respond to this message.`;
 				existing.container = typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null;
 				existing.staleCount = 0;
 				log.debug(opts.refreshOnUpdate ? "fs_watch_heartbeat_rename" : "fs_watch_heartbeat", entry.name, "ctx", entry.context_used_pct, "busy", existing.busy);
+				evaluatePeerIdleWake(entry.coms_session_id);
 				if (opts.refreshOnUpdate) maybeRefreshWidget();
 				else emitComsPeers();
 				return;
@@ -3125,29 +3768,23 @@ Do not respond to this message.`;
 				workload: entry.workload ?? null,
 				container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 			};
+			// Invalidate any stale explicit-kill marker when a replacement peer registers (#1682).
+			explicitlyKilledSessions.delete(entry.coms_session_id);
+			explicitlyKilledNames.delete(entry.name);
 			peerCards.set(entry.coms_session_id, card);
 			log.info(opts.refreshOnUpdate ? "fs_watch_peer_added" : "fs_watch_peer_added_via_change", entry.name, entry.coms_session_id);
+			evaluatePeerIdleWake(entry.coms_session_id);
 			maybeRefreshWidget();
+			const wasKnown = knownPeerSessions.has(entry.coms_session_id);
 			if (!welcomeShown) {
 				log.debug("welcome_retroactive", entry.name);
 				showWelcomeIfNeeded();
 			}
-			if (welcomeShown && !knownPeerSessions.has(entry.coms_session_id)) {
+			const peerProject = identity?.project ?? project;
+			const shouldWakeForSpawn = !wasKnown && !shuttingDown && consumePendingSpawnedPeer(peerProject, entry.name, entry.instance_id);
+			if ((welcomeShown && !knownPeerSessions.has(entry.coms_session_id)) || shouldWakeForSpawn) {
 				knownPeerSessions.set(entry.coms_session_id, entry.name);
-				const content = `📡 Peer joined: ${entry.name} (${entry.model})${entry.purpose ? ` — ${entry.purpose}` : ""} [${new Date().toISOString()}]`;
-				try {
-					pi.sendMessage({
-						customType: COMS_PEER_JOINED_CUSTOM_TYPE,
-						content,
-						display: true,
-						details: {
-							peer: entry.name,
-							model: entry.model,
-							...(entry.purpose ? { purpose: entry.purpose } : {}),
-						},
-					}, { triggerTurn: false });
-				} catch {}
-				try { pi.events.emit("pidash:coms-peer-event", { customType: COMS_PEER_JOINED_CUSTOM_TYPE, content }); } catch {}
+				emitPeerJoinedNotification(entry, peerProject, shouldWakeForSpawn);
 			}
 		};
 
@@ -3455,6 +4092,7 @@ Do not respond to this message.`;
 			identity,
 			pendingCount: getPendingInboundCount(),
 			shortcutHint,
+			peerCount: rows.length,
 			theme,
 			colorizeName: hexFg,
 		});
@@ -3849,7 +4487,12 @@ Do not respond to this message.`;
 						target.cwd,
 						autoStorePath,
 					);
-					if (count > 0) log.info("tasks_auto_created", msg_id, "to", target.name, "count", count);
+					if (count > 0) {
+						peerTaskStorePaths.set(target.coms_session_id, autoStorePath);
+						delegatedPeerSessions.add(target.coms_session_id);
+						evaluatePeerIdleWake(target.coms_session_id);
+						log.info("tasks_auto_created", msg_id, "to", target.name, "count", count);
+					}
 				} catch (error) {
 					log.error("tasks_auto_create_failed", { msg_id, target: target.name, error: error instanceof Error ? error.message : String(error) });
 				}
@@ -3963,11 +4606,18 @@ Do not respond to this message.`;
 		async execute(_callId, params) {
 			const projectFilter = params.project ?? identity?.project ?? "default";
 
-			// Drop cards whose socket is gone BEFORE listing: a killed peer must not be advertised.
+			// Drop cards whose socket is gone BEFORE listing, but only announce departure when
+			// the peer is confirmed exited so a live peer transiently rebinding its socket in
+			// keepalive never triggers a false departure wake (#1682).
 			for (const deadId of deadPeerCardIds(peerCards as Map<string, { endpoint?: string | null }>, (p) => fs.existsSync(p))) {
 				const card: any = peerCards.get(deadId);
-				peerCards.delete(deadId);
-				log.debug("coms_list dropped dead peer", { peer: card?.name ?? deadId, endpoint: card?.endpoint });
+				if (isPeerConfirmedExited(deadId)) {
+					peerCards.delete(deadId);
+					announcePeerLeft(deadId, card?.name);
+					log.debug("coms_list dropped dead peer", { peer: card?.name ?? deadId, endpoint: card?.endpoint });
+				} else {
+					log.debug("coms_list_socket_missing_peer_still_alive", { peer: card?.name ?? deadId, sid: deadId, endpoint: card?.endpoint });
+				}
 			}
 			// Read from peerCards — no pinging needed
 			const agents = [...peerCards.entries()]
@@ -4837,6 +5487,9 @@ Do not respond to this message.`;
 					throw writeOrVerifyErr;
 				}
 
+				peerTaskStorePaths.set(target.coms_session_id, storePath);
+				delegatedPeerSessions.add(target.coms_session_id);
+				evaluatePeerIdleWake(target.coms_session_id);
 				log.info("coms_tasks_create", created.length, "tasks on", target.name);
 
 				// Auto-send message to peer to start working
@@ -5552,6 +6205,7 @@ Do not respond to this message.`;
 			);
 			if (activeRecoveryKey !== recoverySessionKey) {
 				subscribeMalformedRecoveryAborted(activeRecoveryKey);
+				syncHasBusyComsPeersBridge(activeRecoveryKey);
 			}
 			if (consumeStreamLoopAborted(activeRecoveryKey)) {
 				log.warn("agent_end_stream_loop_aborted", currentInbound.msg_id);
@@ -6010,6 +6664,7 @@ Do not respond to this message.`;
 									sender_endpoint: ident!.endpoint,
 									hops: 0,
 									timestamp: nowIso(),
+									...(stopOptions?.reason ? { reason: stopOptions.reason } : {}),
 								}) + "\n");
 							} catch { /* ignore */ }
 							setTimeout(() => { try { sock.destroy(); } catch {} }, 200);
@@ -6051,6 +6706,8 @@ Do not respond to this message.`;
 		pendingReplies.clear();
 		pendingOutbound.clear();
 		queueRecoveryPreviews.clear();
+		closeAllCrossProjectWatchers();
+		pendingSpawnedPeers.clear();
 		// Snapshot waiting inbound senders and reset all in-memory inbound queue state so
 		// /coms stop -> /coms start (which reuses this closure) starts completely clean (#1226).
 		// On `/reload` (#1430), persist unfulfilled queued/undelivered inbounds for the same
@@ -6233,6 +6890,14 @@ Do not respond to this message.`;
 			signalsBound = false;
 		}
 		log.debug("recovery_previews_cleared", { reason: "shutdown" });
+		clearAllPeerIdleWakes("shutdown");
+		peerTaskStorePaths.clear();
+		delegatedPeerSessions.clear();
+		explicitlyKilledSessions.clear();
+		explicitlyKilledNames.clear();
+		unregisterHasBusyComsPeers?.();
+		unregisterHasBusyComsPeers = null;
+		busyPeersBridgeSessionKey = DEFAULT_BRIDGE_SESSION_KEY;
 		clearPoolVisibilityListeners();
 		unsubMalformedRecoveryAborted?.();
 		unsubMalformedRecoveryAborted = null;
@@ -6269,6 +6934,9 @@ Do not respond to this message.`;
 		listLocalInboundQueue,
 		killLocalInboundQueueItem,
 		getPeerCards: () => [...peerCards.values()],
+		markPendingSpawnedPeer,
+		clearPendingSpawnedPeer,
+		markPeerKilled,
 		gatedToolNames,
 	};
 }

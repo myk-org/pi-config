@@ -526,6 +526,8 @@ export function planSpawnExitRecovery(args: { status: string; hasLiveCtx: boolea
   return { record: true, deliver: args.hasLiveCtx };
 }
 
+export const DEFAULT_DELIVERY_COALESCE_MS = 1500;
+
 export interface AsyncAgentResultDetails {
   displayName: string;
   agent: string;
@@ -537,6 +539,8 @@ export interface AsyncAgentResultDetails {
   late?: boolean;
   /** Non-empty warning badge text (e.g. task auto-complete failure or unapplied late reviewer). */
   warning?: string;
+  /** Number of sibling results combined into this single followUp message when >1. */
+  coalescedCount?: number;
 }
 
 /**
@@ -701,6 +705,8 @@ export function registerAsyncAgents(
   runtime: {
     spawnProcess?: typeof spawn;
     discoverAgents?: (cwd: string, scope: "both") => Pick<AgentDiscoveryResult, "agents">;
+    /** Bounded window (ms) to coalesce rapid sibling completions into one followUp turn. Default: 1500ms; 0 disables buffering. */
+    coalesceWindowMs?: number;
   } = {},
 ): {
   spawnAsyncAgent: (agentName: string, task: string, cwd: string, agents: AgentConfig[], options?: { fireAndForget?: boolean; disablePidash?: boolean; cronTaskId?: string; quietOnNoop?: boolean; name?: string; usageKind?: "subagent" | "cron" | "dream"; parentModelId?: string; parentProvider?: string; parentModel?: Model<Api>; modelRegistry?: SubagentModelRegistryLike; parentThinkingLevel?: ThinkingLevel; groupId?: string; taskId?: string; projectCwd?: string; sessionId?: string; onComplete?: (result: { text: string; isError: boolean }) => void; persistSession?: boolean; explicit?: { model?: string; provider?: string }; chain?: AsyncChainState }) => { id: string; error?: string; model?: string };
@@ -717,6 +723,11 @@ export function registerAsyncAgents(
       getAsyncJobs: () => [],
     };
   }
+
+  const coalesceWindowMs =
+    typeof runtime.coalesceWindowMs === "number" && Number.isFinite(runtime.coalesceWindowMs)
+      ? Math.max(0, runtime.coalesceWindowMs)
+      : DEFAULT_DELIVERY_COALESCE_MS;
 
   let PROJECT_TMP_DIR = path.join(process.cwd(), ".pi", "tmp"); // Computed only; created on session_start
   let ASYNC_RESULTS_DIR = ""; // Set on session_start to project-scoped dir
@@ -1310,19 +1321,224 @@ export function registerAsyncAgents(
     });
   }
 
-  /** Deliver ONE job's result the moment it finishes. Never gated on `groupId`: a finished
-   *  agent must not wait for its slowest sibling (issue #1110). `groupId` stays display-only.
-   *  Idempotent (`job.delivered` + the in-flight set), so the watcher, the poller sweep, the
-   *  spawn-exit timer and the kill path can all call it for the same job. */
+  interface CoalescedDeliveryEntry {
+    job: AsyncJob;
+    content: string;
+    details: AsyncAgentResultDetails;
+    isLate: boolean;
+    noIngestedResult: boolean;
+    fireHook: boolean;
+    withholdChainHook: boolean;
+  }
+
+  /** Deliver finished job results with bounded sibling-completion coalescing (#1686).
+   *  Never gated on `groupId`: a finished agent waits at most `coalesceWindowMs` (1500ms default)
+   *  when sibling non-fireAndForget jobs are still active, and delivers with 0ms delay when no
+   *  siblings remain (preserving #1110 and single-job latency). Idempotent (`job.delivered` +
+   *  `deliveryInProgress` + `pendingCoalesce`), so watcher, poller sweep, spawn-exit timer and
+   *  kill path can all call it safely for the same job. */
   const deliveryInProgress = new Set<string>();
+  const pendingCoalesce = new Map<string, CoalescedDeliveryEntry>();
+  let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearCoalesceTimer(): void {
+    if (coalesceTimer) {
+      clearTimeout(coalesceTimer);
+      coalesceTimer = null;
+    }
+  }
+
+  function hasActiveSiblings(excludeJobId?: string): boolean {
+    for (const j of asyncState.jobs.values()) {
+      if (j.id === excludeJobId) continue;
+      if (j.fireAndForget) continue;
+      if (j.status === "running" || j.status === "queued") return true;
+      if (deliveryInProgress.has(j.id)) return true;
+      // Terminal siblings already holding an ingested output in the same poller sweep
+      // are about to enter deliverJobResult; buffer so both coalesce into one followUp.
+      if (
+        (j.status === "complete" || j.status === "failed") &&
+        !j.delivered &&
+        !pendingCoalesce.has(j.id) &&
+        j.output !== undefined
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function buildCombinedAsyncResultDetails(entries: readonly CoalescedDeliveryEntry[]): AsyncAgentResultDetails {
+    if (entries.length === 1) return entries[0].details;
+    const allComplete = entries.every((e) => e.details.status === "complete");
+    const durationMs = Math.max(0, ...entries.map((e) => e.details.durationMs));
+    const summaryLine = entries
+      .map((e) => {
+        const icon = e.details.status === "complete" ? "✓" : "✗";
+        const killLabel =
+          e.details.killOrigin && Object.hasOwn(KILL_ORIGIN_LABELS, e.details.killOrigin)
+            ? ` (${KILL_ORIGIN_LABELS[e.details.killOrigin]})`
+            : "";
+        return `${icon} ${e.details.displayName}${killLabel}`;
+      })
+      .join(", ");
+    const late = entries.some((e) => e.details.late === true);
+    const warnings = [...new Set(entries.map((e) => e.details.warning).filter((w): w is string => Boolean(w)))];
+    const warning = warnings.length > 0 ? warnings.join("; ") : undefined;
+    return {
+      displayName: `${entries.length} async agents`,
+      agent: entries.map((e) => e.details.agent).join(", "),
+      status: allComplete ? "complete" : "failed",
+      durationMs,
+      summaryLine,
+      coalescedCount: entries.length,
+      ...(late ? { late: true } : {}),
+      ...(warning ? { warning } : {}),
+    };
+  }
+
+  function finalizeDeliveredJob(job: AsyncJob, opts: { isLate: boolean; noIngestedResult: boolean }): void {
+    const { isLate, noIngestedResult } = opts;
+    // A result is consumed only once it actually reached the parent. An empty fallback
+    // delivery never consumes it (the findings may still arrive), and a late attempt that
+    // failed must keep its file so the poller can retry it.
+    const consumed = job.delivered && !noIngestedResult && !(isLate && !job.lateResultSent);
+    if (job.delivered && noIngestedResult) {
+      // In-memory marker: a result file appearing later is the real result, not a stale one.
+      job.deliveredWithoutResult = true;
+    }
+    if (consumed) {
+      // Persist delivered state so restore skips this job
+      try {
+        const sp = path.join(job.workerDir, "status.json");
+        const ex = fs.existsSync(sp) ? JSON.parse(fs.readFileSync(sp, "utf-8")) : {};
+        ex.delivered = true;
+        delete ex.deliveredWithoutResult;
+        if (job.lateResultSent) ex.lateResultSent = true;
+        fs.writeFileSync(sp, JSON.stringify(ex), { mode: 0o600 });
+      } catch {}
+      try { fs.unlinkSync(path.join(ASYNC_RESULTS_DIR, `${job.id}.json`)); } catch (e: any) {
+        // ENOENT = already deleted by processResultFile — expected
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") log.debug(`unlink failed ${job.id}: ${e?.message}`);
+      }
+    } else if (job.delivered) {
+      // Leak-free by design: keep `delivered` unset on disk so a reload reconstructs this job
+      // and delivers the late result instead of unlinking it as an orphan.
+      try {
+        const sp = path.join(job.workerDir, "status.json");
+        const ex = fs.existsSync(sp) ? JSON.parse(fs.readFileSync(sp, "utf-8")) : {};
+        if (noIngestedResult) {
+          delete ex.delivered;
+          ex.deliveredWithoutResult = true;
+        }
+        fs.writeFileSync(sp, JSON.stringify(ex), { mode: 0o600 });
+      } catch {}
+      log.warn("deliver_kept_result_file", { job: job.id, status: job.status, late_pending: isLate });
+    }
+  }
+
+  function flushCoalescedDeliveries(reason: "immediate" | "timer" | "last_sibling" | "shutdown"): void {
+    clearCoalesceTimer();
+    if (pendingCoalesce.size === 0) return;
+
+    const rawBatch = Array.from(pendingCoalesce.values());
+    pendingCoalesce.clear();
+
+    if (!getLiveAsyncCtx()) {
+      log.debug("deliver_coalesce_deferred_no_live_ctx", {
+        reason,
+        jobs: rawBatch.map((e) => e.job.id),
+      });
+      return;
+    }
+
+    const batch: CoalescedDeliveryEntry[] = [];
+    for (const entry of rawBatch) {
+      if (entry.job.delivered && !entry.isLate) continue;
+      if (wasAlreadyDelivered(entry.job.id) && !entry.isLate) {
+        entry.job.delivered = true;
+        finalizeDeliveredJob(entry.job, { isLate: entry.isLate, noIngestedResult: entry.noIngestedResult });
+        if (entry.fireHook && !entry.withholdChainHook) fireOnComplete(entry.job);
+        continue;
+      }
+      batch.push(entry);
+    }
+    if (batch.length === 0) return;
+
+    const content = batch.length === 1
+      ? batch[0].content
+      : batch.map((e) => e.content).join("\n\n---\n\n");
+    const details = buildCombinedAsyncResultDetails(batch);
+
+    try {
+      pi.sendMessage({
+        customType: "async-agent-result",
+        content,
+        display: true,
+        details,
+      }, { triggerTurn: true, deliverAs: "followUp" });
+    } catch (e: any) {
+      log.error(`deliver: sendMessage failed for ${batch.map((b) => b.job.id).join(", ")}: ${e?.message}`);
+      // delivered stays false — the reconciliation sweep retries on the next poll
+      return;
+    }
+
+    if (batch.length > 1) {
+      log.info("deliver_coalesced_ok", {
+        reason,
+        count: batch.length,
+        jobs: batch.map((e) => e.job.id),
+      });
+    }
+
+    for (const entry of batch) {
+      recordDelivered(entry.job.id);
+      entry.job.delivered = true;
+      if (entry.isLate) {
+        entry.job.lateResultSent = true;
+        log.info("deliver_late_result", { job: entry.job.id, agent: entry.job.agent });
+      }
+      emitCronRunCompleted(entry.job, {
+        isError: entry.job.status !== "complete" || Boolean(entry.job.killOrigin) || entry.noIngestedResult,
+        isLate: entry.isLate,
+      });
+      log.debug("deliver_ok", entry.job.id);
+      finalizeDeliveredJob(entry.job, {
+        isLate: entry.isLate,
+        noIngestedResult: entry.noIngestedResult,
+      });
+      if (entry.fireHook && !entry.withholdChainHook) fireOnComplete(entry.job);
+    }
+  }
+
+  function scheduleCoalesceFlush(): void {
+    // Bounded window from first buffered sibling: never reset timer so wait never exceeds coalesceWindowMs.
+    if (coalesceTimer) return;
+    coalesceTimer = setTimeout(() => {
+      coalesceTimer = null;
+      flushCoalescedDeliveries("timer");
+    }, coalesceWindowMs);
+    if (coalesceTimer.unref) coalesceTimer.unref();
+  }
+
   async function deliverJobResult(job: AsyncJob, opts?: { fireHook?: boolean }): Promise<void> {
     const fireHook = opts?.fireHook !== false;
     // A timeout-fallback delivery carries no findings. A result file that lands afterwards
     // re-enters here as a one-shot late delivery, so the guard must let that one through.
     const isLate = job.deliveredWithoutResult === true && !job.lateResultSent;
-    if ((job.delivered && !isLate) || deliveryInProgress.has(job.id)) return;
+    const existingBuffered = pendingCoalesce.get(job.id);
+    // Allow a real result ingested during the coalesce window to replace a buffered empty fallback
+    // so the real output is delivered instead of being lost behind a stale fallback.
+    const replacesEmptyFallback = existingBuffered?.noIngestedResult === true && job.output !== undefined;
+    if ((job.delivered && !isLate) || deliveryInProgress.has(job.id) || (existingBuffered && !replacesEmptyFallback)) return;
     if (job.status !== "complete" && job.status !== "failed") return;
     deliveryInProgress.add(job.id);
+    if (replacesEmptyFallback) {
+      pendingCoalesce.delete(job.id);
+      job.pendingChainHook = undefined;
+      job.pendingChainHookAt = undefined;
+      log.info("deliver_coalesce_upgraded_empty_fallback", { job: job.id });
+    }
     try {
       // A kill/zombie/phantom path can reach delivery before the watcher has read this
       // job's result file — ingest it here so the message carries the agent's real output.
@@ -1388,6 +1604,7 @@ export function registerAsyncAgents(
       if (job.fireAndForget) {
         if (fireHook && !withholdChainHook) fireOnComplete(job);
         job.delivered = true;
+        finalizeDeliveredJob(job, { isLate, noIngestedResult });
       } else if (shouldSuppressQuietNoop(job, noIngestedResult)) {
         if (!getLiveAsyncCtx()) {
           // Stale or absent live context: leave undelivered so the replacement instance can
@@ -1399,6 +1616,7 @@ export function registerAsyncAgents(
           job.delivered = true;
           if (isLate) job.lateResultSent = true;
           log.info("deliver_suppressed_quiet_noop", { job: job.id, name: job.name, isLate });
+          finalizeDeliveredJob(job, { isLate, noIngestedResult });
           if (fireHook && !withholdChainHook) fireOnComplete(job);
         } else {
           // Stale event bus after /reload: do not consume the result file so the live instance recovers it.
@@ -1430,93 +1648,59 @@ export function registerAsyncAgents(
         if (wasAlreadyDelivered(job.id) && !isLate) {
           job.delivered = true;
           log.debug(`deliver: skipping already-delivered result for ${job.id}`);
+          finalizeDeliveredJob(job, { isLate, noIngestedResult });
+          if (fireHook && !withholdChainHook) fireOnComplete(job);
         } else {
-          try {
-            const rawSummary = extractSummaryLine(output);
-            const summaryLine = rawSummary
-              || (job.killOrigin ? KILL_ORIGIN_LABELS[job.killOrigin] : (job.status === "complete" ? "completed" : "failed"));
-            const warnings: string[] = [];
-            if (autoCompleteError) warnings.push("task auto-complete failed");
-            if (lateReviewNote) warnings.push("late reviewer unapplied");
-            const warning = warnings.join("; ") || undefined;
-            const details: AsyncAgentResultDetails = {
-              displayName,
-              agent: job.agent,
-              status: job.status === "complete" ? "complete" : "failed",
-              durationMs: duration,
-              summaryLine,
-              ...(job.killOrigin ? { killOrigin: job.killOrigin } : {}),
-              ...(isLate ? { late: true } : {}),
-              ...(warning ? { warning } : {}),
-            };
-            pi.sendMessage({
-              customType: "async-agent-result",
-              content,
-              display: true,
-              details,
-            }, { triggerTurn: true, deliverAs: "followUp" });
-            recordDelivered(job.id);
-            job.delivered = true;
-            if (isLate) {
-              job.lateResultSent = true;
-              log.info("deliver_late_result", { job: job.id, agent: job.agent });
-            }
-            emitCronRunCompleted(job, {
-              isError: job.status !== "complete" || Boolean(job.killOrigin) || noIngestedResult,
-              isLate,
+          const rawSummary = extractSummaryLine(output);
+          const summaryLine = rawSummary
+            || (job.killOrigin ? KILL_ORIGIN_LABELS[job.killOrigin] : (job.status === "complete" ? "completed" : "failed"));
+          const warnings: string[] = [];
+          if (autoCompleteError) warnings.push("task auto-complete failed");
+          if (lateReviewNote) warnings.push("late reviewer unapplied");
+          const warning = warnings.join("; ") || undefined;
+          const details: AsyncAgentResultDetails = {
+            displayName,
+            agent: job.agent,
+            status: job.status === "complete" ? "complete" : "failed",
+            durationMs: duration,
+            summaryLine,
+            ...(job.killOrigin ? { killOrigin: job.killOrigin } : {}),
+            ...(isLate ? { late: true } : {}),
+            ...(warning ? { warning } : {}),
+          };
+          pendingCoalesce.set(job.id, {
+            job,
+            content,
+            details,
+            isLate,
+            noIngestedResult,
+            fireHook,
+            withholdChainHook,
+          });
+          if (coalesceWindowMs > 0 && hasActiveSiblings(job.id)) {
+            scheduleCoalesceFlush();
+            log.debug("deliver_coalesce_buffered", {
+              job: job.id,
+              buffered: pendingCoalesce.size,
+              window_ms: coalesceWindowMs,
             });
-            log.debug("deliver_ok", job.id);
-          } catch (e: any) {
-            log.error(`deliver: sendMessage failed for ${job.id}: ${e?.message}`);
-            // delivered stays false — the reconciliation sweep retries on the next poll
+          } else {
+            flushCoalescedDeliveries(pendingCoalesce.size > 1 ? "last_sibling" : "immediate");
           }
         }
-        if (job.delivered && fireHook && !withholdChainHook) fireOnComplete(job);
       } else {
         // No live ctx: delivered stays false so the reconciliation sweep retries later.
         log.debug("deliver_deferred_no_live_ctx", { job: job.id, status: job.status });
-      }
-
-      // A result is consumed only once it actually reached the parent. An empty fallback
-      // delivery never consumes it (the findings may still arrive), and a late attempt that
-      // failed must keep its file so the poller can retry it.
-      const consumed = job.delivered && !noIngestedResult && !(isLate && !job.lateResultSent);
-      if (job.delivered && noIngestedResult) {
-        // In-memory marker: a result file appearing later is the real result, not a stale one.
-        job.deliveredWithoutResult = true;
-      }
-      if (consumed) {
-        // Persist delivered state so restore skips this job
-        try {
-          const sp = path.join(job.workerDir, "status.json");
-          const ex = fs.existsSync(sp) ? JSON.parse(fs.readFileSync(sp, "utf-8")) : {};
-          ex.delivered = true;
-          delete ex.deliveredWithoutResult;
-          if (job.lateResultSent) ex.lateResultSent = true;
-          fs.writeFileSync(sp, JSON.stringify(ex), { mode: 0o600 });
-        } catch {}
-        try { fs.unlinkSync(path.join(ASYNC_RESULTS_DIR, `${job.id}.json`)); } catch (e: any) {
-          // ENOENT = already deleted by processResultFile — expected
-          if ((e as NodeJS.ErrnoException).code !== "ENOENT") log.debug(`unlink failed ${job.id}: ${e?.message}`);
-        }
-      } else if (job.delivered) {
-        // Leak-free by design: keep `delivered` unset on disk so a reload reconstructs this job
-        // and delivers the late result instead of unlinking it as an orphan.
-        try {
-          const sp = path.join(job.workerDir, "status.json");
-          const ex = fs.existsSync(sp) ? JSON.parse(fs.readFileSync(sp, "utf-8")) : {};
-          if (noIngestedResult) {
-            delete ex.delivered;
-            ex.deliveredWithoutResult = true;
-          }
-          fs.writeFileSync(sp, JSON.stringify(ex), { mode: 0o600 });
-        } catch {}
-        log.warn("deliver_kept_result_file", { job: job.id, status: job.status, late_pending: isLate });
       }
     } catch (e: any) {
       log.error(`deliverJobResult failed for ${job.id}: ${e?.message}`);
     } finally {
       deliveryInProgress.delete(job.id);
+      // If this job exited without coalescing (e.g. quiet-noop, fireAndForget, deferred, or
+      // error) and no other active siblings remain, flush any buffered siblings right away.
+      if (pendingCoalesce.size > 0 && !hasActiveSiblings()) {
+        flushCoalescedDeliveries("last_sibling");
+      }
     }
   }
 
@@ -1970,6 +2154,8 @@ export function registerAsyncAgents(
       log.warn("session_start received a stale ctx; preserving async results for a live session");
       return;
     }
+    clearCoalesceTimer();
+    pendingCoalesce.clear();
     asyncState.lastCtx = ctx;
     deliveredResultIds.clear();
     recentFinishedJobs.clear();
@@ -2179,6 +2365,8 @@ export function registerAsyncAgents(
   // Clean up on shutdown
   pi.on("session_shutdown", () => {
     log.info(`shutdown: jobs=${asyncState.jobs.size}`);
+    // Flush any buffered coalesced completions before clearing lastCtx so no result is lost.
+    flushCoalescedDeliveries("shutdown");
     asyncState.lastCtx = null;
     recentFinishedJobs.clear();
     // Drop only in-flight claims; keep spawned claims for terminal jobs still in asyncState.jobs.

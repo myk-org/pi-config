@@ -45,7 +45,9 @@ __SHARED_THEME_CSS__
   .repo-sidebar.collapsed .sb-section-label,
   .repo-sidebar.collapsed .sb-chevron,
   .repo-sidebar.collapsed .usage-tree-children,
-  .repo-sidebar.collapsed .sb-section-btn { display: none; }
+  .repo-sidebar.collapsed .sb-section-btn,
+  .repo-sidebar.collapsed .repo-remove-btn,
+  .repo-sidebar.collapsed .repo-remove-confirm { display: none; }
   .sb-pinned { display: flex; flex-direction: column; gap: 4px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
   .sb-tree-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
   .sb-chevron {
@@ -107,13 +109,41 @@ __SHARED_THEME_CSS__
   }
   .sb-toggle:hover { color: var(--text-1); border-color: var(--info); }
   .repo-tabs { display: flex; flex-direction: column; gap: 6px; }
-  .repo-item { display: flex; align-items: center; gap: 4px; }
+  .repo-item { display: flex; align-items: center; gap: 4px; min-width: 0; }
   .repo-tab {
     flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px;
     padding: 8px 10px; border-radius: 8px; border: 1px solid transparent;
     background: transparent; color: var(--text-2); text-align: left;
     font: 550 13px var(--mono); cursor: pointer; text-decoration: none;
   }
+  .repo-remove-btn {
+    width: 22px; height: 22px; flex: 0 0 22px;
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 0; border-radius: 6px; border: 1px solid transparent;
+    background: transparent; color: var(--text-3);
+    font: 600 14px/1 var(--mono); cursor: pointer;
+    opacity: 0; transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+  }
+  .repo-item:hover .repo-remove-btn,
+  .repo-item:focus-within .repo-remove-btn,
+  .repo-remove-btn:focus-visible { opacity: 1; }
+  @media (hover: none) {
+    .repo-remove-btn { opacity: 0.72; }
+  }
+  .repo-remove-btn:hover,
+  .repo-remove-btn:focus-visible {
+    color: var(--bad); background: var(--bad-soft); border-color: #54201f; outline: none;
+  }
+  .repo-remove-confirm {
+    flex: 0 0 auto; padding: 3px 7px; border-radius: 999px;
+    border: 1px solid #7d2b26; background: var(--bad-soft); color: #ffb4ab;
+    font: 600 11px/1.2 var(--mono); cursor: pointer; white-space: nowrap;
+  }
+  .repo-remove-confirm:hover,
+  .repo-remove-confirm:focus-visible {
+    background: #54201f; color: #fff; border-color: var(--bad); outline: none;
+  }
+  .repo-remove-confirm:disabled { opacity: 0.6; cursor: wait; }
   .repo-tab:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
   .repo-tab.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
   .repo-tab.idle { opacity: 0.72; }
@@ -471,7 +501,13 @@ __SHARED_THEME_CSS__
   <header>
     <div>
       <h1 id="page-title">__HEADING__</h1>
-      <div class="meta-row" id="status-meta-row" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px"><div class="meta" id="meta">__META__</div><button id="refresh" title="Regenerate now" style="margin-left:2px;padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button><a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a></div>
+      <div class="meta-row" id="status-meta-row" style="display:flex;flex-direction:column;align-items:flex-start;gap:8px">
+        <div class="meta" id="meta">__META__</div>
+        <div class="meta-actions" id="status-meta-actions" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px">
+          <button id="refresh" title="Regenerate now" style="padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button>
+          <a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a>
+        </div>
+      </div>
       <div id="stale" style="display:none;margin:10px 0;padding:10px 12px;border:1px solid #7d2b26;border-radius:6px;background:#3a1715;color:#ffb4ab;font-weight:600"></div>
     </div>
     <div class="live"><span class="dot" id="dot"></span><span id="live">live</span></div>
@@ -835,6 +871,13 @@ function worktreeHealthCard(health) {
     `<div class="chip-row" style="margin-top:0">${pills}</div>${dirtyRows}${ghostRow}</div></div>`;
 }
 
+function forgeWarningBanner(data) {
+  const warning = String((data && data.forge_warning) || "").trim();
+  if (!warning) return "";
+  const badge = pill(false, "stale", "warn", warning);
+  return `<div class="card forge-warning-banner" role="alert" style="padding:10px 16px;margin-bottom:14px;border-color:#4a3a12;background:var(--warn-soft);display:flex;align-items:center;gap:10px;flex-wrap:wrap">${badge}<span>GitHub lookup degraded — showing last known state: <code style="color:var(--text-1)">${esc(warning.slice(0, 220))}</code></span></div>`;
+}
+
 function podmanBuildBanner(pb) {
   if (!pb || (pb.state !== "building" && pb.state !== "error")) return "";
   const isErr = pb.state === "error";
@@ -849,25 +892,27 @@ function podmanBuildBanner(pb) {
 }
 
 function runningAgentsSection(agents) {
-  if (!agents || !agents.length) return "";
-  const rows = agents.map((a) => {
-    const st = a.status || "running";
-    const statusPill = pill(false, st, st === "queued" || st === "pending" ? "queued" : "info");
-    const tool = a.current_tool ? `<code>${esc(a.current_tool)}</code>` : `<span class="note">—</span>`;
-    return `<tr>
+  const list = Array.isArray(agents) ? agents : [];
+  const body = list.length
+    ? `<div class="table-wrap"><table class="data">
+      <thead><tr><th>Name</th><th>Agent</th><th>Status</th><th>Elapsed</th><th>Current tool</th></tr></thead>
+      <tbody>${list.map((a) => {
+        const st = a.status || "running";
+        const statusPill = pill(false, st, st === "queued" || st === "pending" ? "queued" : "info");
+        const tool = a.current_tool ? `<code>${esc(a.current_tool)}</code>` : `<span class="note">—</span>`;
+        return `<tr>
       <td><b>${esc(a.name || "?")}</b></td>
       <td><code>${esc(a.agent || "—")}</code></td>
       <td>${statusPill}</td>
       <td><code>${esc(fmtElapsed(a.elapsed_ms))}</code></td>
       <td>${tool}</td>
     </tr>`;
-  }).join("");
+      }).join("")}</tbody>
+    </table></div>`
+    : `<div class="note">No running agents.</div>`;
   return `<details class="card legend-card" data-key="running-agents">
-    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Running agents — ${agents.length}</summary>
-    <div class="body"><div class="table-wrap"><table class="data">
-      <thead><tr><th>Name</th><th>Agent</th><th>Status</th><th>Elapsed</th><th>Current tool</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div></div>
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Running agents — ${list.length}</summary>
+    <div class="body">${body}</div>
   </details>`;
 }
 
@@ -929,32 +974,41 @@ function attentionSection(entries, repo) {
     `</details>`;
 }
 
-function comsPeersSection(peers, daemons) {
-  if (!peers || !peers.length) return "";
-  const busy = peers.filter((p) => p.busy).length;
+function comsPeersSection(peers, daemons, enabled = true) {
+  const list = Array.isArray(peers) ? peers : [];
+  const busy = list.filter((p) => p.busy).length;
   const pidash = daemons && daemons.pidash;
   const pidashUrl = pidash && pidash.running ? rewriteLoopbackDaemonUrl(pidash.url, pidash.port, pidash.bind) : "";
-  const rows = peers.map((p) => {
-    const statePill = p.busy ? pill(true, "busy", "info") : pill(false, "idle", "mute");
-    const prCell = p.pr ? `<code>#${esc(String(p.pr))}</code>` : `<span class="note">—</span>`;
-    const ctx = (p.context_used_pct !== null && p.context_used_pct !== undefined) ? `${Math.round(p.context_used_pct)}%` : "—";
-    const wl = p.workload || {};
-    const qInfo = `q:${p.queue_depth || 0} t:${wl.tasks || 0}`;
-    const containerBadge = p.container
-      ? ` <span title="Podman sandbox: ${esc(p.container)}">🐳</span>`
-      : ` <span title="Host process">💻</span>`;
-    let peerHref = "";
-    if (pidashUrl) {
-      const qs = [];
-      if (p.session_id) qs.push(`session=${encodeURIComponent(p.session_id)}`);
-      if (p.name) qs.push(`peer=${encodeURIComponent(p.name)}`);
-      if (p.project) qs.push(`project=${encodeURIComponent(p.project)}`);
-      peerHref = qs.length ? `${pidashUrl}/?${qs.join("&")}` : pidashUrl;
-    }
-    const peerLabel = peerHref
-      ? `<b><a href="${esc(peerHref)}" target="_blank" rel="noopener" title="Open in PiDash">${esc(p.name || "?")}</a></b>`
-      : `<b>${esc(p.name || "?")}</b>`;
-    return `<tr>
+  const summary = list.length
+    ? `COMS peers — ${list.length} live (${busy} busy, ${list.length - busy} idle)`
+    : enabled === false
+      ? "COMS peers — disabled"
+      : "COMS peers — 0";
+  const emptyNote = enabled === false ? "COMS peer collection is disabled." : "No live COMS peers.";
+  const body = list.length
+    ? `<div class="table-wrap"><table class="data">
+      <thead><tr><th>Peer</th><th>State</th><th>PR</th><th>Model</th><th>Ctx</th><th>Work</th><th>Purpose / Branch</th></tr></thead>
+      <tbody>${list.map((p) => {
+        const statePill = p.busy ? pill(true, "busy", "info") : pill(false, "idle", "mute");
+        const prCell = p.pr ? `<code>#${esc(String(p.pr))}</code>` : `<span class="note">—</span>`;
+        const ctx = (p.context_used_pct !== null && p.context_used_pct !== undefined) ? `${Math.round(p.context_used_pct)}%` : "—";
+        const wl = p.workload || {};
+        const qInfo = `q:${p.queue_depth || 0} t:${wl.tasks || 0}`;
+        const containerBadge = p.container
+          ? ` <span title="Podman sandbox: ${esc(p.container)}">🐳</span>`
+          : ` <span title="Host process">💻</span>`;
+        let peerHref = "";
+        if (pidashUrl) {
+          const qs = [];
+          if (p.session_id) qs.push(`session=${encodeURIComponent(p.session_id)}`);
+          if (p.name) qs.push(`peer=${encodeURIComponent(p.name)}`);
+          if (p.project) qs.push(`project=${encodeURIComponent(p.project)}`);
+          peerHref = qs.length ? `${pidashUrl}/?${qs.join("&")}` : pidashUrl;
+        }
+        const peerLabel = peerHref
+          ? `<b><a href="${esc(peerHref)}" target="_blank" rel="noopener" title="Open in PiDash">${esc(p.name || "?")}</a></b>`
+          : `<b>${esc(p.name || "?")}</b>`;
+        return `<tr>
       <td>${peerLabel}${containerBadge}</td>
       <td>${statePill}</td>
       <td>${prCell}</td>
@@ -963,62 +1017,77 @@ function comsPeersSection(peers, daemons) {
       <td><code>${esc(qInfo)}</code></td>
       <td>${esc(p.purpose || p.branch || "—")}</td>
     </tr>`;
-  }).join("");
+      }).join("")}</tbody>
+    </table></div>`
+    : `<div class="note">${emptyNote}</div>`;
   return `<details class="card legend-card" data-key="coms-peers">
-    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>COMS peers — ${peers.length} live (${busy} busy, ${peers.length - busy} idle)</summary>
-    <div class="body"><div class="table-wrap"><table class="data">
-      <thead><tr><th>Peer</th><th>State</th><th>PR</th><th>Model</th><th>Ctx</th><th>Work</th><th>Purpose / Branch</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div></div>
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${summary}</summary>
+    <div class="body">${body}</div>
   </details>`;
 }
 
-function openIssuesSection(issues) {
-  if (!issues || !issues.length) return "";
-  const rows = issues.map((iss) => {
-    const numLink = iss.url
-      ? `<a href="${esc(iss.url)}" target="_blank" rel="noopener">#${esc(String(iss.number))}</a>`
-      : `#${esc(String(iss.number))}`;
-    const statusPill = iss.pr
-      ? pill(true, `PR #${iss.pr.number}`, "info")
-      : iss.peer
-        ? pill(false, `${iss.peer_sandbox ? "🐳" : "💻"} peer: ${iss.peer}`, "warn")
-        : pill(false, "open", "mute");
-    const labels = (iss.labels || []).map((l) => `<code>${esc(l.name || l)}</code>`).join(" ");
-    return `<tr>
+function openIssuesSection(issues, enabled = true) {
+  const list = Array.isArray(issues) ? issues : [];
+  const summary = list.length
+    ? `Open issues — ${list.length}`
+    : enabled === false
+      ? "Open issues — not collected"
+      : "Open issues — 0";
+  const emptyNote = enabled === false ? "Open issue collection is disabled or skipped." : "No open issues.";
+  const body = list.length
+    ? `<div class="table-wrap"><table class="data">
+      <thead><tr><th>#</th><th>Title</th><th>Status</th></tr></thead>
+      <tbody>${list.map((iss) => {
+        const numLink = iss.url
+          ? `<a href="${esc(iss.url)}" target="_blank" rel="noopener">#${esc(String(iss.number))}</a>`
+          : `#${esc(String(iss.number))}`;
+        const statusPill = iss.pr
+          ? pill(true, `PR #${iss.pr.number}`, "info")
+          : iss.peer
+            ? pill(false, `${iss.peer_sandbox ? "🐳" : "💻"} peer: ${iss.peer}`, "warn")
+            : pill(false, "open", "mute");
+        const labels = (iss.labels || []).map((l) => `<code>${esc(l.name || l)}</code>`).join(" ");
+        return `<tr>
       <td><b>${numLink}</b></td>
       <td>${esc(iss.title || "")} ${labels}</td>
       <td>${statusPill}</td>
     </tr>`;
-  }).join("");
+      }).join("")}</tbody>
+    </table></div>`
+    : `<div class="note">${emptyNote}</div>`;
   return `<details class="card legend-card" data-key="open-issues">
-    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Open issues — ${issues.length}</summary>
-    <div class="body"><div class="table-wrap"><table class="data">
-      <thead><tr><th>#</th><th>Title</th><th>Status</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div></div>
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${summary}</summary>
+    <div class="body">${body}</div>
   </details>`;
 }
 
-function mergedSection(merged, repo) {
-  if (!merged || !merged.length) return "";
-  const rows = merged.map((pr) => {
-    const url = pr.url || (repo ? `https://github.com/${repo}/pull/${pr.number}` : "");
-    const link = url
-      ? `<a href="${esc(url)}" target="_blank" rel="noopener">#${esc(String(pr.number))}</a>`
-      : `#${esc(String(pr.number))}`;
-    return `<tr>
+function mergedSection(merged, repo, enabled = true) {
+  const list = Array.isArray(merged) ? merged : [];
+  const summary = list.length
+    ? `Recently merged — ${list.length}`
+    : enabled === false
+      ? "Recently merged — not collected"
+      : "Recently merged — 0";
+  const emptyNote = enabled === false ? "Recently merged PR collection was skipped." : "No recently merged PRs.";
+  const body = list.length
+    ? `<div class="table-wrap"><table class="data">
+      <thead><tr><th>PR</th><th>Title</th><th>Merged</th></tr></thead>
+      <tbody>${list.map((pr) => {
+        const url = pr.url || (repo ? `https://github.com/${repo}/pull/${pr.number}` : "");
+        const link = url
+          ? `<a href="${esc(url)}" target="_blank" rel="noopener">#${esc(String(pr.number))}</a>`
+          : `#${esc(String(pr.number))}`;
+        return `<tr>
       <td><b>${link}</b></td>
       <td>${esc(pr.title || "")}</td>
       <td><code>${esc(String(pr.mergedAt || "").replace("T", " ").slice(0, 16))}</code></td>
     </tr>`;
-  }).join("");
+      }).join("")}</tbody>
+    </table></div>`
+    : `<div class="note">${emptyNote}</div>`;
   return `<details class="card legend-card" data-key="merged">
-    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Recently merged — ${merged.length}</summary>
-    <div class="body"><div class="table-wrap"><table class="data">
-      <thead><tr><th>PR</th><th>Title</th><th>Merged</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div></div>
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${summary}</summary>
+    <div class="body">${body}</div>
   </details>`;
 }
 
@@ -1032,8 +1101,9 @@ function isBlockingMergeState(state, strictBehind) {
 
 function card(pr, daemons, strictBehind, dirtyWorktrees) {
   if (pr.error) {
-    return `<details class="card" data-key="pr-${esc(String(pr.number))}"><summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span><span class="num ${esc(pr.number_badge || "warn")}">#${pr.number}</span>
-      <div class="title">${esc(pr.error)}</div></summary></details>`;
+    const errTip = String(pr.stale_reason || pr.error || "GitHub lookup failed");
+    const errStalePill = pill(false, "stale", "warn", `GitHub lookup failed: ${errTip}`);
+    return `<details class="card" data-key="pr-${esc(String(pr.number))}"><summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span><div class="head-row"><span class="num ${esc(pr.number_badge || "warn")}">#${pr.number}</span><div class="title">${esc(pr.error)}</div></div><div class="head-row pills">${errStalePill}</div></summary></details>`;
   }
   const ai = pr.ai_reviewer || { active: true, provider: "qodo", providers: ["qodo"], approved: !!pr.qodo_approved, verdict: pr.qodo_verdict || "" };
   const aiActive = ai.active !== false;
@@ -1147,6 +1217,16 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
       )
     : "";
 
+  const stalePill = pr.stale
+    ? pill(
+        false,
+        "stale",
+        "warn",
+        pr.stale_reason
+          ? `Showing last known PR state — ${pr.stale_reason}`
+          : "Showing last known PR state (GitHub lookup degraded)"
+      )
+    : "";
   const ciPill = ciBadge(pr);
   const unpushedPill = pr.unpushed
     ? pill(false, "unpushed: merge is local only", "warn")
@@ -1203,7 +1283,7 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
           <small>${esc(pr.branch || "")} @ ${esc(pr.head_short || "")}${pr.jira && pr.jira.length ? " · " + esc(pr.jira.join(", ")) : ""}${pr.issues && pr.issues.length ? " · " + esc(pr.issues.join(", ")) : ""}</small>
         </div>
       </div>
-      <div class="head-row pills">${aiPill}${reviewPill}${mergeStatePill}${threadsPill}${rebasePill}${unpushedPill}${wtDirtyPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
+      <div class="head-row pills">${stalePill}${aiPill}${reviewPill}${mergeStatePill}${threadsPill}${rebasePill}${unpushedPill}${wtDirtyPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
       ${pr.e2e_note ? `<div class="note" style="margin:0">${esc(pr.e2e_note)}</div>` : ""}
     </summary>
     ${(gatedLine || (dev.available && dev.running && dev.api_url) || aiActive)
@@ -1354,6 +1434,7 @@ function render(data) {
   const prsEl = document.getElementById("prs");
   if (prsEl) {
     prsEl.innerHTML =
+      forgeWarningBanner(currentData) +
       group("Ready for you", "grp-ready", "group-ready", prs.filter((p) => p.ready_for_user),
             prs.length ? "nothing is ready to merge yet — every PR below still has an open item"
                        : "no open pull requests") +
@@ -1385,17 +1466,18 @@ function render(data) {
       wtCard("Worktrees with no PR yet", noPr.filter((w) => !isCleanup(w)));
   }
 
+  const sectionGates = (currentData && currentData.gates) || {};
   const agentsEl = document.getElementById("running-agents");
   if (agentsEl) agentsEl.innerHTML = runningAgentsSection(currentData.running_agents || []);
 
   const peersEl = document.getElementById("coms-peers");
-  if (peersEl) peersEl.innerHTML = comsPeersSection(currentData.coms_peers || [], daemons);
+  if (peersEl) peersEl.innerHTML = comsPeersSection(currentData.coms_peers || [], daemons, sectionGates.coms_enabled !== false);
 
   const issuesEl = document.getElementById("open-issues");
-  if (issuesEl) issuesEl.innerHTML = openIssuesSection(currentData.open_issues || []);
+  if (issuesEl) issuesEl.innerHTML = openIssuesSection(currentData.open_issues || [], sectionGates.open_issues_enabled !== false);
 
   const mergedEl = document.getElementById("merged");
-  if (mergedEl) mergedEl.innerHTML = mergedSection(currentData.merged || [], currentData.repo || "");
+  if (mergedEl) mergedEl.innerHTML = mergedSection(currentData.merged || [], currentData.repo || "", sectionGates.merged_enabled !== false);
 
   rendering = false;
   applyOpenState();
@@ -1437,6 +1519,11 @@ let usageActiveDaysScopeKey = "";
 let usageRequestSeq = 0;
 let lastStatusTitleHtml = "";
 let lastStatusDocTitle = "";
+let confirmingRemoveSlug = null;
+let confirmingRemoveTimer = null;
+let removingRepoSlug = null;
+let updatingRepoTabsDom = false;
+const REMOVE_CONFIRM_TIMEOUT_MS = 6000;
 const ACTIVE_REPO_KEY = "work-status-active-repo";
 const ACTIVE_VIEW_KEY = "work-status-active-view";
 const SIDEBAR_COLLAPSED_KEY = "work-status-sidebar-collapsed";
@@ -1689,6 +1776,211 @@ function renderSingleRepoTab() {
     + `</button></div>`;
 }
 
+function buildRepoActionHtml(slug, displayName) {
+  if (!hubMode) return "";
+  if (removingRepoSlug === slug) {
+    return `<button type="button" class="repo-remove-confirm" data-repo-remove-confirm="${esc(slug)}" disabled aria-label="Removing ${esc(displayName)}">Removing…</button>`;
+  }
+  if (confirmingRemoveSlug === slug) {
+    return `<button type="button" class="repo-remove-confirm" data-repo-remove-confirm="${esc(slug)}" aria-label="Confirm removing ${esc(displayName)} from sidebar" title="Click to confirm removing ${esc(displayName)} from sidebar (Esc to cancel)">Remove?</button>`;
+  }
+  return `<button type="button" class="repo-remove-btn" data-repo-remove="${esc(slug)}" aria-label="Remove ${esc(displayName)} from sidebar" title="Remove ${esc(displayName)} from sidebar (does not affect Usage)">×</button>`;
+}
+
+function findRepoItemEl(slug) {
+  const nav = document.getElementById("repo-tabs");
+  if (!nav || !slug) return null;
+  return Array.from(nav.querySelectorAll(".repo-item[data-repo-item-slug]"))
+    .find((el) => el.getAttribute("data-repo-item-slug") === slug) || null;
+}
+
+function patchRepoItemAction(slug) {
+  if (!slug || !hubMode) return;
+  const item = findRepoItemEl(slug);
+  if (!item) return;
+  const repo = Array.isArray(hubReposSnapshot)
+    ? hubReposSnapshot.find((r) => r && r.slug === slug)
+    : null;
+  const displayName = (repo && (repo.label || repo.name || repo.slug)) || slug;
+  if (item.classList) item.classList.toggle("confirming", confirmingRemoveSlug === slug);
+  updatingRepoTabsDom = true;
+  try {
+    const existing = item.querySelector(".repo-remove-btn, .repo-remove-confirm");
+    if (existing) existing.remove();
+    const html = buildRepoActionHtml(slug, displayName);
+    if (html) item.insertAdjacentHTML("beforeend", html);
+  } finally {
+    updatingRepoTabsDom = false;
+  }
+}
+
+function clearRemoveConfirm(opts) {
+  if (confirmingRemoveTimer !== null) {
+    clearTimeout(confirmingRemoveTimer);
+    confirmingRemoveTimer = null;
+  }
+  const prev = confirmingRemoveSlug;
+  if (prev === null) return;
+  confirmingRemoveSlug = null;
+  if (!opts || opts.rerender !== false) {
+    patchRepoItemAction(prev);
+    if (opts && opts.restoreFocus) {
+      const item = findRepoItemEl(prev);
+      const btn = item && item.querySelector("[data-repo-remove]");
+      if (btn && typeof btn.focus === "function") btn.focus();
+    }
+  }
+}
+
+function openRemoveConfirm(slug) {
+  if (!slug || !hubMode || removingRepoSlug === slug) return;
+  if (confirmingRemoveTimer !== null) {
+    clearTimeout(confirmingRemoveTimer);
+    confirmingRemoveTimer = null;
+  }
+  const prev = confirmingRemoveSlug;
+  confirmingRemoveSlug = slug;
+  if (prev && prev !== slug) patchRepoItemAction(prev);
+  patchRepoItemAction(slug);
+  const item = findRepoItemEl(slug);
+  const confirmBtn = item && item.querySelector("[data-repo-remove-confirm]");
+  if (confirmBtn && typeof confirmBtn.focus === "function") {
+    confirmBtn.focus();
+  }
+  confirmingRemoveTimer = setTimeout(() => {
+    confirmingRemoveTimer = null;
+    if (confirmingRemoveSlug === slug) {
+      clearRemoveConfirm({ rerender: true });
+    }
+  }, REMOVE_CONFIRM_TIMEOUT_MS);
+}
+
+function renderHubRepoTabs(repos) {
+  const nav = document.getElementById("repo-tabs");
+  if (!nav) return;
+  const list = Array.isArray(repos) ? repos : [];
+  const slugSet = new Set(list.map((r) => r.slug));
+  if (confirmingRemoveSlug && !slugSet.has(confirmingRemoveSlug)) {
+    if (confirmingRemoveTimer !== null) {
+      clearTimeout(confirmingRemoveTimer);
+      confirmingRemoveTimer = null;
+    }
+    confirmingRemoveSlug = null;
+  }
+  if (!list.length) {
+    updatingRepoTabsDom = true;
+    try {
+      nav.innerHTML = `<div class="note" style="padding:8px 6px">No projects registered yet.</div>`;
+    } finally {
+      updatingRepoTabsDom = false;
+    }
+    syncViewTabClasses();
+    return;
+  }
+  const prevActive = typeof document !== "undefined" ? document.activeElement : null;
+  const hadConfirmFocus = Boolean(
+    prevActive && prevActive instanceof Element && prevActive.hasAttribute("data-repo-remove-confirm")
+  );
+  updatingRepoTabsDom = true;
+  try {
+    nav.innerHTML = list.map((r) => {
+      const active = activeView !== "usage" && r.slug === activeRepoSlug ? " active" : "";
+      const s = r.summary || {};
+      const open = Number(s.open ?? 0);
+      const ready = Number(s.ready_for_user ?? 0);
+      const notReady = Math.max(0, open - ready);
+      const idleCls = open === 0 ? " idle" : "";
+      const dotCls = ready > 0 ? "ready" : open > 0 ? "open" : "";
+      const badges = [];
+      if (ready > 0) badges.push(`<span class="tab-count ready" title="${ready} ready for you">${ready}</span>`);
+      if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
+      if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
+      const displayName = r.label || r.name || r.slug;
+      const tip = `${displayName} — ${ready} ready for you, ${notReady} not ready (${r.path || ""})`;
+      const actionHtml = buildRepoActionHtml(r.slug, displayName);
+      const itemCls = confirmingRemoveSlug === r.slug ? "repo-item confirming" : "repo-item";
+      return `<div class="${itemCls}" data-repo-item-slug="${esc(r.slug)}">` +
+             `<button type="button" class="repo-tab${active}${idleCls}" data-repo-slug="${esc(r.slug)}" title="${esc(tip)}">` +
+             `<span class="repo-dot ${dotCls}" aria-hidden="true"></span>` +
+             `<span class="repo-name">${esc(displayName)}</span>` +
+             `<span class="tab-badges">${badges.join("")}</span>` +
+             `</button>${actionHtml}</div>`;
+    }).join("");
+  } finally {
+    updatingRepoTabsDom = false;
+  }
+  if (hadConfirmFocus && confirmingRemoveSlug) {
+    const item = findRepoItemEl(confirmingRemoveSlug);
+    const confirmBtn = item && item.querySelector("[data-repo-remove-confirm]");
+    if (confirmBtn && typeof confirmBtn.focus === "function") confirmBtn.focus();
+  }
+  syncViewTabClasses();
+}
+
+function persistActiveRepoSelection(slug) {
+  if (slug) {
+    writeStorage(ACTIVE_REPO_KEY, slug);
+  } else {
+    try { localStorage.removeItem(ACTIVE_REPO_KEY); } catch (_e) {}
+  }
+  if (activeView !== "usage") {
+    try {
+      if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+        history.replaceState(null, "", slug ? `/?repo=${encodeURIComponent(slug)}` : "/");
+      }
+    } catch (_e) {}
+  }
+}
+
+async function removeRepo(slug) {
+  if (!slug || !hubMode || removingRepoSlug) return;
+  clearRemoveConfirm({ rerender: false });
+  const wasActive = slug === activeRepoSlug;
+  const prevRepos = Array.isArray(hubReposSnapshot) ? hubReposSnapshot.slice() : [];
+  const removedIdx = prevRepos.findIndex((r) => r.slug === slug);
+  removingRepoSlug = slug;
+  patchRepoItemAction(slug);
+  try {
+    const res = await fetch(`/api/repos/${encodeURIComponent(slug)}`, { method: "DELETE" });
+    if (!res.ok && res.status !== 404) {
+      let detail = String(res.status);
+      try {
+        const errBody = await res.json();
+        if (errBody && errBody.error) detail = String(errBody.error);
+      } catch (_e) {}
+      throw new Error(detail);
+    }
+    const remaining = prevRepos.filter((r) => r.slug !== slug);
+    hubReposSnapshot = remaining;
+    removingRepoSlug = null;
+    if (wasActive) {
+      if (remaining.length > 0) {
+        const pickIdx = removedIdx >= 0 ? Math.min(removedIdx, remaining.length - 1) : 0;
+        const nextSlug = remaining[pickIdx].slug;
+        const needsFetch = activeRepoSlug !== nextSlug;
+        activeRepoSlug = nextSlug;
+        persistActiveRepoSelection(nextSlug);
+        if (needsFetch) {
+          currentReadyCount = null;
+          currentReadyGeneratedAt = "";
+          lastGenerated = null;
+          await fetchStatus(true);
+        }
+      } else {
+        activeRepoSlug = null;
+        currentReadyCount = null;
+        currentReadyGeneratedAt = "";
+        persistActiveRepoSelection(null);
+      }
+    }
+    await loadRepoTabs();
+  } catch (err) {
+    removingRepoSlug = null;
+    patchRepoItemAction(slug);
+    setStale("remove failed: " + ((err && err.message) || err));
+  }
+}
+
 async function loadRepoTabs() {
   const loc = (typeof window !== "undefined" && window.location) || { protocol: "file:", pathname: "/", search: "" };
   const sidebar = document.getElementById("repo-sidebar");
@@ -1731,14 +2023,18 @@ async function loadRepoTabs() {
     hubReposSeq = ++readySourceSeq;
     const slugs = new Set(repos.map((r) => r.slug));
     if (!activeRepoSlug || !slugs.has(activeRepoSlug)) {
+      const prevActive = activeRepoSlug;
       const m = String(loc.pathname || "").match(/^\/r\/([^/]+)/);
       const q = typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "").get("repo") : null;
       const saved = readStorage(ACTIVE_REPO_KEY);
       const candidate = (m && decodeURIComponent(m[1])) || q || saved;
       const picked = (candidate && slugs.has(candidate)) ? candidate : (repos[0] ? repos[0].slug : null);
-      const changed = picked !== activeRepoSlug;
+      const changed = picked !== prevActive;
       activeRepoSlug = picked;
       if (changed) {
+        if (prevActive && !slugs.has(prevActive)) {
+          persistActiveRepoSelection(activeRepoSlug);
+        }
         currentReadyCount = null;
         currentReadyGeneratedAt = "";
         if (activeRepoSlug) {
@@ -1751,7 +2047,7 @@ async function loadRepoTabs() {
     updateFavicon();
     if (!wasMulti) connectEvents();
     if (!repos.length) {
-      nav.innerHTML = `<div class="note" style="padding:8px 6px">No projects registered yet.</div>`;
+      renderHubRepoTabs(repos);
       lastGenerated = null;
       currentData = {
         generated_at: "",
@@ -1772,27 +2068,7 @@ async function loadRepoTabs() {
       syncViewTabClasses();
       return;
     }
-    nav.innerHTML = repos.map((r) => {
-      const active = activeView !== "usage" && r.slug === activeRepoSlug ? " active" : "";
-      const s = r.summary || {};
-      const open = Number(s.open ?? 0);
-      const ready = Number(s.ready_for_user ?? 0);
-      const notReady = Math.max(0, open - ready);
-      const idleCls = open === 0 ? " idle" : "";
-      const dotCls = ready > 0 ? "ready" : open > 0 ? "open" : "";
-      const badges = [];
-      if (ready > 0) badges.push(`<span class="tab-count ready" title="${ready} ready for you">${ready}</span>`);
-      if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
-      if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
-      const tip = `${r.label || r.name || r.slug} — ${ready} ready for you, ${notReady} not ready (${r.path || ""})`;
-      return `<div class="repo-item">` +
-             `<button type="button" class="repo-tab${active}${idleCls}" data-repo-slug="${esc(r.slug)}" title="${esc(tip)}">` +
-             `<span class="repo-dot ${dotCls}" aria-hidden="true"></span>` +
-             `<span class="repo-name">${esc(r.label || r.name || r.slug)}</span>` +
-             `<span class="tab-badges">${badges.join("")}</span>` +
-             `</button></div>`;
-    }).join("");
-    syncViewTabClasses();
+    renderHubRepoTabs(repos);
   } catch (_e) {
     renderSingleRepoTab();
   }
@@ -2861,6 +3137,23 @@ function navigateUsageScope(projectKey, sessionId, opts) {
 // Guarded: SSR pre-renderer runs under node where document is stubbed.
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("click", async (event) => {
+    const removeBtn = event.target instanceof Element ? event.target.closest("[data-repo-remove]") : null;
+    if (removeBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      openRemoveConfirm(removeBtn.getAttribute("data-repo-remove") || "");
+      return;
+    }
+    const confirmRemoveBtn = event.target instanceof Element ? event.target.closest("[data-repo-remove-confirm]") : null;
+    if (confirmRemoveBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      await removeRepo(confirmRemoveBtn.getAttribute("data-repo-remove-confirm") || "");
+      return;
+    }
+    if (confirmingRemoveSlug) {
+      clearRemoveConfirm({ rerender: true });
+    }
     const copyKindsBtn = event.target instanceof Element ? event.target.closest("[data-copy-usage-kinds]") : null;
     if (copyKindsBtn) {
       event.preventDefault();
@@ -3125,9 +3418,26 @@ document.addEventListener("toggle", (event) => {
   savePanel(event.target);
 }, true);
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("blur", (event) => {
+    if (updatingRepoTabsDom || !confirmingRemoveSlug) return;
+    const target = event.target;
+    if (target instanceof Element && target.hasAttribute("data-repo-remove-confirm")) {
+      const slug = target.getAttribute("data-repo-remove-confirm");
+      if (slug === confirmingRemoveSlug) {
+        clearRemoveConfirm({ rerender: true });
+      }
+    }
+  }, true);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && usageCalendarOpen) {
-      setUsageCalendarOpen(false);
+    if (event.key === "Escape") {
+      if (confirmingRemoveSlug) {
+        event.preventDefault();
+        clearRemoveConfirm({ rerender: true, restoreFocus: true });
+        return;
+      }
+      if (usageCalendarOpen) {
+        setUsageCalendarOpen(false);
+      }
     }
   });
   document.addEventListener("change", async (event) => {

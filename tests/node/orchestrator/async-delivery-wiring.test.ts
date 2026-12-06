@@ -130,9 +130,18 @@ describe("async delivery formatter runtime wiring (issue #803)", () => {
     try { const job = h.spawn(); h.result(job.id); await eventually(() => hasPersistedOutput(h.cwd, job.id)); const status = JSON.parse(readFileSync(join(h.cwd, ".pi", "tmp", job.id, "status.json"), "utf8")); assert.match(status.output, /"truncated":true/); } finally { h.restore(); }
   });
 
-  it("delivers each grouped reviewer result on its own completion", async () => {
+  it("coalesces rapid grouped reviewer completions while preserving each formatted result", async () => {
     const h = harness();
-    try { const first = h.spawn("group"); const second = h.spawn("group"); h.result(first.id); h.result(second.id); await eventually(() => h.messages.length === 2); assert.match(h.messages[0].content, /"truncated":true/); assert.match(h.messages[1].content, /"truncated":true/); } finally { h.restore(); }
+    try {
+      const first = h.spawn("group", "code-reviewer-quality");
+      const second = h.spawn("group", "code-reviewer-security");
+      h.result(first.id, reviewerOutput, "code-reviewer-quality");
+      h.result(second.id, reviewerOutput, "code-reviewer-security");
+      await eventually(() => h.messages.length === 1);
+      assert.match(h.messages[0].content, /code-reviewer-quality/);
+      assert.match(h.messages[0].content, /code-reviewer-security/);
+      assert.equal((h.messages[0].content.match(/"truncated":true/g) ?? []).length, 2);
+    } finally { h.restore(); }
   });
 
   it("delivers a finished grouped sibling while its sibling is still running", async () => {
