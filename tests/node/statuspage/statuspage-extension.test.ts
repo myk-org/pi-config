@@ -608,4 +608,80 @@ describe("extensions/statuspage", () => {
     assert.equal(dom.window.document.getElementById("statuspage-favicon")?.getAttribute("data-ready"), "0");
     dom.window.close();
   });
+
+  it("renders collapsible zero-state cards for empty running-agents, coms-peers, open-issues, and merged sections", async () => {
+    const _require = createRequire(import.meta.url);
+    const { JSDOM } = _require("jsdom") as {
+      JSDOM: new (
+        html: string,
+        options?: { url?: string; runScripts?: string; beforeParse?: (window: Record<string, unknown>) => void },
+      ) => { window: any };
+    };
+    const htmlPath = path.resolve(import.meta.dirname, "../../../scripts/statuspage/statuspage.html");
+    const initialData = {
+      generated_at: "2026-12-06T10:00:00Z",
+      repo: "acme/empty-sections",
+      prs: [],
+      no_pr: [],
+      scratch: [],
+      merged: [],
+      coms_peers: [],
+      running_agents: [],
+      open_issues: [],
+      stage: null,
+      attention: [],
+      summary: { open: 0, qodo_approved: 0, failing_check: 0, ready_for_user: 0 },
+    };
+    const html = fs
+      .readFileSync(htmlPath, "utf8")
+      .replace("__TITLE__", "acme/empty-sections — PR status")
+      .replace("__FAVICON__", "")
+      .replace("__SHARED_THEME_CSS__", "")
+      .replace("__HEADING__", "acme/empty-sections PR status")
+      .replace("__META__", "")
+      .replace("__DATA__", JSON.stringify(initialData).replace(/<\//g, "<\\/"))
+      .replace("__PODMAN_BUILD__", "")
+      .replace("__STAGE__", "")
+      .replace("__ATTENTION__", "")
+      .replace("__CARDS__", "")
+      .replace("__NO_PR__", "")
+      .replace("__RUNNING_AGENTS__", "")
+      .replace("__COMS_PEERS__", "")
+      .replace("__OPEN_ISSUES__", "")
+      .replace("__MERGED__", "");
+
+    const dom = new JSDOM(html, {
+      url: "http://127.0.0.1:47145/",
+      runScripts: "dangerously",
+      beforeParse(window: Record<string, unknown>) {
+        window.EventSource = class MockEventSource {
+          readyState = 2;
+          addEventListener() {}
+          close() {}
+        };
+        (window.EventSource as any).CLOSED = 2;
+        window.setInterval = () => 0;
+        window.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    const expected: Array<[string, string, string, string]> = [
+      ["running-agents", "running-agents", "Running agents — 0", "No running agents."],
+      ["coms-peers", "coms-peers", "COMS peers — 0", "No live COMS peers."],
+      ["open-issues", "open-issues", "Open issues — 0", "No open issues."],
+      ["merged", "merged", "Recently merged — 0", "No recently merged PRs."],
+    ];
+    for (const [containerId, dataKey, summaryText, noteText] of expected) {
+      const container = dom.window.document.getElementById(containerId);
+      assert.ok(container, `missing container #${containerId}`);
+      const details = container.querySelector(`details.card.legend-card[data-key="${dataKey}"]`);
+      assert.ok(details, `expected collapsible details[data-key="${dataKey}"] when empty`);
+      assert.equal(details.open, false, `details[data-key="${dataKey}"] should be collapsed by default`);
+      assert.ok(details.querySelector("summary.legend-head")?.textContent?.includes(summaryText));
+      assert.equal(details.querySelector(".body .note")?.textContent?.trim(), noteText);
+      assert.equal(details.querySelector("table"), null, `empty ${dataKey} should render note, not an empty table`);
+    }
+    dom.window.close();
+  });
 });

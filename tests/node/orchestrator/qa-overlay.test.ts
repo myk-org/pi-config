@@ -345,6 +345,8 @@ describe("extractQaHistory", () => {
     const branch = [
       userEntry("u1", "Check settings"),
       customEntry("c1", "orchestrator-turn-context", "Rules...", false),
+      customEntry("c1b", "trail-turn-context", "Starting points...", false),
+      customEntry("c1c", "review-lessons-turn-context", "<review-lessons>...</review-lessons>", false),
       customEntry("c2", "tool-arg-rejected", "[system message — not written by the user]\nRetry", true),
       assistantEntry("a1", [{ type: "text", text: "Settings look valid." }]),
     ];

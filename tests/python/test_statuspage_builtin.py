@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import importlib.util
 import json
@@ -15,6 +16,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1778,37 +1780,22 @@ def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path:
     assert matched[0]["changed_files"] == 4
 
 
-def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import http.client
-    import importlib.util
-    import threading
-
-    srv_path = Path(__file__).resolve().parents[2] / "scripts" / "statuspage" / "statuspage_server.py"
-    spec = importlib.util.spec_from_file_location("statuspage_server_bind_test", srv_path)
-    assert spec and spec.loader
-    srv_mod = importlib.util.module_from_spec(spec)
-    sys.modules["statuspage_server_bind_test"] = srv_mod
-    spec.loader.exec_module(srv_mod)
-
-    # CLI validation rejects bad bind addresses cleanly
-    assert srv_mod.main(["--bind", "bad host"]) == 2
-    assert srv_mod._parse_bind_address("0.0.0.0") == "0.0.0.0"
-    assert srv_mod._parse_bind_address("[::1]") == "::1"
-    assert srv_mod._parse_bind_address("100.64.9.9") == "100.64.9.9"
-    assert srv_mod._parse_bind_address("127.0.0.1\n") is None
-
+@contextlib.contextmanager
+def _running_demo_statuspage_server(
+    tmp_path: Path,
+    *,
+    bind_addr: str = "0.0.0.0",
+    handler_cls: Any = None,
+) -> Generator[tuple[int, Path]]:
     out_dir = tmp_path / "out"
-    out_dir.mkdir()
+    out_dir.mkdir(exist_ok=True)
     (out_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
     (out_dir / "status.json").write_text('{"ok": true}', encoding="utf-8")
-
-    target = srv_mod.RepoTarget(slug="demo", label="demo", repo_path=tmp_path, out_dir=out_dir)
+    target = sp_srv.RepoTarget(slug="demo", label="demo", repo_path=tmp_path, out_dir=out_dir)
     stop_event = threading.Event()
-    server = srv_mod.StatusPageHTTPServer(
-        ("0.0.0.0", 0),
-        srv_mod.StatusPageHandler,
+    server = sp_srv.StatusPageHTTPServer(
+        (bind_addr, 0),
+        handler_cls or sp_srv.StatusPageHandler,
         targets=[target],
         multi_repo=False,
         stop_event=stop_event,
@@ -1817,8 +1804,27 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        port = server.server_port
+        yield server.server_port, out_dir
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
+
+def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+
+    # CLI validation rejects bad bind addresses cleanly
+    assert sp_srv.main(["--bind", "bad host"]) == 2
+    assert sp_srv._parse_bind_address("0.0.0.0") == "0.0.0.0"
+    assert sp_srv._parse_bind_address("[::1]") == "::1"
+    assert sp_srv._parse_bind_address("100.64.9.9") == "100.64.9.9"
+    assert sp_srv._parse_bind_address("127.0.0.1\n") is None
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0") as (port, _out_dir):
         # Health includes live bind address
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         conn.request("GET", "/api/health", headers={"Host": f"203.0.113.5:{port}"})
@@ -1866,7 +1872,7 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
 
         # POST /refresh and POST /r/<slug>/refresh honor non-loopback bind with anti-DNS-rebinding + same-origin checks
         with monkeypatch.context() as mp:
-            mp.setattr(srv_mod, "regenerate_target", lambda _target, **_kw: (0, "ok", "2026-05-01T00:00:00+00:00"))
+            mp.setattr(sp_srv, "regenerate_target", lambda _target, **_kw: (0, "ok", "2026-05-01T00:00:00+00:00"))
             for refresh_path in ("/refresh", "/r/demo/refresh"):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request(
@@ -1895,57 +1901,206 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
                 resp.read()
                 conn.close()
 
-        # Mutating hub routes (/register, /unregister, /api/repos) remain strictly loopback Host/Origin only!
-        for mut_path in ("/register", "/unregister", "/api/repos"):
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("POST", mut_path, body=b"{}", headers={"Host": f"203.0.113.5:{port}"})
+    # When bound to loopback (127.0.0.1), ALL routes strictly reject non-loopback Host/Origin
+    with _running_demo_statuspage_server(tmp_path, bind_addr="127.0.0.1") as (lb_port, _out_dir):
+        non_lb_headers = {
+            "Host": f"192.168.10.198:{lb_port}",
+            "Origin": f"http://192.168.10.198:{lb_port}",
+            "Content-Type": "application/json",
+        }
+        for method, req_path, req_body in (
+            ("GET", "/status.json", None),
+            ("POST", "/refresh", b"{}"),
+            ("POST", "/api/repos", json.dumps({"repo_path": str(tmp_path), "refresh": False}).encode("utf-8")),
+            ("DELETE", "/api/repos/demo", None),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", lb_port, timeout=5)
+            conn.request(method, req_path, body=req_body, headers=non_lb_headers)
             resp = conn.getresponse()
-            assert resp.status == 403, f"expected 403 on non-loopback Host POST {mut_path}, got {resp.status}"
+            assert resp.status == 403, f"expected 403 on loopback-bound {method} {req_path}, got {resp.status}"
+            resp.read()
+            conn.close()
+
+
+def test_statuspage_server_non_loopback_repo_api_admission(tmp_path: Path) -> None:
+    """POST /api/repos and DELETE /api/repos/<slug> honor non-loopback bind with Host/Origin checks."""
+    import http.client
+
+    lan_repo = tmp_path / "lan-demo-repo"
+    lan_repo.mkdir()
+    (lan_repo / ".git").mkdir()
+    (lan_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    lan_body = json.dumps({"repo_path": str(lan_repo), "refresh": False}).encode("utf-8")
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0") as (port, _out_dir):
+        for bad_headers in (
+            {"Host": f"rebind.evil.com:{port}", "Content-Type": "application/json"},
+            {
+                "Host": f"rebind.evil.com:{port}",
+                "Origin": f"http://rebind.evil.com:{port}",
+                "Content-Type": "application/json",
+            },
+            {"Host": f"203.0.113.5:{port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
+            {
+                "Host": f"203.0.113.5:{port}",
+                "Origin": f"http://203.0.113.5:{port}/extra",
+                "Content-Type": "application/json",
+            },
+            {"Host": f"203.0.113.5:{port}", "Origin": "http://localhost:3000", "Content-Type": "application/json"},
+            {"Host": f"203.0.113.5:{port}", "Origin": "http://127.0.0.1:8080", "Content-Type": "application/json"},
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/repos", body=lan_body, headers=bad_headers)
+            resp = conn.getresponse()
+            assert resp.status == 403, f"expected 403 on POST /api/repos with {bad_headers}, got {resp.status}"
+            resp.read()
+            conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("DELETE", "/api/repos/demo", headers=bad_headers)
+            resp = conn.getresponse()
+            assert resp.status == 403, f"expected 403 on DELETE /api/repos/demo with {bad_headers}, got {resp.status}"
             resp.read()
             conn.close()
 
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        conn.request("DELETE", "/api/repos/demo", headers={"Host": f"203.0.113.5:{port}"})
-        resp = conn.getresponse()
-        assert resp.status == 403
-        resp.read()
-        conn.close()
-    finally:
-        stop_event.set()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-    # When bound to loopback (127.0.0.1), POST /refresh strictly rejects non-loopback Host/Origin!
-    lb_stop = threading.Event()
-    lb_server = srv_mod.StatusPageHTTPServer(
-        ("127.0.0.1", 0),
-        srv_mod.StatusPageHandler,
-        targets=[target],
-        multi_repo=False,
-        stop_event=lb_stop,
-        hub_mode=False,
-    )
-    lb_thread = threading.Thread(target=lb_server.serve_forever, daemon=True)
-    lb_thread.start()
-    try:
-        lb_port = lb_server.server_port
-        conn = http.client.HTTPConnection("127.0.0.1", lb_port, timeout=5)
         conn.request(
             "POST",
-            "/refresh",
-            body=b"{}",
-            headers={"Host": f"192.168.10.198:{lb_port}", "Origin": f"http://192.168.10.198:{lb_port}"},
+            "/api/repos",
+            body=lan_body,
+            headers={
+                "Host": f"203.0.113.5:{port}",
+                "Origin": f"http://203.0.113.5:{port}",
+                "Content-Type": "application/json",
+            },
         )
         resp = conn.getresponse()
-        assert resp.status == 403
+        reg_body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 201
+        assert reg_body["ok"] is True
+        assert reg_body["repo"]["slug"] == "lan-demo-repo"
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "DELETE",
+            "/api/repos/lan-demo-repo",
+            headers={"Host": f"203.0.113.5:{port}", "Origin": f"http://203.0.113.5:{port}"},
+        )
+        resp = conn.getresponse()
+        del_body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 200
+        assert del_body["ok"] is True
+        assert del_body["removed"] == "lan-demo-repo"
+
+
+def test_statuspage_server_rejects_http_out_dir_and_non_allowlisted_files(tmp_path: Path) -> None:
+    """HTTP POST /api/repos rejects caller-supplied out_dir and GET never serves non-allowlisted files."""
+    import http.client
+
+    lan_repo = tmp_path / "lan-demo-repo"
+    lan_repo.mkdir()
+    (lan_repo / ".git").mkdir()
+    (lan_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    attacker_out = tmp_path / "should-not-be-created"
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0") as (port, out_dir):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/repos",
+            body=json.dumps({"repo_path": str(lan_repo), "out_dir": str(attacker_out), "refresh": False}).encode(
+                "utf-8"
+            ),
+            headers={
+                "Host": f"203.0.113.5:{port}",
+                "Origin": f"http://203.0.113.5:{port}",
+                "Content-Type": "application/json",
+            },
+        )
+        resp = conn.getresponse()
         resp.read()
         conn.close()
-    finally:
-        lb_stop.set()
-        lb_server.shutdown()
-        lb_server.server_close()
-        lb_thread.join(timeout=5)
+        assert resp.status == 400
+        assert not attacker_out.exists()
+
+        (out_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/r/demo/secret.txt", headers={"Host": f"203.0.113.5:{port}"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 404
+
+
+def test_statuspage_server_remote_client_origin_and_loopback_bind_guards(tmp_path: Path) -> None:
+    """Remote clients are blocked from loopback Origins on 0.0.0.0 and blocked entirely on loopback bind."""
+    import http.client
+
+    def _remote_setup(handler_self: Any) -> None:
+        handler_self.client_address = ("192.168.1.50", 54321)
+        sp_srv.StatusPageHandler.setup(handler_self)
+
+    remote_handler_cls = type("_RemoteClientHandler", (sp_srv.StatusPageHandler,), {"setup": _remote_setup})
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0", handler_cls=remote_handler_cls) as (
+        rport,
+        _out_dir,
+    ):
+        conn = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"127.0.0.1:{rport}", "Origin": f"http://127.0.0.1:{rport}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+
+        conn = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"192.168.1.10:{rport}", "Origin": f"http://192.168.1.10:{rport}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="127.0.0.1", handler_cls=remote_handler_cls) as (
+        lrport,
+        _out_dir,
+    ):
+        conn = http.client.HTTPConnection("127.0.0.1", lrport, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"127.0.0.1:{lrport}", "Origin": f"http://127.0.0.1:{lrport}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+
+
+def test_statuspage_server_accepts_non_default_loopback_hosts_and_origins(tmp_path: Path) -> None:
+    """Loopback-bound server accepts non-127.0.0.1 loopback Host/Origin values such as 127.0.0.2 and expanded IPv6."""
+    import http.client
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="127.0.0.1") as (lb_port, _out_dir):
+        for ok_host, ok_origin in (
+            (f"127.0.0.2:{lb_port}", f"http://127.0.0.2:{lb_port}"),
+            (f"[0:0:0:0:0:0:0:1]:{lb_port}", f"http://[0:0:0:0:0:0:0:1]:{lb_port}"),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", lb_port, timeout=5)
+            conn.request("GET", "/status.json", headers={"Host": ok_host, "Origin": ok_origin})
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            assert resp.status == 200, f"expected 200 for loopback Host={ok_host} Origin={ok_origin}, got {resp.status}"
 
 
 def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() -> None:
@@ -3600,3 +3755,778 @@ def test_statuspage_prune_keeps_repo_on_transient_os_error(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# ── collect_running_agents repository scoping (#1679) ─────────────────────
+
+
+def _agent(
+    cwd: str | None,
+    *,
+    agent_id: str,
+    status: str = "running",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Build one /api/agents row for collect_running_agents tests."""
+    return {"id": agent_id, "name": agent_id, "cwd": cwd, "status": status, "sessionId": session_id}
+
+
+def _stub_pidash(
+    monkeypatch: pytest.MonkeyPatch,
+    agents: list[dict[str, Any]],
+    *,
+    subagent_sessions: list[dict[str, Any]] | None = None,
+    sessions: list[dict[str, Any]] | None = None,
+) -> None:
+    """Route every PiDash endpoint collect_running_agents may hit to deterministic fixtures."""
+
+    def fake_fetch(path: str, _timeout: float = 2.0) -> Any:
+        if path == "/api/agents":
+            return {"agents": agents, "subagentSessions": subagent_sessions or []}
+        if path == "/api/sessions":
+            return sessions
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+
+
+def test_collect_running_agents_repo_path_none_returns_all_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Omitting repo_path (or passing None) keeps every active agent and still drops finished ones."""
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(tmp_path / "repo-a"), agent_id="alpha"),
+            _agent(str(tmp_path / "repo-b"), agent_id="beta", status="queued"),
+            _agent("", agent_id="gamma"),
+            _agent(str(tmp_path / "repo-a"), agent_id="delta", status="completed"),
+            _agent(str(tmp_path / "repo-b"), agent_id="epsilon", status="failed"),
+        ],
+    )
+
+    explicit_none = sp.collect_running_agents(None, sessions_data=[])
+    omitted = sp.collect_running_agents(sessions_data=[])
+
+    assert sorted(a["id"] for a in explicit_none) == ["alpha", "beta", "gamma"]
+    assert sorted(a["id"] for a in omitted) == ["alpha", "beta", "gamma"]
+
+
+def test_collect_running_agents_matches_same_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent whose cwd is the repo root belongs to that repo."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    _stub_pidash(monkeypatch, [_agent(str(repo), agent_id="mine")])
+
+    agents = sp.collect_running_agents(repo, sessions_data=[])
+
+    assert [a["id"] for a in agents] == ["mine"]
+    assert agents[0]["cwd"] == str(repo)
+
+
+def test_collect_running_agents_matches_subpath_inside_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent working in a subdirectory of the repo belongs to that repo."""
+    repo = tmp_path / "my-repo"
+    subdir = repo / "scripts" / "statuspage"
+    subdir.mkdir(parents=True)
+    _stub_pidash(monkeypatch, [_agent(str(subdir), agent_id="nested")])
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["nested"]
+
+
+def test_collect_running_agents_excludes_sibling_prefix_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sibling directory sharing the repo name as a string prefix is not part of the repo."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    sibling = tmp_path / "my-repo-other"
+    sibling.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [_agent(str(repo), agent_id="mine"), _agent(str(sibling), agent_id="sibling")],
+    )
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["mine"]
+
+
+def test_collect_running_agents_excludes_unrelated_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent in a different repository is excluded when repo_path is given."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    unrelated = tmp_path / "rootcoz"
+    unrelated.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [_agent(str(repo), agent_id="mine"), _agent(str(unrelated), agent_id="foreign")],
+    )
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["mine"]
+
+
+@pytest.mark.parametrize("cwd", ["", "   ", None, "relative/subdir"])
+def test_collect_running_agents_excludes_empty_and_relative_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd: str | None
+) -> None:
+    """Agents with an empty, whitespace-only, missing, or relative cwd cannot be scoped to a repo."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [_agent(cwd, agent_id="unscoped"), _agent(str(repo), agent_id="mine")],
+    )
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["mine"]
+
+
+def test_collect_running_agents_matches_linked_git_worktree_and_subpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Linked git worktrees (and subdirectories inside them) count as the same repository."""
+    repo = tmp_path / "main-repo"
+    _init_git_repo(repo)
+    worktree = tmp_path / "wt-1679"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-b", "feat/issue-1679", str(worktree)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    nested = worktree / "nested"
+    nested.mkdir()
+    sibling = tmp_path / "wt-1679-other"
+    sibling.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(repo), agent_id="main"),
+            _agent(str(worktree), agent_id="worktree"),
+            _agent(str(nested), agent_id="worktree-sub"),
+            _agent(str(sibling), agent_id="sibling"),
+        ],
+    )
+
+    agents = sp.collect_running_agents(repo, sessions_data=[])
+
+    assert [a["id"] for a in agents] == ["main", "worktree", "worktree-sub"]
+
+
+def test_collect_running_agents_matches_podman_sandbox_by_container_slug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sandbox workspace is matched by its container name slug, including subdirectories."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("PI_COMS_SANDBOX_DIR", raising=False)
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    workspace = Path.home() / ".pi" / "sandboxes" / f"pi-peer-{slug}-worker-12345678" / "workspace"
+    (workspace / "tests").mkdir(parents=True)
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(workspace), agent_id="sandbox"),
+            _agent(str(workspace / "tests"), agent_id="sandbox-sub"),
+        ],
+    )
+
+    assert sorted(a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])) == ["sandbox", "sandbox-sub"]
+    assert sp.collect_running_agents(other_repo, sessions_data=[]) == []
+
+
+def test_collect_running_agents_podman_sandbox_source_json_matches_truncated_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """source.json attributes a truncated-name sandbox to its owning repo and excludes other repos."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+
+    workspace = base / "pi-peer-home__dev__git-worker-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace.parent / "source.json").write_text(
+        json.dumps({"project": slug, "sourceCwd": str(repo)}), encoding="utf-8"
+    )
+    _stub_pidash(monkeypatch, [_agent(str(workspace), agent_id="source-match")])
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["source-match"]
+    assert sp.collect_running_agents(other_repo, sessions_data=[]) == []
+
+
+def test_collect_running_agents_podman_sandbox_source_json_rejects_foreign_even_with_matching_slug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Authoritative source.json belonging to another repo rejects the agent without container-slug fallback."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    other_slug = sp.coms_cwd_slugs(other_repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+
+    named_workspace = base / f"pi-peer-{slug}-worker-12345678" / "workspace"
+    named_workspace.mkdir(parents=True)
+    (named_workspace.parent / "source.json").write_text(
+        json.dumps({"project": other_slug, "sourceCwd": str(other_repo)}), encoding="utf-8"
+    )
+    _stub_pidash(monkeypatch, [_agent(str(named_workspace), agent_id="source-mismatch")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+
+
+def test_collect_running_agents_podman_sandbox_matches_via_subagent_sessions_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without source.json, subagentSessions metadata attributes a truncated-name sandbox to its repo."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+    workspace = base / "pi-peer-home__dev__git-worker-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(workspace), agent_id="by-root", session_id="sess-root"),
+            _agent(str(workspace), agent_id="by-slug", session_id="sess-slug"),
+            _agent(str(workspace), agent_id="foreign-sub", session_id="sess-foreign-sub"),
+        ],
+        subagent_sessions=[
+            {"sessionId": "sub-root", "parentSessionId": "sess-root", "cwd": str(workspace), "projectRoot": str(repo)},
+            {"sessionId": "sub-slug", "parentSessionId": "sess-slug", "cwd": str(workspace), "projectSlug": slug},
+            {
+                "sessionId": "sub-foreign",
+                "parentSessionId": "sess-foreign-sub",
+                "cwd": str(workspace),
+                "projectRoot": str(other_repo),
+            },
+        ],
+    )
+
+    assert sorted(a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])) == ["by-root", "by-slug"]
+
+
+def test_collect_running_agents_podman_sandbox_matches_via_pidash_sessions_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without source.json or subagentSessions, /api/sessions metadata attributes a truncated-name sandbox."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    other_slug = sp.coms_cwd_slugs(other_repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+    workspace = base / "pi-peer-home__dev__git-worker-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(workspace), agent_id="by-coms", session_id="sess-coms"),
+            _agent(str(workspace), agent_id="by-project-root", session_id="sess-project-root"),
+            _agent(str(workspace), agent_id="foreign-session", session_id="sess-foreign"),
+        ],
+    )
+    sessions = [
+        {"sessionId": "sess-coms", "cwd": str(workspace), "active": True, "comsProject": slug},
+        {"sessionId": "sess-project-root", "cwd": str(workspace), "active": True, "projectRoot": str(repo)},
+        {"sessionId": "sess-foreign", "cwd": str(workspace), "active": True, "comsProject": other_slug},
+    ]
+
+    assert sorted(a["id"] for a in sp.collect_running_agents(repo, sessions_data=sessions)) == [
+        "by-coms",
+        "by-project-root",
+    ]
+
+
+def test_run_refresh_passes_repo_path_to_collect_running_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_run_refresh scopes agent collection to the refreshed repo and shares one worktrees payload."""
+    repo_dir = tmp_path / "agents-repo"
+    _init_git_repo(repo_dir)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "stage_members", lambda _path, _repo: [])
+    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kwargs: [])
+    sentinel_worktrees = {"isGitRepo": True, "worktrees": []}
+    monkeypatch.setattr(sp, "_fetch_pidash_worktrees", lambda _path: sentinel_worktrees)
+    recorded: list[tuple[Any, Any]] = []
+
+    def fake_collect(repo_path: Any = None, *, worktrees_data: Any = None) -> list[dict[str, Any]]:
+        recorded.append((repo_path, worktrees_data))
+        return []
+
+    monkeypatch.setattr(sp, "collect_running_agents", fake_collect)
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/agents", "--out", str(out_dir), "--skip-qodo"])
+
+    assert rc == 0
+    assert recorded == [(repo_dir.resolve(), sentinel_worktrees)]
+
+
+def test_empty_sections_render_collapsible_zero_state_cards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty running-agents, coms-peers, open-issues, and merged sections stay visible with — 0 empty notes."""
+    payload = _make_payload("acme/empty-sections", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-empty-sections", payload)
+
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    expected_sections = (
+        ("running-agents", "Running agents — 0", "No running agents."),
+        ("coms-peers", "COMS peers — 0", "No live COMS peers."),
+        ("open-issues", "Open issues — 0", "No open issues."),
+        ("merged", "Recently merged — 0", "No recently merged PRs."),
+    )
+    for data_key, summary_text, note_text in expected_sections:
+        assert f'<details class="card legend-card" data-key="{data_key}">' in dom
+        assert summary_text in dom
+        assert f'<div class="note">{note_text}</div>' in dom
+
+
+def test_verify_statuspage_rejects_missing_empty_section(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """verify_statuspage.py fails if an empty collapsible section is hidden/removed from the DOM."""
+    out_dir = tmp_path / "out-missing-section"
+    payload = _make_payload("acme/missing-section", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, out_dir, payload)
+    assert verify_rc == 0
+
+    (out_dir / "index.html").write_text(
+        rendered.replace('data-key="running-agents"', 'data-key="removed-agents"'), encoding="utf-8"
+    )
+    assert sp_verify.main(["--out", str(out_dir)]) == 1
+
+
+def test_collect_running_agents_source_json_foreign_source_cwd_overrides_matching_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """source.json sourceCwd takes precedence over project name so foreign sandboxes cannot spoof a slug."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    repo_slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+
+    workspace = base / "pi-peer-home__dev__git-spoofed-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace.parent / "source.json").write_text(
+        json.dumps({"project": repo_slug, "sourceCwd": str(other_repo)}), encoding="utf-8"
+    )
+    _stub_pidash(monkeypatch, [_agent(str(workspace), agent_id="spoofed")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+    assert [a["id"] for a in sp.collect_running_agents(other_repo, sessions_data=[])] == ["spoofed"]
+
+
+def test_collect_running_agents_ignores_sandbox_outside_configured_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory shaped like .pi/sandboxes/pi-peer-*/workspace outside the configured base is ignored."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    configured_base = tmp_path / "trusted-sandboxes"
+    configured_base.mkdir()
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(configured_base))
+
+    foreign_workspace = tmp_path / "untrusted" / ".pi" / "sandboxes" / f"pi-peer-{slug}-worker-12345678" / "workspace"
+    foreign_workspace.mkdir(parents=True)
+    _stub_pidash(monkeypatch, [_agent(str(foreign_workspace), agent_id="untrusted")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+
+
+def test_read_sandbox_source_metadata_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    """_read_sandbox_source_metadata uses O_NONBLOCK so a FIFO at source.json never stalls refreshes."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO not supported on this platform")
+    sandbox_dir = tmp_path / "pi-peer-fifo-12345678"
+    sandbox_dir.mkdir()
+    os.mkfifo(sandbox_dir / "source.json")
+
+    assert sp._read_sandbox_source_metadata(sandbox_dir) is None
+
+
+def test_collect_running_agents_logs_debug_filter_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Repo-scoped collect_running_agents logs matched and active counts at DEBUG level."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(repo), agent_id="mine"),
+            _agent(str(other), agent_id="foreign"),
+            _agent(str(repo), agent_id="done", status="completed"),
+        ],
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="statuspage"):
+        agents = sp.collect_running_agents(repo, sessions_data=[])
+
+    assert [a["id"] for a in agents] == ["mine"]
+    expected_msg = f"filtered running_agents repo={repo.resolve()} matched=1 active=2"
+    assert any(expected_msg in rec.getMessage() for rec in caplog.records)
+
+
+def test_disabled_sections_render_not_collected_notes_instead_of_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disabled/skipped coms, open-issues, and merged sections stay visible without falsely claiming — 0."""
+    payload = _make_payload("acme/disabled-sections", [])
+    payload["gates"]["coms_enabled"] = False
+    payload["gates"]["open_issues_enabled"] = False
+    payload["gates"]["merged_enabled"] = False
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-disabled-sections", payload)
+
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert "COMS peers — disabled" in dom
+    assert "COMS peer collection is disabled." in dom
+    assert "Open issues — not collected" in dom
+    assert "Open issue collection is disabled or skipped." in dom
+    assert "Recently merged — not collected" in dom
+    assert "Recently merged PR collection was skipped." in dom
+
+
+# ── COMS peers interactive TUI filtering (#1687) ──────────────────────────
+
+
+def test_collect_coms_peers_pidash_excludes_interactive_tui_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path omits interactive main Pi sessions (`supervised: False`)."""
+    repo = tmp_path / "demo-tui-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "demo-tui-repo",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": False,
+                        "busy": True,
+                        "cwd": str(repo),
+                        "model": "gemini-4-neon",
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    assert sp.collect_coms_peers(repo) == []
+
+
+def test_collect_coms_peers_pidash_keeps_native_supervised_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path retains native supervised peers without a container."""
+    repo = tmp_path / "demo-native-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "native-worker",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": True,
+                        "busy": False,
+                        "cwd": str(repo),
+                        "model": "claude-sonnet",
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    assert [p["name"] for p in peers] == ["native-worker"]
+    assert "container" not in peers[0]
+
+
+def test_collect_coms_peers_pidash_keeps_podman_supervised_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path retains Podman supervised peers and preserves their container name."""
+    repo = tmp_path / "demo-podman-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "podman-worker",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": True,
+                        "busy": True,
+                        "container": "pi-peer-demo-podman-worker-12345678",
+                        "cwd": str(repo),
+                        "model": "gemini-4-neon",
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    assert [p["name"] for p in peers] == ["podman-worker"]
+    assert peers[0]["container"] == "pi-peer-demo-podman-worker-12345678"
+
+
+def test_collect_coms_peers_pidash_legacy_payload_falls_back_to_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Older PiDash /api/peers payloads omitting `supervised` fall back to non-empty `container`."""
+    repo = tmp_path / "legacy-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {"name": "main-tui", "project": slug, "alive": True, "busy": False, "cwd": str(repo)},
+                    {
+                        "name": "legacy-podman",
+                        "project": slug,
+                        "alive": True,
+                        "busy": False,
+                        "container": "pi-peer-legacy-podman",
+                        "cwd": str(repo),
+                    },
+                ],
+            }
+        if url_path == "/api/sessions":
+            return []
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    assert [p["name"] for p in peers] == ["legacy-podman"]
+
+
+def test_collect_coms_peers_pidash_explicit_supervised_false_overrides_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit `supervised: False` excludes a peer even if `container` is populated."""
+    repo = tmp_path / "explicit-false-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "not-supervised",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": False,
+                        "container": "pi-peer-stale",
+                        "cwd": str(repo),
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    assert sp.collect_coms_peers(repo) == []
+
+
+def test_collect_coms_peers_disk_fallback_excludes_interactive_tui_sessions(tmp_path: Path) -> None:
+    """Disk fallback omits live interactive TUI COMS agents with no supervision record or container."""
+    repo = tmp_path / "disk-tui-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_projects = tmp_path / "coms" / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "tui.json").write_text(
+        json.dumps({
+            "coms_session_id": "s-tui",
+            "name": "disk-tui-repo",
+            "pid": os.getpid(),
+            "cwd": str(repo),
+            "origin": "auto",
+            "busy": False,
+        }),
+        encoding="utf-8",
+    )
+
+    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
+
+
+def test_collect_coms_peers_disk_fallback_keeps_native_supervised_peer(tmp_path: Path) -> None:
+    """Disk fallback includes a native supervised peer backed by a live supervision record."""
+    repo = tmp_path / "disk-native-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_dir = tmp_path / "coms"
+    coms_projects = coms_dir / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    peers_dir = coms_dir / "peers"
+    agents_dir.mkdir(parents=True)
+    peers_dir.mkdir(parents=True)
+
+    (agents_dir / "tui.json").write_text(
+        json.dumps({"name": "main-session", "pid": os.getpid(), "cwd": str(repo), "origin": "auto"}),
+        encoding="utf-8",
+    )
+    (agents_dir / "native.json").write_text(
+        json.dumps({"name": "native-worker", "pid": os.getpid(), "cwd": str(repo), "busy": False}),
+        encoding="utf-8",
+    )
+    (peers_dir / f"native-worker@{slug}.json").write_text(
+        json.dumps({"cname": "native-worker", "project": slug, "pid": 999990, "childPid": os.getpid()}),
+        encoding="utf-8",
+    )
+
+    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
+    assert [p["name"] for p in peers] == ["native-worker"]
+
+
+def test_collect_coms_peers_disk_fallback_keeps_podman_supervised_peer(tmp_path: Path) -> None:
+    """Disk fallback includes a live Podman supervised peer identified by its container."""
+    repo = tmp_path / "disk-podman-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_projects = tmp_path / "coms" / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    agents_dir.mkdir(parents=True)
+
+    (agents_dir / "podman.json").write_text(
+        json.dumps({
+            "name": "podman-worker",
+            "pid": 1,
+            "host_pid": os.getpid(),
+            "container": "pi-peer-disk-podman-worker-abcdef12",
+            "cwd": str(repo),
+            "busy": True,
+        }),
+        encoding="utf-8",
+    )
+
+    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
+    assert [p["name"] for p in peers] == ["podman-worker"]
+    assert peers[0]["container"] == "pi-peer-disk-podman-worker-abcdef12"
+
+
+def test_collect_coms_peers_disk_fallback_keeps_explicit_supervised_flag(tmp_path: Path) -> None:
+    """Disk fallback includes an agent that explicitly sets `supervised: True`."""
+    repo = tmp_path / "disk-explicit-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_projects = tmp_path / "coms" / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    agents_dir.mkdir(parents=True)
+
+    (agents_dir / "explicit.json").write_text(
+        json.dumps({"name": "explicit-worker", "pid": os.getpid(), "supervised": True, "cwd": str(repo)}),
+        encoding="utf-8",
+    )
+
+    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
+    assert [p["name"] for p in peers] == ["explicit-worker"]
+
+
+def test_collect_coms_peers_disk_fallback_ignores_retired_supervision_record(tmp_path: Path) -> None:
+    """Disk fallback ignores a retired supervision record whose name matches an interactive TUI session."""
+    repo = tmp_path / "disk-retired-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_dir = tmp_path / "coms"
+    coms_projects = coms_dir / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    peers_dir = coms_dir / "peers"
+    agents_dir.mkdir(parents=True)
+    peers_dir.mkdir(parents=True)
+
+    (agents_dir / "retired-name.json").write_text(
+        json.dumps({"name": "retired-name", "pid": os.getpid(), "cwd": str(repo), "origin": "auto"}),
+        encoding="utf-8",
+    )
+    (peers_dir / f"retired-name@{slug}.json").write_text(
+        json.dumps({
+            "cname": "retired-name",
+            "project": slug,
+            "pid": os.getpid(),
+            "childPid": os.getpid(),
+            "stoppedAt": "2026-01-01T00:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+
+    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
+
+
+def test_collect_coms_peers_disk_fallback_excludes_interactive_sharing_name_with_live_supervisor(
+    tmp_path: Path,
+) -> None:
+    """Disk fallback excludes an interactive agent sharing a name with a live supervisor unless PID/session matches."""
+    repo = tmp_path / "disk-shared-name-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_dir = tmp_path / "coms"
+    coms_projects = coms_dir / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    peers_dir = coms_dir / "peers"
+    agents_dir.mkdir(parents=True)
+    peers_dir.mkdir(parents=True)
+
+    (agents_dir / "interactive.json").write_text(
+        json.dumps({
+            "name": "shared-name",
+            "pid": os.getpid(),
+            "pi_session_id": "tui-sess",
+            "cwd": str(repo),
+            "origin": "auto",
+        }),
+        encoding="utf-8",
+    )
+    (peers_dir / f"shared-name@{slug}.json").write_text(
+        json.dumps({
+            "cname": "shared-name",
+            "project": slug,
+            "pid": os.getppid(),
+            "childPid": 999997,
+            "piSessionId": "supervised-sess",
+        }),
+        encoding="utf-8",
+    )
+
+    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []

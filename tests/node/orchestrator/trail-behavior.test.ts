@@ -166,9 +166,12 @@ describe("Automatic retrieval never satisfies the navigation gate", () => {
       const r = register({ results: [{ stdout: ASK_OUTPUT }] });
       const c = await start(r, ctx(root));
       const event = promptEvent("locate the authentication implementation");
-      await r.handlers.get("before_agent_start")![0](event, c);
+      const result = await r.handlers.get("before_agent_start")![0](event, c);
       // Retrieval did run and did record a pointer for this turn...
-      assert.match(event.systemPromptOptions.sections.trail, /src\/auth\.ts:12/);
+      assert.equal(event.systemPromptOptions.sections.trail, undefined);
+      assert.equal(result?.message?.customType, "trail-turn-context");
+      assert.equal(result?.message?.display, false);
+      assert.match(result?.message?.content ?? "", /src\/auth\.ts:12/);
       // ...yet an indexed file that is not an injected pointer stays blocked.
       const read = await toolCall(r, c, { toolName: "read", input: { path: "src/other.ts" } });
       assert.equal(blocked(read), true);
@@ -287,9 +290,12 @@ describe("Custom-message turns (a subagent task)", () => {
       const r = register({ results: [{ stdout: ASK_OUTPUT }] });
       const c = await start(r, ctx(root));
       const event = customEvent({ content: [{ type: "text", text: "locate the authentication implementation" }] });
-      await r.handlers.get("before_agent_start")![0](event, c);
+      const result = await r.handlers.get("before_agent_start")![0](event, c);
       assert.deepEqual(r.calls.map(call => call.args[0]), ["ask"], "a task prompt runs retrieval, it is not a control prompt");
-      assert.match(event.systemPromptOptions.sections.trail, /src\/auth\.ts:12/);
+      assert.equal(event.systemPromptOptions.sections.trail, undefined);
+      assert.equal(result?.message?.customType, "trail-turn-context");
+      assert.equal(result?.message?.display, false);
+      assert.match(result?.message?.content ?? "", /src\/auth\.ts:12/);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -386,11 +392,12 @@ describe("Query clamping (a long prompt is a query, not an absence)", () => {
       const r = register({ logger: log.logger, results: [{ stdout: ASK_OUTPUT }] });
       const c = await start(r, ctx(root));
       const event = promptEvent(longTask());
-      await r.handlers.get("before_agent_start")![0](event, c);
+      const result = await r.handlers.get("before_agent_start")![0](event, c);
       assert.equal(log.enters[0].querySource, "prompt");
       assert.ok(log.enters[0].queryLength > 1_500 && log.enters[0].queryLength <= 2_000, `the query is clamped, not dropped (${log.enters[0].queryLength})`);
       assert.deepEqual(r.calls.map(call => call.args[0]), ["ask"], "a long prompt still runs retrieval");
-      assert.match(event.systemPromptOptions.sections.trail, /src\/auth\.ts:12/);
+      assert.equal(event.systemPromptOptions.sections.trail, undefined);
+      assert.match(result?.message?.content ?? "", /src\/auth\.ts:12/);
       assert.equal(blocked(await toolCall(r, c, { toolName: "read", input: { path: "src/other.ts" } })), true);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
@@ -402,11 +409,12 @@ describe("Query clamping (a long prompt is a query, not an absence)", () => {
       const r = register({ logger: log.logger, results: [{ stdout: ASK_OUTPUT }] });
       const c = await start(r, ctx(root));
       const event = customEvent({ content: [{ type: "text", text: longTask() }] });
-      await r.handlers.get("before_agent_start")![0](event, c);
+      const result = await r.handlers.get("before_agent_start")![0](event, c);
       assert.equal(log.enters[0].querySource, "custom_message");
       assert.ok(log.enters[0].queryLength > 1_500 && log.enters[0].queryLength <= 2_000, `clamped (${log.enters[0].queryLength})`);
       assert.deepEqual(r.calls.map(call => call.args[0]), ["ask"]);
-      assert.match(event.systemPromptOptions.sections.trail, /src\/auth\.ts:12/);
+      assert.equal(event.systemPromptOptions.sections.trail, undefined);
+      assert.match(result?.message?.content ?? "", /src\/auth\.ts:12/);
       assert.equal(blocked(await toolCall(r, c, { toolName: "read", input: { path: "src/other.ts" } })), true);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
@@ -494,10 +502,11 @@ describe("Navigation gate fails open", () => {
       const r = register({ results: [{ code: 1, stderr: "boom" }] });
       const c = await start(r, ctx(root));
       const event = promptEvent("locate the authentication implementation");
-      await r.handlers.get("before_agent_start")![0](event, c);
-      assert.match(event.systemPromptOptions.sections.trail, /Retrieval failed/);
-      assert.match(event.systemPromptOptions.sections.trail, /trail_find_code/);
-      assert.match(event.systemPromptOptions.sections.trail, /raw navigation is available/i);
+      const result = await r.handlers.get("before_agent_start")![0](event, c);
+      assert.equal(event.systemPromptOptions.sections.trail, undefined);
+      assert.match(result?.message?.content ?? "", /Retrieval failed/);
+      assert.match(result?.message?.content ?? "", /trail_find_code/);
+      assert.match(result?.message?.content ?? "", /raw navigation is available/i);
       assert.equal(await toolCall(r, c, { toolName: "read", input: { path: "src/other.ts" } }), undefined);
       assert.equal(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate" } }), undefined);
     } finally { rmSync(root, { recursive: true, force: true }); }
@@ -721,12 +730,15 @@ describe("Fresh checkout map build", () => {
       const r = register({ logger: log.logger });
       const c = await start(r, ctx(root));
       const event = promptEvent("locate the authentication implementation");
-      await r.handlers.get("before_agent_start")![0](event, c);
+      const result = await r.handlers.get("before_agent_start")![0](event, c);
       assert.deepEqual(r.calls.map(call => call.args[0]), ["build"], "one bounded build, no retrieval");
       assert.equal(log.exits.at(-1)!.decision, "graph_building");
       assert.ok(c.status.some(status => /syncing/.test(status.text ?? "")), "the footer says the map is being built");
-      assert.match(event.systemPromptOptions.sections.trail, /trail build/);
-      assert.match(event.systemPromptOptions.sections.trail, /trail_find_code/);
+      assert.equal(event.systemPromptOptions.sections.trail, undefined);
+      assert.equal(result?.message?.customType, "trail-turn-context");
+      assert.equal(result?.message?.display, false);
+      assert.match(result?.message?.content ?? "", /trail build/);
+      assert.match(result?.message?.content ?? "", /trail_find_code/);
       assert.equal(await toolCall(r, c, { toolName: "read", input: { path: "src/other.ts" } }), undefined, "fail open while it builds");
       // A second prompt never starts a second build.
       await r.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), c);
@@ -755,10 +767,11 @@ describe("Fresh checkout map build", () => {
       const r = register({ logger: log.logger });
       const c = await start(r, ctx(worktree));
       const event = promptEvent("locate the authentication implementation");
-      await r.handlers.get("before_agent_start")![0](event, c);
+      const result = await r.handlers.get("before_agent_start")![0](event, c);
       assert.deepEqual(r.calls.map(call => call.args[0]), ["build"], "one background build, never a seed of a map that does not exist");
       assert.equal(log.exits.at(-1)!.decision, "graph_building");
-      assert.match(event.systemPromptOptions.sections.trail, /trail build/);
+      assert.equal(event.systemPromptOptions.sections.trail, undefined);
+      assert.match(result?.message?.content ?? "", /trail build/);
       assert.equal(await toolCall(r, c, { toolName: "read", input: { path: "src/other.ts" } }), undefined, "the turn fails open");
       assert.equal(await toolCall(r, c, { toolName: "bash", input: { command: "rg authenticate" } }), undefined, "no gate is armed");
     } finally { rmSync(worktree, { recursive: true, force: true }); rmSync(main, { recursive: true, force: true }); }
@@ -773,13 +786,14 @@ describe("Query fallback for long prompts", () => {
       const r = register({ logger: log.logger, results: [{ stdout: JSON.stringify({ hits: [] }) }, { stdout: ASK_OUTPUT }] });
       const c = await start(r, ctx(root));
       const event = promptEvent(longTask());
-      await r.handlers.get("before_agent_start")![0](event, c);
+      const result = await r.handlers.get("before_agent_start")![0](event, c);
       const asks = r.calls.filter(call => call.args[0] === "ask");
       assert.equal(asks.length, 2, "one clamped attempt plus one keyword-shaped fallback");
       const fallback = String(asks[1]!.args[1]);
       assert.ok(fallback.length <= 200, `the fallback stays keyword-shaped (${fallback.length})`);
       assert.ok(fallback.startsWith("locate the authentication implementation"), fallback);
-      assert.match(event.systemPromptOptions.sections.trail, /src\/auth\.ts:12/);
+      assert.equal(event.systemPromptOptions.sections.trail, undefined);
+      assert.match(result?.message?.content ?? "", /src\/auth\.ts:12/);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

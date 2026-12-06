@@ -342,6 +342,8 @@ const PASSIVE_CUSTOM_TYPES = new Set([
 const MID_TURN_CUSTOM_TYPES = new Set([
   "standing-project-memory",
   "orchestrator-turn-context",
+  "trail-turn-context",
+  "review-lessons-turn-context",
   "magic-keyword-notice",
   "advisor-watchdog-note",
   "enforcement-violation",
