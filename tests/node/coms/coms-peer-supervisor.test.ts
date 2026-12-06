@@ -34,6 +34,8 @@ interface Harness {
   ready: string;
   envFile: string;
   agentDirFile: string;
+  instanceIdFile: string;
+  spawnInstanceIdFile: string;
 }
 
 /** A throw-away HOME + coms dir + a stub `pi` whose SIGTERM behaviour the test controls. */
@@ -47,6 +49,8 @@ function harness({ ignoreSigterm = false, exitAfterMs = 200 }: { ignoreSigterm?:
   const ready = join(root, "ready");
   const envFile = join(root, "child-env.txt");
   const agentDirFile = join(root, "child-agent-dir.txt");
+  const instanceIdFile = join(root, "child-instance-id.txt");
+  const spawnInstanceIdFile = join(root, "child-spawn-instance-id.txt");
   mkdirSync(home, { recursive: true });
   mkdirSync(bin, { recursive: true });
   mkdirSync(coms, { recursive: true });
@@ -54,10 +58,10 @@ function harness({ ignoreSigterm = false, exitAfterMs = 200 }: { ignoreSigterm?:
   const trap = ignoreSigterm ? "trap '' TERM" : `trap 'touch ${marker}; sleep ${exitAfterMs / 1000}; exit 0' TERM`;
   writeFileSync(
     join(bin, "pi"),
-    `#!/bin/sh\n${trap}\nprintf '%s' "$PI_COMS_SUPERVISED_PEER" > "${envFile}"\nprintf '%s' "\${PI_CODING_AGENT_DIR-<unset>}" > "${agentDirFile}"\ntouch ${ready}\nwhile :; do sleep 0.05; done\n`,
+    `#!/bin/sh\n${trap}\nprintf '%s' "$PI_COMS_SUPERVISED_PEER" > "${envFile}"\nprintf '%s' "\${PI_CODING_AGENT_DIR-<unset>}" > "${agentDirFile}"\nprintf '%s' "\${PI_COMS_INSTANCE_ID-<unset>}" > "${instanceIdFile}"\nprintf '%s' "\${PI_COMS_SPAWN_INSTANCE_ID-<unset>}" > "${spawnInstanceIdFile}"\ntouch ${ready}\nwhile :; do sleep 0.05; done\n`,
   );
   chmodSync(join(bin, "pi"), 0o755);
-  return { root, home, bin, coms, marker, ready, envFile, agentDirFile };
+  return { root, home, bin, coms, marker, ready, envFile, agentDirFile, instanceIdFile, spawnInstanceIdFile };
 }
 
 /** `timeoutMs` reaches the supervisor as the string env var, so a test may pass garbage there. */
@@ -250,6 +254,16 @@ describe("coms-peer-supervisor shutdown", () => {
       envOverrides: { PI_CODING_AGENT_DIR: undefined },
     });
     assert.equal(readFileSync(h.agentDirFile, "utf8"), "<unset>");
+    assert.equal(await stopAndWait(child), 0);
+  });
+
+  it("#1680: adopts valid PI_COMS_SPAWN_INSTANCE_ID as PI_COMS_INSTANCE_ID and strips it from child env", async () => {
+    const h = harness({ exitAfterMs: 100 });
+    const child = await startedPeer(h, {
+      envOverrides: { PI_COMS_SPAWN_INSTANCE_ID: "spawn-inst-1680-abc" },
+    });
+    assert.equal(readFileSync(h.instanceIdFile, "utf8"), "spawn-inst-1680-abc");
+    assert.equal(readFileSync(h.spawnInstanceIdFile, "utf8"), "<unset>");
     assert.equal(await stopAndWait(child), 0);
   });
 });

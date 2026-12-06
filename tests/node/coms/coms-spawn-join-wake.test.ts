@@ -30,12 +30,14 @@ interface SendMessageCall {
 
 interface FakeChild extends EventEmitter {
   pid: number;
+  spawnInstanceId?: string;
   unref: () => void;
 }
 
-function createFakeChild(pid = 42420): FakeChild {
+function createFakeChild(pid = 42420, spawnInstanceId?: string): FakeChild {
   const emitter = new EventEmitter() as FakeChild;
   emitter.pid = pid;
+  emitter.spawnInstanceId = spawnInstanceId;
   emitter.unref = () => {};
   return emitter;
 }
@@ -176,10 +178,11 @@ async function makeRegistryEntry(
     queue_depth: overrides.queue_depth ?? 0,
     context_used_pct: overrides.context_used_pct ?? 10,
     heartbeat_at: overrides.heartbeat_at ?? new Date().toISOString(),
+    ...(overrides.instance_id ? { instance_id: overrides.instance_id } : {}),
   };
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 2_500, label = "condition"): Promise<void> {
+async function waitFor(predicate: () => boolean, label = "condition", timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
@@ -198,9 +201,7 @@ afterEach(async () => {
   resetSessionBridge({ all: true });
 });
 
-async function startRegisteredSpawner(opts: {
-  project: string;
-  name?: string;
+async function setupRegisteredWrapper(opts: {
   sessionId?: string;
   pendingSpawnTtlMs?: number;
   spawnProcess?: (...args: any[]) => any;
@@ -217,6 +218,7 @@ async function startRegisteredSpawner(opts: {
     else process.env.PI_COMS_SUPERVISED_PEER = prevSupervised;
   });
 
+  const children: FakeChild[] = [];
   const pi = createFakePi();
   let registered!: ReturnType<typeof registerComs>;
   withSubagentChildEnv(undefined, () => {
@@ -226,7 +228,11 @@ async function startRegisteredSpawner(opts: {
         sessionId: opts.sessionId ?? "spawner-sid",
         registerSignalHandlers: false,
         pendingSpawnTtlMs: opts.pendingSpawnTtlMs,
-        spawnProcess: opts.spawnProcess as any,
+        spawnProcess: (opts.spawnProcess ?? ((_cmd: string, _args: string[], spawnOpts?: { env?: NodeJS.ProcessEnv }) => {
+          const child = createFakeChild(51000 + children.length, spawnOpts?.env?.PI_COMS_SPAWN_INSTANCE_ID);
+          children.push(child);
+          return child;
+        })) as any,
         readSetting: ((_cwd: string, key: string) => {
           if (key === "coms_peer_sandbox") return "off";
           if (key === "coms_max_concurrent_peers") return 5;
@@ -238,17 +244,6 @@ async function startRegisteredSpawner(opts: {
 
   const ctx = makeCtx(workspace, opts.sessionId ?? "spawner-sid");
   await pi.handlers.get("session_start")?.({ reason: "startup" }, ctx);
-  const startTool = pi.tools.get("coms_start");
-  assert.ok(startTool, "coms_start tool registered");
-  const startRes = await startTool.execute(
-    "start-1",
-    { cname: opts.name ?? "orchestrator", project: opts.project },
-    undefined,
-    undefined,
-    ctx,
-  );
-  assert.equal(startRes.details.ok, true, `coms_start failed: ${startRes.content?.[0]?.text}`);
-  assert.equal(registered.runtime.getSelf()?.project, opts.project, "coms runtime started on expected project");
 
   cleanups.push(async () => {
     await registered.runtime.stop({ reason: "stop" });
@@ -259,16 +254,38 @@ async function startRegisteredSpawner(opts: {
     ctx,
     workspace,
     comsDir,
+    children,
     registry: new ComsRegistry(comsDir),
     registered,
   };
 }
 
+async function startRegisteredSpawner(opts: {
+  project: string;
+  name?: string;
+  sessionId?: string;
+  pendingSpawnTtlMs?: number;
+  spawnProcess?: (...args: any[]) => any;
+}) {
+  const setup = await setupRegisteredWrapper(opts);
+  const startTool = setup.pi.tools.get("coms_start");
+  assert.ok(startTool, "coms_start tool registered");
+  const startRes = await startTool.execute(
+    "start-1",
+    { cname: opts.name ?? "orchestrator", project: opts.project },
+    undefined,
+    undefined,
+    setup.ctx,
+  );
+  assert.equal(startRes.details.ok, true, `coms_start failed: ${startRes.content?.[0]?.text}`);
+  assert.equal(setup.registered.runtime.getSelf()?.project, opts.project, "coms runtime started on expected project");
+  return setup;
+}
+
 describe("coms spawned-peer join wake (#1680)", () => {
   it("wakes spawning session with followUp turn when its spawned peer joins", async () => {
-    const { pi, comsDir, registry } = await startRegisteredSpawner({
+    const { pi, comsDir, children, registry } = await startRegisteredSpawner({
       project: "proj-wake-once",
-      spawnProcess: () => createFakeChild(51001),
     });
 
     const spawnTool = pi.tools.get("coms_peer_spawn");
@@ -278,17 +295,18 @@ describe("coms spawned-peer join wake (#1680)", () => {
       purpose: "build PR",
     });
     assert.equal(spawnRes.details.ok, true);
+    assert.ok(children[0]?.spawnInstanceId, "spawn passes PI_COMS_SPAWN_INSTANCE_ID");
 
     const entry = await makeRegistryEntry(comsDir, {
       coms_session_id: "worker-a-sid-1",
       name: "worker-a",
       purpose: "build PR",
+      instance_id: children[0]!.spawnInstanceId,
     });
     registry.writeEntryAtomic(entry, "proj-wake-once");
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "initial spawned peer join notification",
     );
 
@@ -299,9 +317,8 @@ describe("coms spawned-peer join wake (#1680)", () => {
   });
 
   it("stays silent on subsequent heartbeat updates for a joined spawned peer", async () => {
-    const { pi, comsDir, registry } = await startRegisteredSpawner({
+    const { pi, comsDir, children, registry } = await startRegisteredSpawner({
       project: "proj-wake-hb",
-      spawnProcess: () => createFakeChild(51011),
     });
 
     const spawnTool = pi.tools.get("coms_peer_spawn");
@@ -310,12 +327,12 @@ describe("coms spawned-peer join wake (#1680)", () => {
     const entry = await makeRegistryEntry(comsDir, {
       coms_session_id: "worker-hb-sid-1",
       name: "worker-hb",
+      instance_id: children[0]!.spawnInstanceId,
     });
     registry.writeEntryAtomic(entry, "proj-wake-hb");
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "initial join before heartbeat",
     );
 
@@ -331,9 +348,8 @@ describe("coms spawned-peer join wake (#1680)", () => {
   });
 
   it("consumes pending spawn marker one-shot so a reconnecting peer stays non-waking", async () => {
-    const { pi, comsDir, registry } = await startRegisteredSpawner({
+    const { pi, comsDir, children, registry } = await startRegisteredSpawner({
       project: "proj-wake-reconnect",
-      spawnProcess: () => createFakeChild(51012),
     });
 
     const spawnTool = pi.tools.get("coms_peer_spawn");
@@ -342,19 +358,18 @@ describe("coms spawned-peer join wake (#1680)", () => {
     const entry1 = await makeRegistryEntry(comsDir, {
       coms_session_id: "worker-rec-sid-1",
       name: "worker-rec",
+      instance_id: children[0]!.spawnInstanceId,
     });
     registry.writeEntryAtomic(entry1, "proj-wake-reconnect");
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "initial join before reconnect",
     );
 
     unlinkSync(join(registry.projectAgentsDir("proj-wake-reconnect"), "worker-rec-sid-1.json"));
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === "coms-peer-left"),
-      2_500,
       "peer left notification",
     );
 
@@ -362,12 +377,12 @@ describe("coms spawned-peer join wake (#1680)", () => {
       coms_session_id: "worker-rec-sid-2",
       name: "worker-rec",
       purpose: "reconnected",
+      instance_id: children[0]!.spawnInstanceId,
     });
     registry.writeEntryAtomic(entry2, "proj-wake-reconnect");
 
     await waitFor(
       () => pi.sendMessageCalls.filter((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE).length === 2,
-      2_500,
       "reconnected peer join notification",
     );
 
@@ -379,10 +394,8 @@ describe("coms spawned-peer join wake (#1680)", () => {
   it("keeps triggerTurn: false when an unrelated peer joins", async () => {
     const { pi, comsDir, registry } = await startRegisteredSpawner({
       project: "proj-unrelated",
-      spawnProcess: () => createFakeChild(51002),
     });
 
-    // Spawn a different peer name so pending map is non-empty, then join an unrelated peer.
     const spawnTool = pi.tools.get("coms_peer_spawn");
     await spawnTool.execute("sp-2", { cname: "expected-worker", project: "proj-unrelated" });
 
@@ -393,7 +406,6 @@ describe("coms spawned-peer join wake (#1680)", () => {
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "unrelated peer join notification",
     );
 
@@ -402,15 +414,84 @@ describe("coms spawned-peer join wake (#1680)", () => {
     assert.deepEqual(joined[0]!.opts, { triggerTurn: false });
   });
 
+  it("does not let an unrelated same-name peer steal the spawned child's wake marker", async () => {
+    const { pi, comsDir, children, registry } = await startRegisteredSpawner({
+      project: "proj-instance-match",
+    });
+
+    const spawnTool = pi.tools.get("coms_peer_spawn");
+    await spawnTool.execute("sp-inst", { cname: "shared-name", project: "proj-instance-match" });
+
+    // Unrelated session with the same name (different/absent instance_id) joins first -> must NOT wake or consume marker.
+    registry.writeEntryAtomic(
+      await makeRegistryEntry(comsDir, {
+        coms_session_id: "impostor-sid",
+        name: "shared-name",
+        instance_id: "unrelated-instance-id",
+      }),
+      "proj-instance-match",
+    );
+
+    await waitFor(
+      () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
+      "unrelated same-name peer join",
+    );
+
+    // Real spawned child registers with matching instance_id -> must STILL wake the spawner.
+    registry.writeEntryAtomic(
+      await makeRegistryEntry(comsDir, {
+        coms_session_id: "real-child-sid",
+        name: "shared-name",
+        instance_id: children[0]!.spawnInstanceId,
+      }),
+      "proj-instance-match",
+    );
+
+    await waitFor(
+      () => pi.sendMessageCalls.filter((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE).length === 2,
+      "real spawned child join",
+    );
+
+    const joined = pi.sendMessageCalls.filter((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE);
+    assert.deepEqual(joined[0]!.opts, { triggerTurn: false });
+    assert.deepEqual(joined[1]!.opts, { deliverAs: "followUp", triggerTurn: true });
+  });
+
+  it("preserves first spawn's wake marker when an overlapping second same-name spawn fails", async () => {
+    const { pi, comsDir, children, registry } = await startRegisteredSpawner({
+      project: "proj-overlap-second-fails",
+    });
+
+    const spawnTool = pi.tools.get("coms_peer_spawn");
+    await spawnTool.execute("sp-o1", { cname: "overlap-worker", project: "proj-overlap-second-fails" });
+    await spawnTool.execute("sp-o2", { cname: "overlap-worker", project: "proj-overlap-second-fails" });
+    assert.equal(children.length, 2);
+
+    // Second spawn fails before first child finishes starting -> must NOT clear first spawn's marker.
+    children[1]!.emit("error", new Error("duplicate launch failed"));
+
+    registry.writeEntryAtomic(
+      await makeRegistryEntry(comsDir, {
+        coms_session_id: "overlap-child-1",
+        name: "overlap-worker",
+        instance_id: children[0]!.spawnInstanceId,
+      }),
+      "proj-overlap-second-fails",
+    );
+
+    await waitFor(
+      () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
+      "first overlapping spawn join",
+    );
+
+    const joined = pi.sendMessageCalls.filter((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE);
+    assert.equal(joined.length, 1);
+    assert.deepEqual(joined[0]!.opts, { deliverAs: "followUp", triggerTurn: true });
+  });
+
   it("clears pending marker on spawn failure so a later peer with the same name stays triggerTurn: false", async () => {
-    const children: FakeChild[] = [];
-    const { pi, comsDir, registry } = await startRegisteredSpawner({
+    const { pi, comsDir, children, registry } = await startRegisteredSpawner({
       project: "proj-fail-clear",
-      spawnProcess: () => {
-        const c = createFakeChild(51003);
-        children.push(c);
-        return c;
-      },
     });
 
     const spawnTool = pi.tools.get("coms_peer_spawn");
@@ -418,18 +499,19 @@ describe("coms spawned-peer join wake (#1680)", () => {
     assert.equal(spawnRes.details.ok, true);
     assert.equal(children.length, 1, "child process created");
 
-    // Simulate supervisor crashing before peer registers (onSpawnFailure path).
     children[0]!.emit("error", new Error("spawn ENOENT"));
 
-    // Later an unrelated peer with the same name joins -> must NOT wake the session.
     registry.writeEntryAtomic(
-      await makeRegistryEntry(comsDir, { coms_session_id: "flaky-sid-1", name: "flaky-worker" }),
+      await makeRegistryEntry(comsDir, {
+        coms_session_id: "flaky-sid-1",
+        name: "flaky-worker",
+        instance_id: children[0]!.spawnInstanceId,
+      }),
       "proj-fail-clear",
     );
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "join notification after failed spawn",
     );
 
@@ -457,7 +539,6 @@ describe("coms spawned-peer join wake (#1680)", () => {
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "join notification after synchronous spawn throw",
     );
 
@@ -467,10 +548,9 @@ describe("coms spawned-peer join wake (#1680)", () => {
   });
 
   it("does not wake the session after the pending spawn TTL expires", async () => {
-    const { pi, comsDir, registry } = await startRegisteredSpawner({
+    const { pi, comsDir, children, registry } = await startRegisteredSpawner({
       project: "proj-ttl-expire",
       pendingSpawnTtlMs: 30,
-      spawnProcess: () => createFakeChild(51004),
     });
 
     const spawnTool = pi.tools.get("coms_peer_spawn");
@@ -480,13 +560,16 @@ describe("coms spawned-peer join wake (#1680)", () => {
     await new Promise((r) => setTimeout(r, 80));
 
     registry.writeEntryAtomic(
-      await makeRegistryEntry(comsDir, { coms_session_id: "slow-sid-1", name: "slow-worker" }),
+      await makeRegistryEntry(comsDir, {
+        coms_session_id: "slow-sid-1",
+        name: "slow-worker",
+        instance_id: children[0]!.spawnInstanceId,
+      }),
       "proj-ttl-expire",
     );
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "join notification after TTL expiry",
     );
 
@@ -510,7 +593,6 @@ describe("coms spawned-peer join wake (#1680)", () => {
       await runtime.stop({ reason: "stop" });
     });
 
-    // Boot as the sole/first peer in the project (0 existing peers).
     const self = await runtime.start(makeCtx(workspace, "solo-first-sid"), {
       flags: { cname: "solo-host", project: "proj-first-peer" },
       origin: "auto",
@@ -522,7 +604,6 @@ describe("coms spawned-peer join wake (#1680)", () => {
     assert.deepEqual(welcome.opts, { triggerTurn: false });
     assert.match(welcome.msg.content ?? "", /none yet — you are the first peer/);
 
-    // Mark spawned peer and register the very first peer in this project.
     runtime.markPendingSpawnedPeer("proj-first-peer", "first-worker");
     const registry = new ComsRegistry(comsDir);
     registry.writeEntryAtomic(
@@ -532,7 +613,6 @@ describe("coms spawned-peer join wake (#1680)", () => {
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "first-peer spawned join wake notification",
     );
 
@@ -542,16 +622,81 @@ describe("coms spawned-peer join wake (#1680)", () => {
     assert.match(joined[0]!.msg.content ?? "", /📡 Peer joined: first-worker/);
   });
 
+  it("wakes spawner on coms_start when a peer spawned before connection already registered", async () => {
+    const { pi, ctx, comsDir, children, registry } = await setupRegisteredWrapper({});
+
+    const spawnTool = pi.tools.get("coms_peer_spawn");
+    const spawnRes = await spawnTool.execute("sp-early", { cname: "early-worker", project: "proj-pre-connect" });
+    assert.equal(spawnRes.details.ok, true);
+
+    // Child registers BEFORE this session calls coms_start.
+    registry.writeEntryAtomic(
+      await makeRegistryEntry(comsDir, {
+        coms_session_id: "early-worker-sid",
+        name: "early-worker",
+        instance_id: children[0]!.spawnInstanceId,
+      }),
+      "proj-pre-connect",
+    );
+
+    const startTool = pi.tools.get("coms_start");
+    const startRes = await startTool.execute(
+      "start-after-spawn",
+      { cname: "orchestrator", project: "proj-pre-connect" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(startRes.details.ok, true);
+
+    const joined = pi.sendMessageCalls.filter((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE);
+    assert.equal(joined.length, 1);
+    assert.deepEqual(joined[0]!.opts, { deliverAs: "followUp", triggerTurn: true });
+    assert.match(joined[0]!.msg.content ?? "", /📡 Peer joined: early-worker/);
+  });
+
+  it("wakes spawner when a peer spawned into another project joins", async () => {
+    const { pi, comsDir, children, registry } = await startRegisteredSpawner({
+      project: "proj-host-main",
+    });
+
+    const spawnTool = pi.tools.get("coms_peer_spawn");
+    const spawnRes = await spawnTool.execute("sp-cross", {
+      cname: "cross-worker",
+      project: "proj-remote-target",
+      purpose: "cross-project job",
+    });
+    assert.equal(spawnRes.details.ok, true);
+
+    registry.writeEntryAtomic(
+      await makeRegistryEntry(comsDir, {
+        coms_session_id: "cross-worker-sid",
+        name: "cross-worker",
+        purpose: "cross-project job",
+        instance_id: children[0]!.spawnInstanceId,
+      }),
+      "proj-remote-target",
+    );
+
+    await waitFor(
+      () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
+      "cross-project spawned peer join notification",
+    );
+
+    const joined = pi.sendMessageCalls.filter((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE);
+    assert.equal(joined.length, 1);
+    assert.deepEqual(joined[0]!.opts, { deliverAs: "followUp", triggerTurn: true });
+    assert.match(joined[0]!.msg.content ?? "", /📡 Peer joined: cross-worker/);
+  });
+
   it("clears pending spawn markers on shutdown so stop + restart does not wake for stale spawns", async () => {
-    const { pi, ctx, comsDir, registry, registered } = await startRegisteredSpawner({
+    const { pi, ctx, comsDir, children, registry, registered } = await startRegisteredSpawner({
       project: "proj-shutdown-clear",
-      spawnProcess: () => createFakeChild(51005),
     });
 
     const spawnTool = pi.tools.get("coms_peer_spawn");
     await spawnTool.execute("sp-stop", { cname: "post-stop-worker", project: "proj-shutdown-clear" });
 
-    // Stop COMS, then restart COMS in the same session.
     await registered.runtime.stop({ reason: "stop" });
     const self = await registered.runtime.start(ctx, {
       flags: { cname: "orchestrator", project: "proj-shutdown-clear" },
@@ -560,13 +705,16 @@ describe("coms spawned-peer join wake (#1680)", () => {
     assert.ok(self, "restarted runtime");
 
     registry.writeEntryAtomic(
-      await makeRegistryEntry(comsDir, { coms_session_id: "post-stop-sid", name: "post-stop-worker" }),
+      await makeRegistryEntry(comsDir, {
+        coms_session_id: "post-stop-sid",
+        name: "post-stop-worker",
+        instance_id: children[0]!.spawnInstanceId,
+      }),
       "proj-shutdown-clear",
     );
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "join notification after stop/restart",
     );
 
@@ -576,14 +724,8 @@ describe("coms spawned-peer join wake (#1680)", () => {
   });
 
   it("does not let a stale child exit clear a newer spawn marker for the same peer", async () => {
-    const children: FakeChild[] = [];
-    const { pi, comsDir, registry } = await startRegisteredSpawner({
+    const { pi, comsDir, children, registry } = await startRegisteredSpawner({
       project: "proj-token-safety",
-      spawnProcess: () => {
-        const c = createFakeChild(51010 + children.length);
-        children.push(c);
-        return c;
-      },
     });
 
     const spawnTool = pi.tools.get("coms_peer_spawn");
@@ -593,17 +735,19 @@ describe("coms spawned-peer join wake (#1680)", () => {
     assert.equal(secondRes.details.ok, true);
     assert.equal(children.length, 2);
 
-    // Older child exits after newer spawn started -> must NOT clear spawn #2's pending marker.
     children[0]!.emit("exit", 1, null);
 
     registry.writeEntryAtomic(
-      await makeRegistryEntry(comsDir, { coms_session_id: "retry-sid-2", name: "retry-worker" }),
+      await makeRegistryEntry(comsDir, {
+        coms_session_id: "retry-sid-2",
+        name: "retry-worker",
+        instance_id: children[1]!.spawnInstanceId,
+      }),
       "proj-token-safety",
     );
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "join notification for second spawn after stale first child exit",
     );
 
@@ -615,7 +759,6 @@ describe("coms spawned-peer join wake (#1680)", () => {
   it("does not wake the LLM when a stopped peer is revived via the /coms TUI overlay", async () => {
     const { pi, workspace, comsDir, registry, registered } = await startRegisteredSpawner({
       project: "proj-revive-silent",
-      spawnProcess: () => createFakeChild(51006),
     });
 
     const outcome = await registered.revivePeer({
@@ -644,7 +787,6 @@ describe("coms spawned-peer join wake (#1680)", () => {
 
     await waitFor(
       () => pi.sendMessageCalls.some((c) => c.msg.customType === COMS_PEER_JOINED_CUSTOM_TYPE),
-      2_500,
       "revived peer join notification",
     );
 

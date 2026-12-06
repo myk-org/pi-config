@@ -1598,7 +1598,9 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             // nest same-project supervised peers directly beneath their parent LLM (#1527).
             env.PI_COMS_PARENT_SESSION_ID = `${process.pid}:${process.cwd()}`;
             if (shouldWakeOnJoin) {
-                pendingSpawnToken = runtime.markPendingSpawnedPeer(resolvedProject, trimmedName);
+                const spawnInstanceId = randomUUID();
+                env.PI_COMS_SPAWN_INSTANCE_ID = spawnInstanceId;
+                pendingSpawnToken = runtime.markPendingSpawnedPeer(resolvedProject, trimmedName, { instanceId: spawnInstanceId });
             }
             const child = spawnProcessFn(plan.command[0]!, plan.command.slice(1), { detached: true, stdio: "ignore", env });
             child.on("error", (error: unknown) => {

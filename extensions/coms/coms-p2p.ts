@@ -192,7 +192,7 @@ export interface ComsPeerRuntime {
 	listLocalInboundQueue(): LocalQueueItem[];
 	killLocalInboundQueueItem(msgId: string): Promise<{ killed: true; msg_id: string; sender_name: string } | { killed: false }>;
 	getPeerCards(): ReadonlyArray<ComsPeerCard>;
-	markPendingSpawnedPeer(project: string, name: string): symbol;
+	markPendingSpawnedPeer(project: string, name: string, options?: { instanceId?: string }): symbol;
 	clearPendingSpawnedPeer(project: string, name: string, token?: symbol): void;
 	readonly gatedToolNames: ReadonlySet<string>;
 }
@@ -1361,7 +1361,13 @@ export function createComsPeerRuntime(
 	/** Destructive recovery is valid only after an explicit, short-lived inspect preview. */
 	const queueRecoveryPreviews = new Map<string, { targetSession: string; itemIds: string[]; expiresAt: number }>();
 	/** #1680: peers spawned by THIS session awaiting their first join notification (keyed by `project::name`). */
-	const pendingSpawnedPeers = new Map<string, { expiresAt: number; token: symbol }>();
+	interface PendingSpawnEntry {
+		expiresAt: number;
+		token: symbol;
+		instanceId?: string;
+	}
+	const pendingSpawnedPeers = new Map<string, PendingSpawnEntry[]>();
+	const crossProjectWatchers = new Map<string, { watcher: fs.FSWatcher; expiryTimer: NodeJS.Timeout | null }>();
 	const pendingSpawnTtlMs =
 		typeof options.pendingSpawnTtlMs === "number" && Number.isFinite(options.pendingSpawnTtlMs) && options.pendingSpawnTtlMs >= 0
 			? options.pendingSpawnTtlMs
@@ -1373,42 +1379,233 @@ export function createComsPeerRuntime(
 		return `${proj.trim() || "default"}::${cleanName}`;
 	}
 
-	function pruneExpiredPendingSpawns(now = Date.now()): void {
-		for (const [key, entry] of pendingSpawnedPeers) {
-			if (entry.expiresAt <= now) pendingSpawnedPeers.delete(key);
+	function hasPendingSpawnsForProject(proj: string): boolean {
+		const prefix = `${proj}::`;
+		for (const [key, list] of pendingSpawnedPeers) {
+			if (key.startsWith(prefix) && list.length > 0) return true;
+		}
+		return false;
+	}
+
+	function closeCrossProjectWatcher(proj: string): void {
+		const handle = crossProjectWatchers.get(proj);
+		if (!handle) return;
+		crossProjectWatchers.delete(proj);
+		if (handle.expiryTimer) {
+			try { clearTimeout(handle.expiryTimer); } catch { /* ignore */ }
+		}
+		try { handle.watcher.close(); } catch { /* ignore */ }
+		log.debug("cross_project_spawn_watcher_closed", { project: proj });
+	}
+
+	function closeAllCrossProjectWatchers(): void {
+		for (const proj of [...crossProjectWatchers.keys()]) {
+			closeCrossProjectWatcher(proj);
 		}
 	}
 
-	function markPendingSpawnedPeer(proj: string, peerName: string): symbol {
-		const token = Symbol(`spawn:${proj}::${peerName}`);
-		const key = pendingSpawnKey(proj, peerName);
-		if (!key) return token;
+	function pruneExpiredPendingSpawns(now = Date.now()): void {
+		for (const [key, list] of pendingSpawnedPeers) {
+			const remaining = list.filter((entry) => entry.expiresAt > now);
+			if (remaining.length === 0) pendingSpawnedPeers.delete(key);
+			else if (remaining.length !== list.length) pendingSpawnedPeers.set(key, remaining);
+		}
+		for (const proj of [...crossProjectWatchers.keys()]) {
+			if (!hasPendingSpawnsForProject(proj)) closeCrossProjectWatcher(proj);
+		}
+	}
+
+	function emitPeerJoinedNotification(
+		entry: RegistryEntry,
+		peerProject: string,
+		wakeSpawner: boolean,
+		crossProject = false,
+	): void {
+		const content = `📡 Peer joined: ${entry.name} (${entry.model})${entry.purpose ? ` — ${entry.purpose}` : ""} [${new Date().toISOString()}]`;
+		const msg = {
+			customType: COMS_PEER_JOINED_CUSTOM_TYPE,
+			content,
+			display: true,
+			details: {
+				peer: entry.name,
+				model: entry.model,
+				...(entry.purpose ? { purpose: entry.purpose } : {}),
+			},
+		};
+		try {
+			if (wakeSpawner) {
+				log.info("peer_joined_wake_spawner", {
+					peer: entry.name,
+					project: peerProject,
+					sessionId: entry.coms_session_id,
+					...(crossProject ? { crossProject: true } : {}),
+				});
+				sendTurnMessage(msg, "(empty message)");
+			} else {
+				pi.sendMessage(msg, { triggerTurn: false });
+			}
+		} catch {}
+		try { pi.events.emit("pidash:coms-peer-event", { customType: COMS_PEER_JOINED_CUSTOM_TYPE, content }); } catch {}
+	}
+
+	function consumePendingSpawnedPeer(proj: string, peerName: string, entryInstanceId?: string | null): boolean {
+		const cleanProject = proj.trim() || "default";
+		const key = pendingSpawnKey(cleanProject, peerName);
+		if (!key) return false;
 		const now = Date.now();
 		pruneExpiredPendingSpawns(now);
-		pendingSpawnedPeers.set(key, { expiresAt: now + pendingSpawnTtlMs, token });
-		log.debug("pending_spawn_marked", { project: proj.trim() || "default", peer: peerName.trim(), ttlMs: pendingSpawnTtlMs });
+		const list = pendingSpawnedPeers.get(key);
+		if (!list || list.length === 0) return false;
+		const cleanEntryInstanceId = typeof entryInstanceId === "string" && entryInstanceId.trim()
+			? entryInstanceId.trim()
+			: undefined;
+		let matchIdx = -1;
+		if (cleanEntryInstanceId) {
+			matchIdx = list.findIndex((entry) => entry.instanceId === cleanEntryInstanceId);
+		}
+		if (matchIdx === -1) {
+			matchIdx = list.findIndex((entry) => entry.instanceId === undefined);
+		}
+		if (matchIdx === -1) return false;
+		list.splice(matchIdx, 1);
+		if (list.length === 0) pendingSpawnedPeers.delete(key);
+		if (!hasPendingSpawnsForProject(cleanProject)) closeCrossProjectWatcher(cleanProject);
+		return true;
+	}
+
+	function checkExistingCrossProjectSpawns(proj: string): void {
+		if (!identity || shuttingDown || !hasPendingSpawnsForProject(proj)) return;
+		for (const entry of registry.readEntries(proj)) {
+			if (!entry || !entry.coms_session_id || !entry.name) continue;
+			if (entry.coms_session_id === identity.coms_session_id) continue;
+			if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
+				emitPeerJoinedNotification(entry, proj, true, true);
+			}
+		}
+	}
+
+	function refreshCrossProjectWatcherExpiry(proj: string): void {
+		const handle = crossProjectWatchers.get(proj);
+		if (!handle) return;
+		if (handle.expiryTimer) {
+			try { clearTimeout(handle.expiryTimer); } catch { /* ignore */ }
+			handle.expiryTimer = null;
+		}
+		const prefix = `${proj}::`;
+		let maxExpiresAt = 0;
+		for (const [key, list] of pendingSpawnedPeers) {
+			if (!key.startsWith(prefix)) continue;
+			for (const entry of list) {
+				if (entry.expiresAt > maxExpiresAt) maxExpiresAt = entry.expiresAt;
+			}
+		}
+		if (maxExpiresAt <= 0) {
+			closeCrossProjectWatcher(proj);
+			return;
+		}
+		const delay = Math.max(1, maxExpiresAt - Date.now());
+		handle.expiryTimer = setTimeout(() => {
+			pruneExpiredPendingSpawns();
+		}, delay);
+		try { (handle.expiryTimer as any).unref?.(); } catch {}
+	}
+
+	function ensureCrossProjectWatcher(proj: string): void {
+		if (!identity || shuttingDown || proj === identity.project || !hasPendingSpawnsForProject(proj)) return;
+		if (crossProjectWatchers.has(proj)) {
+			refreshCrossProjectWatcherExpiry(proj);
+			return;
+		}
+		try {
+			registry.ensureProjectDirs(proj);
+			const dir = registry.projectAgentsDir(proj);
+			const watcher = fs.watch(dir, (eventType, filename) => {
+				if (!filename || !filename.endsWith(".json") || filename.endsWith(".tmp")) return;
+				if (!identity || shuttingDown) return;
+				const filePath = path.join(dir, filename);
+				if (eventType === "rename" && !fs.existsSync(filePath)) return;
+				try {
+					const entry = JSON.parse(fs.readFileSync(filePath, "utf-8")) as RegistryEntry;
+					if (!entry || !entry.coms_session_id || !entry.name) return;
+					if (eventType === "rename" && !entry.endpoint) return;
+					if (entry.coms_session_id === identity.coms_session_id) return;
+					if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
+						emitPeerJoinedNotification(entry, proj, true, true);
+					}
+				} catch { /* ignore transient/partial read */ }
+			});
+			crossProjectWatchers.set(proj, { watcher, expiryTimer: null });
+			refreshCrossProjectWatcherExpiry(proj);
+			log.debug("cross_project_spawn_watcher_started", { project: proj, dir });
+		} catch (err) {
+			log.warn("cross_project_spawn_watcher_failed", { project: proj, error: err instanceof Error ? err.message : String(err) });
+		}
+	}
+
+	function syncPendingCrossProjectSpawns(ownProj: string): void {
+		pruneExpiredPendingSpawns();
+		const otherProjects = new Set<string>();
+		for (const [key, list] of pendingSpawnedPeers) {
+			if (list.length === 0) continue;
+			const sepIdx = key.indexOf("::");
+			if (sepIdx <= 0) continue;
+			const proj = key.slice(0, sepIdx);
+			if (proj !== ownProj) otherProjects.add(proj);
+		}
+		for (const proj of otherProjects) {
+			checkExistingCrossProjectSpawns(proj);
+			if (hasPendingSpawnsForProject(proj)) {
+				ensureCrossProjectWatcher(proj);
+			}
+		}
+	}
+
+	function markPendingSpawnedPeer(proj: string, peerName: string, markOpts?: { instanceId?: string }): symbol {
+		const token = Symbol(`spawn:${proj}::${peerName}`);
+		const cleanProject = proj.trim() || "default";
+		const key = pendingSpawnKey(cleanProject, peerName);
+		if (!key) return token;
+		const cleanInstanceId = typeof markOpts?.instanceId === "string" && markOpts.instanceId.trim()
+			? markOpts.instanceId.trim()
+			: undefined;
+		const now = Date.now();
+		pruneExpiredPendingSpawns(now);
+		const list = pendingSpawnedPeers.get(key) ?? [];
+		list.push({
+			expiresAt: now + pendingSpawnTtlMs,
+			token,
+			...(cleanInstanceId ? { instanceId: cleanInstanceId } : {}),
+		});
+		pendingSpawnedPeers.set(key, list);
+		log.debug("pending_spawn_marked", {
+			project: cleanProject,
+			peer: peerName.trim(),
+			ttlMs: pendingSpawnTtlMs,
+			hasInstanceId: Boolean(cleanInstanceId),
+		});
+		if (identity && !shuttingDown && cleanProject !== identity.project) {
+			ensureCrossProjectWatcher(cleanProject);
+			checkExistingCrossProjectSpawns(cleanProject);
+		}
 		return token;
 	}
 
 	function clearPendingSpawnedPeer(proj: string, peerName: string, token?: symbol): void {
-		const key = pendingSpawnKey(proj, peerName);
+		const cleanProject = proj.trim() || "default";
+		const key = pendingSpawnKey(cleanProject, peerName);
 		if (!key) return;
-		const existing = pendingSpawnedPeers.get(key);
-		if (!existing) return;
-		if (token !== undefined && existing.token !== token) return;
-		pendingSpawnedPeers.delete(key);
-		log.debug("pending_spawn_cleared", { project: proj.trim() || "default", peer: peerName.trim() });
-	}
-
-	function consumePendingSpawnedPeer(proj: string, peerName: string): boolean {
-		const key = pendingSpawnKey(proj, peerName);
-		if (!key) return false;
-		const now = Date.now();
-		pruneExpiredPendingSpawns(now);
-		const existing = pendingSpawnedPeers.get(key);
-		if (!existing) return false;
-		pendingSpawnedPeers.delete(key);
-		return existing.expiresAt > now;
+		const list = pendingSpawnedPeers.get(key);
+		if (!list || list.length === 0) return;
+		if (token === undefined) {
+			pendingSpawnedPeers.delete(key);
+		} else {
+			const remaining = list.filter((entry) => entry.token !== token);
+			if (remaining.length === list.length) return;
+			if (remaining.length === 0) pendingSpawnedPeers.delete(key);
+			else pendingSpawnedPeers.set(key, remaining);
+		}
+		if (!hasPendingSpawnsForProject(cleanProject)) closeCrossProjectWatcher(cleanProject);
+		log.debug("pending_spawn_cleared", { project: cleanProject, peer: peerName.trim() });
 	}
 
 	function pruneQueueRecoveryPreviews(now = Date.now()): void {
@@ -3090,6 +3287,7 @@ export function createComsPeerRuntime(
 
 		// Seed peerCards from existing registry entries
 		const existingPeers = registry.readEntries(project);
+		const bootWakeEntries: RegistryEntry[] = [];
 		for (const entry of existingPeers) {
 			if (entry.coms_session_id === identity.coms_session_id) continue;
 			if (entry.explicit) continue;
@@ -3108,6 +3306,9 @@ export function createComsPeerRuntime(
 				container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 			});
 			knownPeerSessions.set(entry.coms_session_id, entry.name);
+			if (!shuttingDown && consumePendingSpawnedPeer(project, entry.name, entry.instance_id)) {
+				bootWakeEntries.push(entry);
+			}
 		}
 		log.info("boot_seed", "peers", peerCards.size);
 		if (peerCards.size > 0) {
@@ -3152,6 +3353,12 @@ Do not respond to this message.`;
 
 		// Show welcome if peers found on boot
 		showWelcomeIfNeeded();
+		if (!shuttingDown) {
+			for (const entry of bootWakeEntries) {
+				emitPeerJoinedNotification(entry, project, true);
+			}
+			syncPendingCrossProjectSpawns(project);
+		}
 
 		const upsertPeerFromEntry = (entry: RegistryEntry, opts: { refreshOnUpdate: boolean; requireEndpoint: boolean }): void => {
 			if (!entry || !entry.coms_session_id) return;
@@ -3192,29 +3399,10 @@ Do not respond to this message.`;
 				showWelcomeIfNeeded();
 			}
 			const peerProject = identity?.project ?? project;
-			const shouldWakeForSpawn = !wasKnown && !shuttingDown && consumePendingSpawnedPeer(peerProject, entry.name);
+			const shouldWakeForSpawn = !wasKnown && !shuttingDown && consumePendingSpawnedPeer(peerProject, entry.name, entry.instance_id);
 			if ((welcomeShown && !knownPeerSessions.has(entry.coms_session_id)) || shouldWakeForSpawn) {
 				knownPeerSessions.set(entry.coms_session_id, entry.name);
-				const content = `📡 Peer joined: ${entry.name} (${entry.model})${entry.purpose ? ` — ${entry.purpose}` : ""} [${new Date().toISOString()}]`;
-				const msg = {
-					customType: COMS_PEER_JOINED_CUSTOM_TYPE,
-					content,
-					display: true,
-					details: {
-						peer: entry.name,
-						model: entry.model,
-						...(entry.purpose ? { purpose: entry.purpose } : {}),
-					},
-				};
-				try {
-					if (shouldWakeForSpawn) {
-						log.info("peer_joined_wake_spawner", { peer: entry.name, project: peerProject, sessionId: entry.coms_session_id });
-						sendTurnMessage(msg, "(empty message)");
-					} else {
-						pi.sendMessage(msg, { triggerTurn: false });
-					}
-				} catch {}
-				try { pi.events.emit("pidash:coms-peer-event", { customType: COMS_PEER_JOINED_CUSTOM_TYPE, content }); } catch {}
+				emitPeerJoinedNotification(entry, peerProject, shouldWakeForSpawn);
 			}
 		};
 
@@ -6118,6 +6306,7 @@ Do not respond to this message.`;
 		pendingReplies.clear();
 		pendingOutbound.clear();
 		queueRecoveryPreviews.clear();
+		closeAllCrossProjectWatchers();
 		pendingSpawnedPeers.clear();
 		// Snapshot waiting inbound senders and reset all in-memory inbound queue state so
 		// /coms stop -> /coms start (which reuses this closure) starts completely clean (#1226).

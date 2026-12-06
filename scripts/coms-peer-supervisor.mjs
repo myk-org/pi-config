@@ -120,8 +120,12 @@ const STOP_TIMEOUT_MS = (() => {
 })();
 
 const socketsDir = path.join(comsBase, "sockets");
-/** Per-launch instance identity written to the child's registry entry (`instance_id`) so an old supervisor never stops or erases a replacement peer. */
-const instanceId = crypto.randomUUID();
+/** Per-launch instance identity written to the child's registry entry (`instance_id`) so an old supervisor never stops or erases a replacement peer.
+ *  Honors `PI_COMS_SPAWN_INSTANCE_ID` when provided by `coms_peer_spawn` so the spawning session can match its exact child on join (#1680). */
+const requestedSpawnInstanceId = (process.env.PI_COMS_SPAWN_INSTANCE_ID || "").trim();
+const instanceId = /^[A-Za-z0-9._-]{8,128}$/.test(requestedSpawnInstanceId)
+  ? requestedSpawnInstanceId
+  : crypto.randomUUID();
 /** Per-launch capability secret held ONLY in supervisor memory and the child's env (`PI_COMS_SHUTDOWN_TOKEN`) — never persisted to disk. */
 const shutdownToken = crypto.randomBytes(32).toString("hex");
 
@@ -255,6 +259,7 @@ function scrubPeerEnv() {
   delete env.__PI_PARENT_SESSION_ID;
   delete env.PI_SUBAGENT_CHILD;
   delete env.PI_SUBAGENT_NAME;
+  delete env.PI_COMS_SPAWN_INSTANCE_ID;
   // Mark only the spawned child process as a supervised headless COMS peer so interactive-only
   // tools like ask_user stay disabled on the peer without touching the spawner's environment.
   env.PI_COMS_SUPERVISED_PEER = "1";
