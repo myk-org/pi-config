@@ -562,6 +562,43 @@ describe("before_agent_start injection", () => {
     assert.equal(res2?.message?.customType, "review-lessons-turn-context");
     assert.match(res2?.message?.content ?? "", /src\/worker\.py \(1×\)/);
   });
+  it("omits already-delivered review lessons on subsequent turns until session_compact (#1685)", () => {
+    const cwd = cwdWithDb([
+      [
+        { path: "src/api.py", body: "Missing redaction on the endpoint" },
+        { path: "src/worker.py", body: "Retry loop lacks jitter" },
+      ],
+    ]);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
+    fs.writeFileSync(path.join(cwd, "src", "worker.py"), "y");
+    const { handlers, beforeAgentStart } = registerHandlers(cwd, () => ["src/api.py"]);
+    const turn1 = beforeAgentStart(
+      { messageType: "user", prompt: "Fix src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.match(turn1?.message?.content ?? "", /src\/api\.py \(1×\)/);
+    // Same diff path on turn 2 → already in session history, so omitted
+    const turn2 = beforeAgentStart(
+      { messageType: "user", prompt: "Check tests", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.equal(turn2, undefined, "already-delivered lessons must not pile up in history");
+    // New path on turn 3 → only the newly introduced path is delivered
+    const turn3 = beforeAgentStart(
+      { messageType: "user", prompt: "Now update src/worker.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.match(turn3?.message?.content ?? "", /src\/worker\.py \(1×\)/);
+    assert.doesNotMatch(turn3?.message?.content ?? "", /src\/api\.py/);
+    // After compaction, history is summarized so lessons can be re-delivered fresh
+    for (const h of handlers.get("session_compact") ?? []) h({}, { cwd });
+    const afterCompact = beforeAgentStart(
+      { messageType: "user", prompt: "Re-check src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.match(afterCompact?.message?.content ?? "", /src\/api\.py \(1×\)/);
+  });
   it("falls back to the legacy return shape when systemPromptOptions are unavailable or forceSystemPrompt is set", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
     fs.mkdirSync(path.join(cwd, "src"), { recursive: true });

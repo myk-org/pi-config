@@ -1617,11 +1617,13 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
     // hooks active (Part B) while skipping background LLM distillation (Part A).
     if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
-    pi.on("session_start", () => {
+    const resetRecall = () => {
       recall.injectedPaths.clear();
       recall.checkedPaths.clear();
       recall.fullBlockInjected = false;
-    });
+    };
+    pi.on("session_start", resetRecall);
+    pi.on("session_compact", resetRecall);
 
     // Part A — address-fire distillation watcher (first among tool_result
     // handlers; tests index it as handlers.get("tool_result")[0]).
@@ -1662,13 +1664,23 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
       try {
         const cwd = ctx?.cwd;
         if (typeof cwd !== "string" || !getSetting(cwd, "review_learning")) return;
+        const opts = event?.systemPromptOptions;
+        const deliverAsTurnMessage = Boolean(
+          opts && typeof opts === "object" && opts.forceSystemPrompt === undefined,
+        );
         const prompt = event?.messageType === "user" && typeof event.prompt === "string"
           ? event.prompt
           : customMessageText(event?.message);
         const diff = diffPaths(cwd)
           .map((p) => normalizeRepoRelativeFromRoot(cwd, p))
           .filter((p): p is string => Boolean(p));
-        const paths = [...extractPathsFromText(prompt, cwd), ...diff];
+        // When delivering via custom turn messages (persisted in session history
+        // until compaction/session_start), omit paths already injected this
+        // session so identical lessons do not pile up on every turn (#1685).
+        const paths = [...extractPathsFromText(prompt, cwd), ...diff].filter(
+          (p) => !deliverAsTurnMessage || !recall.injectedPaths.has(p),
+        );
+        if (paths.length === 0) return;
         const findings = collectPathFindings(cwd, paths, repoInfo);
         const block = formatFindingsBlock(findings);
         if (!block) return;
@@ -1680,8 +1692,7 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
         // byte-identical across turns so provider prompt caches stay warm, #1685);
         // fall back to a replacement prompt only when a prior handler forced the
         // whole prompt or structured prompt options are unavailable.
-        const opts = event?.systemPromptOptions;
-        if (opts && typeof opts === "object" && opts.forceSystemPrompt === undefined) {
+        if (deliverAsTurnMessage) {
           return {
             message: {
               customType: "review-lessons-turn-context",

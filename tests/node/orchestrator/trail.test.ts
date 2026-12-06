@@ -240,6 +240,42 @@ describe("Trail retrieval, injection, and the gate", () => {
     assert.equal(res2?.message?.display, false);
     assert.match(res2?.message?.content ?? "", /src\/billing\.ts:44/);
   });
+  it("deduplicates recurring Trail hits across turns until code is edited or session compacts (#1685)", async () => {
+    const authHit = { title: "authenticate", pointer: "src/auth.ts:12", code: "export function authenticate() {}" };
+    const billingHit = { title: "chargeCard", pointer: "src/billing.ts:44", code: "export function chargeCard() {}" };
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }, { id: "b", name: "chargeCard", path: "src/billing.ts" }]);
+    try {
+      const r = register({
+        results: [
+          { stdout: JSON.stringify({ coverage: 0.9, hits: [authHit] }) },
+          { stdout: JSON.stringify({ coverage: 0.9, hits: [authHit] }) },
+          { stdout: JSON.stringify({ coverage: 0.9, hits: [authHit, billingHit] }) },
+          { stdout: JSON.stringify({ coverage: 0.9, hits: [authHit] }) },
+          { stdout: JSON.stringify({ coverage: 0.9, hits: [authHit] }) },
+        ],
+      });
+      const c = await start(r, ctx(root));
+      // Turn 1: delivered
+      const res1 = await r.handlers.get("before_agent_start")![0](promptEvent("where is authentication handled?"), c);
+      assert.match(res1?.message?.content ?? "", /src\/auth\.ts:12/);
+      // Turn 2: exact repeat is omitted from history, yet gate still unlocks src/auth.ts
+      const res2 = await r.handlers.get("before_agent_start")![0](promptEvent("check authentication again"), c);
+      assert.equal(res2, undefined, "repeated Trail hit must not pile up in history");
+      assert.equal(await r.handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/auth.ts" } }, c), undefined);
+      // Turn 3: partial overlap emits only the newly discovered hit
+      const res3 = await r.handlers.get("before_agent_start")![0](promptEvent("check auth and billing"), c);
+      assert.match(res3?.message?.content ?? "", /src\/billing\.ts:44/);
+      assert.doesNotMatch(res3?.message?.content ?? "", /src\/auth\.ts:12/);
+      // Editing a file clears dedup state so updated snippets re-deliver
+      r.handlers.get("tool_result")![0]({ toolName: "edit", input: { path: "src/auth.ts" }, content: [], isError: false }, c);
+      const res4 = await r.handlers.get("before_agent_start")![0](promptEvent("check updated authentication"), c);
+      assert.match(res4?.message?.content ?? "", /src\/auth\.ts:12/);
+      // Compaction also clears dedup state so context re-delivers after summarization
+      for (const h of r.handlers.get("session_compact") ?? []) await h({}, c);
+      const res5 = await r.handlers.get("before_agent_start")![0](promptEvent("check auth after compact"), c);
+      assert.match(res5?.message?.content ?? "", /src\/auth\.ts:12/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
   it("injects only the durable guidance for control prompts", async () => {
     const r = register({ graph: async () => "fresh" }); const c = await start(r);
     const event = promptEvent("yes");

@@ -804,7 +804,7 @@ export function createTrailIntegration(options: Options) {
   // telemetry into ~/.pi/logs/trail, which is the G1-G3 measurement source for #978.
   const log = options.logger ?? createLogger("trail");
   const child = process.env.PI_SUBAGENT_CHILD === "1";
-  const state = { generation: 0, root: "", store: "", dirtySignal: "", enabled: false, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), ctx: undefined as any, gate: { active: false, retrieved: false, pointers: new Set<string>() } };
+  const state = { generation: 0, root: "", store: "", dirtySignal: "", enabled: false, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), ctx: undefined as any, gate: { active: false, retrieved: false, pointers: new Set<string>() } };
   const publishSavings = () => {
     if (child || !state.events) return;
     state.events.emit("pidash:trail-savings", { tokenSavings: state.tokenSavings });
@@ -874,6 +874,7 @@ export function createTrailIntegration(options: Options) {
         return false;
       }
       loadMap(root); state.dirty = result.code !== 0;
+      if (!result.code) state.deliveredHits.clear();
       if (!result.code && state.dirtySignal) try { for (const signal of readdirSync(state.dirtySignal)) try { unlinkSync(join(state.dirtySignal, signal)); } catch {} } catch {}
       setState(result.code === 0 ? "ready" : state.nodeCount ? "stale" : "failed");
       const outcome = { ok: result.code === 0, code: result.code, nodes: state.nodeCount, elapsedMs: Date.now() - started };
@@ -883,7 +884,7 @@ export function createTrailIntegration(options: Options) {
     state.refresh = pending;
     return pending;
   };
-  const markDirty = (source: string) => { if (state.dirty) { log.debug("graph_dirty_repeat", { source }); return; } state.dirty = true; setState(state.value === "absent" || state.value === "failed" ? state.value : "stale"); log.info("graph_dirty", { source }); };
+  const markDirty = (source: string) => { state.deliveredHits.clear(); if (state.dirty) { log.debug("graph_dirty_repeat", { source }); return; } state.dirty = true; setState(state.value === "absent" || state.value === "failed" ? state.value : "stale"); log.info("graph_dirty", { source }); };
   const consumeDirtySignals = () => {
     if (child || !state.dirtySignal) return;
     try {
@@ -897,7 +898,7 @@ export function createTrailIntegration(options: Options) {
     } catch {}
   };
   const invalidate = (ctx: any, reason: string) => {
-    state.generation++; state.ctx = ctx; state.enabled = false; state.root = ""; state.store = ""; state.dirtySignal = ""; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() };
+    state.generation++; state.ctx = ctx; state.enabled = false; state.root = ""; state.store = ""; state.dirtySignal = ""; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.deliveredHits.clear(); state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() };
     clearSlot("trail", ctx); publishSavings(); log.info("session_invalidated", { reason });
   };
   const invoke = async (args: string[]) => {
@@ -935,12 +936,31 @@ export function createTrailIntegration(options: Options) {
     }
     const add = (list: string[] | undefined, rule: string) => (list ?? []).includes(rule) ? [...(list ?? [])] : [...(list ?? []), rule];
     promptOptions.promptGuidelines = add(promptOptions.promptGuidelines, MAP_RULE);
-    log.debug("injection_mode", { mode: "structured", hits: hits.length, section: Boolean(section) });
-    if (section) {
+    if (hits.length) {
+      // Omit hits already delivered in this session (since last edit or
+      // compaction) so recurring Trail pointers do not pile up in history.
+      const freshHits = hits.filter(hit => !state.deliveredHits.has(pointerText([hit])));
+      if (!freshHits.length) {
+        log.debug("injection_mode", { mode: "structured", hits: hits.length, section: false, deduped: true });
+        return undefined;
+      }
+      for (const hit of freshHits) state.deliveredHits.add(pointerText([hit]));
+      const freshSection = `Starting points for this task (from the Trail code map):\n${pointerText(freshHits)}`;
+      log.debug("injection_mode", { mode: "structured", hits: freshHits.length, section: true, deduped: freshHits.length < hits.length });
       return {
         message: {
           customType: "trail-turn-context",
-          content: section,
+          content: freshSection,
+          display: false,
+        },
+      };
+    }
+    log.debug("injection_mode", { mode: "structured", hits: 0, section: Boolean(note) });
+    if (note) {
+      return {
+        message: {
+          customType: "trail-turn-context",
+          content: note,
           display: false,
         },
       };
@@ -979,7 +999,7 @@ export function createTrailIntegration(options: Options) {
       // they only skip the binary probe, which a one-shot run cannot report on.
       // Returning here instead used to leave those sessions without any map tool.
       const probe = !child && (isEligibleTrailStartup(event, ctx) || ["new", "reload", "resume", "fork"].includes(event?.reason));
-      state.generation++; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.root = resolveWorktreeRoot(ctx.cwd); const root = state.root; state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() }; state.trailReads = 0; state.sourceReads = 0;
+      state.generation++; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.root = resolveWorktreeRoot(ctx.cwd); const root = state.root; state.deliveredHits.clear(); state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() }; state.trailReads = 0; state.sourceReads = 0;
       state.enabled = true; loadMap(root); state.value = "syncing";
       try { state.store = savingsStore(ctx, root, log); state.dirtySignal = state.store ? `${state.store}.dirty` : ""; if (state.dirtySignal) { mkdirSync(state.dirtySignal, { recursive: true, mode: 0o700 }); chmodSync(state.dirtySignal, 0o700); } state.tokenSavings = readSavings(state.store); } catch (error: any) { state.store = ""; state.dirtySignal = ""; state.tokenSavings = 0; log.warn("savings_restore_failed", { code: error?.code }); }
       // Provisional state while we probe. This used to be "failed", which made
@@ -1043,7 +1063,7 @@ export function createTrailIntegration(options: Options) {
       log.info("tool_result", { tool: event.toolName, eligible, kind, savings }); if (!eligible) return;
       // No rebuild on agent_end any more; the dirty flag only drives the footer
       // (and the next query repairs the map itself).
-      if (child) { if (!state.dirtySignal) { log.warn("child_dirty_signal_unavailable", { tool: event.toolName }); return; } try { writeFileSync(join(state.dirtySignal, `${process.pid}-${randomUUID()}`), event.toolName, { mode: 0o600, flag: "wx" }); log.info("child_dirty_signaled", { tool: event.toolName }); } catch (error: any) { log.warn("child_dirty_signal_failed", { code: error?.code }); } return; }
+      if (child) { state.deliveredHits.clear(); if (!state.dirtySignal) { log.warn("child_dirty_signal_unavailable", { tool: event.toolName }); return; } try { writeFileSync(join(state.dirtySignal, `${process.pid}-${randomUUID()}`), event.toolName, { mode: 0o600, flag: "wx" }); log.info("child_dirty_signaled", { tool: event.toolName }); } catch (error: any) { log.warn("child_dirty_signal_failed", { code: error?.code }); } return; }
       markDirty(event.toolName); const hint = blastHint(state.root, event.input?.path, log);
       return hint ? { content: [...(event.content ?? []), { type: "text", text: hint }] } : undefined;
     });
@@ -1153,6 +1173,10 @@ export function createTrailIntegration(options: Options) {
       state.dirty = false; setState(state.nodeCount ? "ready" : "absent");
       finish("injected", { hits: hits.length });
       return inject(event, hits);
+    });
+    pi.on("session_compact", () => {
+      state.deliveredHits.clear();
+      log.debug("session_compact_cleared_delivered_hits");
     });
     pi.on("session_shutdown", () => {
       log.info("session_shutdown", { state: state.value, dirty: state.dirty, trailReads: state.trailReads, sourceReads: state.sourceReads, tokenSavings: state.tokenSavings });
