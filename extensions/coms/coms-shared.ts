@@ -355,6 +355,7 @@ export const COMS_INBOUND_CUSTOM_TYPE = "coms-inbound";
 export const COMS_RESPONSE_CUSTOM_TYPE = "coms-response";
 export const COMS_PEER_JOINED_CUSTOM_TYPE = "coms-peer-joined";
 export const COMS_PEER_LEFT_CUSTOM_TYPE = "coms-peer-left";
+export const COMS_PEER_STALLED_CUSTOM_TYPE = "coms-peer-stalled";
 
 export interface ComsInboundDetails {
 	msg_id: string;
@@ -1139,4 +1140,59 @@ export function isPeerTaskCreator(
     hasSender,
   });
   return allowed;
+}
+
+/**
+ * Whether a live peer card is actively working or has queued inbound work (#1682):
+ * active turn (`busy`), running async subagents (`workload.agents > 0`), or queued inbounds (`queue_depth > 0`).
+ */
+export function isPeerCardActive(
+  card: {
+    busy?: boolean | null;
+    queue_depth?: number | null;
+    workload?: { agents?: number | null } | null;
+  } | null | undefined,
+): boolean {
+  if (!card) return false;
+  const queueDepth = card.queue_depth;
+  return isPeerBusy(card) || (typeof queueDepth === "number" && Number.isFinite(queueDepth) && queueDepth > 0);
+}
+
+/**
+ * Synchronously count unfinished (`pending` or `in_progress`) tasks in a peer's TaskStore file
+ * created by `senderSession` (`createdBy.type === "coms"` + `createdBy.session === senderSession`,
+ * or legacy `metadata.coms_origin.sender_session === senderSession`). Read-only and fail-soft (#1682).
+ */
+export function countUnfinishedComsOriginTasks(
+  storePath: string | null | undefined,
+  senderSession: string | null | undefined,
+): number {
+  const normalizedPath = typeof storePath === "string" ? storePath.trim() : "";
+  const normalizedSession = typeof senderSession === "string" ? senderSession.trim() : "";
+  if (!normalizedPath || !normalizedSession) return 0;
+  try {
+    const raw = fs.readFileSync(normalizedPath, "utf-8");
+    const parsed = JSON.parse(raw);
+    const tasks = Array.isArray(parsed?.tasks) ? parsed.tasks : [];
+    let count = 0;
+    for (const task of tasks) {
+      if (!task || (task.status !== "pending" && task.status !== "in_progress")) continue;
+      const ownedByCreatedBy = task.createdBy?.type === "coms" && task.createdBy.session === normalizedSession;
+      const ownedByLegacy = task.metadata?.coms_origin?.sender_session === normalizedSession;
+      if (ownedByCreatedBy || ownedByLegacy) count++;
+    }
+    if (log.isDebugEnabled()) {
+      log.debug("count_unfinished_coms_origin_tasks", { storePath: normalizedPath, count });
+    }
+    return count;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      log.debug("count_unfinished_coms_origin_tasks_failed", {
+        storePath: normalizedPath,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return 0;
+  }
 }

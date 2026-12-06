@@ -6,6 +6,7 @@
  * `globalThis[SESSION_BRIDGE_SYMBOL]` `Map<sessionKey, SessionBridgeSlot>` with five typed slots:
  *   - `taskStore`: live pitasks store getter & widget telemetry-activation callback (#1016)
  *   - `workload`: orchestrator async-agent & cron getters for coms/pitasks (#1083)
+ *   - `hasBusyComsPeers`: live same-project busy COMS peer predicate for pitasks (#1682)
  *   - `malformedRecovery`: orchestrator <-> coms malformed-response retry coordination (#1333)
  *   - `comsActive`: per-session P2P coms active flag for rules assembly
  *   - `streamLoopAborted`: orchestrator <-> coms stream repetition loop abort flag (#1374)
@@ -23,6 +24,7 @@ export const DEFAULT_BRIDGE_SESSION_KEY = "__default__";
 
 export type TaskTelemetryActiveCallback = (taskId: string, active?: boolean) => void;
 export type WillRecoverPredicate = (messages: readonly any[] | undefined) => boolean;
+export type BusyComsPeersPredicate = () => boolean;
 
 /** One async agent, as the orchestrator tracks it. */
 export interface WorkloadAgent {
@@ -77,6 +79,7 @@ export interface MalformedRecoveryBridgeSlot {
 export interface SessionBridgeSlot {
   taskStore?: TaskStoreBridgeSlot;
   workload?: WorkloadSources;
+  hasBusyComsPeers?: BusyComsPeersPredicate;
   malformedRecovery?: MalformedRecoveryBridgeSlot;
   comsActive?: boolean;
   comsPeerName?: string;
@@ -284,6 +287,40 @@ export function publishedWorkloadSources(sessionKey?: string): WorkloadSources |
   const key = normalizeBridgeSessionKey(sessionKey);
   const candidate = getSessionSlot(key)?.workload;
   return isValidWorkloadSources(candidate) ? candidate : null;
+}
+
+// ── hasBusyComsPeers slot ───────────────────────────────────────────────────
+
+/** Publish a predicate reporting whether any live same-project COMS peer is busy (#1682). Returns an idempotent unregister callback. */
+export function publishHasBusyComsPeers(
+  predicate: BusyComsPeersPredicate,
+  sessionKey?: string,
+): () => void {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  getOrCreateSessionSlot(key).hasBusyComsPeers = predicate;
+  log.debug("has_busy_coms_peers_published", { sessionKey: key, at: Date.now() });
+  return () => {
+    const map = getExistingBridgeMap();
+    const slot = map?.get(key);
+    if (slot && slot.hasBusyComsPeers === predicate) {
+      delete slot.hasBusyComsPeers;
+      pruneSessionSlot(map, key);
+      log.debug("has_busy_coms_peers_unregistered", { sessionKey: key, at: Date.now() });
+    }
+  };
+}
+
+/** Report whether any live same-project COMS peer is currently busy for `sessionKey` (false when unpublished or on error). */
+export function hasBusyComsPeers(sessionKey?: string): boolean {
+  const key = normalizeBridgeSessionKey(sessionKey);
+  const predicate = getSessionSlot(key)?.hasBusyComsPeers;
+  if (typeof predicate !== "function") return false;
+  try {
+    return Boolean(predicate());
+  } catch (err) {
+    log.debug("has_busy_coms_peers_error", { sessionKey: key, error: String(err) });
+    return false;
+  }
 }
 
 // ── malformedRecovery slot ──────────────────────────────────────────────────

@@ -56,10 +56,14 @@ export function collectActiveAsyncTaskIds(
 	return ids;
 }
 
-/** Gate: fire the reminder only when the agent is idle and there are matching tasks. */
-export function shouldFireReminder(agentBusy: boolean, matchingCount: number): boolean {
-	const result = matchingCount > 0 && !agentBusy;
-	log.debug("shouldFireReminder", agentBusy, matchingCount, result);
+/** Gate: fire the reminder only when the agent is idle, no COMS peers are busy, and there are matching tasks. */
+export function shouldFireReminder(
+	agentBusy: boolean,
+	matchingCount: number,
+	busyComsPeers = false,
+): boolean {
+	const result = matchingCount > 0 && !agentBusy && !busyComsPeers;
+	log.debug("shouldFireReminder", { agentBusy, matchingCount, busyComsPeers, result });
 	return result;
 }
 
@@ -142,17 +146,18 @@ export function oldestPendingAt(active: ReminderTask[]): number {
 
 /**
  * Full decision for the pending-only reminder: no active tasks, any in_progress,
- * agent busy, repeat interval, or the oldest active task being younger than the
+ * agent busy, busy COMS peers, repeat interval, or the oldest active task being younger than the
  * interval all suppress it. `lastReminderAt = 0` means "never reminded yet".
  */
 export function decidePendingReminder(params: {
 	tasks: ReminderTask[];
 	agentBusy: boolean;
+	busyComsPeers?: boolean;
 	lastReminderAt: number;
 	now: number;
 	threshold: number;
 }): { fire: boolean; activeCount: number; oldestPendingAt: number } {
-	const { tasks, agentBusy, lastReminderAt, now, threshold } = params;
+	const { tasks, agentBusy, busyComsPeers = false, lastReminderAt, now, threshold } = params;
 	const { active, anyInProgress } = selectActiveTasks(tasks);
 	const oldest = oldestPendingAt(active);
 	const decision = { fire: false, activeCount: active.length, oldestPendingAt: oldest };
@@ -163,6 +168,8 @@ export function decidePendingReminder(params: {
 		log.debug("pending_reminder_skipped", "in-progress");
 	} else if (agentBusy) {
 		log.debug("pending_reminder_skipped", "busy");
+	} else if (busyComsPeers) {
+		log.debug("pending_reminder_skipped", "busy-coms-peers");
 	} else if (now - lastReminderAt < threshold) {
 		log.debug("pending_reminder_skipped", "interval");
 	} else if (Number.isFinite(oldest) && now - oldest < threshold) {

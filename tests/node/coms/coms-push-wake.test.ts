@@ -1,0 +1,569 @@
+/**
+ * Focused single-behavior unit tests for #1682:
+ * - Debounced stalled-idle push-wake (one-shot per idle episode, re-armed on active transition)
+ * - Cancellation on busy, workload.agents > 0, queue_depth > 0, COMS reply/prompt, task completion, disconnect
+ * - Unexpected Peer left wake vs explicit coms_peer_kill vs clean completion
+ * - Live `hasBusyComsPeers` bridge publication and cleanup
+ *
+ * Run with: npx tsx --test --test-concurrency=4 tests/node/coms/coms-push-wake.test.ts
+ */
+import assert from "node:assert/strict";
+import { afterEach, describe, it } from "node:test";
+import { mkdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import {
+	COMS_PEER_LEFT_CUSTOM_TYPE,
+	COMS_PEER_STALLED_CUSTOM_TYPE,
+	COMS_RESPONSE_CUSTOM_TYPE,
+	countUnfinishedComsOriginTasks,
+	isPeerCardActive,
+} from "../../../extensions/coms/coms-shared.js";
+import {
+	createComsPeerRuntime,
+	type ComsPeerRuntime,
+	type ComsPeerStopOptions,
+} from "../../../extensions/coms/coms-p2p.js";
+import {
+	hasBusyComsPeers,
+	publishTaskStore,
+	publishWorkloadSources,
+	resetSessionBridge,
+} from "../../../extensions/shared/session-bridge.js";
+import { withIsolatedComsEnv } from "../helpers/isolated-env.js";
+import { makeTempDir } from "../helpers/temp-dirs.js";
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000, stepMs = 15): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await sleep(stepMs);
+	}
+	assert.ok(predicate(), `condition not met within ${timeoutMs}ms`);
+}
+
+function writeTaskStore(storePath: string, tasks: Array<Record<string, unknown>>): void {
+	writeFileSync(storePath, JSON.stringify({ nextId: tasks.length + 1, tasks }));
+}
+
+function writeRegistryAtomic(agentsDir: string, sid: string, entry: Record<string, unknown>): string {
+	mkdirSync(agentsDir, { recursive: true });
+	const finalPath = join(agentsDir, `${sid}.json`);
+	const tmpPath = join(agentsDir, `${sid}.json.tmp`);
+	writeFileSync(tmpPath, JSON.stringify(entry));
+	renameSync(tmpPath, finalPath);
+	return finalPath;
+}
+
+describe("isPeerCardActive & countUnfinishedComsOriginTasks (#1682)", () => {
+	it("treats busy, positive workload.agents, or positive queue_depth as active", () => {
+		assert.equal(isPeerCardActive({ busy: true, queue_depth: 0, workload: { agents: 0 } }), true);
+		assert.equal(isPeerCardActive({ busy: false, queue_depth: 0, workload: { agents: 2 } }), true);
+		assert.equal(isPeerCardActive({ busy: false, queue_depth: 1, workload: { agents: 0 } }), true);
+		assert.equal(isPeerCardActive({ busy: false, queue_depth: 0, workload: { agents: 0 } }), false);
+		assert.equal(isPeerCardActive({ busy: false, queue_depth: 0, workload: null }), false);
+		assert.equal(isPeerCardActive({ busy: false, queue_depth: -1, workload: { agents: Number.NaN } }), false);
+		assert.equal(isPeerCardActive(null), false);
+	});
+
+	it("counts only pending and in_progress tasks created by senderSession", () => {
+		const dir = makeTempDir("coms-count-tasks-");
+		const storePath = join(dir, "tasks.json");
+		writeTaskStore(storePath, [
+			{ id: "1", status: "pending", createdBy: { type: "coms", session: "self-sid", origin: "main" } },
+			{ id: "2", status: "in_progress", createdBy: { type: "coms", session: "self-sid", origin: "main" } },
+			{ id: "3", status: "completed", createdBy: { type: "coms", session: "self-sid", origin: "main" } },
+			{ id: "4", status: "deleted", createdBy: { type: "coms", session: "self-sid", origin: "main" } },
+			{ id: "5", status: "pending", createdBy: { type: "coms", session: "other-sid", origin: "other" } },
+			{ id: "6", status: "in_progress", createdBy: { type: "local", session: "", origin: "system" } },
+			{ id: "7", status: "pending", metadata: { coms_origin: { sender_session: "self-sid" } } },
+		]);
+		assert.equal(countUnfinishedComsOriginTasks(storePath, "self-sid"), 3);
+		assert.equal(countUnfinishedComsOriginTasks(storePath, "other-sid"), 1);
+		assert.equal(countUnfinishedComsOriginTasks(join(dir, "missing.json"), "self-sid"), 0);
+	});
+});
+
+describe("COMS push-wake & hasBusyComsPeers runtime (#1682)", () => {
+	const activePeers: Array<{ shutdown: () => Promise<void> }> = [];
+	const comsEnvRestorers: Array<() => void> = [];
+	const tempDirs: string[] = [];
+
+	afterEach(async () => {
+		while (activePeers.length > 0) {
+			const peer = activePeers.pop()!;
+			try { await peer.shutdown(); } catch { /* ignore */ }
+		}
+		for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
+		resetSessionBridge({ all: true });
+		delete (globalThis as any).__piConfigSessionId;
+		while (tempDirs.length > 0) {
+			try { rmSync(tempDirs.pop()!, { recursive: true, force: true }); } catch { /* ignore */ }
+		}
+	});
+
+	async function bootPeer(opts: {
+		name: string;
+		sessionId: string;
+		project: string;
+		cwd: string;
+		comsDir: string;
+		stalledIdleWakeMs?: number;
+		hasUI?: boolean;
+		onWidget?: (id: string, factory: any) => void;
+	}) {
+		comsEnvRestorers.push(withIsolatedComsEnv(opts.comsDir));
+		const tools = new Map<string, any>();
+		const handlers = new Map<string, Function[]>();
+		const sent: Array<{ msg: any; opts: any }> = [];
+		const flags: Record<string, any> = { cname: opts.name, project: opts.project };
+		const listeners = new Map<string, Set<(data?: any) => void>>();
+		const pi: any = {
+			registerFlag() {},
+			getFlag(name: string) { return flags[name]; },
+			registerTool(tool: any) { tools.set(tool.name, tool); },
+			registerCommand() {},
+			registerShortcut() {},
+			registerMessageRenderer() {},
+			getAllTools() { return [...tools.values()]; },
+			on(name: string, fn: Function) {
+				const list = handlers.get(name) ?? [];
+				list.push(fn);
+				handlers.set(name, list);
+			},
+			sendMessage(msg: any, sendOpts?: any) { sent.push({ msg, opts: sendOpts }); },
+			appendEntry() {},
+			getActiveTools() { return [...tools.keys()]; },
+			setActiveTools() {},
+			events: {
+				emit(event: string, data?: any) {
+					for (const fn of [...(listeners.get(event) ?? [])]) fn(data);
+				},
+				on(event: string, fn: (data?: any) => void) {
+					if (!listeners.has(event)) listeners.set(event, new Set());
+					listeners.get(event)!.add(fn);
+					return () => { listeners.get(event)?.delete(fn); };
+				},
+			},
+		};
+
+		const runtime: ComsPeerRuntime = createComsPeerRuntime(pi, {
+			deferred: true,
+			comsDir: opts.comsDir,
+			sessionId: opts.sessionId,
+			allowSubagentChild: true,
+			registerSignalHandlers: false,
+			stalledIdleWakeMs: opts.stalledIdleWakeMs,
+		});
+		let idle = true;
+		const ctx: any = {
+			cwd: opts.cwd,
+			mode: "tui",
+			hasUI: opts.hasUI ?? false,
+			model: { id: "test-model" },
+			isIdle: () => idle,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: (id: string, factory: any) => { opts.onWidget?.(id, factory); },
+				setTheme: () => ({ success: true }),
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => opts.sessionId,
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		};
+		const self = await runtime.start(ctx, { origin: "tool" });
+		assert.ok(self, `peer ${opts.name} must start`);
+		const shutdown = async (stopOpts?: ComsPeerStopOptions) => { await runtime.stop(stopOpts); };
+		activePeers.push({ shutdown });
+		const setIdle = (next: boolean) => { idle = next; };
+		const emit = async (name: string, event: any = {}) => {
+			for (const fn of handlers.get(name) ?? []) await fn(event, ctx);
+		};
+		return { self, tools, handlers, emit, runtime, ctx, sent, setIdle };
+	}
+
+	function setupWorkspace(tag: string) {
+		const workspace = makeTempDir(`coms-wake-1682-${tag}-`);
+		tempDirs.push(workspace);
+		const comsDir = join(workspace, "coms");
+		mkdirSync(join(workspace, ".pi"), { recursive: true });
+		writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
+		const project = `p1682-${tag}`;
+		const agentsDir = join(comsDir, "projects", project, "agents");
+		return { workspace, comsDir, project, agentsDir };
+	}
+
+	function peerEntry(overrides: {
+		sid: string;
+		name: string;
+		project: string;
+		cwd: string;
+		taskStorePath: string;
+		busy?: boolean;
+		queue_depth?: number;
+		agents?: number;
+	}) {
+		return {
+			coms_session_id: overrides.sid,
+			name: overrides.name,
+			purpose: "worker",
+			color: "#00ffaa",
+			project: overrides.project,
+			explicit: false,
+			cwd: overrides.cwd,
+			model: "test-model",
+			endpoint: join(overrides.cwd, `${overrides.sid}.sock`),
+			pid: process.pid,
+			context_used_pct: 10,
+			queue_depth: overrides.queue_depth ?? 0,
+			busy: overrides.busy ?? false,
+			started_at: new Date().toISOString(),
+			heartbeat_at: new Date().toISOString(),
+			pi_session_id: overrides.sid,
+			task_store_path: overrides.taskStorePath,
+			workload: { agents: overrides.agents ?? 0, tasks: 1, crons: 0 },
+		};
+	}
+
+	it("fires one debounced stalled-idle wake when unfinished coms_origin tasks remain, and re-arms only after becoming busy", async () => {
+		const { workspace, comsDir, project, agentsDir } = setupWorkspace("stalled-oneshot");
+		const parentSid = "sess-parent-oneshot";
+		const workerSid = "sess-worker-oneshot";
+		const workerStore = join(workspace, "worker-tasks.json");
+		writeTaskStore(workerStore, [
+			{ id: "1", status: "in_progress", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+			{ id: "2", status: "pending", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+		]);
+
+		const parent = await bootPeer({
+			name: "parent",
+			sessionId: parentSid,
+			project,
+			cwd: workspace,
+			comsDir,
+			stalledIdleWakeMs: 80,
+		});
+
+		// Peer starts busy, then transitions to truly idle without replying.
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: true }));
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "worker-a" && c.busy));
+
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE));
+
+		const stalledMsgs = parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE);
+		assert.equal(stalledMsgs.length, 1);
+		assert.deepEqual(stalledMsgs[0].opts, { deliverAs: "followUp", triggerTurn: true });
+		assert.match(stalledMsgs[0].msg.content, /worker-a/);
+		assert.match(stalledMsgs[0].msg.content, /2 unfinished tasks/);
+
+		// Another idle heartbeat must NOT fire a second wake in the same idle episode.
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await sleep(160);
+		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 1);
+
+		// Transition busy -> idle re-arms and fires once for the new idle episode.
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: true }));
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "worker-a" && c.busy));
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-a", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await waitFor(() => parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length === 2);
+	});
+
+	it("cancels stalled-idle timer when peer becomes busy, gets agents > 0, gets queue_depth > 0, or completes tasks", async () => {
+		const { workspace, comsDir, project, agentsDir } = setupWorkspace("cancel");
+		const parentSid = "sess-parent-cancel";
+		const workerSid = "sess-worker-cancel";
+		const workerStore = join(workspace, "worker-tasks.json");
+		writeTaskStore(workerStore, [
+			{ id: "1", status: "pending", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+		]);
+
+		const parent = await bootPeer({
+			name: "parent",
+			sessionId: parentSid,
+			project,
+			cwd: workspace,
+			comsDir,
+			stalledIdleWakeMs: 140,
+		});
+
+		// 1) Busy cancels timer
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-c", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "worker-c"));
+		await sleep(40);
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-c", project, cwd: workspace, taskStorePath: workerStore, busy: true }));
+		await sleep(180);
+		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
+
+		// 2) workload.agents > 0 cancels timer
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-c", project, cwd: workspace, taskStorePath: workerStore, busy: false, agents: 0 }));
+		await sleep(40);
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-c", project, cwd: workspace, taskStorePath: workerStore, busy: false, agents: 1 }));
+		await sleep(180);
+		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
+
+		// 3) queue_depth > 0 cancels timer
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-c", project, cwd: workspace, taskStorePath: workerStore, busy: false, agents: 0, queue_depth: 0 }));
+		await sleep(40);
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-c", project, cwd: workspace, taskStorePath: workerStore, busy: false, agents: 0, queue_depth: 2 }));
+		await sleep(180);
+		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
+
+		// 4) Completing all tasks before timer fires suppresses wake
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-c", project, cwd: workspace, taskStorePath: workerStore, busy: false, agents: 0, queue_depth: 0 }));
+		await sleep(40);
+		writeTaskStore(workerStore, [
+			{ id: "1", status: "completed", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+		]);
+		await sleep(180);
+		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
+	});
+
+	it("does not wake when peer has 0 unfinished coms_origin tasks", async () => {
+		const { workspace, comsDir, project, agentsDir } = setupWorkspace("no-tasks");
+		const parentSid = "sess-parent-notasks";
+		const workerSid = "sess-worker-notasks";
+		const workerStore = join(workspace, "worker-tasks.json");
+		writeTaskStore(workerStore, [
+			{ id: "1", status: "pending", createdBy: { type: "coms", session: "someone-else", origin: "other" } },
+			{ id: "2", status: "in_progress", createdBy: { type: "local", session: "", origin: "system" } },
+			{ id: "3", status: "completed", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+		]);
+
+		const parent = await bootPeer({
+			name: "parent",
+			sessionId: parentSid,
+			project,
+			cwd: workspace,
+			comsDir,
+			stalledIdleWakeMs: 60,
+		});
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "worker-idle", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "worker-idle"));
+		await sleep(150);
+		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
+	});
+
+	it("suppresses stalled-idle wake when peer sends a COMS reply (no double wake)", async () => {
+		const { workspace, comsDir, project } = setupWorkspace("reply-suppress");
+		const parentSid = "sess-parent-reply";
+		const workerSid = "sess-worker-reply";
+		const workerStore = join(workspace, "worker-tasks.json");
+		writeTaskStore(workerStore, [
+			{ id: "1", status: "in_progress", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+		]);
+
+		publishTaskStore(() => ({ list: () => [], filePath: workerStore }), workerSid);
+		publishWorkloadSources({ agents: () => [], crons: () => [] }, workerSid);
+		const worker = await bootPeer({
+			name: "worker-reply",
+			sessionId: workerSid,
+			project,
+			cwd: workspace,
+			comsDir,
+		});
+		const parent = await bootPeer({
+			name: "parent",
+			sessionId: parentSid,
+			project,
+			cwd: workspace,
+			comsDir,
+			stalledIdleWakeMs: 80,
+		});
+
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "worker-reply"));
+
+		// Parent sends prompt to worker; worker starts, replies, and returns to idle.
+		await parent.tools.get("coms_send").execute("c1", { target: "worker-reply", prompt: "status?" });
+		await waitFor(() => worker.sent.some((s) => s.msg.customType === "coms-inbound"));
+		const inboundMsg = worker.sent.find((s) => s.msg.customType === "coms-inbound")!.msg;
+		worker.setIdle(false);
+		await worker.emit("agent_start", {});
+		await worker.emit("message_start", {
+			message: {
+				role: "custom",
+				customType: inboundMsg.customType,
+				content: inboundMsg.content,
+				details: inboundMsg.details,
+			},
+		});
+		const replyMsg = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Working on it" }] };
+		await worker.emit("turn_end", { type: "turn_end", turnIndex: 0, message: replyMsg, toolResults: [] });
+		worker.setIdle(true);
+		await worker.emit("agent_end", { messages: [replyMsg] });
+
+		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_RESPONSE_CUSTOM_TYPE));
+		await sleep(180);
+
+		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_RESPONSE_CUSTOM_TYPE).length, 1);
+		assert.equal(
+			parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length,
+			0,
+			"normal COMS reply must suppress stalled-idle wake for the same idle episode",
+		);
+	});
+
+	it("wakes on unexpected Peer left when unfinished coms_origin tasks remain and cancels idle timer", async () => {
+		const { workspace, comsDir, project, agentsDir } = setupWorkspace("peer-left-wake");
+		const parentSid = "sess-parent-left";
+		const workerSid = "sess-worker-left";
+		const workerStore = join(workspace, "worker-tasks.json");
+		writeTaskStore(workerStore, [
+			{ id: "1", status: "in_progress", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+			{ id: "2", status: "pending", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+		]);
+
+		const parent = await bootPeer({
+			name: "parent",
+			sessionId: parentSid,
+			project,
+			cwd: workspace,
+			comsDir,
+			stalledIdleWakeMs: 120,
+		});
+
+		const regPath = writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "crash-worker", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "crash-worker"));
+
+		// Peer unlinks unexpectedly before stalled-idle timer fires.
+		unlinkSync(regPath);
+		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE));
+		await sleep(180);
+
+		const leftMsgs = parent.sent.filter((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE);
+		assert.equal(leftMsgs.length, 1);
+		assert.deepEqual(leftMsgs[0].opts, { deliverAs: "followUp", triggerTurn: true });
+		assert.match(leftMsgs[0].msg.content, /crash-worker/);
+		assert.match(leftMsgs[0].msg.content, /2 unfinished tasks/);
+		assert.equal(leftMsgs[0].msg.details?.unfinishedTasks, 2);
+		assert.equal(
+			parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length,
+			0,
+			"pending idle timer must be cancelled when peer leaves",
+		);
+	});
+
+	it("keeps Peer left silent (triggerTurn: false) after explicit markPeerKilled or clean task completion", async () => {
+		const { workspace, comsDir, project, agentsDir } = setupWorkspace("peer-left-silent");
+		const parentSid = "sess-parent-silent";
+		const killedSid = "sess-worker-killed";
+		const cleanSid = "sess-worker-clean";
+		const killedStore = join(workspace, "killed-tasks.json");
+		const cleanStore = join(workspace, "clean-tasks.json");
+		writeTaskStore(killedStore, [
+			{ id: "1", status: "in_progress", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+		]);
+		writeTaskStore(cleanStore, [
+			{ id: "1", status: "completed", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+		]);
+
+		const parent = await bootPeer({
+			name: "parent",
+			sessionId: parentSid,
+			project,
+			cwd: workspace,
+			comsDir,
+			stalledIdleWakeMs: 500,
+		});
+
+		const killedReg = writeRegistryAtomic(agentsDir, killedSid, peerEntry({ sid: killedSid, name: "killed-worker", project, cwd: workspace, taskStorePath: killedStore, busy: true }));
+		const cleanReg = writeRegistryAtomic(agentsDir, cleanSid, peerEntry({ sid: cleanSid, name: "clean-worker", project, cwd: workspace, taskStorePath: cleanStore, busy: false }));
+		await waitFor(() => parent.runtime.getPeerCards().length === 2);
+
+		// Explicit kill via coms_peer_kill marks peer before disconnect.
+		parent.runtime.markPeerKilled({ name: "killed-worker", project });
+		unlinkSync(killedReg);
+		unlinkSync(cleanReg);
+
+		await waitFor(() => parent.sent.filter((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE).length === 2);
+		const leftMsgs = parent.sent.filter((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE);
+		for (const entry of leftMsgs) {
+			assert.deepEqual(entry.opts, { triggerTurn: false });
+		}
+	});
+
+	it("publishes hasBusyComsPeers on session-bridge for busy, agents > 0, and queue_depth > 0 peers, and cleans up on stop", async () => {
+		const { workspace, comsDir, project, agentsDir } = setupWorkspace("bridge-busy");
+		const parentSid = "sess-parent-bridge";
+		const workerSid = "sess-worker-bridge";
+		const workerStore = join(workspace, "worker-tasks.json");
+		writeTaskStore(workerStore, []);
+
+		const parent = await bootPeer({
+			name: "parent",
+			sessionId: parentSid,
+			project,
+			cwd: workspace,
+			comsDir,
+		});
+
+		assert.equal(hasBusyComsPeers(parentSid), false);
+
+		// busy: true -> true
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "w1", project, cwd: workspace, taskStorePath: workerStore, busy: true }));
+		await waitFor(() => hasBusyComsPeers(parentSid) === true);
+
+		// truly idle -> false
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "w1", project, cwd: workspace, taskStorePath: workerStore, busy: false, agents: 0, queue_depth: 0 }));
+		await waitFor(() => hasBusyComsPeers(parentSid) === false);
+
+		// workload.agents > 0 -> true
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "w1", project, cwd: workspace, taskStorePath: workerStore, busy: false, agents: 1, queue_depth: 0 }));
+		await waitFor(() => hasBusyComsPeers(parentSid) === true);
+
+		// queue_depth > 0 -> true
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "w1", project, cwd: workspace, taskStorePath: workerStore, busy: false, agents: 0, queue_depth: 1 }));
+		await waitFor(() => hasBusyComsPeers(parentSid) === true);
+
+		// stop unregisters predicate -> false
+		await parent.runtime.stop({ reason: "stop" });
+		assert.equal(hasBusyComsPeers(parentSid), false);
+	});
+
+	it("renders [0 peers], [1 peer], and [2 peers] in the expanded coms-pool top border", async () => {
+		const { workspace, comsDir, project, agentsDir } = setupWorkspace("expanded-border");
+		writeFileSync(
+			join(workspace, ".pi", "pi-config-settings.json"),
+			JSON.stringify({ coms_dir: comsDir, widgets_default_mode: "expanded" }),
+		);
+		const plainTheme = {
+			fg: (_color: string, text: string) => text,
+			bold: (text: string) => text,
+		};
+		let widgetFactory: any = null;
+		const parent = await bootPeer({
+			name: "parent",
+			sessionId: "sess-parent-border",
+			project,
+			cwd: workspace,
+			comsDir,
+			hasUI: true,
+			onWidget: (id, factory) => {
+				if (id === "coms-pool") widgetFactory = factory;
+			},
+		});
+		assert.ok(typeof widgetFactory === "function", "coms-pool widget factory must be installed");
+		const renderTop = () => widgetFactory(null, plainTheme).render(100)[0] as string;
+
+		assert.match(renderTop(), /\[0 peers\]/);
+
+		const store1 = join(workspace, "w1.json");
+		writeTaskStore(store1, []);
+		writeRegistryAtomic(agentsDir, "sess-b-1", peerEntry({ sid: "sess-b-1", name: "w1", project, cwd: workspace, taskStorePath: store1 }));
+		await waitFor(() => parent.runtime.getPeerCards().length === 1);
+		assert.match(renderTop(), /\[1 peer\]/);
+
+		const store2 = join(workspace, "w2.json");
+		writeTaskStore(store2, []);
+		writeRegistryAtomic(agentsDir, "sess-b-2", peerEntry({ sid: "sess-b-2", name: "w2", project, cwd: workspace, taskStorePath: store2 }));
+		await waitFor(() => parent.runtime.getPeerCards().length === 2);
+		assert.match(renderTop(), /\[2 peers\]/);
+	});
+});
