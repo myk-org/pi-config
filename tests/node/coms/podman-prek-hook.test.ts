@@ -7,11 +7,15 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+	accessSync,
 	chmodSync,
+	constants as fsConstants,
 	existsSync,
 	mkdirSync,
 	readFileSync,
 	rmSync,
+	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -21,6 +25,35 @@ import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const ENTRYPOINT_PATH = join(REPO_ROOT, "scripts", "podman-peer-entrypoint.sh");
+
+const CORE_PATH_TOOLS = [
+	"awk",
+	"basename",
+	"bash",
+	"cat",
+	"chmod",
+	"cp",
+	"dirname",
+	"env",
+	"git",
+	"grep",
+	"head",
+	"kill",
+	"ln",
+	"mkdir",
+	"mktemp",
+	"mv",
+	"readlink",
+	"realpath",
+	"rm",
+	"sed",
+	"sh",
+	"sleep",
+	"tail",
+	"touch",
+	"tr",
+	"wc",
+] as const;
 
 function initTempGitRepo(dir: string): void {
 	mkdirSync(dir, { recursive: true });
@@ -62,11 +95,42 @@ function writeFakeHookManager(
 	return binPath;
 }
 
-function pathWithoutExecutable(names: string[]): string {
-	const entries = (process.env.PATH ?? "/usr/bin:/bin").split(delimiter).filter(Boolean);
-	return entries
-		.filter((dir) => !names.some((name) => existsSync(join(dir, name))))
-		.join(delimiter);
+function resolveExecutable(name: string, pathEntries: string[]): string | null {
+	for (const dir of pathEntries) {
+		const candidate = join(dir, name);
+		try {
+			if (!statSync(candidate).isFile()) continue;
+			accessSync(candidate, fsConstants.X_OK);
+			return candidate;
+		} catch {
+			// Continue searching remaining PATH directories.
+		}
+	}
+	return null;
+}
+
+/**
+ * Build an isolated temp bin dir symlinking core POSIX/Git tools resolved from
+ * `sourcePath` (excluding `blockedNames`), so tests never drop `/usr/bin` when
+ * `pre-commit` or `prek` lives alongside `cp`/`git` (e.g. Fedora RPM `/usr/bin/pre-commit`).
+ */
+function buildIsolatedPath(
+	tmpRoot: string,
+	blockedNames: string[],
+	sourcePath = process.env.PATH ?? "/usr/bin:/bin",
+): string {
+	const coreBin = join(tmpRoot, "core-bin");
+	rmSync(coreBin, { recursive: true, force: true });
+	mkdirSync(coreBin, { recursive: true });
+	const blocked = new Set(blockedNames);
+	const pathEntries = sourcePath.split(delimiter).filter(Boolean);
+	for (const tool of CORE_PATH_TOOLS) {
+		if (blocked.has(tool)) continue;
+		const resolved = resolveExecutable(tool, pathEntries);
+		if (!resolved) continue;
+		symlinkSync(resolved, join(coreBin, tool));
+	}
+	return coreBin;
 }
 
 function runEntrypointSetup(opts: {
@@ -114,13 +178,59 @@ describe("podman-peer-entrypoint.sh prek hook auto-install (#1689)", () => {
 				cwd: repoDir,
 				peerHome,
 				seedPath,
-				pathEnv: `${fakeBin}${delimiter}${pathWithoutExecutable(["prek", "pre-commit"])}`,
+				pathEnv: `${fakeBin}${delimiter}${buildIsolatedPath(tmp, ["prek", "pre-commit"])}`,
 			});
 
 			assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
 			const hookPath = join(repoDir, ".git", "hooks", "pre-commit");
 			assert.equal(existsSync(hookPath), true, "expected .git/hooks/pre-commit to be created");
 			assert.ok(readFileSync(hookPath, "utf8").includes("# installed by prek"));
+			assert.equal(readFileSync(logPath, "utf8").trim(), `prek:${repoDir}:install`);
+		} finally {
+			rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves core tools when pre-commit is co-located with cp in PATH", () => {
+		const tmp = makeTempDir("podman-prek-colocated-");
+		try {
+			const repoDir = join(tmp, "repo");
+			const peerHome = join(tmp, "peer-home");
+			const seedPath = join(tmp, "gitconfig.seed");
+			const fakeBin = join(tmp, "bin");
+			const sharedUsrBin = join(tmp, "shared-usr-bin");
+			const logPath = join(tmp, "hook-mgr.log");
+			const hostLogPath = join(tmp, "host-precommit.log");
+
+			initTempGitRepo(repoDir);
+			writeFileSync(join(repoDir, ".pre-commit-config.yaml"), "repos: []\n");
+			mkdirSync(peerHome, { recursive: true });
+			writeFileSync(seedPath, "[safe]\n\tdirectory = *\n");
+			writeFakeHookManager(fakeBin, "prek", { logPath });
+
+			// Simulate Fedora /usr/bin where pre-commit shares a directory with cp/git/etc.
+			mkdirSync(sharedUsrBin, { recursive: true });
+			const hostPathEntries = (process.env.PATH ?? "/usr/bin:/bin").split(delimiter).filter(Boolean);
+			for (const tool of CORE_PATH_TOOLS) {
+				const resolved = resolveExecutable(tool, hostPathEntries);
+				if (resolved) symlinkSync(resolved, join(sharedUsrBin, tool));
+			}
+			writeFakeHookManager(sharedUsrBin, "pre-commit", { logPath: hostLogPath, exitCode: 99 });
+
+			const isolatedBin = buildIsolatedPath(tmp, ["prek", "pre-commit"], sharedUsrBin);
+			assert.equal(existsSync(join(isolatedBin, "cp")), true, "expected cp symlink in isolated core-bin");
+			assert.equal(existsSync(join(isolatedBin, "git")), true, "expected git symlink in isolated core-bin");
+			assert.equal(existsSync(join(isolatedBin, "pre-commit")), false, "host pre-commit must be excluded");
+
+			const res = runEntrypointSetup({
+				cwd: repoDir,
+				peerHome,
+				seedPath,
+				pathEnv: `${fakeBin}${delimiter}${isolatedBin}`,
+			});
+
+			assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
+			assert.equal(existsSync(hostLogPath), false, "co-located host pre-commit must not be invoked");
 			assert.equal(readFileSync(logPath, "utf8").trim(), `prek:${repoDir}:install`);
 		} finally {
 			rmSync(tmp, { recursive: true, force: true });
@@ -146,7 +256,7 @@ describe("podman-peer-entrypoint.sh prek hook auto-install (#1689)", () => {
 				cwd: repoDir,
 				peerHome,
 				seedPath,
-				pathEnv: `${fakeBin}${delimiter}${pathWithoutExecutable(["prek", "pre-commit"])}`,
+				pathEnv: `${fakeBin}${delimiter}${buildIsolatedPath(tmp, ["prek", "pre-commit"])}`,
 			});
 
 			assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
@@ -177,7 +287,7 @@ describe("podman-peer-entrypoint.sh prek hook auto-install (#1689)", () => {
 				cwd: repoDir,
 				peerHome,
 				seedPath,
-				pathEnv: `${fakeBin}${delimiter}${pathWithoutExecutable(["prek", "pre-commit"])}`,
+				pathEnv: `${fakeBin}${delimiter}${buildIsolatedPath(tmp, ["prek", "pre-commit"])}`,
 			});
 
 			assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
@@ -214,7 +324,7 @@ describe("podman-peer-entrypoint.sh prek hook auto-install (#1689)", () => {
 				cwd: repoDir,
 				peerHome,
 				seedPath,
-				pathEnv: `${fakeBin}${delimiter}${pathWithoutExecutable(["prek", "pre-commit"])}`,
+				pathEnv: `${fakeBin}${delimiter}${buildIsolatedPath(tmp, ["prek", "pre-commit"])}`,
 			});
 
 			assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
@@ -247,7 +357,7 @@ describe("podman-peer-entrypoint.sh prek hook auto-install (#1689)", () => {
 				cwd: repoDir,
 				peerHome,
 				seedPath,
-				pathEnv: `${fakeBin}${delimiter}${pathWithoutExecutable(["prek", "pre-commit"])}`,
+				pathEnv: `${fakeBin}${delimiter}${buildIsolatedPath(tmp, ["prek", "pre-commit"])}`,
 			});
 
 			assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
@@ -277,7 +387,7 @@ describe("podman-peer-entrypoint.sh prek hook auto-install (#1689)", () => {
 				cwd: repoDir,
 				peerHome,
 				seedPath,
-				pathEnv: `${fakeBin}${delimiter}${pathWithoutExecutable(["prek", "pre-commit"])}`,
+				pathEnv: `${fakeBin}${delimiter}${buildIsolatedPath(tmp, ["prek", "pre-commit"])}`,
 			});
 
 			assert.equal(res.status, 0, "entrypoint setup must continue when prek install fails");
@@ -306,7 +416,7 @@ describe("podman-peer-entrypoint.sh prek hook auto-install (#1689)", () => {
 				cwd: nonGitDir,
 				peerHome,
 				seedPath,
-				pathEnv: `${fakeBin}${delimiter}${pathWithoutExecutable(["prek", "pre-commit"])}`,
+				pathEnv: `${fakeBin}${delimiter}${buildIsolatedPath(tmp, ["prek", "pre-commit"])}`,
 			});
 
 			assert.equal(res.status, 0, `expected exit 0, stderr: ${res.stderr}`);
