@@ -7228,10 +7228,27 @@ export function injectGhBodySignature(command: string, signature: string): strin
   return command.slice(0, span.close) + footer + command.slice(span.close);
 }
 
+const TEST_RUNNER_HELP_FLAG_RE = /(?:^|\s)['"]?(?:--help|-h|--version|-v)['"]?(?=$|[\s;&|\n])/;
+
+function hasSegmentMatchWithoutHelp(cleaned: string, raw: string, re: RegExp): boolean {
+  const globalRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+  for (const match of cleaned.matchAll(globalRe)) {
+    const start = match.index ?? 0;
+    const tail = cleaned.slice(start + match[0].length);
+    const sepRel = tail.search(/[;&|\n]/);
+    const end = sepRel === -1 ? cleaned.length : start + match[0].length + sepRel;
+    if (!TEST_RUNNER_HELP_FLAG_RE.test(raw.slice(start, end))) return true;
+  }
+  return false;
+}
+
 /**
  * Detect common test runner commands — require command-start position
  * (after &&, |, ;, a newline, or line start) to avoid false positives from install/grep/cat commands.
- * `pre-commit` counts only when its `run` subcommand is executed; setup and information
+ * Strips heredoc bodies and masks quoted prose before scanning so mentions inside heredocs or
+ * multiline strings cannot unlock the test gate. Rejects help/version invocations (`--help`, `-h`,
+ * `--version`, `-v`) on matched segments.
+ * `pre-commit` / `prek` count only when their `run` subcommand is executed; setup and information
  * commands must not mark tests as passed.
  * NOTE: For compound commands (e.g., pytest && other_cmd), if the non-test part fails,
  * isError=true marks tests as failed even though pytest passed. This is the conservative/safe
@@ -7240,12 +7257,27 @@ export function injectGhBodySignature(command: string, signature: string): strin
  * match — we exclude tox with explicit -e to avoid marking lint/docs runs as test passes.
  */
 export function isTestRunnerCommand(command: string): boolean {
-  const result = /(?:^|[;&|]\s*)(?:uv\s+run\s+(?:--\S+(?:\s+\S+)?\s+)*)?(?:pytest|vitest|jest|mocha)\b/.test(command)
-    || /(?:^|[;&|]\s*)(?:uv\s+run\s+(?:--\S+(?:\s+\S+)?\s+)*)?tox\b(?!\s*-e)(?!\s+--(?:help|version|list))/.test(command)
-    || /(?:^|[;&|]\s*)go\s+test\b/.test(command)
-    || /(?:^|[;&|]\s*)npm\s+test\b/.test(command)
-    || /(?:^|[;&|]\s*)npx\s+tsx\s+--test\b/.test(command)
-    || /(?:^|[;&|\n]\s*)pre-commit\s+run\b/.test(command);
+  const noHeredocs = stripHeredocBodiesPreservingOpeners(command).stripped;
+  const cleaned = maskQuotedProse(noHeredocs);
+  const result = /(?:^|[;&|]\s*)(?:uv\s+run\s+(?:--\S+(?:\s+\S+)?\s+)*)?(?:pytest|vitest|jest|mocha)\b/.test(cleaned)
+    || /(?:^|[;&|]\s*)(?:uv\s+run\s+(?:--\S+(?:\s+\S+)?\s+)*)?tox\b(?!\s*-e)(?!\s+--(?:help|version|list))/.test(cleaned)
+    || /(?:^|[;&|]\s*)go\s+test\b/.test(cleaned)
+    || /(?:^|[;&|]\s*)npm\s+test\b/.test(cleaned)
+    || hasSegmentMatchWithoutHelp(
+      cleaned,
+      noHeredocs,
+      /(?:^|[;&|\n]\s*)(?:node\s+(?:\.\/)?scripts\/run-guarded-tests\.mjs\s+)?npx\s+tsx\s+--test(?=$|[\s;&|\n])/,
+    )
+    || hasSegmentMatchWithoutHelp(
+      cleaned,
+      noHeredocs,
+      /(?:^|[;&|\n]\s*)(?:node\s+(?:\.\/)?scripts\/run-guarded-tests\.mjs\s+)?node\s+(?:--import(?:=|\s+)tsx(?:\/\S+)?\s+)?--test(?=$|[\s;&|\n])/,
+    )
+    || hasSegmentMatchWithoutHelp(
+      cleaned,
+      noHeredocs,
+      /(?:^|[;&|\n]\s*)(?:pre-commit|prek)\s+run\b/,
+    );
   enfLog.debug("isTestRunnerCommand", result);
   return result;
 }

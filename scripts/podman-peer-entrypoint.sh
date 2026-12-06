@@ -148,6 +148,33 @@ if [ -d "$HOST_QODO_DIR" ]; then
   fi
 fi
 
+# 2c. Auto-install the repo's pre-commit hook on fresh Podman clones (which never copy .git/hooks/)
+#     when .pre-commit-config.yaml exists, core.hooksPath is unset, and no pre-commit hook exists yet.
+#     Runs via background+wait so TERM/INT traps stay responsive; never aborts startup on failure.
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  PRE_COMMIT_HOOK="$(git rev-parse --git-path hooks/pre-commit 2>/dev/null || true)"
+  if [ -n "$REPO_ROOT" ] \
+    && [ -f "$REPO_ROOT/.pre-commit-config.yaml" ] \
+    && ! git config --get core.hooksPath >/dev/null 2>&1 \
+    && [ -n "$PRE_COMMIT_HOOK" ] \
+    && [ ! -e "$PRE_COMMIT_HOOK" ] \
+    && [ ! -L "$PRE_COMMIT_HOOK" ]; then
+    HOOK_MGR=""
+    if command -v prek >/dev/null 2>&1; then
+      HOOK_MGR="prek"
+    elif command -v pre-commit >/dev/null 2>&1; then
+      HOOK_MGR="pre-commit"
+    fi
+    if [ -n "$HOOK_MGR" ]; then
+      (cd "$REPO_ROOT" && exec "$HOOK_MGR" install >/dev/null 2>&1) &
+      if ! wait "$!"; then
+        echo "[entrypoint] warning: $HOOK_MGR install returned non-zero (continuing)" >&2
+      fi
+    fi
+  fi
+fi
+
 # Warm git index before Pi starts so initial git status reports branch immediately
 # Run via background+wait so TERM/INT traps interrupt setup immediately and reap the child job.
 git status --porcelain=v1 -b >/dev/null 2>&1 &
