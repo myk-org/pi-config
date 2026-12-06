@@ -64,7 +64,7 @@ In addition to `GET /api/health` and `GET /api/sessions`, `pidash` exposes 15 re
 
 | Endpoint | Query parameters | Summary |
 |----------|------------------|---------|
-| `GET /api/peers` | `project=<slug\|*>`, `format=array` | Live COMS peer counts (`total`, `busy`, `idle`) and per-peer metadata (`name`, `project`, `busy`, `contextUsedPct`, `queueDepth`, `workload`, `cwd`, `model`, `purpose`, `pid`, `hostPid`, `container`, `sandbox`, `alive`, `startedAt`, `heartbeatAt`). Pass `format=array` for the legacy bare-array shape. |
+| `GET /api/peers` | `project=<slug\|*>`, `format=array` | Live COMS peer counts (`total`, `busy`, `idle`) and per-peer metadata (`name`, `project`, `busy`, `contextUsedPct`, `queueDepth`, `workload`, `cwd`, `model`, `purpose`, `pid`, `hostPid`, `container`, `sandbox`, `supervised`, `alive`, `startedAt`, `heartbeatAt`). Pass `format=array` for the legacy bare-array shape. |
 | `GET /api/worktrees` | `cwd=<repo>` | Git worktree count, `ghostDirCount`, and per-worktree branch/head/dirty/changedFiles/main/active COMS peers |
 | `GET /api/tasks` | `cwd=<repo>`, `session=<id>`, `assignee=<user\|llm\|all>` | Open/pending/in-progress/completed/`userPending` (`[you]`) task counts and summary rows |
 | `GET /api/agents` | `session=<id>` | Live running async/sync subagents tracked on `/ws/async` (`id`, `name`, `agent`, `mode`, `status`, `elapsedMs`, `currentTool`, `cwd`, `taskId`) plus live read-only attached `subagentSessions` (`subagentChild`, `subagentAgent`, `subagentName`, `parentSessionId`, `projectRoot`, `projectSlug`) |

@@ -1922,8 +1922,12 @@ def coms_cwd_slugs(repo_path: Path) -> list[str]:
     return slugs
 
 
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def _is_pid_alive(pid: Any) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
+    if not _is_positive_int(pid):
         return False
     try:
         os.kill(pid, 0)
@@ -1932,6 +1936,68 @@ def _is_pid_alive(pid: Any) -> bool:
     except OSError:
         return False
     return True
+
+
+def _is_supervised_pidash_peer(raw: dict[str, Any]) -> bool:
+    """Return True for supervised COMS peers in a PiDash /api/peers payload."""
+    supervised = raw.get("supervised")
+    if isinstance(supervised, bool):
+        return supervised
+    # Backwards-compatible fallback for older PiDash payloads that omit `supervised`.
+    return bool(str(raw.get("container") or "").strip())
+
+
+def _load_supervision_records(peers_dir: Path) -> list[dict[str, Any]]:
+    """Read supervision metadata JSON files from ``~/.pi/coms/peers/``."""
+    if not peers_dir.is_dir():
+        return []
+    try:
+        files = sorted(peers_dir.glob("*.json"))
+    except OSError:
+        return []
+    records: list[dict[str, Any]] = []
+    for rec_file in files:
+        try:
+            parsed = json.loads(rec_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            log.debug("ignoring unreadable coms supervision record %s: %s", rec_file, exc)
+            continue
+        if isinstance(parsed, dict):
+            records.append(parsed)
+    return records
+
+
+def _is_supervised_disk_peer(
+    raw: dict[str, Any],
+    *,
+    name: str,
+    project: str,
+    supervision_records: list[dict[str, Any]],
+) -> bool:
+    """Return True only when a disk-fallback COMS agent is a supervised peer."""
+    if isinstance(raw.get("supervised"), bool):
+        return raw["supervised"]
+    if str(raw.get("container") or "").strip():
+        return True
+
+    raw_pid = raw.get("pid") if _is_positive_int(raw.get("pid")) else None
+    raw_host_pid = raw.get("host_pid") if _is_positive_int(raw.get("host_pid")) else None
+    raw_session_id = str(raw.get("pi_session_id") or raw.get("session_id") or raw.get("sessionId") or "").strip()
+
+    for rec in supervision_records:
+        rec_name = str(rec.get("cname") or "").strip()
+        rec_project = str(rec.get("project") or "default").strip() or "default"
+        if rec_name != name or rec_project != project:
+            continue
+        if rec.get("stoppedAt") or rec.get("exitedAt") or rec.get("failedAt"):
+            continue
+        rec_child_pid = rec.get("childPid") if _is_positive_int(rec.get("childPid")) else None
+        rec_session_id = str(rec.get("piSessionId") or rec.get("session") or "").strip()
+        if (rec_child_pid is not None and rec_child_pid in (raw_pid, raw_host_pid)) or (
+            bool(raw_session_id) and rec_session_id == raw_session_id
+        ):
+            return True
+    return False
 
 
 DEFAULT_PIDASH_PORT = 19190
@@ -1991,6 +2057,13 @@ def _collect_coms_peers_from_pidash(slugs: list[str]) -> list[dict[str, Any]] | 
         api_reachable = True
         for raw in data["peers"]:
             if not isinstance(raw, dict) or raw.get("alive") is not True:
+                continue
+            if not _is_supervised_pidash_peer(raw):
+                log.debug(
+                    "skipping non-supervised pidash coms peer %s (project=%s)",
+                    raw.get("name"),
+                    raw.get("project") or slug,
+                )
                 continue
             name = str(raw.get("name") or "")
             if not name or name in seen_names:
@@ -2089,6 +2162,7 @@ def collect_coms_peers(
             return api_peers
 
     base = coms_root if coms_root is not None else (Path.home() / ".pi" / "coms" / "projects")
+    supervision_records = _load_supervision_records(base.parent / "peers")
     seen_files: set[Path] = set()
     peers: list[dict[str, Any]] = []
     for slug in slugs:
@@ -2104,7 +2178,15 @@ def collect_coms_peers(
                 raw = json.loads(agent_file.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if not isinstance(raw, dict) or not _is_pid_alive(raw.get("pid")):
+            if not isinstance(raw, dict):
+                continue
+            pid_to_check = raw.get("host_pid") if _is_positive_int(raw.get("host_pid")) else raw.get("pid")
+            if not _is_pid_alive(pid_to_check):
+                continue
+            name = str(raw.get("name") or raw.get("cname") or agent_file.stem)
+            project = str(raw.get("project") or slug)
+            if not _is_supervised_disk_peer(raw, name=name, project=project, supervision_records=supervision_records):
+                log.debug("skipping non-supervised disk coms peer %s (project=%s)", name, project)
                 continue
             raw_wl = raw.get("workload")
             workload_dict: dict[str, Any] = raw_wl if isinstance(raw_wl, dict) else {}
@@ -2117,8 +2199,8 @@ def collect_coms_peers(
             cwd_val = str(raw.get("cwd") or "").rstrip("/")
             container = str(raw.get("container") or "")
             peer: dict[str, Any] = {
-                "name": str(raw.get("name") or raw.get("cname") or agent_file.stem),
-                "project": str(raw.get("project") or slug),
+                "name": name,
+                "project": project,
                 "session_id": str(raw.get("session_id") or raw.get("sessionId") or ""),
                 "model": str(raw.get("model") or ""),
                 "cwd": cwd_val,
