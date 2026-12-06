@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -4530,3 +4531,288 @@ def test_collect_coms_peers_disk_fallback_excludes_interactive_sharing_name_with
     )
 
     assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
+
+
+# ── Resilient gh_json(), Last-Known-Good Preservation & Stale UI (#1699) ──
+
+
+def test_gh_json_result_retries_transient_rate_limit_and_succeeds(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Transient GitHub secondary rate-limit errors retry with bounded backoff until succeeding."""
+    calls: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        calls.append(cmd)
+        if len(calls) < 3:
+            return 1, "", "HTTP 403: You have exceeded a secondary rate limit. Please wait."
+        return 0, json.dumps({"ok": True}), ""
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    monkeypatch.setattr(sp.time, "sleep", sleeps.append)
+
+    with caplog.at_level(logging.WARNING, logger="statuspage"):
+        data, reason = sp._gh_json_result(["pr", "list", "--repo", "acme/demo"])
+
+    assert data == {"ok": True}
+    assert reason == ""
+    assert len(calls) == 3
+    assert len(sleeps) == 2
+    assert all(0.0 < delay <= sp._GH_BACKOFF_CAP_S * 1.5 for delay in sleeps)
+    assert any("transient error" in rec.message for rec in caplog.records)
+
+
+def test_gh_json_result_exhausts_retries_on_persistent_timeout(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Persistent timeouts exhaust max_retries and return a concise failure reason."""
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_run(_cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        nonlocal calls
+        calls += 1
+        return 1, "", "TimeoutExpired: Command ['gh', 'pr', 'view'] timed out after 120 seconds"
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    monkeypatch.setattr(sp.time, "sleep", sleeps.append)
+
+    with caplog.at_level(logging.WARNING, logger="statuspage"):
+        data, reason = sp._gh_json_result(["pr", "view", "42"], max_retries=2)
+
+    assert data is None
+    assert "TimeoutExpired" in reason
+    assert calls == 3
+    assert len(sleeps) == 2
+    assert any("gh_json failed" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("code", "stdout", "stderr", "expected_snippet"),
+    [
+        (1, "", "HTTP 404: Not Found", "HTTP 404"),
+        (1, "", "HTTP 401: Bad credentials", "HTTP 401"),
+        (1, "", "HTTP 403: Resource not accessible by integration", "Resource not accessible"),
+        (0, "{not valid json", "", "invalid JSON"),
+    ],
+)
+def test_gh_json_result_fails_fast_on_permanent_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    stdout: str,
+    stderr: str,
+    expected_snippet: str,
+) -> None:
+    """Permanent 404/auth/forbidden/bad-JSON failures do not retry or sleep."""
+    calls = 0
+    sleeps: list[float] = []
+
+    def fake_run(_cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        nonlocal calls
+        calls += 1
+        return code, stdout, stderr
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    monkeypatch.setattr(sp.time, "sleep", sleeps.append)
+
+    data, reason = sp._gh_json_result(["pr", "view", "99"], max_retries=2)
+
+    assert data is None
+    assert expected_snippet in reason
+    assert calls == 1
+    assert sleeps == []
+
+
+def test_gh_json_result_enforces_bounded_concurrency_semaphore(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent _gh_json_result calls never exceed the configured _GH_SEMAPHORE limit."""
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def fake_run(_cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.03)
+        with lock:
+            active -= 1
+        return 0, json.dumps({"ok": True}), ""
+
+    monkeypatch.setattr(sp, "_GH_SEMAPHORE", threading.Semaphore(2))
+    monkeypatch.setattr(sp, "run", fake_run)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda i: sp._gh_json_result(["pr", "view", str(i)]), range(6)))
+
+    assert all(data == {"ok": True} and err == "" for data, err in results)
+    assert max_active <= 2
+
+
+def test_pr_report_preserves_last_known_good_card_on_gh_view_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When gh pr view fails and a prior good card exists, preserve it with stale metadata."""
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: (None, "HTTP 502: Bad Gateway"))
+    prior = _make_pr_stub(
+        101,
+        title="Existing healthy PR",
+        ready_for_user=True,
+        peer="old-peer",
+        peer_busy=True,
+    )
+
+    card = sp.pr_report("acme/demo", 101, {}, "/tmp/repo", skip_qodo=True, previous_card=prior)
+
+    assert "error" not in card
+    assert card["number"] == 101
+    assert card["title"] == "Existing healthy PR"
+    assert card["ready_for_user"] is True
+    assert card["stale"] is True
+    assert card["stale_reason"] == "HTTP 502: Bad Gateway"
+    assert "peer" not in card
+
+
+def test_pr_report_emits_error_card_with_reason_when_no_prior_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When gh pr view fails with no prior snapshot, emit an error card including the concise reason."""
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: (None, "HTTP 503: Service Unavailable"))
+
+    card = sp.pr_report("acme/demo", 202, {}, "/tmp/repo", skip_qodo=True, previous_card=None)
+
+    assert card["number"] == 202
+    assert card["error"] == "could not read PR (HTTP 503: Service Unavailable)"
+    assert card["stale"] is True
+    assert card["stale_reason"] == "HTTP 503: Service Unavailable"
+    assert card["ai_reviewer"] == {"active": False}
+
+
+def test_run_refresh_preserves_prior_prs_and_suppresses_bogus_cleanup_when_list_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed gh pr list preserves prior PRs/merged entries, sets forge_warning/stale, and avoids bogus cleanup."""
+    repo_dir = tmp_path / "degraded-repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    prior_pr = _make_pr_stub(
+        101,
+        title="Healthy open PR",
+        branch="feat/pr-101",
+        head=head,
+        head_short=head[:8],
+        ai_reviewer={"active": False, "provider": "off", "providers": [], "approved": False, "verdict": ""},
+        e2e_visible=False,
+        e2e_badge={"kind": "mute", "text": ""},
+        ready_for_user=True,
+    )
+    prior_payload = _make_payload("acme/degraded", [prior_pr], ai_reviewer="off")
+    prior_payload["merged"] = [
+        {
+            "number": 99,
+            "title": "Previously merged PR",
+            "url": "https://github.com/acme/degraded/pull/99",
+            "mergedAt": "2026-01-01T00:00:00Z",
+            "mergeCommit": None,
+        }
+    ]
+    (out_dir / "status.json").write_text(json.dumps(prior_payload, indent=2) + "\n", encoding="utf-8")
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "recently_merged", sp._ORIGINAL_RECENTLY_MERGED)
+    monkeypatch.setattr(
+        sp,
+        "stage_members",
+        lambda _p, _r: [
+            {
+                "worktree": str(repo_dir / ".worktrees" / "pr-101"),
+                "branch": "feat/pr-101",
+                "local_sha": head,
+                "remote_sha": head,
+                "pr": 101,
+                "pr_state": "OPEN",
+                "pr_head": head,
+                "reason": "active",
+                "dirty": False,
+                "changed_files": 0,
+            }
+        ],
+    )
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: (None, "GraphQL: API rate limit exceeded"))
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/degraded", "--out", str(out_dir), "--skip-qodo"])
+    assert rc == 0
+
+    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert [p["number"] for p in data["prs"]] == [101]
+    assert data["prs"][0]["title"] == "Healthy open PR"
+    assert data["prs"][0]["stale"] is True
+    assert "API rate limit exceeded" in data["prs"][0]["stale_reason"]
+    assert [m["number"] for m in data["merged"]] == [99]
+    assert data["stale"] is True
+    assert "API rate limit exceeded" in data["forge_warning"]
+    assert data["no_pr"] == []
+
+    monkeypatch.setattr(sp_verify, "_authored_open_prs", lambda _repo, _path: {101})
+    assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/degraded"]) == 0
+
+
+def test_run_refresh_empty_pr_list_on_success_is_not_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful empty gh pr list genuinely clears prior PRs without marking the page stale."""
+    repo_dir = tmp_path / "clean-empty-repo"
+    _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    prior_payload = _make_payload("acme/clean-empty", [_make_pr_stub(101)], ai_reviewer="off")
+    (out_dir / "status.json").write_text(json.dumps(prior_payload, indent=2) + "\n", encoding="utf-8")
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: ([], ""))
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/clean-empty", "--out", str(out_dir), "--skip-qodo"])
+    assert rc == 0
+
+    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert data["prs"] == []
+    assert not data.get("stale")
+    assert not data.get("forge_warning")
+
+
+def test_stale_forge_banner_and_card_pills_render_and_pass_verify_statuspage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forge warning banner and stale PR pills render cleanly in SSR HTML and satisfy verify_statuspage.py."""
+    preserved_pr = _make_pr_stub(
+        301,
+        title="Preserved stale PR",
+        ai_reviewer={"active": False, "provider": "off", "providers": [], "approved": False, "verdict": ""},
+        e2e_visible=False,
+        e2e_badge={"kind": "mute", "text": ""},
+        ready_for_user=False,
+        stale=True,
+        stale_reason="HTTP 403: secondary rate limit",
+    )
+    error_pr = {
+        "number": 302,
+        "error": "could not read PR (HTTP 503: Service Unavailable)",
+        "stale": True,
+        "stale_reason": "HTTP 503: Service Unavailable",
+        "ai_reviewer": {"active": False},
+        "unpushed": False,
+        "worktree_reason": "",
+    }
+    payload = _make_payload("acme/stale-ui", [preserved_pr, error_pr], ai_reviewer="off")
+    payload["stale"] = True
+    payload["forge_warning"] = "open PR list failed: HTTP 403: secondary rate limit"
+
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-stale-ui", payload)
+    assert verify_rc == 0
+
+    dom = rendered.split("<script>", 1)[0]
+    assert 'class="card forge-warning-banner"' in dom
+    assert "GitHub lookup degraded" in dom
+    assert "HTTP 403: secondary rate limit" in dom
+    assert 'title="Showing last known PR state — HTTP 403: secondary rate limit">stale</span>' in dom
+    assert "could not read PR (HTTP 503: Service Unavailable)" in dom
+    assert 'title="GitHub lookup failed: HTTP 503: Service Unavailable">stale</span>' in dom
