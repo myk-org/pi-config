@@ -14,6 +14,7 @@ import path from "node:path";
 import { clearRulesCache, registerRules } from "../../../extensions/orchestrator/rules.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import { clearSessionScanCache, getProjectSessionsDir } from "../../../extensions/orchestrator/session-search.js";
+import { getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const originalChild = process.env.PI_SUBAGENT_CHILD;
@@ -238,7 +239,7 @@ function createContextualMemoryFixture(
 }
 
 describe("#1683 per-session deduplication of past sessions", () => {
-  it("injects matching past sessions on the first turn and logs session-inject telemetry", async () => {
+  it("injects matching past sessions on the first turn", async () => {
     const pastSid = "past-first-11111111";
     const fx = createPastSessionFixture([
       {
@@ -254,6 +255,23 @@ describe("#1683 per-session deduplication of past sessions", () => {
       assert.equal(res?.message?.customType, "orchestrator-turn-context");
       assert.ok(res?.message?.content.includes("# Relevant Past Sessions"));
       assert.ok(res?.message?.content.includes(pastSid.slice(0, 8)));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("logs session-inject telemetry on the first turn", async () => {
+    const pastSid = "past-tel1-11111111";
+    const fx = createPastSessionFixture([
+      {
+        filePrefix: "2026-11-21T18-00-00-000Z",
+        sessionId: pastSid,
+        content: "Investigated quartz-sharding retries in background queue",
+      },
+    ]);
+    try {
+      const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "active-sess-tel1" } };
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, "Explain quartz-sharding retries"), ctx);
 
       const telemetry = readTelemetryEvents(fx.cwd).filter((e) => e.event === "session-inject");
       assert.equal(telemetry.length, 1);
@@ -263,7 +281,7 @@ describe("#1683 per-session deduplication of past sessions", () => {
     }
   });
 
-  it("skips already-injected past sessions on repeated prompts and omits the empty section", async () => {
+  it("skips already-injected past sessions on repeated prompts", async () => {
     const pastSid = "past-skip-22222222";
     const fx = createPastSessionFixture([
       {
@@ -278,10 +296,73 @@ describe("#1683 per-session deduplication of past sessions", () => {
       const res2 = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, "Explain quartz-sharding retries"), ctx);
 
       assert.equal(res2, undefined, "duplicate past session must be skipped with no empty wrapper");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("omits session-inject telemetry when all matching past sessions are duplicates", async () => {
+    const pastSid = "past-skip-tel22222";
+    const fx = createPastSessionFixture([
+      {
+        filePrefix: "2026-11-21T18-00-00-000Z",
+        sessionId: pastSid,
+        content: "Investigated quartz-sharding retries in background queue",
+      },
+    ]);
+    try {
+      const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "active-sess-skip-tel" } };
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, "Explain quartz-sharding retries"), ctx);
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, "Explain quartz-sharding retries"), ctx);
+
       const telemetry = readTelemetryEvents(fx.cwd).filter((e) => e.event === "session-inject");
       assert.equal(telemetry.length, 1, "skipped duplicate turn must not emit session-inject telemetry");
     } finally {
       fx.cleanup();
+    }
+  });
+
+  it("logs past_sessions_deduplicated debug counts when skipping repeated past sessions", async () => {
+    const tmpHome = makeTempDir("rules-dedup-sess-log-home-");
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    const prevLogRules = process.env.PI_LOG_RULES;
+    const prevSid = process.env.__PI_CONFIG_SESSION_ID;
+    const prevGlobalSid = (globalThis as any).__piConfigSessionId;
+    process.env.HOME = tmpHome;
+    process.env.USERPROFILE = tmpHome;
+    process.env.PI_LOG_RULES = "debug";
+    setGlobalSessionId("rules-dedup-sess-log");
+
+    const pastSid = "past-dbg-22222222";
+    const fx = createPastSessionFixture([
+      {
+        filePrefix: "2026-11-21T18-00-00-000Z",
+        sessionId: pastSid,
+        content: "Investigated quartz-sharding retries in background queue",
+      },
+    ]);
+    try {
+      const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "active-sess-dbg" } };
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, "Explain quartz-sharding retries"), ctx);
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, "Explain quartz-sharding retries"), ctx);
+
+      const logPath = getPiLogPath("rules");
+      assert.ok(logPath, "rules log path resolved under isolated HOME");
+      const logBody = fs.readFileSync(logPath, "utf-8");
+      assert.match(logBody, /past_sessions_deduplicated.*"skipped":1.*"injected":0/);
+    } finally {
+      fx.cleanup();
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      if (prevLogRules === undefined) delete process.env.PI_LOG_RULES;
+      else process.env.PI_LOG_RULES = prevLogRules;
+      if (prevSid === undefined) delete process.env.__PI_CONFIG_SESSION_ID;
+      else process.env.__PI_CONFIG_SESSION_ID = prevSid;
+      (globalThis as any).__piConfigSessionId = prevGlobalSid;
+      fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 
@@ -473,7 +554,7 @@ describe("#1683 per-session deduplication of contextual memories", () => {
   const memPodman = "Configure podman rootless slirp4netns networking for isolated containers";
   const memSqlite = "Enable SQLite WAL journal mode with busy timeout for concurrent readers";
 
-  it("injects matching contextual memories on the first turn and logs inject telemetry", async () => {
+  it("injects matching contextual memories on the first turn", async () => {
     const fx = createContextualMemoryFixture([memPodman, memSqlite]);
     try {
       const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "sess-mem-first" } };
@@ -484,6 +565,19 @@ describe("#1683 per-session deduplication of contextual memories", () => {
       assert.equal(res?.message?.customType, "orchestrator-turn-context");
       assert.ok(res?.message?.content.includes("# Contextually Relevant Memories"));
       assert.ok(res?.message?.content.includes(memPodman));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("logs inject telemetry for contextual memories on the first turn", async () => {
+    const fx = createContextualMemoryFixture([memPodman, memSqlite]);
+    try {
+      const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "sess-mem-tel1" } };
+      await fx.beforeStart.fn(
+        makeUserBeforeAgentStart(fx.cwd, "How should I configure podman slirp4netns networking?"),
+        ctx,
+      );
 
       const injects = readTelemetryEvents(fx.cwd).filter((e) => e.event === "inject");
       assert.equal(injects.length, 1);
@@ -494,7 +588,7 @@ describe("#1683 per-session deduplication of contextual memories", () => {
     }
   });
 
-  it("skips already-injected contextual memories on repeated prompts without emitting stale turn_end usage telemetry", async () => {
+  it("skips already-injected contextual memories on repeated prompts", async () => {
     const fx = createContextualMemoryFixture([memPodman]);
     try {
       const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "sess-mem-skip" } };
@@ -503,7 +597,19 @@ describe("#1683 per-session deduplication of contextual memories", () => {
       await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
       const res2 = await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
       assert.equal(res2, undefined, "repeated contextual memory must be skipped with no empty wrapper");
+    } finally {
+      fx.cleanup();
+    }
+  });
 
+  it("suppresses stale turn_end usage telemetry after a deduplicated turn", async () => {
+    const fx = createContextualMemoryFixture([memPodman]);
+    try {
+      const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "sess-mem-usage" } };
+      const prompt = "How should I configure podman slirp4netns networking?";
+
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
       await fx.turnEnd.fn(
         {
           response: "Here is a detailed response longer than fifty characters discussing unrelated deployment steps.",
@@ -517,6 +623,64 @@ describe("#1683 per-session deduplication of contextual memories", () => {
       assert.equal(events.filter((e) => e.event === "usage").length, 0);
     } finally {
       fx.cleanup();
+    }
+  });
+
+  it("skips vectorSearch when every contextual candidate was already injected", async () => {
+    let searchCalls = 0;
+    const baseSearch = makeKeywordVectorSearch();
+    const fx = createContextualMemoryFixture([memPodman], async (cwd, query, entries, topK) => {
+      searchCalls += 1;
+      return baseSearch(cwd, query, entries, topK);
+    });
+    try {
+      const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "sess-mem-nosearch" } };
+      const prompt = "How should I configure podman slirp4netns networking?";
+
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      assert.equal(searchCalls, 1, "vectorSearch must not run when all non-pinned entries are already injected");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("logs contextual_memories_deduplicated debug counts when skipping repeated memories", async () => {
+    const tmpHome = makeTempDir("rules-dedup-mem-log-home-");
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    const prevLogRules = process.env.PI_LOG_RULES;
+    const prevSid = process.env.__PI_CONFIG_SESSION_ID;
+    const prevGlobalSid = (globalThis as any).__piConfigSessionId;
+    process.env.HOME = tmpHome;
+    process.env.USERPROFILE = tmpHome;
+    process.env.PI_LOG_RULES = "debug";
+    setGlobalSessionId("rules-dedup-mem-log");
+
+    const fx = createContextualMemoryFixture([memPodman]);
+    try {
+      const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "sess-mem-dbg" } };
+      const prompt = "How should I configure podman slirp4netns networking?";
+
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+      await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, prompt), ctx);
+
+      const logPath = getPiLogPath("rules");
+      assert.ok(logPath, "rules log path resolved under isolated HOME");
+      const logBody = fs.readFileSync(logPath, "utf-8");
+      assert.match(logBody, /contextual_memories_deduplicated.*"skipped":1.*"injected":0/);
+    } finally {
+      fx.cleanup();
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      if (prevLogRules === undefined) delete process.env.PI_LOG_RULES;
+      else process.env.PI_LOG_RULES = prevLogRules;
+      if (prevSid === undefined) delete process.env.__PI_CONFIG_SESSION_ID;
+      else process.env.__PI_CONFIG_SESSION_ID = prevSid;
+      (globalThis as any).__piConfigSessionId = prevGlobalSid;
+      fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 

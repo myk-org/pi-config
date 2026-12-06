@@ -935,6 +935,8 @@ export function registerRules(
             }
             return isEntryActiveForSession(data.scores.entries[entryHash(canon)], sessionId);
           });
+          let skippedDuplicates = skippedPreFiltered;
+          let injectedCount = 0;
           if (entries.length > 0) {
             const topK = getQueryClassBias(queryClass).vectorTopK;
             const boostCats = new Set(getQueryClassBias(queryClass).boostCategories);
@@ -950,7 +952,6 @@ export function registerRules(
             const injectThreshold = Number(getSetting(ctx.cwd, "memory_inject_similarity")) || 0.65;
             const relevant: typeof results = [];
             const turnMemoryKeys = new Set<string>();
-            let skippedDuplicates = skippedPreFiltered;
             for (const r of results) {
               if (r.similarity <= injectThreshold) continue;
               const canon = `- [${r.category}] ${r.text}`;
@@ -962,14 +963,8 @@ export function registerRules(
               turnMemoryKeys.add(canon);
               relevant.push(r);
             }
-            if (skippedDuplicates > 0) {
-              log.debug("contextual_memories_deduplicated", {
-                sessionKey,
-                skipped: skippedDuplicates,
-                injected: relevant.length,
-              });
-            }
             if (relevant.length > 0) {
+              injectedCount = relevant.length;
               if (persistTurnContext) {
                 for (const canon of turnMemoryKeys) {
                   state.injectedContextualMemories.add(canon);
@@ -984,11 +979,12 @@ export function registerRules(
               state.lastInjectedMemories = relevant;
               log.info("memory_injected", relevant.length);
             }
-          } else if (skippedPreFiltered > 0) {
+          }
+          if (skippedDuplicates > 0) {
             log.debug("contextual_memories_deduplicated", {
               sessionKey,
-              skipped: skippedPreFiltered,
-              injected: 0,
+              skipped: skippedDuplicates,
+              injected: injectedCount,
             });
           }
         } catch (e: any) { log.debug("vector search auto-inject failed:", e?.message?.slice(0, 100)); }
