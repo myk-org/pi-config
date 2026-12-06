@@ -459,7 +459,7 @@ Rules support settings/feature conditionals at prompt assembly (`assembleRuleTex
 
 Markers: `{{IF:key}}…{{/IF}}`, `{{IFNOT:key}}…{{/IFNOT}}`, comparisons
 `{{IF:key==value}}` / `{{IF:key!=value}}`. Whole-file frontmatter: `requires_setting`,
-`requires`, `enabled`, `alwaysApply`, `globs`, and `tools` (path/tool-scoped lazy rules
+`requires`, `enabled`, `alwaysApply`, `globs`, `tools`, and `keywords` (path/tool/keyword-scoped lazy rules
 injected once per session without mutating the cached base system prompt prefix).
 Conditionals run **per file** (no cross-file matching), then always-apply bodies are
 joined, then placeholders like `{{REVIEW_LOOP_MAX_CYCLES}}` are substituted.

@@ -243,7 +243,13 @@ function loadRuleBundle(
     },
     onLazy: ({ attrs, index, scope }) => {
       lazyCount += 1;
-      log.debug("rule registered as lazy", { index, globs: scope.globs, tools: scope.tools, attrs });
+      log.debug("rule registered as lazy", {
+        index,
+        globs: scope.globs,
+        tools: scope.tools,
+        keywords: scope.keywords,
+        attrs,
+      });
     },
   });
   setBounded(
@@ -403,6 +409,22 @@ function formatLazyRulesMarkdown(rules: LazyRule[]): string {
   return rules
     .map((r) => `<!-- scoped-rule: ${r.fileName} -->\n${r.body}`)
     .join("\n\n");
+}
+
+function queuePendingLazyRulesForCall(
+  state: RulesSessionState,
+  targetCallId: string,
+  rules: LazyRule[],
+): void {
+  if (targetCallId) {
+    const existing = state.pendingLazyRulesByCallId.get(targetCallId) ?? [];
+    const existingNames = new Set(existing.map((r) => r.fileName));
+    const merged = [...existing, ...rules.filter((r) => !existingNames.has(r.fileName))];
+    state.pendingLazyRulesByCallId.set(targetCallId, merged);
+  }
+  for (const rule of rules) {
+    state.pendingLazyRules.set(rule.fileName, rule);
+  }
 }
 
 function markLazyRulesDelivered(state: RulesSessionState, rules: LazyRule[]): void {
@@ -589,18 +611,16 @@ export function registerRules(
       if (matched.length === 0) return;
 
       const callId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
-      if (callId) {
-        const existing = state.pendingLazyRulesByCallId.get(callId) ?? [];
-        const existingNames = new Set(existing.map((r) => r.fileName));
-        const merged = [...existing, ...matched.filter((r) => !existingNames.has(r.fileName))];
-        state.pendingLazyRulesByCallId.set(callId, merged);
-      }
-      for (const rule of matched) {
-        state.pendingLazyRules.set(rule.fileName, rule);
-      }
+      const parentCallId = typeof (event as any)?.parentToolCallId === "string" ? (event as any).parentToolCallId : "";
+      // Nested tool calls (e.g. inside codemode scripts) queue onto their parent tool call
+      // so the model receives <scoped_rules> on the outer tool_result rather than mutating
+      // the nested return value handed back to QuickJS.
+      const targetCallId = parentCallId || callId;
+      queuePendingLazyRulesForCall(state, targetCallId, matched);
       log.debug("lazy_rules_matched_tool_call", {
         toolName,
         callId: callId || undefined,
+        parentToolCallId: parentCallId || undefined,
         files: matched.map((r) => r.fileName),
       });
     } catch (e: any) {
@@ -616,6 +636,7 @@ export function registerRules(
     try {
       const state = getSessionState(ctx);
       const callId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
+      const parentCallId = typeof (event as any)?.parentToolCallId === "string" ? (event as any).parentToolCallId : "";
       const delivered: LazyRule[] = [];
       const deliveredNames = new Set<string>();
 
@@ -646,6 +667,20 @@ export function registerRules(
       }
 
       if (delivered.length === 0) return;
+
+      // Nested calls inside codemode (or another parent tool) do not surface their raw
+      // result directly to the model: bubble matched rules up to the parent call without
+      // mutating the nested tool output or marking them delivered prematurely.
+      if (parentCallId) {
+        queuePendingLazyRulesForCall(state, parentCallId, delivered);
+        log.debug("lazy_rules_deferred_to_parent", {
+          toolName: (event as any)?.toolName,
+          callId: callId || undefined,
+          parentToolCallId: parentCallId,
+          files: delivered.map((r) => r.fileName),
+        });
+        return;
+      }
 
       markLazyRulesDelivered(state, delivered);
 
@@ -964,13 +999,11 @@ export function registerRules(
       }
       if (prompt && lazyRules.length > 0) {
         const promptPaths = extractPathsFromText(prompt);
-        if (promptPaths.length > 0) {
-          for (const rule of lazyRules) {
-            if (state.deliveredLazyRules.has(rule.fileName) || turnLazyNames.has(rule.fileName)) continue;
-            if (matchLazyRule(rule, { paths: promptPaths })) {
-              turnLazyNames.add(rule.fileName);
-              turnLazyRules.push(rule);
-            }
+        for (const rule of lazyRules) {
+          if (state.deliveredLazyRules.has(rule.fileName) || turnLazyNames.has(rule.fileName)) continue;
+          if (matchLazyRule(rule, { paths: promptPaths, prompt })) {
+            turnLazyNames.add(rule.fileName);
+            turnLazyRules.push(rule);
           }
         }
       }
