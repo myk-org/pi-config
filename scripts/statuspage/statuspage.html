@@ -471,7 +471,13 @@ __SHARED_THEME_CSS__
   <header>
     <div>
       <h1 id="page-title">__HEADING__</h1>
-      <div class="meta-row" id="status-meta-row" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px"><div class="meta" id="meta">__META__</div><button id="refresh" title="Regenerate now" style="margin-left:2px;padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button><a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a></div>
+      <div class="meta-row" id="status-meta-row" style="display:flex;flex-direction:column;align-items:flex-start;gap:8px">
+        <div class="meta" id="meta">__META__</div>
+        <div class="meta-actions" id="status-meta-actions" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px">
+          <button id="refresh" title="Regenerate now" style="padding:5px 10px;border-radius:6px;border:1px solid #2f4d3a;background:#17331f;color:#3fb950;font:600 12px ui-monospace,monospace;cursor:pointer">refresh now</button>
+          <a id="pidash-link" href="#" target="_blank" rel="noopener" style="display:none;padding:5px 10px;border-radius:6px;border:1px solid #26486e;background:#13263d;color:#79c0ff;font:600 12px ui-monospace,monospace;text-decoration:none" title="Open PiDash web dashboard">pi-dash ↗</a>
+        </div>
+      </div>
       <div id="stale" style="display:none;margin:10px 0;padding:10px 12px;border:1px solid #7d2b26;border-radius:6px;background:#3a1715;color:#ffb4ab;font-weight:600"></div>
     </div>
     <div class="live"><span class="dot" id="dot"></span><span id="live">live</span></div>
