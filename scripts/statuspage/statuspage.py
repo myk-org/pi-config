@@ -23,12 +23,14 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -321,6 +323,24 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
+def _load_previous_status(status_path: Path, *, repo: str = "") -> dict[str, Any] | None:
+    """Load the previous ``status.json`` snapshot when present, valid, and matching ``repo``."""
+    if not status_path.is_file():
+        return None
+    try:
+        loaded = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        log.debug("previous status.json unreadable path=%s error=%s", status_path, exc)
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    prev_repo = str(loaded.get("repo") or "").strip()
+    if repo and prev_repo and prev_repo != repo:
+        log.debug("ignoring previous status.json for different repo prev=%s current=%s", prev_repo, repo)
+        return None
+    return loaded
+
+
 def _existing_status_timestamp(status_path: Path) -> tuple[datetime | None, str]:
     """Return the newest valid UTC timestamp across ``fetch_started_at`` and ``generated_at``."""
     if not status_path.is_file():
@@ -349,8 +369,11 @@ def _extract_author_login(raw_author: Any) -> str:
     return str(raw_author or "").strip()
 
 
-def _current_gh_login(listed: Sequence[dict[str, Any]]) -> str:
-    """Resolve the authenticated GitHub login, reusing ``listed`` (already ``--author @me``) when possible."""
+def _current_gh_login(
+    listed: Sequence[dict[str, Any]],
+    fallback_reports: Sequence[dict[str, Any]] = (),
+) -> str:
+    """Resolve the authenticated GitHub login from ``listed``, ``gh api user``, or prior reports."""
     for item in listed:
         if isinstance(item, dict):
             login = _extract_author_login(item.get("author"))
@@ -358,7 +381,14 @@ def _current_gh_login(listed: Sequence[dict[str, Any]]) -> str:
                 return login
     user = gh_json(["api", "user"])
     if isinstance(user, dict):
-        return str(user.get("login") or "").strip()
+        login = str(user.get("login") or "").strip()
+        if login:
+            return login
+    for item in fallback_reports:
+        if isinstance(item, dict):
+            login = _extract_author_login(item.get("author"))
+            if login:
+                return login
     return ""
 
 
@@ -410,14 +440,104 @@ def run(cmd: list[str], timeout: int = 120, stdin: str | None = None, cwd: str |
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
+_GH_MAX_CONCURRENCY = 4
+_GH_SEMAPHORE = threading.Semaphore(_GH_MAX_CONCURRENCY)
+_GH_MAX_RETRIES = 2
+_GH_CALL_TIMEOUT_S = 25
+_GH_BACKOFF_BASE_S = 0.5
+_GH_BACKOFF_CAP_S = 4.0
+_GH_ERROR_MAX_CHARS = 180
+
+_GH_TRANSIENT_RE = re.compile(
+    r"(?:"
+    r"secondary rate limit|api rate limit|rate limit(?:ed| exceeded)?|abuse detection|"
+    r"http\s*403[^\n]*(?:rate|limit|abuse|secondary)|"
+    r"(?:http|status)\s*429\b|too many requests|"
+    r"(?:http|status)\s*5\d\d\b|bad gateway|service unavailable|"
+    r"gateway timeout|internal server error|server error|something went wrong|"
+    r"timeoutexpired|timed out|i/o timeout|deadline exceeded|\btimeout\b|"
+    r"connection reset|connection refused|unexpected eof|tls handshake|"
+    r"temporary failure|broken pipe|econnreset|network is unreachable"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _concise_gh_error(code: int, stderr: str, stdout: str = "") -> str:
+    """Extract a single-line, bounded error reason from a failed ``gh`` invocation."""
+    for stream in (stderr, stdout):
+        for raw_line in stream.splitlines():
+            line = " ".join(raw_line.split())
+            if line:
+                if len(line) > _GH_ERROR_MAX_CHARS:
+                    return line[: _GH_ERROR_MAX_CHARS - 1] + "…"
+                return line
+    return f"gh exited with status {code}"
+
+
+def _is_transient_gh_error(reason: str) -> bool:
+    """Return True for transient GitHub/network/rate-limit failures worth retrying."""
+    return bool(reason and _GH_TRANSIENT_RE.search(reason))
+
+
+def _gh_backoff_delay(attempt: int) -> float:
+    """Bounded exponential backoff with jitter for retry ``attempt`` (0-indexed)."""
+    base = min(_GH_BACKOFF_CAP_S, _GH_BACKOFF_BASE_S * (2**attempt))
+    return base + random.uniform(0.0, base * 0.5)
+
+
+def _gh_json_result(
+    args: list[str],
+    cwd: str | None = None,
+    *,
+    max_retries: int = _GH_MAX_RETRIES,
+    timeout: int = _GH_CALL_TIMEOUT_S,
+) -> tuple[Any | None, str]:
+    """Run ``gh <args>`` with bounded concurrency, per-attempt timeout, and transient retries.
+
+    Returns ``(parsed_json, "")`` on success or ``(None, concise_reason)`` on failure.
+    """
+    attempts = max(1, max_retries + 1)
+    cmd_label = " ".join(args[:3])
+    reason = "gh command failed"
+    for attempt in range(attempts):
+        with _GH_SEMAPHORE:
+            code, out, err = run(["gh", *args], timeout=timeout, cwd=cwd)
+        if code == 0:
+            try:
+                return json.loads(out), ""
+            except json.JSONDecodeError as exc:
+                reason = f"invalid JSON from gh: {exc.msg}"
+                log.warning("gh_json invalid JSON cmd=%s reason=%s", cmd_label, reason)
+                return None, reason
+        reason = _concise_gh_error(code, err, out)
+        transient = _is_transient_gh_error(reason)
+        if transient and attempt < attempts - 1:
+            delay = _gh_backoff_delay(attempt)
+            log.warning(
+                "gh_json transient error cmd=%s attempt=%d/%d retry_in=%.2fs reason=%s",
+                cmd_label,
+                attempt + 1,
+                attempts,
+                delay,
+                reason,
+            )
+            time.sleep(delay)
+            continue
+        log.warning(
+            "gh_json failed cmd=%s attempts=%d transient=%s reason=%s",
+            cmd_label,
+            attempt + 1,
+            transient,
+            reason,
+        )
+        return None, reason
+    return None, reason
+
+
 def gh_json(args: list[str], cwd: str | None = None) -> Any | None:
-    code, out, _ = run(["gh", *args], cwd=cwd)
-    if code != 0:
-        return None
-    try:
-        return json.loads(out)
-    except json.JSONDecodeError:
-        return None
+    data, _reason = _gh_json_result(args, cwd=cwd)
+    return data
 
 
 def _repo_from_git_remote(repo_path: str) -> str:
@@ -2955,13 +3075,14 @@ def pr_report(
     skip_qodo: bool = False,
     unpushed: bool = False,
     worktree_reason: str = "",
+    previous_card: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     active_cfg = cfg if cfg is not None else DEFAULT_CONFIG
     default_branch = str(active_cfg.get("default_branch") or "main")
     rules = active_cfg.get("e2e_surface_rules") or DEFAULT_E2E_SURFACE_RULES
     strict_behind = bool(active_cfg.get("strict_behind_blocks"))
 
-    pr = gh_json([
+    pr, pr_err = _gh_json_result([
         "pr",
         "view",
         str(number),
@@ -2970,10 +3091,31 @@ def pr_report(
         "--json",
         "number,title,url,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,updatedAt,body,state,mergedAt,author,mergeCommit",
     ])
-    if not pr:
+    if not isinstance(pr, dict) or not pr:
+        reason = pr_err or "could not read PR"
+        if isinstance(previous_card, dict) and not previous_card.get("error"):
+            preserved = dict(previous_card)
+            for peer_key in ("peer", "peer_busy", "peer_sandbox", "peer_cwd", "peer_session_id"):
+                preserved.pop(peer_key, None)
+            preserved["stale"] = True
+            preserved["stale_reason"] = reason
+            preserved["ready_for_user"] = False
+            preserved["merge_ready"] = False
+            if preserved.get("number_badge") == "yes":
+                preserved["number_badge"] = "warn"
+            preserved["unpushed"] = unpushed
+            if worktree_reason:
+                preserved["worktree_reason"] = worktree_reason
+            log.warning("pr_report preserving last-known-good card for PR #%s reason=%s", number, reason)
+            return preserved
+        log.warning("pr_report failed with no prior snapshot for PR #%s reason=%s", number, reason)
+        error_msg = f"could not read PR ({reason})" if reason and reason != "could not read PR" else "could not read PR"
         return {
             "number": number,
-            "error": "could not read PR",
+            "error": error_msg,
+            "stale": True,
+            "stale_reason": reason,
+            "ai_reviewer": {"active": False},
             "unpushed": unpushed,
             "worktree_reason": worktree_reason,
         }
@@ -3388,28 +3530,35 @@ def dedupe_branches(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(best.values())
 
 
+def _recently_merged_result(repo: str, limit: int = 8) -> tuple[list[dict[str, Any]] | None, str]:
+    """PRs merged in the last day, newest first, paired with any concise error reason."""
+    if not repo:
+        return [], ""
+    out, err = _gh_json_result([
+        "pr",
+        "list",
+        "--repo",
+        repo,
+        "--state",
+        "merged",
+        "--limit",
+        str(limit),
+        "--search",
+        "merged:>=" + (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d"),
+        "--json",
+        "number,title,url,mergedAt,mergeCommit",
+    ])
+    if out is None:
+        return None, err or "gh pr list (merged) failed"
+    if not isinstance(out, list):
+        return None, "unexpected gh pr list (merged) response"
+    return sorted(out, key=lambda pr: str(pr.get("mergedAt") or ""), reverse=True), ""
+
+
 def recently_merged(repo: str, limit: int = 8) -> list[dict[str, Any]]:
     """PRs merged in the last day, newest first."""
-    if not repo:
-        return []
-    out = (
-        gh_json([
-            "pr",
-            "list",
-            "--repo",
-            repo,
-            "--state",
-            "merged",
-            "--limit",
-            str(limit),
-            "--search",
-            "merged:>=" + (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d"),
-            "--json",
-            "number,title,url,mergedAt,mergeCommit",
-        ])
-        or []
-    )
-    return sorted(out, key=lambda pr: str(pr.get("mergedAt") or ""), reverse=True)
+    rows, _err = _recently_merged_result(repo, limit=limit)
+    return rows or []
 
 
 def _native_stage_members(repo_path: str, repo: str) -> list[dict[str, Any]]:
@@ -3635,6 +3784,8 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
         return bool(pr.get("qodo_approved"))
 
     def reason(pr: dict[str, Any]) -> str:
+        if pr.get("error"):
+            return str(pr["error"])
         gaps: list[str] = []
         ai_info = pr.get("ai_reviewer")
         ai_active = bool(ai_info.get("active")) if isinstance(ai_info, dict) else True
@@ -3704,6 +3855,8 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
             gaps.append("coderabbit: rate-limited")
         if pr.get("unpushed"):
             gaps.append("unpushed local commits")
+        if pr.get("stale"):
+            gaps.append(f"stale: {pr.get('stale_reason') or 'GitHub lookup degraded'}")
         return "; ".join(gaps) or "ready"
 
     gates = payload.get("gates") or {}
@@ -3723,6 +3876,8 @@ def summary_lines(payload: dict[str, Any], *, strict_behind_blocks: bool = False
     header_parts.append(f"ready={total.get('ready_for_user', 0)}")
     header_parts.append(f"failing_check={total.get('failing_check', 0)}")
     lines = [" ".join(header_parts)]
+    if payload.get("forge_warning"):
+        lines.append(f"forge warning (stale): {payload['forge_warning']}")
     if attention:
         picks = ", ".join(
             f"#{e['issue']} ({e.get('kind') or 'decision'})"
@@ -4205,12 +4360,21 @@ def _run_refresh(
 ) -> int:
     """Collect live GitHub/worktree state and atomically write ``status.json`` + ``index.html``."""
     fetch_started_at = _utc_now_iso()
+    status_path = out / "status.json"
+    prev_status = _load_previous_status(status_path, repo=repo)
+    prev_prs_by_num: dict[int, dict[str, Any]] = {}
+    if prev_status is not None and isinstance(prev_status.get("prs"), list):
+        for item in prev_status["prs"]:
+            if isinstance(item, dict) and isinstance(item.get("number"), int) and not item.get("error"):
+                prev_prs_by_num[item["number"]] = item
 
     prs = list(args.only) if args.only else []
     no_pr: list[dict[str, Any]] = []
     scratch: list[dict[str, Any]] = []
     members: list[dict[str, Any]] = []
     listed: list[dict[str, Any]] = []
+    list_failed = False
+    forge_warnings: list[str] = []
 
     if not args.only:
         members = stage_members(repo_path, repo)
@@ -4247,27 +4411,43 @@ def _run_refresh(
         scratch = dedupe_branches(scratch)
 
         if repo:
-            listed = (
-                gh_json([
-                    "pr",
-                    "list",
-                    "--repo",
+            listed_raw, list_err = _gh_json_result([
+                "pr",
+                "list",
+                "--repo",
+                repo,
+                "--author",
+                "@me",
+                "--state",
+                "open",
+                "--json",
+                "number,author",
+                "--limit",
+                "50",
+            ])
+            if listed_raw is None:
+                list_failed = True
+                listed = []
+                reason = list_err or "gh pr list failed"
+                forge_warnings.append(f"open PR list failed: {reason}")
+                log.warning(
+                    "gh pr list failed for repo=%s; preserving %d prior open PR(s) reason=%s",
                     repo,
-                    "--author",
-                    "@me",
-                    "--state",
-                    "open",
-                    "--json",
-                    "number,author",
-                    "--limit",
-                    "50",
-                ])
-                or []
-            )
+                    len(prev_prs_by_num),
+                    reason,
+                )
+            elif isinstance(listed_raw, list):
+                listed = listed_raw
+            else:
+                list_failed = True
+                listed = []
+                forge_warnings.append("open PR list returned unexpected payload")
+                log.warning("gh pr list returned non-list payload for repo=%s", repo)
         listed_numbers = {
             item["number"] for item in listed if isinstance(item, dict) and item.get("number") is not None
         }
-        prs = sorted(set(prs) | listed_numbers | set(args.prs or []))
+        preserved_numbers = set(prev_prs_by_num.keys()) if list_failed else set()
+        prs = sorted(set(prs) | listed_numbers | preserved_numbers | set(args.prs or []))
 
     local_path = out / "local-checks.json"
     local: dict[str, Any] = {}
@@ -4303,6 +4483,7 @@ def _run_refresh(
                         skip_qodo=args.skip_qodo,
                         unpushed=_member_unpushed(by_pr.get(n)),
                         worktree_reason=(by_pr.get(n) or {}).get("reason") or "",
+                        previous_card=prev_prs_by_num.get(n),
                     ),
                     prs,
                 )
@@ -4333,6 +4514,7 @@ def _run_refresh(
         current_user: str | None = None
         kept_reports = []
         gone_for_cleanup: list[dict[str, Any]] = []
+        unreadable_worktrees: list[dict[str, Any]] = []
 
         for r in reports:
             num = r.get("number")
@@ -4352,13 +4534,31 @@ def _run_refresh(
                 kept_reports.append(r)
                 continue
 
-            # Discovered via worktree branch lookup when `gh pr list --author @me` lagged:
+            if list_failed and num in prev_prs_by_num:
+                # Forge list lookup failed: keep previously vetted user PRs on the board.
+                kept_reports.append(r)
+                continue
+
+            if r.get("stale") or r.get("error"):
+                # Cannot verify PR state when gh pr view failed; preserve prior card or keep worktree visible.
+                if num in prev_prs_by_num:
+                    kept_reports.append(r)
+                else:
+                    log.warning(
+                        "suppressing worktree cleanup warning for unreadable PR #%s reason=%s",
+                        num,
+                        r.get("stale_reason") or r.get("error") or "",
+                    )
+                    unreadable_worktrees.append(r)
+                continue
+
+            # Discovered via worktree branch lookup when `gh pr list --author @me` lagged or failed:
             # keep if fresh `pr_report()` confirms state == "OPEN" and matching current author.
             pr_state = str(r.get("state") or "").strip().upper()
             pr_author = str(r.get("author") or "").strip()
             if pr_state == "OPEN" and not r.get("error"):
                 if current_user is None:
-                    current_user = _current_gh_login(listed)
+                    current_user = _current_gh_login(listed, fallback_reports=tuple(prev_prs_by_num.values()))
                 if current_user and pr_author and pr_author.lower() == current_user.lower():
                     log.info(
                         "preserving worktree PR #%s absent from gh pr list (state=OPEN, author=%s)",
@@ -4378,6 +4578,28 @@ def _run_refresh(
             gone_for_cleanup.append(r)
 
         reports = kept_reports
+        if list_failed and reports:
+            kept_branches = {str(r.get("branch") or "") for r in reports if r.get("branch")}
+            if kept_branches:
+                no_pr = [w for w in no_pr if str(w.get("branch") or "") not in kept_branches]
+        if unreadable_worktrees:
+            no_pr.extend(
+                {
+                    "branch": (by_pr.get(r.get("number")) or {}).get("branch") or "",
+                    "detached": False,
+                    "worktree": (by_pr.get(r.get("number")) or {}).get("worktree") or "",
+                    "reason": (
+                        f"PR #{r.get('number')} unreadable "
+                        f"({r.get('stale_reason') or r.get('error') or 'GitHub lookup failed'}) — status unknown"
+                    ),
+                    "head_short": str((by_pr.get(r.get("number")) or {}).get("local_sha") or "")[:8],
+                    "dirty": bool((by_pr.get(r.get("number")) or {}).get("dirty")),
+                    "changed_files": int((by_pr.get(r.get("number")) or {}).get("changed_files") or 0),
+                }
+                for r in unreadable_worktrees
+                if (by_pr.get(r.get("number")) or {}).get("branch")
+            )
+            no_pr = dedupe_branches(no_pr)
         if gone_for_cleanup:
             no_pr.extend(
                 {
@@ -4475,7 +4697,24 @@ def _run_refresh(
     pruned_attention = [e for e in attention if not (isinstance(e, dict) and e.get("issue") in attached)]
 
     merged_enabled = not bool(args.only)
-    merged_rows = recently_merged(repo) if merged_enabled else []
+    merged_rows: list[dict[str, Any]] = []
+    if merged_enabled:
+        fetched_merged, merged_err = _recently_merged_result(repo)
+        if fetched_merged is None:
+            reason = merged_err or "recently merged lookup failed"
+            prev_merged = prev_status.get("merged") if isinstance(prev_status, dict) else None
+            if isinstance(prev_merged, list):
+                merged_rows = [item for item in prev_merged if isinstance(item, dict)]
+            if not list_failed:
+                forge_warnings.append(f"recently merged lookup failed: {reason}")
+            log.warning(
+                "recently_merged failed for repo=%s; preserving %d prior merged entry(ies) reason=%s",
+                repo,
+                len(merged_rows),
+                reason,
+            )
+        else:
+            merged_rows = fetched_merged
     if freshly_merged and merged_enabled:
         seen_merged = {item.get("number") for item in merged_rows if isinstance(item, dict)}
         for item in freshly_merged:
@@ -4483,6 +4722,18 @@ def _run_refresh(
                 merged_rows.append(item)
                 seen_merged.add(item["number"])
         merged_rows.sort(key=lambda pr: str(pr.get("mergedAt") or ""), reverse=True)
+
+    stale_prs = [r for r in reports if r.get("stale")]
+    if stale_prs and not forge_warnings:
+        nums = ", ".join(f"#{r.get('number')}" for r in stale_prs[:4])
+        more = f" (+{len(stale_prs) - 4} more)" if len(stale_prs) > 4 else ""
+        first_reason = next(
+            (str(r.get("stale_reason") or "").strip() for r in stale_prs if r.get("stale_reason")),
+            "GitHub lookup failed",
+        )
+        forge_warnings.append(f"PR {nums}{more}: {first_reason}")
+    forge_warning = "; ".join(dict.fromkeys(w for w in forge_warnings if w))
+    is_stale = bool(forge_warning or stale_prs)
 
     payload: dict[str, Any] = {
         "fetch_started_at": fetch_started_at,
@@ -4528,8 +4779,11 @@ def _run_refresh(
             "open_issues": len(open_issues),
         },
     }
+    if is_stale:
+        payload["stale"] = True
+    if forge_warning:
+        payload["forge_warning"] = forge_warning
 
-    status_path = out / "status.json"
     existing_dt, existing_raw = _existing_status_timestamp(status_path)
     current_dt = _parse_iso_utc(fetch_started_at)
     write_now = datetime.now(UTC)

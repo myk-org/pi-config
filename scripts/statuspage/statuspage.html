@@ -871,6 +871,13 @@ function worktreeHealthCard(health) {
     `<div class="chip-row" style="margin-top:0">${pills}</div>${dirtyRows}${ghostRow}</div></div>`;
 }
 
+function forgeWarningBanner(data) {
+  const warning = String((data && data.forge_warning) || "").trim();
+  if (!warning) return "";
+  const badge = pill(false, "stale", "warn", warning);
+  return `<div class="card forge-warning-banner" role="alert" style="padding:10px 16px;margin-bottom:14px;border-color:#4a3a12;background:var(--warn-soft);display:flex;align-items:center;gap:10px;flex-wrap:wrap">${badge}<span>GitHub lookup degraded — showing last known state: <code style="color:var(--text-1)">${esc(warning.slice(0, 220))}</code></span></div>`;
+}
+
 function podmanBuildBanner(pb) {
   if (!pb || (pb.state !== "building" && pb.state !== "error")) return "";
   const isErr = pb.state === "error";
@@ -1094,8 +1101,9 @@ function isBlockingMergeState(state, strictBehind) {
 
 function card(pr, daemons, strictBehind, dirtyWorktrees) {
   if (pr.error) {
-    return `<details class="card" data-key="pr-${esc(String(pr.number))}"><summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span><span class="num ${esc(pr.number_badge || "warn")}">#${pr.number}</span>
-      <div class="title">${esc(pr.error)}</div></summary></details>`;
+    const errTip = String(pr.stale_reason || pr.error || "GitHub lookup failed");
+    const errStalePill = pill(false, "stale", "warn", `GitHub lookup failed: ${errTip}`);
+    return `<details class="card" data-key="pr-${esc(String(pr.number))}"><summary class="head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span><div class="head-row"><span class="num ${esc(pr.number_badge || "warn")}">#${pr.number}</span><div class="title">${esc(pr.error)}</div></div><div class="head-row pills">${errStalePill}</div></summary></details>`;
   }
   const ai = pr.ai_reviewer || { active: true, provider: "qodo", providers: ["qodo"], approved: !!pr.qodo_approved, verdict: pr.qodo_verdict || "" };
   const aiActive = ai.active !== false;
@@ -1209,6 +1217,16 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
       )
     : "";
 
+  const stalePill = pr.stale
+    ? pill(
+        false,
+        "stale",
+        "warn",
+        pr.stale_reason
+          ? `Showing last known PR state — ${pr.stale_reason}`
+          : "Showing last known PR state (GitHub lookup degraded)"
+      )
+    : "";
   const ciPill = ciBadge(pr);
   const unpushedPill = pr.unpushed
     ? pill(false, "unpushed: merge is local only", "warn")
@@ -1265,7 +1283,7 @@ function card(pr, daemons, strictBehind, dirtyWorktrees) {
           <small>${esc(pr.branch || "")} @ ${esc(pr.head_short || "")}${pr.jira && pr.jira.length ? " · " + esc(pr.jira.join(", ")) : ""}${pr.issues && pr.issues.length ? " · " + esc(pr.issues.join(", ")) : ""}</small>
         </div>
       </div>
-      <div class="head-row pills">${aiPill}${reviewPill}${mergeStatePill}${threadsPill}${rebasePill}${unpushedPill}${wtDirtyPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
+      <div class="head-row pills">${stalePill}${aiPill}${reviewPill}${mergeStatePill}${threadsPill}${rebasePill}${unpushedPill}${wtDirtyPill}${devPill}${diffPill}${peerPill}${ciPill}${e2ePill}</div>
       ${pr.e2e_note ? `<div class="note" style="margin:0">${esc(pr.e2e_note)}</div>` : ""}
     </summary>
     ${(gatedLine || (dev.available && dev.running && dev.api_url) || aiActive)
@@ -1416,6 +1434,7 @@ function render(data) {
   const prsEl = document.getElementById("prs");
   if (prsEl) {
     prsEl.innerHTML =
+      forgeWarningBanner(currentData) +
       group("Ready for you", "grp-ready", "group-ready", prs.filter((p) => p.ready_for_user),
             prs.length ? "nothing is ready to merge yet — every PR below still has an open item"
                        : "no open pull requests") +
