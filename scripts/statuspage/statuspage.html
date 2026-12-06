@@ -855,25 +855,27 @@ function podmanBuildBanner(pb) {
 }
 
 function runningAgentsSection(agents) {
-  if (!agents || !agents.length) return "";
-  const rows = agents.map((a) => {
-    const st = a.status || "running";
-    const statusPill = pill(false, st, st === "queued" || st === "pending" ? "queued" : "info");
-    const tool = a.current_tool ? `<code>${esc(a.current_tool)}</code>` : `<span class="note">—</span>`;
-    return `<tr>
+  const list = Array.isArray(agents) ? agents : [];
+  const body = list.length
+    ? `<div class="table-wrap"><table class="data">
+      <thead><tr><th>Name</th><th>Agent</th><th>Status</th><th>Elapsed</th><th>Current tool</th></tr></thead>
+      <tbody>${list.map((a) => {
+        const st = a.status || "running";
+        const statusPill = pill(false, st, st === "queued" || st === "pending" ? "queued" : "info");
+        const tool = a.current_tool ? `<code>${esc(a.current_tool)}</code>` : `<span class="note">—</span>`;
+        return `<tr>
       <td><b>${esc(a.name || "?")}</b></td>
       <td><code>${esc(a.agent || "—")}</code></td>
       <td>${statusPill}</td>
       <td><code>${esc(fmtElapsed(a.elapsed_ms))}</code></td>
       <td>${tool}</td>
     </tr>`;
-  }).join("");
+      }).join("")}</tbody>
+    </table></div>`
+    : `<div class="note">No running agents.</div>`;
   return `<details class="card legend-card" data-key="running-agents">
-    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Running agents — ${agents.length}</summary>
-    <div class="body"><div class="table-wrap"><table class="data">
-      <thead><tr><th>Name</th><th>Agent</th><th>Status</th><th>Elapsed</th><th>Current tool</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div></div>
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Running agents — ${list.length}</summary>
+    <div class="body">${body}</div>
   </details>`;
 }
 
@@ -935,32 +937,41 @@ function attentionSection(entries, repo) {
     `</details>`;
 }
 
-function comsPeersSection(peers, daemons) {
-  if (!peers || !peers.length) return "";
-  const busy = peers.filter((p) => p.busy).length;
+function comsPeersSection(peers, daemons, enabled = true) {
+  const list = Array.isArray(peers) ? peers : [];
+  const busy = list.filter((p) => p.busy).length;
   const pidash = daemons && daemons.pidash;
   const pidashUrl = pidash && pidash.running ? rewriteLoopbackDaemonUrl(pidash.url, pidash.port, pidash.bind) : "";
-  const rows = peers.map((p) => {
-    const statePill = p.busy ? pill(true, "busy", "info") : pill(false, "idle", "mute");
-    const prCell = p.pr ? `<code>#${esc(String(p.pr))}</code>` : `<span class="note">—</span>`;
-    const ctx = (p.context_used_pct !== null && p.context_used_pct !== undefined) ? `${Math.round(p.context_used_pct)}%` : "—";
-    const wl = p.workload || {};
-    const qInfo = `q:${p.queue_depth || 0} t:${wl.tasks || 0}`;
-    const containerBadge = p.container
-      ? ` <span title="Podman sandbox: ${esc(p.container)}">🐳</span>`
-      : ` <span title="Host process">💻</span>`;
-    let peerHref = "";
-    if (pidashUrl) {
-      const qs = [];
-      if (p.session_id) qs.push(`session=${encodeURIComponent(p.session_id)}`);
-      if (p.name) qs.push(`peer=${encodeURIComponent(p.name)}`);
-      if (p.project) qs.push(`project=${encodeURIComponent(p.project)}`);
-      peerHref = qs.length ? `${pidashUrl}/?${qs.join("&")}` : pidashUrl;
-    }
-    const peerLabel = peerHref
-      ? `<b><a href="${esc(peerHref)}" target="_blank" rel="noopener" title="Open in PiDash">${esc(p.name || "?")}</a></b>`
-      : `<b>${esc(p.name || "?")}</b>`;
-    return `<tr>
+  const summary = list.length
+    ? `COMS peers — ${list.length} live (${busy} busy, ${list.length - busy} idle)`
+    : enabled === false
+      ? "COMS peers — disabled"
+      : "COMS peers — 0";
+  const emptyNote = enabled === false ? "COMS peer collection is disabled." : "No live COMS peers.";
+  const body = list.length
+    ? `<div class="table-wrap"><table class="data">
+      <thead><tr><th>Peer</th><th>State</th><th>PR</th><th>Model</th><th>Ctx</th><th>Work</th><th>Purpose / Branch</th></tr></thead>
+      <tbody>${list.map((p) => {
+        const statePill = p.busy ? pill(true, "busy", "info") : pill(false, "idle", "mute");
+        const prCell = p.pr ? `<code>#${esc(String(p.pr))}</code>` : `<span class="note">—</span>`;
+        const ctx = (p.context_used_pct !== null && p.context_used_pct !== undefined) ? `${Math.round(p.context_used_pct)}%` : "—";
+        const wl = p.workload || {};
+        const qInfo = `q:${p.queue_depth || 0} t:${wl.tasks || 0}`;
+        const containerBadge = p.container
+          ? ` <span title="Podman sandbox: ${esc(p.container)}">🐳</span>`
+          : ` <span title="Host process">💻</span>`;
+        let peerHref = "";
+        if (pidashUrl) {
+          const qs = [];
+          if (p.session_id) qs.push(`session=${encodeURIComponent(p.session_id)}`);
+          if (p.name) qs.push(`peer=${encodeURIComponent(p.name)}`);
+          if (p.project) qs.push(`project=${encodeURIComponent(p.project)}`);
+          peerHref = qs.length ? `${pidashUrl}/?${qs.join("&")}` : pidashUrl;
+        }
+        const peerLabel = peerHref
+          ? `<b><a href="${esc(peerHref)}" target="_blank" rel="noopener" title="Open in PiDash">${esc(p.name || "?")}</a></b>`
+          : `<b>${esc(p.name || "?")}</b>`;
+        return `<tr>
       <td>${peerLabel}${containerBadge}</td>
       <td>${statePill}</td>
       <td>${prCell}</td>
@@ -969,62 +980,77 @@ function comsPeersSection(peers, daemons) {
       <td><code>${esc(qInfo)}</code></td>
       <td>${esc(p.purpose || p.branch || "—")}</td>
     </tr>`;
-  }).join("");
+      }).join("")}</tbody>
+    </table></div>`
+    : `<div class="note">${emptyNote}</div>`;
   return `<details class="card legend-card" data-key="coms-peers">
-    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>COMS peers — ${peers.length} live (${busy} busy, ${peers.length - busy} idle)</summary>
-    <div class="body"><div class="table-wrap"><table class="data">
-      <thead><tr><th>Peer</th><th>State</th><th>PR</th><th>Model</th><th>Ctx</th><th>Work</th><th>Purpose / Branch</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div></div>
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${summary}</summary>
+    <div class="body">${body}</div>
   </details>`;
 }
 
-function openIssuesSection(issues) {
-  if (!issues || !issues.length) return "";
-  const rows = issues.map((iss) => {
-    const numLink = iss.url
-      ? `<a href="${esc(iss.url)}" target="_blank" rel="noopener">#${esc(String(iss.number))}</a>`
-      : `#${esc(String(iss.number))}`;
-    const statusPill = iss.pr
-      ? pill(true, `PR #${iss.pr.number}`, "info")
-      : iss.peer
-        ? pill(false, `${iss.peer_sandbox ? "🐳" : "💻"} peer: ${iss.peer}`, "warn")
-        : pill(false, "open", "mute");
-    const labels = (iss.labels || []).map((l) => `<code>${esc(l.name || l)}</code>`).join(" ");
-    return `<tr>
+function openIssuesSection(issues, enabled = true) {
+  const list = Array.isArray(issues) ? issues : [];
+  const summary = list.length
+    ? `Open issues — ${list.length}`
+    : enabled === false
+      ? "Open issues — not collected"
+      : "Open issues — 0";
+  const emptyNote = enabled === false ? "Open issue collection is disabled or skipped." : "No open issues.";
+  const body = list.length
+    ? `<div class="table-wrap"><table class="data">
+      <thead><tr><th>#</th><th>Title</th><th>Status</th></tr></thead>
+      <tbody>${list.map((iss) => {
+        const numLink = iss.url
+          ? `<a href="${esc(iss.url)}" target="_blank" rel="noopener">#${esc(String(iss.number))}</a>`
+          : `#${esc(String(iss.number))}`;
+        const statusPill = iss.pr
+          ? pill(true, `PR #${iss.pr.number}`, "info")
+          : iss.peer
+            ? pill(false, `${iss.peer_sandbox ? "🐳" : "💻"} peer: ${iss.peer}`, "warn")
+            : pill(false, "open", "mute");
+        const labels = (iss.labels || []).map((l) => `<code>${esc(l.name || l)}</code>`).join(" ");
+        return `<tr>
       <td><b>${numLink}</b></td>
       <td>${esc(iss.title || "")} ${labels}</td>
       <td>${statusPill}</td>
     </tr>`;
-  }).join("");
+      }).join("")}</tbody>
+    </table></div>`
+    : `<div class="note">${emptyNote}</div>`;
   return `<details class="card legend-card" data-key="open-issues">
-    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Open issues — ${issues.length}</summary>
-    <div class="body"><div class="table-wrap"><table class="data">
-      <thead><tr><th>#</th><th>Title</th><th>Status</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div></div>
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${summary}</summary>
+    <div class="body">${body}</div>
   </details>`;
 }
 
-function mergedSection(merged, repo) {
-  if (!merged || !merged.length) return "";
-  const rows = merged.map((pr) => {
-    const url = pr.url || (repo ? `https://github.com/${repo}/pull/${pr.number}` : "");
-    const link = url
-      ? `<a href="${esc(url)}" target="_blank" rel="noopener">#${esc(String(pr.number))}</a>`
-      : `#${esc(String(pr.number))}`;
-    return `<tr>
+function mergedSection(merged, repo, enabled = true) {
+  const list = Array.isArray(merged) ? merged : [];
+  const summary = list.length
+    ? `Recently merged — ${list.length}`
+    : enabled === false
+      ? "Recently merged — not collected"
+      : "Recently merged — 0";
+  const emptyNote = enabled === false ? "Recently merged PR collection was skipped." : "No recently merged PRs.";
+  const body = list.length
+    ? `<div class="table-wrap"><table class="data">
+      <thead><tr><th>PR</th><th>Title</th><th>Merged</th></tr></thead>
+      <tbody>${list.map((pr) => {
+        const url = pr.url || (repo ? `https://github.com/${repo}/pull/${pr.number}` : "");
+        const link = url
+          ? `<a href="${esc(url)}" target="_blank" rel="noopener">#${esc(String(pr.number))}</a>`
+          : `#${esc(String(pr.number))}`;
+        return `<tr>
       <td><b>${link}</b></td>
       <td>${esc(pr.title || "")}</td>
       <td><code>${esc(String(pr.mergedAt || "").replace("T", " ").slice(0, 16))}</code></td>
     </tr>`;
-  }).join("");
+      }).join("")}</tbody>
+    </table></div>`
+    : `<div class="note">${emptyNote}</div>`;
   return `<details class="card legend-card" data-key="merged">
-    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>Recently merged — ${merged.length}</summary>
-    <div class="body"><div class="table-wrap"><table class="data">
-      <thead><tr><th>PR</th><th>Title</th><th>Merged</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table></div></div>
+    <summary class="legend-head" title="click to expand or collapse"><span class="toggle-zone" aria-hidden="true"></span>${summary}</summary>
+    <div class="body">${body}</div>
   </details>`;
 }
 
@@ -1391,17 +1417,18 @@ function render(data) {
       wtCard("Worktrees with no PR yet", noPr.filter((w) => !isCleanup(w)));
   }
 
+  const sectionGates = (currentData && currentData.gates) || {};
   const agentsEl = document.getElementById("running-agents");
   if (agentsEl) agentsEl.innerHTML = runningAgentsSection(currentData.running_agents || []);
 
   const peersEl = document.getElementById("coms-peers");
-  if (peersEl) peersEl.innerHTML = comsPeersSection(currentData.coms_peers || [], daemons);
+  if (peersEl) peersEl.innerHTML = comsPeersSection(currentData.coms_peers || [], daemons, sectionGates.coms_enabled !== false);
 
   const issuesEl = document.getElementById("open-issues");
-  if (issuesEl) issuesEl.innerHTML = openIssuesSection(currentData.open_issues || []);
+  if (issuesEl) issuesEl.innerHTML = openIssuesSection(currentData.open_issues || [], sectionGates.open_issues_enabled !== false);
 
   const mergedEl = document.getElementById("merged");
-  if (mergedEl) mergedEl.innerHTML = mergedSection(currentData.merged || [], currentData.repo || "");
+  if (mergedEl) mergedEl.innerHTML = mergedSection(currentData.merged || [], currentData.repo || "", sectionGates.merged_enabled !== false);
 
   rendering = false;
   applyOpenState();

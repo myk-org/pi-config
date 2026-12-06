@@ -3602,6 +3602,460 @@ def test_statuspage_prune_keeps_repo_on_transient_os_error(
         thread.join(timeout=5)
 
 
+# ── collect_running_agents repository scoping (#1679) ─────────────────────
+
+
+def _agent(
+    cwd: str | None,
+    *,
+    agent_id: str,
+    status: str = "running",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Build one /api/agents row for collect_running_agents tests."""
+    return {"id": agent_id, "name": agent_id, "cwd": cwd, "status": status, "sessionId": session_id}
+
+
+def _stub_pidash(
+    monkeypatch: pytest.MonkeyPatch,
+    agents: list[dict[str, Any]],
+    *,
+    subagent_sessions: list[dict[str, Any]] | None = None,
+    sessions: list[dict[str, Any]] | None = None,
+) -> None:
+    """Route every PiDash endpoint collect_running_agents may hit to deterministic fixtures."""
+
+    def fake_fetch(path: str, _timeout: float = 2.0) -> Any:
+        if path == "/api/agents":
+            return {"agents": agents, "subagentSessions": subagent_sessions or []}
+        if path == "/api/sessions":
+            return sessions
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+
+
+def test_collect_running_agents_repo_path_none_returns_all_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Omitting repo_path (or passing None) keeps every active agent and still drops finished ones."""
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(tmp_path / "repo-a"), agent_id="alpha"),
+            _agent(str(tmp_path / "repo-b"), agent_id="beta", status="queued"),
+            _agent("", agent_id="gamma"),
+            _agent(str(tmp_path / "repo-a"), agent_id="delta", status="completed"),
+            _agent(str(tmp_path / "repo-b"), agent_id="epsilon", status="failed"),
+        ],
+    )
+
+    explicit_none = sp.collect_running_agents(None, sessions_data=[])
+    omitted = sp.collect_running_agents(sessions_data=[])
+
+    assert sorted(a["id"] for a in explicit_none) == ["alpha", "beta", "gamma"]
+    assert sorted(a["id"] for a in omitted) == ["alpha", "beta", "gamma"]
+
+
+def test_collect_running_agents_matches_same_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent whose cwd is the repo root belongs to that repo."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    _stub_pidash(monkeypatch, [_agent(str(repo), agent_id="mine")])
+
+    agents = sp.collect_running_agents(repo, sessions_data=[])
+
+    assert [a["id"] for a in agents] == ["mine"]
+    assert agents[0]["cwd"] == str(repo)
+
+
+def test_collect_running_agents_matches_subpath_inside_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent working in a subdirectory of the repo belongs to that repo."""
+    repo = tmp_path / "my-repo"
+    subdir = repo / "scripts" / "statuspage"
+    subdir.mkdir(parents=True)
+    _stub_pidash(monkeypatch, [_agent(str(subdir), agent_id="nested")])
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["nested"]
+
+
+def test_collect_running_agents_excludes_sibling_prefix_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sibling directory sharing the repo name as a string prefix is not part of the repo."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    sibling = tmp_path / "my-repo-other"
+    sibling.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [_agent(str(repo), agent_id="mine"), _agent(str(sibling), agent_id="sibling")],
+    )
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["mine"]
+
+
+def test_collect_running_agents_excludes_unrelated_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An agent in a different repository is excluded when repo_path is given."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    unrelated = tmp_path / "rootcoz"
+    unrelated.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [_agent(str(repo), agent_id="mine"), _agent(str(unrelated), agent_id="foreign")],
+    )
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["mine"]
+
+
+@pytest.mark.parametrize("cwd", ["", "   ", None, "relative/subdir"])
+def test_collect_running_agents_excludes_empty_and_relative_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd: str | None
+) -> None:
+    """Agents with an empty, whitespace-only, missing, or relative cwd cannot be scoped to a repo."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [_agent(cwd, agent_id="unscoped"), _agent(str(repo), agent_id="mine")],
+    )
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["mine"]
+
+
+def test_collect_running_agents_matches_linked_git_worktree_and_subpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Linked git worktrees (and subdirectories inside them) count as the same repository."""
+    repo = tmp_path / "main-repo"
+    _init_git_repo(repo)
+    worktree = tmp_path / "wt-1679"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-b", "feat/issue-1679", str(worktree)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    nested = worktree / "nested"
+    nested.mkdir()
+    sibling = tmp_path / "wt-1679-other"
+    sibling.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(repo), agent_id="main"),
+            _agent(str(worktree), agent_id="worktree"),
+            _agent(str(nested), agent_id="worktree-sub"),
+            _agent(str(sibling), agent_id="sibling"),
+        ],
+    )
+
+    agents = sp.collect_running_agents(repo, sessions_data=[])
+
+    assert [a["id"] for a in agents] == ["main", "worktree", "worktree-sub"]
+
+
+def test_collect_running_agents_matches_podman_sandbox_by_container_slug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sandbox workspace is matched by its container name slug, including subdirectories."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("PI_COMS_SANDBOX_DIR", raising=False)
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    workspace = Path.home() / ".pi" / "sandboxes" / f"pi-peer-{slug}-worker-12345678" / "workspace"
+    (workspace / "tests").mkdir(parents=True)
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(workspace), agent_id="sandbox"),
+            _agent(str(workspace / "tests"), agent_id="sandbox-sub"),
+        ],
+    )
+
+    assert sorted(a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])) == ["sandbox", "sandbox-sub"]
+    assert sp.collect_running_agents(other_repo, sessions_data=[]) == []
+
+
+def test_collect_running_agents_podman_sandbox_source_json_matches_truncated_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """source.json attributes a truncated-name sandbox to its owning repo and excludes other repos."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+
+    workspace = base / "pi-peer-home__dev__git-worker-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace.parent / "source.json").write_text(
+        json.dumps({"project": slug, "sourceCwd": str(repo)}), encoding="utf-8"
+    )
+    _stub_pidash(monkeypatch, [_agent(str(workspace), agent_id="source-match")])
+
+    assert [a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])] == ["source-match"]
+    assert sp.collect_running_agents(other_repo, sessions_data=[]) == []
+
+
+def test_collect_running_agents_podman_sandbox_source_json_rejects_foreign_even_with_matching_slug(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Authoritative source.json belonging to another repo rejects the agent without container-slug fallback."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    other_slug = sp.coms_cwd_slugs(other_repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+
+    named_workspace = base / f"pi-peer-{slug}-worker-12345678" / "workspace"
+    named_workspace.mkdir(parents=True)
+    (named_workspace.parent / "source.json").write_text(
+        json.dumps({"project": other_slug, "sourceCwd": str(other_repo)}), encoding="utf-8"
+    )
+    _stub_pidash(monkeypatch, [_agent(str(named_workspace), agent_id="source-mismatch")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+
+
+def test_collect_running_agents_podman_sandbox_matches_via_subagent_sessions_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without source.json, subagentSessions metadata attributes a truncated-name sandbox to its repo."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+    workspace = base / "pi-peer-home__dev__git-worker-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(workspace), agent_id="by-root", session_id="sess-root"),
+            _agent(str(workspace), agent_id="by-slug", session_id="sess-slug"),
+            _agent(str(workspace), agent_id="foreign-sub", session_id="sess-foreign-sub"),
+        ],
+        subagent_sessions=[
+            {"sessionId": "sub-root", "parentSessionId": "sess-root", "cwd": str(workspace), "projectRoot": str(repo)},
+            {"sessionId": "sub-slug", "parentSessionId": "sess-slug", "cwd": str(workspace), "projectSlug": slug},
+            {
+                "sessionId": "sub-foreign",
+                "parentSessionId": "sess-foreign-sub",
+                "cwd": str(workspace),
+                "projectRoot": str(other_repo),
+            },
+        ],
+    )
+
+    assert sorted(a["id"] for a in sp.collect_running_agents(repo, sessions_data=[])) == ["by-root", "by-slug"]
+
+
+def test_collect_running_agents_podman_sandbox_matches_via_pidash_sessions_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without source.json or subagentSessions, /api/sessions metadata attributes a truncated-name sandbox."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    other_slug = sp.coms_cwd_slugs(other_repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+    workspace = base / "pi-peer-home__dev__git-worker-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(workspace), agent_id="by-coms", session_id="sess-coms"),
+            _agent(str(workspace), agent_id="by-project-root", session_id="sess-project-root"),
+            _agent(str(workspace), agent_id="foreign-session", session_id="sess-foreign"),
+        ],
+    )
+    sessions = [
+        {"sessionId": "sess-coms", "cwd": str(workspace), "active": True, "comsProject": slug},
+        {"sessionId": "sess-project-root", "cwd": str(workspace), "active": True, "projectRoot": str(repo)},
+        {"sessionId": "sess-foreign", "cwd": str(workspace), "active": True, "comsProject": other_slug},
+    ]
+
+    assert sorted(a["id"] for a in sp.collect_running_agents(repo, sessions_data=sessions)) == [
+        "by-coms",
+        "by-project-root",
+    ]
+
+
+def test_run_refresh_passes_repo_path_to_collect_running_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_run_refresh scopes agent collection to the refreshed repo and shares one worktrees payload."""
+    repo_dir = tmp_path / "agents-repo"
+    _init_git_repo(repo_dir)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sp, "stage_members", lambda _path, _repo: [])
+    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kwargs: [])
+    sentinel_worktrees = {"isGitRepo": True, "worktrees": []}
+    monkeypatch.setattr(sp, "_fetch_pidash_worktrees", lambda _path: sentinel_worktrees)
+    recorded: list[tuple[Any, Any]] = []
+
+    def fake_collect(repo_path: Any = None, *, worktrees_data: Any = None) -> list[dict[str, Any]]:
+        recorded.append((repo_path, worktrees_data))
+        return []
+
+    monkeypatch.setattr(sp, "collect_running_agents", fake_collect)
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/agents", "--out", str(out_dir), "--skip-qodo"])
+
+    assert rc == 0
+    assert recorded == [(repo_dir.resolve(), sentinel_worktrees)]
+
+
+def test_empty_sections_render_collapsible_zero_state_cards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty running-agents, coms-peers, open-issues, and merged sections stay visible with — 0 empty notes."""
+    payload = _make_payload("acme/empty-sections", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-empty-sections", payload)
+
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    expected_sections = (
+        ("running-agents", "Running agents — 0", "No running agents."),
+        ("coms-peers", "COMS peers — 0", "No live COMS peers."),
+        ("open-issues", "Open issues — 0", "No open issues."),
+        ("merged", "Recently merged — 0", "No recently merged PRs."),
+    )
+    for data_key, summary_text, note_text in expected_sections:
+        assert f'<details class="card legend-card" data-key="{data_key}">' in dom
+        assert summary_text in dom
+        assert f'<div class="note">{note_text}</div>' in dom
+
+
+def test_verify_statuspage_rejects_missing_empty_section(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """verify_statuspage.py fails if an empty collapsible section is hidden/removed from the DOM."""
+    out_dir = tmp_path / "out-missing-section"
+    payload = _make_payload("acme/missing-section", [])
+    rendered, verify_rc = _render_and_verify(monkeypatch, out_dir, payload)
+    assert verify_rc == 0
+
+    (out_dir / "index.html").write_text(
+        rendered.replace('data-key="running-agents"', 'data-key="removed-agents"'), encoding="utf-8"
+    )
+    assert sp_verify.main(["--out", str(out_dir)]) == 1
+
+
+def test_collect_running_agents_source_json_foreign_source_cwd_overrides_matching_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """source.json sourceCwd takes precedence over project name so foreign sandboxes cannot spoof a slug."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    repo_slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+
+    workspace = base / "pi-peer-home__dev__git-spoofed-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace.parent / "source.json").write_text(
+        json.dumps({"project": repo_slug, "sourceCwd": str(other_repo)}), encoding="utf-8"
+    )
+    _stub_pidash(monkeypatch, [_agent(str(workspace), agent_id="spoofed")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+    assert [a["id"] for a in sp.collect_running_agents(other_repo, sessions_data=[])] == ["spoofed"]
+
+
+def test_collect_running_agents_ignores_sandbox_outside_configured_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory shaped like .pi/sandboxes/pi-peer-*/workspace outside the configured base is ignored."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    configured_base = tmp_path / "trusted-sandboxes"
+    configured_base.mkdir()
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(configured_base))
+
+    foreign_workspace = tmp_path / "untrusted" / ".pi" / "sandboxes" / f"pi-peer-{slug}-worker-12345678" / "workspace"
+    foreign_workspace.mkdir(parents=True)
+    _stub_pidash(monkeypatch, [_agent(str(foreign_workspace), agent_id="untrusted")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+
+
+def test_read_sandbox_source_metadata_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    """_read_sandbox_source_metadata uses O_NONBLOCK so a FIFO at source.json never stalls refreshes."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO not supported on this platform")
+    sandbox_dir = tmp_path / "pi-peer-fifo-12345678"
+    sandbox_dir.mkdir()
+    os.mkfifo(sandbox_dir / "source.json")
+
+    assert sp._read_sandbox_source_metadata(sandbox_dir) is None
+
+
+def test_collect_running_agents_logs_debug_filter_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Repo-scoped collect_running_agents logs matched and active counts at DEBUG level."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(repo), agent_id="mine"),
+            _agent(str(other), agent_id="foreign"),
+            _agent(str(repo), agent_id="done", status="completed"),
+        ],
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="statuspage"):
+        agents = sp.collect_running_agents(repo, sessions_data=[])
+
+    assert [a["id"] for a in agents] == ["mine"]
+    expected_msg = f"filtered running_agents repo={repo.resolve()} matched=1 active=2"
+    assert any(expected_msg in rec.getMessage() for rec in caplog.records)
+
+
+def test_disabled_sections_render_not_collected_notes_instead_of_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disabled/skipped coms, open-issues, and merged sections stay visible without falsely claiming — 0."""
+    payload = _make_payload("acme/disabled-sections", [])
+    payload["gates"]["coms_enabled"] = False
+    payload["gates"]["open_issues_enabled"] = False
+    payload["gates"]["merged_enabled"] = False
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-disabled-sections", payload)
+
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert "COMS peers — disabled" in dom
+    assert "COMS peer collection is disabled." in dom
+    assert "Open issues — not collected" in dom
+    assert "Open issue collection is disabled or skipped." in dom
+    assert "Recently merged — not collected" in dom
+    assert "Recently merged PR collection was skipped." in dom
+
+
+# ── COMS peers interactive TUI filtering (#1687) ──────────────────────────
+
+
 def test_collect_coms_peers_pidash_excludes_interactive_tui_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

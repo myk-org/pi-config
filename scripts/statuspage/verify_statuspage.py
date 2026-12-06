@@ -412,6 +412,13 @@ def main(argv: list[str] | None = None) -> int:
             '<details class="card legend-card" data-key="legend">' in dom,
         ),
         (
+            "running-agents, coms-peers, open-issues, and merged sections always render (never hidden when empty)",
+            all(
+                f'<details class="card legend-card" data-key="{key}">' in dom
+                for key in ("running-agents", "coms-peers", "open-issues", "merged")
+            ),
+        ),
+        (
             "every collapsible panel carries a data-key",
             len(re.findall(r'<details class="[^"]*"', dom))
             == len(re.findall(r'<details class="[^"]*" data-key=', dom))
