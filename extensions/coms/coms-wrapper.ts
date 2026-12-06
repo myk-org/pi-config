@@ -325,6 +325,8 @@ export interface RegisterComsOptions {
     registerSignalHandlers?: boolean;
     /** Override reload-handoff queue TTL in ms (primarily for isolated tests). */
     reloadQueueTtlMs?: number;
+    /** Override debounced stalled-idle peer wake delay in ms (primarily for isolated tests). */
+    stalledIdleWakeMs?: number;
     /** Override per-project auto-start lock acquisition timeout in ms (primarily for isolated tests). */
     autoStartLockTimeoutMs?: number;
     /** Override cross-process spawn cap lock acquisition timeout in ms (primarily for isolated tests). */
@@ -475,6 +477,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
         allowSubagentChild: options.allowSubagentChild,
         registerSignalHandlers: options.registerSignalHandlers,
         reloadQueueTtlMs: options.reloadQueueTtlMs,
+        stalledIdleWakeMs: options.stalledIdleWakeMs,
         onPeersChanged: () => schedulePidashComsSnapshot(),
     });
 
@@ -1642,6 +1645,7 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             const liveRow = rows.find((r) => r.name === entry.name && r.project === entry.project);
             if (liveRow) persistPeerSessionForRevive(liveRow);
             if (executePeerKillEntry(entry)) {
+                runtime.markPeerKilled({ name: entry.name, project: entry.project });
                 for (const slot of readActiveSpawnReservations(getRegistry().peersDir())) {
                     if (slot.name === entry.name && slot.project === entry.project && slot.filePath) {
                         try { unlinkSync(slot.filePath); } catch { /* ignore */ }

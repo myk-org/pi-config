@@ -23,6 +23,7 @@ import {
 } from "../shared/widget-visibility.js";
 import {
 	DEFAULT_BRIDGE_SESSION_KEY,
+	hasBusyComsPeers,
 	publishTaskStore,
 	publishTaskTelemetryActive,
 	publishedTaskTelemetryActive,
@@ -749,6 +750,8 @@ export default function (pi: ExtensionAPI) {
 				if (headlessHandled) return;
 			}
 
+			const busyComsPeers = hasBusyComsPeers(resolveWorkloadSessionKey());
+
 			// Pending-only reminder: nudge when tasks exist but none in_progress
 			try {
 				if (getSetting(cwd, "task_reminder_enabled")) {
@@ -761,6 +764,7 @@ export default function (pi: ExtensionAPI) {
 						const { fire, activeCount } = decidePendingReminder({
 							tasks: store.list(),
 							agentBusy,
+							busyComsPeers,
 							lastReminderAt,
 							now,
 							threshold,
@@ -787,13 +791,17 @@ export default function (pi: ExtensionAPI) {
 				const staleThreshold = staleMinutes * 60000;
 				const now2 = Date.now();
 				if (now2 - lastStaleReminderAt < staleThreshold) return;
+				if (busyComsPeers) {
+					log.debug("stale_reminder_skipped", "busy-coms-peers");
+					return;
+				}
 				const allTasks = store.list();
 				const activeAsyncIds = collectActiveAsyncTaskIds(
-					publishedWorkloadSources(currentCtx?.sessionManager?.getSessionId?.())?.agents(),
+					publishedWorkloadSources(resolveWorkloadSessionKey())?.agents(),
 				);
 				const staleTasks = selectStaleTasks(allTasks, now2, staleThreshold, activeAsyncIds);
 				if (staleTasks.length > 0) {
-					if (!shouldFireReminder(agentBusy, staleTasks.length)) {
+					if (!shouldFireReminder(agentBusy, staleTasks.length, busyComsPeers)) {
 						log.debug("reminder_skipped", "busy");
 					} else {
 						lastStaleReminderAt = now2;
