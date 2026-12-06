@@ -149,8 +149,7 @@ def _inject_hub_favicon(html_bytes: bytes, *, has_ready: bool) -> bytes:
 
 DEFAULT_REGISTRY_PATH = Path.home() / ".pi" / "statuspage" / "repos.json"
 DEFAULT_LOCKFILE_PATH = Path.home() / ".pi" / "statuspage-server.lock"
-LOOPBACK_HOST_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$", re.IGNORECASE)
-LOOPBACK_ORIGIN_RE = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$", re.IGNORECASE)
+_SERVABLE_FILES = frozenset({"index.html", "status.json"})
 MAX_BODY_BYTES = 64 * 1024
 KEEPALIVE_INTERVAL_SECONDS = 25.0
 SSE_POLL_INTERVAL_SECONDS = 0.5
@@ -479,15 +478,29 @@ def _is_loopback_client(addr: str) -> bool:
 
 
 def _is_loopback_host(host: str | None) -> bool:
-    if not isinstance(host, str):
+    hostname = _extract_host_hostname(host)
+    if not hostname:
         return False
-    return bool(LOOPBACK_HOST_RE.match(host.strip()))
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
 
 
 def _is_loopback_origin(origin: str | None) -> bool:
     if not origin:
         return True
-    return bool(LOOPBACK_ORIGIN_RE.match(origin.strip()))
+    try:
+        parsed = urlsplit(origin.strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed.path or parsed.query or parsed.fragment:
+        return False
+    return _is_loopback_host(parsed.netloc)
 
 
 def _is_wildcard_bind(addr: str) -> bool:
@@ -507,7 +520,11 @@ def _extract_host_hostname(host: str | None) -> str | None:
         rest = trimmed[end + 1 :]
         if rest and not re.fullmatch(r":\d{1,5}", rest):
             return None
-        return trimmed[1:end].lower()
+        inner = trimmed[1:end].lower()
+        try:
+            return inner if ipaddress.ip_address(inner).version == 6 else None
+        except ValueError:
+            return None
     if trimmed.count(":") > 1:
         return None
     if ":" in trimmed:
@@ -1075,6 +1092,9 @@ class StatusPageHandler(BaseHTTPRequestHandler):
 
     def _serve_file(self, out_dir: Path, rel_path: str, *, fallback_target: RepoTarget | None = None) -> None:
         clean_rel = rel_path.lstrip("/") or "index.html"
+        if clean_rel not in _SERVABLE_FILES:
+            self._send_json(404, {"error": f"not found: {clean_rel}"})
+            return
         try:
             root = out_dir.resolve()
             candidate = (root / clean_rel).resolve()
@@ -1255,9 +1275,9 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "repo_path must be an absolute path"})
                 return
             raw_out = str(body.get("out_dir") or "").strip()
-            out_dir = Path(raw_out) if raw_out else None
-            if out_dir is not None and not out_dir.is_absolute():
-                self._send_json(400, {"error": "out_dir must be an absolute path"})
+            if raw_out:
+                log.warning("rejected caller-supplied out_dir on POST /api/repos")
+                self._send_json(400, {"error": "out_dir cannot be set via HTTP"})
                 return
             raw_label = str(body.get("label") or "")
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_label) or len(raw_label.strip()) > 128:
@@ -1265,7 +1285,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
                 return
             label = _sanitize_label(raw_label)
             try:
-                target, created = self.server.register_repo(repo_path, label=label, out_dir=out_dir)
+                target, created = self.server.register_repo(repo_path, label=label)
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return

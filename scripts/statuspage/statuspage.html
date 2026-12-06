@@ -1865,9 +1865,27 @@ function renderHubRepoTabs(repos) {
   syncViewTabClasses();
 }
 
+function persistActiveRepoSelection(slug) {
+  if (slug) {
+    writeStorage(ACTIVE_REPO_KEY, slug);
+  } else {
+    try { localStorage.removeItem(ACTIVE_REPO_KEY); } catch (_e) {}
+  }
+  if (activeView !== "usage") {
+    try {
+      if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+        history.replaceState(null, "", slug ? `/?repo=${encodeURIComponent(slug)}` : "/");
+      }
+    } catch (_e) {}
+  }
+}
+
 async function removeRepo(slug) {
   if (!slug || !hubMode || removingRepoSlug) return;
   clearRemoveConfirm({ rerender: false });
+  const wasActive = slug === activeRepoSlug;
+  const prevRepos = Array.isArray(hubReposSnapshot) ? hubReposSnapshot.slice() : [];
+  const removedIdx = prevRepos.findIndex((r) => r.slug === slug);
   removingRepoSlug = slug;
   patchRepoItemAction(slug);
   try {
@@ -1880,39 +1898,27 @@ async function removeRepo(slug) {
       } catch (_e) {}
       throw new Error(detail);
     }
-    const prevRepos = Array.isArray(hubReposSnapshot) ? hubReposSnapshot : [];
-    const removedIdx = prevRepos.findIndex((r) => r.slug === slug);
     const remaining = prevRepos.filter((r) => r.slug !== slug);
-    const wasActive = slug === activeRepoSlug;
     hubReposSnapshot = remaining;
     removingRepoSlug = null;
     if (wasActive) {
-      currentReadyCount = null;
-      currentReadyGeneratedAt = "";
       if (remaining.length > 0) {
         const pickIdx = removedIdx >= 0 ? Math.min(removedIdx, remaining.length - 1) : 0;
         const nextSlug = remaining[pickIdx].slug;
+        const needsFetch = activeRepoSlug !== nextSlug;
         activeRepoSlug = nextSlug;
-        writeStorage(ACTIVE_REPO_KEY, nextSlug);
-        if (activeView !== "usage") {
-          try {
-            if (typeof history !== "undefined" && typeof history.replaceState === "function") {
-              history.replaceState(null, "", `/?repo=${encodeURIComponent(nextSlug)}`);
-            }
-          } catch (_e) {}
+        persistActiveRepoSelection(nextSlug);
+        if (needsFetch) {
+          currentReadyCount = null;
+          currentReadyGeneratedAt = "";
+          lastGenerated = null;
+          await fetchStatus(true);
         }
-        lastGenerated = null;
-        await fetchStatus(true);
       } else {
         activeRepoSlug = null;
-        try { localStorage.removeItem(ACTIVE_REPO_KEY); } catch (_e) {}
-        if (activeView !== "usage") {
-          try {
-            if (typeof history !== "undefined" && typeof history.replaceState === "function") {
-              history.replaceState(null, "", "/");
-            }
-          } catch (_e) {}
-        }
+        currentReadyCount = null;
+        currentReadyGeneratedAt = "";
+        persistActiveRepoSelection(null);
       }
     }
     await loadRepoTabs();
@@ -1965,14 +1971,18 @@ async function loadRepoTabs() {
     hubReposSeq = ++readySourceSeq;
     const slugs = new Set(repos.map((r) => r.slug));
     if (!activeRepoSlug || !slugs.has(activeRepoSlug)) {
+      const prevActive = activeRepoSlug;
       const m = String(loc.pathname || "").match(/^\/r\/([^/]+)/);
       const q = typeof URLSearchParams === "function" ? new URLSearchParams(loc.search || "").get("repo") : null;
       const saved = readStorage(ACTIVE_REPO_KEY);
       const candidate = (m && decodeURIComponent(m[1])) || q || saved;
       const picked = (candidate && slugs.has(candidate)) ? candidate : (repos[0] ? repos[0].slug : null);
-      const changed = picked !== activeRepoSlug;
+      const changed = picked !== prevActive;
       activeRepoSlug = picked;
       if (changed) {
+        if (prevActive && !slugs.has(prevActive)) {
+          persistActiveRepoSelection(activeRepoSlug);
+        }
         currentReadyCount = null;
         currentReadyGeneratedAt = "";
         if (activeRepoSlug) {

@@ -84,6 +84,7 @@ function mountHubDom(opts: {
   statuses: Record<string, Record<string, unknown>>;
   hub?: boolean;
   url?: string;
+  onBeforeDeleteResolve?: (slug: string, triggerSseRepos: () => void) => Promise<void> | void;
 }) {
   let currentRepos = opts.repos.map((r) => ({ ...r }));
   const deleteCalls: string[] = [];
@@ -118,6 +119,9 @@ function mountHubDom(opts: {
           deleteCalls.push(slug);
           const before = currentRepos.length;
           currentRepos = currentRepos.filter((r) => r.slug !== slug);
+          if (opts.onBeforeDeleteResolve) {
+            await opts.onBeforeDeleteResolve(slug, () => onReposEvent?.());
+          }
           if (currentRepos.length === before) {
             return { ok: false, status: 404, json: async () => ({ error: "unknown repo" }) };
           }
@@ -333,8 +337,38 @@ describe("Status Page hub sidebar repo removal (#1677)", () => {
       await flush();
       assert.equal(doc.querySelector('[data-repo-slug="alpha"]'), null, "SSE repos event must sync removal");
       assert.ok(doc.querySelector('.repo-tab[data-repo-slug="beta"].active'), "SSE removal must switch active repo");
+      assert.equal(sseCtx.dom.window.location.search, "?repo=beta");
+      assert.equal(sseCtx.dom.window.localStorage.getItem("work-status-active-repo"), "beta");
     } finally {
       sseCtx.dom.window.close();
+    }
+
+    // SSE repos event arriving before DELETE resolves must still update URL and localStorage cleanly
+    const raceCtx = mountHubDom({
+      repos: [repoAlpha, repoBeta],
+      statuses: {
+        alpha: makeStatusPayload("acme/alpha", 11),
+        beta: makeStatusPayload("acme/beta", 22),
+      },
+      url: "http://127.0.0.1:47145/?repo=alpha",
+      onBeforeDeleteResolve: async (_slug, fireSse) => {
+        fireSse();
+        await flush(25);
+      },
+    });
+    try {
+      await flush();
+      const doc = raceCtx.dom.window.document;
+      raceCtx.dom.window.localStorage.setItem("work-status-active-repo", "alpha");
+      doc.querySelector('[data-repo-remove="alpha"]').click();
+      doc.querySelector('[data-repo-remove-confirm="alpha"]').click();
+      await flush(80);
+      assert.deepEqual(raceCtx.deleteCalls, ["alpha"]);
+      assert.equal(raceCtx.dom.window.location.search, "?repo=beta");
+      assert.equal(raceCtx.dom.window.localStorage.getItem("work-status-active-repo"), "beta");
+      assert.ok(doc.querySelector('.repo-tab[data-repo-slug="beta"].active'));
+    } finally {
+      raceCtx.dom.window.close();
     }
 
     const singleCtx = mountHubDom({
