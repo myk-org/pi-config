@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import importlib.util
 import json
@@ -15,6 +16,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1778,37 +1780,22 @@ def test_native_stage_members_reports_changed_files_for_dirty_worktree(tmp_path:
     assert matched[0]["changed_files"] == 4
 
 
-def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import http.client
-    import importlib.util
-    import threading
-
-    srv_path = Path(__file__).resolve().parents[2] / "scripts" / "statuspage" / "statuspage_server.py"
-    spec = importlib.util.spec_from_file_location("statuspage_server_bind_test", srv_path)
-    assert spec and spec.loader
-    srv_mod = importlib.util.module_from_spec(spec)
-    sys.modules["statuspage_server_bind_test"] = srv_mod
-    spec.loader.exec_module(srv_mod)
-
-    # CLI validation rejects bad bind addresses cleanly
-    assert srv_mod.main(["--bind", "bad host"]) == 2
-    assert srv_mod._parse_bind_address("0.0.0.0") == "0.0.0.0"
-    assert srv_mod._parse_bind_address("[::1]") == "::1"
-    assert srv_mod._parse_bind_address("100.64.9.9") == "100.64.9.9"
-    assert srv_mod._parse_bind_address("127.0.0.1\n") is None
-
+@contextlib.contextmanager
+def _running_demo_statuspage_server(
+    tmp_path: Path,
+    *,
+    bind_addr: str = "0.0.0.0",
+    handler_cls: Any = None,
+) -> Generator[tuple[int, Path]]:
     out_dir = tmp_path / "out"
-    out_dir.mkdir()
+    out_dir.mkdir(exist_ok=True)
     (out_dir / "index.html").write_text("<html>ok</html>", encoding="utf-8")
     (out_dir / "status.json").write_text('{"ok": true}', encoding="utf-8")
-
-    target = srv_mod.RepoTarget(slug="demo", label="demo", repo_path=tmp_path, out_dir=out_dir)
+    target = sp_srv.RepoTarget(slug="demo", label="demo", repo_path=tmp_path, out_dir=out_dir)
     stop_event = threading.Event()
-    server = srv_mod.StatusPageHTTPServer(
-        ("0.0.0.0", 0),
-        srv_mod.StatusPageHandler,
+    server = sp_srv.StatusPageHTTPServer(
+        (bind_addr, 0),
+        handler_cls or sp_srv.StatusPageHandler,
         targets=[target],
         multi_repo=False,
         stop_event=stop_event,
@@ -1817,8 +1804,27 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        port = server.server_port
+        yield server.server_port, out_dir
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
+
+def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+
+    # CLI validation rejects bad bind addresses cleanly
+    assert sp_srv.main(["--bind", "bad host"]) == 2
+    assert sp_srv._parse_bind_address("0.0.0.0") == "0.0.0.0"
+    assert sp_srv._parse_bind_address("[::1]") == "::1"
+    assert sp_srv._parse_bind_address("100.64.9.9") == "100.64.9.9"
+    assert sp_srv._parse_bind_address("127.0.0.1\n") is None
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0") as (port, _out_dir):
         # Health includes live bind address
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         conn.request("GET", "/api/health", headers={"Host": f"203.0.113.5:{port}"})
@@ -1866,7 +1872,7 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
 
         # POST /refresh and POST /r/<slug>/refresh honor non-loopback bind with anti-DNS-rebinding + same-origin checks
         with monkeypatch.context() as mp:
-            mp.setattr(srv_mod, "regenerate_target", lambda _target, **_kw: (0, "ok", "2026-05-01T00:00:00+00:00"))
+            mp.setattr(sp_srv, "regenerate_target", lambda _target, **_kw: (0, "ok", "2026-05-01T00:00:00+00:00"))
             for refresh_path in ("/refresh", "/r/demo/refresh"):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request(
@@ -1895,57 +1901,206 @@ def test_statuspage_server_configurable_bind_and_loopback_mutation_guards(
                 resp.read()
                 conn.close()
 
-        # Mutating hub routes (/register, /unregister, /api/repos) remain strictly loopback Host/Origin only!
-        for mut_path in ("/register", "/unregister", "/api/repos"):
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("POST", mut_path, body=b"{}", headers={"Host": f"203.0.113.5:{port}"})
+    # When bound to loopback (127.0.0.1), ALL routes strictly reject non-loopback Host/Origin
+    with _running_demo_statuspage_server(tmp_path, bind_addr="127.0.0.1") as (lb_port, _out_dir):
+        non_lb_headers = {
+            "Host": f"192.168.10.198:{lb_port}",
+            "Origin": f"http://192.168.10.198:{lb_port}",
+            "Content-Type": "application/json",
+        }
+        for method, req_path, req_body in (
+            ("GET", "/status.json", None),
+            ("POST", "/refresh", b"{}"),
+            ("POST", "/api/repos", json.dumps({"repo_path": str(tmp_path), "refresh": False}).encode("utf-8")),
+            ("DELETE", "/api/repos/demo", None),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", lb_port, timeout=5)
+            conn.request(method, req_path, body=req_body, headers=non_lb_headers)
             resp = conn.getresponse()
-            assert resp.status == 403, f"expected 403 on non-loopback Host POST {mut_path}, got {resp.status}"
+            assert resp.status == 403, f"expected 403 on loopback-bound {method} {req_path}, got {resp.status}"
+            resp.read()
+            conn.close()
+
+
+def test_statuspage_server_non_loopback_repo_api_admission(tmp_path: Path) -> None:
+    """POST /api/repos and DELETE /api/repos/<slug> honor non-loopback bind with Host/Origin checks."""
+    import http.client
+
+    lan_repo = tmp_path / "lan-demo-repo"
+    lan_repo.mkdir()
+    (lan_repo / ".git").mkdir()
+    (lan_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    lan_body = json.dumps({"repo_path": str(lan_repo), "refresh": False}).encode("utf-8")
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0") as (port, _out_dir):
+        for bad_headers in (
+            {"Host": f"rebind.evil.com:{port}", "Content-Type": "application/json"},
+            {
+                "Host": f"rebind.evil.com:{port}",
+                "Origin": f"http://rebind.evil.com:{port}",
+                "Content-Type": "application/json",
+            },
+            {"Host": f"203.0.113.5:{port}", "Origin": "https://evil.example", "Content-Type": "application/json"},
+            {
+                "Host": f"203.0.113.5:{port}",
+                "Origin": f"http://203.0.113.5:{port}/extra",
+                "Content-Type": "application/json",
+            },
+            {"Host": f"203.0.113.5:{port}", "Origin": "http://localhost:3000", "Content-Type": "application/json"},
+            {"Host": f"203.0.113.5:{port}", "Origin": "http://127.0.0.1:8080", "Content-Type": "application/json"},
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/repos", body=lan_body, headers=bad_headers)
+            resp = conn.getresponse()
+            assert resp.status == 403, f"expected 403 on POST /api/repos with {bad_headers}, got {resp.status}"
+            resp.read()
+            conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("DELETE", "/api/repos/demo", headers=bad_headers)
+            resp = conn.getresponse()
+            assert resp.status == 403, f"expected 403 on DELETE /api/repos/demo with {bad_headers}, got {resp.status}"
             resp.read()
             conn.close()
 
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        conn.request("DELETE", "/api/repos/demo", headers={"Host": f"203.0.113.5:{port}"})
-        resp = conn.getresponse()
-        assert resp.status == 403
-        resp.read()
-        conn.close()
-    finally:
-        stop_event.set()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-    # When bound to loopback (127.0.0.1), POST /refresh strictly rejects non-loopback Host/Origin!
-    lb_stop = threading.Event()
-    lb_server = srv_mod.StatusPageHTTPServer(
-        ("127.0.0.1", 0),
-        srv_mod.StatusPageHandler,
-        targets=[target],
-        multi_repo=False,
-        stop_event=lb_stop,
-        hub_mode=False,
-    )
-    lb_thread = threading.Thread(target=lb_server.serve_forever, daemon=True)
-    lb_thread.start()
-    try:
-        lb_port = lb_server.server_port
-        conn = http.client.HTTPConnection("127.0.0.1", lb_port, timeout=5)
         conn.request(
             "POST",
-            "/refresh",
-            body=b"{}",
-            headers={"Host": f"192.168.10.198:{lb_port}", "Origin": f"http://192.168.10.198:{lb_port}"},
+            "/api/repos",
+            body=lan_body,
+            headers={
+                "Host": f"203.0.113.5:{port}",
+                "Origin": f"http://203.0.113.5:{port}",
+                "Content-Type": "application/json",
+            },
         )
         resp = conn.getresponse()
-        assert resp.status == 403
+        reg_body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 201
+        assert reg_body["ok"] is True
+        assert reg_body["repo"]["slug"] == "lan-demo-repo"
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "DELETE",
+            "/api/repos/lan-demo-repo",
+            headers={"Host": f"203.0.113.5:{port}", "Origin": f"http://203.0.113.5:{port}"},
+        )
+        resp = conn.getresponse()
+        del_body = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        assert resp.status == 200
+        assert del_body["ok"] is True
+        assert del_body["removed"] == "lan-demo-repo"
+
+
+def test_statuspage_server_rejects_http_out_dir_and_non_allowlisted_files(tmp_path: Path) -> None:
+    """HTTP POST /api/repos rejects caller-supplied out_dir and GET never serves non-allowlisted files."""
+    import http.client
+
+    lan_repo = tmp_path / "lan-demo-repo"
+    lan_repo.mkdir()
+    (lan_repo / ".git").mkdir()
+    (lan_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    attacker_out = tmp_path / "should-not-be-created"
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0") as (port, out_dir):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/repos",
+            body=json.dumps({"repo_path": str(lan_repo), "out_dir": str(attacker_out), "refresh": False}).encode(
+                "utf-8"
+            ),
+            headers={
+                "Host": f"203.0.113.5:{port}",
+                "Origin": f"http://203.0.113.5:{port}",
+                "Content-Type": "application/json",
+            },
+        )
+        resp = conn.getresponse()
         resp.read()
         conn.close()
-    finally:
-        lb_stop.set()
-        lb_server.shutdown()
-        lb_server.server_close()
-        lb_thread.join(timeout=5)
+        assert resp.status == 400
+        assert not attacker_out.exists()
+
+        (out_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/r/demo/secret.txt", headers={"Host": f"203.0.113.5:{port}"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 404
+
+
+def test_statuspage_server_remote_client_origin_and_loopback_bind_guards(tmp_path: Path) -> None:
+    """Remote clients are blocked from loopback Origins on 0.0.0.0 and blocked entirely on loopback bind."""
+    import http.client
+
+    def _remote_setup(handler_self: Any) -> None:
+        handler_self.client_address = ("192.168.1.50", 54321)
+        sp_srv.StatusPageHandler.setup(handler_self)
+
+    remote_handler_cls = type("_RemoteClientHandler", (sp_srv.StatusPageHandler,), {"setup": _remote_setup})
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="0.0.0.0", handler_cls=remote_handler_cls) as (
+        rport,
+        _out_dir,
+    ):
+        conn = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"127.0.0.1:{rport}", "Origin": f"http://127.0.0.1:{rport}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+
+        conn = http.client.HTTPConnection("127.0.0.1", rport, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"192.168.1.10:{rport}", "Origin": f"http://192.168.1.10:{rport}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="127.0.0.1", handler_cls=remote_handler_cls) as (
+        lrport,
+        _out_dir,
+    ):
+        conn = http.client.HTTPConnection("127.0.0.1", lrport, timeout=5)
+        conn.request(
+            "GET",
+            "/status.json",
+            headers={"Host": f"127.0.0.1:{lrport}", "Origin": f"http://127.0.0.1:{lrport}"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+
+
+def test_statuspage_server_accepts_non_default_loopback_hosts_and_origins(tmp_path: Path) -> None:
+    """Loopback-bound server accepts non-127.0.0.1 loopback Host/Origin values such as 127.0.0.2 and expanded IPv6."""
+    import http.client
+
+    with _running_demo_statuspage_server(tmp_path, bind_addr="127.0.0.1") as (lb_port, _out_dir):
+        for ok_host, ok_origin in (
+            (f"127.0.0.2:{lb_port}", f"http://127.0.0.2:{lb_port}"),
+            (f"[0:0:0:0:0:0:0:1]:{lb_port}", f"http://[0:0:0:0:0:0:0:1]:{lb_port}"),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", lb_port, timeout=5)
+            conn.request("GET", "/status.json", headers={"Host": ok_host, "Origin": ok_origin})
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            assert resp.status == 200, f"expected 200 for loopback Host={ok_host} Origin={ok_origin}, got {resp.status}"
 
 
 def test_statuspage_html_rewrites_loopback_daemon_links_to_browser_hostname() -> None:
