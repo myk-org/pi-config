@@ -1724,8 +1724,34 @@ describe("isTestRunnerCommand", () => {
       "prek uninstall",
       "prek --version",
       "prek --help",
+      "prek run --help",
+      "pre-commit run --help",
       "echo prek run --all-files",
     ]) assert.equal(isTestRunnerCommand(command), false, command);
+  });
+
+  it("rejects node --test help invocations", () => {
+    for (const command of [
+      "node --test --help",
+      "node --test -h",
+      "node --test --version",
+      "node --test -v",
+      'node --test "--help"',
+      "node --import tsx --test --help",
+      "node scripts/run-guarded-tests.mjs node --import tsx --test --help",
+      "npx tsx --test --help",
+    ]) assert.equal(isTestRunnerCommand(command), false, command);
+  });
+
+  it("rejects node --test inside heredoc body", () => {
+    assert.equal(isTestRunnerCommand("cat <<'EOF'\nnode --test\nEOF"), false);
+    assert.equal(isTestRunnerCommand("cat <<-'MY-EOF'\n\tnode --import tsx --test\n\tMY-EOF"), false);
+    assert.equal(isTestRunnerCommand('echo "line1\nnode --test\nline3"'), false);
+  });
+
+  it("matches real node --test following a heredoc", () => {
+    assert.equal(isTestRunnerCommand("cat <<'EOF'\nhello\nEOF\nnode --test tests/foo.test.js"), true);
+    assert.equal(isTestRunnerCommand("node --test tests/foo.test.js && node --help"), true);
   });
 
   it("matches bare tox", () => {
