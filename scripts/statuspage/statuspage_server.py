@@ -532,34 +532,7 @@ def _is_ip_or_localhost_host(host: str | None) -> bool:
         return False
 
 
-def _is_local_host_client(addr: str, bind_address: str) -> bool:
-    """Allow loopback clients, or same-host self-connects matching a concrete non-wildcard bind IP."""
-    if _is_loopback_client(addr):
-        return True
-    if _is_wildcard_bind(bind_address):
-        return False
-    cleaned = addr[7:] if addr.lower().startswith("::ffff:") else addr
-    try:
-        return ipaddress.ip_address(cleaned) == ipaddress.ip_address(bind_address)
-    except ValueError:
-        return False
-
-
-def _is_local_host_header(host: str | None, bind_address: str) -> bool:
-    if _is_loopback_host(host):
-        return True
-    if _is_wildcard_bind(bind_address):
-        return False
-    hostname = _extract_host_hostname(host)
-    if not hostname:
-        return False
-    try:
-        return ipaddress.ip_address(hostname) == ipaddress.ip_address(bind_address)
-    except ValueError:
-        return False
-
-
-def _is_allowed_readonly_origin(origin: str | None, host: str | None) -> bool:
+def _is_allowed_origin(origin: str | None, host: str | None) -> bool:
     if not origin:
         return True
     if _is_loopback_origin(origin):
@@ -1069,47 +1042,31 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send_bytes(status, "application/json; charset=utf-8", body)
 
-    def _reject_unless_loopback(self) -> bool:
-        """Enforce local-host client, Host (anti-DNS-rebinding), and Origin headers. Returns True if rejected."""
-        bind_addr = getattr(self.server, "bind_address", "127.0.0.1")
+    def _reject_disallowed_request(self) -> bool:
+        """Honor configured statuspage_bind across all routes with Host and Origin validation."""
         client_ip = self.client_address[0] if self.client_address else ""
-        if not _is_local_host_client(client_ip, bind_addr):
-            log.warning("rejected non-loopback client ip=%s", client_ip)
-            self._send_json(403, {"error": "loopback only"})
-            return True
         host = self.headers.get("Host")
-        if host is not None and not _is_local_host_header(host, bind_addr):
-            log.warning("rejected non-loopback Host header host=%s", host)
-            self._send_json(403, {"error": "forbidden host"})
-            return True
         origin = self.headers.get("Origin")
-        if origin and not (
-            _is_loopback_origin(origin)
-            or (
-                not _is_wildcard_bind(bind_addr)
-                and _is_allowed_readonly_origin(origin, host)
-                and _is_local_host_header(host, bind_addr)
-            )
-        ):
-            log.warning("rejected non-loopback Origin header origin=%s", origin)
-            self._send_json(403, {"error": "forbidden origin"})
-            return True
-        return False
-
-    def _reject_for_readonly_get(self) -> bool:
-        """Honor configured bind with IP/localhost Host + same-origin checks; loopback-only when bound loopback."""
         if getattr(self.server, "is_loopback_bind", True):
-            return self._reject_unless_loopback()
-        host = self.headers.get("Host")
+            if not _is_loopback_client(client_ip):
+                log.warning("rejected non-loopback client ip=%s", client_ip)
+                self._send_json(403, {"error": "loopback only"})
+                return True
+            if host is not None and not _is_loopback_host(host):
+                log.warning("rejected non-loopback Host header host=%s", host)
+                self._send_json(403, {"error": "forbidden host"})
+                return True
+            if origin and not _is_loopback_origin(origin):
+                log.warning("rejected non-loopback Origin header origin=%s", origin)
+                self._send_json(403, {"error": "forbidden origin"})
+                return True
+            return False
         if host is not None and not _is_ip_or_localhost_host(host):
             log.warning("rejected DNS-rebound Host header host=%s", host)
             self._send_json(403, {"error": "forbidden host"})
             return True
-        origin = self.headers.get("Origin")
-        client_ip = self.client_address[0] if self.client_address else ""
         if origin and (
-            (_is_loopback_origin(origin) and not _is_loopback_client(client_ip))
-            or not _is_allowed_readonly_origin(origin, host)
+            (_is_loopback_origin(origin) and not _is_loopback_client(client_ip)) or not _is_allowed_origin(origin, host)
         ):
             log.warning("rejected cross-origin request origin=%s host=%s client=%s", origin, host, client_ip)
             self._send_json(403, {"error": "forbidden origin"})
@@ -1264,7 +1221,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_DELETE(self) -> None:
-        if self._reject_unless_loopback():
+        if self._reject_disallowed_request():
             return
         route = urlsplit(self.path).path.rstrip("/")
         if route.startswith("/api/repos/"):
@@ -1281,14 +1238,10 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "only DELETE /api/repos/<slug> is supported"})
 
     def do_POST(self) -> None:
+        if self._reject_disallowed_request():
+            return
         route = urlsplit(self.path).path.rstrip("/")
         prefixed = self._resolve_prefixed(route)
-        is_refresh_route = route == "/refresh" or (prefixed is not None and prefixed[1].rstrip("/") == "/refresh")
-        if is_refresh_route:
-            if self._reject_for_readonly_get():
-                return
-        elif self._reject_unless_loopback():
-            return
         if route == "/api/repos":
             body = self._read_json_body()
             if body is None:
@@ -1357,7 +1310,7 @@ class StatusPageHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "only POST /refresh or POST /api/repos is supported"})
 
     def do_GET(self) -> None:
-        if self._reject_for_readonly_get():
+        if self._reject_disallowed_request():
             return
         raw_path = urlsplit(self.path).path
         route = raw_path.rstrip("/")

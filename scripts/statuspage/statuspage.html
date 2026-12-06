@@ -45,7 +45,9 @@ __SHARED_THEME_CSS__
   .repo-sidebar.collapsed .sb-section-label,
   .repo-sidebar.collapsed .sb-chevron,
   .repo-sidebar.collapsed .usage-tree-children,
-  .repo-sidebar.collapsed .sb-section-btn { display: none; }
+  .repo-sidebar.collapsed .sb-section-btn,
+  .repo-sidebar.collapsed .repo-remove-btn,
+  .repo-sidebar.collapsed .repo-remove-confirm { display: none; }
   .sb-pinned { display: flex; flex-direction: column; gap: 4px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
   .sb-tree-row { display: flex; align-items: center; gap: 2px; min-width: 0; }
   .sb-chevron {
@@ -107,13 +109,41 @@ __SHARED_THEME_CSS__
   }
   .sb-toggle:hover { color: var(--text-1); border-color: var(--info); }
   .repo-tabs { display: flex; flex-direction: column; gap: 6px; }
-  .repo-item { display: flex; align-items: center; gap: 4px; }
+  .repo-item { display: flex; align-items: center; gap: 4px; min-width: 0; }
   .repo-tab {
     flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 8px;
     padding: 8px 10px; border-radius: 8px; border: 1px solid transparent;
     background: transparent; color: var(--text-2); text-align: left;
     font: 550 13px var(--mono); cursor: pointer; text-decoration: none;
   }
+  .repo-remove-btn {
+    width: 22px; height: 22px; flex: 0 0 22px;
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 0; border-radius: 6px; border: 1px solid transparent;
+    background: transparent; color: var(--text-3);
+    font: 600 14px/1 var(--mono); cursor: pointer;
+    opacity: 0; transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+  }
+  .repo-item:hover .repo-remove-btn,
+  .repo-item:focus-within .repo-remove-btn,
+  .repo-remove-btn:focus-visible { opacity: 1; }
+  @media (hover: none) {
+    .repo-remove-btn { opacity: 0.72; }
+  }
+  .repo-remove-btn:hover,
+  .repo-remove-btn:focus-visible {
+    color: var(--bad); background: var(--bad-soft); border-color: #54201f; outline: none;
+  }
+  .repo-remove-confirm {
+    flex: 0 0 auto; padding: 3px 7px; border-radius: 999px;
+    border: 1px solid #7d2b26; background: var(--bad-soft); color: #ffb4ab;
+    font: 600 11px/1.2 var(--mono); cursor: pointer; white-space: nowrap;
+  }
+  .repo-remove-confirm:hover,
+  .repo-remove-confirm:focus-visible {
+    background: #54201f; color: #fff; border-color: var(--bad); outline: none;
+  }
+  .repo-remove-confirm:disabled { opacity: 0.6; cursor: wait; }
   .repo-tab:hover { color: var(--text-1); background: var(--surface-hover); border-color: var(--border); }
   .repo-tab.active { color: var(--text-1); background: var(--info-soft); border-color: var(--info); }
   .repo-tab.idle { opacity: 0.72; }
@@ -1437,6 +1467,11 @@ let usageActiveDaysScopeKey = "";
 let usageRequestSeq = 0;
 let lastStatusTitleHtml = "";
 let lastStatusDocTitle = "";
+let confirmingRemoveSlug = null;
+let confirmingRemoveTimer = null;
+let removingRepoSlug = null;
+let updatingRepoTabsDom = false;
+const REMOVE_CONFIRM_TIMEOUT_MS = 6000;
 const ACTIVE_REPO_KEY = "work-status-active-repo";
 const ACTIVE_VIEW_KEY = "work-status-active-view";
 const SIDEBAR_COLLAPSED_KEY = "work-status-sidebar-collapsed";
@@ -1689,6 +1724,205 @@ function renderSingleRepoTab() {
     + `</button></div>`;
 }
 
+function buildRepoActionHtml(slug, displayName) {
+  if (!hubMode) return "";
+  if (removingRepoSlug === slug) {
+    return `<button type="button" class="repo-remove-confirm" data-repo-remove-confirm="${esc(slug)}" disabled aria-label="Removing ${esc(displayName)}">Removing…</button>`;
+  }
+  if (confirmingRemoveSlug === slug) {
+    return `<button type="button" class="repo-remove-confirm" data-repo-remove-confirm="${esc(slug)}" aria-label="Confirm removing ${esc(displayName)} from sidebar" title="Click to confirm removing ${esc(displayName)} from sidebar (Esc to cancel)">Remove?</button>`;
+  }
+  return `<button type="button" class="repo-remove-btn" data-repo-remove="${esc(slug)}" aria-label="Remove ${esc(displayName)} from sidebar" title="Remove ${esc(displayName)} from sidebar (does not affect Usage)">×</button>`;
+}
+
+function findRepoItemEl(slug) {
+  const nav = document.getElementById("repo-tabs");
+  if (!nav || !slug) return null;
+  return Array.from(nav.querySelectorAll(".repo-item[data-repo-item-slug]"))
+    .find((el) => el.getAttribute("data-repo-item-slug") === slug) || null;
+}
+
+function patchRepoItemAction(slug) {
+  if (!slug || !hubMode) return;
+  const item = findRepoItemEl(slug);
+  if (!item) return;
+  const repo = Array.isArray(hubReposSnapshot)
+    ? hubReposSnapshot.find((r) => r && r.slug === slug)
+    : null;
+  const displayName = (repo && (repo.label || repo.name || repo.slug)) || slug;
+  if (item.classList) item.classList.toggle("confirming", confirmingRemoveSlug === slug);
+  updatingRepoTabsDom = true;
+  try {
+    const existing = item.querySelector(".repo-remove-btn, .repo-remove-confirm");
+    if (existing) existing.remove();
+    const html = buildRepoActionHtml(slug, displayName);
+    if (html) item.insertAdjacentHTML("beforeend", html);
+  } finally {
+    updatingRepoTabsDom = false;
+  }
+}
+
+function clearRemoveConfirm(opts) {
+  if (confirmingRemoveTimer !== null) {
+    clearTimeout(confirmingRemoveTimer);
+    confirmingRemoveTimer = null;
+  }
+  const prev = confirmingRemoveSlug;
+  if (prev === null) return;
+  confirmingRemoveSlug = null;
+  if (!opts || opts.rerender !== false) {
+    patchRepoItemAction(prev);
+    if (opts && opts.restoreFocus) {
+      const item = findRepoItemEl(prev);
+      const btn = item && item.querySelector("[data-repo-remove]");
+      if (btn && typeof btn.focus === "function") btn.focus();
+    }
+  }
+}
+
+function openRemoveConfirm(slug) {
+  if (!slug || !hubMode || removingRepoSlug === slug) return;
+  if (confirmingRemoveTimer !== null) {
+    clearTimeout(confirmingRemoveTimer);
+    confirmingRemoveTimer = null;
+  }
+  const prev = confirmingRemoveSlug;
+  confirmingRemoveSlug = slug;
+  if (prev && prev !== slug) patchRepoItemAction(prev);
+  patchRepoItemAction(slug);
+  const item = findRepoItemEl(slug);
+  const confirmBtn = item && item.querySelector("[data-repo-remove-confirm]");
+  if (confirmBtn && typeof confirmBtn.focus === "function") {
+    confirmBtn.focus();
+  }
+  confirmingRemoveTimer = setTimeout(() => {
+    confirmingRemoveTimer = null;
+    if (confirmingRemoveSlug === slug) {
+      clearRemoveConfirm({ rerender: true });
+    }
+  }, REMOVE_CONFIRM_TIMEOUT_MS);
+}
+
+function renderHubRepoTabs(repos) {
+  const nav = document.getElementById("repo-tabs");
+  if (!nav) return;
+  const list = Array.isArray(repos) ? repos : [];
+  const slugSet = new Set(list.map((r) => r.slug));
+  if (confirmingRemoveSlug && !slugSet.has(confirmingRemoveSlug)) {
+    if (confirmingRemoveTimer !== null) {
+      clearTimeout(confirmingRemoveTimer);
+      confirmingRemoveTimer = null;
+    }
+    confirmingRemoveSlug = null;
+  }
+  if (!list.length) {
+    updatingRepoTabsDom = true;
+    try {
+      nav.innerHTML = `<div class="note" style="padding:8px 6px">No projects registered yet.</div>`;
+    } finally {
+      updatingRepoTabsDom = false;
+    }
+    syncViewTabClasses();
+    return;
+  }
+  const prevActive = typeof document !== "undefined" ? document.activeElement : null;
+  const hadConfirmFocus = Boolean(
+    prevActive && prevActive instanceof Element && prevActive.hasAttribute("data-repo-remove-confirm")
+  );
+  updatingRepoTabsDom = true;
+  try {
+    nav.innerHTML = list.map((r) => {
+      const active = activeView !== "usage" && r.slug === activeRepoSlug ? " active" : "";
+      const s = r.summary || {};
+      const open = Number(s.open ?? 0);
+      const ready = Number(s.ready_for_user ?? 0);
+      const notReady = Math.max(0, open - ready);
+      const idleCls = open === 0 ? " idle" : "";
+      const dotCls = ready > 0 ? "ready" : open > 0 ? "open" : "";
+      const badges = [];
+      if (ready > 0) badges.push(`<span class="tab-count ready" title="${ready} ready for you">${ready}</span>`);
+      if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
+      if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
+      const displayName = r.label || r.name || r.slug;
+      const tip = `${displayName} — ${ready} ready for you, ${notReady} not ready (${r.path || ""})`;
+      const actionHtml = buildRepoActionHtml(r.slug, displayName);
+      const itemCls = confirmingRemoveSlug === r.slug ? "repo-item confirming" : "repo-item";
+      return `<div class="${itemCls}" data-repo-item-slug="${esc(r.slug)}">` +
+             `<button type="button" class="repo-tab${active}${idleCls}" data-repo-slug="${esc(r.slug)}" title="${esc(tip)}">` +
+             `<span class="repo-dot ${dotCls}" aria-hidden="true"></span>` +
+             `<span class="repo-name">${esc(displayName)}</span>` +
+             `<span class="tab-badges">${badges.join("")}</span>` +
+             `</button>${actionHtml}</div>`;
+    }).join("");
+  } finally {
+    updatingRepoTabsDom = false;
+  }
+  if (hadConfirmFocus && confirmingRemoveSlug) {
+    const item = findRepoItemEl(confirmingRemoveSlug);
+    const confirmBtn = item && item.querySelector("[data-repo-remove-confirm]");
+    if (confirmBtn && typeof confirmBtn.focus === "function") confirmBtn.focus();
+  }
+  syncViewTabClasses();
+}
+
+async function removeRepo(slug) {
+  if (!slug || !hubMode || removingRepoSlug) return;
+  clearRemoveConfirm({ rerender: false });
+  removingRepoSlug = slug;
+  patchRepoItemAction(slug);
+  try {
+    const res = await fetch(`/api/repos/${encodeURIComponent(slug)}`, { method: "DELETE" });
+    if (!res.ok && res.status !== 404) {
+      let detail = String(res.status);
+      try {
+        const errBody = await res.json();
+        if (errBody && errBody.error) detail = String(errBody.error);
+      } catch (_e) {}
+      throw new Error(detail);
+    }
+    const prevRepos = Array.isArray(hubReposSnapshot) ? hubReposSnapshot : [];
+    const removedIdx = prevRepos.findIndex((r) => r.slug === slug);
+    const remaining = prevRepos.filter((r) => r.slug !== slug);
+    const wasActive = slug === activeRepoSlug;
+    hubReposSnapshot = remaining;
+    removingRepoSlug = null;
+    if (wasActive) {
+      currentReadyCount = null;
+      currentReadyGeneratedAt = "";
+      if (remaining.length > 0) {
+        const pickIdx = removedIdx >= 0 ? Math.min(removedIdx, remaining.length - 1) : 0;
+        const nextSlug = remaining[pickIdx].slug;
+        activeRepoSlug = nextSlug;
+        writeStorage(ACTIVE_REPO_KEY, nextSlug);
+        if (activeView !== "usage") {
+          try {
+            if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+              history.replaceState(null, "", `/?repo=${encodeURIComponent(nextSlug)}`);
+            }
+          } catch (_e) {}
+        }
+        lastGenerated = null;
+        await fetchStatus(true);
+      } else {
+        activeRepoSlug = null;
+        try { localStorage.removeItem(ACTIVE_REPO_KEY); } catch (_e) {}
+        if (activeView !== "usage") {
+          try {
+            if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+              history.replaceState(null, "", "/");
+            }
+          } catch (_e) {}
+        }
+      }
+    }
+    await loadRepoTabs();
+  } catch (err) {
+    removingRepoSlug = null;
+    patchRepoItemAction(slug);
+    setStale("remove failed: " + ((err && err.message) || err));
+  }
+}
+
 async function loadRepoTabs() {
   const loc = (typeof window !== "undefined" && window.location) || { protocol: "file:", pathname: "/", search: "" };
   const sidebar = document.getElementById("repo-sidebar");
@@ -1751,7 +1985,7 @@ async function loadRepoTabs() {
     updateFavicon();
     if (!wasMulti) connectEvents();
     if (!repos.length) {
-      nav.innerHTML = `<div class="note" style="padding:8px 6px">No projects registered yet.</div>`;
+      renderHubRepoTabs(repos);
       lastGenerated = null;
       currentData = {
         generated_at: "",
@@ -1772,27 +2006,7 @@ async function loadRepoTabs() {
       syncViewTabClasses();
       return;
     }
-    nav.innerHTML = repos.map((r) => {
-      const active = activeView !== "usage" && r.slug === activeRepoSlug ? " active" : "";
-      const s = r.summary || {};
-      const open = Number(s.open ?? 0);
-      const ready = Number(s.ready_for_user ?? 0);
-      const notReady = Math.max(0, open - ready);
-      const idleCls = open === 0 ? " idle" : "";
-      const dotCls = ready > 0 ? "ready" : open > 0 ? "open" : "";
-      const badges = [];
-      if (ready > 0) badges.push(`<span class="tab-count ready" title="${ready} ready for you">${ready}</span>`);
-      if (notReady > 0) badges.push(`<span class="tab-count warn" title="${notReady} not ready">${notReady}</span>`);
-      if (!badges.length) badges.push(`<span class="tab-count" title="0 open PRs">0</span>`);
-      const tip = `${r.label || r.name || r.slug} — ${ready} ready for you, ${notReady} not ready (${r.path || ""})`;
-      return `<div class="repo-item">` +
-             `<button type="button" class="repo-tab${active}${idleCls}" data-repo-slug="${esc(r.slug)}" title="${esc(tip)}">` +
-             `<span class="repo-dot ${dotCls}" aria-hidden="true"></span>` +
-             `<span class="repo-name">${esc(r.label || r.name || r.slug)}</span>` +
-             `<span class="tab-badges">${badges.join("")}</span>` +
-             `</button></div>`;
-    }).join("");
-    syncViewTabClasses();
+    renderHubRepoTabs(repos);
   } catch (_e) {
     renderSingleRepoTab();
   }
@@ -2861,6 +3075,23 @@ function navigateUsageScope(projectKey, sessionId, opts) {
 // Guarded: SSR pre-renderer runs under node where document is stubbed.
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("click", async (event) => {
+    const removeBtn = event.target instanceof Element ? event.target.closest("[data-repo-remove]") : null;
+    if (removeBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      openRemoveConfirm(removeBtn.getAttribute("data-repo-remove") || "");
+      return;
+    }
+    const confirmRemoveBtn = event.target instanceof Element ? event.target.closest("[data-repo-remove-confirm]") : null;
+    if (confirmRemoveBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      await removeRepo(confirmRemoveBtn.getAttribute("data-repo-remove-confirm") || "");
+      return;
+    }
+    if (confirmingRemoveSlug) {
+      clearRemoveConfirm({ rerender: true });
+    }
     const copyKindsBtn = event.target instanceof Element ? event.target.closest("[data-copy-usage-kinds]") : null;
     if (copyKindsBtn) {
       event.preventDefault();
@@ -3125,9 +3356,26 @@ document.addEventListener("toggle", (event) => {
   savePanel(event.target);
 }, true);
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("blur", (event) => {
+    if (updatingRepoTabsDom || !confirmingRemoveSlug) return;
+    const target = event.target;
+    if (target instanceof Element && target.hasAttribute("data-repo-remove-confirm")) {
+      const slug = target.getAttribute("data-repo-remove-confirm");
+      if (slug === confirmingRemoveSlug) {
+        clearRemoveConfirm({ rerender: true });
+      }
+    }
+  }, true);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && usageCalendarOpen) {
-      setUsageCalendarOpen(false);
+    if (event.key === "Escape") {
+      if (confirmingRemoveSlug) {
+        event.preventDefault();
+        clearRemoveConfirm({ rerender: true, restoreFocus: true });
+        return;
+      }
+      if (usageCalendarOpen) {
+        setUsageCalendarOpen(false);
+      }
     }
   });
   document.addEventListener("change", async (event) => {
