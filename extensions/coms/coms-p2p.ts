@@ -276,6 +276,8 @@ interface PresenceEnvelope extends Envelope {
 	type: "presence";
 	status: "leaving";
 	sender_name: string;
+	/** Optional shutdown reason (e.g. `"reload"`) so peers distinguish expected reloads from crashes (#1682). */
+	reason?: string;
 }
 
 /** #924 §6: mid-turn progress signal from the peer processing our prompt.
@@ -1358,6 +1360,8 @@ export function createComsPeerRuntime(
 		timer: NodeJS.Timeout | null;
 		wokeThisIdleEpisode: boolean;
 		wasActive: boolean;
+		/** Timestamp of last COMS message received while peer was still marked active (covers reply-before-idle race). */
+		lastReplyAt: number;
 	}
 	const DEFAULT_STALLED_IDLE_WAKE_MS = 60_000;
 	const EXPLICIT_KILL_NAME_TTL_MS = 60_000;
@@ -1367,6 +1371,7 @@ export function createComsPeerRuntime(
 		options.stalledIdleWakeMs >= 0
 			? options.stalledIdleWakeMs
 			: DEFAULT_STALLED_IDLE_WAKE_MS;
+	const recentReplyGraceMs = Math.min(5_000, Math.max(100, stalledIdleWakeMs));
 	const peerIdleWakeStates = new Map<string, PeerIdleWakeState>();
 	const explicitlyKilledSessions = new Set<string>();
 	const explicitlyKilledNames = new Map<string, number>();
@@ -1726,30 +1731,46 @@ export function createComsPeerRuntime(
 
 	function markPeerReplied(sid: string | null | undefined, source: "response" | "prompt"): void {
 		if (!sid) return;
+		const active = isPeerCardActive(peerCards.get(sid));
 		let state = peerIdleWakeStates.get(sid);
 		if (!state) {
-			const card = peerCards.get(sid);
-			state = { timer: null, wokeThisIdleEpisode: true, wasActive: isPeerCardActive(card) };
+			state = {
+				timer: null,
+				wokeThisIdleEpisode: !active,
+				wasActive: active,
+				lastReplyAt: active ? Date.now() : 0,
+			};
 			peerIdleWakeStates.set(sid, state);
 		} else {
 			cancelPeerIdleTimer(state, sid, source);
-			state.wokeThisIdleEpisode = true;
+			if (active) {
+				// Record brief reply timestamp instead of permanently suppressing the next idle episode,
+				// so mid-work questions do not hide a later silent stall while agent_end replies right
+				// before busy:false still suppress double wakes (#1682).
+				state.lastReplyAt = Date.now();
+			} else {
+				state.wokeThisIdleEpisode = true;
+				state.lastReplyAt = 0;
+			}
 		}
-		log.debug("peer_stalled_idle_suppressed_by_message", { sid, source });
+		log.debug("peer_stalled_idle_suppressed_by_message", { sid, source, active });
 	}
 
 	function getPeerUnfinishedOwnTaskCount(sid: string): number {
 		if (!identity) return 0;
 		let storePath = peerTaskStorePaths.get(sid);
 		if (!storePath) {
-			const entry = registry.readEntries(identity.project).find((e) => e.coms_session_id === sid);
-			storePath = resolvePeerTaskStorePath(entry);
-			if (storePath) peerTaskStorePaths.set(sid, storePath);
+			const regFile = registry.registryFilePath(identity.project, sid);
+			try {
+				const entry = JSON.parse(fs.readFileSync(regFile, "utf-8")) as RegistryEntry;
+				storePath = resolvePeerTaskStorePath(entry);
+				if (storePath) peerTaskStorePaths.set(sid, storePath);
+			} catch { /* missing or unreadable — treat as no known store */ }
 		}
 		return countUnfinishedComsOriginTasks(storePath, identity.coms_session_id);
 	}
 
-	function evaluatePeerIdleWake(sid: string): void {
+	function evaluatePeerIdleWake(sid: string, opts?: { forceTaskCheck?: boolean }): void {
 		if (!identity || shuttingDown || sid === identity.coms_session_id) return;
 		const card = peerCards.get(sid);
 		if (!card) {
@@ -1759,7 +1780,7 @@ export function createComsPeerRuntime(
 		const active = isPeerCardActive(card);
 		let state = peerIdleWakeStates.get(sid);
 		if (!state) {
-			state = { timer: null, wokeThisIdleEpisode: false, wasActive: active };
+			state = { timer: null, wokeThisIdleEpisode: false, wasActive: active, lastReplyAt: 0 };
 			peerIdleWakeStates.set(sid, state);
 		}
 
@@ -1769,6 +1790,7 @@ export function createComsPeerRuntime(
 			if (becameActive) {
 				// Re-arm one-shot idle wake only after peer transitions back to active/busy.
 				state.wokeThisIdleEpisode = false;
+				state.lastReplyAt = 0;
 			}
 			const reason = card.busy ? "busy" : (card.workload?.agents ?? 0) > 0 ? "agents" : "queue";
 			cancelPeerIdleTimer(state, sid, reason);
@@ -1776,11 +1798,26 @@ export function createComsPeerRuntime(
 		}
 
 		// Peer is truly idle (!busy && (workload?.agents ?? 0) === 0 && (queue_depth ?? 0) === 0).
+		const becameIdle = state.wasActive;
 		state.wasActive = false;
+		if (becameIdle && state.lastReplyAt > 0) {
+			const sinceReply = Date.now() - state.lastReplyAt;
+			state.lastReplyAt = 0;
+			if (sinceReply <= recentReplyGraceMs) {
+				state.wokeThisIdleEpisode = true;
+				cancelPeerIdleTimer(state, sid, "recent_reply");
+				log.debug("peer_stalled_idle_suppressed_by_recent_reply", { sid, sinceReply });
+				return;
+			}
+		}
 		if (state.wokeThisIdleEpisode) {
 			cancelPeerIdleTimer(state, sid, "already_woke_episode");
 			return;
 		}
+
+		// Avoid re-reading the peer's TaskStore on routine 30s heartbeats while a timer is already armed;
+		// the timer re-verifies remaining tasks before firing, and task_update passes forceTaskCheck.
+		if (state.timer && !opts?.forceTaskCheck) return;
 
 		const unfinishedCount = getPeerUnfinishedOwnTaskCount(sid);
 		if (unfinishedCount <= 0) {
@@ -1811,10 +1848,8 @@ export function createComsPeerRuntime(
 				log.debug("peer_stalled_idle_wake_aborted", { sid, peer: liveCard.name, reason: "tasks_completed" });
 				return;
 			}
-			if (currentState) currentState.wokeThisIdleEpisode = true;
 			const name = sanitizeComsName(liveCard.name);
 			const content = `📡 Peer stalled idle: ${name} has ${remaining} unfinished task${remaining === 1 ? "" : "s"} assigned by you and is idle (0 active agents, queue 0) [${new Date().toISOString()}]`;
-			log.info("peer_stalled_idle_wake_fired", { sid, peer: name, unfinishedTasks: remaining, delayMs: stalledIdleWakeMs });
 			try {
 				sendTurnMessage(
 					{
@@ -1825,6 +1860,8 @@ export function createComsPeerRuntime(
 					},
 					"(empty message)",
 				);
+				if (currentState) currentState.wokeThisIdleEpisode = true;
+				log.info("peer_stalled_idle_wake_fired", { sid, peer: name, unfinishedTasks: remaining, delayMs: stalledIdleWakeMs });
 			} catch (err) {
 				log.warn("peer_stalled_idle_wake_send_failed", {
 					sid,
@@ -1893,6 +1930,7 @@ export function createComsPeerRuntime(
 		if (!identity || shuttingDown) return false;
 		for (const [sid, card] of peerCards.entries()) {
 			if (sid === identity.coms_session_id) continue;
+			if (card.staleCount >= 3) continue;
 			if (isPeerCardActive(card)) return true;
 		}
 		return false;
@@ -1905,7 +1943,7 @@ export function createComsPeerRuntime(
 		unregisterHasBusyComsPeers = publishHasBusyComsPeers(hasAnyBusySameProjectPeer, sessionKey);
 	}
 
-	function announcePeerLeft(sid: string, fallbackName?: string): boolean {
+	function announcePeerLeft(sid: string, fallbackName?: string, opts?: { expectedLeave?: boolean }): boolean {
 		clearPeerIdleWake(sid, "peer_left");
 		if (!knownPeerSessions.has(sid)) {
 			peerTaskStorePaths.delete(sid);
@@ -1914,13 +1952,14 @@ export function createComsPeerRuntime(
 		const name = knownPeerSessions.get(sid) ?? fallbackName ?? sid;
 		knownPeerSessions.delete(sid);
 		const wasExplicitlyKilled = consumeExplicitlyKilled(sid, name);
+		const expectedLeave = opts?.expectedLeave === true;
 		const unfinishedCount =
-			!shuttingDown && !wasExplicitlyKilled && identity
+			!shuttingDown && !wasExplicitlyKilled && !expectedLeave && identity
 				? getPeerUnfinishedOwnTaskCount(sid)
 				: 0;
 		peerTaskStorePaths.delete(sid);
-		if (!shouldAnnouncePeerLeft(peerCards.values(), name)) return false;
-		const shouldWake = !shuttingDown && !wasExplicitlyKilled && unfinishedCount > 0;
+		const shouldWake = !shuttingDown && !wasExplicitlyKilled && !expectedLeave && unfinishedCount > 0;
+		if (!shouldWake && !shouldAnnouncePeerLeft(peerCards.values(), name)) return false;
 		const content = shouldWake
 			? `📡 Peer left: ${name} (${unfinishedCount} unfinished task${unfinishedCount === 1 ? "" : "s"} assigned by you) [${new Date().toISOString()}]`
 			: `📡 Peer left: ${name} [${new Date().toISOString()}]`;
@@ -1934,9 +1973,16 @@ export function createComsPeerRuntime(
 					{ customType: COMS_PEER_LEFT_CUSTOM_TYPE, content, display: true, details },
 					"(empty message)",
 				);
-			} catch {}
+			} catch (err) {
+				log.warn("peer_left_unexpected_wake_send_failed", {
+					peer: name,
+					sid,
+					unfinishedTasks: unfinishedCount,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
 		} else {
-			log.debug("peer_left_silent", { peer: name, sid, wasExplicitlyKilled, shuttingDown, unfinishedTasks: unfinishedCount });
+			log.debug("peer_left_silent", { peer: name, sid, wasExplicitlyKilled, expectedLeave, shuttingDown, unfinishedTasks: unfinishedCount });
 			try { pi.sendMessage({ customType: COMS_PEER_LEFT_CUSTOM_TYPE, content, display: true, details }, { triggerTurn: false }); } catch {}
 		}
 		try { pi.events.emit("pidash:coms-peer-event", { customType: COMS_PEER_LEFT_CUSTOM_TYPE, content, details }); } catch {}
@@ -2739,8 +2785,8 @@ export function createComsPeerRuntime(
 					peerCards.delete(sid);
 					// Also clean up knownPeerSessions and fire notification
 					if (knownPeerSessions.has(sid)) {
-						log.info("presence_leaving_received", "from", env.sender_name, "sid", sid);
-						announcePeerLeft(sid, card.name);
+						log.info("presence_leaving_received", "from", env.sender_name, "sid", sid, "reason", env.reason ?? "unknown");
+						announcePeerLeft(sid, card.name, { expectedLeave: env.reason === "reload" });
 					}
 					break;
 				}
@@ -2756,7 +2802,7 @@ export function createComsPeerRuntime(
 		ackOk(socket, env.msg_id);
 		log.debug("task_update_in", env.task_id, env.status, "from", env.sender_name);
 		if (env.sender_session && peerIdleWakeStates.get(env.sender_session)?.timer) {
-			evaluatePeerIdleWake(env.sender_session);
+			evaluatePeerIdleWake(env.sender_session, { forceTaskCheck: true });
 		}
 	}
 
@@ -3402,6 +3448,9 @@ Do not respond to this message.`;
 				workload: entry.workload ?? null,
 				container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 			};
+			// Invalidate any stale explicit-kill marker when a replacement peer registers (#1682).
+			explicitlyKilledSessions.delete(entry.coms_session_id);
+			explicitlyKilledNames.delete(entry.name);
 			peerCards.set(entry.coms_session_id, card);
 			log.info(opts.refreshOnUpdate ? "fs_watch_peer_added" : "fs_watch_peer_added_via_change", entry.name, entry.coms_session_id);
 			evaluatePeerIdleWake(entry.coms_session_id);
@@ -4250,7 +4299,7 @@ Do not respond to this message.`;
 			for (const deadId of deadPeerCardIds(peerCards as Map<string, { endpoint?: string | null }>, (p) => fs.existsSync(p))) {
 				const card: any = peerCards.get(deadId);
 				peerCards.delete(deadId);
-				clearPeerIdleWake(deadId, "dead_socket");
+				announcePeerLeft(deadId, card?.name);
 				log.debug("coms_list dropped dead peer", { peer: card?.name ?? deadId, endpoint: card?.endpoint });
 			}
 			// Read from peerCards — no pinging needed
@@ -6297,6 +6346,7 @@ Do not respond to this message.`;
 									sender_endpoint: ident!.endpoint,
 									hops: 0,
 									timestamp: nowIso(),
+									...(stopOptions?.reason ? { reason: stopOptions.reason } : {}),
 								}) + "\n");
 							} catch { /* ignore */ }
 							setTimeout(() => { try { sock.destroy(); } catch {} }, 200);
