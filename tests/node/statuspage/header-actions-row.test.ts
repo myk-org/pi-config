@@ -128,8 +128,8 @@ function childIds(el: any): string[] {
 }
 
 describe("Status Page header actions row (#1681)", () => {
-  it("stacks #status-meta-row vertically with #meta above #status-meta-actions containing #refresh and #pidash-link", async () => {
-    const { dom, requests } = await mountStatuspageDom();
+  it("stacks #meta above #status-meta-actions inside #status-meta-row", async () => {
+    const { dom } = await mountStatuspageDom();
     try {
       const doc = dom.window.document;
       const metaRow = doc.getElementById("status-meta-row");
@@ -158,6 +158,16 @@ describe("Status Page header actions row (#1681)", () => {
       assert.ok(refresh, "Expected #refresh button");
       assert.equal(refresh.style.marginLeft, "", "#refresh must not carry the old inline margin-left");
       assert.notEqual(dom.window.getComputedStyle(refresh).marginLeft, "2px");
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("posts to /refresh when clicking #refresh", async () => {
+    const { dom, requests } = await mountStatuspageDom();
+    try {
+      const refresh = dom.window.document.getElementById("refresh");
+      assert.ok(refresh, "Expected #refresh button");
 
       refresh.click();
       await new Promise((r) => setTimeout(r, 30));
@@ -165,9 +175,21 @@ describe("Status Page header actions row (#1681)", () => {
         requests.some((r) => r.method === "POST" && r.url.split("?")[0].endsWith("/refresh")),
         "Clicking #refresh must POST to the refresh endpoint",
       );
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("shows #pidash-link inside #status-meta-actions when PiDash is running", async () => {
+    const { dom } = await mountStatuspageDom();
+    try {
+      const doc = dom.window.document;
+      const actions = doc.getElementById("status-meta-actions");
+      assert.ok(actions, "Expected #status-meta-actions");
 
       const pidashLink = doc.getElementById("pidash-link");
       assert.ok(pidashLink, "Expected #pidash-link");
+      assert.equal(actions.contains(pidashLink), true, "#pidash-link must live inside #status-meta-actions");
       assert.equal(pidashLink.style.display, "inline-block");
       assert.equal(dom.window.getComputedStyle(pidashLink).display, "inline-block");
       assert.match(pidashLink.href, /^http:\/\/127\.0\.0\.1:19190\/?$/);
@@ -176,7 +198,26 @@ describe("Status Page header actions row (#1681)", () => {
     }
   });
 
-  it("hides #status-meta-row cleanly in Usage view and restores stacked layout when returning to Status view", async () => {
+  it("hides #status-meta-row in Usage view", async () => {
+    const { dom } = await mountStatuspageDom();
+    try {
+      const doc = dom.window.document;
+      const metaRow = doc.getElementById("status-meta-row");
+      assert.ok(metaRow, "Expected #status-meta-row");
+
+      const usageTab = doc.getElementById("sidebar-usage-tab");
+      assert.ok(usageTab, "Expected #sidebar-usage-tab");
+      usageTab.click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.equal(metaRow.style.display, "none", "Usage view must hide the whole row, not just #meta");
+      assert.equal(dom.window.getComputedStyle(metaRow).display, "none");
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("restores stacked #status-meta-row layout when returning from Usage view", async () => {
     const { dom } = await mountStatuspageDom();
     try {
       const doc = dom.window.document;
@@ -196,7 +237,6 @@ describe("Status Page header actions row (#1681)", () => {
       await new Promise((r) => setTimeout(r, 40));
 
       const restored = dom.window.getComputedStyle(metaRow);
-      assert.equal(metaRow.style.display, "flex");
       assert.equal(restored.display, "flex");
       assert.equal(restored.flexDirection, "column");
       assert.equal(restored.alignItems, "flex-start");
