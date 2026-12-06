@@ -1354,6 +1354,16 @@ export function registerAsyncAgents(
       if (j.fireAndForget) continue;
       if (j.status === "running" || j.status === "queued") return true;
       if (deliveryInProgress.has(j.id)) return true;
+      // Terminal siblings already holding an ingested output in the same poller sweep
+      // are about to enter deliverJobResult; buffer so both coalesce into one followUp.
+      if (
+        (j.status === "complete" || j.status === "failed") &&
+        !j.delivered &&
+        !pendingCoalesce.has(j.id) &&
+        j.output !== undefined
+      ) {
+        return true;
+      }
     }
     return false;
   }
@@ -1363,7 +1373,14 @@ export function registerAsyncAgents(
     const allComplete = entries.every((e) => e.details.status === "complete");
     const durationMs = Math.max(0, ...entries.map((e) => e.details.durationMs));
     const summaryLine = entries
-      .map((e) => `${e.details.status === "complete" ? "✓" : "✗"} ${e.details.displayName}`)
+      .map((e) => {
+        const icon = e.details.status === "complete" ? "✓" : "✗";
+        const killLabel =
+          e.details.killOrigin && Object.hasOwn(KILL_ORIGIN_LABELS, e.details.killOrigin)
+            ? ` (${KILL_ORIGIN_LABELS[e.details.killOrigin]})`
+            : "";
+        return `${icon} ${e.details.displayName}${killLabel}`;
+      })
       .join(", ");
     const late = entries.some((e) => e.details.late === true);
     const warnings = [...new Set(entries.map((e) => e.details.warning).filter((w): w is string => Boolean(w)))];
@@ -1509,9 +1526,19 @@ export function registerAsyncAgents(
     // A timeout-fallback delivery carries no findings. A result file that lands afterwards
     // re-enters here as a one-shot late delivery, so the guard must let that one through.
     const isLate = job.deliveredWithoutResult === true && !job.lateResultSent;
-    if ((job.delivered && !isLate) || deliveryInProgress.has(job.id) || pendingCoalesce.has(job.id)) return;
+    const existingBuffered = pendingCoalesce.get(job.id);
+    // Allow a real result ingested during the coalesce window to replace a buffered empty fallback
+    // so the real output is delivered instead of being lost behind a stale fallback.
+    const replacesEmptyFallback = existingBuffered?.noIngestedResult === true && job.output !== undefined;
+    if ((job.delivered && !isLate) || deliveryInProgress.has(job.id) || (existingBuffered && !replacesEmptyFallback)) return;
     if (job.status !== "complete" && job.status !== "failed") return;
     deliveryInProgress.add(job.id);
+    if (replacesEmptyFallback) {
+      pendingCoalesce.delete(job.id);
+      job.pendingChainHook = undefined;
+      job.pendingChainHookAt = undefined;
+      log.info("deliver_coalesce_upgraded_empty_fallback", { job: job.id });
+    }
     try {
       // A kill/zombie/phantom path can reach delivery before the watcher has read this
       // job's result file — ingest it here so the message carries the agent's real output.

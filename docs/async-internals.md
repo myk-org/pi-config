@@ -164,7 +164,8 @@ of parallel non-`fireAndForget` async completions into a single `async-agent-res
 `followUp` message (`triggerTurn: true`) instead of waking the LLM once per sibling:
 
 - **Zero delay when idle:** If no other non-`fireAndForget` async job is `running`,
-  `queued`, or in-flight in `deliverJobResult`, the completed job delivers immediately.
+  `queued`, in-flight in `deliverJobResult`, or ready-to-deliver in the same sweep,
+  the completed job delivers immediately.
 - **Bounded window (`DEFAULT_DELIVERY_COALESCE_MS = 1500ms`):** When sibling jobs are
   still active, completions buffer under an `unref()`'d timer fixed from the first
   buffered job (configurable via `runtime.coalesceWindowMs` for deterministic tests).
