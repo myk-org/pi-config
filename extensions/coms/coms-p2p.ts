@@ -88,6 +88,8 @@ const KEEPALIVE_INTERVAL_MS = 30_000;
 const LINE_CAP_BYTES = 64 * 1024;
 /** #1430: safety TTL for persisted reload-handoff inbound queue files. */
 export const RELOAD_QUEUE_TTL_MS = 60_000;
+/** #1680: bounded TTL for session-initiated peer spawn wake-up markers (covers cold Podman startup). */
+export const PENDING_SPAWN_TTL_MS = 5 * 60 * 1000;
 
 
 // ━━ Public Runtime Types ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -165,6 +167,8 @@ export interface ComsPeerRuntimeOptions {
 	registerSignalHandlers?: boolean;
 	/** Override reload-handoff queue TTL in ms (primarily for isolated tests; default 60s). */
 	reloadQueueTtlMs?: number;
+	/** Override pending spawned-peer wake-up TTL in ms (primarily for isolated tests; default 5m). */
+	pendingSpawnTtlMs?: number;
 	/** Optional hook called when live peer cards/queue change (used by coms-wrapper to own pidash broadcasts). */
 	onPeersChanged?: () => void;
 }
@@ -188,6 +192,8 @@ export interface ComsPeerRuntime {
 	listLocalInboundQueue(): LocalQueueItem[];
 	killLocalInboundQueueItem(msgId: string): Promise<{ killed: true; msg_id: string; sender_name: string } | { killed: false }>;
 	getPeerCards(): ReadonlyArray<ComsPeerCard>;
+	markPendingSpawnedPeer(project: string, name: string): symbol;
+	clearPendingSpawnedPeer(project: string, name: string, token?: symbol): void;
 	readonly gatedToolNames: ReadonlySet<string>;
 }
 
@@ -1227,6 +1233,8 @@ export function createComsPeerRuntime(
 			listLocalInboundQueue: () => [],
 			killLocalInboundQueueItem: async () => ({ killed: false }),
 			getPeerCards: () => [],
+			markPendingSpawnedPeer: () => Symbol("noop-spawn"),
+			clearPendingSpawnedPeer: () => {},
 			gatedToolNames,
 		};
 	}
@@ -1352,6 +1360,56 @@ export function createComsPeerRuntime(
 	const inboundQueue: Map<string, InboundContext> = new Map();
 	/** Destructive recovery is valid only after an explicit, short-lived inspect preview. */
 	const queueRecoveryPreviews = new Map<string, { targetSession: string; itemIds: string[]; expiresAt: number }>();
+	/** #1680: peers spawned by THIS session awaiting their first join notification (keyed by `project::name`). */
+	const pendingSpawnedPeers = new Map<string, { expiresAt: number; token: symbol }>();
+	const pendingSpawnTtlMs =
+		typeof options.pendingSpawnTtlMs === "number" && Number.isFinite(options.pendingSpawnTtlMs) && options.pendingSpawnTtlMs >= 0
+			? options.pendingSpawnTtlMs
+			: PENDING_SPAWN_TTL_MS;
+
+	function pendingSpawnKey(proj: string, peerName: string): string | null {
+		const cleanName = peerName.trim();
+		if (!cleanName) return null;
+		return `${proj.trim() || "default"}::${cleanName}`;
+	}
+
+	function pruneExpiredPendingSpawns(now = Date.now()): void {
+		for (const [key, entry] of pendingSpawnedPeers) {
+			if (entry.expiresAt <= now) pendingSpawnedPeers.delete(key);
+		}
+	}
+
+	function markPendingSpawnedPeer(proj: string, peerName: string): symbol {
+		const token = Symbol(`spawn:${proj}::${peerName}`);
+		const key = pendingSpawnKey(proj, peerName);
+		if (!key) return token;
+		const now = Date.now();
+		pruneExpiredPendingSpawns(now);
+		pendingSpawnedPeers.set(key, { expiresAt: now + pendingSpawnTtlMs, token });
+		log.debug("pending_spawn_marked", { project: proj.trim() || "default", peer: peerName.trim(), ttlMs: pendingSpawnTtlMs });
+		return token;
+	}
+
+	function clearPendingSpawnedPeer(proj: string, peerName: string, token?: symbol): void {
+		const key = pendingSpawnKey(proj, peerName);
+		if (!key) return;
+		const existing = pendingSpawnedPeers.get(key);
+		if (!existing) return;
+		if (token !== undefined && existing.token !== token) return;
+		pendingSpawnedPeers.delete(key);
+		log.debug("pending_spawn_cleared", { project: proj.trim() || "default", peer: peerName.trim() });
+	}
+
+	function consumePendingSpawnedPeer(proj: string, peerName: string): boolean {
+		const key = pendingSpawnKey(proj, peerName);
+		if (!key) return false;
+		const now = Date.now();
+		pruneExpiredPendingSpawns(now);
+		const existing = pendingSpawnedPeers.get(key);
+		if (!existing) return false;
+		pendingSpawnedPeers.delete(key);
+		return existing.expiresAt > now;
+	}
 
 	function pruneQueueRecoveryPreviews(now = Date.now()): void {
 		let removed = 0;
@@ -3128,24 +3186,33 @@ Do not respond to this message.`;
 			peerCards.set(entry.coms_session_id, card);
 			log.info(opts.refreshOnUpdate ? "fs_watch_peer_added" : "fs_watch_peer_added_via_change", entry.name, entry.coms_session_id);
 			maybeRefreshWidget();
+			const wasKnown = knownPeerSessions.has(entry.coms_session_id);
 			if (!welcomeShown) {
 				log.debug("welcome_retroactive", entry.name);
 				showWelcomeIfNeeded();
 			}
-			if (welcomeShown && !knownPeerSessions.has(entry.coms_session_id)) {
+			const peerProject = identity?.project ?? project;
+			const shouldWakeForSpawn = !wasKnown && !shuttingDown && consumePendingSpawnedPeer(peerProject, entry.name);
+			if ((welcomeShown && !knownPeerSessions.has(entry.coms_session_id)) || shouldWakeForSpawn) {
 				knownPeerSessions.set(entry.coms_session_id, entry.name);
 				const content = `📡 Peer joined: ${entry.name} (${entry.model})${entry.purpose ? ` — ${entry.purpose}` : ""} [${new Date().toISOString()}]`;
+				const msg = {
+					customType: COMS_PEER_JOINED_CUSTOM_TYPE,
+					content,
+					display: true,
+					details: {
+						peer: entry.name,
+						model: entry.model,
+						...(entry.purpose ? { purpose: entry.purpose } : {}),
+					},
+				};
 				try {
-					pi.sendMessage({
-						customType: COMS_PEER_JOINED_CUSTOM_TYPE,
-						content,
-						display: true,
-						details: {
-							peer: entry.name,
-							model: entry.model,
-							...(entry.purpose ? { purpose: entry.purpose } : {}),
-						},
-					}, { triggerTurn: false });
+					if (shouldWakeForSpawn) {
+						log.info("peer_joined_wake_spawner", { peer: entry.name, project: peerProject, sessionId: entry.coms_session_id });
+						sendTurnMessage(msg, "(empty message)");
+					} else {
+						pi.sendMessage(msg, { triggerTurn: false });
+					}
 				} catch {}
 				try { pi.events.emit("pidash:coms-peer-event", { customType: COMS_PEER_JOINED_CUSTOM_TYPE, content }); } catch {}
 			}
@@ -6051,6 +6118,7 @@ Do not respond to this message.`;
 		pendingReplies.clear();
 		pendingOutbound.clear();
 		queueRecoveryPreviews.clear();
+		pendingSpawnedPeers.clear();
 		// Snapshot waiting inbound senders and reset all in-memory inbound queue state so
 		// /coms stop -> /coms start (which reuses this closure) starts completely clean (#1226).
 		// On `/reload` (#1430), persist unfulfilled queued/undelivered inbounds for the same
@@ -6269,6 +6337,8 @@ Do not respond to this message.`;
 		listLocalInboundQueue,
 		killLocalInboundQueueItem,
 		getPeerCards: () => [...peerCards.values()],
+		markPendingSpawnedPeer,
+		clearPendingSpawnedPeer,
 		gatedToolNames,
 	};
 }
