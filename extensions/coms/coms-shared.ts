@@ -1164,23 +1164,35 @@ const MAX_PEER_TASK_STORE_BYTES = 2 * 1024 * 1024;
  * Synchronously count unfinished (`pending` or `in_progress`) tasks in a peer's TaskStore file
  * created by `senderSession` (`createdBy.type === "coms"` + `createdBy.session === senderSession`,
  * or legacy `metadata.coms_origin.sender_session === senderSession`). Read-only and fail-soft (#1682).
+ *
+ * Returns `null` (indeterminate) when a regular file exceeds `MAX_PEER_TASK_STORE_BYTES` so callers
+ * do not conflate an unread oversized store with zero unfinished tasks; returns `0` for missing or
+ * non-regular paths.
  */
 export function countUnfinishedComsOriginTasks(
   storePath: string | null | undefined,
   senderSession: string | null | undefined,
-): number {
+): number | null {
   const normalizedPath = typeof storePath === "string" ? storePath.trim() : "";
   const normalizedSession = typeof senderSession === "string" ? senderSession.trim() : "";
   if (!normalizedPath || !normalizedSession) return 0;
   try {
     const stat = fs.statSync(normalizedPath);
-    if (!stat.isFile() || stat.size > MAX_PEER_TASK_STORE_BYTES) {
+    if (!stat.isFile()) {
       log.warn("count_unfinished_coms_origin_tasks_rejected", {
         storePath: normalizedPath,
-        isFile: stat.isFile(),
+        isFile: false,
         size: stat.size,
       });
       return 0;
+    }
+    if (stat.size > MAX_PEER_TASK_STORE_BYTES) {
+      log.warn("count_unfinished_coms_origin_tasks_oversized", {
+        storePath: normalizedPath,
+        size: stat.size,
+        limit: MAX_PEER_TASK_STORE_BYTES,
+      });
+      return null;
     }
     const raw = fs.readFileSync(normalizedPath, "utf-8");
     const parsed = JSON.parse(raw);

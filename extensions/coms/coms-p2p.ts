@@ -1373,6 +1373,8 @@ export function createComsPeerRuntime(
 			: DEFAULT_STALLED_IDLE_WAKE_MS;
 	const recentReplyGraceMs = Math.min(5_000, Math.max(100, stalledIdleWakeMs));
 	const peerIdleWakeStates = new Map<string, PeerIdleWakeState>();
+	/** #1682: peers to which this session delegated tasks (used if an oversized task store cannot be parsed synchronously). */
+	const delegatedPeerSessions = new Set<string>();
 	const explicitlyKilledSessions = new Set<string>();
 	const explicitlyKilledNames = new Map<string, number>();
 	let unregisterHasBusyComsPeers: (() => void) | null = null;
@@ -1756,7 +1758,7 @@ export function createComsPeerRuntime(
 		log.debug("peer_stalled_idle_suppressed_by_message", { sid, source, active });
 	}
 
-	function getPeerUnfinishedOwnTaskCount(sid: string): number {
+	function getPeerUnfinishedOwnTaskCount(sid: string): number | null {
 		if (!identity) return 0;
 		let storePath = peerTaskStorePaths.get(sid);
 		if (!storePath) {
@@ -1767,7 +1769,12 @@ export function createComsPeerRuntime(
 				if (storePath) peerTaskStorePaths.set(sid, storePath);
 			} catch { /* missing or unreadable — treat as no known store */ }
 		}
-		return countUnfinishedComsOriginTasks(storePath, identity.coms_session_id);
+		const count = countUnfinishedComsOriginTasks(storePath, identity.coms_session_id);
+		if (count === null) {
+			return delegatedPeerSessions.has(sid) ? null : 0;
+		}
+		if (count > 0) delegatedPeerSessions.add(sid);
+		return count;
 	}
 
 	function evaluatePeerIdleWake(sid: string, opts?: { forceTaskCheck?: boolean }): void {
@@ -1820,7 +1827,7 @@ export function createComsPeerRuntime(
 		if (state.timer && !opts?.forceTaskCheck) return;
 
 		const unfinishedCount = getPeerUnfinishedOwnTaskCount(sid);
-		if (unfinishedCount <= 0) {
+		if (unfinishedCount === 0) {
 			cancelPeerIdleTimer(state, sid, "tasks_completed");
 			return;
 		}
@@ -1844,12 +1851,15 @@ export function createComsPeerRuntime(
 				return;
 			}
 			const remaining = getPeerUnfinishedOwnTaskCount(sid);
-			if (remaining <= 0) {
+			if (remaining === 0) {
 				log.debug("peer_stalled_idle_wake_aborted", { sid, peer: liveCard.name, reason: "tasks_completed" });
 				return;
 			}
 			const name = sanitizeComsName(liveCard.name);
-			const content = `📡 Peer stalled idle: ${name} has ${remaining} unfinished task${remaining === 1 ? "" : "s"} assigned by you and is idle (0 active agents, queue 0) [${new Date().toISOString()}]`;
+			const taskSummary = remaining === null
+				? "possible unfinished tasks (task store exceeds size limit)"
+				: `${remaining} unfinished task${remaining === 1 ? "" : "s"}`;
+			const content = `📡 Peer stalled idle: ${name} has ${taskSummary} assigned by you and is idle (0 active agents, queue 0) [${new Date().toISOString()}]`;
 			try {
 				sendTurnMessage(
 					{
@@ -1943,25 +1953,63 @@ export function createComsPeerRuntime(
 		unregisterHasBusyComsPeers = publishHasBusyComsPeers(hasAnyBusySameProjectPeer, sessionKey);
 	}
 
+	const PEER_HEARTBEAT_STALE_MS = 90_000;
+	/** Confirm a missing-socket peer actually exited (unlinked registry, dead PID, or stale heartbeat) before announcing departure (#1682). */
+	function isPeerConfirmedExited(sid: string): boolean {
+		if (!identity) return true;
+		const regFile = registry.registryFilePath(identity.project, sid);
+		try {
+			const raw = fs.readFileSync(regFile, "utf-8");
+			const entry = JSON.parse(raw) as RegistryEntry;
+			const heartbeatMs = typeof entry.heartbeat_at === "string" ? Date.parse(entry.heartbeat_at) : Number.NaN;
+			if (Number.isFinite(heartbeatMs) && Date.now() - heartbeatMs > PEER_HEARTBEAT_STALE_MS) {
+				return true;
+			}
+			const checkPid =
+				typeof entry.host_pid === "number" && entry.host_pid > 0
+					? entry.host_pid
+					: !entry.container && typeof entry.pid === "number" && entry.pid > 0
+						? entry.pid
+						: null;
+			if (checkPid !== null) {
+				try {
+					process.kill(checkPid, 0);
+					return false;
+				} catch (err) {
+					return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+				}
+			}
+			return !Number.isFinite(heartbeatMs);
+		} catch (err) {
+			return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+		}
+	}
+
 	function announcePeerLeft(sid: string, fallbackName?: string, opts?: { expectedLeave?: boolean }): boolean {
 		clearPeerIdleWake(sid, "peer_left");
 		if (!knownPeerSessions.has(sid)) {
 			peerTaskStorePaths.delete(sid);
+			delegatedPeerSessions.delete(sid);
 			return false;
 		}
 		const name = knownPeerSessions.get(sid) ?? fallbackName ?? sid;
 		knownPeerSessions.delete(sid);
 		const wasExplicitlyKilled = consumeExplicitlyKilled(sid, name);
 		const expectedLeave = opts?.expectedLeave === true;
-		const unfinishedCount =
+		const unfinishedCount: number | null =
 			!shuttingDown && !wasExplicitlyKilled && !expectedLeave && identity
 				? getPeerUnfinishedOwnTaskCount(sid)
 				: 0;
 		peerTaskStorePaths.delete(sid);
-		const shouldWake = !shuttingDown && !wasExplicitlyKilled && !expectedLeave && unfinishedCount > 0;
+		delegatedPeerSessions.delete(sid);
+		const hasUnfinishedOrUnknown = unfinishedCount === null || unfinishedCount > 0;
+		const shouldWake = !shuttingDown && !wasExplicitlyKilled && !expectedLeave && hasUnfinishedOrUnknown;
 		if (!shouldWake && !shouldAnnouncePeerLeft(peerCards.values(), name)) return false;
+		const taskDetail = unfinishedCount === null
+			? "unfinished tasks unknown — task store exceeds size limit"
+			: `${unfinishedCount} unfinished task${unfinishedCount === 1 ? "" : "s"} assigned by you`;
 		const content = shouldWake
-			? `📡 Peer left: ${name} (${unfinishedCount} unfinished task${unfinishedCount === 1 ? "" : "s"} assigned by you) [${new Date().toISOString()}]`
+			? `📡 Peer left: ${name} (${taskDetail}) [${new Date().toISOString()}]`
 			: `📡 Peer left: ${name} [${new Date().toISOString()}]`;
 		const details = shouldWake
 			? { peer: name, unfinishedTasks: unfinishedCount, unexpected: true }
@@ -2561,6 +2609,10 @@ export function createComsPeerRuntime(
 			// socket's ack — returning before acking would strand its connection
 			// open until its probe timeout.
 			if (env.error === "bundled" || env.error === "queue_cleared" || env.error === "steered") {
+				const replySid = env.sender_session || pending.target_session;
+				if (replySid) {
+					cancelPeerIdleTimer(peerIdleWakeStates.get(replySid), replySid, `response_${env.error}`);
+				}
 				ackOk(socket, env.msg_id);
 				schedulePendingReplyCleanup(env.msg_id);
 				return;
@@ -3166,6 +3218,7 @@ export function createComsPeerRuntime(
 		knownPeerSessions.clear();
 		clearAllPeerIdleWakes("start");
 		peerTaskStorePaths.clear();
+		delegatedPeerSessions.clear();
 		explicitlyKilledSessions.clear();
 		explicitlyKilledNames.clear();
 		unregisterHasBusyComsPeers?.();
@@ -4179,6 +4232,7 @@ Do not respond to this message.`;
 					);
 					if (count > 0) {
 						peerTaskStorePaths.set(target.coms_session_id, autoStorePath);
+						delegatedPeerSessions.add(target.coms_session_id);
 						evaluatePeerIdleWake(target.coms_session_id);
 						log.info("tasks_auto_created", msg_id, "to", target.name, "count", count);
 					}
@@ -4295,12 +4349,18 @@ Do not respond to this message.`;
 		async execute(_callId, params) {
 			const projectFilter = params.project ?? identity?.project ?? "default";
 
-			// Drop cards whose socket is gone BEFORE listing: a killed peer must not be advertised.
+			// Drop cards whose socket is gone BEFORE listing, but only announce departure when
+			// the peer is confirmed exited so a live peer transiently rebinding its socket in
+			// keepalive never triggers a false departure wake (#1682).
 			for (const deadId of deadPeerCardIds(peerCards as Map<string, { endpoint?: string | null }>, (p) => fs.existsSync(p))) {
 				const card: any = peerCards.get(deadId);
-				peerCards.delete(deadId);
-				announcePeerLeft(deadId, card?.name);
-				log.debug("coms_list dropped dead peer", { peer: card?.name ?? deadId, endpoint: card?.endpoint });
+				if (isPeerConfirmedExited(deadId)) {
+					peerCards.delete(deadId);
+					announcePeerLeft(deadId, card?.name);
+					log.debug("coms_list dropped dead peer", { peer: card?.name ?? deadId, endpoint: card?.endpoint });
+				} else {
+					log.debug("coms_list_socket_missing_peer_still_alive", { peer: card?.name ?? deadId, sid: deadId, endpoint: card?.endpoint });
+				}
 			}
 			// Read from peerCards — no pinging needed
 			const agents = [...peerCards.entries()]
@@ -5171,6 +5231,7 @@ Do not respond to this message.`;
 				}
 
 				peerTaskStorePaths.set(target.coms_session_id, storePath);
+				delegatedPeerSessions.add(target.coms_session_id);
 				evaluatePeerIdleWake(target.coms_session_id);
 				log.info("coms_tasks_create", created.length, "tasks on", target.name);
 
@@ -6572,6 +6633,7 @@ Do not respond to this message.`;
 		log.debug("recovery_previews_cleared", { reason: "shutdown" });
 		clearAllPeerIdleWakes("shutdown");
 		peerTaskStorePaths.clear();
+		delegatedPeerSessions.clear();
 		explicitlyKilledSessions.clear();
 		explicitlyKilledNames.clear();
 		unregisterHasBusyComsPeers?.();

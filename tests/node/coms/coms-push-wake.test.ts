@@ -123,13 +123,13 @@ describe("countUnfinishedComsOriginTasks (#1682)", () => {
 		}
 	});
 
-	it("rejects non-regular files and oversized task store files without throwing", () => {
+	it("returns 0 for non-regular files and null for oversized regular task stores", () => {
 		const dir = makeTempDir("coms-count-reject-");
 		try {
 			assert.equal(countUnfinishedComsOriginTasks(dir, "self-sid"), 0);
 			const hugePath = join(dir, "huge.json");
 			writeFileSync(hugePath, " ".repeat(2 * 1024 * 1024 + 64));
-			assert.equal(countUnfinishedComsOriginTasks(hugePath, "self-sid"), 0);
+			assert.equal(countUnfinishedComsOriginTasks(hugePath, "self-sid"), null);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -264,6 +264,8 @@ describe("COMS push-wake & hasBusyComsPeers runtime (#1682)", () => {
 		queue_depth?: number;
 		agents?: number;
 		endpoint?: string;
+		pid?: number;
+		heartbeat_at?: string;
 	}) {
 		return {
 			coms_session_id: overrides.sid,
@@ -275,12 +277,12 @@ describe("COMS push-wake & hasBusyComsPeers runtime (#1682)", () => {
 			cwd: overrides.cwd,
 			model: "test-model",
 			endpoint: overrides.endpoint ?? join(overrides.cwd, `${overrides.sid}.sock`),
-			pid: process.pid,
+			pid: overrides.pid ?? process.pid,
 			context_used_pct: 10,
 			queue_depth: overrides.queue_depth ?? 0,
 			busy: overrides.busy ?? false,
 			started_at: new Date().toISOString(),
-			heartbeat_at: new Date().toISOString(),
+			heartbeat_at: overrides.heartbeat_at ?? new Date().toISOString(),
 			pi_session_id: overrides.sid,
 			task_store_path: overrides.taskStorePath,
 			workload: { agents: overrides.agents ?? 0, tasks: 1, crons: 0 },
@@ -653,7 +655,7 @@ describe("COMS push-wake & hasBusyComsPeers runtime (#1682)", () => {
 		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE).length, 0);
 	});
 
-	it("wakes via announcePeerLeft when coms_list drops a peer whose socket disappeared", async () => {
+	it("wakes via announcePeerLeft when coms_list drops a confirmed-exited peer whose socket disappeared", async () => {
 		const { workspace, comsDir, project, agentsDir } = setupWorkspace("dead-sock");
 		const parentSid = "sess-parent-ds";
 		const workerSid = "sess-worker-ds";
@@ -679,6 +681,7 @@ describe("COMS push-wake & hasBusyComsPeers runtime (#1682)", () => {
 			taskStorePath: workerStore,
 			busy: true,
 			endpoint: join(workspace, "nonexistent.sock"),
+			heartbeat_at: new Date(Date.now() - 120_000).toISOString(),
 		}));
 		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "dead-sock-worker"));
 
@@ -688,6 +691,73 @@ describe("COMS push-wake & hasBusyComsPeers runtime (#1682)", () => {
 		assert.deepEqual(leftMsgs[0].opts, { deliverAs: "followUp", triggerTurn: true });
 		assert.match(leftMsgs[0].msg.content, /dead-sock-worker/);
 		assert.match(leftMsgs[0].msg.content, /1 unfinished task/);
+	});
+
+	it("does not fire a false departure wake in coms_list when a live peer transiently lacks its socket", async () => {
+		const { workspace, comsDir, project, agentsDir } = setupWorkspace("live-rebind");
+		const parentSid = "sess-parent-lr";
+		const workerSid = "sess-worker-lr";
+		const workerStore = join(workspace, "worker-tasks.json");
+		writeTaskStore(workerStore, [
+			{ id: "1", status: "in_progress", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+		]);
+
+		const parent = await bootPeer({
+			name: "parent",
+			sessionId: parentSid,
+			project,
+			cwd: workspace,
+			comsDir,
+		});
+
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({
+			sid: workerSid,
+			name: "rebinding-worker",
+			project,
+			cwd: workspace,
+			taskStorePath: workerStore,
+			busy: true,
+			endpoint: join(workspace, "transiently-missing.sock"),
+			pid: process.pid,
+			heartbeat_at: new Date().toISOString(),
+		}));
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "rebinding-worker"));
+
+		await parent.tools.get("coms_list").execute("c1", {});
+		assert.equal(parent.sent.filter((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE).length, 0);
+	});
+
+	it("still wakes conservatively when a previously delegated peer's task store exceeds 2 MiB", async () => {
+		const { workspace, comsDir, project, agentsDir } = setupWorkspace("oversized-store");
+		const parentSid = "sess-parent-os";
+		const workerSid = "sess-worker-os";
+		const workerStore = join(workspace, "worker-tasks.json");
+		writeTaskStore(workerStore, [
+			{ id: "1", status: "in_progress", createdBy: { type: "coms", session: parentSid, origin: "parent" } },
+		]);
+
+		const parent = await bootPeer({
+			name: "parent",
+			sessionId: parentSid,
+			project,
+			cwd: workspace,
+			comsDir,
+			stalledIdleWakeMs: 80,
+		});
+
+		// Peer starts idle with a visible delegated task (marks delegatedPeerSessions), then grows oversized and crashes.
+		const reg = writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "big-worker", project, cwd: workspace, taskStorePath: workerStore, busy: true }));
+		await waitFor(() => parent.runtime.getPeerCards().some((c) => c.name === "big-worker"));
+		writeRegistryAtomic(agentsDir, workerSid, peerEntry({ sid: workerSid, name: "big-worker", project, cwd: workspace, taskStorePath: workerStore, busy: false }));
+		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_STALLED_CUSTOM_TYPE));
+
+		// Now store crosses 2 MiB and peer crashes unexpectedly — must still wake with size-limit note.
+		writeFileSync(workerStore, " ".repeat(2 * 1024 * 1024 + 64));
+		unlinkSync(reg);
+		await waitFor(() => parent.sent.some((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE));
+		const leftMsg = parent.sent.find((s) => s.msg.customType === COMS_PEER_LEFT_CUSTOM_TYPE)!;
+		assert.deepEqual(leftMsg.opts, { deliverAs: "followUp", triggerTurn: true });
+		assert.match(leftMsg.msg.content, /exceeds size limit/);
 	});
 
 	it("still wakes on unexpected Peer left when another session shares the same peer name", async () => {
