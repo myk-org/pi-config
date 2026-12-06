@@ -2336,15 +2336,15 @@ def _sandbox_dir_for_workspace(cwd: Path) -> tuple[Path, str] | None:
             parent_candidates.add(parent.resolve())
         except OSError:
             pass
-        if (parent_candidates & configured_bases) or (parent.name == "sandboxes" and parent.parent.name == ".pi"):
+        if parent_candidates & configured_bases:
             return sandbox_dir, sandbox_dir.name
     return None
 
 
 def _read_sandbox_source_metadata(sandbox_dir: Path) -> dict[str, Any] | None:
-    """Safely read ``<sandbox_dir>/source.json`` without following symlinks."""
+    """Safely read ``<sandbox_dir>/source.json`` without following symlinks or blocking on FIFOs."""
     source_path = sandbox_dir / "source.json"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(source_path, flags)
     except FileNotFoundError:
@@ -2493,13 +2493,11 @@ def collect_running_agents(
         return any(candidate.is_relative_to(wt_root) for wt_root in _get_worktree_roots(repo))
 
     def _matches_slug_or_root(slug: str, root: str, repo: Path, resolved: Path) -> bool:
-        if slug and slug in repo_slug_set:
-            return True
         if root:
             root_resolved = _safe_resolve_path(root)
-            if root_resolved is not None and _matches_repo_or_worktree(root_resolved, repo, resolved):
-                return True
-        return False
+            if root_resolved is not None:
+                return _matches_repo_or_worktree(root_resolved, repo, resolved)
+        return bool(slug and slug in repo_slug_set)
 
     def _get_sessions() -> list[Any]:
         nonlocal sessions_loaded, sessions_list
@@ -2517,22 +2515,18 @@ def collect_running_agents(
         repo: Path,
         resolved: Path,
     ) -> bool:
-        # 1. Authoritative on-disk <sandbox_dir>/source.json.
+        # 1. Authoritative on-disk <sandbox_dir>/source.json (sourceCwd takes precedence over project name).
         meta = _read_sandbox_source_metadata(sandbox_dir)
         if meta is not None:
             meta_project = _first_str(meta, "project")
             meta_source_raw = meta.get("sourceCwd")
             meta_source = _safe_resolve_path(meta_source_raw) if isinstance(meta_source_raw, str) else None
-            if meta_project or meta_source is not None:
-                if meta_project and meta_project in repo_slug_set:
-                    return True
-                if (
-                    meta_source is not None
-                    and _sandbox_dir_for_workspace(meta_source) is None
-                    and _matches_repo_or_worktree(meta_source, repo, resolved)
-                ):
-                    return True
-                return False
+            if meta_source is not None:
+                return _sandbox_dir_for_workspace(meta_source) is None and _matches_repo_or_worktree(
+                    meta_source, repo, resolved
+                )
+            if meta_project:
+                return meta_project in repo_slug_set
 
         # 2. Agent payload & subagentSessions metadata from /api/agents.
         raw_sid = _first_str(raw, "sessionId")
@@ -2555,7 +2549,8 @@ def collect_running_agents(
             if sess_slug or sess_root:
                 return _matches_slug_or_root(sess_slug, sess_root, repo, resolved)
 
-        # 4. Fallback container-name slug match.
+        # 4. Fallback container-name slug match (intentionally refuses truncated 20-char prefixes
+        #    because distinct repos under the same parent share identical prefixes like home__user__git).
         container_lower = container_name.lower()
         for slug in repo_slug_set:
             prefix = f"pi-peer-{slug.lower()}"
@@ -4410,12 +4405,12 @@ def _run_refresh(
     podman_build = collect_podman_build_status()
     daemons = collect_daemons(repo_path)
 
-    coms_peers = collect_coms_peers(Path(repo_path)) if cfg.get("coms_enabled", True) else []
+    coms_enabled = bool(cfg.get("coms_enabled", True))
+    coms_peers = collect_coms_peers(Path(repo_path)) if coms_enabled else []
     match_peers_to_prs(coms_peers, reports, repo_path, worktrees_data=pidash_worktrees)
 
-    open_issues = (
-        collect_open_issues(repo, reports, coms_peers) if cfg.get("open_issues_enabled", True) and not args.only else []
-    )
+    open_issues_enabled = bool(cfg.get("open_issues_enabled", True)) and not bool(args.only)
+    open_issues = collect_open_issues(repo, reports, coms_peers) if open_issues_enabled else []
 
     stage_setting = cfg.get("stage_branch", cfg.get("stage_enabled", "auto"))
     resolved_stage_branch = _resolve_stage_branch(stage_setting, repo_path, out)
@@ -4479,8 +4474,9 @@ def _run_refresh(
         )
     pruned_attention = [e for e in attention if not (isinstance(e, dict) and e.get("issue") in attached)]
 
-    merged_rows = recently_merged(repo) if not args.only else []
-    if freshly_merged and not args.only:
+    merged_enabled = not bool(args.only)
+    merged_rows = recently_merged(repo) if merged_enabled else []
+    if freshly_merged and merged_enabled:
         seen_merged = {item.get("number") for item in merged_rows if isinstance(item, dict)}
         for item in freshly_merged:
             if item["number"] not in seen_merged:
@@ -4504,6 +4500,9 @@ def _run_refresh(
             "stage_active": bool(stage_data and stage_data.get("available")),
             "required_checks": list(cfg.get("required_checks") or []),
             "strict_behind_blocks": bool(cfg.get("strict_behind_blocks")),
+            "coms_enabled": coms_enabled,
+            "open_issues_enabled": open_issues_enabled,
+            "merged_enabled": merged_enabled,
         },
         "prs": reports,
         "no_pr": no_pr if not args.only else [],

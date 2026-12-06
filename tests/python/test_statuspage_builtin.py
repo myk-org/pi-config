@@ -3956,6 +3956,103 @@ def test_verify_statuspage_rejects_missing_empty_section(tmp_path: Path, monkeyp
     assert sp_verify.main(["--out", str(out_dir)]) == 1
 
 
+def test_collect_running_agents_source_json_foreign_source_cwd_overrides_matching_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """source.json sourceCwd takes precedence over project name so foreign sandboxes cannot spoof a slug."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    other_repo = tmp_path / "rootcoz"
+    other_repo.mkdir()
+    repo_slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    base = tmp_path / "sandboxes"
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(base))
+
+    workspace = base / "pi-peer-home__dev__git-spoofed-12345678" / "workspace"
+    workspace.mkdir(parents=True)
+    (workspace.parent / "source.json").write_text(
+        json.dumps({"project": repo_slug, "sourceCwd": str(other_repo)}), encoding="utf-8"
+    )
+    _stub_pidash(monkeypatch, [_agent(str(workspace), agent_id="spoofed")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+    assert [a["id"] for a in sp.collect_running_agents(other_repo, sessions_data=[])] == ["spoofed"]
+
+
+def test_collect_running_agents_ignores_sandbox_outside_configured_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory shaped like .pi/sandboxes/pi-peer-*/workspace outside the configured base is ignored."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo.resolve())[0]
+    configured_base = tmp_path / "trusted-sandboxes"
+    configured_base.mkdir()
+    monkeypatch.setenv("PI_COMS_SANDBOX_DIR", str(configured_base))
+
+    foreign_workspace = tmp_path / "untrusted" / ".pi" / "sandboxes" / f"pi-peer-{slug}-worker-12345678" / "workspace"
+    foreign_workspace.mkdir(parents=True)
+    _stub_pidash(monkeypatch, [_agent(str(foreign_workspace), agent_id="untrusted")])
+
+    assert sp.collect_running_agents(repo, sessions_data=[]) == []
+
+
+def test_read_sandbox_source_metadata_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    """_read_sandbox_source_metadata uses O_NONBLOCK so a FIFO at source.json never stalls refreshes."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO not supported on this platform")
+    sandbox_dir = tmp_path / "pi-peer-fifo-12345678"
+    sandbox_dir.mkdir()
+    os.mkfifo(sandbox_dir / "source.json")
+
+    assert sp._read_sandbox_source_metadata(sandbox_dir) is None
+
+
+def test_collect_running_agents_logs_debug_filter_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Repo-scoped collect_running_agents logs matched and active counts at DEBUG level."""
+    repo = tmp_path / "my-repo"
+    repo.mkdir()
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    _stub_pidash(
+        monkeypatch,
+        [
+            _agent(str(repo), agent_id="mine"),
+            _agent(str(other), agent_id="foreign"),
+            _agent(str(repo), agent_id="done", status="completed"),
+        ],
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="statuspage"):
+        agents = sp.collect_running_agents(repo, sessions_data=[])
+
+    assert [a["id"] for a in agents] == ["mine"]
+    expected_msg = f"filtered running_agents repo={repo.resolve()} matched=1 active=2"
+    assert any(expected_msg in rec.getMessage() for rec in caplog.records)
+
+
+def test_disabled_sections_render_not_collected_notes_instead_of_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disabled/skipped coms, open-issues, and merged sections stay visible without falsely claiming — 0."""
+    payload = _make_payload("acme/disabled-sections", [])
+    payload["gates"]["coms_enabled"] = False
+    payload["gates"]["open_issues_enabled"] = False
+    payload["gates"]["merged_enabled"] = False
+    rendered, verify_rc = _render_and_verify(monkeypatch, tmp_path / "out-disabled-sections", payload)
+
+    assert verify_rc == 0
+    dom = rendered.split("<script>", 1)[0]
+    assert "COMS peers — disabled" in dom
+    assert "COMS peer collection is disabled." in dom
+    assert "Open issues — not collected" in dom
+    assert "Open issue collection is disabled or skipped." in dom
+    assert "Recently merged — not collected" in dom
+    assert "Recently merged PR collection was skipped." in dom
+
+
 # ── COMS peers interactive TUI filtering (#1687) ──────────────────────────
 
 
