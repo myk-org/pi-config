@@ -7231,7 +7231,7 @@ export function injectGhBodySignature(command: string, signature: string): strin
 /**
  * Detect common test runner commands — require command-start position
  * (after &&, |, ;, a newline, or line start) to avoid false positives from install/grep/cat commands.
- * `pre-commit` counts only when its `run` subcommand is executed; setup and information
+ * `pre-commit` / `prek` count only when their `run` subcommand is executed; setup and information
  * commands must not mark tests as passed.
  * NOTE: For compound commands (e.g., pytest && other_cmd), if the non-test part fails,
  * isError=true marks tests as failed even though pytest passed. This is the conservative/safe
@@ -7244,8 +7244,9 @@ export function isTestRunnerCommand(command: string): boolean {
     || /(?:^|[;&|]\s*)(?:uv\s+run\s+(?:--\S+(?:\s+\S+)?\s+)*)?tox\b(?!\s*-e)(?!\s+--(?:help|version|list))/.test(command)
     || /(?:^|[;&|]\s*)go\s+test\b/.test(command)
     || /(?:^|[;&|]\s*)npm\s+test\b/.test(command)
-    || /(?:^|[;&|]\s*)npx\s+tsx\s+--test\b/.test(command)
-    || /(?:^|[;&|\n]\s*)pre-commit\s+run\b/.test(command);
+    || /(?:^|[;&|\n]\s*)(?:node\s+(?:\.\/)?scripts\/run-guarded-tests\.mjs\s+)?npx\s+tsx\s+--test(?=$|[\s;&|])/.test(command)
+    || /(?:^|[;&|\n]\s*)(?:node\s+(?:\.\/)?scripts\/run-guarded-tests\.mjs\s+)?node\s+(?:--import(?:=|\s+)tsx(?:\/\S+)?\s+)?--test(?=$|[\s;&|])/.test(command)
+    || /(?:^|[;&|\n]\s*)(?:pre-commit|prek)\s+run\b/.test(command);
   enfLog.debug("isTestRunnerCommand", result);
   return result;
 }

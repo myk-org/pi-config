@@ -2,14 +2,18 @@
 
 ## Commands
 
-- Pre-commit verify (1× workflow): `.pi/skills/verify-all/run-suites.sh --pre-commit` (runs `pytest` + targeted changed tests;
-  let `git commit`'s installed `prek` hook run staged gates once)
-- Full repo verify (non-commit / release): `uv run --group tests pytest && prek run --all-files` (or
-  `.pi/skills/verify-all/run-suites.sh` / `tox` — `prek run --all-files` already runs `node-tests`, `sidecar-tests`,
-  `tsc-typecheck`, `check-arch`, and `check-test-isolation`)
+- Fresh checkout / Podman sandbox Node deps (needed before TS tests or commits):
+  `npm install --no-audit --no-fund --legacy-peer-deps && npm --prefix extensions/pidash/pidash-ui install --no-audit --no-fund --legacy-peer-deps`
+- Pre-commit verify (1× workflow): run targeted tests for changed files + `uv run --group tests pytest` (when Python/docs
+  changed), then let `git commit`'s installed `prek` hook run staged gates once
+- Full repo verify (non-commit / release): `tox` (runs root Python + Node + sidecar + `packages/pi-docsite` Python/JS suites,
+  `check:arch`, `check:test-isolation`, and `typecheck`); add `prek run --all-files` only if linters/secret scanners did not run
+  via commit hooks (note: `uv run --group tests pytest && prek run --all-files` omits `packages/pi-docsite/tests`)
 - All tests: `tox`
 - Pre-commit hooks (all files): `prek run --all-files`
 - Python tests: `uv run --group tests pytest`
+- Docsite tests (`packages/pi-docsite/`): `uv run --group docs --group tests pytest packages/pi-docsite/tests` and
+  `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "packages/pi-docsite/tests/js/**/*.test.ts"`
 - Node tests (guarded): `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "tests/node/**/*.test.ts"`
 - Sidecar TS tests (required for `extensions/{providers,shared}/`):
   `node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "packages/pi-sidecar/tests/test_ts/*.test.ts"`
@@ -19,12 +23,12 @@
 
 ## Definition of Done
 
-1. All gates exit 0: Python tests (`uv run --group tests pytest`) plus the `prek` gates (`node-tests`, `sidecar-tests`,
-   `tsc-typecheck`, `check-arch`, `check-test-isolation`, and linters). Before `git commit`, run targeted tests for changed
-   files + `uv run --group tests pytest` (when Python/docs/feature-table files changed, or via
-   `.pi/skills/verify-all/run-suites.sh --pre-commit`), and let `git commit`'s installed `prek` hook run the staged full gates
-   **once** (never chain `prek run --all-files` + `tox` + `typecheck` right before committing). Use
-   `uv run --group tests pytest && prek run --all-files` (or `tox`) for non-commit full-repo verification.
+1. All gates exit 0: Python tests (`uv run --group tests pytest`, plus `packages/pi-docsite/tests` when `packages/pi-docsite/`
+   changed) and the `prek` gates (`node-tests`, `sidecar-tests`, `tsc-typecheck`, `check-arch`, `check-test-isolation`, and
+   linters). Before `git commit`, run targeted tests for changed files + `uv run --group tests pytest` (when Python/docs/feature-table
+   files changed), and let `git commit`'s installed `prek` hook run the staged full gates **once** (never chain
+   `prek run --all-files` + `tox` + `typecheck` right before committing). Use `tox` (plus `prek run --all-files` when linters
+   have not run) for non-commit full-repo verification.
 2. Update docs when code/features change:
    - New, changed, or removed feature/command/tool → `docs/features.md` + `README.md` feature table (sync enforced by `tests/python/test_features_doc.py`);
      new prompt template → `docs/features.md` + `README.md` prompt table; new CLI tool/dep → `docs/features.md` + `README.md` tools table.
@@ -79,11 +83,10 @@ flow, `warn` recoverable issues, `error` failures) — use `createLogger`, never
 - **No backwards compatibility below `MIN_PI_VERSION`:** Do not keep compatibility shims, feature-detection fallbacks, or legacy
   code paths for Pi versions older than `MIN_PI_VERSION`. Enforce `MIN_PI_VERSION` with a clear actionable upgrade error and delete
   obsolete pre-floor compatibility code whenever `MIN_PI_VERSION` is bumped.
-- **Always:** run targeted tests + `uv run --group tests pytest` (when Python/docs changed, or
-  `.pi/skills/verify-all/run-suites.sh --pre-commit`) before committing and let `git commit`'s installed `prek` hook run the
-  staged full gates once (install via `prek install` if missing; use `uv run --group tests pytest && prek run --all-files` or
-  `tox` for non-commit full-repo checks); use `uv run` for Python (never bare `python`/`pip`); update `AGENTS.md`/`README.md`
-  when structure, commands, or features change.
+- **Always:** run targeted tests + `uv run --group tests pytest` (when Python/docs changed) before committing and let
+  `git commit`'s installed `prek` hook run the staged full gates once (install via `prek install` if missing; use `tox` for
+  non-commit full-repo verification including `packages/pi-docsite/tests`); use `uv run` for Python (never bare `python`/`pip`);
+  update `AGENTS.md`/`README.md` when structure, commands, or features change.
 - **Ask first:** modifying `rules/` (affects all users) or changing enforcement logic.
 - **Never (do this instead):**
   - Never `git add .` — stage explicit file paths.

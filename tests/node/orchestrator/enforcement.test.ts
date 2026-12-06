@@ -1679,6 +1679,55 @@ describe("isTestRunnerCommand", () => {
     assert.equal(isTestRunnerCommand("npx tsx --test tests/"), true);
   });
 
+  it("matches node --test", () => {
+    assert.equal(isTestRunnerCommand("node --test tests/foo.test.js"), true);
+  });
+
+  it("matches node --import tsx --test", () => {
+    assert.equal(isTestRunnerCommand('node --import tsx --test --test-concurrency=4 "tests/node/**/*.test.ts"'), true);
+  });
+
+  it("matches node --import=tsx --test", () => {
+    assert.equal(isTestRunnerCommand("node --import=tsx --test tests/node/coms/podman-prek-hook.test.ts"), true);
+  });
+
+  it("matches guarded run-guarded-tests.mjs node --import tsx --test", () => {
+    assert.equal(
+      isTestRunnerCommand('node scripts/run-guarded-tests.mjs node --import tsx --test --test-concurrency=4 "tests/node/**/*.test.ts"'),
+      true,
+    );
+  });
+
+  it("matches guarded run-guarded-tests.mjs npx tsx --test", () => {
+    assert.equal(
+      isTestRunnerCommand("node scripts/run-guarded-tests.mjs npx tsx --test tests/node/coms/podman-prek-hook.test.ts"),
+      true,
+    );
+  });
+
+  it("rejects non-test node scripts/run-guarded-tests.mjs commands", () => {
+    assert.equal(isTestRunnerCommand("node scripts/run-guarded-tests.mjs echo ok"), false);
+    assert.equal(isTestRunnerCommand("node --import tsx foo.ts"), false);
+    assert.equal(isTestRunnerCommand("node --test-concurrency=4 foo.js"), false);
+    assert.equal(isTestRunnerCommand("echo node --import tsx --test"), false);
+  });
+
+  it("matches prek run", () => {
+    assert.equal(isTestRunnerCommand("prek run --all-files"), true);
+    assert.equal(isTestRunnerCommand("cd /tmp && prek run --all-files"), true);
+  });
+
+  it("rejects prek setup commands", () => {
+    for (const command of [
+      "prek",
+      "prek install",
+      "prek uninstall",
+      "prek --version",
+      "prek --help",
+      "echo prek run --all-files",
+    ]) assert.equal(isTestRunnerCommand(command), false, command);
+  });
+
   it("matches bare tox", () => {
     assert.equal(isTestRunnerCommand("tox"), true);
   });
