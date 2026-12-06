@@ -570,6 +570,70 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(beta.sandbox, "off");
   });
 
+  it("sets supervised true on /api/peers for supervised Podman peers", async () => {
+    const router = createPidashApiRouter(seedPeersFixture());
+    const { response } = await invokeRouter(router, { urlPath: "/api/peers?project=*" });
+    assert.equal(response.statusCode, 200);
+    const alpha = response.json().peers.find((p: any) => p.name === "alpha");
+    assert.equal(alpha.supervised, true);
+  });
+
+  it("sets supervised false on /api/peers for interactive TUI sessions without supervision records", async () => {
+    const router = createPidashApiRouter(seedPeersFixture());
+    const { response } = await invokeRouter(router, { urlPath: "/api/peers?project=*" });
+    assert.equal(response.statusCode, 200);
+    const beta = response.json().peers.find((p: any) => p.name === "beta");
+    assert.equal(beta.supervised, false);
+  });
+
+  it("sets supervised true on /api/peers for native supervised peers", async () => {
+    const now = 1_750_000_000_000;
+    const deps = makeBaseDeps(tmpRoot, { now: () => now });
+    const reg = new ComsRegistry(deps.comsDir!);
+    const sock = path.join(deps.comsDir!, "sockets", "native-sup.sock");
+    fs.mkdirSync(path.dirname(sock), { recursive: true });
+    fs.writeFileSync(sock, "");
+
+    reg.writeEntryAtomic(
+      {
+        coms_session_id: "sid-native-sup",
+        name: "native-worker",
+        purpose: "run tests",
+        model: "gemini-4-neon",
+        color: "#fff",
+        pid: process.pid,
+        endpoint: sock,
+        cwd: tmpRoot,
+        started_at: new Date(now - 10_000).toISOString(),
+        heartbeat_at: new Date(now - 1_000).toISOString(),
+        explicit: true,
+        version: 1,
+        busy: false,
+      },
+      "proj-a",
+    );
+    fs.mkdirSync(reg.peersDir(), { recursive: true });
+    fs.writeFileSync(
+      path.join(reg.peersDir(), "native-worker@proj-a.json"),
+      JSON.stringify({
+        cname: "native-worker",
+        project: "proj-a",
+        pid: 999990,
+        childPid: process.pid,
+        sandbox: "off",
+        startedAt: new Date(now - 10_000).toISOString(),
+      }),
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, { urlPath: "/api/peers?project=proj-a" });
+    assert.equal(response.statusCode, 200);
+    const peer = response.json().peers.find((p: any) => p.name === "native-worker");
+    assert.ok(peer);
+    assert.equal(peer.sandbox, "off");
+    assert.equal(peer.supervised, true);
+  });
+
   it("keeps sandbox off for a replacement native peer when an unretired Podman record shares its name", async () => {
     const now = 1_750_000_000_000;
     const deps = makeBaseDeps(tmpRoot, { now: () => now });
@@ -619,6 +683,56 @@ describe("pidash loopback /api/* surface", () => {
     assert.ok(peer);
     assert.equal(peer.container, null);
     assert.equal(peer.sandbox, "off");
+  });
+
+  it("sets supervised false on /api/peers when only a stale unmatched supervision record shares the peer name", async () => {
+    const now = 1_750_000_000_000;
+    const deps = makeBaseDeps(tmpRoot, { now: () => now });
+    const reg = new ComsRegistry(deps.comsDir!);
+    const sock = path.join(deps.comsDir!, "sockets", "reused-sup.sock");
+    fs.mkdirSync(path.dirname(sock), { recursive: true });
+    fs.writeFileSync(sock, "");
+
+    reg.writeEntryAtomic(
+      {
+        coms_session_id: "sid-tui-reused",
+        name: "reused-name",
+        purpose: "",
+        model: "claude-sonnet",
+        color: "#fff",
+        pid: process.pid,
+        endpoint: sock,
+        cwd: tmpRoot,
+        started_at: new Date(now - 10_000).toISOString(),
+        heartbeat_at: new Date(now - 1_000).toISOString(),
+        explicit: true,
+        version: 1,
+        busy: false,
+        pi_session_id: "sess-tui-new",
+      },
+      "proj-a",
+    );
+    fs.mkdirSync(reg.peersDir(), { recursive: true });
+    fs.writeFileSync(
+      path.join(reg.peersDir(), "reused-name@proj-a.json"),
+      JSON.stringify({
+        cname: "reused-name",
+        project: "proj-a",
+        pid: 999991,
+        childPid: 999992,
+        sandbox: "podman",
+        container: "pi-peer-proj-a-reused-name",
+        piSessionId: "sess-podman-old",
+        startedAt: new Date(now - 60_000).toISOString(),
+      }),
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, { urlPath: "/api/peers?project=proj-a" });
+    assert.equal(response.statusCode, 200);
+    const peer = response.json().peers.find((p: any) => p.name === "reused-name");
+    assert.ok(peer);
+    assert.equal(peer.supervised, false);
   });
 
   it("returns legacy bare array on /api/peers when format=array is requested", async () => {
