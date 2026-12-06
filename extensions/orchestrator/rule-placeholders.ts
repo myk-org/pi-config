@@ -449,16 +449,17 @@ export interface RuleScope {
   alwaysApply: boolean;
   globs: string[];
   tools: string[];
+  keywords: string[];
 }
 
 /**
- * Parse lazy-rule scoping metadata (`enabled`, `alwaysApply`, `globs`, `tools`)
- * from frontmatter attributes (issue #1415).
+ * Parse lazy-rule scoping metadata (`enabled`, `alwaysApply`, `globs`, `tools`, `keywords`)
+ * from frontmatter attributes (issues #1415, #1684).
  *
  * Defaults:
  * - `enabled`: `true`
- * - `alwaysApply`: `true` when neither `globs` nor `tools` is specified (100%
- *   backwards-compatible); `false` when `globs` or `tools` is non-empty unless
+ * - `alwaysApply`: `true` when none of `globs`, `tools`, or `keywords` is specified
+ *   (100% backwards-compatible); `false` when any scope selector is non-empty unless
  *   explicitly set to `true`.
  */
 export function parseRuleScope(
@@ -468,16 +469,62 @@ export function parseRuleScope(
   const enabled = parseYamlBool(attrs.enabled, "enabled", onWarn) ?? true;
   const globs = parseYamlStringList(attrs.globs);
   const tools = parseYamlStringList(attrs.tools);
+  const keywords = parseYamlStringList(attrs.keywords);
   const explicitAlways = parseYamlBool(attrs.alwaysApply, "alwaysApply", onWarn);
-  const alwaysApply = explicitAlways ?? (globs.length === 0 && tools.length === 0);
-  return { enabled, alwaysApply, globs, tools };
+  const alwaysApply = explicitAlways ?? (globs.length === 0 && tools.length === 0 && keywords.length === 0);
+  log.debug("parseRuleScope", {
+    enabled,
+    alwaysApply,
+    globs: globs.length,
+    tools: tools.length,
+    keywords: keywords.length,
+  });
+  return { enabled, alwaysApply, globs, tools, keywords };
 }
 
 export interface LazyRule {
   fileName: string;
   globs: string[];
   tools: string[];
+  keywords: string[];
   body: string;
+}
+
+/**
+ * Match a tool name against a rule tool selector (exact name or `*` wildcard, e.g. `coms_*`).
+ */
+export function matchRuleTool(toolName: string, pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!toolName || !trimmed) return false;
+  let matched = false;
+  if (!trimmed.includes("*")) {
+    matched = toolName === trimmed;
+  } else {
+    const collapsed = trimmed.replace(/\*+/g, "*");
+    const escaped = collapsed.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    matched = new RegExp(`^${escaped}$`).test(toolName);
+  }
+  if (matched) log.debug("matchRuleTool matched", { toolName, pattern: trimmed });
+  return matched;
+}
+
+/**
+ * Match a prompt against a case-insensitive keyword selector (supports `*` suffix/infix
+ * wildcards over identifier chars while enforcing alphanumeric boundaries so e.g. `coms`
+ * matches `COMS`, `/coms`, and `coms_send` without matching `becomes`).
+ */
+export function matchRuleKeyword(text: string, keyword: string): boolean {
+  const trimmed = keyword.trim();
+  if (!text || !trimmed) return false;
+  const collapsed = trimmed.replace(/\*+/g, "*");
+  const escaped = collapsed
+    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, "[a-z0-9_-]*");
+  const prefix = /^[a-z0-9]/i.test(collapsed) ? "(?<![a-z0-9])" : "";
+  const suffix = /[a-z0-9]$/i.test(collapsed) ? "(?![a-z0-9])" : "";
+  const matched = new RegExp(`${prefix}${escaped}${suffix}`, "i").test(text);
+  if (matched) log.debug("matchRuleKeyword matched", { keyword: trimmed });
+  return matched;
 }
 
 /**
@@ -502,24 +549,41 @@ export function matchRuleGlob(filePath: string, pattern: string): boolean {
 
 /**
  * Check whether a lazy scoped rule matches the current invocation context.
- * - `tools`-only: matches when `toolName` is in `rule.tools`.
+ * - `keywords`: matches when `ctx.prompt` matches any keyword in `rule.keywords` (OR with
+ *   `tools`/`globs` when combined so prompt mentions or tool calls either trigger delivery).
+ * - `tools`-only: matches when `toolName` matches any selector in `rule.tools` (exact or `*` glob).
  * - `globs`-only: matches when any candidate path matches `rule.globs`.
  * - Both `tools` and `globs`: requires BOTH to match (AND).
  */
 export function matchLazyRule(
-  rule: Pick<LazyRule, "globs" | "tools">,
-  ctx: { toolName?: string; paths?: string[] },
+  rule: Pick<LazyRule, "globs" | "tools"> & { keywords?: string[] },
+  ctx: { toolName?: string; paths?: string[]; prompt?: string },
 ): boolean {
   const hasTools = rule.tools.length > 0;
   const hasGlobs = rule.globs.length > 0;
+  const keywords = rule.keywords ?? [];
+  const hasKeywords = keywords.length > 0;
+  if (!hasTools && !hasGlobs && !hasKeywords) return false;
+
+  if (hasKeywords && ctx.prompt) {
+    const matchedKeyword = keywords.find((kw) => matchRuleKeyword(ctx.prompt!, kw));
+    if (matchedKeyword) {
+      log.debug("matchLazyRule matched keyword", { keyword: matchedKeyword });
+      return true;
+    }
+  }
+
   if (!hasTools && !hasGlobs) return false;
-  if (hasTools && (!ctx.toolName || !rule.tools.includes(ctx.toolName))) return false;
+  if (hasTools && (!ctx.toolName || !rule.tools.some((pattern) => matchRuleTool(ctx.toolName!, pattern)))) {
+    return false;
+  }
   if (hasGlobs) {
     const paths = ctx.paths ?? [];
     if (paths.length === 0) return false;
     const hit = paths.some((p) => rule.globs.some((g) => matchRuleGlob(p, g)));
     if (!hit) return false;
   }
+  log.debug("matchLazyRule matched scope", { toolName: ctx.toolName, pathCount: ctx.paths?.length ?? 0 });
   return true;
 }
 
@@ -698,17 +762,18 @@ export function assembleRulesSplit(
     if (scope.alwaysApply) {
       opts.onInclude?.({ attrs, index });
       baseBodies.push(evaluated);
-    } else if (scope.globs.length > 0 || scope.tools.length > 0) {
+    } else if (scope.globs.length > 0 || scope.tools.length > 0 || scope.keywords.length > 0) {
       opts.onLazy?.({ attrs, index, scope });
       lazyRules.push({
         fileName,
         globs: scope.globs,
         tools: scope.tools,
+        keywords: scope.keywords,
         body: evaluated.trim(),
       });
     } else {
       opts.onWarn?.(
-        `rule "${fileName}" sets alwaysApply: false with no globs or tools; skipping because it can never match`,
+        `rule "${fileName}" sets alwaysApply: false with no globs, tools, or keywords; skipping because it can never match`,
       );
       opts.onSkip?.({ attrs, index });
     }

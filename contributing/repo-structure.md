@@ -77,7 +77,7 @@ pi-config/
 │   │   ├── review-ui.ts             # Review loop TUI — status bar indicator + transcript status cards
 │   │   ├── review-learning.ts      # Distill addressed review findings into memory lessons after `reviews address` (issue #918)
 │   │   ├── pr-retro.ts             # Opt-in post-merge PR retrospective trigger (gated on `pr_retro_on_merge`, issue #1343)
-│   │   ├── rule-placeholders.ts     # Rule assembly: frontmatter gates/scoping (alwaysApply/globs/tools/enabled), {{IF}}/{{IFNOT}} conditionals, {{REVIEW_LOOP_MAX_CYCLES}}
+│   │   ├── rule-placeholders.ts     # Rule assembly: frontmatter gates/scoping (alwaysApply/globs/tools/keywords/enabled), {{IF}}/{{IFNOT}} conditionals, {{REVIEW_LOOP_MAX_CYCLES}}
 │   │   ├── rules.ts                 # Cache-stable rule + pinned memory injection (before_agent_start), scoped lazy rule delivery (tool_call/tool_result), pre/post-compaction hooks
 │   │   ├── session-search.ts            # Keyword search over past conversation summaries (SQLite-backed via state-db.ts)
 │   │   ├── session-spill.ts             # Session JSONL spill writer (<session-dir>/local/<N>.log) & content-addressed blob store (~/.pi/blobs/<sha256>) (#1420)
@@ -227,6 +227,7 @@ pi-config/
 │   ├── 45-file-preview.md
 │   ├── 50-agent-bug-reporting.md
 │   ├── 55-coms-protocol.md
+│   ├── 56-coms-reference.md
 │   └── 60-task-tracking.md
 ├── docs/                           # Hand-written docs source (pi-docsite renders HTML, llms.txt, search index)
 ├── contributing/                   # Contributor docs (repo structure, testing/packaging, enforcement honesty map, disposition audits)
