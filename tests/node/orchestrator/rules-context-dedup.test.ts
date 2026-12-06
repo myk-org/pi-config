@@ -14,7 +14,7 @@ import path from "node:path";
 import { clearRulesCache, registerRules } from "../../../extensions/orchestrator/rules.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
 import { clearSessionScanCache, getProjectSessionsDir } from "../../../extensions/orchestrator/session-search.js";
-import { getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
+import { clearLogLevelCache, getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../extensions/shared/file-logger.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const originalChild = process.env.PI_SUBAGENT_CHILD;
@@ -37,6 +37,8 @@ afterEach(() => {
   clearRulesCache();
   clearSettingsCache();
   clearSessionScanCache();
+  setLogLevelPin("rules", null);
+  clearLogLevelCache();
 });
 
 interface CapturedHandler {
@@ -329,20 +331,23 @@ describe("#1683 per-session deduplication of past sessions", () => {
     const prevLogRules = process.env.PI_LOG_RULES;
     const prevSid = process.env.__PI_CONFIG_SESSION_ID;
     const prevGlobalSid = (globalThis as any).__piConfigSessionId;
-    process.env.HOME = tmpHome;
-    process.env.USERPROFILE = tmpHome;
-    process.env.PI_LOG_RULES = "debug";
-    setGlobalSessionId("rules-dedup-sess-log");
-
-    const pastSid = "past-dbg-22222222";
-    const fx = createPastSessionFixture([
-      {
-        filePrefix: "2026-11-21T18-00-00-000Z",
-        sessionId: pastSid,
-        content: "Investigated quartz-sharding retries in background queue",
-      },
-    ]);
+    let fx: PastSessionFixture | undefined;
     try {
+      process.env.HOME = tmpHome;
+      process.env.USERPROFILE = tmpHome;
+      process.env.PI_LOG_RULES = "debug";
+      clearLogLevelCache();
+      setLogLevelPin("rules", "debug");
+      setGlobalSessionId("rules-dedup-sess-log");
+
+      const pastSid = "past-dbg-22222222";
+      fx = createPastSessionFixture([
+        {
+          filePrefix: "2026-11-21T18-00-00-000Z",
+          sessionId: pastSid,
+          content: "Investigated quartz-sharding retries in background queue",
+        },
+      ]);
       const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "active-sess-dbg" } };
       await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, "Explain quartz-sharding retries"), ctx);
       await fx.beforeStart.fn(makeUserBeforeAgentStart(fx.cwd, "Explain quartz-sharding retries"), ctx);
@@ -352,7 +357,9 @@ describe("#1683 per-session deduplication of past sessions", () => {
       const logBody = fs.readFileSync(logPath, "utf-8");
       assert.match(logBody, /past_sessions_deduplicated.*"skipped":1.*"injected":0/);
     } finally {
-      fx.cleanup();
+      fx?.cleanup();
+      setLogLevelPin("rules", null);
+      clearLogLevelCache();
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
       if (prevUserProfile === undefined) delete process.env.USERPROFILE;
@@ -652,13 +659,16 @@ describe("#1683 per-session deduplication of contextual memories", () => {
     const prevLogRules = process.env.PI_LOG_RULES;
     const prevSid = process.env.__PI_CONFIG_SESSION_ID;
     const prevGlobalSid = (globalThis as any).__piConfigSessionId;
-    process.env.HOME = tmpHome;
-    process.env.USERPROFILE = tmpHome;
-    process.env.PI_LOG_RULES = "debug";
-    setGlobalSessionId("rules-dedup-mem-log");
-
-    const fx = createContextualMemoryFixture([memPodman]);
+    let fx: ContextualMemoryFixture | undefined;
     try {
+      process.env.HOME = tmpHome;
+      process.env.USERPROFILE = tmpHome;
+      process.env.PI_LOG_RULES = "debug";
+      clearLogLevelCache();
+      setLogLevelPin("rules", "debug");
+      setGlobalSessionId("rules-dedup-mem-log");
+
+      fx = createContextualMemoryFixture([memPodman]);
       const ctx = { cwd: fx.cwd, sessionManager: { getSessionId: () => "sess-mem-dbg" } };
       const prompt = "How should I configure podman slirp4netns networking?";
 
@@ -670,7 +680,9 @@ describe("#1683 per-session deduplication of contextual memories", () => {
       const logBody = fs.readFileSync(logPath, "utf-8");
       assert.match(logBody, /contextual_memories_deduplicated.*"skipped":1.*"injected":0/);
     } finally {
-      fx.cleanup();
+      fx?.cleanup();
+      setLogLevelPin("rules", null);
+      clearLogLevelCache();
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
       if (prevUserProfile === undefined) delete process.env.USERPROFILE;
