@@ -1,5 +1,44 @@
 # Changelog
 
+## [8.2.0] - 2026-12-06
+
+- **COMS push-wakes, busy-peer reminder suppression & expanded peer badge** — Added debounced
+  stalled-idle push-wake, unexpected `Peer left` recovery wake, `hasBusyComsPeers` suppression for
+  `pitasks` stale/pending reminders, and `[N peers]` count badge in the expanded COMS widget border
+  (#1690).
+- **Status Page sidebar repo removal & unified bind-aware admission** — Added hover/focus `×` repo
+  remove button with inline `Remove?` confirmation wired to `DELETE /api/repos/<slug>`, and
+  replaced `_reject_unless_loopback()` with unified bind-aware admission plus `out_dir` and
+  `_serve_file` hardening (#1692).
+- **Podman auto `prek install` parity & `isTestRunnerCommand` guard** — Auto-installed `prek` /
+  `pre-commit` hooks on Podman peer startup, recognized guarded `node --import tsx --test` and
+  `prek run` in `isTestRunnerCommand()` (with heredoc/help-flag hardening), and deduplicated
+  verification docs (#1695).
+- **Status Page `gh_json` resilience & last-known-good preservation** — Added bounded concurrency,
+  transient rate-limit retry/backoff, and last-known-good PR/merged preservation with stale warning
+  banner instead of flapping to `0 PRs` or `"could not read PR"` (#1700).
+- **Spawned-peer join wake-up** — Woke the spawning session with one-shot `triggerTurn: true` when
+  its `coms_peer_spawn` peer joins, including cross-project watchers and `PI_COMS_SPAWN_INSTANCE_ID`
+  matching (#1696).
+- **Status Page repo-scoped Running agents & always-visible empty sections** — Filtered
+  `Running agents` to the selected repository (including linked worktrees and Podman sandboxes) and
+  kept `running-agents`, `coms-peers`, `open-issues`, and `merged` sections visible when empty
+  (#1693).
+- **Status Page header action row** — Stacked `#refresh` and `#pidash-link` on a dedicated
+  flush-left row beneath `#meta` (#1688).
+- **Exclude interactive TUI sessions from Status Page COMS peers** — Exposed `supervised: boolean`
+  on `GET /api/peers` and omitted interactive main Pi sessions from Status Page `COMS peers`
+  (#1687).
+- **Per-session contextual memory & past-session dedup** — Skipped re-injecting identical
+  contextual memories and past-session snippets within the same session (#1697).
+- **Async sibling-completion coalescing** — Coalesced rapid bursts of parallel async completions
+  into a single `followUp` turn (#1698).
+- **Lazy-loaded COMS reference rules** — Trimmed `rules/55-coms-protocol.md` (`-79%`) and
+  lazy-loaded `rules/56-coms-reference.md` on COMS mentions/tool calls (#1694).
+- **Prompt-cache stability for Trail & review lessons** — Delivered per-turn `<trail>` and
+  `<review_lessons>` via non-displayed turn messages so `systemPromptOptions` stays byte-identical
+  across turns (#1691).
+
 ## [8.1.0] - 2026-12-04
 
 - **Per-agent thinking level override** — Added per-agent `thinking` override with clamped parent
