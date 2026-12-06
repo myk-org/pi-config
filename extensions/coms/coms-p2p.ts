@@ -1534,6 +1534,10 @@ export function createComsPeerRuntime(
 					}
 				} catch { /* ignore transient/partial read */ }
 			});
+			watcher.on("error", (err) => {
+				log.warn("cross_project_spawn_watcher_error", { project: proj, error: err instanceof Error ? err.message : String(err) });
+				closeCrossProjectWatcher(proj);
+			});
 			crossProjectWatchers.set(proj, { watcher, expiryTimer: null });
 			refreshCrossProjectWatcherExpiry(proj);
 			log.debug("cross_project_spawn_watcher_started", { project: proj, dir });
@@ -1553,10 +1557,8 @@ export function createComsPeerRuntime(
 			if (proj !== ownProj) otherProjects.add(proj);
 		}
 		for (const proj of otherProjects) {
+			ensureCrossProjectWatcher(proj);
 			checkExistingCrossProjectSpawns(proj);
-			if (hasPendingSpawnsForProject(proj)) {
-				ensureCrossProjectWatcher(proj);
-			}
 		}
 	}
 
