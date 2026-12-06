@@ -3600,3 +3600,324 @@ def test_statuspage_prune_keeps_repo_on_transient_os_error(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_collect_coms_peers_pidash_excludes_interactive_tui_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path omits interactive main Pi sessions (`supervised: False`)."""
+    repo = tmp_path / "demo-tui-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "demo-tui-repo",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": False,
+                        "busy": True,
+                        "cwd": str(repo),
+                        "model": "gemini-4-neon",
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    assert sp.collect_coms_peers(repo) == []
+
+
+def test_collect_coms_peers_pidash_keeps_native_supervised_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path retains native supervised peers without a container."""
+    repo = tmp_path / "demo-native-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "native-worker",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": True,
+                        "busy": False,
+                        "cwd": str(repo),
+                        "model": "claude-sonnet",
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    assert [p["name"] for p in peers] == ["native-worker"]
+    assert "container" not in peers[0]
+
+
+def test_collect_coms_peers_pidash_keeps_podman_supervised_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path retains Podman supervised peers and preserves their container name."""
+    repo = tmp_path / "demo-podman-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "podman-worker",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": True,
+                        "busy": True,
+                        "container": "pi-peer-demo-podman-worker-12345678",
+                        "cwd": str(repo),
+                        "model": "gemini-4-neon",
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    assert [p["name"] for p in peers] == ["podman-worker"]
+    assert peers[0]["container"] == "pi-peer-demo-podman-worker-12345678"
+
+
+def test_collect_coms_peers_pidash_legacy_payload_falls_back_to_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Older PiDash /api/peers payloads omitting `supervised` fall back to non-empty `container`."""
+    repo = tmp_path / "legacy-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {"name": "main-tui", "project": slug, "alive": True, "busy": False, "cwd": str(repo)},
+                    {
+                        "name": "legacy-podman",
+                        "project": slug,
+                        "alive": True,
+                        "busy": False,
+                        "container": "pi-peer-legacy-podman",
+                        "cwd": str(repo),
+                    },
+                ],
+            }
+        if url_path == "/api/sessions":
+            return []
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    assert [p["name"] for p in peers] == ["legacy-podman"]
+
+
+def test_collect_coms_peers_pidash_explicit_supervised_false_overrides_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit `supervised: False` excludes a peer even if `container` is populated."""
+    repo = tmp_path / "explicit-false-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
+                    {
+                        "name": "not-supervised",
+                        "project": slug,
+                        "alive": True,
+                        "supervised": False,
+                        "container": "pi-peer-stale",
+                        "cwd": str(repo),
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    assert sp.collect_coms_peers(repo) == []
+
+
+def test_collect_coms_peers_disk_fallback_excludes_interactive_tui_sessions(tmp_path: Path) -> None:
+    """Disk fallback omits live interactive TUI COMS agents with no supervision record or container."""
+    repo = tmp_path / "disk-tui-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_projects = tmp_path / "coms" / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "tui.json").write_text(
+        json.dumps({
+            "coms_session_id": "s-tui",
+            "name": "disk-tui-repo",
+            "pid": os.getpid(),
+            "cwd": str(repo),
+            "origin": "auto",
+            "busy": False,
+        }),
+        encoding="utf-8",
+    )
+
+    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
+
+
+def test_collect_coms_peers_disk_fallback_keeps_native_supervised_peer(tmp_path: Path) -> None:
+    """Disk fallback includes a native supervised peer backed by a live supervision record."""
+    repo = tmp_path / "disk-native-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_dir = tmp_path / "coms"
+    coms_projects = coms_dir / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    peers_dir = coms_dir / "peers"
+    agents_dir.mkdir(parents=True)
+    peers_dir.mkdir(parents=True)
+
+    (agents_dir / "tui.json").write_text(
+        json.dumps({"name": "main-session", "pid": os.getpid(), "cwd": str(repo), "origin": "auto"}),
+        encoding="utf-8",
+    )
+    (agents_dir / "native.json").write_text(
+        json.dumps({"name": "native-worker", "pid": os.getpid(), "cwd": str(repo), "busy": False}),
+        encoding="utf-8",
+    )
+    (peers_dir / f"native-worker@{slug}.json").write_text(
+        json.dumps({"cname": "native-worker", "project": slug, "pid": 999990, "childPid": os.getpid()}),
+        encoding="utf-8",
+    )
+
+    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
+    assert [p["name"] for p in peers] == ["native-worker"]
+
+
+def test_collect_coms_peers_disk_fallback_keeps_podman_supervised_peer(tmp_path: Path) -> None:
+    """Disk fallback includes a live Podman supervised peer identified by its container."""
+    repo = tmp_path / "disk-podman-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_projects = tmp_path / "coms" / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    agents_dir.mkdir(parents=True)
+
+    (agents_dir / "podman.json").write_text(
+        json.dumps({
+            "name": "podman-worker",
+            "pid": 1,
+            "host_pid": os.getpid(),
+            "container": "pi-peer-disk-podman-worker-abcdef12",
+            "cwd": str(repo),
+            "busy": True,
+        }),
+        encoding="utf-8",
+    )
+
+    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
+    assert [p["name"] for p in peers] == ["podman-worker"]
+    assert peers[0]["container"] == "pi-peer-disk-podman-worker-abcdef12"
+
+
+def test_collect_coms_peers_disk_fallback_keeps_explicit_supervised_flag(tmp_path: Path) -> None:
+    """Disk fallback includes an agent that explicitly sets `supervised: True`."""
+    repo = tmp_path / "disk-explicit-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_projects = tmp_path / "coms" / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    agents_dir.mkdir(parents=True)
+
+    (agents_dir / "explicit.json").write_text(
+        json.dumps({"name": "explicit-worker", "pid": os.getpid(), "supervised": True, "cwd": str(repo)}),
+        encoding="utf-8",
+    )
+
+    peers = sp.collect_coms_peers(repo, coms_root=coms_projects)
+    assert [p["name"] for p in peers] == ["explicit-worker"]
+
+
+def test_collect_coms_peers_disk_fallback_ignores_retired_supervision_record(tmp_path: Path) -> None:
+    """Disk fallback ignores a retired supervision record whose name matches an interactive TUI session."""
+    repo = tmp_path / "disk-retired-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_dir = tmp_path / "coms"
+    coms_projects = coms_dir / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    peers_dir = coms_dir / "peers"
+    agents_dir.mkdir(parents=True)
+    peers_dir.mkdir(parents=True)
+
+    (agents_dir / "retired-name.json").write_text(
+        json.dumps({"name": "retired-name", "pid": os.getpid(), "cwd": str(repo), "origin": "auto"}),
+        encoding="utf-8",
+    )
+    (peers_dir / f"retired-name@{slug}.json").write_text(
+        json.dumps({
+            "cname": "retired-name",
+            "project": slug,
+            "pid": os.getpid(),
+            "childPid": os.getpid(),
+            "stoppedAt": "2026-01-01T00:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+
+    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
+
+
+def test_collect_coms_peers_disk_fallback_excludes_interactive_sharing_name_with_live_supervisor(
+    tmp_path: Path,
+) -> None:
+    """Disk fallback excludes an interactive agent sharing a name with a live supervisor unless PID/session matches."""
+    repo = tmp_path / "disk-shared-name-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+    coms_dir = tmp_path / "coms"
+    coms_projects = coms_dir / "projects"
+    agents_dir = coms_projects / slug / "agents"
+    peers_dir = coms_dir / "peers"
+    agents_dir.mkdir(parents=True)
+    peers_dir.mkdir(parents=True)
+
+    (agents_dir / "interactive.json").write_text(
+        json.dumps({
+            "name": "shared-name",
+            "pid": os.getpid(),
+            "pi_session_id": "tui-sess",
+            "cwd": str(repo),
+            "origin": "auto",
+        }),
+        encoding="utf-8",
+    )
+    (peers_dir / f"shared-name@{slug}.json").write_text(
+        json.dumps({
+            "cname": "shared-name",
+            "project": slug,
+            "pid": os.getppid(),
+            "childPid": 999997,
+            "piSessionId": "supervised-sess",
+        }),
+        encoding="utf-8",
+    )
+
+    assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
