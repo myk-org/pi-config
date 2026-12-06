@@ -632,6 +632,44 @@ describe("before_agent_start injection", () => {
     );
     assert.equal(turn3, undefined);
   });
+  it("delivers remaining overflow findings for the same file on a later turn (#1685)", () => {
+    const lessons = Array.from({ length: 10 }, (_, i) => ({
+      path: "src/api.py",
+      body: `Distinct issue ${String(i + 1).padStart(2, "0")} on api handler`,
+    }));
+    const cwd = cwdWithDb([lessons]);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
+    const { beforeAgentStart } = registerHandlers(cwd, () => ["src/api.py"]);
+
+    // Turn 1: only MAX_BLOCK_LINES (8) findings fit for src/api.py
+    const turn1 = beforeAgentStart(
+      { messageType: "user", prompt: "Fix src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    const content1 = turn1?.message?.content ?? "";
+    const lines1 = content1.split("\n").filter((l: string) => l.startsWith("- src/api.py"));
+    assert.equal(lines1.length, 8, "first turn delivers 8 findings up to MAX_BLOCK_LINES");
+
+    // Turn 2: the remaining 2 distinct findings for the same file must still be delivered
+    const turn2 = beforeAgentStart(
+      { messageType: "user", prompt: "Continue fixing src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    const content2 = turn2?.message?.content ?? "";
+    const lines2 = content2.split("\n").filter((l: string) => l.startsWith("- src/api.py"));
+    assert.equal(lines2.length, 2, "second turn delivers the 2 previously omitted findings for the same file");
+    for (const line of lines2) {
+      assert.ok(!lines1.includes(line), `must not repeat already-delivered finding: ${line}`);
+    }
+
+    // Turn 3: all 10 findings have been delivered → no further duplicates
+    const turn3 = beforeAgentStart(
+      { messageType: "user", prompt: "Verify src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.equal(turn3, undefined);
+  });
   it("falls back to the legacy return shape when systemPromptOptions are unavailable or forceSystemPrompt is set", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
     fs.mkdirSync(path.join(cwd, "src"), { recursive: true });

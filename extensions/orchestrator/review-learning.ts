@@ -1277,13 +1277,17 @@ export function collectPathFindings(
   return findings;
 }
 
+function findingDeliveryKey(finding: PathFindings): string {
+  return `${finding.path}\0${finding.text}`;
+}
+
 function formatFindingsBlockWithDelivered(
   findings: PathFindings[],
-): { block: string; deliveredPaths: string[] } | null {
+): { block: string; delivered: PathFindings[] } | null {
   if (findings.length === 0) return null;
   let budget = MAX_BLOCK_CHARS - BLOCK_HEADER.length - BLOCK_TAIL.length - 1;
   const lines: string[] = [];
-  const deliveredPaths: string[] = [];
+  const delivered: PathFindings[] = [];
   for (const finding of findings) {
     if (lines.length >= MAX_BLOCK_LINES) break;
     const text = stripLeadingPathPrefix(finding.path, finding.text);
@@ -1292,19 +1296,19 @@ function formatFindingsBlockWithDelivered(
     if (cost > budget) {
       if (lines.length === 0 && budget > 4) {
         lines.push(line.slice(0, budget));
-        deliveredPaths.push(finding.path);
+        delivered.push(finding);
         budget = 0;
       }
       break;
     }
     lines.push(line);
-    deliveredPaths.push(finding.path);
+    delivered.push(finding);
     budget -= cost;
   }
   if (lines.length === 0) return null;
   return {
     block: `${BLOCK_HEADER}\n${lines.join("\n")}\n${BLOCK_TAIL}`,
-    deliveredPaths,
+    delivered,
   };
 }
 
@@ -1383,6 +1387,7 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
   // one-liners to protect the budget.
   const recall = {
     injectedPaths: new Set<string>(),
+    injectedFindings: new Set<string>(),
     checkedPaths: new Set<string>(),
     fullBlockInjected: false,
   };
@@ -1631,6 +1636,7 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
 
     const resetRecall = () => {
       recall.injectedPaths.clear();
+      recall.injectedFindings.clear();
       recall.checkedPaths.clear();
       recall.fullBlockInjected = false;
     };
@@ -1686,22 +1692,25 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
         const diff = diffPaths(cwd)
           .map((p) => normalizeRepoRelativeFromRoot(cwd, p))
           .filter((p): p is string => Boolean(p));
-        // When delivering via custom turn messages (persisted in session history
-        // until compaction/session_start), omit paths already injected this
-        // session so identical lessons do not pile up on every turn (#1685).
-        const paths = [...extractPathsFromText(prompt, cwd), ...diff].filter(
-          (p) => !deliverAsTurnMessage || !recall.injectedPaths.has(p),
-        );
+        const paths = [...extractPathsFromText(prompt, cwd), ...diff];
         if (paths.length === 0) return;
-        const findings = collectPathFindings(cwd, paths, repoInfo);
+        // When delivering via custom turn messages (persisted in session history
+        // until compaction/session_start), omit individual findings already
+        // delivered this session rather than skipping entire files — so a file
+        // with multiple findings whose later items overflowed MAX_BLOCK_LINES /
+        // MAX_BLOCK_CHARS can still surface its remaining lessons on later turns (#1685).
+        const findings = collectPathFindings(cwd, paths, repoInfo).filter(
+          (f) => !deliverAsTurnMessage || !recall.injectedFindings.has(findingDeliveryKey(f)),
+        );
         const rendered = formatFindingsBlockWithDelivered(findings);
         if (!rendered) return;
-        const { block, deliveredPaths } = rendered;
-        // Record only paths actually rendered into `block` so findings omitted
-        // by MAX_BLOCK_LINES / MAX_BLOCK_CHARS remain eligible on later turns.
-        for (const deliveredPath of deliveredPaths) recall.injectedPaths.add(deliveredPath);
+        const { block, delivered } = rendered;
+        for (const finding of delivered) {
+          recall.injectedPaths.add(finding.path);
+          recall.injectedFindings.add(findingDeliveryKey(finding));
+        }
         recall.fullBlockInjected = true;
-        log.info("recall_injected_prompt", { paths: deliveredPaths.length, chars: block.length });
+        log.info("recall_injected_prompt", { paths: delivered.length, chars: block.length });
         // Deliver per-turn path-matched review lessons as a non-displayed turn
         // message (rules.ts / trail.ts pattern — keeps systemPromptOptions.sections
         // byte-identical across turns so provider prompt caches stay warm, #1685);
@@ -1742,11 +1751,19 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
         const findings = collectPathFindings(cwd, [written], repoInfo);
         if (findings.length === 0) return;
         const top = findings[0]!;
-        recall.injectedPaths.add(written);
-        const hint = recall.fullBlockInjected
-          ? `[review-lessons] ${top.path} (${top.count}×): ${stripLeadingPathPrefix(top.path, top.text)}`
-          : formatFindingsBlock(findings);
+        let hint: string | null;
+        if (recall.fullBlockInjected) {
+          hint = `[review-lessons] ${top.path} (${top.count}×): ${stripLeadingPathPrefix(top.path, top.text)}`;
+          recall.injectedFindings.add(findingDeliveryKey(top));
+        } else {
+          const rendered = formatFindingsBlockWithDelivered(findings);
+          hint = rendered?.block ?? null;
+          for (const finding of rendered?.delivered ?? []) {
+            recall.injectedFindings.add(findingDeliveryKey(finding));
+          }
+        }
         if (!hint) return;
+        recall.injectedPaths.add(written);
         recall.fullBlockInjected = true;
         log.info("recall_injected_write", { path: written, count: top.count });
         return { content: [...(event.content ?? []), { type: "text", text: hint }] };
