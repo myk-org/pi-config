@@ -42,6 +42,18 @@ sp_srv = _load_module("builtin_statuspage_server", STATUSPAGE_DIR / "statuspage_
 sp_verify = _load_module("builtin_verify_statuspage", STATUSPAGE_DIR / "verify_statuspage.py")
 
 
+def _patch_gh_json(monkeypatch: pytest.MonkeyPatch, fn: Any) -> None:
+    """Patch ``sp._gh_json_result`` with a simple ``args -> data`` stub."""
+    monkeypatch.setattr(
+        sp,
+        "_gh_json_result",
+        lambda args, cwd=None, **_kw: (
+            (res := fn(args, cwd=cwd)),
+            "" if res is not None else "gh mock returned None",
+        ),
+    )
+
+
 def _init_git_repo(root: Path, *, with_stage: bool = False, stage_name: str = "stage") -> str:
     """Create a minimal local git repo with origin/main and optional integration branch."""
     root.mkdir(parents=True, exist_ok=True)
@@ -151,7 +163,7 @@ def test_generic_repo_pr_ready_without_qodo_stage_or_e2e(tmp_path: Path, monkeyp
             return {"check_runs": []}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(
         sp,
@@ -322,7 +334,7 @@ def test_strict_gated_repo_enforces_qodo_exact_head_e2e_and_stage(
             return {"check_runs": [{"name": "can-be-merged", "conclusion": "success", "output": {"text": "ready"}}]}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
     monkeypatch.setattr(
         sp,
         "qodo_review",
@@ -730,7 +742,7 @@ def test_e2e_auto_mode_blocks_when_e2e_tests_skill_present(tmp_path: Path, monke
             return {"check_runs": []}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(
         sp,
@@ -957,7 +969,7 @@ def _build_webhook_report(
             return {"check_runs": []}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: _empty_review_probe())
     monkeypatch.setattr(sp, "diff_paths", lambda *_a, **_kw: ["app.py"])
@@ -1460,7 +1472,7 @@ def _build_dual_report(
         return None
 
     open_count = 0 if qodo_approved else 1
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(
         sp,
@@ -2674,7 +2686,7 @@ def _stub_isolated_main_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.setattr(sp, "_fetch_pidash_json", lambda *_a, **_kw: None)
     monkeypatch.setattr(sp, "collect_coms_peers", lambda *_a, **_kw: [])
     monkeypatch.setattr(sp, "collect_open_issues", lambda *_a, **_kw: [])
-    monkeypatch.setattr(sp, "recently_merged", lambda *_a, **_kw: [])
+    monkeypatch.setattr(sp, "_recently_merged_result", lambda *_a, **_kw: ([], ""))
     monkeypatch.setattr(sp, "unresolved_threads", lambda _url: 0)
     monkeypatch.setattr(sp, "qodo_review", lambda *_a, **_kw: {"available": False, "skipped": True})
 
@@ -2963,7 +2975,7 @@ def test_monotonic_fetch_started_at_refuses_older_overwrite(
     _stub_isolated_main_env(monkeypatch, tmp_path)
     monkeypatch.setattr(sp, "_utc_now_iso", lambda: older_fetch_ts)
     monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
-    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: ([], ""))
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/mono", "--out", str(out_dir), "--skip-qodo"])
     captured = capsys.readouterr()
@@ -2996,7 +3008,7 @@ def test_monotonic_guard_checks_generated_at_even_when_fetch_started_at_present(
     _stub_isolated_main_env(monkeypatch, tmp_path)
     monkeypatch.setattr(sp, "_utc_now_iso", lambda: older_fetch_ts)
     monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
-    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: ([], ""))
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/gen-newer", "--out", str(out_dir), "--skip-qodo"])
     captured = capsys.readouterr()
@@ -3027,7 +3039,7 @@ def test_monotonic_guard_falls_back_to_generated_at_when_fetch_started_at_missin
     _stub_isolated_main_env(monkeypatch, tmp_path)
     monkeypatch.setattr(sp, "_utc_now_iso", lambda: older_fetch_ts)
     monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
-    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: ([], ""))
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/legacy-mono", "--out", str(out_dir), "--skip-qodo"])
     captured = capsys.readouterr()
@@ -3057,7 +3069,7 @@ def test_monotonic_guard_recovers_after_backwards_clock_jump(
 
     _stub_isolated_main_env(monkeypatch, tmp_path)
     monkeypatch.setattr(sp, "stage_members", lambda _p, _r: [])
-    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kw: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: ([], ""))
 
     with caplog.at_level(logging.WARNING, logger="statuspage"):
         rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/clock-jump", "--out", str(out_dir), "--skip-qodo"])
@@ -3120,7 +3132,7 @@ def test_freshly_merged_pr_state_excluded_from_prs_and_routed_to_merged(
             }
         return []
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/merged-race", "--out", str(out_dir), "--skip-qodo"])
     assert rc == 0
@@ -3167,7 +3179,7 @@ def test_transient_open_state_with_merged_at_excluded_from_prs(tmp_path: Path, m
             }
         return []
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/merged-at-race", "--out", str(out_dir), "--skip-qodo"])
     assert rc == 0
@@ -3234,7 +3246,7 @@ def test_lagging_pr_list_preserves_open_worktree_pr_for_matching_author(
             return {"check_runs": []}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/lag-list", "--out", str(out_dir), "--skip-qodo"])
     assert rc == 0
@@ -3304,7 +3316,7 @@ def test_open_worktree_pr_by_other_author_excluded_from_prs_and_no_pr(
             return {"check_runs": []}
         return None
 
-    monkeypatch.setattr(sp, "gh_json", fake_gh)
+    _patch_gh_json(monkeypatch, fake_gh)
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/other-author", "--out", str(out_dir), "--skip-qodo"])
     assert rc == 0
@@ -4063,7 +4075,7 @@ def test_run_refresh_passes_repo_path_to_collect_running_agents(
 
     _stub_isolated_main_env(monkeypatch, tmp_path)
     monkeypatch.setattr(sp, "stage_members", lambda _path, _repo: [])
-    monkeypatch.setattr(sp, "gh_json", lambda _args, **_kwargs: [])
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kwargs: ([], ""))
     sentinel_worktrees = {"isGitRepo": True, "worktrees": []}
     monkeypatch.setattr(sp, "_fetch_pidash_worktrees", lambda _path: sentinel_worktrees)
     recorded: list[tuple[Any, Any]] = []
@@ -4536,7 +4548,7 @@ def test_collect_coms_peers_disk_fallback_excludes_interactive_sharing_name_with
 # ── Resilient gh_json(), Last-Known-Good Preservation & Stale UI (#1699) ──
 
 
-def test_gh_json_result_retries_transient_rate_limit_and_succeeds(
+def test_gh_json_result_retries_transient_rate_limit(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Transient GitHub secondary rate-limit errors retry with bounded backoff until succeeding."""
@@ -4563,6 +4575,24 @@ def test_gh_json_result_retries_transient_rate_limit_and_succeeds(
     assert any("transient error" in rec.message for rec in caplog.records)
 
 
+def test_gh_json_result_uses_bounded_per_attempt_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_gh_json_result passes a bounded per-attempt timeout so retries never stall 3x120s."""
+    seen_timeouts: list[int] = []
+
+    def fake_run(_cmd: list[str], timeout: int = 120, **_kw: Any) -> tuple[int, str, str]:
+        seen_timeouts.append(timeout)
+        return 0, json.dumps({"ok": True}), ""
+
+    monkeypatch.setattr(sp, "run", fake_run)
+
+    data, reason = sp._gh_json_result(["pr", "list"])
+
+    assert data == {"ok": True}
+    assert reason == ""
+    assert seen_timeouts == [sp._GH_CALL_TIMEOUT_S]
+    assert sp._GH_CALL_TIMEOUT_S * (sp._GH_MAX_RETRIES + 1) < 120
+
+
 def test_gh_json_result_exhausts_retries_on_persistent_timeout(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -4573,7 +4603,7 @@ def test_gh_json_result_exhausts_retries_on_persistent_timeout(
     def fake_run(_cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
         nonlocal calls
         calls += 1
-        return 1, "", "TimeoutExpired: Command ['gh', 'pr', 'view'] timed out after 120 seconds"
+        return 1, "", "TimeoutExpired: Command ['gh', 'pr', 'view'] timed out after 25 seconds"
 
     monkeypatch.setattr(sp, "run", fake_run)
     monkeypatch.setattr(sp.time, "sleep", sleeps.append)
@@ -4594,6 +4624,7 @@ def test_gh_json_result_exhausts_retries_on_persistent_timeout(
         (1, "", "HTTP 404: Not Found", "HTTP 404"),
         (1, "", "HTTP 401: Bad credentials", "HTTP 401"),
         (1, "", "HTTP 403: Resource not accessible by integration", "Resource not accessible"),
+        (1, "", "Could not resolve to a PullRequest with the number of 502", "number of 502"),
         (0, "{not valid json", "", "invalid JSON"),
     ],
 )
@@ -4604,7 +4635,7 @@ def test_gh_json_result_fails_fast_on_permanent_errors(
     stderr: str,
     expected_snippet: str,
 ) -> None:
-    """Permanent 404/auth/forbidden/bad-JSON failures do not retry or sleep."""
+    """Permanent 404/auth/forbidden/bad-JSON failures (even with numeric PR IDs like 502) do not retry."""
     calls = 0
     sleeps: list[float] = []
 
@@ -4616,7 +4647,7 @@ def test_gh_json_result_fails_fast_on_permanent_errors(
     monkeypatch.setattr(sp, "run", fake_run)
     monkeypatch.setattr(sp.time, "sleep", sleeps.append)
 
-    data, reason = sp._gh_json_result(["pr", "view", "99"], max_retries=2)
+    data, reason = sp._gh_json_result(["pr", "view", "502"], max_retries=2)
 
     assert data is None
     assert expected_snippet in reason
@@ -4651,12 +4682,11 @@ def test_gh_json_result_enforces_bounded_concurrency_semaphore(monkeypatch: pyte
 
 
 def test_pr_report_preserves_last_known_good_card_on_gh_view_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When gh pr view fails and a prior good card exists, preserve it with stale metadata."""
+    """When gh pr view fails and a prior good card exists, preserve its details with stale metadata."""
     monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: (None, "HTTP 502: Bad Gateway"))
     prior = _make_pr_stub(
         101,
         title="Existing healthy PR",
-        ready_for_user=True,
         peer="old-peer",
         peer_busy=True,
     )
@@ -4666,10 +4696,21 @@ def test_pr_report_preserves_last_known_good_card_on_gh_view_failure(monkeypatch
     assert "error" not in card
     assert card["number"] == 101
     assert card["title"] == "Existing healthy PR"
-    assert card["ready_for_user"] is True
     assert card["stale"] is True
     assert card["stale_reason"] == "HTTP 502: Bad Gateway"
     assert "peer" not in card
+
+
+def test_pr_report_demotes_ready_for_user_on_preserved_stale_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A preserved stale PR card is demoted from ready_for_user so unverified PRs never show as ready."""
+    monkeypatch.setattr(sp, "_gh_json_result", lambda _args, **_kw: (None, "HTTP 502: Bad Gateway"))
+    prior = _make_pr_stub(101, ready_for_user=True, merge_ready=True, number_badge="yes")
+
+    card = sp.pr_report("acme/demo", 101, {}, "/tmp/repo", skip_qodo=True, previous_card=prior)
+
+    assert card["ready_for_user"] is False
+    assert card["merge_ready"] is False
+    assert card["number_badge"] == "warn"
 
 
 def test_pr_report_emits_error_card_with_reason_when_no_prior_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4685,10 +4726,8 @@ def test_pr_report_emits_error_card_with_reason_when_no_prior_snapshot(monkeypat
     assert card["ai_reviewer"] == {"active": False}
 
 
-def test_run_refresh_preserves_prior_prs_and_suppresses_bogus_cleanup_when_list_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Failed gh pr list preserves prior PRs/merged entries, sets forge_warning/stale, and avoids bogus cleanup."""
+def _run_degraded_list_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict[str, Any]]:
+    """Run statuspage.main against a seeded prior snapshot while all gh calls fail with rate limit."""
     repo_dir = tmp_path / "degraded-repo"
     head = _init_git_repo(repo_dir, with_stage=False)
     out_dir = tmp_path / "out"
@@ -4700,10 +4739,13 @@ def test_run_refresh_preserves_prior_prs_and_suppresses_bogus_cleanup_when_list_
         branch="feat/pr-101",
         head=head,
         head_short=head[:8],
+        author="alice",
         ai_reviewer={"active": False, "provider": "off", "providers": [], "approved": False, "verdict": ""},
         e2e_visible=False,
         e2e_badge={"kind": "mute", "text": ""},
         ready_for_user=True,
+        merge_ready=True,
+        number_badge="yes",
     )
     prior_payload = _make_payload("acme/degraded", [prior_pr], ai_reviewer="off")
     prior_payload["merged"] = [
@@ -4718,7 +4760,7 @@ def test_run_refresh_preserves_prior_prs_and_suppresses_bogus_cleanup_when_list_
     (out_dir / "status.json").write_text(json.dumps(prior_payload, indent=2) + "\n", encoding="utf-8")
 
     _stub_isolated_main_env(monkeypatch, tmp_path)
-    monkeypatch.setattr(sp, "recently_merged", sp._ORIGINAL_RECENTLY_MERGED)
+    monkeypatch.setattr(sp, "_recently_merged_result", lambda *_a, **_kw: (None, "GraphQL: API rate limit exceeded"))
     monkeypatch.setattr(
         sp,
         "stage_members",
@@ -4741,19 +4783,161 @@ def test_run_refresh_preserves_prior_prs_and_suppresses_bogus_cleanup_when_list_
 
     rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/degraded", "--out", str(out_dir), "--skip-qodo"])
     assert rc == 0
+    return out_dir, json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
 
-    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+
+def test_run_refresh_preserves_prior_open_prs_when_list_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When gh pr list fails, prior open PR cards are preserved as stale and demoted from ready."""
+    out_dir, data = _run_degraded_list_refresh(tmp_path, monkeypatch)
+
     assert [p["number"] for p in data["prs"]] == [101]
     assert data["prs"][0]["title"] == "Healthy open PR"
     assert data["prs"][0]["stale"] is True
-    assert "API rate limit exceeded" in data["prs"][0]["stale_reason"]
-    assert [m["number"] for m in data["merged"]] == [99]
-    assert data["stale"] is True
-    assert "API rate limit exceeded" in data["forge_warning"]
-    assert data["no_pr"] == []
-
+    assert data["prs"][0]["ready_for_user"] is False
+    assert data["summary"]["ready_for_user"] == 0
     monkeypatch.setattr(sp_verify, "_authored_open_prs", lambda _repo, _path: {101})
     assert sp_verify.main(["--out", str(out_dir), "--repo", "acme/degraded"]) == 0
+
+
+def test_run_refresh_preserves_prior_merged_when_recently_merged_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When recently_merged fails, prior merged entries from status.json are preserved."""
+    _out_dir, data = _run_degraded_list_refresh(tmp_path, monkeypatch)
+
+    assert [m["number"] for m in data["merged"]] == [99]
+
+
+def test_run_refresh_sets_forge_warning_when_list_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When gh pr list fails, status.json sets stale=True and a concise forge_warning."""
+    _out_dir, data = _run_degraded_list_refresh(tmp_path, monkeypatch)
+
+    assert data["stale"] is True
+    assert "API rate limit exceeded" in data["forge_warning"]
+
+
+def test_run_refresh_suppresses_bogus_cleanup_when_list_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When gh pr list fails, open worktrees are not flagged as 'no longer open — worktree due for cleanup'."""
+    _out_dir, data = _run_degraded_list_refresh(tmp_path, monkeypatch)
+
+    assert data["no_pr"] == []
+
+
+def test_run_refresh_excludes_other_author_worktree_pr_when_list_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When gh pr list fails, a newly discovered worktree PR by another author is still excluded from prs[]."""
+    repo_dir = tmp_path / "degraded-other-author"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    prior_payload = _make_payload(
+        "acme/degraded-other",
+        [_make_pr_stub(101, branch="feat/pr-101", author="alice")],
+        ai_reviewer="off",
+    )
+    (out_dir / "status.json").write_text(json.dumps(prior_payload, indent=2) + "\n", encoding="utf-8")
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        sp,
+        "stage_members",
+        lambda _p, _r: [
+            {
+                "worktree": str(repo_dir / ".worktrees" / "pr-202"),
+                "branch": "feat/teammate-202",
+                "local_sha": head,
+                "remote_sha": head,
+                "pr": 202,
+                "pr_state": "OPEN",
+                "pr_head": head,
+                "reason": "active",
+                "dirty": False,
+                "changed_files": 0,
+            }
+        ],
+    )
+
+    def fake_gh_result(args: list[str], **_kw: Any) -> tuple[Any | None, str]:
+        if args[:2] == ["pr", "list"]:
+            return None, "GraphQL: API rate limit exceeded"
+        if args[:3] == ["pr", "view", "202"]:
+            return {
+                "number": 202,
+                "title": "Teammate PR",
+                "url": "https://github.com/acme/degraded-other/pull/202",
+                "headRefName": "feat/teammate-202",
+                "headRefOid": head,
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "updatedAt": "2026-06-01T12:00:00Z",
+                "body": "",
+                "state": "OPEN",
+                "mergedAt": None,
+                "author": {"login": "bob"},
+                "mergeCommit": None,
+            }, ""
+        if args[:2] == ["pr", "checks"]:
+            return [{"name": "ci", "state": "SUCCESS", "bucket": "pass", "link": ""}], ""
+        if args[:1] == ["api"]:
+            return {"check_runs": []}, ""
+        return None, "GraphQL: API rate limit exceeded"
+
+    monkeypatch.setattr(sp, "_gh_json_result", fake_gh_result)
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/degraded-other", "--out", str(out_dir), "--skip-qodo"])
+    assert rc == 0
+
+    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert [p["number"] for p in data["prs"]] == [101]
+
+
+def test_run_refresh_keeps_unreadable_worktree_pr_visible_without_cleanup_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable worktree PR with no prior card stays visible in no_pr without a bogus cleanup warning."""
+    repo_dir = tmp_path / "unreadable-wt-repo"
+    head = _init_git_repo(repo_dir, with_stage=False)
+    out_dir = tmp_path / "out"
+
+    _stub_isolated_main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        sp,
+        "stage_members",
+        lambda _p, _r: [
+            {
+                "worktree": str(repo_dir / ".worktrees" / "pr-305"),
+                "branch": "feat/pr-305",
+                "local_sha": head,
+                "remote_sha": head,
+                "pr": 305,
+                "pr_state": "OPEN",
+                "pr_head": head,
+                "reason": "active",
+                "dirty": False,
+                "changed_files": 0,
+            }
+        ],
+    )
+
+    def fake_gh_result(args: list[str], **_kw: Any) -> tuple[Any | None, str]:
+        if args[:2] == ["pr", "list"]:
+            return [], ""
+        return None, "HTTP 503: Service Unavailable"
+
+    monkeypatch.setattr(sp, "_gh_json_result", fake_gh_result)
+
+    rc = sp.main(["--repo-path", str(repo_dir), "--repo", "acme/unreadable-wt", "--out", str(out_dir), "--skip-qodo"])
+    assert rc == 0
+
+    data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert len(data["no_pr"]) == 1
+    assert data["no_pr"][0]["branch"] == "feat/pr-305"
+    assert "unreadable" in data["no_pr"][0]["reason"]
+    assert "due for cleanup" not in data["no_pr"][0]["reason"]
 
 
 def test_run_refresh_empty_pr_list_on_success_is_not_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
