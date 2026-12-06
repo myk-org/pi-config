@@ -162,12 +162,15 @@ describe("Real `trail` binary end-to-end", { skip: SKIP }, () => {
       assert.match(c.status.at(-1)?.text ?? "", /✓ synced/, "session_start reports the freshly built map as ready");
 
       const event = promptEvent(PROMPT);
-      await mock.handlers.get("before_agent_start")![0](event, c);
+      const result = await mock.handlers.get("before_agent_start")![0](event, c);
       assert.equal(log.exits.at(-1)?.decision, "injected", "the real `trail ask` returned hits for this prompt");
       assert.equal(log.enters.at(-1)?.querySource, "prompt");
-      const section = String(event.systemPromptOptions.sections.trail ?? "");
+      assert.equal(event.systemPromptOptions.sections.trail, undefined, "per-turn hits stay outside cached sections");
+      assert.equal(result?.message?.customType, "trail-turn-context");
+      assert.equal(result?.message?.display, false);
+      const section = String(result?.message?.content ?? "");
       // Real CLI pointer shape (`src/auth.ts:L3-L6`), not the stubbed `path:12`.
-      assert.match(section, /src\/auth\.ts:L?\d+/, "the injected section carries a live file:line pointer for the file");
+      assert.match(section, /src\/auth\.ts:L?\d+/, "the injected message carries a live file:line pointer for the file");
       assert.match(event.systemPromptOptions.promptGuidelines.join("\n"), /trail_find_code/);
       assert.match(c.status.at(-1)?.text ?? "", /✓ synced/, "state is ready after a successful retrieval");
 
