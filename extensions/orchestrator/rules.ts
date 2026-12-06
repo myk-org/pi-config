@@ -425,7 +425,10 @@ function markLazyRulesDelivered(state: RulesSessionState, rules: LazyRule[]): vo
 export function registerRules(
   pi: ExtensionAPI,
   getAsyncJobs?: () => Array<{ id: string; agent: string; name?: string; task: string; status: string; startedAt: number }>,
-  options?: { packageRulesDir?: string },
+  options?: {
+    packageRulesDir?: string;
+    vectorSearchFn?: typeof import("./memory-embeddings.js").vectorSearch;
+  },
 ): void {
   const isSubagent = process.env.PI_SUBAGENT_CHILD === "1";
   let rebuildDone = false;
@@ -910,19 +913,26 @@ export function registerRules(
     }
 
     // 3b. Auto-inject contextually relevant memories via vector search (~2.5ms, in-process).
-    // Session-scoped/expired entries AND entries already emitted verbatim in
-    // `# Project Memory` are excluded so pinned/high-score entries are not injected twice.
+    // Session-scoped/expired entries, entries already emitted verbatim in
+    // `# Project Memory`, and entries already injected earlier in the active
+    // uncompacted session transcript are excluded before top-K selection so
+    // already-injected entries neither repeat nor hide fresh matches (#1683).
     if (shouldSearch) {
       const data = await ensurePreloaded();
       if (data && data.topicEntries.length > 0) {
         try {
-          const { vectorSearch } = await import("./memory-embeddings.js");
+          const vectorSearch = options?.vectorSearchFn ?? (await import("./memory-embeddings.js")).vectorSearch;
           const { canonicalTopicLine } = await import("./memory-tree.js");
           const { entryHash, isEntryActiveForSession } = await import("./memory-scoring.js");
           const sessionId = (ctx as any).sessionManager?.getSessionId?.();
+          let skippedPreFiltered = 0;
           const entries = data.topicEntries.filter((te) => {
             const canon = canonicalTopicLine(te);
             if (emittedMemoryKeys.has(canon)) return false;
+            if (state.injectedContextualMemories.has(canon)) {
+              skippedPreFiltered += 1;
+              return false;
+            }
             return isEntryActiveForSession(data.scores.entries[entryHash(canon)], sessionId);
           });
           if (entries.length > 0) {
@@ -940,7 +950,7 @@ export function registerRules(
             const injectThreshold = Number(getSetting(ctx.cwd, "memory_inject_similarity")) || 0.65;
             const relevant: typeof results = [];
             const turnMemoryKeys = new Set<string>();
-            let skippedDuplicates = 0;
+            let skippedDuplicates = skippedPreFiltered;
             for (const r of results) {
               if (r.similarity <= injectThreshold) continue;
               const canon = `- [${r.category}] ${r.text}`;
@@ -974,6 +984,12 @@ export function registerRules(
               state.lastInjectedMemories = relevant;
               log.info("memory_injected", relevant.length);
             }
+          } else if (skippedPreFiltered > 0) {
+            log.debug("contextual_memories_deduplicated", {
+              sessionKey,
+              skipped: skippedPreFiltered,
+              injected: 0,
+            });
           }
         } catch (e: any) { log.debug("vector search auto-inject failed:", e?.message?.slice(0, 100)); }
       }
@@ -985,7 +1001,15 @@ export function registerRules(
       try {
         const { searchSessions } = await import("./session-search.js");
         const currentSessionId = (ctx as any).sessionManager?.getSessionId?.() || undefined;
-        const sessionResults = searchSessions(ctx.cwd, prompt, 3, { excludeSessionId: currentSessionId });
+        const maxPastSessions = 3;
+        // Over-fetch by already-injected count so fresh lower-ranked sessions
+        // are not hidden behind entries already present in the transcript.
+        const sessionResults = searchSessions(
+          ctx.cwd,
+          prompt,
+          maxPastSessions + state.injectedPastSessions.size,
+          { excludeSessionId: currentSessionId },
+        );
         const freshSessions: Array<{ timestamp: string; sessionId: string; sanitizedSnippet: string }> = [];
         const turnSessionKeys = new Set<string>();
         let skippedSessions = 0;
@@ -1002,6 +1026,7 @@ export function registerRules(
             sessionId: r.sessionId,
             sanitizedSnippet,
           });
+          if (freshSessions.length >= maxPastSessions) break;
         }
         if (skippedSessions > 0) {
           log.debug("past_sessions_deduplicated", {
