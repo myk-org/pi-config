@@ -311,9 +311,6 @@ function isSocialCloser(text: string): boolean {
   return false;
 }
 
-/** Track last injected memories for usage detection in turn_end */
-let lastInjectedMemories: { text: string; category: string; similarity: number }[] = [];
-
 /** Log what memories were auto-injected for retrieval telemetry.
  *  Uses JsonlAppendLog — seq/ts added automatically, size-based truncation built-in. */
 function logMemoryInjection(
@@ -373,6 +370,12 @@ interface RulesSessionState {
   pendingLazyRules: Map<string, LazyRule>;
   /** Undelivered lazy rules matched on specific tool_call IDs. */
   pendingLazyRulesByCallId: Map<string, LazyRule[]>;
+  /** Canonical `- [category] text` keys of contextual memories already injected in the active uncompacted transcript. */
+  injectedContextualMemories: Set<string>;
+  /** Keys (`${sessionId}\0${sanitizedSnippet}`) of past-session entries already injected in the active uncompacted transcript. */
+  injectedPastSessions: Set<string>;
+  /** Contextual memories injected on the most recent turn (for turn_end usage telemetry). */
+  lastInjectedMemories: { text: string; category: string; similarity: number }[];
 }
 
 const SESSION_STATES_MAX = 32;
@@ -444,7 +447,10 @@ function markLazyRulesDelivered(state: RulesSessionState, rules: LazyRule[]): vo
 export function registerRules(
   pi: ExtensionAPI,
   getAsyncJobs?: () => Array<{ id: string; agent: string; name?: string; task: string; status: string; startedAt: number }>,
-  options?: { packageRulesDir?: string },
+  options?: {
+    packageRulesDir?: string;
+    vectorSearchFn?: typeof import("./memory-embeddings.js").vectorSearch;
+  },
 ): void {
   const isSubagent = process.env.PI_SUBAGENT_CHILD === "1";
   let rebuildDone = false;
@@ -464,6 +470,9 @@ export function registerRules(
       deliveredLazyRules: new Set<string>(),
       pendingLazyRules: new Map<string, LazyRule>(),
       pendingLazyRulesByCallId: new Map<string, LazyRule[]>(),
+      injectedContextualMemories: new Set<string>(),
+      injectedPastSessions: new Set<string>(),
+      lastInjectedMemories: [],
     };
     setBounded(sessionStates, key, fresh, SESSION_STATES_MAX);
     return fresh;
@@ -579,6 +588,23 @@ export function registerRules(
       reason: (event as any)?.reason,
       fromExtension: (event as any)?.fromExtension,
     });
+  });
+
+  // Tree navigation (/tree) can rewind/switch to a branch that predates prior
+  // per-turn injections, so clear contextual/session dedup sets cleanly (#1683).
+  pi.on("session_tree", async (event, ctx) => {
+    const sessionKey = resolveBridgeSessionKey(ctx);
+    const state = sessionStates.get(sessionKey);
+    if (state) {
+      state.injectedContextualMemories.clear();
+      state.injectedPastSessions.clear();
+      state.lastInjectedMemories = [];
+      log.debug("session_tree_dedup_cleared", {
+        sessionKey,
+        newLeafId: (event as any)?.newLeafId ?? null,
+        oldLeafId: (event as any)?.oldLeafId ?? null,
+      });
+    }
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
@@ -889,6 +915,17 @@ export function registerRules(
     }
 
     // 3. Per-turn dynamic context (delivered outside the cached system-prompt prefix):
+    const opts = (event as any).systemPromptOptions;
+    const forced = opts?.forceSystemPrompt !== undefined;
+    const sections = opts?.sections;
+    // Dynamic context is persisted into the session transcript only when delivered
+    // as a hidden `orchestrator-turn-context` message; forced-prompt fallbacks are
+    // ephemeral per turn so they must not populate transcript dedup sets (#1683).
+    const persistTurnContext = !forced && Boolean(sections && typeof sections === "object");
+
+    if (!isSubagent) {
+      state.lastInjectedMemories = [];
+    }
 
     // 3a. Ticking async agent status — only emitted when jobs are running, or once
     // on a running → 0 transition so idle turns carry zero dynamic overhead (#1414).
@@ -911,21 +948,30 @@ export function registerRules(
     }
 
     // 3b. Auto-inject contextually relevant memories via vector search (~2.5ms, in-process).
-    // Session-scoped/expired entries AND entries already emitted verbatim in
-    // `# Project Memory` are excluded so pinned/high-score entries are not injected twice.
+    // Session-scoped/expired entries, entries already emitted verbatim in
+    // `# Project Memory`, and entries already injected earlier in the active
+    // uncompacted session transcript are excluded before top-K selection so
+    // already-injected entries neither repeat nor hide fresh matches (#1683).
     if (shouldSearch) {
       const data = await ensurePreloaded();
       if (data && data.topicEntries.length > 0) {
         try {
-          const { vectorSearch } = await import("./memory-embeddings.js");
+          const vectorSearch = options?.vectorSearchFn ?? (await import("./memory-embeddings.js")).vectorSearch;
           const { canonicalTopicLine } = await import("./memory-tree.js");
           const { entryHash, isEntryActiveForSession } = await import("./memory-scoring.js");
           const sessionId = (ctx as any).sessionManager?.getSessionId?.();
+          let skippedPreFiltered = 0;
           const entries = data.topicEntries.filter((te) => {
             const canon = canonicalTopicLine(te);
             if (emittedMemoryKeys.has(canon)) return false;
+            if (state.injectedContextualMemories.has(canon)) {
+              skippedPreFiltered += 1;
+              return false;
+            }
             return isEntryActiveForSession(data.scores.entries[entryHash(canon)], sessionId);
           });
+          let skippedDuplicates = skippedPreFiltered;
+          let injectedCount = 0;
           if (entries.length > 0) {
             const topK = getQueryClassBias(queryClass).vectorTopK;
             const boostCats = new Set(getQueryClassBias(queryClass).boostCategories);
@@ -939,37 +985,98 @@ export function registerRules(
                 : entries;
             const results = await vectorSearch(ctx.cwd, prompt, searchPool, topK);
             const injectThreshold = Number(getSetting(ctx.cwd, "memory_inject_similarity")) || 0.65;
-            const relevant = results.filter((r) => {
-              if (r.similarity <= injectThreshold) return false;
-              return !emittedMemoryKeys.has(`- [${r.category}] ${r.text}`);
-            });
+            const relevant: typeof results = [];
+            const turnMemoryKeys = new Set<string>();
+            for (const r of results) {
+              if (r.similarity <= injectThreshold) continue;
+              const canon = `- [${r.category}] ${r.text}`;
+              if (emittedMemoryKeys.has(canon)) continue;
+              if (state.injectedContextualMemories.has(canon) || turnMemoryKeys.has(canon)) {
+                skippedDuplicates += 1;
+                continue;
+              }
+              turnMemoryKeys.add(canon);
+              relevant.push(r);
+            }
             if (relevant.length > 0) {
+              injectedCount = relevant.length;
+              if (persistTurnContext) {
+                for (const canon of turnMemoryKeys) {
+                  state.injectedContextualMemories.add(canon);
+                }
+              }
               log.info("context_injected", "contextual_memories");
               const contextMemories = "# Contextually Relevant Memories\n\n" +
                 relevant.map(r => `- [${r.category}] ${r.text} (similarity: ${r.similarity.toFixed(3)})`).join("\n");
               dynamicBlocks.push(contextMemories);
-              // Retrieval telemetry — track what was injected
+              // Retrieval telemetry — track only memories actually injected this turn
               logMemoryInjection(ctx.cwd, prompt, relevant, queryClass);
-              lastInjectedMemories = relevant;
+              state.lastInjectedMemories = relevant;
               log.info("memory_injected", relevant.length);
             }
+          }
+          if (skippedDuplicates > 0) {
+            log.debug("contextual_memories_deduplicated", {
+              sessionKey,
+              skipped: skippedDuplicates,
+              injected: injectedCount,
+            });
           }
         } catch (e: any) { log.debug("vector search auto-inject failed:", e?.message?.slice(0, 100)); }
       }
     }
 
-    // 3c. Auto-inject relevant session history (keyword search, zero LLM cost)
+    // 3c. Auto-inject relevant session history (keyword search, zero LLM cost),
+    // skipping session+snippet entries already injected in the active uncompacted transcript (#1683).
     if (shouldSearch) {
       try {
         const { searchSessions } = await import("./session-search.js");
         const currentSessionId = (ctx as any).sessionManager?.getSessionId?.() || undefined;
-        const sessionResults = searchSessions(ctx.cwd, prompt, 3, { excludeSessionId: currentSessionId });
-        if (sessionResults.length > 0) {
+        const maxPastSessions = 3;
+        // Over-fetch by already-injected count so fresh lower-ranked sessions
+        // are not hidden behind entries already present in the transcript.
+        const sessionResults = searchSessions(
+          ctx.cwd,
+          prompt,
+          maxPastSessions + state.injectedPastSessions.size,
+          { excludeSessionId: currentSessionId },
+        );
+        const freshSessions: Array<{ timestamp: string; sessionId: string; sanitizedSnippet: string }> = [];
+        const turnSessionKeys = new Set<string>();
+        let skippedSessions = 0;
+        for (const r of sessionResults) {
+          const sanitizedSnippet = r.snippet.replace(/[`$]/g, "");
+          const key = `${r.sessionId}\0${sanitizedSnippet}`;
+          if (state.injectedPastSessions.has(key) || turnSessionKeys.has(key)) {
+            skippedSessions += 1;
+            continue;
+          }
+          turnSessionKeys.add(key);
+          freshSessions.push({
+            timestamp: r.timestamp,
+            sessionId: r.sessionId,
+            sanitizedSnippet,
+          });
+          if (freshSessions.length >= maxPastSessions) break;
+        }
+        if (skippedSessions > 0) {
+          log.debug("past_sessions_deduplicated", {
+            sessionKey,
+            skipped: skippedSessions,
+            injected: freshSessions.length,
+          });
+        }
+        if (freshSessions.length > 0) {
+          if (persistTurnContext) {
+            for (const key of turnSessionKeys) {
+              state.injectedPastSessions.add(key);
+            }
+          }
           log.info("context_injected", "session_history");
           const sessionContext = "# Relevant Past Sessions\n\n" +
             "Automatically retrieved from past conversation summaries:\n\n" +
-            sessionResults.map(r =>
-              `- **${r.timestamp.split("T")[0]}** (${r.sessionId.slice(0, 8)}): ${r.snippet.replace(/[`$]/g, "")}`
+            freshSessions.map(r =>
+              `- **${r.timestamp.split("T")[0]}** (${r.sessionId.slice(0, 8)}): ${r.sanitizedSnippet}`
             ).join("\n");
           dynamicBlocks.push(sessionContext);
           // Telemetry — log session injections via JsonlAppendLog
@@ -977,7 +1084,7 @@ export function registerRules(
             getTelemetryLog(ctx.cwd).append({
               event: "session-inject",
               prompt: prompt?.slice(0, 200),
-              sessionCount: sessionResults.length,
+              sessionCount: freshSessions.length,
             });
           } catch (e: any) { log.debug("session telemetry write failed:", e?.message?.slice(0, 100)); }
         }
@@ -1025,10 +1132,7 @@ export function registerRules(
     // prompt prefix remains byte-identical across turns (#1414). Deliver all
     // per-turn dynamic context in a non-displayed custom message appended
     // after the user prompt so prefix caches stay warm on every provider.
-    const opts = (event as any).systemPromptOptions;
-    const forced = opts?.forceSystemPrompt !== undefined;
-    const sections = opts?.sections;
-    if (!forced && sections && typeof sections === "object") {
+    if (persistTurnContext && sections) {
       if (baseRules) sections.orchestrator_rules = baseRules.trim();
       if (memories) sections.project_memory = memories.trim();
       if (dynamicContent) {
@@ -1060,23 +1164,24 @@ export function registerRules(
     // Retrieval telemetry — detect if injected memories were used in the response.
     // Aborted or errored runs produce truncated responses — counting them as
     // "memory unused" would skew the telemetry (issue #915).
+    const turnState = sessionStates.get(resolveBridgeSessionKey(ctx));
     const outcome = (_event as any).outcome as string | undefined;
     if (outcome === "aborted" || outcome === "error") {
-      lastInjectedMemories = [];
+      if (turnState) turnState.lastInjectedMemories = [];
     }
     try {
       const response = (_event as any).response || (_event as any).assistantMessage || "";
-      if (response && lastInjectedMemories.length > 0) {
+      if (response && turnState && turnState.lastInjectedMemories.length > 0) {
         const responseLower = typeof response === "string" ? response.toLowerCase() : "";
         if (responseLower.length > 50) {
-          const used = lastInjectedMemories.filter(m =>
+          const used = turnState.lastInjectedMemories.filter(m =>
             responseLower.includes(m.text.toLowerCase().slice(0, 40))
           );
-          if (used.length > 0 || lastInjectedMemories.length > 0) {
-            logMemoryUsage(ctx.cwd, lastInjectedMemories, used);
+          if (used.length > 0 || turnState.lastInjectedMemories.length > 0) {
+            logMemoryUsage(ctx.cwd, turnState.lastInjectedMemories, used);
           }
         }
-        lastInjectedMemories = [];
+        turnState.lastInjectedMemories = [];
       }
     } catch (e: any) { log.debug("telemetry usage detection failed:", e?.message?.slice(0, 100)); }
 
