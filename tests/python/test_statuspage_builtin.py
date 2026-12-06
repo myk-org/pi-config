@@ -4895,6 +4895,17 @@ def test_run_refresh_excludes_other_author_worktree_pr_when_list_fails(
     assert [p["number"] for p in data["prs"]] == [101]
 
 
+def test_current_gh_login_prefers_live_api_user_over_fallback_reports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live `gh api user` overrides stale fallback_reports authors after an account switch."""
+    monkeypatch.setattr(
+        sp,
+        "_gh_json_result",
+        lambda args, **_kw: ({"login": "carol"}, "") if args == ["api", "user"] else (None, "err"),
+    )
+
+    assert sp._current_gh_login([], fallback_reports=[{"author": "alice"}]) == "carol"
+
+
 def test_run_refresh_keeps_unreadable_worktree_pr_visible_without_cleanup_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

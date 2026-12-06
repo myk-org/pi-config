@@ -373,20 +373,22 @@ def _current_gh_login(
     listed: Sequence[dict[str, Any]],
     fallback_reports: Sequence[dict[str, Any]] = (),
 ) -> str:
-    """Resolve the authenticated GitHub login from ``listed``, prior reports, or ``gh api user``."""
+    """Resolve the authenticated GitHub login from ``listed``, ``gh api user``, or prior reports."""
     for item in listed:
-        if isinstance(item, dict):
-            login = _extract_author_login(item.get("author"))
-            if login:
-                return login
-    for item in fallback_reports:
         if isinstance(item, dict):
             login = _extract_author_login(item.get("author"))
             if login:
                 return login
     user = gh_json(["api", "user"])
     if isinstance(user, dict):
-        return str(user.get("login") or "").strip()
+        login = str(user.get("login") or "").strip()
+        if login:
+            return login
+    for item in fallback_reports:
+        if isinstance(item, dict):
+            login = _extract_author_login(item.get("author"))
+            if login:
+                return login
     return ""
 
 
