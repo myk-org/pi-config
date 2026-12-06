@@ -1937,20 +1937,6 @@ def _is_pid_alive(pid: Any) -> bool:
     return True
 
 
-def _is_supervisor_pid_alive(pid: Any) -> bool:
-    """Verify ``pid`` is a live ``coms-peer-supervisor.mjs`` process (guards PID reuse)."""
-    if not _is_positive_int(pid):
-        return False
-    proc_cmdline = Path(f"/proc/{pid}/cmdline")
-    try:
-        if proc_cmdline.exists():
-            cmdline = proc_cmdline.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-            return "coms-peer-supervisor.mjs" in cmdline
-    except OSError:
-        return False
-    return _is_pid_alive(pid)
-
-
 def _is_supervised_pidash_peer(raw: dict[str, Any]) -> bool:
     """Return True for supervised COMS peers in a PiDash /api/peers payload."""
     supervised = raw.get("supervised")
@@ -2006,10 +1992,9 @@ def _is_supervised_disk_peer(
             continue
         rec_child_pid = rec.get("childPid") if _is_positive_int(rec.get("childPid")) else None
         rec_session_id = str(rec.get("piSessionId") or rec.get("session") or "").strip()
-        matches_instance = (rec_child_pid is not None and rec_child_pid in (raw_pid, raw_host_pid)) or (
+        if (rec_child_pid is not None and rec_child_pid in (raw_pid, raw_host_pid)) or (
             bool(raw_session_id) and rec_session_id == raw_session_id
-        )
-        if matches_instance or _is_supervisor_pid_alive(rec.get("pid")):
+        ):
             return True
     return False
 

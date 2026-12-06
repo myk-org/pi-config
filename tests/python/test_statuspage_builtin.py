@@ -3602,11 +3602,11 @@ def test_statuspage_prune_keeps_repo_on_transient_os_error(
         thread.join(timeout=5)
 
 
-def test_collect_coms_peers_pidash_excludes_interactive_tui_and_keeps_supervised(
+def test_collect_coms_peers_pidash_excludes_interactive_tui_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """PiDash /api/peers path excludes interactive main Pi sessions and keeps native + Podman supervised peers."""
-    repo = tmp_path / "demo-repo"
+    """PiDash /api/peers path omits interactive main Pi sessions (`supervised: False`)."""
+    repo = tmp_path / "demo-tui-repo"
     repo.mkdir()
     slug = sp.coms_cwd_slugs(repo)[0]
 
@@ -3616,14 +3616,35 @@ def test_collect_coms_peers_pidash_excludes_interactive_tui_and_keeps_supervised
                 "project": slug,
                 "peers": [
                     {
-                        "name": "demo-repo",
+                        "name": "demo-tui-repo",
                         "project": slug,
                         "alive": True,
                         "supervised": False,
                         "busy": True,
                         "cwd": str(repo),
                         "model": "gemini-4-neon",
-                    },
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    assert sp.collect_coms_peers(repo) == []
+
+
+def test_collect_coms_peers_pidash_keeps_native_supervised_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path retains native supervised peers without a container."""
+    repo = tmp_path / "demo-native-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
                     {
                         "name": "native-worker",
                         "project": slug,
@@ -3632,7 +3653,30 @@ def test_collect_coms_peers_pidash_excludes_interactive_tui_and_keeps_supervised
                         "busy": False,
                         "cwd": str(repo),
                         "model": "claude-sonnet",
-                    },
+                    }
+                ],
+            }
+        return []
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    peers = sp.collect_coms_peers(repo)
+    assert [p["name"] for p in peers] == ["native-worker"]
+    assert "container" not in peers[0]
+
+
+def test_collect_coms_peers_pidash_keeps_podman_supervised_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PiDash /api/peers path retains Podman supervised peers and preserves their container name."""
+    repo = tmp_path / "demo-podman-repo"
+    repo.mkdir()
+    slug = sp.coms_cwd_slugs(repo)[0]
+
+    def fake_fetch(url_path: str, _timeout: float = 2.0) -> Any:
+        if url_path.startswith("/api/peers?"):
+            return {
+                "project": slug,
+                "peers": [
                     {
                         "name": "podman-worker",
                         "project": slug,
@@ -3642,18 +3686,15 @@ def test_collect_coms_peers_pidash_excludes_interactive_tui_and_keeps_supervised
                         "container": "pi-peer-demo-podman-worker-12345678",
                         "cwd": str(repo),
                         "model": "gemini-4-neon",
-                    },
+                    }
                 ],
             }
-        if url_path == "/api/sessions":
-            return []
-        return None
+        return []
 
     monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
     peers = sp.collect_coms_peers(repo)
-    assert [p["name"] for p in peers] == ["podman-worker", "native-worker"]
+    assert [p["name"] for p in peers] == ["podman-worker"]
     assert peers[0]["container"] == "pi-peer-demo-podman-worker-12345678"
-    assert "container" not in peers[1]
 
 
 def test_collect_coms_peers_pidash_legacy_payload_falls_back_to_container(
@@ -3844,9 +3885,11 @@ def test_collect_coms_peers_disk_fallback_ignores_retired_supervision_record(tmp
     assert sp.collect_coms_peers(repo, coms_root=coms_projects) == []
 
 
-def test_collect_coms_peers_disk_fallback_ignores_stale_unmatched_supervision_record(tmp_path: Path) -> None:
-    """Disk fallback ignores a stale unretired record whose PIDs/session do not match and PID is not a supervisor."""
-    repo = tmp_path / "disk-stale-repo"
+def test_collect_coms_peers_disk_fallback_excludes_interactive_sharing_name_with_live_supervisor(
+    tmp_path: Path,
+) -> None:
+    """Disk fallback excludes an interactive agent sharing a name with a live supervisor unless PID/session matches."""
+    repo = tmp_path / "disk-shared-name-repo"
     repo.mkdir()
     slug = sp.coms_cwd_slugs(repo)[0]
     coms_dir = tmp_path / "coms"
@@ -3856,23 +3899,23 @@ def test_collect_coms_peers_disk_fallback_ignores_stale_unmatched_supervision_re
     agents_dir.mkdir(parents=True)
     peers_dir.mkdir(parents=True)
 
-    (agents_dir / "stale-name.json").write_text(
+    (agents_dir / "interactive.json").write_text(
         json.dumps({
-            "name": "stale-name",
+            "name": "shared-name",
             "pid": os.getpid(),
-            "pi_session_id": "tui-sess-new",
+            "pi_session_id": "tui-sess",
             "cwd": str(repo),
             "origin": "auto",
         }),
         encoding="utf-8",
     )
-    (peers_dir / f"stale-name@{slug}.json").write_text(
+    (peers_dir / f"shared-name@{slug}.json").write_text(
         json.dumps({
-            "cname": "stale-name",
+            "cname": "shared-name",
             "project": slug,
-            "pid": os.getpid(),  # pytest process, NOT coms-peer-supervisor.mjs
-            "childPid": 999998,
-            "piSessionId": "old-peer-sess",
+            "pid": os.getppid(),
+            "childPid": 999997,
+            "piSessionId": "supervised-sess",
         }),
         encoding="utf-8",
     )

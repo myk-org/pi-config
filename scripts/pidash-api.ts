@@ -427,7 +427,7 @@ export function collectPeers(deps: PidashApiDeps, projectParam: string | null, c
         container && sup?.container === container && Number.isInteger(sup?.childPid) && (sup.childPid as number) > 0
           ? (sup.childPid as number)
           : (row.hostPid ?? null);
-      const supervised = activeSupervisedKeys.has(`${row.project}::${row.name}`);
+      const supervised = supMatchesRow || Boolean(rowContainer);
       const parentSessionId =
         (typeof sup?.parentSessionId === "string" && sup.parentSessionId.trim() ? sup.parentSessionId.trim() : null)
         ?? findClientParentSessionId(row, container);

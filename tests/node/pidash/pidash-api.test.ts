@@ -735,6 +735,124 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(peer.supervised, false);
   });
 
+  it("sets supervised false on /api/peers when only a retired record matches the peer PID", async () => {
+    const now = 1_750_000_000_000;
+    const deps = makeBaseDeps(tmpRoot, { now: () => now });
+    const reg = new ComsRegistry(deps.comsDir!);
+    const sock = path.join(deps.comsDir!, "sockets", "retired-pid-reuse.sock");
+    fs.mkdirSync(path.dirname(sock), { recursive: true });
+    fs.writeFileSync(sock, "");
+
+    reg.writeEntryAtomic(
+      {
+        coms_session_id: "sid-tui-reused-pid",
+        name: "retired-worker",
+        purpose: "",
+        model: "claude-sonnet",
+        color: "#fff",
+        pid: process.pid,
+        endpoint: sock,
+        cwd: tmpRoot,
+        started_at: new Date(now - 10_000).toISOString(),
+        heartbeat_at: new Date(now - 1_000).toISOString(),
+        explicit: true,
+        version: 1,
+        busy: false,
+      },
+      "proj-a",
+    );
+    fs.mkdirSync(reg.peersDir(), { recursive: true });
+    fs.writeFileSync(
+      path.join(reg.peersDir(), "retired-worker@proj-a.json"),
+      JSON.stringify({
+        cname: "retired-worker",
+        project: "proj-a",
+        pid: 999991,
+        childPid: process.pid,
+        exitedAt: new Date(now - 20_000).toISOString(),
+        startedAt: new Date(now - 60_000).toISOString(),
+      }),
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, { urlPath: "/api/peers?project=proj-a" });
+    assert.equal(response.statusCode, 200);
+    const peer = response.json().peers.find((p: any) => p.name === "retired-worker");
+    assert.ok(peer);
+    assert.equal(peer.supervised, false);
+  });
+
+  it("keeps supervised false on /api/peers for an interactive row sharing name and project with a live supervised peer", async () => {
+    const now = 1_750_000_000_000;
+    const deps = makeBaseDeps(tmpRoot, { now: () => now });
+    const reg = new ComsRegistry(deps.comsDir!);
+    const sockSup = path.join(deps.comsDir!, "sockets", "shared-sup.sock");
+    const sockTui = path.join(deps.comsDir!, "sockets", "shared-tui.sock");
+    fs.mkdirSync(path.dirname(sockSup), { recursive: true });
+    fs.writeFileSync(sockSup, "");
+    fs.writeFileSync(sockTui, "");
+
+    reg.writeEntryAtomic(
+      {
+        coms_session_id: "sid-shared-sup",
+        name: "shared-name",
+        purpose: "supervised",
+        model: "gemini-4-neon",
+        color: "#fff",
+        pid: process.pid,
+        pi_session_id: "sess-supervised",
+        endpoint: sockSup,
+        cwd: tmpRoot,
+        started_at: new Date(now - 10_000).toISOString(),
+        heartbeat_at: new Date(now - 1_000).toISOString(),
+        explicit: true,
+        version: 1,
+        busy: false,
+      },
+      "proj-a",
+    );
+    reg.writeEntryAtomic(
+      {
+        coms_session_id: "sid-shared-tui",
+        name: "shared-name",
+        purpose: "interactive",
+        model: "claude-sonnet",
+        color: "#000",
+        pid: process.ppid,
+        pi_session_id: "sess-interactive",
+        endpoint: sockTui,
+        cwd: tmpRoot,
+        started_at: new Date(now - 5_000).toISOString(),
+        heartbeat_at: new Date(now - 1_000).toISOString(),
+        explicit: true,
+        version: 1,
+        busy: false,
+      },
+      "proj-a",
+    );
+    fs.mkdirSync(reg.peersDir(), { recursive: true });
+    fs.writeFileSync(
+      path.join(reg.peersDir(), "shared-name@proj-a.json"),
+      JSON.stringify({
+        cname: "shared-name",
+        project: "proj-a",
+        pid: 999993,
+        childPid: process.pid,
+        piSessionId: "sess-supervised",
+        startedAt: new Date(now - 10_000).toISOString(),
+      }),
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, { urlPath: "/api/peers?project=proj-a" });
+    assert.equal(response.statusCode, 200);
+    const peers = response.json().peers as Array<any>;
+    const supervisedRow = peers.find((p) => p.purpose === "supervised");
+    const interactiveRow = peers.find((p) => p.purpose === "interactive");
+    assert.equal(supervisedRow?.supervised, true);
+    assert.equal(interactiveRow?.supervised, false);
+  });
+
   it("returns legacy bare array on /api/peers when format=array is requested", async () => {
     const router = createPidashApiRouter(seedPeersFixture());
     const { response } = await invokeRouter(router, { urlPath: "/api/peers?format=array" });
