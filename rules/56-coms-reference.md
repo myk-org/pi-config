@@ -1,4 +1,5 @@
 ---
+requires: coms_active
 alwaysApply: false
 tools: ["coms_*"]
 keywords: ["coms", "peer*", "spawn*"]

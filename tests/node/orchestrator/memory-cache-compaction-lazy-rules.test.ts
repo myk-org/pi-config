@@ -1049,7 +1049,24 @@ describe("#1684 COMS core/lazy-reference split", () => {
     }
   });
 
-  it("lazy-loads rules/56-coms-reference.md once per session on prompt mention", async () => {
+  it("skips rules/56-coms-reference.md when coms_active is false", async () => {
+    const cwd = makeTempDir("coms-lazy-inactive-");
+    try {
+      setComsActive(false, "sess-1684-inactive");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1684-inactive" } };
+
+      const ev = makeBeforeAgentStartEvent(cwd, "Spawn subagents for peer review");
+      const res = await beforeStart.fn(ev, ctx);
+      assert.equal(res, undefined, "inactive COMS sessions must not inject COMS reference");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("lazy-loads rules/56-coms-reference.md on prompt mention", async () => {
     const cwd = makeTempDir("coms-lazy-prompt-");
     try {
       setComsActive(true, "sess-1684-prompt");
@@ -1058,21 +1075,49 @@ describe("#1684 COMS core/lazy-reference split", () => {
       const beforeStart = getHandler(handlers, "before_agent_start");
       const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1684-prompt" } };
 
+      const ev = makeBeforeAgentStartEvent(cwd, "Spawn a peer to handle issue #1684");
+      const res = await beforeStart.fn(ev, ctx);
+      assert.ok(res?.message?.content.includes("# Coms Protocol — Detailed Reference"));
+      assert.ok(res?.message?.content.includes("clearPrevious=true"));
+      assert.ok(res?.message?.content.includes("Provision extra untracked/gitignored files into a running Podman peer"));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps base orchestrator_rules byte-identical when lazy-loading rules/56-coms-reference.md", async () => {
+    const cwd = makeTempDir("coms-lazy-prefix-");
+    try {
+      setComsActive(true, "sess-1684-prefix");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1684-prefix" } };
+
       const e1 = makeBeforeAgentStartEvent(cwd, "Summarize the repo layout");
-      const r1 = await beforeStart.fn(e1, ctx);
+      await beforeStart.fn(e1, ctx);
       const base1 = e1.systemPromptOptions.sections.orchestrator_rules;
-      assert.equal(r1, undefined);
 
       const e2 = makeBeforeAgentStartEvent(cwd, "Spawn a peer to handle issue #1684");
-      const r2 = await beforeStart.fn(e2, ctx);
+      await beforeStart.fn(e2, ctx);
       assert.equal(e2.systemPromptOptions.sections.orchestrator_rules, base1, "base prefix must stay byte-identical");
-      assert.ok(r2?.message?.content.includes("# Coms Protocol — Detailed Reference"));
-      assert.ok(r2?.message?.content.includes("clearPrevious=true"));
-      assert.ok(r2?.message?.content.includes("Provision extra untracked/gitignored files into a running Podman peer"));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 
-      const e3 = makeBeforeAgentStartEvent(cwd, "List all COMS peers again");
-      const r3 = await beforeStart.fn(e3, ctx);
-      assert.equal(r3, undefined, "lazy COMS reference must be deduplicated after delivery");
+  it("deduplicates rules/56-coms-reference.md on subsequent matching prompts", async () => {
+    const cwd = makeTempDir("coms-lazy-dedup-prompt-");
+    try {
+      setComsActive(true, "sess-1684-dedup-prompt");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd, sessionManager: { getSessionId: () => "sess-1684-dedup-prompt" } };
+
+      await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "Spawn a peer to handle issue #1684"), ctx);
+      const second = await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "List all COMS peers again"), ctx);
+      assert.equal(second, undefined, "lazy COMS reference must be deduplicated after delivery");
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }
@@ -1105,15 +1150,15 @@ describe("#1684 COMS core/lazy-reference split", () => {
     }
   });
 
-  it("bubbles nested codemode coms_* lazy rules to the parent tool_result", async () => {
-    const cwd = makeTempDir("coms-lazy-codemode-");
+  it("leaves nested codemode tool_result unmutated for QuickJS callers", async () => {
+    const cwd = makeTempDir("coms-lazy-nested-");
     try {
-      setComsActive(true, "sess-1684-codemode");
+      setComsActive(true, "sess-1684-nested");
       const { pi, handlers } = makeMockPi();
       registerRules(pi);
       const onToolCall = getHandler(handlers, "tool_call");
       const onToolResult = getHandler(handlers, "tool_result");
-      const cmCtx = { cwd, sessionManager: { getSessionId: () => "sess-1684-codemode" } };
+      const cmCtx = { cwd, sessionManager: { getSessionId: () => "sess-1684-nested" } };
 
       await onToolCall.fn(
         { type: "tool_call", toolCallId: "cm-1/1", parentToolCallId: "cm-1", toolName: "coms_peer_spawn", input: { cname: "w1" } },
@@ -1131,6 +1176,36 @@ describe("#1684 COMS core/lazy-reference split", () => {
         cmCtx,
       );
       assert.equal(nestedRes, undefined, "nested tool_result must remain unmutated for QuickJS callers");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("bubbles nested codemode coms_* lazy rules to the parent tool_result", async () => {
+    const cwd = makeTempDir("coms-lazy-codemode-");
+    try {
+      setComsActive(true, "sess-1684-codemode");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const onToolCall = getHandler(handlers, "tool_call");
+      const onToolResult = getHandler(handlers, "tool_result");
+      const cmCtx = { cwd, sessionManager: { getSessionId: () => "sess-1684-codemode" } };
+
+      await onToolCall.fn(
+        { type: "tool_call", toolCallId: "cm-1/1", parentToolCallId: "cm-1", toolName: "coms_peer_spawn", input: { cname: "w1" } },
+        cmCtx,
+      );
+      await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "cm-1/1",
+          parentToolCallId: "cm-1",
+          toolName: "coms_peer_spawn",
+          input: { cname: "w1" },
+          content: [{ type: "text", text: '{"ok":true}' }],
+        },
+        cmCtx,
+      );
 
       const outerRes = await onToolResult.fn(
         {
@@ -1144,8 +1219,47 @@ describe("#1684 COMS core/lazy-reference split", () => {
       );
       assert.ok(outerRes?.content[1]?.text.includes("# Coms Protocol — Detailed Reference"));
       assert.ok(outerRes?.content[1]?.text.includes("coms_tasks_create"));
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 
-      // Second codemode call does not re-inject
+  it("deduplicates rules/56-coms-reference.md across repeated codemode calls", async () => {
+    const cwd = makeTempDir("coms-lazy-codemode-dedup-");
+    try {
+      setComsActive(true, "sess-1684-codemode-dedup");
+      const { pi, handlers } = makeMockPi();
+      registerRules(pi);
+      const onToolCall = getHandler(handlers, "tool_call");
+      const onToolResult = getHandler(handlers, "tool_result");
+      const cmCtx = { cwd, sessionManager: { getSessionId: () => "sess-1684-codemode-dedup" } };
+
+      await onToolCall.fn(
+        { type: "tool_call", toolCallId: "cm-1/1", parentToolCallId: "cm-1", toolName: "coms_peer_spawn", input: { cname: "w1" } },
+        cmCtx,
+      );
+      await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "cm-1/1",
+          parentToolCallId: "cm-1",
+          toolName: "coms_peer_spawn",
+          input: { cname: "w1" },
+          content: [{ type: "text", text: '{"ok":true}' }],
+        },
+        cmCtx,
+      );
+      await onToolResult.fn(
+        {
+          type: "tool_result",
+          toolCallId: "cm-1",
+          toolName: "codemode",
+          input: { code: "await tools.coms_peer_spawn({ cname: 'w1' })" },
+          content: [{ type: "text", text: "Script completed" }],
+        },
+        cmCtx,
+      );
+
       await onToolCall.fn(
         { type: "tool_call", toolCallId: "cm-2/1", parentToolCallId: "cm-2", toolName: "coms_send", input: { target: "w1" } },
         cmCtx,
