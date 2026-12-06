@@ -911,11 +911,18 @@ export function createTrailIntegration(options: Options) {
     return result.stdout.slice(0, MAX_BUFFER);
   };
   /**
-   * Inject the durable map-first rule plus this turn's hits into the structured prompt.
-   * Returns a replacement system prompt when structured options are unavailable (an
-   * extension forced the prompt), so the guidance is never silently dropped.
+   * Inject the durable map-first rule into `promptOptions.promptGuidelines`
+   * (cache-stable across turns) and deliver per-turn hits or status notes in a
+   * non-displayed turn message so `systemPromptOptions.sections` stays
+   * byte-identical across turns (#1685).
+   * Returns a replacement system prompt when structured options are unavailable
+   * (an extension forced the prompt), so the guidance is never silently dropped.
    */
-  const inject = (event: any, hits: Hit[], note?: string): { systemPrompt: string } | undefined => {
+  const inject = (
+    event: any,
+    hits: Hit[],
+    note?: string,
+  ): { systemPrompt: string } | { message: { customType: "trail-turn-context"; content: string; display: false } } | undefined => {
     const section = hits.length ? `Starting points for this task (from the Trail code map):\n${pointerText(hits)}` : note;
     const promptOptions = event?.systemPromptOptions;
     // A forced prompt replaces the whole system prompt, so the structured options
@@ -928,8 +935,16 @@ export function createTrailIntegration(options: Options) {
     }
     const add = (list: string[] | undefined, rule: string) => (list ?? []).includes(rule) ? [...(list ?? [])] : [...(list ?? []), rule];
     promptOptions.promptGuidelines = add(promptOptions.promptGuidelines, MAP_RULE);
-    if (section) promptOptions.sections = { ...(promptOptions.sections ?? {}), trail: section };
     log.debug("injection_mode", { mode: "structured", hits: hits.length, section: Boolean(section) });
+    if (section) {
+      return {
+        message: {
+          customType: "trail-turn-context",
+          content: section,
+          display: false,
+        },
+      };
+    }
     return undefined;
   };
   const register = (pi: ExtensionAPI) => {

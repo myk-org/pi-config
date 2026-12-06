@@ -511,7 +511,7 @@ function settingsDisabled(cwd: string): void {
 }
 
 describe("before_agent_start injection", () => {
-  it("injects the block as a prompt section when findings exist", () => {
+  it("delivers the block as a non-displayed turn message without mutating systemPromptOptions.sections (#1685)", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
     fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
     fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
@@ -526,11 +526,43 @@ describe("before_agent_start injection", () => {
       },
       { cwd },
     );
-    assert.equal(result, undefined, "section mutation, not a full prompt replace");
-    assert.match(sections.review_lessons!, /<review-lessons>/);
-    assert.match(sections.review_lessons!, /src\/api\.py \(1×\)/);
+    assert.equal(sections.review_lessons, undefined, "per-turn review lessons never mutate cached sections");
+    assert.deepEqual(sections, {});
+    assert.equal(result?.systemPrompt, undefined);
+    assert.equal(result?.message?.customType, "review-lessons-turn-context");
+    assert.equal(result?.message?.display, false);
+    assert.match(result?.message?.content ?? "", /<review-lessons>/);
+    assert.match(result?.message?.content ?? "", /src\/api\.py \(1×\)/);
   });
-  it("falls back to the legacy return shape when sections are unavailable", () => {
+  it("keeps systemPromptOptions.sections byte-identical across turns with different target paths (#1685)", () => {
+    const cwd = cwdWithDb([
+      [
+        { path: "src/api.py", body: "Missing redaction on the endpoint" },
+        { path: "src/worker.py", body: "Retry loop lacks jitter" },
+      ],
+    ]);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
+    fs.writeFileSync(path.join(cwd, "src", "worker.py"), "y");
+    const { beforeAgentStart } = registerHandlers(cwd);
+    const sections1: Record<string, string> = { orchestrator_rules: "STABLE" };
+    const res1 = beforeAgentStart(
+      { messageType: "user", prompt: "Fix src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: sections1 } },
+      { cwd },
+    );
+    const sections2: Record<string, string> = { orchestrator_rules: "STABLE" };
+    const res2 = beforeAgentStart(
+      { messageType: "user", prompt: "Fix src/worker.py", systemPrompt: "BASE", systemPromptOptions: { sections: sections2 } },
+      { cwd },
+    );
+    assert.deepEqual(sections1, { orchestrator_rules: "STABLE" });
+    assert.deepEqual(sections2, sections1, "sections stay byte-identical across turns");
+    assert.equal(res1?.message?.customType, "review-lessons-turn-context");
+    assert.match(res1?.message?.content ?? "", /src\/api\.py \(1×\)/);
+    assert.equal(res2?.message?.customType, "review-lessons-turn-context");
+    assert.match(res2?.message?.content ?? "", /src\/worker\.py \(1×\)/);
+  });
+  it("falls back to the legacy return shape when systemPromptOptions are unavailable or forceSystemPrompt is set", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
     fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
     fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
@@ -541,6 +573,20 @@ describe("before_agent_start injection", () => {
     );
     assert.deepEqual(Object.keys(result), ["systemPrompt"]);
     assert.match(result.systemPrompt, /^BASE\n\n<review-lessons>/);
+
+    const forcedSections: Record<string, string> = {};
+    const forcedResult = beforeAgentStart(
+      {
+        messageType: "user",
+        prompt: "Fix src/api.py",
+        systemPrompt: "FORCED",
+        systemPromptOptions: { forceSystemPrompt: "FORCED", sections: forcedSections },
+      },
+      { cwd },
+    );
+    assert.deepEqual(Object.keys(forcedResult), ["systemPrompt"]);
+    assert.match(forcedResult.systemPrompt, /^FORCED\n\n<review-lessons>/);
+    assert.deepEqual(forcedSections, {});
   });
   it("includes diff paths when the prompt names none", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
@@ -550,8 +596,10 @@ describe("before_agent_start injection", () => {
       { messageType: "user", prompt: "just do the task", systemPrompt: "BASE", systemPromptOptions: { sections } },
       { cwd },
     );
-    assert.equal(result, undefined);
-    assert.match(sections.review_lessons!, /src\/api\.py/);
+    assert.equal(sections.review_lessons, undefined);
+    assert.equal(result?.message?.customType, "review-lessons-turn-context");
+    assert.equal(result?.message?.display, false);
+    assert.match(result?.message?.content ?? "", /src\/api\.py/);
   });
   it("resolves repo-relative diff paths against the worktree root from a nested session cwd", () => {
     const repo = gitRepoWithBranch();
@@ -566,11 +614,13 @@ describe("before_agent_start injection", () => {
     fs.copyFileSync(path.join(dbCwd, ".pi", "data", "reviews.db"), path.join(dataDir, "reviews.db"));
     const sections: Record<string, string> = {};
     const { beforeAgentStart } = registerHandlers(nested, () => ["src/api.py"]);
-    beforeAgentStart(
+    const result = beforeAgentStart(
       { messageType: "user", prompt: "just do the task", systemPrompt: "BASE", systemPromptOptions: { sections } },
       { cwd: nested },
     );
-    assert.match(sections.review_lessons!, /src\/api\.py \(1×\)/, "diff path matched the DB's repo-relative path");
+    assert.equal(sections.review_lessons, undefined);
+    assert.equal(result?.message?.customType, "review-lessons-turn-context");
+    assert.match(result?.message?.content ?? "", /src\/api\.py \(1×\)/, "diff path matched the DB's repo-relative path");
   });
   it("returns undefined with zero added tokens when nothing is relevant", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "finding" }]]);
@@ -612,8 +662,10 @@ describe("before_agent_start injection", () => {
       },
       { cwd },
     );
-    assert.equal(withText, undefined);
-    assert.match(sections.review_lessons!, /src\/api\.py/);
+    assert.equal(sections.review_lessons, undefined);
+    assert.equal(withText?.message?.customType, "review-lessons-turn-context");
+    assert.equal(withText?.message?.display, false);
+    assert.match(withText?.message?.content ?? "", /src\/api\.py/);
     const noText = beforeAgentStart(
       { messageType: "custom", message: { content: [] }, systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
       { cwd },

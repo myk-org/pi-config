@@ -37,9 +37,10 @@
  * findings for files the agent is about to touch, ranked by per-issue
  * recurrence (same path + title across reviews — distinct issues on one file
  * are counted and rendered separately, never as recurrences of each other):
- * 1. `before_agent_start` system-prompt section (paths named in the prompt +
- *    the issue-branch diff, diff paths resolved against the worktree root so
- *    nested sessions match repo-relative DB paths),
+ * 1. `before_agent_start` non-displayed turn message (`review-lessons-turn-context`,
+ *    preserving prompt-cache prefix stability across turns; paths named in the
+ *    prompt + the issue-branch diff, diff paths resolved against the worktree
+ *    root so nested sessions match repo-relative DB paths),
  * 2. a first-write `tool_result` hint for paths discovered mid-run,
  * 3. a `tool_call` rewrite appending the block to subagent task text —
  *    single mode, `tasks[]` (parallel), and `chain[]` (sequential) alike.
@@ -1674,16 +1675,23 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
         for (const finding of findings) recall.injectedPaths.add(finding.path);
         recall.fullBlockInjected = true;
         log.info("recall_injected_prompt", { paths: findings.length, chars: block.length });
-        // Prefer a custom prompt section (rules.ts pattern — preserves cached
-        // prompt prefixes); fall back to a replacement prompt when a prior
-        // handler forced the whole prompt or sections are unavailable.
+        // Deliver per-turn path-matched review lessons as a non-displayed turn
+        // message (rules.ts / trail.ts pattern — keeps systemPromptOptions.sections
+        // byte-identical across turns so provider prompt caches stay warm, #1685);
+        // fall back to a replacement prompt only when a prior handler forced the
+        // whole prompt or structured prompt options are unavailable.
         const opts = event?.systemPromptOptions;
-        const sections = opts?.sections;
-        if (opts?.forceSystemPrompt === undefined && sections && typeof sections === "object") {
-          sections.review_lessons = block;
-          return;
+        if (opts && typeof opts === "object" && opts.forceSystemPrompt === undefined) {
+          return {
+            message: {
+              customType: "review-lessons-turn-context",
+              content: block,
+              display: false,
+            },
+          };
         }
-        return { systemPrompt: `${event.systemPrompt}\n\n${block}` };
+        const base = typeof event?.systemPrompt === "string" ? event.systemPrompt : "";
+        return { systemPrompt: base ? `${base}\n\n${block}` : block };
       } catch (error: any) {
         log.debug("recall_prompt_failed", { reason: String(error?.message ?? error).slice(0, 300) });
         return undefined;

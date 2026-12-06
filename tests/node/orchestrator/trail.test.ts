@@ -136,8 +136,11 @@ describe("Trail enablement, trust, and startup", () => {
     assert.equal(child.tools.has("trail_blast_radius"), false);
     assert.equal(child.calls.length, 0);
     const event = promptEvent("Explain how authentication sessions are validated");
-    await child.handlers.get("before_agent_start")![0](event, ctx());
-    assert.match(event.systemPromptOptions.sections.trail, /trail/i);
+    const result = await child.handlers.get("before_agent_start")![0](event, ctx());
+    assert.equal(event.systemPromptOptions.sections.trail, undefined);
+    assert.equal(result?.message?.customType, "trail-turn-context");
+    assert.equal(result?.message?.display, false);
+    assert.match(result?.message?.content ?? "", /trail/i);
   });
   it("registers the map tools for a print-mode oneshot without probing the binary", async () => {
     const argv = process.argv.slice();
@@ -183,9 +186,12 @@ describe("Trail enablement, trust, and startup", () => {
       const c = await start(r, ctx(worktree));
       assert.deepEqual(c.status.at(-1), { key: "4b-trail", text: "◤ trail · n/a" });
       const event = promptEvent("locate the authentication implementation");
-      await r.handlers.get("before_agent_start")![0](event, c);
+      const result = await r.handlers.get("before_agent_start")![0](event, c);
       assert.deepEqual(r.calls.map(call => call.args), [["ask", "locate the authentication implementation", ".", "--json", "-n", "3", "--source"]]);
-      assert.match(event.systemPromptOptions.sections.trail, /src\/auth\.ts:12/);
+      assert.equal(event.systemPromptOptions.sections.trail, undefined);
+      assert.equal(result?.message?.customType, "trail-turn-context");
+      assert.equal(result?.message?.display, false);
+      assert.match(result?.message?.content ?? "", /src\/auth\.ts:12/);
     } finally { rmSync(worktree, { recursive: true, force: true }); rmSync(main, { recursive: true, force: true }); }
   });
   for (const reason of ["reload", "resume", "new", "fork"]) it(`restores a ready map on ${reason}`, async () => {
@@ -200,22 +206,45 @@ describe("Trail enablement, trust, and startup", () => {
 
 describe("Trail retrieval, injection, and the gate", () => {
   const askOutput = JSON.stringify({ coverage: 0.9, hits: [{ title: "authenticate", pointer: "src/auth.ts:12", snippet: "validates sessions", code: "export function authenticate() {}" }] });
-  it("injects durable guidelines plus this turn's hits into the structured prompt", async () => {
+  it("injects durable guidelines into promptOptions and delivers this turn's hits as a hidden turn message", async () => {
     const r = register({ graph: async () => "fresh", results: [{ stdout: askOutput }] }); const c = await start(r);
     const event = promptEvent("where is authentication handled?");
     const result = await r.handlers.get("before_agent_start")![0](event, c);
-    assert.equal(result, undefined, "the system prompt is never replaced");
+    assert.equal(result?.systemPrompt, undefined, "the system prompt is never replaced");
+    assert.equal(event.systemPromptOptions.sections.trail, undefined, "per-turn hits never mutate cached sections");
     assert.deepEqual(r.calls[0].args, ["ask", "where is authentication handled?", ".", "--json", "-n", "3", "--source"]);
     assert.match(event.systemPromptOptions.promptGuidelines.join("\n"), /trail_find_code/);
     assert.match(event.systemPromptOptions.promptGuidelines.join("\n"), /describe the concept, not an identifier/i);
     assert.equal(event.systemPromptOptions.toolGuidelines.trail_find_code, undefined);
-    assert.match(event.systemPromptOptions.sections.trail, /authenticate: src\/auth\.ts:12/);
-    assert.match(event.systemPromptOptions.sections.trail, /export function authenticate/, "source is inlined by --source");
+    assert.equal(result?.message?.customType, "trail-turn-context");
+    assert.equal(result?.message?.display, false);
+    assert.match(result?.message?.content ?? "", /authenticate: src\/auth\.ts:12/);
+    assert.match(result?.message?.content ?? "", /export function authenticate/, "source is inlined by --source");
+  });
+  it("keeps systemPromptOptions.sections and promptGuidelines byte-identical across turns with different Trail hits (#1685)", async () => {
+    const turn1Out = JSON.stringify({ coverage: 0.9, hits: [{ title: "authenticate", pointer: "src/auth.ts:12", code: "export function authenticate() {}" }] });
+    const turn2Out = JSON.stringify({ coverage: 0.9, hits: [{ title: "chargeCard", pointer: "src/billing.ts:44", code: "export function chargeCard() {}" }] });
+    const r = register({ graph: async () => "fresh", results: [{ stdout: turn1Out }, { stdout: turn2Out }] });
+    const c = await start(r);
+    const e1 = promptEvent("where is authentication handled?");
+    const res1 = await r.handlers.get("before_agent_start")![0](e1, c);
+    const e2 = promptEvent("where is billing handled?");
+    const res2 = await r.handlers.get("before_agent_start")![0](e2, c);
+    assert.deepEqual(e1.systemPromptOptions.sections, {}, "turn 1 leaves sections untouched");
+    assert.deepEqual(e2.systemPromptOptions.sections, e1.systemPromptOptions.sections, "sections stay byte-identical across turns");
+    assert.deepEqual(e2.systemPromptOptions.promptGuidelines, e1.systemPromptOptions.promptGuidelines, "MAP_RULE in promptGuidelines stays byte-identical");
+    assert.equal(res1?.message?.customType, "trail-turn-context");
+    assert.equal(res1?.message?.display, false);
+    assert.match(res1?.message?.content ?? "", /src\/auth\.ts:12/);
+    assert.equal(res2?.message?.customType, "trail-turn-context");
+    assert.equal(res2?.message?.display, false);
+    assert.match(res2?.message?.content ?? "", /src\/billing\.ts:44/);
   });
   it("injects only the durable guidance for control prompts", async () => {
     const r = register({ graph: async () => "fresh" }); const c = await start(r);
     const event = promptEvent("yes");
-    await r.handlers.get("before_agent_start")![0](event, c);
+    const result = await r.handlers.get("before_agent_start")![0](event, c);
+    assert.equal(result, undefined);
     assert.equal(r.calls.length, 0);
     assert.match(event.systemPromptOptions.promptGuidelines.join("\n"), /trail_find_code/);
     assert.equal(event.systemPromptOptions.sections.trail, undefined);
@@ -251,8 +280,9 @@ describe("Trail retrieval, injection, and the gate", () => {
       const output = `[trail] refreshed the graph (6 files changed) before answering\n${JSON.stringify({ hits: [{ title: "auth · file", pointer: "src/auth.ts" }] })}`;
       const r = register({ results: [{ stdout: output }] }); const c = await start(r, ctx(root));
       const event = promptEvent("locate the authentication implementation");
-      await r.handlers.get("before_agent_start")![0](event, c);
-      assert.match(event.systemPromptOptions.sections.trail, /auth · file: src\/auth\.ts/);
+      const result = await r.handlers.get("before_agent_start")![0](event, c);
+      assert.equal(event.systemPromptOptions.sections.trail, undefined);
+      assert.match(result?.message?.content ?? "", /auth · file: src\/auth\.ts/);
       assert.equal(await r.handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/auth.ts" } }, c), undefined);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
@@ -270,11 +300,12 @@ describe("Trail retrieval, injection, and the gate", () => {
     const r = register({ graph: async () => "fresh", retrieve: async () => new Promise(() => {}), interactiveTimeoutMs: 20 }); const c = await start(r);
     const started = Date.now();
     const event = promptEvent("locate the authentication implementation");
-    await r.handlers.get("before_agent_start")![0](event, c);
+    const result = await r.handlers.get("before_agent_start")![0](event, c);
     // Wall-clock bound is deliberately loose: the semantic assertion is the
     // `timed out` note below, and a 250 ms ceiling flaked under full-suite load.
     assert.ok(Date.now() - started < 5_000);
-    assert.match(event.systemPromptOptions.sections.trail, /timed out/i);
+    assert.equal(event.systemPromptOptions.sections.trail, undefined);
+    assert.match(result?.message?.content ?? "", /timed out/i);
     assert.equal(await r.handlers.get("tool_call")![0]({ toolName: "bash", input: { command: "rg authentication" } }, c), undefined);
   });
   // No `interactiveTimeoutMs` here on purpose: it overrides every budget, so the
@@ -288,27 +319,27 @@ describe("Trail retrieval, injection, and the gate", () => {
     const capture = capturingLogger();
     const r = register({ graph: async () => "fresh", coldTimeoutMs: 20, retrieve: stalledRetrieve(), logger: capture.logger }); const c = await start(r);
     const event = promptEvent("locate the authentication implementation");
-    await r.handlers.get("before_agent_start")![0](event, c);
-    assert.match(event.systemPromptOptions.sections.trail, /timed out/i);
+    const result = await r.handlers.get("before_agent_start")![0](event, c);
+    assert.match(result?.message?.content ?? "", /timed out/i);
     assert.deepEqual(budgets(capture), [[true, 20]]);
   });
   it("keeps the cold budget after a failed first retrieval", async () => {
     const capture = capturingLogger();
     const r = register({ graph: async () => "fresh", coldTimeoutMs: 20, retrieve: stalledRetrieve(), logger: capture.logger }); const c = await start(r);
     const first = promptEvent("locate the authentication implementation");
-    await r.handlers.get("before_agent_start")![0](first, c);
+    const firstResult = await r.handlers.get("before_agent_start")![0](first, c);
     const second = promptEvent("locate the authentication implementation");
-    await r.handlers.get("before_agent_start")![0](second, c);
-    assert.match(first.systemPromptOptions.sections.trail, /timed out/i);
-    assert.match(second.systemPromptOptions.sections.trail, /timed out/i);
+    const secondResult = await r.handlers.get("before_agent_start")![0](second, c);
+    assert.match(firstResult?.message?.content ?? "", /timed out/i);
+    assert.match(secondResult?.message?.content ?? "", /timed out/i);
     assert.deepEqual(budgets(capture), [[true, 20], [true, 20]]);
   });
   it("switches to the warm ceiling after a retrieval succeeds", async () => {
     const capture = capturingLogger();
     const r = register({ graph: async () => "fresh", coldTimeoutMs: 1_000, retrieve: async () => ({ pointers: ["src/a.ts:1"] }), logger: capture.logger }); const c = await start(r);
     const cold = promptEvent("locate the authentication implementation");
-    await r.handlers.get("before_agent_start")![0](cold, c);
-    assert.match(cold.systemPromptOptions.sections.trail, /src\/a\.ts:1/);
+    const coldResult = await r.handlers.get("before_agent_start")![0](cold, c);
+    assert.match(coldResult?.message?.content ?? "", /src\/a\.ts:1/);
     await r.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), c);
     assert.deepEqual(budgets(capture), [[true, 1_000], [false, 2_000]]);
   });
@@ -316,16 +347,16 @@ describe("Trail retrieval, injection, and the gate", () => {
     const capture = capturingLogger();
     const r = register({ graph: async () => "fresh", coldTimeoutMs: 20, retrieve: stalledRetrieve(), logger: capture.logger }); const first = await start(r);
     const coldFirst = promptEvent("locate the authentication implementation");
-    await r.handlers.get("before_agent_start")![0](coldFirst, first);
-    assert.match(coldFirst.systemPromptOptions.sections.trail, /timed out/i);
+    const coldFirstResult = await r.handlers.get("before_agent_start")![0](coldFirst, first);
+    assert.match(coldFirstResult?.message?.content ?? "", /timed out/i);
     const warm = promptEvent("locate the authentication implementation");
     await r.handlers.get("before_agent_start")![0](warm, first);
     const attempts = capture.entriesFor("retrieval_budget").map(entry => entry.data.attempt);
     assert.deepEqual(attempts, [1, 2], "a failed retrieval keeps the session on the cold path");
     const next = ctx(); await r.handlers.get("session_start")![0]({ reason: "new" }, next);
     const cold = promptEvent("locate the authentication implementation");
-    await r.handlers.get("before_agent_start")![0](cold, next);
-    assert.match(cold.systemPromptOptions.sections.trail, /timed out/i);
+    const coldResult = await r.handlers.get("before_agent_start")![0](cold, next);
+    assert.match(coldResult?.message?.content ?? "", /timed out/i);
     assert.deepEqual(capture.entriesFor("retrieval_budget").at(-1)?.data, { cold: true, budgetMs: 20, attempt: 1 }, "a new session re-arms the cold ceiling");
   });
   it("logs the parsed token savings figure", async () => {
@@ -337,15 +368,17 @@ describe("Trail retrieval, injection, and the gate", () => {
   it("directs the model to trail_find_code when retrieval fails", async () => {
     const r = register({ graph: async () => "fresh", results: [{ code: 1, stderr: "boom" }] }); const c = await start(r);
     const event = promptEvent("locate the authentication implementation");
-    await r.handlers.get("before_agent_start")![0](event, c);
-    assert.match(event.systemPromptOptions.sections.trail, /trail_find_code/);
-    assert.match(event.systemPromptOptions.sections.trail, /Retrieval failed: boom/);
+    const result = await r.handlers.get("before_agent_start")![0](event, c);
+    assert.equal(event.systemPromptOptions.sections.trail, undefined);
+    assert.match(result?.message?.content ?? "", /trail_find_code/);
+    assert.match(result?.message?.content ?? "", /Retrieval failed: boom/);
   });
   it("keeps low-coverage hits instead of dropping them", async () => {
     const r = register({ graph: async () => "fresh", results: [{ stdout: JSON.stringify({ coverage: 0.01, coverageStrong: 0, hits: [{ title: "noise", pointer: "src/noise.ts:1" }] }) }] }); const c = await start(r);
     const event = promptEvent("please locate the authentication implementation");
-    await r.handlers.get("before_agent_start")![0](event, c);
-    assert.match(event.systemPromptOptions.sections.trail, /noise: src\/noise\.ts:1/);
+    const result = await r.handlers.get("before_agent_start")![0](event, c);
+    assert.equal(event.systemPromptOptions.sections.trail, undefined);
+    assert.match(result?.message?.content ?? "", /noise: src\/noise\.ts:1/);
   });
   it("shows the repo map once per session then redirects to find_code", async () => {
     const r = register({ graph: async () => "fresh", results: [{ stdout: "map ok" }, { stdout: "map ok" }] }); const c = await start(r);
@@ -361,8 +394,11 @@ describe("Trail retrieval, injection, and the gate", () => {
   it("injects a retrieval failure note without replacing the prompt", async () => {
     const r = register({ graph: async () => "fresh", results: [{ code: 1, stderr: "boom\nsecret second line" }] }); const c = await start(r);
     const event = promptEvent("locate the authentication implementation");
-    await r.handlers.get("before_agent_start")![0](event, c);
-    assert.match(event.systemPromptOptions.sections.trail, /Retrieval failed: boom/);
+    const result = await r.handlers.get("before_agent_start")![0](event, c);
+    assert.equal(result?.systemPrompt, undefined);
+    assert.equal(event.systemPromptOptions.sections.trail, undefined);
+    assert.match(result?.message?.content ?? "", /Retrieval failed: boom/);
+    assert.doesNotMatch(JSON.stringify(result), /secret second line/);
     assert.doesNotMatch(JSON.stringify(event.systemPromptOptions), /secret second line/);
     assert.equal(await r.handlers.get("tool_call")![0]({ toolName: "bash", input: { command: "rg authentication" } }, c), undefined);
   });
