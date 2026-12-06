@@ -1277,11 +1277,13 @@ export function collectPathFindings(
   return findings;
 }
 
-/** Render findings as the bounded `<review-lessons>` block, or null when empty / nothing fits. */
-export function formatFindingsBlock(findings: PathFindings[]): string | null {
+function formatFindingsBlockWithDelivered(
+  findings: PathFindings[],
+): { block: string; deliveredPaths: string[] } | null {
   if (findings.length === 0) return null;
   let budget = MAX_BLOCK_CHARS - BLOCK_HEADER.length - BLOCK_TAIL.length - 1;
   const lines: string[] = [];
+  const deliveredPaths: string[] = [];
   for (const finding of findings) {
     if (lines.length >= MAX_BLOCK_LINES) break;
     const text = stripLeadingPathPrefix(finding.path, finding.text);
@@ -1290,15 +1292,25 @@ export function formatFindingsBlock(findings: PathFindings[]): string | null {
     if (cost > budget) {
       if (lines.length === 0 && budget > 4) {
         lines.push(line.slice(0, budget));
+        deliveredPaths.push(finding.path);
         budget = 0;
       }
       break;
     }
     lines.push(line);
+    deliveredPaths.push(finding.path);
     budget -= cost;
   }
   if (lines.length === 0) return null;
-  return `${BLOCK_HEADER}\n${lines.join("\n")}\n${BLOCK_TAIL}`;
+  return {
+    block: `${BLOCK_HEADER}\n${lines.join("\n")}\n${BLOCK_TAIL}`,
+    deliveredPaths,
+  };
+}
+
+/** Render findings as the bounded `<review-lessons>` block, or null when empty / nothing fits. */
+export function formatFindingsBlock(findings: PathFindings[]): string | null {
+  return formatFindingsBlockWithDelivered(findings)?.block ?? null;
 }
 
 /**
@@ -1682,11 +1694,14 @@ export function createReviewLearning(options: ReviewLearningOptions = {}) {
         );
         if (paths.length === 0) return;
         const findings = collectPathFindings(cwd, paths, repoInfo);
-        const block = formatFindingsBlock(findings);
-        if (!block) return;
-        for (const finding of findings) recall.injectedPaths.add(finding.path);
+        const rendered = formatFindingsBlockWithDelivered(findings);
+        if (!rendered) return;
+        const { block, deliveredPaths } = rendered;
+        // Record only paths actually rendered into `block` so findings omitted
+        // by MAX_BLOCK_LINES / MAX_BLOCK_CHARS remain eligible on later turns.
+        for (const deliveredPath of deliveredPaths) recall.injectedPaths.add(deliveredPath);
         recall.fullBlockInjected = true;
-        log.info("recall_injected_prompt", { paths: findings.length, chars: block.length });
+        log.info("recall_injected_prompt", { paths: deliveredPaths.length, chars: block.length });
         // Deliver per-turn path-matched review lessons as a non-displayed turn
         // message (rules.ts / trail.ts pattern — keeps systemPromptOptions.sections
         // byte-identical across turns so provider prompt caches stay warm, #1685);

@@ -599,6 +599,39 @@ describe("before_agent_start injection", () => {
     );
     assert.match(afterCompact?.message?.content ?? "", /src\/api\.py \(1×\)/);
   });
+  it("does not mark findings omitted by block limits as delivered (#1685)", () => {
+    const files = Array.from({ length: 10 }, (_, i) => `src/f${String(i + 1).padStart(2, "0")}.py`);
+    const cwd = cwdWithDb([files.map((f, i) => ({ path: f, body: `Lesson for file ${i + 1}` }))]);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    for (const f of files) fs.writeFileSync(path.join(cwd, f), "x");
+    const { beforeAgentStart } = registerHandlers(cwd, () => files);
+
+    // Turn 1: only MAX_BLOCK_LINES (8) files fit in the block (f01..f08)
+    const turn1 = beforeAgentStart(
+      { messageType: "user", prompt: "Review changes", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    const content1 = turn1?.message?.content ?? "";
+    assert.match(content1, /src\/f01\.py/);
+    assert.doesNotMatch(content1, /src\/f09\.py/, "overflow file omitted from turn 1 block");
+
+    // Turn 2: omitted overflow files (f09, f10) must still be delivered
+    const turn2 = beforeAgentStart(
+      { messageType: "user", prompt: "Check src/f09.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    const content2 = turn2?.message?.content ?? "";
+    assert.match(content2, /src\/f09\.py/, "omitted file delivered on subsequent turn");
+    assert.match(content2, /src\/f10\.py/);
+    assert.doesNotMatch(content2, /src\/f01\.py/, "already-delivered files stay omitted");
+
+    // Turn 3: once all files have been delivered, no duplicate block is emitted
+    const turn3 = beforeAgentStart(
+      { messageType: "user", prompt: "Check src/f09.py again", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.equal(turn3, undefined);
+  });
   it("falls back to the legacy return shape when systemPromptOptions are unavailable or forceSystemPrompt is set", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
     fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
