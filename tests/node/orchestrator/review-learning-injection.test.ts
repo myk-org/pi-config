@@ -511,7 +511,7 @@ function settingsDisabled(cwd: string): void {
 }
 
 describe("before_agent_start injection", () => {
-  it("injects the block as a prompt section when findings exist", () => {
+  it("delivers the block as a non-displayed turn message without mutating systemPromptOptions.sections (#1685)", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
     fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
     fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
@@ -526,11 +526,151 @@ describe("before_agent_start injection", () => {
       },
       { cwd },
     );
-    assert.equal(result, undefined, "section mutation, not a full prompt replace");
-    assert.match(sections.review_lessons!, /<review-lessons>/);
-    assert.match(sections.review_lessons!, /src\/api\.py \(1×\)/);
+    assert.equal(sections.review_lessons, undefined, "per-turn review lessons never mutate cached sections");
+    assert.deepEqual(sections, {});
+    assert.equal(result?.systemPrompt, undefined);
+    assert.equal(result?.message?.customType, "review-lessons-turn-context");
+    assert.equal(result?.message?.display, false);
+    assert.match(result?.message?.content ?? "", /<review-lessons>/);
+    assert.match(result?.message?.content ?? "", /src\/api\.py \(1×\)/);
   });
-  it("falls back to the legacy return shape when sections are unavailable", () => {
+  it("keeps systemPromptOptions.sections byte-identical across turns with different target paths (#1685)", () => {
+    const cwd = cwdWithDb([
+      [
+        { path: "src/api.py", body: "Missing redaction on the endpoint" },
+        { path: "src/worker.py", body: "Retry loop lacks jitter" },
+      ],
+    ]);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
+    fs.writeFileSync(path.join(cwd, "src", "worker.py"), "y");
+    const { beforeAgentStart } = registerHandlers(cwd);
+    const sections1: Record<string, string> = { orchestrator_rules: "STABLE" };
+    const res1 = beforeAgentStart(
+      { messageType: "user", prompt: "Fix src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: sections1 } },
+      { cwd },
+    );
+    const sections2: Record<string, string> = { orchestrator_rules: "STABLE" };
+    const res2 = beforeAgentStart(
+      { messageType: "user", prompt: "Fix src/worker.py", systemPrompt: "BASE", systemPromptOptions: { sections: sections2 } },
+      { cwd },
+    );
+    assert.deepEqual(sections1, { orchestrator_rules: "STABLE" });
+    assert.deepEqual(sections2, sections1, "sections stay byte-identical across turns");
+    assert.equal(res1?.message?.customType, "review-lessons-turn-context");
+    assert.match(res1?.message?.content ?? "", /src\/api\.py \(1×\)/);
+    assert.equal(res2?.message?.customType, "review-lessons-turn-context");
+    assert.match(res2?.message?.content ?? "", /src\/worker\.py \(1×\)/);
+  });
+  it("omits already-delivered review lessons on subsequent turns until session_compact (#1685)", () => {
+    const cwd = cwdWithDb([
+      [
+        { path: "src/api.py", body: "Missing redaction on the endpoint" },
+        { path: "src/worker.py", body: "Retry loop lacks jitter" },
+      ],
+    ]);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
+    fs.writeFileSync(path.join(cwd, "src", "worker.py"), "y");
+    const { handlers, beforeAgentStart } = registerHandlers(cwd, () => ["src/api.py"]);
+    const turn1 = beforeAgentStart(
+      { messageType: "user", prompt: "Fix src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.match(turn1?.message?.content ?? "", /src\/api\.py \(1×\)/);
+    // Same diff path on turn 2 → already in session history, so omitted
+    const turn2 = beforeAgentStart(
+      { messageType: "user", prompt: "Check tests", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.equal(turn2, undefined, "already-delivered lessons must not pile up in history");
+    // New path on turn 3 → only the newly introduced path is delivered
+    const turn3 = beforeAgentStart(
+      { messageType: "user", prompt: "Now update src/worker.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.match(turn3?.message?.content ?? "", /src\/worker\.py \(1×\)/);
+    assert.doesNotMatch(turn3?.message?.content ?? "", /src\/api\.py/);
+    // After compaction, history is summarized so lessons can be re-delivered fresh
+    for (const h of handlers.get("session_compact") ?? []) h({}, { cwd });
+    const afterCompact = beforeAgentStart(
+      { messageType: "user", prompt: "Re-check src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.match(afterCompact?.message?.content ?? "", /src\/api\.py \(1×\)/);
+  });
+  it("does not mark findings omitted by block limits as delivered (#1685)", () => {
+    const files = Array.from({ length: 10 }, (_, i) => `src/f${String(i + 1).padStart(2, "0")}.py`);
+    const cwd = cwdWithDb([files.map((f, i) => ({ path: f, body: `Lesson for file ${i + 1}` }))]);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    for (const f of files) fs.writeFileSync(path.join(cwd, f), "x");
+    const { beforeAgentStart } = registerHandlers(cwd, () => files);
+
+    // Turn 1: only MAX_BLOCK_LINES (8) files fit in the block (f01..f08)
+    const turn1 = beforeAgentStart(
+      { messageType: "user", prompt: "Review changes", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    const content1 = turn1?.message?.content ?? "";
+    assert.match(content1, /src\/f01\.py/);
+    assert.doesNotMatch(content1, /src\/f09\.py/, "overflow file omitted from turn 1 block");
+
+    // Turn 2: omitted overflow files (f09, f10) must still be delivered
+    const turn2 = beforeAgentStart(
+      { messageType: "user", prompt: "Check src/f09.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    const content2 = turn2?.message?.content ?? "";
+    assert.match(content2, /src\/f09\.py/, "omitted file delivered on subsequent turn");
+    assert.match(content2, /src\/f10\.py/);
+    assert.doesNotMatch(content2, /src\/f01\.py/, "already-delivered files stay omitted");
+
+    // Turn 3: once all files have been delivered, no duplicate block is emitted
+    const turn3 = beforeAgentStart(
+      { messageType: "user", prompt: "Check src/f09.py again", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.equal(turn3, undefined);
+  });
+  it("delivers remaining overflow findings for the same file on a later turn (#1685)", () => {
+    const lessons = Array.from({ length: 10 }, (_, i) => ({
+      path: "src/api.py",
+      body: `Distinct issue ${String(i + 1).padStart(2, "0")} on api handler`,
+    }));
+    const cwd = cwdWithDb([lessons]);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
+    const { beforeAgentStart } = registerHandlers(cwd, () => ["src/api.py"]);
+
+    // Turn 1: only MAX_BLOCK_LINES (8) findings fit for src/api.py
+    const turn1 = beforeAgentStart(
+      { messageType: "user", prompt: "Fix src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    const content1 = turn1?.message?.content ?? "";
+    const lines1 = content1.split("\n").filter((l: string) => l.startsWith("- src/api.py"));
+    assert.equal(lines1.length, 8, "first turn delivers 8 findings up to MAX_BLOCK_LINES");
+
+    // Turn 2: the remaining 2 distinct findings for the same file must still be delivered
+    const turn2 = beforeAgentStart(
+      { messageType: "user", prompt: "Continue fixing src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    const content2 = turn2?.message?.content ?? "";
+    const lines2 = content2.split("\n").filter((l: string) => l.startsWith("- src/api.py"));
+    assert.equal(lines2.length, 2, "second turn delivers the 2 previously omitted findings for the same file");
+    for (const line of lines2) {
+      assert.ok(!lines1.includes(line), `must not repeat already-delivered finding: ${line}`);
+    }
+
+    // Turn 3: all 10 findings have been delivered → no further duplicates
+    const turn3 = beforeAgentStart(
+      { messageType: "user", prompt: "Verify src/api.py", systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
+      { cwd },
+    );
+    assert.equal(turn3, undefined);
+  });
+  it("falls back to the legacy return shape when systemPromptOptions are unavailable or forceSystemPrompt is set", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
     fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
     fs.writeFileSync(path.join(cwd, "src", "api.py"), "x");
@@ -541,6 +681,20 @@ describe("before_agent_start injection", () => {
     );
     assert.deepEqual(Object.keys(result), ["systemPrompt"]);
     assert.match(result.systemPrompt, /^BASE\n\n<review-lessons>/);
+
+    const forcedSections: Record<string, string> = {};
+    const forcedResult = beforeAgentStart(
+      {
+        messageType: "user",
+        prompt: "Fix src/api.py",
+        systemPrompt: "FORCED",
+        systemPromptOptions: { forceSystemPrompt: "FORCED", sections: forcedSections },
+      },
+      { cwd },
+    );
+    assert.deepEqual(Object.keys(forcedResult), ["systemPrompt"]);
+    assert.match(forcedResult.systemPrompt, /^FORCED\n\n<review-lessons>/);
+    assert.deepEqual(forcedSections, {});
   });
   it("includes diff paths when the prompt names none", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "Missing redaction on the endpoint" }]]);
@@ -550,8 +704,10 @@ describe("before_agent_start injection", () => {
       { messageType: "user", prompt: "just do the task", systemPrompt: "BASE", systemPromptOptions: { sections } },
       { cwd },
     );
-    assert.equal(result, undefined);
-    assert.match(sections.review_lessons!, /src\/api\.py/);
+    assert.equal(sections.review_lessons, undefined);
+    assert.equal(result?.message?.customType, "review-lessons-turn-context");
+    assert.equal(result?.message?.display, false);
+    assert.match(result?.message?.content ?? "", /src\/api\.py/);
   });
   it("resolves repo-relative diff paths against the worktree root from a nested session cwd", () => {
     const repo = gitRepoWithBranch();
@@ -566,11 +722,13 @@ describe("before_agent_start injection", () => {
     fs.copyFileSync(path.join(dbCwd, ".pi", "data", "reviews.db"), path.join(dataDir, "reviews.db"));
     const sections: Record<string, string> = {};
     const { beforeAgentStart } = registerHandlers(nested, () => ["src/api.py"]);
-    beforeAgentStart(
+    const result = beforeAgentStart(
       { messageType: "user", prompt: "just do the task", systemPrompt: "BASE", systemPromptOptions: { sections } },
       { cwd: nested },
     );
-    assert.match(sections.review_lessons!, /src\/api\.py \(1×\)/, "diff path matched the DB's repo-relative path");
+    assert.equal(sections.review_lessons, undefined);
+    assert.equal(result?.message?.customType, "review-lessons-turn-context");
+    assert.match(result?.message?.content ?? "", /src\/api\.py \(1×\)/, "diff path matched the DB's repo-relative path");
   });
   it("returns undefined with zero added tokens when nothing is relevant", () => {
     const cwd = cwdWithDb([[{ path: "src/api.py", body: "finding" }]]);
@@ -612,8 +770,10 @@ describe("before_agent_start injection", () => {
       },
       { cwd },
     );
-    assert.equal(withText, undefined);
-    assert.match(sections.review_lessons!, /src\/api\.py/);
+    assert.equal(sections.review_lessons, undefined);
+    assert.equal(withText?.message?.customType, "review-lessons-turn-context");
+    assert.equal(withText?.message?.display, false);
+    assert.match(withText?.message?.content ?? "", /src\/api\.py/);
     const noText = beforeAgentStart(
       { messageType: "custom", message: { content: [] }, systemPrompt: "BASE", systemPromptOptions: { sections: {} } },
       { cwd },

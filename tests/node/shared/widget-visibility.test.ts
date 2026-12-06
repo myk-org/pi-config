@@ -348,8 +348,50 @@ describe("widget-visibility settings, state, shortcuts, headers", () => {
     assert.equal(getWidgetMode("tasks", otherProjectDir), "expanded");
   });
 
-  it("formats expanded COMS top border with collapse hint at exact width", () => {
-    const wide = formatComsTopBorder({
+  it("formats expanded COMS top border with [0 peers] badge at exact width", () => {
+    const zeroPeers = formatComsTopBorder({
+      width: 80,
+      identity: { name: "peer-ui", color: "#ff8800" },
+      pendingCount: 0,
+      shortcutHint: "alt+c",
+      peerCount: 0,
+      theme,
+      colorizeName: (_c, text) => text,
+    });
+    assert.equal(visibleWidth(zeroPeers), 80);
+    assert.match(zeroPeers, /^┏━ coms \[alt\+c collapse\] \[0 peers\] ━+ peer-ui \(0 pending\) ━┓$/);
+  });
+
+  it("formats expanded COMS top border with singular [1 peer] badge at exact width", () => {
+    const onePeer = formatComsTopBorder({
+      width: 80,
+      identity: { name: "peer-ui", color: "#ff8800" },
+      pendingCount: 1,
+      shortcutHint: "alt+c",
+      peerCount: 1,
+      theme,
+      colorizeName: (_c, text) => text,
+    });
+    assert.equal(visibleWidth(onePeer), 80);
+    assert.match(onePeer, /^┏━ coms \[alt\+c collapse\] \[1 peer\] ━+ peer-ui \(1 pending\) ━┓$/);
+  });
+
+  it("formats expanded COMS top border with plural [5 peers] badge at exact width", () => {
+    const manyPeers = formatComsTopBorder({
+      width: 80,
+      identity: { name: "peer-ui", color: "#ff8800" },
+      pendingCount: 2,
+      shortcutHint: "alt+c",
+      peerCount: 5,
+      theme,
+      colorizeName: (_c, text) => text,
+    });
+    assert.equal(visibleWidth(manyPeers), 80);
+    assert.match(manyPeers, /^┏━ coms \[alt\+c collapse\] \[5 peers\] ━+ peer-ui \(2 pending\) ━┓$/);
+  });
+
+  it("omits peer badge in expanded COMS top border when peerCount is not provided", () => {
+    const noCount = formatComsTopBorder({
       width: 80,
       identity: { name: "peer-ui", color: "#ff8800" },
       pendingCount: 2,
@@ -357,16 +399,31 @@ describe("widget-visibility settings, state, shortcuts, headers", () => {
       theme,
       colorizeName: (_c, text) => text,
     });
-    assert.equal(visibleWidth(wide), 80);
-    assert.match(wide, /^┏━ coms \[alt\+c collapse\] ━+ peer-ui \(2 pending\) ━┓$/);
+    assert.equal(visibleWidth(noCount), 80);
+    assert.match(noCount, /^┏━ coms \[alt\+c collapse\] ━+ peer-ui \(2 pending\) ━┓$/);
   });
 
-  it("drops expanded COMS shortcut hint cleanly on narrow widths or disabled shortcuts", () => {
+  it("keeps expanded COMS peer badge when dropping shortcut hint on medium-narrow width", () => {
+    const mediumNarrow = formatComsTopBorder({
+      width: 52,
+      identity: { name: "peer-ui", color: "#ff8800" },
+      pendingCount: 2,
+      shortcutHint: "alt+c",
+      peerCount: 5,
+      theme,
+      colorizeName: (_c, text) => text,
+    });
+    assert.equal(visibleWidth(mediumNarrow), 52);
+    assert.match(mediumNarrow, /^┏━ coms \[5 peers\] ━+ peer-ui \(2 pending\) ━┓$/);
+  });
+
+  it("drops expanded COMS shortcut hint and peer badge cleanly on narrow widths or disabled shortcuts", () => {
     const narrow = formatComsTopBorder({
       width: 40,
       identity: { name: "peer-ui", color: "#ff8800" },
       pendingCount: 2,
       shortcutHint: "alt+c",
+      peerCount: 5,
       theme,
       colorizeName: (_c, text) => text,
     });
@@ -378,11 +435,13 @@ describe("widget-visibility settings, state, shortcuts, headers", () => {
       identity: { name: "peer-ui", color: "#ff8800" },
       pendingCount: 0,
       shortcutHint: null,
+      peerCount: 3,
       theme,
       colorizeName: (_c, text) => text,
     });
     assert.equal(visibleWidth(disabled), 60);
     assert.doesNotMatch(disabled, /collapse|expand/);
+    assert.match(disabled, /^┏━ coms \[3 peers\] ━+ peer-ui \(0 pending\) ━┓$/);
   });
 
   it("formats collapsed 1-line COMS header with expand hint at exact width", () => {

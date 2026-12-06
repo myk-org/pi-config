@@ -55,8 +55,9 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   throws into the agent loop). Assumes `reviews address` runs in main-session bash — both review-handler modes run
   Phases 2–8 there; if address ever moves into a poll worker, this goes blind — move the distillation trigger with it
 
-- Review-lesson write-time injection: `before_agent_start` appends a `review_lessons` system-prompt section
-  (`review-learning.ts`) — path extraction is mechanical (prompt path regex + `git diff --name-only main...HEAD`),
+- Review-lesson write-time injection: `before_agent_start` returns a non-displayed `review-lessons-turn-context`
+  turn message (`review-learning.ts`, keeping `systemPromptOptions.sections` cache-stable across turns) — path
+  extraction is mechanical (prompt path regex + `git diff --name-only main...HEAD`),
   queries are sync with timeouts, no model calls. Omitted entirely when the query is empty (zero tokens on
   unaffected runs); gated by `review_learning`; never throws (other `before_agent_start` handlers must not stall)
 

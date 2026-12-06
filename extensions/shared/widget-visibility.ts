@@ -515,6 +515,8 @@ export interface ComsTopBorderInput {
   identity?: { name: string; color: string } | null;
   pendingCount: number;
   shortcutHint: string | null;
+  /** Connected peer count rendered as `[N peers]` / `[1 peer]` in the expanded top border (#1682). */
+  peerCount?: number;
   theme: Pick<Theme, "fg">;
   colorizeName?: (color: string, text: string) => string;
 }
@@ -540,18 +542,30 @@ function renderComsHeaderLine(
   const hintLabel = formatWidgetShortcutHint(shortcutHint, mode);
   const hintVisLen = hintLabel ? visibleWidth(hintLabel) + 1 : 0;
 
-  const hasCounts = peerCount !== undefined && busyCount !== undefined;
-  const peerPlain = hasCounts ? `${peerCount} ${peerCount === 1 ? "peer" : "peers"}` : "";
-  const busyPlain = hasCounts ? `(${busyCount} busy)` : "";
-  const countsPlain = hasCounts ? `· ${peerPlain} ${busyPlain} ` : "";
+  const normalizedPeerCount =
+    typeof peerCount === "number" && Number.isFinite(peerCount)
+      ? Math.max(0, Math.floor(peerCount))
+      : undefined;
+  const hasCollapsedCounts = normalizedPeerCount !== undefined && busyCount !== undefined;
+  const hasExpandedPeerCount = normalizedPeerCount !== undefined && busyCount === undefined;
+  const hasCounts = hasCollapsedCounts || hasExpandedPeerCount;
+  const peerPlain = hasCounts ? `${normalizedPeerCount} ${normalizedPeerCount === 1 ? "peer" : "peers"}` : "";
+  const busyPlain = hasCollapsedCounts ? `(${busyCount} busy)` : "";
+  const countsPlain = hasCollapsedCounts
+    ? `· ${peerPlain} ${busyPlain} `
+    : hasExpandedPeerCount
+      ? `[${peerPlain}] `
+      : "";
   const countsVisLen = visibleWidth(countsPlain);
-  const countsStyled = hasCounts
+  const countsStyled = hasCollapsedCounts
     ? theme.fg("dim", "· ") +
       theme.fg("accent", peerPlain) +
       " " +
       (busyCount! > 0 ? theme.fg("warning", busyPlain) : theme.fg("dim", busyPlain)) +
       " "
-    : "";
+    : hasExpandedPeerCount
+      ? theme.fg("dim", "[") + theme.fg("accent", peerPlain) + theme.fg("dim", "] ")
+      : "";
 
   const buildRightTag = (): string => {
     if (!identity) return "";
@@ -606,7 +620,7 @@ function renderComsHeaderLine(
   return truncateToWidth(left + theme.fg("dim", "┓"), safeWidth);
 }
 
-/** Render the expanded COMS top border: `┏━ coms [<key> collapse] ━━━ <self> (Y pending) ━┓`. */
+/** Render the expanded COMS top border: `┏━ coms [<key> collapse] [N peers] ━━━ <self> (Y pending) ━┓`. */
 export function formatComsTopBorder(input: ComsTopBorderInput): string {
   return renderComsHeaderLine({ ...input, mode: "expanded" });
 }
