@@ -43,6 +43,30 @@ waiting for long-running agents.
 1. Edit the `ASYNC_ONLY_AGENTS` set in `extensions/orchestrator/subagent-tool.ts`
 2. Update this section in `docs/async-internals.md`
 
+## Sync-to-Async Auto-Promotion
+
+When a sync `subagent` call (`single`, `parallel`, or `chain`) has an effective estimate that
+meets or exceeds `sync_agent_max_seconds` (`effectiveSeconds >= limit`) — or exceeds the limit
+when combined with the overrun `syncPenalty` (`syncPenalty > 0 && effectiveSeconds + syncPenalty >= limit`) —
+and async execution/delivery is supported (non-oneshot runtime and `supportsAsyncLlm !== false`),
+`extensions/orchestrator/subagent-tool.ts` automatically promotes the call to `async: true`
+instead of returning `isError: true`:
+
+- **Display `name`:** auto-filled when omitted from `params.agent`, per-task `t.agent`, or the
+  chain label (`<agent> (chain 1/N)`).
+- **`taskId` handling:** omitted `taskId` defaults to `"-1"` (unlinked, without emitting the
+  missing-`taskId` follow-up error). Explicitly supplied `taskId` values are preserved and still
+  validated through `validateTaskId()` (unknown or `assignee: "user"` tasks are still refused).
+- **Penalty reset & logging:** `syncPenalty` resets to `0` once the promoted async job spawns,
+  and promotion is logged via `log.info("sync_auto_promoted_to_async", ...)`.
+- **Tool result:** returns a non-error summary explaining the promotion reason (estimate or
+  penalty), listing spawned job ID(s), and instructing the LLM to end its turn so results
+  auto-deliver.
+- **Non-async fallback & parameter validation:** when `supportsAsyncLlm` is `false` or the
+  session is a oneshot `print`/`json` invocation, over-limit and penalized sync calls keep the
+  existing `isError: true` rejection. Missing or non-positive `estimatedSeconds` and missing
+  `cwd` always reject.
+
 ## Project-Scoped Temp Directories
 
 All async agent temp files live under `.pi/tmp/`. Session cron files are local state only; project cron tasks use a versioned envelope at `<project>/.pi/cron/crons.json`.
