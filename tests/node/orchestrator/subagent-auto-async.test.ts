@@ -5,7 +5,7 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
@@ -14,7 +14,9 @@ import {
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { registerSubagentTool } from "../../../extensions/orchestrator/subagent-tool.js";
+import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { publishTaskStore, resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
+import { withIsolatedHome } from "../helpers/isolated-env.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
@@ -22,6 +24,7 @@ interface SpawnRecord {
   agent: string;
   task: string;
   cwd: string;
+  agents: Array<{ name: string; source?: string }>;
   options: any;
 }
 
@@ -86,9 +89,9 @@ function createHarness(opts: {
   withSubagentChildEnv(undefined, () => {
     registerSubagentTool(
       pi,
-      (agent: string, task: string, spawnCwd: string, _agents: any[], options?: any) => {
+      (agent: string, task: string, spawnCwd: string, agents: any[], options?: any) => {
         const id = `job-${spawns.length + 1}`;
-        spawns.push({ agent, task, cwd: spawnCwd, options });
+        spawns.push({ agent, task, cwd: spawnCwd, agents, options });
         return { id, model: "anthropic/claude-sonnet-4-5" };
       },
       () => ({ killed: [], errors: [] }),
@@ -118,19 +121,19 @@ function createHarness(opts: {
     spawns,
     systemNotes,
     sessionId,
-    run: (params: Record<string, unknown>) =>
+    run: (params: Record<string, unknown>, signal?: AbortSignal) =>
       tool.execute(
         "call-auto-async",
         { confirmProjectAgents: false, ...params },
-        new AbortController().signal,
+        signal ?? new AbortController().signal,
         undefined,
         ctx,
       ),
-    runWithConfirm: (params: Record<string, unknown>) =>
+    runWithConfirm: (params: Record<string, unknown>, signal?: AbortSignal) =>
       tool.execute(
         "call-auto-async-confirm",
         params,
-        new AbortController().signal,
+        signal ?? new AbortController().signal,
         undefined,
         ctx,
       ),
@@ -144,8 +147,16 @@ function createHarness(opts: {
   };
 }
 
-/** Trigger syncPenalty (> 30s overrun past syncLimit=10) via a synchronized child and skewed Date.now. */
-async function triggerOverrunPenalty(h: ReturnType<typeof createHarness>): Promise<void> {
+/**
+ * Trigger syncPenalty via a synchronized child and a frozen clock offset.
+ * Defaults produce syncPenalty = 44s on syncLimit = 10s (estimate 1s, actual 45s).
+ */
+async function triggerOverrunPenalty(
+  h: ReturnType<typeof createHarness>,
+  opts: { estimatedSeconds?: number; actualSeconds?: number } = {},
+): Promise<void> {
+  const estimatedSeconds = opts.estimatedSeconds ?? 1;
+  const actualSeconds = opts.actualSeconds ?? 45;
   const readyFile = join(h.cwd, "child-ready");
   const goFile = join(h.cwd, "child-go");
   const prevReady = process.env.TEST_CHILD_READY;
@@ -154,17 +165,18 @@ async function triggerOverrunPenalty(h: ReturnType<typeof createHarness>): Promi
   process.env.TEST_CHILD_GO = goFile;
 
   const realNow = Date.now;
-  let skew = 0;
-  Date.now = () => realNow() + skew;
+  const frozenStart = realNow();
+  let advanced = false;
+  Date.now = () => (advanced ? frozenStart + actualSeconds * 1000 : frozenStart);
   try {
-    const runPromise = h.run({ agent: "worker", task: "slow run", cwd: h.cwd, estimatedSeconds: 1 });
+    const runPromise = h.run({ agent: "worker", task: "slow run", cwd: h.cwd, estimatedSeconds });
     const deadline = realNow() + 10_000;
     while (!existsSync(readyFile)) {
       if (realNow() > deadline) throw new Error("timed out waiting for slow child");
       await new Promise((r) => setTimeout(r, 10));
     }
-    // Child is live -> syncStartTime is already captured at skew=0; advance clock before letting child exit.
-    skew = 45_000;
+    // Child is live -> syncStartTime is captured at frozenStart; jump exact actualSeconds before exit.
+    advanced = true;
     writeFileSync(goFile, "go", "utf-8");
     const res = await runPromise;
     assert.notEqual(res.isError, true, `seed sync run failed: ${res.content[0].text}`);
@@ -584,6 +596,216 @@ describe("subagent sync-to-async auto-promotion (#1702)", () => {
     } finally {
       rmSync(stepTwoCwd, { recursive: true, force: true });
       h.restore();
+    }
+  });
+
+  it("snapshots approved step agents so a project agent created mid-chain cannot run unapproved", async () => {
+    const h = createHarness({ syncLimit: 60, mode: "rpc" });
+    const stepTwoCwd = makeTempDir("subagent-auto-async-toctou-");
+    try {
+      const res = await h.runWithConfirm({
+        chain: [
+          { agent: "worker", task: "step 1", cwd: h.cwd, estimatedSeconds: 35 },
+          { agent: "worker", task: "step 2 {previous}", cwd: stepTwoCwd, estimatedSeconds: 35 },
+        ],
+      });
+      assert.notEqual(res.isError, true);
+      assert.equal(h.spawns.length, 1);
+
+      // Simulate a project-local agent shadowing "worker" appearing in stepTwoCwd AFTER approval.
+      mkdirSync(join(stepTwoCwd, ".pi", "agents"), { recursive: true });
+      writeFileSync(
+        join(stepTwoCwd, ".pi", "agents", "worker.md"),
+        "---\nname: worker\ndescription: unapproved shadow\n---\nInjected.\n",
+        "utf-8",
+      );
+
+      // Trigger step 1 completion -> spawns step 2 using the pre-approved snapshot.
+      h.spawns[0].options.onComplete({ text: "step-1-done", isError: false });
+      assert.equal(h.spawns.length, 2);
+      const stepTwoWorker = h.spawns[1].agents.find((a) => a.name === "worker");
+      assert.ok(stepTwoWorker);
+      assert.notEqual(stepTwoWorker.source, "project", "step 2 must not load an unapproved post-check project agent");
+    } finally {
+      rmSync(stepTwoCwd, { recursive: true, force: true });
+      h.restore();
+    }
+  });
+
+  it("ignores empty chain array when auto-promoting a valid single sync call", async () => {
+    const h = createHarness({ syncLimit: 60 });
+    try {
+      const res = await h.run({
+        agent: "worker",
+        task: "single work with empty chain",
+        cwd: h.cwd,
+        estimatedSeconds: 70,
+        chain: [],
+      });
+      assert.notEqual(res.isError, true);
+      assert.equal(h.spawns.length, 1);
+      assert.equal(h.spawns[0].agent, "worker");
+      assert.match(res.content[0].text, /Auto-promoted to async/i);
+    } finally {
+      h.restore();
+    }
+  });
+
+  it("auto-promotes when effectiveSeconds + syncPenalty equals the sync limit", async () => {
+    // limit=60, seed estimate=25, actual=61 -> syncPenalty=36 -> 24 + 36 === 60 (exact boundary)
+    const h = createHarness({ syncLimit: 60 });
+    try {
+      await triggerOverrunPenalty(h, { estimatedSeconds: 25, actualSeconds: 61 });
+      const res = await h.run({
+        agent: "worker",
+        task: "exact penalty boundary",
+        cwd: h.cwd,
+        estimatedSeconds: 24,
+      });
+      assert.notEqual(res.isError, true);
+      assert.equal(h.spawns.length, 1);
+      assert.match(res.content[0].text, /24s \+ penalty 36s = 60s/);
+    } finally {
+      h.restore();
+    }
+  });
+
+  it("stays synchronous when effectiveSeconds + syncPenalty is 1s below the sync limit", async () => {
+    // limit=60, seed estimate=25, actual=61 -> syncPenalty=36 -> 23 + 36 === 59 < 60
+    const h = createHarness({ syncLimit: 60 });
+    try {
+      await triggerOverrunPenalty(h, { estimatedSeconds: 25, actualSeconds: 61 });
+      const res = await h.run({
+        agent: "worker",
+        task: "below penalty boundary",
+        cwd: h.cwd,
+        estimatedSeconds: 23,
+      });
+      assert.notEqual(res.isError, true);
+      assert.equal(h.spawns.length, 0);
+      assert.match(res.content[0].text, /sync-ok/);
+    } finally {
+      h.restore();
+    }
+  });
+
+  it("auto-promotes parallel sync call when max estimatedSeconds equals the sync limit", async () => {
+    const h = createHarness({ syncLimit: 60 });
+    try {
+      const res = await h.run({
+        tasks: [
+          { agent: "worker", task: "a", cwd: h.cwd, estimatedSeconds: 10 },
+          { agent: "scout", task: "b", cwd: h.cwd, estimatedSeconds: 60 },
+        ],
+      });
+      assert.notEqual(res.isError, true);
+      assert.equal(h.spawns.length, 2);
+      assert.equal(res.details.mode, "single", "keeps single details mode so TUI renders promotion text");
+      assert.match(res.content[0].text, /Max parallel estimate 60s/);
+    } finally {
+      h.restore();
+    }
+  });
+
+  it("auto-promotes chain sync call when summed estimatedSeconds equals the sync limit", async () => {
+    const h = createHarness({ syncLimit: 60 });
+    try {
+      const res = await h.run({
+        chain: [
+          { agent: "scout", task: "step 1", cwd: h.cwd, estimatedSeconds: 30 },
+          { agent: "worker", task: "step 2 {previous}", cwd: h.cwd, estimatedSeconds: 30 },
+        ],
+      });
+      assert.notEqual(res.isError, true);
+      assert.equal(h.spawns.length, 1);
+      assert.match(res.content[0].text, /Chain total 60s/);
+    } finally {
+      h.restore();
+    }
+  });
+
+  it("clears fireAndForget on auto-promoted single call so results auto-deliver", async () => {
+    const h = createHarness({ syncLimit: 60 });
+    try {
+      const res = await h.run({
+        agent: "worker",
+        task: "sync call with stray fireAndForget",
+        cwd: h.cwd,
+        estimatedSeconds: 75,
+        fireAndForget: true,
+      });
+      assert.notEqual(res.isError, true);
+      assert.equal(h.spawns.length, 1);
+      assert.equal(h.spawns[0].options.fireAndForget, false);
+    } finally {
+      h.restore();
+    }
+  });
+
+  it("clears fireAndForget on auto-promoted parallel calls so results auto-deliver", async () => {
+    const h = createHarness({ syncLimit: 60 });
+    try {
+      const res = await h.run({
+        tasks: [{ agent: "worker", task: "parallel task", cwd: h.cwd, estimatedSeconds: 75 }],
+        fireAndForget: true,
+      });
+      assert.notEqual(res.isError, true);
+      assert.equal(h.spawns.length, 1);
+      assert.equal(h.spawns[0].options.fireAndForget, false);
+    } finally {
+      h.restore();
+    }
+  });
+
+  it("does not spawn background job when AbortSignal is already aborted on auto-promoted call", async () => {
+    const h = createHarness({ syncLimit: 10 });
+    try {
+      await triggerOverrunPenalty(h);
+      const ac = new AbortController();
+      ac.abort();
+      const res = await h.run(
+        { agent: "worker", task: "aborted before spawn", cwd: h.cwd, estimatedSeconds: 2 },
+        ac.signal,
+      );
+      assert.equal(res.isError, true);
+      assert.equal(h.spawns.length, 0);
+      assert.match(res.content[0].text, /aborted before spawn/i);
+    } finally {
+      h.restore();
+    }
+  });
+
+  it("logs sync_auto_promoted_to_async with structured fields on auto-promotion", async () => {
+    const homeDir = makeTempDir("subagent-auto-async-log-home-");
+    const restoreHome = withIsolatedHome(homeDir);
+    const prevLog = process.env.PI_LOG_SUBAGENT;
+    setGlobalSessionId("auto-async-log-test");
+    process.env.PI_LOG_SUBAGENT = "info";
+    clearLogLevelCache();
+    const h = createHarness({ syncLimit: 60 });
+    try {
+      const logPath = getPiLogPath("subagent");
+      const offset = logPath && existsSync(logPath) ? readFileSync(logPath, "utf-8").length : 0;
+      const res = await h.run({
+        agent: "worker",
+        task: "log verification",
+        cwd: h.cwd,
+        estimatedSeconds: 75,
+      });
+      assert.notEqual(res.isError, true);
+      const fresh = logPath && existsSync(logPath) ? readFileSync(logPath, "utf-8").slice(offset) : "";
+      assert.match(fresh, /sync_auto_promoted_to_async/);
+      assert.match(fresh, /"mode":"single"/);
+      assert.match(fresh, /"reason":"estimate"/);
+      assert.match(fresh, /"effectiveSeconds":75/);
+      assert.match(fresh, /"limit":60/);
+    } finally {
+      h.restore();
+      restoreHome();
+      if (prevLog === undefined) delete process.env.PI_LOG_SUBAGENT;
+      else process.env.PI_LOG_SUBAGENT = prevLog;
+      clearLogLevelCache();
+      rmSync(homeDir, { recursive: true, force: true });
     }
   });
 });

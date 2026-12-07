@@ -40,7 +40,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { buildPreviewTooltipContent, wrapHoverPreview } from "../shared/tui-tooltip.js";
 import { Type } from "typebox";
-import { type AgentConfig, type AgentScope, discoverAgentByName, discoverAgents } from "./agents.js";
+import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.js";
 import type { AsyncChainState } from "./async-agents.js";
 import { createAsyncStreamParser, formatStreamChunkText } from "./async-status-parse.js";
 import { beginSyncAgentRun } from "./sync-agent-runs.js";
@@ -908,6 +908,8 @@ export function registerSubagentTool(
     ctx: any,
     explicit?: { model?: string; provider?: string },
     autoPromotion?: SyncAutoPromotion,
+    signal?: AbortSignal,
+    preResolvedStepAgents?: AgentConfig[][],
   ) {
     const rawSteps = (params.chain ?? []) as Array<{ agent: string; task: string; cwd: string; taskId?: string }>;
     const steps = rawSteps.map((s) => ({
@@ -946,18 +948,24 @@ export function registerSubagentTool(
       }
     }
 
+    if (signal?.aborted) {
+      log.info("async_chain_aborted_before_spawn", { steps: total });
+      return fail("Canceled: subagent call was aborted before spawn.");
+    }
+
     /** Step names carry the position so the status line and result header say which step ran. */
     const stepName = (i: number): string =>
       i === 0 && params.name ? params.name : `${steps[i].agent} (chain ${i + 1}/${total})`;
 
-    /** A step's cwd may hold project agents the parent's cwd does not — discover per step. */
-    const stepAgents = (cwd: string): AgentConfig[] => discoverAgents(cwd, params.agentScope ?? "both").agents;
+    /** Use pre-approved per-step agent snapshots when provided to avoid TOCTOU rediscovery from disk. */
+    const stepAgents = (i: number, cwd: string): AgentConfig[] =>
+      preResolvedStepAgents?.[i] ?? discoverAgents(cwd, params.agentScope ?? "both").agents;
 
     const spawnStep = (i: number, prev: string): { id: string; error?: string; model?: string } => {
       const s = steps[i];
       const name = stepName(i);
       log.info("async_chain_step_spawn", { step: i + 1, total, agent: s.agent, name });
-      return spawnAsyncAgent(s.agent, withPrevious(s.task, prev), s.cwd, stepAgents(s.cwd), {
+      return spawnAsyncAgent(s.agent, withPrevious(s.task, prev), s.cwd, stepAgents(i, s.cwd), {
         name,
         parentModelId,
         parentProvider,
@@ -1039,9 +1047,11 @@ export function registerSubagentTool(
     ctx: any,
     explicit?: { model?: string; provider?: string },
     autoPromotion?: SyncAutoPromotion,
+    signal?: AbortSignal,
+    preResolvedStepAgents?: AgentConfig[][],
   ) {
-    if (params.chain) {
-      return executeAsyncChain(params, agents, mkd, parentModelId, parentProvider, ctx, explicit, autoPromotion);
+    if (params.chain && params.chain.length > 0) {
+      return executeAsyncChain(params, agents, mkd, parentModelId, parentProvider, ctx, explicit, autoPromotion, signal, preResolvedStepAgents);
     }
 
     // Parallel async — spawn each task as a separate async agent
@@ -1091,6 +1101,14 @@ export function registerSubagentTool(
           };
         }
       }
+      if (signal?.aborted) {
+        log.info("async_parallel_aborted_before_spawn", { count: normalizedTasks.length });
+        return {
+          content: [{ type: "text" as const, text: "Canceled: subagent call was aborted before spawn." }],
+          details: mkd("single")([]),
+          isError: true,
+        };
+      }
       const results: string[] = [];
       const errors: string[] = [];
       // Tag parallel async tasks with one groupId for display/status grouping only —
@@ -1101,7 +1119,7 @@ export function registerSubagentTool(
       for (const t of normalizedTasks) {
         const taskExplicit = mergeModelOverride(t.model, explicit);
         const r = spawnAsyncAgent(t.agent, t.task, t.cwd, agents, {
-          fireAndForget: params.fireAndForget,
+          fireAndForget: autoPromotion ? false : params.fireAndForget,
           name: t.name,
           parentModelId,
           parentProvider,
@@ -1137,7 +1155,7 @@ export function registerSubagentTool(
       );
       return {
         content: [{ type: "text" as const, text: lines.join("\n") }],
-        details: mkd(autoPromotion ? "parallel" : "single")([]),
+        details: mkd("single")([]),
         isError: errors.length > 0 && results.length === 0,
       };
     }
@@ -1195,8 +1213,16 @@ export function registerSubagentTool(
         };
       }
     }
+    if (signal?.aborted) {
+      log.info("async_single_aborted_before_spawn", { agent: params.agent });
+      return {
+        content: [{ type: "text" as const, text: "Canceled: subagent call was aborted before spawn." }],
+        details: mkd("single")([]),
+        isError: true,
+      };
+    }
     const result = spawnAsyncAgent(params.agent, params.task, params.cwd, agents, {
-      fireAndForget: params.fireAndForget,
+      fireAndForget: autoPromotion ? false : params.fireAndForget,
       name: effectiveName,
       parentModelId,
       parentProvider,
@@ -2095,6 +2121,18 @@ export function registerSubagentTool(
 
       const effectiveAsync = params.async === true || Boolean(autoPromotion);
 
+      // Snapshot per-step agent definitions once before project-agent confirmation so
+      // async chains (explicit or auto-promoted) spawn the exact definitions checked here
+      // and cannot pick up an unapproved project agent created/edited between steps.
+      const chainStepDiscoveries =
+        effectiveAsync && params.chain && params.chain.length > 0
+          ? params.chain.map((step) =>
+              !step.cwd || step.cwd === fallbackCwd
+                ? discovery
+                : discoverAgents(step.cwd, scope),
+            )
+          : undefined;
+
       // Confirm project agents
       if ((scope === "project" || scope === "both") && confirm) {
         const requested = new Set<string>();
@@ -2117,12 +2155,15 @@ export function registerSubagentTool(
         // project agent — including one that SHADOWS a parent user agent of the same name.
         // Sync chains still resolve against the parent list, so asking about their steps
         // would prompt for an agent that never runs.
-        if (effectiveAsync) {
+        if (chainStepDiscoveries && params.chain) {
           // Structured key: a "@" join is ambiguous when a name or path contains "@".
           const seen = new Set(projAgents.map((a) => JSON.stringify([a.name, discovery.projectAgentsDir ?? ""])));
-          for (const step of params.chain ?? []) {
-            if (!step.cwd || step.cwd === ctx.cwd) continue;
-            const { agent: stepAgent, projectAgentsDir: stepProjectAgentsDir } = discoverAgentByName(step.cwd, scope, step.agent);
+          for (let i = 0; i < params.chain.length; i++) {
+            const step = params.chain[i];
+            if (!step.cwd || step.cwd === fallbackCwd) continue;
+            const stepDiscovery = chainStepDiscoveries[i];
+            const stepAgent = stepDiscovery.agents.find((a) => a.name === step.agent);
+            const stepProjectAgentsDir = stepDiscovery.projectAgentsDir;
             if (stepAgent?.source !== "project") continue;
             // Dedupe on name+directory: the same name in a second project dir is a
             // DIFFERENT agent and its source must appear in the prompt.
@@ -2189,7 +2230,18 @@ export function registerSubagentTool(
 
       // Async mode — spawn in background and return immediately
       if (effectiveAsync) {
-        return await executeAsync(params, agents, mkd, parentModelId, parentProvider, ctx, explicit, autoPromotion);
+        return await executeAsync(
+          params,
+          agents,
+          mkd,
+          parentModelId,
+          parentProvider,
+          ctx,
+          explicit,
+          autoPromotion,
+          signal,
+          chainStepDiscoveries?.map((d) => d.agents),
+        );
       }
 
       const sessionId = ctx.sessionManager?.getSessionId?.();
