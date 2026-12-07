@@ -195,7 +195,7 @@ describe("buildSubagentChildSpec & SETTINGS_KEY_NAMES (#1279)", () => {
 });
 
 describe("subagent validateSyncEstimate (#1279) & renderMultiAgentResults (#1284)", () => {
-  function registerTool() {
+  function registerTool(opts?: { supportsAsyncLlm?: boolean | (() => boolean) }) {
     let tool: any;
     const mockPi: any = {
       registerTool(def: any) {
@@ -209,6 +209,7 @@ describe("subagent validateSyncEstimate (#1279) & renderMultiAgentResults (#1284
         mockPi,
         () => ({ id: "mock" }),
         () => ({ killed: [], errors: [] }),
+        opts,
       );
       return undefined;
     });
@@ -238,7 +239,7 @@ describe("subagent validateSyncEstimate (#1279) & renderMultiAgentResults (#1284
     assert.match(res.content[0].text, /positive number/);
   });
 
-  it("rejects parallel sync call when max task estimatedSeconds meets sync limit", async () => {
+  it("auto-promotes parallel sync call when max task estimatedSeconds meets sync limit", async () => {
     const tool = registerTool();
     const cwd = makeTempDir("sync-val-parallel-");
     tempDirs.push(cwd);
@@ -256,11 +257,34 @@ describe("subagent validateSyncEstimate (#1279) & renderMultiAgentResults (#1284
       undefined,
       ctx,
     );
+    assert.notEqual(res.isError, true);
+    assert.match(res.content[0].text, /Auto-promoted to async/i);
+    assert.match(res.content[0].text, /sync limit/i);
+  });
+
+  it("rejects parallel sync call over limit when supportsAsyncLlm is false", async () => {
+    const tool = registerTool({ supportsAsyncLlm: false });
+    const cwd = makeTempDir("sync-val-parallel-noasync-");
+    tempDirs.push(cwd);
+    const ctx: any = { cwd, hasUI: false, model: { id: "claude-sonnet-4", provider: "anthropic" } };
+
+    const res = await tool.execute(
+      "3b",
+      {
+        tasks: [
+          { agent: "worker", task: "a", cwd, estimatedSeconds: 10 },
+          { agent: "worker", task: "b", cwd, estimatedSeconds: 65 },
+        ],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
     assert.equal(res.isError, true);
     assert.match(res.content[0].text, /sync limit/i);
   });
 
-  it("rejects chain sync call when summed estimatedSeconds meets sync limit", async () => {
+  it("auto-promotes chain sync call when summed estimatedSeconds meets sync limit", async () => {
     const tool = registerTool();
     const cwd = makeTempDir("sync-val-chain-");
     tempDirs.push(cwd);
@@ -268,6 +292,29 @@ describe("subagent validateSyncEstimate (#1279) & renderMultiAgentResults (#1284
 
     const res = await tool.execute(
       "4",
+      {
+        chain: [
+          { agent: "worker", task: "a", cwd, estimatedSeconds: 35 },
+          { agent: "worker", task: "b", cwd, estimatedSeconds: 30 },
+        ],
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.notEqual(res.isError, true);
+    assert.match(res.content[0].text, /Auto-promoted to async/i);
+    assert.match(res.content[0].text, /65s/);
+  });
+
+  it("rejects chain sync call over limit when supportsAsyncLlm is false", async () => {
+    const tool = registerTool({ supportsAsyncLlm: false });
+    const cwd = makeTempDir("sync-val-chain-noasync-");
+    tempDirs.push(cwd);
+    const ctx: any = { cwd, hasUI: false, model: { id: "claude-sonnet-4", provider: "anthropic" } };
+
+    const res = await tool.execute(
+      "4b",
       {
         chain: [
           { agent: "worker", task: "a", cwd, estimatedSeconds: 35 },

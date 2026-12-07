@@ -638,7 +638,7 @@ See [Background Memory Consolidation (Dreaming)](background-dreaming.html) for d
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `sync_agent_max_seconds` | integer `10`-`300` | `60` | `PI_SYNC_AGENT_MAX_SECONDS` | Estimated runtime at which a subagent must be dispatched asynchronously. | A `subagent` call whose `estimatedSeconds` meets or exceeds this limit is rejected with "Use async: true instead." The same limit scales the parallel and chain fan-out timeouts. |
+| `sync_agent_max_seconds` | integer `10`-`300` | `60` | `PI_SYNC_AGENT_MAX_SECONDS` | Estimated runtime at which a subagent must be dispatched asynchronously. | A sync `subagent` call whose effective `estimatedSeconds` (single estimate, max parallel estimate, or summed chain estimate) meets or exceeds this limit—or exceeds it with the active overrun penalty—automatically promotes to async when async delivery is supported (and rejects with "Use async: true instead." in non-async/oneshot runtimes). The same limit scales the parallel and chain fan-out timeouts. |
 
 > **Warning:** Only integer values in the range `10`-`300` are accepted. Invalid values fall back to the next resolution layer or the default.
 
