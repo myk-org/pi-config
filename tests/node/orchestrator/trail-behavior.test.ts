@@ -1384,6 +1384,18 @@ describe("unindexedSearch exempts directories the map cannot answer for", () => 
     assert.equal(trail.unindexedSearch('rg "C:\\dir\\" .pi/unindexed.md', mapPaths, root, silentLogger, "powershell"), true);
   });
 
+  it("splits a pipeline after a double-quoted powershell path ending in a backslash", () => {
+    writeFileSync(join(root, ".pi/dir\\"), "needle\n");
+    assert.equal(trail.unindexedSearch('rg needle ".pi/dir\\" | head -n 5', mapPaths, root, silentLogger, "powershell"), true);
+  });
+
+  it("resolves bash cd with a symlink-followed parent logically so checkout searches stay blocked", () => {
+    const ext = makeTempDir("trail-ext-cd-");
+    mkdirSync(join(ext, "nested"), { recursive: true });
+    symlinkSync(join(ext, "nested"), join(root, "outlink"), "dir");
+    assert.equal(allowed("cd outlink/.. && rg foo ."), false);
+  });
+
   it("keeps GNU find expressions after -- out of the path operands", () => {
     assert.equal(allowed("find -- .pi/tmp -print"), true);
   });

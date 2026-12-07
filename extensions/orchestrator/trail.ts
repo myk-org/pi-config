@@ -306,14 +306,14 @@ function toolText(content: unknown): string { return Array.isArray(content) ? co
  * `cd` (a location change, not the command). Anything after a pipe only filters
  * the previous command's stdout, so `cat log | grep x` never navigates.
  */
-function firstCommand(command: unknown): string | null {
+function firstCommand(command: unknown, shell: ShellKind = "bash"): string | null {
   const text = String(command ?? "").trim();
   // A DEFINITION runs nothing: `f() { rg foo src; }` only declares a body.
   if (/^(?:function\s|[A-Za-z_]\w*\s*\(\))/.test(text)) return null;
   // Quote-aware: splitting `|` by hand cut `rg 'foo|bar' /indexed.ts` at the alternation, so the
   // search looked pathless and its indexed path vanished from the gate's view. The first segment is
   // the producer; anything after a pipe only filters its stdout.
-  const segments = unquotedSegments(text)
+  const segments = unquotedSegments(text, { backslashEscapes: shell !== "powershell" })
     .filter(segment => segment.depth === 0)
     .map(segment => segment.text.trim())
     .filter(part => part.length > 0 && !/^cd(\s|$)/.test(part));
@@ -325,7 +325,7 @@ export function classifyToolUse(name: unknown, input?: any): "trail" | "source" 
   if (["read", "grep", "find", "ls"].includes(tool)) return "source";
   if (tool !== "bash" && tool !== "powershell") return null;
   // `trail ask …` typed in the shell is a Trail read, not source reading.
-  const head = (firstCommand(input?.command) ?? "").trim().split(/\s+/)[0] ?? "";
+  const head = (firstCommand(input?.command, tool === "powershell" ? "powershell" : "bash") ?? "").trim().split(/\s+/)[0] ?? "";
   return head.split("/").pop()!.toLowerCase() === "trail" ? "trail" : null;
 }
 const MAP_RULE = "This project has a Trail code map. Start every code exploration with trail_find_code (describe the concept, not an identifier) before read/grep/find/glob or shell searches; it returns ranked file:line hits with source inlined.";
@@ -516,7 +516,7 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
 }
 
 function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: string; operands: SearchOperand[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean } | null {
-  const first = firstCommand(command);
+  const first = firstCommand(command, shell);
   if (!first) return null;
   const { tokens: raw, unclosedQuote } = tokenizeSegment(first.trim(), shell);
   if (raw.length === 0) return null;
@@ -587,7 +587,7 @@ function dirPrefix(directory: string): string {
  *  Quote-aware: splitting `|` by hand cut `rg 'a|b' /f.ts` in half. The shared splitter marks a
  *  pipeline stage and a `&` job the same way (`backgrounded`), because both run in a subshell, so the
  *  separator is inspected here to tell them apart. */
-function commandSegments(command: unknown, logger: Logger = log): {
+function commandSegments(command: unknown, logger: Logger = log, shell: ShellKind = "bash"): {
   segments: { text: string; conditional: boolean; pipelineStage: boolean }[];
   backgroundJob: boolean;
 } {
@@ -595,7 +595,7 @@ function commandSegments(command: unknown, logger: Logger = log): {
   const segments: { text: string; conditional: boolean; pipelineStage: boolean }[] = [];
   let backgroundJob = false;
   let previousEnd: number | null = null;
-  for (const segment of unquotedSegments(raw)) {
+  for (const segment of unquotedSegments(raw, { backslashEscapes: shell !== "powershell" })) {
     if (segment.depth !== 0) continue;
     const text = segment.text.trim();
     if (text.length === 0) continue;
@@ -623,9 +623,9 @@ function cdBase(current: string, targetRaw: string, logger: Logger, home: string
     return null;
   }
   try {
-    // Physically, like the process: entering a symlink moves the shell to its target.
-    const rawTarget = isAbsolute(target) ? target : `${dirPrefix(current)}${target}`;
-    const next = realpathSync.native(rawTarget);
+    // Logical resolution matches Bash's default `cd -L` for `..` inside a single target, then
+    // resolves symlinks on the resulting directory to compare against canonical `root`.
+    const next = realpathSync(resolve(current, target));
     if (!statSync(next).isDirectory()) throw new Error("not a directory");
     return next;
   } catch {
@@ -635,7 +635,7 @@ function cdBase(current: string, targetRaw: string, logger: Logger, home: string
 }
 
 export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: string, logger: Logger = log, shell: ShellKind = "bash"): boolean {
-  const split = commandSegments(command, logger);
+  const split = commandSegments(command, logger, shell);
   // The home a `~` in THIS command names, or null when the shell's answer cannot be known.
   const home = shellExpandsTilde(String(command ?? "")) ? homedir() : null;
   // `cd build & rg foo .` runs the cd in a subshell: not worth modelling. Detected from the separator
