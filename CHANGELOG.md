@@ -1,5 +1,14 @@
 # Changelog
 
+## [8.3.0] - 2026-12-07
+
+- **Auto-promote over-limit and penalized sync subagent calls to async** — Automatically promote
+  `single`, `parallel`, and `chain` sync `subagent` calls that exceed the sync time limit or
+  `syncPenalty` to `async: true` instead of rejecting with an error, auto-filling omitted display
+  names, bypassing the missing-`taskId` error (while preserving and validating explicit `taskId`),
+  resetting `syncPenalty`, and preserving safe rejection when async is unsupported or in oneshot
+  mode (#1703).
+
 ## [8.2.0] - 2026-12-06
 
 - **COMS push-wakes, busy-peer reminder suppression & expanded peer badge** — Added debounced
