@@ -1700,7 +1700,11 @@ export interface ShellSegment {
   backgrounded?: boolean;
 }
 
-export function unquotedSegments(command: string, options?: { backslashEscapes?: boolean }): ShellSegment[] {
+export function unquotedSegments(
+  command: string,
+  options?: { doubleQuoteEscapes?: boolean; backslashEscapes?: boolean },
+): ShellSegment[] {
+  const doubleQuoteEscapes = options?.doubleQuoteEscapes ?? false;
   const backslashEscapes = options?.backslashEscapes ?? true;
   const segments: ShellSegment[] = [];
   let start = 0;
@@ -1723,7 +1727,7 @@ export function unquotedSegments(command: string, options?: { backslashEscapes?:
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     if (quote) {
-      if (backslashEscapes && quote === '"' && ch === "\\" && i + 1 < command.length) {
+      if (doubleQuoteEscapes && quote === '"' && ch === "\\" && i + 1 < command.length) {
         i++;
         continue;
       }

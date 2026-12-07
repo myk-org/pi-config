@@ -1385,8 +1385,9 @@ describe("unindexedSearch exempts directories the map cannot answer for", () => 
   });
 
   it("splits a pipeline after a double-quoted powershell path ending in a backslash", () => {
-    writeFileSync(join(root, ".pi/dir\\"), "needle\n");
-    assert.equal(trail.unindexedSearch('rg needle ".pi/dir\\" | head -n 5', mapPaths, root, silentLogger, "powershell"), true);
+    const target = process.platform === "win32" ? ".pi/tmp\\" : ".pi/dir\\";
+    if (process.platform !== "win32") mkdirSync(join(root, target), { recursive: true });
+    assert.equal(trail.unindexedSearch(`rg needle "${target}" | head -n 5`, mapPaths, root, silentLogger, "powershell"), true);
   });
 
   it("resolves bash cd with a symlink-followed parent logically so checkout searches stay blocked", () => {
@@ -1412,7 +1413,9 @@ describe("unindexedSearch exempts directories the map cannot answer for", () => 
   });
 
   it("preserves unquoted backslashes in path operands", () => {
-    writeFileSync(join(root, ".pi/back\\slash.md"), "needle\n");
+    const file = join(root, ".pi/back\\slash.md");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, "needle\n");
     assert.equal(allowed("rg needle .pi/back\\slash.md"), true);
   });
 });

@@ -313,7 +313,10 @@ function firstCommand(command: unknown, shell: ShellKind = "bash"): string | nul
   // Quote-aware: splitting `|` by hand cut `rg 'foo|bar' /indexed.ts` at the alternation, so the
   // search looked pathless and its indexed path vanished from the gate's view. The first segment is
   // the producer; anything after a pipe only filters its stdout.
-  const segments = unquotedSegments(text, { backslashEscapes: shell !== "powershell" })
+  const segments = unquotedSegments(text, {
+    doubleQuoteEscapes: shell !== "powershell",
+    backslashEscapes: shell !== "powershell",
+  })
     .filter(segment => segment.depth === 0)
     .map(segment => segment.text.trim())
     .filter(part => part.length > 0 && !/^cd(\s|$)/.test(part));
@@ -595,7 +598,10 @@ function commandSegments(command: unknown, logger: Logger = log, shell: ShellKin
   const segments: { text: string; conditional: boolean; pipelineStage: boolean }[] = [];
   let backgroundJob = false;
   let previousEnd: number | null = null;
-  for (const segment of unquotedSegments(raw, { backslashEscapes: shell !== "powershell" })) {
+  for (const segment of unquotedSegments(raw, {
+    doubleQuoteEscapes: shell !== "powershell",
+    backslashEscapes: shell !== "powershell",
+  })) {
     if (segment.depth !== 0) continue;
     const text = segment.text.trim();
     if (text.length === 0) continue;
