@@ -1700,7 +1700,12 @@ export interface ShellSegment {
   backgrounded?: boolean;
 }
 
-export function unquotedSegments(command: string): ShellSegment[] {
+export function unquotedSegments(
+  command: string,
+  options?: { doubleQuoteEscapes?: boolean; backslashEscapes?: boolean },
+): ShellSegment[] {
+  const doubleQuoteEscapes = options?.doubleQuoteEscapes ?? false;
+  const backslashEscapes = options?.backslashEscapes ?? true;
   const segments: ShellSegment[] = [];
   let start = 0;
   let quote: string | null = null;
@@ -1722,6 +1727,10 @@ export function unquotedSegments(command: string): ShellSegment[] {
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     if (quote) {
+      if (doubleQuoteEscapes && quote === '"' && ch === "\\" && i + 1 < command.length) {
+        i++;
+        continue;
+      }
       if (ch === quote) quote = null;
       // A quote spans a newline: `cd "conflicted\nrepo"` is one multi-line path.
       // An unterminated quote is not recovered from here either — bash reports
@@ -1729,7 +1738,7 @@ export function unquotedSegments(command: string): ShellSegment[] {
       // can be resolved.
       continue;
     }
-    if (ch === "\\" && command[i + 1]) {
+    if (backslashEscapes && ch === "\\" && command[i + 1]) {
       // An escaped character is part of a word: `weird\&name` is one directory
       // name, not a name followed by a background operator.
       i++;

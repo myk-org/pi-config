@@ -1,7 +1,7 @@
 /** Local Trail-code integration: code-map tools, per-prompt retrieval, navigation gate. */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -306,14 +306,17 @@ function toolText(content: unknown): string { return Array.isArray(content) ? co
  * `cd` (a location change, not the command). Anything after a pipe only filters
  * the previous command's stdout, so `cat log | grep x` never navigates.
  */
-function firstCommand(command: unknown): string | null {
+function firstCommand(command: unknown, shell: ShellKind = "bash"): string | null {
   const text = String(command ?? "").trim();
   // A DEFINITION runs nothing: `f() { rg foo src; }` only declares a body.
   if (/^(?:function\s|[A-Za-z_]\w*\s*\(\))/.test(text)) return null;
   // Quote-aware: splitting `|` by hand cut `rg 'foo|bar' /indexed.ts` at the alternation, so the
   // search looked pathless and its indexed path vanished from the gate's view. The first segment is
   // the producer; anything after a pipe only filters its stdout.
-  const segments = unquotedSegments(text)
+  const segments = unquotedSegments(text, {
+    doubleQuoteEscapes: shell !== "powershell",
+    backslashEscapes: shell !== "powershell",
+  })
     .filter(segment => segment.depth === 0)
     .map(segment => segment.text.trim())
     .filter(part => part.length > 0 && !/^cd(\s|$)/.test(part));
@@ -325,7 +328,7 @@ export function classifyToolUse(name: unknown, input?: any): "trail" | "source" 
   if (["read", "grep", "find", "ls"].includes(tool)) return "source";
   if (tool !== "bash" && tool !== "powershell") return null;
   // `trail ask …` typed in the shell is a Trail read, not source reading.
-  const head = (firstCommand(input?.command) ?? "").trim().split(/\s+/)[0] ?? "";
+  const head = (firstCommand(input?.command, tool === "powershell" ? "powershell" : "bash") ?? "").trim().split(/\s+/)[0] ?? "";
   return head.split("/").pop()!.toLowerCase() === "trail" ? "trail" : null;
 }
 const MAP_RULE = "This project has a Trail code map. Start every code exploration with trail_find_code (describe the concept, not an identifier) before read/grep/find/glob or shell searches; it returns ranked file:line hits with source inlined.";
@@ -404,57 +407,125 @@ function valueFlagsFor(binary: string): Set<string> {
   return new Set<string>();
 }
 
-/** The quote a string leaves open, or null when it is balanced: `--ignore-file '/tmp/ignore rules'`
- *  splits on whitespace into two tokens, and the second one belongs to the flag's value. */
-function openQuote(text: string): string | null {
-  let quote: string | null = null;
+type ShellKind = "bash" | "powershell";
+
+/** Split a single shell command segment on unquoted whitespace while keeping quotes intact
+ *  (so redirect detection still sees raw quotes) and preserving exact whitespace inside quotes.
+ *  Strips POSIX backslash-newline continuations outside single quotes in bash mode, keeps
+ *  backslashes literal in powershell mode, and reports `unclosedQuote: true` on unbalanced quotes. */
+function tokenizeSegment(text: string, shell: ShellKind = "bash"): { tokens: string[]; unclosedQuote: boolean } {
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  const backslashEscapes = shell !== "powershell";
+
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     if (quote) {
-      if (ch === quote) { quote = null; continue; }
-      // Inside double quotes a backslash escapes the next character; inside single quotes it is
-      // literal. Either way an escaped quote does not open or close anything.
-      if (ch === "\\" && quote === '"') i++;
+      if (backslashEscapes && quote === '"' && ch === "\\") {
+        // POSIX line continuation inside double quotes removes both `\` and newline.
+        if (text[i + 1] === "\n") { i++; continue; }
+        if (text[i + 1] === "\r" && text[i + 2] === "\n") { i += 2; continue; }
+        current += ch;
+        if (i + 1 < text.length) current += text[++i]!;
+        continue;
+      }
+      current += ch;
+      if (ch === quote) quote = null;
       continue;
     }
-    if (ch === "\\") { i++; continue; } // `\'` is a literal quote, not an opening one
+    if (backslashEscapes && ch === "\\") {
+      // POSIX line continuation outside quotes removes both `\` and newline without splitting.
+      if (text[i + 1] === "\n") { i++; continue; }
+      if (text[i + 1] === "\r" && text[i + 2] === "\n") { i += 2; continue; }
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) { tokens.push(current); current = ""; inToken = false; }
+      continue;
+    }
+    inToken = true;
+    if (backslashEscapes && ch === "\\") {
+      current += ch;
+      if (i + 1 < text.length) current += text[++i]!;
+      continue;
+    }
     if (ch === "'" || ch === '"') quote = ch;
+    current += ch;
   }
-  return quote;
+  if (inToken) tokens.push(current);
+  return { tokens, unclosedQuote: quote !== null };
 }
 
-function searchOperands(raw: string[], binary: string): { operands: string[]; patternFromFlag: boolean } {
+type SearchOperand = { value: string; quote: "'" | '"' | null };
+
+/** Strip a single enclosing pair of matching quotes (`'...'` or `"..."`), preserving unquoted
+ *  backslashes (Windows/PowerShell paths, `\~`) and leaving mixed-fragment tokens untouched so
+ *  unquoted shell globs cannot be hidden behind a literal filename. */
+function stripOuterQuotes(raw: string, shell: ShellKind = "bash"): SearchOperand {
+  if (raw.length < 2) return { value: raw, quote: null };
+  const first = raw[0];
+  if (first !== "'" && first !== '"') return { value: raw, quote: null };
+  const backslashEscapes = shell !== "powershell";
+  for (let i = 1; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (backslashEscapes && first === '"' && ch === "\\" && i + 1 < raw.length) {
+      i++;
+      continue;
+    }
+    if (ch === first) {
+      if (i !== raw.length - 1) return { value: raw, quote: null };
+      if (first === "'") return { value: raw.slice(1, -1), quote: "'" };
+      const inner = backslashEscapes ? raw.slice(1, -1).replace(/\\(["\\$`])/g, "$1") : raw.slice(1, -1);
+      return { value: inner, quote: '"' };
+    }
+  }
+  return { value: raw, quote: null };
+}
+
+function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"): { operands: SearchOperand[]; patternFromFlag: boolean } {
   const valueFlags = valueFlagsFor(binary);
-  const operands: string[] = [];
+  const operands: SearchOperand[] = [];
   let patternFromFlag = false;
+  let endOfOptions = false;
   for (let i = 0; i < raw.length; i++) {
     const token = raw[i]!;
     if (REDIRECT_TOKEN.test(token)) {
       if (BARE_REDIRECT.test(token)) i++; // `> /dev/null`: drop the destination too
       continue;
     }
-    // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline.
-    if (PATTERN_FLAGS.has(token) || /^-[ef]./.test(token) || /^--(?:regexp|file)=/.test(token)) {
-      patternFromFlag = true;
+    const parsed = stripOuterQuotes(token, shell);
+    const value = parsed.value;
+    if (!endOfOptions) {
+      if (value === "--") {
+        // GNU find still parses expressions (`-print`, `-name`, ...) after `--`.
+        if (binary !== "find") endOfOptions = true;
+        continue;
+      }
+      // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline.
+      if (PATTERN_FLAGS.has(value) || /^-[ef]./.test(value) || /^--(?:regexp|file)=/.test(value)) {
+        patternFromFlag = true;
+      }
+      if (valueFlags.has(value) && i + 1 < raw.length) {
+        // `--iglob x`, `-e PATTERN`: drop the flag's value token (already quote-intact).
+        i++;
+        continue;
+      }
+      if (value.length > 1 && value.startsWith("-")) continue;
     }
-    if (valueFlags.has(token) && i + 1 < raw.length) {
-      // `--iglob x`, `-e PATTERN` — and a quoted value that whitespace split into several tokens.
-      i++;
-      let joined = raw[i]!;
-      while (openQuote(joined) && i + 1 < raw.length) joined += " " + raw[++i]!;
-    }
-    operands.push(token.replace(/^["']|["']$/g, ""));
+    operands.push(parsed);
   }
   return { operands, patternFromFlag };
 }
 
-function searchCommand(command: unknown): { binary: string; operands: string[]; directories: string[]; patternFromFlag: boolean } | null {
-  const first = firstCommand(command);
+function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: string; operands: SearchOperand[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean } | null {
+  const first = firstCommand(command, shell);
   if (!first) return null;
-  const raw = first.trim().split(/\s+/);
+  const { tokens: raw, unclosedQuote } = tokenizeSegment(first.trim(), shell);
+  if (raw.length === 0) return null;
   // A DEFINITION runs nothing: `function f { rg foo src; }` only declares a body.
   if (/^(?:function$|[A-Za-z_]\w*\(\)$)/.test(raw[0] ?? "")) return null;
-  const tokens = raw.map(token => token.replace(/^["']|["']$/g, ""));
+  const tokens = raw.map(token => stripOuterQuotes(token, shell).value);
   // Shares the one parser for "what does this segment actually run" — assignments, control
   // keywords and transparent wrappers (`rtk`, `sudo`, `env`) included, so a wrapper can never be
   // handled in one place and forgotten in another.
@@ -487,17 +558,17 @@ function searchCommand(command: unknown): { binary: string; operands: string[]; 
       }
       // A bare `grep` subcommand searches; `--grep=x` on another subcommand is a filter.
       if (token.toLowerCase() !== "grep") return null;
-      const gitGrep = searchOperands(raw.slice(i + 1), "git grep");
-      return { binary: "git grep", operands: gitGrep.operands, directories, patternFromFlag: gitGrep.patternFromFlag };
+      const gitGrep = searchOperands(raw.slice(i + 1), "git grep", shell);
+      return { binary: "git grep", operands: gitGrep.operands, directories, patternFromFlag: gitGrep.patternFromFlag, unclosedQuote };
     }
     return null;
   }
   // Redirections are plumbing, not operands: `grep -rn E1 .pi/tmp 2>/dev/null` searches `.pi/tmp`.
   if (!SEARCH_BINARIES.has(binary)) return null;
-  const parsed = searchOperands(raw.slice(index + 1), binary);
-  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag };
+  const parsed = searchOperands(raw.slice(index + 1), binary, shell);
+  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag, unclosedQuote };
 }
-function searchBinary(command: unknown): string | null { return searchCommand(command)?.binary ?? null; }
+function searchBinary(command: unknown, shell: ShellKind = "bash"): string | null { return searchCommand(command, shell)?.binary ?? null; }
 /** `prefix` with exactly one trailing separator — `/` must not become `//`, which made every
  *  ancestor test against the filesystem root answer false. */
 function dirPrefix(directory: string): string {
@@ -519,7 +590,7 @@ function dirPrefix(directory: string): string {
  *  Quote-aware: splitting `|` by hand cut `rg 'a|b' /f.ts` in half. The shared splitter marks a
  *  pipeline stage and a `&` job the same way (`backgrounded`), because both run in a subshell, so the
  *  separator is inspected here to tell them apart. */
-function commandSegments(command: unknown, logger: Logger = log): {
+function commandSegments(command: unknown, logger: Logger = log, shell: ShellKind = "bash"): {
   segments: { text: string; conditional: boolean; pipelineStage: boolean }[];
   backgroundJob: boolean;
 } {
@@ -527,7 +598,10 @@ function commandSegments(command: unknown, logger: Logger = log): {
   const segments: { text: string; conditional: boolean; pipelineStage: boolean }[] = [];
   let backgroundJob = false;
   let previousEnd: number | null = null;
-  for (const segment of unquotedSegments(raw)) {
+  for (const segment of unquotedSegments(raw, {
+    doubleQuoteEscapes: shell !== "powershell",
+    backslashEscapes: shell !== "powershell",
+  })) {
     if (segment.depth !== 0) continue;
     const text = segment.text.trim();
     if (text.length === 0) continue;
@@ -555,7 +629,8 @@ function cdBase(current: string, targetRaw: string, logger: Logger, home: string
     return null;
   }
   try {
-    // Physically, like the process: entering a symlink moves the shell to its target.
+    // Logical resolution matches Bash's default `cd -L` for `..` inside a single target, then
+    // resolves symlinks on the resulting directory to compare against canonical `root`.
     const next = realpathSync(resolve(current, target));
     if (!statSync(next).isDirectory()) throw new Error("not a directory");
     return next;
@@ -565,8 +640,8 @@ function cdBase(current: string, targetRaw: string, logger: Logger, home: string
   }
 }
 
-export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: string, logger: Logger = log): boolean {
-  const split = commandSegments(command, logger);
+export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: string, logger: Logger = log, shell: ShellKind = "bash"): boolean {
+  const split = commandSegments(command, logger, shell);
   // The home a `~` in THIS command names, or null when the shell's answer cannot be known.
   const home = shellExpandsTilde(String(command ?? "")) ? homedir() : null;
   // `cd build & rg foo .` runs the cd in a subshell: not worth modelling. Detected from the separator
@@ -585,12 +660,16 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
       // stdin, but `rg foo . | rg secret /indexed/file` DOES search the file it names — classify any
       // stage that carries an explicit path, and skip only the pure filters.
       if (/^cd(\s|$)/.test(segment.text)) continue;
-      const staged = searchCommand(segment.text);
+      const staged = searchCommand(segment.text, shell);
       if (!staged) continue;
-      const stagedOperands = staged.operands.filter(token => !token.startsWith("-"));
-      const stagedPaths = staged.binary === "find" || staged.patternFromFlag
-        ? stagedOperands
-        : stagedOperands.slice(1);
+      if (staged.unclosedQuote) return false;
+      const rawStagedPaths = staged.binary === "find" || staged.patternFromFlag
+        ? staged.operands
+        : staged.operands.slice(1);
+      // In a pipeline stage, a lone `-` path operand explicitly reads stdin (not a file named `-`).
+      const stagedPaths = STDIN_DASH_BINARIES.has(staged.binary)
+        ? rawStagedPaths.filter(op => op.value !== "-")
+        : rawStagedPaths;
       if (stagedPaths.length === 0) continue; // a filter: searches no directory
       // `git -C repo grep …` searches repo, which the stage's own base must reflect.
       let stagedBase = base;
@@ -599,7 +678,7 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
         if (next === null) return false;
         stagedBase = next;
       }
-      if (!exemptSegment(staged, stagedBase, mapPaths, root, logger, home)) return false;
+      if (!exemptSegment(staged, stagedBase, mapPaths, root, logger, home, shell, stagedPaths)) return false;
       continue;
     }
     const cd = /^cd(?:\s+(.*))?$/.exec(segment.text);
@@ -615,7 +694,7 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
       base = next;
       continue;
     }
-    const search = searchCommand(segment.text);
+    const search = searchCommand(segment.text, shell);
     if (!search) continue; // not a search: it neither navigates nor excuses one
     sawSearch = true;
     // `git -C dir grep …` searches dir: compose it onto this segment's base.
@@ -625,19 +704,19 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
       if (next === null) return false;
       segBase = next;
     }
-    if (!exemptSegment(search, segBase, mapPaths, root, logger, home)) return false;
+    if (!exemptSegment(search, segBase, mapPaths, root, logger, home, shell)) return false;
   }
   return sawSearch;
 }
 
 /** `path.resolve` does not expand `~`, so `~/.ssh/config` would become `<checkout>/~/.ssh/config` and be
  *  called unresolvable. Only the shell's own forms are expanded; `~user` is left alone and stays
- *  fail-closed. `home` is null when this command's tildes are not the shell's business (see
- *  shellExpandsTilde): nothing is expanded then, so the path fails closed as unresolvable. */
+ *  fail-closed. Concatenates without `path.join` so `..` components after a symlink under `~` are
+ *  not collapsed lexically before native `realpathSync.native` resolves the symlink. */
 function expandHome(path: string, home: string | null): string {
   if (home === null) return path;
   if (path === "~") return home;
-  return path.startsWith("~/") ? join(home, path.slice(2)) : path;
+  return path.startsWith("~/") ? `${dirPrefix(home)}${path.slice(2)}` : path;
 }
 
 /** Whether a `~` in this command means the hook's home at all. Two shell forms break that identity,
@@ -648,48 +727,127 @@ function shellExpandsTilde(command: string): boolean {
   return !/\bHOME=|["']~|~["']/.test(command);
 }
 
+/** Binaries that treat a lone `-` path operand as standard input in a pipeline stage. */
+const STDIN_DASH_BINARIES = new Set(["rg", "grep", "egrep", "fgrep"]);
+/** Shell expansion metacharacters that make a path's real targets unknowable statically
+ *  (e.g. `../*` or `../$REPO` can expand into the checkout even when a literal path is missing or unindexed). */
+const SHELL_META_RE = /[*?[\]$`{]/;
+/** Any `..` path component: skipped in the missing-path fallback so lexical normalization
+ *  can never hide a symlink traversal back into the checkout. */
+const HAS_PARENT_REF_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+
+function isStrictlyOutsideRoot(candidate: string, realRoot: string): boolean {
+  const rel = relative(realRoot, candidate);
+  const outside = rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
+  return outside && candidate !== realRoot && !realRoot.startsWith(dirPrefix(candidate));
+}
+
+/** Resolve an ENOENT target by walking up to its nearest existing ancestor, resolving symlinks
+ *  on that ancestor, and re-attaching the missing tail. Returns null on non-ENOENT errors or
+ *  dangling symlinks so callers stay fail-closed. */
+function resolveMissingPath(absolute: string): string | null {
+  const tail: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const ancestorReal = realpathSync.native(current);
+      return tail.length > 0 ? join(ancestorReal, ...tail.reverse()) : ancestorReal;
+    } catch (stepErr) {
+      if ((stepErr as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
+      // realpathSync throws ENOENT for both absent paths and dangling symlinks; fail closed
+      // if lstatSync succeeds so a dangling symlink targeting the checkout cannot slip through.
+      try {
+        lstatSync(current);
+        return null;
+      } catch (lstatErr) {
+        if ((lstatErr as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
+      }
+      const parent = dirname(current);
+      if (parent === current) return null;
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 /**
  * A search that only touches files this map does not index cannot be answered by
  * Trail, so blocking it would force a pointless `trail_*` call. Every path operand
- * must resolve to an unindexed FILE inside this checkout. A directory (whatever its
- * name), an absolute path that lands inside the root, an indexed file, a path that
- * does not exist, or a bare word all keep the gate — otherwise `rg foo .`,
- * `rg foo src/v1.2/` or `rg foo /abs/checkout/src/auth.ts` would slip through.
- * An absolute path OUTSIDE the checkout is not project navigation at all: the map
- * has nothing to say about it, so it is allowed.
+ * must resolve to an unindexed file or empty-of-map directory inside this checkout,
+ * or strictly outside the checkout (neither the root nor an ancestor of it). Missing
+ * paths whose nearest-existing-ancestor resolution is strictly outside the checkout
+ * are exempted (`outside_checkout_missing`); missing paths inside the checkout,
+ * dangling symlinks, symlinks targeting the checkout, `..` missing paths, mixed-quote
+ * or unquoted-escape missing paths, and shell-metacharacter paths stay fail-closed.
  */
 function exemptSegment(
-  search: { binary: string; operands: string[]; patternFromFlag: boolean },
+  search: { binary: string; operands: SearchOperand[]; patternFromFlag: boolean; unclosedQuote: boolean },
   base: string,
   mapPaths: Set<string>,
   root: string,
   logger: Logger,
   home: string | null,
+  shell: ShellKind = "bash",
+  explicitPaths?: SearchOperand[],
 ): boolean {
-  const operands = search.operands.filter(token => !token.startsWith("-"));
+  if (search.unclosedQuote) {
+    logger.debug("gate_search_unindexed", { path: "", allowed: false, reason: "unclosed_quote", base });
+    return false;
+  }
   // `find` names a path first; a search with `-e`/`-f` has no positional pattern; otherwise the
   // first operand is the pattern.
-  const positional = search.binary === "find" || search.patternFromFlag ? operands : operands.slice(1);
+  const positional = explicitPaths ?? (search.binary === "find" || search.patternFromFlag ? search.operands : search.operands.slice(1));
   // No path operand means the search runs in its BASE directory, which the caller has resolved.
-  const paths = positional.length ? positional : ["."];
+  const paths: SearchOperand[] = positional.length ? positional : [{ value: ".", quote: null }];
   const verdict = (path: string, allowed: boolean, reason: string): boolean => {
     logger.debug("gate_search_unindexed", { path, allowed, reason, base });
     return allowed;
   };
-  return paths.every(path => {
+  let realRoot = root;
+  try { realRoot = realpathSync.native(root); } catch {}
+  return paths.every(operand => {
+    const path = operand.value;
+    const expanded = expandHome(path, home);
+    if (!expanded) return verdict(path, false, "unresolvable");
+    // Reject active shell expansion syntax before touching the filesystem so unquoted globs
+    // or double-quoted variable expansions cannot hide indexed matches behind an existing file.
+    if (
+      (operand.quote === null && SHELL_META_RE.test(expanded)) ||
+      (operand.quote === '"' && /[$`]/.test(expanded))
+    ) {
+      return verdict(path, false, "shell_meta");
+    }
+    // Use native OS realpath(3) on the un-collapsed path so symlink-followed `..` (e.g.
+    // `/tmp/ext/link-into-repo/../auth.ts`) resolves through the symlink rather than being
+    // collapsed lexically by JavaScript realpathSync / path.resolve on Node 22.
+    const rawTarget = isAbsolute(expanded) ? expanded : `${dirPrefix(base)}${expanded}`;
     let real: string;
     let info;
     try {
-      const absolute = resolve(base, expandHome(path, home));
-      real = realpathSync(absolute);
+      real = realpathSync.native(rawTarget);
       info = statSync(real);
-    } catch {
+    } catch (err) {
+      // Unquoted quotes or (in bash) unquoted backslashes mean the shell will rewrite this
+      // operand before invoking the search binary, so never grant a missing-path exemption.
+      const hasUnquotedShellSyntax = operand.quote === null && (shell === "powershell" ? /["']/.test(expanded) : /[\\"']/.test(expanded));
+      if (
+        (err as NodeJS.ErrnoException)?.code === "ENOENT" &&
+        !expanded.startsWith("~") &&
+        !SHELL_META_RE.test(expanded) &&
+        !HAS_PARENT_REF_RE.test(expanded) &&
+        !hasUnquotedShellSyntax
+      ) {
+        const resolved = resolveMissingPath(resolve(base, expanded));
+        if (resolved !== null && isStrictlyOutsideRoot(resolved, realRoot)) {
+          return verdict(path, true, "outside_checkout_missing");
+        }
+      }
       return verdict(path, false, "unresolvable"); // missing or unreadable: keep the gate
     }
-    const rel = relative(root, real);
+    const rel = relative(realRoot, real);
     const outside = rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
-    if (outside) return verdict(path, real !== root && !root.startsWith(dirPrefix(real)), "outside_checkout");
-    if (real === root) return verdict(path, false, "checkout_root");
+    if (outside) return verdict(path, real !== realRoot && !realRoot.startsWith(dirPrefix(real)), "outside_checkout");
+    if (real === realRoot) return verdict(path, false, "checkout_root");
     const inside = rel.split(sep).join("/");
     if (mapPaths.has(inside)) return verdict(path, false, "indexed_file");
     if (info.isFile()) return verdict(path, true, "unindexed_file");
@@ -704,7 +862,7 @@ function searchTool(event: any, logger: Logger = log): boolean {
   const tool = String(event?.toolName ?? event?.name ?? "").toLowerCase();
   if (["grep", "find", "glob", "search"].includes(tool)) return true;
   if (tool !== "bash" && tool !== "powershell") return false;
-  const binary = searchBinary(event?.input?.command);
+  const binary = searchBinary(event?.input?.command, tool === "powershell" ? "powershell" : "bash");
   // Diagnostics, not decoration: a search that slips past here is a gate miss, and
   // this line is the only way to tell a miss from a turn where nothing searched.
   logger.debug("gate_search_classified", { tool, binary });
@@ -1031,7 +1189,7 @@ export function createTrailIntegration(options: Options) {
         return { block: true, reason: trailGateReason() };
       }
       if (!searchTool(event, log)) return;
-      if ((tool === "bash" || tool === "powershell") && unindexedSearch(event?.input?.command, state.mapPaths, state.root)) {
+      if ((tool === "bash" || tool === "powershell") && unindexedSearch(event?.input?.command, state.mapPaths, state.root, log, tool === "powershell" ? "powershell" : "bash")) {
         log.debug("gate_allowed", { tool, pathClass: "unindexed_search" });
         return;
       }
