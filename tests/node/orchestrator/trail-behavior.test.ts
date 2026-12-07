@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:
 import { execFileSync } from "node:child_process";
 import type { NormalizedBuildSystemPromptOptions } from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import * as trail from "../../../extensions/orchestrator/trail.js";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -1077,13 +1077,13 @@ describe("unindexedSearch exempts directories the map cannot answer for", () => 
     });
   });
 
-  it("blocks a missing home-relative path as unresolvable", () => {
+  it("exempts a missing home-relative path strictly outside the checkout as outside_checkout_missing", () => {
     const reasons: string[] = [];
     const capturingLogger = { ...silentLogger, debug(event: string, data: any) { if (event === "gate_search_unindexed") reasons.push(String(data?.reason)); } };
     withTempHome(() => {
-      assert.equal(trail.unindexedSearch("grep -rn PATTERN ~/definitely-not-here-1128", mapPaths, root, capturingLogger), false);
+      assert.equal(trail.unindexedSearch("grep -rn PATTERN ~/definitely-not-here-1128", mapPaths, root, capturingLogger), true);
     });
-    assert.deepEqual(reasons, ["unresolvable"], "a missing home-relative path keeps the gate");
+    assert.deepEqual(reasons, ["outside_checkout_missing"], "a missing path strictly outside checkout is exempt");
   });
 
   it("does not expand a quoted tilde", () => {
@@ -1214,5 +1214,113 @@ describe("unindexedSearch exempts directories the map cannot answer for", () => 
   it("leaves a search with no path operand to the gate", () => {
     assert.equal(allowed("grep -c PATTERN missing-dir"), false, "a missing path is not evidence of safety");
     assert.equal(allowed("echo hello"), false);
+  });
+
+  it("allows a quoted positional pattern with spaces targeting an unindexed file", () => {
+    writeFileSync(join(root, ".pi/unindexed.md"), "statuspage 0 PR\n");
+    assert.equal(
+      allowed("rg -n -C 5 -i 'cron|pause|remove|cleanup|0 PR|statuspage' .pi/unindexed.md | head -n 80"),
+      true,
+    );
+  });
+
+  it("allows a quoted file path with spaces targeting an unindexed file", () => {
+    mkdirSync(join(root, ".pi/dir with spaces"), { recursive: true });
+    writeFileSync(join(root, ".pi/dir with spaces/unindexed  file.md"), "needle\n");
+    assert.equal(allowed(`rg 'needle' '.pi/dir with spaces/unindexed  file.md'`), true);
+  });
+
+  it("blocks a quoted pattern with spaces targeting an indexed file", () => {
+    writeFileSync(join(root, "src/auth.ts"), "export const a = '0 PR';\n");
+    assert.equal(allowed("rg -n -C 5 -i 'cron|0 PR|statuspage' src/auth.ts"), false);
+  });
+
+  it("allows a quoted dash-prefixed pattern after -- targeting an unindexed file", () => {
+    writeFileSync(join(root, ".pi/unindexed.md"), "-foo bar\n");
+    assert.equal(allowed("rg -n -- '-foo bar' .pi/unindexed.md"), true);
+  });
+
+  it("blocks an indexed file after -- even when the pattern looks like a flag", () => {
+    const foreign = makeTempDir("trail-foreign-eoo-");
+    assert.equal(allowed(`cd ${foreign} && rg -- -e ${root}/src/auth.ts`), false);
+  });
+
+  it("handles escaped quotes inside a double-quoted pattern without splitting operands", () => {
+    writeFileSync(join(root, ".pi/unindexed.md"), 'say "0 PR"\n');
+    assert.equal(allowed(`rg "say \\"0 PR\\"" .pi/unindexed.md`), true);
+  });
+
+  it("handles concatenated single-quoted escape sequences without splitting operands", () => {
+    writeFileSync(join(root, ".pi/unindexed.md"), "it's 0 PR\n");
+    assert.equal(allowed(`rg 'it'\\''s 0 PR' .pi/unindexed.md`), true);
+  });
+
+  it("fails closed when a search command contains an unclosed quote", () => {
+    const foreign = makeTempDir("trail-foreign-unclosed-");
+    assert.equal(allowed(`cd ${foreign} && rg 'unclosed ${root}/src/auth.ts`), false);
+  });
+
+  it("allows a missing absolute path strictly outside the checkout", () => {
+    const reasons: string[] = [];
+    const capturingLogger = { ...silentLogger, debug(event: string, data: any) { if (event === "gate_search_unindexed") reasons.push(String(data?.reason)); } };
+    assert.equal(trail.unindexedSearch("rg foo /tmp/nonexistent-1705/file", mapPaths, root, capturingLogger), true);
+    assert.deepEqual(reasons, ["outside_checkout_missing"]);
+  });
+
+  it("allows mixed existing and missing paths strictly outside the checkout", () => {
+    withTempHome(() => {
+      assert.equal(allowed("grep -n Host ~/.ssh/config ~/missing-1705/.env"), true);
+    });
+  });
+
+  it("blocks a missing path inside the checkout", () => {
+    assert.equal(allowed("rg foo .pi/missing-1705.md"), false);
+  });
+
+  it("blocks a symlink outside the checkout pointing into the checkout with a missing tail", () => {
+    const home = makeTempDir("trail-home-sym-");
+    symlinkSync(root, join(home, "to-checkout"), "dir");
+    const savedHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      assert.equal(allowed("rg foo ~/to-checkout/missing/file.ts"), false);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    }
+  });
+
+  it("blocks a dangling symlink outside the checkout pointing into the checkout", () => {
+    const home = makeTempDir("trail-home-dangling-");
+    symlinkSync(join(root, "does-not-exist-1705.ts"), join(home, "dangling-to-checkout"));
+    const savedHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      assert.equal(allowed("rg foo ~/dangling-to-checkout"), false);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    }
+  });
+
+  it("blocks a missing path descending through an ancestor back into the checkout", () => {
+    assert.equal(allowed(`rg foo ${join(dirname(root), basename(root), "missing-1705")}`), false);
+  });
+
+  it("blocks an ancestor path collapsed through a missing segment", () => {
+    assert.equal(allowed(`rg foo ${join(dirname(root), "missing-1705", "..")}`), false);
+  });
+
+  it("blocks shell metacharacters in a missing path under an ancestor of the checkout", () => {
+    assert.equal(allowed(`rg foo '${dirname(root)}/*'`), false);
+  });
+
+  it("blocks a user-qualified tilde even from a foreign working directory", () => {
+    const foreign = makeTempDir("trail-foreign-tilde-");
+    assert.equal(allowed(`cd ${foreign} && rg foo ~root/somewhere`), false);
+  });
+
+  it("blocks non-ENOENT resolution errors outside the checkout", () => {
+    withTempHome(() => {
+      assert.equal(allowed("rg foo ~/.ssh/config/missing-1705"), false);
+    });
   });
 });

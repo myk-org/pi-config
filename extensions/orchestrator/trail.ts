@@ -1,7 +1,7 @@
 /** Local Trail-code integration: code-map tools, per-prompt retrieval, navigation gate. */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -404,57 +404,119 @@ function valueFlagsFor(binary: string): Set<string> {
   return new Set<string>();
 }
 
-/** The quote a string leaves open, or null when it is balanced: `--ignore-file '/tmp/ignore rules'`
- *  splits on whitespace into two tokens, and the second one belongs to the flag's value. */
-function openQuote(text: string): string | null {
-  let quote: string | null = null;
+/** Split a single shell command segment on unquoted whitespace while keeping quotes intact
+ *  (so redirect detection still sees raw quotes) and preserving exact whitespace inside quotes.
+ *  Reports `unclosedQuote: true` on unbalanced quotes or a dangling escape so callers fail closed. */
+function tokenizeSegment(text: string): { tokens: string[]; unclosedQuote: boolean } {
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  let danglingEscape = false;
+
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     if (quote) {
+      current += ch;
       if (ch === quote) { quote = null; continue; }
       // Inside double quotes a backslash escapes the next character; inside single quotes it is
-      // literal. Either way an escaped quote does not open or close anything.
-      if (ch === "\\" && quote === '"') i++;
+      // literal. Either way an escaped quote does not close anything.
+      if (ch === "\\" && quote === '"') {
+        if (i + 1 < text.length) current += text[++i]!;
+        else danglingEscape = true;
+      }
       continue;
     }
-    if (ch === "\\") { i++; continue; } // `\'` is a literal quote, not an opening one
+    if (/\s/.test(ch)) {
+      if (inToken) { tokens.push(current); current = ""; inToken = false; }
+      continue;
+    }
+    inToken = true;
+    if (ch === "\\") {
+      current += ch;
+      if (i + 1 < text.length) current += text[++i]!;
+      else danglingEscape = true;
+      continue;
+    }
     if (ch === "'" || ch === '"') quote = ch;
+    current += ch;
   }
-  return quote;
+  if (inToken) tokens.push(current);
+  return { tokens, unclosedQuote: quote !== null || danglingEscape };
+}
+
+/** Remove POSIX shell quoting/escapes from a single raw token produced by `tokenizeSegment`. */
+function unquoteShellToken(raw: string): string {
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote === "'") {
+      if (ch === "'") { quote = null; continue; }
+      out += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') { quote = null; continue; }
+      if (ch === "\\" && i + 1 < raw.length) {
+        const next = raw[i + 1]!;
+        if (next === '"' || next === "\\" || next === "$" || next === "`" || next === "\n") {
+          out += next;
+          i++;
+          continue;
+        }
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "\\" && i + 1 < raw.length) { out += raw[++i]!; continue; }
+    out += ch;
+  }
+  return out;
 }
 
 function searchOperands(raw: string[], binary: string): { operands: string[]; patternFromFlag: boolean } {
   const valueFlags = valueFlagsFor(binary);
   const operands: string[] = [];
   let patternFromFlag = false;
+  let endOfOptions = false;
   for (let i = 0; i < raw.length; i++) {
     const token = raw[i]!;
     if (REDIRECT_TOKEN.test(token)) {
       if (BARE_REDIRECT.test(token)) i++; // `> /dev/null`: drop the destination too
       continue;
     }
-    // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline.
-    if (PATTERN_FLAGS.has(token) || /^-[ef]./.test(token) || /^--(?:regexp|file)=/.test(token)) {
-      patternFromFlag = true;
+    const value = unquoteShellToken(token);
+    if (!endOfOptions) {
+      if (value === "--") {
+        endOfOptions = true;
+        continue;
+      }
+      // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline.
+      if (PATTERN_FLAGS.has(value) || /^-[ef]./.test(value) || /^--(?:regexp|file)=/.test(value)) {
+        patternFromFlag = true;
+      }
+      if (valueFlags.has(value) && i + 1 < raw.length) {
+        // `--iglob x`, `-e PATTERN`: drop the flag's value token (already quote-intact).
+        i++;
+        continue;
+      }
+      if (value.length > 1 && value.startsWith("-")) continue;
     }
-    if (valueFlags.has(token) && i + 1 < raw.length) {
-      // `--iglob x`, `-e PATTERN` — and a quoted value that whitespace split into several tokens.
-      i++;
-      let joined = raw[i]!;
-      while (openQuote(joined) && i + 1 < raw.length) joined += " " + raw[++i]!;
-    }
-    operands.push(token.replace(/^["']|["']$/g, ""));
+    operands.push(value);
   }
   return { operands, patternFromFlag };
 }
 
-function searchCommand(command: unknown): { binary: string; operands: string[]; directories: string[]; patternFromFlag: boolean } | null {
+function searchCommand(command: unknown): { binary: string; operands: string[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean } | null {
   const first = firstCommand(command);
   if (!first) return null;
-  const raw = first.trim().split(/\s+/);
+  const { tokens: raw, unclosedQuote } = tokenizeSegment(first.trim());
+  if (raw.length === 0) return null;
   // A DEFINITION runs nothing: `function f { rg foo src; }` only declares a body.
   if (/^(?:function$|[A-Za-z_]\w*\(\)$)/.test(raw[0] ?? "")) return null;
-  const tokens = raw.map(token => token.replace(/^["']|["']$/g, ""));
+  const tokens = raw.map(unquoteShellToken);
   // Shares the one parser for "what does this segment actually run" — assignments, control
   // keywords and transparent wrappers (`rtk`, `sudo`, `env`) included, so a wrapper can never be
   // handled in one place and forgotten in another.
@@ -488,14 +550,14 @@ function searchCommand(command: unknown): { binary: string; operands: string[]; 
       // A bare `grep` subcommand searches; `--grep=x` on another subcommand is a filter.
       if (token.toLowerCase() !== "grep") return null;
       const gitGrep = searchOperands(raw.slice(i + 1), "git grep");
-      return { binary: "git grep", operands: gitGrep.operands, directories, patternFromFlag: gitGrep.patternFromFlag };
+      return { binary: "git grep", operands: gitGrep.operands, directories, patternFromFlag: gitGrep.patternFromFlag, unclosedQuote };
     }
     return null;
   }
   // Redirections are plumbing, not operands: `grep -rn E1 .pi/tmp 2>/dev/null` searches `.pi/tmp`.
   if (!SEARCH_BINARIES.has(binary)) return null;
   const parsed = searchOperands(raw.slice(index + 1), binary);
-  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag };
+  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag, unclosedQuote };
 }
 function searchBinary(command: unknown): string | null { return searchCommand(command)?.binary ?? null; }
 /** `prefix` with exactly one trailing separator — `/` must not become `//`, which made every
@@ -587,10 +649,10 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
       if (/^cd(\s|$)/.test(segment.text)) continue;
       const staged = searchCommand(segment.text);
       if (!staged) continue;
-      const stagedOperands = staged.operands.filter(token => !token.startsWith("-"));
+      if (staged.unclosedQuote) return false;
       const stagedPaths = staged.binary === "find" || staged.patternFromFlag
-        ? stagedOperands
-        : stagedOperands.slice(1);
+        ? staged.operands
+        : staged.operands.slice(1);
       if (stagedPaths.length === 0) continue; // a filter: searches no directory
       // `git -C repo grep …` searches repo, which the stage's own base must reflect.
       let stagedBase = base;
@@ -648,48 +710,98 @@ function shellExpandsTilde(command: string): boolean {
   return !/\bHOME=|["']~|~["']/.test(command);
 }
 
+/** Shell expansion metacharacters that make a missing path's real target unknowable statically
+ *  (e.g. `../*` or `../$REPO` can expand into the checkout even though the literal path is ENOENT). */
+const SHELL_META_RE = /[*?[\]$`{]/;
+
+function isStrictlyOutsideRoot(candidate: string, realRoot: string): boolean {
+  const rel = relative(realRoot, candidate);
+  const outside = rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
+  return outside && candidate !== realRoot && !realRoot.startsWith(dirPrefix(candidate));
+}
+
+/** Resolve an ENOENT target by walking up to its nearest existing ancestor, resolving symlinks
+ *  on that ancestor, and re-attaching the missing tail. Returns null on non-ENOENT errors or
+ *  dangling symlinks so callers stay fail-closed. */
+function resolveMissingPath(absolute: string): string | null {
+  const tail: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const ancestorReal = realpathSync(current);
+      return tail.length > 0 ? join(ancestorReal, ...tail.reverse()) : ancestorReal;
+    } catch (stepErr) {
+      if ((stepErr as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
+      // realpathSync throws ENOENT for both absent paths and dangling symlinks; fail closed
+      // if lstatSync succeeds so a dangling symlink targeting the checkout cannot slip through.
+      try {
+        lstatSync(current);
+        return null;
+      } catch (lstatErr) {
+        if ((lstatErr as NodeJS.ErrnoException)?.code !== "ENOENT") return null;
+      }
+      const parent = dirname(current);
+      if (parent === current) return null;
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 /**
  * A search that only touches files this map does not index cannot be answered by
  * Trail, so blocking it would force a pointless `trail_*` call. Every path operand
- * must resolve to an unindexed FILE inside this checkout. A directory (whatever its
- * name), an absolute path that lands inside the root, an indexed file, a path that
- * does not exist, or a bare word all keep the gate — otherwise `rg foo .`,
- * `rg foo src/v1.2/` or `rg foo /abs/checkout/src/auth.ts` would slip through.
- * An absolute path OUTSIDE the checkout is not project navigation at all: the map
- * has nothing to say about it, so it is allowed.
+ * must resolve to an unindexed file or empty-of-map directory inside this checkout,
+ * or strictly outside the checkout (neither the root nor an ancestor of it). Missing
+ * paths whose nearest-existing-ancestor resolution is strictly outside the checkout
+ * are exempted (`outside_checkout_missing`); missing paths inside the checkout,
+ * dangling symlinks, symlinks targeting the checkout, and shell-metacharacter paths
+ * stay fail-closed (`unresolvable`).
  */
 function exemptSegment(
-  search: { binary: string; operands: string[]; patternFromFlag: boolean },
+  search: { binary: string; operands: string[]; patternFromFlag: boolean; unclosedQuote: boolean },
   base: string,
   mapPaths: Set<string>,
   root: string,
   logger: Logger,
   home: string | null,
 ): boolean {
-  const operands = search.operands.filter(token => !token.startsWith("-"));
+  if (search.unclosedQuote) {
+    logger.debug("gate_search_unindexed", { path: "", allowed: false, reason: "unclosed_quote", base });
+    return false;
+  }
   // `find` names a path first; a search with `-e`/`-f` has no positional pattern; otherwise the
   // first operand is the pattern.
-  const positional = search.binary === "find" || search.patternFromFlag ? operands : operands.slice(1);
+  const positional = search.binary === "find" || search.patternFromFlag ? search.operands : search.operands.slice(1);
   // No path operand means the search runs in its BASE directory, which the caller has resolved.
   const paths = positional.length ? positional : ["."];
   const verdict = (path: string, allowed: boolean, reason: string): boolean => {
     logger.debug("gate_search_unindexed", { path, allowed, reason, base });
     return allowed;
   };
+  let realRoot = root;
+  try { realRoot = realpathSync(root); } catch {}
   return paths.every(path => {
+    const expanded = expandHome(path, home);
+    const absolute = resolve(base, expanded);
     let real: string;
     let info;
     try {
-      const absolute = resolve(base, expandHome(path, home));
       real = realpathSync(absolute);
       info = statSync(real);
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT" && !expanded.startsWith("~") && !SHELL_META_RE.test(expanded)) {
+        const resolved = resolveMissingPath(absolute);
+        if (resolved !== null && isStrictlyOutsideRoot(resolved, realRoot)) {
+          return verdict(path, true, "outside_checkout_missing");
+        }
+      }
       return verdict(path, false, "unresolvable"); // missing or unreadable: keep the gate
     }
-    const rel = relative(root, real);
+    const rel = relative(realRoot, real);
     const outside = rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
-    if (outside) return verdict(path, real !== root && !root.startsWith(dirPrefix(real)), "outside_checkout");
-    if (real === root) return verdict(path, false, "checkout_root");
+    if (outside) return verdict(path, real !== realRoot && !realRoot.startsWith(dirPrefix(real)), "outside_checkout");
+    if (real === realRoot) return verdict(path, false, "checkout_root");
     const inside = rel.split(sep).join("/");
     if (mapPaths.has(inside)) return verdict(path, false, "indexed_file");
     if (info.isFile()) return verdict(path, true, "unindexed_file");
