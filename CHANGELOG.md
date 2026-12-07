@@ -1,5 +1,13 @@
 # Changelog
 
+## [8.3.1] - 2026-12-07
+
+- **Trail gate quoted operands & missing external paths** — Preserve quoted positional operands
+  containing spaces (with shell-aware bash/PowerShell escaping, `--` option boundaries, POSIX line
+  continuations, and pipeline `-` stdin filtering) and exempt `ENOENT` paths whose resolved
+  nearest-existing ancestor lies strictly outside the checkout while keeping internal missing paths,
+  symlinks into the checkout, and `..` traversals fail-closed (#1706).
+
 ## [8.3.0] - 2026-12-07
 
 - **Auto-promote over-limit and penalized sync subagent calls to async** — Automatically promote
