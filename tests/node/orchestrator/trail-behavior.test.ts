@@ -1342,8 +1342,46 @@ describe("unindexedSearch exempts directories the map cannot answer for", () => 
     const ext = makeTempDir("trail-ext-sym-");
     mkdirSync(join(root, "src/nested"), { recursive: true });
     writeFileSync(join(root, "src/auth.ts"), "export const secret = 1;\n");
+    // Decoy external file: lexical `..` collapse would hit this and wrongly exempt the search.
+    writeFileSync(join(ext, "auth.ts"), "decoy\n");
     symlinkSync(join(root, "src/nested"), join(ext, "link"), "dir");
-    assert.equal(allowed(`rg secret ${join(ext, "link")}/../auth.ts`), false);
+    const reasons: string[] = [];
+    const capturingLogger = { ...silentLogger, debug(event: string, data: any) { if (event === "gate_search_unindexed") reasons.push(String(data?.reason)); } };
+    assert.equal(trail.unindexedSearch(`rg secret ${join(ext, "link")}/../auth.ts`, mapPaths, root, capturingLogger), false);
+    assert.deepEqual(reasons, ["indexed_file"]);
+  });
+
+  it("blocks a home-relative symlink-followed parent traversal reaching an indexed file", () => {
+    const home = makeTempDir("trail-home-parent-sym-");
+    mkdirSync(join(root, "src/nested"), { recursive: true });
+    writeFileSync(join(root, "src/auth.ts"), "export const secret = 1;\n");
+    writeFileSync(join(home, "auth.ts"), "decoy\n");
+    symlinkSync(join(root, "src/nested"), join(home, "link"), "dir");
+    const reasons: string[] = [];
+    const capturingLogger = { ...silentLogger, debug(event: string, data: any) { if (event === "gate_search_unindexed") reasons.push(String(data?.reason)); } };
+    const savedHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      assert.equal(trail.unindexedSearch("rg secret ~/link/../auth.ts", mapPaths, root, capturingLogger), false);
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    }
+    assert.deepEqual(reasons, ["indexed_file"]);
+  });
+
+  it("blocks a mixed-quote path operand from taking the missing-path exemption", () => {
+    const foreign = makeTempDir("trail-foreign-mixed-");
+    assert.equal(allowed(`cd ${foreign} && rg secret ""${root}/src/auth.ts`), false);
+  });
+
+  it("blocks an unquoted backslash-escaped path operand from taking the missing-path exemption", () => {
+    const foreign = makeTempDir("trail-foreign-bs-");
+    assert.equal(allowed(`cd ${foreign} && rg secret \\/${root.slice(1)}/src/auth.ts`), false);
+  });
+
+  it("treats backslashes literally inside double-quoted powershell operands", () => {
+    writeFileSync(join(root, ".pi/unindexed.md"), "C:\\dir\\\n");
+    assert.equal(trail.unindexedSearch('rg "C:\\dir\\" .pi/unindexed.md', mapPaths, root, silentLogger, "powershell"), true);
   });
 
   it("keeps GNU find expressions after -- out of the path operands", () => {
