@@ -406,26 +406,33 @@ function valueFlagsFor(binary: string): Set<string> {
 
 /** Split a single shell command segment on unquoted whitespace while keeping quotes intact
  *  (so redirect detection still sees raw quotes) and preserving exact whitespace inside quotes.
- *  Reports `unclosedQuote: true` on unbalanced quotes or a dangling escape so callers fail closed. */
+ *  Strips POSIX backslash-newline continuations outside single quotes and reports
+ *  `unclosedQuote: true` on unbalanced quotes so callers fail closed. */
 function tokenizeSegment(text: string): { tokens: string[]; unclosedQuote: boolean } {
   const tokens: string[] = [];
   let current = "";
   let inToken = false;
   let quote: "'" | '"' | null = null;
-  let danglingEscape = false;
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     if (quote) {
-      current += ch;
-      if (ch === quote) { quote = null; continue; }
-      // Inside double quotes a backslash escapes the next character; inside single quotes it is
-      // literal. Either way an escaped quote does not close anything.
-      if (ch === "\\" && quote === '"') {
+      if (quote === '"' && ch === "\\") {
+        // POSIX line continuation inside double quotes removes both `\` and newline.
+        if (text[i + 1] === "\n") { i++; continue; }
+        if (text[i + 1] === "\r" && text[i + 2] === "\n") { i += 2; continue; }
+        current += ch;
         if (i + 1 < text.length) current += text[++i]!;
-        else danglingEscape = true;
+        continue;
       }
+      current += ch;
+      if (ch === quote) quote = null;
       continue;
+    }
+    if (ch === "\\") {
+      // POSIX line continuation outside quotes removes both `\` and newline without splitting.
+      if (text[i + 1] === "\n") { i++; continue; }
+      if (text[i + 1] === "\r" && text[i + 2] === "\n") { i += 2; continue; }
     }
     if (/\s/.test(ch)) {
       if (inToken) { tokens.push(current); current = ""; inToken = false; }
@@ -435,50 +442,42 @@ function tokenizeSegment(text: string): { tokens: string[]; unclosedQuote: boole
     if (ch === "\\") {
       current += ch;
       if (i + 1 < text.length) current += text[++i]!;
-      else danglingEscape = true;
       continue;
     }
     if (ch === "'" || ch === '"') quote = ch;
     current += ch;
   }
   if (inToken) tokens.push(current);
-  return { tokens, unclosedQuote: quote !== null || danglingEscape };
+  return { tokens, unclosedQuote: quote !== null };
 }
 
-/** Remove POSIX shell quoting/escapes from a single raw token produced by `tokenizeSegment`. */
-function unquoteShellToken(raw: string): string {
-  let out = "";
-  let quote: "'" | '"' | null = null;
-  for (let i = 0; i < raw.length; i++) {
+type SearchOperand = { value: string; quote: "'" | '"' | null };
+
+/** Strip a single enclosing pair of matching quotes (`'...'` or `"..."`), preserving unquoted
+ *  backslashes (Windows/PowerShell paths, `\~`) and leaving mixed-fragment tokens untouched so
+ *  unquoted shell globs cannot be hidden behind a literal filename. */
+function stripOuterQuotes(raw: string): SearchOperand {
+  if (raw.length < 2) return { value: raw, quote: null };
+  const first = raw[0];
+  if (first !== "'" && first !== '"') return { value: raw, quote: null };
+  for (let i = 1; i < raw.length; i++) {
     const ch = raw[i]!;
-    if (quote === "'") {
-      if (ch === "'") { quote = null; continue; }
-      out += ch;
+    if (first === '"' && ch === "\\" && i + 1 < raw.length) {
+      i++;
       continue;
     }
-    if (quote === '"') {
-      if (ch === '"') { quote = null; continue; }
-      if (ch === "\\" && i + 1 < raw.length) {
-        const next = raw[i + 1]!;
-        if (next === '"' || next === "\\" || next === "$" || next === "`" || next === "\n") {
-          out += next;
-          i++;
-          continue;
-        }
-      }
-      out += ch;
-      continue;
+    if (ch === first) {
+      if (i !== raw.length - 1) return { value: raw, quote: null };
+      if (first === "'") return { value: raw.slice(1, -1), quote: "'" };
+      return { value: raw.slice(1, -1).replace(/\\(["\\$`])/g, "$1"), quote: '"' };
     }
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
-    if (ch === "\\" && i + 1 < raw.length) { out += raw[++i]!; continue; }
-    out += ch;
   }
-  return out;
+  return { value: raw, quote: null };
 }
 
-function searchOperands(raw: string[], binary: string): { operands: string[]; patternFromFlag: boolean } {
+function searchOperands(raw: string[], binary: string): { operands: SearchOperand[]; patternFromFlag: boolean } {
   const valueFlags = valueFlagsFor(binary);
-  const operands: string[] = [];
+  const operands: SearchOperand[] = [];
   let patternFromFlag = false;
   let endOfOptions = false;
   for (let i = 0; i < raw.length; i++) {
@@ -487,10 +486,12 @@ function searchOperands(raw: string[], binary: string): { operands: string[]; pa
       if (BARE_REDIRECT.test(token)) i++; // `> /dev/null`: drop the destination too
       continue;
     }
-    const value = unquoteShellToken(token);
+    const parsed = stripOuterQuotes(token);
+    const value = parsed.value;
     if (!endOfOptions) {
       if (value === "--") {
-        endOfOptions = true;
+        // GNU find still parses expressions (`-print`, `-name`, ...) after `--`.
+        if (binary !== "find") endOfOptions = true;
         continue;
       }
       // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline.
@@ -504,19 +505,19 @@ function searchOperands(raw: string[], binary: string): { operands: string[]; pa
       }
       if (value.length > 1 && value.startsWith("-")) continue;
     }
-    operands.push(value);
+    operands.push(parsed);
   }
   return { operands, patternFromFlag };
 }
 
-function searchCommand(command: unknown): { binary: string; operands: string[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean } | null {
+function searchCommand(command: unknown): { binary: string; operands: SearchOperand[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean } | null {
   const first = firstCommand(command);
   if (!first) return null;
   const { tokens: raw, unclosedQuote } = tokenizeSegment(first.trim());
   if (raw.length === 0) return null;
   // A DEFINITION runs nothing: `function f { rg foo src; }` only declares a body.
   if (/^(?:function$|[A-Za-z_]\w*\(\)$)/.test(raw[0] ?? "")) return null;
-  const tokens = raw.map(unquoteShellToken);
+  const tokens = raw.map(token => stripOuterQuotes(token).value);
   // Shares the one parser for "what does this segment actually run" — assignments, control
   // keywords and transparent wrappers (`rtk`, `sudo`, `env`) included, so a wrapper can never be
   // handled in one place and forgotten in another.
@@ -650,9 +651,13 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
       const staged = searchCommand(segment.text);
       if (!staged) continue;
       if (staged.unclosedQuote) return false;
-      const stagedPaths = staged.binary === "find" || staged.patternFromFlag
+      const rawStagedPaths = staged.binary === "find" || staged.patternFromFlag
         ? staged.operands
         : staged.operands.slice(1);
+      // In a pipeline stage, a lone `-` path operand explicitly reads stdin (not a file named `-`).
+      const stagedPaths = STDIN_DASH_BINARIES.has(staged.binary)
+        ? rawStagedPaths.filter(op => op.value !== "-")
+        : rawStagedPaths;
       if (stagedPaths.length === 0) continue; // a filter: searches no directory
       // `git -C repo grep …` searches repo, which the stage's own base must reflect.
       let stagedBase = base;
@@ -661,7 +666,7 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
         if (next === null) return false;
         stagedBase = next;
       }
-      if (!exemptSegment(staged, stagedBase, mapPaths, root, logger, home)) return false;
+      if (!exemptSegment(staged, stagedBase, mapPaths, root, logger, home, stagedPaths)) return false;
       continue;
     }
     const cd = /^cd(?:\s+(.*))?$/.exec(segment.text);
@@ -710,9 +715,14 @@ function shellExpandsTilde(command: string): boolean {
   return !/\bHOME=|["']~|~["']/.test(command);
 }
 
-/** Shell expansion metacharacters that make a missing path's real target unknowable statically
- *  (e.g. `../*` or `../$REPO` can expand into the checkout even though the literal path is ENOENT). */
+/** Binaries that treat a lone `-` path operand as standard input in a pipeline stage. */
+const STDIN_DASH_BINARIES = new Set(["rg", "grep", "egrep", "fgrep"]);
+/** Shell expansion metacharacters that make a path's real targets unknowable statically
+ *  (e.g. `../*` or `../$REPO` can expand into the checkout even when a literal path is missing or unindexed). */
 const SHELL_META_RE = /[*?[\]$`{]/;
+/** Any `..` path component: skipped in the missing-path fallback so lexical normalization
+ *  can never hide a symlink traversal back into the checkout. */
+const HAS_PARENT_REF_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 
 function isStrictlyOutsideRoot(candidate: string, realRoot: string): boolean {
   const rel = relative(realRoot, candidate);
@@ -755,16 +765,17 @@ function resolveMissingPath(absolute: string): string | null {
  * or strictly outside the checkout (neither the root nor an ancestor of it). Missing
  * paths whose nearest-existing-ancestor resolution is strictly outside the checkout
  * are exempted (`outside_checkout_missing`); missing paths inside the checkout,
- * dangling symlinks, symlinks targeting the checkout, and shell-metacharacter paths
- * stay fail-closed (`unresolvable`).
+ * dangling symlinks, symlinks targeting the checkout, `..` missing paths, and
+ * shell-metacharacter paths stay fail-closed (`unresolvable` / `shell_meta`).
  */
 function exemptSegment(
-  search: { binary: string; operands: string[]; patternFromFlag: boolean; unclosedQuote: boolean },
+  search: { binary: string; operands: SearchOperand[]; patternFromFlag: boolean; unclosedQuote: boolean },
   base: string,
   mapPaths: Set<string>,
   root: string,
   logger: Logger,
   home: string | null,
+  explicitPaths?: SearchOperand[],
 ): boolean {
   if (search.unclosedQuote) {
     logger.debug("gate_search_unindexed", { path: "", allowed: false, reason: "unclosed_quote", base });
@@ -772,26 +783,44 @@ function exemptSegment(
   }
   // `find` names a path first; a search with `-e`/`-f` has no positional pattern; otherwise the
   // first operand is the pattern.
-  const positional = search.binary === "find" || search.patternFromFlag ? search.operands : search.operands.slice(1);
+  const positional = explicitPaths ?? (search.binary === "find" || search.patternFromFlag ? search.operands : search.operands.slice(1));
   // No path operand means the search runs in its BASE directory, which the caller has resolved.
-  const paths = positional.length ? positional : ["."];
+  const paths: SearchOperand[] = positional.length ? positional : [{ value: ".", quote: null }];
   const verdict = (path: string, allowed: boolean, reason: string): boolean => {
     logger.debug("gate_search_unindexed", { path, allowed, reason, base });
     return allowed;
   };
   let realRoot = root;
   try { realRoot = realpathSync(root); } catch {}
-  return paths.every(path => {
+  return paths.every(operand => {
+    const path = operand.value;
     const expanded = expandHome(path, home);
-    const absolute = resolve(base, expanded);
+    if (!expanded) return verdict(path, false, "unresolvable");
+    // Reject active shell expansion syntax before touching the filesystem so unquoted globs
+    // or double-quoted variable expansions cannot hide indexed matches behind an existing file.
+    if (
+      (operand.quote === null && SHELL_META_RE.test(expanded)) ||
+      (operand.quote === '"' && /[$`]/.test(expanded))
+    ) {
+      return verdict(path, false, "shell_meta");
+    }
+    // Pass the un-collapsed path to realpathSync first so symlink-followed `..` (e.g.
+    // `/tmp/ext/link-into-repo/../auth.ts`) is evaluated by the OS rather than collapsed lexically
+    // by path.resolve into a missing outside path.
+    const rawTarget = isAbsolute(expanded) ? expanded : `${dirPrefix(base)}${expanded}`;
     let real: string;
     let info;
     try {
-      real = realpathSync(absolute);
+      real = realpathSync(rawTarget);
       info = statSync(real);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT" && !expanded.startsWith("~") && !SHELL_META_RE.test(expanded)) {
-        const resolved = resolveMissingPath(absolute);
+      if (
+        (err as NodeJS.ErrnoException)?.code === "ENOENT" &&
+        !expanded.startsWith("~") &&
+        !SHELL_META_RE.test(expanded) &&
+        !HAS_PARENT_REF_RE.test(expanded)
+      ) {
+        const resolved = resolveMissingPath(resolve(base, expanded));
         if (resolved !== null && isStrictlyOutsideRoot(resolved, realRoot)) {
           return verdict(path, true, "outside_checkout_missing");
         }

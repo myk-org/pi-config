@@ -1722,6 +1722,10 @@ export function unquotedSegments(command: string): ShellSegment[] {
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     if (quote) {
+      if (quote === '"' && ch === "\\" && i + 1 < command.length) {
+        i++;
+        continue;
+      }
       if (ch === quote) quote = null;
       // A quote spans a newline: `cd "conflicted\nrepo"` is one multi-line path.
       // An unterminated quote is not recovered from here either — bash reports

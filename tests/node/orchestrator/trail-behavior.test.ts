@@ -1267,7 +1267,7 @@ describe("unindexedSearch exempts directories the map cannot answer for", () => 
     assert.deepEqual(reasons, ["outside_checkout_missing"]);
   });
 
-  it("allows mixed existing and missing paths strictly outside the checkout", () => {
+  it("allows an external grep whose path list includes a missing file", () => {
     withTempHome(() => {
       assert.equal(allowed("grep -n Host ~/.ssh/config ~/missing-1705/.env"), true);
     });
@@ -1310,7 +1310,7 @@ describe("unindexedSearch exempts directories the map cannot answer for", () => 
   });
 
   it("blocks shell metacharacters in a missing path under an ancestor of the checkout", () => {
-    assert.equal(allowed(`rg foo '${dirname(root)}/*'`), false);
+    assert.equal(allowed(`rg foo ${dirname(root)}/*`), false);
   });
 
   it("blocks a user-qualified tilde even from a foreign working directory", () => {
@@ -1322,5 +1322,47 @@ describe("unindexedSearch exempts directories the map cannot answer for", () => 
     withTempHome(() => {
       assert.equal(allowed("rg foo ~/.ssh/config/missing-1705"), false);
     });
+  });
+
+  it("keeps a shell operator after an escaped double quote inside the same pattern", () => {
+    writeFileSync(join(root, ".pi/unindexed.md"), 'say "0|PR"\n');
+    assert.equal(allowed(`rg "say \\"0|PR\\"" .pi/unindexed.md`), true);
+  });
+
+  it("allows an explicit stdin dash filter in a pipeline stage", () => {
+    assert.equal(allowed(`grep -rn "E1" .pi/tmp | grep match -`), true);
+  });
+
+  it("removes POSIX backslash-newline continuations in search path operands", () => {
+    writeFileSync(join(root, ".pi/unindexed.md"), "needle\n");
+    assert.equal(allowed("rg needle .pi/un\\\nindexed.md"), true);
+  });
+
+  it("blocks a symlink-followed parent traversal reaching an indexed file", () => {
+    const ext = makeTempDir("trail-ext-sym-");
+    mkdirSync(join(root, "src/nested"), { recursive: true });
+    writeFileSync(join(root, "src/auth.ts"), "export const secret = 1;\n");
+    symlinkSync(join(root, "src/nested"), join(ext, "link"), "dir");
+    assert.equal(allowed(`rg secret ${join(ext, "link")}/../auth.ts`), false);
+  });
+
+  it("keeps GNU find expressions after -- out of the path operands", () => {
+    assert.equal(allowed("find -- .pi/tmp -print"), true);
+  });
+
+  it("blocks an unquoted glob operand even when a literal file with that name exists", () => {
+    writeFileSync(join(root, ".pi/foo*bar"), "needle\n");
+    assert.equal(allowed("rg needle .pi/foo*bar"), false);
+  });
+
+  it("blocks an escaped leading tilde instead of expanding it to HOME", () => {
+    withTempHome(() => {
+      assert.equal(allowed("rg Host \\~/.ssh/config"), false);
+    });
+  });
+
+  it("preserves unquoted backslashes in path operands", () => {
+    writeFileSync(join(root, ".pi/back\\slash.md"), "needle\n");
+    assert.equal(allowed("rg needle .pi/back\\slash.md"), true);
   });
 });
