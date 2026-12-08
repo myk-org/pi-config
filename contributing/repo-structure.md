@@ -57,7 +57,6 @@ pi-config/
 │   │   ├── cron.ts                   # /cron scheduled tasks and session/project scope handling
 │   │   ├── dreaming.ts              # Background memory consolidation (inspired by OpenClaw) + memory_dream tool
 │   │   ├── skill-maintenance.ts     # /adopt-skill + skill_adopt tool, marked-skill write guard, in-turn nudge, provenance + one-line notice, silent procedure-candidates.jsonl Dreaming queue (#1582, #1636)
-│   │   ├── skill-triggers.ts        # Opt-in compaction-aware SKILL.md frontmatter triggers (`trigger-keywords`, `trigger-tools`, `trigger-bash`) with codemode bubbling and `read`-deduplication (#1710)
 │   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, git/conflict/trailer/dangerous evaluation
 │   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-policy.ts, restricted-folders.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts
 │   │   ├── enforcement-rules.ts     # Enforcement rules engine — trigger matching + action execution for memory-based enforcement
