@@ -22,9 +22,10 @@
 
 [release]
 mode = "scoped"
-# Test and generated-doc changes never trigger a package release by
-# themselves. If source changes alongside, the source path triggers anyway.
-exclude-paths = ["tests/", "packages/*/tests/", "docs/"]
+# Test, generated-doc, and local contributor deploy-script changes never
+# trigger a package release by themselves. If source changes alongside,
+# the source path triggers anyway.
+exclude-paths = ["tests/", "packages/*/tests/", "docs/", "development/"]
 
 [[package]]
 name = "pi-orchestrator-config"

@@ -21,7 +21,7 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `"off"`, env `PI_ENFORCE_AGENT_ROUTING`). For top-level orchestrator `bash` calls only (skipped when
   `PI_SUBAGENT_CHILD === "1"` and respecting `enforcement_allowed_commands`), performs shell-token-aware matching across
   compound commands, wrappers, and env prefixes (never false-positiving on quoted strings, comments, heredocs,
-  `myk-pi-tools`, `statuspage.py`, or `.dev/deploy-*.sh`) to block direct `test-runner` test commands, `github-expert`
+  `myk-pi-tools`, `statuspage.py`, `development/deploy-*.sh`, or `.dev/deploy-*.sh`) to block direct `test-runner` test commands, `github-expert`
   `gh` invocations, and mutating `git-expert` subcommands while keeping read-only `git` commands allowed. Under
   `"overrides"`, blocks only specialists explicitly configured via non-null `agent_overrides` or when `agent_model` is
   set; under `"all"`, blocks all mapped CLI specialists. Logs deflections via `createLogger("enforcement")`

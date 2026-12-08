@@ -572,13 +572,16 @@ export class SqliteStateStore<T> {
         //   AND no SQLite write has occurred since initial import (sqliteRev <= 1).
         // Never let an equal-timestamp legacy successor overwrite a post-import SQLite write.
         const serializedNext = JSON.stringify(parsedSnapshot);
+        // Normalize fractional sub-ms mtime (e.g. libuv float64 utimesSync rounding)
+        // to match the Math.ceil(mtimeMs) used when persisting kv_state.updated_at.
+        const sourceMtimeMs = Math.ceil(sourceStat.mtimeMs);
         const equalTimestampImport =
           !Number.isNaN(sqliteUpdatedMs) &&
-          sourceStat.mtimeMs === sqliteUpdatedMs &&
+          sourceMtimeMs === sqliteUpdatedMs &&
           sqliteRev <= 1;
 
-        if (!kvRow || Number.isNaN(sqliteUpdatedMs) || sourceStat.mtimeMs > sqliteUpdatedMs || equalTimestampImport) {
-          const nextUpdatedAt = new Date(Math.max(Date.now(), Math.ceil(sourceStat.mtimeMs))).toISOString();
+        if (!kvRow || Number.isNaN(sqliteUpdatedMs) || sourceMtimeMs > sqliteUpdatedMs || equalTimestampImport) {
+          const nextUpdatedAt = new Date(Math.max(Date.now(), sourceMtimeMs)).toISOString();
           txDb
             .prepare(
               `INSERT INTO kv_state (store_key, payload, revision, updated_at)

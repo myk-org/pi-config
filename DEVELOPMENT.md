@@ -15,7 +15,31 @@ pi -ne -e ~/git/pi-config/extensions/orchestrator/index.ts
 
 > **Note:** `-ne -e` only loads your extension in the **parent** process.
 > Subagent child processes load the **installed** version from `~/.pi/agent/`.
-> To test changes that affect child processes, run `pi update npm:pi-orchestrator-config` first.
+> To test changes that affect child processes, deploy locally with `development/deploy-all.sh`
+> (or run `pi update npm:pi-orchestrator-config` for published releases).
+
+## Local Deployment (`development/deploy-*.sh`)
+
+Local contributor scripts under `development/` copy repository edits into the npm-installed
+`pi-orchestrator-config` package (`~/.pi/agent/npm/node_modules/pi-orchestrator-config`) and reinstall
+the `myk-pi-tools` Python CLI so live sessions and subagent child processes pick up local changes
+immediately.
+
+| Script | What it deploys |
+| --- | --- |
+| `development/deploy-all.sh` | Runs all 8 scripts below in order, then writes `.pi/run/reload.flag` once so live sessions reload cleanly |
+| `development/deploy-extensions.sh` | Extension `.ts`/`.mjs` sources, `settings-keys.json`, `Containerfile.peer`, and `scripts/*` (prunes deleted files and writes `.pi/run/reload.flag`) |
+| `development/deploy-pidash.sh` | Builds `extensions/pidash/pidash-ui`, deploys PiDash files/scripts, and restarts `pidash-server` |
+| `development/deploy-pidiff.sh` | Builds `extensions/pidiff/pidiff-ui`, deploys PiDiff files/scripts + `chokidar`, and restarts `pidiff-server` |
+| `development/deploy-agents.sh` | `agents/*.md` |
+| `development/deploy-prompts.sh` | `prompts/*.md` (removes stale prompts) |
+| `development/deploy-rules.sh` | `rules/*.md` (removes stale rules) |
+| `development/deploy-skills.sh` | `skills/*` |
+| `development/deploy-python.sh` | Reinstalls `myk-pi-tools` via `uv tool install --force .` |
+
+`development/` is excluded from the published npm tarball (`package.json` `files`) and from scoped
+releases (`release-map.toml` `exclude-paths`), and is exempted from `enforce_agent_routing`. Keep local
+scratch files and test plans under gitignored `.dev/`.
 
 ## Releases
 

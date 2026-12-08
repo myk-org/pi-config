@@ -15,6 +15,7 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
+  statSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
@@ -529,6 +530,31 @@ describe("state-db: SqliteStateStore mutate, SKIP_MUTATE, and revision semantics
     writeFileSync(legacyJsonl, JSON.stringify({ step: 2 }) + "\n", "utf-8");
     utimesSync(legacyJsonl, exactMs / 1000, exactMs / 1000);
     assert.deepEqual(store.read(), { step: 2 }, "equal-timestamp valid successor must be imported");
+  });
+
+  it("reconciles a legacy successor when float64 utimesSync rounds mtime sub-millisecond below updated_at", () => {
+    const dir = trackTempDir("state-db-subms-mtime-");
+    const dbPath = join(dir, ".pi", "data", "state.db");
+    const legacyJsonl = join(dir, "legacy.jsonl");
+    const legacyJson = join(dir, "legacy.json");
+
+    writeFileSync(legacyJson, JSON.stringify({ step: 1 }), "utf-8");
+    const store = createSqliteStateStore<{ step: number }>(dbPath, "subms-ts", {
+      legacyFiles: [legacyJsonl, legacyJson],
+    });
+    assert.deepEqual(store.read(), { step: 1 });
+
+    // 1700000000800 / 1000 rounds slightly below .800 in float64 (~1700000000799.999 ms
+    // via libuv uv_fs_utime), while Math.ceil(mtimeMs) still equals targetMs.
+    const targetMs = 1700000000800;
+    const db = openStateDb(dbPath);
+    db.prepare("UPDATE kv_state SET updated_at = ? WHERE store_key = 'subms-ts'")
+      .run(new Date(targetMs).toISOString());
+
+    writeFileSync(legacyJsonl, JSON.stringify({ step: 2 }) + "\n", "utf-8");
+    utimesSync(legacyJsonl, targetMs / 1000, targetMs / 1000);
+    assert.equal(Math.ceil(statSync(legacyJsonl).mtimeMs), targetMs);
+    assert.deepEqual(store.read(), { step: 2 }, "sub-ms downward-rounded equal mtime must still reconcile");
   });
 
   it("does not overwrite a post-import SQLite mutation with an equal-timestamp differing legacy successor", () => {
