@@ -98,6 +98,34 @@ When a session completes a reusable multi-step workflow (`>= 3` distinct verifie
 - **Silent bounded Dreaming queue:** `appendProcedureCandidate` writes compact JSONL records (`timestamp`, `kind`, `suggestedName`, `title`, `steps`, `reason`, optional `overlayFor`) to `.pi/memory/procedure-candidates.jsonl` (`0o600`, capped at 100 entries under a shared file lock, fail-soft, no `ctx.ui.notify` toast).
 - **Dreaming consolidation (Step 3c):** during background dreaming, Step 3c reads `.pi/memory/procedure-candidates.jsonl` alongside past sessions, discards one-off or task-scoped items (such as closing a single ticket or routine PR steps), and only creates/updates `.pi/skills/<name>/SKILL.md` or records a `skill` candidate in `promotions.md` for genuinely reusable recurring workflows; `onComplete` then drains the processed snapshot entries under the shared queue lock while preserving any concurrent appends.
 
+## Opt-in Frontmatter Triggers
+
+Pi advertises skills in `<available_skills>` by name and description only, so loading a `SKILL.md` body relies on the model calling `read`. Skills can opt into compaction-aware automatic loading (`extensions/orchestrator/skill-triggers.ts`) by declaring one or more trigger keys in their YAML frontmatter (skills without trigger keys behave unchanged):
+
+```yaml
+---
+name: pr-workflow
+description: End-to-end PR workflow.
+trigger-keywords:
+  - start work on
+  - open a pr
+trigger-tools:
+  - coms_peer_spawn
+  - TaskBulkCreate
+  - coms_*
+trigger-bash:
+  - gh pr create
+  - git worktree add
+---
+```
+
+- **`trigger-keywords`** — case-insensitive keyword/phrase patterns (supports `*` wildcards) matched against user prompts in `before_agent_start`. Delivered as a `display: false` turn message (`<auto_loaded_skill name="..." path="...">...</auto_loaded_skill>`) so the cached system prompt prefix stays byte-identical.
+- **`trigger-tools`** — exact tool names or `*` wildcard patterns matched on `tool_call` and `tool_result`, including nested `codemode` tool calls (bubbled up to the outer `codemode` `tool_result` without mutating the nested QuickJS return value).
+- **`trigger-bash`** — whitespace-normalized command substrings matched against `bash` tool inputs (including `bash` calls inside `codemode`).
+- **Compaction-aware once-per-window delivery** — a per-session delivered set prevents duplicate injection within the same context window and resets on `session_start` (including session switches), `session_compact`, `session_tree`, and session shutdown. Explicitly reading a skill's `SKILL.md` via `read` marks it delivered for the current window.
+- **Opt-out, trust, and precedence** — `disable-model-invocation: true` prevents auto-loading. Untrusted projects (`ctx.isProjectTrusted() === false`) skip project skill directories, and symlinked or direct skill files resolving into `restricted_folders` are never read or injected. Skills are discovered across `.pi/skills/` (including the main checkout when in a worktree and nested skill subdirectories), `~/.pi/agent/skills/`, `~/.agents/skills/`, loaded `pi.getCommands()` skills, and shipped `skills/` in precedence order, deduplicated by skill name, with a 128 KB per-skill cap, a 64 KB combined per-delivery budget, and path-traversal checks.
+- **PiDash & `/api/skills` visibility** — configured `triggers` (`keywords`, `tools`, `bash`) and `disableModelInvocation` are exposed on loopback `GET /api/skills` and rendered in PiDash's **Skills** side panel (collapsible by default with Copy buttons).
+
 ## Related Pages
 
 - [Background Memory Consolidation (Dreaming)](background-dreaming.html) — the dream pass, which creates

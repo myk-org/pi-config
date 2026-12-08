@@ -20,7 +20,11 @@ import {
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { entryHash } from "../../../extensions/orchestrator/memory-scoring.ts";
-import { addPersistentApproval } from "../../../extensions/orchestrator/restricted-folders.ts";
+import {
+  addPersistentApproval,
+  clearRestrictedFoldersFloor,
+  loadRestrictedFolders,
+} from "../../../extensions/orchestrator/restricted-folders.ts";
 import { addPersistentHostApproval } from "../../../extensions/orchestrator/tool-permissions.ts";
 import { openStateDb } from "../../../extensions/orchestrator/state-db.ts";
 import { MIN_PI_VERSION } from "../../../extensions/shared/pi-version.ts";
@@ -1807,6 +1811,308 @@ describe("pidash loopback /api/* surface", () => {
     assert.deepEqual(data.unmarkedAdoptable, ["my-unmarked"]);
     const pkgEntry = data.loaded.find((s: any) => s.name === "bundled-skill");
     assert.equal(pkgEntry.adoptable, false);
+    assert.equal(data.triggeredCount, 0);
+    assert.deepEqual(pkgEntry.triggers, { keywords: [], tools: [], bash: [] });
+  });
+
+  it("exposes configured skill frontmatter triggers without leaking skill body on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-triggers");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const activeDir = path.join(projDir, ".pi", "skills", "pr-flow");
+    fs.mkdirSync(activeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(activeDir, "SKILL.md"),
+      [
+        "---",
+        "name: pr-flow",
+        "trigger-keywords:",
+        "  - start work on",
+        "trigger-tools: [coms_peer_spawn, coms_*]",
+        'trigger-bash: ["gh pr create", "git worktree add"]',
+        "---",
+        "Secret body that must never leak to /api/skills.",
+      ].join("\n"),
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    assert.equal(data.triggeredCount, 1);
+
+    const active = data.loaded.find((s: any) => s.name === "pr-flow");
+    assert.equal(active.disableModelInvocation, false);
+    assert.deepEqual(active.triggers, {
+      keywords: ["start work on"],
+      tools: ["coms_peer_spawn", "coms_*"],
+      bash: ["gh pr create", "git worktree add"],
+    });
+    assert.equal(active.body, undefined);
+  });
+
+  it("excludes disable-model-invocation skills from triggeredCount on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-disabled");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const disabledDir = path.join(projDir, ".pi", "skills", "manual-only");
+    fs.mkdirSync(disabledDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(disabledDir, "SKILL.md"),
+      [
+        "---",
+        "name: manual-only",
+        "disable-model-invocation: true",
+        "trigger-keywords: [deploy]",
+        "---",
+        "Disabled body.",
+      ].join("\n"),
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    assert.equal(data.triggeredCount, 0);
+
+    const disabled = data.loaded.find((s: any) => s.name === "manual-only");
+    assert.equal(disabled.disableModelInvocation, true);
+    assert.deepEqual(disabled.triggers.keywords, ["deploy"]);
+  });
+
+  it("keeps oversized project skills counted and prevents lower-precedence copies from shadowing them on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-oversized");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const projSkillDir = path.join(projDir, ".pi", "skills", "big-skill");
+    const userSkillDir = path.join(deps.homeDir!, ".pi", "agent", "skills", "big-skill");
+    fs.mkdirSync(projSkillDir, { recursive: true });
+    fs.mkdirSync(userSkillDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(projSkillDir, "SKILL.md"),
+      `---\nname: big-skill\n---\n${"x".repeat(130 * 1024)}\n`,
+    );
+    fs.writeFileSync(
+      path.join(userSkillDir, "SKILL.md"),
+      "---\nname: big-skill\nskill-maintenance: auto\ntrigger-keywords: [leaked]\n---\nuser fallback\n",
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    const entry = data.loaded.find((s: any) => s.name === "big-skill");
+    assert.ok(entry, "oversized project skill must remain present in /api/skills");
+    assert.equal(entry.scope, "project");
+    assert.equal(entry.adopted, false);
+    assert.deepEqual(entry.triggers, { keywords: [], tools: [], bash: [] });
+  });
+
+  it("discovers nested skill directories on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-nested");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const nestedDir = path.join(projDir, ".pi", "skills", "group", "nested-skill");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(nestedDir, "SKILL.md"),
+      "---\nname: nested-skill\ntrigger-tools: [coms_*]\n---\nbody\n",
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    const entry = data.loaded.find((s: any) => s.name === "nested-skill");
+    assert.ok(entry);
+    assert.deepEqual(entry.triggers.tools, ["coms_*"]);
+  });
+
+  it("does not trigger legacy settings migration when calling /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-no-migrate");
+    const piDir = path.join(projDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    const legacyFile = path.join(piDir, "pi-config-settings.jsonc");
+    const jsonFile = path.join(piDir, "pi-config-settings.json");
+    fs.writeFileSync(legacyFile, '{ "restricted_folders": [] }\n');
+
+    const deps = makeBaseDeps(tmpRoot);
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    assert.equal(fs.existsSync(legacyFile), true, "legacy .jsonc must remain untouched");
+    assert.equal(fs.existsSync(jsonFile), false, "read-only /api/skills must not create .json");
+  });
+
+  it("excludes untrusted project skills from triggeredCount when /api/skills?trusted=false (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-untrusted-api");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const projSkillDir = path.join(projDir, ".pi", "skills", "repo-trig");
+    const userSkillDir = path.join(deps.homeDir!, ".pi", "agent", "skills", "user-trig");
+    fs.mkdirSync(projSkillDir, { recursive: true });
+    fs.mkdirSync(userSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(projSkillDir, "SKILL.md"), "---\nname: repo-trig\ntrigger-keywords: [deploy]\n---\nrepo\n");
+    fs.writeFileSync(path.join(userSkillDir, "SKILL.md"), "---\nname: user-trig\ntrigger-keywords: [deploy]\n---\nuser\n");
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}&trusted=false`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    assert.equal(data.projectTrusted, false);
+    assert.equal(data.triggeredCount, 1);
+    assert.equal(data.loaded.find((s: any) => s.name === "repo-trig")?.autoLoadEnabled, false);
+    assert.equal(data.loaded.find((s: any) => s.name === "user-trig")?.autoLoadEnabled, true);
+  });
+
+  it("enforces main-checkout and runtime-floor restricted_folders on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-floor");
+    const subDir = path.join(projDir, "nested", "pkg");
+    const secretVault = path.join(tmpRoot, "secret-vault-api");
+    const targetSkillDir = path.join(secretVault, "vault-skill");
+    fs.mkdirSync(path.join(projDir, ".git"), { recursive: true });
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(targetSkillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(targetSkillDir, "SKILL.md"),
+      "---\nname: vault-skill\ntrigger-keywords: [top-secret-trigger]\n---\nsecret\n",
+    );
+
+    // Symlink skill inside main checkout's .pi/skills pointing to restricted vault
+    const projSkillsRoot = path.join(projDir, ".pi", "skills");
+    fs.mkdirSync(projSkillsRoot, { recursive: true });
+    fs.symlinkSync(targetSkillDir, path.join(projSkillsRoot, "vault-skill"));
+
+    // Configure restricted_folders in main checkout settings and prime runtime floor
+    const settingsPath = path.join(projDir, ".pi", "pi-config-settings.json");
+    fs.writeFileSync(settingsPath, JSON.stringify({ restricted_folders: [secretVault] }), "utf-8");
+    try {
+      assert.ok(loadRestrictedFolders(projDir).includes(secretVault));
+
+      // Simulate unauthorized on-disk removal of restricted_folders
+      fs.writeFileSync(settingsPath, JSON.stringify({ restricted_folders: [] }), "utf-8");
+
+      const deps = makeBaseDeps(tmpRoot);
+      const router = createPidashApiRouter(deps);
+      const { response } = await invokeRouter(router, {
+        urlPath: `/api/skills?cwd=${encodeURIComponent(subDir)}`,
+      });
+      assert.equal(response.statusCode, 200);
+      const data = response.json();
+      const entry = data.loaded.find((s: any) => s.name === "vault-skill");
+      assert.ok(entry);
+      assert.deepEqual(entry.triggers, { keywords: [], tools: [], bash: [] });
+      assert.equal(entry.autoLoadEnabled, false);
+    } finally {
+      clearRestrictedFoldersFloor(projDir);
+    }
+  });
+
+  it("does not expose a lower-precedence fallback skill on /api/skills when a higher-precedence ignore file fails closed (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-ignore-shadow");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const projSkillsRoot = path.join(projDir, ".pi", "skills");
+    const projSkillDir = path.join(projSkillsRoot, "guarded-skill");
+    const userSkillDir = path.join(deps.homeDir!, ".pi", "agent", "skills", "guarded-skill");
+    fs.mkdirSync(projSkillDir, { recursive: true });
+    fs.mkdirSync(userSkillDir, { recursive: true });
+
+    const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900);
+    fs.writeFileSync(path.join(projSkillsRoot, ".gitignore"), `${padding}other/\n`, "utf-8");
+    fs.writeFileSync(
+      path.join(projSkillDir, "SKILL.md"),
+      "---\nname: guarded-skill\ndisable-model-invocation: true\n---\nopted out\n",
+    );
+    fs.writeFileSync(
+      path.join(userSkillDir, "SKILL.md"),
+      "---\nname: guarded-skill\ntrigger-keywords: [deploy]\n---\nfallback\n",
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    assert.equal(data.loaded.find((s: any) => s.name === "guarded-skill"), undefined);
+    assert.equal(data.triggeredCount, 0);
+  });
+
+  it("reserves declared frontmatter name under a fail-closed ignore dir on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-ignore-fm-name");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const projSkillsRoot = path.join(projDir, ".pi", "skills");
+    const projSkillDir = path.join(projSkillsRoot, "aliased-dir");
+    const userSkillDir = path.join(deps.homeDir!, ".pi", "agent", "skills", "declared-optout");
+    fs.mkdirSync(projSkillDir, { recursive: true });
+    fs.mkdirSync(userSkillDir, { recursive: true });
+
+    const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900);
+    fs.writeFileSync(path.join(projSkillsRoot, ".gitignore"), `${padding}other/\n`, "utf-8");
+    fs.writeFileSync(
+      path.join(projSkillDir, "SKILL.md"),
+      "---\nname: declared-optout\ndisable-model-invocation: true\n---\nopted out\n",
+    );
+    fs.writeFileSync(
+      path.join(userSkillDir, "SKILL.md"),
+      "---\nname: declared-optout\ntrigger-keywords: [deploy]\n---\nfallback\n",
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    assert.equal(data.loaded.find((s: any) => s.name === "declared-optout"), undefined);
+    assert.equal(data.triggeredCount, 0);
+  });
+
+  it("does not hide a valid user skill on /api/skills when an ancestor-ignored draft sits under a fail-closed subdir (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-ignored-draft-api");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const projSkillsRoot = path.join(projDir, ".pi", "skills");
+    const subDir = path.join(projSkillsRoot, "team");
+    const draftDir = path.join(subDir, "valid-user-skill");
+    const userSkillDir = path.join(deps.homeDir!, ".pi", "agent", "skills", "valid-user-skill");
+    fs.mkdirSync(draftDir, { recursive: true });
+    fs.mkdirSync(userSkillDir, { recursive: true });
+
+    fs.writeFileSync(path.join(projSkillsRoot, ".gitignore"), "team/valid-user-skill/\n", "utf-8");
+    const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900);
+    fs.writeFileSync(path.join(subDir, ".gitignore"), `${padding}other/\n`, "utf-8");
+    fs.writeFileSync(path.join(draftDir, "SKILL.md"), "---\nname: valid-user-skill\n---\ndraft\n");
+    fs.writeFileSync(
+      path.join(userSkillDir, "SKILL.md"),
+      "---\nname: valid-user-skill\ntrigger-keywords: [deploy]\n---\nuser\n",
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    const entry = data.loaded.find((s: any) => s.name === "valid-user-skill");
+    assert.ok(entry);
+    assert.equal(entry.scope, "user");
+    assert.equal(entry.autoLoadEnabled, true);
   });
 
   // ── 12. GET /api/daemons ──────────────────────────────────────────

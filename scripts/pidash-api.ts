@@ -55,6 +55,16 @@ import {
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
+import {
+  SKILL_MAX_BYTES,
+  hasSkillTriggers,
+  parseSkillFrontmatter,
+  readSkillFileSafely,
+  resolveProjectBoundaryRoots,
+  scanSkillFilesInRootWithBlocked,
+  type SkillTriggers,
+} from "../extensions/orchestrator/skill-triggers.ts";
+import { isPathInsideFolder, loadRestrictedFoldersReadOnly } from "../extensions/orchestrator/restricted-folders.ts";
 import { ComsRegistry, isRegistryRowAlive, resolveComsDir } from "../extensions/coms/coms-registry.ts";
 import {
   isPeerBusy,
@@ -1335,12 +1345,18 @@ function isPackageSkillRealPath(realFile: string, realPackageSkillsDir: string):
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
-export function collectSkills(deps: PidashApiDeps, cwd: string) {
+export function collectSkills(
+  deps: PidashApiDeps,
+  cwd: string,
+  options?: { projectTrusted?: boolean },
+) {
   const homeDir = deps.homeDir ?? os.homedir();
   const packageRoot = deps.packageRoot ?? defaultPackageRoot();
   const mainRoot = resolveMainRootReadOnly(cwd);
   const packageSkillsDir = path.join(packageRoot, "skills");
   const realPackageSkillsDir = tryRealPath(packageSkillsDir);
+  const projectTrusted = options?.projectTrusted !== false;
+  const projectRoots = resolveProjectBoundaryRoots(cwd, path.resolve(mainRoot) !== path.resolve(cwd));
 
   const roots: Array<{ dir: string; scope: "project" | "user" | "package"; origin: "top-level" | "package" }> = [
     { dir: path.join(cwd, ".pi", "skills"), scope: "project", origin: "top-level" },
@@ -1354,6 +1370,13 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
     { dir: packageSkillsDir, scope: "package", origin: "package" },
   );
 
+  // Use the strictly read-only restricted-folder resolver (global + main checkout + cwd +
+  // runtime policy floor, zero legacy .jsonc migration, zero writable SQLite handles).
+  const restrictedFolders = loadRestrictedFoldersReadOnly(cwd, {
+    homeDir,
+    mainRoot,
+    env: deps.env ?? process.env,
+  });
   const byName = new Map<
     string,
     {
@@ -1362,37 +1385,74 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       origin: "top-level" | "package";
       adoptable: boolean;
       adopted: boolean;
+      disableModelInvocation: boolean;
+      autoLoadEnabled: boolean;
+      triggers: SkillTriggers;
     }
   >();
 
+  const blockedNames = new Set<string>();
+  const safeReadOpts = {
+    cwd,
+    homeDir,
+    restrictedFolders,
+    maxBytes: SKILL_MAX_BYTES,
+  };
+
   for (const root of roots) {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(root.dir, { withFileTypes: true });
-    } catch {
-      continue;
+    const scan = scanSkillFilesInRootWithBlocked(root.dir, { safeReadOpts });
+    for (const blockedName of scan.blockedSkillNames) {
+      blockedNames.add(blockedName);
     }
-    for (const entry of entries) {
-      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      if (byName.has(entry.name)) continue;
-      const skillFile = path.join(root.dir, entry.name, "SKILL.md");
-      let content: string;
-      try {
-        if (!fs.statSync(skillFile).isFile()) continue;
-        content = fs.readFileSync(skillFile, "utf8");
-      } catch {
-        continue;
-      }
+    for (const skillFile of scan.files) {
+      const dirName = path.basename(path.dirname(skillFile));
       const realSkillFile = tryRealPath(skillFile);
       const isPkg = root.origin === "package" || isPackageSkillRealPath(realSkillFile, realPackageSkillsDir);
       const adoptable = !isPkg;
-      const adopted = adoptable && isSkillContentAdopted(content);
-      byName.set(entry.name, {
-        name: entry.name,
+      const emptyTriggers: SkillTriggers = { keywords: [], tools: [], bash: [] };
+
+      const readRes = readSkillFileSafely(skillFile, safeReadOpts);
+
+      if (readRes.kind === "missing") continue;
+
+      // Reserve restricted, oversized, or unreadable skills under their directory name so
+      // they stay counted in /api/skills and cannot be shadowed by lower-precedence copies.
+      if (readRes.kind !== "ok") {
+        if (!blockedNames.has(dirName) && !byName.has(dirName)) {
+          byName.set(dirName, {
+            name: dirName,
+            scope: root.scope,
+            origin: isPkg ? "package" : "top-level",
+            adoptable,
+            adopted: false,
+            disableModelInvocation: false,
+            autoLoadEnabled: false,
+            triggers: emptyTriggers,
+          });
+        }
+        continue;
+      }
+
+      const parsed = parseSkillFrontmatter(readRes.content);
+      const name = parsed.name ?? dirName;
+      if (blockedNames.has(name) || byName.has(name)) continue;
+      const adopted = adoptable && isSkillContentAdopted(readRes.content);
+      const isProjectControlled =
+        root.scope === "project" ||
+        projectRoots.some((pr) => isPathInsideFolder(readRes.realPath, pr));
+      const autoLoadEnabled =
+        !parsed.disableModelInvocation &&
+        hasSkillTriggers(parsed.triggers) &&
+        (projectTrusted || !isProjectControlled);
+      byName.set(name, {
+        name,
         scope: root.scope,
         origin: isPkg ? "package" : "top-level",
         adoptable,
         adopted,
+        disableModelInvocation: parsed.disableModelInvocation,
+        autoLoadEnabled,
+        triggers: parsed.triggers,
       });
     }
   }
@@ -1400,12 +1460,15 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
   const loaded = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
   const adopted = loaded.filter((s) => s.adopted).map((s) => s.name);
   const unmarkedAdoptable = loaded.filter((s) => s.adoptable && !s.adopted).map((s) => s.name);
+  const triggeredCount = loaded.filter((s) => s.autoLoadEnabled).length;
 
   return {
     cwd,
+    projectTrusted,
     total: loaded.length,
     adoptedCount: adopted.length,
     unmarkedAdoptableCount: unmarkedAdoptable.length,
+    triggeredCount,
     loaded,
     adopted,
     unmarkedAdoptable,
@@ -2695,7 +2758,9 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
           return;
         }
         case "/api/skills": {
-          sendJson(res, 200, collectSkills(deps, cwd));
+          const trustedParam = url.searchParams.get("trusted");
+          const projectTrusted = trustedParam !== "false" && trustedParam !== "0";
+          sendJson(res, 200, collectSkills(deps, cwd, { projectTrusted }));
           return;
         }
         case "/api/daemons": {

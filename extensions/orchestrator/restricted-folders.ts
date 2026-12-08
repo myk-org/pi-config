@@ -30,6 +30,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, parse, resolve, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
@@ -45,9 +46,11 @@ import {
   loadGlobalSettings,
   loadProjectSettings,
   onSettingsWritten,
+  parseSettingsFile,
   readSettingsFile,
 } from "./project-settings.js";
 import { createSqliteStateStore, getProjectStateDbPath, openStateDb, withTransaction } from "./state-db.js";
+import { resolveMainCheckoutRoot } from "./utils.js";
 
 const defaultLog = createLogger("restricted-folders");
 
@@ -928,6 +931,180 @@ export function loadRestrictedFolders(cwd: string): string[] {
     combined.push(entry);
   }
   return combined;
+}
+
+const READONLY_SETTINGS_FILENAMES = ["pi-config-settings.json", "pi-config-settings.jsonc"] as const;
+
+function findSettingsFileNoMigrate(dir: string): string | null {
+  for (const name of READONLY_SETTINGS_FILENAMES) {
+    const file = join(dir, name);
+    try {
+      if (statSync(file).isFile()) return file;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function readVerifiedProjectAttestationGenReadOnly(
+  projectRoot: string,
+  projSettingsPath: string,
+  projectFolders: readonly string[],
+  homeDir: string,
+): number | null {
+  let db: DatabaseSync | null = null;
+  try {
+    const keyPath = getApprovalHmacKeyPath(homeDir);
+    const key = readApprovalHmacKey(keyPath);
+    if (!key) return null;
+    const dbPath = join(projectRoot, ".pi", "data", "state.db");
+    if (!existsSync(dbPath)) return null;
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db.prepare("SELECT payload FROM kv_state WHERE store_key = ?").get(FLOOR_ATTEST_STORE_KEY) as
+      | { payload?: string }
+      | undefined;
+    if (!row?.payload) return null;
+    const map = JSON.parse(row.payload) as Record<string, RestrictedFoldersAttestation> | null;
+    const canonPath = resolveCanonicalPath(projSettingsPath, projectRoot, homeDir);
+    const projAttest = map?.[canonPath];
+    if (
+      projAttest &&
+      verifyFloorAttestationSig(key, "project", canonPath, projAttest.generation, projectFolders, projAttest.sig)
+    ) {
+      return projAttest.generation;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+function readVerifiedGlobalAttestationGenReadOnly(
+  cwd: string,
+  globalSettingsPath: string,
+  globalFolders: readonly string[],
+  homeDir: string,
+): number | null {
+  try {
+    const keyPath = getApprovalHmacKeyPath(homeDir);
+    const key = readApprovalHmacKey(keyPath);
+    if (!key) return null;
+    const globPath = globalAttestationPath(keyPath);
+    if (!existsSync(globPath)) return null;
+    const parsed = JSON.parse(readFileSync(globPath, "utf-8")) as Partial<RestrictedFoldersAttestation> | null;
+    const canonPath = resolveCanonicalPath(globalSettingsPath, cwd, homeDir);
+    if (
+      parsed &&
+      typeof parsed.generation === "number" &&
+      typeof parsed.sig === "string" &&
+      verifyFloorAttestationSig(key, "global", canonPath, parsed.generation, globalFolders, parsed.sig)
+    ) {
+      return parsed.generation;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function applyFloorReadOnly(
+  floorKey: string,
+  diskEntries: readonly string[],
+  readVerifiedGen: () => number | null,
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const entry of diskEntries) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  const bucket = getRestrictedFoldersFloor().get(floorKey);
+  if (!bucket || bucket.entries.size === 0) return result;
+
+  let missingFromDisk = false;
+  for (const prev of bucket.entries) {
+    if (!seen.has(prev)) {
+      missingFromDisk = true;
+      break;
+    }
+  }
+  if (!missingFromDisk) return result;
+
+  const attestedGen = readVerifiedGen();
+  if (attestedGen !== null && attestedGen > bucket.generation) {
+    return result;
+  }
+  for (const prev of bucket.entries) {
+    if (!seen.has(prev)) {
+      seen.add(prev);
+      result.push(prev);
+    }
+  }
+  return result;
+}
+
+/**
+ * Strictly read-only equivalent of `loadRestrictedFolders(cwd)` for loopback `/api/*`
+ * endpoints (never migrates legacy `.jsonc` files, never creates or mutates SQLite DBs):
+ * - Reads global settings plus both `mainRoot/.pi` and `cwd/.pi` (covering subdirectories
+ *   and linked git worktrees).
+ * - Preserves any restrictions retained by the runtime in-process policy floor unless a
+ *   verified read-only attestation proves an authorized removal.
+ */
+export function loadRestrictedFoldersReadOnly(
+  cwd: string,
+  options?: { homeDir?: string; mainRoot?: string; env?: NodeJS.ProcessEnv },
+): string[] {
+  const homeDir = options?.homeDir ?? homedir();
+  const env = options?.env ?? process.env;
+  const resolvedCwd = resolve(cwd);
+  const resolvedMainRoot = resolve(options?.mainRoot ?? resolveMainCheckoutRoot(resolvedCwd));
+
+  const globalOverride = env.PI_CONFIG_GLOBAL_SETTINGS?.trim();
+  const globalFile = globalOverride
+    ? (existsSync(globalOverride) ? globalOverride : null)
+    : findSettingsFileNoMigrate(join(homeDir, ".pi"));
+  const globalDisk = globalFile ? (parseSettingsFile(globalFile).restricted_folders ?? []) : [];
+  const effectiveGlobal = applyFloorReadOnly(
+    GLOBAL_FLOOR_KEY,
+    globalDisk,
+    () =>
+      globalFile
+        ? readVerifiedGlobalAttestationGenReadOnly(resolvedCwd, globalFile, globalDisk, homeDir)
+        : null,
+  );
+
+  // Collect project folders from main checkout root AND current cwd (for worktree/subdir parity).
+  const projectDirs = [resolvedMainRoot];
+  if (resolvedCwd !== resolvedMainRoot) projectDirs.push(resolvedCwd);
+
+  const combined = new Set<string>(effectiveGlobal);
+  for (const dir of projectDirs) {
+    const projFile = findSettingsFileNoMigrate(join(dir, ".pi"));
+    const projDisk = projFile ? (parseSettingsFile(projFile).restricted_folders ?? []) : [];
+    const floorKey = resolveCanonicalPath(dir, dir, homeDir);
+    const effectiveProj = applyFloorReadOnly(
+      floorKey,
+      projDisk,
+      () =>
+        projFile
+          ? readVerifiedProjectAttestationGenReadOnly(dir, projFile, projDisk, homeDir)
+          : null,
+    );
+    for (const entry of effectiveProj) combined.add(entry);
+  }
+
+  return [...combined];
 }
 
 /** Split an absolute path into its root and individual path segments. */
