@@ -37,9 +37,10 @@ for dest in "$PI_PKG_DIR/rules"/*.md; do
     rm -f -- "$dest"
   fi
 done
-files=("$REPO_DIR"/rules/*.md)
-if [ "${#files[@]}" -gt 0 ]; then
-  cp -- "${files[@]}" "$PI_PKG_DIR/rules/"
-fi
+for src in "$REPO_DIR"/rules/*.md; do
+  if [ -f "$src" ]; then
+    cp -L -- "$src" "$PI_PKG_DIR/rules/"
+  fi
+done
 
 echo "✅ Rules deployed"

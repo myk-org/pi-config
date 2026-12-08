@@ -50,10 +50,11 @@ cp -- "$REPO_DIR"/extensions/pidash/*.ts "$PI_PKG_DIR/extensions/pidash/"
 
 # Shared deps
 mkdir -p "$PI_PKG_DIR/extensions/shared"
-shared_files=("$REPO_DIR"/extensions/shared/*.ts "$REPO_DIR"/extensions/shared/*.mjs "$REPO_DIR"/extensions/shared/*.d.mts)
-if [ "${#shared_files[@]}" -gt 0 ]; then
-  cp -- "${shared_files[@]}" "$PI_PKG_DIR/extensions/shared/"
-fi
+for src in "$REPO_DIR"/extensions/shared/*.ts "$REPO_DIR"/extensions/shared/*.mjs "$REPO_DIR"/extensions/shared/*.d.mts; do
+  if [ -f "$src" ]; then
+    cp -L -- "$src" "$PI_PKG_DIR/extensions/shared/"
+  fi
+done
 # the platform-neutral chat layer is a subdirectory; the flat glob above misses it
 mkdir -p "$PI_PKG_DIR/extensions/shared/chat"
 cp -- "$REPO_DIR"/extensions/shared/chat/*.ts "$PI_PKG_DIR/extensions/shared/chat/"

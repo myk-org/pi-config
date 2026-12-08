@@ -31,18 +31,23 @@ fi
 
 echo "Deploying extensions..."
 
-# Copy matching regular files without swallowing real cp errors on empty globs (relies on nullglob).
-# Skips directories (e.g. scripts/statuspage/__pycache__) and symlinks so broad globs like dir/* never fail.
+# Copy matching regular files (including symlinks to regular files) without
+# swallowing real cp errors on empty globs (relies on nullglob).
+# Skips directories (e.g. scripts/statuspage/__pycache__) and avoids Bash arrays
+# so empty batches stay safe under `set -euo pipefail` even on Bash 3.2/4.3.
 copy_glob() {
   local dest="$1"
   shift
-  local files=() item
+  local created=0 item
   for item in "$@"; do
-    [ -f "$item" ] && [ ! -L "$item" ] && files+=("$item")
+    if [ -f "$item" ]; then
+      if [ "$created" -eq 0 ]; then
+        mkdir -p "$dest"
+        created=1
+      fi
+      cp -L -- "$item" "$dest/"
+    fi
   done
-  [ "${#files[@]}" -gt 0 ] || return 0
-  mkdir -p "$dest"
-  cp -- "${files[@]}" "$dest/"
 }
 
 # Prune extensions that were deleted or renamed upstream.

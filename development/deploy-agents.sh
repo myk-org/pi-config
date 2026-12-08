@@ -38,10 +38,12 @@ sync_md_dir() {
       rm -f -- "$dest"
     fi
   done
-  local files=("$src_dir"/*.md)
-  if [ "${#files[@]}" -gt 0 ]; then
-    cp -- "${files[@]}" "$dest_dir/"
-  fi
+  local src
+  for src in "$src_dir"/*.md; do
+    if [ -f "$src" ]; then
+      cp -L -- "$src" "$dest_dir/"
+    fi
+  done
 }
 
 echo "Deploying agents..."
