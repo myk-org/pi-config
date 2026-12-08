@@ -1,5 +1,17 @@
 # Changelog
 
+## [8.4.0] - 2026-12-08
+
+- **Opt-in compaction-aware `SKILL.md` frontmatter triggers** — Added
+  `extensions/orchestrator/skill-triggers.ts` supporting `trigger-keywords`, `trigger-tools`
+  (including nested `codemode` calls), and `trigger-bash` with compaction/session-switch resets,
+  `read`-deduplication, `disable-model-invocation: true`, trust/restricted-folders/budget guards,
+  `/api/skills` metadata exposure, and a collapsible PiDash `SkillsPanel` with Copy buttons (#1711).
+- **SQLite state-db float64 mtime reconciliation & deploy-script routing allowlist** — Normalized
+  `state-db` equal-timestamp mtime reconciliation against libuv float64 `utimesSync` rounding
+  (`0.005ms` tolerance with raw `source_mtime_ms` guard), and allowed `development/deploy-*.sh`
+  alongside `.dev/deploy-*.sh` in `enforce_agent_routing` (#1709).
+
 ## [8.3.1] - 2026-12-07
 
 - **Trail gate quoted operands & missing external paths** — Preserve quoted positional operands
