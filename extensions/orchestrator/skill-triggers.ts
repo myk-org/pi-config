@@ -2,13 +2,16 @@
  * Opt-in compaction-aware SKILL.md frontmatter triggers (issue #1710).
  *
  * Reuses the lazy-injection and codemode tool-bubbling pattern from `rules.ts`:
- * - `trigger-keywords`: case-insensitive keyword/phrase match against user prompt (`before_agent_start`)
- * - `trigger-tools`: exact or `*` wildcard tool name match on `tool_call`/`tool_result` (incl. nested `codemode` calls)
+ * - `trigger-keywords`: linear-time case-insensitive keyword/phrase match against user prompt (`before_agent_start`)
+ * - `trigger-tools`: linear-time exact or `*` wildcard tool name match on `tool_call`/`tool_result` (incl. nested `codemode` calls)
  * - `trigger-bash`: whitespace-normalized command substring match against `bash` tool inputs
  * - `disable-model-invocation: true`: never auto-loaded (still participates in name precedence)
+ * - Security boundaries: respects `ctx.isProjectTrusted()`, enforces `restricted_folders`
+ *   (including symlink targets), 128 KB per-skill cap, combined delivery char budget, and path-traversal checks.
  * - Compaction-aware once-per-window delivery: `deliveredSkills` cleared on `session_start`,
  *   `session_compact`, `session_tree`, and non-reload `session_shutdown`.
- * - Explicit `read` deduplication: reading a skill's `SKILL.md` marks it delivered for the window.
+ * - Explicit full `read` deduplication: top-level non-ranged, non-truncated `read` of a skill's
+ *   `SKILL.md` (including `~` and `@` paths) marks it delivered for the window.
  */
 
 import * as fs from "node:fs";
@@ -18,7 +21,12 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
 import { resolveBridgeSessionKey } from "../shared/session-bridge.js";
-import { matchRuleKeyword, matchRuleTool } from "./rule-placeholders.js";
+import {
+  expandHomePath,
+  loadRestrictedFolders,
+  matchRestrictedFolder,
+  normalizeToolPath,
+} from "./restricted-folders.js";
 import { realpathNearestExisting, resolveMainCheckoutRoot } from "./utils.js";
 
 const log = createLogger("skill-triggers");
@@ -27,9 +35,15 @@ const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PACKAGE_SKILLS_DIR = path.resolve(MODULE_DIR, "..", "..", "skills");
 
 export const SKILL_MAX_BYTES = 128 * 1024;
+export const MAX_AUTO_LOADED_SKILLS_CHARS = 64 * 1024;
+export const MAX_SKILL_SCAN_DEPTH = 4;
+
 const RAW_SKILL_CACHE_MAX = 256;
 const SESSION_STATES_MAX = 32;
 const INVALID_SKILL_NAME_RE = /[/\\\0<>"\r\n]/;
+const SKIP_SCAN_DIRS = new Set([".git", "node_modules"]);
+const MUTATING_CACHE_TOOLS = new Set(["write", "edit", "multi_edit", "bash"]);
+const READ_TRUNCATION_MARKER_RE = /(?:\[\d+ more lines in file\. Use offset=|\[Showing lines \d+-\d+ of \d+|\[Output truncated)/;
 
 export interface SkillTriggers {
   keywords: string[];
@@ -52,10 +66,24 @@ export interface TriggeredSkill {
   body: string;
 }
 
+export interface ExtraSkillCandidate {
+  name?: string;
+  filePath: string;
+  scope?: "project" | "user" | "temporary";
+}
+
 export interface DiscoverSkillTriggersOptions {
   homeDir?: string;
   packageSkillsDir?: string;
   includeMainCheckout?: boolean;
+  /** When false, project and main-checkout skill directories are skipped (untrusted projects). */
+  includeProjectSkills?: boolean;
+  /** Override restricted folders list (defaults to `loadRestrictedFolders(cwd)`). */
+  restrictedFolders?: readonly string[];
+  /** Additional skill files reported by Pi (e.g. from `pi.getCommands()`). */
+  extraSkillCandidates?: readonly ExtraSkillCandidate[];
+  /** Override max combined injected characters per delivery event (defaults to `MAX_AUTO_LOADED_SKILLS_CHARS`). */
+  maxInjectedChars?: number;
 }
 
 interface CachedSkillParse {
@@ -66,8 +94,13 @@ interface CachedSkillParse {
 interface SkillTriggersSessionState {
   cwd: string;
   deliveredSkills: Set<string>;
-  pendingSkills: Map<string, TriggeredSkill>;
-  pendingSkillsByCallId: Map<string, TriggeredSkill[]>;
+  /** Queued skill names (never stale body snapshots) waiting for next before_agent_start fallback. */
+  pendingSkillNames: Set<string>;
+  /** Queued skill names keyed by parent/target toolCallId. */
+  pendingSkillNamesByCallId: Map<string, string[]>;
+  /** Per-turn memoized catalog to avoid rescanning directories on every tool call. */
+  turnCatalog: TriggeredSkill[] | null;
+  turnCatalogTrusted: boolean;
 }
 
 const rawSkillParseCache = new Map<string, CachedSkillParse>();
@@ -84,6 +117,31 @@ function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
 /** Clear parsed SKILL.md stat cache (tests). */
 export function clearSkillTriggersCache(): void {
   rawSkillParseCache.clear();
+}
+
+/**
+ * Strip an unquoted YAML inline comment (`# ...` preceded by whitespace or at start)
+ * while preserving `#` inside single- or double-quoted strings.
+ */
+function stripYamlInlineComment(raw: string): string {
+  let quote: string | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trimEnd();
+    }
+  }
+  return raw.trimEnd();
 }
 
 function stripYamlQuotes(value: string): string {
@@ -105,7 +163,7 @@ function splitTopLevelCommas(input: string): string[] {
     const ch = input[i];
     if (quote !== null) {
       current += ch;
-      if (ch === "\\" && i + 1 < input.length) {
+      if (ch === "\\" && quote === '"' && i + 1 < input.length) {
         current += input[++i];
       } else if (ch === quote) {
         quote = null;
@@ -146,7 +204,7 @@ function dedupeNonEmpty(items: string[]): string[] {
 
 function parseYamlStringList(raw: string | undefined): string[] {
   if (!raw) return [];
-  const trimmed = raw.trim();
+  const trimmed = stripYamlInlineComment(raw).trim();
   if (!trimmed) return [];
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
     try {
@@ -159,7 +217,9 @@ function parseYamlStringList(raw: string | undefined): string[] {
     }
     const inner = trimmed.slice(1, -1).trim();
     if (!inner) return [];
-    return dedupeNonEmpty(splitTopLevelCommas(inner).map((part) => stripYamlQuotes(part.trim())));
+    return dedupeNonEmpty(
+      splitTopLevelCommas(inner).map((part) => stripYamlQuotes(stripYamlInlineComment(part.trim()).trim())),
+    );
   }
   return dedupeNonEmpty([stripYamlQuotes(trimmed)]);
 }
@@ -173,8 +233,8 @@ function isValidSkillName(name: string): boolean {
  * `trigger-tools`, `trigger-bash`), `disable-model-invocation`, optional `name`,
  * and stripped markdown body.
  *
- * Respects top-level YAML indentation so indented multiline scalars (e.g.
- * `description: |` with colons or bullets) never spoof trigger keys.
+ * Respects top-level YAML indentation (so indented multiline scalars never spoof
+ * trigger keys) and strips unquoted inline `# ...` YAML comments.
  */
 export function parseSkillFrontmatter(raw: string): ParsedSkillFrontmatter {
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n([\s\S]*))?$/);
@@ -210,7 +270,8 @@ export function parseSkillFrontmatter(raw: string): ParsedSkillFrontmatter {
 
     // Block list items may be indented or flush at column 0 under an active list key.
     if (activeBlockListKey !== null && /^-\s+/.test(trimmed)) {
-      const item = stripYamlQuotes(trimmed.replace(/^-\s+/, "").trim()).trim();
+      const rawItem = stripYamlInlineComment(trimmed.replace(/^-\s+/, "").trim()).trim();
+      const item = stripYamlQuotes(rawItem).trim();
       if (item) activeBlockListItems.push(item);
       continue;
     }
@@ -225,7 +286,7 @@ export function parseSkillFrontmatter(raw: string): ParsedSkillFrontmatter {
     const colon = line.indexOf(":");
     if (colon <= 0) continue;
     const key = line.slice(0, colon).trim();
-    const value = line.slice(colon + 1).trim();
+    const value = stripYamlInlineComment(line.slice(colon + 1).trim()).trim();
     if (!key) continue;
 
     if (value === "") {
@@ -266,14 +327,139 @@ export function hasSkillTriggers(triggers: SkillTriggers): boolean {
   return triggers.keywords.length > 0 || triggers.tools.length > 0 || triggers.bash.length > 0;
 }
 
-/** Case-insensitive keyword/phrase match against user prompt text. */
-export function matchSkillKeyword(prompt: string, keyword: string): boolean {
-  return matchRuleKeyword(prompt, keyword);
+function isAsciiAlnum(ch: string | undefined): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122);
 }
 
-/** Tool name match supporting exact names and `*` wildcards (e.g. `coms_*`). */
+function isKeywordWildcardChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  return isAsciiAlnum(ch) || ch === "_" || ch === "-";
+}
+
+/**
+ * Linear-time (O(n * k), zero-backtracking) case-insensitive keyword/phrase matcher.
+ * Supports `*` wildcards over `[a-z0-9_-]*` while enforcing `[a-z0-9]` word boundaries
+ * on alphanumeric start/end so e.g. `coms` matches `COMS`/`/coms`/`coms_send` without
+ * matching `becomes`, and repository-defined multi-wildcard patterns cannot cause ReDoS.
+ */
+export function matchSkillKeyword(prompt: string, keyword: string): boolean {
+  const collapsed = keyword.trim().replace(/\*+/g, "*").toLowerCase();
+  if (!prompt || !collapsed) return false;
+  const text = prompt.toLowerCase();
+  const needLeft = isAsciiAlnum(collapsed[0]);
+  const needRight = isAsciiAlnum(collapsed[collapsed.length - 1]);
+
+  if (!collapsed.includes("*")) {
+    let idx = text.indexOf(collapsed);
+    while (idx !== -1) {
+      const leftOk = !needLeft || !isAsciiAlnum(text[idx - 1]);
+      const rightOk = !needRight || !isAsciiAlnum(text[idx + collapsed.length]);
+      if (leftOk && rightOk) return true;
+      idx = text.indexOf(collapsed, idx + 1);
+    }
+    return false;
+  }
+
+  const segments = collapsed.split("*");
+  const first = segments[0];
+
+  // Collect valid end positions after matching segment 0.
+  let positions = new Set<number>();
+  if (first === "") {
+    // Leading `*` can start anywhere; track starts of identifier spans + every index matching segment 1.
+    for (let i = 0; i <= text.length; i++) {
+      if (i === 0 || !isKeywordWildcardChar(text[i - 1])) {
+        positions.add(i);
+      }
+    }
+  } else {
+    let idx = text.indexOf(first);
+    while (idx !== -1) {
+      if (!needLeft || !isAsciiAlnum(text[idx - 1])) {
+        positions.add(idx + first.length);
+      }
+      idx = text.indexOf(first, idx + 1);
+    }
+  }
+
+  if (positions.size === 0) return false;
+
+  // Advance through each `*` + segment[s] using monotonic span expansion (strict O(n * k)).
+  for (let s = 1; s < segments.length; s++) {
+    const seg = segments[s];
+    const isLast = s === segments.length - 1;
+    const nextPositions = new Set<number>();
+    const visitedStarts = new Set<number>();
+
+    for (const startPos of positions) {
+      // Expand across contiguous [a-z0-9_-]* chars from startPos.
+      for (let cursor = startPos; cursor <= text.length; cursor++) {
+        if (visitedStarts.has(cursor)) {
+          // Any further character in this same [a-z0-9_-] run was already scanned.
+          break;
+        }
+        visitedStarts.add(cursor);
+
+        if (seg === "") {
+          if (isLast) return true;
+          nextPositions.add(cursor);
+        } else if (text.startsWith(seg, cursor)) {
+          const endPos = cursor + seg.length;
+          if (isLast) {
+            if (!needRight || !isAsciiAlnum(text[endPos])) return true;
+          } else {
+            nextPositions.add(endPos);
+          }
+        }
+
+        if (cursor < text.length && !isKeywordWildcardChar(text[cursor])) {
+          break;
+        }
+      }
+    }
+
+    if (isLast) return false;
+    positions = nextPositions;
+    if (positions.size === 0) return false;
+  }
+
+  return positions.size > 0;
+}
+
+/**
+ * Linear-time (O(n), zero-backtracking) tool name matcher supporting exact names
+ * and `*` wildcards (e.g. `coms_*`, `TaskBulkCreate`).
+ */
 export function matchSkillTool(toolName: string, pattern: string): boolean {
-  return matchRuleTool(toolName, pattern);
+  const pat = pattern.trim().replace(/\*+/g, "*");
+  if (!toolName || !pat) return false;
+  if (!pat.includes("*")) return toolName === pat;
+
+  let ti = 0;
+  let pi = 0;
+  let starPi = -1;
+  let starTi = 0;
+
+  while (ti < toolName.length) {
+    if (pi < pat.length && pat[pi] === toolName[ti]) {
+      ti += 1;
+      pi += 1;
+    } else if (pi < pat.length && pat[pi] === "*") {
+      starPi = pi;
+      starTi = ti;
+      pi += 1;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      starTi += 1;
+      ti = starTi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pat.length && pat[pi] === "*") pi += 1;
+  return pi === pat.length;
 }
 
 /** Whitespace-normalized substring match against a `bash` command string. */
@@ -314,26 +500,56 @@ function escapeXmlAttr(value: string): string {
     .replace(/>/g, "&gt;");
 }
 
-/** Format matched skills into `<auto_loaded_skill name="..." path="...">` blocks. */
-export function formatAutoLoadedSkills(skills: readonly TriggeredSkill[]): string {
-  return skills
-    .map(
-      (s) =>
-        `<auto_loaded_skill name="${escapeXmlAttr(s.name)}" path="${escapeXmlAttr(s.filePath)}">\n${s.body}\n</auto_loaded_skill>`,
-    )
-    .join("\n\n");
+function formatSingleAutoLoadedSkill(skill: TriggeredSkill): string {
+  return `<auto_loaded_skill name="${escapeXmlAttr(skill.name)}" path="${escapeXmlAttr(skill.filePath)}">\n${skill.body}\n</auto_loaded_skill>`;
 }
 
-function readSkillParsedCached(filePath: string): ParsedSkillFrontmatter | null {
+/** Format matched skills into `<auto_loaded_skill name="..." path="...">` blocks. */
+export function formatAutoLoadedSkills(skills: readonly TriggeredSkill[]): string {
+  return skills.map(formatSingleAutoLoadedSkill).join("\n\n");
+}
+
+/**
+ * Select the prefix of matched skills whose combined formatted payload fits within
+ * `maxChars`, preventing multi-skill injections from exhausting the context window.
+ */
+export function selectSkillsWithinBudget(
+  skills: readonly TriggeredSkill[],
+  maxChars: number,
+): { selected: TriggeredSkill[]; skipped: TriggeredSkill[] } {
+  if (maxChars <= 0) return { selected: [], skipped: [...skills] };
+  const selected: TriggeredSkill[] = [];
+  const skipped: TriggeredSkill[] = [];
+  let usedChars = 0;
+
+  for (const skill of skills) {
+    const blockLen = formatSingleAutoLoadedSkill(skill).length + (selected.length > 0 ? 2 : 0);
+    if (usedChars + blockLen > maxChars) {
+      skipped.push(skill);
+      continue;
+    }
+    selected.push(skill);
+    usedChars += blockLen;
+  }
+  return { selected, skipped };
+}
+
+type ReadSkillStatus =
+  | { kind: "parsed"; parsed: ParsedSkillFrontmatter }
+  | { kind: "oversized"; bytes: number }
+  | { kind: "unreadable" }
+  | { kind: "missing" };
+
+function readSkillParsedCached(filePath: string): ReadSkillStatus {
   try {
     const st = fs.statSync(filePath, { bigint: true });
-    if (!st.isFile()) return null;
+    if (!st.isFile()) return { kind: "missing" };
     const stamp = `${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
+    const size = Number(st.size);
     const cached = rawSkillParseCache.get(filePath);
     if (cached && cached.stamp === stamp) {
-      return cached.parsed;
+      return cached.parsed ? { kind: "parsed", parsed: cached.parsed } : { kind: "oversized", bytes: size };
     }
-    const size = Number(st.size);
     if (size > SKILL_MAX_BYTES) {
       log.warn("skill_skipped_too_large", {
         path: filePath,
@@ -341,18 +557,19 @@ function readSkillParsedCached(filePath: string): ParsedSkillFrontmatter | null 
         maxBytes: SKILL_MAX_BYTES,
       });
       setBounded(rawSkillParseCache, filePath, { stamp, parsed: null }, RAW_SKILL_CACHE_MAX);
-      return null;
+      return { kind: "oversized", bytes: size };
     }
     const raw = fs.readFileSync(filePath, "utf-8");
     const parsed = parseSkillFrontmatter(raw);
     setBounded(rawSkillParseCache, filePath, { stamp, parsed }, RAW_SKILL_CACHE_MAX);
-    return parsed;
+    return { kind: "parsed", parsed };
   } catch (e: any) {
     rawSkillParseCache.delete(filePath);
-    if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") {
-      log.debug("skill_read_failed", { path: filePath, error: String(e?.message ?? e).slice(0, 120) });
+    if (e?.code === "ENOENT" || e?.code === "ENOTDIR") {
+      return { kind: "missing" };
     }
-    return null;
+    log.debug("skill_read_failed", { path: filePath, error: String(e?.message ?? e).slice(0, 120) });
+    return { kind: "unreadable" };
   }
 }
 
@@ -364,16 +581,73 @@ function isContainedInsideRoot(rootDir: string, candidatePath: string): boolean 
 }
 
 /**
- * Scan standard Pi skill directories in precedence order and return active
- * triggerable skills (deduplicated by skill name; `disable-model-invocation: true`
- * and triggerless higher-precedence skills shadow lower-precedence definitions).
+ * Recursively find `SKILL.md` files beneath `rootDir` (matching Pi's discovery rule:
+ * if a directory contains `SKILL.md`, treat it as a skill root and do not recurse
+ * further; otherwise recurse up to `maxDepth`).
+ */
+export function scanSkillFilesInRoot(rootDir: string, maxDepth = MAX_SKILL_SCAN_DEPTH): string[] {
+  const found: string[] = [];
+  const visitedDirs = new Set<string>();
+
+  const walk = (dir: string, depth: number): void => {
+    const realDir = realpathNearestExisting(dir) ?? path.resolve(dir);
+    if (visitedDirs.has(realDir)) return;
+    visitedDirs.add(realDir);
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (e: any) {
+      if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") {
+        log.debug("skill_root_read_failed", { dir, error: String(e?.message ?? e).slice(0, 120) });
+      }
+      return;
+    }
+
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    // At depth > 0, if this directory directly holds SKILL.md, treat it as a skill leaf.
+    if (depth > 0) {
+      const hasSkillMd = entries.some((e) => e.name === "SKILL.md" && (e.isFile() || e.isSymbolicLink()));
+      if (hasSkillMd) {
+        const skillFile = path.resolve(dir, "SKILL.md");
+        if (isContainedInsideRoot(rootDir, skillFile)) {
+          found.push(skillFile);
+        }
+        return;
+      }
+    }
+
+    if (depth >= maxDepth) return;
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      if (SKIP_SCAN_DIRS.has(entry.name) || !isValidSkillName(entry.name)) continue;
+      const nextDir = path.resolve(dir, entry.name);
+      if (!isContainedInsideRoot(rootDir, nextDir)) {
+        log.warn("skill_path_traversal_rejected", { rootDir, entry: entry.name });
+        continue;
+      }
+      walk(nextDir, depth + 1);
+    }
+  };
+
+  walk(rootDir, 0);
+  return found;
+}
+
+/**
+ * Scan standard Pi skill directories (plus optional `pi.getCommands()` candidates) in
+ * precedence order and return active triggerable skills (deduplicated by skill name).
  *
  * Precedence (highest first):
- *   1. `<cwd>/.pi/skills/`
- *   2. `<main-checkout>/.pi/skills/` (when `cwd` is a linked git worktree)
- *   3. `<homeDir>/.pi/agent/skills/`
- *   4. `<homeDir>/.agents/skills/`
- *   5. shipped `skills/`
+ *   1. `<cwd>/.pi/skills/` (only when `includeProjectSkills !== false`)
+ *   2. `<main-checkout>/.pi/skills/` (when `cwd` is a linked git worktree & project trusted)
+ *   3. Project-scoped `extraSkillCandidates` (only when `includeProjectSkills !== false`)
+ *   4. `<homeDir>/.pi/agent/skills/`
+ *   5. `<homeDir>/.agents/skills/`
+ *   6. User/other `extraSkillCandidates`
+ *   7. Shipped `skills/`
  */
 export function discoverTriggeredSkills(
   cwd: string,
@@ -382,63 +656,107 @@ export function discoverTriggeredSkills(
   const resolvedCwd = path.resolve(cwd);
   const homeDir = options.homeDir ?? os.homedir();
   const packageSkillsDir = options.packageSkillsDir ?? DEFAULT_PACKAGE_SKILLS_DIR;
+  const includeProject = options.includeProjectSkills !== false;
+  const restrictedFolders = options.restrictedFolders ?? loadRestrictedFolders(resolvedCwd);
 
-  const roots: string[] = [path.join(resolvedCwd, ".pi", "skills")];
-  if (options.includeMainCheckout !== false) {
-    const mainRoot = resolveMainCheckoutRoot(resolvedCwd);
-    if (path.resolve(mainRoot) !== resolvedCwd) {
-      roots.push(path.join(mainRoot, ".pi", "skills"));
+  const projectExtras: ExtraSkillCandidate[] = [];
+  const nonProjectExtras: ExtraSkillCandidate[] = [];
+  for (const extra of options.extraSkillCandidates ?? []) {
+    if (!extra?.filePath) continue;
+    if (extra.scope === "project") {
+      if (includeProject) projectExtras.push(extra);
+    } else {
+      nonProjectExtras.push(extra);
     }
   }
-  roots.push(
-    path.join(homeDir, ".pi", "agent", "skills"),
-    path.join(homeDir, ".agents", "skills"),
-    packageSkillsDir,
-  );
+
+  const candidateBatches: Array<{ files: Array<{ filePath: string; fallbackName: string }> }> = [];
+
+  const addRootBatch = (rootDir: string): void => {
+    const files = scanSkillFilesInRoot(rootDir).map((filePath) => ({
+      filePath,
+      fallbackName: path.basename(path.dirname(filePath)),
+    }));
+    if (files.length > 0) candidateBatches.push({ files });
+  };
+
+  if (includeProject) {
+    addRootBatch(path.join(resolvedCwd, ".pi", "skills"));
+    if (options.includeMainCheckout !== false) {
+      const mainRoot = resolveMainCheckoutRoot(resolvedCwd);
+      if (path.resolve(mainRoot) !== resolvedCwd) {
+        addRootBatch(path.join(mainRoot, ".pi", "skills"));
+      }
+    }
+    if (projectExtras.length > 0) {
+      candidateBatches.push({
+        files: projectExtras.map((e) => ({
+          filePath: path.resolve(e.filePath),
+          fallbackName: e.name && isValidSkillName(e.name) ? e.name : path.basename(path.dirname(e.filePath)),
+        })),
+      });
+    }
+  }
+
+  addRootBatch(path.join(homeDir, ".pi", "agent", "skills"));
+  addRootBatch(path.join(homeDir, ".agents", "skills"));
+  if (nonProjectExtras.length > 0) {
+    candidateBatches.push({
+      files: nonProjectExtras.map((e) => ({
+        filePath: path.resolve(e.filePath),
+        fallbackName: e.name && isValidSkillName(e.name) ? e.name : path.basename(path.dirname(e.filePath)),
+      })),
+    });
+  }
+  addRootBatch(packageSkillsDir);
 
   const seenNames = new Set<string>();
+  const seenFiles = new Set<string>();
   const triggered: TriggeredSkill[] = [];
 
-  for (const rootDir of roots) {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(rootDir, { withFileTypes: true });
-    } catch (e: any) {
-      if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") {
-        log.debug("skill_root_read_failed", { rootDir, error: String(e?.message ?? e).slice(0, 120) });
+  for (const batch of candidateBatches) {
+    for (const { filePath, fallbackName } of batch.files) {
+      const resolvedFile = path.resolve(filePath);
+      if (seenFiles.has(resolvedFile)) continue;
+      seenFiles.add(resolvedFile);
+
+      // Enforce restricted_folders BEFORE reading any bytes (closes symlink escape).
+      if (restrictedFolders.length > 0) {
+        const restricted = matchRestrictedFolder(resolvedFile, resolvedCwd, restrictedFolders, false, homeDir);
+        if (restricted) {
+          log.warn("skill_skipped_restricted_folder", {
+            path: resolvedFile,
+            restrictedRoot: restricted.restrictedRoot,
+          });
+          if (isValidSkillName(fallbackName)) seenNames.add(fallbackName);
+          continue;
+        }
       }
-      continue;
-    }
 
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-
-    for (const entry of entries) {
-      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      if (!isValidSkillName(entry.name)) continue;
-
-      const skillFile = path.resolve(rootDir, entry.name, "SKILL.md");
-      if (!isContainedInsideRoot(rootDir, skillFile)) {
-        log.warn("skill_path_traversal_rejected", { rootDir, entry: entry.name });
+      const status = readSkillParsedCached(resolvedFile);
+      if (status.kind === "missing") continue;
+      if (status.kind === "oversized" || status.kind === "unreadable") {
+        // Reserve fallback name so a lower-precedence copy never shadows an oversized/unreadable skill.
+        if (isValidSkillName(fallbackName)) seenNames.add(fallbackName);
         continue;
       }
 
-      const parsed = readSkillParsedCached(skillFile);
-      if (!parsed) continue;
-
-      const name = parsed.name ?? entry.name;
+      const { parsed } = status;
+      const name = parsed.name ?? fallbackName;
+      if (!isValidSkillName(name)) continue;
       if (seenNames.has(name)) continue;
       seenNames.add(name);
 
       if (parsed.disableModelInvocation) {
-        log.debug("skill_auto_load_disabled", { name, path: skillFile });
+        log.debug("skill_auto_load_disabled", { name, path: resolvedFile });
         continue;
       }
       if (!hasSkillTriggers(parsed.triggers)) continue;
 
-      const realFilePath = realpathNearestExisting(skillFile) ?? skillFile;
+      const realFilePath = realpathNearestExisting(resolvedFile) ?? resolvedFile;
       triggered.push({
         name,
-        filePath: skillFile,
+        filePath: resolvedFile,
         realFilePath,
         triggers: parsed.triggers,
         body: parsed.body.trim(),
@@ -449,33 +767,32 @@ export function discoverTriggeredSkills(
   return triggered;
 }
 
-function queuePendingSkillsForCall(
+function queuePendingSkillNamesForCall(
   state: SkillTriggersSessionState,
   targetCallId: string,
-  skills: TriggeredSkill[],
+  skillNames: string[],
 ): void {
   if (targetCallId) {
-    const existing = state.pendingSkillsByCallId.get(targetCallId) ?? [];
-    const existingNames = new Set(existing.map((s) => s.name));
-    const merged = [...existing, ...skills.filter((s) => !existingNames.has(s.name))];
-    state.pendingSkillsByCallId.set(targetCallId, merged);
+    const existing = state.pendingSkillNamesByCallId.get(targetCallId) ?? [];
+    const existingSet = new Set(existing);
+    const merged = [...existing, ...skillNames.filter((n) => !existingSet.has(n))];
+    state.pendingSkillNamesByCallId.set(targetCallId, merged);
   }
-  for (const skill of skills) {
-    state.pendingSkills.set(skill.name, skill);
+  for (const name of skillNames) {
+    state.pendingSkillNames.add(name);
   }
 }
 
-function markSkillsDelivered(state: SkillTriggersSessionState, skills: readonly TriggeredSkill[]): void {
-  const names = new Set<string>();
-  for (const s of skills) {
-    state.deliveredSkills.add(s.name);
-    state.pendingSkills.delete(s.name);
-    names.add(s.name);
+function markSkillNamesDelivered(state: SkillTriggersSessionState, names: Iterable<string>): void {
+  const nameSet = new Set(names);
+  for (const name of nameSet) {
+    state.deliveredSkills.add(name);
+    state.pendingSkillNames.delete(name);
   }
-  for (const [cid, list] of state.pendingSkillsByCallId.entries()) {
-    const remaining = list.filter((s) => !names.has(s.name));
-    if (remaining.length === 0) state.pendingSkillsByCallId.delete(cid);
-    else state.pendingSkillsByCallId.set(cid, remaining);
+  for (const [cid, list] of state.pendingSkillNamesByCallId.entries()) {
+    const remaining = list.filter((n) => !nameSet.has(n));
+    if (remaining.length === 0) state.pendingSkillNamesByCallId.delete(cid);
+    else state.pendingSkillNamesByCallId.set(cid, remaining);
   }
 }
 
@@ -488,14 +805,79 @@ function extractReadInputPath(input: Record<string, unknown> | undefined): strin
   return null;
 }
 
-function findSkillsMatchingReadPath(
+/**
+ * Determine whether a `read` tool_result delivered the full skill body to the model:
+ * rejects ranged reads (`offset`/`limit`), empty content, and truncated outputs.
+ */
+function isFullReadResult(
+  input: Record<string, unknown> | undefined,
+  content: unknown,
+): boolean {
+  if (input && (input.offset !== undefined || input.limit !== undefined)) {
+    return false;
+  }
+  if (!Array.isArray(content) || content.length === 0) return false;
+  const textParts = content
+    .filter((b: any) => b && b.type === "text" && typeof b.text === "string")
+    .map((b: any) => b.text as string);
+  const combined = textParts.join("\n").trim();
+  if (!combined) return false;
+  if (READ_TRUNCATION_MARKER_RE.test(combined)) return false;
+  return true;
+}
+
+export function findSkillsMatchingReadPath(
   skills: readonly TriggeredSkill[],
   rawReadPath: string,
   cwd: string,
+  homeDir = os.homedir(),
 ): TriggeredSkill[] {
-  const resolved = path.resolve(cwd, rawReadPath);
+  const normalized = expandHomePath(normalizeToolPath(rawReadPath), homeDir);
+  if (!normalized) return [];
+  const resolved = path.resolve(cwd, normalized);
   const real = realpathNearestExisting(resolved) ?? resolved;
   return skills.filter((s) => s.filePath === resolved || s.realFilePath === real || s.filePath === real);
+}
+
+function isProjectTrusted(ctx: any): boolean {
+  return typeof ctx?.isProjectTrusted !== "function" || ctx.isProjectTrusted() === true;
+}
+
+function extractExtraSkillCandidatesFromPi(pi: any): ExtraSkillCandidate[] {
+  if (typeof pi?.getCommands !== "function") return [];
+  try {
+    const commands = pi.getCommands();
+    if (!Array.isArray(commands)) return [];
+    const out: ExtraSkillCandidate[] = [];
+    for (const cmd of commands) {
+      if (cmd?.source !== "skill") continue;
+      const rawPath = cmd?.sourceInfo?.path;
+      if (typeof rawPath !== "string" || !rawPath.trim()) continue;
+      const name = typeof cmd.name === "string" && cmd.name.startsWith("skill:")
+        ? cmd.name.slice("skill:".length)
+        : undefined;
+      const rawScope = cmd?.sourceInfo?.scope;
+      const scope = rawScope === "project" || rawScope === "user" || rawScope === "temporary"
+        ? rawScope
+        : undefined;
+      out.push({ name, filePath: rawPath, scope });
+    }
+    return out;
+  } catch (e: any) {
+    log.debug("get_commands_failed", { error: String(e?.message ?? e).slice(0, 120) });
+    return [];
+  }
+}
+
+function computeDeliveryCharBudget(ctx: any, configuredMax?: number): number {
+  const cap = configuredMax ?? MAX_AUTO_LOADED_SKILLS_CHARS;
+  const contextWindow = Number(ctx?.model?.contextWindow);
+  if (Number.isFinite(contextWindow) && contextWindow > 0) {
+    // Reserve at most 25% of the model's context window (approx 4 chars/token) for auto-loaded skills.
+    const modelCharCap = Math.floor(contextWindow * 0.25 * 4);
+    return Math.min(cap, modelCharCap);
+  }
+  return cap;
 }
 
 /**
@@ -518,8 +900,10 @@ export function registerSkillTriggers(
     const fresh: SkillTriggersSessionState = {
       cwd,
       deliveredSkills: new Set<string>(),
-      pendingSkills: new Map<string, TriggeredSkill>(),
-      pendingSkillsByCallId: new Map<string, TriggeredSkill[]>(),
+      pendingSkillNames: new Set<string>(),
+      pendingSkillNamesByCallId: new Map<string, string[]>(),
+      turnCatalog: null,
+      turnCatalogTrusted: true,
     };
     setBounded(sessionStates, key, fresh, SESSION_STATES_MAX);
     return fresh;
@@ -529,6 +913,28 @@ export function registerSkillTriggers(
     const key = resolveBridgeSessionKey(ctx);
     const hadState = sessionStates.delete(key);
     log.debug("session_state_cleared", { sessionKey: key, reason, hadState });
+  }
+
+  function resolveCatalog(state: SkillTriggersSessionState, ctx: any, forceRefresh = false): TriggeredSkill[] {
+    const trusted = isProjectTrusted(ctx);
+    if (!forceRefresh && state.turnCatalog !== null && state.turnCatalogTrusted === trusted) {
+      return state.turnCatalog;
+    }
+    const cwd = ctx?.cwd || process.cwd();
+    const extraFromPi = extractExtraSkillCandidatesFromPi(pi);
+    const extraSkillCandidates =
+      options.extraSkillCandidates && extraFromPi.length > 0
+        ? [...options.extraSkillCandidates, ...extraFromPi]
+        : (options.extraSkillCandidates ?? (extraFromPi.length > 0 ? extraFromPi : undefined));
+
+    const catalog = discoverTriggeredSkills(cwd, {
+      ...options,
+      includeProjectSkills: options.includeProjectSkills ?? trusted,
+      extraSkillCandidates,
+    });
+    state.turnCatalog = catalog;
+    state.turnCatalogTrusted = trusted;
+    return catalog;
   }
 
   // Session lifecycle resets: session_start covers startup, reload, and session
@@ -564,19 +970,23 @@ export function registerSkillTriggers(
     if (isSubagent()) return;
     try {
       const state = getSessionState(ctx);
-      const cwd = ctx?.cwd || process.cwd();
-      const catalog = discoverTriggeredSkills(cwd, options);
+      // Refresh catalog once at turn start so edits, disables, and trust changes are reflected.
+      const catalog = resolveCatalog(state, ctx, true);
+      const catalogByName = new Map(catalog.map((s) => [s.name, s]));
       const matched: TriggeredSkill[] = [];
       const matchedNames = new Set<string>();
 
-      if (state.pendingSkills.size > 0) {
-        for (const skill of state.pendingSkills.values()) {
-          if (state.deliveredSkills.has(skill.name) || matchedNames.has(skill.name)) continue;
-          matchedNames.add(skill.name);
-          matched.push(skill);
+      // Re-validate queued skill names against the fresh catalog (honoring later opt-outs/deletes).
+      if (state.pendingSkillNames.size > 0) {
+        for (const name of state.pendingSkillNames) {
+          if (state.deliveredSkills.has(name) || matchedNames.has(name)) continue;
+          const liveSkill = catalogByName.get(name);
+          if (!liveSkill) continue;
+          matchedNames.add(liveSkill.name);
+          matched.push(liveSkill);
         }
-        state.pendingSkills.clear();
-        state.pendingSkillsByCallId.clear();
+        state.pendingSkillNames.clear();
+        state.pendingSkillNamesByCallId.clear();
       }
 
       const prompt = event.messageType === "user" ? event.prompt : undefined;
@@ -592,15 +1002,26 @@ export function registerSkillTriggers(
 
       if (matched.length === 0) return;
 
-      markSkillsDelivered(state, matched);
+      const budget = computeDeliveryCharBudget(ctx, options.maxInjectedChars);
+      const { selected, skipped } = selectSkillsWithinBudget(matched, budget);
+      if (skipped.length > 0) {
+        log.warn("skills_skipped_budget", {
+          hook: "before_agent_start",
+          budgetChars: budget,
+          skipped: skipped.map((s) => s.name),
+        });
+      }
+      if (selected.length === 0) return;
+
+      markSkillNamesDelivered(state, selected.map((s) => s.name));
       log.info("skills_auto_loaded", {
         hook: "before_agent_start",
-        skills: matched.map((s) => s.name),
+        skills: selected.map((s) => s.name),
       });
       return {
         message: {
           customType: "auto-loaded-skill",
-          content: formatAutoLoadedSkills(matched),
+          content: formatAutoLoadedSkills(selected),
           display: false,
         },
       };
@@ -609,36 +1030,35 @@ export function registerSkillTriggers(
     }
   });
 
-  // Match trigger-tools / trigger-bash on tool_call and queue for tool_result
+  // Match trigger-tools / trigger-bash on tool_call and queue skill names for tool_result
   // (or next before_agent_start fallback if the call is blocked/aborted).
   pi.on("tool_call", async (event, ctx) => {
     if (isSubagent()) return;
     try {
-      const cwd = ctx?.cwd || process.cwd();
-      const catalog = discoverTriggeredSkills(cwd, options);
+      const state = getSessionState(ctx);
+      const catalog = resolveCatalog(state, ctx, false);
       if (catalog.length === 0) return;
 
-      const state = getSessionState(ctx);
       const toolName = typeof (event as any)?.toolName === "string" ? (event as any).toolName : "";
       const input = (event as any)?.input as Record<string, unknown> | undefined;
-      const matched: TriggeredSkill[] = [];
+      const matchedNames: string[] = [];
       for (const skill of catalog) {
         if (state.deliveredSkills.has(skill.name)) continue;
         if (matchSkillForTool(skill, toolName, input)) {
-          matched.push(skill);
+          matchedNames.push(skill.name);
         }
       }
-      if (matched.length === 0) return;
+      if (matchedNames.length === 0) return;
 
       const callId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
       const parentCallId = typeof (event as any)?.parentToolCallId === "string" ? (event as any).parentToolCallId : "";
       const targetCallId = parentCallId || callId;
-      queuePendingSkillsForCall(state, targetCallId, matched);
+      queuePendingSkillNamesForCall(state, targetCallId, matchedNames);
       log.debug("skills_matched_tool_call", {
         toolName,
         callId: callId || undefined,
         parentToolCallId: parentCallId || undefined,
-        skills: matched.map((s) => s.name),
+        skills: matchedNames,
       });
     } catch (e: any) {
       log.warn("tool_call_failed", { error: String(e?.message ?? e).slice(0, 160) });
@@ -646,7 +1066,7 @@ export function registerSkillTriggers(
   });
 
   // Deliver matched skills on tool_result (bubbling nested codemode calls up to the
-  // parent tool_result) and deduplicate explicit `read` calls on SKILL.md files.
+  // parent tool_result) and deduplicate explicit full top-level `read` calls on SKILL.md.
   pi.on("tool_result", async (event, ctx) => {
     if (isSubagent()) return;
     try {
@@ -658,15 +1078,29 @@ export function registerSkillTriggers(
       const callId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
       const parentCallId = typeof (event as any)?.parentToolCallId === "string" ? (event as any).parentToolCallId : "";
 
-      const catalog = discoverTriggeredSkills(cwd, options);
+      // Mutating tools or queued-skill delivery force a fresh catalog scan so mid-turn
+      // disables, edits, or deletions take effect before delivery while read-only hot paths stay cached.
+      const needsRefresh =
+        MUTATING_CACHE_TOOLS.has(toolName) ||
+        (Boolean(callId) && state.pendingSkillNamesByCallId.has(callId));
+      if (needsRefresh) state.turnCatalog = null;
+      const catalog = resolveCatalog(state, ctx, needsRefresh);
+      const catalogByName = new Map(catalog.map((s) => [s.name, s]));
 
-      // Mark skill delivered when the LLM explicitly reads its SKILL.md.
-      if (toolName === "read" && !isError && catalog.length > 0) {
+      // Mark skill delivered only on a top-level, non-error, full (non-ranged, non-truncated) read.
+      if (
+        toolName === "read" &&
+        !parentCallId &&
+        !isError &&
+        catalog.length > 0 &&
+        isFullReadResult(input, (event as any)?.content)
+      ) {
         const rawReadPath = extractReadInputPath(input);
         if (rawReadPath) {
-          const readMatches = findSkillsMatchingReadPath(catalog, rawReadPath, cwd);
+          const homeDir = options.homeDir ?? os.homedir();
+          const readMatches = findSkillsMatchingReadPath(catalog, rawReadPath, cwd, homeDir);
           if (readMatches.length > 0) {
-            markSkillsDelivered(state, readMatches);
+            markSkillNamesDelivered(state, readMatches.map((s) => s.name));
             log.debug("skill_marked_delivered_via_read", {
               skills: readMatches.map((s) => s.name),
               path: rawReadPath,
@@ -678,13 +1112,19 @@ export function registerSkillTriggers(
       const delivered: TriggeredSkill[] = [];
       const deliveredNames = new Set<string>();
 
-      if (callId && state.pendingSkillsByCallId.has(callId)) {
-        const queued = state.pendingSkillsByCallId.get(callId) ?? [];
-        state.pendingSkillsByCallId.delete(callId);
-        for (const skill of queued) {
-          if (state.deliveredSkills.has(skill.name) || deliveredNames.has(skill.name)) continue;
-          deliveredNames.add(skill.name);
-          delivered.push(skill);
+      // Re-validate queued names against the current catalog so later disables/deletes take effect.
+      if (callId && state.pendingSkillNamesByCallId.has(callId)) {
+        const queuedNames = state.pendingSkillNamesByCallId.get(callId) ?? [];
+        state.pendingSkillNamesByCallId.delete(callId);
+        for (const name of queuedNames) {
+          if (state.deliveredSkills.has(name) || deliveredNames.has(name)) continue;
+          const liveSkill = catalogByName.get(name);
+          if (!liveSkill) {
+            state.pendingSkillNames.delete(name);
+            continue;
+          }
+          deliveredNames.add(liveSkill.name);
+          delivered.push(liveSkill);
         }
       }
 
@@ -701,9 +1141,9 @@ export function registerSkillTriggers(
       if (delivered.length === 0) return;
 
       // Nested calls inside codemode must not mutate the raw tool return value
-      // handed back to QuickJS: bubble matched skills to the parent call instead.
+      // handed back to QuickJS: bubble matched skill names to the parent call instead.
       if (parentCallId) {
-        queuePendingSkillsForCall(state, parentCallId, delivered);
+        queuePendingSkillNamesForCall(state, parentCallId, delivered.map((s) => s.name));
         log.debug("skills_deferred_to_parent", {
           toolName,
           callId: callId || undefined,
@@ -713,13 +1153,25 @@ export function registerSkillTriggers(
         return;
       }
 
-      markSkillsDelivered(state, delivered);
-      const blockText = `\n\n${formatAutoLoadedSkills(delivered)}`;
+      const budget = computeDeliveryCharBudget(ctx, options.maxInjectedChars);
+      const { selected, skipped } = selectSkillsWithinBudget(delivered, budget);
+      if (skipped.length > 0) {
+        log.warn("skills_skipped_budget", {
+          hook: "tool_result",
+          toolName,
+          budgetChars: budget,
+          skipped: skipped.map((s) => s.name),
+        });
+      }
+      if (selected.length === 0) return;
+
+      markSkillNamesDelivered(state, selected.map((s) => s.name));
+      const blockText = `\n\n${formatAutoLoadedSkills(selected)}`;
       const existingContent = Array.isArray((event as any).content) ? (event as any).content : [];
       log.info("skills_auto_loaded", {
         hook: "tool_result",
         toolName,
-        skills: delivered.map((s) => s.name),
+        skills: selected.map((s) => s.name),
       });
       return {
         content: [...existingContent, { type: "text" as const, text: blockText }],

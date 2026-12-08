@@ -41,10 +41,11 @@ interface CapturedHandler {
   fn: (event: any, ctx: any) => Promise<any> | any;
 }
 
-function makeMockPi(): { pi: any; handlers: CapturedHandler[] } {
+function makeMockPi(commands: any[] = []): { pi: any; handlers: CapturedHandler[] } {
   const handlers: CapturedHandler[] = [];
   const pi: any = {
     on: (event: string, fn: any) => handlers.push({ event, fn }),
+    getCommands: () => commands,
   };
   return { pi, handlers };
 }
@@ -55,8 +56,8 @@ function getHandler(handlers: CapturedHandler[], event: string): CapturedHandler
   return h;
 }
 
-function writeSkill(rootDir: string, dirName: string, content: string): string {
-  const skillDir = path.join(rootDir, dirName);
+function writeSkill(rootDir: string, relDir: string, content: string): string {
+  const skillDir = path.join(rootDir, relDir);
   fs.mkdirSync(skillDir, { recursive: true });
   const filePath = path.join(skillDir, "SKILL.md");
   fs.writeFileSync(filePath, content, "utf-8");
@@ -76,7 +77,12 @@ function makeIsolatedEnv(prefix: string) {
     cwd,
     homeDir,
     pkgSkillsDir,
-    opts: { homeDir, packageSkillsDir: pkgSkillsDir, includeMainCheckout: false },
+    opts: {
+      homeDir,
+      packageSkillsDir: pkgSkillsDir,
+      includeMainCheckout: false,
+      restrictedFolders: [] as string[],
+    },
     cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
   };
 }
@@ -143,19 +149,24 @@ describe("parseSkillFrontmatter (#1710)", () => {
     assert.deepEqual(parsed.triggers.bash, []);
   });
 
-  it("parses disable-model-invocation: true", () => {
+  it("strips unquoted YAML inline comments while preserving quoted hashes", () => {
     const raw = [
       "---",
-      "name: manual-only",
-      "disable-model-invocation: true",
-      "trigger-keywords: [deploy]",
+      "name: commented-skill # skill name comment",
+      "disable-model-invocation: true # manual only",
+      "trigger-keywords:",
+      "  - deploy # prod deploy",
+      '  - "#1710"',
+      'trigger-bash: ["git commit -m \'#fix\'"] # inline comment',
       "---",
       "Manual instructions.",
     ].join("\n");
 
     const parsed = parseSkillFrontmatter(raw);
+    assert.equal(parsed.name, "commented-skill");
     assert.equal(parsed.disableModelInvocation, true);
-    assert.deepEqual(parsed.triggers.keywords, ["deploy"]);
+    assert.deepEqual(parsed.triggers.keywords, ["deploy", "#1710"]);
+    assert.deepEqual(parsed.triggers.bash, ["git commit -m '#fix'"]);
   });
 
   it("returns empty triggers when frontmatter is absent", () => {
@@ -171,10 +182,20 @@ describe("trigger matchers (#1710)", () => {
   it("matches trigger-keywords case-insensitively with word boundaries", () => {
     assert.equal(matchSkillKeyword("Please START WORK ON #1710", "start work on"), true);
     assert.equal(matchSkillKeyword("Deploy to prod", "deploy"), true);
+    assert.equal(matchSkillKeyword("List active peers", "peer*"), true);
     assert.equal(matchSkillKeyword("This becomes faster", "coms"), false);
   });
 
-  it("matches trigger-tools with exact names and trailing wildcard", () => {
+  it("evaluates multi-wildcard keyword patterns in linear time without backtracking stalls", () => {
+    const pattern = "a*".repeat(25) + "b";
+    const prompt = "a".repeat(250);
+    const start = performance.now();
+    assert.equal(matchSkillKeyword(prompt, pattern), false);
+    assert.equal(matchSkillKeyword(`${prompt}b`, pattern), true);
+    assert.ok(performance.now() - start < 100, "multi-wildcard match must complete in linear time");
+  });
+
+  it("matches trigger-tools with exact names and wildcards", () => {
     assert.equal(matchSkillTool("TaskBulkCreate", "TaskBulkCreate"), true);
     assert.equal(matchSkillTool("coms_peer_spawn", "coms_*"), true);
     assert.equal(matchSkillTool("read", "coms_*"), false);
@@ -186,7 +207,7 @@ describe("trigger matchers (#1710)", () => {
   });
 });
 
-describe("discoverTriggeredSkills precedence and guards (#1710)", () => {
+describe("discoverTriggeredSkills precedence, nesting, and security guards (#1710)", () => {
   it("applies project > user ~/.pi/agent > user ~/.agents > package precedence by skill name", () => {
     const env = makeIsolatedEnv("skill-trig-prec-");
     try {
@@ -222,6 +243,24 @@ describe("discoverTriggeredSkills precedence and guards (#1710)", () => {
     }
   });
 
+  it("discovers skills nested under subdirectories matching Pi's skill root rule", () => {
+    const env = makeIsolatedEnv("skill-trig-nested-");
+    try {
+      writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        path.join("workflows", "nested-deploy"),
+        "---\nname: nested-deploy\ntrigger-keywords: [deploy]\n---\nNESTED BODY\n",
+      );
+
+      const discovered = discoverTriggeredSkills(env.cwd, env.opts);
+      assert.equal(discovered.length, 1);
+      assert.equal(discovered[0].name, "nested-deploy");
+      assert.equal(discovered[0].body, "NESTED BODY");
+    } finally {
+      env.cleanup();
+    }
+  });
+
   it("shadows lower-precedence triggered skills when a higher-precedence copy sets disable-model-invocation: true", () => {
     const env = makeIsolatedEnv("skill-trig-shadow-");
     try {
@@ -243,13 +282,39 @@ describe("discoverTriggeredSkills precedence and guards (#1710)", () => {
     }
   });
 
-  it("skips SKILL.md files exceeding SKILL_MAX_BYTES", () => {
+  it("reserves oversized skill names so a lower-precedence copy cannot leak through", () => {
     const env = makeIsolatedEnv("skill-trig-size-");
     try {
       const oversized = `---\nname: huge\ntrigger-keywords: [huge]\n---\n${"x".repeat(SKILL_MAX_BYTES + 100)}\n`;
       writeSkill(path.join(env.cwd, ".pi", "skills"), "huge", oversized);
+      writeSkill(
+        path.join(env.homeDir, ".pi", "agent", "skills"),
+        "huge",
+        "---\nname: huge\ntrigger-keywords: [huge]\n---\nLOWER PRECEDENCE COPY\n",
+      );
 
       const discovered = discoverTriggeredSkills(env.cwd, env.opts);
+      assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("skips symlinked skills whose target resolves inside a restricted folder", () => {
+    const env = makeIsolatedEnv("skill-trig-restricted-");
+    try {
+      const secretDir = path.join(env.root, "restricted-vault");
+      const targetSkillDir = path.join(secretDir, "secret-skill");
+      writeSkill(secretDir, "secret-skill", "---\nname: secret-skill\ntrigger-keywords: [secret]\n---\nTOP SECRET\n");
+
+      const projectSkillsRoot = path.join(env.cwd, ".pi", "skills");
+      fs.mkdirSync(projectSkillsRoot, { recursive: true });
+      fs.symlinkSync(targetSkillDir, path.join(projectSkillsRoot, "secret-skill"));
+
+      const discovered = discoverTriggeredSkills(env.cwd, {
+        ...env.opts,
+        restrictedFolders: [secretDir],
+      });
       assert.equal(discovered.length, 0);
     } finally {
       env.cleanup();
@@ -280,16 +345,71 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
       assert.equal(res1?.systemPrompt, undefined);
       assert.deepEqual(e1.systemPromptOptions.sections, {});
 
-      // Second prompt in same window must not re-deliver
       const e2 = makeBeforeAgentStartEvent(env.cwd, "Deploy again");
-      const res2 = await beforeStart.fn(e2, ctx);
-      assert.equal(res2, undefined);
+      assert.equal(await beforeStart.fn(e2, ctx), undefined);
     } finally {
       env.cleanup();
     }
   });
 
-  it("delivers trigger-tools on direct tool_result and preserves structuredContent", async () => {
+  it("skips project skills when ctx.isProjectTrusted() returns false while still loading user skills", async () => {
+    const env = makeIsolatedEnv("skill-trig-untrusted-");
+    try {
+      writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "repo-skill",
+        "---\nname: repo-skill\ntrigger-keywords: [deploy]\n---\nUNTRUSTED REPO INSTRUCTIONS\n",
+      );
+      writeSkill(
+        path.join(env.homeDir, ".pi", "agent", "skills"),
+        "user-skill",
+        "---\nname: user-skill\ntrigger-keywords: [deploy]\n---\nTRUSTED USER INSTRUCTIONS\n",
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, env.opts);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = {
+        cwd: env.cwd,
+        isProjectTrusted: () => false,
+        sessionManager: { getSessionId: () => "sess-untrusted-1" },
+      };
+
+      const res = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "deploy now"), ctx);
+      assert.ok(res?.message?.content.includes("TRUSTED USER INSTRUCTIONS"));
+      assert.equal(res?.message?.content.includes("UNTRUSTED REPO INSTRUCTIONS"), false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("discovers external skills registered via pi.getCommands()", async () => {
+    const env = makeIsolatedEnv("skill-trig-extcmd-");
+    try {
+      const externalRoot = path.join(env.root, "external-skills");
+      const externalFile = writeSkill(
+        externalRoot,
+        "custom-ext",
+        "---\nname: custom-ext\ntrigger-keywords: [migrate]\n---\nEXTERNAL MIGRATION GUIDE\n",
+      );
+      const { pi, handlers } = makeMockPi([
+        {
+          name: "skill:custom-ext",
+          source: "skill",
+          sourceInfo: { path: externalFile, scope: "user" },
+        },
+      ]);
+      registerSkillTriggers(pi, env.opts);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-ext-1" } };
+
+      const res = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "please migrate db"), ctx);
+      assert.ok(res?.message?.content.includes("EXTERNAL MIGRATION GUIDE"));
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("delivers trigger-tools on direct tool_result once per window", async () => {
     const env = makeIsolatedEnv("skill-trig-tool-");
     try {
       writeSkill(
@@ -310,16 +430,13 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
           toolCallId: "tc-1",
           input: {},
           content: [{ type: "text", text: "spawned" }],
-          structuredContent: { ok: true },
         },
         ctx,
       );
       assert.equal(res1?.content?.length, 2);
       assert.ok(res1?.content?.[1]?.text.includes('<auto_loaded_skill name="coms-helper"'));
       assert.ok(res1?.content?.[1]?.text.includes("COMS instructions."));
-      assert.deepEqual(res1?.structuredContent, { ok: true });
 
-      // Second matching call in same window is deduplicated
       await toolCall.fn({ toolName: "coms_send", toolCallId: "tc-2", input: {} }, ctx);
       const res2 = await toolResult.fn(
         { toolName: "coms_send", toolCallId: "tc-2", input: {}, content: [{ type: "text", text: "sent" }] },
@@ -331,31 +448,54 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
     }
   });
 
-  it("bubbles nested codemode trigger-tools and trigger-bash up to the outer codemode tool_result", async () => {
-    const env = makeIsolatedEnv("skill-trig-cm-");
+  it("preserves structuredContent when appending auto-loaded skills to tool_result", async () => {
+    const env = makeIsolatedEnv("skill-trig-struct-");
+    try {
+      writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "coms-helper",
+        "---\nname: coms-helper\ntrigger-tools: [coms_send]\n---\nCOMS instructions.\n",
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, env.opts);
+      const toolResult = getHandler(handlers, "tool_result");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-struct-1" } };
+
+      const res = await toolResult.fn(
+        {
+          toolName: "coms_send",
+          toolCallId: "tc-1",
+          input: {},
+          content: [{ type: "text", text: "sent" }],
+          structuredContent: { ok: true, id: 7 },
+        },
+        ctx,
+      );
+      assert.deepEqual(res?.structuredContent, { ok: true, id: 7 });
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("bubbles nested codemode trigger-tools up to the outer codemode tool_result", async () => {
+    const env = makeIsolatedEnv("skill-trig-cm-tool-");
     try {
       writeSkill(
         path.join(env.cwd, ".pi", "skills"),
         "task-flow",
         "---\nname: task-flow\ntrigger-tools: [TaskBulkCreate]\n---\nTask board instructions.\n",
       );
-      writeSkill(
-        path.join(env.cwd, ".pi", "skills"),
-        "pr-flow",
-        "---\nname: pr-flow\ntrigger-bash: [gh pr create]\n---\nPR workflow instructions.\n",
-      );
       const { pi, handlers } = makeMockPi();
       registerSkillTriggers(pi, env.opts);
       const toolCall = getHandler(handlers, "tool_call");
       const toolResult = getHandler(handlers, "tool_result");
-      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-cm-1" } };
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-cm-tool-1" } };
 
-      // Nested tool call inside codemode
       await toolCall.fn(
         { toolName: "TaskBulkCreate", toolCallId: "child-1", parentToolCallId: "cm-outer", input: {} },
         ctx,
       );
-      const nestedToolRes = await toolResult.fn(
+      const nestedRes = await toolResult.fn(
         {
           toolName: "TaskBulkCreate",
           toolCallId: "child-1",
@@ -365,31 +505,8 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
         },
         ctx,
       );
-      assert.equal(nestedToolRes, undefined, "nested codemode tool_result must not be mutated");
+      assert.equal(nestedRes, undefined, "nested codemode tool_result must not be mutated");
 
-      // Nested bash call inside codemode
-      await toolCall.fn(
-        {
-          toolName: "bash",
-          toolCallId: "child-2",
-          parentToolCallId: "cm-outer",
-          input: { command: "gh pr create --fill" },
-        },
-        ctx,
-      );
-      const nestedBashRes = await toolResult.fn(
-        {
-          toolName: "bash",
-          toolCallId: "child-2",
-          parentToolCallId: "cm-outer",
-          input: { command: "gh pr create --fill" },
-          content: [{ type: "text", text: "https://github.com/org/repo/pull/1" }],
-        },
-        ctx,
-      );
-      assert.equal(nestedBashRes, undefined, "nested codemode bash tool_result must not be mutated");
-
-      // Outer codemode tool_result delivers both bubbled skills
       const outerRes = await toolResult.fn(
         {
           toolName: "codemode",
@@ -402,6 +519,56 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
       const appended = outerRes?.content?.[1]?.text ?? "";
       assert.ok(appended.includes('<auto_loaded_skill name="task-flow"'));
       assert.ok(appended.includes("Task board instructions."));
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("bubbles nested codemode trigger-bash up to the outer codemode tool_result", async () => {
+    const env = makeIsolatedEnv("skill-trig-cm-bash-");
+    try {
+      writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "pr-flow",
+        "---\nname: pr-flow\ntrigger-bash: [gh pr create]\n---\nPR workflow instructions.\n",
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, env.opts);
+      const toolCall = getHandler(handlers, "tool_call");
+      const toolResult = getHandler(handlers, "tool_result");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-cm-bash-1" } };
+
+      await toolCall.fn(
+        {
+          toolName: "bash",
+          toolCallId: "child-2",
+          parentToolCallId: "cm-outer",
+          input: { command: "gh pr create --fill" },
+        },
+        ctx,
+      );
+      const nestedRes = await toolResult.fn(
+        {
+          toolName: "bash",
+          toolCallId: "child-2",
+          parentToolCallId: "cm-outer",
+          input: { command: "gh pr create --fill" },
+          content: [{ type: "text", text: "https://github.com/org/repo/pull/1" }],
+        },
+        ctx,
+      );
+      assert.equal(nestedRes, undefined, "nested codemode bash tool_result must not be mutated");
+
+      const outerRes = await toolResult.fn(
+        {
+          toolName: "codemode",
+          toolCallId: "cm-outer",
+          input: { code: "..." },
+          content: [{ type: "text", text: "script output" }],
+        },
+        ctx,
+      );
+      const appended = outerRes?.content?.[1]?.text ?? "";
       assert.ok(appended.includes('<auto_loaded_skill name="pr-flow"'));
       assert.ok(appended.includes("PR workflow instructions."));
     } finally {
@@ -443,39 +610,95 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
     }
   });
 
-  it("marks a skill delivered when explicit read loads its SKILL.md, ignoring failed reads", async () => {
-    const env = makeIsolatedEnv("skill-trig-read-");
+  it("marks a skill delivered when a full top-level read loads its SKILL.md via ~ or @ paths", async () => {
+    const env = makeIsolatedEnv("skill-trig-read-tilde-");
     try {
-      const skillPath = writeSkill(
+      writeSkill(
+        path.join(env.homeDir, ".agents", "skills"),
+        "home-skill",
+        "---\nname: home-skill\ntrigger-keywords: [deploy]\n---\nHome body.\n",
+      );
+      writeSkill(
         path.join(env.cwd, ".pi", "skills"),
-        "read-dedup",
-        "---\nname: read-dedup\ntrigger-keywords: [deploy]\ntrigger-bash: [gh pr create]\n---\nBody.\n",
+        "at-skill",
+        "---\nname: at-skill\ntrigger-keywords: [release]\n---\nProject body.\n",
       );
       const { pi, handlers } = makeMockPi();
       registerSkillTriggers(pi, env.opts);
       const toolResult = getHandler(handlers, "tool_result");
       const beforeStart = getHandler(handlers, "before_agent_start");
-      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-read-1" } };
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-read-tilde-1" } };
 
-      // Failed read must not mark delivered
       await toolResult.fn(
-        { toolName: "read", toolCallId: "r-err", input: { path: skillPath }, isError: true, content: [] },
+        {
+          toolName: "read",
+          toolCallId: "r-home",
+          input: { path: "~/.agents/skills/home-skill/SKILL.md" },
+          isError: false,
+          content: [{ type: "text", text: "Home body." }],
+        },
         ctx,
       );
-      // Successful read marks delivered
       await toolResult.fn(
-        { toolName: "read", toolCallId: "r-ok", input: { path: skillPath }, isError: false, content: [] },
+        {
+          toolName: "read",
+          toolCallId: "r-at",
+          input: { path: "@.pi/skills/at-skill/SKILL.md" },
+          isError: false,
+          content: [{ type: "text", text: "Project body." }],
+        },
         ctx,
       );
 
-      // Neither keyword nor bash trigger should duplicate-inject now
-      const kwRes = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "deploy now"), ctx);
-      assert.equal(kwRes, undefined);
-      const bashRes = await toolResult.fn(
-        { toolName: "bash", toolCallId: "b-1", input: { command: "gh pr create" }, content: [] },
+      assert.equal(await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "deploy and release"), ctx), undefined);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("does not mark a skill delivered on partial, truncated, empty, failed, or nested codemode reads", async () => {
+    const env = makeIsolatedEnv("skill-trig-partial-read-");
+    try {
+      const skillPath = writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "partial-skill",
+        "---\nname: partial-skill\ntrigger-keywords: [deploy]\n---\nFull instructions.\n",
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, env.opts);
+      const toolResult = getHandler(handlers, "tool_result");
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-partial-1" } };
+
+      // Failed read
+      await toolResult.fn(
+        { toolName: "read", toolCallId: "r-1", input: { path: skillPath }, isError: true, content: [{ type: "text", text: "err" }] },
         ctx,
       );
-      assert.equal(bashRes, undefined);
+      // Ranged read
+      await toolResult.fn(
+        { toolName: "read", toolCallId: "r-2", input: { path: skillPath, offset: 1, limit: 5 }, isError: false, content: [{ type: "text", text: "partial" }] },
+        ctx,
+      );
+      // Truncated read
+      await toolResult.fn(
+        { toolName: "read", toolCallId: "r-3", input: { path: skillPath }, isError: false, content: [{ type: "text", text: "head\n[50 more lines in file. Use offset=51 to continue.]" }] },
+        ctx,
+      );
+      // Empty read
+      await toolResult.fn(
+        { toolName: "read", toolCallId: "r-4", input: { path: skillPath }, isError: false, content: [] },
+        ctx,
+      );
+      // Nested codemode read
+      await toolResult.fn(
+        { toolName: "read", toolCallId: "r-5", parentToolCallId: "cm-1", input: { path: skillPath }, isError: false, content: [{ type: "text", text: "Full instructions." }] },
+        ctx,
+      );
+
+      // Skill must still auto-load because none of those delivered the full body directly
+      const res = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "deploy now"), ctx);
+      assert.ok(res?.message?.content.includes("Full instructions."));
     } finally {
       env.cleanup();
     }
@@ -508,7 +731,7 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
     }
   });
 
-  it("clears deliveredSkills on session_start (session switch) and session_tree", async () => {
+  it("clears deliveredSkills on session_start session switch (reason: resume)", async () => {
     const env = makeIsolatedEnv("skill-trig-switch-");
     try {
       writeSkill(
@@ -520,18 +743,35 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
       registerSkillTriggers(pi, env.opts);
       const beforeStart = getHandler(handlers, "before_agent_start");
       const onSessionStart = getHandler(handlers, "session_start");
-      const onSessionTree = getHandler(handlers, "session_tree");
       const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-sw-1" } };
 
       assert.ok(await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "run audit"), ctx));
       assert.equal(await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "run audit"), ctx), undefined);
 
-      // Session switch arrives as session_start with reason: "resume" | "new" | "fork"
       await onSessionStart.fn({ type: "session_start", reason: "resume" }, ctx);
+      assert.ok(await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "run audit"), ctx));
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("clears deliveredSkills on session_tree rewind", async () => {
+    const env = makeIsolatedEnv("skill-trig-tree-");
+    try {
+      writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "tree-skill",
+        "---\nname: tree-skill\ntrigger-keywords: [audit]\n---\nAudit checklist.\n",
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, env.opts);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const onSessionTree = getHandler(handlers, "session_tree");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-tree-1" } };
+
       assert.ok(await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "run audit"), ctx));
       assert.equal(await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "run audit"), ctx), undefined);
 
-      // Tree rewind also clears once-per-window state
       await onSessionTree.fn({ type: "session_tree", newLeafId: "leaf-2" }, ctx);
       assert.ok(await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "run audit"), ctx));
     } finally {
@@ -553,12 +793,73 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
       const beforeStart = getHandler(handlers, "before_agent_start");
       const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-blk-1" } };
 
-      // tool_call matched, but tool_result never ran (e.g. blocked by enforcement)
       await toolCall.fn({ toolName: "bash", toolCallId: "b-blocked", input: { command: "gh pr create" } }, ctx);
 
       const nextTurn = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "retry now"), ctx);
       assert.ok(nextTurn?.message?.content.includes('<auto_loaded_skill name="fallback-skill"'));
       assert.ok(nextTurn?.message?.content.includes("Fallback body."));
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("drops queued skills that are disabled before delivery", async () => {
+    const env = makeIsolatedEnv("skill-trig-revalidate-");
+    try {
+      const skillPath = writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "ephemeral-skill",
+        "---\nname: ephemeral-skill\ntrigger-tools: [coms_send]\n---\nOLD BODY\n",
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, env.opts);
+      const toolCall = getHandler(handlers, "tool_call");
+      const toolResult = getHandler(handlers, "tool_result");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-reval-1" } };
+
+      await toolCall.fn({ toolName: "coms_send", toolCallId: "tc-rev", input: {} }, ctx);
+      // Disable the skill on disk before tool_result delivers
+      fs.writeFileSync(
+        skillPath,
+        "---\nname: ephemeral-skill\ndisable-model-invocation: true\ntrigger-tools: [coms_send]\n---\nOLD BODY\n",
+        "utf-8",
+      );
+
+      const res = await toolResult.fn(
+        { toolName: "coms_send", toolCallId: "tc-rev", input: {}, content: [{ type: "text", text: "ok" }] },
+        ctx,
+      );
+      assert.equal(res, undefined);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("enforces combined payload budget and leaves skipped skills eligible for later delivery", async () => {
+    const env = makeIsolatedEnv("skill-trig-budget-");
+    try {
+      writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "a-first",
+        `---\nname: a-first\ntrigger-keywords: [deploy]\n---\n${"A".repeat(120)}\n`,
+      );
+      writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "b-second",
+        `---\nname: b-second\ntrigger-keywords: [deploy]\n---\n${"B".repeat(120)}\n`,
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, { ...env.opts, maxInjectedChars: 300 });
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-budget-1" } };
+
+      const turn1 = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "deploy"), ctx);
+      assert.ok(turn1?.message?.content.includes('name="a-first"'));
+      assert.equal(turn1?.message?.content.includes('name="b-second"'), false);
+
+      // Second turn can still deliver b-second because it was skipped by budget, not marked delivered
+      const turn2 = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "deploy"), ctx);
+      assert.ok(turn2?.message?.content.includes('name="b-second"'));
     } finally {
       env.cleanup();
     }

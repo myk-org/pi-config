@@ -106,6 +106,11 @@ export function SkillsPanel({ cwd, notify }: Props) {
   }, [cwd]);
 
   useEffect(() => {
+    // Clear stale data from the previous workspace immediately so switching sessions
+    // never renders or copies another workspace's skills while loading or on error.
+    setData(null);
+    setError(null);
+    setExpanded(new Set());
     void loadSkills();
     return () => {
       abortRef.current?.abort();
@@ -151,7 +156,7 @@ export function SkillsPanel({ cwd, notify }: Props) {
     </div>
   );
 
-  if (error && !data) {
+  if (error) {
     return (
       <div className="p-3 space-y-2 min-w-0">
         {header}

@@ -59,8 +59,10 @@ import {
   SKILL_MAX_BYTES,
   hasSkillTriggers,
   parseSkillFrontmatter,
+  scanSkillFilesInRoot,
   type SkillTriggers,
 } from "../extensions/orchestrator/skill-triggers.ts";
+import { loadRestrictedFolders, matchRestrictedFolder } from "../extensions/orchestrator/restricted-folders.ts";
 import { ComsRegistry, isRegistryRowAlive, resolveComsDir } from "../extensions/coms/coms-registry.ts";
 import {
   isPeerBusy,
@@ -1360,6 +1362,7 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
     { dir: packageSkillsDir, scope: "package", origin: "package" },
   );
 
+  const restrictedFolders = loadRestrictedFolders(cwd);
   const byName = new Map<
     string,
     {
@@ -1374,31 +1377,78 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
   >();
 
   for (const root of roots) {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(root.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      if (entry.name === "." || entry.name === ".." || entry.name.includes("/") || entry.name.includes("\\")) continue;
-      const skillFile = path.join(root.dir, entry.name, "SKILL.md");
-      let content: string;
-      try {
-        const st = fs.statSync(skillFile);
-        if (!st.isFile() || st.size > SKILL_MAX_BYTES) continue;
-        content = fs.readFileSync(skillFile, "utf8");
-      } catch {
-        continue;
-      }
-      const parsed = parseSkillFrontmatter(content);
-      const name = parsed.name ?? entry.name;
-      if (byName.has(name)) continue;
+    const skillFiles = scanSkillFilesInRoot(root.dir);
+    for (const skillFile of skillFiles) {
+      const dirName = path.basename(path.dirname(skillFile));
       const realSkillFile = tryRealPath(skillFile);
       const isPkg = root.origin === "package" || isPackageSkillRealPath(realSkillFile, realPackageSkillsDir);
       const adoptable = !isPkg;
+      const emptyTriggers: SkillTriggers = { keywords: [], tools: [], bash: [] };
+
+      if (
+        restrictedFolders.length > 0 &&
+        matchRestrictedFolder(skillFile, cwd, restrictedFolders, false, homeDir)
+      ) {
+        if (!byName.has(dirName)) {
+          byName.set(dirName, {
+            name: dirName,
+            scope: root.scope,
+            origin: isPkg ? "package" : "top-level",
+            adoptable,
+            adopted: false,
+            disableModelInvocation: false,
+            triggers: emptyTriggers,
+          });
+        }
+        continue;
+      }
+
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(skillFile);
+        if (!st.isFile()) continue;
+      } catch {
+        continue;
+      }
+
+      // Reserve oversized or unreadable skills under their directory name so they stay
+      // counted in /api/skills and cannot be shadowed by lower-precedence copies.
+      if (st.size > SKILL_MAX_BYTES) {
+        if (!byName.has(dirName)) {
+          byName.set(dirName, {
+            name: dirName,
+            scope: root.scope,
+            origin: isPkg ? "package" : "top-level",
+            adoptable,
+            adopted: false,
+            disableModelInvocation: false,
+            triggers: emptyTriggers,
+          });
+        }
+        continue;
+      }
+
+      let content: string;
+      try {
+        content = fs.readFileSync(skillFile, "utf8");
+      } catch {
+        if (!byName.has(dirName)) {
+          byName.set(dirName, {
+            name: dirName,
+            scope: root.scope,
+            origin: isPkg ? "package" : "top-level",
+            adoptable,
+            adopted: false,
+            disableModelInvocation: false,
+            triggers: emptyTriggers,
+          });
+        }
+        continue;
+      }
+
+      const parsed = parseSkillFrontmatter(content);
+      const name = parsed.name ?? dirName;
+      if (byName.has(name)) continue;
       const adopted = adoptable && isSkillContentAdopted(content);
       byName.set(name, {
         name,

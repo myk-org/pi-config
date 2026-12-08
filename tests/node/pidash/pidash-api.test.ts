@@ -1880,6 +1880,59 @@ describe("pidash loopback /api/* surface", () => {
     assert.deepEqual(disabled.triggers.keywords, ["deploy"]);
   });
 
+  it("keeps oversized project skills counted and prevents lower-precedence copies from shadowing them on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-oversized");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const projSkillDir = path.join(projDir, ".pi", "skills", "big-skill");
+    const userSkillDir = path.join(deps.homeDir!, ".pi", "agent", "skills", "big-skill");
+    fs.mkdirSync(projSkillDir, { recursive: true });
+    fs.mkdirSync(userSkillDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(projSkillDir, "SKILL.md"),
+      `---\nname: big-skill\n---\n${"x".repeat(130 * 1024)}\n`,
+    );
+    fs.writeFileSync(
+      path.join(userSkillDir, "SKILL.md"),
+      "---\nname: big-skill\nskill-maintenance: auto\ntrigger-keywords: [leaked]\n---\nuser fallback\n",
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    const entry = data.loaded.find((s: any) => s.name === "big-skill");
+    assert.ok(entry, "oversized project skill must remain present in /api/skills");
+    assert.equal(entry.scope, "project");
+    assert.equal(entry.adopted, false);
+    assert.deepEqual(entry.triggers, { keywords: [], tools: [], bash: [] });
+  });
+
+  it("discovers nested skill directories on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-nested");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const nestedDir = path.join(projDir, ".pi", "skills", "group", "nested-skill");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(nestedDir, "SKILL.md"),
+      "---\nname: nested-skill\ntrigger-tools: [coms_*]\n---\nbody\n",
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    const entry = data.loaded.find((s: any) => s.name === "nested-skill");
+    assert.ok(entry);
+    assert.deepEqual(entry.triggers.tools, ["coms_*"]);
+  });
+
   // ── 12. GET /api/daemons ──────────────────────────────────────────
 
   it("reports pidash, pidiff, piSidecar health on /api/daemons", async () => {

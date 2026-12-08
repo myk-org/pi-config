@@ -20,7 +20,7 @@ let SidePanel: any;
 before(async () => {
   vite = await createServer({
     root: path.resolve("extensions/pidash/pidash-ui"),
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false },
     appType: "custom",
   });
   ({ SkillsPanel } = await vite.ssrLoadModule("/src/components/SkillsPanel.tsx"));
@@ -156,6 +156,37 @@ describe("SkillsPanel (#1710)", () => {
     assert.equal(copied.length, 1);
     assert.ok(copied[0].includes("trigger-tools:"));
     assert.ok(copied[0].includes(LONG_BASH_TRIGGER));
+  });
+
+  it("clears previous workspace skills immediately when cwd changes and surfaces fetch errors", async () => {
+    mockSkillsFetch([SAMPLE_SKILL]);
+    const { container } = installReactDomShim();
+    const root = createRoot(container);
+    mounted.push(root);
+    await act(async () => {
+      root.render(createElement(SkillsPanel, { cwd: "/tmp/workspace-a" }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    assert.ok(container.textContent.includes("pr-workflow"));
+
+    // Switching to workspace-b with a failing request must not keep workspace-a's skills visible
+    globalThis.fetch = (async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({}),
+    })) as any;
+
+    await act(async () => {
+      root.render(createElement(SkillsPanel, { cwd: "/tmp/workspace-b" }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    assert.equal(container.textContent.includes("pr-workflow"), false);
+    assert.ok(container.textContent.includes("Failed to load skills"));
+    assert.ok(container.textContent.includes("HTTP 500"));
   });
 
   it("wires the Skills tab into SidePanel", async () => {
