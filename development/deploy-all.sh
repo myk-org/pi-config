@@ -12,11 +12,17 @@ if [ ! -f "$PI_PKG_DIR/package.json" ]; then
   exit 1
 fi
 
+if [ -L "$PI_PKG_DIR" ]; then
+  echo "❌ $PI_PKG_DIR is a symlink — refusing to deploy onto a linked package." >&2
+  echo "   Linked checkouts already serve files directly; no copy deploy needed." >&2
+  exit 1
+fi
+
 RESOLVED_REPO_DIR="$(cd "$REPO_DIR" && pwd -P)"
 RESOLVED_PKG_DIR="$(cd "$PI_PKG_DIR" && pwd -P)"
-if [ "$RESOLVED_REPO_DIR" = "$RESOLVED_PKG_DIR" ]; then
-  echo "❌ $PI_PKG_DIR resolves to this checkout ($RESOLVED_REPO_DIR) — refusing to deploy onto itself." >&2
-  echo "   Linked checkouts already serve files directly; no copy deploy needed." >&2
+if [ "$RESOLVED_REPO_DIR" = "$RESOLVED_PKG_DIR" ] || [ -e "$RESOLVED_PKG_DIR/.git" ]; then
+  echo "❌ $PI_PKG_DIR resolves to a git checkout/worktree ($RESOLVED_PKG_DIR) — refusing to deploy onto it." >&2
+  echo "   Use an npm-installed package target instead of a git checkout." >&2
   exit 1
 fi
 
