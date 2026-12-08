@@ -31,13 +31,18 @@ fi
 
 echo "Deploying extensions..."
 
-# Copy matching files without swallowing real cp errors on empty globs (relies on nullglob).
+# Copy matching regular files without swallowing real cp errors on empty globs (relies on nullglob).
+# Skips directories (e.g. scripts/statuspage/__pycache__) and symlinks so broad globs like dir/* never fail.
 copy_glob() {
   local dest="$1"
   shift
-  [ "$#" -gt 0 ] || return 0
+  local files=() item
+  for item in "$@"; do
+    [ -f "$item" ] && [ ! -L "$item" ] && files+=("$item")
+  done
+  [ "${#files[@]}" -gt 0 ] || return 0
   mkdir -p "$dest"
-  cp -- "$@" "$dest/"
+  cp -- "${files[@]}" "$dest/"
 }
 
 # Prune extensions that were deleted or renamed upstream.
@@ -115,11 +120,7 @@ if [ -d "$REPO_DIR/extensions/shared/chat" ]; then
   copy_glob "$PI_PKG_DIR/extensions/shared/chat" "$REPO_DIR"/extensions/shared/chat/*.ts
 fi
 if [ -d "$REPO_DIR/extensions/shared/ui" ]; then
-  ui_entries=("$REPO_DIR"/extensions/shared/ui/*)
-  if [ "${#ui_entries[@]}" -gt 0 ]; then
-    mkdir -p "$PI_PKG_DIR/extensions/shared/ui"
-    cp -r -- "${ui_entries[@]}" "$PI_PKG_DIR/extensions/shared/ui/"
-  fi
+  copy_glob "$PI_PKG_DIR/extensions/shared/ui" "$REPO_DIR"/extensions/shared/ui/*
 fi
 
 # Scripts
