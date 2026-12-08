@@ -15,6 +15,14 @@ if [ ! -f "$PI_PKG_DIR/package.json" ] || [ ! -d "$PI_PKG_DIR/extensions" ]; the
   exit 1
 fi
 
+RESOLVED_REPO_DIR="$(cd "$REPO_DIR" && pwd -P)"
+RESOLVED_PKG_DIR="$(cd "$PI_PKG_DIR" && pwd -P)"
+if [ "$RESOLVED_REPO_DIR" = "$RESOLVED_PKG_DIR" ]; then
+  echo "❌ $PI_PKG_DIR resolves to this checkout ($RESOLVED_REPO_DIR) — refusing to deploy onto itself." >&2
+  echo "   Linked checkouts already serve files directly; no copy deploy needed." >&2
+  exit 1
+fi
+
 echo "Deploying extensions..."
 
 # Copy matching files without swallowing real cp errors on empty globs (relies on nullglob).

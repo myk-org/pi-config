@@ -12,6 +12,14 @@ if [ ! -f "$PI_PKG_DIR/package.json" ]; then
   exit 1
 fi
 
+RESOLVED_REPO_DIR="$(cd "$REPO_DIR" && pwd -P)"
+RESOLVED_PKG_DIR="$(cd "$PI_PKG_DIR" && pwd -P)"
+if [ "$RESOLVED_REPO_DIR" = "$RESOLVED_PKG_DIR" ]; then
+  echo "❌ $PI_PKG_DIR resolves to this checkout ($RESOLVED_REPO_DIR) — refusing to deploy onto itself." >&2
+  echo "   Linked checkouts already serve files directly; no copy deploy needed." >&2
+  exit 1
+fi
+
 # Defer the per-script reload flag to the end of the full deploy.
 export RELOAD_FLAG_DEFERRED=1
 

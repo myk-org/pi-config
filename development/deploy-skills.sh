@@ -13,6 +13,14 @@ if [ ! -f "$PI_PKG_DIR/package.json" ]; then
   exit 1
 fi
 
+RESOLVED_REPO_DIR="$(cd "$REPO_DIR" && pwd -P)"
+RESOLVED_PKG_DIR="$(cd "$PI_PKG_DIR" && pwd -P)"
+if [ "$RESOLVED_REPO_DIR" = "$RESOLVED_PKG_DIR" ]; then
+  echo "❌ $PI_PKG_DIR resolves to this checkout ($RESOLVED_REPO_DIR) — refusing to deploy onto itself." >&2
+  echo "   Linked checkouts already serve files directly; no copy deploy needed." >&2
+  exit 1
+fi
+
 echo "Deploying skills..."
 mkdir -p "$PI_PKG_DIR/skills"
 # Remove skills deleted or renamed in the repo.
@@ -26,8 +34,13 @@ done
 # Replace each skill cleanly so deleted files inside a skill are also removed.
 for src in "$REPO_DIR/skills"/*; do
   base="$(basename "$src")"
-  rm -rf -- "$PI_PKG_DIR/skills/$base"
-  cp -r -- "$src" "$PI_PKG_DIR/skills/$base"
+  dest="$PI_PKG_DIR/skills/$base"
+  if [ "$src" -ef "$dest" ]; then
+    echo "❌ $dest resolves to $src — refusing to delete source skill." >&2
+    exit 1
+  fi
+  rm -rf -- "$dest"
+  cp -r -- "$src" "$dest"
 done
 
 echo "✅ Skills deployed"

@@ -13,6 +13,14 @@ if [ ! -f "$PI_PKG_DIR/package.json" ]; then
   exit 1
 fi
 
+RESOLVED_REPO_DIR="$(cd "$REPO_DIR" && pwd -P)"
+RESOLVED_PKG_DIR="$(cd "$PI_PKG_DIR" && pwd -P)"
+if [ "$RESOLVED_REPO_DIR" = "$RESOLVED_PKG_DIR" ]; then
+  echo "❌ $PI_PKG_DIR resolves to this checkout ($RESOLVED_REPO_DIR) — refusing to deploy onto itself." >&2
+  echo "   Linked checkouts already serve files directly; no copy deploy needed." >&2
+  exit 1
+fi
+
 echo "Building pidiff-ui..."
 cd "$REPO_DIR/extensions/pidiff/pidiff-ui"
 if [ ! -x node_modules/.bin/vite ] && [ ! -x "$REPO_DIR/node_modules/.bin/vite" ]; then
@@ -60,7 +68,6 @@ for pkg in chokidar readdirp; do
 done
 
 echo "Restarting pidiff-server for $PI_PKG_DIR..."
-RESOLVED_PKG_DIR="$(cd "$PI_PKG_DIR" && pwd -P)"
 SERVER_SCRIPT="$RESOLVED_PKG_DIR/scripts/pidiff-server.ts"
 while IFS= read -r pid; do
   [ -n "$pid" ] && [ "$pid" != "$$" ] && kill "$pid" 2>/dev/null || true
