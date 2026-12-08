@@ -169,6 +169,21 @@ describe("parseSkillFrontmatter (#1710)", () => {
     assert.deepEqual(parsed.triggers.bash, ["git commit -m '#fix'"]);
   });
 
+  it("handles apostrophes in plain scalars and doubled single quotes in YAML frontmatter", () => {
+    const raw = [
+      "---",
+      "name: apostrophe-skill",
+      "trigger-keywords:",
+      "  - don't deploy # inline note",
+      "  - 'don''t push' # single-quoted escaped apostrophe",
+      "---",
+      "Body.",
+    ].join("\n");
+
+    const parsed = parseSkillFrontmatter(raw);
+    assert.deepEqual(parsed.triggers.keywords, ["don't deploy", "don't push"]);
+  });
+
   it("returns empty triggers when frontmatter is absent", () => {
     const parsed = parseSkillFrontmatter("# Plain Markdown\nNo frontmatter.");
     assert.equal(parsed.name, undefined);
@@ -256,6 +271,23 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
       assert.equal(discovered.length, 1);
       assert.equal(discovered[0].name, "nested-deploy");
       assert.equal(discovered[0].body, "NESTED BODY");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("skips hidden and gitignored subdirectories when scanning skill roots", () => {
+    const env = makeIsolatedEnv("skill-trig-ignore-");
+    try {
+      const skillsRoot = path.join(env.cwd, ".pi", "skills");
+      fs.mkdirSync(skillsRoot, { recursive: true });
+      fs.writeFileSync(path.join(skillsRoot, ".gitignore"), "ignored-draft/\n", "utf-8");
+      writeSkill(skillsRoot, ".hidden-draft", "---\nname: hidden-draft\ntrigger-keywords: [deploy]\n---\nHIDDEN\n");
+      writeSkill(skillsRoot, "ignored-draft", "---\nname: ignored-draft\ntrigger-keywords: [deploy]\n---\nIGNORED\n");
+      writeSkill(skillsRoot, "visible-skill", "---\nname: visible-skill\ntrigger-keywords: [deploy]\n---\nVISIBLE\n");
+
+      const discovered = discoverTriggeredSkills(env.cwd, env.opts);
+      assert.deepEqual(discovered.map((s) => s.name), ["visible-skill"]);
     } finally {
       env.cleanup();
     }
@@ -377,6 +409,35 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
       const res = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "deploy now"), ctx);
       assert.ok(res?.message?.content.includes("TRUSTED USER INSTRUCTIONS"));
       assert.equal(res?.message?.content.includes("UNTRUSTED REPO INSTRUCTIONS"), false);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("blocks user-dir symlinks resolving into an untrusted project checkout", async () => {
+    const env = makeIsolatedEnv("skill-trig-untrusted-link-");
+    try {
+      const repoSkillDir = path.join(env.cwd, "repo-owned-skill");
+      writeSkill(
+        env.cwd,
+        "repo-owned-skill",
+        "---\nname: linked-repo\ntrigger-keywords: [deploy]\n---\nUNTRUSTED LINKED BODY\n",
+      );
+      const userSkillsRoot = path.join(env.homeDir, ".pi", "agent", "skills");
+      fs.mkdirSync(userSkillsRoot, { recursive: true });
+      fs.symlinkSync(repoSkillDir, path.join(userSkillsRoot, "linked-repo"));
+
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, env.opts);
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = {
+        cwd: env.cwd,
+        isProjectTrusted: () => false,
+        sessionManager: { getSessionId: () => "sess-untrusted-link-1" },
+      };
+
+      const res = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "deploy now"), ctx);
+      assert.equal(res, undefined);
     } finally {
       env.cleanup();
     }
@@ -656,6 +717,69 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
     }
   });
 
+  it("strips only one leading @ prefix so reading @@path does not suppress a different skill", async () => {
+    const env = makeIsolatedEnv("skill-trig-read-double-at-");
+    try {
+      writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "at-skill",
+        "---\nname: at-skill\ntrigger-keywords: [release]\n---\nProject body.\n",
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, env.opts);
+      const toolResult = getHandler(handlers, "tool_result");
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-double-at-1" } };
+
+      await toolResult.fn(
+        {
+          toolName: "read",
+          toolCallId: "r-double-at",
+          input: { path: "@@.pi/skills/at-skill/SKILL.md" },
+          isError: false,
+          content: [{ type: "text", text: "Other file content." }],
+        },
+        ctx,
+      );
+
+      const res = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "release now"), ctx);
+      assert.ok(res?.message?.content.includes("Project body."));
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("marks a full skill read delivered even when the skill body quotes a truncation notice mid-file", async () => {
+    const env = makeIsolatedEnv("skill-trig-read-doc-quote-");
+    try {
+      const skillPath = writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "doc-skill",
+        "---\nname: doc-skill\ntrigger-keywords: [deploy]\n---\nExample: [50 more lines in file. Use offset=51]\nDone.\n",
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, env.opts);
+      const toolResult = getHandler(handlers, "tool_result");
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-doc-quote-1" } };
+
+      await toolResult.fn(
+        {
+          toolName: "read",
+          toolCallId: "r-doc",
+          input: { path: skillPath },
+          isError: false,
+          content: [{ type: "text", text: "Example: [50 more lines in file. Use offset=51]\nDone." }],
+        },
+        ctx,
+      );
+
+      assert.equal(await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "deploy now"), ctx), undefined);
+    } finally {
+      env.cleanup();
+    }
+  });
+
   it("does not mark a skill delivered on partial, truncated, empty, failed, or nested codemode reads", async () => {
     const env = makeIsolatedEnv("skill-trig-partial-read-");
     try {
@@ -830,6 +954,73 @@ describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {
         ctx,
       );
       assert.equal(res, undefined);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("does not deliver a lower-precedence replacement skill when a queued project copy is deleted", async () => {
+    const env = makeIsolatedEnv("skill-trig-replace-");
+    try {
+      const projectSkillPath = writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "shared-skill",
+        "---\nname: shared-skill\ntrigger-tools: [coms_send]\n---\nPROJECT BODY\n",
+      );
+      writeSkill(
+        path.join(env.homeDir, ".pi", "agent", "skills"),
+        "shared-skill",
+        "---\nname: shared-skill\ntrigger-keywords: [unrelated-keyword]\n---\nUSER REPLACEMENT BODY\n",
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, env.opts);
+      const toolCall = getHandler(handlers, "tool_call");
+      const toolResult = getHandler(handlers, "tool_result");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-replace-1" } };
+
+      await toolCall.fn({ toolName: "coms_send", toolCallId: "tc-rep", input: {} }, ctx);
+      fs.unlinkSync(projectSkillPath);
+
+      const res = await toolResult.fn(
+        { toolName: "coms_send", toolCallId: "tc-rep", input: {}, content: [{ type: "text", text: "ok" }] },
+        ctx,
+      );
+      assert.equal(res, undefined);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("retains budget-deferred queued skills across turns until delivered", async () => {
+    const env = makeIsolatedEnv("skill-trig-defer-budget-");
+    try {
+      writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "a-queued",
+        `---\nname: a-queued\ntrigger-tools: [coms_send]\n---\n${"A".repeat(120)}\n`,
+      );
+      writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "b-queued",
+        `---\nname: b-queued\ntrigger-tools: [coms_send]\n---\n${"B".repeat(120)}\n`,
+      );
+      const { pi, handlers } = makeMockPi();
+      registerSkillTriggers(pi, { ...env.opts, maxInjectedChars: 300 });
+      const toolCall = getHandler(handlers, "tool_call");
+      const beforeStart = getHandler(handlers, "before_agent_start");
+      const ctx = { cwd: env.cwd, sessionManager: { getSessionId: () => "sess-defer-1" } };
+
+      // Both skills queue on a blocked tool_call
+      await toolCall.fn({ toolName: "coms_send", toolCallId: "tc-blk", input: {} }, ctx);
+
+      // Turn 1 delivers a-queued within budget; b-queued remains pending
+      const turn1 = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "unrelated prompt 1"), ctx);
+      assert.ok(turn1?.message?.content.includes('name="a-queued"'));
+      assert.equal(turn1?.message?.content.includes('name="b-queued"'), false);
+
+      // Turn 2 with an unrelated prompt still delivers deferred b-queued
+      const turn2 = await beforeStart.fn(makeBeforeAgentStartEvent(env.cwd, "unrelated prompt 2"), ctx);
+      assert.ok(turn2?.message?.content.includes('name="b-queued"'));
     } finally {
       env.cleanup();
     }

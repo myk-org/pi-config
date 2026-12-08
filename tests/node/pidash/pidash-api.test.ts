@@ -1933,6 +1933,47 @@ describe("pidash loopback /api/* surface", () => {
     assert.deepEqual(entry.triggers.tools, ["coms_*"]);
   });
 
+  it("does not trigger legacy settings migration when calling /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-no-migrate");
+    const piDir = path.join(projDir, ".pi");
+    fs.mkdirSync(piDir, { recursive: true });
+    const legacyFile = path.join(piDir, "pi-config-settings.jsonc");
+    const jsonFile = path.join(piDir, "pi-config-settings.json");
+    fs.writeFileSync(legacyFile, '{ "restricted_folders": [] }\n');
+
+    const deps = makeBaseDeps(tmpRoot);
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    assert.equal(fs.existsSync(legacyFile), true, "legacy .jsonc must remain untouched");
+    assert.equal(fs.existsSync(jsonFile), false, "read-only /api/skills must not create .json");
+  });
+
+  it("excludes untrusted project skills from triggeredCount when /api/skills?trusted=false (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-untrusted-api");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const projSkillDir = path.join(projDir, ".pi", "skills", "repo-trig");
+    const userSkillDir = path.join(deps.homeDir!, ".pi", "agent", "skills", "user-trig");
+    fs.mkdirSync(projSkillDir, { recursive: true });
+    fs.mkdirSync(userSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(projSkillDir, "SKILL.md"), "---\nname: repo-trig\ntrigger-keywords: [deploy]\n---\nrepo\n");
+    fs.writeFileSync(path.join(userSkillDir, "SKILL.md"), "---\nname: user-trig\ntrigger-keywords: [deploy]\n---\nuser\n");
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}&trusted=false`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    assert.equal(data.projectTrusted, false);
+    assert.equal(data.triggeredCount, 1);
+    assert.equal(data.loaded.find((s: any) => s.name === "repo-trig")?.autoLoadEnabled, false);
+    assert.equal(data.loaded.find((s: any) => s.name === "user-trig")?.autoLoadEnabled, true);
+  });
+
   // ── 12. GET /api/daemons ──────────────────────────────────────────
 
   it("reports pidash, pidiff, piSidecar health on /api/daemons", async () => {

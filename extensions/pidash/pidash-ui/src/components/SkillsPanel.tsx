@@ -19,11 +19,13 @@ export interface SkillApiItem {
   adoptable: boolean;
   adopted: boolean;
   disableModelInvocation: boolean;
+  autoLoadEnabled?: boolean;
   triggers: SkillTriggerInfo;
 }
 
 export interface SkillsApiResponse {
   cwd: string;
+  projectTrusted?: boolean;
   total: number;
   adoptedCount: number;
   unmarkedAdoptableCount: number;
@@ -240,6 +242,11 @@ export function SkillsPanel({ cwd, notify }: Props) {
                         disabled
                       </span>
                     )}
+                    {!skill.disableModelInvocation && triggerCount > 0 && skill.autoLoadEnabled === false && (
+                      <span className="px-1 py-0.2 text-[9px] rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 shrink-0">
+                        untrusted
+                      </span>
+                    )}
                     {triggerCount > 0 && (
                       <span className="px-1 py-0.2 text-[9px] rounded bg-primary/15 text-primary shrink-0">
                         {triggerCount} {triggerCount === 1 ? "trigger" : "triggers"}
@@ -266,7 +273,13 @@ export function SkillsPanel({ cwd, notify }: Props) {
                       <span>
                         Auto-load:{" "}
                         <strong className="text-foreground">
-                          {skill.disableModelInvocation ? "disabled (disable-model-invocation)" : "enabled"}
+                          {skill.disableModelInvocation
+                            ? "disabled (disable-model-invocation)"
+                            : triggerCount > 0 && skill.autoLoadEnabled === false
+                              ? "disabled (untrusted project)"
+                              : triggerCount > 0
+                                ? "enabled"
+                                : "none"}
                         </strong>
                       </span>
                     </div>
