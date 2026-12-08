@@ -64,7 +64,7 @@ import {
   scanSkillFilesInRoot,
   type SkillTriggers,
 } from "../extensions/orchestrator/skill-triggers.ts";
-import { isPathInsideFolder } from "../extensions/orchestrator/restricted-folders.ts";
+import { isPathInsideFolder, loadRestrictedFoldersReadOnly } from "../extensions/orchestrator/restricted-folders.ts";
 import { ComsRegistry, isRegistryRowAlive, resolveComsDir } from "../extensions/coms/coms-registry.ts";
 import {
   isPeerBusy,
@@ -1345,39 +1345,6 @@ function isPackageSkillRealPath(realFile: string, realPackageSkillsDir: string):
   return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
-const READONLY_SETTINGS_FILENAMES = ["pi-config-settings.json", "pi-config-settings.jsonc"] as const;
-
-function findSettingsFileNoMigrate(dir: string): string | null {
-  for (const name of READONLY_SETTINGS_FILENAMES) {
-    const file = path.join(dir, name);
-    try {
-      if (fs.statSync(file).isFile()) return file;
-    } catch {
-      continue;
-    }
-  }
-  return null;
-}
-
-function readRestrictedFoldersReadOnly(cwd: string, homeDir: string, env: NodeJS.ProcessEnv = process.env): string[] {
-  const globalOverride = env.PI_CONFIG_GLOBAL_SETTINGS?.trim();
-  const globalFile = globalOverride
-    ? (fs.existsSync(globalOverride) ? globalOverride : null)
-    : findSettingsFileNoMigrate(path.join(homeDir, ".pi"));
-  const projectFile = findSettingsFileNoMigrate(path.join(cwd, ".pi"));
-
-  const restrictedFolderSet = new Set<string>();
-  for (const file of [globalFile, projectFile]) {
-    if (!file) continue;
-    const list = parseSettingsFile(file).restricted_folders;
-    if (!Array.isArray(list)) continue;
-    for (const entry of list) {
-      if (typeof entry === "string" && entry.trim()) restrictedFolderSet.add(entry.trim());
-    }
-  }
-  return [...restrictedFolderSet];
-}
-
 export function collectSkills(
   deps: PidashApiDeps,
   cwd: string,
@@ -1403,9 +1370,13 @@ export function collectSkills(
     { dir: packageSkillsDir, scope: "package", origin: "package" },
   );
 
-  // Read restricted_folders directly via parseSettingsFile (no findSettingsFile/migration
-  // and no writable SQLite handles) so GET /api/skills is strictly read-only.
-  const restrictedFolders = readRestrictedFoldersReadOnly(cwd, homeDir, deps.env ?? process.env);
+  // Use the strictly read-only restricted-folder resolver (global + main checkout + cwd +
+  // runtime policy floor, zero legacy .jsonc migration, zero writable SQLite handles).
+  const restrictedFolders = loadRestrictedFoldersReadOnly(cwd, {
+    homeDir,
+    mainRoot,
+    env: deps.env ?? process.env,
+  });
   const byName = new Map<
     string,
     {

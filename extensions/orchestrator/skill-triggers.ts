@@ -598,14 +598,46 @@ function isInsideAnyRoot(canonicalFile: string, roots: readonly string[]): boole
   return false;
 }
 
+const NONBLOCK_RDONLY_FLAGS =
+  fs.constants.O_RDONLY | (typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0);
+const IGNORE_FILE_MAX_BYTES = 64 * 1024;
+const READ_CHUNK_BYTES = 16 * 1024;
+
+function readRegularFileFdBounded(
+  fd: number,
+  maxBytes: number,
+): { kind: "ok"; content: string } | { kind: "oversized"; bytes: number } {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  const limit = maxBytes + 1;
+
+  while (totalBytes < limit) {
+    const remaining = limit - totalBytes;
+    const chunkSize = Math.min(READ_CHUNK_BYTES, remaining);
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const bytesRead = fs.readSync(fd, buf, 0, chunkSize, null);
+    if (bytesRead <= 0) break;
+    totalBytes += bytesRead;
+    if (totalBytes > maxBytes) {
+      return { kind: "oversized", bytes: totalBytes };
+    }
+    chunks.push(bytesRead === chunkSize ? buf : buf.subarray(0, bytesRead));
+  }
+
+  return { kind: "ok", content: Buffer.concat(chunks, totalBytes).toString("utf-8") };
+}
+
 /**
- * TOCTOU-safe SKILL.md reader shared by `discoverTriggeredSkills` and `/api/skills`:
+ * TOCTOU-safe, non-blocking, strictly size-bounded SKILL.md reader shared by
+ * `discoverTriggeredSkills` and `/api/skills`:
  * 1. Pre-checks `restricted_folders` and untrusted project roots before opening.
- * 2. Opens the file descriptor once (`O_RDONLY`), verifies `fstatSync(fd)` is a regular file
- *    and within `maxBytes`.
+ * 2. Opens the file descriptor once (`O_RDONLY | O_NONBLOCK` so named pipes never hang),
+ *    verifies `fstatSync(fd)` is a regular file and within `maxBytes`.
  * 3. Re-resolves canonical `realpathSync` after opening, verifies `(dev, ino)` matches the
  *    opened descriptor (rejecting mid-read swaps/retargets), and re-checks `restricted_folders`
- *    and untrusted project roots on the verified canonical target before reading bytes from `fd`.
+ *    and untrusted project roots on the verified canonical target.
+ * 4. Reads in bounded chunks capped at `maxBytes` so a file growing after `fstatSync`
+ *    cannot bypass the cap.
  */
 export function readSkillFileSafely(
   filePath: string,
@@ -632,7 +664,7 @@ export function readSkillFileSafely(
 
   let fd: number | null = null;
   try {
-    fd = fs.openSync(resolvedFile, fs.constants.O_RDONLY);
+    fd = fs.openSync(resolvedFile, NONBLOCK_RDONLY_FLAGS);
     const fdStat = fs.fstatSync(fd, { bigint: true });
     if (!fdStat.isFile()) return { kind: "missing" };
 
@@ -659,11 +691,15 @@ export function readSkillFileSafely(
       return { kind: "oversized", bytes: size };
     }
 
+    const bounded = readRegularFileFdBounded(fd, maxBytes);
+    if (bounded.kind === "oversized") {
+      return { kind: "oversized", bytes: bounded.bytes };
+    }
+
     const stamp = `${fdStat.dev}:${fdStat.ino}:${fdStat.mtimeNs}:${fdStat.ctimeNs}:${fdStat.size}`;
-    const content = fs.readFileSync(fd, "utf-8");
-    return { kind: "ok", content, realPath: canonicalAfter, stamp };
+    return { kind: "ok", content: bounded.content, realPath: canonicalAfter, stamp };
   } catch (e: any) {
-    if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return { kind: "missing" };
+    if (e?.code === "ENOENT" || e?.code === "ENOTDIR" || e?.code === "ENXIO") return { kind: "missing" };
     log.debug("skill_read_failed", { path: resolvedFile, error: String(e?.message ?? e).slice(0, 120) });
     return { kind: "unreadable" };
   } finally {
@@ -692,16 +728,33 @@ interface IgnoreRule {
   hasSlash: boolean;
 }
 
+function readIgnoreFileNonBlocking(filePath: string): string | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, NONBLOCK_RDONLY_FLAGS);
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (!st.isFile() || Number(st.size) > IGNORE_FILE_MAX_BYTES) return null;
+    const bounded = readRegularFileFdBounded(fd, IGNORE_FILE_MAX_BYTES);
+    return bounded.kind === "ok" ? bounded.content : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+}
+
 function loadIgnoreRulesForDir(dir: string, rootDir: string): IgnoreRule[] {
   const baseRel = path.relative(rootDir, dir).replace(/\\/g, "/");
   const rules: IgnoreRule[] = [];
   for (const ignoreFile of IGNORE_FILENAMES) {
-    let raw: string;
-    try {
-      raw = fs.readFileSync(path.join(dir, ignoreFile), "utf-8");
-    } catch {
-      continue;
-    }
+    const raw = readIgnoreFileNonBlocking(path.join(dir, ignoreFile));
+    if (raw === null) continue;
     for (const rawLine of raw.split(/\r?\n/)) {
       const trimmed = rawLine.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;

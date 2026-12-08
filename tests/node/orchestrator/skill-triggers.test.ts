@@ -4,6 +4,7 @@
  */
 import { describe, it, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -14,6 +15,7 @@ import {
   matchSkillKeyword,
   matchSkillTool,
   parseSkillFrontmatter,
+  readSkillFileSafely,
   registerSkillTriggers,
 } from "../../../extensions/orchestrator/skill-triggers.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
@@ -348,6 +350,44 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
         restrictedFolders: [secretDir],
       });
       assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("enforces maxBytes during read in readSkillFileSafely", () => {
+    const env = makeIsolatedEnv("skill-trig-bounded-read-");
+    try {
+      const skillPath = writeSkill(
+        path.join(env.cwd, ".pi", "skills"),
+        "bounded",
+        "---\nname: bounded\ntrigger-keywords: [x]\n---\n0123456789abcdefghij\n",
+      );
+      const res = readSkillFileSafely(skillPath, {
+        cwd: env.cwd,
+        homeDir: env.homeDir,
+        restrictedFolders: [],
+        maxBytes: 16,
+      });
+      assert.equal(res.kind, "oversized");
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("skips FIFO named pipes for SKILL.md and .gitignore without hanging", () => {
+    if (process.platform === "win32") return;
+    const env = makeIsolatedEnv("skill-trig-fifo-");
+    try {
+      const skillsRoot = path.join(env.cwd, ".pi", "skills");
+      const fifoSkillDir = path.join(skillsRoot, "pipe-skill");
+      fs.mkdirSync(fifoSkillDir, { recursive: true });
+      execFileSync("mkfifo", [path.join(fifoSkillDir, "SKILL.md")]);
+      execFileSync("mkfifo", [path.join(skillsRoot, ".gitignore")]);
+      writeSkill(skillsRoot, "real-skill", "---\nname: real-skill\ntrigger-keywords: [ok]\n---\nREAL BODY\n");
+
+      const discovered = discoverTriggeredSkills(env.cwd, env.opts);
+      assert.deepEqual(discovered.map((s) => s.name), ["real-skill"]);
     } finally {
       env.cleanup();
     }

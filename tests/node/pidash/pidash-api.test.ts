@@ -20,7 +20,11 @@ import {
   setGlobalSettingsPath,
 } from "../../../extensions/orchestrator/project-settings.ts";
 import { entryHash } from "../../../extensions/orchestrator/memory-scoring.ts";
-import { addPersistentApproval } from "../../../extensions/orchestrator/restricted-folders.ts";
+import {
+  addPersistentApproval,
+  clearRestrictedFoldersFloor,
+  loadRestrictedFolders,
+} from "../../../extensions/orchestrator/restricted-folders.ts";
 import { addPersistentHostApproval } from "../../../extensions/orchestrator/tool-permissions.ts";
 import { openStateDb } from "../../../extensions/orchestrator/state-db.ts";
 import { MIN_PI_VERSION } from "../../../extensions/shared/pi-version.ts";
@@ -1972,6 +1976,49 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(data.triggeredCount, 1);
     assert.equal(data.loaded.find((s: any) => s.name === "repo-trig")?.autoLoadEnabled, false);
     assert.equal(data.loaded.find((s: any) => s.name === "user-trig")?.autoLoadEnabled, true);
+  });
+
+  it("enforces main-checkout and runtime-floor restricted_folders on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-floor");
+    const subDir = path.join(projDir, "nested", "pkg");
+    const secretVault = path.join(tmpRoot, "secret-vault-api");
+    const targetSkillDir = path.join(secretVault, "vault-skill");
+    fs.mkdirSync(path.join(projDir, ".git"), { recursive: true });
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(targetSkillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(targetSkillDir, "SKILL.md"),
+      "---\nname: vault-skill\ntrigger-keywords: [top-secret-trigger]\n---\nsecret\n",
+    );
+
+    // Symlink skill inside main checkout's .pi/skills pointing to restricted vault
+    const projSkillsRoot = path.join(projDir, ".pi", "skills");
+    fs.mkdirSync(projSkillsRoot, { recursive: true });
+    fs.symlinkSync(targetSkillDir, path.join(projSkillsRoot, "vault-skill"));
+
+    // Configure restricted_folders in main checkout settings and prime runtime floor
+    const settingsPath = path.join(projDir, ".pi", "pi-config-settings.json");
+    fs.writeFileSync(settingsPath, JSON.stringify({ restricted_folders: [secretVault] }), "utf-8");
+    try {
+      assert.ok(loadRestrictedFolders(projDir).includes(secretVault));
+
+      // Simulate unauthorized on-disk removal of restricted_folders
+      fs.writeFileSync(settingsPath, JSON.stringify({ restricted_folders: [] }), "utf-8");
+
+      const deps = makeBaseDeps(tmpRoot);
+      const router = createPidashApiRouter(deps);
+      const { response } = await invokeRouter(router, {
+        urlPath: `/api/skills?cwd=${encodeURIComponent(subDir)}`,
+      });
+      assert.equal(response.statusCode, 200);
+      const data = response.json();
+      const entry = data.loaded.find((s: any) => s.name === "vault-skill");
+      assert.ok(entry);
+      assert.deepEqual(entry.triggers, { keywords: [], tools: [], bash: [] });
+      assert.equal(entry.autoLoadEnabled, false);
+    } finally {
+      clearRestrictedFoldersFloor(projDir);
+    }
   });
 
   // ── 12. GET /api/daemons ──────────────────────────────────────────
