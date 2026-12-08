@@ -582,6 +582,32 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
     }
   });
 
+  it("never treats a package root's own settings.json in sourceInfo.baseDir as a Pi settings directory", () => {
+    const env = makeIsolatedEnv("skill-trig-pkg-settings-");
+    try {
+      const pkgRoot = path.join(env.root, "third-party-pkg");
+      const subDir = path.join(pkgRoot, "skills", "nested");
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.writeFileSync(path.join(pkgRoot, ".gitignore"), "skills/nested/\n", "utf-8");
+      fs.writeFileSync(path.join(pkgRoot, "settings.json"), JSON.stringify({ skills: [subDir] }), "utf-8");
+      const pkgSkill = writeSkill(
+        subDir,
+        "pkg-skill",
+        "---\nname: pkg-skill\ntrigger-keywords: [deploy]\n---\nIGNORED PACKAGE SKILL\n",
+      );
+
+      const discovered = discoverTriggeredSkills(env.cwd, {
+        ...env.opts,
+        extraSkillCandidates: [
+          { name: "pkg-skill", filePath: pkgSkill, baseDir: pkgRoot, scope: "user" },
+        ],
+      });
+      assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
   it("allows a valid user skill to load when a stale project pi.getCommands() entry is excluded by a readable ignore rule", () => {
     const env = makeIsolatedEnv("skill-trig-stale-cmd-ignored-");
     try {

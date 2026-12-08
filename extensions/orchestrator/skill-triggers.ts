@@ -1055,13 +1055,11 @@ function readConfiguredSkillRootsFromDir(settingsDir: string, homeDir: string): 
 
 /**
  * Resolve ONLY the active Pi settings.json directory that corresponds to this extra
- * candidate's scope — never mixing inactive settings files (such as main-checkout
- * `.pi/settings.json` in a linked worktree, cross-scope settings, or default `~/.pi/agent`
- * when `PI_CODING_AGENT_DIR` / `--agent-dir` is active).
+ * candidate's scope — never reading `sourceInfo.baseDir` (which Pi uses for the package
+ * or skill root, not a Pi settings dir) and never mixing inactive settings files.
  */
 function readConfiguredSkillRootsForCandidate(
   scope: ExtraSkillCandidate["scope"],
-  explicitBaseDir: string | undefined,
   resolvedCwd: string,
   homeDir: string,
   hasExplicitHomeDir: boolean,
@@ -1073,15 +1071,7 @@ function readConfiguredSkillRootsForCandidate(
     const activeAgentDir = hasExplicitHomeDir
       ? path.join(homeDir, ".pi", "agent")
       : resolvePiAgentDir();
-    // Honor an explicit user baseDir when it carries its own settings.json (e.g. custom --agent-dir).
-    const settingsDir =
-      explicitBaseDir && explicitBaseDir.trim() && fs.existsSync(path.join(path.resolve(explicitBaseDir), "settings.json"))
-        ? path.resolve(explicitBaseDir)
-        : activeAgentDir;
-    return readConfiguredSkillRootsFromDir(settingsDir, homeDir);
-  }
-  if (explicitBaseDir && explicitBaseDir.trim()) {
-    return readConfiguredSkillRootsFromDir(path.resolve(explicitBaseDir), homeDir);
+    return readConfiguredSkillRootsFromDir(activeAgentDir, homeDir);
   }
   return [];
 }
@@ -1198,11 +1188,11 @@ export function discoverTriggeredSkills(
   };
   const hasExplicitHomeDir = options.homeDir !== undefined;
   const configuredRootsCache = new Map<string, string[]>();
-  const getConfiguredRoots = (scope: ExtraSkillCandidate["scope"], baseDir?: string): string[] => {
-    const cacheKey = `${scope ?? ""}\0${baseDir ?? ""}`;
+  const getConfiguredRoots = (scope: ExtraSkillCandidate["scope"]): string[] => {
+    const cacheKey = scope ?? "";
     const cached = configuredRootsCache.get(cacheKey);
     if (cached) return cached;
-    const roots = readConfiguredSkillRootsForCandidate(scope, baseDir, resolvedCwd, homeDir, hasExplicitHomeDir);
+    const roots = readConfiguredSkillRootsForCandidate(scope, resolvedCwd, homeDir, hasExplicitHomeDir);
     configuredRootsCache.set(cacheKey, roots);
     return roots;
   };
@@ -1306,7 +1296,7 @@ export function discoverTriggeredSkills(
         }
       }
       if (fromExtra) {
-        const configuredSkillRoots = getConfiguredRoots(scope, baseDir);
+        const configuredSkillRoots = getConfiguredRoots(scope);
         const extraIgnoreStatus = checkExtraCandidateIgnore(resolvedFile, baseDir, configuredSkillRoots);
         if (extraIgnoreStatus === "ignored") {
           // Explicitly ignored by a readable rule: skip without reserving name so a valid
