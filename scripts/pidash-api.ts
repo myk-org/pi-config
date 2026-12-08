@@ -61,7 +61,7 @@ import {
   parseSkillFrontmatter,
   readSkillFileSafely,
   resolveProjectBoundaryRoots,
-  scanSkillFilesInRoot,
+  scanSkillFilesInRootWithBlocked,
   type SkillTriggers,
 } from "../extensions/orchestrator/skill-triggers.ts";
 import { isPathInsideFolder, loadRestrictedFoldersReadOnly } from "../extensions/orchestrator/restricted-folders.ts";
@@ -1391,10 +1391,16 @@ export function collectSkills(
     }
   >();
 
+  const blockedNames = new Set<string>();
+
   for (const root of roots) {
-    const skillFiles = scanSkillFilesInRoot(root.dir);
-    for (const skillFile of skillFiles) {
+    const scan = scanSkillFilesInRootWithBlocked(root.dir);
+    for (const blockedName of scan.blockedSkillNames) {
+      blockedNames.add(blockedName);
+    }
+    for (const skillFile of scan.files) {
       const dirName = path.basename(path.dirname(skillFile));
+      if (blockedNames.has(dirName)) continue;
       const realSkillFile = tryRealPath(skillFile);
       const isPkg = root.origin === "package" || isPackageSkillRealPath(realSkillFile, realPackageSkillsDir);
       const adoptable = !isPkg;
@@ -1429,7 +1435,7 @@ export function collectSkills(
 
       const parsed = parseSkillFrontmatter(readRes.content);
       const name = parsed.name ?? dirName;
-      if (byName.has(name)) continue;
+      if (blockedNames.has(name) || byName.has(name)) continue;
       const adopted = adoptable && isSkillContentAdopted(readRes.content);
       const isProjectControlled =
         root.scope === "project" ||

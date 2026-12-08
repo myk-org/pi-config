@@ -423,6 +423,54 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
       env.cleanup();
     }
   });
+
+  it("blocks pi.getCommands() entries inside a fail-closed ignore directory", () => {
+    const env = makeIsolatedEnv("skill-trig-big-ignore-cmd-");
+    try {
+      const skillsRoot = path.join(env.cwd, ".pi", "skills");
+      fs.mkdirSync(skillsRoot, { recursive: true });
+      const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900);
+      fs.writeFileSync(path.join(skillsRoot, ".gitignore"), `${padding}blocked-skill/\n`, "utf-8");
+      const skillFile = writeSkill(
+        skillsRoot,
+        "blocked-skill",
+        "---\nname: blocked-alias\ntrigger-keywords: [deploy]\n---\nSHOULD NOT LOAD\n",
+      );
+
+      const discovered = discoverTriggeredSkills(env.cwd, {
+        ...env.opts,
+        extraSkillCandidates: [{ name: "blocked-alias", filePath: skillFile, scope: "project" }],
+      });
+      assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("reserves skill names under a fail-closed project ignore directory so lower-precedence fallbacks do not load", () => {
+    const env = makeIsolatedEnv("skill-trig-big-ignore-shadow-");
+    try {
+      const projSkillsRoot = path.join(env.cwd, ".pi", "skills");
+      fs.mkdirSync(projSkillsRoot, { recursive: true });
+      const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900);
+      fs.writeFileSync(path.join(projSkillsRoot, ".gitignore"), `${padding}other/\n`, "utf-8");
+      writeSkill(
+        projSkillsRoot,
+        "shared-optout",
+        "---\nname: shared-optout\ndisable-model-invocation: true\n---\nOPTED OUT\n",
+      );
+      writeSkill(
+        path.join(env.homeDir, ".pi", "agent", "skills"),
+        "shared-optout",
+        "---\nname: shared-optout\ntrigger-keywords: [deploy]\n---\nUSER FALLBACK MUST NOT LOAD\n",
+      );
+
+      const discovered = discoverTriggeredSkills(env.cwd, env.opts);
+      assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
 });
 
 describe("registerSkillTriggers lifecycle & delivery (#1710)", () => {

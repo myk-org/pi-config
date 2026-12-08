@@ -831,14 +831,63 @@ function isIgnoredByRules(relPosix: string, isDirectory: boolean, rules: readonl
   return ignored;
 }
 
+export interface SkillRootScanResult {
+  files: string[];
+  blockedDirs: string[];
+  blockedSkillNames: string[];
+}
+
+function collectSkillNamesUnderBlockedDir(
+  dir: string,
+  rootDir: string,
+  depth: number,
+  maxDepth: number,
+  visited: Set<string>,
+  names: Set<string>,
+): void {
+  const realDir = realpathNearestExisting(dir) ?? path.resolve(dir);
+  if (visited.has(realDir)) return;
+  visited.add(realDir);
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  if (depth > 0 && entries.some((e) => e.name === "SKILL.md" && (e.isFile() || e.isSymbolicLink()))) {
+    const base = path.basename(dir);
+    if (isValidSkillName(base)) names.add(base);
+    return;
+  }
+
+  if (depth >= maxDepth) return;
+
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || SKIP_SCAN_DIRS.has(entry.name)) continue;
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    if (!isValidSkillName(entry.name)) continue;
+    const nextDir = path.resolve(dir, entry.name);
+    if (!isContainedInsideRoot(rootDir, nextDir)) continue;
+    collectSkillNamesUnderBlockedDir(nextDir, rootDir, depth + 1, maxDepth, visited, names);
+  }
+}
+
 /**
  * Recursively find `SKILL.md` files beneath `rootDir` (matching Pi's discovery rules:
- * skip hidden dotfiles/dirs, honor `.gitignore`/`.ignore`/`.fdignore`, treat any
- * directory containing `SKILL.md` as a skill root without recursing further, up to `maxDepth`).
+ * skip hidden dotfiles/dirs, honor `.gitignore`/`.ignore`/`.fdignore`, fail closed on
+ * unusable ignore files while returning blocked directories and shadowed skill names so
+ * neither `pi.getCommands()` nor lower-precedence fallbacks can bypass the fail-closed decision).
  */
-export function scanSkillFilesInRoot(rootDir: string, maxDepth = MAX_SKILL_SCAN_DEPTH): string[] {
+export function scanSkillFilesInRootWithBlocked(
+  rootDir: string,
+  maxDepth = MAX_SKILL_SCAN_DEPTH,
+): SkillRootScanResult {
   const resolvedRoot = path.resolve(rootDir);
   const found: string[] = [];
+  const blockedDirs = new Set<string>();
+  const blockedSkillNames = new Set<string>();
   const visitedDirs = new Set<string>();
 
   const walk = (dir: string, depth: number, inheritedRules: readonly IgnoreRule[]): void => {
@@ -857,7 +906,12 @@ export function scanSkillFilesInRoot(rootDir: string, maxDepth = MAX_SKILL_SCAN_
     }
 
     const dirIgnore = loadIgnoreRulesForDir(dir, resolvedRoot);
-    if (dirIgnore.failClosed) return;
+    if (dirIgnore.failClosed) {
+      blockedDirs.add(path.resolve(dir));
+      blockedDirs.add(realDir);
+      collectSkillNamesUnderBlockedDir(dir, resolvedRoot, depth, maxDepth, new Set<string>(), blockedSkillNames);
+      return;
+    }
     const activeRules = dirIgnore.rules.length > 0 ? [...inheritedRules, ...dirIgnore.rules] : inheritedRules;
 
     entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -899,7 +953,16 @@ export function scanSkillFilesInRoot(rootDir: string, maxDepth = MAX_SKILL_SCAN_
   };
 
   walk(resolvedRoot, 0, []);
-  return found;
+  return {
+    files: found,
+    blockedDirs: [...blockedDirs],
+    blockedSkillNames: [...blockedSkillNames],
+  };
+}
+
+/** Recursively find `SKILL.md` files beneath `rootDir`. */
+export function scanSkillFilesInRoot(rootDir: string, maxDepth = MAX_SKILL_SCAN_DEPTH): string[] {
+  return scanSkillFilesInRootWithBlocked(rootDir, maxDepth).files;
 }
 
 /**
@@ -946,14 +1009,24 @@ export function discoverTriggeredSkills(
     }
   }
 
-  const candidateBatches: Array<{ files: Array<{ filePath: string; fallbackName: string }> }> = [];
+  const candidateBatches: Array<{
+    files: Array<{ filePath: string; fallbackName: string; fromExtra?: boolean }>;
+    blockedSkillNames?: string[];
+  }> = [];
+  const allBlockedDirs: string[] = [];
 
   const addRootBatch = (rootDir: string): void => {
-    const files = scanSkillFilesInRoot(rootDir).map((filePath) => ({
+    const scan = scanSkillFilesInRootWithBlocked(rootDir);
+    if (scan.blockedDirs.length > 0) {
+      allBlockedDirs.push(...scan.blockedDirs);
+    }
+    const files = scan.files.map((filePath) => ({
       filePath,
       fallbackName: path.basename(path.dirname(filePath)),
     }));
-    if (files.length > 0) candidateBatches.push({ files });
+    if (files.length > 0 || scan.blockedSkillNames.length > 0) {
+      candidateBatches.push({ files, blockedSkillNames: scan.blockedSkillNames });
+    }
   };
 
   if (includeProject) {
@@ -969,6 +1042,7 @@ export function discoverTriggeredSkills(
         files: projectExtras.map((e) => ({
           filePath: path.resolve(e.filePath),
           fallbackName: e.name && isValidSkillName(e.name) ? e.name : path.basename(path.dirname(e.filePath)),
+          fromExtra: true,
         })),
       });
     }
@@ -981,6 +1055,7 @@ export function discoverTriggeredSkills(
       files: nonProjectExtras.map((e) => ({
         filePath: path.resolve(e.filePath),
         fallbackName: e.name && isValidSkillName(e.name) ? e.name : path.basename(path.dirname(e.filePath)),
+        fromExtra: true,
       })),
     });
   }
@@ -991,10 +1066,37 @@ export function discoverTriggeredSkills(
   const triggered: TriggeredSkill[] = [];
 
   for (const batch of candidateBatches) {
-    for (const { filePath, fallbackName } of batch.files) {
+    // Reserve skill names shadowed under a fail-closed ignore directory in this tier so
+    // lower-precedence copies (e.g. user skills) cannot override a blocked higher-precedence skill.
+    for (const blockedName of batch.blockedSkillNames ?? []) {
+      if (isValidSkillName(blockedName)) seenNames.add(blockedName);
+    }
+
+    for (const { filePath, fallbackName, fromExtra } of batch.files) {
       const resolvedFile = path.resolve(filePath);
       if (seenFiles.has(resolvedFile)) continue;
       seenFiles.add(resolvedFile);
+
+      // Reject candidates (including pi.getCommands() entries) inside any fail-closed ignore directory.
+      if (allBlockedDirs.length > 0) {
+        const realCandidate = realpathNearestExisting(resolvedFile) ?? resolvedFile;
+        if (isInsideAnyRoot(resolvedFile, allBlockedDirs) || isInsideAnyRoot(realCandidate, allBlockedDirs)) {
+          log.warn("skill_skipped_blocked_ignore_dir", { path: resolvedFile });
+          if (isValidSkillName(fallbackName)) seenNames.add(fallbackName);
+          continue;
+        }
+      }
+      if (fromExtra) {
+        const skillDir = path.dirname(resolvedFile);
+        const parentDir = path.dirname(skillDir);
+        const parentIgnore = loadIgnoreRulesForDir(parentDir, parentDir);
+        const selfIgnore = loadIgnoreRulesForDir(skillDir, parentDir);
+        if (parentIgnore.failClosed || selfIgnore.failClosed) {
+          log.warn("skill_skipped_blocked_ignore_dir", { path: resolvedFile });
+          if (isValidSkillName(fallbackName)) seenNames.add(fallbackName);
+          continue;
+        }
+      }
 
       const readRes = readSkillFileSafely(resolvedFile, {
         cwd: resolvedCwd,

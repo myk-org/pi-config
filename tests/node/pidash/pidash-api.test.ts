@@ -2021,6 +2021,37 @@ describe("pidash loopback /api/* surface", () => {
     }
   });
 
+  it("does not expose a lower-precedence fallback skill on /api/skills when a higher-precedence ignore file fails closed (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-ignore-shadow");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const projSkillsRoot = path.join(projDir, ".pi", "skills");
+    const projSkillDir = path.join(projSkillsRoot, "guarded-skill");
+    const userSkillDir = path.join(deps.homeDir!, ".pi", "agent", "skills", "guarded-skill");
+    fs.mkdirSync(projSkillDir, { recursive: true });
+    fs.mkdirSync(userSkillDir, { recursive: true });
+
+    const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900);
+    fs.writeFileSync(path.join(projSkillsRoot, ".gitignore"), `${padding}other/\n`, "utf-8");
+    fs.writeFileSync(
+      path.join(projSkillDir, "SKILL.md"),
+      "---\nname: guarded-skill\ndisable-model-invocation: true\n---\nopted out\n",
+    );
+    fs.writeFileSync(
+      path.join(userSkillDir, "SKILL.md"),
+      "---\nname: guarded-skill\ntrigger-keywords: [deploy]\n---\nfallback\n",
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    assert.equal(data.loaded.find((s: any) => s.name === "guarded-skill"), undefined);
+    assert.equal(data.triggeredCount, 0);
+  });
+
   // ── 12. GET /api/daemons ──────────────────────────────────────────
 
   it("reports pidash, pidiff, piSidecar health on /api/daemons", async () => {
