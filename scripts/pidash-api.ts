@@ -55,6 +55,12 @@ import {
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
+import {
+  SKILL_MAX_BYTES,
+  hasSkillTriggers,
+  parseSkillFrontmatter,
+  type SkillTriggers,
+} from "../extensions/orchestrator/skill-triggers.ts";
 import { ComsRegistry, isRegistryRowAlive, resolveComsDir } from "../extensions/coms/coms-registry.ts";
 import {
   isPeerBusy,
@@ -1362,6 +1368,8 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
       origin: "top-level" | "package";
       adoptable: boolean;
       adopted: boolean;
+      disableModelInvocation: boolean;
+      triggers: SkillTriggers;
     }
   >();
 
@@ -1372,27 +1380,34 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
     } catch {
       continue;
     }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-      if (byName.has(entry.name)) continue;
+      if (entry.name === "." || entry.name === ".." || entry.name.includes("/") || entry.name.includes("\\")) continue;
       const skillFile = path.join(root.dir, entry.name, "SKILL.md");
       let content: string;
       try {
-        if (!fs.statSync(skillFile).isFile()) continue;
+        const st = fs.statSync(skillFile);
+        if (!st.isFile() || st.size > SKILL_MAX_BYTES) continue;
         content = fs.readFileSync(skillFile, "utf8");
       } catch {
         continue;
       }
+      const parsed = parseSkillFrontmatter(content);
+      const name = parsed.name ?? entry.name;
+      if (byName.has(name)) continue;
       const realSkillFile = tryRealPath(skillFile);
       const isPkg = root.origin === "package" || isPackageSkillRealPath(realSkillFile, realPackageSkillsDir);
       const adoptable = !isPkg;
       const adopted = adoptable && isSkillContentAdopted(content);
-      byName.set(entry.name, {
-        name: entry.name,
+      byName.set(name, {
+        name,
         scope: root.scope,
         origin: isPkg ? "package" : "top-level",
         adoptable,
         adopted,
+        disableModelInvocation: parsed.disableModelInvocation,
+        triggers: parsed.triggers,
       });
     }
   }
@@ -1400,12 +1415,14 @@ export function collectSkills(deps: PidashApiDeps, cwd: string) {
   const loaded = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
   const adopted = loaded.filter((s) => s.adopted).map((s) => s.name);
   const unmarkedAdoptable = loaded.filter((s) => s.adoptable && !s.adopted).map((s) => s.name);
+  const triggeredCount = loaded.filter((s) => !s.disableModelInvocation && hasSkillTriggers(s.triggers)).length;
 
   return {
     cwd,
     total: loaded.length,
     adoptedCount: adopted.length,
     unmarkedAdoptableCount: unmarkedAdoptable.length,
+    triggeredCount,
     loaded,
     adopted,
     unmarkedAdoptable,

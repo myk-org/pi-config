@@ -1807,6 +1807,77 @@ describe("pidash loopback /api/* surface", () => {
     assert.deepEqual(data.unmarkedAdoptable, ["my-unmarked"]);
     const pkgEntry = data.loaded.find((s: any) => s.name === "bundled-skill");
     assert.equal(pkgEntry.adoptable, false);
+    assert.equal(data.triggeredCount, 0);
+    assert.deepEqual(pkgEntry.triggers, { keywords: [], tools: [], bash: [] });
+  });
+
+  it("exposes configured skill frontmatter triggers without leaking skill body on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-triggers");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const activeDir = path.join(projDir, ".pi", "skills", "pr-flow");
+    fs.mkdirSync(activeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(activeDir, "SKILL.md"),
+      [
+        "---",
+        "name: pr-flow",
+        "trigger-keywords:",
+        "  - start work on",
+        "trigger-tools: [coms_peer_spawn, coms_*]",
+        'trigger-bash: ["gh pr create", "git worktree add"]',
+        "---",
+        "Secret body that must never leak to /api/skills.",
+      ].join("\n"),
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    assert.equal(data.triggeredCount, 1);
+
+    const active = data.loaded.find((s: any) => s.name === "pr-flow");
+    assert.equal(active.disableModelInvocation, false);
+    assert.deepEqual(active.triggers, {
+      keywords: ["start work on"],
+      tools: ["coms_peer_spawn", "coms_*"],
+      bash: ["gh pr create", "git worktree add"],
+    });
+    assert.equal(active.body, undefined);
+  });
+
+  it("excludes disable-model-invocation skills from triggeredCount on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-disabled");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const disabledDir = path.join(projDir, ".pi", "skills", "manual-only");
+    fs.mkdirSync(disabledDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(disabledDir, "SKILL.md"),
+      [
+        "---",
+        "name: manual-only",
+        "disable-model-invocation: true",
+        "trigger-keywords: [deploy]",
+        "---",
+        "Disabled body.",
+      ].join("\n"),
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    assert.equal(data.triggeredCount, 0);
+
+    const disabled = data.loaded.find((s: any) => s.name === "manual-only");
+    assert.equal(disabled.disableModelInvocation, true);
+    assert.deepEqual(disabled.triggers.keywords, ["deploy"]);
   });
 
   // ── 12. GET /api/daemons ──────────────────────────────────────────
