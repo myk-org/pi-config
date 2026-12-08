@@ -72,6 +72,7 @@ export interface TriggeredSkill {
 export interface ExtraSkillCandidate {
   name?: string;
   filePath: string;
+  baseDir?: string;
   scope?: "project" | "user" | "temporary";
 }
 
@@ -837,11 +838,18 @@ export interface SkillRootScanResult {
   blockedSkillNames: string[];
 }
 
+export interface SkillRootScanOptions {
+  maxDepth?: number;
+  safeReadOpts?: SafeSkillReadOptions;
+}
+
 function collectSkillNamesUnderBlockedDir(
   dir: string,
   rootDir: string,
   depth: number,
   maxDepth: number,
+  inheritedRules: readonly IgnoreRule[],
+  safeReadOpts: SafeSkillReadOptions | undefined,
   visited: Set<string>,
   names: Set<string>,
 ): void {
@@ -857,8 +865,21 @@ function collectSkillNamesUnderBlockedDir(
   }
 
   if (depth > 0 && entries.some((e) => e.name === "SKILL.md" && (e.isFile() || e.isSymbolicLink()))) {
-    const base = path.basename(dir);
-    if (isValidSkillName(base)) names.add(base);
+    const skillFile = path.resolve(dir, "SKILL.md");
+    const relPosix = path.relative(rootDir, skillFile).replace(/\\/g, "/");
+    // Honor inherited ignore rules from ancestors so already-ignored drafts never shadow valid skills.
+    if (isIgnoredByRules(relPosix, false, inheritedRules)) return;
+
+    const dirBase = path.basename(dir);
+    let declaredName: string | undefined;
+    if (safeReadOpts) {
+      const readRes = readSkillFileSafely(skillFile, safeReadOpts);
+      if (readRes.kind === "ok") {
+        declaredName = parseSkillFrontmatter(readRes.content).name;
+      }
+    }
+    const effectiveName = declaredName ?? dirBase;
+    if (isValidSkillName(effectiveName)) names.add(effectiveName);
     return;
   }
 
@@ -870,7 +891,18 @@ function collectSkillNamesUnderBlockedDir(
     if (!isValidSkillName(entry.name)) continue;
     const nextDir = path.resolve(dir, entry.name);
     if (!isContainedInsideRoot(rootDir, nextDir)) continue;
-    collectSkillNamesUnderBlockedDir(nextDir, rootDir, depth + 1, maxDepth, visited, names);
+    const relPosix = path.relative(rootDir, nextDir).replace(/\\/g, "/");
+    if (isIgnoredByRules(relPosix, true, inheritedRules)) continue;
+    collectSkillNamesUnderBlockedDir(
+      nextDir,
+      rootDir,
+      depth + 1,
+      maxDepth,
+      inheritedRules,
+      safeReadOpts,
+      visited,
+      names,
+    );
   }
 }
 
@@ -882,8 +914,10 @@ function collectSkillNamesUnderBlockedDir(
  */
 export function scanSkillFilesInRootWithBlocked(
   rootDir: string,
-  maxDepth = MAX_SKILL_SCAN_DEPTH,
+  maxDepthOrOpts: number | SkillRootScanOptions = MAX_SKILL_SCAN_DEPTH,
 ): SkillRootScanResult {
+  const maxDepth = typeof maxDepthOrOpts === "number" ? maxDepthOrOpts : (maxDepthOrOpts.maxDepth ?? MAX_SKILL_SCAN_DEPTH);
+  const safeReadOpts = typeof maxDepthOrOpts === "number" ? undefined : maxDepthOrOpts.safeReadOpts;
   const resolvedRoot = path.resolve(rootDir);
   const found: string[] = [];
   const blockedDirs = new Set<string>();
@@ -909,7 +943,16 @@ export function scanSkillFilesInRootWithBlocked(
     if (dirIgnore.failClosed) {
       blockedDirs.add(path.resolve(dir));
       blockedDirs.add(realDir);
-      collectSkillNamesUnderBlockedDir(dir, resolvedRoot, depth, maxDepth, new Set<string>(), blockedSkillNames);
+      collectSkillNamesUnderBlockedDir(
+        dir,
+        resolvedRoot,
+        depth,
+        maxDepth,
+        inheritedRules,
+        safeReadOpts,
+        new Set<string>(),
+        blockedSkillNames,
+      );
       return;
     }
     const activeRules = dirIgnore.rules.length > 0 ? [...inheritedRules, ...dirIgnore.rules] : inheritedRules;
@@ -981,6 +1024,62 @@ export function resolveProjectBoundaryRoots(cwd: string, includeMainCheckout = t
   return [...roots];
 }
 
+function resolveExtraCandidateIgnoreRoot(resolvedFile: string, explicitBaseDir?: string): string {
+  const skillDir = path.dirname(resolvedFile);
+  if (explicitBaseDir && explicitBaseDir.trim()) {
+    const resolvedBase = path.resolve(explicitBaseDir);
+    if (isContainedInsideRoot(resolvedBase, resolvedFile)) {
+      return resolvedBase;
+    }
+  }
+  // Without an explicit baseDir, stop at the nearest `skills` ancestor (within MAX_SKILL_SCAN_DEPTH)
+  // rather than climbing into an unrelated repository root `.gitignore`.
+  let cur = path.dirname(skillDir);
+  for (let i = 0; i < MAX_SKILL_SCAN_DEPTH; i++) {
+    if (path.basename(cur) === "skills") return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return path.dirname(skillDir);
+}
+
+/**
+ * Evaluate ignore files along EVERY ancestor from the external skill's root (`baseDir`)
+ * down to the skill directory itself. Returns true if any ancestor ignore file fails closed
+ * or explicitly ignores an intermediate directory or the `SKILL.md` file.
+ */
+function isExtraCandidateBlockedByIgnore(resolvedFile: string, explicitBaseDir?: string): boolean {
+  const rootDir = resolveExtraCandidateIgnoreRoot(resolvedFile, explicitBaseDir);
+  const relFromRoot = path.relative(rootDir, resolvedFile);
+  if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+    const skillDir = path.dirname(resolvedFile);
+    return loadIgnoreRulesForDir(skillDir, skillDir).failClosed;
+  }
+  const parts = relFromRoot.split(path.sep);
+  // Walk rootDir -> each intermediate subdir -> skillDir, accumulating ignore rules.
+  const activeRules: IgnoreRule[] = [];
+  let currentDir = rootDir;
+
+  const rootIgnore = loadIgnoreRulesForDir(currentDir, rootDir);
+  if (rootIgnore.failClosed) return true;
+  activeRules.push(...rootIgnore.rules);
+
+  for (let i = 0; i < parts.length - 1; i++) {
+    const segment = parts[i];
+    if (segment.startsWith(".") || SKIP_SCAN_DIRS.has(segment)) return true;
+    currentDir = path.join(currentDir, segment);
+    const relDirPosix = parts.slice(0, i + 1).join("/");
+    if (isIgnoredByRules(relDirPosix, true, activeRules)) return true;
+    const subIgnore = loadIgnoreRulesForDir(currentDir, rootDir);
+    if (subIgnore.failClosed) return true;
+    activeRules.push(...subIgnore.rules);
+  }
+
+  const relFilePosix = parts.join("/");
+  return isIgnoredByRules(relFilePosix, false, activeRules);
+}
+
 /**
  * Scan standard Pi skill directories (plus optional `pi.getCommands()` candidates) in
  * precedence order and return active triggerable skills (deduplicated by skill name).
@@ -997,6 +1096,12 @@ export function discoverTriggeredSkills(
   const untrustedRoots = includeProject
     ? []
     : resolveProjectBoundaryRoots(resolvedCwd, options.includeMainCheckout !== false);
+  const safeReadOpts: SafeSkillReadOptions = {
+    cwd: resolvedCwd,
+    homeDir,
+    restrictedFolders,
+    untrustedRoots,
+  };
 
   const projectExtras: ExtraSkillCandidate[] = [];
   const nonProjectExtras: ExtraSkillCandidate[] = [];
@@ -1010,13 +1115,13 @@ export function discoverTriggeredSkills(
   }
 
   const candidateBatches: Array<{
-    files: Array<{ filePath: string; fallbackName: string; fromExtra?: boolean }>;
+    files: Array<{ filePath: string; fallbackName: string; baseDir?: string; fromExtra?: boolean }>;
     blockedSkillNames?: string[];
   }> = [];
   const allBlockedDirs: string[] = [];
 
   const addRootBatch = (rootDir: string): void => {
-    const scan = scanSkillFilesInRootWithBlocked(rootDir);
+    const scan = scanSkillFilesInRootWithBlocked(rootDir, { safeReadOpts });
     if (scan.blockedDirs.length > 0) {
       allBlockedDirs.push(...scan.blockedDirs);
     }
@@ -1042,6 +1147,7 @@ export function discoverTriggeredSkills(
         files: projectExtras.map((e) => ({
           filePath: path.resolve(e.filePath),
           fallbackName: e.name && isValidSkillName(e.name) ? e.name : path.basename(path.dirname(e.filePath)),
+          baseDir: e.baseDir,
           fromExtra: true,
         })),
       });
@@ -1055,6 +1161,7 @@ export function discoverTriggeredSkills(
       files: nonProjectExtras.map((e) => ({
         filePath: path.resolve(e.filePath),
         fallbackName: e.name && isValidSkillName(e.name) ? e.name : path.basename(path.dirname(e.filePath)),
+        baseDir: e.baseDir,
         fromExtra: true,
       })),
     });
@@ -1072,7 +1179,7 @@ export function discoverTriggeredSkills(
       if (isValidSkillName(blockedName)) seenNames.add(blockedName);
     }
 
-    for (const { filePath, fallbackName, fromExtra } of batch.files) {
+    for (const { filePath, fallbackName, baseDir, fromExtra } of batch.files) {
       const resolvedFile = path.resolve(filePath);
       if (seenFiles.has(resolvedFile)) continue;
       seenFiles.add(resolvedFile);
@@ -1086,24 +1193,13 @@ export function discoverTriggeredSkills(
           continue;
         }
       }
-      if (fromExtra) {
-        const skillDir = path.dirname(resolvedFile);
-        const parentDir = path.dirname(skillDir);
-        const parentIgnore = loadIgnoreRulesForDir(parentDir, parentDir);
-        const selfIgnore = loadIgnoreRulesForDir(skillDir, parentDir);
-        if (parentIgnore.failClosed || selfIgnore.failClosed) {
-          log.warn("skill_skipped_blocked_ignore_dir", { path: resolvedFile });
-          if (isValidSkillName(fallbackName)) seenNames.add(fallbackName);
-          continue;
-        }
+      if (fromExtra && isExtraCandidateBlockedByIgnore(resolvedFile, baseDir)) {
+        log.warn("skill_skipped_blocked_ignore_dir", { path: resolvedFile, baseDir });
+        if (isValidSkillName(fallbackName)) seenNames.add(fallbackName);
+        continue;
       }
 
-      const readRes = readSkillFileSafely(resolvedFile, {
-        cwd: resolvedCwd,
-        homeDir,
-        restrictedFolders,
-        untrustedRoots,
-      });
+      const readRes = readSkillFileSafely(resolvedFile, safeReadOpts);
 
       if (readRes.kind === "missing") continue;
       if (readRes.kind === "restricted") {
@@ -1275,7 +1371,9 @@ function extractExtraSkillCandidatesFromPi(pi: any): ExtraSkillCandidate[] {
       const scope = rawScope === "project" || rawScope === "user" || rawScope === "temporary"
         ? rawScope
         : undefined;
-      out.push({ name, filePath: rawPath, scope });
+      const rawBaseDir = cmd?.sourceInfo?.baseDir;
+      const baseDir = typeof rawBaseDir === "string" && rawBaseDir.trim() ? rawBaseDir : undefined;
+      out.push({ name, filePath: rawPath, baseDir, scope });
     }
     return out;
   } catch (e: any) {

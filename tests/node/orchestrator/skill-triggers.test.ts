@@ -447,8 +447,33 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
     }
   });
 
-  it("reserves skill names under a fail-closed project ignore directory so lower-precedence fallbacks do not load", () => {
-    const env = makeIsolatedEnv("skill-trig-big-ignore-shadow-");
+  it("blocks nested external pi.getCommands() entries when their baseDir root has an unusable ignore file", () => {
+    const env = makeIsolatedEnv("skill-trig-ext-nested-ignore-");
+    try {
+      const extRoot = path.join(env.root, "external-configured");
+      fs.mkdirSync(extRoot, { recursive: true });
+      const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900);
+      fs.writeFileSync(path.join(extRoot, ".gitignore"), `${padding}deep/\n`, "utf-8");
+      const nestedSkill = writeSkill(
+        extRoot,
+        path.join("deep", "group", "nested-ext"),
+        "---\nname: nested-ext\ntrigger-keywords: [deploy]\n---\nSTALE EXTERNAL\n",
+      );
+
+      const discovered = discoverTriggeredSkills(env.cwd, {
+        ...env.opts,
+        extraSkillCandidates: [
+          { name: "nested-ext", filePath: nestedSkill, baseDir: extRoot, scope: "user" },
+        ],
+      });
+      assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("reserves declared frontmatter name under a fail-closed project dir even when it differs from the folder name", () => {
+    const env = makeIsolatedEnv("skill-trig-big-ignore-fm-name-");
     try {
       const projSkillsRoot = path.join(env.cwd, ".pi", "skills");
       fs.mkdirSync(projSkillsRoot, { recursive: true });
@@ -456,17 +481,43 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
       fs.writeFileSync(path.join(projSkillsRoot, ".gitignore"), `${padding}other/\n`, "utf-8");
       writeSkill(
         projSkillsRoot,
-        "shared-optout",
-        "---\nname: shared-optout\ndisable-model-invocation: true\n---\nOPTED OUT\n",
+        "custom-folder-name",
+        "---\nname: declared-optout\ndisable-model-invocation: true\n---\nOPTED OUT\n",
       );
       writeSkill(
         path.join(env.homeDir, ".pi", "agent", "skills"),
-        "shared-optout",
-        "---\nname: shared-optout\ntrigger-keywords: [deploy]\n---\nUSER FALLBACK MUST NOT LOAD\n",
+        "declared-optout",
+        "---\nname: declared-optout\ntrigger-keywords: [deploy]\n---\nUSER FALLBACK MUST NOT LOAD\n",
       );
 
       const discovered = discoverTriggeredSkills(env.cwd, env.opts);
       assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("does not reserve ancestor-ignored drafts under a fail-closed subdirectory so valid user skills still load", () => {
+    const env = makeIsolatedEnv("skill-trig-ignored-draft-");
+    try {
+      const projSkillsRoot = path.join(env.cwd, ".pi", "skills");
+      const subDir = path.join(projSkillsRoot, "team");
+      fs.mkdirSync(subDir, { recursive: true });
+      // Ancestor explicitly ignores the draft directory
+      fs.writeFileSync(path.join(projSkillsRoot, ".gitignore"), "team/draft-skill/\n", "utf-8");
+      // Intermediate directory acquires an oversized ignore file
+      const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900);
+      fs.writeFileSync(path.join(subDir, ".gitignore"), `${padding}other/\n`, "utf-8");
+      writeSkill(subDir, "draft-skill", "---\nname: draft-skill\ntrigger-keywords: [deploy]\n---\nIGNORED DRAFT\n");
+      writeSkill(
+        path.join(env.homeDir, ".pi", "agent", "skills"),
+        "draft-skill",
+        "---\nname: draft-skill\ntrigger-keywords: [deploy]\n---\nVALID USER SKILL\n",
+      );
+
+      const discovered = discoverTriggeredSkills(env.cwd, env.opts);
+      assert.equal(discovered.length, 1);
+      assert.equal(discovered[0].body, "VALID USER SKILL");
     } finally {
       env.cleanup();
     }

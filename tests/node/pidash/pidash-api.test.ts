@@ -2052,6 +2052,69 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(data.triggeredCount, 0);
   });
 
+  it("reserves declared frontmatter name under a fail-closed ignore dir on /api/skills (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-ignore-fm-name");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const projSkillsRoot = path.join(projDir, ".pi", "skills");
+    const projSkillDir = path.join(projSkillsRoot, "aliased-dir");
+    const userSkillDir = path.join(deps.homeDir!, ".pi", "agent", "skills", "declared-optout");
+    fs.mkdirSync(projSkillDir, { recursive: true });
+    fs.mkdirSync(userSkillDir, { recursive: true });
+
+    const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900);
+    fs.writeFileSync(path.join(projSkillsRoot, ".gitignore"), `${padding}other/\n`, "utf-8");
+    fs.writeFileSync(
+      path.join(projSkillDir, "SKILL.md"),
+      "---\nname: declared-optout\ndisable-model-invocation: true\n---\nopted out\n",
+    );
+    fs.writeFileSync(
+      path.join(userSkillDir, "SKILL.md"),
+      "---\nname: declared-optout\ntrigger-keywords: [deploy]\n---\nfallback\n",
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    assert.equal(data.loaded.find((s: any) => s.name === "declared-optout"), undefined);
+    assert.equal(data.triggeredCount, 0);
+  });
+
+  it("does not hide a valid user skill on /api/skills when an ancestor-ignored draft sits under a fail-closed subdir (#1710)", async () => {
+    const projDir = path.join(tmpRoot, "proj-skill-ignored-draft-api");
+    const deps = makeBaseDeps(tmpRoot);
+
+    const projSkillsRoot = path.join(projDir, ".pi", "skills");
+    const subDir = path.join(projSkillsRoot, "team");
+    const draftDir = path.join(subDir, "valid-user-skill");
+    const userSkillDir = path.join(deps.homeDir!, ".pi", "agent", "skills", "valid-user-skill");
+    fs.mkdirSync(draftDir, { recursive: true });
+    fs.mkdirSync(userSkillDir, { recursive: true });
+
+    fs.writeFileSync(path.join(projSkillsRoot, ".gitignore"), "team/valid-user-skill/\n", "utf-8");
+    const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900);
+    fs.writeFileSync(path.join(subDir, ".gitignore"), `${padding}other/\n`, "utf-8");
+    fs.writeFileSync(path.join(draftDir, "SKILL.md"), "---\nname: valid-user-skill\n---\ndraft\n");
+    fs.writeFileSync(
+      path.join(userSkillDir, "SKILL.md"),
+      "---\nname: valid-user-skill\ntrigger-keywords: [deploy]\n---\nuser\n",
+    );
+
+    const router = createPidashApiRouter(deps);
+    const { response } = await invokeRouter(router, {
+      urlPath: `/api/skills?cwd=${encodeURIComponent(projDir)}`,
+    });
+    assert.equal(response.statusCode, 200);
+    const data = response.json();
+    const entry = data.loaded.find((s: any) => s.name === "valid-user-skill");
+    assert.ok(entry);
+    assert.equal(entry.scope, "user");
+    assert.equal(entry.autoLoadEnabled, true);
+  });
+
   // ── 12. GET /api/daemons ──────────────────────────────────────────
 
   it("reports pidash, pidiff, piSidecar health on /api/daemons", async () => {

@@ -1392,33 +1392,33 @@ export function collectSkills(
   >();
 
   const blockedNames = new Set<string>();
+  const safeReadOpts = {
+    cwd,
+    homeDir,
+    restrictedFolders,
+    maxBytes: SKILL_MAX_BYTES,
+  };
 
   for (const root of roots) {
-    const scan = scanSkillFilesInRootWithBlocked(root.dir);
+    const scan = scanSkillFilesInRootWithBlocked(root.dir, { safeReadOpts });
     for (const blockedName of scan.blockedSkillNames) {
       blockedNames.add(blockedName);
     }
     for (const skillFile of scan.files) {
       const dirName = path.basename(path.dirname(skillFile));
-      if (blockedNames.has(dirName)) continue;
       const realSkillFile = tryRealPath(skillFile);
       const isPkg = root.origin === "package" || isPackageSkillRealPath(realSkillFile, realPackageSkillsDir);
       const adoptable = !isPkg;
       const emptyTriggers: SkillTriggers = { keywords: [], tools: [], bash: [] };
 
-      const readRes = readSkillFileSafely(skillFile, {
-        cwd,
-        homeDir,
-        restrictedFolders,
-        maxBytes: SKILL_MAX_BYTES,
-      });
+      const readRes = readSkillFileSafely(skillFile, safeReadOpts);
 
       if (readRes.kind === "missing") continue;
 
       // Reserve restricted, oversized, or unreadable skills under their directory name so
       // they stay counted in /api/skills and cannot be shadowed by lower-precedence copies.
       if (readRes.kind !== "ok") {
-        if (!byName.has(dirName)) {
+        if (!blockedNames.has(dirName) && !byName.has(dirName)) {
           byName.set(dirName, {
             name: dirName,
             scope: root.scope,
