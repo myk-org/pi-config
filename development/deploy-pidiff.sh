@@ -1,15 +1,29 @@
 #!/bin/bash
 # Build pidiff-ui and deploy to pi-config package + restart server
-set -e
+set -euo pipefail
+shopt -s nullglob
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 PI_PKG_DIR="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config"
 
+if [ ! -f "$PI_PKG_DIR/package.json" ]; then
+  echo "❌ npm-installed pi-orchestrator-config not found at $PI_PKG_DIR" >&2
+  echo "   Run 'pi update --all' (or install npm:pi-orchestrator-config) first." >&2
+  exit 1
+fi
+
 echo "Building pidiff-ui..."
 cd "$REPO_DIR/extensions/pidiff/pidiff-ui"
+if [ ! -x node_modules/.bin/vite ] && [ ! -x "$REPO_DIR/node_modules/.bin/vite" ]; then
+  npm install --no-audit --no-fund --legacy-peer-deps
+fi
 rm -rf dist
 npm run build 2>&1 | tail -1
+if [ ! -f dist/index.html ]; then
+  echo "❌ pidiff-ui build did not produce dist/index.html" >&2
+  exit 1
+fi
 
 echo "Deploying..."
 rm -rf "$PI_PKG_DIR/extensions/pidiff/pidiff-ui/dist"
@@ -18,30 +32,38 @@ cp -r dist/ "$PI_PKG_DIR/extensions/pidiff/pidiff-ui/dist/"
 
 # Extension TypeScript files
 mkdir -p "$PI_PKG_DIR/extensions/pidiff"
-cp "$REPO_DIR"/extensions/pidiff/*.ts "$PI_PKG_DIR/extensions/pidiff/"
+cp -- "$REPO_DIR"/extensions/pidiff/*.ts "$PI_PKG_DIR/extensions/pidiff/"
 
 # Shared deps
 mkdir -p "$PI_PKG_DIR/extensions/shared"
-cp "$REPO_DIR"/extensions/shared/*.ts "$PI_PKG_DIR/extensions/shared/"
+shared_files=("$REPO_DIR"/extensions/shared/*.ts "$REPO_DIR"/extensions/shared/*.mjs "$REPO_DIR"/extensions/shared/*.d.mts)
+if [ "${#shared_files[@]}" -gt 0 ]; then
+  cp -- "${shared_files[@]}" "$PI_PKG_DIR/extensions/shared/"
+fi
 
 # Scripts
 mkdir -p "$PI_PKG_DIR/scripts"
-cp "$REPO_DIR/scripts/pidiff-server.ts" "$PI_PKG_DIR/scripts/pidiff-server.ts"
-cp "$REPO_DIR/scripts/pidiff-git-ignore.ts" "$PI_PKG_DIR/scripts/pidiff-git-ignore.ts"
-cp "$REPO_DIR/scripts/serve-ui.ts" "$PI_PKG_DIR/scripts/serve-ui.ts"
-cp "$REPO_DIR/scripts/daemon-shared.ts" "$PI_PKG_DIR/scripts/daemon-shared.ts"
+cp -- "$REPO_DIR/scripts/pidiff-server.ts" "$PI_PKG_DIR/scripts/pidiff-server.ts"
+cp -- "$REPO_DIR/scripts/pidiff-git-diff.ts" "$PI_PKG_DIR/scripts/pidiff-git-diff.ts"
+cp -- "$REPO_DIR/scripts/pidiff-git-ignore.ts" "$PI_PKG_DIR/scripts/pidiff-git-ignore.ts"
+cp -- "$REPO_DIR/scripts/serve-ui.ts" "$PI_PKG_DIR/scripts/serve-ui.ts"
+cp -- "$REPO_DIR/scripts/daemon-shared.ts" "$PI_PKG_DIR/scripts/daemon-shared.ts"
 
 mkdir -p "$PI_PKG_DIR/node_modules"
 
 # Copy chokidar + deps for real-time file watching
 for pkg in chokidar readdirp; do
   if [ -d "$REPO_DIR/node_modules/$pkg" ]; then
-    rm -rf "$PI_PKG_DIR/node_modules/$pkg"
-    cp -r "$REPO_DIR/node_modules/$pkg" "$PI_PKG_DIR/node_modules/$pkg"
+    rm -rf -- "$PI_PKG_DIR/node_modules/$pkg"
+    cp -r -- "$REPO_DIR/node_modules/$pkg" "$PI_PKG_DIR/node_modules/$pkg"
   fi
 done
 
-echo "Restarting pidiff-server..."
-pkill -f pidiff-server 2>/dev/null || true
+echo "Restarting pidiff-server for $PI_PKG_DIR..."
+RESOLVED_PKG_DIR="$(cd "$PI_PKG_DIR" && pwd -P)"
+SERVER_SCRIPT="$RESOLVED_PKG_DIR/scripts/pidiff-server.ts"
+while IFS= read -r pid; do
+  [ -n "$pid" ] && [ "$pid" != "$$" ] && kill "$pid" 2>/dev/null || true
+done < <(ps -eo pid=,args= | awk -v target="$SERVER_SCRIPT" '$2 ~ /(^|\/)node$/ && index($0, target) > 0 { print $1 }')
 sleep 1
 echo "✅ Pidiff deployed. Server will auto-start on next connection, or /pidiff start"

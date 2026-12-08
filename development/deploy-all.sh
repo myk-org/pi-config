@@ -1,8 +1,16 @@
 #!/bin/bash
 # Deploy everything — runs all deploy scripts in order
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+PI_PKG_DIR="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config"
+
+if [ ! -f "$PI_PKG_DIR/package.json" ]; then
+  echo "❌ npm-installed pi-orchestrator-config not found at $PI_PKG_DIR" >&2
+  echo "   Run 'pi update --all' (or install npm:pi-orchestrator-config) first." >&2
+  exit 1
+fi
 
 # Defer the per-script reload flag to the end of the full deploy.
 export RELOAD_FLAG_DEFERRED=1
@@ -27,9 +35,8 @@ echo ""
 "$SCRIPT_DIR/deploy-pidiff.sh"
 echo ""
 
-# Everything is on disk — NOW signal live sessions to reload (deferred past
+# Everything is on disk — NOW signal a live session to reload (deferred past
 # the per-script flags so the reload never fires between partial deploys).
-REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 mkdir -p "$REPO_DIR/.pi/run"
 # Isolate cleanup traps so existing script traps remain untouched.
 (
@@ -41,6 +48,6 @@ mkdir -p "$REPO_DIR/.pi/run"
   printf '%s\n' "deploy-all-$(date +%s%N)" > "$reload_tmp"
   mv -f -- "$reload_tmp" "$REPO_DIR/.pi/run/reload.flag"
 )
-echo "🔁 Reload flag written (live sessions reload within ~0.5s)"
+echo "🔁 Reload flag written (the watching session in this checkout reloads within ~0.5s; run /reload in any other open sessions)"
 
 echo "=== Deploy Complete ==="

@@ -544,9 +544,10 @@ describe("state-db: SqliteStateStore mutate, SKIP_MUTATE, and revision semantics
     });
     assert.deepEqual(store.read(), { step: 1 });
 
-    // 1700000000800 / 1000 rounds slightly below .800 in float64 (~1700000000799.999 ms
-    // via libuv uv_fs_utime), while Math.ceil(mtimeMs) still equals targetMs.
-    const targetMs = 1700000000800;
+    // Choosing a future timestamp ending in .800 guarantees targetMs >= migRow.source_mtime_ms
+    // and that targetMs / 1000 rounds slightly below .800 in float64 (~targetMs - 0.001 ms
+    // via libuv uv_fs_utime), while remaining within the float64 equal-timestamp tolerance.
+    const targetMs = (Math.floor(Date.now() / 1000) + 1) * 1000 + 800;
     const db = openStateDb(dbPath);
     db.prepare("UPDATE kv_state SET updated_at = ? WHERE store_key = 'subms-ts'")
       .run(new Date(targetMs).toISOString());
@@ -555,6 +556,30 @@ describe("state-db: SqliteStateStore mutate, SKIP_MUTATE, and revision semantics
     utimesSync(legacyJsonl, targetMs / 1000, targetMs / 1000);
     assert.equal(Math.ceil(statSync(legacyJsonl).mtimeMs), targetMs);
     assert.deepEqual(store.read(), { step: 2 }, "sub-ms downward-rounded equal mtime must still reconcile");
+  });
+
+  it("does not let an older legacy successor in the same millisecond ceiling bucket overwrite newer migrated state", () => {
+    const dir = trackTempDir("state-db-same-ms-older-");
+    const dbPath = join(dir, ".pi", "data", "state.db");
+    const legacyJsonl = join(dir, "legacy.jsonl");
+    const legacyJson = join(dir, "legacy.json");
+
+    // Pick a future whole second so initial migration persists Math.ceil(st.mtimeMs)
+    // as kv_state.updated_at rather than Date.now().
+    const baseSec = Math.floor(Date.now() / 1000) + 10;
+    const newerSec = baseSec + 0.0008; // .8 ms -> ceiling = baseSec*1000 + 1
+    const olderSec = baseSec + 0.0002; // .2 ms -> same ceiling bucket, strictly older
+
+    writeFileSync(legacyJson, JSON.stringify({ step: 1 }), "utf-8");
+    utimesSync(legacyJson, newerSec, newerSec);
+    const store = createSqliteStateStore<{ step: number }>(dbPath, "same-ms-older", {
+      legacyFiles: [legacyJsonl, legacyJson],
+    });
+    assert.deepEqual(store.read(), { step: 1 });
+
+    writeFileSync(legacyJsonl, JSON.stringify({ step: 99 }) + "\n", "utf-8");
+    utimesSync(legacyJsonl, olderSec, olderSec);
+    assert.deepEqual(store.read(), { step: 1 }, "older snapshot in same ceiling bucket must not replace newer state");
   });
 
   it("does not overwrite a post-import SQLite mutation with an equal-timestamp differing legacy successor", () => {

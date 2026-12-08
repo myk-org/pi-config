@@ -1,22 +1,39 @@
 #!/bin/bash
-# Deploy prompts definitions to the npm-installed pi-config package
-set -e
+# Deploy prompts and templates to the npm-installed pi-config package
+set -euo pipefail
+shopt -s nullglob
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 PI_PKG_DIR="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config"
 
-echo "Deploying prompts..."
-mkdir -p "$PI_PKG_DIR/prompts"
-# Drop dest files removed from the repo (cp does not delete).
-for dest in "$PI_PKG_DIR/prompts"/*.md; do
-  [ -e "$dest" ] || continue
-  base="$(basename "$dest")"
-  if [ ! -f "$REPO_DIR/prompts/$base" ]; then
-    echo "  removing stale $base"
-    rm -f "$dest"
-  fi
-done
-cp "$REPO_DIR"/prompts/*.md "$PI_PKG_DIR/prompts/"
+if [ ! -f "$PI_PKG_DIR/package.json" ]; then
+  echo "❌ npm-installed pi-orchestrator-config not found at $PI_PKG_DIR" >&2
+  echo "   Run 'pi update --all' (or install npm:pi-orchestrator-config) first." >&2
+  exit 1
+fi
 
-echo "✅ Prompts deployed"
+sync_dir() {
+  local src_dir="$1" dest_dir="$2"
+  mkdir -p "$dest_dir"
+  local dest base
+  for dest in "$dest_dir"/*.md; do
+    base="$(basename "$dest")"
+    if [ ! -f "$src_dir/$base" ]; then
+      echo "  removing stale $base"
+      rm -f -- "$dest"
+    fi
+  done
+  local files=("$src_dir"/*.md)
+  if [ "${#files[@]}" -gt 0 ]; then
+    cp -- "${files[@]}" "$dest_dir/"
+  fi
+}
+
+echo "Deploying prompts and templates..."
+sync_dir "$REPO_DIR/prompts" "$PI_PKG_DIR/prompts"
+if [ -d "$REPO_DIR/templates" ]; then
+  sync_dir "$REPO_DIR/templates" "$PI_PKG_DIR/templates"
+fi
+
+echo "✅ Prompts and templates deployed"

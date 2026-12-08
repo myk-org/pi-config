@@ -2,19 +2,29 @@
 # Deploy extension TypeScript files to the npm-installed pi-config package.
 # NOTE: This deploys .ts source files only — NOT pidash/pidiff UI builds.
 # Use deploy-pidash.sh / deploy-pidiff.sh for UI builds.
-set -e
+set -euo pipefail
+shopt -s nullglob
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
 PI_PKG_DIR="$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config"
 
-if [ ! -d "$PI_PKG_DIR/extensions" ]; then
-  echo "❌ npm-installed pi-orchestrator-config not found at $PI_PKG_DIR"
-  echo "   Run 'pi update --all' (or install npm:pi-orchestrator-config) first."
+if [ ! -f "$PI_PKG_DIR/package.json" ] || [ ! -d "$PI_PKG_DIR/extensions" ]; then
+  echo "❌ npm-installed pi-orchestrator-config not found at $PI_PKG_DIR" >&2
+  echo "   Run 'pi update --all' (or install npm:pi-orchestrator-config) first." >&2
   exit 1
 fi
 
 echo "Deploying extensions..."
+
+# Copy matching files without swallowing real cp errors on empty globs (relies on nullglob).
+copy_glob() {
+  local dest="$1"
+  shift
+  [ "$#" -gt 0 ] || return 0
+  mkdir -p "$dest"
+  cp -- "$@" "$dest/"
+}
 
 # Prune extensions that were deleted or renamed upstream.
 #
@@ -32,101 +42,96 @@ prune_ts() {
   [ -d "$target_dir" ] || return 0
   local stale
   for stale in "$target_dir"/*.ts "$target_dir"/*.mjs "$target_dir"/*.d.mts; do
-    [ -e "$stale" ] || continue
-    [ -e "$source_dir/$(basename "$stale")" ] || rm -f "$stale"
+    [ -e "$source_dir/$(basename "$stale")" ] || rm -f -- "$stale"
   done
 }
 
 # Settings key definitions & Containerfile.peer (repo root)
-cp "$REPO_DIR/settings-keys.json" "$PI_PKG_DIR/settings-keys.json"
-[ -f "$REPO_DIR/Containerfile.peer" ] && cp "$REPO_DIR/Containerfile.peer" "$PI_PKG_DIR/Containerfile.peer" || true
+cp -- "$REPO_DIR/settings-keys.json" "$PI_PKG_DIR/settings-keys.json"
+if [ -f "$REPO_DIR/Containerfile.peer" ]; then
+  cp -- "$REPO_DIR/Containerfile.peer" "$PI_PKG_DIR/Containerfile.peer"
+fi
 
 # Orchestrator
-mkdir -p "$PI_PKG_DIR/extensions/orchestrator"
-cp "$REPO_DIR"/extensions/orchestrator/*.ts "$PI_PKG_DIR/extensions/orchestrator/"
-compgen -G "$REPO_DIR/extensions/orchestrator/*.mjs" >/dev/null && cp "$REPO_DIR"/extensions/orchestrator/*.mjs "$PI_PKG_DIR/extensions/orchestrator/" || true
+copy_glob "$PI_PKG_DIR/extensions/orchestrator" \
+  "$REPO_DIR"/extensions/orchestrator/*.ts \
+  "$REPO_DIR"/extensions/orchestrator/*.mjs
 
 # Coms
-mkdir -p "$PI_PKG_DIR/extensions/coms"
-cp "$REPO_DIR"/extensions/coms/*.ts "$PI_PKG_DIR/extensions/coms/"
-compgen -G "$REPO_DIR/extensions/coms/*.mjs" >/dev/null && cp "$REPO_DIR"/extensions/coms/*.mjs "$PI_PKG_DIR/extensions/coms/" || true
-compgen -G "$REPO_DIR/extensions/coms/*.d.mts" >/dev/null && cp "$REPO_DIR"/extensions/coms/*.d.mts "$PI_PKG_DIR/extensions/coms/" || true
+copy_glob "$PI_PKG_DIR/extensions/coms" \
+  "$REPO_DIR"/extensions/coms/*.ts \
+  "$REPO_DIR"/extensions/coms/*.mjs \
+  "$REPO_DIR"/extensions/coms/*.d.mts
 
 # Providers (default-model restore & thinking-level persistence)
-mkdir -p "$PI_PKG_DIR/extensions/providers"
-cp "$REPO_DIR"/extensions/providers/*.ts "$PI_PKG_DIR/extensions/providers/"
+copy_glob "$PI_PKG_DIR/extensions/providers" "$REPO_DIR"/extensions/providers/*.ts
 
 # OpenAI-compatible discovered-model companion
-mkdir -p "$PI_PKG_DIR/extensions/openai-compatible-discovery"
-cp "$REPO_DIR"/extensions/openai-compatible-discovery/*.ts "$PI_PKG_DIR/extensions/openai-compatible-discovery/"
+copy_glob "$PI_PKG_DIR/extensions/openai-compatible-discovery" \
+  "$REPO_DIR"/extensions/openai-compatible-discovery/*.ts
 
 # Image gen (optional — retired in #1447; pruned below when absent)
 if [ -d "$REPO_DIR/extensions/image-gen" ]; then
-  mkdir -p "$PI_PKG_DIR/extensions/image-gen"
-  cp "$REPO_DIR"/extensions/image-gen/*.ts "$PI_PKG_DIR/extensions/image-gen/"
+  copy_glob "$PI_PKG_DIR/extensions/image-gen" "$REPO_DIR"/extensions/image-gen/*.ts
 fi
 
 # Pidash (ts only, not UI build)
-mkdir -p "$PI_PKG_DIR/extensions/pidash"
-cp "$REPO_DIR"/extensions/pidash/*.ts "$PI_PKG_DIR/extensions/pidash/"
+copy_glob "$PI_PKG_DIR/extensions/pidash" "$REPO_DIR"/extensions/pidash/*.ts
 
 # Pidiff (ts only, not UI build)
-mkdir -p "$PI_PKG_DIR/extensions/pidiff"
-cp "$REPO_DIR"/extensions/pidiff/*.ts "$PI_PKG_DIR/extensions/pidiff/"
+copy_glob "$PI_PKG_DIR/extensions/pidiff" "$REPO_DIR"/extensions/pidiff/*.ts
 
 # Pi-tasks (owned task system)
-mkdir -p "$PI_PKG_DIR/extensions/pitasks"
-cp "$REPO_DIR"/extensions/pitasks/*.ts "$PI_PKG_DIR/extensions/pitasks/"
+copy_glob "$PI_PKG_DIR/extensions/pitasks" "$REPO_DIR"/extensions/pitasks/*.ts
 
 # Reload flag (agent-triggered extension reload)
-mkdir -p "$PI_PKG_DIR/extensions/reload-flag"
-cp "$REPO_DIR"/extensions/reload-flag/*.ts "$PI_PKG_DIR/extensions/reload-flag/"
+copy_glob "$PI_PKG_DIR/extensions/reload-flag" "$REPO_DIR"/extensions/reload-flag/*.ts
 
 # Statuspage
 if [ -d "$REPO_DIR/extensions/statuspage" ]; then
-  mkdir -p "$PI_PKG_DIR/extensions/statuspage"
-  cp "$REPO_DIR"/extensions/statuspage/*.ts "$PI_PKG_DIR/extensions/statuspage/"
+  copy_glob "$PI_PKG_DIR/extensions/statuspage" "$REPO_DIR"/extensions/statuspage/*.ts
 fi
 
 # Shared
-mkdir -p "$PI_PKG_DIR/extensions/shared"
-cp "$REPO_DIR"/extensions/shared/*.ts "$PI_PKG_DIR/extensions/shared/"
-cp "$REPO_DIR"/extensions/shared/*.mjs "$PI_PKG_DIR/extensions/shared/" 2>/dev/null || true
-cp "$REPO_DIR"/extensions/shared/*.d.mts "$PI_PKG_DIR/extensions/shared/" 2>/dev/null || true
+copy_glob "$PI_PKG_DIR/extensions/shared" \
+  "$REPO_DIR"/extensions/shared/*.ts \
+  "$REPO_DIR"/extensions/shared/*.mjs \
+  "$REPO_DIR"/extensions/shared/*.d.mts
 if [ -d "$REPO_DIR/extensions/shared/chat" ]; then
-  mkdir -p "$PI_PKG_DIR/extensions/shared/chat"
-  cp "$REPO_DIR"/extensions/shared/chat/*.ts "$PI_PKG_DIR/extensions/shared/chat/" 2>/dev/null || true
+  copy_glob "$PI_PKG_DIR/extensions/shared/chat" "$REPO_DIR"/extensions/shared/chat/*.ts
 fi
 if [ -d "$REPO_DIR/extensions/shared/ui" ]; then
-  mkdir -p "$PI_PKG_DIR/extensions/shared/ui"
-  cp "$REPO_DIR"/extensions/shared/ui/* "$PI_PKG_DIR/extensions/shared/ui/" 2>/dev/null || true
+  ui_entries=("$REPO_DIR"/extensions/shared/ui/*)
+  if [ "${#ui_entries[@]}" -gt 0 ]; then
+    mkdir -p "$PI_PKG_DIR/extensions/shared/ui"
+    cp -r -- "${ui_entries[@]}" "$PI_PKG_DIR/extensions/shared/ui/"
+  fi
 fi
 
 # Scripts
-mkdir -p "$PI_PKG_DIR/scripts"
-cp "$REPO_DIR"/scripts/*.ts "$PI_PKG_DIR/scripts/" 2>/dev/null || true
-cp "$REPO_DIR"/scripts/*.mjs "$PI_PKG_DIR/scripts/" 2>/dev/null || true
-cp "$REPO_DIR"/scripts/*.d.mts "$PI_PKG_DIR/scripts/" 2>/dev/null || true
-cp "$REPO_DIR"/scripts/*.sh "$PI_PKG_DIR/scripts/" 2>/dev/null || true
-cp "$REPO_DIR"/scripts/*.py "$PI_PKG_DIR/scripts/" 2>/dev/null || true
+copy_glob "$PI_PKG_DIR/scripts" \
+  "$REPO_DIR"/scripts/*.ts \
+  "$REPO_DIR"/scripts/*.mjs \
+  "$REPO_DIR"/scripts/*.d.mts \
+  "$REPO_DIR"/scripts/*.sh \
+  "$REPO_DIR"/scripts/*.py
 if [ -d "$REPO_DIR/scripts/statuspage" ]; then
-  mkdir -p "$PI_PKG_DIR/scripts/statuspage"
-  cp "$REPO_DIR"/scripts/statuspage/* "$PI_PKG_DIR/scripts/statuspage/" 2>/dev/null || true
+  copy_glob "$PI_PKG_DIR/scripts/statuspage" "$REPO_DIR"/scripts/statuspage/*
 fi
-rm -f "$PI_PKG_DIR/scripts/symlink-cli-specialists.sh"
+rm -f -- "$PI_PKG_DIR/scripts/symlink-cli-specialists.sh"
 
 # Prune after copying, so the comparison sees the final source state.
 for dir in orchestrator coms acpx-provider cli-provider providers \
            openai-compatible-discovery image-gen pidash pidiff pitasks reload-flag statuspage shared; do
-  [ -d "$REPO_DIR/extensions/$dir" ] || rm -rf "$PI_PKG_DIR/extensions/$dir"
+  [ -d "$REPO_DIR/extensions/$dir" ] || rm -rf -- "$PI_PKG_DIR/extensions/$dir"
   prune_ts "$PI_PKG_DIR/extensions/$dir" "$REPO_DIR/extensions/$dir"
 done
-rm -rf "$PI_PKG_DIR/extensions/litellm-discovery"
+rm -rf -- "$PI_PKG_DIR/extensions/litellm-discovery"
 
-# Ask any live pi session in this checkout to reload its extensions.
+# Ask a live pi session in this checkout to reload its extensions.
 # Skipped when deploy-all.sh runs us mid-sequence — it touches the flag at the
 # END of the full deploy so the reload does not fire between partial deploys.
-if [ -z "$RELOAD_FLAG_DEFERRED" ]; then
+if [ -z "${RELOAD_FLAG_DEFERRED:-}" ]; then
   mkdir -p "$REPO_DIR/.pi/run"
   # Isolate cleanup traps so existing script traps remain untouched.
   (
@@ -138,7 +143,7 @@ if [ -z "$RELOAD_FLAG_DEFERRED" ]; then
     printf '%s\n' "deploy-ext-$(date +%s%N)" > "$reload_tmp"
     mv -f -- "$reload_tmp" "$REPO_DIR/.pi/run/reload.flag"
   )
-  echo "🔁 Reload flag written (live sessions reload within ~0.5s)"
+  echo "🔁 Reload flag written (the watching session in this checkout reloads within ~0.5s; run /reload in any other open sessions)"
 fi
 
 echo "✅ Extensions deployed"

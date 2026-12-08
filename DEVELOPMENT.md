@@ -27,14 +27,14 @@ immediately.
 
 | Script | What it deploys |
 | --- | --- |
-| `development/deploy-all.sh` | Runs all 8 scripts below in order, then writes `.pi/run/reload.flag` once so live sessions reload cleanly |
+| `development/deploy-all.sh` | Runs all 8 scripts below in order, then writes `.pi/run/reload.flag` once so the watching session in this checkout reloads (run `/reload` in any other open sessions) |
 | `development/deploy-extensions.sh` | Extension `.ts`/`.mjs` sources, `settings-keys.json`, `Containerfile.peer`, and `scripts/*` (prunes deleted files and writes `.pi/run/reload.flag`) |
-| `development/deploy-pidash.sh` | Builds `extensions/pidash/pidash-ui`, deploys PiDash files/scripts, and restarts `pidash-server` |
-| `development/deploy-pidiff.sh` | Builds `extensions/pidiff/pidiff-ui`, deploys PiDiff files/scripts + `chokidar`, and restarts `pidiff-server` |
-| `development/deploy-agents.sh` | `agents/*.md` |
-| `development/deploy-prompts.sh` | `prompts/*.md` (removes stale prompts) |
+| `development/deploy-pidash.sh` | Installs UI deps if needed, builds `extensions/pidash/pidash-ui`, deploys PiDash files/scripts, and restarts this install's `pidash-server` |
+| `development/deploy-pidiff.sh` | Installs UI deps if needed, builds `extensions/pidiff/pidiff-ui`, deploys PiDiff files/scripts + `chokidar`, and restarts this install's `pidiff-server` |
+| `development/deploy-agents.sh` | `agents/*.md` and `agents/_partials/*.md` (removes stale files) |
+| `development/deploy-prompts.sh` | `prompts/*.md` and `templates/*.md` (removes stale files) |
 | `development/deploy-rules.sh` | `rules/*.md` (removes stale rules) |
-| `development/deploy-skills.sh` | `skills/*` |
+| `development/deploy-skills.sh` | `skills/*` (removes stale skills) |
 | `development/deploy-python.sh` | Reinstalls `myk-pi-tools` via `uv tool install --force .` |
 
 `development/` is excluded from the published npm tarball (`package.json` `files`) and from scoped

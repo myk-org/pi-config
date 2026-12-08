@@ -1,6 +1,6 @@
 #!/bin/bash
 # Deploy myk-pi-tools Python CLI package
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
