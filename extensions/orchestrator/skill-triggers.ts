@@ -21,6 +21,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createLogger } from "../shared/logger.js";
+import { resolvePiAgentDir } from "../shared/pi-agent-dir.js";
 import { resolveBridgeSessionKey } from "../shared/session-bridge.js";
 import {
   expandHomePath,
@@ -1024,50 +1025,65 @@ export function resolveProjectBoundaryRoots(cwd: string, includeMainCheckout = t
   return [...roots];
 }
 
-function readConfiguredPiSkillRoots(
-  cwd: string,
-  homeDir: string,
-  includeProject: boolean,
-  includeMainCheckout: boolean,
-): string[] {
-  const settingsDirs: string[] = [path.join(homeDir, ".pi", "agent")];
-  if (includeProject) {
-    settingsDirs.push(path.join(cwd, ".pi"));
-    if (includeMainCheckout) {
-      const mainRoot = resolveMainCheckoutRoot(cwd);
-      if (path.resolve(mainRoot) !== path.resolve(cwd)) {
-        settingsDirs.push(path.join(mainRoot, ".pi"));
-      }
-    }
-  }
-
+function readConfiguredSkillRootsFromDir(settingsDir: string, homeDir: string): string[] {
+  const raw = readIgnoreFileNonBlocking(path.join(settingsDir, "settings.json"));
+  if (raw.kind !== "ok") return [];
   const roots = new Set<string>();
-  for (const dir of settingsDirs) {
-    const raw = readIgnoreFileNonBlocking(path.join(dir, "settings.json"));
-    if (raw.kind !== "ok") continue;
-    try {
-      const parsed = JSON.parse(raw.content) as { skills?: unknown } | null;
-      const skillEntries = Array.isArray(parsed?.skills)
-        ? parsed.skills
-        : (parsed?.skills && typeof parsed.skills === "object" && Array.isArray((parsed.skills as any).customDirectories)
-          ? (parsed.skills as any).customDirectories
-          : []);
-      for (const entry of skillEntries) {
-        if (typeof entry !== "string") continue;
-        const trimmed = entry.trim();
-        if (!trimmed || trimmed.startsWith("!") || trimmed.startsWith("+") || trimmed.startsWith("-")) continue;
-        const expanded = expandHomePath(trimmed, homeDir);
-        if (!expanded) continue;
-        const abs = path.resolve(dir, expanded);
-        roots.add(abs);
-        const real = realpathNearestExisting(abs);
-        if (real) roots.add(real);
-      }
-    } catch {
-      continue;
+  try {
+    const parsed = JSON.parse(raw.content) as { skills?: unknown } | null;
+    const skillEntries = Array.isArray(parsed?.skills)
+      ? parsed.skills
+      : (parsed?.skills && typeof parsed.skills === "object" && Array.isArray((parsed.skills as any).customDirectories)
+        ? (parsed.skills as any).customDirectories
+        : []);
+    for (const entry of skillEntries) {
+      if (typeof entry !== "string") continue;
+      const trimmed = entry.trim();
+      if (!trimmed || trimmed.startsWith("!") || trimmed.startsWith("+") || trimmed.startsWith("-")) continue;
+      const expanded = expandHomePath(trimmed, homeDir);
+      if (!expanded) continue;
+      const abs = path.resolve(settingsDir, expanded);
+      roots.add(abs);
+      const real = realpathNearestExisting(abs);
+      if (real) roots.add(real);
     }
+  } catch {
+    return [];
   }
   return [...roots];
+}
+
+/**
+ * Resolve ONLY the active Pi settings.json directory that corresponds to this extra
+ * candidate's scope — never mixing inactive settings files (such as main-checkout
+ * `.pi/settings.json` in a linked worktree, cross-scope settings, or default `~/.pi/agent`
+ * when `PI_CODING_AGENT_DIR` / `--agent-dir` is active).
+ */
+function readConfiguredSkillRootsForCandidate(
+  scope: ExtraSkillCandidate["scope"],
+  explicitBaseDir: string | undefined,
+  resolvedCwd: string,
+  homeDir: string,
+  hasExplicitHomeDir: boolean,
+): string[] {
+  if (scope === "project") {
+    return readConfiguredSkillRootsFromDir(path.join(resolvedCwd, ".pi"), homeDir);
+  }
+  if (scope === "user") {
+    const activeAgentDir = hasExplicitHomeDir
+      ? path.join(homeDir, ".pi", "agent")
+      : resolvePiAgentDir();
+    // Honor an explicit user baseDir when it carries its own settings.json (e.g. custom --agent-dir).
+    const settingsDir =
+      explicitBaseDir && explicitBaseDir.trim() && fs.existsSync(path.join(path.resolve(explicitBaseDir), "settings.json"))
+        ? path.resolve(explicitBaseDir)
+        : activeAgentDir;
+    return readConfiguredSkillRootsFromDir(settingsDir, homeDir);
+  }
+  if (explicitBaseDir && explicitBaseDir.trim()) {
+    return readConfiguredSkillRootsFromDir(path.resolve(explicitBaseDir), homeDir);
+  }
+  return [];
 }
 
 function resolveExtraCandidateIgnoreRoot(
@@ -1180,10 +1196,16 @@ export function discoverTriggeredSkills(
     restrictedFolders,
     untrustedRoots,
   };
-  const configuredSkillRoots =
-    (options.extraSkillCandidates?.length ?? 0) > 0
-      ? readConfiguredPiSkillRoots(resolvedCwd, homeDir, includeProject, options.includeMainCheckout !== false)
-      : [];
+  const hasExplicitHomeDir = options.homeDir !== undefined;
+  const configuredRootsCache = new Map<string, string[]>();
+  const getConfiguredRoots = (scope: ExtraSkillCandidate["scope"], baseDir?: string): string[] => {
+    const cacheKey = `${scope ?? ""}\0${baseDir ?? ""}`;
+    const cached = configuredRootsCache.get(cacheKey);
+    if (cached) return cached;
+    const roots = readConfiguredSkillRootsForCandidate(scope, baseDir, resolvedCwd, homeDir, hasExplicitHomeDir);
+    configuredRootsCache.set(cacheKey, roots);
+    return roots;
+  };
 
   const projectExtras: ExtraSkillCandidate[] = [];
   const nonProjectExtras: ExtraSkillCandidate[] = [];
@@ -1197,7 +1219,13 @@ export function discoverTriggeredSkills(
   }
 
   const candidateBatches: Array<{
-    files: Array<{ filePath: string; fallbackName: string; baseDir?: string; fromExtra?: boolean }>;
+    files: Array<{
+      filePath: string;
+      fallbackName: string;
+      baseDir?: string;
+      scope?: ExtraSkillCandidate["scope"];
+      fromExtra?: boolean;
+    }>;
     blockedSkillNames?: string[];
   }> = [];
   const allBlockedDirs: string[] = [];
@@ -1230,6 +1258,7 @@ export function discoverTriggeredSkills(
           filePath: path.resolve(e.filePath),
           fallbackName: e.name && isValidSkillName(e.name) ? e.name : path.basename(path.dirname(e.filePath)),
           baseDir: e.baseDir,
+          scope: e.scope,
           fromExtra: true,
         })),
       });
@@ -1244,6 +1273,7 @@ export function discoverTriggeredSkills(
         filePath: path.resolve(e.filePath),
         fallbackName: e.name && isValidSkillName(e.name) ? e.name : path.basename(path.dirname(e.filePath)),
         baseDir: e.baseDir,
+        scope: e.scope,
         fromExtra: true,
       })),
     });
@@ -1261,7 +1291,7 @@ export function discoverTriggeredSkills(
       if (isValidSkillName(blockedName)) seenNames.add(blockedName);
     }
 
-    for (const { filePath, fallbackName, baseDir, fromExtra } of batch.files) {
+    for (const { filePath, fallbackName, baseDir, scope, fromExtra } of batch.files) {
       const resolvedFile = path.resolve(filePath);
       if (seenFiles.has(resolvedFile)) continue;
       seenFiles.add(resolvedFile);
@@ -1276,6 +1306,7 @@ export function discoverTriggeredSkills(
         }
       }
       if (fromExtra) {
+        const configuredSkillRoots = getConfiguredRoots(scope, baseDir);
         const extraIgnoreStatus = checkExtraCandidateIgnore(resolvedFile, baseDir, configuredSkillRoots);
         if (extraIgnoreStatus === "ignored") {
           // Explicitly ignored by a readable rule: skip without reserving name so a valid

@@ -542,6 +542,46 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
     }
   });
 
+  it("ignores inactive cross-scope settings.json entries so they cannot bypass a root ignore rule", () => {
+    const env = makeIsolatedEnv("skill-trig-inactive-settings-");
+    try {
+      const configuredRoot = path.join(env.root, "custom-pack");
+      const subGroup = path.join(configuredRoot, "deep", "group");
+      fs.mkdirSync(subGroup, { recursive: true });
+      fs.writeFileSync(path.join(configuredRoot, ".gitignore"), "deep/group/\n", "utf-8");
+      const nestedSkill = writeSkill(
+        configuredRoot,
+        path.join("deep", "group", "nested-ext"),
+        "---\nname: nested-ext\ntrigger-keywords: [deploy]\n---\nIGNORED BY ACTIVE ROOT\n",
+      );
+
+      // Active user settings configures the outer pack root (which ignores deep/group/)
+      const agentDir = path.join(env.homeDir, ".pi", "agent");
+      fs.mkdirSync(agentDir, { recursive: true });
+      fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ skills: [configuredRoot] }), "utf-8");
+
+      // Inactive cross-scope project settings points deeper below the ignore rule
+      const projPiDir = path.join(env.cwd, ".pi");
+      fs.mkdirSync(projPiDir, { recursive: true });
+      fs.writeFileSync(path.join(projPiDir, "settings.json"), JSON.stringify({ skills: [subGroup] }), "utf-8");
+
+      const discovered = discoverTriggeredSkills(env.cwd, {
+        ...env.opts,
+        extraSkillCandidates: [
+          {
+            name: "nested-ext",
+            filePath: nestedSkill,
+            baseDir: agentDir,
+            scope: "user",
+          },
+        ],
+      });
+      assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
   it("allows a valid user skill to load when a stale project pi.getCommands() entry is excluded by a readable ignore rule", () => {
     const env = makeIsolatedEnv("skill-trig-stale-cmd-ignored-");
     try {
