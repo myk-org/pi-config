@@ -728,16 +728,25 @@ interface IgnoreRule {
   hasSlash: boolean;
 }
 
-function readIgnoreFileNonBlocking(filePath: string): string | null {
+type IgnoreFileReadResult =
+  | { kind: "ok"; content: string }
+  | { kind: "missing" }
+  | { kind: "blocked"; reason: string };
+
+function readIgnoreFileNonBlocking(filePath: string): IgnoreFileReadResult {
   let fd: number | null = null;
   try {
     fd = fs.openSync(filePath, NONBLOCK_RDONLY_FLAGS);
     const st = fs.fstatSync(fd, { bigint: true });
-    if (!st.isFile() || Number(st.size) > IGNORE_FILE_MAX_BYTES) return null;
+    if (!st.isFile()) return { kind: "blocked", reason: "not_regular_file" };
+    if (Number(st.size) > IGNORE_FILE_MAX_BYTES) return { kind: "blocked", reason: "oversized" };
     const bounded = readRegularFileFdBounded(fd, IGNORE_FILE_MAX_BYTES);
-    return bounded.kind === "ok" ? bounded.content : null;
-  } catch {
-    return null;
+    return bounded.kind === "ok"
+      ? { kind: "ok", content: bounded.content }
+      : { kind: "blocked", reason: "oversized" };
+  } catch (e: any) {
+    if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return { kind: "missing" };
+    return { kind: "blocked", reason: String(e?.code ?? e?.message ?? "read_error") };
   } finally {
     if (fd !== null) {
       try {
@@ -749,13 +758,26 @@ function readIgnoreFileNonBlocking(filePath: string): string | null {
   }
 }
 
-function loadIgnoreRulesForDir(dir: string, rootDir: string): IgnoreRule[] {
+function loadIgnoreRulesForDir(
+  dir: string,
+  rootDir: string,
+): { failClosed: boolean; rules: IgnoreRule[] } {
   const baseRel = path.relative(rootDir, dir).replace(/\\/g, "/");
   const rules: IgnoreRule[] = [];
   for (const ignoreFile of IGNORE_FILENAMES) {
-    const raw = readIgnoreFileNonBlocking(path.join(dir, ignoreFile));
-    if (raw === null) continue;
-    for (const rawLine of raw.split(/\r?\n/)) {
+    const fullIgnorePath = path.join(dir, ignoreFile);
+    const res = readIgnoreFileNonBlocking(fullIgnorePath);
+    if (res.kind === "missing") continue;
+    if (res.kind === "blocked") {
+      // Fail closed: an oversized, unreadable, or non-regular ignore file cannot be
+      // evaluated safely, so skip this directory rather than loading ignored skills.
+      log.warn("skill_dir_skipped_unusable_ignore_file", {
+        path: fullIgnorePath,
+        reason: res.reason,
+      });
+      return { failClosed: true, rules: [] };
+    }
+    for (const rawLine of res.content.split(/\r?\n/)) {
       const trimmed = rawLine.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
       let pat = trimmed;
@@ -779,7 +801,7 @@ function loadIgnoreRulesForDir(dir: string, rootDir: string): IgnoreRule[] {
       });
     }
   }
-  return rules;
+  return { failClosed: false, rules };
 }
 
 function isIgnoredByRules(relPosix: string, isDirectory: boolean, rules: readonly IgnoreRule[]): boolean {
@@ -834,8 +856,9 @@ export function scanSkillFilesInRoot(rootDir: string, maxDepth = MAX_SKILL_SCAN_
       return;
     }
 
-    const dirRules = loadIgnoreRulesForDir(dir, resolvedRoot);
-    const activeRules = dirRules.length > 0 ? [...inheritedRules, ...dirRules] : inheritedRules;
+    const dirIgnore = loadIgnoreRulesForDir(dir, resolvedRoot);
+    if (dirIgnore.failClosed) return;
+    const activeRules = dirIgnore.rules.length > 0 ? [...inheritedRules, ...dirIgnore.rules] : inheritedRules;
 
     entries.sort((a, b) => a.name.localeCompare(b.name));
 

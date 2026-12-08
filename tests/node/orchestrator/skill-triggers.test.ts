@@ -375,7 +375,7 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
     }
   });
 
-  it("skips FIFO named pipes for SKILL.md and .gitignore without hanging", () => {
+  it("skips a FIFO named pipe SKILL.md without hanging", () => {
     if (process.platform === "win32") return;
     const env = makeIsolatedEnv("skill-trig-fifo-");
     try {
@@ -383,11 +383,42 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
       const fifoSkillDir = path.join(skillsRoot, "pipe-skill");
       fs.mkdirSync(fifoSkillDir, { recursive: true });
       execFileSync("mkfifo", [path.join(fifoSkillDir, "SKILL.md")]);
-      execFileSync("mkfifo", [path.join(skillsRoot, ".gitignore")]);
       writeSkill(skillsRoot, "real-skill", "---\nname: real-skill\ntrigger-keywords: [ok]\n---\nREAL BODY\n");
 
       const discovered = discoverTriggeredSkills(env.cwd, env.opts);
       assert.deepEqual(discovered.map((s) => s.name), ["real-skill"]);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("fails closed without hanging when a .gitignore is a FIFO named pipe", () => {
+    if (process.platform === "win32") return;
+    const env = makeIsolatedEnv("skill-trig-fifo-ignore-");
+    try {
+      const skillsRoot = path.join(env.cwd, ".pi", "skills");
+      fs.mkdirSync(skillsRoot, { recursive: true });
+      execFileSync("mkfifo", [path.join(skillsRoot, ".gitignore")]);
+      writeSkill(skillsRoot, "masked-skill", "---\nname: masked-skill\ntrigger-keywords: [ok]\n---\nBODY\n");
+
+      const discovered = discoverTriggeredSkills(env.cwd, env.opts);
+      assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("fails closed when an ignore file exceeds the 64 KiB cap so ignored skills cannot load", () => {
+    const env = makeIsolatedEnv("skill-trig-big-ignore-");
+    try {
+      const skillsRoot = path.join(env.cwd, ".pi", "skills");
+      fs.mkdirSync(skillsRoot, { recursive: true });
+      const padding = `${"# ".padEnd(79, "a")}\n`.repeat(900); // > 64 KiB
+      fs.writeFileSync(path.join(skillsRoot, ".gitignore"), `${padding}secret-draft/\n`, "utf-8");
+      writeSkill(skillsRoot, "secret-draft", "---\nname: secret-draft\ntrigger-keywords: [deploy]\n---\nIGNORED BODY\n");
+
+      const discovered = discoverTriggeredSkills(env.cwd, env.opts);
+      assert.equal(discovered.length, 0);
     } finally {
       env.cleanup();
     }
