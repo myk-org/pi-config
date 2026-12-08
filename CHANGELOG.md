@@ -1,5 +1,11 @@
 # Changelog
 
+## [8.4.1] - 2026-12-08
+
+- **Revert opt-in `SKILL.md` frontmatter triggers** — Reverted PR #1711 (`73dee1db`) removing
+  `extensions/orchestrator/skill-triggers.ts`, `/api/skills` trigger fields, and PiDash
+  `SkillsPanel` (#1713).
+
 ## [8.4.0] - 2026-12-08
 
 - **Opt-in compaction-aware `SKILL.md` frontmatter triggers** — Added
