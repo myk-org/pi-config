@@ -472,6 +472,65 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
     }
   });
 
+  it("checks root ignore rules on nested external pi.getCommands() skills outside baseDir scope", () => {
+    const env = makeIsolatedEnv("skill-trig-ext-outside-scope-");
+    try {
+      const configuredRoot = path.join(env.root, "custom-pack");
+      fs.mkdirSync(configuredRoot, { recursive: true });
+      fs.writeFileSync(path.join(configuredRoot, ".gitignore"), "deep/group/\n", "utf-8");
+      const nestedSkill = writeSkill(
+        configuredRoot,
+        path.join("deep", "group", "nested-ext"),
+        "---\nname: nested-ext\ntrigger-keywords: [deploy]\n---\nSHOULD BE IGNORED\n",
+      );
+
+      const discovered = discoverTriggeredSkills(env.cwd, {
+        ...env.opts,
+        extraSkillCandidates: [
+          {
+            name: "nested-ext",
+            filePath: nestedSkill,
+            baseDir: path.join(env.homeDir, ".pi", "agent"),
+            scope: "user",
+          },
+        ],
+      });
+      assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("allows a valid user skill to load when a stale project pi.getCommands() entry is excluded by a readable ignore rule", () => {
+    const env = makeIsolatedEnv("skill-trig-stale-cmd-ignored-");
+    try {
+      const projSkillsRoot = path.join(env.cwd, ".pi", "skills");
+      fs.mkdirSync(projSkillsRoot, { recursive: true });
+      fs.writeFileSync(path.join(projSkillsRoot, ".gitignore"), "shared-skill/\n", "utf-8");
+      const staleProjSkill = writeSkill(
+        projSkillsRoot,
+        "shared-skill",
+        "---\nname: shared-skill\ntrigger-keywords: [deploy]\n---\nIGNORED PROJECT\n",
+      );
+      writeSkill(
+        path.join(env.homeDir, ".pi", "agent", "skills"),
+        "shared-skill",
+        "---\nname: shared-skill\ntrigger-keywords: [deploy]\n---\nVALID USER SKILL\n",
+      );
+
+      const discovered = discoverTriggeredSkills(env.cwd, {
+        ...env.opts,
+        extraSkillCandidates: [
+          { name: "shared-skill", filePath: staleProjSkill, baseDir: projSkillsRoot, scope: "project" },
+        ],
+      });
+      assert.equal(discovered.length, 1);
+      assert.equal(discovered[0].body, "VALID USER SKILL");
+    } finally {
+      env.cleanup();
+    }
+  });
+
   it("reserves declared frontmatter name under a fail-closed project dir even when it differs from the folder name", () => {
     const env = makeIsolatedEnv("skill-trig-big-ignore-fm-name-");
     try {

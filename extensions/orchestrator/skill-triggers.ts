@@ -1024,7 +1024,11 @@ export function resolveProjectBoundaryRoots(cwd: string, includeMainCheckout = t
   return [...roots];
 }
 
-function resolveExtraCandidateIgnoreRoot(resolvedFile: string, explicitBaseDir?: string): string {
+function resolveExtraCandidateIgnoreRoot(
+  resolvedFile: string,
+  explicitBaseDir: string | undefined,
+  homeDir: string,
+): string {
   const skillDir = path.dirname(resolvedFile);
   if (explicitBaseDir && explicitBaseDir.trim()) {
     const resolvedBase = path.resolve(explicitBaseDir);
@@ -1032,52 +1036,66 @@ function resolveExtraCandidateIgnoreRoot(resolvedFile: string, explicitBaseDir?:
       return resolvedBase;
     }
   }
-  // Without an explicit baseDir, stop at the nearest `skills` ancestor (within MAX_SKILL_SCAN_DEPTH)
-  // rather than climbing into an unrelated repository root `.gitignore`.
+  // Stop at the nearest `skills` ancestor within MAX_SKILL_SCAN_DEPTH (matching Pi's
+  // skill roots so we never climb into an unrelated repo root `.gitignore`), or walk
+  // up to MAX_SKILL_SCAN_DEPTH levels for external configured roots outside `baseDir`.
+  const resolvedHome = path.resolve(homeDir);
+  const resolvedTmp = path.resolve(os.tmpdir());
   let cur = path.dirname(skillDir);
+  let furthest = cur;
   for (let i = 0; i < MAX_SKILL_SCAN_DEPTH; i++) {
     if (path.basename(cur) === "skills") return cur;
     const parent = path.dirname(cur);
     if (parent === cur) break;
+    if (parent === resolvedHome || parent === resolvedTmp || parent === path.parse(parent).root) {
+      break;
+    }
     cur = parent;
+    furthest = cur;
   }
-  return path.dirname(skillDir);
+  return furthest;
 }
 
+type ExtraIgnoreCheckResult = "allowed" | "ignored" | "fail_closed";
+
 /**
- * Evaluate ignore files along EVERY ancestor from the external skill's root (`baseDir`)
- * down to the skill directory itself. Returns true if any ancestor ignore file fails closed
- * or explicitly ignores an intermediate directory or the `SKILL.md` file.
+ * Evaluate ignore files along EVERY ancestor from the external skill's root (`baseDir`
+ * or discovered external root) down to the skill directory itself.
+ * Distinguishes readable ignore exclusions (`"ignored"`, which must NOT shadow valid
+ * lower-precedence skills) from unusable ignore files (`"fail_closed"`, which reserve the name).
  */
-function isExtraCandidateBlockedByIgnore(resolvedFile: string, explicitBaseDir?: string): boolean {
-  const rootDir = resolveExtraCandidateIgnoreRoot(resolvedFile, explicitBaseDir);
+function checkExtraCandidateIgnore(
+  resolvedFile: string,
+  explicitBaseDir: string | undefined,
+  homeDir: string,
+): ExtraIgnoreCheckResult {
+  const rootDir = resolveExtraCandidateIgnoreRoot(resolvedFile, explicitBaseDir, homeDir);
   const relFromRoot = path.relative(rootDir, resolvedFile);
   if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
     const skillDir = path.dirname(resolvedFile);
-    return loadIgnoreRulesForDir(skillDir, skillDir).failClosed;
+    return loadIgnoreRulesForDir(skillDir, skillDir).failClosed ? "fail_closed" : "allowed";
   }
   const parts = relFromRoot.split(path.sep);
-  // Walk rootDir -> each intermediate subdir -> skillDir, accumulating ignore rules.
   const activeRules: IgnoreRule[] = [];
   let currentDir = rootDir;
 
   const rootIgnore = loadIgnoreRulesForDir(currentDir, rootDir);
-  if (rootIgnore.failClosed) return true;
+  if (rootIgnore.failClosed) return "fail_closed";
   activeRules.push(...rootIgnore.rules);
 
   for (let i = 0; i < parts.length - 1; i++) {
     const segment = parts[i];
-    if (segment.startsWith(".") || SKIP_SCAN_DIRS.has(segment)) return true;
+    if (segment.startsWith(".") || SKIP_SCAN_DIRS.has(segment)) return "ignored";
     currentDir = path.join(currentDir, segment);
     const relDirPosix = parts.slice(0, i + 1).join("/");
-    if (isIgnoredByRules(relDirPosix, true, activeRules)) return true;
+    if (isIgnoredByRules(relDirPosix, true, activeRules)) return "ignored";
     const subIgnore = loadIgnoreRulesForDir(currentDir, rootDir);
-    if (subIgnore.failClosed) return true;
+    if (subIgnore.failClosed) return "fail_closed";
     activeRules.push(...subIgnore.rules);
   }
 
   const relFilePosix = parts.join("/");
-  return isIgnoredByRules(relFilePosix, false, activeRules);
+  return isIgnoredByRules(relFilePosix, false, activeRules) ? "ignored" : "allowed";
 }
 
 /**
@@ -1193,10 +1211,18 @@ export function discoverTriggeredSkills(
           continue;
         }
       }
-      if (fromExtra && isExtraCandidateBlockedByIgnore(resolvedFile, baseDir)) {
-        log.warn("skill_skipped_blocked_ignore_dir", { path: resolvedFile, baseDir });
-        if (isValidSkillName(fallbackName)) seenNames.add(fallbackName);
-        continue;
+      if (fromExtra) {
+        const extraIgnoreStatus = checkExtraCandidateIgnore(resolvedFile, baseDir, homeDir);
+        if (extraIgnoreStatus === "ignored") {
+          // Explicitly ignored by a readable rule: skip without reserving name so a valid
+          // lower-precedence user skill of the same name can still load.
+          continue;
+        }
+        if (extraIgnoreStatus === "fail_closed") {
+          log.warn("skill_skipped_blocked_ignore_dir", { path: resolvedFile, baseDir });
+          if (isValidSkillName(fallbackName)) seenNames.add(fallbackName);
+          continue;
+        }
       }
 
       const readRes = readSkillFileSafely(resolvedFile, safeReadOpts);
