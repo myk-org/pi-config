@@ -53,4 +53,12 @@ describe("root npm pack JSON output", () => {
       assert.ok(paths.includes(requiredPath), `npm pack must include ${requiredPath}`);
     }
   });
+
+  it("excludes local development/ scripts from the npm tarball", () => {
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const payload: unknown = JSON.parse(result.stdout);
+    const pack = (Array.isArray(payload) ? payload[0] : payload) as PackResult;
+    const leaked = pack.files.map(({ path }) => path).filter((p) => p.startsWith("development/"));
+    assert.deepEqual(leaked, []);
+  });
 });

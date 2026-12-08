@@ -3384,7 +3384,7 @@ const NPM_VALUE_FLAGS = new Set([
   "--cache",
 ]);
 
-const DEPLOY_SCRIPT_RE = /(?:^|\/)\.dev\/deploy-[^/\s]*\.sh$/;
+const DEPLOY_SCRIPT_RE = /(?:^|\/)(?:\.dev|development)\/deploy-[^/\s]*\.sh$/;
 const SAFE_HELPER_SCRIPT_RE = /(?:^|\/)statuspage\.py$/;
 
 function firstShellScriptOperand(tokens: string[]): string | null {

@@ -571,10 +571,17 @@ export class SqliteStateStore<T> {
         // - legacy mtime equals SQLite updated_at (coarse FS clock / same-ms cutover)
         //   AND no SQLite write has occurred since initial import (sqliteRev <= 1).
         // Never let an equal-timestamp legacy successor overwrite a post-import SQLite write.
+        const migMtimeMs =
+          typeof migRow?.source_mtime_ms === "number" ? migRow.source_mtime_ms : null;
         const serializedNext = JSON.stringify(parsedSnapshot);
+        // Tolerate libuv float64 utimesSync sub-microsecond downward rounding (~0.001ms)
+        // when checking equal-timestamp cutover, without allowing strictly older files
+        // within the same 1ms ceiling bucket (e.g. .2 vs .8) to overwrite newer state.
+        const UTIMES_FLOAT64_EPSILON_MS = 0.005;
         const equalTimestampImport =
           !Number.isNaN(sqliteUpdatedMs) &&
-          sourceStat.mtimeMs === sqliteUpdatedMs &&
+          Math.abs(sourceStat.mtimeMs - sqliteUpdatedMs) <= UTIMES_FLOAT64_EPSILON_MS &&
+          (migMtimeMs === null || sourceStat.mtimeMs + UTIMES_FLOAT64_EPSILON_MS >= migMtimeMs) &&
           sqliteRev <= 1;
 
         if (!kvRow || Number.isNaN(sqliteUpdatedMs) || sourceStat.mtimeMs > sqliteUpdatedMs || equalTimestampImport) {

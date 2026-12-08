@@ -38,7 +38,7 @@ Route by intent, not just tool:
   `add`, `reset`, `cherry-pick`, `rm`, `restore`, `revert`, `update-index`, `mv`, `am`, `clean`, `tag` mutations, `stash` mutations) are blocked whenever that
   specialist has a non-null `agent_overrides` entry or `agent_model` is set (under `"all"`, always blocked for top-level orchestrator). Read-only `git` commands
   (`status`, `diff`, `log`, `rev-parse`, `show`, `ls-files`, `branch --show-current`/`-a`/`-l`/`--list`, `worktree list`, `tag -l`/`--list`, `stash list`/`show`),
-  subagents (`PI_SUBAGENT_CHILD=1`), `myk-pi-tools`, `statuspage.py`, `.dev/deploy-*.sh`, and `enforcement_allowed_commands` entries remain allowed.
+  subagents (`PI_SUBAGENT_CHILD=1`), `myk-pi-tools`, `statuspage.py`, `development/deploy-*.sh`, `.dev/deploy-*.sh`, and `enforcement_allowed_commands` entries remain allowed.
 - **External library/framework docs (MANDATORY):** never fetch directly — delegate to `docs-fetcher` (uses `llms.txt` first). Skip for stdlib-only or docs already fetched
   in this conversation.
 

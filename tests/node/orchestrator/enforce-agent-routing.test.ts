@@ -625,6 +625,25 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     assert.equal(checkSpecialistDelegationBlock(".dev/deploy-local.sh", repoDir), undefined);
   });
 
+  it("never blocks direct development/deploy-*.sh invocations", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    assert.equal(checkSpecialistDelegationBlock("development/deploy-all.sh", repoDir), undefined);
+    assert.equal(checkSpecialistDelegationBlock("./development/deploy-extensions.sh", repoDir), undefined);
+  });
+
+  it("never blocks bash development/deploy-*.sh shell invocations", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    assert.equal(checkSpecialistDelegationBlock("bash development/deploy-all.sh", repoDir), undefined);
+    assert.equal(checkSpecialistDelegationBlock("bash ./development/deploy-python.sh", repoDir), undefined);
+  });
+
+  it("still blocks git add when targeting development/deploy-*.sh", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
+    const res = checkSpecialistDelegationBlock("git add development/deploy-all.sh", repoDir);
+    assert.ok(res && "block" in res);
+    assert.match(res.reason, /git-expert/);
+  });
+
   it("still blocks git add when targeting statuspage.py", () => {
     writeProjectSettings({ enforce_agent_routing: "all" });
     const res = checkSpecialistDelegationBlock("git add scripts/statuspage/statuspage.py", repoDir);

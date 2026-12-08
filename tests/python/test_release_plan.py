@@ -156,6 +156,12 @@ class TestPathMatching:
         affected = rm.affected_packages(["tests/python/test_x.py", "extensions/a.ts"])
         assert [p.name for p in affected] == ["poc"]
 
+    def test_repo_release_map_excludes_development_dir(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        rm = load_release_map(repo_root)
+        assert "development/" in rm.global_excludes
+        assert rm.affected_packages(["development/deploy-all.sh"]) == []
+
 
 # ── Bump math ─────────────────────────────────────────────────────────────
 
