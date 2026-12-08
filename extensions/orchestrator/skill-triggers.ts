@@ -1024,52 +1024,112 @@ export function resolveProjectBoundaryRoots(cwd: string, includeMainCheckout = t
   return [...roots];
 }
 
+function readConfiguredPiSkillRoots(
+  cwd: string,
+  homeDir: string,
+  includeProject: boolean,
+  includeMainCheckout: boolean,
+): string[] {
+  const settingsDirs: string[] = [path.join(homeDir, ".pi", "agent")];
+  if (includeProject) {
+    settingsDirs.push(path.join(cwd, ".pi"));
+    if (includeMainCheckout) {
+      const mainRoot = resolveMainCheckoutRoot(cwd);
+      if (path.resolve(mainRoot) !== path.resolve(cwd)) {
+        settingsDirs.push(path.join(mainRoot, ".pi"));
+      }
+    }
+  }
+
+  const roots = new Set<string>();
+  for (const dir of settingsDirs) {
+    const raw = readIgnoreFileNonBlocking(path.join(dir, "settings.json"));
+    if (raw.kind !== "ok") continue;
+    try {
+      const parsed = JSON.parse(raw.content) as { skills?: unknown } | null;
+      const skillEntries = Array.isArray(parsed?.skills)
+        ? parsed.skills
+        : (parsed?.skills && typeof parsed.skills === "object" && Array.isArray((parsed.skills as any).customDirectories)
+          ? (parsed.skills as any).customDirectories
+          : []);
+      for (const entry of skillEntries) {
+        if (typeof entry !== "string") continue;
+        const trimmed = entry.trim();
+        if (!trimmed || trimmed.startsWith("!") || trimmed.startsWith("+") || trimmed.startsWith("-")) continue;
+        const expanded = expandHomePath(trimmed, homeDir);
+        if (!expanded) continue;
+        const abs = path.resolve(dir, expanded);
+        roots.add(abs);
+        const real = realpathNearestExisting(abs);
+        if (real) roots.add(real);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return [...roots];
+}
+
 function resolveExtraCandidateIgnoreRoot(
   resolvedFile: string,
   explicitBaseDir: string | undefined,
-  homeDir: string,
+  configuredRoots: readonly string[],
 ): string {
   const skillDir = path.dirname(resolvedFile);
+
+  // 1. Prefer the most-specific explicitly configured skill root from Pi's settings.json
+  // so hidden configured directories (e.g. `.team-skills`) act as their own root and
+  // parent ignore rules above the configured root are never applied.
+  let bestConfigured: string | null = null;
+  for (const root of configuredRoots) {
+    if (isContainedInsideRoot(root, resolvedFile)) {
+      if (!bestConfigured || root.length > bestConfigured.length) {
+        bestConfigured = root;
+      }
+    }
+  }
+  if (bestConfigured) return bestConfigured;
+
+  // 2. Use Pi's explicit sourceInfo.baseDir when it contains the skill file.
   if (explicitBaseDir && explicitBaseDir.trim()) {
     const resolvedBase = path.resolve(explicitBaseDir);
     if (isContainedInsideRoot(resolvedBase, resolvedFile)) {
       return resolvedBase;
     }
   }
-  // Stop at the nearest `skills` ancestor within MAX_SKILL_SCAN_DEPTH (matching Pi's
-  // skill roots so we never climb into an unrelated repo root `.gitignore`), or walk
-  // up to MAX_SKILL_SCAN_DEPTH levels for external configured roots outside `baseDir`.
-  const resolvedHome = path.resolve(homeDir);
-  const resolvedTmp = path.resolve(os.tmpdir());
+
+  // 3. Fall back to the nearest `skills` ancestor within MAX_SKILL_SCAN_DEPTH (stopping
+  // before any hidden directory so explicitly configured hidden dirs are never dropped).
   let cur = path.dirname(skillDir);
-  let furthest = cur;
   for (let i = 0; i < MAX_SKILL_SCAN_DEPTH; i++) {
-    if (path.basename(cur) === "skills") return cur;
+    const base = path.basename(cur);
+    if (base === "skills") return cur;
+    if (base.startsWith(".")) break;
     const parent = path.dirname(cur);
     if (parent === cur) break;
-    if (parent === resolvedHome || parent === resolvedTmp || parent === path.parse(parent).root) {
-      break;
-    }
     cur = parent;
-    furthest = cur;
   }
-  return furthest;
+
+  // 4. Never guess an arbitrary ancestor above an unknown external directory; evaluate
+  // only the skill directory itself.
+  return skillDir;
 }
 
 type ExtraIgnoreCheckResult = "allowed" | "ignored" | "fail_closed";
 
 /**
- * Evaluate ignore files along EVERY ancestor from the external skill's root (`baseDir`
- * or discovered external root) down to the skill directory itself.
+ * Evaluate ignore files along EVERY ancestor from the external skill's authoritative root
+ * (`settings.json` configured root, `sourceInfo.baseDir`, or nearest `skills` root) down
+ * to the skill directory itself.
  * Distinguishes readable ignore exclusions (`"ignored"`, which must NOT shadow valid
  * lower-precedence skills) from unusable ignore files (`"fail_closed"`, which reserve the name).
  */
 function checkExtraCandidateIgnore(
   resolvedFile: string,
   explicitBaseDir: string | undefined,
-  homeDir: string,
+  configuredRoots: readonly string[],
 ): ExtraIgnoreCheckResult {
-  const rootDir = resolveExtraCandidateIgnoreRoot(resolvedFile, explicitBaseDir, homeDir);
+  const rootDir = resolveExtraCandidateIgnoreRoot(resolvedFile, explicitBaseDir, configuredRoots);
   const relFromRoot = path.relative(rootDir, resolvedFile);
   if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
     const skillDir = path.dirname(resolvedFile);
@@ -1120,6 +1180,10 @@ export function discoverTriggeredSkills(
     restrictedFolders,
     untrustedRoots,
   };
+  const configuredSkillRoots =
+    (options.extraSkillCandidates?.length ?? 0) > 0
+      ? readConfiguredPiSkillRoots(resolvedCwd, homeDir, includeProject, options.includeMainCheckout !== false)
+      : [];
 
   const projectExtras: ExtraSkillCandidate[] = [];
   const nonProjectExtras: ExtraSkillCandidate[] = [];
@@ -1212,7 +1276,7 @@ export function discoverTriggeredSkills(
         }
       }
       if (fromExtra) {
-        const extraIgnoreStatus = checkExtraCandidateIgnore(resolvedFile, baseDir, homeDir);
+        const extraIgnoreStatus = checkExtraCandidateIgnore(resolvedFile, baseDir, configuredSkillRoots);
         if (extraIgnoreStatus === "ignored") {
           // Explicitly ignored by a readable rule: skip without reserving name so a valid
           // lower-precedence user skill of the same name can still load.

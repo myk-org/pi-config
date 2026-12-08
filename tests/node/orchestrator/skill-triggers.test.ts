@@ -472,7 +472,7 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
     }
   });
 
-  it("checks root ignore rules on nested external pi.getCommands() skills outside baseDir scope", () => {
+  it("checks root ignore rules on nested external pi.getCommands() skills configured in settings.json", () => {
     const env = makeIsolatedEnv("skill-trig-ext-outside-scope-");
     try {
       const configuredRoot = path.join(env.root, "custom-pack");
@@ -483,6 +483,9 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
         path.join("deep", "group", "nested-ext"),
         "---\nname: nested-ext\ntrigger-keywords: [deploy]\n---\nSHOULD BE IGNORED\n",
       );
+      const agentDir = path.join(env.homeDir, ".pi", "agent");
+      fs.mkdirSync(agentDir, { recursive: true });
+      fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ skills: [configuredRoot] }), "utf-8");
 
       const discovered = discoverTriggeredSkills(env.cwd, {
         ...env.opts,
@@ -490,12 +493,50 @@ describe("discoverTriggeredSkills precedence, nesting, and security guards (#171
           {
             name: "nested-ext",
             filePath: nestedSkill,
-            baseDir: path.join(env.homeDir, ".pi", "agent"),
+            baseDir: agentDir,
             scope: "user",
           },
         ],
       });
       assert.equal(discovered.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it("keeps explicitly configured hidden skill directories (e.g. .team-skills) active even under a parent .gitignore", () => {
+    const env = makeIsolatedEnv("skill-trig-ext-hidden-root-");
+    try {
+      const parentDir = path.join(env.root, "team-container");
+      const hiddenConfiguredRoot = path.join(parentDir, ".team-skills");
+      fs.mkdirSync(hiddenConfiguredRoot, { recursive: true });
+      fs.writeFileSync(path.join(parentDir, ".gitignore"), ".team-skills/\n", "utf-8");
+      const skillFile = writeSkill(
+        hiddenConfiguredRoot,
+        "deploy-team",
+        "---\nname: deploy-team\ntrigger-keywords: [deploy]\n---\nTEAM DEPLOY BODY\n",
+      );
+      const agentDir = path.join(env.homeDir, ".pi", "agent");
+      fs.mkdirSync(agentDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(agentDir, "settings.json"),
+        JSON.stringify({ skills: [hiddenConfiguredRoot] }),
+        "utf-8",
+      );
+
+      const discovered = discoverTriggeredSkills(env.cwd, {
+        ...env.opts,
+        extraSkillCandidates: [
+          {
+            name: "deploy-team",
+            filePath: skillFile,
+            baseDir: agentDir,
+            scope: "user",
+          },
+        ],
+      });
+      assert.equal(discovered.length, 1);
+      assert.equal(discovered[0].body, "TEAM DEPLOY BODY");
     } finally {
       env.cleanup();
     }
