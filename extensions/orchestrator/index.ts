@@ -42,7 +42,6 @@ import { registerWorktree } from "./worktree.js";
 import { registerNvim } from "./nvim.js";
 import { registerPreferenceExtractor } from "./preference-extractor.js";
 import { registerSkillMaintenance } from "./skill-maintenance.js";
-import { registerSkillTriggers } from "./skill-triggers.js";
 import { registerMemoryTools } from "./memory-tools.js";
 import { registerReviewUI } from "./review-ui.js";
 import { registerSessionSearch } from "./session-search.js";
@@ -272,10 +271,6 @@ export default function (pi: ExtensionAPI) {
   // Register session spill LAST among tool_result hooks so enforcement, trail,
   // review-learning, pr-retro, and skill-maintenance inspect full outputs first (#1420).
   registerSessionSpill(pi);
-  // Opt-in compaction-aware SKILL.md frontmatter triggers (#1710). Registered after
-  // untrusted-content fencing and session spill so appended `<auto_loaded_skill>` blocks
-  // are never fenced as external data or spilled back out to preview files.
-  registerSkillTriggers(pi);
   // Mechanical pre-compaction elision of old bulky tool results (#1421).
   registerPreCompactionElision(pi);
   // Opt-in percentage-based LLM auto-compaction trigger on agent_settled (#1486).
