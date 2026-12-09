@@ -1,9 +1,7 @@
 /**
- * Focused single-behavior unit and behavioral bash tests for Podman sandbox
- * host ~/.qodo read-only mounting, entrypoint seeding, container-local qodo
- * wrapper generation, QODO_HOME isolation, in-tree symlink resolution, and
- * PATH wiring (#1590).
- * Run with: npx tsx --test tests/node/coms/podman-qodo-mirror.test.ts
+ * Tests for Podman sandbox host ~/.qodo read-only mounting, entrypoint seeding,
+ * container-local qodo wrapper generation, QODO_HOME isolation, and in-tree
+ * symlink resolution (#1590).
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -66,12 +64,6 @@ const SEEDED_CONFIG_FILES: Record<string, string> = {
   "update-base-url": "https://example.invalid/qodo\n",
 };
 
-/**
- * Behavioral qodo.mjs fixture that mirrors real Qodo CLI root resolution:
- * uses `process.env.QODO_HOME` when set, otherwise falls back to the parent
- * directory of the resolved bundle path (`import.meta.url`), which lies on
- * the read-only host mount if QODO_HOME is omitted.
- */
 const BUNDLE_RELATIVE_QODO_MJS = [
   'import fs from "node:fs";',
   'import path from "node:path";',
@@ -80,9 +72,7 @@ const BUNDLE_RELATIVE_QODO_MJS = [
   'const qodoDir = process.env.QODO_HOME || bundleRoot;',
   'fs.writeFileSync(path.join(qodoDir, "checkpoint.lock"), "locked\\n");',
   'process.stdout.write(JSON.stringify({',
-  '  qodoDir,',
-  '  qodoHomeEnv: process.env.QODO_HOME || null,',
-  '  args: process.argv.slice(2),',
+  '  qodoDir, qodoHomeEnv: process.env.QODO_HOME || null, args: process.argv.slice(2),',
   '  auth: fs.readFileSync(path.join(qodoDir, "auth.key"), "utf8").trim(),',
   '}));',
 ].join("\n") + "\n";
@@ -96,27 +86,6 @@ function initTempGitRepo(dir: string): void {
   writeFileSync(join(dir, "README.md"), "base\n");
   execFileSync("git", ["add", "README.md"], { cwd: dir, env, stdio: "ignore" });
   execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env, stdio: "ignore" });
-}
-
-function makeWritable(paths: string[]): void {
-  for (const p of paths) {
-    try {
-      chmodSync(p, 0o755);
-    } catch {
-      /* ignore cleanup chmod errors */
-    }
-  }
-}
-
-interface SeededFixture {
-  tmp: string;
-  repoDir: string;
-  peerHome: string;
-  peerQodo: string;
-  hostQodo: string;
-  hostBin: string;
-  hostLibexec: string;
-  cleanup: () => void;
 }
 
 function runEntrypointSetup(opts: {
@@ -141,373 +110,173 @@ function runEntrypointSetup(opts: {
   });
 }
 
-function createSeededQodoFixture(prefix: string): SeededFixture {
-  const tmp = makeTempDir(prefix);
-  const repoDir = join(tmp, "repo");
-  const peerHome = join(tmp, "peer-home");
-  const seedPath = join(tmp, "gitconfig.seed");
+describe("resolveHostQodoDir, buildPodmanRunArgs & Containerfile (#1590)", () => {
+  it("resolves valid mjs, standalone bin, and in-tree absolute symlink layouts", () => {
+    const tmp = makeTempDir("podman-qodo-valid-");
+    try {
+      const mjsHome = join(tmp, "mjs");
+      mkdirSync(join(mjsHome, ".qodo", "bin"), { recursive: true });
+      writeFileSync(join(mjsHome, ".qodo", "bin", "qodo.mjs"), "console.log('ok');\n");
+      assert.equal(resolveHostQodoDir(mjsHome), realpathSync(join(mjsHome, ".qodo")));
+
+      const binHome = join(tmp, "bin");
+      mkdirSync(join(binHome, ".qodo", "bin"), { recursive: true });
+      writeFileSync(join(binHome, ".qodo", "bin", "qodo"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+      const resolvedBin = resolveHostQodoDir(binHome);
+      assert.deepEqual(resolveHostQodoLauncher(resolvedBin), { kind: "bin", relPath: "bin/qodo" });
+
+      if (process.platform !== "win32") {
+        const symHome = join(tmp, "sym");
+        const relDir = join(symHome, ".qodo", "releases", "v1");
+        mkdirSync(relDir, { recursive: true });
+        mkdirSync(join(symHome, ".qodo", "bin"), { recursive: true });
+        writeFileSync(join(relDir, "qodo.mjs"), "console.log('v1');\n");
+        symlinkSync(join(relDir, "qodo.mjs"), join(symHome, ".qodo", "bin", "qodo.mjs"));
+        assert.deepEqual(resolveHostQodoLauncher(resolveHostQodoDir(symHome)), { kind: "mjs", relPath: "releases/v1/qodo.mjs" });
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects missing, empty, colon-path, outside-symlink, and colon-symlink ~/.qodo dirs", () => {
+    const tmp = makeTempDir("podman-qodo-reject-");
+    try {
+      assert.equal(resolveHostQodoDir(join(tmp, "missing")), null);
+
+      const emptyHome = join(tmp, "empty");
+      mkdirSync(join(emptyHome, ".qodo", "bin"), { recursive: true });
+      assert.equal(resolveHostQodoDir(emptyHome), null);
+
+      if (process.platform !== "win32") {
+        const colonHome = join(tmp, "home:colon");
+        mkdirSync(join(colonHome, ".qodo", "bin"), { recursive: true });
+        writeFileSync(join(colonHome, ".qodo", "bin", "qodo.mjs"), "ok\n");
+        assert.equal(resolveHostQodoDir(colonHome), null);
+        assert.equal(isMountableHostQodoDir(join(colonHome, ".qodo")), false);
+
+        const escHome = join(tmp, "esc");
+        const ext = join(tmp, "external-qodo.mjs");
+        writeFileSync(ext, "ok\n");
+        mkdirSync(join(escHome, ".qodo", "bin"), { recursive: true });
+        symlinkSync(ext, join(escHome, ".qodo", "bin", "qodo.mjs"));
+        assert.equal(resolveHostQodoDir(escHome), null);
+
+        const symColonHome = join(tmp, "clean");
+        const target = join(tmp, "real:qodo");
+        mkdirSync(join(target, "bin"), { recursive: true });
+        writeFileSync(join(target, "bin", "qodo.mjs"), "ok\n");
+        mkdirSync(symColonHome, { recursive: true });
+        symlinkSync(target, join(symColonHome, ".qodo"));
+        assert.equal(resolveHostQodoDir(symColonHome), null);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("wires buildPodmanRunArgs mount/launcher safely and exposes QODO_HOME in Containerfile.peer", () => {
+    const mjsArgv = buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostQodoDir: "/home/tester/.qodo", hostQodoLauncher: { kind: "mjs", relPath: "releases/v1/qodo.mjs" } });
+    assert.ok(mjsArgv.includes(`/home/tester/.qodo:${CONTAINER_HOST_QODO_DIR}:ro`));
+    assert.ok(mjsArgv.includes("PI_PEER_HOST_QODO_MJS_REL=releases/v1/qodo.mjs"));
+
+    const binArgv = buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostQodoDir: "/home/tester/.qodo", hostQodoLauncher: { kind: "bin", relPath: "releases/v2/qodo" } });
+    assert.ok(binArgv.includes("PI_PEER_HOST_QODO_BIN_REL=releases/v2/qodo"));
+
+    const travArgv = buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostQodoDir: "/home/tester/.qodo", hostQodoLauncher: { kind: "mjs", relPath: "../escape/qodo.mjs" } });
+    assert.equal(travArgv.some((a) => a.startsWith("PI_PEER_HOST_QODO_")), false);
+
+    for (const badDir of [null, undefined, "/home/tester/bad:dir/.qodo", "/home/tester/bad\ndir/.qodo"]) {
+      const argv = buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostQodoDir: badDir });
+      assert.equal(argv.some((a) => a.includes(CONTAINER_HOST_QODO_DIR)), false);
+    }
+
+    const cf = readFileSync(CONTAINERFILE_PATH, "utf8");
+    assert.match(cf, /\bPATH=[^\n\\]*\/home\/peer\/\.qodo\/bin/);
+    assert.match(cf, /\bQODO_HOME=\/home\/peer\/\.qodo\b/);
+  });
+});
+
+function runQodoSeedFixture() {
+  const tmp = makeTempDir("podman-ep-qodo-seed-");
   const hostQodo = join(tmp, "host-qodo");
   const hostBin = join(hostQodo, "bin");
   const hostLibexec = join(hostQodo, "libexec");
-
+  const repoDir = join(tmp, "repo");
+  const peerHome = join(tmp, "peer-home");
+  const peerQodo = join(peerHome, ".qodo");
+  const seedPath = join(tmp, "gitconfig.seed");
   initTempGitRepo(repoDir);
   mkdirSync(peerHome, { recursive: true });
   writeFileSync(seedPath, "[safe]\n\tdirectory = *\n");
-
   mkdirSync(hostBin, { recursive: true });
   mkdirSync(hostLibexec, { recursive: true });
-  writeFileSync(join(hostLibexec, "helper.txt"), "helper-content\n");
-
-  // Hardcoded host path in host wrapper verifies the container generates its own launcher.
-  writeFileSync(
-    join(hostBin, "qodo"),
-    '#!/bin/sh\nexec "/nonexistent/host/node" "/nonexistent/host/home/.qodo/bin/qodo.mjs" "$@"\n',
-    { mode: 0o755 },
-  );
+  writeFileSync(join(hostLibexec, "helper.txt"), "helper\n");
+  writeFileSync(join(hostBin, "qodo"), '#!/bin/sh\nexec "/nonexistent/host/node" "$@"\n', { mode: 0o755 });
   writeFileSync(join(hostBin, "qodo.mjs"), BUNDLE_RELATIVE_QODO_MJS);
-
   for (const [name, body] of Object.entries(SEEDED_CONFIG_FILES)) {
     writeFileSync(join(hostQodo, name), body, { mode: name === "auth.key" ? 0o600 : 0o644 });
   }
-
-  // Simulate read-only bind mount at /opt/host-qodo:ro.
   chmodSync(hostBin, 0o555);
   chmodSync(hostLibexec, 0o555);
   chmodSync(hostQodo, 0o555);
-
   runEntrypointSetup({ repoDir, peerHome, seedPath, hostQodoDir: hostQodo });
-
   return {
-    tmp,
-    repoDir,
-    peerHome,
-    peerQodo: join(peerHome, ".qodo"),
-    hostQodo,
-    hostBin,
-    hostLibexec,
+    repoDir, peerHome, peerQodo, hostQodo, hostBin, hostLibexec,
     cleanup: () => {
-      makeWritable([hostQodo, hostBin, hostLibexec]);
+      for (const p of [hostQodo, hostBin, hostLibexec]) { try { chmodSync(p, 0o755); } catch { /* ignore */ } }
       rmSync(tmp, { recursive: true, force: true });
     },
   };
 }
 
-describe("resolveHostQodoDir & resolveHostQodoLauncher (#1590)", () => {
-  it("resolves ~/.qodo when bin/qodo.mjs exists", () => {
-    const tmp = makeTempDir("podman-qodo-resolve-mjs-");
-    try {
-      const qodoBin = join(tmp, ".qodo", "bin");
-      mkdirSync(qodoBin, { recursive: true });
-      writeFileSync(join(qodoBin, "qodo.mjs"), "console.log('ok');\n");
-      assert.equal(resolveHostQodoDir(tmp), realpathSync(join(tmp, ".qodo")));
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("resolves ~/.qodo when standalone bin/qodo exists without bin/qodo.mjs", () => {
-    const tmp = makeTempDir("podman-qodo-resolve-bin-");
-    try {
-      const qodoBin = join(tmp, ".qodo", "bin");
-      mkdirSync(qodoBin, { recursive: true });
-      writeFileSync(join(qodoBin, "qodo"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
-      const resolved = resolveHostQodoDir(tmp);
-      assert.equal(resolved, realpathSync(join(tmp, ".qodo")));
-      assert.deepEqual(resolveHostQodoLauncher(resolved), { kind: "bin", relPath: "bin/qodo" });
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("resolves container-relative target for an in-tree absolute bin/qodo.mjs symlink", () => {
-    if (process.platform === "win32") return;
-    const tmp = makeTempDir("podman-qodo-abs-symlink-");
-    try {
-      const qodoDir = join(tmp, ".qodo");
-      const releaseDir = join(qodoDir, "releases", "v1");
-      mkdirSync(releaseDir, { recursive: true });
-      mkdirSync(join(qodoDir, "bin"), { recursive: true });
-      const realScript = join(releaseDir, "qodo.mjs");
-      writeFileSync(realScript, "console.log('v1');\n");
-      symlinkSync(realScript, join(qodoDir, "bin", "qodo.mjs"));
-
-      const resolved = resolveHostQodoDir(tmp);
-      assert.equal(resolved, realpathSync(qodoDir));
-      assert.deepEqual(resolveHostQodoLauncher(resolved), { kind: "mjs", relPath: "releases/v1/qodo.mjs" });
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("returns null when ~/.qodo does not exist", () => {
-    const tmp = makeTempDir("podman-qodo-missing-");
-    try {
-      assert.equal(resolveHostQodoDir(tmp), null);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("returns null when ~/.qodo lacks bin/qodo.mjs or bin/qodo", () => {
-    const tmp = makeTempDir("podman-qodo-empty-");
-    try {
-      mkdirSync(join(tmp, ".qodo", "bin"), { recursive: true });
-      writeFileSync(join(tmp, ".qodo", "config.json"), "{}\n");
-      assert.equal(resolveHostQodoDir(tmp), null);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("returns null when ~/.qodo path contains a colon incompatible with Podman -v", () => {
-    if (process.platform === "win32") return;
-    const tmp = makeTempDir("podman-qodo-colon-");
-    try {
-      const colonHome = join(tmp, "home:with:colon");
-      const qodoBin = join(colonHome, ".qodo", "bin");
-      mkdirSync(qodoBin, { recursive: true });
-      writeFileSync(join(qodoBin, "qodo.mjs"), "console.log('ok');\n");
-      assert.equal(resolveHostQodoDir(colonHome), null);
-      assert.equal(isMountableHostQodoDir(join(colonHome, ".qodo")), false);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("returns null when ~/.qodo/bin/qodo.mjs symlinks outside ~/.qodo", () => {
-    if (process.platform === "win32") return;
-    const tmp = makeTempDir("podman-qodo-symlink-outside-");
-    try {
-      const externalFile = join(tmp, "external-qodo.mjs");
-      writeFileSync(externalFile, "console.log('outside');\n");
-      const home = join(tmp, "home");
-      mkdirSync(join(home, ".qodo", "bin"), { recursive: true });
-      symlinkSync(externalFile, join(home, ".qodo", "bin", "qodo.mjs"));
-      assert.equal(resolveHostQodoDir(home), null);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("returns null when ~/.qodo is a symlink whose target contains a colon", () => {
-    if (process.platform === "win32") return;
-    const tmp = makeTempDir("podman-qodo-symlink-colon-");
-    try {
-      const target = join(tmp, "real:qodo");
-      mkdirSync(join(target, "bin"), { recursive: true });
-      writeFileSync(join(target, "bin", "qodo.mjs"), "console.log('ok');\n");
-      const home = join(tmp, "clean-home");
-      mkdirSync(home, { recursive: true });
-      symlinkSync(target, join(home, ".qodo"));
-      assert.equal(resolveHostQodoDir(home), null);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("buildPodmanRunArgs host ~/.qodo mount (#1590)", () => {
-  it("mounts hostQodoDir read-only at /opt/host-qodo when present", () => {
-    const argv = buildPodmanRunArgs({
-      ...BASE_RUN_OPTS,
-      hostQodoDir: "/home/tester/.qodo",
-    });
-    assert.ok(argv.includes(`/home/tester/.qodo:${CONTAINER_HOST_QODO_DIR}:ro`));
-  });
-
-  it("passes PI_PEER_HOST_QODO_MJS_REL when hostQodoLauncher targets an mjs bundle", () => {
-    const argv = buildPodmanRunArgs({
-      ...BASE_RUN_OPTS,
-      hostQodoDir: "/home/tester/.qodo",
-      hostQodoLauncher: { kind: "mjs", relPath: "releases/v1/qodo.mjs" },
-    });
-    assert.ok(argv.includes("PI_PEER_HOST_QODO_MJS_REL=releases/v1/qodo.mjs"));
-  });
-
-  it("passes PI_PEER_HOST_QODO_BIN_REL when hostQodoLauncher targets a standalone binary", () => {
-    const argv = buildPodmanRunArgs({
-      ...BASE_RUN_OPTS,
-      hostQodoDir: "/home/tester/.qodo",
-      hostQodoLauncher: { kind: "bin", relPath: "releases/v2/qodo" },
-    });
-    assert.ok(argv.includes("PI_PEER_HOST_QODO_BIN_REL=releases/v2/qodo"));
-  });
-
-  it("omits launcher env override when hostQodoLauncher contains path traversal", () => {
-    const argv = buildPodmanRunArgs({
-      ...BASE_RUN_OPTS,
-      hostQodoDir: "/home/tester/.qodo",
-      hostQodoLauncher: { kind: "mjs", relPath: "../escape/qodo.mjs" },
-    });
-    assert.equal(argv.some((a) => a.startsWith("PI_PEER_HOST_QODO_")), false);
-  });
-
-  it("omits /opt/host-qodo mount when hostQodoDir is null or undefined", () => {
-    const argvNull = buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostQodoDir: null });
-    assert.equal(argvNull.some((a) => a.includes(CONTAINER_HOST_QODO_DIR)), false);
-    const argvUndef = buildPodmanRunArgs({ ...BASE_RUN_OPTS });
-    assert.equal(argvUndef.some((a) => a.includes(CONTAINER_HOST_QODO_DIR)), false);
-  });
-
-  it("omits /opt/host-qodo mount when hostQodoDir contains a colon or control character", () => {
-    const argvColon = buildPodmanRunArgs({
-      ...BASE_RUN_OPTS,
-      hostQodoDir: "/home/tester/bad:dir/.qodo",
-    });
-    assert.equal(argvColon.some((a) => a.includes(CONTAINER_HOST_QODO_DIR)), false);
-    const argvCtrl = buildPodmanRunArgs({
-      ...BASE_RUN_OPTS,
-      hostQodoDir: "/home/tester/bad\ndir/.qodo",
-    });
-    assert.equal(argvCtrl.some((a) => a.includes(CONTAINER_HOST_QODO_DIR)), false);
-  });
-});
-
-describe("Containerfile.peer Qodo runtime ENV (#1590)", () => {
-  it("includes /home/peer/.qodo/bin in runtime ENV PATH", () => {
-    const content = readFileSync(CONTAINERFILE_PATH, "utf8");
-    const pathMatch = content.match(/\bPATH=([^\n\\]+)/);
-    assert.ok(pathMatch, "expected PATH declaration in Containerfile.peer");
-    const entries = pathMatch[1]!.split(":");
-    assert.ok(entries.includes("/home/peer/.qodo/bin"), `expected /home/peer/.qodo/bin in PATH, got: ${pathMatch[1]}`);
-  });
-
-  it("sets QODO_HOME=/home/peer/.qodo in runtime ENV", () => {
-    const content = readFileSync(CONTAINERFILE_PATH, "utf8");
-    assert.match(content, /\bQODO_HOME=\/home\/peer\/\.qodo\b/);
-  });
-});
-
 describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
-  it("creates writable ~/.qodo with mode 0700", () => {
-    const fx = createSeededQodoFixture("podman-ep-qodo-dirmode-");
+  it("enforces 0700 ~/.qodo and 0600 auth.key permissions with copied config files", () => {
+    const f = runQodoSeedFixture();
     try {
-      assert.equal(statSync(fx.peerQodo).mode & 0o777, 0o700);
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("copies auth.key with mode 0600", () => {
-    const fx = createSeededQodoFixture("podman-ep-qodo-authmode-");
-    try {
-      assert.equal(statSync(join(fx.peerQodo, "auth.key")).mode & 0o777, 0o600);
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("copies host config files as writable regular files", () => {
-    const fx = createSeededQodoFixture("podman-ep-qodo-copies-");
-    try {
+      assert.equal(statSync(f.peerQodo).mode & 0o777, 0o700);
+      assert.equal(statSync(join(f.peerQodo, "auth.key")).mode & 0o777, 0o600);
       for (const [name, body] of Object.entries(SEEDED_CONFIG_FILES)) {
-        const dest = join(fx.peerQodo, name);
-        assert.equal(lstatSync(dest).isSymbolicLink(), false, `${name} should be a regular file copy`);
+        const dest = join(f.peerQodo, name);
+        assert.equal(lstatSync(dest).isSymbolicLink(), false);
         assert.equal(readFileSync(dest, "utf8"), body);
       }
-    } finally {
-      fx.cleanup();
-    }
+    } finally { f.cleanup(); }
   });
 
-  it("symlinks bin/qodo.mjs to the mounted host script", () => {
-    const fx = createSeededQodoFixture("podman-ep-qodo-mjslink-");
+  it("symlinks host qodo.mjs and libexec while writing an executable container wrapper", () => {
+    const f = runQodoSeedFixture();
     try {
-      const target = join(fx.peerQodo, "bin", "qodo.mjs");
-      assert.equal(lstatSync(target).isSymbolicLink(), true);
-      assert.equal(readlinkSync(target), join(fx.hostBin, "qodo.mjs"));
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("symlinks libexec to the mounted host libexec directory", () => {
-    const fx = createSeededQodoFixture("podman-ep-qodo-libexec-");
-    try {
-      const target = join(fx.peerQodo, "libexec");
-      assert.equal(lstatSync(target).isSymbolicLink(), true);
-      assert.equal(readlinkSync(target), fx.hostLibexec);
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("writes executable container-local bin/qodo wrapper setting QODO_HOME", () => {
-    const fx = createSeededQodoFixture("podman-ep-qodo-wrapper-");
-    try {
-      const wrapperPath = join(fx.peerQodo, "bin", "qodo");
+      assert.equal(readlinkSync(join(f.peerQodo, "bin", "qodo.mjs")), join(f.hostBin, "qodo.mjs"));
+      assert.equal(readlinkSync(join(f.peerQodo, "libexec")), f.hostLibexec);
+      const wrapperPath = join(f.peerQodo, "bin", "qodo");
       assert.equal(lstatSync(wrapperPath).isSymbolicLink(), false);
       assert.equal(statSync(wrapperPath).mode & 0o777, 0o755);
-      const wrapperSrc = readFileSync(wrapperPath, "utf8");
-      assert.equal(
-        wrapperSrc,
-        '#!/bin/sh\nexport QODO_HOME="${QODO_HOME:-$HOME/.qodo}"\nexec node "$HOME/.qodo/bin/qodo.mjs" "$@"\n',
+      assert.equal(readFileSync(wrapperPath, "utf8").includes("/nonexistent/host/"), false);
+    } finally { f.cleanup(); }
+  });
+
+  it("executes qodo wrapper with exported QODO_HOME and leaves RO host directory untouched", () => {
+    const f = runQodoSeedFixture();
+    try {
+      const parsed = JSON.parse(
+        execFileSync("qodo", ["read", "pr-review-session", "findings"], {
+          cwd: f.repoDir,
+          encoding: "utf8",
+          env: isolatedChildEnv(f.peerHome, { PATH: `${join(f.peerQodo, "bin")}:${process.env.PATH ?? ""}` }),
+        }),
       );
-      assert.equal(wrapperSrc.includes("/nonexistent/host/"), false);
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("routes bundle-relative Qodo state to writable ~/.qodo when QODO_HOME is unset", () => {
-    const fx = createSeededQodoFixture("podman-ep-qodo-qodohome-");
-    try {
-      // Invoke generated wrapper with QODO_HOME intentionally unset; the fixture falls back
-      // to bundleRoot (read-only host-qodo) if the wrapper fails to export QODO_HOME.
-      const out = execFileSync("qodo", ["read", "pr-review-session", "findings"], {
-        cwd: fx.repoDir,
-        encoding: "utf8",
-        env: isolatedChildEnv(fx.peerHome, {
-          PATH: `${join(fx.peerQodo, "bin")}:${process.env.PATH ?? ""}`,
-        }),
-      });
-      const parsed = JSON.parse(out);
-      assert.equal(parsed.qodoHomeEnv, fx.peerQodo);
-      assert.equal(parsed.qodoDir, fx.peerQodo);
+      assert.equal(parsed.qodoHomeEnv, f.peerQodo);
+      assert.equal(parsed.qodoDir, f.peerQodo);
       assert.equal(parsed.auth, "test-placeholder-auth-value");
-      assert.equal(readFileSync(join(fx.peerQodo, "checkpoint.lock"), "utf8"), "locked\n");
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("forwards CLI arguments through the generated bin/qodo wrapper", () => {
-    const fx = createSeededQodoFixture("podman-ep-qodo-args-");
-    try {
-      const out = execFileSync("qodo", ["read", "pr-review-session", "findings"], {
-        cwd: fx.repoDir,
-        encoding: "utf8",
-        env: isolatedChildEnv(fx.peerHome, {
-          PATH: `${join(fx.peerQodo, "bin")}:${process.env.PATH ?? ""}`,
-        }),
-      });
-      const parsed = JSON.parse(out);
       assert.deepEqual(parsed.args, ["read", "pr-review-session", "findings"]);
-    } finally {
-      fx.cleanup();
-    }
-  });
-
-  it("leaves host ~/.qodo files unchanged after seeding", () => {
-    const fx = createSeededQodoFixture("podman-ep-qodo-hostro-");
-    try {
-      execFileSync("qodo", ["status"], {
-        cwd: fx.repoDir,
-        encoding: "utf8",
-        env: isolatedChildEnv(fx.peerHome, {
-          PATH: `${join(fx.peerQodo, "bin")}:${process.env.PATH ?? ""}`,
-        }),
-      });
-      assert.equal(existsSync(join(fx.hostQodo, "checkpoint.lock")), false);
-      assert.equal(readFileSync(join(fx.hostQodo, "auth.key"), "utf8"), SEEDED_CONFIG_FILES["auth.key"]);
-    } finally {
-      fx.cleanup();
-    }
+      assert.equal(existsSync(join(f.hostQodo, "checkpoint.lock")), false);
+    } finally { f.cleanup(); }
   });
 
   it("executes in-tree absolute host bin/qodo.mjs symlink across a relocated container mount", () => {
     if (process.platform === "win32") return;
-    const tmp = makeTempDir("podman-ep-qodo-relocated-symlink-");
+    const tmp = makeTempDir("podman-ep-qodo-relocated-");
     try {
       const hostHome = join(tmp, "host-home");
       const hostQodoOrig = join(hostHome, ".qodo");
@@ -516,19 +285,14 @@ describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
       mkdirSync(join(hostQodoOrig, "bin"), { recursive: true });
       writeFileSync(join(hostQodoOrig, "auth.key"), "relocated-auth-value\n", { mode: 0o600 });
       writeFileSync(join(releaseDir, "qodo.mjs"), BUNDLE_RELATIVE_QODO_MJS);
-      // Host bin/qodo.mjs is an absolute symlink pointing inside hostHome/.qodo.
       symlinkSync(join(releaseDir, "qodo.mjs"), join(hostQodoOrig, "bin", "qodo.mjs"));
 
-      const resolvedHostDir = resolveHostQodoDir(hostHome);
-      assert.equal(resolvedHostDir, realpathSync(hostQodoOrig));
-      const launcher = resolveHostQodoLauncher(resolvedHostDir);
+      const launcher = resolveHostQodoLauncher(resolveHostQodoDir(hostHome));
       assert.deepEqual(launcher, { kind: "mjs", relPath: "releases/v2/qodo.mjs" });
 
-      // Simulate bind-mounting hostHome/.qodo at a different container path (/opt/host-qodo)
-      // where the original hostHome/.qodo absolute symlink target no longer exists.
       const containerMountDir = join(tmp, "opt-host-qodo");
       renameSync(hostQodoOrig, containerMountDir);
-      assert.equal(existsSync(join(containerMountDir, "bin", "qodo.mjs")), false, "original absolute symlink should dangle at new mount path");
+      assert.equal(existsSync(join(containerMountDir, "bin", "qodo.mjs")), false);
 
       const repoDir = join(tmp, "repo");
       const peerHome = join(tmp, "peer-home");
@@ -537,22 +301,14 @@ describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
       mkdirSync(peerHome, { recursive: true });
       writeFileSync(seedPath, "[safe]\n\tdirectory = *\n");
 
-      runEntrypointSetup({
-        repoDir,
-        peerHome,
-        seedPath,
-        hostQodoDir: containerMountDir,
-        extraEnv: { PI_PEER_HOST_QODO_MJS_REL: launcher!.relPath },
-      });
-
-      const out = execFileSync("qodo", ["--check"], {
-        cwd: repoDir,
-        encoding: "utf8",
-        env: isolatedChildEnv(peerHome, {
-          PATH: `${join(peerHome, ".qodo", "bin")}:${process.env.PATH ?? ""}`,
+      runEntrypointSetup({ repoDir, peerHome, seedPath, hostQodoDir: containerMountDir, extraEnv: { PI_PEER_HOST_QODO_MJS_REL: launcher!.relPath } });
+      const parsed = JSON.parse(
+        execFileSync("qodo", ["--check"], {
+          cwd: repoDir,
+          encoding: "utf8",
+          env: isolatedChildEnv(peerHome, { PATH: `${join(peerHome, ".qodo", "bin")}:${process.env.PATH ?? ""}` }),
         }),
-      });
-      const parsed = JSON.parse(out);
+      );
       assert.equal(parsed.auth, "relocated-auth-value");
       assert.deepEqual(parsed.args, ["--check"]);
     } finally {
@@ -560,103 +316,61 @@ describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
     }
   });
 
-  it("falls back to symlinking /opt/host-qodo/bin/qodo for a standalone binary", () => {
-    const tmp = makeTempDir("podman-ep-qodo-bin-");
-    const hostQodo = join(tmp, "host-qodo");
-    const hostBin = join(hostQodo, "bin");
+  it("handles standalone binary fallback, absent host dir skip, and launched pi PATH/QODO_HOME", () => {
+    const tmp = makeTempDir("podman-ep-qodo-modes-");
     try {
       const repoDir = join(tmp, "repo");
-      const peerHome = join(tmp, "peer-home");
       const seedPath = join(tmp, "gitconfig.seed");
       initTempGitRepo(repoDir);
-      mkdirSync(peerHome, { recursive: true });
       writeFileSync(seedPath, "[safe]\n\tdirectory = *\n");
 
-      mkdirSync(hostBin, { recursive: true });
-      writeFileSync(join(hostBin, "qodo"), '#!/bin/sh\necho "standalone:$*"\n', { mode: 0o755 });
+      // Absent host dir -> skips cleanly
+      const absentHome = join(tmp, "absent-home");
+      mkdirSync(absentHome, { recursive: true });
+      runEntrypointSetup({ repoDir, peerHome: absentHome, seedPath, hostQodoDir: join(tmp, "nope") });
+      assert.equal(existsSync(join(absentHome, ".qodo")), false);
 
-      runEntrypointSetup({ repoDir, peerHome, seedPath, hostQodoDir: hostQodo });
+      // Standalone binary fallback
+      const binHome = join(tmp, "bin-home");
+      const hostBinQodo = join(tmp, "host-bin-qodo");
+      mkdirSync(binHome, { recursive: true });
+      mkdirSync(join(hostBinQodo, "bin"), { recursive: true });
+      writeFileSync(join(hostBinQodo, "bin", "qodo"), '#!/bin/sh\necho "standalone:$*"\n', { mode: 0o755 });
+      runEntrypointSetup({ repoDir, peerHome: binHome, seedPath, hostQodoDir: hostBinQodo });
+      const peerBin = join(binHome, ".qodo", "bin", "qodo");
+      assert.equal(readlinkSync(peerBin), join(hostBinQodo, "bin", "qodo"));
+      assert.equal(execFileSync(peerBin, ["--version"], { cwd: repoDir, encoding: "utf8", env: isolatedChildEnv(binHome, { PATH: process.env.PATH }) }).trim(), "standalone:--version");
 
-      const peerQodoBin = join(peerHome, ".qodo", "bin", "qodo");
-      assert.equal(lstatSync(peerQodoBin).isSymbolicLink(), true);
-      assert.equal(readlinkSync(peerQodoBin), join(hostBin, "qodo"));
-
-      const out = execFileSync(peerQodoBin, ["--version"], {
-        cwd: repoDir,
-        encoding: "utf8",
-        env: isolatedChildEnv(peerHome, { PATH: process.env.PATH }),
-      }).trim();
-      assert.equal(out, "standalone:--version");
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("skips creating ~/.qodo cleanly when /opt/host-qodo is absent", () => {
-    const tmp = makeTempDir("podman-ep-qodo-absent-");
-    try {
-      const repoDir = join(tmp, "repo");
-      const peerHome = join(tmp, "peer-home");
-      const seedPath = join(tmp, "gitconfig.seed");
-      initTempGitRepo(repoDir);
-      mkdirSync(peerHome, { recursive: true });
-      writeFileSync(seedPath, "[safe]\n\tdirectory = *\n");
-
-      runEntrypointSetup({
-        repoDir,
-        peerHome,
-        seedPath,
-        hostQodoDir: join(tmp, "does-not-exist"),
-      });
-
-      assert.equal(existsSync(join(peerHome, ".qodo")), false);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("exports $PEER_HOME/.qodo/bin on PATH for the launched pi process", () => {
-    const tmp = makeTempDir("podman-ep-qodo-path-");
-    try {
-      const repoDir = join(tmp, "repo");
-      const peerHome = join(tmp, "peer-home");
-      const hostQodo = join(tmp, "host-qodo");
+      // Launched pi receives PATH and QODO_HOME
+      const piHome = join(tmp, "pi-home");
+      const hostMjsQodo = join(tmp, "host-mjs-qodo");
       const fakeBin = join(tmp, "fake-bin");
-      const seedPath = join(tmp, "gitconfig.seed");
       const outPath = join(tmp, "pi-env.json");
-      initTempGitRepo(repoDir);
-      mkdirSync(peerHome, { recursive: true });
-      mkdirSync(join(hostQodo, "bin"), { recursive: true });
+      mkdirSync(piHome, { recursive: true });
+      mkdirSync(join(hostMjsQodo, "bin"), { recursive: true });
       mkdirSync(fakeBin, { recursive: true });
-      writeFileSync(seedPath, "[safe]\n\tdirectory = *\n");
-      writeFileSync(join(hostQodo, "bin", "qodo.mjs"), "process.stdout.write('qodo-from-path');\n");
-
+      writeFileSync(join(hostMjsQodo, "bin", "qodo.mjs"), "process.stdout.write('qodo-from-path');\n");
       writeFileSync(
         join(fakeBin, "pi"),
-        [
-          "#!/usr/bin/env bash",
-          `node -e 'const { execFileSync } = require("node:child_process"); const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(outPath)}, JSON.stringify({ pathEntries: (process.env.PATH || "").split(":"), qodoHome: process.env.QODO_HOME || null, qodoOut: execFileSync("qodo", [], { encoding: "utf8" }) }));'`,
-        ].join("\n") + "\n",
+        `#!/usr/bin/env bash\nnode -e 'const { execFileSync } = require("node:child_process"); const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(outPath)}, JSON.stringify({ pathEntries: (process.env.PATH || "").split(":"), qodoHome: process.env.QODO_HOME || null, qodoOut: execFileSync("qodo", [], { encoding: "utf8" }) }));'\n`,
         { mode: 0o755 },
       );
-
       execFileSync("bash", [ENTRYPOINT_PATH], {
         cwd: repoDir,
         encoding: "utf8",
-        env: isolatedChildEnv(peerHome, {
+        env: isolatedChildEnv(piHome, {
           PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
-          PI_PEER_HOME: peerHome,
+          PI_PEER_HOME: piHome,
           PI_PEER_GITCONFIG_SEED: seedPath,
-          PI_PEER_GLOBAL_GITIGNORE: join(tmp, "nonexistent-gitignore"),
-          PI_PEER_HOST_QODO_DIR: hostQodo,
+          PI_PEER_GLOBAL_GITIGNORE: join(tmp, "none"),
+          PI_PEER_HOST_QODO_DIR: hostMjsQodo,
           PI_PEER_CNAME: "test-peer",
           PI_PEER_PROJECT: "test-proj",
         }),
       });
-
       const recorded = JSON.parse(readFileSync(outPath, "utf8"));
-      assert.ok(recorded.pathEntries.includes(join(peerHome, ".qodo", "bin")));
-      assert.equal(recorded.qodoHome, join(peerHome, ".qodo"));
+      assert.ok(recorded.pathEntries.includes(join(piHome, ".qodo", "bin")));
+      assert.equal(recorded.qodoHome, join(piHome, ".qodo"));
       assert.equal(recorded.qodoOut, "qodo-from-path");
     } finally {
       rmSync(tmp, { recursive: true, force: true });

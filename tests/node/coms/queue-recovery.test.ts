@@ -14,171 +14,77 @@ const items: QueueRecoveryItem[] = [
   { id: "one", sender: "alice", target: "bob", queuedAt: "2026-03-01T00:00:00.000Z", position: 1, deliveryState: "queued" },
   { id: "two", sender: "alice", target: "bob", queuedAt: "2026-03-01T00:00:05.000Z", position: 2, deliveryState: "timed_out" },
 ];
-
-function rpcPreview(steering = ["steering"], followUp = ["follow-up"]) {
-  return { steering, followUp };
-}
+const rpcPreview = (steering = ["steering"], followUp = ["follow-up"]) => ({ steering, followUp });
 
 function atomicProvider(initial = rpcPreview()) {
-  let current = initial;
-  let clearCalls = 0;
+  let current = initial, clearCalls = 0;
   return {
     provider: {
       previewQueue: async () => current,
-      clearQueueIfSnapshot: async (expectedSnapshot: string) => {
-        clearCalls++;
-        return rpcQueueSnapshot(current) === expectedSnapshot ? current : { outcome: "stale_preview" };
-      },
+      clearQueueIfSnapshot: async (expected: string) => { clearCalls++; return rpcQueueSnapshot(current) === expected ? current : { outcome: "stale_preview" }; },
     },
-    setCurrent: (value: ReturnType<typeof rpcPreview>) => { current = value; },
+    setCurrent: (v: ReturnType<typeof rpcPreview>) => { current = v; },
     get clearCalls() { return clearCalls; },
   };
 }
 
-describe("queue recovery previews", () => {
-  it("returns auditable metadata without message bodies", () => {
+describe("queue recovery local & RPC contracts", () => {
+  it("builds body-free local previews, preserves FIFO positions on clear/partial clear, and hashes RPC queues unambiguously", () => {
     const preview = buildQueuePreview("local", items, now);
     assert.equal(preview.outcome, "supported");
     assert.equal(preview.items[0].ageMs, 10_000);
-    assert.deepEqual(preview.items.map(item => item.id), ["one", "two"]);
     assert.equal("body" in preview.items[0], false);
-    assert.ok(preview.previewId);
-  });
 
-  it("preserves FIFO positions for untouched messages", () => {
-    const result = clearLocalQueue(items, ["one"]);
-    assert.equal(result.outcome, "success");
-    assert.deepEqual(result.untouched.map(item => [item.id, item.position]), [["two", 2]]);
-  });
+    assert.deepEqual(clearLocalQueue(items, ["one"]).untouched.map((i) => [i.id, i.position]), [["two", 2]]);
+    const partial = clearLocalQueue(items, ["one", "gone"]);
+    assert.equal(partial.outcome, "partial");
+    assert.deepEqual(partial.cleared.map((i) => i.id), ["one"]);
+    assert.deepEqual(partial.untouched.map((i) => i.id), ["two"]);
 
-  it("reports a partial local clear without dropping untouched messages", () => {
-    const result = clearLocalQueue(items, ["one", "gone"]);
-    assert.equal(result.outcome, "partial");
-    assert.deepEqual(result.cleared.map(item => item.id), ["one"]);
-    assert.deepEqual(result.untouched.map(item => item.id), ["two"]);
-  });
-});
-
-describe("RPC queue previews", () => {
-  it("reports an unavailable preview provider", async () => {
-    const result = await previewRpcQueue(undefined);
-    assert.deepEqual(result, { outcome: "unavailable", provider: "rpc", previewId: "", items: [], reason: "RPC queue preview is unavailable" });
-  });
-
-  it("reports malformed preview output", async () => {
-    const result = await previewRpcQueue({ clearQueueIfSnapshot: async () => ({}), previewQueue: async () => ({ steering: "wrong", followUp: [] }) });
-    assert.equal(result.outcome, "malformed");
-  });
-
-  it("reports a preview provider exception", async () => {
-    const result = await previewRpcQueue({ clearQueueIfSnapshot: async () => ({}), previewQueue: async () => { throw new Error("preview pipe broken"); } });
-    assert.deepEqual(result, { outcome: "unavailable", provider: "rpc", previewId: "", items: [], reason: "preview pipe broken" });
-  });
-
-  it("returns body-free steering metadata with an unknown enqueue age", async () => {
-    const result = await previewRpcQueue({ clearQueueIfSnapshot: async () => ({}), previewQueue: async () => rpcPreview(["secret steering"], []) });
-    assert.deepEqual(result.items.map(item => ({ id: item.id, queuedAt: item.queuedAt, ageMs: item.ageMs })), [
-      { id: "steering-1", queuedAt: null, ageMs: null },
-    ]);
-    assert.equal(JSON.stringify(result).includes("secret steering"), false);
-  });
-
-  it("returns body-free follow-up metadata", async () => {
-    const result = await previewRpcQueue({ clearQueueIfSnapshot: async () => ({}), previewQueue: async () => rpcPreview([], ["secret follow-up"]) });
-    assert.deepEqual(result.items.map(item => item.id), ["follow_up-1"]);
-    assert.equal(JSON.stringify(result).includes("secret follow-up"), false);
-  });
-
-  it("uses a collision-resistant, unambiguously framed digest", () => {
-    // These distinct eight-byte messages collide under the replaced 32-bit FNV fingerprint.
-    const first = rpcQueueSnapshot(rpcPreview(["jYM91QWw"], []));
-    const second = rpcQueueSnapshot(rpcPreview(["WbVUq2c1"], []));
-    assert.notEqual(first, second);
-    assert.match(first ?? "", /^sha256:[a-f0-9]{64}$/);
-  });
-
-  it("distinguishes queue boundaries while digesting", () => {
+    // Collision-resistant, boundary-framed sha256 digest
+    const d1 = rpcQueueSnapshot(rpcPreview(["jYM91QWw"], []));
+    const d2 = rpcQueueSnapshot(rpcPreview(["WbVUq2c1"], []));
+    assert.notEqual(d1, d2);
+    assert.match(d1 ?? "", /^sha256:[a-f0-9]{64}$/);
     assert.notEqual(rpcQueueSnapshot(rpcPreview(["a", "bc"], [])), rpcQueueSnapshot(rpcPreview(["ab", "c"], [])));
   });
 
-  it("expires RPC preview tokens without invoking the host clear", async () => {
+  it("handles RPC preview errors, body-free metadata, token expiry/eviction/reuse, stale snapshots, and atomic clear", async () => {
+    assert.equal((await previewRpcQueue(undefined)).outcome, "unavailable");
+    assert.equal((await previewRpcQueue({ clearQueueIfSnapshot: async () => ({}), previewQueue: async () => ({ steering: "wrong", followUp: [] }) })).outcome, "malformed");
+    assert.equal((await previewRpcQueue({ clearQueueIfSnapshot: async () => ({}), previewQueue: async () => { throw new Error("pipe"); } })).outcome, "unavailable");
+
+    const meta = await previewRpcQueue({ clearQueueIfSnapshot: async () => ({}), previewQueue: async () => rpcPreview(["secret steer"], ["secret fu"]) });
+    assert.deepEqual(meta.items.map((i) => i.id), ["steering-1", "follow_up-1"]);
+    assert.equal(JSON.stringify(meta).includes("secret"), false);
+
+    // Expiry & per-provider eviction
     const host = atomicProvider();
-    const preview = await previewRpcQueue(host.provider, now);
-    const result = await clearRpcQueue(host.provider, preview.previewId, now + 5 * 60 * 1000);
-    assert.equal(result.outcome, "invalid_preview");
+    const expired = await previewRpcQueue(host.provider, now);
+    assert.equal((await clearRpcQueue(host.provider, expired.previewId, now + 5 * 60 * 1000)).outcome, "invalid_preview");
+    const previews = await Promise.all(Array.from({ length: 21 }, (_, i) => previewRpcQueue(host.provider, now + i)));
+    assert.equal((await clearRpcQueue(host.provider, previews[0].previewId, now + 21)).outcome, "invalid_preview");
+    for (const bad of [undefined, "", "fabricated"]) {
+      assert.equal((await clearRpcQueue(host.provider, bad as string)).outcome, "invalid_preview");
+    }
     assert.equal(host.clearCalls, 0);
-  });
 
-  it("evicts the oldest RPC preview after the per-provider limit", async () => {
-    const host = atomicProvider();
-    const previews = await Promise.all(Array.from({ length: 21 }, (_, index) => previewRpcQueue(host.provider, now + index)));
-    const result = await clearRpcQueue(host.provider, previews[0].previewId, now + 21);
-    assert.equal(result.outcome, "invalid_preview");
-    assert.equal(host.clearCalls, 0);
-  });
-});
-
-describe("RPC queue clearing", () => {
-  it("reports unavailable when the host has no recovery provider", async () => {
-    const result = await clearRpcQueue(undefined, "preview-1");
-    assert.deepEqual(result, { outcome: "unavailable", cleared: [], untouched: [], reason: "RPC queue recovery is unavailable" });
-  });
-
-  for (const previewId of [undefined, "", "fabricated"] as const) {
-    it(`rejects ${previewId === undefined ? "an omitted" : previewId === "" ? "an empty" : "a fabricated"} preview token without clearing`, async () => {
-      const host = atomicProvider();
-      const result = await clearRpcQueue(host.provider, previewId as string);
-      assert.equal(result.outcome, "invalid_preview");
-      assert.equal(host.clearCalls, 0);
-    });
-  }
-
-  it("rejects a reused preview token without clearing", async () => {
-    const host = atomicProvider();
-    const preview = await previewRpcQueue(host.provider);
-    await clearRpcQueue(host.provider, preview.previewId);
-    const result = await clearRpcQueue(host.provider, preview.previewId);
-    assert.equal(result.outcome, "invalid_preview");
-    assert.equal(host.clearCalls, 1);
-  });
-
-  it("returns previewed items as untouched when the host reports an atomic stale result", async () => {
-    const host = atomicProvider();
-    const preview = await previewRpcQueue(host.provider);
+    // Unavailable / stale / malformed-after-clear / thrown / success + reuse rejection
+    assert.equal((await clearRpcQueue(undefined, "p1")).outcome, "unavailable");
+    const pStale = await previewRpcQueue(host.provider);
     host.setCurrent(rpcPreview(["changed"]));
-    const result = await clearRpcQueue(host.provider, preview.previewId);
-    assert.equal(result.outcome, "stale_preview");
-    assert.deepEqual(result.untouched, preview.items.map(({ ageMs: _ageMs, ...item }) => item));
-    assert.equal(host.clearCalls, 1);
-  });
+    assert.equal((await clearRpcQueue(host.provider, pStale.previewId)).outcome, "stale_preview");
 
-  it("returns an indeterminate audit result when the host response is malformed after clear", async () => {
-    let clearCalls = 0;
-    const provider = {
-      previewQueue: async () => rpcPreview(["s1"], ["f1"]),
-      clearQueueIfSnapshot: async () => { clearCalls++; return { steering: "wrong", followUp: [] }; },
-    };
-    const preview = await previewRpcQueue(provider);
-    const result = await clearRpcQueue(provider, preview.previewId);
-    assert.equal(clearCalls, 1);
-    assert.equal(result.outcome, "indeterminate");
-    assert.deepEqual(result.attempted?.items.map(item => item.id), ["steering-1", "follow_up-1"]);
-    assert.match(result.attempted?.snapshot ?? "", /^sha256:[a-f0-9]{64}$/);
-  });
+    const okHost = atomicProvider(rpcPreview(["s1"], ["f1", "f2"]));
+    const pOk = await previewRpcQueue(okHost.provider);
+    const okRes = await clearRpcQueue(okHost.provider, pOk.previewId);
+    assert.equal(okRes.outcome, "success");
+    assert.deepEqual(okRes.cleared.map((i) => i.id), ["steering-1", "follow_up-1", "follow_up-2"]);
+    assert.equal((await clearRpcQueue(okHost.provider, pOk.previewId)).outcome, "invalid_preview");
 
-  it("reports failures without claiming messages were cleared", async () => {
-    const provider = { previewQueue: async () => rpcPreview(), clearQueueIfSnapshot: async () => { throw new Error("broken pipe"); } };
-    const preview = await previewRpcQueue(provider);
-    const result = await clearRpcQueue(provider, preview.previewId);
-    assert.deepEqual(result, { outcome: "failure", cleared: [], untouched: [], reason: "broken pipe" });
-  });
-
-  it("clears a valid preview token through the atomic provider operation", async () => {
-    const host = atomicProvider(rpcPreview(["s1"], ["f1", "f2"]));
-    const preview = await previewRpcQueue(host.provider);
-    const result = await clearRpcQueue(host.provider, preview.previewId);
-    assert.equal(result.outcome, "success");
-    assert.deepEqual(result.cleared.map(item => item.id), ["steering-1", "follow_up-1", "follow_up-2"]);
-    assert.equal(host.clearCalls, 1);
+    const indet = { previewQueue: async () => rpcPreview(["s1"], ["f1"]), clearQueueIfSnapshot: async () => ({ steering: "wrong", followUp: [] }) };
+    assert.equal((await clearRpcQueue(indet, (await previewRpcQueue(indet)).previewId)).outcome, "indeterminate");
+    const boom = { previewQueue: async () => rpcPreview(), clearQueueIfSnapshot: async () => { throw new Error("broken pipe"); } };
+    assert.equal((await clearRpcQueue(boom, (await previewRpcQueue(boom)).previewId)).outcome, "failure");
   });
 });

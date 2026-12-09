@@ -1,9 +1,5 @@
 /**
  * Regression tests for coms-p2p stale-ctx reload safety and cleanup timers (#1404).
- *
- * In Pi 1.6+, reading `.mode` or `.hasUI` on an extension `ctx` captured before `/reload`
- * or session replacement throws `This extension ctx is stale after session replacement or reload`.
- * These tests verify observable behavior under stale contexts and shutdown using fake timers.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -19,65 +15,15 @@ import { useSupportedPiVersion } from "../helpers/pi-version-env.js";
 useSupportedPiVersion();
 
 const STALE_CTX_ERROR = "This extension ctx is stale after session replacement or reload";
-
-interface FakePi {
-	tools: Map<string, any>;
-	handlers: Map<string, Function>;
-	messages: any[];
-	events: {
-		emit: (event: string, data?: any) => void;
-		on: (event: string, fn: (data?: any) => void) => () => void;
-	};
-	shutdown: () => Promise<void>;
-}
-
-function createFakePi(flags: Record<string, any>): FakePi {
-	const tools = new Map<string, any>();
-	const handlers = new Map<string, Function>();
-	const messages: any[] = [];
-	const listeners = new Map<string, Set<(data?: any) => void>>();
-
-	const events = {
-		emit(event: string, data?: any) {
-			for (const fn of [...(listeners.get(event) ?? [])]) fn(data);
-		},
-		on(event: string, fn: (data?: any) => void) {
-			if (!listeners.has(event)) listeners.set(event, new Set());
-			listeners.get(event)!.add(fn);
-			return () => { listeners.get(event)?.delete(fn); };
-		},
-	};
-
-	return {
-		tools,
-		handlers,
-		messages,
-		events,
-		registerFlag() {},
-		getFlag(name: string) {
-			return flags[name];
-		},
-		registerTool(tool: any) {
-			tools.set(tool.name, tool);
-		},
-		registerCommand() {},
-		registerMessageRenderer() {},
-		getActiveTools() { return []; },
-		getAllTools() { return []; },
-		setActiveTools() {},
-		on(name: string, fn: Function) {
-			handlers.set(name, fn);
-		},
-		sendMessage(msg: any) {
-			messages.push(msg);
-		},
-		async shutdown() {
-			await handlers.get("session_shutdown")?.();
-		},
-	} as any;
-}
-
 const comsEnvRestorers: Array<() => void> = [];
+const startedPeers: Array<{ shutdown: () => Promise<void> }> = [];
+
+afterEach(async () => {
+	for (const p of startedPeers.splice(0)) await p.shutdown();
+	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
+	resetSessionBridge({ all: true });
+	delete (globalThis as any).__piConfigSessionId;
+});
 
 function makeWorkspace(): string {
 	const workspace = makeTempDir("coms-stale-ctx-");
@@ -88,227 +34,96 @@ function makeWorkspace(): string {
 	return workspace;
 }
 
-interface SwitchableCtx {
-	ctx: any;
-	makeStale: () => void;
-}
-
-function makeSwitchableCtx(
-	cwd: string,
-	sessionId: string,
-	assistantText?: () => string,
-): SwitchableCtx {
+function makeSwitchableCtx(cwd: string, sessionId: string, assistantText?: () => string) {
 	let stale = false;
-
 	const ctx: any = {
-		cwd,
-		model: { id: "test-model" },
-		get mode() {
-			if (stale) throw new Error(STALE_CTX_ERROR);
-			return "tui";
-		},
-		get hasUI() {
-			if (stale) throw new Error(STALE_CTX_ERROR);
-			return true;
-		},
-		ui: {
-			notify: () => {},
-			setStatus: () => {},
-			setWidget: () => {},
-			setTheme: () => ({ success: true }),
-			setTitle: () => {},
-		},
+		cwd, model: { id: "m" },
+		get mode() { if (stale) throw new Error(STALE_CTX_ERROR); return "tui"; },
+		get hasUI() { if (stale) throw new Error(STALE_CTX_ERROR); return true; },
+		ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
 		sessionManager: {
-			getSessionId: () => sessionId,
-			getEntries: () => [],
-			getBranch: () =>
-				assistantText
-					? [{ type: "message", message: { role: "assistant", content: [{ type: "text", text: assistantText() }] } }]
-					: [],
+			getSessionId: () => sessionId, getEntries: () => [],
+			getBranch: () => assistantText ? [{ type: "message", message: { role: "assistant", content: [{ type: "text", text: assistantText() }] } }] : [],
 		},
 	};
+	return { ctx, makeStale: () => { stale = true; } };
+}
 
-	return {
-		ctx,
-		makeStale: () => { stale = true; },
+async function waitUntil(pred: () => boolean, timeoutMs = 2_000) {
+	const dl = Date.now() + timeoutMs;
+	while (Date.now() < dl) { if (pred()) return; await new Promise<void>((r) => setImmediate(r)); }
+	throw new Error("Timed out");
+}
+
+async function startPeer(name: string, sessionId: string, project: string, ctx: any) {
+	const tools = new Map<string, any>(), handlers = new Map<string, Function>(), messages: any[] = [];
+	const listeners = new Map<string, Set<(d?: any) => void>>();
+	const events = {
+		emit(ev: string, d?: any) { for (const fn of [...(listeners.get(ev) ?? [])]) fn(d); },
+		on(ev: string, fn: (d?: any) => void) { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev)!.add(fn); return () => listeners.get(ev)?.delete(fn); },
 	};
+	const pi: any = {
+		registerFlag() {}, getFlag: (n: string) => (n === "cname" ? name : n === "project" ? project : undefined),
+		registerTool: (t: any) => tools.set(t.name, t), registerCommand() {}, registerMessageRenderer() {},
+		getActiveTools: () => [], getAllTools: () => [], setActiveTools() {},
+		on: (n: string, fn: Function) => handlers.set(n, fn), sendMessage: (m: any) => messages.push(m), events,
+	};
+	const shutdown = async () => { await handlers.get("session_shutdown")?.(); };
+	startedPeers.push({ shutdown });
+	withSubagentChildEnv(undefined, () => { comsP2p(pi); });
+	(globalThis as any).__piConfigSessionId = sessionId;
+	await handlers.get("session_start")!({}, ctx);
+	return { tools, handlers, messages, events, shutdown };
 }
 
-/** Poll using setImmediate so fake setTimeout timers do not block socket I/O completion. */
-async function waitUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
-		if (await predicate()) return;
-		await new Promise<void>((resolve) => setImmediate(resolve));
-	}
-	throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
-}
-
-const startedPeers: FakePi[] = [];
-
-afterEach(async () => {
-	for (const peer of startedPeers.splice(0)) {
-		await peer.shutdown();
-	}
-	for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
-	resetSessionBridge({ all: true });
-	delete (globalThis as any).__piConfigSessionId;
-});
-
-async function startPeer(opts: {
-	name: string;
-	sessionId: string;
-	project: string;
-	cwd: string;
-	ctx: any;
-}): Promise<FakePi> {
-	const pi = createFakePi({ cname: opts.name, project: opts.project });
-	startedPeers.push(pi);
-	withSubagentChildEnv(undefined, () => {
-		comsP2p(pi as any);
-	});
-	(globalThis as any).__piConfigSessionId = opts.sessionId;
-	await pi.handlers.get("session_start")!({}, opts.ctx);
-	return pi;
-}
-
-describe("coms-p2p stale-ctx reload safety and cleanup timers", { concurrency: false }, () => {
-	it("cancels pending reply cleanup timers on cleanShutdown so no post-shutdown refresh fires", async (t) => {
+describe("coms-p2p stale-ctx reload safety and cleanup timers (#1404)", { concurrency: false }, () => {
+	it("cancels pending reply cleanup timers on cleanShutdown and tolerates stale ctx on timer fire", async (t) => {
 		const workspace = makeWorkspace();
-		const senderCtx = makeSwitchableCtx(workspace, "sender-timer-clear");
-		const receiverCtx = makeSwitchableCtx(workspace, "receiver-timer-clear", () => "done");
+		const s1Ctx = makeSwitchableCtx(workspace, "s-clr"), r1Ctx = makeSwitchableCtx(workspace, "r-clr", () => "done");
+		const s2Ctx = makeSwitchableCtx(workspace, "s-stale"), r2Ctx = makeSwitchableCtx(workspace, "r-stale", () => "ok");
 
-		const sender = await startPeer({
-			name: "sender",
-			sessionId: "sender-timer-clear",
-			project: "p-stale-timers",
-			cwd: workspace,
-			ctx: senderCtx.ctx,
-		});
-		const receiver = await startPeer({
-			name: "receiver",
-			sessionId: "receiver-timer-clear",
-			project: "p-stale-timers",
-			cwd: workspace,
-			ctx: receiverCtx.ctx,
-		});
+		const sender1 = await startPeer("s1", "s-clr", "p-1", s1Ctx.ctx);
+		const receiver1 = await startPeer("r1", "r-clr", "p-1", r1Ctx.ctx);
+		const sender2 = await startPeer("s2", "s-stale", "p-2", s2Ctx.ctx);
+		const receiver2 = await startPeer("r2", "r-stale", "p-2", r2Ctx.ctx);
 
 		t.mock.timers.enable({ apis: ["setTimeout"] });
 		try {
-			const sendRes = await sender.tools.get("coms_send").execute("s1", {
-				target: "receiver",
-				prompt: "ping",
-			});
-			const msgId = sendRes.details.msg_id as string;
+			for (const [s, r, rCtx, target] of [[sender1, receiver1, r1Ctx.ctx, "r1"], [sender2, receiver2, r2Ctx.ctx, "r2"]] as const) {
+				const msgId = (await s.tools.get("coms_send").execute("s", { target, prompt: "ping" })).details.msg_id as string;
+				await waitUntil(() => r.messages.some((m) => m.details?.msg_id === msgId));
+				await r.handlers.get("message_start")!({ message: { role: "custom", details: { msg_id: msgId } } });
+				await r.handlers.get("agent_end")!({}, rCtx);
+				await waitUntil(() => s.messages.some((m) => m.details?.msg_id === msgId));
+			}
 
-			await waitUntil(() => receiver.messages.some((m) => m.details?.msg_id === msgId));
-			await receiver.handlers.get("message_start")!({
-				message: { role: "custom", details: { msg_id: msgId } },
-			});
-			await receiver.handlers.get("agent_end")!({}, receiverCtx.ctx);
-			await waitUntil(() => sender.messages.some((m) => m.details?.msg_id === msgId));
+			// sender1 shuts down -> timer cleared; sender2 ctx turns stale -> timer does not throw
+			await sender1.shutdown();
+			let postShutdownCalls = 0;
+			s1Ctx.ctx.ui.setWidget = () => { postShutdownCalls++; };
+			sender1.events.on("pidash:coms-peers", () => { postShutdownCalls++; });
+			s2Ctx.makeStale();
 
-			await sender.shutdown();
-
-			let postShutdownWidgetCalls = 0;
-			let postShutdownPeerEmits = 0;
-			senderCtx.ctx.ui.setWidget = () => { postShutdownWidgetCalls++; };
-			sender.events.on("pidash:coms-peers", () => { postShutdownPeerEmits++; });
-
-			assert.doesNotThrow(() => {
-				t.mock.timers.tick(PENDING_REPLY_CLEANUP_DELAY_MS + 1_000);
-			});
-			assert.equal(postShutdownWidgetCalls, 0, "no post-shutdown widget refresh may fire");
-			assert.equal(postShutdownPeerEmits, 0, "no post-shutdown peer refresh may emit");
+			assert.doesNotThrow(() => t.mock.timers.tick(PENDING_REPLY_CLEANUP_DELAY_MS + 1_000));
+			assert.equal(postShutdownCalls, 0);
 		} finally {
 			t.mock.timers.reset();
 		}
 	});
 
-	it("does not throw when pending reply cleanup fires after ctx becomes stale", async (t) => {
+	it("skips installPoolWidget and cleanShutdown cleanly when ctx is stale", async () => {
 		const workspace = makeWorkspace();
-		const senderCtx = makeSwitchableCtx(workspace, "sender-stale-refresh");
-		const receiverCtx = makeSwitchableCtx(workspace, "receiver-stale-refresh", () => "reply");
-
-		const sender = await startPeer({
-			name: "sender",
-			sessionId: "sender-stale-refresh",
-			project: "p-stale-refresh",
-			cwd: workspace,
-			ctx: senderCtx.ctx,
-		});
-		const receiver = await startPeer({
-			name: "receiver",
-			sessionId: "receiver-stale-refresh",
-			project: "p-stale-refresh",
-			cwd: workspace,
-			ctx: receiverCtx.ctx,
-		});
-
-		t.mock.timers.enable({ apis: ["setTimeout"] });
-		try {
-			const sendRes = await sender.tools.get("coms_send").execute("s2", {
-				target: "receiver",
-				prompt: "hello",
-			});
-			const msgId = sendRes.details.msg_id as string;
-
-			await waitUntil(() => receiver.messages.some((m) => m.details?.msg_id === msgId));
-			await receiver.handlers.get("message_start")!({
-				message: { role: "custom", details: { msg_id: msgId } },
-			});
-			await receiver.handlers.get("agent_end")!({}, receiverCtx.ctx);
-			await waitUntil(() => sender.messages.some((m) => m.details?.msg_id === msgId));
-
-			// Simulate /reload marking the captured ctx stale before the delayed cleanup fires.
-			senderCtx.makeStale();
-			assert.doesNotThrow(() => {
-				t.mock.timers.tick(PENDING_REPLY_CLEANUP_DELAY_MS + 1_000);
-			});
-		} finally {
-			t.mock.timers.reset();
-		}
-	});
-
-	it("installPoolWidget skips widget setup without throwing on a stale ctx", async () => {
-		const workspace = makeWorkspace();
-		const staleProbe = makeSwitchableCtx(workspace, "stale-install-probe");
+		const probe = makeSwitchableCtx(workspace, "stale-probe");
 		let setWidgetCalls = 0;
+		probe.ctx.ui.setStatus = () => probe.makeStale();
+		probe.ctx.ui.setWidget = () => { setWidgetCalls++; };
 
-		// Flip ctx stale inside setStatus — right before installPoolWidget(ctx) in startPeer —
-		// so installPoolWidget receives a stale ctx directly.
-		staleProbe.ctx.ui.setStatus = () => {
-			staleProbe.makeStale();
-		};
-		staleProbe.ctx.ui.setWidget = () => {
-			setWidgetCalls++;
-		};
+		await assert.doesNotReject(() => startPeer("probe", "stale-probe", "p-install", probe.ctx));
+		assert.equal(setWidgetCalls, 0);
 
-		await assert.doesNotReject(() =>
-			startPeer({
-				name: "probe-peer",
-				sessionId: "stale-install-probe",
-				project: "p-stale-install",
-				cwd: workspace,
-				ctx: staleProbe.ctx,
-			}),
-		);
-
-		assert.equal(setWidgetCalls, 0, "stale ctx must never install the coms-pool widget");
-	});
-
-	it("cleanShutdown does not throw when shutdownCtx becomes stale", async () => {
-		const workspace = makeWorkspace();
-		const peerCtx = makeSwitchableCtx(workspace, "stale-shutdown-peer");
-		const peer = await startPeer({
-			name: "shutdown-peer",
-			sessionId: "stale-shutdown-peer",
-			project: "p-stale-shutdown",
-			cwd: workspace,
-			ctx: peerCtx.ctx,
-		});
-
-		peerCtx.makeStale();
+		const shutdownCtx = makeSwitchableCtx(workspace, "stale-shut");
+		const peer = await startPeer("shut", "stale-shut", "p-shut", shutdownCtx.ctx);
+		shutdownCtx.makeStale();
 		await assert.doesNotReject(() => peer.shutdown());
 	});
 });

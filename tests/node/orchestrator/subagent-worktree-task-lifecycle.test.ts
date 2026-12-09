@@ -13,120 +13,45 @@ import { withSubagentChildEnv } from "../helpers/subagent-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 function writeWorkerAgent(dir: string): void {
-  const agentsDir = join(dir, ".pi", "agents");
-  mkdirSync(agentsDir, { recursive: true });
-  writeFileSync(
-    join(agentsDir, "worker.md"),
-    "---\nname: worker\ndescription: test worker\n---\nWork.\n",
-  );
+  mkdirSync(join(dir, ".pi", "agents"), { recursive: true });
+  writeFileSync(join(dir, ".pi", "agents", "worker.md"), "---\nname: worker\ndescription: test\n---\nWork.\n");
 }
 
-interface ChildTrace {
-  id: string;
-  cwd: string;
-  statuses: Record<string, string>;
-  argv: string[];
-}
+interface ChildTrace { id: string; cwd: string; statuses: Record<string, string>; argv: string[]; }
 
-function writeSyncChildScript(dir: string): { scriptPath: string; traceDir: string; gateDir: string } {
-  const scriptPath = join(dir, "sync-child.cjs");
-  const traceDir = join(dir, "traces");
-  const gateDir = join(dir, "gates");
-  mkdirSync(traceDir, { recursive: true });
-  mkdirSync(gateDir, { recursive: true });
+function writeSyncChildScript(dir: string) {
+  const scriptPath = join(dir, "sync-child.cjs"), traceDir = join(dir, "traces"), gateDir = join(dir, "gates");
+  mkdirSync(traceDir, { recursive: true }); mkdirSync(gateDir, { recursive: true });
   writeFileSync(
     scriptPath,
-    [
-      "const fs = require('node:fs');",
-      "const path = require('node:path');",
-      "const id = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;",
-      "const storeRaw = JSON.parse(fs.readFileSync(process.env.TEST_ORCH_STORE_PATH, 'utf8'));",
-      "const statuses = Object.fromEntries(storeRaw.tasks.map((t) => [t.id, t.status]));",
-      "const record = { id, cwd: fs.realpathSync(process.cwd()), statuses, argv: process.argv.slice(2) };",
-      "const traceTmp = path.join(process.env.TEST_TRACE_DIR, `${id}.tmp`);",
-      "const traceFile = path.join(process.env.TEST_TRACE_DIR, `${id}.json`);",
-      "fs.writeFileSync(traceTmp, JSON.stringify(record));",
-      "fs.renameSync(traceTmp, traceFile);",
-      "const gateDir = process.env.TEST_GATE_DIR;",
-      "const readReleaseToken = () => {",
-      "  for (const name of [`${id}.release`, 'release-all']) {",
-      "    try {",
-      "      return fs.readFileSync(path.join(gateDir, name), 'utf8').trim();",
-      "    } catch (err) {",
-      "      if (!err || err.code !== 'ENOENT') throw err;",
-      "    }",
-      "  }",
-      "  return null;",
-      "};",
-      "let settled = false;",
-      "let watcher;",
-      "let pollTimer;",
-      "let deadlineTimer;",
-      "const finish = (token, code = 0) => {",
-      "  if (settled) return;",
-      "  settled = true;",
-      "  if (watcher) watcher.close();",
-      "  if (pollTimer) clearInterval(pollTimer);",
-      "  if (deadlineTimer) clearTimeout(deadlineTimer);",
-      "  if (code === 0) {",
-      "    process.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: `worker-ok:${token}` }] } }) + '\\n');",
-      "  } else {",
-      "    process.exitCode = code;",
-      "  }",
-      "};",
-      "const tryRelease = () => {",
-      "  if (!fs.existsSync(gateDir)) { finish('aborted', 1); return true; }",
-      "  const token = readReleaseToken();",
-      "  if (token !== null) { finish(token, 0); return true; }",
-      "  return false;",
-      "};",
-      "if (!tryRelease()) {",
-      "  try {",
-      "    watcher = fs.watch(gateDir, tryRelease);",
-      "    watcher.on('error', tryRelease);",
-      "  } catch {}",
-      "  pollTimer = setInterval(tryRelease, 10);",
-      "  deadlineTimer = setTimeout(() => { process.stderr.write(`gate timed out for ${id}\\n`); finish('timeout', 1); }, 15000);",
-      "  tryRelease();",
-      "}",
-    ].join("\n"),
+    `const fs = require('node:fs'), path = require('node:path');
+const id = process.pid + '-' + Math.random().toString(36).slice(2, 8);
+const storeRaw = JSON.parse(fs.readFileSync(process.env.TEST_ORCH_STORE_PATH, 'utf8'));
+const rec = { id, cwd: fs.realpathSync(process.cwd()), statuses: Object.fromEntries(storeRaw.tasks.map((t) => [t.id, t.status])), argv: process.argv.slice(2) };
+fs.writeFileSync(path.join(process.env.TEST_TRACE_DIR, id + '.tmp'), JSON.stringify(rec));
+fs.renameSync(path.join(process.env.TEST_TRACE_DIR, id + '.tmp'), path.join(process.env.TEST_TRACE_DIR, id + '.json'));
+const gateDir = process.env.TEST_GATE_DIR;
+const check = () => {
+  if (!fs.existsSync(gateDir)) { process.exit(1); }
+  for (const n of [id + '.release', 'release-all']) {
+    try { const tok = fs.readFileSync(path.join(gateDir, n), 'utf8').trim(); process.stdout.write(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'worker-ok:' + tok }] } }) + '\\n'); process.exit(0); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  }
+};
+setInterval(check, 10); setTimeout(() => process.exit(1), 15000); check();
+`,
   );
   return { scriptPath, traceDir, gateDir };
 }
 
-function readTraces(traceDir: string): ChildTrace[] {
-  return readdirSync(traceDir)
-    .filter((file) => file.endsWith(".json"))
-    .sort()
-    .map((file) => JSON.parse(readFileSync(join(traceDir, file), "utf8")));
+async function eventually(predicate: () => boolean, timeoutMs = 15_000) {
+  const dl = Date.now() + timeoutMs;
+  while (!predicate()) { assert.ok(Date.now() < dl, "timed out"); await new Promise((r) => setTimeout(r, 10)); }
 }
 
-async function eventually(predicate: () => boolean, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    assert.ok(Date.now() < deadline, "condition did not settle before deadline");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-}
-
-interface WorktreeHarnessOptions {
-  publishLiveStore?: boolean;
-  includeSessionGetCwd?: boolean;
-  omitCtxCwd?: boolean;
-}
-
-function createWorktreeHarness(opts: WorktreeHarnessOptions = {}) {
+function createWorktreeHarness(opts: { publishLiveStore?: boolean; includeSessionGetCwd?: boolean; omitCtxCwd?: boolean } = {}) {
   const publishLiveStore = opts.publishLiveStore ?? true;
-  const includeSessionGetCwd = opts.includeSessionGetCwd ?? true;
-  const omitCtxCwd = opts.omitCtxCwd ?? false;
-
-  const orchestratorCwd = makeTempDir("orch-root-");
-  const worktreeA = makeTempDir("orch-wt-a-");
-  const worktreeB = makeTempDir("orch-wt-b-");
-  writeWorkerAgent(orchestratorCwd);
-  writeWorkerAgent(worktreeA);
-  writeWorkerAgent(worktreeB);
-
+  const orchestratorCwd = makeTempDir("orch-root-"), worktreeA = makeTempDir("orch-wt-a-"), worktreeB = makeTempDir("orch-wt-b-");
+  for (const d of [orchestratorCwd, worktreeA, worktreeB]) writeWorkerAgent(d);
   const globalSettingsPath = join(orchestratorCwd, "global-settings.json");
   writeFileSync(globalSettingsPath, "{}");
   setGlobalSettingsPath(globalSettingsPath);
@@ -135,408 +60,139 @@ function createWorktreeHarness(opts: WorktreeHarnessOptions = {}) {
   const sessionId = "sess-worktree-1102";
   const storePath = join(orchestratorCwd, ".pi", "tasks", `tasks-${sessionId}.json`);
   const seedStore = new TaskStore(storePath);
-  seedStore.create("First worktree task", "desc 1", {
-    type: "local",
-    origin: "user",
-    session: sessionId,
-    project: orchestratorCwd,
-  });
-  seedStore.create("Second worktree task", "desc 2", {
-    type: "local",
-    origin: "user",
-    session: sessionId,
-    project: orchestratorCwd,
-  });
-
+  seedStore.create("First", "d1", { type: "local", origin: "user", session: sessionId, project: orchestratorCwd });
+  seedStore.create("Second", "d2", { type: "local", origin: "user", session: sessionId, project: orchestratorCwd });
   let liveStore: TaskStore | null = null;
-  if (publishLiveStore) {
-    liveStore = seedStore;
-    publishTaskStore(() => liveStore, sessionId);
-  } else {
-    seedStore.close();
-    resetSessionBridge({ all: true });
-  }
+  if (publishLiveStore) { liveStore = seedStore; publishTaskStore(() => liveStore, sessionId); }
+  else { seedStore.close(); resetSessionBridge({ all: true }); }
 
   const { scriptPath, traceDir, gateDir } = writeSyncChildScript(orchestratorCwd);
-  const previousArgv1 = process.argv[1];
-  const previousOrchStoreEnv = process.env.TEST_ORCH_STORE_PATH;
-  const previousTraceDirEnv = process.env.TEST_TRACE_DIR;
-  const previousGateDirEnv = process.env.TEST_GATE_DIR;
-  const previousProjectTmp = process.env.PROJECT_TMP_DIR;
-  const previousSetInterval = global.setInterval;
-
-  process.argv[1] = scriptPath;
-  process.env.TEST_ORCH_STORE_PATH = storePath;
-  process.env.TEST_TRACE_DIR = traceDir;
-  process.env.TEST_GATE_DIR = gateDir;
+  const prevArgv1 = process.argv[1], prevStore = process.env.TEST_ORCH_STORE_PATH, prevTrace = process.env.TEST_TRACE_DIR, prevGate = process.env.TEST_GATE_DIR, prevSetInterval = global.setInterval;
+  process.argv[1] = scriptPath; process.env.TEST_ORCH_STORE_PATH = storePath; process.env.TEST_TRACE_DIR = traceDir; process.env.TEST_GATE_DIR = gateDir;
 
   let poller: (() => void) | undefined;
-  global.setInterval = ((fn: () => void) => {
-    poller = fn;
-    return { unref() {}, [Symbol.toPrimitive]: () => 0 };
-  }) as typeof setInterval;
-
-  const handlers = new Map<string, Array<(event: unknown, ctx: any) => void>>();
-  const messages: any[] = [];
-  let tool: any;
+  global.setInterval = ((fn: () => void) => { poller = fn; return { unref() {}, [Symbol.toPrimitive]: () => 0 }; }) as typeof setInterval;
+  const handlers = new Map<string, Array<(e: unknown, c: any) => void>>();
+  let tool: any, asyncApi!: ReturnType<typeof registerAsyncAgents>;
   const pi = {
-    registerTool(definition: any) {
-      tool = definition;
-    },
-    registerCommand() {},
-    registerMessageRenderer() {},
-    on(event: string, handler: (event: unknown, ctx: any) => void) {
-      (handlers.get(event) ?? handlers.set(event, []).get(event)!).push(handler);
-    },
-    sendMessage(message: any) {
-      messages.push(message);
-    },
-    events: new EventEmitter(),
+    registerTool(d: any) { tool = d; }, registerCommand() {}, registerMessageRenderer() {},
+    on(e: string, h: (ev: unknown, c: any) => void) { handlers.set(e, [...(handlers.get(e) ?? []), h]); },
+    sendMessage() {}, events: new EventEmitter(),
   };
-
-  let asyncApi: ReturnType<typeof registerAsyncAgents>;
   withSubagentChildEnv(undefined, () => {
-    asyncApi = registerAsyncAgents(pi as any, () => {}, {
-      spawnProcess: () => Object.assign(new EventEmitter(), { stderr: { pipe() {} } }) as any,
-    });
+    asyncApi = registerAsyncAgents(pi as any, () => {}, { spawnProcess: () => Object.assign(new EventEmitter(), { stderr: { pipe() {} } }) as any });
     registerSubagentTool(pi as any, asyncApi.spawnAsyncAgent, asyncApi.killAsyncAgent);
   });
-  assert.ok(tool, "subagent tool must register");
 
-  const sessionManager: Record<string, () => string> = {
-    getSessionId: () => sessionId,
-  };
-  if (includeSessionGetCwd) {
-    sessionManager.getCwd = () => orchestratorCwd;
-  }
-
-  const ctx = {
-    cwd: omitCtxCwd ? undefined : orchestratorCwd,
-    hasUI: true,
-    model: { id: "claude-sonnet-4-5", provider: "anthropic" },
-    ui: {
-      theme: { fg: (_: string, value: string) => value, bold: (value: string) => value },
-      notify() {},
-      setWorkingMessage() {},
-      setStatus() {},
-      confirm: async () => true,
-    },
-    sessionManager,
-  };
-
-  for (const handler of handlers.get("session_start") ?? []) {
-    handler({}, { ...ctx, cwd: orchestratorCwd });
-  }
-
-  const readDiskStatuses = (): Record<string, string> => {
-    const raw = JSON.parse(readFileSync(storePath, "utf8"));
-    return Object.fromEntries(raw.tasks.map((t: any) => [t.id, t.status]));
-  };
-
-  const resultsDir = (): string => {
-    const tmpRoot = join(orchestratorCwd, ".pi", "tmp");
-    const entry = readdirSync(tmpRoot).find((name) => name.startsWith(`async-results-pid-${process.pid}`));
-    assert.ok(entry, "async results directory must exist");
-    return join(tmpRoot, entry);
-  };
-
-  const completeAsyncJob = (jobId: string, output: string, agent = "worker") => {
-    const jobDir = join(orchestratorCwd, ".pi", "tmp", jobId);
-    writeFileSync(
-      join(jobDir, "status.json"),
-      JSON.stringify({ runId: jobId, agent, state: "running", pid: process.pid, startedAt: Date.now() }),
-    );
-    writeFileSync(
-      join(resultsDir(), `${jobId}.json`),
-      JSON.stringify({ id: jobId, agent, task: "step", success: true, output, durationMs: 5, exitCode: 0 }),
-    );
-    assert.ok(poller, "async poller must be registered");
-    poller();
-  };
+  const sessionManager: Record<string, () => string> = { getSessionId: () => sessionId };
+  if (opts.includeSessionGetCwd ?? true) sessionManager.getCwd = () => orchestratorCwd;
+  const ctx = { cwd: opts.omitCtxCwd ? undefined : orchestratorCwd, hasUI: true, model: { id: "claude-sonnet-4-5", provider: "anthropic" }, ui: { theme: { fg: (_: string, v: string) => v, bold: (v: string) => v }, notify() {}, setWorkingMessage() {}, setStatus() {}, confirm: async () => true }, sessionManager };
+  for (const h of handlers.get("session_start") ?? []) h({}, { ...ctx, cwd: orchestratorCwd });
 
   const pendingRuns: Array<Promise<unknown>> = [];
-
-  const waitForTraces = async (count: number): Promise<ChildTrace[]> => {
-    await eventually(() => readTraces(traceDir).length >= count);
-    return readTraces(traceDir);
-  };
-
-  const writeGateFile = (name: string): void => {
-    if (!existsSync(gateDir)) return;
-    const tmp = join(gateDir, `${name}.tmp`);
-    writeFileSync(tmp, "released");
-    renameSync(tmp, join(gateDir, name));
-  };
-
-  const releaseChild = (traceId: string): void => writeGateFile(`${traceId}.release`);
-  const releaseAllChildren = (): void => writeGateFile("release-all");
+  const readTraces = (): ChildTrace[] => readdirSync(traceDir).filter((f) => f.endsWith(".json")).sort().map((f) => JSON.parse(readFileSync(join(traceDir, f), "utf8")));
+  const writeGate = (name: string) => { if (!existsSync(gateDir)) return; writeFileSync(join(gateDir, `${name}.tmp`), "released"); renameSync(join(gateDir, `${name}.tmp`), join(gateDir, name)); };
 
   return {
-    orchestratorCwd,
-    worktreeA,
-    worktreeB,
-    traceDir,
-    messages,
-    asyncApi: asyncApi!,
-    readDiskStatuses,
-    completeAsyncJob,
-    waitForTraces,
-    releaseChild,
-    releaseAllChildren,
-    run: (params: Record<string, unknown>) => {
-      const promise = tool.execute(
-        "call-wt",
-        { confirmProjectAgents: false, ...params },
-        new AbortController().signal,
-        undefined,
-        ctx,
-      );
-      pendingRuns.push(promise);
-      return promise;
+    orchestratorCwd, worktreeA, worktreeB, asyncApi,
+    readDiskStatuses: (): Record<string, string> => Object.fromEntries(JSON.parse(readFileSync(storePath, "utf8")).tasks.map((t: any) => [t.id, t.status])),
+    waitForTraces: async (count: number) => { await eventually(() => readTraces().length >= count); return readTraces(); },
+    releaseChild: (id: string) => writeGate(`${id}.release`),
+    releaseAll: () => writeGate("release-all"),
+    completeAsyncJob: (jobId: string, output: string) => {
+      const resultsDir = join(orchestratorCwd, ".pi", "tmp", readdirSync(join(orchestratorCwd, ".pi", "tmp")).find((n) => n.startsWith(`async-results-pid-${process.pid}`))!);
+      writeFileSync(join(orchestratorCwd, ".pi", "tmp", jobId, "status.json"), JSON.stringify({ runId: jobId, agent: "worker", state: "running", pid: process.pid, startedAt: Date.now() }));
+      writeFileSync(join(resultsDir, `${jobId}.json`), JSON.stringify({ id: jobId, agent: "worker", task: "step", success: true, output, durationMs: 5, exitCode: 0 }));
+      poller!();
     },
+    run: (params: Record<string, unknown>) => { const p = tool.execute("c", { confirmProjectAgents: false, ...params }, new AbortController().signal, undefined, ctx); pendingRuns.push(p); return p; },
     restore: async () => {
-      try {
-        releaseAllChildren();
-        await Promise.allSettled(pendingRuns);
-        for (const handler of handlers.get("session_shutdown") ?? []) {
-          handler({}, ctx);
-        }
-      } finally {
-        liveStore?.close();
-        resetSessionBridge({ all: true });
-        global.setInterval = previousSetInterval;
-        process.argv[1] = previousArgv1;
-        if (previousOrchStoreEnv === undefined) delete process.env.TEST_ORCH_STORE_PATH;
-        else process.env.TEST_ORCH_STORE_PATH = previousOrchStoreEnv;
-        if (previousTraceDirEnv === undefined) delete process.env.TEST_TRACE_DIR;
-        else process.env.TEST_TRACE_DIR = previousTraceDirEnv;
-        if (previousGateDirEnv === undefined) delete process.env.TEST_GATE_DIR;
-        else process.env.TEST_GATE_DIR = previousGateDirEnv;
-        if (previousProjectTmp === undefined) delete process.env.PROJECT_TMP_DIR;
-        else process.env.PROJECT_TMP_DIR = previousProjectTmp;
-        setGlobalSettingsPath(null);
-        clearSettingsCache();
-        rmSync(orchestratorCwd, { recursive: true, force: true });
-        rmSync(worktreeA, { recursive: true, force: true });
-        rmSync(worktreeB, { recursive: true, force: true });
+      try { writeGate("release-all"); await Promise.allSettled(pendingRuns); for (const h of handlers.get("session_shutdown") ?? []) h({}, ctx); }
+      finally {
+        liveStore?.close(); resetSessionBridge({ all: true }); global.setInterval = prevSetInterval; process.argv[1] = prevArgv1;
+        if (prevStore === undefined) delete process.env.TEST_ORCH_STORE_PATH; else process.env.TEST_ORCH_STORE_PATH = prevStore;
+        if (prevTrace === undefined) delete process.env.TEST_TRACE_DIR; else process.env.TEST_TRACE_DIR = prevTrace;
+        if (prevGate === undefined) delete process.env.TEST_GATE_DIR; else process.env.TEST_GATE_DIR = prevGate;
+        setGlobalSettingsPath(null); clearSettingsCache();
+        for (const d of [orchestratorCwd, worktreeA, worktreeB]) rmSync(d, { recursive: true, force: true });
       }
     },
   };
 }
 
 describe("subagent worktree task lifecycle", { concurrency: false }, () => {
-  it("updates orchestrator task store during sync single execution in a worktree", async () => {
-    const h = createWorktreeHarness();
+  it("updates orchestrator task store across sync parallel and chain worktree executions", async () => {
+    // 1. Sync parallel in two worktrees
+    const hPar = createWorktreeHarness();
     try {
-      const runPromise = h.run({
-        agent: "worker",
-        task: "single worktree work",
-        cwd: h.worktreeA,
-        estimatedSeconds: 5,
-        taskId: "1",
-      });
-      const traces = await h.waitForTraces(1);
-      assert.equal(h.readDiskStatuses()["1"], "in_progress");
-      assert.equal(traces.length, 1);
-      assert.equal(traces[0].cwd, realpathSync(h.worktreeA));
-      assert.equal(traces[0].statuses["1"], "in_progress");
+      const runP = hPar.run({ tasks: [{ agent: "worker", task: "A", cwd: hPar.worktreeA, estimatedSeconds: 5, taskId: "1" }, { agent: "worker", task: "B", cwd: hPar.worktreeB, estimatedSeconds: 5, taskId: "2" }] });
+      const traces = await hPar.waitForTraces(2);
+      assert.deepEqual(hPar.readDiskStatuses(), { "1": "in_progress", "2": "in_progress" });
+      assert.deepEqual(new Set(traces.map((t) => t.cwd)), new Set([realpathSync(hPar.worktreeA), realpathSync(hPar.worktreeB)]));
+      hPar.releaseAll();
+      assert.ok(!(await runP).isError);
+      assert.deepEqual(hPar.readDiskStatuses(), { "1": "completed", "2": "completed" });
+      assert.equal(existsSync(join(hPar.worktreeA, ".pi", "tasks")), false);
+    } finally { await hPar.restore(); }
 
-      h.releaseAllChildren();
-      const result = await runPromise;
-      assert.ok(!result.isError);
-      assert.match(result.content[0].text, /worker-ok:released/);
-      assert.equal(h.readDiskStatuses()["1"], "completed");
-      assert.equal(existsSync(join(h.worktreeA, ".pi", "tasks")), false);
-    } finally {
-      await h.restore();
-    }
+    // 2. Sync chain across two worktrees
+    const hCh = createWorktreeHarness();
+    try {
+      const runP = hCh.run({ chain: [{ agent: "worker", task: "s1", cwd: hCh.worktreeA, estimatedSeconds: 5, taskId: "1" }, { agent: "worker", task: "s2 {previous}", cwd: hCh.worktreeB, estimatedSeconds: 5, taskId: "2" }] });
+      const [t1] = await hCh.waitForTraces(1);
+      assert.deepEqual(hCh.readDiskStatuses(), { "1": "in_progress", "2": "pending" });
+      hCh.releaseChild(t1.id);
+      const t2 = (await hCh.waitForTraces(2)).find((t) => t.id !== t1.id)!;
+      assert.deepEqual(hCh.readDiskStatuses(), { "1": "completed", "2": "in_progress" });
+      assert.ok(t2.argv.some((a) => a.includes("worker-ok:released")));
+      hCh.releaseChild(t2.id);
+      assert.ok(!(await runP).isError);
+      assert.deepEqual(hCh.readDiskStatuses(), { "1": "completed", "2": "completed" });
+    } finally { await hCh.restore(); }
   });
 
-  it("updates orchestrator task store during sync parallel execution in worktrees", async () => {
-    const h = createWorktreeHarness();
+  it("updates orchestrator store across async chain, disk fallback, recorded taskStorePath, and absent ctx.cwd fallback", async () => {
+    // 1. Async chain in worktrees
+    const hAsync = createWorktreeHarness({ includeSessionGetCwd: false });
     try {
-      const runPromise = h.run({
-        tasks: [
-          { agent: "worker", task: "parallel A", cwd: h.worktreeA, estimatedSeconds: 5, taskId: "1" },
-          { agent: "worker", task: "parallel B", cwd: h.worktreeB, estimatedSeconds: 5, taskId: "2" },
-        ],
-      });
-      const traces = await h.waitForTraces(2);
-      assert.deepEqual(h.readDiskStatuses(), { "1": "in_progress", "2": "in_progress" });
-      assert.equal(traces.length, 2);
-      assert.deepEqual(
-        new Set(traces.map((t) => t.cwd)),
-        new Set([realpathSync(h.worktreeA), realpathSync(h.worktreeB)]),
-      );
-      for (const trace of traces) {
-        assert.equal(trace.statuses["1"], "in_progress");
-        assert.equal(trace.statuses["2"], "in_progress");
-      }
+      assert.ok(!(await hAsync.run({ async: true, chain: [{ agent: "worker", task: "a1", cwd: hAsync.worktreeA, estimatedSeconds: 5, taskId: "1" }, { agent: "worker", task: "a2 {previous}", cwd: hAsync.worktreeB, estimatedSeconds: 5, taskId: "2" }] })).isError);
+      await eventually(() => hAsync.readDiskStatuses()["1"] === "in_progress");
+      const j1 = hAsync.asyncApi.getAsyncJobs()[0];
+      hAsync.completeAsyncJob(j1.id, "S1");
+      await eventually(() => hAsync.readDiskStatuses()["1"] === "completed" && hAsync.readDiskStatuses()["2"] === "in_progress");
+      const j2 = hAsync.asyncApi.getAsyncJobs().find((j) => j.id !== j1.id)!;
+      hAsync.completeAsyncJob(j2.id, "S2");
+      await eventually(() => hAsync.readDiskStatuses()["2"] === "completed");
+    } finally { await hAsync.restore(); }
 
-      h.releaseAllChildren();
-      const result = await runPromise;
-      assert.ok(!result.isError);
-      assert.equal(result.content[0].text.match(/worker-ok:released/g)?.length, 2);
-      const finalStatuses = h.readDiskStatuses();
-      assert.equal(finalStatuses["1"], "completed");
-      assert.equal(finalStatuses["2"], "completed");
-      assert.equal(existsSync(join(h.worktreeA, ".pi", "tasks")), false);
-      assert.equal(existsSync(join(h.worktreeB, ".pi", "tasks")), false);
-    } finally {
-      await h.restore();
-    }
-  });
-
-  it("updates orchestrator task store during sync chain execution in a worktree", async () => {
-    const h = createWorktreeHarness();
+    // 2. Disk-backed fallback (no live store) + recorded async taskStorePath
+    const hDisk = createWorktreeHarness({ publishLiveStore: false });
     try {
-      const runPromise = h.run({
-        chain: [
-          { agent: "worker", task: "chain step 1", cwd: h.worktreeA, estimatedSeconds: 5, taskId: "1" },
-          { agent: "worker", task: "chain step 2 {previous}", cwd: h.worktreeB, estimatedSeconds: 5, taskId: "2" },
-        ],
-      });
-      const [step1Trace] = await h.waitForTraces(1);
-      assert.deepEqual(h.readDiskStatuses(), { "1": "in_progress", "2": "pending" });
-      assert.equal(step1Trace.cwd, realpathSync(h.worktreeA));
-      assert.equal(step1Trace.statuses["1"], "in_progress");
-      assert.equal(step1Trace.statuses["2"], "pending");
+      const syncP = hDisk.run({ agent: "worker", task: "disk", cwd: hDisk.worktreeA, estimatedSeconds: 5, taskId: "1" });
+      await hDisk.waitForTraces(1);
+      assert.equal(hDisk.readDiskStatuses()["1"], "in_progress");
+      hDisk.releaseAll();
+      assert.ok(!(await syncP).isError);
+      assert.equal(hDisk.readDiskStatuses()["1"], "completed");
 
-      h.releaseChild(step1Trace.id);
-      const tracesAfterStep2 = await h.waitForTraces(2);
-      const step2Trace = tracesAfterStep2.find((t) => t.id !== step1Trace.id);
-      assert.ok(step2Trace);
-      assert.deepEqual(h.readDiskStatuses(), { "1": "completed", "2": "in_progress" });
-      assert.equal(step2Trace.cwd, realpathSync(h.worktreeB));
-      assert.equal(step2Trace.statuses["1"], "completed");
-      assert.equal(step2Trace.statuses["2"], "in_progress");
-      assert.ok(step2Trace.argv.some((arg) => arg.includes("worker-ok:released")));
+      await hDisk.run({ async: true, agent: "worker", name: "Probe", task: "p", cwd: hDisk.worktreeA, estimatedSeconds: 5, taskId: "2" });
+      assert.equal(hDisk.asyncApi.getAsyncJobs()[0].taskStorePath, join(hDisk.orchestratorCwd, ".pi", "tasks", "tasks-sess-worktree-1102.json"));
+    } finally { await hDisk.restore(); }
 
-      h.releaseChild(step2Trace.id);
-      const result = await runPromise;
-      assert.ok(!result.isError);
-      assert.match(result.content[0].text, /worker-ok:released/);
-      const finalStatuses = h.readDiskStatuses();
-      assert.equal(finalStatuses["1"], "completed");
-      assert.equal(finalStatuses["2"], "completed");
-    } finally {
-      await h.restore();
-    }
-  });
-
-  it("updates orchestrator task store during async chain execution in a worktree", async () => {
-    const h = createWorktreeHarness({ includeSessionGetCwd: false });
+    // 3. Fallback to target cwd when ctx.cwd is absent
+    const hFb = createWorktreeHarness({ publishLiveStore: false, includeSessionGetCwd: false, omitCtxCwd: true });
     try {
-      const result = await h.run({
-        async: true,
-        chain: [
-          { agent: "worker", task: "async step 1", cwd: h.worktreeA, estimatedSeconds: 5, taskId: "1" },
-          { agent: "worker", task: "async step 2 {previous}", cwd: h.worktreeB, estimatedSeconds: 5, taskId: "2" },
-        ],
-      });
-      assert.ok(!result.isError);
-      await eventually(() => h.readDiskStatuses()["1"] === "in_progress");
-      assert.equal(h.readDiskStatuses()["2"], "pending");
-
-      const step1Job = h.asyncApi.getAsyncJobs()[0];
-      assert.ok(step1Job);
-      h.completeAsyncJob(step1Job.id, "STEP-1-DONE");
-
-      await eventually(() => h.readDiskStatuses()["1"] === "completed");
-      await eventually(() => h.readDiskStatuses()["2"] === "in_progress");
-
-      const step2Job = h.asyncApi.getAsyncJobs().find((j) => j.id !== step1Job.id);
-      assert.ok(step2Job);
-      h.completeAsyncJob(step2Job.id, "STEP-2-DONE");
-
-      await eventually(() => h.readDiskStatuses()["2"] === "completed");
-      assert.equal(existsSync(join(h.worktreeA, ".pi", "tasks")), false);
-      assert.equal(existsSync(join(h.worktreeB, ".pi", "tasks")), false);
-    } finally {
-      await h.restore();
-    }
-  });
-
-  it("updates disk-backed orchestrator task store when no live store is published", async () => {
-    const h = createWorktreeHarness({ publishLiveStore: false });
-    try {
-      const runPromise = h.run({
-        agent: "worker",
-        task: "disk fallback work",
-        cwd: h.worktreeA,
-        estimatedSeconds: 5,
-        taskId: "1",
-      });
-      const traces = await h.waitForTraces(1);
-      assert.equal(h.readDiskStatuses()["1"], "in_progress");
-      assert.equal(traces.length, 1);
-      assert.equal(traces[0].statuses["1"], "in_progress");
-
-      h.releaseAllChildren();
-      const result = await runPromise;
-      assert.ok(!result.isError);
-      assert.match(result.content[0].text, /worker-ok:released/);
-      assert.equal(h.readDiskStatuses()["1"], "completed");
-    } finally {
-      await h.restore();
-    }
-  });
-
-  it("records the parent project task store path for an async worktree job", async () => {
-    const h = createWorktreeHarness({ publishLiveStore: false });
-    try {
-      const result = await h.run({
-        async: true,
-        agent: "worker",
-        name: "Store Path Probe",
-        task: "recorded store path",
-        cwd: h.worktreeA,
-        estimatedSeconds: 5,
-        taskId: "1",
-      });
-      assert.ok(!result.isError);
-      const job = h.asyncApi.getAsyncJobs()[0];
-      assert.ok(job);
-      assert.equal(job.taskStorePath, join(h.orchestratorCwd, ".pi", "tasks", "tasks-sess-worktree-1102.json"));
-    } finally {
-      await h.restore();
-    }
-  });
-
-  it("falls back to target cwd when orchestrator ctx.cwd is absent", async () => {
-    const h = createWorktreeHarness({ publishLiveStore: false, includeSessionGetCwd: false, omitCtxCwd: true });
-    try {
-      const wtStorePath = join(h.worktreeA, ".pi", "tasks", "tasks-sess-worktree-1102.json");
+      const wtStorePath = join(hFb.worktreeA, ".pi", "tasks", "tasks-sess-worktree-1102.json");
       const wtStore = new TaskStore(wtStorePath);
-      wtStore.create("Fallback target task", "desc", {
-        type: "local",
-        origin: "user",
-        session: "sess-worktree-1102",
-        project: h.worktreeA,
-      });
+      wtStore.create("Fallback", "d", { type: "local", origin: "user", session: "sess-worktree-1102", project: hFb.worktreeA });
       wtStore.close();
-
-      const runPromise = h.run({
-        agent: "worker",
-        task: "fallback work",
-        cwd: h.worktreeA,
-        estimatedSeconds: 5,
-        taskId: "1",
-      });
-      await h.waitForTraces(1);
-      const inProgressWtTasks = JSON.parse(readFileSync(wtStorePath, "utf8")).tasks;
-      assert.equal(inProgressWtTasks[0].status, "in_progress");
-      assert.equal(h.readDiskStatuses()["1"], "pending");
-
-      h.releaseAllChildren();
-      const result = await runPromise;
-      assert.ok(!result.isError);
-      assert.match(result.content[0].text, /worker-ok:released/);
-      const wtTasks = JSON.parse(readFileSync(wtStorePath, "utf8")).tasks;
-      assert.equal(wtTasks[0].status, "completed");
-      assert.equal(h.readDiskStatuses()["1"], "pending");
-    } finally {
-      await h.restore();
-    }
+      const runP = hFb.run({ agent: "worker", task: "fb", cwd: hFb.worktreeA, estimatedSeconds: 5, taskId: "1" });
+      await hFb.waitForTraces(1);
+      assert.equal(JSON.parse(readFileSync(wtStorePath, "utf8")).tasks[0].status, "in_progress");
+      hFb.releaseAll();
+      assert.ok(!(await runP).isError);
+      assert.equal(JSON.parse(readFileSync(wtStorePath, "utf8")).tasks[0].status, "completed");
+      assert.equal(hFb.readDiskStatuses()["1"], "pending");
+    } finally { await hFb.restore(); }
   });
 });

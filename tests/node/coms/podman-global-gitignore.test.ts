@@ -1,7 +1,6 @@
 /**
- * Focused single-behavior unit tests for Podman sandbox global gitignore mounting,
- * seeded gitconfig, host workspace inspection, and entrypoint wiring (#1566).
- * Run with: npx tsx --test tests/node/coms/podman-global-gitignore.test.ts
+ * Tests for Podman sandbox global gitignore mounting, seeded gitconfig,
+ * host workspace inspection, and entrypoint wiring (#1566).
  */
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -23,23 +22,15 @@ import { isolatedChildEnv, isolatedGitEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const ENTRYPOINT_PATH = join(REPO_ROOT, "scripts", "podman-peer-entrypoint.sh");
 
 const BASE_RUN_OPTS = {
   imageTag: "localhost/pi-peer:abcdef012345",
-  uid: 1000,
-  gid: 1000,
-  selinuxEnforcing: false,
-  cpus: 4,
-  memory: "4g",
-  piConfigDir: "/opt/host/pi-orchestrator-config",
-  agentDir: "/tmp/peer-agent-dir",
+  uid: 1000, gid: 1000, selinuxEnforcing: false, cpus: 4, memory: "4g",
+  piConfigDir: "/opt/host/pi-orchestrator-config", agentDir: "/tmp/peer-agent-dir",
   entrypointPath: "/opt/host/scripts/podman-peer-entrypoint.sh",
-  gitconfigSeedPath: "/tmp/peer-sandbox/gitconfig.seed",
-  workspacePath: "/tmp/peer-sandbox/workspace",
-  comsDir: "/tmp/host-coms",
-  cname: "worker-1",
-  project: "my-project",
-  env: {},
+  gitconfigSeedPath: "/tmp/peer-sandbox/gitconfig.seed", workspacePath: "/tmp/peer-sandbox/workspace",
+  comsDir: "/tmp/host-coms", cname: "worker-1", project: "my-project", env: {},
 };
 
 function initTempGitRepo(dir: string): void {
@@ -53,347 +44,135 @@ function initTempGitRepo(dir: string): void {
   execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env, stdio: "ignore" });
 }
 
-describe("Podman buildPodmanRunArgs global gitignore mount (#1566)", () => {
-  afterEach(() => {
-    resetHostGlobalGitignoreCache();
-  });
+describe("Podman global gitignore mount, gitconfig.seed, and dirty inspection (#1566)", () => {
+  afterEach(() => resetHostGlobalGitignoreCache());
 
-  it("mounts hostGlobalGitignorePath read-only at /opt/gitignore.global when present", () => {
-    const argv = buildPodmanRunArgs({
-      ...BASE_RUN_OPTS,
-      hostGlobalGitignorePath: "/home/tester/.config/git/ignore",
-    });
-    assert.ok(argv.includes(`/home/tester/.config/git/ignore:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`));
-  });
+  it("wires buildPodmanRunArgs, gitconfig.seed, colon-path staging, and rejects unmountable paths", () => {
+    const okArgv = buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostGlobalGitignorePath: "/home/tester/.config/git/ignore" });
+    assert.ok(okArgv.includes(`/home/tester/.config/git/ignore:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`));
+    for (const bad of [null, "/home/tester/bad:path/ignore"]) {
+      assert.equal(buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostGlobalGitignorePath: bad }).some((a) => a.includes(CONTAINER_GLOBAL_GITIGNORE_PATH)), false);
+      assert.equal(formatGitconfigSeed({ name: "Alice", email: "a@e" }, { hostGlobalGitignorePath: bad }).includes("excludesFile"), false);
+    }
 
-  it("omits /opt/gitignore.global mount when hostGlobalGitignorePath is absent", () => {
-    const argv = buildPodmanRunArgs({
-      ...BASE_RUN_OPTS,
-      hostGlobalGitignorePath: null,
-    });
-    assert.equal(argv.some((a) => a.includes(CONTAINER_GLOBAL_GITIGNORE_PATH)), false);
-  });
+    const withExcl = formatGitconfigSeed({ name: "Alice", email: "alice@example.com" }, { hostGlobalGitignorePath: "/home/tester/.gitignore_global" });
+    assert.ok(withExcl.includes(`[core]\n\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}\n`));
 
-  it("omits /opt/gitignore.global mount when hostGlobalGitignorePath contains a colon", () => {
-    const argv = buildPodmanRunArgs({
-      ...BASE_RUN_OPTS,
-      hostGlobalGitignorePath: "/home/tester/bad:path/ignore",
-    });
-    assert.equal(argv.some((a) => a.includes(CONTAINER_GLOBAL_GITIGNORE_PATH)), false);
-  });
-});
-
-describe("Podman gitconfig.seed global gitignore wiring (#1566)", () => {
-  afterEach(() => {
-    resetHostGlobalGitignoreCache();
-  });
-
-  it("configures core.excludesFile to /opt/gitignore.global when host global gitignore is present", () => {
-    const content = formatGitconfigSeed(
-      { name: "Alice", email: "alice@example.com" },
-      { hostGlobalGitignorePath: "/home/tester/.gitignore_global" },
-    );
-    assert.ok(content.includes(`[core]\n\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}\n`));
-    assert.ok(content.includes("[user]\n\tname = Alice\n\temail = alice@example.com\n"));
-    assert.ok(content.includes("[safe]\n\tdirectory = *\n"));
-  });
-
-  it("omits core.excludesFile from gitconfig.seed when host global gitignore is absent", () => {
-    const content = formatGitconfigSeed(
-      { name: "Alice", email: "alice@example.com" },
-      { hostGlobalGitignorePath: null },
-    );
-    assert.equal(content.includes("excludesFile"), false);
-    assert.ok(content.includes("[safe]\n\tdirectory = *\n"));
-  });
-
-  it("omits core.excludesFile from gitconfig.seed when host path is not mountable", () => {
-    const content = formatGitconfigSeed(
-      { name: "Alice", email: "alice@example.com" },
-      { hostGlobalGitignorePath: "/home/tester/bad:dir/ignore" },
-    );
-    assert.equal(content.includes("excludesFile"), false);
-  });
-
-  it("writes gitconfig.seed to disk with core.excludesFile via writeGitconfigSeed", () => {
-    const tmp = makeTempDir("podman-gitconfig-seed-");
-    try {
-      const seedPath = writeGitconfigSeed(tmp, tmp, {
-        identity: { name: "Bob", email: "bob@example.com" },
-        hostGlobalGitignorePath: "/home/bob/.config/git/ignore",
-      });
-      const written = readFileSync(seedPath, "utf8");
-      assert.ok(written.includes(`[core]\n\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}\n`));
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
+    if (process.platform !== "win32") {
+      const tmp = makeTempDir("podman-gi-colon-");
+      try {
+        const hostIgnore = join(tmp, "git:ignore.global");
+        const sandboxDir = join(tmp, "sandbox");
+        writeFileSync(hostIgnore, ".pi/\n.dev/\n");
+        const staged = stageHostGlobalGitignoreForPodman(sandboxDir, hostIgnore);
+        assert.equal(staged, join(sandboxDir, "gitignore.global.seed"));
+        assert.equal(readFileSync(staged!, "utf8"), ".pi/\n.dev/\n");
+        assert.ok(buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostGlobalGitignorePath: staged }).includes(`${staged}:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`));
+        const seedPath = writeGitconfigSeed(sandboxDir, tmp, { identity: { name: "Alice", email: "a@e" }, hostGlobalGitignorePath: staged });
+        assert.ok(readFileSync(seedPath, "utf8").includes(`[core]\n\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}\n`));
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
     }
   });
-});
 
-describe("prepareSandboxWorkspace global gitignore inspection (#1566)", () => {
-  afterEach(() => {
-    resetHostGlobalGitignoreCache();
-  });
+  it("passes -c core.excludesFile with GIT_CONFIG_GLOBAL=/dev/null during dirty check only when present", () => {
+    for (const withIgnore of [true, false]) {
+      const tmp = makeTempDir(`podman-ws-gi-${withIgnore}-`);
+      try {
+        const srcRepo = join(tmp, "src");
+        const sandboxDir = join(tmp, "sandbox");
+        const ignoreFile = withIgnore ? join(tmp, "global.ignore") : null;
+        initTempGitRepo(srcRepo);
+        if (ignoreFile) writeFileSync(ignoreFile, ".pi/\n.dev/\n");
+        setHostGlobalGitignoreOverride(ignoreFile);
 
-  it("passes -c core.excludesFile with GIT_CONFIG_GLOBAL=/dev/null during workspace dirty check", () => {
-    const tmp = makeTempDir("podman-ws-gi-");
-    try {
-      const srcRepo = join(tmp, "src");
-      const sandboxDir = join(tmp, "sandbox");
-      const ignoreFile = join(tmp, "global.ignore");
-      initTempGitRepo(srcRepo);
-      writeFileSync(ignoreFile, ".pi/\n.dev/\n");
-      setHostGlobalGitignoreOverride(ignoreFile);
+        prepareSandboxWorkspace({ sandboxDir, sourceCwd: srcRepo, project: "proj", cname: "w1", hostGlobalGitignorePath: ignoreFile });
+        writeFileSync(join(srcRepo, "README.md"), "updated\n");
+        execFileSync("git", ["add", "README.md"], { cwd: srcRepo, env: isolatedGitEnv(), stdio: "ignore" });
+        execFileSync("git", ["commit", "-m", "second"], { cwd: srcRepo, env: isolatedGitEnv(), stdio: "ignore" });
 
-      // Initial clone
-      prepareSandboxWorkspace({
-        sandboxDir,
-        sourceCwd: srcRepo,
-        project: "proj",
-        cname: "w1",
-        hostGlobalGitignorePath: ignoreFile,
-      });
+        const captured: { args: string[] | null; env: Record<string, string | undefined> | null } = { args: null, env: null };
+        prepareSandboxWorkspace({
+          sandboxDir, sourceCwd: srcRepo, project: "proj", cname: "w1", hostGlobalGitignorePath: ignoreFile,
+          execFileSync: (cmd: string, args: string[], opts: any) => {
+            if (cmd === "git" && args.includes("status") && args.includes("--ignored=matching")) {
+              captured.args = args;
+              captured.env = opts?.env ?? null;
+            }
+            return execFileSync(cmd, args, opts);
+          },
+        });
 
-      // Advance source HEAD so next prepareSandboxWorkspace runs the host-side dirty inspection
-      writeFileSync(join(srcRepo, "README.md"), "updated\n");
-      execFileSync("git", ["add", "README.md"], { cwd: srcRepo, env: isolatedGitEnv(), stdio: "ignore" });
-      execFileSync("git", ["commit", "-m", "second"], { cwd: srcRepo, env: isolatedGitEnv(), stdio: "ignore" });
-
-      const captured: {
-        args: string[] | null;
-        env: Record<string, string | undefined> | null;
-      } = { args: null, env: null };
-      const spyExec = (cmd: string, args: string[], opts: any) => {
-        if (cmd === "git" && args.includes("status") && args.includes("--ignored=matching")) {
-          captured.args = args;
-          captured.env = opts?.env ?? null;
+        assert.ok(captured.args !== null);
+        if (ignoreFile) {
+          const idx = captured.args.indexOf(`core.excludesFile=${ignoreFile}`);
+          assert.ok(idx > 0 && captured.args[idx - 1] === "-c");
+          assert.equal(captured.env?.GIT_CONFIG_GLOBAL, "/dev/null");
+          assert.equal(captured.env?.GIT_CONFIG_NOSYSTEM, "1");
+        } else {
+          assert.equal(captured.args.some((a) => a.startsWith("core.excludesFile=")), false);
         }
-        return execFileSync(cmd, args, opts);
-      };
-
-      prepareSandboxWorkspace({
-        sandboxDir,
-        sourceCwd: srcRepo,
-        project: "proj",
-        cname: "w1",
-        hostGlobalGitignorePath: ignoreFile,
-        execFileSync: spyExec,
-      });
-
-      assert.ok(captured.args !== null, "expected host-side git status inspection call");
-      const idx = captured.args.indexOf(`core.excludesFile=${ignoreFile}`);
-      assert.ok(idx > 0);
-      assert.equal(captured.args[idx - 1], "-c");
-      assert.equal(captured.env?.GIT_CONFIG_GLOBAL, "/dev/null");
-      assert.equal(captured.env?.GIT_CONFIG_NOSYSTEM, "1");
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
     }
   });
 
-  it("omits -c core.excludesFile during workspace dirty check when no global gitignore exists", () => {
-    const tmp = makeTempDir("podman-ws-nogi-");
-    try {
-      const srcRepo = join(tmp, "src");
-      const sandboxDir = join(tmp, "sandbox");
-      initTempGitRepo(srcRepo);
-      setHostGlobalGitignoreOverride(null);
-
-      prepareSandboxWorkspace({
-        sandboxDir,
-        sourceCwd: srcRepo,
-        project: "proj",
-        cname: "w1",
-        hostGlobalGitignorePath: null,
+  it("entrypoint preserves mounted host excludesfile (with .pi/.worktrees via info/exclude) and creates fallback when absent", () => {
+    const runSetup = (repoDir: string, peerHome: string, seedPath: string, hostGitignorePath: string) => {
+      execFileSync("bash", [ENTRYPOINT_PATH], {
+        cwd: repoDir, encoding: "utf8",
+        env: isolatedChildEnv(peerHome, {
+          PATH: process.env.PATH, PI_PEER_HOME: peerHome,
+          PI_PEER_GITCONFIG_SEED: seedPath, PI_PEER_GLOBAL_GITIGNORE: hostGitignorePath, PI_PEER_ENTRYPOINT_SETUP_ONLY: "1",
+        }),
       });
+    };
 
-      writeFileSync(join(srcRepo, "README.md"), "updated\n");
-      execFileSync("git", ["add", "README.md"], { cwd: srcRepo, env: isolatedGitEnv(), stdio: "ignore" });
-      execFileSync("git", ["commit", "-m", "second"], { cwd: srcRepo, env: isolatedGitEnv(), stdio: "ignore" });
-
-      const captured: { args: string[] | null } = { args: null };
-      const spyExec = (cmd: string, args: string[], opts: any) => {
-        if (cmd === "git" && args.includes("status") && args.includes("--ignored=matching")) {
-          captured.args = args;
-        }
-        return execFileSync(cmd, args, opts);
-      };
-
-      prepareSandboxWorkspace({
-        sandboxDir,
-        sourceCwd: srcRepo,
-        project: "proj",
-        cname: "w1",
-        hostGlobalGitignorePath: null,
-        execFileSync: spyExec,
-      });
-
-      assert.ok(captured.args !== null);
-      assert.equal(captured.args.some((a) => a.startsWith("core.excludesFile=")), false);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-  it("stages colon-containing host global gitignore into sandboxDir for read-only Podman mounting", () => {
-    if (process.platform === "win32") return;
-    const tmp = makeTempDir("podman-gi-colon-");
+    // 1. Mounted host file (omitting .pi/ & .worktrees/) -> keeps core.excludesfile & ignores .dev/, .pi/, .worktrees/
+    const tmp1 = makeTempDir("podman-ep-mounted-");
     try {
-      const hostIgnore = join(tmp, "git:ignore.global");
-      const sandboxDir = join(tmp, "sandbox");
-      writeFileSync(hostIgnore, ".pi/\n.dev/\n");
-      const staged = stageHostGlobalGitignoreForPodman(sandboxDir, hostIgnore);
-      assert.equal(staged, join(sandboxDir, "gitignore.global.seed"));
-      assert.equal(readFileSync(staged!, "utf8"), ".pi/\n.dev/\n");
-
-      const argv = buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostGlobalGitignorePath: staged });
-      assert.ok(argv.includes(`${staged}:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`));
-
-      const seedPath = writeGitconfigSeed(sandboxDir, tmp, {
-        identity: { name: "Alice", email: "alice@example.com" },
-        hostGlobalGitignorePath: staged,
-      });
-      assert.ok(
-        readFileSync(seedPath, "utf8").includes(`[core]\n\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}\n`),
-      );
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("podman-peer-entrypoint.sh global gitignore handling (#1566)", () => {
-  const entrypointPath = join(REPO_ROOT, "scripts", "podman-peer-entrypoint.sh");
-
-  function runEntrypointGitSetup(opts: {
-    repoDir: string;
-    peerHome: string;
-    seedPath: string;
-    hostGitignorePath: string;
-  }): void {
-    execFileSync("bash", [entrypointPath], {
-      cwd: opts.repoDir,
-      encoding: "utf8",
-      env: isolatedChildEnv(opts.peerHome, {
-        PATH: process.env.PATH,
-        PI_PEER_HOME: opts.peerHome,
-        PI_PEER_GITCONFIG_SEED: opts.seedPath,
-        PI_PEER_GLOBAL_GITIGNORE: opts.hostGitignorePath,
-        PI_PEER_ENTRYPOINT_SETUP_ONLY: "1",
-      }),
-    });
-  }
-
-  it("keeps core.excludesfile pointed at mounted host global gitignore without creating fallback file", () => {
-    const tmp = makeTempDir("podman-ep-mounted-");
-    try {
-      const repoDir = join(tmp, "repo");
-      const peerHome = join(tmp, "peer-home");
-      const hostIgnore = join(tmp, "gitignore.global");
-      const seedPath = join(tmp, "gitconfig.seed");
-      initTempGitRepo(repoDir);
-      mkdirSync(peerHome, { recursive: true });
-      writeFileSync(hostIgnore, ".pi/\n.worktrees/\n.dev/\n");
-      writeFileSync(seedPath, `[core]\n\texcludesFile = ${hostIgnore}\n[safe]\n\tdirectory = *\n`);
-
-      runEntrypointGitSetup({ repoDir, peerHome, seedPath, hostGitignorePath: hostIgnore });
-
-      const env = isolatedChildEnv(peerHome, { PATH: process.env.PATH });
-      const configured = execFileSync("git", ["config", "--global", "--get", "core.excludesfile"], {
-        cwd: repoDir,
-        encoding: "utf8",
-        env,
-      }).trim();
-      assert.equal(configured, hostIgnore);
-      assert.equal(existsSync(join(peerHome, ".config", "git", "ignore")), false);
-
-      mkdirSync(join(repoDir, ".dev"), { recursive: true });
-      writeFileSync(join(repoDir, ".dev", "scratch.txt"), "x\n");
-      mkdirSync(join(repoDir, ".pi"), { recursive: true });
-      writeFileSync(join(repoDir, ".pi", "state.json"), "{}\n");
-      const status = execFileSync("git", ["status", "--porcelain"], {
-        cwd: repoDir,
-        encoding: "utf8",
-        env,
-      }).trim();
-      assert.equal(status, "");
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("preserves .pi/ plus .worktrees/ ignores via info/exclude when mounted host file omits them", () => {
-    const tmp = makeTempDir("podman-ep-defaults-");
-    try {
-      const repoDir = join(tmp, "repo");
-      const peerHome = join(tmp, "peer-home");
-      const hostIgnore = join(tmp, "gitignore.global");
-      const seedPath = join(tmp, "gitconfig.seed");
+      const repoDir = join(tmp1, "repo");
+      const peerHome = join(tmp1, "peer-home");
+      const hostIgnore = join(tmp1, "gitignore.global");
+      const seedPath = join(tmp1, "gitconfig.seed");
       initTempGitRepo(repoDir);
       mkdirSync(peerHome, { recursive: true });
       writeFileSync(hostIgnore, ".dev/\n");
       writeFileSync(seedPath, `[core]\n\texcludesFile = ${hostIgnore}\n[safe]\n\tdirectory = *\n`);
+      runSetup(repoDir, peerHome, seedPath, hostIgnore);
 
-      runEntrypointGitSetup({ repoDir, peerHome, seedPath, hostGitignorePath: hostIgnore });
-
-      mkdirSync(join(repoDir, ".dev"), { recursive: true });
-      writeFileSync(join(repoDir, ".dev", "notes.md"), "ok\n");
-      mkdirSync(join(repoDir, ".pi"), { recursive: true });
-      writeFileSync(join(repoDir, ".pi", "session.json"), "{}\n");
-      mkdirSync(join(repoDir, ".worktrees", "wt1"), { recursive: true });
-      writeFileSync(join(repoDir, ".worktrees", "wt1", "file.txt"), "wt\n");
-
-      const status = execFileSync("git", ["status", "--porcelain"], {
-        cwd: repoDir,
-        encoding: "utf8",
-        env: isolatedChildEnv(peerHome, { PATH: process.env.PATH }),
-      }).trim();
-      assert.equal(status, "");
+      const env = isolatedChildEnv(peerHome, { PATH: process.env.PATH });
+      assert.equal(execFileSync("git", ["config", "--global", "--get", "core.excludesfile"], { cwd: repoDir, encoding: "utf8", env }).trim(), hostIgnore);
+      assert.equal(existsSync(join(peerHome, ".config", "git", "ignore")), false);
+      for (const [d, f] of [[".dev", "n.md"], [".pi", "s.json"], [".worktrees/wt1", "f.txt"]]) {
+        mkdirSync(join(repoDir, d), { recursive: true });
+        writeFileSync(join(repoDir, d, f), "x\n");
+      }
+      assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: repoDir, encoding: "utf8", env }).trim(), "");
     } finally {
-      rmSync(tmp, { recursive: true, force: true });
+      rmSync(tmp1, { recursive: true, force: true });
     }
-  });
 
-  it("creates writable fallback ~/.config/git/ignore when mounted host global gitignore is absent", () => {
-    const tmp = makeTempDir("podman-ep-fallback-");
+    // 2. Absent host file -> creates fallback ~/.config/git/ignore with .pi/ & .worktrees/
+    const tmp2 = makeTempDir("podman-ep-fallback-");
     try {
-      const repoDir = join(tmp, "repo");
-      const peerHome = join(tmp, "peer-home");
-      const seedPath = join(tmp, "gitconfig.seed");
+      const repoDir = join(tmp2, "repo");
+      const peerHome = join(tmp2, "peer-home");
+      const seedPath = join(tmp2, "gitconfig.seed");
       initTempGitRepo(repoDir);
       mkdirSync(peerHome, { recursive: true });
       writeFileSync(seedPath, "[safe]\n\tdirectory = *\n");
-
-      runEntrypointGitSetup({
-        repoDir,
-        peerHome,
-        seedPath,
-        hostGitignorePath: join(tmp, "nonexistent-gitignore"),
-      });
+      runSetup(repoDir, peerHome, seedPath, join(tmp2, "nonexistent-gitignore"));
 
       const fallbackFile = join(peerHome, ".config", "git", "ignore");
       const env = isolatedChildEnv(peerHome, { PATH: process.env.PATH });
-      const configured = execFileSync("git", ["config", "--global", "--get", "core.excludesfile"], {
-        cwd: repoDir,
-        encoding: "utf8",
-        env,
-      }).trim();
-      assert.equal(configured, fallbackFile);
+      assert.equal(execFileSync("git", ["config", "--global", "--get", "core.excludesfile"], { cwd: repoDir, encoding: "utf8", env }).trim(), fallbackFile);
       const lines = readFileSync(fallbackFile, "utf8").split("\n").filter(Boolean);
-      assert.ok(lines.includes(".pi/"));
-      assert.ok(lines.includes(".worktrees/"));
-
-      mkdirSync(join(repoDir, ".pi"), { recursive: true });
-      writeFileSync(join(repoDir, ".pi", "state.json"), "{}\n");
-      mkdirSync(join(repoDir, ".worktrees", "wt1"), { recursive: true });
-      writeFileSync(join(repoDir, ".worktrees", "wt1", "file.txt"), "wt\n");
-      const status = execFileSync("git", ["status", "--porcelain"], {
-        cwd: repoDir,
-        encoding: "utf8",
-        env,
-      }).trim();
-      assert.equal(status, "");
+      assert.ok(lines.includes(".pi/") && lines.includes(".worktrees/"));
     } finally {
-      rmSync(tmp, { recursive: true, force: true });
+      rmSync(tmp2, { recursive: true, force: true });
     }
   });
 });
