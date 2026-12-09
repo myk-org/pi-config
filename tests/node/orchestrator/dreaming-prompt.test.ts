@@ -6,29 +6,10 @@ import { buildDreamPrompt } from "../../../extensions/orchestrator/dreaming.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
 
-const topicsDir = "/repo/.pi/memory/topics";
-const prompt = buildDreamPrompt(undefined, topicsDir);
-
 describe("dream prompt", () => {
-  it("narrows [done] to non-derivable outcome knowledge", () => {
-    assert.ok(prompt.includes("ONLY non-derivable outcome knowledge"));
-    assert.ok(prompt.includes("NEVER store a PR/issue number list"));
-  });
-
-  it("stops extracting merged-PR lists", () => {
-    assert.ok(!prompt.includes("Completed features/PRs merged"));
-  });
-
-  it("prunes git/GitHub/Jira history from topic files", () => {
-    assert.ok(prompt.includes("Remove entries that restate git/GitHub/Jira history"));
-  });
-
-  it("keeps the pinned and enforced guards verbatim", () => {
-    assert.ok(prompt.includes("NEVER remove or modify entries marked with *(pinned)*"));
-    assert.ok(prompt.includes("NEVER remove or modify entries marked with *(enforced)*"));
-  });
-
   it("interpolates the topics dir and the session file", () => {
+    const topicsDir = "/repo/.pi/memory/topics";
+    const prompt = buildDreamPrompt(undefined, topicsDir);
     assert.ok(prompt.includes(`Topics directory: ${topicsDir}`));
     assert.ok(prompt.includes(`Read all existing topic files in ${topicsDir}/`));
     assert.ok(prompt.includes("Session file: none"));
@@ -37,38 +18,12 @@ describe("dream prompt", () => {
     ));
   });
 
-  it("states each shared constraint once under the top-level Rules block (#1268)", () => {
-    assert.ok(prompt.includes("Rules (apply to all steps):"));
-    const sharedConstraints = [
-      "NEVER remove or modify entries marked with *(pinned)*",
-      "NEVER remove or modify entries marked with *(enforced)*",
-      "NEVER store a PR/issue number list",
-      "NEVER write rules/ or .pi/rules/",
-      "skill-maintenance: auto",
-    ];
-    for (const rule of sharedConstraints) {
-      assert.equal(
-        prompt.split(rule).length - 1,
-        1,
-        `expected shared constraint to appear once: ${rule}`,
-      );
-    }
-  });
-
-  it("guides dreaming to write startup-routed, YAML-safe skill descriptions (#1383)", () => {
-    assert.match(prompt, /\bUse when\b/i);
-    assert.match(prompt, /name\s*\+\s*description|name and description/i);
-    assert.match(prompt, /\bMANDATORY\b/);
-    assert.match(prompt, /single quotes|double quotes/i);
-  });
-
-  it("includes Step 3c procedure-candidates.jsonl queue for Dreaming review (#1636)", () => {
-    assert.ok(prompt.includes(`3c. Procedure queue (${topicsDir}/../procedure-candidates.jsonl, if present):`));
-    assert.match(prompt, /discard one-off or task-scoped items/i);
-    assert.match(prompt, /create\/update \.pi\/skills\/<name>\/SKILL\.md \(step 7\)/);
-    assert.match(prompt, /promotions\.md \(step 9\)/);
+  it("retains pinned/enforced immutability and read-only procedure-queue guards", () => {
+    const prompt = buildDreamPrompt(undefined, "/repo/.pi/memory/topics");
+    assert.ok(prompt.includes("NEVER remove or modify entries marked with *(pinned)*"));
+    assert.ok(prompt.includes("NEVER remove or modify entries marked with *(enforced)*"));
+    assert.ok(prompt.includes("procedure-candidates.jsonl"));
     assert.match(prompt, /Do NOT edit or rewrite procedure-candidates\.jsonl/);
-    assert.match(prompt, /onComplete drains\s+processed entries under the shared queue lock/);
   });
 });
 

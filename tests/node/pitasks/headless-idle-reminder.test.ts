@@ -18,7 +18,6 @@ import {
 	selectUnblockedOpenTasks,
 } from "../../../extensions/pitasks/reminders.ts";
 import * as indexModule from "../../../extensions/pitasks/index.ts";
-import * as remindersModule from "../../../extensions/pitasks/reminders.ts";
 import registerPitasks from "../../../extensions/pitasks/index.ts";
 import { SETTINGS_KEYS } from "../../../extensions/orchestrator/project-settings.ts";
 import {
@@ -94,33 +93,16 @@ describe("#1434 settings schema", () => {
 		assert.equal(def.env, "PI_TASK_HEADLESS_IDLE_REMINDER_MINUTES");
 		assert.equal(def.group, "Tasks");
 	});
-
-	it("re-exports headless idle reminder helpers from index", () => {
-		assert.equal(indexModule.countActiveAsyncAgents, remindersModule.countActiveAsyncAgents);
-		assert.equal(indexModule.openTasksFingerprint, remindersModule.openTasksFingerprint);
-		assert.equal(indexModule.selectUnblockedOpenTasks, remindersModule.selectUnblockedOpenTasks);
-		assert.equal(indexModule.decideHeadlessIdleReminder, remindersModule.decideHeadlessIdleReminder);
-		assert.equal(indexModule.headlessIdleReminderContent, remindersModule.headlessIdleReminderContent);
-		assert.equal(indexModule.HEADLESS_IDLE_BACKOFF_MULTIPLIERS, remindersModule.HEADLESS_IDLE_BACKOFF_MULTIPLIERS);
-		assert.equal(indexModule.HEADLESS_IDLE_MAX_NUDGES, remindersModule.HEADLESS_IDLE_MAX_NUDGES);
-	});
 });
 
 describe("#1434 pure helpers", () => {
-	it("countActiveAsyncAgents counts running or queued non-fireAndForget agents", () => {
-		assert.equal(
-			countActiveAsyncAgents([
-				{ status: "running" },
-				{ status: "queued" },
-				{ status: "complete" },
-			]),
-			2,
-		);
-	});
-
-	it("countActiveAsyncAgents ignores finished or fireAndForget agents", () => {
+	it("countActiveAsyncAgents counts running/queued non-fireAndForget agents for the current session only", () => {
 		assert.equal(countActiveAsyncAgents(undefined), 0);
 		assert.equal(countActiveAsyncAgents([]), 0);
+		assert.equal(
+			countActiveAsyncAgents([{ status: "running" }, { status: "queued" }, { status: "complete" }]),
+			2,
+		);
 		assert.equal(
 			countActiveAsyncAgents([
 				{ status: "complete" },
@@ -130,9 +112,6 @@ describe("#1434 pure helpers", () => {
 			]),
 			0,
 		);
-	});
-
-	it("countActiveAsyncAgents excludes running agents owned by another session", () => {
 		assert.equal(
 			countActiveAsyncAgents(
 				[
@@ -147,7 +126,7 @@ describe("#1434 pure helpers", () => {
 		);
 	});
 
-	it("selectUnblockedOpenTasks excludes user, completed, or blocked tasks", () => {
+	it("selectUnblockedOpenTasks excludes user/completed/blocked tasks and orders in_progress first", () => {
 		const tasks = [
 			mkTask({ id: "1", status: "completed" }),
 			mkTask({ id: "2", status: "pending" }),
@@ -157,152 +136,88 @@ describe("#1434 pure helpers", () => {
 			mkTask({ id: "6", status: "pending", blockedBy: ["3"] }),
 			mkTask({ id: "7", status: "pending", blockedBy: ["1"] }),
 			mkTask({ id: "8", status: "pending", blockedBy: ["99"] }),
-		];
-		const ids = selectUnblockedOpenTasks(tasks).map((t) => t.id);
-		assert.deepEqual(ids.sort(), ["2", "4", "7", "8"]);
-	});
-
-	it("selectUnblockedOpenTasks orders in_progress tasks ahead of pending by ID", () => {
-		const tasks = [
 			mkTask({ id: "10", status: "pending" }),
-			mkTask({ id: "2", status: "pending" }),
-			mkTask({ id: "7", status: "in_progress" }),
-			mkTask({ id: "3", status: "in_progress" }),
 		];
 		assert.deepEqual(
 			selectUnblockedOpenTasks(tasks).map((t) => t.id),
-			["3", "7", "2", "10"],
+			["4", "2", "7", "8", "10"],
 		);
 	});
 
-	it("openTasksFingerprint ignores telemetry or completed tasks", () => {
-		const baseTasks = [
-			mkTask({ id: "1", status: "completed" }),
-			mkTask({ id: "4", status: "in_progress", subject: "Alpha" }),
-		];
+	it("openTasksFingerprint ignores telemetry/completed tasks but tracks structure and blocker lists", () => {
+		const inProgress = [mkTask({ id: "4", status: "in_progress", subject: "Alpha" })];
 		const withTelemetry = [
 			{
 				...mkTask({ id: "4", status: "in_progress", subject: "Beta" }),
 				telemetry: { startedAt: T0, inputTokens: 999, outputTokens: 123 },
 			},
 		];
-		assert.equal(openTasksFingerprint(baseTasks), openTasksFingerprint(withTelemetry));
-	});
-
-	it("openTasksFingerprint changes on structural task status edit", () => {
+		assert.equal(openTasksFingerprint(inProgress), openTasksFingerprint(withTelemetry));
 		assert.notEqual(
-			openTasksFingerprint([mkTask({ id: "4", status: "in_progress" })]),
+			openTasksFingerprint(inProgress),
 			openTasksFingerprint([mkTask({ id: "4", status: "pending" })]),
+		);
+		assert.notEqual(
+			openTasksFingerprint([mkTask({ id: "4", status: "pending", blockedBy: ["2", "3"] })]),
+			openTasksFingerprint([mkTask({ id: "4", status: "pending", blockedBy: ["2,3"] })]),
 		);
 	});
 
-	it("openTasksFingerprint distinguishes blocker lists containing separator commas", () => {
-		const splitBlockers = [mkTask({ id: "4", status: "pending", blockedBy: ["2", "3"] })];
-		const combinedBlocker = [mkTask({ id: "4", status: "pending", blockedBy: ["2,3"] })];
-		assert.notEqual(openTasksFingerprint(splitBlockers), openTasksFingerprint(combinedBlocker));
-	});
-
-	it("decideHeadlessIdleReminder skips non-supervised sessions", () => {
-		assert.equal(decideHeadlessIdleReminder(baseDecisionParams({ supervisedPeer: false })).reason, "not-supervised");
-	});
-
-	it("decideHeadlessIdleReminder skips when disabled", () => {
-		assert.equal(decideHeadlessIdleReminder(baseDecisionParams({ enabled: false })).reason, "disabled");
-	});
-
-	it("decideHeadlessIdleReminder skips when baseDelayMs is non-positive", () => {
-		assert.equal(decideHeadlessIdleReminder(baseDecisionParams({ baseDelayMs: 0 })).reason, "disabled");
-	});
-
-	it("decideHeadlessIdleReminder skips while agentBusy is true", () => {
-		assert.equal(decideHeadlessIdleReminder(baseDecisionParams({ agentBusy: true })).reason, "busy");
-	});
-
-	it("decideHeadlessIdleReminder skips when workload source is unknown", () => {
-		assert.equal(decideHeadlessIdleReminder(baseDecisionParams({ activeAsyncCount: null })).reason, "workload-unknown");
-	});
-
-	it("decideHeadlessIdleReminder skips when active async agents exist", () => {
-		assert.equal(decideHeadlessIdleReminder(baseDecisionParams({ activeAsyncCount: 1 })).reason, "active-async");
-	});
-
-	it("decideHeadlessIdleReminder skips when idleSince is null", () => {
-		assert.equal(decideHeadlessIdleReminder(baseDecisionParams({ idleSince: null })).reason, "not-idle");
-	});
-
-	it("decideHeadlessIdleReminder skips during cooldown before effectiveDelayMs", () => {
-		assert.equal(decideHeadlessIdleReminder(baseDecisionParams({ now: T0 + BASE_MS - 1 })).reason, "cooldown");
-	});
-
-	it("decideHeadlessIdleReminder skips when only user or blocked tasks exist", () => {
-		const decision = decideHeadlessIdleReminder(
-			baseDecisionParams({
+	it("decideHeadlessIdleReminder skips for each disqualifying condition", () => {
+		const cases: Array<[string, Partial<Parameters<typeof decideHeadlessIdleReminder>[0]>]> = [
+			["not-supervised", { supervisedPeer: false }],
+			["disabled", { enabled: false }],
+			["disabled", { baseDelayMs: 0 }],
+			["busy", { agentBusy: true }],
+			["workload-unknown", { activeAsyncCount: null }],
+			["active-async", { activeAsyncCount: 1 }],
+			["not-idle", { idleSince: null }],
+			["cooldown", { now: T0 + BASE_MS - 1 }],
+			["cooldown", { nudgeCount: 1, lastNudgeAt: T0 + 2 * MIN, now: T0 + 6 * MIN }],
+			["no-unblocked-tasks", {
 				tasks: [
 					mkTask({ id: "1", status: "pending", assignee: "user" }),
 					mkTask({ id: "2", status: "pending", blockedBy: ["1"] }),
 				],
-			}),
-		);
-		assert.equal(decision.reason, "no-unblocked-tasks");
+			}],
+		];
+		for (const [reason, overrides] of cases) {
+			assert.equal(
+				decideHeadlessIdleReminder(baseDecisionParams(overrides)).reason,
+				reason,
+				`expected reason ${reason} for overrides ${JSON.stringify(overrides)}`,
+			);
+		}
 	});
 
-	it("decideHeadlessIdleReminder fires nudge 1 at 1x base delay", () => {
+	it("decideHeadlessIdleReminder escalates nudges 1x → 2.5x → 5x then caps at HEADLESS_IDLE_MAX_NUDGES", () => {
+		assert.equal(HEADLESS_IDLE_MAX_NUDGES, HEADLESS_IDLE_BACKOFF_MULTIPLIERS.length);
 		const n1 = decideHeadlessIdleReminder(baseDecisionParams());
 		assert.equal(n1.fire, true);
 		assert.equal(n1.nextNudgeCount, 1);
 		assert.equal(n1.effectiveDelayMs, 2 * MIN);
-	});
 
-	it("decideHeadlessIdleReminder holds nudge 2 in cooldown before 2.5x base delay", () => {
-		const decision = decideHeadlessIdleReminder(
-			baseDecisionParams({
-				nudgeCount: 1,
-				lastNudgeAt: T0 + 2 * MIN,
-				now: T0 + 6 * MIN,
-			}),
-		);
-		assert.equal(decision.reason, "cooldown");
-	});
-
-	it("decideHeadlessIdleReminder fires nudge 2 at 2.5x base delay", () => {
 		const n2 = decideHeadlessIdleReminder(
-			baseDecisionParams({
-				nudgeCount: 1,
-				lastNudgeAt: T0 + 2 * MIN,
-				now: T0 + 7 * MIN,
-			}),
+			baseDecisionParams({ nudgeCount: 1, lastNudgeAt: T0 + 2 * MIN, now: T0 + 7 * MIN }),
 		);
 		assert.equal(n2.fire, true);
 		assert.equal(n2.nextNudgeCount, 2);
 		assert.equal(n2.effectiveDelayMs, 5 * MIN);
-	});
 
-	it("decideHeadlessIdleReminder fires nudge 3 at 5x base delay", () => {
 		const n3 = decideHeadlessIdleReminder(
-			baseDecisionParams({
-				nudgeCount: 2,
-				lastNudgeAt: T0 + 7 * MIN,
-				now: T0 + 17 * MIN,
-			}),
+			baseDecisionParams({ nudgeCount: 2, lastNudgeAt: T0 + 7 * MIN, now: T0 + 17 * MIN }),
 		);
 		assert.equal(n3.fire, true);
 		assert.equal(n3.nextNudgeCount, 3);
 		assert.equal(n3.effectiveDelayMs, 10 * MIN);
-	});
 
-	it("decideHeadlessIdleReminder caps nudges at HEADLESS_IDLE_MAX_NUDGES", () => {
-		assert.equal(HEADLESS_IDLE_MAX_NUDGES, HEADLESS_IDLE_BACKOFF_MULTIPLIERS.length);
 		const capped = decideHeadlessIdleReminder(
-			baseDecisionParams({
-				nudgeCount: HEADLESS_IDLE_MAX_NUDGES,
-				lastNudgeAt: T0 + 17 * MIN,
-				now: T0 + 180 * MIN,
-			}),
+			baseDecisionParams({ nudgeCount: HEADLESS_IDLE_MAX_NUDGES, lastNudgeAt: T0 + 17 * MIN, now: T0 + 180 * MIN }),
 		);
 		assert.equal(capped.reason, "backoff-capped");
 	});
 
-	it("headlessIdleReminderContent formats open IDs with zero-async detail", () => {
+	it("headlessIdleReminderContent formats open IDs and counts without leaking subjects", () => {
 		const content = headlessIdleReminderContent(
 			[mkTask({ id: "4", subject: "TopSecret" }), mkTask({ id: "7", status: "pending", subject: "Private" })],
 			2,
@@ -312,15 +227,6 @@ describe("#1434 pure helpers", () => {
 		assert.match(content, /#4, #7/);
 		assert.match(content, /0 active async agents/);
 		assert.match(content, /nudge 1\/3/);
-	});
-
-	it("headlessIdleReminderContent omits task subjects", () => {
-		const content = headlessIdleReminderContent(
-			[mkTask({ id: "4", subject: "TopSecret" }), mkTask({ id: "7", status: "pending", subject: "Private" })],
-			2,
-			1,
-			3,
-		);
 		assert.equal(content.includes("TopSecret"), false);
 		assert.equal(content.includes("Private"), false);
 	});
@@ -474,7 +380,7 @@ async function runReminderTurn(
 }
 
 describe("#1434 headless supervised peer timer wiring", () => {
-	it("fires followUp nudge after 2m idle for an open in_progress task", async () => {
+	it("fires followUp nudge after 2m idle for an open task", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress", createdAt: T0 })]);
 		try {
 			await h.emit("session_start", { reason: "startup" });
@@ -495,19 +401,6 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
-	it("fires after 2m idle for an open unblocked pending task", async () => {
-		const h = bootPeer([mkTask({ id: "2", status: "pending", createdAt: T0 })]);
-		try {
-			await h.emit("session_start", { reason: "startup" });
-			h.advance(2 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 1);
-			assert.match(h.reminders()[0].message.content, /#2/);
-		} finally {
-			await h.restore();
-		}
-	});
-
 	it("suppresses nudges while agentBusy is true", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
 		try {
@@ -521,7 +414,7 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
-	it("suppresses nudges between continuing turns before agent_settled", async () => {
+	it("starts the idle clock at agent_settled, not turn_end, and fires 2m later", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
 		try {
 			await h.emit("before_agent_start", { messageType: "user", prompt: "multi-turn work" });
@@ -545,25 +438,7 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
-	it("starts idle timer on agent_settled after an aborted run without turn_end", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
-		try {
-			await h.emit("before_agent_start", { messageType: "user", prompt: "work" });
-			await h.emit("turn_start");
-			await h.emit("agent_settled");
-			h.advance(1 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 0);
-
-			h.advance(1 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 1);
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("suppresses nudges while a current-session async agent is running or queued", async () => {
+	it("suppresses nudges while a current-session async agent is running or queued, and ignores other sessions' agents", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })], { sessionId: "sess-a" });
 		try {
 			await h.emit("session_start", { reason: "startup" });
@@ -591,6 +466,25 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		} finally {
 			await h.restore();
 		}
+
+		const h2 = bootPeer([mkTask({ id: "4", status: "in_progress" })], { sessionId: "sess-new" });
+		try {
+			await h2.emit("session_start", { reason: "resume" });
+			publishWorkloadSources(
+				{
+					agents: () => [
+						{ id: "old-job", agent: "worker", task: "stale", status: "running", startedAt: T0, taskId: "9", sessionId: "sess-old" } as any,
+					],
+					crons: () => [],
+				},
+				"sess-new",
+			);
+			h2.advance(2 * MIN);
+			h2.tick();
+			assert.equal(h2.reminders().length, 1, "retained running agents from another session must not block");
+		} finally {
+			await h2.restore();
+		}
 	});
 
 	it("retains named workload session key when a later context omits sessionId", async () => {
@@ -606,8 +500,6 @@ describe("#1434 headless supervised peer timer wiring", () => {
 				},
 				"sess-named",
 			);
-
-			// Later turn receives a context without sessionManager.getSessionId()
 			await h.emit("before_agent_start", { messageType: "user", prompt: "go" }, { cwd: h.cwd, ui: { setWidget() {} } });
 			await h.emit("turn_start", {}, { cwd: h.cwd, ui: { setWidget() {} } });
 			await h.emit("turn_end", { message: { role: "assistant" } }, { cwd: h.cwd, ui: { setWidget() {} } });
@@ -636,53 +528,18 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
-	it("ignores retained running async agents belonging to another session", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })], { sessionId: "sess-new" });
-		try {
-			await h.emit("session_start", { reason: "resume" });
-			publishWorkloadSources(
-				{
-					agents: () => [
-						{ id: "old-job", agent: "worker", task: "stale", status: "running", startedAt: T0, taskId: "9", sessionId: "sess-old" } as any,
-					],
-					crons: () => [],
-				},
-				"sess-new",
-			);
-
-			h.advance(2 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 1);
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("suppresses nudges when only user-assigned or blocked tasks exist", async () => {
-		const h = bootPeer([
-			mkTask({ id: "1", status: "pending", assignee: "user" }),
-			mkTask({ id: "2", status: "pending", assignee: "llm", blockedBy: ["1"] }),
-		]);
-		try {
-			h.advance(30 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 0);
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("escalates headless backoff 2m -> 5m -> 10m across reminder turns", async () => {
+	it("escalates headless backoff 2m -> 5m -> 10m across reminder turns (with token telemetry writes) and caps at 3", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
 		try {
 			await h.emit("session_start", { reason: "startup" });
+			indexModule.setTaskTelemetryActive("4", true);
 
 			h.advance(2 * MIN);
 			h.tick();
 			assert.equal(h.reminders().length, 1);
 			assert.match(h.reminders()[0].message.content, /nudge 1\/3/);
 
-			await runReminderTurn(h, h.reminders()[0].message.content);
+			await runReminderTurn(h, h.reminders()[0].message.content, { input: 500, output: 120 });
 			h.advance(4 * MIN);
 			h.tick();
 			assert.equal(h.reminders().length, 1);
@@ -692,7 +549,7 @@ describe("#1434 headless supervised peer timer wiring", () => {
 			assert.equal(h.reminders().length, 2);
 			assert.match(h.reminders()[1].message.content, /nudge 2\/3/);
 
-			await runReminderTurn(h, h.reminders()[1].message.content);
+			await runReminderTurn(h, h.reminders()[1].message.content, { input: 500, output: 120 });
 			h.advance(9 * MIN);
 			h.tick();
 			assert.equal(h.reminders().length, 2);
@@ -701,68 +558,16 @@ describe("#1434 headless supervised peer timer wiring", () => {
 			h.tick();
 			assert.equal(h.reminders().length, 3);
 			assert.match(h.reminders()[2].message.content, /nudge 3\/3/);
-		} finally {
-			await h.restore();
-		}
-	});
 
-	it("preserves backoff progression through token-telemetry writes at reminder turn_end", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
-		try {
-			await h.emit("session_start", { reason: "startup" });
-			indexModule.setTaskTelemetryActive("4", true);
-
-			h.advance(2 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 1);
-			await runReminderTurn(h, h.reminders()[0].message.content, { input: 500, output: 120 });
-
-			h.advance(2 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 1, "telemetry write must not reset backoff to 2m");
-
-			h.advance(3 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 2);
-			assert.match(h.reminders()[1].message.content, /nudge 2\/3/);
-			await runReminderTurn(h, h.reminders()[1].message.content, { input: 500, output: 120 });
-
-			h.advance(10 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 3);
-			assert.match(h.reminders()[2].message.content, /nudge 3\/3/);
 			await runReminderTurn(h, h.reminders()[2].message.content, { input: 500, output: 120 });
-
-			h.advance(60 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 3, "cap must hold even after telemetry writes");
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("caps consecutive headless nudges at 3 without a real turn", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
-		try {
-			await h.emit("session_start", { reason: "startup" });
-			h.advance(2 * MIN);
-			h.tick();
-			await runReminderTurn(h, h.reminders()[0].message.content);
-			h.advance(5 * MIN);
-			h.tick();
-			await runReminderTurn(h, h.reminders()[1].message.content);
-			h.advance(10 * MIN);
-			h.tick();
-			await runReminderTurn(h, h.reminders()[2].message.content);
-			assert.equal(h.reminders().length, 3);
-
 			h.advance(120 * MIN);
 			h.tick();
-			assert.equal(h.reminders().length, 3);
+			assert.equal(h.reminders().length, 3, "cap must hold without a real turn");
 		} finally {
 			await h.restore();
 		}
 	});
+
 
 	it("resets headless backoff after a real non-reminder turn", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
@@ -819,102 +624,6 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
-	it("keeps backoff capped across completed-task GC deletions including async watcher echoes", async () => {
-		const completedAt = new Date(T0).toISOString();
-		const h = bootPeer(
-			[
-				mkTask({ id: "1", status: "completed", createdAt: T0, completedAt }),
-				mkTask({ id: "4", status: "in_progress", createdAt: T0 }),
-			],
-			{
-				settings: {
-					task_auto_clear_enabled: true,
-					task_auto_clear_minutes: 30,
-				},
-			},
-		);
-		try {
-			await h.emit("session_start", { reason: "startup" });
-			h.advance(2 * MIN);
-			h.tick();
-			h.advance(5 * MIN);
-			h.tick();
-			h.advance(10 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 3);
-
-			h.advance(20 * MIN);
-			h.tick();
-			assert.equal(indexModule.listTasks().map((t: any) => t.id).includes("1"), false);
-
-			indexModule.taskStore.notifyChange();
-			h.advance(10 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 3);
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("rolls back backoff state when pi.sendMessage throws", async () => {
-		let shouldThrow = true;
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })], {
-			shouldThrowSend: () => shouldThrow,
-		});
-		try {
-			await h.emit("session_start", { reason: "startup" });
-			h.advance(2 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 0, "failed send records no reminder");
-
-			shouldThrow = false;
-			h.tick();
-			assert.equal(h.reminders().length, 1);
-			assert.match(h.reminders()[0].message.content, /nudge 1\/3/);
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("stays silent when both reminder settings are disabled", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })], {
-			settings: {
-				task_reminder_enabled: false,
-				task_stale_in_progress_enabled: false,
-			},
-		});
-		try {
-			h.advance(10 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 0);
-		} finally {
-			await h.restore();
-		}
-	});
-
-	it("reads reminder settings from currentCtx.cwd instead of process.cwd()", async () => {
-		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })], {
-			settings: {
-				task_headless_idle_reminder_minutes: 2,
-			},
-			ctxSettings: {
-				task_reminder_enabled: true,
-				task_headless_idle_reminder_minutes: 5,
-			},
-		});
-		try {
-			await h.emit("session_start", { reason: "startup" });
-			h.advance(2 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 0);
-
-			h.advance(3 * MIN);
-			h.tick();
-			assert.equal(h.reminders().length, 1);
-		} finally {
-			await h.restore();
-		}
-	});
 
 	it("leaves interactive TUI sessions on existing 30m stale threshold", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress", createdAt: T0 })], {

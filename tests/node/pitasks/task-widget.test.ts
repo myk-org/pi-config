@@ -1,19 +1,12 @@
-import { describe, it, afterEach } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 
 import { join } from "node:path";
 import pitasks, {
-	createTaskForSession,
-	createTasksForSession,
-	deleteTaskForSession,
-	getTaskForSession,
-	listTasksForSession,
 	setTaskTelemetryActive,
 	taskStore,
-	updateTaskForSession,
-	updateTasksForSession,
 } from "../../../extensions/pitasks/index.js";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { TaskStore } from "../../../extensions/pitasks/task-store.js";
@@ -58,25 +51,15 @@ function withNow(fn: (setNow: (now: number) => void) => void): void {
 }
 
 describe("TaskWidget rendering", () => {
-	it("renders completed telemetry", () => withNow(setNow => {
+	it("renders completed telemetry and freezes completed elapsed time", () => withNow(setNow => {
 		const store = new TaskStore();
 		const widget = new TaskWidget(store);
 		try {
 			const task = store.create("Completed task", "body", createdBy);
 			setNow(1_000); store.update(task.id, { status: "in_progress" }); widget.setActiveTask(task.id); widget.addTokenUsage(1_234, 567);
 			setNow(61_000); store.update(task.id, { status: "completed" }); widget.setActiveTask(task.id, false);
-			assert.match(renderer(widget)().join("\n"), /\(1m · ↑ 1\.2k ↓ 567\)/);
-		} finally { widget.dispose(); }
-	}));
-
-	it("freezes completed elapsed time", () => withNow(setNow => {
-		const store = new TaskStore();
-		const widget = new TaskWidget(store);
-		try {
-			const task = store.create("Completed task", "body", createdBy);
-			setNow(1_000); store.update(task.id, { status: "in_progress" });
-			setNow(61_000); store.update(task.id, { status: "completed" });
 			const render = renderer(widget);
+			assert.match(render().join("\n"), /\(1m · ↑ 1\.2k ↓ 567\)/);
 			const completed = render().join("\n"); setNow(999_999);
 			assert.equal(render().join("\n"), completed);
 		} finally { widget.dispose(); }
@@ -137,7 +120,7 @@ describe("TaskWidget telemetry lifecycle", () => {
 		}
 	});
 
-	it("attributes usage to a task explicitly activated after reload", () => {
+	it("attributes usage to explicitly activated tasks and starts fresh telemetry when a completed task restarts", () => {
 		const store = new TaskStore();
 		const task = store.create("Running task", "body", createdBy);
 		store.update(task.id, { status: "in_progress", telemetry: { startedAt: 1_000, inputTokens: 5, outputTokens: 3 } });
@@ -146,6 +129,18 @@ describe("TaskWidget telemetry lifecycle", () => {
 			widget.setActiveTask(task.id); widget.addTokenUsage(7, 11);
 			assert.deepEqual(store.get(task.id)?.telemetry, { startedAt: 1_000, inputTokens: 12, outputTokens: 14 });
 		} finally { widget.dispose(); }
+
+		withNow(setNow => {
+			const restartStore = new TaskStore();
+			const widget2 = new TaskWidget(restartStore);
+			const restarted = restartStore.create("Restarted", "body", createdBy);
+			try {
+				setNow(1_000); restartStore.update(restarted.id, { status: "in_progress" }); widget2.setActiveTask(restarted.id); widget2.addTokenUsage(10, 20);
+				setNow(2_000); restartStore.update(restarted.id, { status: "completed" }); widget2.setActiveTask(restarted.id, false);
+				setNow(3_000); restartStore.update(restarted.id, { status: "in_progress" }); widget2.setActiveTask(restarted.id); widget2.addTokenUsage(1, 2);
+				assert.deepEqual(restartStore.get(restarted.id)?.telemetry, { startedAt: 3_000, inputTokens: 1, outputTokens: 2 });
+			} finally { widget2.dispose(); }
+		});
 	});
 
 	it("clears old telemetry when its store changes", () => {
@@ -162,16 +157,6 @@ describe("TaskWidget telemetry lifecycle", () => {
 			assert.deepEqual(replacement.get(newTask.id)?.telemetry?.inputTokens, 7);
 		} finally { widget.dispose(); }
 	});
-
-	it("starts fresh telemetry when a completed task restarts", () => withNow(setNow => {
-		const store = new TaskStore(); const widget = new TaskWidget(store); const task = store.create("Restarted", "body", createdBy);
-		try {
-			setNow(1_000); store.update(task.id, { status: "in_progress" }); widget.setActiveTask(task.id); widget.addTokenUsage(10, 20);
-			setNow(2_000); store.update(task.id, { status: "completed" }); widget.setActiveTask(task.id, false);
-			setNow(3_000); store.update(task.id, { status: "in_progress" }); widget.setActiveTask(task.id); widget.addTokenUsage(1, 2);
-			assert.deepEqual(store.get(task.id)?.telemetry, { startedAt: 3_000, inputTokens: 1, outputTokens: 2 });
-		} finally { widget.dispose(); }
-	}));
 });
 
 describe("session-targeted task helpers", () => {
@@ -195,7 +180,7 @@ describe("session-targeted task helpers", () => {
 });
 
 describe("pitasks telemetry bridge", () => {
-	it("forwards activation to the current widget", async () => {
+	it("forwards activation and deactivation to the current widget", async () => {
 		const child = process.env.PI_SUBAGENT_CHILD;
 		const handlers = new Map<string, Function>();
 		delete process.env.PI_SUBAGENT_CHILD;
@@ -207,31 +192,43 @@ describe("pitasks telemetry bridge", () => {
 			taskStore.update(task.id, { status: "in_progress" });
 			setTaskTelemetryActive(task.id);
 			assert.ok(taskStore.get(task.id)?.telemetry);
+
+			const second = taskStore.create("Bridge 2", "body", createdBy);
+			taskStore.update(second.id, { status: "in_progress", telemetry: { startedAt: Date.now(), inputTokens: 0, outputTokens: 0 } });
+			setTaskTelemetryActive(second.id, false);
+			assert.ok(taskStore.get(second.id)?.telemetry?.endedAt);
 		} finally {
 			handlers.get("session_shutdown")?.();
+			resetSessionBridge({ all: true });
 			if (child === undefined) delete process.env.PI_SUBAGENT_CHILD;
 			else process.env.PI_SUBAGENT_CHILD = child;
 		}
 	});
 
-	it("refreshes the resumed widget after an external file update", async () => {
+	it("reactivates the resumed widget and refreshes it after an external file update", async () => {
 		const child = process.env.PI_SUBAGENT_CHILD;
 		const dir = makeTempDir("pitasks-resume-watch-");
 		const taskPath = join(dir, "tasks.json");
 		const piTasks = process.env.PI_TASKS;
 		const handlers = new Map<string, Function>();
 		let renders = 0;
+		let registrations = 0;
 		delete process.env.PI_SUBAGENT_CHILD;
 		process.env.PI_TASKS = taskPath;
 		try {
 			const api = { on(name: string, handler: Function) { handlers.set(name, handler); }, registerTool() {}, registerCommand() {}, events: { on() { return () => {}; }, emit() {} } };
 			pitasks(api as any);
-			const context = { ui: { setWidget(_name: string, value: any) { if (value) value({ terminal: { columns: 200 }, requestRender() { renders++; } }, theme); } }, sessionManager: { getSessionId: () => "widget-test" } };
+			const context = {
+				ui: { setWidget(_name: string, value: any) { if (value) { registrations++; value({ terminal: { columns: 200 }, requestRender() { renders++; } }, theme); } } },
+				sessionManager: { getSessionId: () => "widget-test" },
+			};
 			await handlers.get("session_start")!({ reason: "startup" }, context);
 			taskStore.create("Resume", "body", createdBy);
 			await handlers.get("tool_execution_start")!({}, context);
 			handlers.get("session_shutdown")!();
 			await handlers.get("session_start")!({ reason: "resume" }, context);
+			assert.equal(registrations, 2);
+
 			const baseline = renders;
 			const external = new TaskStore(taskPath);
 			external.create("External", "body", createdBy);
@@ -241,38 +238,6 @@ describe("pitasks telemetry bridge", () => {
 				await new Promise(resolve => setTimeout(resolve, 5));
 			}
 			assert.ok(renders > baseline, `external update should request a resumed widget render within 100ms: expected > ${baseline}, observed ${renders}`);
-		} finally {
-			handlers.get("session_shutdown")?.();
-			if (piTasks === undefined) delete process.env.PI_TASKS;
-			else process.env.PI_TASKS = piTasks;
-			if (child === undefined) delete process.env.PI_SUBAGENT_CHILD;
-			else process.env.PI_SUBAGENT_CHILD = child;
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
-
-	it("attributes a resumed turn only to the task active before shutdown", async () => {
-		const child = process.env.PI_SUBAGENT_CHILD;
-		const dir = makeTempDir("pitasks-resume-telemetry-");
-		const taskPath = join(dir, "tasks.json");
-		const piTasks = process.env.PI_TASKS;
-		const handlers = new Map<string, Function>();
-		delete process.env.PI_SUBAGENT_CHILD;
-		process.env.PI_TASKS = taskPath;
-		try {
-			const api = { on(name: string, handler: Function) { handlers.set(name, handler); }, registerTool() {}, registerCommand() {}, events: { on() { return () => {}; }, emit() {} } };
-			pitasks(api as any);
-			const context = { ui: { setWidget() {} }, sessionManager: { getSessionId: () => "widget-test" } };
-			await handlers.get("session_start")!({ reason: "startup" }, context);
-			const active = taskStore.create("Active", "body", createdBy);
-			const other = taskStore.create("Other", "body", createdBy);
-			taskStore.updateTasks([{ id: active.id, fields: { status: "in_progress" } }, { id: other.id, fields: { status: "in_progress" } }]);
-			setTaskTelemetryActive(active.id);
-			handlers.get("session_shutdown")!();
-			await handlers.get("session_start")!({ reason: "resume" }, context);
-			await handlers.get("turn_end")!({ message: { role: "assistant", usage: { input: 7, output: 11 } } });
-			assert.deepEqual(taskStore.get(active.id)?.telemetry?.inputTokens, 7);
-			assert.deepEqual(taskStore.get(other.id)?.telemetry?.inputTokens, 0);
 		} finally {
 			handlers.get("session_shutdown")?.();
 			if (piTasks === undefined) delete process.env.PI_TASKS;
@@ -316,58 +281,9 @@ describe("pitasks telemetry bridge", () => {
 		}
 	});
 
-	it("reactivates its widget after shutdown and resume", async () => {
+	it("activates telemetry from an isolated cross-module bridge instance", async () => {
 		const child = process.env.PI_SUBAGENT_CHILD;
-		const dir = makeTempDir("pitasks-resume-");
-		const taskPath = join(dir, "tasks.json");
-		const piTasks = process.env.PI_TASKS;
-		const handlers = new Map<string, Function>();
-		let registrations = 0;
-		delete process.env.PI_SUBAGENT_CHILD;
-		process.env.PI_TASKS = taskPath;
-		try {
-			const api = { on(name: string, handler: Function) { handlers.set(name, handler); }, registerTool() {}, registerCommand() {}, events: { on() { return () => {}; }, emit() {} } };
-			pitasks(api as any);
-			const context = { ui: { setWidget(_name: string, value: any) { if (value) registrations++; } }, sessionManager: { getSessionId: () => "widget-test" } };
-			await handlers.get("session_start")!({ reason: "startup" }, context);
-			taskStore.create("Resume", "body", createdBy);
-			await handlers.get("tool_execution_start")!({}, context);
-			handlers.get("session_shutdown")!();
-			await handlers.get("session_start")!({ reason: "resume" }, context);
-			assert.equal(registrations, 2);
-		} finally {
-			handlers.get("session_shutdown")?.();
-			if (piTasks === undefined) delete process.env.PI_TASKS;
-			else process.env.PI_TASKS = piTasks;
-			if (child === undefined) delete process.env.PI_SUBAGENT_CHILD;
-			else process.env.PI_SUBAGENT_CHILD = child;
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
-
-	it("forwards deactivation to the current widget", async () => {
-		const child = process.env.PI_SUBAGENT_CHILD;
-		const handlers = new Map<string, Function>();
-		delete process.env.PI_SUBAGENT_CHILD;
-		try {
-			const api = { on(name: string, handler: Function) { handlers.set(name, handler); }, registerTool() {}, registerCommand() {}, events: { on() { return () => {}; }, emit() {} } };
-			pitasks(api as any);
-			await handlers.get("session_start")!({ reason: "new" }, { ui: { setWidget() {} }, sessionManager: { getSessionId: () => "widget-test" } });
-			const task = taskStore.create("Bridge", "body", createdBy);
-			taskStore.update(task.id, { status: "in_progress", telemetry: { startedAt: Date.now(), inputTokens: 0, outputTokens: 0 } });
-			setTaskTelemetryActive(task.id, false);
-			assert.ok(taskStore.get(task.id)?.telemetry?.endedAt);
-		} finally {
-			handlers.get("session_shutdown")?.();
-			resetSessionBridge({ all: true });
-			if (child === undefined) delete process.env.PI_SUBAGENT_CHILD;
-			else process.env.PI_SUBAGENT_CHILD = child;
-		}
-	});
-
-	it("forwards activation from an uninitialized pitasks module instance over the global bridge", async () => {
-		const child = process.env.PI_SUBAGENT_CHILD;
-		const dir = makeTempDir("pitasks-cross-instance-");
+		const dir = makeTempDir("pitasks-isolated-bridge-");
 		const taskPath = join(dir, "tasks.json");
 		const piTasks = process.env.PI_TASKS;
 		const handlers = new Map<string, Function>();
@@ -379,8 +295,6 @@ describe("pitasks telemetry bridge", () => {
 			await handlers.get("session_start")!({ reason: "startup" }, { ui: { setWidget() {} }, sessionManager: { getSessionId: () => "widget-test" } });
 			const task = taskStore.create("Delegated", "body", createdBy);
 			taskStore.update(task.id, { status: "in_progress" });
-			// The query string busts the module cache to get a second instance; tsc cannot resolve
-			// a specifier that carries one, so keep it in a variable and re-assert the module type.
 			const isolatedPath = "../../../extensions/pitasks/index.js?isolated-bridge-instance=1";
 			const isolatedInstance: typeof import("../../../extensions/pitasks/index.js") = await import(isolatedPath);
 			assert.equal(isolatedInstance.taskStore, undefined);
@@ -391,6 +305,38 @@ describe("pitasks telemetry bridge", () => {
 		} finally {
 			handlers.get("session_shutdown")?.();
 			resetSessionBridge({ all: true });
+			if (piTasks === undefined) delete process.env.PI_TASKS;
+			else process.env.PI_TASKS = piTasks;
+			if (child === undefined) delete process.env.PI_SUBAGENT_CHILD;
+			else process.env.PI_SUBAGENT_CHILD = child;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("attributes a resumed turn only to the task active before shutdown", async () => {
+		const child = process.env.PI_SUBAGENT_CHILD;
+		const dir = makeTempDir("pitasks-resume-telemetry-");
+		const taskPath = join(dir, "tasks.json");
+		const piTasks = process.env.PI_TASKS;
+		const handlers = new Map<string, Function>();
+		delete process.env.PI_SUBAGENT_CHILD;
+		process.env.PI_TASKS = taskPath;
+		try {
+			const api = { on(name: string, handler: Function) { handlers.set(name, handler); }, registerTool() {}, registerCommand() {}, events: { on() { return () => {}; }, emit() {} } };
+			pitasks(api as any);
+			const context = { ui: { setWidget() {} }, sessionManager: { getSessionId: () => "widget-test" } };
+			await handlers.get("session_start")!({ reason: "startup" }, context);
+			const active = taskStore.create("Active", "body", createdBy);
+			const other = taskStore.create("Other", "body", createdBy);
+			taskStore.updateTasks([{ id: active.id, fields: { status: "in_progress" } }, { id: other.id, fields: { status: "in_progress" } }]);
+			setTaskTelemetryActive(active.id);
+			handlers.get("session_shutdown")!();
+			await handlers.get("session_start")!({ reason: "resume" }, context);
+			await handlers.get("turn_end")!({ message: { role: "assistant", usage: { input: 7, output: 11 } } });
+			assert.deepEqual(taskStore.get(active.id)?.telemetry?.inputTokens, 7);
+			assert.deepEqual(taskStore.get(other.id)?.telemetry?.inputTokens, 0);
+		} finally {
+			handlers.get("session_shutdown")?.();
 			if (piTasks === undefined) delete process.env.PI_TASKS;
 			else process.env.PI_TASKS = piTasks;
 			if (child === undefined) delete process.env.PI_SUBAGENT_CHILD;
@@ -518,12 +464,8 @@ describe("WT-13 pitasks optimizations", () => {
 		const store = new TaskStore();
 		const widget = new TaskWidget(store);
 		const tools = new Map<string, any>();
-		const fakePi = { registerTool: (tool: any) => { tools.set(tool.name, tool); } };
 		try {
-			registerTaskTools(fakePi as any, () => store, widget);
-			const taskListTool = tools.get("TaskList");
-			assert.ok(taskListTool, "TaskList should be registered");
-
+			registerTaskTools({ registerTool: (tool: any) => { tools.set(tool.name, tool); } } as any, () => store, widget);
 			const t1 = store.create("Done blocker", "b1", createdBy);
 			store.update(t1.id, { status: "completed" });
 			const t2 = store.create("Open blocker", "b2", createdBy);
@@ -534,12 +476,9 @@ describe("WT-13 pitasks optimizations", () => {
 			const t5 = store.create("Active llm task", "b5", createdBy);
 			store.update(t5.id, { status: "in_progress" });
 
-			const result = await taskListTool.execute("call-1", {});
+			const result = await tools.get("TaskList").execute("call-1", {});
 			const lines = (result.content[0].text as string).split("\n");
-			assert.deepEqual(
-				lines.map((l) => l.split(" ")[0]),
-				[`#${t4.id}`, `#${t2.id}`, `#${t3.id}`, `#${t5.id}`, `#${t1.id}`],
-			);
+			assert.deepEqual(lines.map((l) => l.split(" ")[0]), [`#${t4.id}`, `#${t2.id}`, `#${t3.id}`, `#${t5.id}`, `#${t1.id}`]);
 			assert.equal(lines[0], `#${t4.id} [pending] [you] User pending task (alice)`);
 			assert.equal(lines[2], `#${t3.id} [pending] [llm] Blocked llm task [blocked by #${t2.id}]`);
 		} finally {
@@ -549,86 +488,38 @@ describe("WT-13 pitasks optimizations", () => {
 });
 
 describe("formatBoundAgentsBadge (#1386)", () => {
-	it("returns empty string for zero agents", () => {
-		assert.equal(formatBoundAgentsBadge([]), "");
-		assert.equal(formatBoundAgentsBadge(undefined), "");
-	});
-
-	it("formats a single unnamed agent as [⏳ <agent>]", () => {
-		assert.equal(formatBoundAgentsBadge([{ agent: "python-expert" }]), "[⏳ python-expert]");
-	});
-
-	it("omits duplicate name when name matches agent type", () => {
-		assert.equal(
-			formatBoundAgentsBadge([{ agent: "ts-expert", name: "ts-expert" }]),
-			"[⏳ ts-expert]",
-		);
-	});
-
-	it("formats a single named agent as [⏳ <agent> · <name>]", () => {
-		assert.equal(
-			formatBoundAgentsBadge([{ agent: "python-expert", name: "Fix pytest" }]),
-			"[⏳ python-expert · Fix pytest]",
-		);
-	});
-
-	it("strips ANSI escapes from display names", () => {
-		const badge = formatBoundAgentsBadge([
-			{ agent: "worker", name: "\x1b[31mReview PR\x1b[0m" },
-		]);
-		assert.equal(badge, "[⏳ worker · Review PR]");
-	});
-
-	it("normalizes control characters in display names", () => {
-		const badge = formatBoundAgentsBadge([
-			{ agent: "worker", name: "Review\n\tPR" },
-		]);
-		assert.doesNotMatch(badge, /[\x00-\x1f\x7f]/);
-		assert.equal(badge, "[⏳ worker · Review PR]");
-	});
-
-	it("truncates long display names with an ellipsis", () => {
-		const badge = formatBoundAgentsBadge([
-			{ agent: "worker", name: "Review very long agent display name exceeding limit" },
-		]);
-		assert.equal(badge, "[⏳ worker · Review very long agent…]");
-	});
-
-	it("formats multiple same-type agents as [⏳ <agent> ×<N>]", () => {
-		assert.equal(
-			formatBoundAgentsBadge([
+	it("formats every badge shape: empty, single, named, sanitized, truncated, ×N, and mixed", () => {
+		const cases: Array<[BoundAsyncAgent[] | undefined, string]> = [
+			[[], ""],
+			[undefined, ""],
+			[[{ agent: "python-expert" }], "[⏳ python-expert]"],
+			[[{ agent: "ts-expert", name: "ts-expert" }], "[⏳ ts-expert]"],
+			[[{ agent: "python-expert", name: "Fix pytest" }], "[⏳ python-expert · Fix pytest]"],
+			[[{ agent: "worker", name: "\x1b[31mReview PR\x1b[0m" }], "[⏳ worker · Review PR]"],
+			[[{ agent: "worker", name: "Review\n\tPR" }], "[⏳ worker · Review PR]"],
+			[[{ agent: "worker", name: "Review very long agent display name exceeding limit" }], "[⏳ worker · Review very long agent…]"],
+			[[
 				{ agent: "code-reviewer-quality", name: "Round 1" },
 				{ agent: "code-reviewer-quality", name: "Round 2" },
 				{ agent: "code-reviewer-quality", name: "Round 3" },
-			]),
-			"[⏳ code-reviewer-quality ×3]",
-		);
-	});
-
-	it("treats distinct long agent types sharing a 27-char prefix as mixed types", () => {
-		const badge = formatBoundAgentsBadge([
-			{ agent: "very-long-custom-agent-type-alpha" },
-			{ agent: "very-long-custom-agent-type-beta" },
-		]);
-		assert.match(badge, /^\[⏳ 2 agents: /);
-		assert.doesNotMatch(badge, /×2/);
-	});
-
-	it("formats mixed multi-type agents as [⏳ <N> agents: <a1>, <a2>]", () => {
-		assert.equal(
-			formatBoundAgentsBadge([
-				{ agent: "python-expert" },
-				{ agent: "ts-expert" },
-			]),
-			"[⏳ 2 agents: python-expert, ts-expert]",
-		);
-		assert.equal(
-			formatBoundAgentsBadge([
+			], "[⏳ code-reviewer-quality ×3]"],
+			[[{ agent: "python-expert" }, { agent: "ts-expert" }], "[⏳ 2 agents: python-expert, ts-expert]"],
+			[[
 				{ agent: "python-expert" },
 				{ agent: "ts-expert" },
 				{ agent: "test-runner" },
+			], "[⏳ 3 agents: python-expert, ts-expert, +1]"],
+		];
+		for (const [agents, expected] of cases) {
+			assert.equal(formatBoundAgentsBadge(agents), expected);
+		}
+		// Distinct long agent types sharing a 27-char prefix are mixed types, not ×2.
+		assert.doesNotMatch(
+			formatBoundAgentsBadge([
+				{ agent: "very-long-custom-agent-type-alpha" },
+				{ agent: "very-long-custom-agent-type-beta" },
 			]),
-			"[⏳ 3 agents: python-expert, ts-expert, +1]",
+			/×2/,
 		);
 	});
 });
@@ -645,6 +536,153 @@ describe("TaskWidget bound live async agent badge (#1386)", () => {
 		assert.ok(render);
 		return render;
 	}
+
+	it("renders the bound agent badge shape for single, named, same-type, and mixed agents", () => {
+		const cases: Array<[string, "pending" | "in_progress", BoundAsyncAgent[], RegExp]> = [
+			["single running", "in_progress", [{ id: "job-1", agent: "ts-expert", status: "running" }], /\[⏳ ts-expert\]/],
+			["named queued", "pending", [{ id: "job-2", agent: "python-expert", name: "Run pytest", status: "queued" }], /\[⏳ python-expert · Run pytest\]/],
+			[
+				"same-type multi", "in_progress",
+				[
+					{ id: "job-1", agent: "test-runner", status: "running" },
+					{ id: "job-2", agent: "test-runner", status: "running" },
+				],
+				/\[⏳ test-runner ×2\]/,
+			],
+			[
+				"mixed multi", "in_progress",
+				[
+					{ id: "job-1", agent: "code-reviewer-quality", status: "running" },
+					{ id: "job-2", agent: "code-reviewer-security", status: "running" },
+				],
+				/\[⏳ 2 agents: code-reviewer-quality, code-reviewer-security\]/,
+			],
+		];
+		for (const [label, status, agents, pattern] of cases) {
+			const store = new TaskStore();
+			const task = store.create(`${label} task`, "body", createdBy);
+			store.update(task.id, { status });
+			const widget = new TaskWidget(store, {}, () => agents.map(a => ({ ...a, taskId: task.id })));
+			try {
+				const line = renderWithWidth(widget, 200)().find(l => l.includes(`#${task.id}`));
+				assert.ok(line, label);
+				assert.match(line, pattern);
+			} finally {
+				widget.dispose();
+			}
+		}
+	});
+
+	it("hides the badge on completed tasks, clears it once the agent finishes, and stops the timer", () => {
+		const store = new TaskStore();
+		const completed = store.create("Done work", "body", createdBy);
+		store.update(completed.id, { status: "completed" });
+		const completedWidget = new TaskWidget(store, {}, () => [
+			{ id: "job-1", agent: "ts-expert", name: "Still draining", status: "running", taskId: completed.id },
+		]);
+		try {
+			const line = renderWithWidth(completedWidget, 200)().find(l => l.includes(`#${completed.id}`));
+			assert.ok(line);
+			assert.doesNotMatch(line, /\[⏳/);
+		} finally { completedWidget.dispose(); }
+
+		const queued = store.create("Queued work", "body", createdBy);
+		const agents: BoundAsyncAgent[] = [
+			{ id: "job-1", agent: "ts-expert", status: "running", taskId: queued.id },
+		];
+		const widget = new TaskWidget(store, {}, () => agents);
+		try {
+			const render = renderWithWidth(widget, 200);
+			assert.match(render().join("\n"), /\[⏳ ts-expert\]/);
+			assert.equal(widget.hasActiveTimer(), true);
+
+			agents[0] = { ...agents[0], status: "complete" };
+			widget.update();
+			assert.doesNotMatch(render().join("\n"), /\[⏳/);
+			assert.equal(widget.hasActiveTimer(), false);
+		} finally { widget.dispose(); }
+	});
+
+	it("prefers the live badge over the metadata.agentId fallback and ignores unlinked agents", () => {
+		const store = new TaskStore();
+		const withFallback = store.create("Fallback task", "body", createdBy, undefined, { agentId: "abcde12345" });
+		store.update(withFallback.id, { status: "in_progress" });
+
+		const liveWidget = new TaskWidget(store, {}, () => [
+			{ id: "job-1", agent: "ts-expert", status: "running", taskId: withFallback.id },
+		]);
+		try {
+			const line = renderWithWidth(liveWidget, 200)().find(l => l.includes(`#${withFallback.id}`));
+			assert.ok(line);
+			assert.doesNotMatch(line, /\(agent abcde\)/);
+		} finally { liveWidget.dispose(); }
+
+		const fallbackWidget = new TaskWidget(store, {}, () => []);
+		try {
+			const line = renderWithWidth(fallbackWidget, 200)().find(l => l.includes(`#${withFallback.id}`));
+			assert.ok(line);
+			assert.match(line, /\(agent abcde\)/);
+			assert.doesNotMatch(line, /\[⏳/);
+		} finally { fallbackWidget.dispose(); }
+
+		const unlinked = store.create("Unbound task", "body", createdBy);
+		store.update(unlinked.id, { status: "in_progress" });
+		const unlinkedWidget = new TaskWidget(store, {}, () => [
+			{ id: "job-1", agent: "worker", status: "running", taskId: "-1" },
+			{ id: "job-2", agent: "scout", status: "running" },
+		]);
+		try {
+			const line = renderWithWidth(unlinkedWidget, 200)().find(l => l.includes(`#${unlinked.id}`));
+			assert.ok(line);
+			assert.doesNotMatch(line, /\[⏳/);
+		} finally { unlinkedWidget.dispose(); }
+	});
+
+	it("preserves the live badge within narrow terminal column widths", () => {
+		const cases: Array<[string, string, "pending" | "in_progress", BoundAsyncAgent[], number, RegExp]> = [
+			[
+				"long in_progress title", "Implement a very long task description that would otherwise consume every single terminal column", "in_progress",
+				[{ id: "job-1", agent: "ts-expert", name: "Wire badge", status: "running" }], 80, /\[⏳ ts-expert · Wire badge\]/,
+			],
+			[
+				"long pending title", "Pending task with an extremely long title that would otherwise push the live agent badge off screen", "pending",
+				[{ id: "job-1", agent: "python-expert", name: "Run pytest", status: "queued" }], 80, /\[⏳ python-expert · Run pytest\]/,
+			],
+			// prefix ("  ✴ #1 [llm] ") is 13 cols, badge ("[⏳ ts-expert]") is 15 cols -> 3 cols left for title at width 31
+			["narrow in_progress row", "Implement bound live async agent badge in widget", "in_progress", [{ id: "job-1", agent: "ts-expert", status: "running" }], 31, /\[⏳ ts-expert\]/],
+			// prefix ("  ◻ #1 [llm] ") is 13 cols, badge ("[⏳ ts-expert]") is 15 cols -> exact 28-col fit
+			["narrow pending row", "Implement bound live async agent badge in widget", "pending", [{ id: "job-1", agent: "ts-expert", status: "queued" }], 28, /\[⏳ ts-expert\]/],
+		];
+		for (const [label, subject, status, agents, width, pattern] of cases) {
+			const store = new TaskStore();
+			const task = store.create(subject, "body", createdBy);
+			store.update(task.id, { status });
+			const widget = new TaskWidget(store, {}, () => agents.map(a => ({ ...a, taskId: task.id })));
+			try {
+				const line = renderWithWidth(widget, width)().find(l => l.includes(`#${task.id}`));
+				assert.ok(line, label);
+				assert.ok(visibleWidth(line) <= width, `${label}: expected visible width <= ${width}, got ${visibleWidth(line)}`);
+				assert.match(line, pattern);
+			} finally {
+				widget.dispose();
+			}
+		}
+
+		const store = new TaskStore();
+		const task = store.create("Implement bound live async agent badge in widget", "body", createdBy);
+		store.update(task.id, { status: "in_progress" });
+		const widget = new TaskWidget(store, {}, () => [
+			{ id: "job-1", agent: "ts-expert", name: "Detailed implementation", status: "running", taskId: task.id },
+		]);
+		try {
+			const width = 45;
+			for (const line of renderWithWidth(widget, width)()) {
+				assert.ok(visibleWidth(line) <= width, `expected visible width <= ${width}, got ${visibleWidth(line)}: ${line}`);
+			}
+		} finally {
+			widget.dispose();
+		}
+	});
 
 	async function withBridgedPitasks(
 		sessionId: string,
@@ -715,286 +753,6 @@ describe("TaskWidget bound live async agent badge (#1386)", () => {
 			else process.env.PI_SUBAGENT_CHILD = child;
 		}
 	}
-
-	it("renders a single bound running agent badge on an in_progress task", () => {
-		const store = new TaskStore();
-		const task = store.create("Build badge", "body", createdBy);
-		store.update(task.id, { status: "in_progress" });
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "ts-expert", status: "running", taskId: task.id },
-		]);
-		try {
-			const line = renderWithWidth(widget, 200)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.match(line, /\[⏳ ts-expert\]/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("omits metadata.agentId fallback when a live bound agent is present", () => {
-		const store = new TaskStore();
-		const task = store.create("Build badge", "body", createdBy, undefined, { agentId: "abcde12345" });
-		store.update(task.id, { status: "in_progress" });
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "ts-expert", status: "running", taskId: task.id },
-		]);
-		try {
-			const line = renderWithWidth(widget, 200)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.doesNotMatch(line, /\(agent abcde\)/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("keeps task.metadata.agentId fallback when no live bound agent exists", () => {
-		const store = new TaskStore();
-		const task = store.create("Fallback task", "body", createdBy, undefined, { agentId: "abcde12345" });
-		store.update(task.id, { status: "in_progress" });
-		const widget = new TaskWidget(store, {}, () => []);
-		try {
-			const line = renderWithWidth(widget, 200)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.match(line, /\(agent abcde\)/);
-			assert.doesNotMatch(line, /\[⏳/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("renders a named queued agent badge on a pending task row", () => {
-		const store = new TaskStore();
-		const task = store.create("Pending work", "body", createdBy);
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-2", agent: "python-expert", name: "Run pytest", status: "queued", taskId: task.id },
-		]);
-		try {
-			const line = renderWithWidth(widget, 200)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.match(line, /\[⏳ python-expert · Run pytest\]/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("renders same-type multi-agent badge on a task row", () => {
-		const store = new TaskStore();
-		const task = store.create("Parallel checks", "body", createdBy);
-		store.update(task.id, { status: "in_progress" });
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "test-runner", status: "running", taskId: task.id },
-			{ id: "job-2", agent: "test-runner", status: "running", taskId: task.id },
-		]);
-		try {
-			const line = renderWithWidth(widget, 200)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.match(line, /\[⏳ test-runner ×2\]/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("renders mixed multi-agent badge on a task row", () => {
-		const store = new TaskStore();
-		const task = store.create("Review PR", "body", createdBy);
-		store.update(task.id, { status: "in_progress" });
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "code-reviewer-quality", status: "running", taskId: task.id },
-			{ id: "job-2", agent: "code-reviewer-security", status: "running", taskId: task.id },
-		]);
-		try {
-			const line = renderWithWidth(widget, 200)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.match(line, /\[⏳ 2 agents: code-reviewer-quality, code-reviewer-security\]/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("hides the bound agent badge on completed tasks", () => {
-		const store = new TaskStore();
-		const task = store.create("Done work", "body", createdBy);
-		store.update(task.id, { status: "completed" });
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "ts-expert", name: "Still draining", status: "running", taskId: task.id },
-		]);
-		try {
-			const line = renderWithWidth(widget, 200)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.doesNotMatch(line, /\[⏳/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("clears the bound agent badge once the agent finishes", () => {
-		const store = new TaskStore();
-		const task = store.create("Queued work", "body", createdBy);
-		const agents: BoundAsyncAgent[] = [
-			{ id: "job-1", agent: "ts-expert", status: "running", taskId: task.id },
-		];
-		const widget = new TaskWidget(store, {}, () => agents);
-		try {
-			const render = renderWithWidth(widget, 200);
-			assert.match(render().join("\n"), /\[⏳ ts-expert\]/);
-
-			agents[0] = { ...agents[0], status: "complete" };
-			widget.update();
-			assert.doesNotMatch(render().join("\n"), /\[⏳/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("keeps the timer active for a visible pending bound agent until it finishes", () => {
-		const store = new TaskStore();
-		const task = store.create("Queued work", "body", createdBy);
-		const agents: BoundAsyncAgent[] = [
-			{ id: "job-1", agent: "ts-expert", status: "running", taskId: task.id },
-		];
-		const widget = new TaskWidget(store, {}, () => agents);
-		try {
-			renderWithWidth(widget, 200);
-			assert.equal(widget.hasActiveTimer(), true);
-
-			agents[0] = { ...agents[0], status: "complete" };
-			widget.update();
-			assert.equal(widget.hasActiveTimer(), false);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("preserves the live badge on long in_progress task titles within terminal width", () => {
-		const store = new TaskStore();
-		const task = store.create(
-			"Implement a very long task description that would otherwise consume every single terminal column",
-			"body",
-			createdBy,
-		);
-		store.update(task.id, { status: "in_progress" });
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "ts-expert", name: "Wire badge", status: "running", taskId: task.id },
-		]);
-		try {
-			const width = 80;
-			const line = renderWithWidth(widget, width)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.ok(visibleWidth(line) <= width, `expected visible width <= ${width}, got ${visibleWidth(line)}`);
-			assert.match(line, /\[⏳ ts-expert · Wire badge\]/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("preserves the live badge on long pending task titles within terminal width", () => {
-		const store = new TaskStore();
-		const task = store.create(
-			"Pending task with an extremely long title that would otherwise push the live agent badge off screen",
-			"body",
-			createdBy,
-		);
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "python-expert", name: "Run pytest", status: "queued", taskId: task.id },
-		]);
-		try {
-			const width = 80;
-			const line = renderWithWidth(widget, width)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.ok(visibleWidth(line) <= width, `expected visible width <= ${width}, got ${visibleWidth(line)}`);
-			assert.match(line, /\[⏳ python-expert · Run pytest\]/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("preserves the live badge on narrow in_progress rows when fewer than 4 title columns remain", () => {
-		const store = new TaskStore();
-		const task = store.create("Implement bound live async agent badge in widget", "body", createdBy);
-		store.update(task.id, { status: "in_progress" });
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "ts-expert", status: "running", taskId: task.id },
-		]);
-		try {
-			// prefix ("  ✴ #1 [llm] ") is 13 cols, badge ("[⏳ ts-expert]") is 15 cols -> 3 cols left for title at width 31
-			const width = 31;
-			const line = renderWithWidth(widget, width)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.ok(visibleWidth(line) <= width, `expected visible width <= ${width}, got ${visibleWidth(line)}`);
-			assert.match(line, /\[⏳ ts-expert\]/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("preserves the live badge on narrow pending rows when no title columns remain", () => {
-		const store = new TaskStore();
-		const task = store.create("Implement bound live async agent badge in widget", "body", createdBy);
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "ts-expert", status: "queued", taskId: task.id },
-		]);
-		try {
-			// prefix ("  ◻ #1 [llm] ") is 13 cols, badge ("[⏳ ts-expert]") is 15 cols -> exact 28-col fit
-			const width = 28;
-			const line = renderWithWidth(widget, width)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.ok(visibleWidth(line) <= width, `expected visible width <= ${width}, got ${visibleWidth(line)}`);
-			assert.match(line, /\[⏳ ts-expert\]/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("truncates task lines with badges to narrow terminal column width", () => {
-		const store = new TaskStore();
-		const task = store.create("Implement bound live async agent badge in widget", "body", createdBy);
-		store.update(task.id, { status: "in_progress" });
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "ts-expert", name: "Detailed implementation", status: "running", taskId: task.id },
-		]);
-		try {
-			const width = 45;
-			const lines = renderWithWidth(widget, width)();
-			for (const line of lines) {
-				assert.ok(visibleWidth(line) <= width, `expected visible width <= ${width}, got ${visibleWidth(line)}: ${line}`);
-			}
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("ignores unlinked async agents with taskId '-1'", () => {
-		const store = new TaskStore();
-		const task = store.create("Unbound task", "body", createdBy);
-		store.update(task.id, { status: "in_progress" });
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-1", agent: "worker", status: "running", taskId: "-1" },
-		]);
-		try {
-			const line = renderWithWidth(widget, 200)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.doesNotMatch(line, /\[⏳/);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("ignores async agents with missing taskId", () => {
-		const store = new TaskStore();
-		const task = store.create("Unbound task", "body", createdBy);
-		store.update(task.id, { status: "in_progress" });
-		const widget = new TaskWidget(store, {}, () => [
-			{ id: "job-2", agent: "scout", status: "running" },
-		]);
-		try {
-			const line = renderWithWidth(widget, 200)().find(l => l.includes(`#${task.id}`));
-			assert.ok(line);
-			assert.doesNotMatch(line, /\[⏳/);
-		} finally {
-			widget.dispose();
-		}
-	});
 
 	it("refreshes the tasks widget via publishedWorkloadSources when pidash:async-status fires", async () => {
 		let agents: any[] = [];

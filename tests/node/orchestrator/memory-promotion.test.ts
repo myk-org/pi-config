@@ -11,6 +11,8 @@ import {
   applySafePromotions,
   inferMechanicalEnforcement,
   markTopicEntryEnforced,
+  maybePromoteAfterReinforce,
+  runPromotionPass,
   scanPromotionCandidates,
   EVIDENCE_ENFORCEMENT,
 } from "../../../extensions/orchestrator/memory-promotion.js";
@@ -18,9 +20,15 @@ import {
   entryHash,
   getScoresRevision,
   loadScores,
+  reinforce,
   saveScores,
   type ScoredEntry,
 } from "../../../extensions/orchestrator/memory-scoring.js";
+import {
+  loadEnforcedEntries,
+  matchBashCommand,
+} from "../../../extensions/orchestrator/enforcement-rules.js";
+import { buildSituationReport } from "../../../extensions/orchestrator/situation-report.js";
 import {
   appendPromotions,
   loadPromotions,
@@ -345,6 +353,44 @@ describe("scanPromotionCandidates + applySafePromotions", () => {
       assert.equal(res.applied, 0);
       const revAfter = getScoresRevision(cwd);
       assert.equal(revAfter, revBefore, "no-op promotion pass must not write to memory-scoring store");
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("promotes end-to-end via maybePromoteAfterReinforce, runPromotionPass, command matcher, and situation report", () => {
+    const cwd = makeTempDir("promo-e2e-");
+    try {
+      const lesson = "Never use `git add .`";
+      const convention = "Always follow the project release convention in this repo";
+      const pattern = "Deploy workflow: build -> test -> tag -> push";
+      seedMemory(cwd, lesson, "lesson", 1);
+      seedMemory(cwd, convention, "preference", 1);
+      seedMemory(cwd, pattern, "pattern", 1);
+
+      const lessonLine = `- [lesson] ${lesson}`;
+      assert.equal(reinforce(cwd, lessonLine), true);
+      assert.equal(reinforce(cwd, lessonLine), true);
+      const promoted = maybePromoteAfterReinforce(cwd, lessonLine);
+      assert.ok(promoted && promoted.applied >= 1);
+      assert.match(fs.readFileSync(path.join(cwd, ".pi", "memory", "topics", "lessons.md"), "utf-8"), /\*\(enforced\)\*/);
+
+      const enforced = loadEnforcedEntries(cwd);
+      assert.equal(matchBashCommand(enforced, "git add . && git commit -m x").length, 1);
+      assert.equal(matchBashCommand(enforced, "git add src/foo.ts").length, 0);
+
+      for (let i = 0; i < 4; i++) assert.equal(reinforce(cwd, `- [preference] ${convention}`), true);
+      for (let i = 0; i < 3; i++) assert.equal(reinforce(cwd, `- [pattern] ${pattern}`), true);
+      runPromotionPass(cwd);
+      const queue = loadPromotions(cwd);
+      assert.equal(queue.find((c) => c.destination === "project_rule")?.status, "proposed");
+      assert.equal(queue.find((c) => c.destination === "skill")?.status, "proposed");
+      assert.equal(fs.existsSync(path.join(cwd, "rules")), false);
+      assert.equal(fs.existsSync(path.join(cwd, ".pi", "rules")), false);
+
+      const report = buildSituationReport(cwd, 1700, { queryClass: "git_release" });
+      assert.match(report, /Promotion Candidates/);
+      assert.match(report, /Query class: `git_release`/);
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }

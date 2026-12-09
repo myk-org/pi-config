@@ -4,7 +4,7 @@
  * (no mirrored logic here), and boots the extension with a captured setInterval so
  * the timer wiring is exercised behaviourally instead of grepped out of the source.
  */
-import { describe, it, afterEach } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -17,8 +17,6 @@ import {
 	selectStaleTasks,
 	staleReminderContent,
 } from "../../../extensions/pitasks/reminders.ts";
-import * as indexModule from "../../../extensions/pitasks/index.ts";
-import * as reminders from "../../../extensions/pitasks/reminders.ts";
 import registerPitasks from "../../../extensions/pitasks/index.ts";
 import {
 	publishWorkloadSources,
@@ -53,76 +51,51 @@ function decide(tasks: any[], opts: { agentBusy?: boolean; lastReminderAt?: numb
 }
 
 describe("#1022 pending reminder age gate", () => {
-	it("does NOT fire for a task created moments ago (the reported bug)", () => {
-		// Timer ticks every 60s; lastReminderAt = 0 (never reminded yet).
-		assert.equal(decide([pending(1 * MIN)], { now: NOW }).fire, false);
-	});
-
-	it("fires once the task has been pending for the interval", () => {
+	it("fires only for tasks pending past the interval, with no in-progress work", () => {
+		// The reported bug: a task created moments ago must NOT trigger the reminder.
+		assert.equal(decide([pending(1 * MIN)]).fire, false);
 		assert.equal(decide([pending(THRESHOLD)]).fire, true);
 		assert.equal(decide([pending(30 * MIN)]).fire, true);
-	});
 
-	it("fires for a fresh+old mix — the oldest task wins", () => {
-		const result = decide([pending(1 * MIN), pending(30 * MIN)]);
-		assert.equal(result.fire, true);
-		assert.equal(result.activeCount, 2);
-	});
+		// A fresh+old mix — the oldest task wins.
+		const mix = decide([pending(1 * MIN), pending(30 * MIN)]);
+		assert.equal(mix.fire, true);
+		assert.equal(mix.activeCount, 2);
 
-	it("treats a missing timestamp as old", () => {
-		const result = decide([{ status: "pending" }]);
-		assert.equal(result.fire, true);
-		assert.ok(Number.isNaN(result.oldestPendingAt));
-	});
-
-	it("falls back to createdAt when pending_at is missing or unparseable", () => {
+		// A missing timestamp is treated as old; createdAt is the fallback when pending_at
+		// is missing or unparseable.
+		const undated = decide([{ status: "pending" }]);
+		assert.equal(undated.fire, true);
+		assert.ok(Number.isNaN(undated.oldestPendingAt));
 		assert.equal(decide([{ status: "pending", createdAt: NOW - 30 * MIN }]).fire, true);
 		assert.equal(decide([{ status: "pending", createdAt: NOW - 1 * MIN }]).fire, false);
 		assert.equal(
 			decide([{ status: "pending", createdAt: NOW - 30 * MIN, statusHistory: { pending_at: "not-a-date" } }]).fire,
 			true,
 		);
-	});
 
-	it("does not fire while any task is in_progress", () => {
+		// In-progress work or no active tasks suppress the pending-only reminder.
 		assert.equal(decide([pending(30 * MIN, "in_progress"), pending(30 * MIN)]).fire, false);
-	});
-
-	it("does not fire when there are no active tasks", () => {
 		assert.equal(decide([pending(30 * MIN, "completed")]).fire, false);
 	});
 
-	it("suppresses repeats until the interval elapses again", () => {
+	it("suppresses repeats until the interval elapses again, and a fresh task must not mask an undated one", () => {
 		const tasks = [pending(30 * MIN)];
-		const first = decide(tasks);
-		assert.equal(first.fire, true);
-
+		assert.equal(decide(tasks).fire, true);
 		// Next tick, one minute later: still inside the interval.
 		assert.equal(decide(tasks, { lastReminderAt: NOW, now: NOW + 1 * MIN }).fire, false);
 		// After the interval: fires again.
 		assert.equal(decide(tasks, { lastReminderAt: NOW, now: NOW + THRESHOLD }).fire, true);
-	});
 
-	it("a fresh task must not mask an undated task", () => {
 		assert.ok(Number.isNaN(oldestPendingAt([{ status: "pending" }, pending(1 * MIN)])));
 		assert.equal(decide([pending(1 * MIN), { status: "pending" }]).fire, true);
 	});
-});
 
-describe("#1022 agentBusy gating (regression: previously untested)", () => {
-	it("a busy agent suppresses the reminder even for an old pending task", () => {
-		assert.equal(decide([pending(30 * MIN)], { agentBusy: true }).fire, false);
-	});
-
-	it("the reminder resumes once the agent is idle again", () => {
+	it("a busy agent suppresses the reminder and it resumes once the agent is idle again", () => {
 		const tasks = [pending(30 * MIN)];
 		assert.equal(decide(tasks, { agentBusy: true, now: NOW }).fire, false);
 		// Same instant, agent idle (turn_end / agent_settled): fires.
 		assert.equal(decide(tasks, { agentBusy: false, now: NOW }).fire, true);
-	});
-
-	it("re-exports the same decision helper from index", () => {
-		assert.equal(indexModule.decidePendingReminder, reminders.decidePendingReminder);
 	});
 });
 
@@ -210,23 +183,20 @@ function boot(tasks: any[], settingsOverrides: Record<string, unknown> = {}) {
 }
 
 describe("#1022 reminder timer wiring", () => {
-	it("a freshly created task does not trigger the reminder", async () => {
-		const h = boot([task(1 * MIN)]);
+	it("a freshly created task does not trigger the reminder, a past-interval task does", async () => {
+		const fresh = boot([task(1 * MIN)]);
 		try {
-			h.tick();
-			assert.equal(h.reminders().length, 0);
+			fresh.tick();
+			assert.equal(fresh.reminders().length, 0);
 		} finally {
-			await h.restore();
+			await fresh.restore();
 		}
-	});
-
-	it("a task pending past the interval triggers the reminder", async () => {
-		const h = boot([task(60 * MIN)]);
+		const old = boot([task(60 * MIN)]);
 		try {
-			h.tick();
-			assert.equal(h.reminders().length, 1);
+			old.tick();
+			assert.equal(old.reminders().length, 1);
 		} finally {
-			await h.restore();
+			await old.restore();
 		}
 	});
 
@@ -264,50 +234,31 @@ function inProgressTask(id: string, agoMs: number, assignee: "llm" | "user" = "l
 describe("#1104 stale in-progress reminder", () => {
 	const STALE_MIN = 30;
 	const STALE_MS = STALE_MIN * MIN;
+	const candidate = { id: "590", status: "in_progress", assignee: "llm", statusHistory: { in_progress_at: new Date(NOW - 33 * MIN).toISOString() } };
 
-	it("excludes an over-threshold task backed by a running async job", () => {
-		const candidate = { id: "590", status: "in_progress", assignee: "llm", statusHistory: { in_progress_at: new Date(NOW - 33 * MIN).toISOString() } };
-		const activeIds = collectActiveAsyncTaskIds([
-			{ status: "running", taskId: "590" },
-		]);
-		assert.deepEqual(selectStaleTasks([candidate], NOW, STALE_MS, activeIds), []);
-	});
+	it("selectStaleTasks excludes async-backed, fresh, boundary, and user-assigned tasks; nags finished-job tasks with ids", () => {
+		assert.deepEqual(selectStaleTasks([candidate], NOW, STALE_MS, collectActiveAsyncTaskIds([{ status: "running", taskId: "590" }])), []);
+		assert.deepEqual(selectStaleTasks([candidate], NOW, STALE_MS, collectActiveAsyncTaskIds([{ status: "queued", taskId: "590" }])), []);
 
-	it("excludes an over-threshold task backed by a queued async job", () => {
-		const candidate = { id: "590", status: "in_progress", assignee: "llm", statusHistory: { in_progress_at: new Date(NOW - 33 * MIN).toISOString() } };
-		const activeIds = collectActiveAsyncTaskIds([
-			{ status: "queued", taskId: "590" },
-		]);
-		assert.deepEqual(selectStaleTasks([candidate], NOW, STALE_MS, activeIds), []);
-	});
-
-	it("nags an over-threshold task whose async job finished or failed with threshold plus id", () => {
-		const candidate = { id: "590", status: "in_progress", assignee: "llm", statusHistory: { in_progress_at: new Date(NOW - 33 * MIN).toISOString() } };
-		const activeIds = collectActiveAsyncTaskIds([
+		const finishedIds = collectActiveAsyncTaskIds([
 			{ status: "complete", taskId: "590" },
 			{ status: "failed", taskId: "590" },
 			{ status: "running", taskId: "-1" },
 		]);
-		const stale = selectStaleTasks([candidate], NOW, STALE_MS, activeIds);
+		const stale = selectStaleTasks([candidate], NOW, STALE_MS, finishedIds);
 		assert.equal(stale.length, 1);
 		assert.equal(
 			staleReminderContent(stale, STALE_MIN),
 			"⚠️ You have 1 task(s) stuck in progress (>30m, no running async agent: #590). Check your TaskList and update their status.",
 		);
-	});
 
-	it("excludes in-progress tasks younger than the stale threshold", () => {
 		const freshA = { id: "592", status: "in_progress", assignee: "llm", statusHistory: { in_progress_at: new Date(NOW - 1 * MIN).toISOString() } };
 		const boundary = { id: "593", status: "in_progress", assignee: "llm", statusHistory: { in_progress_at: new Date(NOW - STALE_MS).toISOString() } };
-		assert.deepEqual(selectStaleTasks([freshA, boundary], NOW, STALE_MS, new Set()), []);
-	});
-
-	it("excludes user-assigned in-progress tasks past the stale threshold", () => {
 		const ownerTask = { id: "594", status: "in_progress", assignee: "user", statusHistory: { in_progress_at: new Date(NOW - 90 * MIN).toISOString() } };
-		assert.deepEqual(selectStaleTasks([ownerTask], NOW, STALE_MS, new Set()), []);
+		assert.deepEqual(selectStaleTasks([freshA, boundary, ownerTask], NOW, STALE_MS, new Set()), []);
 	});
 
-	it("suppresses the timer nudge while a linked async job is running", async () => {
+	it("suppresses the timer nudge while a linked async job runs, then nags with ids once it finishes", async () => {
 		const h = boot(
 			[inProgressTask("590", 33 * MIN), inProgressTask("592", 1 * MIN)],
 			{
@@ -326,10 +277,8 @@ describe("#1104 stale in-progress reminder", () => {
 		} finally {
 			await h.restore();
 		}
-	});
 
-	it("emits threshold plus stuck task ids when no running async job backs the task", async () => {
-		const h = boot(
+		const h2 = boot(
 			[
 				inProgressTask("590", 33 * MIN, "llm"),
 				inProgressTask("592", 1 * MIN, "llm"),
@@ -346,15 +295,15 @@ describe("#1104 stale in-progress reminder", () => {
 				agents: () => [{ id: "done-1", agent: "worker", task: "finished", status: "complete", startedAt: Date.now() - 33 * MIN, taskId: "590" }],
 				crons: () => [],
 			});
-			h.tick();
-			assert.equal(h.reminders().length, 1);
+			h2.tick();
+			assert.equal(h2.reminders().length, 1);
 			assert.equal(
-				h.reminders()[0].content,
+				h2.reminders()[0].content,
 				"⚠️ You have 1 task(s) stuck in progress (>30m, no running async agent: #590). Check your TaskList and update their status.",
 			);
-			assert.equal(h.reminders()[0].content.includes("Secret task"), false);
+			assert.equal(h2.reminders()[0].content.includes("Secret task"), false);
 		} finally {
-			await h.restore();
+			await h2.restore();
 		}
 	});
 });

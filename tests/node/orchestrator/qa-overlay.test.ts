@@ -38,10 +38,7 @@ import {
   extractQaHistory,
   extractQaTreeHistory,
   filterQaPairs,
-  formatBuriedAnswerHint,
   formatQaPlainText,
-  formatQuotePrefix,
-  formatShortcutLabel,
   isAutomatedUserMessage,
   jumpToQaPair,
   openQaOverlay,
@@ -201,211 +198,318 @@ function createMockCtx(options: {
   return { ctx, notifications, pasted, widgets, getCustomCalls: () => customCalls };
 }
 
+/** Fake pi harness with the /qa overlay already registered (parent-session env). */
+function createRegisteredHarness(cwd: string) {
+  const harness = createFakePi();
+  withSubagentChildEnv(undefined, () => {
+    registerQaOverlay(harness.pi, { cwd });
+    return undefined;
+  });
+  return harness;
+}
+
+/** Answered human pair followed by a background async-agent turn (buries the answer). */
+function buriedBranch(): QaSessionEntryInput[] {
+  return [
+    userEntry("u1", "Which PR should merge first?"),
+    assistantEntry("a1", [{ type: "text", text: "PR #1453 first." }]),
+    customEntry("c1", "async-agent-result", "## Async Agent Result: ci"),
+    assistantEntry("a2", [{ type: "text", text: "CI passed." }]),
+  ];
+}
+
+/** Isolated temp dir + global settings path per test, restoring env afterwards. */
+function useQaSettingsDir(prefix: string): () => string {
+  let tempDir = "";
+  let prevEnv: string | undefined;
+  beforeEach(() => {
+    tempDir = makeTempDir(prefix);
+    mkdirSync(join(tempDir, ".pi"), { recursive: true });
+    setGlobalSettingsPath(join(tempDir, "global-settings.json"));
+    prevEnv = process.env.PI_QA_OVERLAY_SHORTCUT;
+    delete process.env.PI_QA_OVERLAY_SHORTCUT;
+    clearSettingsCache();
+  });
+  afterEach(() => {
+    if (prevEnv === undefined) delete process.env.PI_QA_OVERLAY_SHORTCUT;
+    else process.env.PI_QA_OVERLAY_SHORTCUT = prevEnv;
+    setGlobalSettingsPath(null);
+    clearSettingsCache();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+  return () => tempDir;
+}
+
 describe("extractQaHistory", () => {
-  it("extracts human Q&A pairs newest-first", () => {
-    const branch = [
-      userEntry("u1", "First question"),
-      assistantEntry("a1", [{ type: "text", text: "First answer" }]),
-      userEntry("u2", "Second question"),
-      assistantEntry("a2", [{ type: "text", text: "Second answer" }]),
+  it("extracts human Q&A pairs newest-first with core edge cases", () => {
+    const cases: Array<{
+      name: string;
+      branch: QaSessionEntryInput[];
+      expected: Array<{ question: string; answer: string; answerEntryId: string }>;
+    }> = [
+      {
+        name: "newest-first, skipping unanswered prompts",
+        branch: [
+          userEntry("u1", "First question"),
+          assistantEntry("a1", [{ type: "text", text: "First answer" }]),
+          userEntry("u2", "Second question"),
+          assistantEntry("a2", [{ type: "text", text: "Second answer" }]),
+          userEntry("u3", "Still waiting"),
+        ],
+        expected: [
+          { question: "Second question", answer: "Second answer", answerEntryId: "a2" },
+          { question: "First question", answer: "First answer", answerEntryId: "a1" },
+        ],
+      },
+      {
+        name: "keeps final assistant text across multi-tool turns, ignoring thinking blocks",
+        branch: [
+          userEntry("u1", "Fix parser"),
+          assistantEntry("a1", [
+            { type: "text", text: "Let me inspect parser.ts." },
+            { type: "toolCall", id: "tc1", name: "read", arguments: {} },
+          ]),
+          { type: "message", id: "tr1", message: { role: "toolResult", content: [{ type: "text", text: "file" }] } },
+          assistantEntry("a2", [
+            { type: "thinking", thinking: "Internal scratchpad" },
+            { type: "text", text: "### Summary\n1. Fixed null handling" },
+          ]),
+        ],
+        expected: [{ question: "Fix parser", answer: "### Summary\n1. Fixed null handling", answerEntryId: "a2" }],
+      },
+      {
+        name: "uses [Image] placeholder for image-only human prompts",
+        branch: [
+          userEntry("u1", [{ type: "image", data: "abc", mimeType: "image/png" }]),
+          assistantEntry("a1", [{ type: "text", text: "That screenshot shows a CSS flex wrap issue." }]),
+        ],
+        expected: [
+          { question: "[Image]", answer: "That screenshot shows a CSS flex wrap issue.", answerEntryId: "a1" },
+        ],
+      },
     ];
 
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 2);
-    assert.equal(history.pairs[0].question, "Second question");
-    assert.equal(history.pairs[0].answer, "Second answer");
-    assert.equal(history.pairs[1].question, "First question");
-    assert.equal(history.buriedLatest, null);
-    assert.equal(history.backgroundTurnsAfterLatest, 0);
+    for (const { name, branch, expected } of cases) {
+      const history = extractQaHistory(branch);
+      assert.deepEqual(
+        history.pairs.map((p) => ({ question: p.question, answer: p.answer, answerEntryId: p.answerEntryId })),
+        expected,
+        name,
+      );
+      assert.equal(history.buriedLatest, null, name);
+      assert.equal(history.backgroundTurnsAfterLatest, 0, name);
+    }
   });
 
-  it("skips unanswered human prompts", () => {
-    const branch = [
-      userEntry("u1", "Answered question"),
-      assistantEntry("a1", [{ type: "text", text: "Helpful answer" }]),
-      userEntry("u2", "Still waiting"),
+  it("excludes background turns from human pairs and marks the latest answer buried", () => {
+    const cases: Array<{ name: string; background: QaSessionEntryInput[]; backgroundTurns?: number }> = [
+      {
+        name: "async-agent-result background replies",
+        background: [
+          customEntry("c1", "async-agent-result", "## Async Agent Result: tests ✅"),
+          assistantEntry("a2", [{ type: "text", text: "Async test run passed." }]),
+        ],
+        backgroundTurns: 1,
+      },
+      {
+        name: "COMS inbound turns",
+        background: [
+          customEntry("c1", "from peer-1 @ /repo", "[from peer-1 @ /repo] Done!"),
+          assistantEntry("a2", [{ type: "text", text: "Thanks peer-1." }]),
+        ],
+      },
+      {
+        name: "task-focus-reminder background turns",
+        background: [
+          customEntry("c1", "task-focus-reminder", "[Task Focus Reminder] Resume #2"),
+          assistantEntry("a2", [{ type: "text", text: "Resuming task #2." }]),
+        ],
+      },
+      {
+        name: "reload-flag-done background turns",
+        background: [
+          customEntry("c1", "reload-flag-done", "Reload finished"),
+          assistantEntry("a2", [{ type: "text", text: "Reloaded." }]),
+        ],
+      },
+      {
+        name: "idle subagent-chain-error recovery with separateTurn detail",
+        background: [
+          customEntry(
+            "c1",
+            "subagent-chain-error",
+            "[system message — not written by the user]\nChain stopped",
+            true,
+            "2026-11-27T10:02:00.000Z",
+            { separateTurn: true },
+          ),
+          assistantEntry("a2", [{ type: "text", text: "Chain recovery acknowledged." }]),
+        ],
+      },
+      {
+        name: "post-answer subagent-chain-error without details",
+        background: [
+          customEntry("c1", "subagent-chain-error", "[system message — not written by the user]\nChain stalled"),
+          assistantEntry("a2", [{ type: "text", text: "Recovered stalled chain." }]),
+        ],
+      },
     ];
 
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].question, "Answered question");
+    for (const { name, background, backgroundTurns } of cases) {
+      const history = extractQaHistory([
+        userEntry("u1", "Question"),
+        assistantEntry("a1", [{ type: "text", text: "Human answer." }]),
+        ...background,
+      ]);
+      assert.equal(history.pairs.length, 1, name);
+      assert.equal(history.pairs[0].answer, "Human answer.", name);
+      assert.equal(history.buriedLatest?.answerEntryId, "a1", name);
+      if (backgroundTurns !== undefined) assert.equal(history.backgroundTurnsAfterLatest, backgroundTurns, name);
+    }
   });
 
-  it("keeps final assistant text across multi-tool human turns", () => {
-    const branch: QaSessionEntryInput[] = [
-      userEntry("u1", "Fix parser"),
-      assistantEntry("a1", [
-        { type: "text", text: "Let me inspect parser.ts." },
-        { type: "toolCall", id: "tc1", name: "read", arguments: {} },
-      ]),
-      { type: "message", id: "tr1", message: { role: "toolResult", content: [{ type: "text", text: "file" }] } },
-      assistantEntry("a2", [
-        { type: "text", text: "### Summary\n1. Fixed null handling" },
-      ]),
+  it("treats passive notices as non-burying and preserves human pairing", () => {
+    const cases: Array<{ name: string; branch: QaSessionEntryInput[]; answer: string }> = [
+      {
+        name: "passive coms-peer-joined notices",
+        answer: "Widgets render above or below the editor.",
+        branch: [
+          userEntry("u1", "Explain widgets"),
+          customEntry("c1", "coms-peer-joined", "📡 Peer joined: worker-1", true),
+          assistantEntry("a1", [{ type: "text", text: "Widgets render above or below the editor." }]),
+        ],
+      },
+      {
+        name: "hidden mid-turn context injections",
+        answer: "Settings look valid.",
+        branch: [
+          userEntry("u1", "Check settings"),
+          customEntry("c1", "orchestrator-turn-context", "Rules...", false),
+          customEntry("c1b", "trail-turn-context", "Starting points...", false),
+          customEntry("c1c", "review-lessons-turn-context", "<review-lessons>...</review-lessons>", false),
+          customEntry("c2", "tool-arg-rejected", "[system message — not written by the user]\nRetry", true),
+          assistantEntry("a1", [{ type: "text", text: "Settings look valid." }]),
+        ],
+      },
+      {
+        name: "passive memory-reminder after the answer",
+        answer: "Updated README.md.",
+        branch: [
+          userEntry("u1", "Update docs"),
+          assistantEntry("a1", [{ type: "text", text: "Updated README.md." }]),
+          customEntry("c1", "memory-reminder", "📝 Memory reminder", true),
+        ],
+      },
+      {
+        name: "headless qa-overlay output after the answer",
+        answer: "Added /qa overlay.",
+        branch: [
+          userEntry("u1", "Summarize changes"),
+          assistantEntry("a1", [{ type: "text", text: "Added /qa overlay." }]),
+          customEntry("c1", "qa-overlay", "Human Q&A (1):\n1. Q: Summarize changes", true),
+        ],
+      },
     ];
 
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].answerEntryId, "a2");
-    assert.equal(history.pairs[0].answer, "### Summary\n1. Fixed null handling");
-  });
-
-  it("excludes async-agent-result background replies from human pairs", () => {
-    const branch = [
-      userEntry("u1", "What is the merge order?"),
-      assistantEntry("a1", [{ type: "text", text: "Merge PR #1 first." }]),
-      customEntry("c1", "async-agent-result", "## Async Agent Result: tests ✅"),
-      assistantEntry("a2", [{ type: "text", text: "Async test run passed." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].answer, "Merge PR #1 first.");
-    assert.equal(history.buriedLatest?.answerEntryId, "a1");
-    assert.equal(history.backgroundTurnsAfterLatest, 1);
-  });
-
-  it("excludes COMS inbound turns from human pairs", () => {
-    const branch = [
-      userEntry("u1", "Explain caching"),
-      assistantEntry("a1", [{ type: "text", text: "Caching uses an LRU map." }]),
-      customEntry("c1", "from peer-1 @ /repo", "[from peer-1 @ /repo] Done!"),
-      assistantEntry("a2", [{ type: "text", text: "Thanks peer-1." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].answer, "Caching uses an LRU map.");
-    assert.equal(history.buriedLatest?.answerEntryId, "a1");
-  });
-
-  it("excludes task-focus-reminder background turns from human pairs", () => {
-    const branch = [
-      userEntry("u1", "Status?"),
-      assistantEntry("a1", [{ type: "text", text: "All green." }]),
-      customEntry("c1", "task-focus-reminder", "[Task Focus Reminder] Resume #2"),
-      assistantEntry("a2", [{ type: "text", text: "Resuming task #2." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.buriedLatest?.answerEntryId, "a1");
-  });
-
-  it("excludes reload-flag-done background turns from human pairs", () => {
-    const branch = [
-      userEntry("u1", "Ready?"),
-      assistantEntry("a1", [{ type: "text", text: "Ready." }]),
-      customEntry("c1", "reload-flag-done", "Reload finished"),
-      assistantEntry("a2", [{ type: "text", text: "Reloaded." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.buriedLatest?.answerEntryId, "a1");
+    for (const { name, branch, answer } of cases) {
+      const history = extractQaHistory(branch);
+      assert.equal(history.pairs.length, 1, name);
+      assert.equal(history.pairs[0].answer, answer, name);
+      assert.equal(history.buriedLatest, null, name);
+      assert.equal(history.backgroundTurnsAfterLatest, 0, name);
+    }
   });
 
   it("excludes automated user-role prompts from human pairs", () => {
-    assert.equal(isAutomatedUserMessage("[system message — not written by the user]\nBlocked"), true);
-    assert.equal(isAutomatedUserMessage("/reload-flag"), true);
-    assert.equal(isAutomatedUserMessage("[from peer-2 @ /tmp] ping"), true);
-    assert.equal(isAutomatedUserMessage("## Async Agent Result: build"), true);
-    assert.equal(isAutomatedUserMessage("[Task Focus Reminder] continue"), true);
-    assert.equal(isAutomatedUserMessage("How do I run tests?"), false);
+    for (const [text, expected] of [
+      ["[system message — not written by the user]\nBlocked", true],
+      ["/reload-flag", true],
+      ["[from peer-2 @ /tmp] ping", true],
+      ["## Async Agent Result: build", true],
+      ["[Task Focus Reminder] continue", true],
+      ["How do I run tests?", false],
+    ] as Array<[string, boolean]>) {
+      assert.equal(isAutomatedUserMessage(text), expected, text);
+    }
 
-    const branch = [
+    const history = extractQaHistory([
       userEntry("u0", "/reload-flag"),
       assistantEntry("a0", [{ type: "text", text: "Reloading..." }]),
       userEntry("u1", "How do I run tests?"),
       assistantEntry("a1", [{ type: "text", text: "Run tox." }]),
       userEntry("u2", "[Cron: monitor] check CI"),
       assistantEntry("a2", [{ type: "text", text: "CI green." }]),
-    ];
-
-    const history = extractQaHistory(branch);
+    ]);
     assert.equal(history.pairs.length, 1);
     assert.equal(history.pairs[0].question, "How do I run tests?");
     assert.equal(history.buriedLatest?.answerEntryId, "a1");
   });
 
-  it("preserves human pairing across passive coms-peer-joined notices", () => {
-    const branch = [
-      userEntry("u1", "Explain widgets"),
-      customEntry("c1", "coms-peer-joined", "📡 Peer joined: worker-1", true),
-      assistantEntry("a1", [{ type: "text", text: "Widgets render above or below the editor." }]),
+  it("preserves human pairing across mid-turn background retries", () => {
+    const cases: Array<{ name: string; branch: QaSessionEntryInput[]; answer: string }> = [
+      {
+        name: "subagent-chain-error retry after an open tool call",
+        branch: [
+          userEntry("u1", "Run build chain"),
+          assistantEntry("a1", [
+            { type: "text", text: "Spawning chain." },
+            { type: "toolCall", id: "tc1", name: "subagent", arguments: {} },
+          ]),
+          customEntry("c1", "subagent-chain-error", "[system message — not written by the user]\nMissing taskId"),
+          assistantEntry("a2", [{ type: "text", text: "Chain spawned after retry." }]),
+        ],
+        answer: "Chain spawned after retry.",
+      },
+      {
+        name: "skill-maintenance-nudge steer after a tool result",
+        branch: [
+          userEntry("u1", "Check PR review status"),
+          assistantEntry("a1", [{ type: "toolCall", id: "tc1", name: "bash", arguments: {} }]),
+          { type: "message", id: "tr1", message: { role: "toolResult", content: [{ type: "text", text: "failed" }] } },
+          customEntry(
+            "c1",
+            "skill-maintenance-nudge",
+            "The guidance from skill `qodo-review` just failed. Fix the skill now.",
+            true,
+          ),
+          assistantEntry("a2", [{ type: "text", text: "Fixed the command; PR #1475 is clean." }]),
+        ],
+        answer: "Fixed the command; PR #1475 is clean.",
+      },
     ];
 
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].answer, "Widgets render above or below the editor.");
-    assert.equal(history.buriedLatest, null);
+    for (const { name, branch, answer } of cases) {
+      const history = extractQaHistory(branch);
+      assert.equal(history.pairs.length, 1, name);
+      assert.equal(history.pairs[0].answer, answer, name);
+      assert.equal(history.buriedLatest, null, name);
+    }
   });
 
-  it("preserves human pairing across hidden mid-turn context injections", () => {
-    const branch = [
-      userEntry("u1", "Check settings"),
-      customEntry("c1", "orchestrator-turn-context", "Rules...", false),
-      customEntry("c1b", "trail-turn-context", "Starting points...", false),
-      customEntry("c1c", "review-lessons-turn-context", "<review-lessons>...</review-lessons>", false),
-      customEntry("c2", "tool-arg-rejected", "[system message — not written by the user]\nRetry", true),
-      assistantEntry("a1", [{ type: "text", text: "Settings look valid." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].answer, "Settings look valid.");
-  });
-
-  it("ignores thinking blocks in assistant messages", () => {
-    const branch = [
-      userEntry("u1", "Why?"),
-      assistantEntry("a1", [
-        { type: "thinking", thinking: "Internal scratchpad" },
-        { type: "text", text: "Because of caching." },
-      ]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs[0].answer, "Because of caching.");
-  });
-
-  it("uses [Image] placeholder for image-only human prompts", () => {
-    const branch = [
-      userEntry("u1", [{ type: "image", data: "abc", mimeType: "image/png" }]),
-      assistantEntry("a1", [{ type: "text", text: "That screenshot shows a CSS flex wrap issue." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].question, "[Image]");
-  });
-
-  it("does not mark latest answer buried after passive memory-reminder", () => {
-    const branch = [
-      userEntry("u1", "Update docs"),
-      assistantEntry("a1", [{ type: "text", text: "Updated README.md." }]),
-      customEntry("c1", "memory-reminder", "📝 Memory reminder", true),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.buriedLatest, null);
-    assert.equal(history.backgroundTurnsAfterLatest, 0);
-  });
-
-  it("clears buried state when a newer human prompt follows background traffic", () => {
-    const branch = [
+  it("clears buried state on newer human prompts and never restores it for older pairs", () => {
+    const newerFollows = extractQaHistory([
       userEntry("u1", "Old question"),
       assistantEntry("a1", [{ type: "text", text: "Old answer" }]),
       customEntry("c1", "async-agent-result", "## Async Agent Result: job"),
       assistantEntry("a2", [{ type: "text", text: "Job finished" }]),
       userEntry("u2", "New question"),
       assistantEntry("a3", [{ type: "text", text: "New answer" }]),
-    ];
+    ]);
+    assert.equal(newerFollows.pairs.length, 2);
+    assert.equal(newerFollows.buriedLatest, null);
+    assert.equal(newerFollows.backgroundTurnsAfterLatest, 0);
 
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 2);
-    assert.equal(history.buriedLatest, null);
-    assert.equal(history.backgroundTurnsAfterLatest, 0);
+    const newerUnanswered = extractQaHistory([
+      userEntry("u1", "Old question"),
+      assistantEntry("a1", [{ type: "text", text: "Old answer" }]),
+      userEntry("u2", "Newer unanswered question"),
+      customEntry("c1", "async-agent-result", "## Async Agent Result: job"),
+      assistantEntry("a2", [{ type: "text", text: "Async job completed." }]),
+    ]);
+    assert.equal(newerUnanswered.pairs.length, 1);
+    assert.equal(newerUnanswered.pairs[0].answerEntryId, "a1");
+    assert.equal(newerUnanswered.buriedLatest, null);
+    assert.equal(newerUnanswered.backgroundTurnsAfterLatest, 0);
   });
 
   it("excludes cron-dispatched slash commands recorded via cron-user-message", () => {
@@ -424,173 +528,52 @@ describe("extractQaHistory", () => {
     assert.equal(history.buriedLatest?.answerEntryId, "a1");
     assert.equal(history.backgroundTurnsAfterLatest, 1);
   });
-
-  it("treats idle subagent-chain-error recovery with separateTurn detail as background", () => {
-    const branch = [
-      userEntry("u1", "Run the migration"),
-      assistantEntry("a1", [{ type: "text", text: "Started async chain." }]),
-      customEntry(
-        "c1",
-        "subagent-chain-error",
-        "[system message — not written by the user]\nChain stopped",
-        true,
-        "2026-11-27T10:02:00.000Z",
-        { separateTurn: true },
-      ),
-      assistantEntry("a2", [{ type: "text", text: "Chain recovery acknowledged." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].answer, "Started async chain.");
-    assert.equal(history.buriedLatest?.answerEntryId, "a1");
-  });
-
-  it("treats post-answer subagent-chain-error without details as background", () => {
-    const branch = [
-      userEntry("u1", "Run checks"),
-      assistantEntry("a1", [{ type: "text", text: "Checks kicked off." }]),
-      customEntry("c1", "subagent-chain-error", "[system message — not written by the user]\nChain stalled"),
-      assistantEntry("a2", [{ type: "text", text: "Recovered stalled chain." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].answer, "Checks kicked off.");
-    assert.equal(history.buriedLatest?.answerEntryId, "a1");
-  });
-
-  it("preserves human pairing across genuinely mid-turn subagent-chain-error retry", () => {
-    const branch = [
-      userEntry("u1", "Run build chain"),
-      assistantEntry("a1", [
-        { type: "text", text: "Spawning chain." },
-        { type: "toolCall", id: "tc1", name: "subagent", arguments: {} },
-      ]),
-      customEntry("c1", "subagent-chain-error", "[system message — not written by the user]\nMissing taskId"),
-      assistantEntry("a2", [{ type: "text", text: "Chain spawned after retry." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].answer, "Chain spawned after retry.");
-    assert.equal(history.buriedLatest, null);
-  });
-
-  it("preserves human pairing across mid-turn skill-maintenance-nudge steer", () => {
-    const branch: QaSessionEntryInput[] = [
-      userEntry("u1", "Check PR review status"),
-      assistantEntry("a1", [
-        { type: "toolCall", id: "tc1", name: "bash", arguments: {} },
-      ]),
-      {
-        type: "message",
-        id: "tr1",
-        message: { role: "toolResult", content: [{ type: "text", text: "failed" }] },
-      },
-      customEntry(
-        "c1",
-        "skill-maintenance-nudge",
-        "The guidance from skill `qodo-review` just failed. Fix the skill now.",
-        true,
-      ),
-      assistantEntry("a2", [{ type: "text", text: "Fixed the command; PR #1475 is clean." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].answer, "Fixed the command; PR #1475 is clean.");
-    assert.equal(history.buriedLatest, null);
-  });
-
-  it("does not restore buried hint for an older pair after a newer unanswered prompt", () => {
-    const branch = [
-      userEntry("u1", "Old question"),
-      assistantEntry("a1", [{ type: "text", text: "Old answer" }]),
-      userEntry("u2", "Newer unanswered question"),
-      customEntry("c1", "async-agent-result", "## Async Agent Result: job"),
-      assistantEntry("a2", [{ type: "text", text: "Async job completed." }]),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.pairs[0].answerEntryId, "a1");
-    assert.equal(history.buriedLatest, null);
-    assert.equal(history.backgroundTurnsAfterLatest, 0);
-  });
-
-  it("treats headless qa-overlay output as passive without burying latest answer", () => {
-    const branch = [
-      userEntry("u1", "Summarize changes"),
-      assistantEntry("a1", [{ type: "text", text: "Added /qa overlay." }]),
-      customEntry("c1", "qa-overlay", "Human Q&A (1):\n1. Q: Summarize changes", true),
-    ];
-
-    const history = extractQaHistory(branch);
-    assert.equal(history.pairs.length, 1);
-    assert.equal(history.buriedLatest, null);
-    assert.equal(history.backgroundTurnsAfterLatest, 0);
-  });
 });
 
 describe("extractAnswerSections", () => {
-  it("extracts Markdown headings as numbered sections", () => {
-    const md = "## Overview\nSome prose\n### Recommendation for Issue #2\nDetails";
-    const sections = extractAnswerSections(md);
-    assert.equal(sections.length, 2);
-    assert.deepEqual(sections[0], { index: 1, kind: "heading", label: "Overview", lineIndex: 0 });
-    assert.deepEqual(sections[1], {
-      index: 2,
-      kind: "heading",
-      label: "Recommendation for Issue #2",
-      lineIndex: 2,
-    });
-  });
+  it("extracts headings and numbered items in document order", () => {
+    const cases: Array<{ name: string; md: string; expected: string[] }> = [
+      {
+        name: "Markdown headings",
+        md: "## Overview\nSome prose\n### Recommendation for Issue #2\nDetails",
+        expected: ["1:heading:Overview@0", "2:heading:Recommendation for Issue #2@2"],
+      },
+      {
+        name: "numbered list items with dots or parentheses",
+        md: "Options:\n1. **Use SQLite** — fast\n2) Keep `qa_overlay_shortcut` configurable",
+        expected: ["1:item:Use SQLite — fast@1", "2:item:Keep qa_overlay_shortcut configurable@2"],
+      },
+      {
+        name: "mixed headings and numbered items preserve document order",
+        md: "### Plan\n1. Add setting\n2. Add overlay\n### Risks\nNone",
+        expected: ["1:heading:Plan@0", "2:item:Add setting@1", "3:item:Add overlay@2", "4:heading:Risks@3"],
+      },
+      {
+        name: "caps extracted sections at nine slots",
+        md: Array.from({ length: 12 }, (_, i) => `${i + 1}. Item ${i + 1}`).join("\n"),
+        expected: Array.from({ length: 9 }, (_, i) => `${i + 1}:item:Item ${i + 1}@${i}`),
+      },
+      {
+        name: "ignores headings inside fenced code blocks",
+        md: [
+          "### Real Heading",
+          "```bash",
+          "# Shell comment inside fence",
+          "1. Not a list item",
+          "```",
+          "1. Real item",
+        ].join("\n"),
+        expected: ["1:heading:Real Heading@0", "2:item:Real item@5"],
+      },
+    ];
 
-  it("extracts numbered list items with dots or parentheses", () => {
-    const md = "Options:\n1. **Use SQLite** — fast\n2) Keep `qa_overlay_shortcut` configurable";
-    const sections = extractAnswerSections(md);
-    assert.equal(sections.length, 2);
-    assert.equal(sections[0].label, "Use SQLite — fast");
-    assert.equal(sections[1].label, "Keep qa_overlay_shortcut configurable");
-  });
-
-  it("preserves document order for mixed headings with numbered items", () => {
-    const md = "### Plan\n1. Add setting\n2. Add overlay\n### Risks\nNone";
-    const sections = extractAnswerSections(md);
-    assert.deepEqual(
-      sections.map((s) => `${s.index}:${s.kind}:${s.label}`),
-      [
-        "1:heading:Plan",
-        "2:item:Add setting",
-        "3:item:Add overlay",
-        "4:heading:Risks",
-      ],
-    );
-  });
-
-  it("caps extracted sections at nine slots", () => {
-    const md = Array.from({ length: 12 }, (_, i) => `${i + 1}. Item ${i + 1}`).join("\n");
-    const sections = extractAnswerSections(md);
-    assert.equal(sections.length, 9);
-    assert.equal(sections[8].index, 9);
-    assert.equal(sections[8].label, "Item 9");
-  });
-
-  it("ignores headings inside fenced code blocks", () => {
-    const md = [
-      "### Real Heading",
-      "```bash",
-      "# Shell comment inside fence",
-      "1. Not a list item",
-      "```",
-      "1. Real item",
-    ].join("\n");
-    const sections = extractAnswerSections(md);
-    assert.deepEqual(
-      sections.map((s) => s.label),
-      ["Real Heading", "Real item"],
-    );
+    for (const { name, md, expected } of cases) {
+      assert.deepEqual(
+        extractAnswerSections(md).map((s) => `${s.index}:${s.kind}:${s.label}@${s.lineIndex}`),
+        expected,
+        name,
+      );
+    }
   });
 
   it("selects first meaningful prose line as answer title when skipping code fences", () => {
@@ -599,45 +582,7 @@ describe("extractAnswerSections", () => {
   });
 });
 
-describe("formatting & filtering helpers", () => {
-  it("formats quote prefix for editor paste", () => {
-    assert.equal(
-      formatQuotePrefix("### Recommendation for Issue #2:"),
-      'Re: "### Recommendation for Issue #2" — ',
-    );
-    assert.equal(
-      formatQuotePrefix("Recommendation for Issue #2"),
-      'Re: "Recommendation for Issue #2" — ',
-    );
-  });
-
-  it("sanitizes inner double quotes in quote prefixes", () => {
-    assert.equal(
-      formatQuotePrefix('Use "alt+q" shortcut'),
-      "Re: \"Use 'alt+q' shortcut\" — ",
-    );
-  });
-
-  it("formats shortcut key labels in title case", () => {
-    assert.equal(formatShortcutLabel("alt+q"), "Alt+Q");
-    assert.equal(formatShortcutLabel("ctrl+shift+q"), "Ctrl+Shift+Q");
-  });
-
-  it("falls back to /qa label when shortcut is disabled", () => {
-    assert.equal(formatShortcutLabel(null), "/qa");
-  });
-
-  it("formats buried-answer hint line with configured shortcut", () => {
-    const pair = extractQaHistory([
-      userEntry("u1", "How should we structure auth?"),
-      assistantEntry("a1", [{ type: "text", text: "Use JWT." }]),
-    ]).pairs[0];
-    assert.equal(
-      formatBuriedAnswerHint(pair, "alt+q"),
-      '💬 Answer ready for "How should we structure auth?" — Alt+Q to read',
-    );
-  });
-
+describe("filtering helpers", () => {
   it("filters Q&A pairs across multiple case-insensitive tokens", () => {
     const pairs = extractQaHistory([
       userEntry("u1", "How does auth work?"),
@@ -650,16 +595,6 @@ describe("formatting & filtering helpers", () => {
     assert.equal(matched.length, 1);
     assert.equal(matched[0].question, "How does SQLite lock?");
   });
-
-  it("renders inline section badges in detail lines", () => {
-    const pair = extractQaHistory([
-      userEntry("u1", "Steps?"),
-      assistantEntry("a1", [{ type: "text", text: "### Steps\n1. First step" }]),
-    ]).pairs[0];
-    const lines = buildQaDetailLines(pair, fakeTheme());
-    assert.ok(lines.some((line) => line.includes("[1] ### Steps")));
-    assert.ok(lines.some((line) => line.includes("[2] 1. First step")));
-  });
 });
 
 describe("QaListOverlay & openQaOverlay", () => {
@@ -670,127 +605,76 @@ describe("QaListOverlay & openQaOverlay", () => {
     assistantEntry("a2", [{ type: "text", text: "### Recommendation for Issue #2\n1. Add shortcut\n2. Add hint" }]),
   ];
 
-  it("navigates list rows with down arrow", () => {
-    const pairs = extractQaHistory(sampleBranch).pairs;
-    const results: QaListResult[] = [];
-    const selection = { index: 0, id: pairs[0].id };
-    const overlay = new QaListOverlay(fakeTui(), fakeTheme(), pairs, selection, (r) => {
-      results.push(r);
-    });
+  it("navigates, filters, and clears the filter in the list overlay", () => {
+    const cases: Array<{
+      name: string;
+      keys: string[];
+      frameIndex?: number;
+      frameChecks?: RegExp[];
+      openQuestion?: string;
+      closeResult?: boolean;
+    }> = [
+      { name: "navigates list rows with down arrow", keys: ["\x1b[B", "\r"], openQuestion: "Explain caching" },
+      {
+        name: "filters list rows live after pressing slash",
+        keys: ["/", "l", "r", "u", "\r"],
+        frameIndex: 3,
+        frameChecks: [/Filter: \/lru/, /1\/2 matching/],
+        openQuestion: "Explain caching",
+      },
+      {
+        name: "clears active filter on Escape before closing overlay",
+        keys: ["/", "z", "\x1b", "\x1b"],
+        frameIndex: 2,
+        frameChecks: [/2 answers/],
+        closeResult: true,
+      },
+    ];
 
-    overlay.handleInput("\x1b[B"); // Down arrow -> second row (u1)
-    overlay.handleInput("\r"); // Enter
-    const result = results[0];
-    assert.equal(result?.action, "open");
-    if (result?.action === "open") {
-      assert.equal(result.pair.question, "Explain caching");
+    for (const { name, keys, frameIndex, frameChecks, openQuestion, closeResult } of cases) {
+      const pairs = extractQaHistory(sampleBranch).pairs;
+      const results: QaListResult[] = [];
+      const overlay = new QaListOverlay(fakeTui(), fakeTheme(), pairs, { index: 0, id: pairs[0].id }, (r) => {
+        results.push(r);
+      });
+
+      const frames: string[] = [];
+      for (const key of keys) {
+        overlay.handleInput(key);
+        if (results.length === 0) frames.push(overlay.render(100).join("\n"));
+      }
+      for (const check of frameChecks ?? []) assert.match(frames[frameIndex!], check, name);
+      if (openQuestion !== undefined) {
+        assert.equal(results[0]?.action, "open", name);
+        if (results[0]?.action === "open") assert.equal(results[0].pair.question, openQuestion, name);
+      }
+      if (closeResult) assert.deepEqual(results, [{ action: "close" }], name);
     }
   });
 
-  it("filters list rows live after pressing slash", () => {
-    const pairs = extractQaHistory(sampleBranch).pairs;
-    const results: QaListResult[] = [];
-    const selection = { index: 0, id: pairs[0].id };
-    const overlay = new QaListOverlay(fakeTui(), fakeTheme(), pairs, selection, (r) => {
-      results.push(r);
-    });
+  it("pastes quote prefixes from list and detail reader key presses", async () => {
+    const cases: Array<{ name: string; customInputs: string[][]; pasted: string | null; customCalls?: number }> = [
+      { name: "r in list view", customInputs: [["r"]], pasted: 'Re: "Recommendation for Issue #2" — ' },
+      { name: "r in detail reader", customInputs: [["\r"], ["r"]], pasted: 'Re: "Recommendation for Issue #2" — ' },
+      { name: "digit 2 in detail reader", customInputs: [["\r"], ["2"]], pasted: 'Re: "Add shortcut" — ' },
+      {
+        name: "out-of-range digit in detail reader returns to list then closes",
+        customInputs: [["\r"], ["9", "\x1b"], ["\x1b"]],
+        pasted: null,
+        customCalls: 3,
+      },
+    ];
 
-    overlay.handleInput("/");
-    for (const ch of "lru") overlay.handleInput(ch);
-    const frame = overlay.render(100).join("\n");
-    assert.match(frame, /Filter: \/lru/);
-    assert.match(frame, /1\/2 matching/);
-
-    overlay.handleInput("\r");
-    const result = results[0];
-    assert.equal(result?.action, "open");
-    if (result?.action === "open") {
-      assert.equal(result.pair.question, "Explain caching");
+    for (const { name, customInputs, pasted, customCalls } of cases) {
+      const mock = createMockCtx({ cwd: process.cwd(), branch: sampleBranch, customInputs });
+      assert.equal(await openQaOverlay(mock.ctx), pasted, name);
+      assert.deepEqual(mock.pasted, pasted === null ? [] : [pasted], name);
+      if (customCalls !== undefined) assert.equal(mock.getCustomCalls(), customCalls, name);
     }
-  });
-
-  it("clears active filter on Escape before closing overlay", () => {
-    const pairs = extractQaHistory(sampleBranch).pairs;
-    const results: QaListResult[] = [];
-    const selection = { index: 0, id: pairs[0].id };
-    const overlay = new QaListOverlay(fakeTui(), fakeTheme(), pairs, selection, (r) => {
-      results.push(r);
-    });
-
-    overlay.handleInput("/");
-    overlay.handleInput("z");
-    overlay.handleInput("\x1b"); // exits & clears filter
-    assert.equal(results.length, 0);
-    assert.match(overlay.render(100).join("\n"), /2 answers/);
-
-    overlay.handleInput("\x1b"); // now closes overlay
-    assert.deepEqual(results[0], { action: "close" });
-  });
-
-  it("pastes whole-answer quote prefix when pressing r in list view", async () => {
-    const mock = createMockCtx({
-      cwd: process.cwd(),
-      branch: sampleBranch,
-      customInputs: [["r"]],
-    });
-
-    const pasted = await openQaOverlay(mock.ctx);
-    assert.equal(pasted, 'Re: "Recommendation for Issue #2" — ');
-    assert.deepEqual(mock.pasted, ['Re: "Recommendation for Issue #2" — ']);
-  });
-
-  it("pastes whole-answer quote prefix when pressing r in detail reader", async () => {
-    const mock = createMockCtx({
-      cwd: process.cwd(),
-      branch: sampleBranch,
-      customInputs: [["\r"], ["r"]],
-    });
-
-    const pasted = await openQaOverlay(mock.ctx);
-    assert.equal(pasted, 'Re: "Recommendation for Issue #2" — ');
-    assert.deepEqual(mock.pasted, ['Re: "Recommendation for Issue #2" — ']);
-  });
-
-  it("pastes specific section quote prefix when pressing digit 2 in detail reader", async () => {
-    const mock = createMockCtx({
-      cwd: process.cwd(),
-      branch: sampleBranch,
-      customInputs: [["\r"], ["2"]],
-    });
-
-    const pasted = await openQaOverlay(mock.ctx);
-    assert.equal(pasted, 'Re: "Add shortcut" — ');
-    assert.deepEqual(mock.pasted, ['Re: "Add shortcut" — ']);
-  });
-
-  it("ignores out-of-range digit presses in detail reader", async () => {
-    const mock = createMockCtx({
-      cwd: process.cwd(),
-      branch: sampleBranch,
-      customInputs: [["\r"], ["9", "\x1b"], ["\x1b"]],
-    });
-
-    const pasted = await openQaOverlay(mock.ctx);
-    assert.equal(pasted, null);
-    assert.deepEqual(mock.pasted, []);
-  });
-
-  it("returns from detail reader to list overlay on Escape", async () => {
-    const mock = createMockCtx({
-      cwd: process.cwd(),
-      branch: sampleBranch,
-      customInputs: [["\r"], ["\x1b"], ["\x1b"]],
-    });
-
-    await openQaOverlay(mock.ctx);
-    assert.equal(mock.getCustomCalls(), 3);
   });
 
   it("notifies user when opening /qa with empty Q&A history", async () => {
-    const mock = createMockCtx({
-      cwd: process.cwd(),
-      branch: [],
-    });
+    const mock = createMockCtx({ cwd: process.cwd(), branch: [] });
 
     const pasted = await openQaOverlay(mock.ctx);
     assert.equal(pasted, null);
@@ -798,30 +682,29 @@ describe("QaListOverlay & openQaOverlay", () => {
     assert.match(mock.notifications[0].msg, /No human Q&A pairs/);
   });
 
-  it("honors remapped tui.select navigation keybindings in QaListOverlay", () => {
+  it("honors remapped tui.select keybindings", async () => {
     const pairs = extractQaHistory(sampleBranch).pairs;
     const results: QaListResult[] = [];
-    const selection = { index: 0, id: pairs[0].id };
-    const remappedKb = fakeKeybindings((data, action) => {
+    const navKb = fakeKeybindings((data, action) => {
       if (action === "tui.select.down") return data === "n";
       if (action === "tui.select.confirm") return data === "o";
       return false;
     });
-    const overlay = new QaListOverlay(fakeTui(), fakeTheme(), pairs, selection, (r) => {
-      results.push(r);
-    }, "", remappedKb);
-
+    const overlay = new QaListOverlay(
+      fakeTui(),
+      fakeTheme(),
+      pairs,
+      { index: 0, id: pairs[0].id },
+      (r) => results.push(r),
+      "",
+      navKb,
+    );
     overlay.handleInput("n");
     overlay.handleInput("o");
-    const result = results[0];
-    assert.equal(result?.action, "open");
-    if (result?.action === "open") {
-      assert.equal(result.pair.question, "Explain caching");
-    }
-  });
+    assert.equal(results[0]?.action, "open");
+    if (results[0]?.action === "open") assert.equal(results[0].pair.question, "Explain caching");
 
-  it("honors remapped tui.select confirm keybinding in openQaOverlay", async () => {
-    const remappedKb = fakeKeybindings((data, action) => {
+    const confirmKb = fakeKeybindings((data, action) => {
       if (action === "tui.select.confirm") return data === "o";
       if (action === "tui.select.cancel") return data === "q";
       return false;
@@ -829,12 +712,10 @@ describe("QaListOverlay & openQaOverlay", () => {
     const mock = createMockCtx({
       cwd: process.cwd(),
       branch: sampleBranch,
-      keybindings: remappedKb,
+      keybindings: confirmKb,
       customInputs: [["o"], ["1"]],
     });
-
-    const pasted = await openQaOverlay(mock.ctx);
-    assert.equal(pasted, 'Re: "Recommendation for Issue #2" — ');
+    assert.equal(await openQaOverlay(mock.ctx), 'Re: "Recommendation for Issue #2" — ');
   });
 
   it("returns identical body lines array across repeated calls with the same theme", () => {
@@ -904,66 +785,34 @@ describe("QaListOverlay & openQaOverlay", () => {
 });
 
 describe("qa_overlay_shortcut & buried-answer widget lifecycle", () => {
-  let tempDir: string;
-  let globalFile: string;
-  let prevEnv: string | undefined;
+  const getTempDir = useQaSettingsDir("qa-overlay-");
 
-  beforeEach(() => {
-    tempDir = makeTempDir("qa-overlay-");
-    mkdirSync(join(tempDir, ".pi"), { recursive: true });
-    globalFile = join(tempDir, "global-settings.json");
-    setGlobalSettingsPath(globalFile);
-    prevEnv = process.env.PI_QA_OVERLAY_SHORTCUT;
-    delete process.env.PI_QA_OVERLAY_SHORTCUT;
-    clearSettingsCache();
-  });
-
-  afterEach(() => {
-    if (prevEnv === undefined) delete process.env.PI_QA_OVERLAY_SHORTCUT;
-    else process.env.PI_QA_OVERLAY_SHORTCUT = prevEnv;
-    setGlobalSettingsPath(null);
-    clearSettingsCache();
-    rmSync(tempDir, { recursive: true, force: true });
-  });
-
-  it("defaults qa_overlay_shortcut to alt+q in settings schema", () => {
+  it("registers /qa command with alt+q shortcut by default", () => {
+    const tempDir = getTempDir();
     assert.equal(SETTINGS_KEYS.qa_overlay_shortcut?.default, "alt+q");
     assert.equal(getSetting(tempDir, "qa_overlay_shortcut"), "alt+q");
     assert.equal(resolveConfiguredQaShortcut(tempDir), "alt+q");
-  });
 
-  it("disables shortcut registration when qa_overlay_shortcut is empty string", () => {
-    writeFileSync(join(tempDir, ".pi", "pi-config-settings.json"), JSON.stringify({ qa_overlay_shortcut: "" }));
-    clearSettingsCache();
-
-    const harness = createFakePi();
-    let registered: string | null = "alt+q";
-    withSubagentChildEnv(undefined, () => {
-      registered = registerQaOverlay(harness.pi, { cwd: tempDir }).registeredShortcut;
-      return undefined;
-    });
-    assert.equal(registered, null);
-    assert.equal(harness.shortcuts.size, 0);
+    const harness = createRegisteredHarness(tempDir);
     assert.equal(harness.commands.has("qa"), true);
+    assert.equal(harness.shortcuts.has("alt+q"), true);
   });
 
-  it("disables shortcut registration on invalid shortcut syntax", () => {
-    writeFileSync(
-      join(tempDir, ".pi", "pi-config-settings.json"),
-      JSON.stringify({ qa_overlay_shortcut: "not-a-valid-key" }),
-    );
-    clearSettingsCache();
+  it("disables shortcut registration on empty or invalid shortcut", () => {
+    const tempDir = getTempDir();
+    for (const value of ["", "not-a-valid-key"]) {
+      writeFileSync(join(tempDir, ".pi", "pi-config-settings.json"), JSON.stringify({ qa_overlay_shortcut: value }));
+      clearSettingsCache();
+      assert.equal(resolveConfiguredQaShortcut(tempDir), null, value);
 
-    assert.equal(resolveConfiguredQaShortcut(tempDir), null);
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-    assert.equal(harness.shortcuts.size, 0);
+      const harness = createRegisteredHarness(tempDir);
+      assert.equal(harness.shortcuts.size, 0, value);
+      assert.equal(harness.commands.has("qa"), true, value);
+    }
   });
 
   it("skips registration when PI_SUBAGENT_CHILD=1", () => {
+    const tempDir = getTempDir();
     const harness = createFakePi();
     withSubagentChildEnv("1", () => {
       registerQaOverlay(harness.pi, { cwd: tempDir });
@@ -973,32 +822,10 @@ describe("qa_overlay_shortcut & buried-answer widget lifecycle", () => {
     assert.equal(harness.shortcuts.size, 0);
   });
 
-  it("registers /qa command with alt+q shortcut in parent sessions", () => {
-    const harness = createFakePi();
-    let registered: string | null = null;
-    withSubagentChildEnv(undefined, () => {
-      registered = registerQaOverlay(harness.pi, { cwd: tempDir }).registeredShortcut;
-      return undefined;
-    });
-    assert.equal(registered, "alt+q");
-    assert.equal(harness.commands.has("qa"), true);
-    assert.equal(harness.shortcuts.has("alt+q"), true);
-  });
-
   it("shows 1-line dim buried-answer widget above editor after a background turn", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-
-    const branch = [
-      userEntry("u1", "Which PR should merge first?"),
-      assistantEntry("a1", [{ type: "text", text: "PR #1453 first." }]),
-      customEntry("c1", "async-agent-result", "## Async Agent Result: ci"),
-      assistantEntry("a2", [{ type: "text", text: "CI passed." }]),
-    ];
-    const mock = createMockCtx({ cwd: tempDir, branch });
+    const tempDir = getTempDir();
+    const harness = createRegisteredHarness(tempDir);
+    const mock = createMockCtx({ cwd: tempDir, branch: buriedBranch() });
 
     await harness.emit("agent_end", {}, mock.ctx);
     const widget = mock.widgets.get(QA_HINT_WIDGET_KEY);
@@ -1013,44 +840,15 @@ describe("qa_overlay_shortcut & buried-answer widget lifecycle", () => {
     );
   });
 
-  it("clears buried-answer widget when /qa opens", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-
-    const branch = [
-      userEntry("u1", "Which PR should merge first?"),
-      assistantEntry("a1", [{ type: "text", text: "PR #1453 first." }]),
-      customEntry("c1", "async-agent-result", "## Async Agent Result: ci"),
-      assistantEntry("a2", [{ type: "text", text: "CI passed." }]),
-    ];
+  it("clears buried-answer widget when /qa opens and keeps it dismissed for the same answer", async () => {
+    const tempDir = getTempDir();
+    const harness = createRegisteredHarness(tempDir);
+    const branch: unknown[] = buriedBranch();
     const mock = createMockCtx({ cwd: tempDir, branch, customInputs: [["\x1b"]] });
 
     await harness.emit("agent_end", {}, mock.ctx);
     assert.equal(mock.widgets.has(QA_HINT_WIDGET_KEY), true);
 
-    await harness.commands.get("qa").handler("", mock.ctx);
-    assert.equal(mock.widgets.has(QA_HINT_WIDGET_KEY), false);
-  });
-
-  it("keeps buried-answer widget dismissed on later background turns for same answer", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-
-    const branch: unknown[] = [
-      userEntry("u1", "Check deploy"),
-      assistantEntry("a1", [{ type: "text", text: "Deploy ready." }]),
-      customEntry("c1", "async-agent-result", "## Async Agent Result: job1"),
-      assistantEntry("a2", [{ type: "text", text: "Job1 done." }]),
-    ];
-    const mock = createMockCtx({ cwd: tempDir, branch, customInputs: [["\x1b"]] });
-
-    await harness.emit("agent_end", {}, mock.ctx);
     await harness.commands.get("qa").handler("", mock.ctx);
     assert.equal(mock.widgets.has(QA_HINT_WIDGET_KEY), false);
 
@@ -1062,57 +860,27 @@ describe("qa_overlay_shortcut & buried-answer widget lifecycle", () => {
     assert.equal(mock.widgets.has(QA_HINT_WIDGET_KEY), false);
   });
 
-  it("clears buried-answer widget on next interactive human input", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-
-    const branch = [
-      userEntry("u1", "Check deploy"),
-      assistantEntry("a1", [{ type: "text", text: "Deploy ready." }]),
-      customEntry("c1", "async-agent-result", "## Async Agent Result: job1"),
-      assistantEntry("a2", [{ type: "text", text: "Job1 done." }]),
+  it("clears buried-answer widget on next human interaction", async () => {
+    const tempDir = getTempDir();
+    const triggers: Array<{ name: string; event: string; payload: any }> = [
+      { name: "interactive input", event: "input", payload: { source: "interactive", text: "Looks good, ship it" } },
+      { name: "before_agent_start for a human prompt", event: "before_agent_start", payload: { messageType: "user", prompt: "Next step?" } },
     ];
-    const mock = createMockCtx({ cwd: tempDir, branch });
 
-    await harness.emit("agent_end", {}, mock.ctx);
-    assert.equal(mock.widgets.has(QA_HINT_WIDGET_KEY), true);
+    for (const { name, event, payload } of triggers) {
+      const harness = createRegisteredHarness(tempDir);
+      const mock = createMockCtx({ cwd: tempDir, branch: buriedBranch() });
 
-    await harness.emit("input", { source: "interactive", text: "Looks good, ship it" }, mock.ctx);
-    assert.equal(mock.widgets.has(QA_HINT_WIDGET_KEY), false);
-  });
-
-  it("clears buried-answer widget on before_agent_start for a human prompt", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-
-    const branch = [
-      userEntry("u1", "Check deploy"),
-      assistantEntry("a1", [{ type: "text", text: "Deploy ready." }]),
-      customEntry("c1", "async-agent-result", "## Async Agent Result: job1"),
-      assistantEntry("a2", [{ type: "text", text: "Job1 done." }]),
-    ];
-    const mock = createMockCtx({ cwd: tempDir, branch });
-
-    await harness.emit("agent_end", {}, mock.ctx);
-    assert.equal(mock.widgets.has(QA_HINT_WIDGET_KEY), true);
-
-    await harness.emit("before_agent_start", { messageType: "user", prompt: "Next step?" }, mock.ctx);
-    assert.equal(mock.widgets.has(QA_HINT_WIDGET_KEY), false);
+      await harness.emit("agent_end", {}, mock.ctx);
+      assert.equal(mock.widgets.has(QA_HINT_WIDGET_KEY), true, name);
+      await harness.emit(event, payload, mock.ctx);
+      assert.equal(mock.widgets.has(QA_HINT_WIDGET_KEY), false, name);
+    }
   });
 
   it("outputs plain-text summary when /qa runs without UI", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-
+    const tempDir = getTempDir();
+    const harness = createRegisteredHarness(tempDir);
     const branch = [
       userEntry("u1", "What changed?"),
       assistantEntry("a1", [{ type: "text", text: "Added /qa overlay." }]),
@@ -1130,11 +898,8 @@ describe("qa_overlay_shortcut & buried-answer widget lifecycle", () => {
   });
 
   it("tolerates stale contexts with throwing getters during session_start", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
+    const tempDir = getTempDir();
+    const harness = createRegisteredHarness(tempDir);
 
     const staleCtx = {
       get mode() {
@@ -1155,42 +920,15 @@ describe("qa_overlay_shortcut & buried-answer widget lifecycle", () => {
     });
   });
 
-  it("records expanded cron prompt provenance across input to before_agent_start", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-
-    const mock = createMockCtx({ cwd: tempDir, branch: [] });
-    harness.pi.events.emit("cron:dispatch-command", { command: "/review-local" });
-    await harness.emit("input", { source: "extension", text: "/review-local" }, mock.ctx);
-    await harness.emit(
-      "before_agent_start",
-      { messageType: "user", prompt: "Expanded local review prompt body" },
-      mock.ctx,
-    );
-
-    assert.equal(harness.appendedEntries.length, 1);
-    assert.deepEqual(harness.appendedEntries[0], {
-      customType: CRON_USER_MESSAGE_ENTRY_TYPE,
-      data: { command: "Expanded local review prompt body" },
-    });
-  });
-
-  it("preserves provenance for two queued transformed cron prompts", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-
+  it("records expanded cron prompt provenance for queued commands", async () => {
+    const tempDir = getTempDir();
+    const harness = createRegisteredHarness(tempDir);
     const mock = createMockCtx({ cwd: tempDir, branch: [], sessionId: "sess-queue" });
+
     harness.pi.events.emit("cron:dispatch-command", { command: "/review-local" });
     harness.pi.events.emit("cron:dispatch-command", { command: "/retro" });
     await harness.emit("input", { source: "extension", text: "/review-local" }, mock.ctx);
     await harness.emit("input", { source: "extension", text: "/retro" }, mock.ctx);
-
     await harness.emit(
       "before_agent_start",
       { messageType: "user", prompt: "Transformed review prompt 1" },
@@ -1209,12 +947,8 @@ describe("qa_overlay_shortcut & buried-answer widget lifecycle", () => {
   });
 
   it("isolates queued cron provenance across sessions without letting unrelated prompts steal it", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-
+    const tempDir = getTempDir();
+    const harness = createRegisteredHarness(tempDir);
     const sessA = createMockCtx({ cwd: tempDir, branch: [], sessionId: "sess-a" });
     const sessB = createMockCtx({ cwd: tempDir, branch: [], sessionId: "sess-b" });
 
@@ -1240,27 +974,7 @@ describe("qa_overlay_shortcut & buried-answer widget lifecycle", () => {
 });
 
 describe("real pi-tui & SessionManager end-to-end integration", () => {
-  let tempDir: string;
-  let globalFile: string;
-  let prevEnv: string | undefined;
-
-  beforeEach(() => {
-    tempDir = makeTempDir("qa-real-tui-");
-    mkdirSync(join(tempDir, ".pi"), { recursive: true });
-    globalFile = join(tempDir, "global-settings.json");
-    setGlobalSettingsPath(globalFile);
-    prevEnv = process.env.PI_QA_OVERLAY_SHORTCUT;
-    delete process.env.PI_QA_OVERLAY_SHORTCUT;
-    clearSettingsCache();
-  });
-
-  afterEach(() => {
-    if (prevEnv === undefined) delete process.env.PI_QA_OVERLAY_SHORTCUT;
-    else process.env.PI_QA_OVERLAY_SHORTCUT = prevEnv;
-    setGlobalSettingsPath(null);
-    clearSettingsCache();
-    rmSync(tempDir, { recursive: true, force: true });
-  });
+  const getTempDir = useQaSettingsDir("qa-real-tui-");
 
   function createVirtualTerminal(cols = 120, rows = 30) {
     let onInput: ((data: string) => void) | undefined;
@@ -1319,51 +1033,26 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
       totalTokens: 20,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     };
-    sm.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "Explain caching strategy" }],
-      timestamp: 1_795_788_060_000,
-    });
-    sm.appendMessage({
-      role: "assistant",
-      content: [{ type: "text", text: "### Cache Architecture\n1. Use LRU map\n2. Cap entries at 512" }],
-      api: "openai-responses",
-      provider: "test",
-      model: "test",
-      usage,
-      stopReason: "stop",
-      timestamp: 1_795_788_065_000,
-    });
-    sm.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "Recommendation for Issue #2" }],
-      timestamp: 1_795_788_120_000,
-    });
-    sm.appendMessage({
-      role: "assistant",
-      content: [{ type: "text", text: "### Recommendation for Issue #2\n1. Add shortcut\n2. Add buried hint" }],
-      api: "openai-responses",
-      provider: "test",
-      model: "test",
-      usage,
-      stopReason: "stop",
-      timestamp: 1_795_788_125_000,
-    });
-    sm.appendCustomMessageEntry(
-      "async-agent-result",
-      "## Async Agent Result: test-runner passed",
-      true,
-    );
-    sm.appendMessage({
-      role: "assistant",
-      content: [{ type: "text", text: "Background test-runner completed cleanly." }],
-      api: "openai-responses",
-      provider: "test",
-      model: "test",
-      usage,
-      stopReason: "stop",
-      timestamp: 1_795_788_185_000,
-    });
+    const seedUser = (text: string, timestamp: number) =>
+      sm.appendMessage({ role: "user", content: [{ type: "text", text }], timestamp });
+    const seedAssistant = (text: string, timestamp: number) =>
+      sm.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text }],
+        api: "openai-responses",
+        provider: "test",
+        model: "test",
+        usage,
+        stopReason: "stop",
+        timestamp,
+      });
+
+    seedUser("Explain caching strategy", 1_795_788_060_000);
+    seedAssistant("### Cache Architecture\n1. Use LRU map\n2. Cap entries at 512", 1_795_788_065_000);
+    seedUser("Recommendation for Issue #2", 1_795_788_120_000);
+    seedAssistant("### Recommendation for Issue #2\n1. Add shortcut\n2. Add buried hint", 1_795_788_125_000);
+    sm.appendCustomMessageEntry("async-agent-result", "## Async Agent Result: test-runner passed", true);
+    seedAssistant("Background test-runner completed cleanly.", 1_795_788_185_000);
     return sm;
   }
 
@@ -1476,78 +1165,44 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
     return { overlayDone };
   }
 
-  it("renders buried-answer hint widget in real TuiAltScreen after background turn", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
+  async function withRealTui(
+    fn: (ui: ReturnType<typeof createRealTuiHarness>, harness: ReturnType<typeof createFakePi>) => Promise<void>,
+  ): Promise<void> {
+    const tempDir = getTempDir();
+    const harness = createRegisteredHarness(tempDir);
     const ui = createRealTuiHarness(tempDir);
     try {
+      await fn(ui, harness);
+    } finally {
+      ui.stop();
+    }
+  }
+
+  it("renders buried-answer hint in real TuiAltScreen and clears it when Alt+Q opens the overlay", async () => {
+    await withRealTui(async (ui, harness) => {
       await harness.emit("agent_end", {}, ui.ctx);
       await waitForCondition(
         () => /Answer ready for "Recommendation for Issue #2" — Alt\+Q to read/.test(ui.vt.readPlain()),
         "buried-answer hint frame",
       );
       assert.equal(ui.mountedWidgets.has(QA_HINT_WIDGET_KEY), true);
-    } finally {
-      ui.stop();
-    }
-  });
 
-  it("clears buried-answer hint when Alt+Q opens overlay in real TuiAltScreen", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-    const ui = createRealTuiHarness(tempDir);
-    try {
       const { overlayDone } = await openQaFromHintInRealTui(ui, harness);
       assert.equal(ui.mountedWidgets.has(QA_HINT_WIDGET_KEY), false);
 
       ui.vt.send("\x03");
       await awaitWithTimeout(overlayDone, "Ctrl+C closing Alt+Q list overlay");
-    } finally {
-      ui.stop();
-    }
+    });
   });
 
-  it("narrows real TuiAltScreen overlay rows on live slash filter", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-    const ui = createRealTuiHarness(tempDir);
-    try {
+  it("filters rows, opens Q&A Reader on Enter, and returns to list in real TuiAltScreen", async () => {
+    await withRealTui(async (ui, harness) => {
       const { overlayDone } = await openQaFromHintInRealTui(ui, harness);
       for (const seq of ["/", "l", "r", "u"]) {
         ui.vt.send(seq);
       }
       await waitForCondition(() => /1\/2 matching/.test(ui.vt.readPlain()), "filtered match frame");
       assert.match(ui.vt.readPlain(), /Explain caching strategy/);
-
-      ui.vt.send("\x03");
-      await awaitWithTimeout(overlayDone, "Ctrl+C closing filtered list overlay");
-    } finally {
-      ui.stop();
-    }
-  });
-
-  it("opens Q&A Reader on Enter in real TuiAltScreen", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-    const ui = createRealTuiHarness(tempDir);
-    try {
-      const { overlayDone } = await openQaFromHintInRealTui(ui, harness);
-      for (const seq of ["/", "l", "r", "u"]) {
-        ui.vt.send(seq);
-      }
-      await waitForCondition(() => /1\/2 matching/.test(ui.vt.readPlain()), "filtered match frame");
 
       ui.vt.send("\r");
       await waitForCondition(() => /Q&A Reader/.test(ui.vt.readPlain()), "Q&A Reader detail frame");
@@ -1558,19 +1213,11 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
       await waitForCondition(() => /Human Q&A/.test(ui.vt.readPlain()), "return to list frame");
       ui.vt.send("\x03");
       await awaitWithTimeout(overlayDone, "Ctrl+C closing overlay after reader");
-    } finally {
-      ui.stop();
-    }
+    });
   });
 
   it("pastes section quote into real Editor on digit 2 in real TuiAltScreen", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-    const ui = createRealTuiHarness(tempDir);
-    try {
+    await withRealTui(async (ui, harness) => {
       const { overlayDone } = await openQaFromHintInRealTui(ui, harness);
       for (const seq of ["/", "l", "r", "u"]) {
         ui.vt.send(seq);
@@ -1583,28 +1230,18 @@ describe("real pi-tui & SessionManager end-to-end integration", () => {
       ui.vt.send("2");
       await awaitWithTimeout(overlayDone, "digit-2 section quote closing overlay");
       assert.equal(ui.editor.getText(), 'Re: "Use LRU map" — ');
-    } finally {
-      ui.stop();
-    }
+    });
   });
 
   it("pastes whole-answer quote via /qa command in real TuiAltScreen", async () => {
-    const harness = createFakePi();
-    withSubagentChildEnv(undefined, () => {
-      registerQaOverlay(harness.pi, { cwd: tempDir });
-      return undefined;
-    });
-    const ui = createRealTuiHarness(tempDir);
-    try {
+    await withRealTui(async (ui, harness) => {
       const overlayDone = harness.commands.get("qa").handler("", ui.ctx) as Promise<void>;
       await waitForCondition(() => /Human Q&A/.test(ui.vt.readPlain()), "Human Q&A list frame");
 
       ui.vt.send("r");
       await awaitWithTimeout(overlayDone, "r whole-answer quote closing overlay");
       assert.equal(ui.editor.getText(), 'Re: "Recommendation for Issue #2" — ');
-    } finally {
-      ui.stop();
-    }
+    });
   });
 });
 
@@ -1639,6 +1276,42 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
     });
   }
 
+  function appendToolCallTurn(
+    sm: SessionManager,
+    text: string,
+    toolCallId: string,
+    toolName: string,
+    timestamp: number,
+  ): string {
+    return sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text }, { type: "toolCall", id: toolCallId, name: toolName, arguments: {} }],
+      api: "openai-responses",
+      provider: "test",
+      model: "test",
+      usage,
+      stopReason: "toolUse",
+      timestamp,
+    });
+  }
+
+  function appendToolResult(
+    sm: SessionManager,
+    toolCallId: string,
+    toolName: string,
+    text: string,
+    timestamp: number,
+  ): string {
+    return sm.appendMessage({
+      role: "toolResult",
+      toolCallId,
+      toolName,
+      content: [{ type: "text", text }],
+      isError: false,
+      timestamp,
+    });
+  }
+
   function createBranchedSession(): {
     sm: SessionManager;
     u1: string;
@@ -1666,141 +1339,144 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
     return { sm, u1, a1, u2a, a2a, u2b, a2b };
   }
 
-  it("resolves Pi SessionTreeNode labels from answer entries on the active branch", () => {
-    const { sm, a1 } = createBranchedSession();
+  /** Command ctx whose ui.custom plays a scripted input sequence per overlay view. */
+  function scriptedOverlayCtx(options: {
+    sm: SessionManager;
+    cwd: string;
+    isIdle?: boolean;
+    navigateTree?: (targetId: string, opts?: unknown) => Promise<any>;
+    scripts: string[][];
+    renderWidth?: number;
+  }) {
+    const notifications: Array<{ msg: string; level?: string }> = [];
+    const frames: string[] = [];
+    let call = 0;
+    const ctx = {
+      cwd: options.cwd,
+      hasUI: true,
+      sessionManager: options.sm,
+      ...(options.isIdle === undefined ? {} : { isIdle: () => options.isIdle }),
+      ...(options.navigateTree ? { navigateTree: options.navigateTree } : {}),
+      ui: {
+        notify(msg: string, level?: string) {
+          notifications.push({ msg, level });
+        },
+        pasteToEditor() {},
+        async custom(factory: any) {
+          let resolved: any;
+          let isDone = false;
+          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
+            resolved = v;
+            isDone = true;
+          });
+          frames.push(comp.render(options.renderWidth ?? 100).join("\n"));
+          for (const seq of options.scripts[call] ?? ["\x1b"]) {
+            if (isDone) break;
+            comp.handleInput(seq);
+            if (!isDone) frames.push(comp.render(options.renderWidth ?? 100).join("\n"));
+          }
+          call += 1;
+          comp.dispose?.();
+          return resolved;
+        },
+      },
+    } as unknown as ExtensionCommandContext;
+    return { ctx, notifications, frames };
+  }
+
+  it("resolves Pi SessionTreeNode labels without treating them as burying background turns", () => {
+    const { sm, a1, a2b } = createBranchedSession();
     const treeHistory = extractQaTreeHistory(sm.getTree(), sm.getLeafId());
+    for (const [answerId, expected] of [
+      [a1, "jwt-base"],
+      [a2b, "cookies-alt"],
+    ] as Array<[string, string]>) {
+      const pair = treeHistory.active.pairs.find((p) => p.answerEntryId === answerId);
+      assert.ok(pair);
+      assert.equal(pair.label, expected);
+      assert.equal(pair.onActiveBranch, true);
+    }
 
-    const basePair = treeHistory.active.pairs.find((p) => p.answerEntryId === a1);
-    assert.ok(basePair);
-    assert.equal(basePair.label, "jwt-base");
-    assert.equal(basePair.onActiveBranch, true);
+    const labeled = SessionManager.inMemory("/tmp/qa-label-test");
+    appendUser(labeled, "How do labels work?", 1_795_788_000_000);
+    const la = appendAssistant(labeled, "Labels bookmark tree nodes.", 1_795_788_005_000);
+    labeled.appendLabelChange(la, "bookmark");
+    const labeledHistory = extractQaFromSession({ sessionManager: labeled });
+    assert.equal(labeledHistory.active.pairs.length, 1);
+    assert.equal(labeledHistory.active.pairs[0].label, "bookmark");
+    assert.equal(labeledHistory.active.buriedLatest, null);
+    assert.equal(labeledHistory.active.backgroundTurnsAfterLatest, 0);
   });
 
-  it("resolves Pi SessionTreeNode labels attached to prompt entries when answer is unlabeled", () => {
-    const { sm, a2b } = createBranchedSession();
-    const treeHistory = extractQaTreeHistory(sm.getTree(), sm.getLeafId());
-
-    const cookiePair = treeHistory.active.pairs.find((p) => p.answerEntryId === a2b);
-    assert.ok(cookiePair);
-    assert.equal(cookiePair.label, "cookies-alt");
-    assert.equal(cookiePair.onActiveBranch, true);
-  });
-
-  it("does not treat Pi LabelEntry after latest answer as a burying background turn", () => {
-    const sm = SessionManager.inMemory("/tmp/qa-label-test");
-    appendUser(sm, "How do labels work?", 1_795_788_000_000);
-    const a1 = appendAssistant(sm, "Labels bookmark tree nodes.", 1_795_788_005_000);
-    sm.appendLabelChange(a1, "bookmark");
-
-    const treeHistory = extractQaFromSession({ sessionManager: sm });
-    assert.equal(treeHistory.active.pairs.length, 1);
-    assert.equal(treeHistory.active.pairs[0].label, "bookmark");
-    assert.equal(treeHistory.active.buriedLatest, null);
-    assert.equal(treeHistory.active.backgroundTurnsAfterLatest, 0);
-  });
-
-  it("separates active-branch pairs from sibling-branch pairs without duplicating shared ancestors", () => {
-    const { sm, a1, a2a, a2b } = createBranchedSession();
-    const treeHistory = extractQaFromSession({ sessionManager: sm });
-
+  it("separates active-branch pairs from other branches across tree shapes", () => {
+    const branched = createBranchedSession();
+    const branchedHistory = extractQaFromSession({ sessionManager: branched.sm });
     assert.deepEqual(
-      treeHistory.active.pairs.map((p) => p.answerEntryId),
-      [a2b, a1],
+      branchedHistory.active.pairs.map((p) => p.answerEntryId),
+      [branched.a2b, branched.a1],
     );
-    assert.equal(treeHistory.hasOtherBranches, true);
-    assert.equal(treeHistory.otherBranchPairCount, 1);
-    assert.equal(treeHistory.allPairs.length, 3);
-    assert.equal(
-      treeHistory.allPairs.filter((p) => p.answerEntryId === a1).length,
-      1,
-    );
-
-    const sibling = treeHistory.allPairs.find((p) => p.answerEntryId === a2a);
+    assert.equal(branchedHistory.hasOtherBranches, true);
+    assert.equal(branchedHistory.otherBranchPairCount, 1);
+    assert.equal(branchedHistory.allPairs.length, 3);
+    const sibling = branchedHistory.allPairs.find((p) => p.answerEntryId === branched.a2a);
     assert.ok(sibling);
     assert.equal(sibling.onActiveBranch, false);
     assert.equal(sibling.label, "branch-a");
+
+    const activeOnly = extractQaFromSession({ sessionManager: branched.sm }, { activeOnly: true });
+    assert.deepEqual(
+      activeOnly.active.pairs.map((p) => p.answerEntryId),
+      [branched.a2b, branched.a1],
+    );
+    assert.deepEqual(
+      activeOnly.allPairs.map((p) => p.answerEntryId),
+      [branched.a2b, branched.a1],
+    );
+    assert.equal(activeOnly.hasOtherBranches, false);
+    assert.equal(activeOnly.otherBranchPairCount, 0);
+    assert.equal(activeOnly.active.pairs.find((p) => p.answerEntryId === branched.a1)?.label, "jwt-base");
+    assert.equal(activeOnly.active.pairs.find((p) => p.answerEntryId === branched.a2b)?.label, "cookies-alt");
+
+    // Buried-answer detection stays isolated to the active branch
+    const isolated = SessionManager.inMemory("/tmp/qa-buried-branch");
+    appendUser(isolated, "Root Q", 1_795_788_000_000);
+    const ia1 = appendAssistant(isolated, "Root A", 1_795_788_005_000);
+    isolated.appendCustomMessageEntry("async-agent-result", "## Async Agent Result: job", true);
+    appendAssistant(isolated, "Background finished.", 1_795_788_010_000);
+    isolated.branch(ia1);
+    appendUser(isolated, "Clean active Q", 1_795_788_020_000);
+    appendAssistant(isolated, "Clean active A", 1_795_788_025_000);
+    const isolatedHistory = extractQaFromSession({ sessionManager: isolated });
+    assert.equal(isolatedHistory.active.buriedLatest, null);
+    assert.equal(isolatedHistory.active.backgroundTurnsAfterLatest, 0);
+
+    // Multi-root trees after resetLeaf()
+    const multiRoot = SessionManager.inMemory("/tmp/qa-multi-root");
+    appendUser(multiRoot, "First root question", 1_795_788_000_000);
+    const ma1 = appendAssistant(multiRoot, "First root answer", 1_795_788_005_000);
+    multiRoot.resetLeaf();
+    appendUser(multiRoot, "Second root question", 1_795_788_010_000);
+    const ma2 = appendAssistant(multiRoot, "Second root answer", 1_795_788_015_000);
+    const multiRootHistory = extractQaFromSession({ sessionManager: multiRoot });
+    assert.deepEqual(multiRootHistory.active.pairs.map((p) => p.answerEntryId), [ma2]);
+    assert.equal(multiRootHistory.hasOtherBranches, true);
+    assert.equal(multiRootHistory.allPairs.length, 2);
+    assert.equal(multiRootHistory.allPairs.find((p) => p.answerEntryId === ma1)?.onActiveBranch, false);
   });
 
-  it("keeps buried-answer detection isolated to the active branch", () => {
-    const sm = SessionManager.inMemory("/tmp/qa-buried-branch");
-    appendUser(sm, "Root Q", 1_795_788_000_000);
-    const a1 = appendAssistant(sm, "Root A", 1_795_788_005_000);
-    // Sibling branch gets a background async result
-    sm.appendCustomMessageEntry("async-agent-result", "## Async Agent Result: job", true);
-    appendAssistant(sm, "Background finished.", 1_795_788_010_000);
+  it("surfaces Pi labels in filtering, plain text, and detail lines", () => {
+    const { sm, a1, a2a } = createBranchedSession();
+    const { active, allPairs } = extractQaFromSession({ sessionManager: sm });
 
-    // Switch back to a1 and ask a clean human question on the active branch
-    sm.branch(a1);
-    appendUser(sm, "Clean active Q", 1_795_788_020_000);
-    appendAssistant(sm, "Clean active A", 1_795_788_025_000);
+    assert.deepEqual(filterQaPairs(allPairs, "branch-a").map((p) => p.question), ["Add refresh token rotation"]);
 
-    const treeHistory = extractQaFromSession({ sessionManager: sm });
-    assert.equal(treeHistory.active.buriedLatest, null);
-    assert.equal(treeHistory.active.backgroundTurnsAfterLatest, 0);
-  });
+    const basePair = active.pairs.find((p) => p.answerEntryId === a1)!;
+    assert.match(formatQaPlainText([basePair]), /\[jwt-base\] Q: Design auth strategy/);
+    assert.ok(buildQaDetailLines(basePair, fakeTheme()).some((line) => line.includes("[jwt-base]")));
 
-  it("collects Q&A pairs across multi-root trees after SessionManager.resetLeaf()", () => {
-    const sm = SessionManager.inMemory("/tmp/qa-multi-root");
-    appendUser(sm, "First root question", 1_795_788_000_000);
-    const a1 = appendAssistant(sm, "First root answer", 1_795_788_005_000);
-
-    sm.resetLeaf();
-    appendUser(sm, "Second root question", 1_795_788_010_000);
-    const a2 = appendAssistant(sm, "Second root answer", 1_795_788_015_000);
-
-    const treeHistory = extractQaFromSession({ sessionManager: sm });
-    assert.deepEqual(treeHistory.active.pairs.map((p) => p.answerEntryId), [a2]);
-    assert.equal(treeHistory.hasOtherBranches, true);
-    assert.equal(treeHistory.allPairs.length, 2);
-    const firstRootPair = treeHistory.allPairs.find((p) => p.answerEntryId === a1);
-    assert.equal(firstRootPair?.onActiveBranch, false);
-  });
-
-  it("matches Pi /tree labels in filterQaPairs", () => {
-    const { sm } = createBranchedSession();
-    const { allPairs } = extractQaFromSession({ sessionManager: sm });
-
-    const matched = filterQaPairs(allPairs, "branch-a");
-    assert.equal(matched.length, 1);
-    assert.equal(matched[0].question, "Add refresh token rotation");
-  });
-
-  it("includes Pi label tag in formatQaPlainText", () => {
-    const { sm, a1 } = createBranchedSession();
-    const basePair = extractQaFromSession({ sessionManager: sm }).active.pairs.find(
-      (p) => p.answerEntryId === a1,
-    )!;
-
-    const plain = formatQaPlainText([basePair]);
-    assert.match(plain, /\[jwt-base\] Q: Design auth strategy/);
-  });
-
-  it("includes off-branch tag in formatQaPlainText for sibling pairs", () => {
-    const { sm, a2a } = createBranchedSession();
-    const sibling = extractQaFromSession({ sessionManager: sm }).allPairs.find(
-      (p) => p.answerEntryId === a2a,
-    )!;
-
-    const plain = formatQaPlainText([sibling]);
-    assert.match(plain, /\[branch\] Q: Add refresh token rotation/);
-  });
-
-  it("renders Pi label metadata line in buildQaDetailLines", () => {
-    const { sm, a1 } = createBranchedSession();
-    const basePair = extractQaFromSession({ sessionManager: sm }).active.pairs.find(
-      (p) => p.answerEntryId === a1,
-    )!;
-    const lines = buildQaDetailLines(basePair, fakeTheme());
-    assert.ok(lines.some((line) => line.includes("[jwt-base]")));
-  });
-
-  it("renders off-branch indicator in buildQaDetailLines for sibling pairs", () => {
-    const { sm, a2a } = createBranchedSession();
-    const sibling = extractQaFromSession({ sessionManager: sm }).allPairs.find(
-      (p) => p.answerEntryId === a2a,
-    )!;
-    const lines = buildQaDetailLines(sibling, fakeTheme());
-    assert.ok(lines.some((line) => line.includes("(other branch)")));
+    const sibling = allPairs.find((p) => p.answerEntryId === a2a)!;
+    assert.match(formatQaPlainText([sibling]), /\[branch\] Q: Add refresh token rotation/);
+    assert.ok(buildQaDetailLines(sibling, fakeTheme()).some((line) => line.includes("(other branch)")));
   });
 
   it("toggles active vs all branches on pressing b in QaListOverlay", () => {
@@ -1868,259 +1544,159 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
     appendAssistant(sm, "Archived branch A", 1_795_788_005_000);
     sm.resetLeaf();
 
-    const frames: string[] = [];
-    const ctx = {
-      cwd: "/tmp/qa-empty-active",
-      hasUI: true,
-      sessionManager: sm,
-      ui: {
-        notify() {},
-        pasteToEditor() {},
-        async custom(factory: any) {
-          let resolved: any;
-          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
-            resolved = v;
-          });
-          frames.push(comp.render(100).join("\n"));
-          comp.handleInput("\x1b");
-          comp.dispose?.();
-          return resolved;
-        },
-      },
-    } as unknown as ExtensionCommandContext;
-
+    const { ctx, frames } = scriptedOverlayCtx({ sm, cwd: "/tmp/qa-empty-active", scripts: [["\x1b"]] });
     await openQaOverlay(ctx);
-    assert.equal(frames.length, 1);
     assert.match(frames[0], /All Branches · Newest First/);
     assert.match(frames[0], /Archived branch Q/);
   });
 
-  it("navigates via ctx.navigateTree(answerEntryId, { summarize: false }) when pressing g in list view", async () => {
-    const { sm, a2b } = createBranchedSession();
-    const navCalls: Array<{ targetId: string; options: unknown }> = [];
-    const notifications: Array<{ msg: string; level?: string }> = [];
-
-    const ctx = {
-      cwd: "/tmp/qa-nav-list",
-      hasUI: true,
-      sessionManager: sm,
-      isIdle: () => true,
-      navigateTree: async (targetId: string, options?: unknown) => {
-        navCalls.push({ targetId, options });
-        return { cancelled: false };
-      },
-      ui: {
-        notify(msg: string, level?: string) {
-          notifications.push({ msg, level });
+  it("navigates via ctx.navigateTree(answerEntryId, { summarize: false }) when pressing g", async () => {
+    for (const { name, scripts } of [
+      { name: "in list view", scripts: [["g"]] },
+      { name: "in detail reader", scripts: [["\r"], ["g"]] },
+    ] as Array<{ name: string; scripts: string[][] }>) {
+      const { sm, a2b } = createBranchedSession();
+      const navCalls: Array<{ targetId: string; options: unknown }> = [];
+      const { ctx, notifications } = scriptedOverlayCtx({
+        sm,
+        cwd: "/tmp/qa-nav",
+        isIdle: true,
+        navigateTree: async (targetId: string, options?: unknown) => {
+          navCalls.push({ targetId, options });
+          return { cancelled: false };
         },
-        pasteToEditor() {},
-        async custom(factory: any) {
-          let resolved: any;
-          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
-            resolved = v;
-          });
-          comp.render(100);
-          comp.handleInput("g");
-          comp.dispose?.();
-          return resolved;
-        },
-      },
-    } as unknown as ExtensionCommandContext;
+        scripts,
+      });
 
-    const pasted = await openQaOverlay(ctx);
-    assert.equal(pasted, null);
-    assert.deepEqual(navCalls, [{ targetId: a2b, options: { summarize: false } }]);
-    assert.ok(notifications.some((n) => n.msg.includes('Jumped to "Use HttpOnly session cookies"')));
+      assert.equal(await openQaOverlay(ctx), null, name);
+      assert.deepEqual(navCalls, [{ targetId: a2b, options: { summarize: false } }], name);
+      if (name === "in list view") {
+        assert.ok(notifications.some((n) => n.msg.includes('Jumped to "Use HttpOnly session cookies"')), name);
+      }
+    }
   });
 
   it("navigates to a sibling-branch Q&A entry via ctx.navigateTree() after pressing b then g", async () => {
     const { sm, a2a } = createBranchedSession();
     const navCalls: string[] = [];
-
-    const ctx = {
+    const { ctx } = scriptedOverlayCtx({
+      sm,
       cwd: "/tmp/qa-nav-sibling",
-      hasUI: true,
-      sessionManager: sm,
-      isIdle: () => true,
+      isIdle: true,
       navigateTree: async (targetId: string) => {
         navCalls.push(targetId);
         sm.branch(targetId);
         return { cancelled: false };
       },
-      ui: {
-        notify() {},
-        pasteToEditor() {},
-        async custom(factory: any) {
-          let resolved: any;
-          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
-            resolved = v;
-          });
-          comp.render(120);
-          comp.handleInput("b"); // switch to all branches: [a2b, a2a, a1]
-          comp.handleInput("j"); // move to sibling a2a
-          comp.handleInput("g"); // jump to a2a
-          comp.dispose?.();
-          return resolved;
-        },
-      },
-    } as unknown as ExtensionCommandContext;
+      scripts: [["b", "j", "g"]],
+      renderWidth: 120,
+    });
 
     await openQaOverlay(ctx);
     assert.deepEqual(navCalls, [a2a]);
     assert.equal(sm.getLeafId(), a2a);
   });
 
-  it("navigates via ctx.navigateTree() when pressing g inside detail reader", async () => {
-    const { sm, a2b } = createBranchedSession();
-    const navCalls: Array<{ targetId: string; options: unknown }> = [];
-    let callIdx = 0;
-
-    const ctx = {
-      cwd: "/tmp/qa-nav-detail",
-      hasUI: true,
-      sessionManager: sm,
-      isIdle: () => true,
-      navigateTree: async (targetId: string, options?: unknown) => {
-        navCalls.push({ targetId, options });
-        return { cancelled: false };
-      },
-      ui: {
-        notify() {},
-        pasteToEditor() {},
-        async custom(factory: any) {
-          let resolved: any;
-          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
-            resolved = v;
-          });
-          comp.render(100);
-          comp.handleInput(callIdx === 0 ? "\r" : "g");
-          callIdx += 1;
-          comp.dispose?.();
-          return resolved;
-        },
-      },
-    } as unknown as ExtensionCommandContext;
-
-    await openQaOverlay(ctx);
-    assert.deepEqual(navCalls, [{ targetId: a2b, options: { summarize: false } }]);
-  });
-
-  it("blocks tree jump gracefully with warning notification when agent is busy", async () => {
+  it("blocks tree jumps gracefully with reason-specific notifications", async () => {
     const { sm } = createBranchedSession();
     const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
-    let navCalled = false;
-    const notifications: Array<{ msg: string; level?: string }> = [];
 
-    const ctx = {
-      cwd: "/tmp/qa-nav-busy",
-      hasUI: true,
-      sessionManager: sm,
-      isIdle: () => false,
-      navigateTree: async () => {
-        navCalled = true;
-        return { cancelled: false };
+    const cases: Array<{
+      name: string;
+      isIdle?: boolean;
+      navigateTree?: (targetId: string) => Promise<any>;
+      reason: string;
+      cancelled?: boolean;
+      navCalled?: boolean;
+      notifyLevel?: string;
+      notifyMatch: RegExp;
+    }> = [
+      {
+        name: "agent busy",
+        isIdle: false,
+        navigateTree: async () => ({ cancelled: false }),
+        reason: "busy",
+        navCalled: false,
+        notifyLevel: "warning",
+        notifyMatch: /Agent is busy/,
       },
-      ui: {
-        notify(msg: string, level?: string) {
-          notifications.push({ msg, level });
+      {
+        name: "outside command context",
+        reason: "non-command",
+        navCalled: false,
+        notifyMatch: /requires running \/qa as a command/,
+      },
+      {
+        name: "cancelled navigateTree response",
+        isIdle: true,
+        navigateTree: async () => ({ cancelled: true }),
+        reason: "cancelled",
+        cancelled: true,
+        notifyMatch: /cancelled/i,
+      },
+      {
+        name: "throwing navigateTree",
+        isIdle: true,
+        navigateTree: async () => {
+          throw new Error("compaction active");
         },
+        reason: "error",
+        notifyLevel: "error",
+        notifyMatch: /compaction active/,
       },
-    } as unknown as ExtensionCommandContext;
+    ];
 
-    const res = await jumpToQaPair(ctx, pair);
-    assert.equal(res.jumped, false);
-    assert.equal(res.reason, "busy");
-    assert.equal(navCalled, false);
-    assert.equal(notifications[0]?.level, "warning");
-    assert.match(notifications[0]?.msg ?? "", /Agent is busy/);
+    for (const { name, isIdle, navigateTree, reason, cancelled, navCalled, notifyLevel, notifyMatch } of cases) {
+      const notifications: Array<{ msg: string; level?: string }> = [];
+      let navCount = 0;
+      const ctx = {
+        cwd: `/tmp/qa-jump-${name.replace(/\W+/g, "-")}`,
+        hasUI: true,
+        sessionManager: sm,
+        ...(isIdle === undefined ? {} : { isIdle: () => isIdle }),
+        ...(navigateTree
+          ? {
+              navigateTree: async (targetId: string) => {
+                navCount += 1;
+                return navigateTree(targetId);
+              },
+            }
+          : {}),
+        ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
+      } as unknown as ExtensionCommandContext;
+
+      const res = await jumpToQaPair(ctx, pair);
+      assert.equal(res.jumped, false, name);
+      assert.equal(res.reason, reason, name);
+      if (cancelled !== undefined) assert.equal(res.cancelled, cancelled, name);
+      if (navCalled === false) assert.equal(navCount, 0, name);
+      assert.ok(
+        notifications.some((n) => notifyMatch.test(n.msg) && (!notifyLevel || n.level === notifyLevel)),
+        name,
+      );
+    }
   });
 
   it("ignores g without closing overlay or losing filter when opened outside command context", async () => {
     const { sm } = createBranchedSession();
-    const notifications: Array<{ msg: string; level?: string }> = [];
-    let renderedFooter = "";
-    let afterGFrame = "";
-
-    const ctx = {
+    const { ctx, notifications, frames } = scriptedOverlayCtx({
+      sm,
       cwd: "/tmp/qa-nav-shortcut",
-      hasUI: true,
-      sessionManager: sm,
-      ui: {
-        notify(msg: string, level?: string) {
-          notifications.push({ msg, level });
-        },
-        pasteToEditor() {},
-        async custom(factory: any) {
-          let resolved: any;
-          let closed = false;
-          const comp = await factory(fakeTui({ rows: 24 }), fakeTheme(), fakeKeybindings(), (v: any) => {
-            resolved = v;
-            closed = true;
-          });
-          renderedFooter = comp.render(120).at(-1) ?? "";
-          comp.handleInput("/");
-          comp.handleInput("j");
-          comp.handleInput("w");
-          comp.handleInput("t");
-          comp.handleInput("\x1b"); // clear filter
-          comp.handleInput("b"); // switch to all branches
-          comp.handleInput("g"); // must be a no-op when canNavigateTree is false
-          assert.equal(closed, false);
-          afterGFrame = comp.render(120).join("\n");
-          comp.handleInput("\x1b");
-          comp.dispose?.();
-          return resolved;
-        },
-      },
-    } as unknown as ExtensionCommandContext;
+      scripts: [["/", "j", "w", "t", "\x1b", "b", "g", "\x1b"]],
+      renderWidth: 120,
+    });
 
     await openQaOverlay(ctx);
-    assert.doesNotMatch(renderedFooter, /g jump/);
-    assert.match(afterGFrame, /All Branches · Newest First/);
+    assert.doesNotMatch(frames[0], /g jump/);
+    assert.match(frames[7], /All Branches · Newest First/);
     assert.equal(notifications.length, 0);
   });
 
-  it("returns non-command reason when jumpToQaPair is called without navigateTree", async () => {
-    const { sm } = createBranchedSession();
-    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
-    const notifications: Array<{ msg: string; level?: string }> = [];
-    const ctx = {
-      cwd: "/tmp/qa-nav-direct-non-cmd",
-      hasUI: true,
-      sessionManager: sm,
-      ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
-    } as unknown as ExtensionCommandContext;
-
-    const res = await jumpToQaPair(ctx, pair);
-    assert.equal(res.jumped, false);
-    assert.equal(res.reason, "non-command");
-    assert.ok(notifications.some((n) => /requires running \/qa as a command/.test(n.msg)));
-  });
-
-  it("targets completing toolResult entry when text came with toolCall and no trailing text followed", async () => {
+  it("targets completing toolResult entries and blocks jumps on unfinished tool calls", async () => {
     const sm = SessionManager.inMemory("/tmp/qa-tool-result-jump");
     appendUser(sm, "Inspect config", 1_795_788_000_000);
-    const a1 = sm.appendMessage({
-      role: "assistant",
-      content: [
-        { type: "text", text: "Reading config file now." },
-        { type: "toolCall", id: "tc-1", name: "read", arguments: { path: "config.json" } },
-      ],
-      api: "openai-responses",
-      provider: "test",
-      model: "test",
-      usage,
-      stopReason: "toolUse",
-      timestamp: 1_795_788_005_000,
-    });
-    const tr1 = sm.appendMessage({
-      role: "toolResult",
-      toolCallId: "tc-1",
-      toolName: "read",
-      content: [{ type: "text", text: "{}" }],
-      isError: false,
-      timestamp: 1_795_788_006_000,
-    });
+    const a1 = appendToolCallTurn(sm, "Reading config file now.", "tc-1", "read", 1_795_788_005_000);
+    const tr1 = appendToolResult(sm, "tc-1", "read", "{}", 1_795_788_006_000);
 
     const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
     assert.equal(pair.answerEntryId, a1);
@@ -2128,7 +1704,7 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
     assert.equal(pair.hasUnfinishedToolCall, undefined);
 
     const navTargets: string[] = [];
-    const ctx = {
+    const okCtx = {
       cwd: "/tmp/qa-tool-result-jump",
       hasUI: true,
       sessionManager: sm,
@@ -2139,168 +1715,45 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
       },
       ui: { notify() {} },
     } as unknown as ExtensionCommandContext;
-
-    const res = await jumpToQaPair(ctx, pair);
-    assert.equal(res.jumped, true);
+    assert.equal((await jumpToQaPair(okCtx, pair)).jumped, true);
     assert.deepEqual(navTargets, [tr1]);
-  });
 
-  it("does not clear an open tool call when a toolResult carries a different toolCallId", async () => {
-    const sm = SessionManager.inMemory("/tmp/qa-mismatched-tc");
-    appendUser(sm, "Inspect config", 1_795_788_000_000);
-    sm.appendMessage({
-      role: "assistant",
-      content: [
-        { type: "text", text: "Reading config..." },
-        { type: "toolCall", id: "tc-real", name: "read", arguments: { path: "config.json" } },
-      ],
-      api: "openai-responses",
-      provider: "test",
-      model: "test",
-      usage,
-      stopReason: "toolUse",
-      timestamp: 1_795_788_005_000,
-    });
-    sm.appendMessage({
-      role: "toolResult",
-      toolCallId: "tc-unrelated",
-      toolName: "read",
-      content: [{ type: "text", text: "wrong result" }],
-      isError: false,
-      timestamp: 1_795_788_006_000,
-    });
+    // Turns that end with an unfinished tool call never jump
+    for (const { name, withMismatchedResult } of [
+      { name: "open tool call with no result", withMismatchedResult: false },
+      { name: "toolResult carrying a different toolCallId", withMismatchedResult: true },
+    ]) {
+      const blocked = SessionManager.inMemory(withMismatchedResult ? "/tmp/qa-mismatched-tc" : "/tmp/qa-unfinished-tc");
+      appendUser(blocked, "Run build", 1_795_788_000_000);
+      appendToolCallTurn(blocked, "Starting build...", "tc-open", "bash", 1_795_788_005_000);
+      if (withMismatchedResult) {
+        appendToolResult(blocked, "tc-unrelated", "read", "wrong result", 1_795_788_006_000);
+      }
 
-    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
-    assert.equal(pair.hasUnfinishedToolCall, true);
-    assert.equal(pair.jumpTargetEntryId, undefined);
+      const blockedPair = extractQaFromSession({ sessionManager: blocked }).active.pairs[0];
+      assert.equal(blockedPair.hasUnfinishedToolCall, true, name);
+      assert.equal(blockedPair.jumpTargetEntryId, undefined, name);
 
-    let navCalled = false;
-    const ctx = {
-      cwd: "/tmp/qa-mismatched-tc",
-      hasUI: true,
-      sessionManager: sm,
-      isIdle: () => true,
-      navigateTree: async () => {
-        navCalled = true;
-        return { cancelled: false };
-      },
-      ui: { notify() {} },
-    } as unknown as ExtensionCommandContext;
+      const notifications: Array<{ msg: string; level?: string }> = [];
+      let navCalled = false;
+      const blockCtx = {
+        cwd: "/tmp/qa-blocked-jump",
+        hasUI: true,
+        sessionManager: blocked,
+        isIdle: () => true,
+        navigateTree: async () => {
+          navCalled = true;
+          return { cancelled: false };
+        },
+        ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
+      } as unknown as ExtensionCommandContext;
 
-    const res = await jumpToQaPair(ctx, pair);
-    assert.equal(res.jumped, false);
-    assert.equal(res.reason, "unfinished-tool-call");
-    assert.equal(navCalled, false);
-  });
-
-  it("blocks jump when turn ended with an unfinished tool call", async () => {
-    const sm = SessionManager.inMemory("/tmp/qa-unfinished-tc");
-    appendUser(sm, "Run build", 1_795_788_000_000);
-    sm.appendMessage({
-      role: "assistant",
-      content: [
-        { type: "text", text: "Starting build..." },
-        { type: "toolCall", id: "tc-open", name: "bash", arguments: { command: "npm test" } },
-      ],
-      api: "openai-responses",
-      provider: "test",
-      model: "test",
-      usage,
-      stopReason: "toolUse",
-      timestamp: 1_795_788_005_000,
-    });
-
-    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
-    assert.equal(pair.hasUnfinishedToolCall, true);
-    assert.equal(pair.jumpTargetEntryId, undefined);
-
-    let navCalled = false;
-    const notifications: Array<{ msg: string; level?: string }> = [];
-    const ctx = {
-      cwd: "/tmp/qa-unfinished-tc",
-      hasUI: true,
-      sessionManager: sm,
-      isIdle: () => true,
-      navigateTree: async () => {
-        navCalled = true;
-        return { cancelled: false };
-      },
-      ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
-    } as unknown as ExtensionCommandContext;
-
-    const res = await jumpToQaPair(ctx, pair);
-    assert.equal(res.jumped, false);
-    assert.equal(res.reason, "unfinished-tool-call");
-    assert.equal(navCalled, false);
-    assert.ok(notifications.some((n) => n.level === "warning" && /unfinished tool call/.test(n.msg)));
-  });
-
-  it("preserves Pi /tree labels when extractQaFromSession runs with activeOnly: true", () => {
-    const { sm, a1, a2b } = createBranchedSession();
-
-    const result = extractQaFromSession({ sessionManager: sm }, { activeOnly: true });
-    const basePair = result.active.pairs.find((p) => p.answerEntryId === a1);
-    const cookiePair = result.active.pairs.find((p) => p.answerEntryId === a2b);
-    assert.equal(basePair?.label, "jwt-base");
-    assert.equal(cookiePair?.label, "cookies-alt");
-  });
-
-  it("omits sibling-branch pairs when extractQaFromSession runs with activeOnly: true", () => {
-    const { sm, a1, a2a, a2b } = createBranchedSession();
-
-    const result = extractQaFromSession({ sessionManager: sm }, { activeOnly: true });
-    assert.deepEqual(
-      result.active.pairs.map((p) => p.answerEntryId),
-      [a2b, a1],
-    );
-    assert.deepEqual(
-      result.allPairs.map((p) => p.answerEntryId),
-      [a2b, a1],
-    );
-    assert.equal(result.allPairs.some((p) => p.answerEntryId === a2a), false);
-    assert.equal(result.hasOtherBranches, false);
-    assert.equal(result.otherBranchPairCount, 0);
-  });
-
-  it("handles cancelled navigateTree response cleanly", async () => {
-    const { sm } = createBranchedSession();
-    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
-    const notifications: Array<{ msg: string; level?: string }> = [];
-
-    const cancelCtx = {
-      cwd: "/tmp/qa-nav-cancel",
-      hasUI: true,
-      sessionManager: sm,
-      isIdle: () => true,
-      navigateTree: async () => ({ cancelled: true }),
-      ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
-    } as unknown as ExtensionCommandContext;
-    const cancelRes = await jumpToQaPair(cancelCtx, pair);
-    assert.equal(cancelRes.jumped, false);
-    assert.equal(cancelRes.cancelled, true);
-    assert.equal(cancelRes.reason, "cancelled");
-    assert.ok(notifications.some((n) => /cancelled/i.test(n.msg)));
-  });
-
-  it("handles throwing navigateTree errors without rejecting", async () => {
-    const { sm } = createBranchedSession();
-    const pair = extractQaFromSession({ sessionManager: sm }).active.pairs[0];
-    const notifications: Array<{ msg: string; level?: string }> = [];
-
-    const errorCtx = {
-      cwd: "/tmp/qa-nav-err",
-      hasUI: true,
-      sessionManager: sm,
-      isIdle: () => true,
-      navigateTree: async () => {
-        throw new Error("compaction active");
-      },
-      ui: { notify: (msg: string, level?: string) => notifications.push({ msg, level }) },
-    } as unknown as ExtensionCommandContext;
-    const errRes = await jumpToQaPair(errorCtx, pair);
-    assert.equal(errRes.jumped, false);
-    assert.equal(errRes.reason, "error");
-    assert.ok(notifications.some((n) => n.level === "error" && /compaction active/.test(n.msg)));
+      const res = await jumpToQaPair(blockCtx, blockedPair);
+      assert.equal(res.jumped, false, name);
+      assert.equal(res.reason, "unfinished-tool-call", name);
+      assert.equal(navCalled, false, name);
+      assert.ok(notifications.some((n) => n.level === "warning" && /unfinished tool call/.test(n.msg)), name);
+    }
   });
 
   it("re-syncs buried-answer widget when session_tree fires after branching", async () => {
@@ -2312,11 +1765,7 @@ describe("Pi native SessionManager.getTree(), labels, all-branches toggle, and c
       sm.appendCustomMessageEntry("async-agent-result", "## Async Agent Result: done", true);
       appendAssistant(sm, "Async done.", 1_795_788_010_000);
 
-      const harness = createFakePi();
-      withSubagentChildEnv(undefined, () => {
-        registerQaOverlay(harness.pi, { cwd: tempDir });
-        return undefined;
-      });
+      const harness = createRegisteredHarness(tempDir);
 
       const widgets = new Map<string, unknown>();
       const ctx = {

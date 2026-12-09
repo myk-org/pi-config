@@ -104,54 +104,17 @@ describe("pitasks pidash bridge", () => {
     assert.match(notices[0] ?? "", new RegExp(`#${task.id}.*headless step`));
   });
 
-  for (const transition of [autoCompleteTask, autoMarkInProgress]) {
-    it(`${transition.name} leaves the live owner's task untouched`, async () => {
-      const task = taskStore.create("owner step", "", { type: "local", origin: "user", session: "", project: "" }, undefined, undefined, "user");
-      assert.equal(await transition(task.id, process.cwd()), false);
-      assert.equal(taskStore.get(task.id)?.status, "pending");
-    });
-  }
+  it("autoCompleteTask and autoMarkInProgress leave the live owner's task untouched", async () => {
+    const task = taskStore.create("owner step", "", { type: "local", origin: "user", session: "", project: "" }, undefined, undefined, "user");
+    for (const transition of [autoCompleteTask, autoMarkInProgress]) {
+      assert.equal(await transition(task.id, process.cwd()), false, transition.name);
+    }
+    assert.equal(taskStore.get(task.id)?.status, "pending");
+  });
 
-  it("tasks-list-request responds with the live store", () => {
+  it("tasks-list-request responds with the live store and agent-driven store changes broadcast without a request", () => {
     env.fire("pidash:tasks-list-request");
     assert.equal(tasksPayload(env.captured).length, 0);
-  });
-
-  it("task-op create adds a task and broadcasts", () => {
-    env.fire("pidash:task-op", { op: "create", subject: "From browser", description: "via pidash" });
-    const tasks = tasksPayload(env.captured);
-    assert.equal(tasks.length, 1);
-    assert.equal(tasks[0].subject, "From browser");
-    assert.equal(tasks[0].description, "via pidash");
-    assert.equal(tasks[0].status, "pending");
-  });
-
-  it("task-op start/complete transition status", () => {
-    env.fire("pidash:task-op", { op: "create", subject: "Lifecycle" });
-    const id = tasksPayload(env.captured)[0].id;
-    env.fire("pidash:task-op", { op: "start", taskId: id });
-    assert.equal(tasksPayload(env.captured).find((t: any) => t.id === id).status, "in_progress");
-    env.fire("pidash:task-op", { op: "complete", taskId: id });
-    assert.equal(tasksPayload(env.captured).find((t: any) => t.id === id).status, "completed");
-  });
-
-  it("task-op delete removes from the broadcast list", () => {
-    env.fire("pidash:task-op", { op: "create", subject: "Doomed" });
-    const id = tasksPayload(env.captured)[0].id;
-    env.fire("pidash:task-op", { op: "delete", taskId: id });
-    assert.equal(tasksPayload(env.captured).length, 0);
-  });
-
-  it("task-op clear-completed empties completed tasks", () => {
-    env.fire("pidash:task-op", { op: "create", subject: "Done thing" });
-    const id = tasksPayload(env.captured)[0].id;
-    env.fire("pidash:task-op", { op: "complete", taskId: id });
-    assert.equal(tasksPayload(env.captured).length, 1);
-    env.fire("pidash:task-op", { op: "clear-completed" });
-    assert.equal(tasksPayload(env.captured).length, 0);
-  });
-
-  it("store changes broadcast without an explicit request (agent-driven updates)", () => {
     // The exported module-level API mutates the same live store the bridge reads.
     createTask("Agent task", "created via exported API");
     const tasks = tasksPayload(env.captured);
@@ -159,7 +122,32 @@ describe("pitasks pidash bridge", () => {
     assert.equal(tasks[0].subject, "Agent task");
   });
 
-  it("task-op create persists user assignee when specified", () => {
+  it("task-op create/start/complete/delete/clear-completed transition status and broadcast; unknown ops are ignored", () => {
+    env.fire("pidash:task-op", { op: "create", subject: "Lifecycle", description: "via pidash" });
+    let tasks = tasksPayload(env.captured);
+    assert.equal(tasks.length, 1);
+    assert.equal(tasks[0].status, "pending");
+    const id = tasks[0].id;
+
+    env.fire("pidash:task-op", { op: "start", taskId: id });
+    assert.equal(tasksPayload(env.captured).find((t: any) => t.id === id).status, "in_progress");
+    env.fire("pidash:task-op", { op: "complete", taskId: id });
+    assert.equal(tasksPayload(env.captured).find((t: any) => t.id === id).status, "completed");
+
+    env.fire("pidash:task-op", { op: "create", subject: "Doomed" });
+    const doomed = tasksPayload(env.captured).find((t: any) => t.subject === "Doomed").id;
+    env.fire("pidash:task-op", { op: "delete", taskId: doomed });
+    assert.equal(tasksPayload(env.captured).find((t: any) => t.id === doomed), undefined);
+
+    env.fire("pidash:task-op", { op: "clear-completed" });
+    assert.equal(tasksPayload(env.captured).find((t: any) => t.id === id), undefined);
+
+    env.fire("pidash:task-op", { op: "explode" });
+    env.fire("pidash:tasks-list-request");
+    assert.equal(tasksPayload(env.captured).length, 0);
+  });
+
+  it("task-op create persists subject, description, and user assignee when specified", () => {
     env.fire("pidash:task-op", {
       op: "create",
       subject: "Owner approval",
@@ -172,7 +160,7 @@ describe("pitasks pidash bridge", () => {
     assert.equal(tasks[0].description, "Check staging");
   });
 
-  it("task-op complete includes completionNote in user follow-up notice", () => {
+  it("task-op complete includes completionNote in the user follow-up notice", () => {
     const task = taskStore.create(
       "Review staging build",
       "Check console logs",
@@ -194,21 +182,13 @@ describe("pitasks pidash bridge", () => {
     assert.equal(messages[0].message.details.note, "Verified clean on staging");
   });
 
-  it("task-op complete emits correlated failure result for missing task", () => {
-    env.fire("pidash:task-op", {
-      op: "complete",
-      taskId: "999",
-      requestId: "req-missing-999",
-    });
-    const resEvent = [...env.captured.events]
-      .reverse()
-      .find((e) => e.channel === "pidash:task-op-result");
-    assert.ok(resEvent, "pidash:task-op-result emitted");
-    assert.equal((resEvent!.data as any).requestId, "req-missing-999");
-    assert.equal((resEvent!.data as any).ok, false);
-  });
+  it("task-op complete emits correlated failure results for missing tasks and thrown store errors", () => {
+    env.fire("pidash:task-op", { op: "complete", taskId: "999", requestId: "req-missing-999" });
+    const missing = [...env.captured.events].reverse().find((e) => e.channel === "pidash:task-op-result");
+    assert.ok(missing, "pidash:task-op-result emitted");
+    assert.equal((missing!.data as any).requestId, "req-missing-999");
+    assert.equal((missing!.data as any).ok, false);
 
-  it("task-op complete emits correlated failure result when completion throws", () => {
     const task = taskStore.create(
       "Deploy release",
       "Verify rollout",
@@ -222,32 +202,18 @@ describe("pitasks pidash bridge", () => {
       throw new Error("store write failed");
     };
     try {
-      env.fire("pidash:task-op", {
-        op: "complete",
-        taskId: task.id,
-        requestId: "req-throw-1",
-      });
+      env.fire("pidash:task-op", { op: "complete", taskId: task.id, requestId: "req-throw-1" });
     } finally {
       taskStore.update = origUpdate;
     }
-
-    const resEvent = [...env.captured.events]
-      .reverse()
-      .find((e) => e.channel === "pidash:task-op-result");
-    assert.ok(resEvent, "pidash:task-op-result emitted");
-    assert.deepEqual(resEvent!.data, {
+    const thrown = [...env.captured.events].reverse().find((e) => e.channel === "pidash:task-op-result");
+    assert.ok(thrown, "pidash:task-op-result emitted");
+    assert.deepEqual(thrown!.data, {
       requestId: "req-throw-1",
       op: "complete",
       taskId: task.id,
       ok: false,
       error: "store write failed",
     });
-  });
-
-  it("unknown op is ignored without throwing", () => {
-    env.fire("pidash:task-op", { op: "explode" });
-    // No new tasks-list beyond initial ops — just verify no throw
-    env.fire("pidash:tasks-list-request");
-    assert.equal(tasksPayload(env.captured).length, 0);
   });
 });
