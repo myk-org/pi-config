@@ -621,6 +621,8 @@ interface SessionEntry {
   /** Original primary model metadata & thinking level (for cooldown auto-return). */
   primaryModel?: BackupModelCandidate;
   primaryThinkingLevel?: string;
+  /** Caller-requested thinking level from POST /sessions (pre-clamping), preserved for reasoning backups. */
+  requestedThinkingLevel?: SavedThinkingLevel;
   /** Timestamp (ms) when failover switched away from primary (or last failed primary re-probe). */
   failoverActiveSinceMs?: number;
   /** SSE feed hub for this entry (#1019) — dies with the session. */
@@ -913,6 +915,7 @@ export class SessionStore {
         modelRegistry: created.modelRegistry,
         primaryModel: created.primaryModel ?? (created.session.model as BackupModelCandidate | undefined),
         primaryThinkingLevel: effectiveThinkingLevel,
+        requestedThinkingLevel: options.thinkingLevel,
         turnCount: 0,
         transcriptHeader,
         headerWritten: false,
@@ -1426,12 +1429,13 @@ export class SessionStore {
       const prevPricingKnown = entry.pricingKnown;
       const prevModelObj = entry.session.model ?? entry.modelRegistry?.find?.(prevProvider, prevModel);
       const prevThinkingLevel = entry.session.thinkingLevel ?? entry.primaryThinkingLevel ?? "off";
-      // Once failover is active, evaluate subsequent backup hops against the
-      // session's original primary preference rather than a level already
-      // clamped down by an intermediate non-reasoning backup.
-      const requestedThinkingLevel = entry.failoverActiveSinceMs !== undefined
-        ? (entry.primaryThinkingLevel ?? prevThinkingLevel)
-        : prevThinkingLevel;
+      // Prefer the caller's pre-clamping requested thinking level so failover
+      // from a non-reasoning primary (or an intermediate non-reasoning backup)
+      // to a reasoning backup preserves the requested reasoning depth.
+      const requestedThinkingLevel = entry.requestedThinkingLevel
+        ?? (entry.failoverActiveSinceMs !== undefined
+          ? (entry.primaryThinkingLevel ?? prevThinkingLevel)
+          : prevThinkingLevel);
       const prevFailoverActiveSinceMs = entry.failoverActiveSinceMs;
       const base = {
         prevProvider,

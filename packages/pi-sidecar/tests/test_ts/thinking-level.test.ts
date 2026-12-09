@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { getModel } from "@earendil-works/pi-ai/compat";
 
 import {
   PiProviderRuntime,
@@ -884,6 +885,145 @@ describe("Qodo regressions: refresh reasoning, manifest thinkingLevelMap, and fa
       assert.equal(result.model, "backup-reasoner");
     } finally {
       await store.disposeAll();
+    }
+  });
+
+  it("preserves caller requested thinkingLevel when failing over from a non-reasoning primary to a reasoning backup", async () => {
+    const primary: BackupModelCandidate = { provider: "p", id: "primary-plain", contextWindow: 200_000, reasoning: false };
+    const backup: BackupModelCandidate = { provider: "p", id: "backup-reasoner", contextWindow: 200_000, reasoning: true };
+    const available = [primary, backup];
+    const config: BackupFailoverConfig = {
+      enabled: true,
+      backupModels: ["p/backup-reasoner"],
+      cooldownMinutes: 10,
+    };
+    const realRuntime = new PiProviderRuntime({ backupFailoverConfig: config });
+    const registry = {
+      getAvailable: () => available,
+      find: (p: string, id: string) => available.find((m) => m.provider === p && m.id === id),
+    };
+    const observedLevels: Array<{ model: string; level: string }> = [];
+    let currentModel: BackupModelCandidate = primary;
+    let currentLevel: SavedThinkingLevel = "off";
+    let listeners: Array<(event: any) => void> = [];
+    const session: StoredSession = {
+      get model() {
+        return currentModel as any;
+      },
+      get thinkingLevel() {
+        return currentLevel;
+      },
+      setModel: async (m: any) => {
+        currentModel = m;
+      },
+      setThinkingLevel: (lvl: any) => {
+        currentLevel = lvl;
+        observedLevels.push({ model: currentModel.id, level: String(lvl) });
+      },
+      subscribe: (cb: any) => {
+        listeners.push(cb);
+        return () => {
+          listeners = listeners.filter((l) => l !== cb);
+        };
+      },
+      prompt: async () => {
+        if (currentModel.id === "primary-plain") {
+          throw new Error("HTTP 503 service unavailable");
+        }
+        for (const l of listeners) {
+          l({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "ok" } });
+          l({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" }] });
+        }
+      },
+      abort: async () => {},
+      dispose: () => {},
+    };
+    const runtime: ProviderRuntime = {
+      ready: true,
+      discoveryError: null,
+      getBackupFailoverConfig: () => realRuntime.getBackupFailoverConfig(),
+      selectBackupModelForSession: (input: SidecarBackupFailoverInput) =>
+        realRuntime.selectBackupModelForSession({ ...input, modelRegistry: registry }),
+      getProviders: async () => [],
+      getModels: async () => [],
+      refreshModels: async () => [],
+      getProviderStatus: async (provider) => ({
+        provider,
+        registered: true,
+        modelCount: 2,
+        supportsSessionApiKey: true,
+        authStatus: null,
+        authCheck: null,
+      }),
+      getModelsForApiKey: async () => ({ models: [], modelListingSupported: false }),
+      createSession: async (): Promise<CreatedRuntimeSession> => ({
+        session,
+        pricingKnown: true,
+        customToolNames: [],
+        modelRegistry: registry,
+        primaryModel: primary,
+        thinkingLevel: "off",
+      }),
+      dispose: async () => {
+        await realRuntime.dispose();
+      },
+    };
+    const store = new SessionStore({ runtime });
+    try {
+      const id = await store.create({
+        provider: "p",
+        model: "primary-plain",
+        systemPrompt: "hi",
+        cwd: "/tmp",
+        thinkingLevel: "high",
+        backupModels: ["p/backup-reasoner"],
+      });
+      assert.equal(store.getThinkingLevel(id), "off");
+      const result = await store.prompt(id, "hello");
+      assert.equal(result.text, "ok");
+      assert.equal(result.model, "backup-reasoner");
+      assert.deepEqual(observedLevels, [{ model: "backup-reasoner", level: "high" }]);
+    } finally {
+      await store.disposeAll();
+    }
+  });
+
+  it("prefers local catalog reasoning flag over conflicting Gemini upstream thinking field", async () => {
+    const dir = makeTempDir("sidecar-gemini-catalog-1715-");
+    const offline = process.env.PI_OFFLINE;
+    process.env.PI_OFFLINE = "1";
+    const store = new SessionStore({ agentDir: dir });
+    const originalFetch = globalThis.fetch;
+    try {
+      // Builtin Google catalog model (always registered on ModelRuntime regardless of ambient auth).
+      const knownGoogle = getModel("google", "gemini-2.5-flash");
+      assert.ok(knownGoogle, "expected builtin google/gemini-2.5-flash catalog model");
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: `models/${knownGoogle.id}`,
+                displayName: knownGoogle.name,
+                supportedGenerationMethods: ["generateContent"],
+                inputTokenLimit: 65536,
+                outputTokenLimit: 8192,
+                thinking: !knownGoogle.reasoning,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as typeof fetch;
+      const discovered = await store.getModelsForApiKey("google", "synthetic-google-key-conflict"); // pragma: allowlist secret — synthetic test credential
+      const entry = discovered.models.find((m) => m.id === knownGoogle.id);
+      assert.ok(entry);
+      assert.strictEqual(entry.reasoning, Boolean(knownGoogle.reasoning));
+    } finally {
+      globalThis.fetch = originalFetch;
+      await store.disposeAll();
+      if (offline === undefined) delete process.env.PI_OFFLINE;
+      else process.env.PI_OFFLINE = offline;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

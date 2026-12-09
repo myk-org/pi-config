@@ -1749,9 +1749,12 @@ export class PiProviderRuntime implements ProviderRuntime {
           if (!id || id.length > 512 || /[\x00-\x1f\x7f]/.test(id) ||
               (name !== undefined && (typeof name !== "string" || name.length > 512 || /[\x00-\x1f\x7f]/.test(name)))) continue;
           const runtimeModel = this.modelRuntime!.getModel(providerId, id);
-          const reasoning = kind === "google" && typeof item.thinking === "boolean"
-            ? item.thinking
-            : Boolean(runtimeModel?.reasoning);
+          // Match createSession(): when the runtime catalog already knows this
+          // model, createSession uses runtimeModel directly; only fall back to
+          // Gemini's upstream `thinking` flag for catalog-absent models.
+          const reasoning = runtimeModel
+            ? Boolean(runtimeModel.reasoning)
+            : (kind === "google" && typeof item.thinking === "boolean" ? item.thinking : false);
           // Scan only upstream-derived fields for credential echoes before attaching
           // the boolean `reasoning` flag so keys like "false"/"true" cannot drop models.
           const candidate: Omit<KeyScopedModel, "reasoning"> = {
