@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	HISTORY_MAX_FILE_BYTES,
+	HISTORY_PREVIEW_MAX,
 	appendHistoryRecord,
 	queryHistoryRecords,
 	truncatePreview,
@@ -24,7 +25,10 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 describe("coms-history append, query & rotation", () => {
 	it("truncates previews, appends fail-soft, filters records (skipping malformed lines), and applies newest-last limits", () => {
 		assert.equal(truncatePreview("a\n\tb   c"), "a b c");
-		assert.ok(truncatePreview("x".repeat(500), 100).endsWith("…"));
+		const cappedDefault = truncatePreview("x".repeat(500));
+		assert.ok(cappedDefault.endsWith("…") && cappedDefault.length <= HISTORY_PREVIEW_MAX);
+		const cappedCustom = truncatePreview("x".repeat(500), 100);
+		assert.ok(cappedCustom.endsWith("…") && cappedCustom.length <= 100);
 		assert.deepEqual(queryHistoryRecords(join(dir, "nope.jsonl")), []);
 
 		const blocked = join(dir, "not-a-dir");

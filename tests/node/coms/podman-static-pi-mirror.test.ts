@@ -128,12 +128,21 @@ describe("Global ~/.pi/ static mirroring (#1606)", () => {
     const res = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, logger });
     const byContainer = new Map(res.hostGlobalPiMounts.map((m) => [m.containerPath, m.hostPath]));
 
-    for (const cp of [
-      "/home/peer/.pi/pi-config-settings.json", "/home/peer/.pi/pi-config-settings.jsonc",
-      "/home/peer/.pi/web-search.json", "/home/peer/.pi/skills", "/home/peer/.pi/agent/rules",
-      "/home/peer/.pi/agent/mcp.json", "/home/peer/.pi/agent/secrets.jsonc",
-      "/home/peer/.pi/agent/extensions/gortex.json", "/home/peer/.pi/agent/extensions/custom.jsonc",
-    ]) assert.ok(byContainer.has(cp), `missing mount for ${cp}`);
+    for (const [cp, expected] of [
+      ["/home/peer/.pi/pi-config-settings.json", JSON.stringify({ dco: true })],
+      ["/home/peer/.pi/pi-config-settings.jsonc", '{"dco": true}\n'],
+      ["/home/peer/.pi/web-search.json", JSON.stringify({ provider: "exa" })],
+      ["/home/peer/.pi/agent/mcp.json", JSON.stringify({ mcpServers: { demo: { command: "demo" } } })],
+      ["/home/peer/.pi/agent/secrets.jsonc", '{"patterns":["TOKEN_.*"]}\n'],
+      ["/home/peer/.pi/agent/extensions/gortex.json", JSON.stringify({ enabled: true })],
+      ["/home/peer/.pi/agent/extensions/custom.jsonc", '{"mode":"fast"}\n'],
+    ] as const) {
+      const hostSrc = byContainer.get(cp);
+      assert.ok(hostSrc, `missing mount for ${cp}`);
+      assert.equal(fs.readFileSync(hostSrc, "utf8"), expected, `staged content mismatch for ${cp}`);
+    }
+    assert.equal(fs.readFileSync(path.join(byContainer.get("/home/peer/.pi/skills")!, "global-skill", "SKILL.md"), "utf8"), "# Global\n");
+    assert.equal(fs.readFileSync(path.join(byContainer.get("/home/peer/.pi/agent/rules")!, "75-user-rule.md"), "utf8"), "# Rule\n");
     assert.equal(byContainer.has("/home/peer/.pi/agent/themes"), false);
     assert.equal(byContainer.has("/home/peer/.pi/agent/extensions/local-ext.ts"), false);
     assert.equal(byContainer.has("/home/peer/.pi/agent/extensions/sub-ext"), false);

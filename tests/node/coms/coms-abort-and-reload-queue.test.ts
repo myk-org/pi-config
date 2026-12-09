@@ -140,30 +140,44 @@ function spawnTestChild(workspace: string, comsDir: string, script: string) {
 	let stderr = "";
 	proc.stderr?.on("data", (c: Buffer) => { stderr = (stderr + c.toString("utf-8")).slice(-8192); });
 	let settled = false;
-	let resolveExit!: (r: { code: number | null; signal: NodeJS.Signals | null }) => void;
-	const exitP = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => { resolveExit = r; });
-	proc.once("exit", (code, signal) => { if (!settled) { settled = true; resolveExit({ code, signal }); } });
+	let spawnErr: Error | null = null;
+	let resolveExit!: (r: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => void;
+	const exitP = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((r) => { resolveExit = r; });
+	const settle = (r: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => {
+		if (!settled) { settled = true; resolveExit(r); }
+	};
+	proc.once("error", (err) => { spawnErr = err; settle({ code: null, signal: null, error: err }); });
+	proc.once("exit", (code, signal) => settle({ code, signal }));
+	const raceWithTimeout = async <T,>(p: Promise<T>, ms: number): Promise<T | null> => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			return await Promise.race([p, new Promise<null>((r) => { timer = setTimeout(() => r(null), ms); })]);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	};
 	activePeers.push({
 		shutdown: async () => {
-			if (!settled) { try { proc.kill("SIGKILL"); } catch { /* ignore */ } await Promise.race([exitP, new Promise((r) => setTimeout(r, 1_500))]); }
+			if (!settled) { try { proc.kill("SIGKILL"); } catch { /* ignore */ } await raceWithTimeout(exitP, 1_500); }
 			try { proc.stdout?.destroy(); proc.stderr?.destroy(); } catch { /* ignore */ }
 		},
 	});
 	return {
 		proc,
-		diagnostics: () => stderr.trim() || "[no stderr]",
+		diagnostics: () => [spawnErr ? `spawn error: ${spawnErr.message}` : "", stderr.trim()].filter(Boolean).join("\n") || "[no stderr]",
 		async waitForFile(p: string, timeoutMs = 15_000) {
 			const dl = Date.now() + timeoutMs;
 			while (Date.now() < dl) {
 				if (existsSync(p)) return;
-				if (settled) throw new Error(`child exited before ${p}: ${stderr}`);
+				if (settled) throw new Error(`child exited before ${p}: ${spawnErr ? spawnErr.message : stderr}`);
 				await new Promise((r) => setTimeout(r, 15));
 			}
 			if (!existsSync(p)) throw new Error(`timeout waiting for ${p}: ${stderr}`);
 		},
 		async waitForExit(timeoutMs = 12_000) {
-			const res = await Promise.race([exitP, new Promise<null>((r) => setTimeout(() => r(null), timeoutMs))]);
+			const res = await raceWithTimeout(exitP, timeoutMs);
 			if (!res) { try { proc.kill("SIGKILL"); } catch { /* ignore */ } throw new Error(`child did not exit: ${stderr}`); }
+			if (res.error) throw res.error;
 			return res;
 		},
 	};
@@ -180,7 +194,15 @@ async function createTrackedServer(socketPath: string, onConnection: (sock: net.
 	activePeers.push({
 		shutdown: async () => {
 			for (const s of open) { try { s.destroy(); } catch { /* ignore */ } }
-			await Promise.race([new Promise<void>((r) => server.close(() => r())), new Promise<void>((r) => setTimeout(r, 1_500))]);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					new Promise<void>((r) => server.close(() => r())),
+					new Promise<void>((r) => { timer = setTimeout(r, 1_500); }),
+				]);
+			} finally {
+				if (timer) clearTimeout(timer);
+			}
 			server.unref();
 		},
 	});
@@ -189,10 +211,14 @@ async function createTrackedServer(socketPath: string, onConnection: (sock: net.
 
 async function sendRawEnvelope(socketPath: string, payload: Record<string, unknown>): Promise<void> {
 	await new Promise<void>((res, rej) => {
+		let done = false;
+		const finish = (err?: Error) => { if (done) return; done = true; clearTimeout(t); s.destroy(); err ? rej(err) : res(); };
 		const s = net.createConnection({ path: socketPath }, () => s.write(JSON.stringify(payload) + "\n"));
-		const t = setTimeout(() => { s.destroy(); rej(new Error("sendRawEnvelope timeout")); }, 5_000);
-		s.once("data", () => { clearTimeout(t); s.destroy(); res(); });
-		s.once("error", (e) => { clearTimeout(t); rej(e); });
+		const t = setTimeout(() => finish(new Error("sendRawEnvelope timeout")), 5_000);
+		s.once("data", () => finish());
+		s.once("error", (e) => finish(e));
+		s.once("end", () => finish(new Error("sendRawEnvelope socket ended without ack")));
+		s.once("close", () => finish(new Error("sendRawEnvelope socket closed without ack")));
 	});
 }
 

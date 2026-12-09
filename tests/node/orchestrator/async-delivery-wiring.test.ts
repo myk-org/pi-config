@@ -35,7 +35,7 @@ function harness(options: { cwd?: string } = {}) {
     on(event: string, h: (e: unknown, c: any) => void) { handlers.set(event, [...(handlers.get(event) ?? []), h]); },
     registerCommand(name: string, cmd: any) { commands.set(name, cmd); },
     registerTool() {}, registerMessageRenderer() {},
-    sendMessage(m: any) { if (rejectedSends-- > 0) throw new Error("temp fail"); messages.push(m); },
+    sendMessage(m: any) { if (rejectedSends > 0) { rejectedSends--; throw new Error("temp fail"); } messages.push(m); },
     events,
   };
   let api!: ReturnType<typeof registerAsyncAgents>;
@@ -92,24 +92,35 @@ describe("async delivery formatter runtime wiring & recovery (#803, #1110)", () 
       await eventually(() => h.messages.length === 3);
       assert.match(h.messages[2].content, /worker-finished/);
 
-      // Failed test-runner / test-automator (immediate, zombie, reconciled) never flips tests_passed back to false
-      markNeedsReview(h.cwd);
-      markTestsPassed(h.cwd);
-      const tZomb = h.spawn(undefined, "test-automator");
-      h.result(tZomb.id, "Failed", "test-automator", { success: false, status: { pid: 999_999_999 } });
-      h.rejectNextSend(2);
-      const tRec = h.spawn(undefined, "test-runner");
-      h.result(tRec.id, "Failed", "test-runner", { success: false });
-      await eventually(() => hasPersistedOutput(h.cwd, tRec.id));
-      h.triggerPoller();
-      assert.equal(readReviewState(h.cwd).tests_passed, true);
-
       // /async command & RPC spawn event
       await h.commands.get("async")!.handler("", h.ctx);
       assert.equal(h.overlayOpens(), 1);
       const rpcReply = new Promise<any>((r) => h.events.once("subagents:rpc:spawn:reply:s1", r));
       h.events.emit("subagents:rpc:spawn", { requestId: "s1", type: "worker", prompt: "rpc", options: { cwd: h.cwd } });
       assert.equal((await rpcReply).success, true);
+    } finally { h.restore(); }
+  });
+
+  it("keeps tests_passed true and delivers reconciled failed test-runner results after send failures", async () => {
+    const h = harness();
+    try {
+      markNeedsReview(h.cwd);
+      markTestsPassed(h.cwd);
+      // Zombie test-automator failure never flips tests_passed back to false
+      const tZomb = h.spawn(undefined, "test-automator");
+      h.result(tZomb.id, "Failed", "test-automator", { success: false, status: { pid: 999_999_999 } });
+      assert.match(h.messages[0].content, /test-automator/);
+      assert.equal(readReviewState(h.cwd).tests_passed, true);
+
+      // Failed ingestion + reconciliation delivery retries cleanly on next poll without flipping tests_passed
+      h.rejectNextSend(2);
+      const tRec = h.spawn(undefined, "test-runner");
+      h.result(tRec.id, "Failed", "test-runner", { success: false });
+      await eventually(() => hasPersistedOutput(h.cwd, tRec.id));
+      assert.equal(h.messages.some((m) => m.content.includes("test-runner")), false);
+      h.triggerPoller();
+      assert.match(h.messages[1].content, /test-runner/);
+      assert.equal(readReviewState(h.cwd).tests_passed, true);
     } finally { h.restore(); }
   });
 

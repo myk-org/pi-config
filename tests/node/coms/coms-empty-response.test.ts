@@ -76,7 +76,7 @@ describe("COMS empty/whitespace response & inbound guard (#1442)", { concurrency
 		assert.equal(formatComsResponseText("worker", "task done", null, []), "[coms response from worker] task done");
 	});
 
-	it("delivers (no response) for empty/whitespace replies and (empty message) for empty raw inbound envelopes", async () => {
+	it("delivers (no response) for empty or whitespace assistant replies", async () => {
 		const workspace = makeTempDir("coms-empty-response-");
 		cleanupDirs.push(workspace);
 		const comsDir = join(workspace, "coms");
@@ -101,9 +101,18 @@ describe("COMS empty/whitespace response & inbound guard (#1442)", { concurrency
 			assert.equal(delivered.msg.content, "(no response)");
 			assert.deepEqual(delivered.opts, { deliverAs: "followUp", triggerTurn: true });
 		}
+	});
 
-		// Raw empty prompt envelope -> guarded with (empty message)
-		const endpoint = new ComsRegistry(comsDir).readEntries("p-1442").find((e) => e.name === "receiver")!.endpoint;
+	it("guards empty raw inbound envelopes with (empty message)", async () => {
+		const workspace = makeTempDir("coms-empty-inbound-");
+		cleanupDirs.push(workspace);
+		const comsDir = join(workspace, "coms");
+		mkdirSync(join(workspace, ".pi"), { recursive: true });
+		writeFileSync(join(workspace, ".pi", "pi-config-settings.json"), JSON.stringify({ coms_dir: comsDir }));
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
+
+		const receiver = await startPeer("receiver", "r-1442-in", "p-1442-in", workspace);
+		const endpoint = new ComsRegistry(comsDir).readEntries("p-1442-in").find((e) => e.name === "receiver")!.endpoint;
 		await new Promise<void>((res, rej) => {
 			const sock = net.createConnection(endpoint, () => sock.write(`${JSON.stringify({ type: "prompt", msg_id: "m-empty-in", sender_session: "", sender_endpoint: "", sender_name: "", sender_cwd: "", hops: 0, timestamp: new Date().toISOString(), prompt: "  \n\t " })}\n`));
 			let buf = "";

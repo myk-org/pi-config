@@ -66,6 +66,7 @@ describe("Podman global gitignore mount, gitconfig.seed, and dirty inspection (#
         writeFileSync(hostIgnore, ".pi/\n.dev/\n");
         const staged = stageHostGlobalGitignoreForPodman(sandboxDir, hostIgnore);
         assert.equal(staged, join(sandboxDir, "gitignore.global.seed"));
+        assert.equal(readFileSync(staged!, "utf8"), ".pi/\n.dev/\n");
         assert.ok(buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostGlobalGitignorePath: staged }).includes(`${staged}:${CONTAINER_GLOBAL_GITIGNORE_PATH}:ro`));
         const seedPath = writeGitconfigSeed(sandboxDir, tmp, { identity: { name: "Alice", email: "a@e" }, hostGlobalGitignorePath: staged });
         assert.ok(readFileSync(seedPath, "utf8").includes(`[core]\n\texcludesFile = ${CONTAINER_GLOBAL_GITIGNORE_PATH}\n`));

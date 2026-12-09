@@ -337,9 +337,10 @@ describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)"
     registerPidashSession(sessions, hostWs, { type: "register", pid: 100, cwd: "/host/repo", sessionId: "100:/host/repo" }, () => {});
 
     const peerIdentity = { containerName: "pi-peer-demo-worker-12345678", workspacePath: "/sandboxes/pi-peer-demo-worker-12345678/workspace" };
-    // Hijack & unscoped sessionId rejected
+    // Hijack & unscoped sessionId rejected without disturbing existing host session
     assert.equal(registerPidashSession(sessions, peerWs, { type: "register", pid: 100, cwd: "/host/repo", sessionId: "100:/host/repo" }, () => {}, { bridgeIdentity: peerIdentity }), null);
     assert.equal(registerPidashSession(sessions, peerWs, { type: "register", pid: 100, cwd: peerIdentity.workspacePath, sessionId: "100:/host/repo" }, () => {}, { bridgeIdentity: peerIdentity }), null);
+    assert.equal(sessions.get("100:/host/repo")?.ws, hostWs);
 
     // Valid peer registration pins supervisedPeer & localhostOnly
     const peerSessionId = `42:${peerIdentity.workspacePath}`;
@@ -351,11 +352,13 @@ describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)"
     assert.ok(peerClient && peerClient.session.supervisedPeer && peerClient.session.localhostOnly);
     assert.equal(peerClient.session.containerName, peerIdentity.containerName);
 
-    // Cross-container takeover rejected
+    // Cross-container takeover rejected without displacing existing peer session
     assert.equal(
       registerPidashSession(sessions, { id: "other" }, { type: "register", pid: 42, cwd: peerIdentity.workspacePath, sessionId: peerSessionId }, () => {}, { bridgeIdentity: { containerName: "pi-peer-demo-other-87654321" } }),
       null,
     );
+    assert.equal(sessions.get(peerSessionId)?.ws, peerWs);
+    assert.equal(sessions.get(peerSessionId)?.session.containerName, peerIdentity.containerName);
 
     // Non-local identity rejected; IPv6 normalization & isLocalHostClient
     assert.equal(decodePidashBridgeIdentity({ headers: { "x-pi-pidash-bridge-container": peerIdentity.containerName }, socket: { remoteAddress: "192.168.1.99", localAddress: "192.168.1.50" } }, { listenAddress: "192.168.1.50" }).ok, false);
@@ -363,7 +366,7 @@ describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)"
     assert.equal(isLocalHostClient("fd00::42", "fd00:0000:0000:0000:0000:0000:0000:0042", "fd00::42"), true);
     assert.equal(isLocalHostClient("fd00::99", "fd00:0000:0000:0000:0000:0000:0000:0042", "fd00::42"), false);
 
-    // Symlinked home ancestor accepted while symlink escape rejected
+    // Symlinked home ancestor decoded from real bridge headers & accepted while symlink escape rejected
     const tmpRoot = makeTempDir("podman-symlink-home-");
     const realHome = join(tmpRoot, "var-home", "user");
     const symHome = join(tmpRoot, "home-link");
@@ -375,10 +378,22 @@ describe("Host UDS->TCP bridges: forwarding, security, and live rebinds (#1633)"
     symlinkSync(realHome, symHome);
     symlinkSync(outsideDir, join(realWs, "escape-link"));
     try {
-      const symIdentity = { containerName: "pi-peer-demo-sym-12345678", workspacePath: realpathSync(realWs) };
-      assert.ok(registerPidashSession(new Map(), { id: "s" }, { type: "register", pid: 77, cwd: symWs, sessionId: `77:${symWs}` }, () => {}, { bridgeIdentity: symIdentity }));
-      assert.equal(isCwdWithinBridgeWorkspace(join(symWs, "packages", "app"), symIdentity.workspacePath), true);
-      assert.equal(isCwdWithinBridgeWorkspace(join(realWs, "escape-link"), symIdentity.workspacePath), false);
+      const decoded = decodePidashBridgeIdentity(
+        {
+          headers: {
+            "x-pi-pidash-bridge-container": "pi-peer-demo-sym-12345678",
+            "x-pi-pidash-bridge-workspace": `b64u:${Buffer.from(symWs, "utf8").toString("base64url")}`,
+          },
+          socket: { remoteAddress: "127.0.0.1", localAddress: "127.0.0.1" },
+        },
+        { listenAddress: "127.0.0.1" },
+      );
+      assert.equal(decoded.ok, true);
+      assert.ok(decoded.identity?.workspacePath);
+      assert.equal(decoded.identity.workspacePath, realpathSync(realWs));
+      assert.ok(registerPidashSession(new Map(), { id: "s" }, { type: "register", pid: 77, cwd: symWs, sessionId: `77:${symWs}` }, () => {}, { bridgeIdentity: decoded.identity }));
+      assert.equal(isCwdWithinBridgeWorkspace(join(symWs, "packages", "app"), decoded.identity.workspacePath), true);
+      assert.equal(isCwdWithinBridgeWorkspace(join(realWs, "escape-link"), decoded.identity.workspacePath), false);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -63,7 +63,7 @@ afterEach(async () => {
 });
 
 describe("ComsRegistry & runtime isolation (#1356)", () => {
-	it("writes atomically, rejects traversal session IDs, isolates instances, and validates live rows & workloads", () => {
+	it("writes atomically, isolates instances, and rejects traversal session IDs", () => {
 		const dirA = createTempDir("coms-reg-a-"), dirB = createTempDir("coms-reg-b-");
 		const regA = new ComsRegistry(dirA), regB = new ComsRegistry(dirB);
 		regA.ensureProjectDirs("proj"); regB.ensureProjectDirs("proj");
@@ -78,11 +78,16 @@ describe("ComsRegistry & runtime isolation (#1356)", () => {
 		for (const bad of ["../escape", "a/b", "a\\b"]) {
 			assert.throws(() => regA.registryFilePath("proj", bad), /Invalid session_id/);
 		}
+	});
+
+	it("validates workloads and filters stale heartbeats, missing sockets, and dead PIDs in readLiveRows", () => {
+		const dirA = createTempDir("coms-reg-live-");
+		const regA = new ComsRegistry(dirA);
+		regA.ensureProjectDirs("proj");
 
 		assert.equal(parseRegistryWorkload({ agents: 1, tasks: -1, crons: 0 }), null);
 		assert.deepEqual(parseRegistryWorkload({ agents: 2, tasks: 3, crons: 1 }), { agents: 2, tasks: 3, crons: 1 });
 
-		// readLiveRows filters stale heartbeat, missing socket, and dead PID; falls back to startedAt before first heartbeat
 		const liveSock = regA.makeEndpoint("live-sid"), staleSock = regA.makeEndpoint("stale-sid"), deadPidSock = regA.makeEndpoint("dead-pid");
 		writeFileSync(liveSock, ""); writeFileSync(staleSock, ""); writeFileSync(deadPidSock, "");
 		const now = Date.now();

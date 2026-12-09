@@ -387,6 +387,19 @@ describe("COMS inbound FIFO queue drain & followUp starvation (#1226)", () => {
 		assert.equal((await peerC.tools.get("coms_get").execute("gn2c", { msg_id: n2 })).details.response, "new reply 2");
 	});
 
+	it("returns session_closed to an active request sender that has not started replying on cleanShutdown()", async () => {
+		const { workspace, comsDir } = makeWorkspace();
+		const peerA = await startPeer({ name: "peer-a", sessionId: "sact-a", project: "pact-1226", cwd: workspace, comsDir });
+		const receiver = await startPeer({ name: "receiver", sessionId: "ract-1226", project: "pact-1226", cwd: workspace, comsDir });
+
+		const activeId = (await peerA.tools.get("coms_send").execute("sa", { target: "receiver", prompt: "in-flight" })).details.msg_id as string;
+		await deliverInbound(receiver, activeId);
+		// Shut down before receiver emits turn_end/agent_end (no reply started yet)
+		await receiver.shutdown();
+		await waitUntil(async () => (await peerA.tools.get("coms_get").execute("ga", { msg_id: activeId })).details.status === "complete");
+		assert.equal((await peerA.tools.get("coms_get").execute("gac", { msg_id: activeId })).details.error, "session_closed");
+	});
+
 	it("suppresses closed queued follow-ups (standalone abort, or stripped alongside fresh work after restart)", async () => {
 		const { workspace, comsDir } = makeWorkspace();
 		let abortCalls = 0;

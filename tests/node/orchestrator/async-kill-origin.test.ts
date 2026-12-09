@@ -5,6 +5,7 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
+import { registerSubagentTool } from "../../../extensions/orchestrator/subagent-tool.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { fakeAgent, fakeSpawnProcess } from "../helpers/fake-async-runtime.js";
 import { withSubagentChildEnv } from "../helpers/subagent-env.js";
@@ -79,6 +80,27 @@ describe("async kill origin attribution & output.log recovery (issue #816)", () 
       h.api.killAsyncAgent(jCorrupt.id, "user");
       assert.equal(readFileSync(sPath, "utf8"), "{corrupt-json");
     } finally { h.restore(); }
+  });
+
+  it("passes orchestrator origin when the subagent tool executes asyncKill", async () => {
+    const calls: Array<{ target: string; origin: unknown }> = [];
+    let tool: any;
+    const fakePi = {
+      on() {}, registerCommand() {}, registerMessageRenderer() {}, sendMessage() {},
+      registerTool(def: any) { if (def.name === "subagent") tool = def; },
+      events: { on: () => () => {}, emit() {} },
+    };
+    withSubagentChildEnv(undefined, () => {
+      registerSubagentTool(
+        fakePi as any,
+        () => ({ id: "unused" }),
+        (target, origin) => { calls.push({ target, origin }); return { killed: [target], errors: [] }; },
+      );
+    });
+    assert.ok(tool, "subagent tool must be registered");
+    const res = await tool.execute("call-kill", { asyncKill: "worker-1" }, undefined, undefined, { cwd: process.cwd() });
+    assert.deepEqual(calls, [{ target: "worker-1", origin: "orchestrator" }]);
+    assert.match(res.content[0].text, /Killed: worker-1/);
   });
 
   it("recovers readable streamed output below kill label while filtering thinking, tool_update, toolcall_delta, and stderr", () => {

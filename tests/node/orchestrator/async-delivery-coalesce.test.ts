@@ -46,7 +46,7 @@ function createHarness(options: { coalesceWindowMs?: number } = {}) {
   const pi = {
     on(event: string, h: (e: unknown, c: any) => void) { handlers.set(event, [...(handlers.get(event) ?? []), h]); },
     registerCommand() {}, registerTool() {}, registerMessageRenderer() {},
-    sendMessage(message: any, sendOptions?: any) { if (rejectedSends-- > 0) throw new Error("temp fail"); sent.push({ message, options: sendOptions }); },
+    sendMessage(message: any, sendOptions?: any) { if (rejectedSends > 0) { rejectedSends--; throw new Error("temp fail"); } sent.push({ message, options: sendOptions }); },
     events,
   };
   let api!: ReturnType<typeof registerAsyncAgents>;
@@ -85,10 +85,8 @@ async function eventually(predicate: () => boolean, timeoutMs = 3_000): Promise<
 }
 
 describe("async delivery sibling-completion coalescing (#1686)", () => {
-  it("delivers solo/fireAndForget-only immediately and coalesces siblings with TUI/PiDash metadata, cron events, onComplete hooks, and kill attribution", () => {
+  it("delivers solo jobs immediately even when a fireAndForget sibling is running", () => {
     assert.equal(DEFAULT_DELIVERY_COALESCE_MS, 1500);
-
-    // 1. Solo job (even with running fireAndForget sibling) delivers immediately
     const hSolo = createHarness({ coalesceWindowMs: 10_000 });
     try {
       hSolo.spawn("worker-dream", { fireAndForget: true });
@@ -98,8 +96,9 @@ describe("async delivery sibling-completion coalescing (#1686)", () => {
       assert.equal(hSolo.sent[0].message.details?.coalescedCount, undefined);
       assert.equal(hSolo.readStatus(solo.id).delivered, true);
     } finally { hSolo.restore(); }
+  });
 
-    // 2. Coalesced siblings flush early when last finishes, emit cron events & hooks, and render compact TUI + PiDash summary
+  it("coalesces finished siblings with TUI/PiDash metadata, cron events, onComplete hooks, and kill attribution", () => {
     const h = createHarness({ coalesceWindowMs: 30_000 });
     try {
       const hooks: string[] = [];
@@ -127,7 +126,6 @@ describe("async delivery sibling-completion coalescing (#1686)", () => {
       assert.equal(pidash?.label, "2 async agents");
       assert.equal(pidash?.summary, "✓ Alpha, ✗ Beta");
 
-      // Kill attribution in coalesced summary
       const c = h.spawn("worker-c", { name: "Gamma" });
       const d = h.spawn("worker-d", { name: "Delta" });
       h.writeResult(c.id, "worker-c", "gamma done");

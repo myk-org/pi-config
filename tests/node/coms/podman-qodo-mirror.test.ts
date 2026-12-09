@@ -197,68 +197,81 @@ describe("resolveHostQodoDir, buildPodmanRunArgs & Containerfile (#1590)", () =>
   });
 });
 
+function runQodoSeedFixture() {
+  const tmp = makeTempDir("podman-ep-qodo-seed-");
+  const hostQodo = join(tmp, "host-qodo");
+  const hostBin = join(hostQodo, "bin");
+  const hostLibexec = join(hostQodo, "libexec");
+  const repoDir = join(tmp, "repo");
+  const peerHome = join(tmp, "peer-home");
+  const peerQodo = join(peerHome, ".qodo");
+  const seedPath = join(tmp, "gitconfig.seed");
+  initTempGitRepo(repoDir);
+  mkdirSync(peerHome, { recursive: true });
+  writeFileSync(seedPath, "[safe]\n\tdirectory = *\n");
+  mkdirSync(hostBin, { recursive: true });
+  mkdirSync(hostLibexec, { recursive: true });
+  writeFileSync(join(hostLibexec, "helper.txt"), "helper\n");
+  writeFileSync(join(hostBin, "qodo"), '#!/bin/sh\nexec "/nonexistent/host/node" "$@"\n', { mode: 0o755 });
+  writeFileSync(join(hostBin, "qodo.mjs"), BUNDLE_RELATIVE_QODO_MJS);
+  for (const [name, body] of Object.entries(SEEDED_CONFIG_FILES)) {
+    writeFileSync(join(hostQodo, name), body, { mode: name === "auth.key" ? 0o600 : 0o644 });
+  }
+  chmodSync(hostBin, 0o555);
+  chmodSync(hostLibexec, 0o555);
+  chmodSync(hostQodo, 0o555);
+  runEntrypointSetup({ repoDir, peerHome, seedPath, hostQodoDir: hostQodo });
+  return {
+    repoDir, peerHome, peerQodo, hostQodo, hostBin, hostLibexec,
+    cleanup: () => {
+      for (const p of [hostQodo, hostBin, hostLibexec]) { try { chmodSync(p, 0o755); } catch { /* ignore */ } }
+      rmSync(tmp, { recursive: true, force: true });
+    },
+  };
+}
+
 describe("podman-peer-entrypoint.sh Qodo seeding (#1590)", () => {
-  it("seeds 0700 ~/.qodo, 0600 auth.key, symlinks, wrapper with QODO_HOME, and leaves host RO untouched", () => {
-    const tmp = makeTempDir("podman-ep-qodo-seed-");
-    const hostQodo = join(tmp, "host-qodo");
-    const hostBin = join(hostQodo, "bin");
-    const hostLibexec = join(hostQodo, "libexec");
+  it("enforces 0700 ~/.qodo and 0600 auth.key permissions with copied config files", () => {
+    const f = runQodoSeedFixture();
     try {
-      const repoDir = join(tmp, "repo");
-      const peerHome = join(tmp, "peer-home");
-      const peerQodo = join(peerHome, ".qodo");
-      const seedPath = join(tmp, "gitconfig.seed");
-      initTempGitRepo(repoDir);
-      mkdirSync(peerHome, { recursive: true });
-      writeFileSync(seedPath, "[safe]\n\tdirectory = *\n");
-      mkdirSync(hostBin, { recursive: true });
-      mkdirSync(hostLibexec, { recursive: true });
-      writeFileSync(join(hostLibexec, "helper.txt"), "helper\n");
-      writeFileSync(join(hostBin, "qodo"), '#!/bin/sh\nexec "/nonexistent/host/node" "$@"\n', { mode: 0o755 });
-      writeFileSync(join(hostBin, "qodo.mjs"), BUNDLE_RELATIVE_QODO_MJS);
+      assert.equal(statSync(f.peerQodo).mode & 0o777, 0o700);
+      assert.equal(statSync(join(f.peerQodo, "auth.key")).mode & 0o777, 0o600);
       for (const [name, body] of Object.entries(SEEDED_CONFIG_FILES)) {
-        writeFileSync(join(hostQodo, name), body, { mode: name === "auth.key" ? 0o600 : 0o644 });
-      }
-      chmodSync(hostBin, 0o555);
-      chmodSync(hostLibexec, 0o555);
-      chmodSync(hostQodo, 0o555);
-
-      runEntrypointSetup({ repoDir, peerHome, seedPath, hostQodoDir: hostQodo });
-
-      assert.equal(statSync(peerQodo).mode & 0o777, 0o700);
-      assert.equal(statSync(join(peerQodo, "auth.key")).mode & 0o777, 0o600);
-      for (const [name, body] of Object.entries(SEEDED_CONFIG_FILES)) {
-        const dest = join(peerQodo, name);
+        const dest = join(f.peerQodo, name);
         assert.equal(lstatSync(dest).isSymbolicLink(), false);
         assert.equal(readFileSync(dest, "utf8"), body);
       }
-      assert.equal(readlinkSync(join(peerQodo, "bin", "qodo.mjs")), join(hostBin, "qodo.mjs"));
-      assert.equal(readlinkSync(join(peerQodo, "libexec")), hostLibexec);
+    } finally { f.cleanup(); }
+  });
 
-      const wrapperPath = join(peerQodo, "bin", "qodo");
+  it("symlinks host qodo.mjs and libexec while writing an executable container wrapper", () => {
+    const f = runQodoSeedFixture();
+    try {
+      assert.equal(readlinkSync(join(f.peerQodo, "bin", "qodo.mjs")), join(f.hostBin, "qodo.mjs"));
+      assert.equal(readlinkSync(join(f.peerQodo, "libexec")), f.hostLibexec);
+      const wrapperPath = join(f.peerQodo, "bin", "qodo");
       assert.equal(lstatSync(wrapperPath).isSymbolicLink(), false);
       assert.equal(statSync(wrapperPath).mode & 0o777, 0o755);
       assert.equal(readFileSync(wrapperPath, "utf8").includes("/nonexistent/host/"), false);
+    } finally { f.cleanup(); }
+  });
 
-      // Run with QODO_HOME unset to verify wrapper exports QODO_HOME and forwards args without touching RO host
+  it("executes qodo wrapper with exported QODO_HOME and leaves RO host directory untouched", () => {
+    const f = runQodoSeedFixture();
+    try {
       const parsed = JSON.parse(
         execFileSync("qodo", ["read", "pr-review-session", "findings"], {
-          cwd: repoDir,
+          cwd: f.repoDir,
           encoding: "utf8",
-          env: isolatedChildEnv(peerHome, { PATH: `${join(peerQodo, "bin")}:${process.env.PATH ?? ""}` }),
+          env: isolatedChildEnv(f.peerHome, { PATH: `${join(f.peerQodo, "bin")}:${process.env.PATH ?? ""}` }),
         }),
       );
-      assert.equal(parsed.qodoHomeEnv, peerQodo);
-      assert.equal(parsed.qodoDir, peerQodo);
+      assert.equal(parsed.qodoHomeEnv, f.peerQodo);
+      assert.equal(parsed.qodoDir, f.peerQodo);
       assert.equal(parsed.auth, "test-placeholder-auth-value");
       assert.deepEqual(parsed.args, ["read", "pr-review-session", "findings"]);
-      assert.equal(existsSync(join(hostQodo, "checkpoint.lock")), false);
-    } finally {
-      for (const p of [hostQodo, hostBin, hostLibexec]) {
-        try { chmodSync(p, 0o755); } catch { /* ignore */ }
-      }
-      rmSync(tmp, { recursive: true, force: true });
-    }
+      assert.equal(existsSync(join(f.hostQodo, "checkpoint.lock")), false);
+    } finally { f.cleanup(); }
   });
 
   it("executes in-tree absolute host bin/qodo.mjs symlink across a relocated container mount", () => {

@@ -344,30 +344,16 @@ describe("Host settings.json package resolution & user resource mirroring", () =
     }
   });
 
-  it("mirrors git/npm/local packages (skipping .git & bundled), transitive deps, filters, globs, and prunes stale mounts", () => {
+  it("mirrors git and local packages with resource filters, extension/prompt globs, and strips .git", () => {
     const { fakeHome, hostAgentDir, fakePiConfigDir, sandboxDir } = setupHostPackageFixture();
     const { logger } = makeSilentLogger();
 
-    // Git package with .git metadata
     const gitPkg = path.join(hostAgentDir, "git", "github.com", "org", "my-pkg");
     fs.mkdirSync(path.join(gitPkg, ".git"), { recursive: true });
     fs.mkdirSync(path.join(gitPkg, "extensions"), { recursive: true });
     fs.writeFileSync(path.join(gitPkg, ".git", "HEAD"), "ref: refs/heads/main\n");
     fs.writeFileSync(path.join(gitPkg, "extensions", "noisy.ts"), "export default () => {};\n");
 
-    // npm package with hoisted transitive deps
-    const npmRoot = path.join(hostAgentDir, "npm", "node_modules");
-    fs.mkdirSync(path.join(npmRoot, "custom-helper"), { recursive: true });
-    fs.mkdirSync(path.join(npmRoot, "hoisted-direct"), { recursive: true });
-    fs.mkdirSync(path.join(npmRoot, "@acme", "hoisted-leaf"), { recursive: true });
-    fs.writeFileSync(path.join(npmRoot, "custom-helper", "package.json"), JSON.stringify({ name: "custom-helper", main: "index.cjs", dependencies: { "hoisted-direct": "1.0.0" } }));
-    fs.writeFileSync(path.join(npmRoot, "custom-helper", "index.cjs"), "module.exports = require('hoisted-direct')();\n");
-    fs.writeFileSync(path.join(npmRoot, "hoisted-direct", "package.json"), JSON.stringify({ name: "hoisted-direct", main: "index.cjs", dependencies: { "@acme/hoisted-leaf": "1.0.0" } }));
-    fs.writeFileSync(path.join(npmRoot, "hoisted-direct", "index.cjs"), "module.exports = () => require('@acme/hoisted-leaf').val;\n");
-    fs.writeFileSync(path.join(npmRoot, "@acme", "hoisted-leaf", "package.json"), JSON.stringify({ name: "@acme/hoisted-leaf", main: "index.cjs" }));
-    fs.writeFileSync(path.join(npmRoot, "@acme", "hoisted-leaf", "index.cjs"), "module.exports = { val: 'resolved-from-staged' };\n");
-
-    // Local package object filter + single-file ext + wildcard prompts
     const localPkg = path.join(fakeHome, "my-local-pkg");
     fs.mkdirSync(localPkg, { recursive: true });
     fs.writeFileSync(path.join(localPkg, "package.json"), JSON.stringify({ name: "my-local-pkg" }));
@@ -383,7 +369,6 @@ describe("Host settings.json package resolution & user resource mirroring", () =
           "npm:pi-orchestrator-config",
           fakePiConfigDir,
           "git:github.com/org/my-pkg",
-          "npm:custom-helper@1.0.0",
           { source: "~/my-local-pkg", skills: [], extensions: ["!legacy.ts"] },
           "git:github.com/uninstalled/missing-pkg",
         ],
@@ -405,16 +390,35 @@ describe("Host settings.json package resolution & user resource mirroring", () =
     assert.match(cfg.extensions[2], /^\/opt\/host-packages\/extensions-standalone-ext\.ts-[a-f0-9]{8}\/standalone-ext\.ts$/);
     assert.equal(cfg.extensions[3], "!**/deprecated.ts");
     assert.match(cfg.prompts[0], /^\/opt\/host-packages\/prompts-extra-prompts-[a-f0-9]{8}\/\*\.md$/);
+    assert.deepEqual(cfg.packages[4].extensions, ["!legacy.ts"]);
+  });
 
-    const npmMount = first.hostPackageMounts.find((m) => m.containerPath === cfg.packages[4])!;
+  it("mirrors npm packages with hoisted transitive dependencies and prunes stale mounts on respawn", () => {
+    const { fakeHome, hostAgentDir, fakePiConfigDir, sandboxDir } = setupHostPackageFixture();
+    const { logger } = makeSilentLogger();
+
+    const npmRoot = path.join(hostAgentDir, "npm", "node_modules");
+    fs.mkdirSync(path.join(npmRoot, "custom-helper"), { recursive: true });
+    fs.mkdirSync(path.join(npmRoot, "hoisted-direct"), { recursive: true });
+    fs.mkdirSync(path.join(npmRoot, "@acme", "hoisted-leaf"), { recursive: true });
+    fs.writeFileSync(path.join(npmRoot, "custom-helper", "package.json"), JSON.stringify({ name: "custom-helper", main: "index.cjs", dependencies: { "hoisted-direct": "1.0.0" } }));
+    fs.writeFileSync(path.join(npmRoot, "custom-helper", "index.cjs"), "module.exports = require('hoisted-direct')();\n");
+    fs.writeFileSync(path.join(npmRoot, "hoisted-direct", "package.json"), JSON.stringify({ name: "hoisted-direct", main: "index.cjs", dependencies: { "@acme/hoisted-leaf": "1.0.0" } }));
+    fs.writeFileSync(path.join(npmRoot, "hoisted-direct", "index.cjs"), "module.exports = () => require('@acme/hoisted-leaf').val;\n");
+    fs.writeFileSync(path.join(npmRoot, "@acme", "hoisted-leaf", "package.json"), JSON.stringify({ name: "@acme/hoisted-leaf", main: "index.cjs" }));
+    fs.writeFileSync(path.join(npmRoot, "@acme", "hoisted-leaf", "index.cjs"), "module.exports = { val: 'resolved-from-staged' };\n");
+
+    fs.writeFileSync(path.join(hostAgentDir, "settings.json"), JSON.stringify({ packages: ["npm:custom-helper@1.0.0"] }));
+    const first = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, piConfigDir: fakePiConfigDir, logger });
+    const cfg = JSON.parse(fs.readFileSync(path.join(first.agentDir, "settings.json"), "utf8"));
+    const npmMount = first.hostPackageMounts.find((m) => m.containerPath === cfg.packages[3])!;
     assert.equal(createRequire(path.join(npmMount.hostPath, "package.json"))("./index.cjs"), "resolved-from-staged");
-    assert.deepEqual(cfg.packages[5].extensions, ["!legacy.ts"]);
 
     // Stale staged packages removed on respawn
     fs.writeFileSync(path.join(hostAgentDir, "settings.json"), JSON.stringify({ packages: [] }));
     const second = prepareSandboxAgentDir({ sandboxDir, hostAgentDir, homeDir: fakeHome, piConfigDir: fakePiConfigDir, logger });
     assert.equal(second.hostPackageMounts.length, 0);
-    assert.equal(fs.existsSync(gitMount.hostPath), false);
+    assert.equal(fs.existsSync(npmMount.hostPath), false);
   });
 
   it("mounts host resources strictly read-only without :Z/:z and rejects unsafe hostPackageMounts", () => {
