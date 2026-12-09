@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.4.2] - 2026-12-10
+
+- **Test hygiene anti-patterns in `test-automator`** — Encoded the 6 mandatory test-hygiene rules
+  (table-driven/parametrized tests, no test theater, extend existing files, behavior over cosmetic
+  tokens, no doc/source text greps, public contracts over private helpers) in
+  `agents/test-automator.md` (#1727).
+
 ## [8.4.1] - 2026-12-08
 
 - **Revert opt-in `SKILL.md` frontmatter triggers** — Reverted PR #1711 (`73dee1db`) removing
