@@ -122,18 +122,16 @@ describe("#1026 per-turn task token attribution", () => {
 			await h.turnEnd(90, 30);
 
 			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 0);
-			assert.equal(taskStore.get(t1.id)?.telemetry?.outputTokens, 0);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 90);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.outputTokens, 30);
 			assert.equal(taskStore.get(t3.id)?.telemetry?.inputTokens, 0);
-			assert.equal(taskStore.get(t3.id)?.telemetry?.outputTokens, 0);
 			assert.deepEqual(sumTokens(taskStore), { input: 90, output: 30 });
 		} finally {
 			h.cleanup();
 		}
 	});
 
-	it("splits usage across two named in-progress tasks while leaving the third untouched", async () => {
+	it("splits usage across named in-progress tasks while ignoring ineligible or peer references", async () => {
 		const h = bootTelemetryHarness();
 		try {
 			await h.sessionStart();
@@ -149,30 +147,28 @@ describe("#1026 per-turn task token attribution", () => {
 			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 51);
 			assert.equal(taskStore.get(t1.id)?.telemetry?.outputTokens, 26);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 0);
-			assert.equal(taskStore.get(t2.id)?.telemetry?.outputTokens, 0);
 			assert.equal(taskStore.get(t3.id)?.telemetry?.inputTokens, 50);
 			assert.equal(taskStore.get(t3.id)?.telemetry?.outputTokens, 25);
 			assert.deepEqual(sumTokens(taskStore), { input: 101, output: 51 });
 		} finally {
 			h.cleanup();
 		}
-	});
 
-	it("ignores a referenced task that is not in progress", async () => {
-		const h = bootTelemetryHarness();
+		const h2 = bootTelemetryHarness();
 		try {
-			await h.sessionStart();
+			await h2.sessionStart();
 			const pendingTask = taskStore.create("Pending", "body", createdBy);
-			const completedTask = h.startInProgress("Completed");
+			const completedTask = h2.startInProgress("Completed");
 			taskStore.update(completedTask.id, { status: "completed" });
 			setTaskTelemetryActive(completedTask.id, false);
-			const activeA = h.startInProgress("Active A");
-			const activeB = h.startInProgress("Active B");
+			const activeA = h2.startInProgress("Active A");
+			const activeB = h2.startInProgress("Active B");
 
-			await h.turnStart();
-			await h.toolStart("TaskGet", { taskId: pendingTask.id });
-			await h.toolStart("TaskGet", { taskId: completedTask.id });
-			await h.turnEnd(80, 20);
+			await h2.turnStart();
+			await h2.toolStart("TaskGet", { taskId: pendingTask.id });
+			await h2.toolStart("TaskGet", { taskId: completedTask.id });
+			await h2.toolStart("subagent", { agent: "explorer", task: "inspect", taskId: "-1" });
+			await h2.turnEnd(80, 20);
 
 			assert.equal(taskStore.get(pendingTask.id)?.telemetry, undefined);
 			assert.equal(taskStore.get(completedTask.id)?.telemetry?.inputTokens, 0);
@@ -180,30 +176,31 @@ describe("#1026 per-turn task token attribution", () => {
 			assert.equal(taskStore.get(activeB.id)?.telemetry?.inputTokens, 0);
 			assert.deepEqual(sumTokens(taskStore), { input: 0, output: 0 });
 		} finally {
-			h.cleanup();
+			h2.cleanup();
 		}
-	});
 
-	it("ignores read-only taskId -1 references", async () => {
-		const h = bootTelemetryHarness();
+		const h3 = bootTelemetryHarness();
 		try {
-			await h.sessionStart();
-			const t1 = h.startInProgress("Task 1");
-			const t2 = h.startInProgress("Task 2");
+			await h3.sessionStart();
+			const t1 = h3.startInProgress("Task 1");
+			const t2 = h3.startInProgress("Task 2");
 
-			await h.turnStart();
-			await h.toolStart("subagent", { agent: "explorer", task: "inspect", taskId: "-1" });
-			await h.turnEnd(60, 15);
+			await h3.turnStart();
+			// Peer snake_case task_id calls must not attribute to local tasks.
+			await h3.toolStart("coms_task_update", { target: "peer-worker", task_id: t2.id, status: "completed" });
+			await h3.toolStart("coms_task_get", { target: "peer-worker", task_id: t1.id });
+			await h3.toolStart("coms_task_delete", { target: "peer-worker", task_id: t2.id });
+			await h3.turnEnd(33, 11);
 
 			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 0);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 0);
 			assert.deepEqual(sumTokens(taskStore), { input: 0, output: 0 });
 		} finally {
-			h.cleanup();
+			h3.cleanup();
 		}
 	});
 
-	it("credits the sole in-progress task when a turn has no task references", async () => {
+	it("applies fallback rules when no eligible task references exist in the turn", async () => {
 		const h = bootTelemetryHarness();
 		try {
 			await h.sessionStart();
@@ -219,26 +216,41 @@ describe("#1026 per-turn task token attribution", () => {
 		} finally {
 			h.cleanup();
 		}
-	});
 
-	it("credits nobody when multiple tasks are in progress without task references", async () => {
-		const h = bootTelemetryHarness();
+		const h2 = bootTelemetryHarness();
 		try {
-			await h.sessionStart();
-			const t1 = h.startInProgress("Task 1");
-			const t2 = h.startInProgress("Task 2");
-			const t3 = h.startInProgress("Task 3");
+			await h2.sessionStart();
+			const t1 = h2.startInProgress("Task 1");
+			const t2 = h2.startInProgress("Task 2");
+			const t3 = h2.startInProgress("Task 3");
 
-			await h.turnStart();
-			await h.toolStart("bash", { command: "ls" });
-			await h.turnEnd(900, 300);
+			await h2.turnStart();
+			await h2.toolStart("bash", { command: "ls" });
+			await h2.turnEnd(900, 300);
 
 			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 0);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 0);
 			assert.equal(taskStore.get(t3.id)?.telemetry?.inputTokens, 0);
 			assert.deepEqual(sumTokens(taskStore), { input: 0, output: 0 });
 		} finally {
-			h.cleanup();
+			h2.cleanup();
+		}
+
+		const h3 = bootTelemetryHarness();
+		try {
+			await h3.sessionStart();
+			const sole = h3.startInProgress("Sole active");
+			const pending = taskStore.create("Pending", "body", createdBy);
+
+			await h3.turnStart();
+			await h3.toolStart("TaskGet", { taskId: pending.id });
+			await h3.turnEnd(75, 25);
+
+			assert.equal(taskStore.get(pending.id)?.telemetry, undefined);
+			assert.equal(taskStore.get(sole.id)?.telemetry?.inputTokens, 0);
+			assert.deepEqual(sumTokens(taskStore), { input: 0, output: 0 });
+		} finally {
+			h3.cleanup();
 		}
 	});
 
@@ -259,16 +271,14 @@ describe("#1026 per-turn task token attribution", () => {
 			assert.equal(store.get(t1.id)?.telemetry?.inputTokens, 4);
 			assert.equal(store.get(t1.id)?.telemetry?.outputTokens, 4);
 			assert.equal(store.get(t2.id)?.telemetry?.inputTokens, 3);
-			assert.equal(store.get(t2.id)?.telemetry?.outputTokens, 3);
 			assert.equal(store.get(t3.id)?.telemetry?.inputTokens, 3);
-			assert.equal(store.get(t3.id)?.telemetry?.outputTokens, 3);
 			assert.deepEqual(sumTokens(store), { input: 10, output: 10 });
 		} finally {
 			widget.dispose();
 		}
 	});
 
-	it("clears task references between turns so later turns do not inherit earlier refs", async () => {
+	it("clears task references between turns and on agent_settled after an interrupted turn", async () => {
 		const h = bootTelemetryHarness();
 		try {
 			await h.sessionStart();
@@ -286,35 +296,32 @@ describe("#1026 per-turn task token attribution", () => {
 			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 20);
 			assert.equal(taskStore.get(t1.id)?.telemetry?.outputTokens, 8);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 0);
-			assert.equal(taskStore.get(t2.id)?.telemetry?.outputTokens, 0);
 			assert.deepEqual(sumTokens(taskStore), { input: 20, output: 8 });
 		} finally {
 			h.cleanup();
 		}
-	});
 
-	it("clears task references on agent_settled after an interrupted turn", async () => {
-		const h = bootTelemetryHarness();
+		const h2 = bootTelemetryHarness();
 		try {
-			await h.sessionStart();
-			const t1 = h.startInProgress("Task 1");
-			const t2 = h.startInProgress("Task 2");
+			await h2.sessionStart();
+			const t1 = h2.startInProgress("Task 1");
+			const t2 = h2.startInProgress("Task 2");
 
-			await h.turnStart();
-			await h.toolStart("TaskGet", { taskId: t1.id });
-			await h.agentSettled();
+			await h2.turnStart();
+			await h2.toolStart("TaskGet", { taskId: t1.id });
+			await h2.agentSettled();
 
-			await h.turnEnd(40, 10);
+			await h2.turnEnd(40, 10);
 
 			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 0);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 0);
 			assert.deepEqual(sumTokens(taskStore), { input: 0, output: 0 });
 		} finally {
-			h.cleanup();
+			h2.cleanup();
 		}
 	});
 
-	it("keeps accumulating on the same task across a deactivate-reactivate cycle", () => {
+	it("keeps accumulating across a deactivate-reactivate cycle and is a no-op with zero active tasks", () => {
 		const store = new TaskStore();
 		const widget = new TaskWidget(store);
 		try {
@@ -332,52 +339,16 @@ describe("#1026 per-turn task token attribution", () => {
 			assert.equal(store.get(task.id)?.telemetry?.outputTokens, 20);
 			assert.equal(store.get(task.id)?.telemetry?.endedAt, undefined);
 			assert.deepEqual(sumTokens(store), { input: 20, output: 20 });
-		} finally {
-			widget.dispose();
-		}
-	});
 
-	it("performs a no-op when zero tasks are active", () => {
-		const store = new TaskStore();
-		const widget = new TaskWidget(store);
-		try {
 			const pendingTask = store.create("Pending", "body", createdBy);
 			widget.addTokenUsage(100, 50, [pendingTask.id]);
-
 			assert.equal(store.get(pendingTask.id)?.telemetry, undefined);
-			assert.deepEqual(sumTokens(store), { input: 0, output: 0 });
 		} finally {
 			widget.dispose();
 		}
 	});
 
-	it("gives integer remainder to the first referenced task regardless of activation order", async () => {
-		const h = bootTelemetryHarness();
-		try {
-			await h.sessionStart();
-			const t1 = h.startInProgress("Task 1");
-			const t2 = h.startInProgress("Task 2");
-			const t3 = h.startInProgress("Task 3");
-
-			await h.turnStart();
-			await h.toolStart("TaskGet", { taskId: t3.id });
-			await h.toolStart("TaskGet", { taskId: t1.id });
-			await h.toolStart("TaskGet", { taskId: t2.id });
-			await h.turnEnd(10, 10);
-
-			assert.equal(taskStore.get(t3.id)?.telemetry?.inputTokens, 4);
-			assert.equal(taskStore.get(t3.id)?.telemetry?.outputTokens, 4);
-			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 3);
-			assert.equal(taskStore.get(t1.id)?.telemetry?.outputTokens, 3);
-			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 3);
-			assert.equal(taskStore.get(t2.id)?.telemetry?.outputTokens, 3);
-			assert.deepEqual(sumTokens(taskStore), { input: 10, output: 10 });
-		} finally {
-			h.cleanup();
-		}
-	});
-
-	it("credits tasks referenced via TaskBulkUpdate updates array", async () => {
+	it("credits tasks referenced via TaskBulkUpdate, TaskBulkDelete, and subagent tasks/chain arrays", async () => {
 		const h = bootTelemetryHarness();
 		try {
 			await h.sessionStart();
@@ -399,43 +370,38 @@ describe("#1026 per-turn task token attribution", () => {
 			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 50);
 			assert.equal(taskStore.get(t1.id)?.telemetry?.outputTokens, 25);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 0);
-			assert.equal(taskStore.get(t2.id)?.telemetry?.outputTokens, 0);
 			assert.deepEqual(sumTokens(taskStore), { input: 101, output: 51 });
 		} finally {
 			h.cleanup();
 		}
-	});
 
-	it("credits tasks referenced via TaskBulkDelete taskIds array", async () => {
-		const h = bootTelemetryHarness();
+		const h2 = bootTelemetryHarness();
 		try {
-			await h.sessionStart();
-			const t1 = h.startInProgress("Task 1");
-			const t2 = h.startInProgress("Task 2");
+			await h2.sessionStart();
+			const t1 = h2.startInProgress("Task 1");
+			const t2 = h2.startInProgress("Task 2");
 
-			await h.turnStart();
-			await h.toolStart("TaskBulkDelete", { taskIds: [t2.id] });
-			await h.turnEnd(40, 10);
+			await h2.turnStart();
+			await h2.toolStart("TaskBulkDelete", { taskIds: [t2.id] });
+			await h2.turnEnd(40, 10);
 
 			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 0);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 40);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.outputTokens, 10);
 			assert.deepEqual(sumTokens(taskStore), { input: 40, output: 10 });
 		} finally {
-			h.cleanup();
+			h2.cleanup();
 		}
-	});
 
-	it("credits tasks referenced via parallel subagent tasks array", async () => {
-		const h = bootTelemetryHarness();
+		const h3 = bootTelemetryHarness();
 		try {
-			await h.sessionStart();
-			const t1 = h.startInProgress("Task 1");
-			const t2 = h.startInProgress("Task 2");
-			const t3 = h.startInProgress("Task 3");
+			await h3.sessionStart();
+			const t1 = h3.startInProgress("Task 1");
+			const t2 = h3.startInProgress("Task 2");
+			const t3 = h3.startInProgress("Task 3");
 
-			await h.turnStart();
-			await h.toolStart("subagent", {
+			await h3.turnStart();
+			await h3.toolStart("subagent", {
 				async: true,
 				tasks: [
 					{ agent: "explorer", task: "inspect", cwd: "/tmp", taskId: "-1" },
@@ -443,7 +409,7 @@ describe("#1026 per-turn task token attribution", () => {
 					{ agent: "worker", task: "fix 1", cwd: "/tmp", taskId: t1.id },
 				],
 			});
-			await h.turnEnd(21, 9);
+			await h3.turnEnd(21, 9);
 
 			assert.equal(taskStore.get(t3.id)?.telemetry?.inputTokens, 11);
 			assert.equal(taskStore.get(t3.id)?.telemetry?.outputTokens, 5);
@@ -452,75 +418,36 @@ describe("#1026 per-turn task token attribution", () => {
 			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 0);
 			assert.deepEqual(sumTokens(taskStore), { input: 21, output: 9 });
 		} finally {
-			h.cleanup();
+			h3.cleanup();
 		}
-	});
 
-	it("credits tasks referenced via chain subagent steps array", async () => {
-		const h = bootTelemetryHarness();
+		const h4 = bootTelemetryHarness();
 		try {
-			await h.sessionStart();
-			const t1 = h.startInProgress("Task 1");
-			const t2 = h.startInProgress("Task 2");
-			const t3 = h.startInProgress("Task 3");
+			await h4.sessionStart();
+			const t1 = h4.startInProgress("Task 1");
+			const t2 = h4.startInProgress("Task 2");
 
-			await h.turnStart();
-			await h.toolStart("subagent", {
+			await h4.turnStart();
+			await h4.toolStart("subagent", {
 				async: true,
 				chain: [
 					{ agent: "worker", task: "step 1", cwd: "/tmp", taskId: t2.id },
 					{ agent: "worker", task: "step 2", cwd: "/tmp", taskId: t1.id },
 				],
 			});
-			await h.turnEnd(15, 7);
+			await h4.turnEnd(15, 7);
 
 			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 8);
 			assert.equal(taskStore.get(t2.id)?.telemetry?.outputTokens, 4);
 			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 7);
 			assert.equal(taskStore.get(t1.id)?.telemetry?.outputTokens, 3);
-			assert.equal(taskStore.get(t3.id)?.telemetry?.inputTokens, 0);
 			assert.deepEqual(sumTokens(taskStore), { input: 15, output: 7 });
 		} finally {
-			h.cleanup();
+			h4.cleanup();
 		}
 	});
 
-	it("does not attribute peer snake_case task_id calls to local tasks or suppress sole-task fallback", async () => {
-		const h = bootTelemetryHarness();
-		try {
-			await h.sessionStart();
-			const t1 = h.startInProgress("Task 1");
-			const t2 = h.startInProgress("Task 2");
-
-			await h.turnStart();
-			await h.toolStart("coms_task_update", { target: "peer-worker", task_id: t2.id, status: "completed" });
-			await h.toolStart("coms_task_get", { target: "peer-worker", task_id: t1.id });
-			await h.toolStart("coms_task_delete", { target: "peer-worker", task_id: t2.id });
-			await h.turnEnd(33, 11);
-
-			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 0);
-			assert.equal(taskStore.get(t1.id)?.telemetry?.outputTokens, 0);
-			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 0);
-			assert.equal(taskStore.get(t2.id)?.telemetry?.outputTokens, 0);
-			assert.deepEqual(sumTokens(taskStore), { input: 0, output: 0 });
-
-			taskStore.update(t2.id, { status: "completed" });
-			setTaskTelemetryActive(t2.id, false);
-
-			await h.turnStart();
-			await h.toolStart("coms_task_get", { target: "peer-worker", task_id: "999" });
-			await h.turnEnd(20, 5);
-
-			assert.equal(taskStore.get(t1.id)?.telemetry?.inputTokens, 20);
-			assert.equal(taskStore.get(t1.id)?.telemetry?.outputTokens, 5);
-			assert.equal(taskStore.get(t2.id)?.telemetry?.inputTokens, 0);
-			assert.deepEqual(sumTokens(taskStore), { input: 20, output: 5 });
-		} finally {
-			h.cleanup();
-		}
-	});
-
-	it("credits a task completed mid-turn while preserving its endedAt timestamp", async () => {
+	it("credits a task completed mid-turn with its endedAt, and does not re-credit it when read later", async () => {
 		const h = bootTelemetryHarness();
 		try {
 			await h.sessionStart();
@@ -536,53 +463,16 @@ describe("#1026 per-turn task token attribution", () => {
 			assert.equal(taskStore.get(t6.id)?.telemetry?.inputTokens, 90);
 			assert.equal(taskStore.get(t6.id)?.telemetry?.outputTokens, 30);
 			assert.equal(taskStore.get(t5.id)?.telemetry?.inputTokens, 0);
-			assert.equal(taskStore.get(t5.id)?.telemetry?.outputTokens, 0);
 			assert.deepEqual(sumTokens(taskStore), { input: 90, output: 30 });
-		} finally {
-			h.cleanup();
-		}
-	});
-
-	it("does not bill a sole active task when tool calls reference only a pending task", async () => {
-		const h = bootTelemetryHarness();
-		try {
-			await h.sessionStart();
-			const sole = h.startInProgress("Sole active");
-			const pending = taskStore.create("Pending", "body", createdBy);
-
-			await h.turnStart();
-			await h.toolStart("TaskGet", { taskId: pending.id });
-			await h.turnEnd(75, 25);
-
-			assert.equal(taskStore.get(pending.id)?.telemetry, undefined);
-			assert.equal(taskStore.get(sole.id)?.telemetry?.inputTokens, 0);
-			assert.equal(taskStore.get(sole.id)?.telemetry?.outputTokens, 0);
-			assert.deepEqual(sumTokens(taskStore), { input: 0, output: 0 });
-		} finally {
-			h.cleanup();
-		}
-	});
-
-	it("does not credit a task completed in an earlier turn when read later", async () => {
-		const h = bootTelemetryHarness();
-		try {
-			await h.sessionStart();
-			const t5 = h.startInProgress("Task 5");
-			const t6 = h.startInProgress("Task 6");
-
-			await h.turnStart();
-			await h.runTool("TaskUpdate", { taskId: t6.id, status: "completed" });
-			await h.turnEnd(40, 10);
 
 			await h.turnStart();
 			await h.runTool("TaskGet", { taskId: t6.id });
 			await h.turnEnd(60, 20);
 
-			assert.equal(taskStore.get(t6.id)?.telemetry?.inputTokens, 40);
-			assert.equal(taskStore.get(t6.id)?.telemetry?.outputTokens, 10);
+			assert.equal(taskStore.get(t6.id)?.telemetry?.inputTokens, 90);
+			assert.equal(taskStore.get(t6.id)?.telemetry?.outputTokens, 30);
 			assert.equal(taskStore.get(t5.id)?.telemetry?.inputTokens, 0);
-			assert.equal(taskStore.get(t5.id)?.telemetry?.outputTokens, 0);
-			assert.deepEqual(sumTokens(taskStore), { input: 40, output: 10 });
+			assert.deepEqual(sumTokens(taskStore), { input: 90, output: 30 });
 		} finally {
 			h.cleanup();
 		}

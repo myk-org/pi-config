@@ -56,7 +56,7 @@ describe("session-bridge hasBusyComsPeers (#1682)", () => {
 });
 
 describe("pitasks reminder helpers with busyComsPeers (#1682)", () => {
-	it("suppresses decidePendingReminder while busyComsPeers is true", () => {
+	it("suppresses decidePendingReminder and shouldFireReminder while busyComsPeers is true", () => {
 		const tasks = [{
 			status: "pending",
 			createdAt: NOW - 30 * MIN,
@@ -84,9 +84,6 @@ describe("pitasks reminder helpers with busyComsPeers (#1682)", () => {
 			}).fire,
 			true,
 		);
-	});
-
-	it("suppresses shouldFireReminder while busyComsPeers is true", () => {
 		assert.equal(shouldFireReminder(false, 2, true), false);
 		assert.equal(shouldFireReminder(false, 2, false), true);
 	});

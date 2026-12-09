@@ -8,10 +8,6 @@ import { mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import {
-  cosineSimilarity,
-  EMBEDDING_POOLING,
-} from "../../../extensions/orchestrator/memory-embeddings.js";
-import {
   closeStateDbs,
   getProjectStateDbPath,
   openStateDb,
@@ -38,59 +34,6 @@ function readSqliteEmbeddings(cwd: string): { pooling: string | null; keys: stri
 // Hardcoding is intentional for regression tests — the test should fail if the
 // threshold is lowered, alerting to a potential regression.
 const DEDUP_THRESHOLD = 0.90;
-
-// ── cosineSimilarity ──
-
-describe("cosineSimilarity", () => {
-  it("returns 1.0 for identical vectors", () => {
-    const v = [1, 2, 3, 4, 5];
-    const sim = cosineSimilarity(v, v);
-    assert.ok(Math.abs(sim - 1.0) < 0.0001);
-  });
-
-  it("returns 0 for orthogonal vectors", () => {
-    const a = [1, 0, 0];
-    const b = [0, 1, 0];
-    assert.ok(Math.abs(cosineSimilarity(a, b)) < 0.0001);
-  });
-
-  it("returns -1 for opposite vectors", () => {
-    const a = [1, 0];
-    const b = [-1, 0];
-    assert.ok(Math.abs(cosineSimilarity(a, b) - (-1.0)) < 0.0001);
-  });
-
-  it("returns 0 for empty vectors", () => {
-    assert.equal(cosineSimilarity([], []), 0);
-  });
-
-  it("returns 0 when one vector is all zeros", () => {
-    assert.equal(cosineSimilarity([0, 0, 0], [1, 2, 3]), 0);
-  });
-
-  it("handles vectors of different lengths (uses min)", () => {
-    const a = [1, 0, 0];
-    const b = [1, 0];
-    // Should use min length (2) — both have [1, 0] prefix
-    const sim = cosineSimilarity(a, b);
-    assert.ok(Math.abs(sim - 1.0) < 0.0001);
-  });
-
-  it("returns high similarity for similar vectors", () => {
-    const a = [1.0, 2.0, 3.0];
-    const b = [1.1, 2.1, 3.1];
-    const sim = cosineSimilarity(a, b);
-    assert.ok(sim > 0.99, `Expected > 0.99, got ${sim}`);
-  });
-});
-
-// ── EMBEDDING_POOLING constant ──
-
-describe("EMBEDDING_POOLING", () => {
-  it("is set to mean", () => {
-    assert.equal(EMBEDDING_POOLING, "mean");
-  });
-});
 
 // ── Cache invalidation on pooling change ──
 

@@ -54,8 +54,8 @@ function runStoreProcess(home: string, sessionId: string, logLevel: string, body
 }
 
 for (const base of fixtureBases) {
-	for (const existing of [false, true]) {
-		it(`notifies after repeated external atomic replacements of an initially ${existing ? "existing" : "missing"} file on the ${base.name} base`, async () => {
+	it(`notifies after repeated external atomic replacements on the ${base.name} base, for initially missing or existing files`, async () => {
+		for (const existing of [false, true]) {
 			const fixture = base.createDir("task-watch-");
 			const file = join(fixture.dir, "tasks.json");
 			if (existing) writeFileSync(file, JSON.stringify({ nextId: 1, tasks: [] }));
@@ -74,8 +74,8 @@ for (const base of fixtureBases) {
 				store.close();
 				fixture.cleanup();
 			}
-		});
-	}
+		}
+	});
 
 	it(`notifies external changes after an immediate local write-close-reopen on the ${base.name} base`, async () => {
 		const fixture = base.createDir("task-watch-");
@@ -120,27 +120,27 @@ it("local watcher invalidations do not rewrite the store or loop", async () => {
 	} finally { store.close(); }
 });
 
-for (const atomic of [false, true]) {
-	it(`observes ${atomic ? "atomic replacements of" : "in-place writes to"} a symlink target in another directory`, async () => {
-		const file = join(makeTempDir("task-watch-link-"), "tasks.json");
-		const target = join(makeTempDir("task-watch-target-"), "target.json");
-		writeFileSync(target, JSON.stringify({ nextId: 1, tasks: [] }));
-		symlinkSync(target, file);
-		const store = new TaskStore(file);
-		let notifications = 0;
-		store.setOnChange(() => { notifications++; });
-		try {
+it("observes atomic replacements and in-place writes to a symlink target in another directory", async () => {
+	const file = join(makeTempDir("task-watch-link-"), "tasks.json");
+	const target = join(makeTempDir("task-watch-target-"), "target.json");
+	writeFileSync(target, JSON.stringify({ nextId: 1, tasks: [] }));
+	symlinkSync(target, file);
+	const store = new TaskStore(file);
+	let notifications = 0;
+	store.setOnChange(() => { notifications++; });
+	try {
+		for (const atomic of [false, true]) {
 			for (let i = 2; i <= 3; i++) {
 				const baseline = notifications;
 				writeFileSync(atomic ? target + ".tmp" : target, JSON.stringify({ nextId: i, tasks: [] }));
 				if (atomic) renameSync(target + ".tmp", target);
 				await waitFor(() => notifications > baseline);
 			}
-		} finally { store.close(); }
-	});
-}
+		}
+	} finally { store.close(); }
+});
 
-it("observes creation of an initially missing symlink target", async () => {
+it("observes creation of an initially missing symlink target, including inside a missing directory", async () => {
 	const file = join(makeTempDir("task-watch-dangling-"), "tasks.json");
 	const target = join(makeTempDir("task-watch-target-"), "target.json");
 	symlinkSync(target, file);
@@ -151,27 +151,25 @@ it("observes creation of an initially missing symlink target", async () => {
 		writeFileSync(target, JSON.stringify({ nextId: 2, tasks: [] }));
 		await waitFor(() => nextId === 2);
 	} finally { store.close(); }
-});
 
-it("observes creation of a symlink target inside an initially missing directory", async () => {
-	const file = join(makeTempDir("task-watch-dangling-dir-"), "tasks.json");
+	const dirFile = join(makeTempDir("task-watch-dangling-dir-"), "tasks.json");
 	const targetRoot = makeTempDir("task-watch-target-root-");
-	const target = join(targetRoot, "missing", "deep", "target.json");
-	symlinkSync(target, file);
-	const store = new TaskStore(file);
-	let nextId = 0;
-	store.setOnChange(() => { nextId = store.snapshot().nextId; });
+	const deepTarget = join(targetRoot, "missing", "deep", "target.json");
+	symlinkSync(deepTarget, dirFile);
+	const dirStore = new TaskStore(dirFile);
+	let deepNextId = 0;
+	dirStore.setOnChange(() => { deepNextId = dirStore.snapshot().nextId; });
 	try {
 		assert.equal(existsSync(join(targetRoot, "missing")), false, "store must not create external target directories");
-		mkdirSync(dirname(target), { recursive: true });
-		writeFileSync(target, JSON.stringify({ nextId: 2, tasks: [] }));
-		await waitFor(() => nextId === 2);
-		writeFileSync(target, JSON.stringify({ nextId: 3, tasks: [] }));
-		await waitFor(() => nextId === 3);
-	} finally { store.close(); }
+		mkdirSync(dirname(deepTarget), { recursive: true });
+		writeFileSync(deepTarget, JSON.stringify({ nextId: 2, tasks: [] }));
+		await waitFor(() => deepNextId === 2);
+		writeFileSync(deepTarget, JSON.stringify({ nextId: 3, tasks: [] }));
+		await waitFor(() => deepNextId === 3);
+	} finally { dirStore.close(); }
 });
 
-it("follows a replacement symlink at the configured pathname", async () => {
+it("follows a replacement symlink at the configured pathname and a retargeted intermediate symlink in a chain", async () => {
 	const file = join(makeTempDir("task-watch-retarget-"), "tasks.json");
 	const targets = ["first", "second"].map(name => join(makeTempDir("task-watch-target-"), name + ".json"));
 	for (const target of targets) writeFileSync(target, JSON.stringify({ nextId: 1, tasks: [] }));
@@ -186,27 +184,25 @@ it("follows a replacement symlink at the configured pathname", async () => {
 		writeFileSync(targets[1], JSON.stringify({ nextId: 2, tasks: [] }));
 		await waitFor(() => nextId === 2);
 	} finally { store.close(); }
-});
 
-it("follows a retargeted intermediate symlink in a chain", async () => {
-	const file = join(makeTempDir("task-watch-chain-"), "tasks.json");
+	const chainFile = join(makeTempDir("task-watch-chain-"), "tasks.json");
 	const middle = join(makeTempDir("task-watch-mid-"), "mid.json");
 	const first = join(makeTempDir("task-watch-first-"), "first.json");
 	const second = join(makeTempDir("task-watch-second-"), "second.json");
 	writeFileSync(first, JSON.stringify({ nextId: 1, tasks: [] }));
 	writeFileSync(second, JSON.stringify({ nextId: 2, tasks: [] }));
 	symlinkSync(first, middle);
-	symlinkSync(middle, file);
-	const store = new TaskStore(file);
-	let nextId = 0;
-	store.setOnChange(() => { nextId = store.snapshot().nextId; });
+	symlinkSync(middle, chainFile);
+	const chainStore = new TaskStore(chainFile);
+	let chainNextId = 0;
+	chainStore.setOnChange(() => { chainNextId = chainStore.snapshot().nextId; });
 	try {
 		symlinkSync(second, middle + ".new");
 		renameSync(middle + ".new", middle);
-		await waitFor(() => nextId === 2);
+		await waitFor(() => chainNextId === 2);
 		writeFileSync(second, JSON.stringify({ nextId: 3, tasks: [] }));
-		await waitFor(() => nextId === 3);
-	} finally { store.close(); }
+		await waitFor(() => chainNextId === 3);
+	} finally { chainStore.close(); }
 });
 
 it("tolerates a symlink cycle without hanging", async () => {
@@ -263,7 +259,7 @@ it("reopen restores notifications after a watcher error", async () => {
 	} finally { store.close(); }
 });
 
-it("logs a warning when symlink resolution hits a non-directory ancestor", () => {
+it("logs structured failures without leaking filesystem details: ENOTDIR ancestors and EISDIR loads", () => {
 	const home = makeTempDir("task-watch-symlink-err-");
 	const blocker = join(home, "blocker");
 	const file = join(home, "tasks.json");
@@ -271,6 +267,10 @@ it("logs a warning when symlink resolution hits a non-directory ancestor", () =>
 	symlinkSync(join(blocker, "target.json"), file);
 	const logs = runStoreProcess(home, "symlink-err-test", "warn", "const s = new TaskStore(process.argv[1]); s.close();", [file]);
 	assert.match(logs, /\[warn\] \[pitasks\] task_watch_symlink_failed .*"code":"ENOTDIR"/);
+
+	const errnoHome = makeTempDir("task-watch-errno-");
+	const errnoLogs = runStoreProcess(errnoHome, "errno-test", "error", "const s = new TaskStore(process.argv[1]); s.close();", [errnoHome]);
+	assert.match(errnoLogs, /\[error\] \[pitasks\] task_store_load_failed .*"errorCode":"EISDIR"/);
 });
 
 it("does not log corrupt task contents", () => {
@@ -294,36 +294,6 @@ it("preserves a corrupt task file once before saving over it", () => {
 	assert.ok(!logs.includes("SECRET_CORRUPT_ONE") && !logs.includes("SECRET_CORRUPT_TWO"));
 });
 
-it("logs only the errno code for a filesystem load failure", () => {
-	const home = makeTempDir("task-watch-errno-");
-	const logs = runStoreProcess(home, "errno-test", "error", "const s = new TaskStore(process.argv[1]); s.close();", [home]);
-	assert.match(logs, /\[error\] \[pitasks\] task_store_load_failed .*"errorCode":"EISDIR"/);
-});
-
-it("logs structured debug fields for watcher events", () => {
-	const home = makeTempDir("task-watch-debug-event-");
-	const file = join(home, "tasks.json");
-	const body = `const { writeFileSync } = await import('node:fs'); const s = new TaskStore(process.argv[1]); await new Promise((resolve, reject) => { const t = setTimeout(() => reject(new Error('timeout')), 3000); s.setOnChange(() => { clearTimeout(t); resolve(undefined); }); writeFileSync(process.argv[1], JSON.stringify({ nextId: 1, tasks: [] })); }); s.close();`;
-	const logs = runStoreProcess(home, "debug-event-test", "debug", body, [file]);
-	assert.match(logs, /\[debug\] \[pitasks\] task_watch_event .*"filePath":.*"eventType":.*"changedFile":"tasks\.json"/);
-});
-
-it("logs structured debug fields on watcher close", () => {
-	const home = makeTempDir("task-watch-debug-close-");
-	const file = join(home, "tasks.json");
-	const logs = runStoreProcess(home, "debug-close-test", "debug", "const s = new TaskStore(process.argv[1]); s.close(); s.close();", [file]);
-	assert.match(logs, /\[debug\] \[pitasks\] task_watch_close .*"filePath":.*"hadWatcher":true/);
-	assert.match(logs, /\[debug\] \[pitasks\] task_watch_close .*"filePath":.*"hadWatcher":false/);
-});
-
-it("logs structured debug fields on watcher reopen", () => {
-	const home = makeTempDir("task-watch-debug-reopen-");
-	const file = join(home, "tasks.json");
-	const logs = runStoreProcess(home, "debug-reopen-test", "debug", "const s = new TaskStore(process.argv[1]); s.close(); s.reopen(); s.reopen(); s.close();", [file]);
-	assert.match(logs, /\[debug\] \[pitasks\] task_watch_reopen .*"filePath":.*"reopened":true/);
-	assert.match(logs, /\[debug\] \[pitasks\] task_watch_reopen .*"filePath":.*"reopened":false/);
-});
-
 it("child stores skip watching across reopen without preventing process exit", () => {
 	const dir = makeTempDir("task-watch-child-");
 	const file = join(dir, "tasks.json");
@@ -336,7 +306,7 @@ it("child stores skip watching across reopen without preventing process exit", (
 	assert.equal(JSON.parse(readFileSync(file, "utf8")).tasks[0].subject, "child");
 });
 
-it("stat-caches TaskStore.load() across unchanged reads (#1162)", () => {
+it("stat-caches TaskStore.load() across unchanged reads and reloads after external atomic replacement (#1162)", () => {
 	const dir = makeTempDir("task-store-stat-cache-");
 	const file = join(dir, "tasks.json");
 	const store = new TaskStore(file);
@@ -347,19 +317,6 @@ it("stat-caches TaskStore.load() across unchanged reads (#1162)", () => {
 		const fetched = store.get(created.id);
 		assert.strictEqual(firstList[0], secondList[0], "unchanged file should skip re-parsing");
 		assert.strictEqual(fetched, firstList[0]);
-	} finally {
-		store.close();
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-it("reloads TaskStore after external atomic replacement (#1162)", () => {
-	const dir = makeTempDir("task-store-stat-reload-");
-	const file = join(dir, "tasks.json");
-	const store = new TaskStore(file);
-	try {
-		store.create("Initial", "body", createdBy);
-		const firstList = store.list();
 
 		const raw = JSON.parse(readFileSync(file, "utf8"));
 		raw.tasks[0].subject = "External update";

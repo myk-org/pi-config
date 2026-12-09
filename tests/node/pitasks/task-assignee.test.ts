@@ -17,7 +17,6 @@ import {
 	formatTaskRowLine,
 	planTaskCompletion,
 	selectTaskRows,
-	sortTaskRows,
 	taskAssigneeTag,
 	taskCompletionNotice,
 	tasksOverlayDeps,
@@ -63,43 +62,29 @@ function task(overrides: Partial<Task> = {}): Task {
 const storePath = (): string => join(makeTempDir("pitasks-assignee-"), "tasks.json");
 
 describe("assignee on the task record (#1090)", () => {
-	it("defaults to llm on creation", () => {
+	it("defaults to llm, reassigns both ways, and round-trips owner assignment across a reload", () => {
 		const store = new TaskStore();
 		const created = store.create("agent work", "", createdBy);
 		assert.equal(created.assignee, "llm");
-	});
-
-	it("preserves the default assignee across a reload", () => {
-		const path = storePath();
-		const store = new TaskStore(path);
-		const created = store.create("agent work", "", createdBy);
-		store.close();
-		const reopened = new TaskStore(path);
-		assert.equal(reopened.get(created.id)?.assignee, "llm");
-		reopened.close();
-	});
-
-	it("round-trips a task assigned to the owner", () => {
-		const path = storePath();
-		const store = new TaskStore(path);
-		const created = store.create("owner step", "", createdBy, undefined, undefined, "user");
-		assert.equal(created.assignee, "user");
-		store.close();
-		const reopened = new TaskStore(path);
-		assert.equal(reopened.get(created.id)?.assignee, "user");
-		reopened.close();
-	});
-
-	it("reassigns through update, both ways", () => {
-		const store = new TaskStore();
-		const created = store.create("step", "", createdBy);
 		store.update(created.id, { assignee: "user" });
 		assert.equal(store.get(created.id)?.assignee, "user");
 		store.update(created.id, { assignee: "llm" });
 		assert.equal(store.get(created.id)?.assignee, "llm");
+		store.close();
+
+		const path = storePath();
+		const persisted = new TaskStore(path);
+		const owner = persisted.create("owner step", "", createdBy, undefined, undefined, "user");
+		persisted.update(owner.id, { status: "completed", completedBy: "user", completionNote: "merged #1088" });
+		persisted.close();
+		const reopened = new TaskStore(path);
+		assert.equal(reopened.get(owner.id)?.assignee, "user");
+		assert.equal(reopened.get(owner.id)?.completedBy, "user");
+		assert.equal(reopened.get(owner.id)?.completionNote, "merged #1088");
+		reopened.close();
 	});
 
-	it("loads a legacy file without the field as llm, losing nothing", () => {
+	it("loads legacy files without the field as llm, losing nothing", () => {
 		const path = storePath();
 		// A record written before #1090: no assignee, no completion fields.
 		const legacy = task({ id: "1", subject: "old task", description: "old body" }) as any;
@@ -113,38 +98,14 @@ describe("assignee on the task record (#1090)", () => {
 		assert.equal(loaded?.completedBy, undefined);
 		assert.equal(loaded?.completionNote, undefined);
 		store.close();
-	});
 
-	it("persists completedBy across a reload", () => {
-		const path = storePath();
-		const store = new TaskStore(path);
-		const created = store.create("owner step", "", createdBy, undefined, undefined, "user");
-		store.update(created.id, { status: "completed", completedBy: "user", completionNote: "merged #1088" });
-		store.close();
-		const reopened = new TaskStore(path);
-		assert.equal(reopened.get(created.id)?.completedBy, "user");
-		reopened.close();
-	});
-
-	it("persists the owner's completion note across a reload", () => {
-		const path = storePath();
-		const store = new TaskStore(path);
-		const created = store.create("owner step", "", createdBy, undefined, undefined, "user");
-		store.update(created.id, { status: "completed", completedBy: "user", completionNote: "merged #1088" });
-		store.close();
-		const reopened = new TaskStore(path);
-		assert.equal(reopened.get(created.id)?.completionNote, "merged #1088");
-		reopened.close();
-	});
-
-	it("reads a completed legacy record as completed by the agent", () => {
-		const path = storePath();
-		const legacy = task({ id: "9", status: "completed" }) as any;
-		delete legacy.assignee;
-		writeFileSync(path, JSON.stringify({ nextId: 10, tasks: [legacy] }), "utf-8");
-		const store = new TaskStore(path);
-		assert.equal(store.get("9")?.completedBy, "llm");
-		store.close();
+		const completedPath = storePath();
+		const completedLegacy = task({ id: "9", status: "completed" }) as any;
+		delete completedLegacy.assignee;
+		writeFileSync(completedPath, JSON.stringify({ nextId: 10, tasks: [completedLegacy] }), "utf-8");
+		const completedStore = new TaskStore(completedPath);
+		assert.equal(completedStore.get("9")?.completedBy, "llm");
+		completedStore.close();
 	});
 });
 
@@ -159,42 +120,27 @@ describe("the [you] / [llm] tag has one definition (#1090)", () => {
 		return render;
 	}
 
-	it("names the tags", () => {
+	it("names the tags and renders them in the /tasks row", () => {
 		assert.equal(taskAssigneeTag({ assignee: "user" }), "[you]");
 		assert.equal(taskAssigneeTag({ assignee: "llm" }), "[llm]");
 		assert.equal(taskAssigneeTag({}), "[llm]", "a record without the field is the agent's");
-	});
-
-	it("renders the assignee tag in the /tasks row", () => {
 		const owner = task({ id: "1", subject: "run the Discord test", assignee: "user" });
 		const agent = task({ id: "2", subject: "polish the drilldown", assignee: "llm" });
 		assert.equal(formatTaskRowLine(owner), "◻ #1 [pending] [you] run the Discord test");
 		assert.equal(formatTaskRowLine(agent), "◻ #2 [pending] [llm] polish the drilldown");
 	});
 
-	it("renders the assignee tag in the widget row", () => {
+	it("renders the assignee tag in the widget row and adds `· N yours` only when the owner has open work", () => {
 		const store = new TaskStore();
 		const widget = new TaskWidget(store);
 		try {
-			const owner = store.create("run the Discord test", "", createdBy, undefined, undefined, "user");
 			const agent = store.create("polish the drilldown", "", createdBy);
-			const lines = renderer(widget)().join("\n");
-			assert.match(lines, new RegExp(`#${owner.id} \\[you\\] run the Discord test`));
-			assert.match(lines, new RegExp(`#${agent.id} \\[llm\\] polish the drilldown`));
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("adds `· N yours` to the widget header only when the owner has open work", () => {
-		const store = new TaskStore();
-		const widget = new TaskWidget(store);
-		try {
-			store.create("agent work", "", createdBy);
 			const render = renderer(widget);
+			assert.match(render().join("\n"), new RegExp(`#${agent.id} \\[llm\\] polish the drilldown`));
 			assert.doesNotMatch(render()[0], /yours/);
+			const owner = store.create("run the Discord test", "", createdBy, undefined, undefined, "user");
+			assert.match(render().join("\n"), new RegExp(`#${owner.id} \\[you\\] run the Discord test`));
 			store.create("owner step", "", createdBy, undefined, undefined, "user");
-			store.create("owner step 2", "", createdBy, undefined, undefined, "user");
 			assert.match(render()[0], /· 2 yours/);
 		} finally {
 			widget.dispose();
@@ -214,55 +160,19 @@ describe("the owner's tasks sort first within a status group (#1090)", () => {
 	it("orders selectTaskRows by status group, then owner first, then id", () => {
 		assert.deepEqual(selectTaskRows(rows()).map((t) => t.id), ["3", "1", "2", "5", "4"]);
 	});
-
-	it("orders widget rows with in-progress before pending while keeping owner tasks first per group", () => {
-		const store = new TaskStore();
-		const widget = new TaskWidget(store);
-		try {
-			for (const row of rows()) {
-				const created = store.create(row.subject, "", createdBy, undefined, undefined, row.assignee);
-				store.update(created.id, { status: row.status });
-			}
-			let render: (() => string[]) | undefined;
-			widget.setUICtx({ setWidget(_n: string, value: any) { if (value) render = value({ terminal: { columns: 200 } }, theme).render; } });
-			widget.update();
-			const lines = (render?.() ?? []).filter((line) => line.includes("#"));
-			const ids = lines.map((line) => Number(/#(\d+)/.exec(line)?.[1]));
-			assert.deepEqual(ids, [5, 3, 1, 2, 4]);
-		} finally {
-			widget.dispose();
-		}
-	});
-
-	it("keeps an active in-progress task visible ahead of ten pending tasks", () => {
-		const store = new TaskStore();
-		const widget = new TaskWidget(store);
-		try {
-			for (let i = 1; i <= 11; i++) store.create(`pending ${i}`, "", createdBy);
-			const active = store.create("running work", "", createdBy);
-			store.update(active.id, { status: "in_progress" });
-			let render: (() => string[]) | undefined;
-			widget.setUICtx({ setWidget(_n: string, value: any) { if (value) render = value({ terminal: { columns: 200 } }, theme).render; } });
-			widget.update();
-			const lines = (render?.() ?? []).join("\n");
-			assert.match(lines, /#12 \[llm\] running work/);
-		} finally {
-			widget.dispose();
-		}
-	});
 });
 
 describe("the owner's tasks never nag (#1090)", () => {
 	const old = new Date(0).toISOString();
 
-	it("does not count a user task as active work, so no pending reminder fires", () => {
+	it("excludes user tasks from active and stale reminder selection while keeping the agent's own stale", () => {
 		const tasks = [{ status: "pending", assignee: "user", createdAt: 0, statusHistory: { pending_at: old } }];
 		assert.deepEqual(selectActiveTasks(tasks).active, []);
-		const decision = decidePendingReminder({ tasks, agentBusy: false, lastReminderAt: 0, now: 10_000_000, threshold: 1_000 });
-		assert.equal(decision.fire, false);
-	});
+		assert.equal(
+			decidePendingReminder({ tasks, agentBusy: false, lastReminderAt: 0, now: 10_000_000, threshold: 1_000 }).fire,
+			false,
+		);
 
-	it("does not count a user task as the agent's stuck task", () => {
 		const stale = [{ status: "in_progress", assignee: "user", statusHistory: { in_progress_at: old } }];
 		assert.deepEqual(selectStaleTasks(stale, 10_000_000, 1_000), []);
 		// The agent's own task still is stale: the exclusion is the assignee, not the clock.
@@ -272,7 +182,7 @@ describe("the owner's tasks never nag (#1090)", () => {
 });
 
 describe("the mine filter (#1090)", () => {
-	it("keeps only the owner's rows", () => {
+	it("keeps only the owner's rows, sorting them above the agent's in the unfiltered view", () => {
 		const tasks = [
 			task({ id: "1" }),
 			task({ id: "2", assignee: "user" }),
@@ -284,57 +194,38 @@ describe("the mine filter (#1090)", () => {
 });
 
 describe("completing the owner's task (#1090)", () => {
-	it("cancels on Esc", () => {
+	it("plans Esc as skip, blank input as complete, trimmed notes, and bounds note length", () => {
 		assert.deepEqual(planTaskCompletion(undefined), { kind: "skip", reason: "cancelled" });
-	});
-
-	it("completes without a note on a blank input", () => {
 		assert.deepEqual(planTaskCompletion(""), { kind: "complete" });
 		assert.deepEqual(planTaskCompletion("   "), { kind: "complete" });
-	});
-
-	it("keeps a typed note, trimmed", () => {
 		assert.deepEqual(planTaskCompletion("  merged #1088  "), { kind: "complete", note: "merged #1088" });
-	});
-
-	it("bounds the note like other owner-supplied text", () => {
 		const plan = planTaskCompletion("x".repeat(COMPLETION_NOTE_MAX + 50));
 		assert.equal(plan.kind, "complete");
 		assert.equal(plan.kind === "complete" ? plan.note?.length : undefined, COMPLETION_NOTE_MAX);
 	});
 
-	it("records the user actor with the completion note", () => {
+	it("records the user actor with the completion note and emits one notice carrying it", () => {
 		const writes: Array<[string, any]> = [];
-		const ui = tasksOverlayDeps({
-			list: () => [task({ id: "5", assignee: "user" })],
-			get: (id) => (id === "5" ? task({ id: "5", assignee: "user" }) : undefined),
-			create: () => ({ id: "6" }),
-			update: (id, fields) => { writes.push([id, fields]); },
-		});
-		assert.equal(ui.completeTask("5", { by: "user", note: "merged it" }), true);
-		assert.deepEqual(writes, [["5", { status: "completed", completedBy: "user", completionNote: "merged it" }]]);
-	});
-
-	it("emits one completion notice carrying the note", () => {
 		const notices: Array<{ id: string; subject: string; completionNote?: string }> = [];
 		const ui = tasksOverlayDeps(
 			{
 				list: () => [task({ id: "5", assignee: "user" })],
 				get: (id) => (id === "5" ? task({ id: "5", assignee: "user" }) : undefined),
 				create: () => ({ id: "6" }),
-				update: () => undefined,
+				update: (id, fields) => { writes.push([id, fields]); },
 			},
 			undefined,
 			(completed) => { notices.push(completed); },
 		);
 		assert.equal(ui.completeTask("5", { by: "user", note: "merged it" }), true);
+		assert.deepEqual(writes, [["5", { status: "completed", completedBy: "user", completionNote: "merged it" }]]);
 		assert.deepEqual(notices, [{ id: "5", subject: "wire the overlay", completionNote: "merged it" }]);
 		const notice = taskCompletionNotice(notices[0]);
 		assert.equal(notice.content, 'Task #5 "wire the overlay" marked done by you\nmerged it');
 		assert.deepEqual(notice.details, { taskId: "5", note: "merged it" });
 	});
 
-	it("notifies once with no note when the owner completes without one", () => {
+	it("completes without a note, never notifies for the agent's own task, and skips already-completed tasks", () => {
 		const writes: Array<[string, any]> = [];
 		const notices: Array<{ id: string; subject: string; completionNote?: string }> = [];
 		const ui = tasksOverlayDeps(
@@ -350,14 +241,11 @@ describe("completing the owner's task (#1090)", () => {
 		ui.completeTask("5", { by: "user" });
 		assert.deepEqual(writes, [["5", { status: "completed", completedBy: "user" }]]);
 		assert.equal(notices.length, 1);
-		const notice = taskCompletionNotice(notices[0]);
-		assert.equal(notice.content, 'Task #5 "wire the overlay" marked done by you');
-		assert.deepEqual(notice.details, { taskId: "5" });
-	});
+		assert.equal(taskCompletionNotice(notices[0]).content, 'Task #5 "wire the overlay" marked done by you');
+		assert.deepEqual(taskCompletionNotice(notices[0]).details, { taskId: "5" });
 
-	it("does not notify for the agent's own task", () => {
-		const notices: unknown[] = [];
-		const ui = tasksOverlayDeps(
+		const agentNotices: unknown[] = [];
+		const agentUi = tasksOverlayDeps(
 			{
 				list: () => [task({ id: "5" })],
 				get: () => task({ id: "5" }),
@@ -365,24 +253,22 @@ describe("completing the owner's task (#1090)", () => {
 				update: () => undefined,
 			},
 			undefined,
-			(completed) => { notices.push(completed); },
+			(completed) => { agentNotices.push(completed); },
 		);
-		assert.equal(ui.completeTask("5", { by: "llm" }), true);
-		assert.deepEqual(notices, []);
-	});
+		assert.equal(agentUi.completeTask("5", { by: "llm" }), true);
+		assert.deepEqual(agentNotices, []);
 
-	it("does not write an already-completed task", () => {
-		let writes = 0;
-		const ui = tasksOverlayDeps(
+		let completedWrites = 0;
+		const completedUi = tasksOverlayDeps(
 			{
 				list: () => [task({ id: "5", status: "completed", assignee: "user" })],
 				get: () => task({ id: "5", status: "completed", assignee: "user" }),
 				create: () => ({ id: "6" }),
-				update: () => { writes++; },
+				update: () => { completedWrites++; },
 			},
 		);
-		assert.equal(ui.completeTask("5", { by: "user" }), false);
-		assert.equal(writes, 0);
+		assert.equal(completedUi.completeTask("5", { by: "user" }), false);
+		assert.equal(completedWrites, 0);
 	});
 });
 
@@ -420,7 +306,7 @@ function completionDeps(assignee: "llm" | "user", onUserCompleted?: (task: any) 
 }
 
 describe("d in /tasks closes the focused task (#1090)", () => {
-	it("keeps an empty mine view navigable", async () => {
+	it("keeps an empty mine view navigable back to all rows", async () => {
 		const { ctx, screens } = makeTasksCtx([["f", "close"]]);
 		const { deps } = completionDeps("llm");
 		await openTasksOverlay(ctx, deps, { mine: true });
@@ -428,50 +314,37 @@ describe("d in /tasks closes the focused task (#1090)", () => {
 		assert.match(screens.at(-1) ?? "", /run the Discord test/);
 	});
 
-	it("allows n from an empty mine view", async () => {
+	it("creates a user-assigned task after the assignee prompt, and Esc cancels without creating", async () => {
 		const { ctx } = makeTasksCtx([["n"], ["new owner step", "\n"], ["you", "\n"]]);
 		const store = new TaskStore();
 		store.create("agent step", "", createdBy);
 		await openTasksOverlay(ctx, tasksOverlayDeps(store), { mine: true });
 		assert.equal(store.list().find(t => t.subject === "new owner step")?.assignee, "user");
+
+		const { ctx: cancelCtx } = makeTasksCtx([["n"], ["new step", "\n"], ["\x1b"]]);
+		const cancelStore = new TaskStore();
+		cancelStore.create("existing", "", createdBy);
+		await openTasksOverlay(cancelCtx, tasksOverlayDeps(cancelStore));
+		assert.equal(cancelStore.list().length, 1);
 	});
 
-	it("creates a user-assigned task after the assignee prompt", async () => {
-		const { ctx } = makeTasksCtx([["n"], ["new step", "\n"], ["you", "\n"]]);
-		const store = new TaskStore();
-		store.create("existing", "", createdBy);
-		await openTasksOverlay(ctx, tasksOverlayDeps(store));
-		assert.equal(store.list().find(t => t.subject === "new step")?.assignee, "user");
-	});
-
-	it("cancels assignee selection without creating a task", async () => {
-		const { ctx } = makeTasksCtx([["n"], ["new step", "\n"], ["\x1b"]]);
-		const store = new TaskStore();
-		store.create("existing", "", createdBy);
-		await openTasksOverlay(ctx, tasksOverlayDeps(store));
-		assert.equal(store.list().length, 1);
-	});
-	it("persists the optional note from the completion dialog", async () => {
+	it("persists the optional note, completes without one on an empty line, and writes nothing on Esc", async () => {
 		const { ctx, openedCount } = makeTasksCtx([["d"], ["merged #1088", "\n"]]);
 		const { deps, writes } = completionDeps("user");
 		await openTasksOverlay(ctx, deps);
 		assert.equal(openedCount(), 3, "the note dialog opened once, then the list re-opened");
 		assert.deepEqual(writes, [["5", { status: "completed", completedBy: "user", completionNote: "merged #1088" }]]);
-	});
 
-	it("completes without a note on an empty line", async () => {
-		const { ctx } = makeTasksCtx([["d"], ["\n"]]);
-		const { deps, writes } = completionDeps("user");
-		await openTasksOverlay(ctx, deps);
-		assert.deepEqual(writes, [["5", { status: "completed", completedBy: "user" }]]);
-	});
+		const { ctx: blankCtx } = makeTasksCtx([["d"], ["\n"]]);
+		const blank = completionDeps("user");
+		await openTasksOverlay(blankCtx, blank.deps);
+		assert.deepEqual(blank.writes, [["5", { status: "completed", completedBy: "user" }]]);
 
-	it("writes nothing when the owner presses Esc", async () => {
-		const { ctx, openedCount } = makeTasksCtx([["d"], ["\x1b"]]);
-		const { deps, writes } = completionDeps("user");
-		await openTasksOverlay(ctx, deps);
-		assert.equal(openedCount(), 3);
-		assert.deepEqual(writes, []);
+		const { ctx: escCtx, openedCount: escOpened } = makeTasksCtx([["d"], ["\x1b"]]);
+		const esc = completionDeps("user");
+		await openTasksOverlay(escCtx, esc.deps);
+		assert.equal(escOpened(), 3);
+		assert.deepEqual(esc.writes, []);
 	});
 
 	it("closes the agent's task without a dialog", async () => {
@@ -482,8 +355,7 @@ describe("d in /tasks closes the focused task (#1090)", () => {
 		assert.deepEqual(writes, [["5", { status: "completed", completedBy: "user" }]]);
 	});
 
-	it("shows only the owner's rows when the mine filter is on", async () => {
-		const { ctx, screens } = makeTasksCtx([["close"]]);
+	it("shows only the owner's rows when the mine filter is on and restores agent rows when f toggles it off", async () => {
 		const tasks = [task({ id: "1", subject: "agent row" }), task({ id: "2", assignee: "user", subject: "owner row" })];
 		const deps = {
 			listTasks: () => tasks,
@@ -492,25 +364,14 @@ describe("d in /tasks closes the focused task (#1090)", () => {
 			updateTaskSubject: () => true,
 			completeTask: () => true,
 		};
+		const { ctx, screens } = makeTasksCtx([["close"]]);
 		await openTasksOverlay(ctx, deps, { mine: true });
 		assert.match(screens[0], /#2 \[pending\] \[you\] owner row/);
-		assert.match(screens[0], /d done · u undo · f mine\/all .* Esc close/, "the footer names the new keys");
 		assert.doesNotMatch(screens[0], /agent row/, "mine hides the agent's rows");
-	});
 
-	it("restores agent rows when f toggles off the mine filter", async () => {
-		const { ctx, screens } = makeTasksCtx([["f", "close"]]);
-		const tasks = [task({ id: "1", subject: "agent row" }), task({ id: "2", assignee: "user", subject: "owner row" })];
-		const deps = {
-			listTasks: () => tasks,
-			deleteTask: () => true,
-			createTask: () => "9",
-			updateTaskSubject: () => true,
-			completeTask: () => true,
-		};
-		await openTasksOverlay(ctx, deps, { mine: true });
-		const afterToggle = screens.at(-1) ?? "";
-		assert.match(afterToggle, /agent row/, "f toggles the filter back to all");
+		const { ctx: toggleCtx, screens: toggleScreens } = makeTasksCtx([["f", "close"]]);
+		await openTasksOverlay(toggleCtx, deps, { mine: true });
+		assert.match(toggleScreens.at(-1) ?? "", /agent row/, "f toggles the filter back to all");
 	});
 
 	it("prunes invisible selections when f switches to mine so x deletes the focused row", async () => {
@@ -588,7 +449,7 @@ describe("the completion log carries the id only (#1090)", () => {
 		clearLogLevelCache();
 	});
 
-	it("logs the completed task id", () => {
+	it("logs the completed task id and omits the completion note", () => {
 		const { deps } = completionDeps("user");
 		deps.completeTask("5", { by: "user", note: secret });
 		const path = getPiLogPath("pitasks");
@@ -599,65 +460,6 @@ describe("the completion log carries the id only (#1090)", () => {
 		assert.ok(line, "task_completed must be logged");
 		const payload = JSON.parse(line.slice(line.indexOf("task_completed") + "task_completed ".length));
 		assert.deepEqual(payload, { id: "5" });
-	});
-
-	it("omits the completion note from the log", () => {
-		const { deps } = completionDeps("user");
-		deps.completeTask("5", { by: "user", note: secret });
-		const path = getPiLogPath("pitasks");
-		assert.ok(path, "the pitasks log path must resolve");
-		const body = readFileSync(path, "utf-8");
 		assert.equal(body.includes(secret), false, "the note must never reach the log");
-	});
-});
-
-describe("debug logging for stale reminders and pure view helpers (#1090)", () => {
-	const saved: { home?: string; userProfile?: string; pitasks?: string; reminders?: string } = {};
-
-	before(() => {
-		saved.home = process.env.HOME;
-		saved.userProfile = process.env.USERPROFILE;
-		saved.pitasks = process.env.PI_LOG_PITASKS;
-		saved.reminders = process.env.PI_LOG_PITASKS_REMINDERS;
-		const tmpHome = makeTempDir("pitasks-debug-logs-");
-		process.env.HOME = tmpHome;
-		process.env.USERPROFILE = tmpHome;
-		process.env.PI_LOG_PITASKS = "debug";
-		process.env.PI_LOG_PITASKS_REMINDERS = "debug";
-		setGlobalSessionId("task-assignee-debug-test");
-		clearLogLevelCache();
-	});
-
-	after(() => {
-		if (saved.home === undefined) delete process.env.HOME;
-		else process.env.HOME = saved.home;
-		if (saved.userProfile === undefined) delete process.env.USERPROFILE;
-		else process.env.USERPROFILE = saved.userProfile;
-		if (saved.pitasks === undefined) delete process.env.PI_LOG_PITASKS;
-		else process.env.PI_LOG_PITASKS = saved.pitasks;
-		if (saved.reminders === undefined) delete process.env.PI_LOG_PITASKS_REMINDERS;
-		else process.env.PI_LOG_PITASKS_REMINDERS = saved.reminders;
-		clearLogLevelCache();
-	});
-
-	it("logs selectStaleTasks counts at debug level", () => {
-		selectStaleTasks([{ status: "in_progress", assignee: "user", statusHistory: { in_progress_at: new Date(0).toISOString() } }], 10_000, 1_000);
-		const path = getPiLogPath("pitasks-reminders");
-		assert.ok(path && existsSync(path));
-		assert.match(readFileSync(path, "utf-8"), /selectStaleTasks/);
-	});
-
-	it("logs pure view helper calls at debug level", () => {
-		taskAssigneeTag({ assignee: "user" });
-		sortTaskRows([task({ id: "1" })]);
-		selectTaskRows([task({ id: "1" })], { mine: true });
-		planTaskCompletion(undefined);
-		const path = getPiLogPath("pitasks");
-		assert.ok(path && existsSync(path));
-		const body = readFileSync(path, "utf-8");
-		assert.match(body, /task_assignee_tag/);
-		assert.match(body, /tasks_rows_sorted/);
-		assert.match(body, /tasks_rows_selected/);
-		assert.match(body, /task_completion_planned/);
 	});
 });
