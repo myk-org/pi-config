@@ -44,6 +44,17 @@ The RED-GREEN-REFACTOR cycle:
 **Iron Law: No production code without a failing test first.**
 If code was written before the test — delete it, start over from the test.
 
+## Test Hygiene / Anti-Patterns (Mandatory)
+
+1. **Table-drive permutations:** Prefer compact table-driven/parametrized tests
+   (`for (const [input, expected] of cases)` / `@pytest.mark.parametrize`) over one
+   `it()`/`def test_*` per permutation or review finding.
+2. **No test theater:** Never re-implement production helpers inline in a test or assert inline arithmetic/tautologies; call the real production entry point.
+3. **Extend existing test files:** Add cases to the module's existing test file instead of creating per-PR micro-files or duplicate `describe` blocks.
+4. **Test behavior, not cosmetics:** Assert state transitions, invariants, and contracts rather than CSS tokens, emojis, favicons, or button-label prose.
+5. **Never grep prose or source to prove runtime behavior:** Do not assert on `.md` documentation text or `.ts`/`.py` source strings as a substitute for executing the code.
+6. **Test public contracts:** Exercise exported interfaces and real boundaries rather than private helpers or standard-library guarantees.
+
 ## Output
 
 - Test suite with clear test names
