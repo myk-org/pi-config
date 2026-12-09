@@ -8,6 +8,9 @@ import { mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import {
+  cosineSimilarity,
+} from "../../../extensions/orchestrator/memory-embeddings.js";
+import {
   closeStateDbs,
   getProjectStateDbPath,
   openStateDb,
@@ -34,6 +37,15 @@ function readSqliteEmbeddings(cwd: string): { pooling: string | null; keys: stri
 // Hardcoding is intentional for regression tests — the test should fail if the
 // threshold is lowered, alerting to a potential regression.
 const DEDUP_THRESHOLD = 0.90;
+
+describe("cosineSimilarity edge cases", () => {
+  it("handles empty, zero-norm, unequal-length, and opposite vectors safely", () => {
+    assert.equal(cosineSimilarity([], []), 0);
+    assert.equal(cosineSimilarity([0, 0, 0], [1, 2, 3]), 0);
+    assert.ok(Math.abs(cosineSimilarity([1, 0, 0], [1, 0]) - 1.0) < 1e-4);
+    assert.ok(Math.abs(cosineSimilarity([1, 0], [-1, 0]) + 1.0) < 1e-4);
+  });
+});
 
 // ── Cache invalidation on pooling change ──
 

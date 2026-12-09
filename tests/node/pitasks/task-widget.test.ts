@@ -10,6 +10,7 @@ import pitasks, {
 } from "../../../extensions/pitasks/index.js";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { TaskStore } from "../../../extensions/pitasks/task-store.js";
+import { registerTaskTools } from "../../../extensions/pitasks/task-tools.js";
 import {
 	TaskWidget,
 	formatBoundAgentsBadge,
@@ -247,6 +248,71 @@ describe("pitasks telemetry bridge", () => {
 		}
 	});
 
+	it("preserves only explicitly active telemetry across extension reload", async () => {
+		const child = process.env.PI_SUBAGENT_CHILD;
+		const dir = makeTempDir("pitasks-reload-telemetry-");
+		const taskPath = join(dir, "tasks.json");
+		const piTasks = process.env.PI_TASKS;
+		const first = new Map<string, Function>();
+		const second = new Map<string, Function>();
+		delete process.env.PI_SUBAGENT_CHILD;
+		process.env.PI_TASKS = taskPath;
+		try {
+			const makeApi = (handlers: Map<string, Function>) => ({ on(name: string, handler: Function) { handlers.set(name, handler); }, registerTool() {}, registerCommand() {}, events: { on() { return () => {}; }, emit() {} } });
+			const context = { ui: { setWidget() {} }, sessionManager: { getSessionId: () => "widget-test" } };
+			pitasks(makeApi(first) as any);
+			await first.get("session_start")!({ reason: "startup" }, context);
+			const active = taskStore.create("Active", "body", createdBy);
+			const other = taskStore.create("Other", "body", createdBy);
+			taskStore.updateTasks([{ id: active.id, fields: { status: "in_progress" } }, { id: other.id, fields: { status: "in_progress" } }]);
+			setTaskTelemetryActive(active.id);
+			pitasks(makeApi(second) as any);
+			await second.get("session_start")!({ reason: "reload" }, context);
+			await second.get("turn_end")!({ message: { role: "assistant", usage: { input: 7, output: 11 } } });
+			assert.equal(taskStore.get(active.id)?.telemetry?.inputTokens, 7);
+			assert.equal(taskStore.get(other.id)?.telemetry?.inputTokens, 0);
+		} finally {
+			second.get("session_shutdown")?.();
+			if (piTasks === undefined) delete process.env.PI_TASKS;
+			else process.env.PI_TASKS = piTasks;
+			if (child === undefined) delete process.env.PI_SUBAGENT_CHILD;
+			else process.env.PI_SUBAGENT_CHILD = child;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("activates telemetry from an isolated cross-module bridge instance", async () => {
+		const child = process.env.PI_SUBAGENT_CHILD;
+		const dir = makeTempDir("pitasks-isolated-bridge-");
+		const taskPath = join(dir, "tasks.json");
+		const piTasks = process.env.PI_TASKS;
+		const handlers = new Map<string, Function>();
+		delete process.env.PI_SUBAGENT_CHILD;
+		process.env.PI_TASKS = taskPath;
+		try {
+			const api = { on(name: string, handler: Function) { handlers.set(name, handler); }, registerTool() {}, registerCommand() {}, events: { on() { return () => {}; }, emit() {} } };
+			pitasks(api as any);
+			await handlers.get("session_start")!({ reason: "startup" }, { ui: { setWidget() {} }, sessionManager: { getSessionId: () => "widget-test" } });
+			const task = taskStore.create("Delegated", "body", createdBy);
+			taskStore.update(task.id, { status: "in_progress" });
+			const isolatedPath = "../../../extensions/pitasks/index.js?isolated-bridge-instance=1";
+			const isolatedInstance: typeof import("../../../extensions/pitasks/index.js") = await import(isolatedPath);
+			assert.equal(isolatedInstance.taskStore, undefined);
+			isolatedInstance.setTaskTelemetryActive(task.id, true, "widget-test");
+			await handlers.get("turn_end")!({ message: { role: "assistant", usage: { input: 13, output: 29 } } });
+			assert.equal(taskStore.get(task.id)?.telemetry?.inputTokens, 13);
+			assert.equal(taskStore.get(task.id)?.telemetry?.outputTokens, 29);
+		} finally {
+			handlers.get("session_shutdown")?.();
+			resetSessionBridge({ all: true });
+			if (piTasks === undefined) delete process.env.PI_TASKS;
+			else process.env.PI_TASKS = piTasks;
+			if (child === undefined) delete process.env.PI_SUBAGENT_CHILD;
+			else process.env.PI_SUBAGENT_CHILD = child;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("attributes a resumed turn only to the task active before shutdown", async () => {
 		const child = process.env.PI_SUBAGENT_CHILD;
 		const dir = makeTempDir("pitasks-resume-telemetry-");
@@ -391,6 +457,32 @@ describe("WT-13 pitasks optimizations", () => {
 		} finally {
 			widget.dispose();
 			setLogLevelPin("pitasks", null);
+		}
+	});
+
+	it("TaskList orders tasks via selectTaskRows and formats open blockers cleanly", async () => {
+		const store = new TaskStore();
+		const widget = new TaskWidget(store);
+		const tools = new Map<string, any>();
+		try {
+			registerTaskTools({ registerTool: (tool: any) => { tools.set(tool.name, tool); } } as any, () => store, widget);
+			const t1 = store.create("Done blocker", "b1", createdBy);
+			store.update(t1.id, { status: "completed" });
+			const t2 = store.create("Open blocker", "b2", createdBy);
+			const t3 = store.create("Blocked llm task", "b3", createdBy);
+			store.update(t3.id, { addBlockedBy: [t1.id, t2.id] });
+			const t4 = store.create("User pending task", "b4", createdBy, undefined, undefined, "user");
+			store.update(t4.id, { owner: "alice" });
+			const t5 = store.create("Active llm task", "b5", createdBy);
+			store.update(t5.id, { status: "in_progress" });
+
+			const result = await tools.get("TaskList").execute("call-1", {});
+			const lines = (result.content[0].text as string).split("\n");
+			assert.deepEqual(lines.map((l) => l.split(" ")[0]), [`#${t4.id}`, `#${t2.id}`, `#${t3.id}`, `#${t5.id}`, `#${t1.id}`]);
+			assert.equal(lines[0], `#${t4.id} [pending] [you] User pending task (alice)`);
+			assert.equal(lines[2], `#${t3.id} [pending] [llm] Blocked llm task [blocked by #${t2.id}]`);
+		} finally {
+			widget.dispose();
 		}
 	});
 });

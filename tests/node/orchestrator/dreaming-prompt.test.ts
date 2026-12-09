@@ -17,6 +17,14 @@ describe("dream prompt", () => {
       "Session file: /sessions/abc.jsonl",
     ));
   });
+
+  it("retains pinned/enforced immutability and read-only procedure-queue guards", () => {
+    const prompt = buildDreamPrompt(undefined, "/repo/.pi/memory/topics");
+    assert.ok(prompt.includes("NEVER remove or modify entries marked with *(pinned)*"));
+    assert.ok(prompt.includes("NEVER remove or modify entries marked with *(enforced)*"));
+    assert.ok(prompt.includes("procedure-candidates.jsonl"));
+    assert.match(prompt, /Do NOT edit or rewrite procedure-candidates\.jsonl/);
+  });
 });
 
 interface ParsedShippedSkill {

@@ -1044,6 +1044,18 @@ describe("#1684 COMS core/lazy-reference split", () => {
       assert.equal(e2.systemPromptOptions.sections.orchestrator_rules, base1);
       assert.ok(res2?.message?.content.includes("# Coms Protocol — Detailed Reference"));
       assert.equal(await beforeStart.fn(makeBeforeAgentStartEvent(cwd, "List all COMS peers again"), ctx), undefined);
+
+      // Direct standalone coms_* tool invocation also attaches the detailed reference
+      setComsActive(true, "sess-1684-direct");
+      const { pi: piDirect, handlers: hDirect } = makeMockPi();
+      registerRules(piDirect);
+      const directCtx = { cwd, sessionManager: { getSessionId: () => "sess-1684-direct" } };
+      await getHandler(hDirect, "tool_call").fn({ type: "tool_call", toolCallId: "tc-coms-1", toolName: "coms_peers", input: {} }, directCtx);
+      const directRes = await getHandler(hDirect, "tool_result").fn(
+        { type: "tool_result", toolCallId: "tc-coms-1", toolName: "coms_peers", input: {}, content: [{ type: "text", text: "no peers" }] },
+        directCtx,
+      );
+      assert.ok(directRes?.content[1]?.text.includes("# Coms Protocol — Detailed Reference"));
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }

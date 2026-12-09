@@ -146,7 +146,7 @@ describe("advisor / watchdog (#1419, #1471)", () => {
     rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it("validates advisor schema/model specs, picker preserve/clear, eligibility gates, and model resolution", () => {
+  it("validates advisor schema keys and advisor_model provider/model-id specs", () => {
     assert.equal(SETTINGS_KEYS.advisor_enabled?.default, false);
     assert.equal(SETTINGS_KEYS.advisor_interval_turns?.default, 5);
     assert.deepEqual(parseAdvisorModelSpec("openrouter/anthropic/claude-sonnet-4-5"), { provider: "openrouter", model: "anthropic/claude-sonnet-4-5" });
@@ -156,8 +156,9 @@ describe("advisor / watchdog (#1419, #1471)", () => {
       assert.equal(parseAdvisorModelSpec(bad), null);
       assert.equal(validateSetting("advisor_model", bad).ok, false);
     }
+  });
 
-    // Picker formatting + preserve/clear
+  it("preserves or clears advisor_model via the settings TUI picker", () => {
     const sub = resolveModelKeySubmenu("advisor_model", [
       { value: "claude-sonnet-4-5", label: "claude-sonnet-4-5", description: "anthropic" },
       { value: "gemini-2.5-flash", label: "gemini-2.5-flash", description: "google" },
@@ -185,8 +186,9 @@ describe("advisor / watchdog (#1419, #1471)", () => {
     clearSub.handleInput?.("\x1b[A");
     clearSub.handleInput?.("\r");
     assert.equal(submitted, "");
+  });
 
-    // Eligibility & model resolution
+  it("gates advisor eligibility by opt-in setting, subagent, and headless mode", () => {
     const tuiCtx = { hasUI: true, mode: "tui" };
     assert.deepEqual(isAdvisorEligible(tmpRoot, tuiCtx), { eligible: false, reason: "disabled" });
     writeProjectSettings({ advisor_enabled: true });
@@ -200,15 +202,23 @@ describe("advisor / watchdog (#1419, #1471)", () => {
     delete process.env.PI_COMS_SUPERVISED_PEER;
     process.env.PI_ADVISOR_ALLOW_HEADLESS = "1";
     assert.equal(isAdvisorEligible(tmpRoot, { hasUI: true, mode: "rpc" }).eligible, true);
+  });
 
+  it("resolves advisor models from setting or session and reports missing model/auth/session errors", () => {
     const sessionModel = makeModel("anthropic", "claude-opus-4-6");
     const flashModel = makeModel("google", "gemini-2.5-flash");
     const reg = { find: (p: string, id: string) => p === "google" && id === "gemini-2.5-flash" ? flashModel : undefined, hasConfiguredAuth: () => true };
-    const r1 = resolveAdvisorModel(tmpRoot, sessionModel, reg as any);
+    const r1 = resolveAdvisorModel(tmpRoot, sessionModel, reg as any, "");
     assert.equal(r1.ok && r1.model.id, "claude-opus-4-6");
-    writeProjectSettings({ advisor_enabled: true, advisor_model: "google/gemini-2.5-flash" });
-    const r2 = resolveAdvisorModel(tmpRoot, sessionModel, reg as any);
+    const r2 = resolveAdvisorModel(tmpRoot, sessionModel, reg as any, "google/gemini-2.5-flash");
     assert.equal(r2.ok && r2.model.id, "gemini-2.5-flash");
+    assert.deepEqual(resolveAdvisorModel(tmpRoot, sessionModel, reg as any, "google/nonexistent"), {
+      ok: false, reason: "model_not_found", requested: "google/nonexistent",
+    });
+    assert.deepEqual(resolveAdvisorModel(tmpRoot, sessionModel, { ...reg, hasConfiguredAuth: () => false } as any, "google/gemini-2.5-flash"), {
+      ok: false, reason: "auth_missing", requested: "google/gemini-2.5-flash",
+    });
+    assert.equal(resolveAdvisorModel(tmpRoot, undefined, reg as any, "").ok, false);
   });
 
   it("enforces read-only zero-tools context, escapes delimiter breakouts across all slots, and parses strict JSON verdicts", () => {
@@ -423,6 +433,32 @@ describe("advisor / watchdog (#1419, #1471)", () => {
     } finally {
       resetSessionBridge({ sessionKey: sid, slot: "humanRelayedPrompts" });
     }
+  });
+
+  it("consumes identical automated then human prompts in FIFO provenance order", async () => {
+    const payloads: string[] = [];
+    const { fire, ctx, waitSettled } = createAdvisorHarness({
+      sessionId: "adv-fifo-identical-text",
+      settings: { advisor_enabled: true, advisor_interval_turns: 1 },
+      completeFn: async (_m, c) => { payloads.push(String(c.messages[0]!.content)); return makeAssistantResponse('{"status":"clean"}'); },
+    });
+    await fire("input", { source: "extension", text: "Cron: status" }, ctx);
+    await fire("input", { source: "interactive", text: "Cron: status" }, ctx);
+
+    await fire("before_agent_start", { messageType: "user", prompt: "Cron: status" }, ctx);
+    const p1 = waitSettled();
+    await fire("turn_end", { turnIndex: 0, outcome: "completed", message: { content: "Auto status" } }, ctx);
+    await p1;
+
+    await fire("before_agent_start", { messageType: "user", prompt: "Cron: status" }, ctx);
+    const p2 = waitSettled();
+    await fire("turn_end", { turnIndex: 1, outcome: "completed", continue: true, message: { content: "Human status", stopReason: "toolUse" } }, ctx);
+    await p2;
+
+    assert.match(payloads[0]!, /"trigger":\s*"cron"/);
+    assert.ok(!payloads[0]!.includes("<user_goal"));
+    assert.match(payloads[1]!, /<user_goal id="[0-9a-f]+">\s*"Cron: status"/);
+    assert.match(payloads[1]!, /"trigger":\s*"human"/);
   });
 
   it("records valid ask_user selections (ignoring errored/cancelled ones) and loads open tasks from bridge or disk with cap & fail-soft", async () => {

@@ -108,6 +108,7 @@ describe("reload-flag", () => {
       await reg.handlers.get("turn_end")!({}, ctx);
       await reg.handlers.get("turn_end")!({}, ctx);
       assert.deepEqual(reg.sent.map((s) => s.text), [RELOAD_COMMAND]);
+      assert.equal(reg.sent[0].options?.expandPromptTemplates, true);
       assert.equal(reg.sent[0].options?.deliverAs, "followUp");
 
       // Command waits for idle before calling reload, parks nonce, consumes flag
@@ -190,6 +191,28 @@ describe("reload-flag", () => {
       writeFileSync(reloadFlagPath(cwd), "nonce-unwedged");
       await reg.handlers.get("turn_end")!({}, ctx);
       assert.equal(reg.sent.length, 1);
+
+      // Corrupt pending cleanup preserves a valid pending published concurrently before rename
+      const reg2 = register();
+      await reg2.handlers.get("session_start")!({ reason: "startup" }, ctx);
+      const valid = JSON.stringify({ nonce: "concurrent-valid", owner: "1:foreign" });
+      writeFileSync(pendingFile, "");
+      rmSync(reloadFlagPath(cwd), { force: true });
+      const origRename = fs.renameSync;
+      let injected = false;
+      t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+        if (String(from) === pendingFile && !injected) {
+          injected = true;
+          writeFileSync(pendingFile, valid);
+        }
+        return origRename(from, to);
+      });
+      syncBuiltinESMExports();
+      await reg2.handlers.get("turn_end")!({}, ctx);
+      assert.equal(injected, true);
+      assert.equal(readFileSync(pendingFile, "utf-8"), valid);
+      assert.equal(reg2.sent.length, 0);
+      await reg2.handlers.get("session_shutdown")!({}, undefined);
       await reg.handlers.get("session_shutdown")!({}, undefined);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
@@ -388,6 +411,45 @@ describe("reload-flag", () => {
     await reg.handlers.get("session_start")!({ reason: "reload" }, ctx);
     assert.equal(readFileSync(reloadDonePath(cwd), "utf-8"), "legacy-nonce");
     assert.equal(readFileSync(legacyPath(cwd, "reload.done"), "utf-8"), "legacy-nonce");
+
+    // Legacy done mirror write error warns without leaving pending behind
+    const records = captureLogs(t);
+    writeFileSync(reloadPendingPath(cwd), JSON.stringify({ nonce: "nonce-erofs", owner: `${process.pid}:test-session` }));
+    const origWrite = fs.writeFileSync;
+    t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: any, ...args: any[]) => {
+      if (String(target).startsWith(path.join(cwd, ".pi", "tmp"))) {
+        throw Object.assign(new Error("legacy EROFS"), { code: "EROFS" });
+      }
+      return (origWrite as any)(target, data, ...args);
+    });
+    syncBuiltinESMExports();
+    await reg.handlers.get("session_start")!({ reason: "reload" }, ctx);
+    assert.equal(readFileSync(reloadDonePath(cwd), "utf-8"), "nonce-erofs");
+    assert.equal(existsSync(reloadPendingPath(cwd)), false);
+    assert.ok(records.some((line) => line.includes("[warn]") && line.includes("reload_legacy_mirror_failed")));
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+
+    // Idle turn_end tick performs at most 3 fs syscalls (1 readdirSync on .pi/run + <=2 existsSync, 0 on .pi/tmp) (#1182)
+    const readdirCalls: string[] = [];
+    const existsCalls: string[] = [];
+    const origReaddir = fs.readdirSync;
+    const origExists = fs.existsSync;
+    t.mock.method(fs, "readdirSync", (target: any, ...args: any[]) => {
+      readdirCalls.push(String(target));
+      return (origReaddir as any)(target, ...args);
+    });
+    t.mock.method(fs, "existsSync", (target: any) => {
+      existsCalls.push(String(target));
+      return origExists(target);
+    });
+    syncBuiltinESMExports();
+    await reg.handlers.get("turn_end")!({}, ctx);
+    assert.equal(readdirCalls.length, 1);
+    assert.equal(readdirCalls[0], path.join(cwd, ".pi", "run"));
+    assert.ok(readdirCalls.length + existsCalls.length <= 3);
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
 
     // Non-participant modes ignore flags
     writeFileSync(reloadFlagPath(cwd), "nonce-protected");

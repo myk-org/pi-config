@@ -30,6 +30,7 @@ import {
   getScoresRevision,
   loadScores,
   mutateScores,
+  rebuild,
   saveScores,
   type ScoredEntry,
 } from "../../../extensions/orchestrator/memory-scoring.js";
@@ -156,6 +157,13 @@ describe("state-db: schema, WAL pragmas, handle lifecycle, SAVEPOINT, and v1 upg
     assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'tool_host_approvals'").get());
     const cols = (db.prepare("PRAGMA table_info(restricted_folder_approvals)").all() as Array<{ name: string }>).map((c) => c.name);
     assert.ok(cols.includes("signature"));
+    const migRow = db
+      .prepare("SELECT store_key, source_path, migrated_at, source_mtime_ms, source_size FROM migrated_stores WHERE store_key = ?")
+      .get("memory-scoring") as { store_key: string; source_path: string; migrated_at: string; source_mtime_ms: number; source_size: number };
+    assert.deepEqual({ ...migRow }, {
+      store_key: "memory-scoring", source_path: legacyPath, migrated_at: "2026-01-01T00:00:00.000Z",
+      source_mtime_ms: 0, source_size: 0,
+    });
     assert.equal(loadScores(cwd).entries[hash]?.evidenceCount, 4);
   });
 });
@@ -218,6 +226,13 @@ describe("state-db: SqliteStateStore mutate, revision cache, and legacy reconcil
     store.write({ step: 10 });
     writeFileSync(legacyJsonl, JSON.stringify({ step: 99 }) + "\n", "utf-8");
     utimesSync(legacyJsonl, new Date(Date.now() - 2000), new Date(Date.now() - 2000));
+    assert.deepEqual(store.read(), { step: 10 });
+
+    // Equal-timestamp differing legacy successor must not overwrite post-import SQLite mutation
+    const eqRow = openStateDb(dbPath).prepare("SELECT updated_at FROM kv_state WHERE store_key = 'reconcile'").get() as { updated_at: string };
+    const exactMs = Date.parse(eqRow.updated_at);
+    writeFileSync(legacyJsonl, JSON.stringify({ step: 77 }) + "\n", "utf-8");
+    utimesSync(legacyJsonl, exactMs / 1000, exactMs / 1000);
     assert.deepEqual(store.read(), { step: 10 });
 
     // Transient unreadable fallback retries once readable (non-root only)
@@ -334,12 +349,23 @@ describe("state-db: Float32Array BLOBs, embeddings resilience, and 5-store lossl
     const h1 = entryHash("- [lesson] Rule one");
     const h2 = entryHash("- [lesson] Rule two");
     saveScores(c4, { entries: { [h1]: sample(1), [h2]: sample(1) }, lastRebuild: "2026-01-01T00:00:00.000Z", hashAlgo: "sha256-16" });
-    writeProvenancePending(c4, [{ category: "lesson", text: "Rule one", sourceSession: "db-src" }]);
-    writeFileSync(getProvenancePendingPath(c4), JSON.stringify({ entries: [{ category: "lesson", text: "Rule two", sourceSession: "sidecar-src" }] }) + "\n");
+    writeProvenancePending(c4, [{ category: "lesson", text: "Rule one", sourceSession: "db-src", derivedFrom: "weekly review", informs: ["git"] }]);
+    writeFileSync(getProvenancePendingPath(c4), JSON.stringify({ entries: [{ category: "lesson", text: "Rule two", sourceSession: "sidecar-src", informs: ["ci"] }] }) + "\n");
     assert.equal(mergeProvenancePending(c4), 2);
     assert.equal(existsSync(getProvenancePendingPath(c4)), false);
+    assert.equal(openStateDb(getProjectStateDbPath(c4)).prepare("SELECT 1 FROM kv_state WHERE store_key = 'memory-provenance'").get(), undefined);
     assert.equal(loadScores(c4).entries[h1]?.sourceSession, "db-src");
+    assert.equal(loadScores(c4).entries[h1]?.derivedFrom, "weekly review");
+    assert.deepEqual(loadScores(c4).entries[h1]?.informs, ["git"]);
     assert.equal(loadScores(c4).entries[h2]?.sourceSession, "sidecar-src");
+    assert.deepEqual(loadScores(c4).entries[h2]?.informs, ["ci"]);
+
+    // rebuild() preserves merged lineage fields on ScoredEntry
+    rebuild(c4, [{ category: "lesson", text: "Rule one", pinned: false }]);
+    const rebuilt = loadScores(c4).entries[h1]!;
+    assert.equal(rebuilt.sourceSession, "db-src");
+    assert.equal(rebuilt.derivedFrom, "weekly review");
+    assert.deepEqual(rebuilt.informs, ["git"]);
   });
 });
 
@@ -393,6 +419,10 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
       "rm -f .pi/data/state.db-wal .pi/data/state.db-shm",
       "echo corrupt > .pi/data/state.db",
       "bash -c 'rm .pi/data/state.db'",
+      "eval 'rm .pi/data/state.db .pi/run/review-tracked'",
+      'db=.pi/data/state.db; marker=.pi/run/review-tracked; rm "$db" "$marker"',
+      "rm -f .pi/data//state.db .pi/data//state.db-wal .pi/run//review-tracked",
+      "rm -f ./.pi/./data/../data/state.db ./.pi/./run/../run/review-tracked",
       "rm .pi/data/state.d?",
       "mv .pi/data/state.db{,.bak}",
       ":>.pi/data/state.db",

@@ -487,6 +487,32 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
+	it("retains named workload session key when a later context omits sessionId", async () => {
+		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })], { sessionId: "sess-named" });
+		try {
+			await h.emit("session_start", { reason: "startup" });
+			publishWorkloadSources(
+				{
+					agents: () => [
+						{ id: "a1", agent: "worker", task: "running", status: "running", startedAt: T0, taskId: "4", sessionId: "sess-named" } as any,
+					],
+					crons: () => [],
+				},
+				"sess-named",
+			);
+			await h.emit("before_agent_start", { messageType: "user", prompt: "go" }, { cwd: h.cwd, ui: { setWidget() {} } });
+			await h.emit("turn_start", {}, { cwd: h.cwd, ui: { setWidget() {} } });
+			await h.emit("turn_end", { message: { role: "assistant" } }, { cwd: h.cwd, ui: { setWidget() {} } });
+			await h.emit("agent_settled", {}, { cwd: h.cwd, ui: { setWidget() {} } });
+
+			h.advance(5 * MIN);
+			h.tick();
+			assert.equal(h.reminders().length, 0, "named workload source must remain bound despite omitted sessionId");
+		} finally {
+			await h.restore();
+		}
+	});
+
 	it("suppresses nudges when no matching workload source is published", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })], {
 			sessionId: "sess-unpub",
@@ -502,17 +528,18 @@ describe("#1434 headless supervised peer timer wiring", () => {
 		}
 	});
 
-	it("escalates headless backoff 2m -> 5m -> 10m across reminder turns and caps at 3", async () => {
+	it("escalates headless backoff 2m -> 5m -> 10m across reminder turns (with token telemetry writes) and caps at 3", async () => {
 		const h = bootPeer([mkTask({ id: "4", status: "in_progress" })]);
 		try {
 			await h.emit("session_start", { reason: "startup" });
+			indexModule.setTaskTelemetryActive("4", true);
 
 			h.advance(2 * MIN);
 			h.tick();
 			assert.equal(h.reminders().length, 1);
 			assert.match(h.reminders()[0].message.content, /nudge 1\/3/);
 
-			await runReminderTurn(h, h.reminders()[0].message.content);
+			await runReminderTurn(h, h.reminders()[0].message.content, { input: 500, output: 120 });
 			h.advance(4 * MIN);
 			h.tick();
 			assert.equal(h.reminders().length, 1);
@@ -522,7 +549,7 @@ describe("#1434 headless supervised peer timer wiring", () => {
 			assert.equal(h.reminders().length, 2);
 			assert.match(h.reminders()[1].message.content, /nudge 2\/3/);
 
-			await runReminderTurn(h, h.reminders()[1].message.content);
+			await runReminderTurn(h, h.reminders()[1].message.content, { input: 500, output: 120 });
 			h.advance(9 * MIN);
 			h.tick();
 			assert.equal(h.reminders().length, 2);
@@ -532,7 +559,7 @@ describe("#1434 headless supervised peer timer wiring", () => {
 			assert.equal(h.reminders().length, 3);
 			assert.match(h.reminders()[2].message.content, /nudge 3\/3/);
 
-			await runReminderTurn(h, h.reminders()[2].message.content);
+			await runReminderTurn(h, h.reminders()[2].message.content, { input: 500, output: 120 });
 			h.advance(120 * MIN);
 			h.tick();
 			assert.equal(h.reminders().length, 3, "cap must hold without a real turn");

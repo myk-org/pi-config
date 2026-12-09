@@ -7,6 +7,15 @@ import { qodoReviewArgumentCompletions } from "../../../extensions/orchestrator/
 import { isolatedChildEnv } from "../helpers/isolated-env.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 
+describe("qodo-review prompt safety boundaries", () => {
+  it("preserves raw argument handoff, default approval, and no-forge boundary", () => {
+    const prompt = readFileSync(new URL("../../../prompts/qodo-review.md", import.meta.url), "utf8");
+    assert.match(prompt, /\$ARGUMENTS/);
+    assert.match(prompt, /ask_user/);
+    assert.match(prompt, /Never commit, push, create a PR/);
+  });
+});
+
 describe("qodo-review autocomplete", () => {
   it("offers all constrained flags and enforces exclusive depth + ticket URL handling", () => {
     assert.deepEqual(

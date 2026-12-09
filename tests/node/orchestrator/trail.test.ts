@@ -181,6 +181,37 @@ describe("Trail prompt-cache stability (#1685), deduplication, repo map, and bud
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("fails retrieval open on timeout, preserves cold budget across failures, switches to warm after success, and re-arms on new session", async () => {
+    const makeCapture = () => {
+      const entries: Array<{ message: string; data: any }> = [];
+      return {
+        logger: { debug(m: string, d: any) { entries.push({ message: m, data: d }); }, info() {}, warn() {}, error() {}, isDebugEnabled: () => true },
+        budgets: () => entries.filter((e) => e.message === "retrieval_budget").map((e) => [e.data.cold, e.data.budgetMs, e.data.attempt]),
+      };
+    };
+
+    // Timeout fails open & keeps cold budget across consecutive failures, then re-arms on new session
+    const c1 = makeCapture();
+    const stalled = register({ graph: async () => "fresh", coldTimeoutMs: 20, retrieve: async () => new Promise(() => {}), logger: c1.logger });
+    const s1 = await start(stalled);
+    const r1 = await stalled.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), s1);
+    assert.match(r1?.message?.content ?? "", /timed out/i);
+    assert.equal(await stalled.handlers.get("tool_call")![0]({ toolName: "bash", input: { command: "rg authentication" } }, s1), undefined);
+    await stalled.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), s1);
+    const s2 = ctx();
+    await stalled.handlers.get("session_start")![0]({ reason: "new" }, s2);
+    await stalled.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), s2);
+    assert.deepEqual(c1.budgets(), [[true, 20, 1], [true, 20, 2], [true, 20, 1]]);
+
+    // Successful retrieval transitions to warm ceiling (2000ms)
+    const c2 = makeCapture();
+    const warm = register({ graph: async () => "fresh", coldTimeoutMs: 1_000, retrieve: async () => ({ pointers: ["src/a.ts:1"] }), logger: c2.logger });
+    const s3 = await start(warm);
+    await warm.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), s3);
+    await warm.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), s3);
+    assert.deepEqual(c2.budgets().map(([cold, ms]) => [cold, ms]), [[true, 1_000], [false, 2_000]]);
+  });
+
   it("shows repo map once per session then redirects, rejects escaping symlinks, and routes telemetry exclusively to injected logger", async () => {
     const root = mapRoot([{ id: "a", name: "a", path: "src/auth.ts" }]);
     const outside = makeTempDir("trail-outside-");
@@ -272,6 +303,20 @@ describe("Trail savings persistence, build locking, child dirty signals, and wir
       assert.equal(trail.acquireBuildLock(root, () => writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "replacement" }), { flag: "wx" }), silentLogger), null);
       assert.equal(JSON.parse(readFileSync(lock, "utf8")).token, "replacement");
       rmSync(lock, { force: true });
+
+      // Failed trail_refresh logs refresh_end at warn with exit code & ok:false
+      const failEvents: Array<{ level: string; message: string; data: any }> = [];
+      const rFail = register({
+        results: [{ code: 3, stderr: "build failed" }],
+        logger: { debug() {}, info(m: string, d: any) { failEvents.push({ level: "info", message: m, data: d }); }, warn(m: string, d: any) { failEvents.push({ level: "warn", message: m, data: d }); }, error() {}, isDebugEnabled: () => false },
+      });
+      const cFail = await start(rFail, ctx(root));
+      assert.match((await rFail.tools.get("trail_refresh")!.execute("id", {}, undefined, undefined, cFail)).content[0].text, /failed|skipped/i);
+      const failEnd = failEvents.filter((e) => e.message === "refresh_end");
+      assert.equal(failEnd.length, 1);
+      assert.equal(failEnd[0]!.level, "warn");
+      assert.equal(failEnd[0]!.data.code, 3);
+      assert.equal(failEnd[0]!.data.ok, false);
 
       // Explicit trail_refresh succeeds after stale edit
       const rOk = register({ results: [{ stdout: "built" }] });

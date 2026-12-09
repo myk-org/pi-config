@@ -5,7 +5,8 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 
 import {
@@ -89,7 +90,7 @@ describe("single settings filename", () => {
 		assert.equal(existsSync(join(other, MIGRATED_NAME)), false);
 	});
 
-	it("refuses corrupt/unreadable legacy files (logging once), blocks writes until repaired, and ignores vanished racers", () => {
+	it("refuses corrupt/unreadable legacy files (logging once), blocks writes until repaired, and ignores vanished racers", (t) => {
 		const legacy = join(piDir, LEGACY_SETTINGS_FILENAME);
 		writeFileSync(legacy, '{ "dco": tru');
 
@@ -110,17 +111,31 @@ describe("single settings filename", () => {
 		mkdirSync(join(dirErr, LEGACY_SETTINGS_FILENAME), { recursive: true });
 		assert.deepEqual(captureLogs(() => migrateLegacySettingsFile(dirErr)).map((e) => e.message), ["settings_legacy_jsonc_corrupt"]);
 
-		// Vanished file between check and read produces no warning
+		// File vanishes between existsSync check and readFileSync inside migrateLegacySettingsFile
 		const raceDir = join(root, "vanished");
 		mkdirSync(raceDir, { recursive: true });
 		const gone = join(raceDir, LEGACY_SETTINGS_FILENAME);
 		writeFileSync(gone, '{"dco":true}');
-		rmSync(gone);
-		const raceLogs = captureLogs(() => {
-			assert.equal(readLegacySettings(gone), null);
-			migrateLegacySettingsFile(raceDir);
+		const origRead = fs.readFileSync;
+		t.mock.method(fs, "readFileSync", (target: any, ...args: any[]) => {
+			if (String(target) === gone) {
+				rmSync(gone, { force: true });
+				throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+			}
+			return (origRead as any)(target, ...args);
 		});
-		assert.deepEqual(raceLogs, []);
+		syncBuiltinESMExports();
+		try {
+			const raceLogs = captureLogs(() => {
+				migrateLegacySettingsFile(raceDir);
+				assert.equal(readLegacySettings(gone), null);
+			});
+			assert.deepEqual(raceLogs, []);
+			assert.equal(existsSync(join(raceDir, JSON_NAME)), false);
+		} finally {
+			t.mock.restoreAll();
+			syncBuiltinESMExports();
+		}
 	});
 
 	it("refuses git-tracked legacy files in project scope (caching the git check) but migrates tracked global dotfiles", () => {

@@ -111,7 +111,7 @@ describe("guardrails — grant, task-scope, durability, and preference filters",
     assert.match(extractPreferences("Do not use pip for installing dependencies, always use uv run")[0]!, /Do not use pip/);
   });
 
-  it("enforces grant, task-scope, and durability gates in addMemoryEntry", async () => {
+  it("enforces grant, task-scope, durability, and marker guardrails without persisting rejected writes", async () => {
     const cases: Array<{
       name: string;
       input: Parameters<typeof addMemoryEntry>[1];
@@ -138,6 +138,7 @@ describe("guardrails — grant, task-scope, durability, and preference filters",
         const res = await addMemoryEntry(cwd, c.input);
         assert.equal(res.status, c.status, `${c.name}: ${res.message}`);
         if (c.msgRe) assert.match(res.message, c.msgRe, c.name);
+        if (c.status === "rejected") assert.equal(readAllTopicEntries(cwd).length, 0, `${c.name} must not persist`);
       });
     }
   });
@@ -215,6 +216,7 @@ describe("contradiction gate — core override, pinning, and NLP scoping table",
       // #955 hyphenated compound discount & equivalence
       { name: "shared brand compound alone coexists", seedCat: "preference", seed: "ALWAYS publish pi-config quietly", pinned: true, addCat: "preference", add: "never mention pi-config loudly", expected: "added" },
       { name: "same-action compound flip conflicts", seedCat: "preference", seed: "never push pi-config releases to npm", addCat: "preference", add: "ALWAYS push pi-config releases to npm", expected: "rejected" },
+      { name: "identical compounds on both sides flip", seed: "never install npm-package globally", add: "always install npm-package globally", expected: "rejected" },
       { name: "compound vs spaced form conflicts", seed: "Never install npm-package globally", add: "It is fine to install npm package globally", expected: "rejected" },
       { name: "different compounds sharing fragment coexist", seedCat: "preference", seed: "Never auto-merge", addCat: "preference", add: "Always auto-deploy", expected: "added" },
       { name: "compound permission hits standalone ban", seedCat: "preference", seed: "Never deploy", addCat: "preference", add: "Always deploy-staging", expected: "rejected" },
