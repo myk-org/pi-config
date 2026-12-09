@@ -2072,33 +2072,46 @@ describe("dangerous command allowlist — gate level (#949 / #963 / #1664 / #166
     }
   });
 
-  it("routes absolute, tilde, single-quoted, quoted-space, and git-rm commands past the rewrite rule to normal prompting (#963)", async () => {
-    for (const cmd of [
-      "rm -rf /var/lib/precious-data",
-      "rm -rf '/home/$USER/build'",
-      'rm -rf "/var/My Dir"',
-      "rm -rf ~/scratch/build-artifacts",
-      "git rm -r --cached build",
-      'git commit -m "chore: rm -rf build dir"',
-    ]) {
-      promptCalls.length = 0;
-      const res = await runBash(cmd);
-      assert.ok(!res || !/ABSOLUTE/.test(res.reason ?? ""), `must not hit ABSOLUTE rewrite block: ${cmd}`);
+  it("routes absolute, tilde, single-quoted, quoted-space, find -delete, and xargs rm to the normal dangerous prompt (#963)", async () => {
+    // Each of these passes the ABSOLUTE rewrite rule and reaches the normal
+    // dangerous confirmation prompt (approved once -> allowed, never ABSOLUTE).
+    // Use a cwd outside /tmp so lexical path resolution of ~/scratch/... does not
+    // land under /tmp and hit the /tmp/<subpath> silent scratch exemption.
+    const savedCwd = cwd;
+    cwd = "/var/non-tmp-repo";
+    choice = "Yes — run once";
+    try {
+      for (const cmd of [
+        "rm -rf /var/lib/precious-data",
+        "rm -rf '/home/$USER/build'",
+        'rm -rf "/var/My Dir"',
+        "rm -rf ~/scratch/build-artifacts",
+        "find . -name '*.log' -delete",
+        "find . -name '*.log' | xargs rm -rf",
+        "git rm -r --cached build",
+      ]) {
+        promptCalls.length = 0;
+        const res = await runBash(cmd);
+        assert.equal(res?.block, undefined, `expected prompt-approved run, got: ${JSON.stringify(res)} (${cmd})`);
+        assert.equal(promptCalls.length, 1, `expected normal dangerous prompt for: ${cmd}`);
+      }
+    } finally {
+      cwd = savedCwd;
     }
+
+    // git commit mentioning rm -rf hits the git-expert guard, never the ABSOLUTE rewrite rule
     promptCalls.length = 0;
-    await runBash("rm -rf /var/lib/precious-data");
-    assert.equal(promptCalls.length, 1);
+    const gitCommit = await runBash('git commit -m "chore: rm -rf build dir"');
+    assert.equal(gitCommit?.block, true);
+    assert.match(gitCommit.reason, /git-expert/);
+    assert.doesNotMatch(gitCommit.reason, /ABSOLUTE/);
   });
 
-  it("leaves non-recursive rm, find -delete, xargs rm, echo operands, and bash -n (with hashed audit log) exempt (#963)", async () => {
+  it("leaves non-recursive rm, echo operands, and bash -n (with hashed audit log) exempt (#963)", async () => {
     for (const cmd of ["rm notes.txt", "echo -- rm -rf x"]) {
       const res = await runBash(cmd);
       assert.equal(res?.block, undefined, cmd);
       assert.equal(promptCalls.length, 0, cmd);
-    }
-    for (const cmd of ["find . -name '*.log' -delete", "find . -name '*.log' | xargs rm -rf"]) {
-      const res = await runBash(cmd);
-      assert.ok(!res || !/ABSOLUTE/.test(res.reason ?? ""), cmd);
     }
     const logPath = getPiLogPath("enforcement");
     const before = logPath && existsSync(logPath) ? readFileSync(logPath, "utf-8").length : 0;

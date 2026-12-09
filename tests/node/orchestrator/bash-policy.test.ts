@@ -53,7 +53,7 @@ afterEach(() => {
   clearSettingsCache();
 });
 
-describe("DANGEROUS_RULES & evaluateFileWritePolicy", () => {
+describe("DANGEROUS_RULES unified registry", () => {
   it("derives DANGEROUS arrays with exact positional alignment", () => {
     assert.equal(DANGEROUS.length, DANGEROUS_RULES.length);
     assert.equal(DANGEROUS_LABELS.length, DANGEROUS_RULES.length);
@@ -67,8 +67,10 @@ describe("DANGEROUS_RULES & evaluateFileWritePolicy", () => {
       assert.equal(dangerousPatternExplanation(rule.pattern), rule.explanation);
     }
   });
+});
 
-  it("blocks direct writes to project settings or git config while allowing ordinary source files", () => {
+describe("evaluateFileWritePolicy", () => {
+  it("blocks protected config writes while allowing ordinary source files", () => {
     const dir = makeTempDir("pi-bash-policy-fw-");
     const settingsRes = evaluateFileWritePolicy(".pi/pi-config-settings.json", dir);
     assert.ok(settingsRes?.block);
@@ -82,49 +84,64 @@ describe("DANGEROUS_RULES & evaluateFileWritePolicy", () => {
   });
 });
 
-describe("evaluateBashPolicy core quoting, dangerous commands & workflow guards", () => {
-  it("handles heredocs, quoting, subshell danger, noexec checks, and scratch rm exemptions", async () => {
-    const dir = makeTempDir("pi-bash-policy-shell-");
+describe("evaluateBashPolicy quoting, dangerous commands & workflow guards", () => {
+  it("allows benign heredocs, quoted searches, bash -n checks, and .pi/tmp rm", async () => {
+    const dir = makeTempDir("pi-bash-policy-allow-");
     mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
-
-    for (const opts of [
-      { command: "cat <<'EOF'\nrun git commit -m 'example'\nEOF", agentName: "worker" },
-      { command: "grep -rn 'sudo rm -rf /' src/", ui: null },
-      { command: "bash -n scripts/deploy.sh", ui: null },
-      { command: `rm -rf ${join(dir, ".pi", "tmp", "run1")}`, ui: null },
-    ]) {
+    for (const [guard, opts] of [
+      ["heredoc body", { command: "cat <<'EOF'\nrun git commit -m 'example'\nEOF", agentName: "worker" }],
+      ["single-quoted grep", { command: "grep -rn 'sudo rm -rf /' src/", ui: null }],
+      ["bash -n noexec", { command: "bash -n scripts/deploy.sh", ui: null }],
+      ["project .pi/tmp rm", { command: `rm -rf ${join(dir, ".pi", "tmp", "run1")}`, ui: null }],
+    ] as const) {
       const res = await evaluateBashPolicy({ cwd: dir, ...opts });
-      assert.equal(res.action, "allow", opts.command);
-    }
-
-    const blockedCases: [Parameters<typeof evaluateBashPolicy>[0], RegExp][] = [
-      [{ command: "cat <<'EOF'\nnotes\nEOF\ngit commit -m 'real'", cwd: dir, agentName: "worker" }, /git-expert/],
-      [{ command: 'echo "checking $(rm -rf /var/tmp/x)"', cwd: dir, ui: null }, /Dangerous command blocked/],
-      [{ command: "sudo systemctl restart nginx", cwd: dir, ui: null }, /no UI for confirmation/],
-      [{ command: "while true; do sleep 65; echo polling; done", cwd: dir }, /Polling loop with sleep 65s blocked/],
-      [{ command: "GIT_AUTHOR_NAME=Bot git commit -m 'forged'", cwd: dir, agentName: "git-expert" }, /Git identity override blocked/],
-      [{ command: "docker ps", cwd: dir, inContainer: true }, /forbidden inside a container/i],
-      [{ command: "podman ps", cwd: dir, inContainer: true }, /forbidden inside a container/i],
-    ];
-    for (const [req, pat] of blockedCases) {
-      const res = await evaluateBashPolicy(req);
-      assert.equal(res.action, "block", req.command);
-      assert.match(res.reason, pat, req.command);
-      if (req.command === "docker ps") assert.doesNotMatch(res.reason, /docker-safe/);
-    }
-
-    // Outside container podman is allowed; repeated identical commands are allowed; reviews poll strips timeout
-    assert.equal((await evaluateBashPolicy({ command: "podman ps", cwd: dir, inContainer: false })).action, "allow");
-    const poll = await evaluateBashPolicy({ command: "uvx myk-pi-tools@latest reviews poll 123", cwd: dir, hasTimeout: true });
-    assert.equal(poll.action, "allow");
-    assert.equal(poll.stripTimeout, true);
-    for (let i = 0; i < 5; i++) {
-      assert.equal((await evaluateBashPolicy({ command: "git status", cwd: dir })).action, "allow");
+      assert.equal(res.action, "allow", `${guard}: ${opts.command}`);
     }
   });
 
-  it("enforces interactive dangerous prompts: relative rm block, session reuse, and stdin-fed run-once limit", async () => {
-    const dir = makeTempDir("pi-bash-policy-danger-");
+  it("blocks dangerous commands, post-heredoc commits, polling loops, and git identity overrides", async () => {
+    const dir = makeTempDir("pi-bash-policy-block-");
+    const blockedCases: [string, Parameters<typeof evaluateBashPolicy>[0], RegExp][] = [
+      ["post-heredoc non-git-expert commit", { command: "cat <<'EOF'\nnotes\nEOF\ngit commit -m 'real'", cwd: dir, agentName: "worker" }, /git-expert/],
+      ["double-quoted subshell rm", { command: 'echo "checking $(rm -rf /var/tmp/x)"', cwd: dir, ui: null }, /Dangerous command blocked/],
+      ["headless dangerous command", { command: "sudo systemctl restart nginx", cwd: dir, ui: null }, /no UI for confirmation/],
+      ["long polling sleep loop", { command: "while true; do sleep 65; echo polling; done", cwd: dir }, /Polling loop with sleep 65s blocked/],
+      ["git identity env override", { command: "GIT_AUTHOR_NAME=Bot git commit -m 'forged'", cwd: dir, agentName: "git-expert" }, /Git identity override blocked/],
+    ];
+    for (const [guard, req, pat] of blockedCases) {
+      const res = await evaluateBashPolicy(req);
+      assert.equal(res.action, "block", `${guard}: ${req.command}`);
+      assert.match(res.reason, pat, `${guard}: ${req.command}`);
+    }
+  });
+
+  it("blocks docker/podman inside containers without referencing removed docker-safe and allows them outside", async () => {
+    const dir = makeTempDir("pi-bash-policy-ctr-");
+    for (const command of ["docker ps", "podman ps"]) {
+      const res = await evaluateBashPolicy({ command, cwd: dir, inContainer: true });
+      assert.equal(res.action, "block", `in-container: ${command}`);
+      assert.match(res.reason, /forbidden inside a container/i, command);
+      assert.doesNotMatch(res.reason, /docker-safe/, command);
+    }
+    assert.equal((await evaluateBashPolicy({ command: "podman ps", cwd: dir, inContainer: false })).action, "allow");
+  });
+
+  it("strips timeout on myk-pi-tools reviews poll", async () => {
+    const dir = makeTempDir("pi-bash-policy-poll-");
+    const poll = await evaluateBashPolicy({ command: "uvx myk-pi-tools@latest reviews poll 123", cwd: dir, hasTimeout: true });
+    assert.equal(poll.action, "allow");
+    assert.equal(poll.stripTimeout, true);
+  });
+
+  it("allows repeated identical commands without blocking", async () => {
+    const dir = makeTempDir("pi-bash-policy-repeat-");
+    for (let i = 0; i < 5; i++) {
+      assert.equal((await evaluateBashPolicy({ command: "git status", cwd: dir })).action, "allow", `run #${i + 1}`);
+    }
+  });
+
+  it("blocks relative recursive rm before prompting", async () => {
+    const dir = makeTempDir("pi-bash-policy-relrm-");
     let prompted = false;
     const relRm = await evaluateBashPolicy({
       command: "rm -rf build/output",
@@ -140,7 +157,10 @@ describe("evaluateBashPolicy core quoting, dangerous commands & workflow guards"
     assert.equal(relRm.action, "block");
     assert.match(relRm.reason, /ABSOLUTE paths/);
     assert.equal(prompted, false);
+  });
 
+  it("reuses session approval on subsequent identical dangerous runs", async () => {
+    const dir = makeTempDir("pi-bash-policy-sess-");
     let selectCalls = 0;
     const sessionUi: BashPolicyUi = {
       select: async (_title, options) => {
@@ -152,7 +172,10 @@ describe("evaluateBashPolicy core quoting, dangerous commands & workflow guards"
     assert.equal((await evaluateBashPolicy({ command: "sudo systemctl status nginx", cwd: dir, sessionId: "s1", ui: sessionUi })).action, "allow");
     assert.equal((await evaluateBashPolicy({ command: "sudo systemctl status nginx", cwd: dir, sessionId: "s1", ui: sessionUi })).action, "allow");
     assert.equal(selectCalls, 1);
+  });
 
+  it("restricts stdin-fed bare shells to run-once confirmation", async () => {
+    const dir = makeTempDir("pi-bash-policy-stdin-");
     const stdinShell = await evaluateBashPolicy({
       command: "echo hi | bash",
       cwd: dir,
@@ -169,25 +192,44 @@ describe("evaluateBashPolicy core quoting, dangerous commands & workflow guards"
     assert.match(stdinShell.reason, /Blocked by user/);
   });
 
-  it("enforces git staging, --no-verify, protected branches, and review-loop commit gate", async () => {
-    const featDir = makeTempDir("pi-bash-policy-git-");
+  it("blocks bulk and forced git staging", async () => {
+    const featDir = makeTempDir("pi-bash-policy-stage-");
     initRepo(featDir, "feat/test");
+    for (const [guard, command, pat] of [
+      ["bulk add", "git add .", /git add \./],
+      ["force add", "git add -f ignored.log", /--force/],
+    ] as const) {
+      const res = await evaluateBashPolicy({ command, cwd: featDir, agentName: "git-expert" });
+      assert.equal(res.action, "block", guard);
+      assert.match(res.reason, pat, guard);
+    }
+  });
+
+  it("blocks git commit --no-verify", async () => {
+    const featDir = makeTempDir("pi-bash-policy-noverify-");
+    initRepo(featDir, "feat/test");
+    const res = await evaluateBashPolicy({ command: "git commit --no-verify -m 'skip hooks'", cwd: featDir, agentName: "git-expert" });
+    assert.equal(res.action, "block");
+    assert.match(res.reason, /--no-verify/);
+  });
+
+  it("blocks commits and pushes targeting protected main branch", async () => {
     const mainDir = makeTempDir("pi-bash-policy-main-");
     initRepo(mainDir, "main");
+    const commitRes = await evaluateBashPolicy({ command: "git commit -m 'direct commit'", cwd: mainDir, agentName: "git-expert" });
+    assert.equal(commitRes.action, "block");
+    assert.match(commitRes.reason, /Cannot commit to 'main'/);
 
-    const cases: [string, string, RegExp][] = [
-      [featDir, "git add .", /git add \./],
-      [featDir, "git add -f ignored.log", /--force/],
-      [featDir, "git commit --no-verify -m 'skip hooks'", /--no-verify/],
-      [mainDir, "git commit -m 'direct commit'", /Cannot commit to 'main'/],
-      [featDir, "git push origin HEAD:main", /Cannot push to 'main'/],
-    ];
-    for (const [cwd, command, pat] of cases) {
-      const res = await evaluateBashPolicy({ command, cwd, agentName: "git-expert" });
-      assert.equal(res.action, "block", command);
-      assert.match(res.reason, pat, command);
-    }
+    const featDir = makeTempDir("pi-bash-policy-push-");
+    initRepo(featDir, "feat/test");
+    const pushRes = await evaluateBashPolicy({ command: "git push origin HEAD:main", cwd: featDir, agentName: "git-expert" });
+    assert.equal(pushRes.action, "block");
+    assert.match(pushRes.reason, /Cannot push to 'main'/);
+  });
 
+  it("invokes checkReviewLoopCommit gate for git-expert commits", async () => {
+    const featDir = makeTempDir("pi-bash-policy-review-");
+    initRepo(featDir, "feat/test");
     const reviewGate = await evaluateBashPolicy({
       command: "git commit -m 'unreviewed'",
       cwd: featDir,
@@ -198,11 +240,11 @@ describe("evaluateBashPolicy core quoting, dangerous commands & workflow guards"
     assert.equal(reviewGate.reason, "Review loop incomplete");
   });
 
-  it("handles commit_trailer, DCO --signoff, placeholder refusal, -F checks, and interactive trailer caching", async () => {
+  it("injects commit_trailer, refuses placeholders, and verifies -F message files", async () => {
     const dir = makeTempDir("pi-bash-policy-trailer-");
     initRepo(dir, "feat/trailer");
-
     writeProjectSettings(dir, { commit_trailer: "Assisted-by", dco: false });
+
     const injected = await evaluateBashPolicy({ command: 'git commit -m "feat: add policy"', cwd: dir, agentName: "git-expert", ctxModelId: "test-model-1" });
     assert.equal(injected.action, "allow");
     assert.match(injected.modifiedCommand ?? "", /Assisted-by: PI \(/);
@@ -223,13 +265,20 @@ describe("evaluateBashPolicy core quoting, dangerous commands & workflow guards"
     });
     assert.equal(sameCallWrite.action, "block");
     assert.match(sameCallWrite.reason, /writes .* and commits it in the same call/);
+  });
 
+  it("injects --signoff when dco is enabled", async () => {
+    const dir = makeTempDir("pi-bash-policy-dco-");
+    initRepo(dir, "feat/dco");
     writeProjectSettings(dir, { commit_trailer: false, dco: true });
     const signed = await evaluateBashPolicy({ command: 'git commit -m "feat: signed"', cwd: dir, agentName: "git-expert" });
     assert.equal(signed.action, "allow");
     assert.match(signed.modifiedCommand ?? "", /git commit --signoff /);
+  });
 
-    // Interactive multi-trailer selection cached across commits
+  it("caches interactive multi-trailer selection across commits", async () => {
+    const dir = makeTempDir("pi-bash-policy-multiselect-");
+    initRepo(dir, "feat/multiselect");
     writeProjectSettings(dir, { commit_trailer: "Assisted-by,Co-authored-by", dco: false });
     let cached: string | null = null;
     let promptCount = 0;

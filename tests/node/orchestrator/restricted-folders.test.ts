@@ -138,14 +138,16 @@ afterEach(() => {
 });
 
 describe("restricted_folders schema, agent-edit protection & tamper-resistant floor (#1416)", () => {
-  it("declares schema without env override, blocks direct/@/fragmented agent writes, and refuses browser edits", async () => {
+  it("declares restricted_folders as string_list under Enforcement without env override", () => {
     const def = SETTINGS_KEYS.restricted_folders;
     assert.ok(def);
     assert.equal(def.type, "string_list");
     assert.deepEqual(def.default, []);
     assert.equal(def.env, undefined);
     assert.equal(def.group, "Enforcement");
+  });
 
+  it("blocks direct, @-prefixed, fragmented bash, and browser edits to restricted_folders", async () => {
     const cwd = trackTempDir("rf-protect-");
     const projSettings = path.join(cwd, ".pi", "pi-config-settings.json");
     const direct = evaluateFileWritePolicy(projSettings, cwd);
@@ -165,7 +167,7 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
     assert.match(browserErr!, /terminal settings editor/);
   });
 
-  it("pins floor against external overwrites, unrelated updates, and other projects while honoring authorized updateSetting()", () => {
+  it("retains pinned floor against external overwrites and unrelated updates while honoring authorized updateSetting()", () => {
     const { cwd: projA, projSettings: settingsA } = setupFloorProject("rf-floor-a-", ["secrets/prod"], { git: true });
     const subdir = path.join(projA, "packages", "sub");
     fs.mkdirSync(subdir, { recursive: true });
@@ -186,21 +188,29 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
     // Authorized updateSetting from nested subdirectory clears shared repo root floor
     assert.equal(updateSetting(subdir, "project", "restricted_folders", []).ok, true);
     assert.deepEqual(loadRestrictedFolders(projA), []);
+  });
 
-    // Project isolation: clearing Project A never weakens Project B
-    const projB = trackTempDir("rf-floor-b-");
+  it("keeps Project B floor intact when Project A removes an active restricted folder", () => {
+    const { cwd: projA } = setupFloorProject("rf-iso-a-", ["a-sec"]);
+    const projB = trackTempDir("rf-iso-b-");
     fs.mkdirSync(path.join(projB, ".pi"), { recursive: true });
-    fs.writeFileSync(path.join(projB, ".pi", "pi-config-settings.json"), JSON.stringify({ restricted_folders: ["b-sec"] }));
+    const settingsB = path.join(projB, ".pi", "pi-config-settings.json");
+    fs.writeFileSync(settingsB, JSON.stringify({ restricted_folders: ["b-sec"] }));
     clearSettingsCache();
+
+    // Pin BOTH floors before performing the active removal in Project A
+    assert.deepEqual(loadRestrictedFolders(projA), ["a-sec"]);
     assert.deepEqual(loadRestrictedFolders(projB), ["b-sec"]);
+
     assert.equal(updateSetting(projA, "project", "restricted_folders", []).ok, true);
-    fs.writeFileSync(path.join(projB, ".pi", "pi-config-settings.json"), JSON.stringify({ restricted_folders: [] }));
+    assert.deepEqual(loadRestrictedFolders(projA), []);
+
+    fs.writeFileSync(settingsB, JSON.stringify({ restricted_folders: [] }));
     clearSettingsCache();
     assert.deepEqual(loadRestrictedFolders(projB), ["b-sec"]);
   });
 
-  it("honors cross-process HMAC attestation, fails closed on write errors, prevents replay, and handles overlapping saves", () => {
-    // Cross-process removal accepted via HMAC attestation
+  it("honors cross-process removal via HMAC attestation and handles overlapping saves", () => {
     const { cwd: xproc } = setupFloorProject("rf-floor-xproc-", ["secrets/prod"], { git: true });
     assert.deepEqual(loadRestrictedFolders(xproc), ["secrets/prod"]);
     const procBFloor = snapshotRestrictedFoldersFloorForTests();
@@ -209,7 +219,17 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
     clearSettingsCache();
     assert.deepEqual(loadRestrictedFolders(xproc), []);
 
-    // Attestation write failure (key path is a directory) keeps local floor pinned
+    const { cwd: overlapRepo } = setupFloorProject("rf-floor-overlap-", ["secrets/a", "secrets/b"]);
+    assert.deepEqual(loadRestrictedFolders(overlapRepo), ["secrets/a", "secrets/b"]);
+    const readerFloor = snapshotRestrictedFoldersFloorForTests();
+    assert.equal(updateSetting(overlapRepo, "project", "restricted_folders", ["secrets/a"]).ok, true);
+    assert.equal(updateSetting(overlapRepo, "project", "restricted_folders", []).ok, true);
+    restoreRestrictedFoldersFloorForTests(readerFloor);
+    clearSettingsCache();
+    assert.deepEqual(loadRestrictedFolders(overlapRepo), []);
+  });
+
+  it("fails closed when HMAC attestation write fails and prevents replaying stale empty-list attestations", () => {
     const failDir = trackTempDir("rf-floor-fail-");
     const blockingDir = path.join(failDir, "unwritable-key-dir");
     fs.mkdirSync(blockingDir, { recursive: true });
@@ -219,7 +239,6 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
     clearSettingsCache();
     assert.deepEqual(loadRestrictedFolders(failRepo), ["secrets/prod"]);
 
-    // Older empty-list attestation cannot be replayed after folder is restored externally
     const { cwd: replayRepo, projSettings: replaySettings } = setupFloorProject("rf-floor-replay-", ["secrets/prod"]);
     assert.deepEqual(loadRestrictedFolders(replayRepo), ["secrets/prod"]);
     assert.equal(updateSetting(replayRepo, "project", "restricted_folders", []).ok, true);
@@ -230,16 +249,6 @@ describe("restricted_folders schema, agent-edit protection & tamper-resistant fl
     fs.writeFileSync(replaySettings, JSON.stringify({ restricted_folders: [] }));
     clearSettingsCache();
     assert.deepEqual(loadRestrictedFolders(replayRepo), ["secrets/prod"]);
-
-    // Overlapping authorized updates attest the latest generation cleanly
-    const { cwd: overlapRepo } = setupFloorProject("rf-floor-overlap-", ["secrets/a", "secrets/b"]);
-    assert.deepEqual(loadRestrictedFolders(overlapRepo), ["secrets/a", "secrets/b"]);
-    const readerFloor = snapshotRestrictedFoldersFloorForTests();
-    assert.equal(updateSetting(overlapRepo, "project", "restricted_folders", ["secrets/a"]).ok, true);
-    assert.equal(updateSetting(overlapRepo, "project", "restricted_folders", []).ok, true);
-    restoreRestrictedFoldersFloorForTests(readerFloor);
-    clearSettingsCache();
-    assert.deepEqual(loadRestrictedFolders(overlapRepo), []);
   });
 
   it("unions global restricted_folders with project entries so project settings cannot shadow globals", () => {

@@ -77,14 +77,19 @@ afterEach(() => {
   }
 });
 
-describe("SecretVault schema, collection & redaction (#1413)", () => {
-  it("declares secret_obfuscation schema and collects secret env vars (>=8 chars, longest-first) while excluding identity/askpass/socket vars", () => {
+describe("secret_obfuscation settings schema (#1413)", () => {
+  it("declares secret_obfuscation bool setting under Security", () => {
     const def = SETTINGS_KEYS.secret_obfuscation;
     assert.ok(def);
     assert.equal(def.type, "bool");
     assert.equal(def.default, false);
     assert.equal(def.env, "PI_SECRET_OBFUSCATION");
     assert.equal(def.group, "Security");
+  });
+});
+
+describe("SecretVault collection & redaction (#1413)", () => {
+  it("collects secret env vars (>=8 chars, longest-first) while excluding identity, askpass, and socket vars", () => {
     assert.equal(MIN_SECRET_LENGTH, 8);
 
     const ghVal = ["gh", "val", "unit", "12345"].join("_");
@@ -240,8 +245,13 @@ describe("SecretVault schema, collection & redaction (#1413)", () => {
     assert.match(pObf, /^key=\$\$ACME_[a-f0-9]{10}\$\$$/);
     assert.equal(vault.restoreText(pObf), "key=ACME_ABCDEF123456");
 
-    assert.equal(vault.restoreText(vault.obfuscateText(`item=${oneWayLit}`)), "item=[SCRUBBED]");
-    assert.equal(vault.restoreText(vault.obfuscateText("id=SSN-123-45-6789")), `id=${fakePh}`);
+    const rLit = vault.obfuscateText(`item=${oneWayLit}`);
+    assert.equal(rLit, "item=[SCRUBBED]");
+    assert.equal(vault.restoreText(rLit), "item=[SCRUBBED]");
+
+    const rReg = vault.obfuscateText("id=SSN-123-45-6789");
+    assert.equal(rReg, `id=${fakePh}`);
+    assert.equal(vault.restoreText(rReg), `id=${fakePh}`);
 
     const rUrl = vault.obfuscateText(makeUrlWithCred("postgres", "alice", urlOneWay, "db.local/app"));
     assert.equal(rUrl, "postgres://alice:[REDACTED]@db.local/app");

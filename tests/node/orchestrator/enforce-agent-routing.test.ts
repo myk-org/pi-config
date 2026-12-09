@@ -125,7 +125,16 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     rmSync(globalDir, { recursive: true, force: true });
   });
 
-  it("enforces mode selection (off, overrides per specialist/provider/null/agent_model, all) and subagent bypass", () => {
+  function assertBlocked(
+    res: ReturnType<typeof checkSpecialistDelegationBlock>,
+    pattern: RegExp,
+    label: string,
+  ): void {
+    assert.ok(res && "block" in res, `expected block for: ${label}`);
+    assert.match(res.reason, pattern, label);
+  }
+
+  it("enforces off, overrides (per specialist/provider/null/agent_model), and all modes", () => {
     writeProjectSettings({
       enforce_agent_routing: "off",
       agent_model: "gemini-2.5-flash",
@@ -143,8 +152,8 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
       enforce_agent_routing: "overrides",
       agent_overrides: { "test-runner": { model: "fast-model" }, "github-expert": { provider: "google" } },
     });
-    assert.match(checkSpecialistDelegationBlock("pytest -q", repoDir)?.reason ?? "", /subagent\(agent="test-runner"/);
-    assert.match(checkSpecialistDelegationBlock("gh issue view 1648", repoDir)?.reason ?? "", /subagent\(agent="github-expert"/);
+    assertBlocked(checkSpecialistDelegationBlock("pytest -q", repoDir), /subagent\(agent="test-runner"/, "overrides test-runner");
+    assertBlocked(checkSpecialistDelegationBlock("gh issue view 1648", repoDir), /subagent\(agent="github-expert"/, "overrides github-expert");
     assert.equal(checkSpecialistDelegationBlock("git add foo.ts", repoDir), undefined);
 
     // Null-only override does not trigger blocking
@@ -162,8 +171,10 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
         assert.ok(res && "block" in res, cmd);
       }
     }
+  });
 
-    // Subagent bypass via env or option
+  it("bypasses delegation checks for subagent children via option or PI_SUBAGENT_CHILD", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
     assert.equal(checkSpecialistDelegationBlock("pytest -q", repoDir, { isSubagentChild: true }), undefined);
     process.env.PI_SUBAGENT_CHILD = "1";
     assert.equal(checkSpecialistDelegationBlock("pytest -q", repoDir), undefined);
@@ -171,31 +182,29 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     assert.equal(checkSpecialistDelegationBlock("git commit -m 'x'", repoDir), undefined);
   });
 
-  it("honors enforcement_allowed_commands prefixes per segment without leaking to siblings or block guidance", () => {
+  it("honors enforcement_allowed_commands prefixes per segment without exempting siblings", () => {
     writeProjectSettings({ enforce_agent_routing: "all", enforcement_allowed_commands: "pytest, gh pr view" });
     assert.equal(checkSpecialistDelegationBlock("pytest tests/a.py", repoDir), undefined);
     assert.equal(checkSpecialistDelegationBlock("uv run --group tests pytest -q", repoDir), undefined);
     assert.equal(checkSpecialistDelegationBlock("gh pr view 1648", repoDir), undefined);
 
-    const sibling = checkSpecialistDelegationBlock("gh pr create --title test", repoDir);
-    assert.match(sibling?.reason ?? "", /github-expert/);
-    const compound = checkSpecialistDelegationBlock("pytest -q && gh pr create --title x", repoDir);
-    assert.match(compound?.reason ?? "", /github-expert/);
+    assertBlocked(checkSpecialistDelegationBlock("gh pr create --title test", repoDir), /github-expert/, "non-exempt sibling");
+    assertBlocked(checkSpecialistDelegationBlock("pytest -q && gh pr create --title x", repoDir), /github-expert/, "compound second segment");
 
-    // Block reason steers to enforce_agent_routing, never enforcement_allowed_commands
     writeProjectSettings({ enforce_agent_routing: "all" });
-    const reason = checkSpecialistDelegationBlock("pytest -q", repoDir)?.reason ?? "";
-    assert.match(reason, /enforce_agent_routing/);
-    assert.doesNotMatch(reason, /enforcement_allowed_commands/);
+    const res = checkSpecialistDelegationBlock("pytest -q", repoDir);
+    assertBlocked(res, /enforce_agent_routing/, "guidance steers to enforce_agent_routing");
+    assert.doesNotMatch(res!.reason, /enforcement_allowed_commands/);
+  });
 
-    // Comma-separated enforcement_allowed_commands also works in executeAction
+  it("accepts comma-separated enforcement_allowed_commands in executeAction", () => {
     writeProjectSettings({ enforcement_allowed_commands: "pytest, echo allowlist-ok" });
     const execRes = executeAction("echo allowlist-ok", repoDir);
     assert.equal(execRes.success, true);
     assert.match(execRes.output, /allowlist-ok/);
   });
 
-  it("blocks test-runner and github-expert command families while allowing non-test commands", () => {
+  it("blocks test-runner command family", () => {
     writeProjectSettings({ enforce_agent_routing: "all" });
     for (const cmd of [
       "pytest",
@@ -221,11 +230,12 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
       "gradle test",
       "./gradlew :app:test",
     ]) {
-      const res = checkSpecialistDelegationBlock(cmd, repoDir);
-      assert.ok(res && "block" in res, `expected block: ${cmd}`);
-      assert.match(res.reason, /subagent\(agent="test-runner"/, cmd);
+      assertBlocked(checkSpecialistDelegationBlock(cmd, repoDir), /subagent\(agent="test-runner"/, cmd);
     }
+  });
 
+  it("allows non-test build and check commands", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
     for (const cmd of [
       "npm run typecheck",
       "npm run check:arch",
@@ -237,20 +247,21 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     ]) {
       assert.equal(checkSpecialistDelegationBlock(cmd, repoDir), undefined, `expected allow: ${cmd}`);
     }
+  });
 
+  it("blocks github-expert command family", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
     for (const cmd of [
       "gh pr list",
       "gh issue view 1648",
       "gh pr create --title feat --body body",
       "gh api repos/myk-org/pi-config",
     ]) {
-      const res = checkSpecialistDelegationBlock(cmd, repoDir);
-      assert.ok(res && "block" in res, `expected block: ${cmd}`);
-      assert.match(res.reason, /subagent\(agent="github-expert"/, cmd);
+      assertBlocked(checkSpecialistDelegationBlock(cmd, repoDir), /subagent\(agent="github-expert"/, cmd);
     }
   });
 
-  it("blocks mutating git subcommands and allows read-only git subcommands", () => {
+  it("blocks mutating git subcommands", () => {
     writeProjectSettings({ enforce_agent_routing: "all" });
     for (const cmd of [
       "git commit -m 'feat: test'",
@@ -288,11 +299,12 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
       "git stash drop",
       "git -C /tmp/other-repo add foo.ts",
     ]) {
-      const res = checkSpecialistDelegationBlock(cmd, repoDir);
-      assert.ok(res && "block" in res, `expected block: ${cmd}`);
-      assert.match(res.reason, /subagent\(agent="git-expert"/, cmd);
+      assertBlocked(checkSpecialistDelegationBlock(cmd, repoDir), /subagent\(agent="git-expert"/, cmd);
     }
+  });
 
+  it("allows read-only git subcommands", () => {
+    writeProjectSettings({ enforce_agent_routing: "all" });
     for (const cmd of [
       "git status",
       "git status --short",
@@ -375,7 +387,7 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     }
   });
 
-  it("wires delegation blocking through evaluateBashPolicy, registerEnforcement, and loopback /api/settings", async () => {
+  it("wires delegation blocking through evaluateBashPolicy and registerEnforcement", async () => {
     writeProjectSettings({
       enforce_agent_routing: "overrides",
       agent_overrides: { "test-runner": { model: "fast-model" }, "github-expert": { model: "fast-model" } },
@@ -398,8 +410,9 @@ describe("checkSpecialistDelegationBlock (#1648)", () => {
     );
     assert.equal(hookRes?.block, true);
     assert.match(hookRes?.reason ?? "", /subagent\(agent="github-expert"/);
+  });
 
-    // Live loopback HTTP /api/settings exposure
+  it("serves enforce_agent_routing over live loopback HTTP /api/settings", async () => {
     writeProjectSettings({ enforce_agent_routing: "all" });
     let port = 0;
     const router = createPidashApiRouter({
