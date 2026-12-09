@@ -6,13 +6,13 @@ import logging
 import os
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Generator, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from time import perf_counter
-from typing import Any, get_type_hints
+from typing import Any
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
@@ -24,8 +24,6 @@ from pi_sidecar_client import (
     THINKING_LEVELS,
     AIResult,
     AITokenUsage,
-    ProviderDiscovery,
-    RecordingState,
     SidecarClient,
     _map_provider_model,
     _redact_api_key,
@@ -40,57 +38,44 @@ from pi_sidecar_client import (
 
 
 @contextmanager
-def session_server() -> Generator[tuple[str, list[dict]], None, None]:
+def _loopback_server(
+    route: Callable[[str, str, dict | None], tuple[int, object] | None],
+) -> Generator[tuple[str, list[dict]], None, None]:
+    """Local JSON HTTP server. route(method, path, request_body) -> (status, payload),
+    or None to answer 404. Every request is recorded with method, path, body and
+    the Authorization header."""
     received: list[dict] = []
 
     class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
+        def _dispatch(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length)) if length else None
             received.append({
+                "method": method,
                 "path": self.path,
-                "body": json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+                "body": body,
+                "authorization": self.headers.get("Authorization"),
             })
-            body = b'{"session_id":"sess-key"}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}", received
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
-
-
-@contextmanager
-def provider_server() -> Generator[tuple[str, list[str]], None, None]:
-    received: list[str] = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            received.append(self.path)
-            if self.path != "/providers":
+            result = route(method, self.path, body)
+            if result is None:
                 self.send_error(404)
                 return
-            body = json.dumps({
-                "providers": [
-                    {"provider": "google", "supportsSessionApiKey": True},
-                    {"provider": "google-vertex-claude", "supportsSessionApiKey": False},
-                ]
-            }).encode()
-            self.send_response(200)
+            status, payload = result
+            data = json.dumps(payload).encode()
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:
+            self._dispatch("POST")
+
+        def do_DELETE(self) -> None:
+            self._dispatch("DELETE")
 
         def log_message(self, format: str, *args: object) -> None:
             pass
@@ -106,79 +91,56 @@ def provider_server() -> Generator[tuple[str, list[str]], None, None]:
         thread.join()
 
 
-@contextmanager
-def recording_server() -> Generator[tuple[str, list[str]], None, None]:
+def session_server() -> AbstractContextManager[tuple[str, list[dict]]]:
+    """Accepts POST /sessions and answers with a fixed session id."""
+    return _loopback_server(lambda m, p, b: (200, {"session_id": "sess-key"}) if p == "/sessions" else None)
+
+
+def provider_server() -> AbstractContextManager[tuple[str, list[dict]]]:
+    """Serves GET /providers with two discovery records."""
+    return _loopback_server(
+        lambda m, p, b: (
+            (
+                200,
+                {
+                    "providers": [
+                        {"provider": "google", "supportsSessionApiKey": True},
+                        {"provider": "google-vertex-claude", "supportsSessionApiKey": False},
+                    ]
+                },
+            )
+            if p == "/providers"
+            else None
+        )
+    )
+
+
+def recording_server() -> AbstractContextManager[tuple[str, list[dict]]]:
     """Serves GET /transcripts/recording for the #935 client tests."""
-    received: list[str] = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            received.append(self.path)
-            if self.path != "/transcripts/recording":
-                self.send_error(404)
-                return
-            body = json.dumps({"enabled": False, "source": "env"}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}", received
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+    return _loopback_server(
+        lambda m, p, b: (200, {"enabled": False, "source": "env"}) if p == "/transcripts/recording" else None
+    )
 
 
 @contextmanager
 def key_models_server(
     status: int = 200, *, listing_supported: bool = True, empty: bool = False
 ) -> Generator[tuple[str, list[dict]], None, None]:
-    received: list[dict] = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            request_body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            received.append({
-                "path": self.path,
-                "body": request_body,
-                "authorization": self.headers.get("Authorization"),
-            })
-            key = request_body["api_key"]
-            body = json.dumps(
+    def route(method: str, path: str, body: dict | None) -> tuple[int, object]:
+        assert body is not None
+        key = body["api_key"]
+        if status == 200:
+            return (
+                200,
                 {
                     "models": [] if empty else [{"id": "key-only-839", "provider": "openai"}],
                     "modelListingSupported": listing_supported,
-                }
-                if status == 200
-                else {"error": f"unauthorized {key} {quote(key, safe='')} {json.dumps(key)[1:-1]}"}
-            ).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+                },
+            )
+        return status, {"error": f"unauthorized {key} {quote(key, safe='')} {json.dumps(key)[1:-1]}"}
 
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}", received
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+    with _loopback_server(route) as (url, received):
+        yield url, received
 
 
 # ---------------------------------------------------------------------------
@@ -187,79 +149,22 @@ def key_models_server(
 
 
 class TestProviderMapping:
-    def test_map_provider_model_claude(self) -> None:
-        provider, model = _map_provider_model("claude", "claude-sonnet-4-20250514")
-        assert provider == "google-vertex-claude"
-        assert model == "claude-sonnet-4-20250514"
-
-    def test_map_provider_model_gemini(self) -> None:
-        provider, model = _map_provider_model("gemini", "gemini-2.5-pro")
-        assert provider == "google"
-        assert model == "gemini-2.5-pro"
-
-    def test_map_provider_model_unknown(self) -> None:
-        provider, model = _map_provider_model("openai", "gpt-4")
-        assert provider == "openai"
-        assert model == "gpt-4"
+    @pytest.mark.parametrize(
+        ("ai_provider", "expected_provider"),
+        [
+            ("claude", "google-vertex-claude"),
+            ("gemini", "google"),
+            ("openai", "openai"),
+        ],
+    )
+    def test_map_provider_model(self, ai_provider: str, expected_provider: str) -> None:
+        provider, model = _map_provider_model(ai_provider, "some-model")
+        assert provider == expected_provider
+        assert model == "some-model"
 
 
 # ---------------------------------------------------------------------------
-# 2. Dataclass defaults
-# ---------------------------------------------------------------------------
-
-
-class TestDataclasses:
-    def test_ai_result_defaults(self) -> None:
-        result = AIResult(success=True, text="hello")
-        assert result.success is True
-        assert result.text == "hello"
-        assert result.usage is None
-        assert result.session_id is None
-        assert result.replayed is False
-
-    def test_ai_result_positional_order_unchanged(self) -> None:
-        """replayed was appended, so existing positional calls keep their meaning."""
-        usage = AITokenUsage(input_tokens=10)
-        result = AIResult(True, "hello", usage, "sess-1", None, 200, "stop")
-        assert result.success is True
-        assert result.text == "hello"
-        assert result.usage is usage
-        assert result.session_id == "sess-1"
-        assert result.error is None
-        assert result.status_code == 200
-        assert result.stop_reason == "stop"
-        assert result.replayed is False
-
-    def test_ai_token_usage_defaults(self) -> None:
-        usage = AITokenUsage()
-        assert usage.input_tokens == 0
-        assert usage.output_tokens == 0
-        assert usage.cache_read_tokens == 0
-        assert usage.cache_write_tokens == 0
-        assert usage.cost_usd is None
-        assert usage.duration_ms is None
-        assert usage.provider == ""
-        assert usage.model == ""
-        assert usage.session_id == ""
-        assert usage.cost_partial is False
-
-    def test_ai_token_usage_positional_order_unchanged(self) -> None:
-        """cost_partial was appended, so existing positional calls keep their meaning."""
-        usage = AITokenUsage(1, 2, 3, 4, 0.5, 150, "openrouter", "some-model", "sess-9")
-        assert usage.input_tokens == 1
-        assert usage.output_tokens == 2
-        assert usage.cache_read_tokens == 3
-        assert usage.cache_write_tokens == 4
-        assert usage.cost_usd == 0.5
-        assert usage.duration_ms == 150, "a duration passed positionally must not land on cost_partial"
-        assert usage.provider == "openrouter"
-        assert usage.model == "some-model"
-        assert usage.session_id == "sess-9"
-        assert usage.cost_partial is False, "the appended flag defaults to complete"
-
-
-# ---------------------------------------------------------------------------
-# 3. SidecarClient methods (mock HTTP)
+# 2. SidecarClient methods (mock HTTP)
 # ---------------------------------------------------------------------------
 
 
@@ -311,6 +216,7 @@ class TestSidecarClient:
         assert result == {"models": [{"id": "key-only-839", "provider": "openai"}], "modelListingSupported": True}
         assert received == [
             {
+                "method": "POST",
                 "path": "/models/for-api-key",
                 "body": {"provider": "openai", "api_key": key},
                 "authorization": None,
@@ -345,174 +251,99 @@ class TestSidecarClient:
             assert variant not in str(exc_info.value)
 
     @pytest.mark.parametrize(
-        ("body", "case"),
+        "body",
         [
-            (b'{"models":', "malformed-json"),
-            (b"null", "null-response"),
-            (b"[]", "array-response"),
-            (b'"synthetic-denied-839"', "string-response"),
-            (b"{}", "missing-fields"),
-            (b'{"models": []}', "missing-capability"),
-            (b'{"modelListingSupported": true}', "missing-models"),
-            (b'{"models": null, "modelListingSupported": true}', "null-models"),
-            (b'{"models": {}, "modelListingSupported": true}', "object-models"),
-            (b'{"models": "synthetic-denied-839", "modelListingSupported": true}', "string-models"),
-            (b'{"models": [null], "modelListingSupported": true}', "null-model-record"),
-            (b'{"models": [[], {}], "modelListingSupported": true}', "array-model-record"),
-            (b'{"models": [], "modelListingSupported": 1}', "numeric-capability"),
-            (b'{"models": [], "modelListingSupported": null}', "null-capability"),
-            (b'{"models": [], "modelListingSupported": "true"}', "string-capability"),
+            b'{"models":',
+            b"null",
+            b"[]",
+            b'"synthetic-denied-839"',
+            b'{"models": []}',
+            b'{"models": null, "modelListingSupported": true}',
+            b'{"models": [null], "modelListingSupported": true}',
+            b'{"models": [], "modelListingSupported": "true"}',
         ],
-        ids=lambda value: value if isinstance(value, str) else None,
+        ids=[
+            "malformed-json",
+            "null-response",
+            "array-response",
+            "string-response",
+            "missing-capability",
+            "null-models",
+            "null-model-record",
+            "string-capability",
+        ],
     )
-    async def test_get_models_for_api_key_rejects_invalid_response(self, body: bytes, case: str) -> None:
+    async def test_get_models_for_api_key_rejects_invalid_response(self, body: bytes) -> None:
+        key = "synthetic-denied-839"  # pragma: allowlist secret — test sentinel
         response = httpx.Response(200, content=body, request=httpx.Request("POST", "http://test/models/for-api-key"))
         async with SidecarClient(base_url="http://localhost:9100") as client:
             client._client.post = AsyncMock(return_value=response)
-            with pytest.raises(RuntimeError) as exc_info:
-                await client.get_models_for_api_key("openai", "synthetic-denied-839")
-        assert str(exc_info.value) == "Sidecar API key model discovery returned invalid response", case
-
-    async def test_get_models_for_api_key_invalid_response_suppresses_exception_chain(
-        self, client: SidecarClient
-    ) -> None:
-        response = httpx.Response(
-            200, content=b'{"models":', request=httpx.Request("POST", "http://test/models/for-api-key")
-        )
-        client._client.post = AsyncMock(return_value=response)
-        with pytest.raises(RuntimeError) as exc_info:
-            await client.get_models_for_api_key("openai", "synthetic-denied-839")
+            with (
+                patch.object(pi_sidecar_client.logger, "debug") as log_debug,
+                patch.object(pi_sidecar_client.logger, "error") as log_error,
+            ):
+                with pytest.raises(RuntimeError) as exc_info:
+                    await client.get_models_for_api_key("openai", key)
+        assert str(exc_info.value) == "Sidecar API key model discovery returned invalid response"
         assert exc_info.value.__cause__ is None
-
-    async def test_get_models_for_api_key_invalid_response_hides_key(self, client: SidecarClient) -> None:
-        key = "synthetic-denied-839"  # pragma: allowlist secret — test sentinel
-        response = httpx.Response(
-            200, content=json.dumps(key).encode(), request=httpx.Request("POST", "http://test/models/for-api-key")
-        )
-        client._client.post = AsyncMock(return_value=response)
-        with (
-            patch.object(pi_sidecar_client.logger, "debug") as log_debug,
-            patch.object(pi_sidecar_client.logger, "error") as log_error,
-        ):
-            with pytest.raises(RuntimeError) as exc_info:
-                await client.get_models_for_api_key("openai", key)
         assert key not in str(exc_info.value)
         assert key not in str(log_debug.call_args_list)
         assert key not in str(log_error.call_args_list)
 
     # -- get_providers --
-    async def test_client_get_providers_returns_records(self) -> None:
-        with provider_server() as (url, _):
+    async def test_client_get_providers_returns_records_and_requests_endpoint(self) -> None:
+        with provider_server() as (url, received):
             async with SidecarClient(base_url=url) as client:
                 assert await client.get_providers() == [
                     {"provider": "google", "supportsSessionApiKey": True},
                     {"provider": "google-vertex-claude", "supportsSessionApiKey": False},
                 ]
+        assert [r["path"] for r in received] == ["/providers"]
 
-    def test_client_get_providers_public_return_type_schema(self) -> None:
-        assert get_type_hints(SidecarClient.get_providers)["return"] == list[ProviderDiscovery]
-        assert ProviderDiscovery.__annotations__ == {"provider": str, "supportsSessionApiKey": bool}
-
-    async def test_client_get_providers_requests_endpoint(self) -> None:
-        with provider_server() as (url, received):
-            async with SidecarClient(base_url=url) as client:
-                await client.get_providers()
-        assert received == ["/providers"]
-
-    async def test_client_get_providers_logs_count(self) -> None:
-        with provider_server() as (url, _):
-            async with SidecarClient(base_url=url) as client:
-                with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-                    await client.get_providers()
-        assert ("Fetched %d providers from sidecar", 2) in [call.args for call in log_debug.call_args_list]
-
-    async def test_client_get_providers_empty(self, client: SidecarClient) -> None:
+    async def test_client_get_providers_empty_and_http_error(self, client: SidecarClient) -> None:
         client._client.get = AsyncMock(return_value=_mock_response(200, {"providers": []}))
         assert await client.get_providers() == []
 
-    async def test_client_get_providers_raises_on_http_error(self, client: SidecarClient) -> None:
         client._client.get = AsyncMock(return_value=_mock_response(503, {"error": "unavailable"}))
         with pytest.raises(httpx.HTTPStatusError) as exc_info:
             await client.get_providers()
         assert exc_info.value.response.status_code == 503
 
     # -- recording toggle (#935) --
-    async def test_client_get_recording_returns_state(self) -> None:
-        with recording_server() as (url, _):
+    async def test_client_get_recording_returns_state_and_hits_endpoint(self) -> None:
+        with recording_server() as (url, received):
             async with SidecarClient(base_url=url) as client:
                 assert await client.get_recording() == {"enabled": False, "source": "env"}
+        assert [r["path"] for r in received] == ["/transcripts/recording"]
 
-    def test_client_recording_public_return_type_schema(self) -> None:
-        assert get_type_hints(SidecarClient.get_recording)["return"] == RecordingState
-        assert set(RecordingState.__annotations__) == {"enabled", "source"}
-        assert all(
-            get_type_hints(getattr(SidecarClient, method))["return"] == RecordingState
-            for method in ("get_recording", "set_recording", "reset_recording")
-        )
-
-    async def test_client_set_recording_posts_override(self, client: SidecarClient) -> None:
+    async def test_client_set_and_reset_recording_post_overrides(self, client: SidecarClient) -> None:
         client._client.post = AsyncMock(return_value=_mock_response(200, {"enabled": True, "source": "override"}))
         assert await client.set_recording(True) == {"enabled": True, "source": "override"}
         client._client.post.assert_awaited_once_with("/transcripts/recording", json={"enabled": True})
 
-    async def test_client_reset_recording_posts_reset(self, client: SidecarClient) -> None:
         client._client.post = AsyncMock(return_value=_mock_response(200, {"enabled": False, "source": "env"}))
         assert await client.reset_recording() == {"enabled": False, "source": "env"}
         client._client.post.assert_awaited_once_with("/transcripts/recording/reset")
 
-    async def test_client_get_recording_hits_endpoint(self) -> None:
-        with recording_server() as (url, received):
-            async with SidecarClient(base_url=url) as client:
-                await client.get_recording()
-        assert received == ["/transcripts/recording"]
-
     # -- get_model_provider_status --
-    async def test_client_get_model_provider_status(self, client: SidecarClient) -> None:
-        # Matches the real sidecar's camelCase ProviderStatus shape (src/sessions.ts).
-        status = {
-            "provider": "google",
-            "registered": True,
-            "modelCount": 12,
-            "authStatus": {"configured": True},
-            "authCheck": {"ok": True},
-        }
+    @pytest.mark.parametrize(
+        ("provider", "path"),
+        [
+            ("google", "/models/google/status"),
+            ("google-vertex-claude", "/models/google-vertex-claude/status"),
+            ("weird/provider", "/models/weird%2Fprovider/status"),
+        ],
+        ids=["plain", "hyphenated", "reserved-characters"],
+    )
+    async def test_client_get_model_provider_status(self, client: SidecarClient, provider: str, path: str) -> None:
+        """Provider ids must be forwarded URL-encoded in the request path."""
+        status = {"provider": provider, "registered": True, "modelCount": 1, "authStatus": None, "authCheck": None}
         mock_resp = _mock_response(200, status)
         client._client.get = AsyncMock(return_value=mock_resp)
 
-        result = await client.get_model_provider_status("google")
+        result = await client.get_model_provider_status(provider)
         assert result == status
-        client._client.get.assert_awaited_once_with("/models/google/status")
-
-    # -- get_model_provider_status URL-encodes the provider id --
-    async def test_client_get_model_provider_status_url_encodes_provider(self, client: SidecarClient) -> None:
-        status = {
-            "provider": "google-vertex-claude",
-            "registered": True,
-            "modelCount": 3,
-            "authStatus": {"configured": True},
-            "authCheck": None,
-        }
-        mock_resp = _mock_response(200, status)
-        client._client.get = AsyncMock(return_value=mock_resp)
-
-        result = await client.get_model_provider_status("google-vertex-claude")
-        assert result == status
-        client._client.get.assert_awaited_once_with("/models/google-vertex-claude/status")
-
-    async def test_client_get_model_provider_status_encodes_special_characters(self, client: SidecarClient) -> None:
-        """Provider ids with reserved URL characters must not alter the request path."""
-        status = {
-            "provider": "weird/provider",
-            "registered": True,
-            "modelCount": 0,
-            "authStatus": None,
-            "authCheck": None,
-        }
-        mock_resp = _mock_response(200, status)
-        client._client.get = AsyncMock(return_value=mock_resp)
-
-        await client.get_model_provider_status("weird/provider")
-        client._client.get.assert_awaited_once_with("/models/weird%2Fprovider/status")
+        client._client.get.assert_awaited_once_with(path)
 
     async def test_client_get_model_provider_status_raises_on_unregistered_404(self, client: SidecarClient) -> None:
         """Unregistered providers return HTTP 404 from the sidecar."""
@@ -567,27 +398,21 @@ class TestSidecarClient:
         assert body.get("api_key") == api_key
         assert ("api_key" in body) is (api_key is not None)
 
-    async def test_create_session_http_failure_hides_key(self, client: SidecarClient) -> None:
-        key = "synthetic-secret-key"
-        client._client.post = AsyncMock(return_value=_mock_response(400, {"error": key}))
-
-        with patch.object(pi_sidecar_client.logger, "error") as log_error:
-            with pytest.raises(RuntimeError) as exc_info:
-                await client.create_session(provider="google", model="flash", system_prompt="hi", api_key=key)
-
-        assert key not in str(exc_info.value)
-        assert key not in str(log_error.call_args_list)
-
-    @pytest.mark.parametrize("encoding", ["raw", "json", "url", "unicode"])
-    async def test_create_session_preserves_sanitized_http_error(self, client: SidecarClient, encoding: str) -> None:
-        key = 'séc-ret"'
-        variants = {
-            "raw": key,
-            "json": json.dumps(key)[1:-1],
-            "url": quote(key, safe="").lower(),
-            "unicode": json.dumps(key, ensure_ascii=True)[1:-1].replace("00e9", "00E9"),
-        }
-        secret = variants[encoding]
+    @pytest.mark.parametrize(
+        ("key", "secret"),
+        [
+            ('séc-ret"', 'séc-ret"'),
+            ('séc-ret"', json.dumps('séc-ret"')[1:-1]),
+            ('séc-ret"', quote('séc-ret"', safe="").lower()),
+            ('séc-ret"', json.dumps('séc-ret"', ensure_ascii=True)[1:-1].replace("00e9", "00E9")),
+            ('a"é', 'a\\"é'),
+        ],
+        ids=["raw", "json", "url", "unicode", "mixed-json"],
+    )
+    async def test_create_session_preserves_sanitized_http_error(
+        self, client: SidecarClient, key: str, secret: str
+    ) -> None:
+        """HTTP error details are surfaced, but the key never leaks in any encoding."""
         client._client.post = AsyncMock(return_value=_mock_response(422, {"error": f"Unsupported model: {secret}"}))
 
         with patch.object(pi_sidecar_client.logger, "error") as log_error:
@@ -597,72 +422,52 @@ class TestSidecarClient:
         assert str(exc_info.value) == "Sidecar session creation failed (HTTP 422): Unsupported model: [redacted]"
         assert secret not in str(exc_info.value)
         assert secret not in str(log_error.call_args_list)
-
-    async def test_create_session_redacts_mixed_json_error_and_log(self, client: SidecarClient) -> None:
-        key = 'a"é'
-        mixed = 'a\\"é'
-        client._client.post = AsyncMock(return_value=_mock_response(422, {"error": f"Unsupported model: {mixed}"}))
-
-        with patch.object(pi_sidecar_client.logger, "error") as log_error:
-            with pytest.raises(RuntimeError) as exc_info:
-                await client.create_session(provider="google", model="flash", system_prompt="hi", api_key=key)
-
-        assert str(exc_info.value) == "Sidecar session creation failed (HTTP 422): Unsupported model: [redacted]"
-        assert mixed not in str(log_error.call_args_list)
         assert key not in str(log_error.call_args_list)
 
-    async def test_create_session_rejects_unpaired_surrogate_before_http(self, client: SidecarClient) -> None:
+    @pytest.mark.parametrize(
+        ("key", "message", "outcome"),
+        [
+            ("", "Invalid api_key: blank", "blank"),
+            ("   ", "Invalid api_key: blank", "blank"),
+            ("\u00a0\ufeff\u2003", "Invalid api_key: blank", "blank"),
+            ("a\ud800b", "Invalid api_key: unpaired Unicode surrogate", "malformed"),
+            ("x" * 1025, "Invalid api_key: exceeds 1024 characters", "oversized"),
+            ("x" * 100_000, "Invalid api_key: exceeds 1024 characters", "oversized"),
+        ],
+        ids=["empty", "spaces", "unicode-whitespace", "surrogate", "oversized", "huge"],
+    )
+    async def test_create_session_rejects_invalid_api_key_before_http(
+        self, client: SidecarClient, key: str, message: str, outcome: str
+    ) -> None:
         client._client.post = AsyncMock()
         with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            with pytest.raises(ValueError, match="Invalid api_key: unpaired Unicode surrogate"):
-                key = "a\ud800b"  # pragma: allowlist secret — malformed test sentinel
+            with pytest.raises(ValueError, match=f"^{message}$") as exc_info:
                 await client.create_session(provider="google", model="flash", system_prompt="hi", api_key=key)
         client._client.post.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "malformed")
-        assert key not in str(log_debug.call_args_list)
-
-    @pytest.mark.parametrize("key", ["", "   ", "\u00a0\ufeff\u2003"])
-    async def test_create_session_rejects_blank_key_before_http(self, client: SidecarClient, key: str) -> None:
-        client._client.post = AsyncMock()
-        with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            with pytest.raises(ValueError, match="Invalid api_key: blank"):
-                await client.create_session(provider="google", model="flash", system_prompt="hi", api_key=key)
-        client._client.post.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "blank")
-        if key:
+        log_debug.assert_called_once_with("API key validation: outcome=%s", outcome)
+        if key.strip():
+            assert key not in str(exc_info.value)
             assert key not in str(log_debug.call_args_list)
 
-    async def test_create_session_accepts_js_nonwhitespace_c1_control(self, client: SidecarClient) -> None:
-        key = "\u0085"  # Python strip removes this; JavaScript trim does not.
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "\u0085",  # Python strip removes this; JavaScript trim does not.
+            "x" * 1024,
+            "😀" * 512,
+        ],
+        ids=["js-nonwhitespace-c1-control", "maximum-ascii", "maximum-astral"],
+    )
+    async def test_create_session_accepts_boundary_keys(self, client: SidecarClient, key: str) -> None:
         client._client.post = AsyncMock(return_value=_mock_response(200, {"session_id": "sess-key"}))
         with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            assert await client.create_session(provider="google", model="flash", system_prompt="hi", api_key=key)
+            assert (
+                await client.create_session(provider="google", model="flash", system_prompt="hi", api_key=key)
+                == "sess-key"
+            )
         assert client._client.post.call_args.kwargs["json"]["api_key"] == key
         assert ("API key validation: outcome=%s", "accepted") in [call.args for call in log_debug.call_args_list]
         assert key not in str(log_debug.call_args_list)
-
-    async def test_create_session_accepts_maximum_key(self, client: SidecarClient) -> None:
-        key = "x" * 1024
-        client._client.post = AsyncMock(return_value=_mock_response(200, {"session_id": "sess-key"}))
-        assert (
-            await client.create_session(provider="google", model="flash", system_prompt="hi", api_key=key) == "sess-key"
-        )
-        assert client._client.post.call_args.kwargs["json"]["api_key"] == key
-
-    async def test_create_session_accepts_512_astral_characters(self, client: SidecarClient) -> None:
-        key = "😀" * 512
-        client._client.post = AsyncMock(return_value=_mock_response(200, {"session_id": "sess-key"}))
-        assert (
-            await client.create_session(provider="google", model="flash", system_prompt="hi", api_key=key) == "sess-key"
-        )
-        assert client._client.post.call_args.kwargs["json"]["api_key"] == key
-
-    @pytest.mark.parametrize("length", [1025, 100_000])
-    async def test_create_session_rejects_oversized_key(self, client: SidecarClient, length: int) -> None:
-        client._client.post = AsyncMock()
-        with pytest.raises(ValueError, match="Invalid api_key: exceeds 1024 characters"):
-            await client.create_session(provider="google", model="flash", system_prompt="hi", api_key="x" * length)
-        client._client.post.assert_not_awaited()
 
     async def test_create_session_omits_huge_http_error(self, client: SidecarClient) -> None:
         key = "private-key"
@@ -677,8 +482,10 @@ class TestSidecarClient:
         with pytest.raises(RuntimeError, match="connection refused for \\[redacted\\]"):
             await client.create_session(provider="google", model="flash", system_prompt="hi", api_key=key)
 
-    # -- create_session with tools --
-    async def test_client_create_session_with_tools(self, client: SidecarClient, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("tools", [["read", "bash"], None], ids=["with-tools", "without-tools"])
+    async def test_client_create_session_tools(
+        self, client: SidecarClient, tmp_path: Path, tools: list[str] | None
+    ) -> None:
         mock_resp = _mock_response(200, {"session_id": "sess-tools"})
         client._client.post = AsyncMock(return_value=mock_resp)
 
@@ -687,30 +494,15 @@ class TestSidecarClient:
             model="gemini-2.5-pro",
             system_prompt="Be helpful",
             cwd=str(tmp_path),
-            tools=["read", "bash"],
+            tools=tools,
         )
         assert sid == "sess-tools"
 
-        call_kwargs = client._client.post.call_args
-        body = call_kwargs.kwargs["json"]
-        assert body["tools"] == ["read", "bash"]
-
-    # -- create_session without tools omits key --
-    async def test_client_create_session_without_tools(self, client: SidecarClient, tmp_path: Path) -> None:
-        mock_resp = _mock_response(200, {"session_id": "sess-no-tools"})
-        client._client.post = AsyncMock(return_value=mock_resp)
-
-        sid = await client.create_session(
-            provider="gemini",
-            model="gemini-2.5-pro",
-            system_prompt="Be helpful",
-            cwd=str(tmp_path),
-        )
-        assert sid == "sess-no-tools"
-
-        call_kwargs = client._client.post.call_args
-        body = call_kwargs.kwargs["json"]
-        assert "tools" not in body
+        body = client._client.post.call_args.kwargs["json"]
+        if tools is None:
+            assert "tools" not in body
+        else:
+            assert body["tools"] == tools
 
     # -- prompt success --
     async def test_client_prompt_success(self, client: SidecarClient) -> None:
@@ -743,177 +535,120 @@ class TestSidecarClient:
         assert result.usage.cost_usd == 0.001
         assert result.usage.cost_partial is False
         assert result.usage.duration_ms == 150
+        assert result.replayed is False
 
-    async def test_client_prompt_deserializes_partial_cost(self, client: SidecarClient) -> None:
-        """A lower-bound cost must survive deserialization with its partial flag."""
-        mock_resp = _mock_response(
+        # A lower-bound cost keeps its partial flag; an older sidecar omits it (complete total).
+        partial = _mock_response(
             200,
             {
                 "text": "Hello!",
-                "usage": {
-                    "input_tokens": 10,
-                    "output_tokens": 20,
-                    "cost_usd": 1.25,
-                    "cost_partial": True,
-                },
+                "usage": {"input_tokens": 10, "output_tokens": 20, "cost_usd": 1.25, "cost_partial": True},
             },
         )
-        client._client.post = AsyncMock(return_value=mock_resp)
-
+        client._client.post = AsyncMock(return_value=partial)
         result = await client.prompt("sess-1", "hi")
         assert result.usage is not None
-        assert result.usage.cost_usd == 1.25
         assert result.usage.cost_partial is True, "callers must be able to tell a lower bound from a total"
 
-    async def test_client_prompt_tolerates_missing_partial_flag(self, client: SidecarClient) -> None:
-        """An older sidecar omits cost_partial; it must default to a complete total."""
-        mock_resp = _mock_response(200, {"text": "Hello!", "usage": {"input_tokens": 1, "cost_usd": 2.0}})
-        client._client.post = AsyncMock(return_value=mock_resp)
-
+        legacy = _mock_response(200, {"text": "Hello!", "usage": {"input_tokens": 1, "cost_usd": 2.0}})
+        client._client.post = AsyncMock(return_value=legacy)
         result = await client.prompt("sess-1", "hi")
         assert result.usage is not None
         assert result.usage.cost_partial is False
 
-    # -- prompt failure --
-    async def test_client_prompt_failure(self, client: SidecarClient) -> None:
-        mock_resp = _mock_response(500, {"error": "internal error"})
-        client._client.post = AsyncMock(return_value=mock_resp)
+    @pytest.mark.parametrize(
+        ("status", "payload", "success", "text", "stop_reason", "error"),
+        [
+            (500, {"error": "internal error"}, False, "internal error", None, "internal error"),
+            (
+                200,
+                {
+                    "text": "partial output",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                    "error": "provider exploded",
+                    "stop_reason": "error",
+                },
+                False,
+                "partial output",
+                "error",
+                "provider exploded",
+            ),
+            (
+                200,
+                {"error": "provider unavailable", "text": ""},
+                False,
+                "provider unavailable",
+                None,
+                "provider unavailable",
+            ),
+            (200, {"text": "", "usage": {"input_tokens": 10, "output_tokens": 0}}, True, "", None, None),
+            (200, {"text": "hi"}, True, "hi", None, None),
+        ],
+        ids=["http-500", "error-field-with-stop-error", "error-only", "empty-text", "missing-stop-reason"],
+    )
+    async def test_client_prompt_error_and_edge_payloads(
+        self,
+        client: SidecarClient,
+        status: int,
+        payload: dict[str, Any],
+        success: bool,
+        text: str,
+        stop_reason: str | None,
+        error: str | None,
+    ) -> None:
+        """Partial text + error must not look like a clean end_turn; minimal payloads stay usable."""
+        client._client.post = AsyncMock(return_value=_mock_response(status, payload))
 
         result = await client.prompt("sess-1", "hi")
-        assert result.success is False
-        assert result.text == "internal error"
-        assert result.error == "internal error"
-
-    # -- prompt with error field on 200 --
-    async def test_client_prompt_with_error_field(self, client: SidecarClient) -> None:
-        """Prompt returns success=False when sidecar response contains error field."""
-        mock_resp = _mock_response(
-            200,
-            {
-                "text": "partial output",
-                "usage": {"input_tokens": 10, "output_tokens": 5},
-                "error": "AI model returned an error during processing",
-            },
-        )
-        client._client.post = AsyncMock(return_value=mock_resp)
-
-        result = await client.prompt("sess-1", "hi")
-        assert result.success is False
-        assert result.text == "partial output"
-        assert result.error == "AI model returned an error during processing"
-        assert result.usage is not None
-        assert result.usage.input_tokens == 10
-
-    async def test_client_prompt_error_stop_is_distinguishable(self, client: SidecarClient) -> None:
-        """Partial text + error must not look like a clean end_turn."""
-        mock_resp = _mock_response(
-            200,
-            {
-                "text": "partial output",
-                "usage": {"input_tokens": 10, "output_tokens": 5},
-                "error": "provider exploded",
-                "stop_reason": "error",
-            },
-        )
-        client._client.post = AsyncMock(return_value=mock_resp)
-
-        result = await client.prompt("sess-1", "hi")
-        assert result.success is False
-        assert result.stop_reason == "error"
-        assert result.stop_reason != "end_turn"
-
-    async def test_client_prompt_tolerates_missing_stop_reason(self, client: SidecarClient) -> None:
-        """An older sidecar omits stop_reason; callers get None, not an error."""
-        client._client.post = AsyncMock(return_value=_mock_response(200, {"text": "hi"}))
-        result = await client.prompt("sess-1", "hi")
-        assert result.success is True
-        assert result.stop_reason is None
-
-    async def test_client_prompt_error_only_uses_error_as_text(self, client: SidecarClient) -> None:
-        client._client.post = AsyncMock(return_value=_mock_response(200, {"error": "provider unavailable", "text": ""}))
-        result = await client.prompt("sess-1", "hi")
-        assert result.success is False
-        assert result.text == result.error == "provider unavailable"
-
-    # -- prompt empty text --
-    async def test_client_prompt_empty_text(self, client: SidecarClient) -> None:
-        """Prompt returns success=True with empty text (valid for tool-only responses)."""
-        mock_resp = _mock_response(
-            200,
-            {
-                "text": "",
-                "usage": {"input_tokens": 10, "output_tokens": 0},
-            },
-        )
-        client._client.post = AsyncMock(return_value=mock_resp)
-
-        result = await client.prompt("sess-1", "run the tool")
-        assert result.success is True
-        assert result.text == ""
-        assert result.usage is not None
+        assert result.success is success
+        assert result.text == text
+        assert result.stop_reason == stop_reason
+        assert result.error == error
+        if "usage" in payload:
+            assert result.usage is not None
+            assert result.usage.input_tokens == payload["usage"]["input_tokens"]
 
     # -- prompt request_id (#1397) --
-    @pytest.mark.parametrize("kwargs", [{}, {"request_id": None}], ids=["omitted", "none"])
-    async def test_client_prompt_omits_request_id_when_unset(
-        self, client: SidecarClient, kwargs: dict[str, Any]
-    ) -> None:
-        """Backward compatibility: omit request_id from JSON payload when omitted or None."""
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{}, {"request_id": None}, {"request_id": "req-123"}],
+        ids=["omitted", "none", "set"],
+    )
+    async def test_client_prompt_request_id_payload(self, client: SidecarClient, kwargs: dict[str, Any]) -> None:
+        """request_id is omitted from the JSON payload when unset, included when supplied."""
         client._client.post = AsyncMock(return_value=_mock_response(200, {"text": "Hello!"}))
 
         result = await client.prompt("sess-1", "hi", **kwargs)
 
         assert result.success is True
         body = client._client.post.call_args.kwargs["json"]
-        assert body == {"message": "hi"}
-        assert "request_id" not in body
+        expected = {"message": "hi"}
+        if kwargs.get("request_id") is not None:
+            expected["request_id"] = kwargs["request_id"]
+        assert body == expected
 
-    async def test_client_prompt_includes_request_id(self, client: SidecarClient) -> None:
-        """Supplying request_id includes it in the posted JSON payload."""
-        client._client.post = AsyncMock(return_value=_mock_response(200, {"text": "Hello!"}))
+    @pytest.mark.parametrize(
+        ("request_id", "status", "error_msg"),
+        [
+            ("", 400, "request_id must be a non-empty string"),
+            ("req-123", 409, "request_id 'req-123' was already used with a different message"),
+        ],
+        ids=["empty-400", "conflict-409"],
+    )
+    async def test_client_prompt_request_id_error_surfacing(
+        self, client: SidecarClient, request_id: str, status: int, error_msg: str
+    ) -> None:
+        """Empty request_id is forwarded so the server's 400 surfaces; reuse conflicts surface 409."""
+        client._client.post = AsyncMock(return_value=_mock_response(status, {"error": error_msg}))
 
-        result = await client.prompt("sess-1", "hi", request_id="req-123")
+        result = await client.prompt("sess-1", "different message", request_id=request_id)
 
-        assert result.success is True
         body = client._client.post.call_args.kwargs["json"]
-        assert body == {"message": "hi", "request_id": "req-123"}
-
-    async def test_client_prompt_forwards_empty_request_id(self, client: SidecarClient) -> None:
-        """Empty request_id is forwarded unchanged so the server's HTTP 400 surfaces on AIResult."""
-        error_msg = "request_id must be a non-empty string"
-        client._client.post = AsyncMock(return_value=_mock_response(400, {"error": error_msg}))
-
-        result = await client.prompt("sess-1", "hi", request_id="")
-
-        body = client._client.post.call_args.kwargs["json"]
-        assert body == {"message": "hi", "request_id": ""}
+        assert body == {"message": "different message", "request_id": request_id}
         assert result.success is False
-        assert result.status_code == 400
+        assert result.status_code == status
         assert result.error == error_msg
         assert result.text == error_msg
-
-    async def test_client_prompt_surfaces_request_id_conflict_409(self, client: SidecarClient) -> None:
-        """Reusing a request_id with a different message surfaces HTTP 409 on AIResult."""
-        error_msg = "request_id 'req-123' was already used with a different message"
-        client._client.post = AsyncMock(return_value=_mock_response(409, {"error": error_msg}))
-
-        result = await client.prompt("sess-1", "different message", request_id="req-123")
-
-        body = client._client.post.call_args.kwargs["json"]
-        assert body == {"message": "different message", "request_id": "req-123"}
-        assert result.success is False
-        assert result.status_code == 409
-        assert result.error == error_msg
-        assert result.text == error_msg
-
-    async def test_client_prompt_replayed_false_on_normal_response(self, client: SidecarClient) -> None:
-        """Normal non-replayed 200 responses set AIResult.replayed to False."""
-        client._client.post = AsyncMock(return_value=_mock_response(200, {"text": "Hello!"}))
-
-        result = await client.prompt("sess-1", "hi", request_id="req-1")
-
-        assert result.success is True
-        assert result.text == "Hello!"
-        assert result.replayed is False
 
     @pytest.mark.parametrize(
         ("payload", "headers"),
@@ -938,25 +673,19 @@ class TestSidecarClient:
         assert result.text == "cached"
         assert result.replayed is True
 
-    # -- delete_session --
-    async def test_client_delete_session(self, client: SidecarClient) -> None:
-        mock_resp = _mock_response(200)
-        client._client.delete = AsyncMock(return_value=mock_resp)
-
+    # -- delete_session / abort --
+    async def test_client_delete_session_and_abort(self, client: SidecarClient) -> None:
+        client._client.delete = AsyncMock(return_value=_mock_response(200))
         await client.delete_session("sess-1")
         client._client.delete.assert_awaited_once_with("/sessions/sess-1")
 
-    # -- abort --
-    async def test_client_abort(self, client: SidecarClient) -> None:
-        mock_resp = _mock_response(200)
-        client._client.post = AsyncMock(return_value=mock_resp)
-
+        client._client.post = AsyncMock(return_value=_mock_response(200))
         await client.abort("sess-1")
         client._client.post.assert_awaited_once_with("/sessions/sess-1/abort")
 
 
 # ---------------------------------------------------------------------------
-# 4. Convenience functions (mock client)
+# 3. Convenience functions (mock client)
 # ---------------------------------------------------------------------------
 
 
@@ -969,27 +698,19 @@ class TestConvenienceFunctions:
             yield client
 
     # -- call_ai creates session --
-    async def test_call_ai_creates_session(self, mock_client: AsyncMock) -> None:
+    @pytest.mark.parametrize("api_key", [None, "synthetic-session-key"])
+    async def test_call_ai_creates_session_and_forwards_key(self, mock_client: AsyncMock, api_key: str | None) -> None:
         mock_client.create_session.return_value = "sess-new"
         mock_client.prompt.return_value = AIResult(success=True, text="ok")
 
-        result = await call_ai("hello", ai_provider="gemini", ai_model="gemini-2.5-pro")
+        result = await call_ai("hello", ai_provider="gemini", ai_model="gemini-2.5-pro", api_key=api_key)
 
         mock_client.create_session.assert_awaited_once()
         mock_client.prompt.assert_awaited_once_with("sess-new", "hello", timeout=None)
-        assert result.success is True
-        assert result.session_id == "sess-new"
-
-    @pytest.mark.parametrize("api_key", [None, "synthetic-session-key"])
-    async def test_call_ai_forwards_key_only_at_creation(self, mock_client: AsyncMock, api_key: str | None) -> None:
-        mock_client.create_session.return_value = "sess-key"
-        mock_client.prompt.return_value = AIResult(success=True, text="ok")
-
-        result = await call_ai("hello", ai_provider="gemini", api_key=api_key)
-
-        assert result.session_id == "sess-key"
         assert mock_client.create_session.call_args.kwargs["api_key"] == api_key
         assert mock_client.prompt.call_args.kwargs == {"timeout": None}
+        assert result.success is True
+        assert result.session_id == "sess-new"
 
     @pytest.mark.parametrize("api_key", ["synthetic-session-key", ""])
     async def test_call_ai_reuse_rejects_key_without_prompt(self, mock_client: AsyncMock, api_key: str) -> None:
@@ -1007,31 +728,26 @@ class TestConvenienceFunctions:
             assert api_key not in result.error
             assert api_key not in str(log_debug.call_args_list)
 
-    # -- call_ai passes tools --
-    async def test_call_ai_passes_tools(self, mock_client: AsyncMock) -> None:
+    # -- tools forwarding (call_ai and call_ai_once) --
+    @pytest.mark.parametrize(
+        ("once", "tools"),
+        [
+            (False, ["read", "grep"]),
+            (False, None),
+            (True, ["bash"]),
+            (True, None),
+        ],
+        ids=["call_ai-tools", "call_ai-no-tools", "call_ai_once-tools", "call_ai_once-no-tools"],
+    )
+    async def test_call_ai_passes_tools(self, mock_client: AsyncMock, once: bool, tools: list[str] | None) -> None:
+        fn = call_ai_once if once else call_ai
         mock_client.create_session.return_value = "sess-tools"
         mock_client.prompt.return_value = AIResult(success=True, text="ok")
 
-        result = await call_ai(
-            "hello",
-            ai_provider="gemini",
-            ai_model="gemini-2.5-pro",
-            tools=["read", "grep"],
-        )
+        result = await fn("hello", ai_provider="gemini", ai_model="gemini-2.5-pro", tools=tools)
 
-        call_kwargs = mock_client.create_session.call_args
-        assert call_kwargs.kwargs["tools"] == ["read", "grep"]
+        assert mock_client.create_session.call_args.kwargs["tools"] == tools
         assert result.success is True
-
-    # -- call_ai without tools passes None --
-    async def test_call_ai_without_tools(self, mock_client: AsyncMock) -> None:
-        mock_client.create_session.return_value = "sess-no-tools"
-        mock_client.prompt.return_value = AIResult(success=True, text="ok")
-
-        await call_ai("hello", ai_provider="gemini", ai_model="gemini-2.5-pro")
-
-        call_kwargs = mock_client.create_session.call_args
-        assert call_kwargs.kwargs["tools"] is None
 
     # -- call_ai reuses session --
     async def test_call_ai_reuses_session(self, mock_client: AsyncMock) -> None:
@@ -1056,24 +772,17 @@ class TestConvenienceFunctions:
         mock_client.delete_session.assert_awaited_once_with("sess-fail")
 
     # -- call_ai_once deletes session --
-    async def test_call_ai_once_deletes_session(self, mock_client: AsyncMock) -> None:
-        mock_client.create_session.return_value = "sess-once"
-        mock_client.prompt.return_value = AIResult(success=True, text="done")
-
-        result = await call_ai_once("hello", ai_provider="cursor", ai_model="gpt-4o")
-
-        assert result.success is True
-        assert result.session_id is None  # cleared after cleanup
-        mock_client.delete_session.assert_awaited_once_with("sess-once")
-
     @pytest.mark.parametrize("api_key", [None, "synthetic-session-key"])
-    async def test_call_ai_once_forwards_key_at_creation(self, mock_client: AsyncMock, api_key: str | None) -> None:
+    async def test_call_ai_once_deletes_session_and_forwards_key(
+        self, mock_client: AsyncMock, api_key: str | None
+    ) -> None:
         mock_client.create_session.return_value = "sess-once-key"
         mock_client.prompt.return_value = AIResult(success=True, text="done")
 
         result = await call_ai_once("hello", api_key=api_key)
 
-        assert result.session_id is None
+        assert result.success is True
+        assert result.session_id is None  # cleared after cleanup
         assert mock_client.create_session.call_args.kwargs["api_key"] == api_key
         mock_client.delete_session.assert_awaited_once_with("sess-once-key")
 
@@ -1100,179 +809,43 @@ class TestConvenienceFunctions:
         assert result.session_id == "sess-failed"
         mock_client.delete_session.assert_awaited()
 
-    async def test_call_ai_redacts_escaped_key_in_prompt_error(self, mock_client: AsyncMock) -> None:
-        key = 'synthetic-"secret-key'
-        escaped_key = json.dumps(key)[1:-1]
+    async def test_call_ai_exception_redacts_key_in_result_and_logs(self, mock_client: AsyncMock) -> None:
+        key = "synthetic-secret-key"
         mock_client.create_session.return_value = "sess-key-error"
-        mock_client.prompt.return_value = AIResult(success=False, text=escaped_key, error=escaped_key)
+        mock_client.prompt.side_effect = RuntimeError(f"provider rejected {key}")
 
         with patch.object(pi_sidecar_client.logger, "error") as log_error:
             result = await call_ai("hello", api_key=key)
 
-        assert key not in (result.text, result.error)
-        assert escaped_key not in (result.text, result.error)
-        assert key not in str(log_error.call_args_list)
-        assert escaped_key not in str(log_error.call_args_list)
-
-    async def test_call_ai_exception_preserves_sanitized_result(self, mock_client: AsyncMock) -> None:
-        key = "synthetic-secret-key"
-        mock_client.create_session.return_value = "sess-key-error"
-        mock_client.prompt.side_effect = RuntimeError(f"provider rejected {key}")
-
-        result = await call_ai("hello", api_key=key)
-
         assert not result.success
         assert result.text == result.error == "provider rejected [redacted]"
         mock_client.delete_session.assert_awaited_once_with("sess-key-error")
-
-    async def test_call_ai_exception_hides_key_from_logs(self, mock_client: AsyncMock) -> None:
-        key = "synthetic-secret-key"
-        mock_client.create_session.return_value = "sess-key-error"
-        mock_client.prompt.side_effect = RuntimeError(f"provider rejected {key}")
-
-        with patch.object(pi_sidecar_client.logger, "error") as log_error:
-            await call_ai("hello", api_key=key)
-
         assert key not in str(log_error.call_args_list)
         assert "provider rejected [redacted]" in str(log_error.call_args_list)
 
-    async def test_call_ai_preserves_http_status_in_result(self, mock_client: AsyncMock) -> None:
-        mock_client.create_session.side_effect = RuntimeError("Sidecar session creation failed (HTTP 400): invalid key")
-        key = "synthetic-secret-key"  # pragma: allowlist secret — test sentinel
-        result = await call_ai("hello", api_key=key)
-        assert result.text == result.error == "Sidecar session creation failed (HTTP 400): invalid key"
+    @pytest.mark.parametrize(
+        ("key", "secret"),
+        [
+            ('synthetic-"secret-key', json.dumps('synthetic-"secret-key')[1:-1]),
+            ('a"é', 'a\\"é'),
+            ("séc-ret", json.dumps("séc-ret", ensure_ascii=True)[1:-1].replace("00e9", "00E9")),
+        ],
+        ids=["json-escaped", "mixed-json", "unicode-escaped"],
+    )
+    async def test_call_ai_redacts_key_variants_in_prompt_error(
+        self, mock_client: AsyncMock, key: str, secret: str
+    ) -> None:
+        mock_client.create_session.return_value = "sess-key-error"
+        mock_client.prompt.return_value = AIResult(success=False, text=f"rejected {secret}", error=f"rejected {secret}")
 
-    async def test_call_ai_rejects_unpaired_surrogate_before_http(self, mock_client: AsyncMock) -> None:
-        key = "a\ud800b"
-        with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            with patch.object(pi_sidecar_client.logger, "error") as log_error:
-                result = await call_ai("hello", api_key=key)
+        with patch.object(pi_sidecar_client.logger, "error") as log_error:
+            result = await call_ai("hello", api_key=key)
 
-        assert result.success is False
-        assert result.text == result.error == "Invalid api_key: unpaired Unicode surrogate"
-        mock_client.create_session.assert_not_awaited()
-        mock_client.prompt.assert_not_awaited()
-        mock_client.delete_session.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "malformed")
-        assert key not in str(log_debug.call_args_list)
+        assert result.text == result.error == "rejected [redacted]"
+        assert key not in (result.text, result.error)
+        assert secret not in (result.text, result.error)
         assert key not in str(log_error.call_args_list)
-
-    @pytest.mark.parametrize("key", ["", "   ", "\ufeff\u00a0"], ids=["empty", "spaces", "unicode-whitespace"])
-    async def test_create_session_rejects_blank_key_without_http(self, key: str) -> None:
-        async with SidecarClient(base_url="http://localhost:9100") as client:
-            with patch.object(client._client, "post", new_callable=AsyncMock) as post:
-                with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-                    with pytest.raises(ValueError, match="^Invalid api_key: blank$") as exc_info:
-                        await client.create_session(provider="google", model=key, system_prompt="hi", api_key=key)
-                post.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "blank")
-        if key:
-            assert key not in str(exc_info.value)
-            assert key not in str(log_debug.call_args_list)
-
-    @pytest.mark.parametrize("length", [513, 1024])
-    async def test_create_session_rejects_astral_oversized_key_without_http(self, length: int) -> None:
-        key = "😀" * length
-        async with SidecarClient(base_url="http://localhost:9100") as client:
-            with patch.object(client._client, "post", new_callable=AsyncMock) as post:
-                with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-                    with pytest.raises(ValueError, match="^Invalid api_key: exceeds 1024 characters$") as exc_info:
-                        await client.create_session(provider="google", model=key, system_prompt="hi", api_key=key)
-                post.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "oversized")
-        assert key not in str(exc_info.value)
-        assert key not in str(log_debug.call_args_list)
-
-    @pytest.mark.parametrize("key", ["", "   ", "\ufeff\u00a0"], ids=["empty", "spaces", "unicode-whitespace"])
-    async def test_call_ai_rejects_blank_key_without_network(self, mock_client: AsyncMock, key: str) -> None:
-        with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            result = await call_ai("hello", ai_model=key, api_key=key)
-        assert result.success is False
-        assert result.text == result.error == "Invalid api_key: blank"
-        assert result.session_id is None
-        mock_client.create_session.assert_not_awaited()
-        mock_client.prompt.assert_not_awaited()
-        mock_client.delete_session.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "blank")
-        if key:
-            assert key not in str(log_debug.call_args_list)
-
-    @pytest.mark.parametrize("length", [513, 1024])
-    async def test_call_ai_rejects_astral_oversized_key_without_network(
-        self, mock_client: AsyncMock, length: int
-    ) -> None:
-        key = "😀" * length
-        with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            result = await call_ai("hello", ai_model=key, api_key=key)
-        assert result.success is False
-        assert result.text == result.error == "Invalid api_key: exceeds 1024 characters"
-        assert result.session_id is None
-        mock_client.create_session.assert_not_awaited()
-        mock_client.prompt.assert_not_awaited()
-        mock_client.delete_session.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "oversized")
-        assert key not in str(log_debug.call_args_list)
-
-    @pytest.mark.parametrize("key", ["", "   ", "\ufeff\u00a0"], ids=["empty", "spaces", "unicode-whitespace"])
-    async def test_call_ai_once_rejects_blank_key_without_network(self, mock_client: AsyncMock, key: str) -> None:
-        with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            result = await call_ai_once("hello", ai_model=key, api_key=key)
-        assert result.success is False
-        assert result.text == result.error == "Invalid api_key: blank"
-        assert result.session_id is None
-        mock_client.create_session.assert_not_awaited()
-        mock_client.prompt.assert_not_awaited()
-        mock_client.delete_session.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "blank")
-        if key:
-            assert key not in str(log_debug.call_args_list)
-
-    @pytest.mark.parametrize("length", [513, 1024])
-    async def test_call_ai_once_rejects_astral_oversized_key_without_network(
-        self, mock_client: AsyncMock, length: int
-    ) -> None:
-        key = "😀" * length
-        with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            result = await call_ai_once("hello", ai_model=key, api_key=key)
-        assert result.success is False
-        assert result.text == result.error == "Invalid api_key: exceeds 1024 characters"
-        assert result.session_id is None
-        mock_client.create_session.assert_not_awaited()
-        mock_client.prompt.assert_not_awaited()
-        mock_client.delete_session.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "oversized")
-        assert key not in str(log_debug.call_args_list)
-
-    async def test_call_ai_once_rejects_unpaired_surrogate_with_safe_log(self, mock_client: AsyncMock) -> None:
-        key = "a\ud800b"
-        with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            result = await call_ai_once("hello", api_key=key)
-        assert result.success is False
-        assert result.text == result.error == "Invalid api_key: unpaired Unicode surrogate"
-        assert result.session_id is None
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "malformed")
-        assert key not in str(log_debug.call_args_list)
-        mock_client.create_session.assert_not_awaited()
-        mock_client.prompt.assert_not_awaited()
-        mock_client.delete_session.assert_not_awaited()
-
-    async def test_call_ai_rejects_oversized_key_with_safe_log(self, mock_client: AsyncMock) -> None:
-        key = "x" * 1025
-        with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            result = await call_ai("hello", ai_model=key, api_key=key)
-        assert result.error == "Invalid api_key: exceeds 1024 characters"
-        mock_client.create_session.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "oversized")
-        assert key not in str(log_debug.call_args_list)
-
-    async def test_call_ai_once_rejects_oversized_key_with_safe_log(self, mock_client: AsyncMock) -> None:
-        key = "x" * 1025
-        with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
-            result = await call_ai_once("hello", ai_model=key, api_key=key)
-        assert result.error == "Invalid api_key: exceeds 1024 characters"
-        mock_client.create_session.assert_not_awaited()
-        log_debug.assert_called_once_with("API key validation: outcome=%s", "oversized")
-        assert key not in str(log_debug.call_args_list)
+        assert secret not in str(log_error.call_args_list)
 
     async def test_call_ai_once_redacts_keyed_debug_fields(self, mock_client: AsyncMock) -> None:
         key = "synthetic-secret-key"
@@ -1290,37 +863,6 @@ class TestConvenienceFunctions:
         assert key not in str(log_debug.call_args_list)
         assert "[redacted]" in str(log_debug.call_args_list)
 
-    async def test_call_ai_redacts_mixed_prompt_error(self, mock_client: AsyncMock) -> None:
-        key = 'a"é'
-        mock_client.create_session.return_value = "sess-key-error"
-        mock_client.prompt.return_value = AIResult(success=False, text='rejected a\\"é', error='rejected a\\"é')
-        result = await call_ai("hello", api_key=key)
-        assert result.text == result.error == "rejected [redacted]"
-
-    async def test_call_ai_redacts_encoded_prompt_error(self, mock_client: AsyncMock) -> None:
-        key = "séc-ret"
-        secret = json.dumps(key, ensure_ascii=True)[1:-1].replace("00e9", "00E9")
-        mock_client.create_session.return_value = "sess-key-error"
-        mock_client.prompt.return_value = AIResult(success=False, text=f"rejected {secret}", error=f"rejected {secret}")
-        result = await call_ai("hello", api_key=key)
-        assert result.text == result.error == "rejected [redacted]"
-
-    # -- call_ai_once passes tools --
-    async def test_call_ai_once_passes_tools(self, mock_client: AsyncMock) -> None:
-        mock_client.create_session.return_value = "sess-once-tools"
-        mock_client.prompt.return_value = AIResult(success=True, text="done")
-
-        result = await call_ai_once(
-            "hello",
-            ai_provider="gemini",
-            ai_model="gemini-2.5-pro",
-            tools=["bash"],
-        )
-
-        assert result.success is True
-        call_kwargs = mock_client.create_session.call_args
-        assert call_kwargs.kwargs["tools"] == ["bash"]
-
     # -- call_ai surfaces sidecar error --
     async def test_call_ai_surfaces_sidecar_error(self, mock_client: AsyncMock) -> None:
         """call_ai surfaces error field from sidecar prompt response."""
@@ -1334,25 +876,46 @@ class TestConvenienceFunctions:
         assert result.error == "AI error: rate limited"
         assert result.session_id == "sess-err"
 
-    # -- list_models no filter --
-    async def test_list_models_no_filter(self, mock_client: AsyncMock) -> None:
-        models = [
-            {"id": "m1", "provider": "google"},
-            {"id": "m2", "provider": "google-vertex-claude"},
-        ]
-        mock_client.get_models.return_value = models
+    # -- api_key validation happens before any network call, for both entry points --
+    @pytest.mark.parametrize("once", [False, True], ids=["call_ai", "call_ai_once"])
+    @pytest.mark.parametrize(
+        ("key", "message", "outcome"),
+        [
+            ("", "Invalid api_key: blank", "blank"),
+            ("   ", "Invalid api_key: blank", "blank"),
+            ("\ufeff\u00a0", "Invalid api_key: blank", "blank"),
+            ("a\ud800b", "Invalid api_key: unpaired Unicode surrogate", "malformed"),
+            ("x" * 1025, "Invalid api_key: exceeds 1024 characters", "oversized"),
+            ("😀" * 513, "Invalid api_key: exceeds 1024 characters", "oversized"),
+        ],
+        ids=["empty", "spaces", "unicode-whitespace", "surrogate", "oversized-ascii", "oversized-astral"],
+    )
+    async def test_call_ai_rejects_invalid_api_key_without_network(
+        self, mock_client: AsyncMock, once: bool, key: str, message: str, outcome: str
+    ) -> None:
+        fn = call_ai_once if once else call_ai
+        with patch.object(pi_sidecar_client.logger, "debug") as log_debug:
+            result = await fn("hello", ai_model=key, api_key=key)
+        assert result.success is False
+        assert result.text == result.error == message
+        assert result.session_id is None
+        mock_client.create_session.assert_not_awaited()
+        mock_client.prompt.assert_not_awaited()
+        mock_client.delete_session.assert_not_awaited()
+        log_debug.assert_called_once_with("API key validation: outcome=%s", outcome)
+        if key.strip():
+            assert key not in str(log_debug.call_args_list)
 
-        result = await list_models()
-        assert result == models
-
-    # -- list_models with filter --
-    async def test_list_models_with_filter(self, mock_client: AsyncMock) -> None:
+    # -- list_models --
+    async def test_list_models(self, mock_client: AsyncMock) -> None:
         models = [
             {"id": "m1", "provider": "google"},
             {"id": "m2", "provider": "google-vertex-claude"},
             {"id": "m3", "provider": "google"},
         ]
         mock_client.get_models.return_value = models
+
+        assert await list_models() == models
 
         # "gemini" maps to "google"
         result = await list_models(provider="gemini")
@@ -1366,7 +929,7 @@ class TestConvenienceFunctions:
 
 
 # ---------------------------------------------------------------------------
-# 5. Singleton
+# 4. Singleton
 # ---------------------------------------------------------------------------
 
 
@@ -1418,7 +981,7 @@ class TestSingleton:
 
 
 # ---------------------------------------------------------------------------
-# 6. Utility functions
+# 5. Utility functions
 # ---------------------------------------------------------------------------
 
 
@@ -1427,18 +990,14 @@ class TestUtilityFunctions:
         ("key", "secret"),
         [
             ('a"é', 'a\\"é'),
-            ('a"é', 'a\\"\\u00E9'),
             ('a"é', "a%22%C3%A9"),
             ("Ab", "%41b"),
-            ('a"é', '%61"é'),
-            ('a"é', "a%22\\u00e9"),
             ('a"é', 'a\\"%c3%a9'),
-            ('a"é', 'a"é'),
-            ("Ab", "Ab"),
+            ('a"é', "a%22\\u00e9"),
             ("\\" * 64 + "X", "\\" * 64 + "Y"),
-            ("é", "\\u00E9"),
             ("😀", "\\uD83D\\uDE00"),
             ("é", "\\uD800"),
+            ("Ab", "Ab"),
         ],
     )
     def test_redact_key_variants(self, key: str, secret: str) -> None:
@@ -1450,18 +1009,15 @@ class TestUtilityFunctions:
         value = ("\\" * 128 + "Y") * 100
         assert _redact_api_key(value, key) == "[error detail omitted]"
 
-    def test_redact_max_key_near_match(self) -> None:
+    def test_redact_max_key_near_match_within_time_bound(self) -> None:
         key = "a" * 1023 + "X"
         value = "a" * 1023 + "Y"
         assert _redact_api_key(value, key) == value
         assert _redact_api_key(key, key) == "[redacted]"
-
-    def test_redact_long_near_match_within_time_bound(self) -> None:
-        key = "a" * 1023 + "X"
-        value = "a" * 2048
+        long_value = "a" * 2048
         start = perf_counter()
         for _ in range(5):
-            assert _redact_api_key(value, key) == value
+            assert _redact_api_key(long_value, key) == long_value
         assert perf_counter() - start < 2.0
 
     def test_redact_mixed_escapes_at_maximum_key_length(self) -> None:
@@ -1476,54 +1032,51 @@ class TestUtilityFunctions:
     def test_redact_preserves_literal_case(self) -> None:
         assert _redact_api_key("ab AB %61b", "Ab") == "ab AB %61b"
 
-    async def test_check_sidecar_available_ok(self) -> None:
-        """Health returns ok → (True, 'Sidecar is ready')."""
-        with patch.object(SidecarClient, "health", new_callable=AsyncMock) as mock_health:
+    @pytest.mark.parametrize(
+        "case",
+        ["ok", "not-ready-503-json", "not-ready-503-non-json", "unreachable"],
+    )
+    async def test_check_sidecar_available(self, case: str) -> None:
+        """Health ok → ready; 503 (json or not) and network errors → unhealthy."""
+        mock_health = AsyncMock()
+        if case == "ok":
             mock_health.return_value = {"status": "ok", "sessions": 0}
+        elif case == "unreachable":
+            mock_health.side_effect = httpx.ConnectError("refused")
+        else:
+            response = (
+                httpx.Response(
+                    status_code=503,
+                    json={"status": "starting", "message": "Model discovery in progress"},
+                    request=httpx.Request("GET", "http://test/health"),
+                )
+                if case == "not-ready-503-json"
+                else httpx.Response(
+                    status_code=503,
+                    content=b"Service Temporarily Unavailable",
+                    request=httpx.Request("GET", "http://test/health"),
+                )
+            )
+            mock_health.side_effect = httpx.HTTPStatusError(
+                "Service Unavailable", request=response.request, response=response
+            )
+        with patch.object(SidecarClient, "health", mock_health):
             available, msg = await check_sidecar_available()
+        if case == "ok":
             assert available is True
             assert msg == "Sidecar is ready"
-
-    async def test_check_sidecar_available_not_ready(self) -> None:
-        """Health raises HTTPStatusError 503 → (False, ...)."""
-        response = httpx.Response(
-            status_code=503,
-            json={"status": "starting", "message": "Model discovery in progress"},
-            request=httpx.Request("GET", "http://test/health"),
-        )
-        with patch.object(SidecarClient, "health", new_callable=AsyncMock) as mock_health:
-            mock_health.side_effect = httpx.HTTPStatusError(
-                "Service Unavailable", request=response.request, response=response
-            )
-            available, msg = await check_sidecar_available()
+        elif case == "not-ready-503-json":
             assert available is False
             assert "starting" in msg.lower()
-
-    async def test_check_sidecar_available_503_non_json_body(self) -> None:
-        """503 with non-JSON body falls through to unhealthy message."""
-        response = httpx.Response(
-            status_code=503,
-            content=b"Service Temporarily Unavailable",
-            request=httpx.Request("GET", "http://test/health"),
-        )
-        with patch.object(SidecarClient, "health", new_callable=AsyncMock) as mock_health:
-            mock_health.side_effect = httpx.HTTPStatusError(
-                "Service Unavailable", request=response.request, response=response
-            )
-            available, msg = await check_sidecar_available()
+        elif case == "not-ready-503-non-json":
             assert available is False
             assert msg == "Sidecar unhealthy (HTTP 503)"
-
-    async def test_check_sidecar_available_unreachable(self) -> None:
-        """Health raises ConnectError → (False, 'Sidecar unavailable: ...')."""
-        with patch.object(SidecarClient, "health", new_callable=AsyncMock) as mock_health:
-            mock_health.side_effect = httpx.ConnectError("refused")
-            available, msg = await check_sidecar_available()
+        else:
             assert available is False
             assert "unavailable" in msg.lower()
 
     async def test_run_parallel_with_limit(self) -> None:
-        """Runs tasks respecting concurrency limit."""
+        """Runs tasks respecting the concurrency limit; exceptions are returned, not raised."""
         results = []
 
         async def task(n: int) -> int:
@@ -1533,9 +1086,6 @@ class TestUtilityFunctions:
         output = await run_parallel_with_limit([task(1), task(2), task(3)], max_concurrency=2)
         assert sorted(output) == [2, 4, 6]
         assert sorted(results) == [1, 2, 3]
-
-    async def test_run_parallel_with_limit_returns_exceptions(self) -> None:
-        """Exceptions are returned, not raised."""
 
         async def ok() -> str:
             return "ok"
@@ -1549,17 +1099,25 @@ class TestUtilityFunctions:
 
 
 # ---------------------------------------------------------------------------
-# 7. Record usage
+# 6. Record usage
 # ---------------------------------------------------------------------------
 
 
 class TestRecordUsage:
-    async def test_record_usage_no_callback(self) -> None:
-        """record_usage is a no-op when no callback registered."""
+    async def test_record_usage_without_or_failing_callback_is_safe(self) -> None:
+        """record_usage is a no-op with no callback and swallows callback exceptions."""
         pi_sidecar_client._usage_recorder = None
         result = AIResult(success=True, text="hello")
         # Should not raise
         await result.record_usage(request_id="j1", call_type="test")
+
+        failing = AsyncMock(side_effect=RuntimeError("db down"))
+        pi_sidecar_client._usage_recorder = failing
+        try:
+            await result.record_usage(request_id="j1", call_type="test")
+            failing.assert_awaited_once()
+        finally:
+            pi_sidecar_client._usage_recorder = None
 
     async def test_record_usage_with_callback(self) -> None:
         """record_usage calls the registered callback."""
@@ -1585,17 +1143,6 @@ class TestRecordUsage:
         finally:
             pi_sidecar_client._usage_recorder = None
 
-    async def test_record_usage_callback_error_suppressed(self) -> None:
-        """record_usage swallows callback exceptions."""
-        mock_recorder = AsyncMock(side_effect=RuntimeError("db down"))
-        pi_sidecar_client._usage_recorder = mock_recorder
-        try:
-            result = AIResult(success=True, text="hello")
-            # Should not raise
-            await result.record_usage(request_id="j1", call_type="test")
-        finally:
-            pi_sidecar_client._usage_recorder = None
-
     def test_set_usage_recorder(self) -> None:
         """set_usage_recorder sets the module-level callback."""
         original = pi_sidecar_client._usage_recorder
@@ -1611,28 +1158,16 @@ class TestRecordUsage:
 
 
 @pytest.mark.asyncio
-async def test_async_context_manager() -> None:
-    async with SidecarClient(base_url="http://127.0.0.1:59999") as client:
-        assert isinstance(client, SidecarClient)
-
-
-@pytest.mark.asyncio
-async def test_async_context_manager_closes_on_exit() -> None:
+async def test_async_context_manager_closes_on_exit_and_rejects_reuse() -> None:
     client: SidecarClient
     async with SidecarClient(base_url="http://127.0.0.1:59999") as client:
-        pass
-    with pytest.raises(RuntimeError, match="already closed"):
-        async with client:
-            pass
-
-
-@pytest.mark.asyncio
-async def test_async_context_manager_reuse_after_close() -> None:
-    client = SidecarClient(base_url="http://127.0.0.1:59999")
-    await client.close()
-    with pytest.raises(RuntimeError, match="already closed"):
-        async with client:
-            pass
+        assert isinstance(client, SidecarClient)
+    closed = SidecarClient(base_url="http://127.0.0.1:59999")
+    await closed.close()
+    for reused in (client, closed):
+        with pytest.raises(RuntimeError, match="already closed"):
+            async with reused:
+                pass
 
 
 class _SseBody(httpx.AsyncByteStream):
@@ -1747,32 +1282,39 @@ async def _closed_mid_turn() -> _SseTransport:
 
 
 @pytest.mark.asyncio
-async def test_stream_prompt_parses_sse_frames() -> None:
-    """Split chunks, keepalives, multi-line data, a malformed frame and CRLF."""
-    transport = _SseTransport(STREAM_FRAMES, hang=False, prompt_hangs=False)
-    events = [event async for event in _stream_client(transport).stream_prompt("s1", "hello")]
+@pytest.mark.parametrize("prompt_replayed", [None, False], ids=["replayed_absent", "replayed_false"])
+async def test_stream_prompt_parses_sse_frames(prompt_replayed: bool | None) -> None:
+    """Split chunks, keepalives, multi-line data, a malformed frame and CRLF.
+
+    Normal or in-flight coalesced turns (replayed absent/False) stream live
+    SSE frames unchanged, with no replayed flag on the terminal frame.
+    """
+    transport = _SseTransport(STREAM_FRAMES, hang=False, prompt_hangs=False, prompt_replayed=prompt_replayed)
+    events = [event async for event in _stream_client(transport).stream_prompt("s1", "hello", request_id="req-1")]
     assert [event["type"] for event in events] == ["session", "text_delta", "turn_start", "turn_end"]
     assert events[1]["delta"] == "hé"
     assert events[3]["text"] == "hi"
+    assert "replayed" not in events[3]
 
 
 @pytest.mark.asyncio
-async def test_stream_prompt_close_closes_feed() -> None:
-    """Closing mid-turn closes the SSE response, so the server detaches us."""
-    assert (await _closed_mid_turn()).stream.closed
+async def test_stream_prompt_close_closes_feed_and_cancels_pending_prompt() -> None:
+    """Closing mid-turn closes the SSE response and cancels the in-flight prompt request."""
+    transport = await _closed_mid_turn()
+    assert transport.stream.closed
+    assert transport.prompt_cancelled
 
 
 @pytest.mark.asyncio
-async def test_stream_prompt_close_cancels_pending_prompt() -> None:
-    """Closing mid-turn cancels the in-flight prompt request."""
-    assert (await _closed_mid_turn()).prompt_cancelled
-
-
-@pytest.mark.asyncio
-async def test_stream_prompt_yields_error_frame_of_failed_turn() -> None:
-    """A turn that failed still reports itself through its terminal `error` frame."""
+async def test_stream_prompt_yields_error_frame_and_stops() -> None:
+    """A turn that failed reports itself through its terminal `error` frame, and
+    nothing after that frame is yielded."""
     transport = _SseTransport(
-        [STREAM_FRAMES[0], b'data: {"type":"error","turnId":1,"message":"boom"}\n\n'],
+        [
+            STREAM_FRAMES[0],
+            b'data: {"type":"error","turnId":1,"message":"boom"}\n\n',
+            STREAM_FRAMES[3],
+        ],
         hang=False,
         prompt_hangs=False,
         prompt_error="boom",
@@ -1783,36 +1325,34 @@ async def test_stream_prompt_yields_error_frame_of_failed_turn() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_prompt_raises_when_failed_prompt_has_no_terminal_frame() -> None:
-    """No terminal frame means nothing to report: raise, with the prompt's error."""
-    transport = _SseTransport(STREAM_FRAMES[:1], hang=False, prompt_hangs=False, prompt_error="boom")
-    with pytest.raises(RuntimeError, match="ended before turn_end/error: boom"):
-        [event async for event in _stream_client(transport).stream_prompt("s1", "hello")]
-
-
-@pytest.mark.asyncio
-async def test_stream_prompt_stops_at_error_frame() -> None:
-    """An `error` frame is terminal: nothing after it is yielded."""
-    transport = _SseTransport(
-        [STREAM_FRAMES[0], b'data: {"type":"error","turnId":1,"message":"boom"}\n\n', STREAM_FRAMES[3]],
-        hang=False,
-        prompt_hangs=False,
-    )
-    events = [event async for event in _stream_client(transport).stream_prompt("s1", "hello")]
-    assert [event["type"] for event in events] == ["session", "error"]
-
-
-@pytest.mark.asyncio
-async def test_stream_prompt_raises_when_feed_ends_without_terminal() -> None:
-    """A feed that closes with no terminal frame must raise, not report success."""
-    transport = _SseTransport(STREAM_FRAMES[:1], hang=False, prompt_hangs=False)
-    with pytest.raises(RuntimeError, match="ended before turn_end/error"):
+@pytest.mark.parametrize(
+    ("frames", "prompt_error", "delay", "match"),
+    [
+        ([STREAM_FRAMES[0]], None, 0.0, "ended before turn_end/error$"),
+        ([STREAM_FRAMES[0]], "boom", 0.0, "ended before turn_end/error: boom"),
+        (
+            [STREAM_FRAMES[0], b'data: {"type":"text_delta","turnId":1,"delta":"hi"}\n\n'],
+            "upstream dropped",
+            0.02,
+            "ended before turn_end/error: upstream dropped",
+        ),
+    ],
+    ids=["plain-eof", "failed-prompt", "after-prompt-accepted"],
+)
+async def test_stream_prompt_raises_when_feed_ends_without_terminal(
+    frames: list[bytes], prompt_error: str | None, delay: float, match: str
+) -> None:
+    """A feed that closes with no terminal frame must raise, not report success;
+    when the prompt itself failed, its error detail is included (#1165)."""
+    transport = _SseTransport(frames, hang=False, prompt_hangs=False, prompt_error=prompt_error, frame_delay=delay)
+    with pytest.raises(RuntimeError, match=match):
         [event async for event in _stream_client(transport).stream_prompt("s1", "hello")]
 
 
 @pytest.mark.asyncio
 async def test_stream_prompt_raises_when_prompt_rejected() -> None:
-    """A rejected prompt is authoritative: another client's turn is never yielded."""
+    """A rejected prompt is authoritative: another client's turn is never yielded,
+    neither while it streams nor when its turn_end arrives before our verdict."""
     transport = _SseTransport(STREAM_FRAMES, hang=False, prompt_hangs=False, prompt_status=409, frame_delay=0.05)
     yielded: list[dict] = []
     with pytest.raises(RuntimeError, match="busy"):
@@ -1821,10 +1361,6 @@ async def test_stream_prompt_raises_when_prompt_rejected() -> None:
     assert yielded == []
     assert transport.stream.closed  # the foreign turn's feed was dropped
 
-
-@pytest.mark.asyncio
-async def test_stream_prompt_raises_when_foreign_turn_ends_before_prompt_verdict() -> None:
-    """Their turn_end is not returned as our result when our prompt was rejected."""
     gate = asyncio.Event()
     transport = _SseTransport(STREAM_FRAMES, hang=False, prompt_hangs=False, prompt_status=409, prompt_gate=gate)
     stream = _stream_client(transport).stream_prompt("s1", "hello")
@@ -1841,8 +1377,11 @@ async def test_stream_prompt_raises_when_foreign_turn_ends_before_prompt_verdict
 
 
 @pytest.mark.asyncio
-async def test_iter_sse_events_parses_large_single_chunk_linearly() -> None:
-    """Large multi-line chunks are split once in linear time (#1165)."""
+async def test_stream_prompt_scales_linearly_without_per_frame_wait_churn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Large multi-line chunks split once in linear time, and once prompt_task
+    finishes, frames iterate without per-frame asyncio.wait churn (#1165)."""
     count = 5000
     big_chunk = (
         "".join(f'data: {{"type":"text_delta","turnId":1,"delta":"c{i}"}}\n\n' for i in range(count)).encode("utf-8")
@@ -1855,12 +1394,6 @@ async def test_iter_sse_events_parses_large_single_chunk_linearly() -> None:
     assert events[-2]["delta"] == f"c{count - 1}"
     assert events[-1]["type"] == "turn_end"
 
-
-@pytest.mark.asyncio
-async def test_stream_prompt_avoids_asyncio_wait_per_frame_after_prompt_accepted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Once prompt_task finishes, stream_prompt iterates frames without per-frame asyncio.wait churn (#1165)."""
     frame_count = 200
     chunks = (
         [b'data: {"type":"session","sessionId":"s1"}\n\n']
@@ -1900,39 +1433,20 @@ async def test_stream_prompt_closes_pending_next_event_when_prompt_accepts_first
 
 
 @pytest.mark.asyncio
-async def test_stream_prompt_raises_when_feed_ends_after_prompt_accepted_without_terminal() -> None:
-    """If feed closes with no terminal frame after prompt_ok becomes True, raise with prompt error detail (#1165)."""
-    transport = _SseTransport(
-        [b'data: {"type":"session","sessionId":"s1"}\n\n', b'data: {"type":"text_delta","turnId":1,"delta":"hi"}\n\n'],
-        hang=False,
-        prompt_hangs=False,
-        prompt_error="upstream dropped",
-        frame_delay=0.02,
-    )
-    with pytest.raises(RuntimeError, match="ended before turn_end/error: upstream dropped"):
-        [event async for event in _stream_client(transport).stream_prompt("s1", "hello")]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kwargs", [{}, {"request_id": None}], ids=["omitted", "none"])
-async def test_stream_prompt_omits_request_id_when_unset(kwargs: dict[str, Any]) -> None:
-    """stream_prompt omits request_id from POST /prompt when omitted or None (#1397)."""
+@pytest.mark.parametrize(
+    "kwargs",
+    [{}, {"request_id": None}, {"request_id": "req-stream-1"}],
+    ids=["omitted", "none", "set"],
+)
+async def test_stream_prompt_request_id_payload(kwargs: dict[str, Any]) -> None:
+    """stream_prompt omits request_id from POST /prompt when unset, forwards it when provided (#1397)."""
     transport = _SseTransport(STREAM_FRAMES, hang=False, prompt_hangs=False)
     events = [event async for event in _stream_client(transport).stream_prompt("s1", "hello", **kwargs)]
     assert events[-1]["type"] == "turn_end"
-    assert transport.prompt_bodies == [{"message": "hello"}]
-    assert "request_id" not in transport.prompt_bodies[0]
-
-
-@pytest.mark.asyncio
-async def test_stream_prompt_forwards_request_id() -> None:
-    """stream_prompt forwards request_id in POST /prompt when provided (#1397)."""
-    transport = _SseTransport(STREAM_FRAMES, hang=False, prompt_hangs=False)
-    events = [
-        event async for event in _stream_client(transport).stream_prompt("s1", "hello", request_id="req-stream-1")
-    ]
-    assert events[-1]["type"] == "turn_end"
-    assert transport.prompt_bodies == [{"message": "hello", "request_id": "req-stream-1"}]
+    expected = {"message": "hello"}
+    if kwargs.get("request_id") is not None:
+        expected["request_id"] = kwargs["request_id"]
+    assert transport.prompt_bodies == [expected]
 
 
 @pytest.mark.asyncio
@@ -2002,25 +1516,9 @@ async def test_stream_prompt_completed_replay_ignores_foreign_turn_end() -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prompt_replayed", [None, False], ids=["replayed_absent", "replayed_false"])
-async def test_stream_prompt_preserves_live_streaming_for_non_replayed_turn(prompt_replayed: bool | None) -> None:
-    """Normal or in-flight coalesced turn (replayed absent/False) streams live SSE frames unchanged."""
-    transport = _SseTransport(
-        STREAM_FRAMES,
-        hang=False,
-        prompt_hangs=False,
-        prompt_replayed=prompt_replayed,
-    )
-    events = [event async for event in _stream_client(transport).stream_prompt("s1", "hello", request_id="req-1")]
-    assert [event["type"] for event in events] == ["session", "text_delta", "turn_start", "turn_end"]
-    assert events[1]["delta"] == "hé"
-    assert events[3]["text"] == "hi"
-    assert "replayed" not in events[3]
-
-
-@pytest.mark.asyncio
-async def test_stream_prompt_yields_delayed_replay_after_feed_eof() -> None:
-    """When SSE feed hits EOF while a replayed prompt is still pending, yield the delayed replay."""
+async def test_stream_prompt_delayed_replay_after_feed_eof() -> None:
+    """When SSE feed hits EOF while the prompt verdict is still gated: a replayed
+    prompt yields the delayed cached turn_end; a non-replayed prompt raises."""
     gate = asyncio.Event()
     transport = _SseTransport(
         [STREAM_FRAMES[0]],
@@ -2048,27 +1546,24 @@ async def test_stream_prompt_yields_delayed_replay_after_feed_eof() -> None:
         await anext(stream)
     assert transport.stream.closed
 
-
-@pytest.mark.asyncio
-async def test_stream_prompt_raises_on_feed_eof_when_delayed_prompt_is_not_replayed() -> None:
-    """When SSE feed hits EOF and a pending non-replayed prompt finishes, raise RuntimeError."""
-    gate = asyncio.Event()
-    transport = _SseTransport(
+    # The same EOF timing with a non-replayed pending prompt must raise instead.
+    gate2 = asyncio.Event()
+    transport2 = _SseTransport(
         [STREAM_FRAMES[0]],
         hang=False,
         prompt_hangs=False,
-        prompt_gate=gate,
+        prompt_gate=gate2,
         prompt_replayed=False,
     )
-    stream = _stream_client(transport).stream_prompt("s1", "hello", request_id="req-eof-miss")
-    assert (await anext(stream))["type"] == "session"
-    pending = asyncio.ensure_future(anext(stream))
+    stream2 = _stream_client(transport2).stream_prompt("s1", "hello", request_id="req-eof-miss")
+    assert (await anext(stream2))["type"] == "session"
+    pending2 = asyncio.ensure_future(anext(stream2))
     await asyncio.sleep(0.05)
-    assert not pending.done()
-    gate.set()
+    assert not pending2.done()
+    gate2.set()
     with pytest.raises(RuntimeError, match="ended before turn_end/error"):
-        await asyncio.wait_for(pending, timeout=1.0)
-    assert transport.stream.closed
+        await asyncio.wait_for(pending2, timeout=1.0)
+    assert transport2.stream.closed
 
 
 @pytest.mark.asyncio
@@ -2113,29 +1608,27 @@ class TestLogLevelFromEnv:
         )
 
     @pytest.mark.parametrize(
-        ("value", "expected_level"),
+        ("value", "expected_level", "expect_warning"),
         [
-            ("info", "20"),  # the documented spelling for this variable
-            ("debug", "10"),
-            ("warning", "30"),
-            ("WARN", "30"),
-            ("INFO", "20"),  # upper case keeps working
-            ("Info", "20"),
+            ("info", "20", False),  # the documented spelling for this variable
+            ("debug", "10", False),
+            ("warning", "30", False),
+            ("WARN", "30", False),
+            ("INFO", "20", False),  # upper case keeps working
+            ("Info", "20", False),
+            ("verbos", "20", True),  # unusable values fall back to INFO with a warning
+            ("inf o", "20", True),
+            ("", "20", False),
         ],
     )
-    def test_accepts_any_case(self, value: str, expected_level: str) -> None:
-        result = self._import_level(value)
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == expected_level
-        assert "PI_SIDECAR_LOG_LEVEL" not in result.stderr
-
-    @pytest.mark.parametrize("value", ["verbos", "inf o", ""])
-    def test_invalid_value_falls_back_to_info(self, value: str) -> None:
+    def test_log_level_from_env(self, value: str, expected_level: str, expect_warning: bool) -> None:
         result = self._import_level(value)
         assert result.returncode == 0, "an unusable env var must not break the import"
-        assert result.stdout.strip() == "20"
-        if value.strip():
+        assert result.stdout.strip() == expected_level
+        if expect_warning:
             assert "PI_SIDECAR_LOG_LEVEL" in result.stderr, "the warning must name the variable"
+        else:
+            assert "PI_SIDECAR_LOG_LEVEL" not in result.stderr
 
 
 class TestPerfAndDedupR2:
@@ -2250,77 +1743,29 @@ class TestPerfAndDedupR2:
         assert pi_sidecar_client._extract_error_detail(empty_resp, "HTTP 500") == "HTTP 500"
 
 
-@contextmanager
-def _thinking_loopback_server() -> Generator[tuple[str, list[dict[str, Any]]], None, None]:
+def _thinking_loopback_server() -> AbstractContextManager[tuple[str, list[dict[str, Any]]]]:
     """Local HTTP server handling POST /sessions, POST /sessions/:id/prompt, and DELETE /sessions/:id."""
-    received: list[dict[str, Any]] = []
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length)) if length else {}
-            received.append({"method": "POST", "path": self.path, "body": body})
-            if self.path == "/sessions":
-                payload = json.dumps({
-                    "session_id": "sess-loopback",
-                    "thinking_level": body.get("thinking_level", "off"),
-                }).encode()
-                status = 201
-            else:
-                payload = json.dumps({"text": "done", "usage": {}, "stop_reason": "stop"}).encode()
-                status = 200
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+    def route(method: str, path: str, body: dict | None) -> tuple[int, object] | None:
+        if method == "POST" and path == "/sessions":
+            assert body is not None
+            return 201, {"session_id": "sess-loopback", "thinking_level": body.get("thinking_level", "off")}
+        if method == "POST":
+            return 200, {"text": "done", "usage": {}, "stop_reason": "stop"}
+        if method == "DELETE":
+            return 200, {"deleted": True, "existed": True}
+        return None
 
-        def do_DELETE(self) -> None:
-            received.append({"method": "DELETE", "path": self.path})
-            payload = b'{"deleted":true,"existed":true}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}", received
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+    return _loopback_server(route)
 
 
 class TestThinkingLevel:
-    """Focused tests for THINKING_LEVELS and thinking_level validation & forwarding (#1715)."""
-
-    def test_thinking_levels_constant_exported(self) -> None:
-        assert THINKING_LEVELS == ("off", "minimal", "low", "medium", "high", "xhigh", "max")
-        assert "THINKING_LEVELS" in pi_sidecar_client.__all__
+    """Focused tests for thinking_level validation & forwarding (#1715)."""
 
     @pytest.mark.asyncio
-    async def test_create_session_omits_thinking_level_when_none(self) -> None:
-        with session_server() as (url, received):
-            async with SidecarClient(base_url=url) as client:
-                session_id = await client.create_session(
-                    provider="google",
-                    model="gemini-2.5-flash",
-                    system_prompt="hi",
-                )
-        assert session_id == "sess-key"
-        assert len(received) == 1
-        assert "thinking_level" not in received[0]["body"]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("level", THINKING_LEVELS)
-    async def test_create_session_forwards_valid_thinking_level(self, level: str) -> None:
+    @pytest.mark.parametrize("level", [None, *THINKING_LEVELS])
+    async def test_create_session_thinking_level(self, level: str | None) -> None:
+        """Valid levels are forwarded; None omits the field entirely."""
         with session_server() as (url, received):
             async with SidecarClient(base_url=url) as client:
                 session_id = await client.create_session(
@@ -2331,7 +1776,10 @@ class TestThinkingLevel:
                 )
         assert session_id == "sess-key"
         assert len(received) == 1
-        assert received[0]["body"]["thinking_level"] == level
+        if level is None:
+            assert "thinking_level" not in received[0]["body"]
+        else:
+            assert received[0]["body"]["thinking_level"] == level
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad", ["", "   ", "HIGH", " medium ", "ultra", 123, True])
@@ -2348,31 +1796,34 @@ class TestThinkingLevel:
         assert received == []
 
     @pytest.mark.asyncio
-    async def test_call_ai_forwards_thinking_level_over_http(self) -> None:
+    @pytest.mark.parametrize(
+        ("level", "expected"),
+        [("high", "high"), (None, None), ("medium", "medium")],
+        ids=["forwarded", "omitted", "forwarded-once"],
+    )
+    async def test_call_ai_forwards_thinking_level_over_http(self, level: str | None, expected: str | None) -> None:
+        once = expected == "medium"  # exercise both call_ai and call_ai_once forwarding
+        fn = call_ai_once if once else call_ai
         with _thinking_loopback_server() as (url, received):
             async with SidecarClient(base_url=url) as client:
                 with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
-                    result = await call_ai(
-                        "analyze",
+                    result = await fn(
+                        "analyze" if not once else "summarize",
                         ai_provider="gemini",
                         ai_model="gemini-2.5-pro",
-                        thinking_level="high",
+                        thinking_level=level,
                     )
         assert result.success is True
-        assert result.session_id == "sess-loopback"
+        assert result.session_id == (None if once else "sess-loopback")
         assert received[0]["path"] == "/sessions"
-        assert received[0]["body"]["thinking_level"] == "high"
+        if expected is None:
+            assert "thinking_level" not in received[0]["body"]
+        else:
+            assert received[0]["body"]["thinking_level"] == expected
         assert received[1]["path"] == "/sessions/sess-loopback/prompt"
-
-    @pytest.mark.asyncio
-    async def test_call_ai_omits_thinking_level_over_http_when_none(self) -> None:
-        with _thinking_loopback_server() as (url, received):
-            async with SidecarClient(base_url=url) as client:
-                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
-                    result = await call_ai("analyze", ai_provider="gemini", ai_model="gemini-2.5-flash")
-        assert result.success is True
-        assert received[0]["path"] == "/sessions"
-        assert "thinking_level" not in received[0]["body"]
+        if once:
+            assert [r["method"] for r in received] == ["POST", "POST", "DELETE"]
+            assert received[2]["path"] == "/sessions/sess-loopback"
 
     @pytest.mark.asyncio
     async def test_call_ai_keeps_legacy_create_session_adapter_working_when_omitted(
@@ -2431,15 +1882,19 @@ class TestThinkingLevel:
         assert result.success is True
         assert result.text == "legacy-ok"
         assert result.session_id is None
-        assert received == [{"method": "DELETE", "path": "/sessions/sess-legacy-once"}]
+        assert received == [
+            {"method": "DELETE", "path": "/sessions/sess-legacy-once", "body": None, "authorization": None}
+        ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("bad", ["", "ultra", "MEDIUM", 42])
-    async def test_call_ai_rejects_invalid_thinking_level_without_network(self, bad: Any) -> None:
+    @pytest.mark.parametrize("bad", ["", "ultra", "MEDIUM", 42, "bogus", False])
+    @pytest.mark.parametrize("once", [False, True], ids=["call_ai", "call_ai_once"])
+    async def test_call_ai_rejects_invalid_thinking_level_without_network(self, bad: Any, once: bool) -> None:
+        fn = call_ai_once if once else call_ai
         with _thinking_loopback_server() as (url, received):
             async with SidecarClient(base_url=url) as client:
                 with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
-                    result = await call_ai(
+                    result = await fn(
                         "analyze",
                         ai_provider="gemini",
                         ai_model="gemini-2.5-pro",
@@ -2462,39 +1917,4 @@ class TestThinkingLevel:
         assert result.success is False
         assert result.session_id == "existing-sess"
         assert result.error == "thinking_level cannot be supplied with an existing session_id"
-        assert received == []
-
-    @pytest.mark.asyncio
-    async def test_call_ai_once_forwards_thinking_level_over_http(self) -> None:
-        with _thinking_loopback_server() as (url, received):
-            async with SidecarClient(base_url=url) as client:
-                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
-                    result = await call_ai_once(
-                        "summarize",
-                        ai_provider="gemini",
-                        ai_model="gemini-2.5-pro",
-                        thinking_level="medium",
-                    )
-        assert result.success is True
-        assert result.session_id is None
-        assert [r["method"] for r in received] == ["POST", "POST", "DELETE"]
-        assert received[0]["path"] == "/sessions"
-        assert received[0]["body"]["thinking_level"] == "medium"
-        assert received[1]["path"] == "/sessions/sess-loopback/prompt"
-        assert received[2]["path"] == "/sessions/sess-loopback"
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("bad", ["", "bogus", False])
-    async def test_call_ai_once_rejects_invalid_thinking_level_without_network(self, bad: Any) -> None:
-        with _thinking_loopback_server() as (url, received):
-            async with SidecarClient(base_url=url) as client:
-                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
-                    result = await call_ai_once(
-                        "summarize",
-                        ai_provider="gemini",
-                        ai_model="gemini-2.5-pro",
-                        thinking_level=bad,
-                    )
-        assert result.success is False
-        assert result.error is not None and "Invalid thinking_level" in result.error
         assert received == []

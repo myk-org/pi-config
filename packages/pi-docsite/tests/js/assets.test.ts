@@ -16,15 +16,12 @@ function click(asset: ReturnType<typeof loadAsset>, element: Element): void {
 describe("copy.js", () => {
 	const code = page("<pre><code>uvx pi-docsite</code></pre>");
 
-	it("adds one button per code block and does not stack on re-run", () => {
-		const asset = loadAsset("copy.js", { html: code, runs: 2 });
-		assert.equal(asset.document.querySelectorAll(".copy-btn").length, 1);
-	});
-
-	it("copies the code text and flashes Copied, then reverts", async () => {
+	it("adds one button per code block, copies on click and does not stack on re-run", async () => {
 		const copied: string[] = [];
+		// runs: 2 proves the button is not duplicated on a second pass.
 		const asset = loadAsset("copy.js", {
 			html: code,
+			runs: 2,
 			clipboard: {
 				writeText: (text) => {
 					copied.push(text);
@@ -33,6 +30,7 @@ describe("copy.js", () => {
 			},
 		});
 		const btn = asset.document.querySelector(".copy-btn") as HTMLButtonElement;
+		assert.equal(asset.document.querySelectorAll(".copy-btn").length, 1);
 		assert.strictEqual(btn.getAttribute("aria-label"), "Copy code");
 
 		click(asset, btn);
@@ -47,52 +45,49 @@ describe("copy.js", () => {
 		assert.ok(!btn.classList.contains("copied"));
 	});
 
-	it("falls back to execCommand when the clipboard rejects", async () => {
-		const asset = loadAsset("copy.js", {
+	it("falls back to execCommand, then reports failure when both are unavailable", async () => {
+		const fallback = loadAsset("copy.js", {
 			html: code,
 			clipboard: { writeText: () => Promise.reject(new Error("denied")) },
 			execCommand: () => true,
 		});
-		const btn = asset.document.querySelector(".copy-btn") as HTMLButtonElement;
-
-		click(asset, btn);
-		await asset.flush();
-
-		assert.strictEqual(btn.getAttribute("aria-label"), "Copied");
-		// The scratch textarea must not be left in the document.
-		assert.equal(asset.document.querySelectorAll("textarea").length, 0);
-	});
-
-	it("reports failure when there is no clipboard and execCommand fails", async () => {
-		const asset = loadAsset("copy.js", {
+		const failed = loadAsset("copy.js", {
 			html: code,
 			clipboard: null,
 			execCommand: () => false,
 		});
-		const btn = asset.document.querySelector(".copy-btn") as HTMLButtonElement;
 
-		click(asset, btn);
-		await asset.flush();
+		click(fallback, fallback.document.querySelector(".copy-btn") as HTMLButtonElement);
+		await fallback.flush();
+		assert.strictEqual(
+			(fallback.document.querySelector(".copy-btn") as HTMLElement).getAttribute("aria-label"),
+			"Copied",
+		);
+		// The scratch textarea must not be left in the document.
+		assert.equal(fallback.document.querySelectorAll("textarea").length, 0);
 
-		assert.strictEqual(btn.getAttribute("aria-label"), "Copy failed");
+		click(failed, failed.document.querySelector(".copy-btn") as HTMLButtonElement);
+		await failed.flush();
+		assert.strictEqual(
+			(failed.document.querySelector(".copy-btn") as HTMLElement).getAttribute("aria-label"),
+			"Copy failed",
+		);
 	});
 });
 
 describe("theme.js", () => {
-	it("restores the stored theme on load", () => {
-		const asset = loadAsset("theme.js", {
+	it("restores a stored theme on load and ignores values that are not themes", () => {
+		const dark = loadAsset("theme.js", {
 			html: page('<button id="theme-toggle"></button>'),
 			storage: { theme: "dark" },
 		});
-		assert.strictEqual(asset.document.documentElement.getAttribute("data-theme"), "dark");
+		assert.strictEqual(dark.document.documentElement.getAttribute("data-theme"), "dark");
+
+		const bogus = loadAsset("theme.js", { html: page(""), storage: { theme: "chartreuse" } });
+		assert.strictEqual(bogus.document.documentElement.getAttribute("data-theme"), "light");
 	});
 
-	it("ignores a stored value that is not a theme", () => {
-		const asset = loadAsset("theme.js", { html: page(""), storage: { theme: "chartreuse" } });
-		assert.strictEqual(asset.document.documentElement.getAttribute("data-theme"), "light");
-	});
-
-	it("defaults to light and toggles, persisting the choice", () => {
+	it("defaults to light, toggles both ways and persists the choice", () => {
 		const asset = loadAsset("theme.js", { html: page('<button id="theme-toggle"></button>') });
 		const root = asset.document.documentElement;
 		assert.strictEqual(root.getAttribute("data-theme"), "light");
@@ -101,37 +96,31 @@ describe("theme.js", () => {
 		assert.strictEqual(root.getAttribute("data-theme"), "dark");
 		assert.strictEqual(asset.window.localStorage.getItem("theme"), "dark");
 
+		// A page without a toggle survives untouched, still picking a theme.
+		const bare = loadAsset("theme.js", { html: page("") });
 		click(asset, asset.document.getElementById("theme-toggle") as Element);
 		assert.strictEqual(root.getAttribute("data-theme"), "light");
 		assert.strictEqual(asset.window.localStorage.getItem("theme"), "light");
-	});
-
-	it("survives a page without a toggle", () => {
-		const asset = loadAsset("theme.js", { html: page("") });
-		assert.strictEqual(asset.document.documentElement.getAttribute("data-theme"), "light");
+		assert.strictEqual(bare.document.documentElement.getAttribute("data-theme"), "light");
 	});
 });
 
 describe("codelabels.js", () => {
-	it("labels a fenced block from its language class", () => {
+	it("labels mapped languages, falls back to raw names and skips unmarked code", () => {
 		const asset = loadAsset("codelabels.js", {
-			html: page('<div class="code-block-wrapper"><pre><code class="language-python">x = 1</code></pre></div>'),
-		});
-		const label = asset.document.querySelector(".code-label");
-		assert.strictEqual(label?.textContent, "Python");
-		// The label goes first inside the wrapper, not inside the <pre>.
-		assert.strictEqual(label?.parentElement?.className, "code-block-wrapper");
-	});
-
-	it("falls back to the raw language for unmapped ones and skips unmarked code", () => {
-		const asset = loadAsset("codelabels.js", {
-			html: page('<div class="code-block-wrapper"><pre><code class="language-brainfuck">+++</code></pre></div><pre><code>plain</code></pre>'),
+			html: page(
+				'<div class="code-block-wrapper"><pre><code class="language-python">x = 1</code></pre></div>' +
+					'<div class="code-block-wrapper"><pre><code class="language-brainfuck">+++</code></pre></div>' +
+					"<pre><code>plain</code></pre>",
+			),
 		});
 		const labels = [...asset.document.querySelectorAll(".code-label")];
 		assert.deepEqual(
 			labels.map((l) => l.textContent),
-			["brainfuck"],
+			["Python", "brainfuck"],
 		);
+		// The label goes first inside the wrapper, not inside the <pre>.
+		assert.strictEqual(labels[0]?.parentElement?.className, "code-block-wrapper");
 	});
 });
 
@@ -207,16 +196,16 @@ describe("github.js", () => {
 		assert.match(stars.title, /1,234/);
 	});
 
-	it("leaves the counter alone when the API fails", async () => {
-		const asset = loadAsset("github.js", {
+	it("stays inert and silent when the API fails or there is nothing to fetch", async () => {
+		// An unreachable repo URL shape or a failing API leaves the counter alone.
+		const failed = loadAsset("github.js", {
 			html: shell("git@github.com:myk-org/pi-config.git"),
 			fetch: () => Promise.reject(new Error("rate limited")),
 		});
-		await asset.flush();
-		assert.strictEqual(asset.document.getElementById("github-stars")?.textContent, "");
-	});
+		await failed.flush();
+		assert.strictEqual(failed.document.getElementById("github-stars")?.textContent, "");
 
-	it("does not fetch without a repo URL or a target element", async () => {
+		// No repo URL, or no target element: no fetch at all.
 		let calls = 0;
 		const fetchStub = async () => {
 			calls++;

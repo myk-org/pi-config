@@ -113,58 +113,40 @@ sys.exit(cfg["read_rc"])
 # --- version parsing / trace stripping ---
 
 
-def test_parse_version_plain() -> None:
+def test_parse_version_and_strip_trace_line() -> None:
     assert _parse_version("1.6.0\n") == (1, 6, 0)
-
-
-def test_parse_version_next_suffix() -> None:
     assert _parse_version("qodo 0.1.0-next.37\n") == (0, 1, 0)
-
-
-def test_parse_version_garbage() -> None:
     assert _parse_version("garbage") is None
 
-
-def test_strip_trace_line_removes_trailing_trace() -> None:
     raw = (FIXTURES / "pr-956-compact-raw.txt").read_text()
     assert raw.rstrip().endswith("trace") or "  trace " in raw
     cleaned = _strip_trace_line(raw)
-    data = json.loads(cleaned)
-    assert data["finding_count"] == 8
-
-
-def test_strip_trace_line_no_trace_is_noop() -> None:
+    assert json.loads(cleaned)["finding_count"] == 8
+    # No trace line -> noop
     assert _strip_trace_line('{"a": 1}\n') == '{"a": 1}\n'
 
 
 # --- availability probe ---
 
 
-def test_available_missing_bin(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_available_failure_modes(monkeypatch: pytest.MonkeyPatch, fake_bin: Any) -> None:
     monkeypatch.setattr(qodo_cli.shutil, "which", lambda _name: None)
     assert qodo_cli_available() is False
+    monkeypatch.undo()
 
+    fake_bin.version_output = "0.1.0-next.37\n"  # old version
+    assert qodo_cli_available() is False
+    fake_bin.version_output = "1.6.0\n"
 
-def test_available_old_version(fake_bin: Any) -> None:
-    fake_bin.version_output = "0.1.0-next.37\n"
+    fake_bin.version_rc = 1  # version probe fails
+    assert qodo_cli_available() is False
+    fake_bin.version_rc = 0
+
+    fake_bin.whoami_rc = 1  # not logged in
     assert qodo_cli_available() is False
 
 
-def test_available_version_probe_fails(fake_bin: Any) -> None:
-    fake_bin.version_rc = 1
-    assert qodo_cli_available() is False
-
-
-def test_available_not_logged_in(fake_bin: Any) -> None:
-    fake_bin.whoami_rc = 1
-    assert qodo_cli_available() is False
-
-
-def test_available_success(fake_bin: Any) -> None:  # noqa: ARG001 — fixture installs the fake bin on PATH
-    assert qodo_cli_available() is True
-
-
-def test_available_probe_result_cached(fake_bin: Any) -> None:
+def test_available_success_and_probe_result_cached(fake_bin: Any) -> None:
     assert qodo_cli_available() is True
     # Cached: second call does not re-run the probes (script now fails)
     fake_bin.version_rc = 1
@@ -175,20 +157,27 @@ def test_available_probe_result_cached(fake_bin: Any) -> None:
 # --- fetch ---
 
 
-def test_fetch_missing_bin_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fetch_failure_and_wrong_shape_returns_none(monkeypatch: pytest.MonkeyPatch, fake_bin: Any) -> None:
     monkeypatch.setattr(qodo_cli.shutil, "which", lambda _name: None)
     assert fetch_qodo_cli_findings(PR_URL) is None
+    monkeypatch.setattr(qodo_cli.shutil, "which", lambda _name: "/usr/bin/qodo")
 
-
-def test_fetch_failure_returns_none(fake_bin: Any) -> None:
     fake_bin.read_rc = 1
     fake_bin.read_output = "MT-RATE-LIMITED"
     assert fetch_qodo_cli_findings(PR_URL) is None
 
-
-def test_fetch_malformed_json_returns_none(fake_bin: Any) -> None:
-    fake_bin.read_output = "not json at all"
-    assert fetch_qodo_cli_findings(PR_URL) is None
+    fake_bin.read_rc = 0
+    # Syntactically valid JSON of the wrong shape fails open to the scrape.
+    for output in (
+        "not json at all",
+        '["a", "list"]',
+        '{"no_session_key": true}',
+        "null",
+        '{"review_session": null, "findings": {"a": 1}}',
+        '{"review_session": null, "findings": ["not", "objects"]}',
+    ):
+        fake_bin.read_output = output
+        assert fetch_qodo_cli_findings(PR_URL) is None, output
 
 
 def test_fetch_parses_cli_output_with_trace_line(fake_bin: Any) -> None:
@@ -198,11 +187,8 @@ def test_fetch_parses_cli_output_with_trace_line(fake_bin: Any) -> None:
     assert data["finding_count"] == 8
     assert data["review_session"]["status"] == "completed"
 
-
-def test_fetch_extended_flag(fake_bin: Any) -> None:
-    fake_bin.read_output = (FIXTURES / "pr-956-compact-raw.txt").read_text()
+    # The extended flag is forwarded on the command line (the fake ignores it).
     fetch_qodo_cli_findings(PR_URL, extended=True)
-    # (The fake ignores the flag; command construction covered by CLI call test below.)
 
 
 # --- mapping ---
@@ -291,11 +277,9 @@ def test_map_all_closed_statuses_skipped(status: str) -> None:
 def test_map_action_level_priority(level: str, priority: str) -> None:
     data = {"review_session": {}, "findings": [_open_finding(action_level=level)]}
     assert map_cli_findings_to_threads(data)[0]["priority"] == priority
-
-
-def test_map_unknown_action_level_defaults_medium() -> None:
-    data = {"review_session": {}, "findings": [_open_finding(action_level="weird")]}
-    assert map_cli_findings_to_threads(data)[0]["priority"] == "MEDIUM"
+    # An unmapped action level degrades to MEDIUM.
+    unknown = {"review_session": {}, "findings": [_open_finding(action_level="weird")]}
+    assert map_cli_findings_to_threads(unknown)[0]["priority"] == "MEDIUM"
 
 
 def test_map_fixture_pr956() -> None:
@@ -322,9 +306,11 @@ def test_thread_id_from_inline() -> None:
 # --- review state ---
 
 
-def test_review_state_completed_at_head_approved() -> None:
+def test_review_state_approval_and_reviewing_flags() -> None:
     data = _load("pr-956-compact.json")
     assert data["review_session"]["status"] == "completed"
+
+    # A completed run at head with a clean catalog is the approval.
     state = cli_review_state(data, HEAD_SHA)
     assert state["approved"] is True
     assert state["reviewing"] is False
@@ -333,10 +319,7 @@ def test_review_state_completed_at_head_approved() -> None:
     assert state["resolved_count"] == 8
     assert state["unresolved_count"] == 0
 
-
-def test_review_state_skipped_at_head_approved() -> None:
-    """A skipped auto-run with a clean catalog at head is the approval (#1027)."""
-    data = _load("pr-956-compact.json")
+    # A skipped auto-run with a clean catalog at head is also the approval (#1027).
     data["review_session"]["status"] = "skipped"
     data["review_session"]["review_complete"] = False
     state = cli_review_state(data, HEAD_SHA)
@@ -345,8 +328,21 @@ def test_review_state_skipped_at_head_approved() -> None:
     assert state["reviewing"] is False
     assert state["review_complete"] is False
 
+    # A started run at head with 0 open is still blocked; reason describes the catalog.
+    data["review_session"]["status"] = "started"
+    state = cli_review_state(data, HEAD_SHA)
+    assert state["reviewing"] is True
+    assert state["approved"] is False
+    assert state["unresolved_count"] == 0
+    assert state["reason"] == "all_resolved"
 
-def test_review_state_stale_commit_not_approved() -> None:
+    # No findings at all is an approval.
+    state = cli_review_state({"review_session": {"status": "completed", "commit_sha": "x"}, "findings": []}, "x")
+    assert state["approved"] is True
+    assert state["reason"] == "no_findings"
+
+
+def test_review_state_stale_or_missing_commit_not_approved() -> None:
     data = _load("pr-956-compact.json")
     state = cli_review_state(data, "ffffffffffffffffffffffffffffffffffffffff")
     assert state["approved"] is False
@@ -355,9 +351,6 @@ def test_review_state_stale_commit_not_approved() -> None:
     assert state["reviewing"] is True
     assert state["reason"] == "not_at_head"
 
-
-def test_review_state_missing_commit_sha_not_approved() -> None:
-    data = _load("pr-956-compact.json")
     del data["review_session"]["commit_sha"]
     state = cli_review_state(data, HEAD_SHA)
     assert state["approved"] is False
@@ -365,36 +358,7 @@ def test_review_state_missing_commit_sha_not_approved() -> None:
     assert state["reason"] == "not_at_head"
 
 
-def test_review_state_session_in_progress() -> None:
-    data = _load("pr-956-compact.json")
-    data["review_session"]["status"] = "started"
-    state = cli_review_state(data, HEAD_SHA)
-    assert state["reviewing"] is True
-    # An in-progress run is never an approval, even when nothing is open yet.
-    assert state["approved"] is False
-
-
-def test_review_state_running_is_reviewing() -> None:
-    data = _load("pr-956-compact.json")
-    for status in ("running", "queued"):
-        data["review_session"]["status"] = status
-        state = cli_review_state(data, HEAD_SHA)
-        assert state["reviewing"] is True
-        assert state["approved"] is False
-
-
-def test_review_state_started_at_head_blocked_by_gate() -> None:
-    """A started run at head with 0 open is still blocked; reason describes the catalog."""
-    data = _load("pr-956-compact.json")
-    data["review_session"]["status"] = "started"
-    state = cli_review_state(data, HEAD_SHA)
-    assert state["reviewing"] is True
-    assert state["approved"] is False
-    assert state["unresolved_count"] == 0
-    assert state["reason"] == "all_resolved"
-
-
-def test_review_state_open_findings_not_approved() -> None:
+def test_review_state_open_findings_block_approval() -> None:
     data = _load("pr-956-compact.json")
     data["findings"][0]["attribution_status"] = "pending"
     state = cli_review_state(data, HEAD_SHA)
@@ -402,28 +366,28 @@ def test_review_state_open_findings_not_approved() -> None:
     assert state["unresolved_count"] == 1
     assert state["reason"] == "open_findings"
 
-
-def test_review_state_completed_with_open_findings_not_approved() -> None:
-    data = _load("pr-956-compact.json")
+    # Even a completed run with open findings is not an approval.
     data["review_session"]["status"] = "completed"
     data["findings"][1]["attribution_status"] = "not_implemented"
     state = cli_review_state(data, HEAD_SHA)
     assert state["approved"] is False
     assert state["reviewing"] is False
     assert state["reason"] == "open_findings"
-    assert state["unresolved_count"] == 1
+    assert state["unresolved_count"] == 2  # findings[0] and findings[1] both open
 
 
-def test_review_state_no_findings() -> None:
-    state = cli_review_state({"review_session": {"status": "completed", "commit_sha": "x"}, "findings": []}, "x")
-    assert state["approved"] is True
-    assert state["reason"] == "no_findings"
+def test_review_state_in_progress_and_unknown_statuses_are_reviewing() -> None:
+    data = _load("pr-956-compact.json")
+    for status in ("started", "running", "queued", "something-new"):
+        data["review_session"]["status"] = status
+        state = cli_review_state(data, HEAD_SHA)
+        assert state["reviewing"] is True, status
+        # An in-progress or unreported run is never an approval, even with a clean catalog.
+        assert state["approved"] is False, status
 
 
-# --- review state: defensive parsing (valid JSON, unexpected shapes) ---
-
-
-def test_review_state_missing_review_complete_defaults_false() -> None:
+def test_review_state_defensive_shapes() -> None:
+    """Unexpected shapes degrade safely instead of aborting the read."""
     data = _load("pr-956-compact.json")
     assert "review_complete" not in data["review_session"]
     state = cli_review_state(data, HEAD_SHA)
@@ -433,25 +397,7 @@ def test_review_state_missing_review_complete_defaults_false() -> None:
     data["review_session"]["review_complete"] = "yes"
     assert cli_review_state(data, HEAD_SHA)["review_complete"] is False
 
-
-def test_review_state_unknown_status_blocks_approval() -> None:
-    """An unreported run must not approve on its empty catalog."""
-    data = _load("pr-956-compact.json")
-    data["review_session"]["status"] = "something-new"
-    state = cli_review_state(data, HEAD_SHA)
-    assert state["reviewing"] is True
-    assert state["approved"] is False
-    assert state["reason"] == "all_resolved"  # the catalog is what reason describes
-
-
-def test_review_state_missing_or_non_dict_session_does_not_raise() -> None:
-    """Missing keys / non-dict session never abort the read."""
-    shapes: list[dict[str, Any]] = [
-        {},
-        {"review_session": None, "findings": None},
-        {"review_session": [], "findings": "x"},
-    ]
-    for shape in shapes:
+    for shape in ({}, {"review_session": None, "findings": None}, {"review_session": [], "findings": "x"}):
         state = cli_review_state(shape, HEAD_SHA)
         assert state["approved"] is False
         assert state["reviewing"] is True  # commit_sha missing
@@ -459,10 +405,8 @@ def test_review_state_missing_or_non_dict_session_does_not_raise() -> None:
         assert state["review_complete"] is False
         assert state["total_findings"] == 0
 
-
-def test_review_state_non_dict_findings_entries_ignored() -> None:
-    """Non-object entries inside findings are ignored, not fatal."""
-    mixed: dict[str, Any] = {
+    # Non-object entries inside findings are ignored, not fatal.
+    mixed = {
         "review_session": {"status": "completed", "commit_sha": "x"},
         "findings": ["junk", None, {"attribution_status": "pending"}],
     }
@@ -471,8 +415,7 @@ def test_review_state_non_dict_findings_entries_ignored() -> None:
     assert state["unresolved_count"] == 1
     assert state["reason"] == "open_findings"
 
-
-def test_review_state_unhashable_status_does_not_raise() -> None:
+    # An unhashable status value must not raise.
     state = cli_review_state({"review_session": {"status": ["weird"], "commit_sha": "x"}, "findings": []}, "x")
     assert state["reviewing"] is True
     assert state["approved"] is False
@@ -481,26 +424,10 @@ def test_review_state_unhashable_status_does_not_raise() -> None:
 # --- high-level fetch_qodo_cli_threads ---
 
 
-def test_fetch_wrong_shape_json_returns_none(fake_bin: Any) -> None:
-    """Syntactically valid JSON of the wrong shape fails open to the scrape."""
-    fake_bin.read_output = '["a", "list"]'
-    assert fetch_qodo_cli_findings(PR_URL) is None
-    fake_bin.read_output = '{"no_session_key": true}'
-    assert fetch_qodo_cli_findings(PR_URL) is None
-    # null top level
-    fake_bin.read_output = "null"
-    assert fetch_qodo_cli_findings(PR_URL) is None
-    # findings not a list
-    fake_bin.read_output = '{"review_session": null, "findings": {"a": 1}}'
-    assert fetch_qodo_cli_findings(PR_URL) is None
-    # non-object entries inside the findings list
-    fake_bin.read_output = '{"review_session": null, "findings": ["not", "objects"]}'
-    assert fetch_qodo_cli_findings(PR_URL) is None
-
-
-def test_threads_missing_head_sha_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without the PR head SHA the CLI branch can never confirm freshness —
-    approval would stall forever, so it must fall back to the GitHub scrape."""
+def test_threads_fallback_conditions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a usable CLI read, fetch_qodo_cli_threads fails open to the scrape."""
+    # Without the PR head SHA the CLI branch can never confirm freshness —
+    # approval would stall forever, so no CLI read is attempted at all.
     monkeypatch.setattr(qodo_cli, "qodo_cli_available", lambda: True)
     reads: list[str] = []
 
@@ -513,13 +440,11 @@ def test_threads_missing_head_sha_falls_back(monkeypatch: pytest.MonkeyPatch) ->
     assert threads is None and state is None
     assert reads == []  # no CLI read attempted at all
 
-
-def test_threads_unavailable_returns_none_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    # CLI unavailable entirely.
     monkeypatch.setattr(qodo_cli, "qodo_cli_available", lambda: False)
     assert fetch_qodo_cli_threads(PR_URL, HEAD_SHA) == (None, None)
 
-
-def test_threads_no_session_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Read returns no session.
     monkeypatch.setattr(qodo_cli, "qodo_cli_available", lambda: True)
     monkeypatch.setattr(
         qodo_cli, "fetch_qodo_cli_findings", lambda *_a, **_kw: {"review_session": None, "findings": []}
@@ -527,9 +452,7 @@ def test_threads_no_session_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     threads, state = fetch_qodo_cli_threads(PR_URL, HEAD_SHA)
     assert threads is None and state is None
 
-
-def test_threads_read_failure_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(qodo_cli, "qodo_cli_available", lambda: True)
+    # Read failure.
     monkeypatch.setattr(qodo_cli, "fetch_qodo_cli_findings", lambda *_a, **_kw: None)
     assert fetch_qodo_cli_threads(PR_URL, HEAD_SHA) == (None, None)
 
@@ -590,10 +513,11 @@ def test_threads_extended_failure_keeps_compact(monkeypatch: pytest.MonkeyPatch)
 # --- poll integration ---
 
 
-def test_poll_cli_state_reviewing(
+def test_poll_cli_state_reviewing_then_approved(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Poll uses the CLI reviewing flag instead of GitHub comment churn."""
+    """Poll uses the CLI reviewing flag instead of GitHub comment churn; an
+    approved CLI state breaks immediately with no sticky cleanup request."""
     from myk_pi_tools.reviews import poll as poll_mod
 
     cli_state = {"source": "qodo-cli", "status": "started", "reviewing": True, "approved": False}
@@ -620,8 +544,8 @@ def test_poll_cli_state_reviewing(
             "reviewing": False,
             "approved": True,
             "reason": "all_resolved",
-            "total_findings": 1,
-            "resolved_count": 1,
+            "total_findings": 8,
+            "resolved_count": 8,
             "unresolved_count": 0,
         }
         fetch_result["approved"] = True
@@ -636,7 +560,9 @@ def test_poll_cli_state_reviewing(
     monkeypatch.setattr(
         poll_mod, "is_qodo_approved", lambda *_a, **_kw: pytest.fail("GitHub approval must not run in CLI mode")
     )
-    monkeypatch.setattr(poll_mod, "time_sleep_s", None) if hasattr(poll_mod, "time_sleep_s") else None
+    monkeypatch.setattr(
+        poll_mod, "_request_qodo_sticky_cleanup", lambda *_a, **_kw: pytest.fail("cleanup must not run in CLI mode")
+    )
     monkeypatch.setattr(poll_mod.time, "sleep", lambda _s: None)
 
     rc = poll_mod._run_qodo_poll(PR_URL, "myk-org", "pi-config", "956", str(tmp_path))
@@ -644,49 +570,8 @@ def test_poll_cli_state_reviewing(
     out = capsys.readouterr()
     assert "CLI session status: started" in out.err
     assert "Qodo approved" in out.err
-    assert cycles["n"] == 2
-
-
-def test_poll_cli_state_approved_skips_cleanup(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Approved CLI state breaks immediately; no sticky cleanup request."""
-    from myk_pi_tools.reviews import poll as poll_mod
-
-    cli_state = {
-        "source": "qodo-cli",
-        "status": "completed",
-        "reviewing": False,
-        "approved": True,
-        "reason": "all_resolved",
-        "total_findings": 8,
-        "resolved_count": 8,
-        "unresolved_count": 0,
-    }
-    fetch_result = {
-        "metadata": {"owner": "myk-org", "repo": "pi-config", "pr_number": 956, "author": "a", "json_path": ""},
-        "human": [],
-        "qodo": [],
-        "coderabbit": [],
-        "approved": True,
-        "qodo_cleanup_response": "",
-        "qodo_cli_state": cli_state,
-    }
-
-    def fake_run(url: str, *, output_dir: str) -> dict[str, Any]:  # noqa: ARG001
-        return fetch_result
-
-    monkeypatch.setattr(poll_mod, "fetch_run", fake_run)
-    monkeypatch.setattr(poll_mod, "_print_poll_summary", lambda *_a, **_kw: None)
-    monkeypatch.setattr(poll_mod, "_has_actionable_qodo_comments", lambda *_a, **_kw: False)
-    monkeypatch.setattr(
-        poll_mod, "_request_qodo_sticky_cleanup", lambda *_a, **_kw: pytest.fail("cleanup must not run in CLI mode")
-    )
-
-    rc = poll_mod._run_qodo_poll(PR_URL, "myk-org", "pi-config", "956", str(tmp_path))
-    assert rc == 0
-    out = capsys.readouterr()
     assert "Total findings: 8 (8 resolved by Qodo, 0 still in sticky)" in out.err
+    assert cycles["n"] == 2
 
 
 def test_poll_github_branch_when_no_cli_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -983,55 +868,11 @@ def test_fetch_run_cli_failure_falls_back_to_github(monkeypatch: pytest.MonkeyPa
     assert any(t["title"] == "Y" for t in result["qodo"])
 
 
-def test_fetch_run_stale_head_downgrades_cli_approval(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A push during the fetch must not let a stale CLI review approve."""
-    fetch_mod = _isolate_fetch_run(monkeypatch, tmp_path)
-
-    cli_state = {
-        "source": "qodo-cli",
-        "status": "completed",
-        "reviewing": False,
-        "approved": True,
-        "reason": "all_resolved",
-        "total_findings": 1,
-        "resolved_count": 1,
-        "unresolved_count": 0,
-        "head_sha": "oldsha0000000000000000000000000000000000",
-        "commit_sha": "oldsha0000000000000000000000000000000000",
-    }
-
-    pulls_calls: list[int] = []
-
-    def fake_gh_api(endpoint: str, paginate: bool = False) -> Any:  # noqa: ARG001
-        if "/pulls/" in endpoint:
-            pulls_calls.append(1)
-            # First call: pre-read head. Second call (freshness re-check): new head.
-            head = (
-                "oldsha0000000000000000000000000000000000"
-                if len(pulls_calls) == 1
-                else "newsha00000000000000000000000000000000000"
-            )
-            return {"user": {"login": "myakove"}, "head": {"sha": head}}
-        return []
-
-    monkeypatch.setattr(fetch_mod, "fetch_qodo_cli_threads", lambda _url, _head: ([], cli_state))
-    monkeypatch.setattr(fetch_mod, "fetch_review_threads", lambda *_a, **_kw: [])
-    monkeypatch.setattr(fetch_mod, "fetch_coderabbit_body_comments", lambda *_a, **_kw: [])
-    monkeypatch.setattr(fetch_mod, "fetch_qodo_reply_comments", lambda *_a, **_kw: [])
-    monkeypatch.setattr(fetch_mod, "run_gh_api", fake_gh_api)
-    monkeypatch.setattr(
-        fetch_mod, "is_qodo_approved", lambda *_a, **_kw: pytest.fail("GitHub approval must not run in CLI mode")
-    )
-
-    result = fetch_mod.run(PR_URL, output_dir=str(tmp_path))
-    assert isinstance(result, dict)
-    assert len(pulls_calls) == 2  # pre-read + freshness re-check
-    assert result["approved"] is False
-    assert result["qodo_cli_state"]["reviewing"] is True
-
-
-def test_fetch_run_same_head_keeps_cli_approval(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """No push during the fetch — the CLI approval stands."""
+@pytest.mark.parametrize("head_moves", [False, True])
+def test_fetch_run_cli_approval_respects_head_freshness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, head_moves: bool
+) -> None:
+    """A push during the fetch must not let a stale CLI review approve; no push keeps it."""
     fetch_mod = _isolate_fetch_run(monkeypatch, tmp_path)
 
     cli_state = {
@@ -1047,9 +888,14 @@ def test_fetch_run_same_head_keeps_cli_approval(monkeypatch: pytest.MonkeyPatch,
         "commit_sha": HEAD_SHA,
     }
 
+    pulls_calls: list[int] = []
+
     def fake_gh_api(endpoint: str, paginate: bool = False) -> Any:  # noqa: ARG001
         if "/pulls/" in endpoint:
-            return {"user": {"login": "myakove"}, "head": {"sha": HEAD_SHA}}
+            pulls_calls.append(1)
+            # First call: pre-read head. Second call (freshness re-check): maybe a new head.
+            head = HEAD_SHA if (len(pulls_calls) == 1 or not head_moves) else "newsha0000000000000000000000000000000000"
+            return {"user": {"login": "myakove"}, "head": {"sha": head}}
         return []
 
     monkeypatch.setattr(fetch_mod, "fetch_qodo_cli_threads", lambda _url, _head: ([], cli_state))
@@ -1061,4 +907,9 @@ def test_fetch_run_same_head_keeps_cli_approval(monkeypatch: pytest.MonkeyPatch,
 
     result = fetch_mod.run(PR_URL, output_dir=str(tmp_path))
     assert isinstance(result, dict)
-    assert result["approved"] is True
+    assert len(pulls_calls) == 2  # pre-read + freshness re-check
+    if head_moves:
+        assert result["approved"] is False
+        assert result["qodo_cli_state"]["reviewing"] is True
+    else:
+        assert result["approved"] is True

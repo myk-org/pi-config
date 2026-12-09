@@ -60,27 +60,6 @@ def test_store_posted_comments(db_path: Path) -> None:
     assert stored[1]["status"] == "posted"
 
 
-def test_store_skipped_comments(db_path: Path) -> None:
-    """Store comments with status='skipped' and skip_reason, verify both fields."""
-    comments = [
-        {
-            "path": "src/api.py",
-            "line": 5,
-            "body": "Unused import",
-            "severity": "nitpick",
-            "status": "skipped",
-            "skip_reason": "duplicate of existing comment",
-        },
-    ]
-    store_pr_review("org", "repo", 7, comments, head_sha="def5678")
-
-    stored = _query_all(db_path, "pr_comments")
-    assert len(stored) == 1
-    assert stored[0]["status"] == "skipped"
-    assert stored[0]["skip_reason"] == "duplicate of existing comment"
-    assert stored[0]["body"] == "Unused import"
-
-
 def test_store_mixed_comments(db_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Store mix of posted and skipped comments, verify counts in log output."""
     comments = [
@@ -101,24 +80,18 @@ def test_store_mixed_comments(db_path: Path, capsys: pytest.CaptureFixture[str])
     skipped = [r for r in stored if r["status"] == "skipped"]
     assert len(posted) == 2
     assert len(skipped) == 2
+    assert skipped[0]["skip_reason"] == "dup"
 
 
-def test_store_with_author(db_path: Path) -> None:
-    """Store with author field, verify saved in pr_reviews."""
+def test_store_with_and_without_author(db_path: Path) -> None:
+    """Store with and without the author field; missing author stays NULL."""
     store_pr_review("org", "repo", 1, [{"body": "test"}], head_sha="sha1", author="janedoe")
-
-    reviews = _query_all(db_path, "pr_reviews")
-    assert len(reviews) == 1
-    assert reviews[0]["author"] == "janedoe"
-
-
-def test_store_without_author(db_path: Path) -> None:
-    """Store without author, verify NULL in pr_reviews.author."""
     store_pr_review("org", "repo", 2, [{"body": "test"}], head_sha="sha2")
 
     reviews = _query_all(db_path, "pr_reviews")
-    assert len(reviews) == 1
-    assert reviews[0]["author"] is None
+    by_pr = {r["pr_number"]: r for r in reviews}
+    assert by_pr[1]["author"] == "janedoe"
+    assert by_pr[2]["author"] is None
 
 
 def test_get_skipped_comments(db_path: Path) -> None:
@@ -159,20 +132,15 @@ def test_get_skipped_comments(db_path: Path) -> None:
     assert result[1]["skip_reason"] == "low prio"
 
 
-def test_get_skipped_comments_empty(db_path: Path) -> None:
-    """Query when no skipped comments exist returns empty list."""
-    # Store only posted comments
+def test_get_skipped_comments_empty_and_missing_db(db_path: Path, tmp_path: Path) -> None:
+    """Queries with no skipped comments or no DB file return empty lists."""
     store_pr_review("org", "repo", 99, [{"body": "posted", "status": "posted"}], head_sha="ccc3333")
+    assert get_skipped_comments("org", "repo", 99, db_path=db_path) == []
+    assert get_review_history("org", "repo", 42, db_path=db_path) == []
 
-    result = get_skipped_comments("org", "repo", 99, db_path=db_path)
-    assert result == []
-
-
-def test_get_skipped_comments_no_db(tmp_path: Path) -> None:
-    """Query when DB file doesn't exist returns empty list."""
     nonexistent = tmp_path / "does-not-exist.db"
-    result = get_skipped_comments("org", "repo", 1, db_path=nonexistent)
-    assert result == []
+    assert get_skipped_comments("org", "repo", 1, db_path=nonexistent) == []
+    assert get_review_history("org", "repo", 1, db_path=nonexistent) == []
 
 
 def test_schema_migration(db_path: Path) -> None:
@@ -254,213 +222,6 @@ def test_schema_migration(db_path: Path) -> None:
     conn.close()
 
 
-def test_store_invalid_status_raises(db_path: Path) -> None:
-    """Passing an invalid status raises ValueError before any DB write."""
-    comments = [{"path": "a.py", "line": 1, "body": "bad", "status": "invalid"}]
-    with pytest.raises(ValueError):
-        store_pr_review("org", "repo", 1, comments, head_sha="sha1")
-
-    # DB should not have been created or written to
-    assert not db_path.exists()
-
-
-def test_store_skipped_without_reason_raises(db_path: Path) -> None:  # noqa: ARG001
-    """Passing status='skipped' without skip_reason raises ValueError."""
-    comments = [{"path": "a.py", "line": 1, "body": "needs reason", "status": "skipped"}]
-    with pytest.raises(ValueError):
-        store_pr_review("org", "repo", 1, comments, head_sha="sha1")
-
-
-def test_store_skipped_whitespace_reason_raises(db_path: Path) -> None:  # noqa: ARG001
-    """Passing status='skipped' with whitespace-only skip_reason raises ValueError."""
-    comments = [
-        {"path": "a.py", "line": 1, "body": "needs reason", "status": "skipped", "skip_reason": "  "},
-    ]
-    with pytest.raises(ValueError):
-        store_pr_review("org", "repo", 2, comments, head_sha="sha2")
-
-
-def test_cli_get_skipped(db_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ARG001
-    """CLI get-skipped-comments returns JSON output with exit code 0."""
-    comments = [
-        {
-            "path": "x.py",
-            "line": 1,
-            "body": "skip me",
-            "severity": "nitpick",
-            "status": "skipped",
-            "skip_reason": "dup",
-        },
-    ]
-    store_pr_review("org", "repo", 55, comments, head_sha="bbb2222")
-
-    runner = CliRunner()
-    result = runner.invoke(pr, ["get-skipped-comments", "org", "repo", "55"])
-    assert result.exit_code == 0
-    data = json.loads(result.output)
-    assert len(data) == 1
-    assert data[0]["path"] == "x.py"
-    assert data[0]["skip_reason"] == "dup"
-
-
-def test_update_resolution_happy_path(db_path: Path) -> None:
-    """Store a posted comment, update its resolution, verify DB reflects the update."""
-    comments = [
-        {"path": "src/main.py", "line": 10, "body": "Fix this", "severity": "warning"},
-    ]
-    store_pr_review("org", "repo", 42, comments, head_sha="abc1234")
-
-    updated = update_resolution(
-        "org",
-        "repo",
-        42,
-        file_path="src/main.py",
-        line=10,
-        resolution_status="resolved_fixed",
-        author_response="Fixed in latest commit",
-        db_path=db_path,
-    )
-    assert updated is True
-
-    stored = _query_all(db_path, "pr_comments")
-    assert len(stored) == 1
-    assert stored[0]["resolution_status"] == "resolved_fixed"
-    assert stored[0]["author_response"] == "Fixed in latest commit"
-
-
-def test_update_resolution_no_match(db_path: Path) -> None:
-    """update_resolution for a non-existent file/line returns False."""
-    comments = [
-        {"path": "src/main.py", "line": 10, "body": "Fix this", "severity": "warning"},
-    ]
-    store_pr_review("org", "repo", 42, comments, head_sha="abc1234")
-
-    updated = update_resolution(
-        "org",
-        "repo",
-        42,
-        file_path="nonexistent.py",
-        line=99,
-        resolution_status="resolved_fixed",
-        db_path=db_path,
-    )
-    assert updated is False
-
-
-def test_update_resolution_invalid_status(db_path: Path) -> None:
-    """update_resolution with an invalid resolution_status raises ValueError."""
-    comments = [
-        {"path": "src/main.py", "line": 10, "body": "Fix this", "severity": "warning"},
-    ]
-    store_pr_review("org", "repo", 42, comments, head_sha="abc1234")
-
-    with pytest.raises(ValueError, match="Invalid resolution_status"):
-        update_resolution(
-            "org",
-            "repo",
-            42,
-            file_path="src/main.py",
-            line=10,
-            resolution_status="invalid_status",
-            db_path=db_path,
-        )
-
-
-def test_update_resolution_line_none(db_path: Path) -> None:
-    """update_resolution with line=None matches by path only."""
-    comments = [
-        {"path": "src/main.py", "line": 10, "body": "Fix this", "severity": "warning"},
-        {"path": "src/main.py", "line": 20, "body": "Fix that", "severity": "error"},
-    ]
-    store_pr_review("org", "repo", 42, comments, head_sha="abc1234")
-
-    updated = update_resolution(
-        "org",
-        "repo",
-        42,
-        file_path="src/main.py",
-        line=None,
-        resolution_status="resolved_accepted",
-        author_response="Accepted",
-        db_path=db_path,
-    )
-    assert updated is True
-
-    # Should update the most recent match (line=20, higher id)
-    stored = _query_all(db_path, "pr_comments")
-    resolved = [r for r in stored if r["resolution_status"] is not None]
-    assert len(resolved) == 1
-    assert resolved[0]["line"] == 20
-    assert resolved[0]["resolution_status"] == "resolved_accepted"
-
-
-def test_get_review_history_mixed(db_path: Path) -> None:
-    """Store comments with different statuses, update one, verify get_review_history returns all."""
-    comments = [
-        {"path": "a.py", "line": 1, "body": "posted1", "severity": "warning", "status": "posted"},
-        {
-            "path": "b.py",
-            "line": 2,
-            "body": "skipped1",
-            "severity": "nitpick",
-            "status": "skipped",
-            "skip_reason": "duplicate",
-        },
-        {"path": "c.py", "line": 3, "body": "posted2", "severity": "error", "status": "posted"},
-    ]
-    store_pr_review("org", "repo", 42, comments, head_sha="abc1234")
-
-    # Update one posted comment with a resolution
-    update_resolution(
-        "org",
-        "repo",
-        42,
-        file_path="a.py",
-        line=1,
-        resolution_status="resolved_fixed",
-        author_response="Fixed it",
-        db_path=db_path,
-    )
-
-    result = get_review_history("org", "repo", 42, db_path=db_path)
-    assert len(result) == 3
-
-    # posted1 — resolved
-    assert result[0]["path"] == "a.py"
-    assert result[0]["status"] == "posted"
-    assert result[0]["resolution_status"] == "resolved_fixed"
-    assert result[0]["author_response"] == "Fixed it"
-    assert result[0]["head_sha"] == "abc1234"
-
-    # skipped1
-    assert result[1]["path"] == "b.py"
-    assert result[1]["status"] == "skipped"
-    assert result[1]["skip_reason"] == "duplicate"
-    assert result[1]["resolution_status"] is None
-    assert result[1]["author_response"] is None
-
-    # posted2 — no resolution
-    assert result[2]["path"] == "c.py"
-    assert result[2]["status"] == "posted"
-    assert result[2]["resolution_status"] is None
-
-
-def test_get_review_history_empty(db_path: Path) -> None:
-    """get_review_history for a PR with no comments returns empty list."""
-    # Store comments for a different PR
-    store_pr_review("org", "repo", 99, [{"body": "test"}], head_sha="sha1")
-
-    result = get_review_history("org", "repo", 42, db_path=db_path)
-    assert result == []
-
-
-def test_get_review_history_no_db(tmp_path: Path) -> None:
-    """get_review_history with a non-existent db_path returns empty list."""
-    nonexistent = tmp_path / "does-not-exist.db"
-    result = get_review_history("org", "repo", 1, db_path=nonexistent)
-    assert result == []
-
-
 def test_schema_migration_adds_resolution_columns(db_path: Path) -> None:
     """Create DB with old schema (without resolution columns), verify migration adds them."""
     # Create old-schema DB without resolution_status/author_response columns
@@ -539,7 +300,182 @@ def test_schema_migration_adds_resolution_columns(db_path: Path) -> None:
     conn.close()
 
 
-def test_cli_update_resolution(db_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ARG001
+def test_store_invalid_status_raises(db_path: Path) -> None:
+    """Passing an invalid status raises ValueError before any DB write."""
+    comments = [{"path": "a.py", "line": 1, "body": "bad", "status": "invalid"}]
+    with pytest.raises(ValueError):
+        store_pr_review("org", "repo", 1, comments, head_sha="sha1")
+
+    # DB should not have been created or written to
+    assert not db_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("comment", "match"),
+    [
+        ({"path": "a.py", "line": 1, "body": "needs reason", "status": "skipped"}, "skip_reason"),
+        (
+            {"path": "a.py", "line": 1, "body": "needs reason", "status": "skipped", "skip_reason": "  "},
+            "skip_reason",
+        ),
+        ({"thread_id": "t1", "path": "a.py", "body": "b", "status": "resolved_external"}, "resolution_status"),
+        ({"path": "a.py", "body": "b", "resolution_status": "resolved_maybe"}, "Invalid resolution_status"),
+    ],
+)
+def test_store_invalid_comment_payloads_raise(db_path: Path, comment: dict, match: str) -> None:
+    """Invalid comment payloads raise ValueError before any DB write."""
+    with pytest.raises(ValueError, match=match):
+        store_pr_review("org", "repo", 1, [comment], head_sha="sha1")
+    assert not db_path.exists()
+
+
+def test_cli_get_skipped(db_path: Path) -> None:  # noqa: ARG001
+    """CLI get-skipped-comments returns JSON output with exit code 0."""
+    comments = [
+        {
+            "path": "x.py",
+            "line": 1,
+            "body": "skip me",
+            "severity": "nitpick",
+            "status": "skipped",
+            "skip_reason": "dup",
+        },
+    ]
+    store_pr_review("org", "repo", 55, comments, head_sha="bbb2222")
+
+    runner = CliRunner()
+    result = runner.invoke(pr, ["get-skipped-comments", "org", "repo", "55"])
+    assert result.exit_code == 0
+    data = json.loads(result.output)
+    assert len(data) == 1
+    assert data[0]["path"] == "x.py"
+    assert data[0]["skip_reason"] == "dup"
+
+
+def test_update_resolution_paths(db_path: Path) -> None:
+    """Happy-path update, path-only (line=None) matching, and no-match False."""
+    comments = [
+        {"path": "src/main.py", "line": 10, "body": "Fix this", "severity": "warning"},
+        {"path": "src/main.py", "line": 20, "body": "Fix that", "severity": "error"},
+    ]
+    store_pr_review("org", "repo", 42, comments, head_sha="abc1234")
+
+    updated = update_resolution(
+        "org",
+        "repo",
+        42,
+        file_path="src/main.py",
+        line=10,
+        resolution_status="resolved_fixed",
+        author_response="Fixed in latest commit",
+        db_path=db_path,
+    )
+    assert updated is True
+    stored = _query_all(db_path, "pr_comments")
+    assert len(stored) == 2
+    resolved = [r for r in stored if r["resolution_status"] is not None]
+    assert len(resolved) == 1
+    assert resolved[0]["resolution_status"] == "resolved_fixed"
+    assert resolved[0]["author_response"] == "Fixed in latest commit"
+
+    # line=None matches by path only — the most recent match (line=20) wins.
+    updated = update_resolution(
+        "org",
+        "repo",
+        42,
+        file_path="src/main.py",
+        line=None,
+        resolution_status="resolved_accepted",
+        author_response="Accepted",
+        db_path=db_path,
+    )
+    assert updated is True
+    stored = _query_all(db_path, "pr_comments")
+    by_line = {r["line"]: r for r in stored}
+    assert by_line[10]["resolution_status"] == "resolved_fixed"  # first update untouched
+    assert by_line[20]["resolution_status"] == "resolved_accepted"
+    assert by_line[20]["author_response"] == "Accepted"
+
+    # A non-existent file/line returns False.
+    assert (
+        update_resolution(
+            "org", "repo", 42, file_path="nonexistent.py", line=99, resolution_status="resolved_fixed", db_path=db_path
+        )
+        is False
+    )
+
+
+def test_update_resolution_invalid_status(db_path: Path) -> None:
+    """update_resolution with an invalid resolution_status raises ValueError."""
+    comments = [
+        {"path": "src/main.py", "line": 10, "body": "Fix this", "severity": "warning"},
+    ]
+    store_pr_review("org", "repo", 42, comments, head_sha="abc1234")
+
+    with pytest.raises(ValueError, match="Invalid resolution_status"):
+        update_resolution(
+            "org",
+            "repo",
+            42,
+            file_path="src/main.py",
+            line=10,
+            resolution_status="invalid_status",
+            db_path=db_path,
+        )
+
+
+def test_get_review_history_mixed(db_path: Path) -> None:
+    """Store comments with different statuses, update one, verify get_review_history returns all."""
+    comments = [
+        {"path": "a.py", "line": 1, "body": "posted1", "severity": "warning", "status": "posted"},
+        {
+            "path": "b.py",
+            "line": 2,
+            "body": "skipped1",
+            "severity": "nitpick",
+            "status": "skipped",
+            "skip_reason": "duplicate",
+        },
+        {"path": "c.py", "line": 3, "body": "posted2", "severity": "error", "status": "posted"},
+    ]
+    store_pr_review("org", "repo", 42, comments, head_sha="abc1234")
+
+    # Update one posted comment with a resolution
+    update_resolution(
+        "org",
+        "repo",
+        42,
+        file_path="a.py",
+        line=1,
+        resolution_status="resolved_fixed",
+        author_response="Fixed it",
+        db_path=db_path,
+    )
+
+    result = get_review_history("org", "repo", 42, db_path=db_path)
+    assert len(result) == 3
+
+    # posted1 — resolved
+    assert result[0]["path"] == "a.py"
+    assert result[0]["status"] == "posted"
+    assert result[0]["resolution_status"] == "resolved_fixed"
+    assert result[0]["author_response"] == "Fixed it"
+    assert result[0]["head_sha"] == "abc1234"
+
+    # skipped1
+    assert result[1]["path"] == "b.py"
+    assert result[1]["status"] == "skipped"
+    assert result[1]["skip_reason"] == "duplicate"
+    assert result[1]["resolution_status"] is None
+    assert result[1]["author_response"] is None
+
+    # posted2 — no resolution
+    assert result[2]["path"] == "c.py"
+    assert result[2]["status"] == "posted"
+    assert result[2]["resolution_status"] is None
+
+
+def test_cli_update_resolution(db_path: Path) -> None:
     """CLI update-resolution updates a comment and exits 0."""
     comments = [
         {"path": "src/main.py", "line": 10, "body": "Fix this", "severity": "warning"},
@@ -571,7 +507,7 @@ def test_cli_update_resolution(db_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert stored[0]["author_response"] == "Fixed in latest commit"
 
 
-def test_cli_get_review_history(db_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ARG001
+def test_cli_get_review_history(db_path: Path) -> None:  # noqa: ARG001
     """CLI get-review-history returns JSON output with exit code 0."""
     comments = [
         {"path": "x.py", "line": 1, "body": "posted", "severity": "warning", "status": "posted"},
@@ -671,42 +607,8 @@ def test_store_resolved_external_creates_row(db_path: Path) -> None:
 
 
 def test_store_resolved_external_upserts_by_thread_id(db_path: Path) -> None:
-    """Re-storing the same resolved thread updates the row instead of duplicating it."""
-    first = [
-        {
-            "thread_id": "t1",
-            "path": "a.py",
-            "line": 1,
-            "body": "b",
-            "status": "resolved_external",
-            "resolution_status": "resolved_accepted",
-            "author_response": "first",
-        }
-    ]
-    store_pr_review("org", "repo", 42, first, head_sha="sha1")
-
-    second = [
-        {
-            "thread_id": "t1",
-            "path": "a.py",
-            "line": 3,
-            "body": "b2",
-            "status": "resolved_external",
-            "resolution_status": "resolved_fixed",
-            "author_response": "second",
-        }
-    ]
-    store_pr_review("org", "repo", 42, second, head_sha="sha2")
-
-    stored = _query_all(db_path, "pr_comments")
-    assert len(stored) == 1
-    assert stored[0]["resolution_status"] == "resolved_fixed"
-    assert stored[0]["author_response"] == "second"
-    assert stored[0]["body"] == "b2"
-
-
-def test_store_resolved_external_upsert_updates_location(db_path: Path) -> None:
-    """A re-checked thread updates the stored path and line, not only the verdict."""
+    """Re-storing the same resolved thread updates the row — including its location —
+    instead of duplicating it."""
     stored_thread = {
         "thread_id": "t1",
         "body": "b",
@@ -718,52 +620,41 @@ def test_store_resolved_external_upsert_updates_location(db_path: Path) -> None:
         "org",
         "repo",
         42,
-        [{**stored_thread, "path": "new/name.py", "line": 3, "resolution_status": "resolved_fixed"}],
+        [
+            {
+                **stored_thread,
+                "path": "new/name.py",
+                "line": 3,
+                "resolution_status": "resolved_fixed",
+                "author_response": "second",
+            }
+        ],
         head_sha="sha2",
     )
 
     stored = _query_all(db_path, "pr_comments")
-    assert [(row["path"], row["line"], row["resolution_status"]) for row in stored] == [
-        ("new/name.py", 3, "resolved_fixed")
+    assert [(row["path"], row["line"], row["resolution_status"], row["author_response"]) for row in stored] == [
+        ("new/name.py", 3, "resolved_fixed", "second")
     ]
 
 
-def test_store_resolved_external_requires_resolution_status(db_path: Path) -> None:  # noqa: ARG001
-    """status='resolved_external' without a resolution_status raises ValueError."""
-    comments = [{"thread_id": "t1", "path": "a.py", "body": "b", "status": "resolved_external"}]
-    with pytest.raises(ValueError, match="requires a resolution_status"):
-        store_pr_review("org", "repo", 1, comments, head_sha="sha1")
-
-
-def test_store_invalid_resolution_status_raises(db_path: Path) -> None:  # noqa: ARG001
-    """An unknown resolution_status raises ValueError before any DB write."""
-    comments = [{"path": "a.py", "body": "b", "resolution_status": "resolved_maybe"}]
-    with pytest.raises(ValueError, match="Invalid resolution_status"):
-        store_pr_review("org", "repo", 1, comments, head_sha="sha1")
-    assert not db_path.exists()
-
-
-def test_history_keeps_bad_fix_verdict(db_path: Path) -> None:
-    """A resolved_bad_fix verdict stays visible in history."""
+def test_history_keeps_disagreement_verdicts(db_path: Path) -> None:
+    """resolved_bad_fix / resolved_no_fix verdicts stay visible in history."""
     store_pr_review("org", "repo", 42, [{"path": "a.py", "line": 1, "body": "bad fix"}], head_sha="abc1234")
     update_resolution(
         "org", "repo", 42, file_path="a.py", line=1, resolution_status="resolved_bad_fix", db_path=db_path
     )
 
+    store_pr_review("org", "repo", 43, [{"path": "b.py", "line": 2, "body": "no fix"}], head_sha="abc1234")
+    update_resolution("org", "repo", 43, file_path="b.py", line=2, resolution_status="resolved_no_fix", db_path=db_path)
+
     history = get_review_history("org", "repo", 42, db_path=db_path)
     assert [(row["path"], row["resolution_status"]) for row in history] == [("a.py", "resolved_bad_fix")]
-
-
-def test_history_keeps_no_fix_verdict(db_path: Path) -> None:
-    """A resolved_no_fix verdict stays visible in history."""
-    store_pr_review("org", "repo", 42, [{"path": "b.py", "line": 2, "body": "no fix"}], head_sha="abc1234")
-    update_resolution("org", "repo", 42, file_path="b.py", line=2, resolution_status="resolved_no_fix", db_path=db_path)
-
-    history = get_review_history("org", "repo", 42, db_path=db_path)
+    history = get_review_history("org", "repo", 43, db_path=db_path)
     assert [(row["path"], row["resolution_status"]) for row in history] == [("b.py", "resolved_no_fix")]
 
 
-def test_cli_store_resolved_external(db_path: Path, tmp_path: Path) -> None:  # noqa: ARG001
+def test_cli_store_resolved_external(db_path: Path, tmp_path: Path) -> None:
     """pr store-pr-review persists a resolved third-party thread from a JSON file."""
     json_file = tmp_path / "resolved-external.json"
     json_file.write_text(

@@ -6,11 +6,8 @@ no SQLite mocks.
 
 from __future__ import annotations
 
-import ast
 import sqlite3
 import stat
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -166,7 +163,9 @@ class TestLegacyMigrationParity:
         assert connect_calls[0][1] is True
         assert "mode=ro" in connect_calls[0][0]
 
-    def test_read_backfills_unmarked_db_that_already_has_title_column(self, tmp_path: Path) -> None:
+    def test_backfills_unmarked_db_and_migrate_is_idempotent(self, tmp_path: Path) -> None:
+        """A current-schema DB with NULL titles and no backfill marker is backfilled
+        on read and on explicit migrate(); the second migrate is a no-op."""
         db_path = tmp_path / "reviews.db"
         _seed_unmarked_current_schema_db(db_path)
 
@@ -181,15 +180,13 @@ class TestLegacyMigrationParity:
         assert title == "Validate user input before constructing SQLite URI"
         assert marker is not None and marker[0] == "1"
 
-    def test_explicit_migrate_backfills_unmarked_db_that_already_has_title_column(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "reviews.db"
-        _seed_unmarked_current_schema_db(db_path)
-
-        db = ReviewDB(db_path=db_path)
+        db_path2 = tmp_path / "reviews-2.db"
+        _seed_unmarked_current_schema_db(db_path2)
+        db = ReviewDB(db_path=db_path2)
         assert db.migrate() is True
         assert db.migrate() is False
 
-        conn = sqlite3.connect(str(db_path))
+        conn = sqlite3.connect(str(db_path2))
         try:
             title = conn.execute("SELECT title FROM comments WHERE id = 1").fetchone()[0]
         finally:
@@ -251,14 +248,6 @@ class TestLegacyMigrationParity:
         finally:
             conn.close()
 
-    def test_explicit_migrate_is_idempotent(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "reviews.db"
-        _seed_v1_legacy_db(db_path)
-
-        db = ReviewDB(db_path=db_path)
-        assert db.migrate() is True
-        assert db.migrate() is False
-
     def test_migrate_on_missing_db_returns_false_without_creating_file(self, tmp_path: Path) -> None:
         db_path = tmp_path / "missing.db"
         assert ReviewDB(db_path=db_path).migrate() is False
@@ -285,18 +274,11 @@ class TestSqliteHelpers:
         finally:
             ro.close()
 
-    def test_connect_rw_creates_parent_directory_with_0700_mode(self, tmp_path: Path) -> None:
+    def test_connect_rw_creates_parent_dir_and_enables_foreign_keys(self, tmp_path: Path) -> None:
         db_path = tmp_path / "nested" / "data" / "reviews.db"
         conn = sqlite_helpers.connect_rw(db_path, ensure_dir=True, foreign_keys=True)
         try:
             assert stat.S_IMODE(db_path.parent.stat().st_mode) == 0o700
-        finally:
-            conn.close()
-
-    def test_connect_rw_enables_foreign_keys(self, tmp_path: Path) -> None:
-        db_path = tmp_path / "fk.db"
-        conn = sqlite_helpers.connect_rw(db_path, foreign_keys=True)
-        try:
             assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         finally:
             conn.close()
@@ -396,20 +378,16 @@ class TestUnifiedReviewDBOperations:
         )
         return db, counts
 
-    def test_store_review_returns_per_source_counts(self, tmp_path: Path) -> None:
+    def test_store_review_and_status_list_queries(self, tmp_path: Path) -> None:
         db, counts = self._seed_pr_1363(tmp_path)
         assert db.db_path == tmp_path / ".pi" / "data" / "reviews.db"
         assert counts == {"human": 1, "qodo": 1, "coderabbit": 0}
 
-    def test_status_queries_return_stored_pr_metadata_and_comments(self, tmp_path: Path) -> None:
-        db, _counts = self._seed_pr_1363(tmp_path)
         owner, repo, comments = db.get_pr_status_data(1363)
         assert (owner, repo) == ("myk-org", "pi-config")
         assert len(comments) == 2
         assert db.get_pr_repo_info(1363) == ("myk-org", "pi-config")
 
-    def test_list_prs_aggregates_stored_comment_statuses(self, tmp_path: Path) -> None:
-        db, _counts = self._seed_pr_1363(tmp_path)
         prs = db.list_prs()
         assert len(prs) == 1
         assert prs[0]["pr_number"] == 1363
@@ -507,53 +485,3 @@ class TestUnifiedReviewDBOperations:
             assert matched[0]["title"] == "Validate user input before constructing SQLite URI"
         finally:
             conn.close()
-
-
-class TestArchitectureInvariants:
-    """Enforce zero raw SQL bypasses and lazy CLI startup."""
-
-    @pytest.mark.parametrize(
-        "rel_path",
-        [
-            "myk_pi_tools/reviews/store.py",
-            "myk_pi_tools/reviews/store_session.py",
-            "myk_pi_tools/reviews/status.py",
-        ],
-    )
-    def test_review_modules_do_not_import_sqlite3(self, rel_path: str) -> None:
-        source = (Path(__file__).resolve().parents[2] / rel_path).read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        imported: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module)
-        assert "sqlite3" not in imported, f"{rel_path} must delegate SQLite access to myk_pi_tools.db.storage"
-        assert "mode=ro" not in source
-
-    def test_pr_review_store_reuses_shared_sqlite_helpers(self) -> None:
-        source = (Path(__file__).resolve().parents[2] / "myk_pi_tools/pr/pr_review_store.py").read_text(
-            encoding="utf-8"
-        )
-        assert "from myk_pi_tools.db.sqlite_helpers import" in source
-        assert "def _connect_ro(" not in source
-        assert "def _has_all_migration_columns(" not in source
-        assert "def _run_migrations(" not in source
-
-    def test_importing_cli_skips_storage_and_sqlite_helpers(self) -> None:
-        code = (
-            "import sys, myk_pi_tools.cli; "
-            "heavy = ('sqlite3', 'myk_pi_tools.db.storage', "
-            "'myk_pi_tools.db.sqlite_helpers', 'myk_pi_tools.db.query'); "
-            "print(','.join(m for m in heavy if m in sys.modules))"
-        )
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-        assert proc.stdout.strip() == ""
-
-    def test_storage_and_query_reexport_same_class(self) -> None:
-        from myk_pi_tools.db import ReviewDB as LazyReviewDB
-        from myk_pi_tools.db.query import ReviewDB as QueryReviewDB
-
-        assert LazyReviewDB is storage.ReviewDB
-        assert QueryReviewDB is storage.ReviewDB

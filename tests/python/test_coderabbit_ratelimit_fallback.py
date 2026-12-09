@@ -307,20 +307,14 @@ def test_poll_actionable_comments_take_precedence_over_exit_on_rate_limit(
     assert len(payload["coderabbit"]) == 1
 
 
-def test_poll_default_mode_triggers_after_remaining_wait(tmp_path: Path) -> None:
+def test_poll_default_mode_triggers_after_remaining_wait_and_returns_approved(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     rc, mock_trigger = _run_default_poll_cycle(tmp_path)
 
     assert rc == 0
     mock_trigger.assert_called_once_with("o/r", 42, 430)
-
-
-def test_poll_default_mode_returns_approved_after_retrigger(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    rc, _ = _run_default_poll_cycle(tmp_path)
-
-    assert rc == 0
     assert json.loads(capsys.readouterr().out)["approved"] is True
 
 
@@ -486,16 +480,27 @@ def test_statuspage_waiver_preserves_unrelated_failing_coderabbit_check(
     assert report["ready_for_user"] is False
 
 
-def test_statuspage_blocks_rate_limited_coderabbit_when_open_threads_exist(
+@pytest.mark.parametrize(
+    ("qodo_approved", "threads_open", "merge_state_status"),
+    [
+        (True, 1, "CLEAN"),  # open threads block the waiver
+        (False, 0, "CLEAN"),  # Qodo not approved blocks the waiver
+        (True, 0, "BLOCKED"),  # blocked merge state blocks the waiver
+    ],
+)
+def test_statuspage_blocks_rate_limited_coderabbit_waiver(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    qodo_approved: bool,
+    threads_open: int,
+    merge_state_status: str,
 ) -> None:
     report, _ = _make_dual_reviewer_report(
         tmp_path,
         monkeypatch,
-        qodo_approved=True,
-        threads_open=1,
-        merge_state_status="CLEAN",
+        qodo_approved=qodo_approved,
+        threads_open=threads_open,
+        merge_state_status=merge_state_status,
         check_runs_payload={"check_runs": _RL_CHECK_RUN},
     )
 
@@ -503,46 +508,14 @@ def test_statuspage_blocks_rate_limited_coderabbit_when_open_threads_exist(
     assert report["ready_for_user"] is False
 
 
-def test_statuspage_blocks_rate_limited_coderabbit_when_qodo_not_approved(
+def test_statuspage_refuses_waiver_when_layer1_gates_block(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Human-gated failing/queued checks, CodeRabbit in required_checks, and
+    CodeRabbit in watched_checks each refuse the waiver."""
     report, _ = _make_dual_reviewer_report(
-        tmp_path,
-        monkeypatch,
-        qodo_approved=False,
-        threads_open=0,
-        merge_state_status="CLEAN",
-        check_runs_payload={"check_runs": _RL_CHECK_RUN},
-    )
-
-    assert report["coderabbit_rate_limit"]["waived"] is False
-    assert report["ready_for_user"] is False
-
-
-def test_statuspage_blocks_rate_limited_coderabbit_when_merge_state_blocked(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    report, _ = _make_dual_reviewer_report(
-        tmp_path,
-        monkeypatch,
-        qodo_approved=True,
-        threads_open=0,
-        merge_state_status="BLOCKED",
-        check_runs_payload={"check_runs": _RL_CHECK_RUN},
-    )
-
-    assert report["coderabbit_rate_limit"]["waived"] is False
-    assert report["ready_for_user"] is False
-
-
-def test_statuspage_refuses_waiver_when_human_gated_checks_block_layer1(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    report, _ = _make_dual_reviewer_report(
-        tmp_path,
+        tmp_path / "gated",
         monkeypatch,
         qodo_approved=True,
         threads_open=0,
@@ -555,17 +528,11 @@ def test_statuspage_refuses_waiver_when_human_gated_checks_block_layer1(
             {"name": "verified", "state": "QUEUED", "bucket": "pending", "link": ""},
         ],
     )
-
     assert report["coderabbit_rate_limit"]["waived"] is False
     assert report["ready_for_user"] is False
 
-
-def test_statuspage_refuses_waiver_when_coderabbit_in_required_checks(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
     report, _ = _make_dual_reviewer_report(
-        tmp_path,
+        tmp_path / "required",
         monkeypatch,
         qodo_approved=True,
         threads_open=0,
@@ -577,17 +544,11 @@ def test_statuspage_refuses_waiver_when_coderabbit_in_required_checks(
         ],
         required_checks=["CodeRabbit"],
     )
-
     assert report["coderabbit_rate_limit"]["waived"] is False
     assert report["ready_for_user"] is False
 
-
-def test_statuspage_refuses_waiver_when_coderabbit_in_watched_checks(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
     report, _ = _make_dual_reviewer_report(
-        tmp_path,
+        tmp_path / "watched",
         monkeypatch,
         qodo_approved=True,
         threads_open=0,
@@ -600,7 +561,6 @@ def test_statuspage_refuses_waiver_when_coderabbit_in_watched_checks(
         required_checks=[],
         watched_checks=["tox", "CodeRabbit"],
     )
-
     assert report["coderabbit_rate_limit"]["waived"] is False
     assert report["watched_pending"] == ["CodeRabbit"]
     assert report["ready_for_user"] is False
@@ -627,7 +587,9 @@ def test_statuspage_detects_rate_limited_coderabbit_on_later_check_runs_page(
     assert report["ready_for_user"] is True
 
 
-def test_statuspage_ignores_rate_limit_from_non_coderabbit_app() -> None:
+def test_statuspage_rate_limit_predicate_ignores_spoofed_and_text_only_runs() -> None:
+    """Only the real CodeRabbit app with a rate-limit title/summary counts; a
+    same-named other app and output.text-only mentions do not."""
     spoofed = [
         {
             "id": 600,
@@ -646,8 +608,6 @@ def test_statuspage_ignores_rate_limit_from_non_coderabbit_app() -> None:
     ]
     assert sp.is_coderabbit_rate_limited(spoofed) is False
 
-
-def test_statuspage_rate_limit_predicate_ignores_output_text_only() -> None:
     text_only = [
         {
             "id": 602,
@@ -683,19 +643,3 @@ def test_statuspage_newer_success_check_run_clears_rate_limited_state() -> None:
         },
     ]
     assert sp.is_coderabbit_rate_limited(runs) is False
-
-
-def test_review_handler_prompt_supports_standalone_no_wait_rate_limit() -> None:
-    prompt = (REPO_ROOT / "prompts" / "review-handler.md").read_text(encoding="utf-8")
-
-    assert "--autorabbit --no-wait-rate-limit" in prompt
-    assert "--exit-on-rate-limit" in prompt
-
-
-def test_review_handler_prompt_supports_dual_mode_no_wait_rate_limit() -> None:
-    prompt = (REPO_ROOT / "prompts" / "review-handler.md").read_text(encoding="utf-8")
-
-    assert "--autorabbit --autoqodo --no-wait-rate-limit" in prompt
-    assert "coderabbit check" in prompt
-    assert "reviews fetch" in prompt
-    assert "asyncKill" in prompt

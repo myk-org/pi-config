@@ -245,35 +245,33 @@ describe("session event stream: delta delivery (#1019)", () => {
     assert.equal(events(sink).filter((event) => event.type === "turn_end").length, 0);
   });
 
-  it("fires the terminal event with recording disabled (the default config)", async () => {
-    const { store, id } = await createSession(textSession());
-    assert.equal(store.isRecordingEnabled(), false, "this test must run on the default config");
-    const sink = new FakeSink();
-    store.openStream(id, sink);
-
-    await store.prompt(id, "hi");
-
+  it("fires the terminal event with recording disabled (the default) and for zero-delta turns", async () => {
     // Regression: an anchor emitted from inside the recordTurn gate never runs
     // here, so a recording-gated implementation produces no terminal event.
-    assert.equal(store.isRecordingEnabled(), false);
+    const { store: plainStore, id: plainId } = await createSession(textSession());
+    assert.equal(plainStore.isRecordingEnabled(), false, "this test must run on the default config");
+    const sink = new FakeSink();
+    plainStore.openStream(plainId, sink);
+
+    await plainStore.prompt(plainId, "hi");
+
+    assert.equal(plainStore.isRecordingEnabled(), false);
     assert.equal(terminals(sink).length, 1, "the terminal event must not depend on transcript recording");
     assert.equal(terminals(sink)[0].type, "turn_end");
-  });
 
-  it("a zero-delta turn still emits turn_end carrying the fallback text", async () => {
+    // Tool-only / provider-without-deltas turn: text only exists on agent_end.
     const { store, id } = await createSession(
       scriptedSession((emit) => {
-        // Tool-only / provider-without-deltas turn: text only exists on agent_end.
         emit(agentEnd("fallback text"));
       }),
     );
-    const sink = new FakeSink();
-    store.openStream(id, sink);
+    const zeroSink = new FakeSink();
+    store.openStream(id, zeroSink);
 
     const result = await store.prompt(id, "hi");
 
-    assert.equal(events(sink).filter((event) => event.type === "text_delta").length, 0);
-    const terminal = terminals(sink);
+    assert.equal(events(zeroSink).filter((event) => event.type === "text_delta").length, 0);
+    const terminal = terminals(zeroSink);
     assert.equal(terminal.length, 1);
     assert.equal(terminal[0].type, "turn_end");
     assert.equal(terminal[0].text, "fallback text");
@@ -282,13 +280,14 @@ describe("session event stream: delta delivery (#1019)", () => {
 });
 
 describe("session event stream: abort (#1019)", () => {
-  it("abort mid-stream ends the turn once as turn_end{aborted:true} and the feed stays usable", async () => {
+  it("abort mid-stream ends the turn once as turn_end{aborted:true} and the feed stays usable; an idle abort is a no-op", async () => {
     const sink = new FakeSink();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
     let promptCalls = 0;
+    let sdkAborts = 0;
     const { store, id } = await createSession(
       scriptedSession(
         async (emit) => {
@@ -304,10 +303,15 @@ describe("session event stream: abort (#1019)", () => {
           emit({ type: "error", error: "aborted by client" });
           await gate;
         },
-        { abort: async () => release() },
+        { abort: async () => { sdkAborts++; release(); } },
       ),
     );
     store.openStream(id, sink);
+
+    // An idle session has nothing to abort, and the stale call must not leak
+    // into the next turn.
+    await store.abort(id);
+    assert.equal(sdkAborts, 0, "an idle session has nothing to abort");
 
     const pending = store.prompt(id, "hi");
     while (events(sink).filter((event) => event.type === "text_delta").length < 2) {
@@ -331,34 +335,9 @@ describe("session event stream: abort (#1019)", () => {
     const secondTerminal = terminals(sink).filter((event) => event.turnId === starts[1].turnId);
     assert.equal(secondTerminal.length, 1, "the aborted turn must not be re-terminated by the next turn");
     assert.equal(secondTerminal[0].type, "turn_end");
-    assert.equal(secondTerminal[0].aborted, false);
+    assert.equal(secondTerminal[0].aborted, false, "a stale abort must not leak into the next turn");
     assert.equal(secondTerminal[0].text, "second turn");
     assert.equal(terminals(sink).length, 2);
-  });
-
-  it("abort with no turn in flight is a no-op and does not mark the next turn aborted", async () => {
-    const sink = new FakeSink();
-    let sdkAborts = 0;
-    const { store, id } = await createSession(
-      scriptedSession(
-        (emit) => {
-          emit(delta("Hello"));
-          emit(agentEnd("Hello"));
-        },
-        { abort: async () => { sdkAborts++; } },
-      ),
-    );
-    store.openStream(id, sink);
-
-    await store.abort(id);
-    assert.equal(sdkAborts, 0, "an idle session has nothing to abort");
-
-    const result = await store.prompt(id, "hi");
-
-    assert.equal(result.text, "Hello");
-    const terminal = terminals(sink);
-    assert.equal(terminal.length, 1);
-    assert.equal(terminal[0].aborted, false, "a stale abort must not leak into the next turn");
   });
 
   it("a failed abort does not label the still-running turn aborted", async () => {
@@ -598,7 +577,7 @@ describe("session event stream: subscriber containment (#1019)", () => {
     assert.equal(terminals(sink).length, 1, "the subscriber saw its turn end");
   });
 
-  it("a throwing subscriber cannot fail a prompt and is dropped while others keep receiving", async () => {
+  it("a throwing subscriber cannot fail a prompt and is dropped while others keep receiving; a newcomer gets its own session frame", async () => {
     const { store, id } = await createSession(textSession());
     const thrower = new FakeSink();
     thrower.failWith = new Error("socket hang up");
@@ -618,29 +597,20 @@ describe("session event stream: subscriber containment (#1019)", () => {
       ["session", "turn_start", "text_delta", "text_delta", "turn_end"],
     );
 
+    // A subscriber attaching later is greeted with its own session frame
+    // without disturbing the existing feed.
+    const newcomer = new FakeSink();
+    const before = survivor.raw;
+    store.openStream(id, newcomer);
+    assert.equal(events(newcomer).filter((event) => event.type === "session").length, 1, "the newcomer is greeted");
+    assert.equal(survivor.raw, before, "an open feed gets no duplicate session frame and no idle reset");
+
     await store.prompt(id, "again");
 
     assert.equal(thrower.ended, 1, "a dropped subscriber is not written to or ended twice");
     assert.equal(terminals(survivor).length, 2, "the surviving subscriber keeps receiving later turns");
-  });
-
-  it("a second subscriber gets its own session frame and does not disturb the first", async () => {
-    const { store, id } = await createSession(textSession());
-    const first = new FakeSink();
-    const second = new FakeSink();
-    store.openStream(id, first);
-    const before = first.raw;
-
-    store.openStream(id, second);
-
-    assert.equal(events(second).filter((event) => event.type === "session").length, 1, "the newcomer is greeted");
-    assert.equal(first.raw, before, "an open feed gets no duplicate session frame and no idle reset");
-
-    await store.prompt(id, "hi");
-    for (const sink of [first, second]) {
-      assert.equal(events(sink).filter((event) => event.type === "session").length, 1);
-      assert.equal(terminals(sink).length, 1, "both subscribers see the turn end");
-    }
+    assert.equal(events(newcomer).filter((event) => event.type === "session").length, 1);
+    assert.equal(terminals(newcomer).length, 1, "the newcomer sees the turn end");
   });
 
   it("a slow subscriber over the 1 MB budget is evicted alone", async () => {
@@ -673,7 +643,7 @@ describe("session event stream: subscriber containment (#1019)", () => {
     assert.equal(terminals(edge).length, 1);
   });
 
-  it("detaching on close leaves the hub empty with no lingering timers", async (t) => {
+  it("detaching on close leaves the hub empty with no lingering timers, and detach is idempotent", async (t) => {
     const { store, id } = await createSession(textSession());
     t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
     const first = new FakeSink();
@@ -685,6 +655,10 @@ describe("session event stream: subscriber containment (#1019)", () => {
 
     detachFirst();
     detachSecond();
+    // Request and response teardown can both land (a retried or raced close):
+    // the sink is still ended exactly once.
+    detachFirst();
+    assert.doesNotThrow(() => detachSecond());
 
     assert.equal(first.ended, 1);
     assert.equal(second.ended, 1);
@@ -695,19 +669,6 @@ describe("session event stream: subscriber containment (#1019)", () => {
     assert.equal(comments(first).length + comments(second).length, 0, "detached subscribers receive nothing");
     assert.equal(first.ended, 1, "a detached subscriber is not ended twice");
     assert.equal(second.ended, 1);
-  });
-
-  it("detach is idempotent — a teardown that fires twice closes the sink once", async () => {
-    const { store, id } = await createSession(textSession());
-    const sink = new FakeSink();
-    const detach = store.openStream(id, sink);
-
-    detach();
-    detach();
-    // Request and response teardown can both land (a retried or raced close).
-    assert.equal(sink.ended, 1, "the sink is ended exactly once");
-    assert.equal(store.streamCount(id), 0);
-    assert.doesNotThrow(() => detach());
   });
 });
 
@@ -846,7 +807,7 @@ describe("session event stream: split-key redaction (#1019 holdback)", () => {
 });
 
 describe("session event stream: keepalive and idle reaping (#1019)", () => {
-  it("sends a keepalive comment while the feed is idle", async (t) => {
+  it("sends keepalive comments while idle and reaps a subscribe-only client on the idle timeout despite them", async (t) => {
     const { store, id } = await createSession(textSession());
     t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
     const sink = new FakeSink();
@@ -858,15 +819,9 @@ describe("session event stream: keepalive and idle reaping (#1019)", () => {
     assert.deepEqual(comments(sink), [": keepalive"]);
     assert.match(sink.raw, /: keepalive\n\n$/, "keepalives are SSE comments, not events");
     assert.equal(events(sink).length, 1, "a keepalive adds no event");
-  });
 
-  it("reaps a subscribe-only client on the idle timeout despite its keepalives", async (t) => {
-    const { store, id } = await createSession(textSession());
-    t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-    const sink = new FakeSink();
-    store.openStream(id, sink);
-
-    t.mock.timers.tick(IDLE_MS - KEEPALIVE_MS);
+    // KEEPALIVE_MS has already elapsed above, so only advance to IDLE_MS - KEEPALIVE_MS total.
+    t.mock.timers.tick(IDLE_MS - 2 * KEEPALIVE_MS);
     assert.ok(comments(sink).length >= 30, "keepalives keep flowing while the client is silent");
     assert.equal(sink.ended, 0, "a keepalive must not refresh the idle timer");
 
@@ -879,28 +834,22 @@ describe("session event stream: keepalive and idle reaping (#1019)", () => {
 });
 
 describe("session event stream: session lifecycle (#1019)", () => {
-  it("DELETE ends the deleted session's streams", async () => {
+  it("DELETE, cleanupStale, and disposeAll each end the affected session's streams", async (t) => {
     const store = createInMemoryStore();
     const deletedId = await store.create({ provider: "test", model: "test", systemPrompt: "test", cwd: "/tmp" });
     const deleted = new FakeSink();
     store.openStream(deletedId, deleted);
     assert.equal(store.delete(deletedId), true);
     assert.equal(deleted.ended, 1, "DELETE /sessions/:id ends the feed");
-  });
 
-  it("cleanupStale ends a stale session's streams", async (t) => {
     t.mock.timers.enable({ apis: ["Date"] });
-    const store = createInMemoryStore();
     const staleId = await store.create({ provider: "test", model: "test", systemPrompt: "test", cwd: "/tmp" });
     const stale = new FakeSink();
     store.openStream(staleId, stale);
     t.mock.timers.tick(60_000);
     assert.equal(store.cleanupStale(1_000), 1);
     assert.equal(stale.ended, 1, "cleanupStale ends the feed of the session it removes");
-  });
 
-  it("disposeAll ends every active session's streams", async () => {
-    const store = createInMemoryStore();
     const disposedId = await store.create({ provider: "test", model: "test", systemPrompt: "test", cwd: "/tmp" });
     const disposed = new FakeSink();
     store.openStream(disposedId, disposed);
@@ -908,13 +857,10 @@ describe("session event stream: session lifecycle (#1019)", () => {
     assert.equal(disposed.ended, 1, "disposeAll ends the feed");
   });
 
-  it("enforces the per-session stream ceiling", async () => {
+  it("enforces the stream ceilings: unknown session 404, per-session 429, process-wide 429", async () => {
     const { store, id } = await createSession(textSession());
-    const sinks: FakeSink[] = [];
     for (let i = 0; i < MAX_STREAMS_PER_SESSION; i++) {
-      const sink = new FakeSink();
-      sinks.push(sink);
-      store.openStream(id, sink);
+      store.openStream(id, new FakeSink());
     }
     assert.equal(store.streamCount(id), MAX_STREAMS_PER_SESSION);
 
@@ -928,29 +874,24 @@ describe("session event stream: session lifecycle (#1019)", () => {
       (err: any) => err.statusCode === 429,
       "openStream re-checks the ceiling",
     );
-  });
 
-  it("rejects unknown sessions with 404", () => {
-    const store = createInMemoryStore();
     assert.throws(
       () => store.assertStreamAllowed("missing"),
       (err: any) => err.statusCode === 404,
       "an unknown session is a 404",
     );
-  });
 
-  it("enforces the process-wide stream ceiling across sessions", async () => {
-    const store = createInMemoryStore();
+    // 1 session at its cap + 3 more × 8 = 32 — the global ceiling.
     const ids: string[] = [];
-    for (let session = 0; session < 5; session++) {
+    for (let session = 0; session < 3; session++) {
       ids.push(await store.create({ provider: "test", model: "test", systemPrompt: "test", cwd: "/tmp" }));
     }
-    // 4 sessions × 8 = 32 — the global ceiling.
-    for (const id of ids.slice(0, 4)) {
-      for (let i = 0; i < MAX_STREAMS_PER_SESSION; i++) store.openStream(id, new FakeSink());
+    for (const otherId of ids) {
+      for (let i = 0; i < MAX_STREAMS_PER_SESSION; i++) store.openStream(otherId, new FakeSink());
     }
+    const fifth = await store.create({ provider: "test", model: "test", systemPrompt: "test", cwd: "/tmp" });
     assert.throws(
-      () => store.assertStreamAllowed(ids[4]),
+      () => store.assertStreamAllowed(fifth),
       (err: any) => err.statusCode === 429 && /max 32/.test(err.message),
       "a session under its own cap is still rejected past the global ceiling",
     );
@@ -977,57 +918,53 @@ describe("prompt response: stop_reason (#1111)", () => {
     assert.equal(terminals(sink)[0].type, "turn_end");
   });
 
-  it("a partial reply that stopped on error is distinguishable from a clean end_turn", async () => {
-    const { store, id } = await createSession(
-      scriptedSession((emit) => {
-        emit(delta("partial"));
-        emit({ type: "error", error: "provider exploded" });
-        emit(agentEnd("partial", "error"));
-      }),
-    );
-    const sink = new FakeSink();
-    store.openStream(id, sink);
+  it("errored and rejected turns report stop_reason error", async () => {
+    const cases: Array<{ name: string; script: (emit: Emit) => Promise<void> | void; sink: boolean }> = [
+      {
+        // A partial reply that stopped on error is distinguishable from a clean end_turn.
+        name: "collected error then agent_end(error)",
+        sink: true,
+        script: (emit) => {
+          emit(delta("partial"));
+          emit({ type: "error", error: "provider exploded" });
+          emit(agentEnd("partial", "error"));
+        },
+      },
+      {
+        // A rejected turn: the catch records the turn as `error`; the body must not contradict it.
+        name: "rejection with partial text",
+        sink: false,
+        script: (emit) => {
+          emit(delta("partial"));
+          throw new Error("provider exploded mid-turn");
+        },
+      },
+      {
+        name: "rejection with partial text and collected errors",
+        sink: false,
+        script: (emit) => {
+          emit(delta("partial"));
+          emit({ type: "error", error: "provider exploded" });
+          throw new Error("connection lost");
+        },
+      },
+    ];
+    for (const { name, script, sink: withSink } of cases) {
+      const { store, id } = await createSession(scriptedSession(script));
+      const sink = new FakeSink();
+      if (withSink) store.openStream(id, sink);
 
-    const result = await store.prompt(id, "hi");
+      const result = await store.prompt(id, "hi");
 
-    assert.equal(result.text, "partial");
-    assert.ok(result.error, "the collected error is still surfaced");
-    assert.equal(result.stop_reason, "error", "the response body names the error stop, not just the failure");
-    // Existing event behaviour is untouched: an errored turn ends with error, not turn_end.
-    assert.equal(terminals(sink).length, 1);
-    assert.equal(terminals(sink)[0].type, "error");
-  });
-
-  it("a rejected turn with partial text reports stop_reason error", async () => {
-    const { store, id } = await createSession(
-      scriptedSession((emit) => {
-        emit(delta("partial"));
-        throw new Error("provider exploded mid-turn");
-      }),
-    );
-
-    const result = await store.prompt(id, "hi");
-
-    assert.equal(result.text, "partial");
-    assert.ok(result.error, "the rejection is still surfaced as a structured result");
-    // The catch records the turn as `error`; the body must not contradict it.
-    assert.equal(result.stop_reason, "error", "a rejected turn reports the value its transcript records");
-  });
-
-  it("a rejected turn with partial text and collected errors reports stop_reason error", async () => {
-    const { store, id } = await createSession(
-      scriptedSession((emit) => {
-        emit(delta("partial"));
-        emit({ type: "error", error: "provider exploded" });
-        throw new Error("connection lost");
-      }),
-    );
-
-    const result = await store.prompt(id, "hi");
-
-    assert.equal(result.text, "partial");
-    assert.ok(result.error, "the collected and rejection errors are surfaced");
-    assert.equal(result.stop_reason, "error");
+      assert.equal(result.text, "partial", name);
+      assert.ok(result.error, `${name}: the error is still surfaced`);
+      assert.equal(result.stop_reason, "error", `${name}: the response body names the error stop`);
+      if (withSink) {
+        // An errored turn ends with error, not turn_end.
+        assert.equal(terminals(sink).length, 1, name);
+        assert.equal(terminals(sink)[0].type, "error", name);
+      }
+    }
   });
 
   it("a turn with no final assistant message and no error reports null", async () => {
@@ -1045,19 +982,25 @@ describe("prompt response: stop_reason (#1111)", () => {
 });
 
 describe("session event stream: non-streaming redaction bypass & late subscriber (#1161)", () => {
-  it("skips per-delta redaction when no SSE subscribers are attached while still redacting final response", async () => {
+  it("skips per-delta redaction with no subscribers and stops it after the sole subscriber detaches, while the final response stays redacted", async () => {
     const secret = "sk-non-stream-key-1161"; // pragma: allowlist secret — synthetic test sentinel
     const realRedact = createApiKeyRedactor(secret);
-    let redactCalls = 0;
-    const countingRedact = (value: string) => {
-      redactCalls++;
-      return realRedact(value);
+    const countingRedact = () => {
+      let calls = 0;
+      return {
+        redact: (value: string) => {
+          calls++;
+          return realRedact(value);
+        },
+        calls: () => calls,
+      };
     };
-    const deltas = ["prefix ", ...Array.from({ length: 50 }, (_, i) => `c${i} `), "sk-non-", "stream-", "key-1161", " suffix"];
 
-    // Verify holdback performs zero per-delta redaction calls when no subscribers are attached.
+    // Holdback performs zero per-delta redaction calls when no subscribers are attached.
+    let counter = countingRedact();
     const hub = new SessionEventStreams();
-    const holdback = new StreamDeltaHoldback(countingRedact, hub, 1);
+    const holdback = new StreamDeltaHoldback(counter.redact, hub, 1);
+    const deltas = ["prefix ", ...Array.from({ length: 50 }, (_, i) => `c${i} `), "sk-non-", "stream-", "key-1161", " suffix"];
     let acc = "";
     for (const chunk of deltas) {
       const prevLen = acc.length;
@@ -1065,7 +1008,7 @@ describe("session event stream: non-streaming redaction bypass & late subscriber
       holdback.pushDelta(chunk, acc, prevLen);
     }
     holdback.flush();
-    assert.equal(redactCalls, 0, "expected zero per-delta redaction calls when streams.size === 0");
+    assert.equal(counter.calls(), 0, "expected zero per-delta redaction calls when streams.size === 0");
 
     // End-to-end through SessionStore.prompt(): final response is still redacted.
     const { store, id } = await createSession(
@@ -1075,11 +1018,50 @@ describe("session event stream: non-streaming redaction bypass & late subscriber
       }),
       { apiKey: secret },
     );
-
-    const result = await store.prompt(id, "hi");
-
     const expectedPrefix = `prefix ${Array.from({ length: 50 }, (_, i) => `c${i} `).join("")}`;
-    assert.equal(result.text, `${expectedPrefix}[REDACTED] suffix`);
+    assert.equal((await store.prompt(id, "hi")).text, `${expectedPrefix}[REDACTED] suffix`);
+
+    // Holdback stops invoking redact once the sole subscriber detaches.
+    const detachSecret = "sk-detach-mid-turn-1161"; // pragma: allowlist secret — synthetic test sentinel
+    const detachRedact = createApiKeyRedactor(detachSecret);
+    counter = countingRedact();
+    const detachHub = new SessionEventStreams();
+    const hubSink = new FakeSink();
+    const detachHubSink = detachHub.add(hubSink);
+    const detachHoldback = new StreamDeltaHoldback(counter.redact, detachHub, 1);
+    acc = "hello ";
+    detachHoldback.pushDelta("hello ", acc, 0);
+    detachHubSink();
+    for (let i = 0; i < 20; i++) {
+      const chunk = `chunk-${i} `;
+      const prevLen = acc.length;
+      acc += chunk;
+      detachHoldback.pushDelta(chunk, acc, prevLen);
+    }
+    detachHoldback.flush();
+    assert.equal(counter.calls(), 1, "expected redact to stop immediately after sole subscriber detaches");
+
+    // End-to-end: the final response still redacts the secret after detach.
+    const sink = new FakeSink();
+    let detach: (() => void) | undefined;
+    const { store: detachStore, id: detachId } = await createSession(
+      scriptedSession((emit) => {
+        emit(delta("hello "));
+        detach?.();
+        for (let i = 0; i < 20; i++) {
+          emit(delta(`chunk-${i} `));
+        }
+        emit(delta(detachSecret));
+        emit(agentEnd(`hello ${Array.from({ length: 20 }, (_, i) => `chunk-${i} `).join("")}${detachSecret}`));
+      }),
+      { apiKey: detachSecret },
+    );
+    detach = detachStore.openStream(detachId, sink);
+
+    const result = await detachStore.prompt(detachId, "hi");
+
+    assert.ok(result.text.endsWith("[REDACTED]"));
+    assert.ok(!result.text.includes(detachSecret));
   });
 
   it("handles a subscriber attaching mid-turn without leaking pre-attach deltas or keys", async () => {
@@ -1110,56 +1092,9 @@ describe("session event stream: non-streaming redaction bypass & late subscriber
     assert.equal(terminals(sink)[0].text, "before [REDACTED] after [REDACTED] end");
   });
 
-  it("stops per-delta redaction after the only subscriber detaches mid-turn", async () => {
-    const secret = "sk-detach-mid-turn-1161"; // pragma: allowlist secret — synthetic test sentinel
-    const realRedact = createApiKeyRedactor(secret);
-    let redactCalls = 0;
-    const countingRedact = (value: string) => {
-      redactCalls++;
-      return realRedact(value);
-    };
-
-    // Verify holdback stops invoking redact once the sole subscriber detaches.
-    const hub = new SessionEventStreams();
-    const hubSink = new FakeSink();
-    const detachHub = hub.add(hubSink);
-    const holdback = new StreamDeltaHoldback(countingRedact, hub, 1);
-    let acc = "hello ";
-    holdback.pushDelta("hello ", acc, 0);
-    detachHub();
-    for (let i = 0; i < 20; i++) {
-      const chunk = `chunk-${i} `;
-      const prevLen = acc.length;
-      acc += chunk;
-      holdback.pushDelta(chunk, acc, prevLen);
-    }
-    holdback.flush();
-    assert.equal(redactCalls, 1, "expected redact to stop immediately after sole subscriber detaches");
-
-    // End-to-end through SessionStore.prompt(): final response still redacts secret after detach.
-    const sink = new FakeSink();
-    let detach: (() => void) | undefined;
-    const { store, id } = await createSession(
-      scriptedSession((emit) => {
-        emit(delta("hello "));
-        detach?.();
-        for (let i = 0; i < 20; i++) {
-          emit(delta(`chunk-${i} `));
-        }
-        emit(delta(secret));
-        emit(agentEnd(`hello ${Array.from({ length: 20 }, (_, i) => `chunk-${i} `).join("")}${secret}`));
-      }),
-      { apiKey: secret },
-    );
-    detach = store.openStream(id, sink);
-
-    const result = await store.prompt(id, "hi");
-
-    assert.ok(result.text.endsWith("[REDACTED]"));
-    assert.ok(!result.text.includes(secret));
-  });
-
-  it("redacts a key split across a late subscriber attach boundary without leaking key tail or pre-attach text", async () => {
+  it("redacts a key split across a late attach boundary, and drops stale holdback before a new subscriber attaches", async () => {
+    // Split across the attach boundary: no key tail and no pre-attach text may
+    // reach the late subscriber.
     const secret = "sk-split-across-attach-1161"; // pragma: allowlist secret — synthetic test sentinel
     const sink = new FakeSink();
     let store!: SessionStore;
@@ -1185,28 +1120,28 @@ describe("session event stream: non-streaming redaction bypass & late subscriber
     assert.ok(!streamedDeltas.includes("pre-attach"), `pre-attach text leaked to late subscriber: ${streamedDeltas}`);
     assert.equal(streamedDeltas, "[REDACTED] post-attach");
     assert.ok(!sink.raw.includes(secret));
-  });
 
-  it("drops stale holdback before a new subscriber attaches during a quiet gap", async () => {
-    const secret = "sk-reattach-gap-1161"; // pragma: allowlist secret — synthetic test sentinel
+    // Re-attach during a quiet gap: the holdback buffered for the previous
+    // subscriber must be dropped, not replayed to the new one.
+    const gapSecret = "sk-reattach-gap-1161"; // pragma: allowlist secret — synthetic test sentinel
     const firstSink = new FakeSink();
     const secondSink = new FakeSink();
     let detachFirst: (() => void) | undefined;
-    let store!: SessionStore;
-    let id = "";
-    ({ store, id } = await createSession(
+    let gapStore!: SessionStore;
+    let gapId = "";
+    ({ store: gapStore, id: gapId } = await createSession(
       scriptedSession((emit) => {
         emit(delta("first-sub-only"));
         detachFirst?.();
-        store.openStream(id, secondSink);
+        gapStore.openStream(gapId, secondSink);
         emit(delta(" second-sub-only"));
         emit(agentEnd("first-sub-only second-sub-only"));
       }),
-      { apiKey: secret },
+      { apiKey: gapSecret },
     ));
-    detachFirst = store.openStream(id, firstSink);
+    detachFirst = gapStore.openStream(gapId, firstSink);
 
-    await store.prompt(id, "hi");
+    await gapStore.prompt(gapId, "hi");
 
     const secondDeltas = events(secondSink).filter((event) => event.type === "text_delta").map((event) => event.delta).join("");
     assert.ok(!secondDeltas.includes("first-sub-only"), `stale holdback leaked to re-attached subscriber: ${secondDeltas}`);

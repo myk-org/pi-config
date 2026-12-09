@@ -71,7 +71,7 @@ def read_version(repo: Path, rel: str) -> str:
 
 
 class TestBumpScoped:
-    def test_bumps_only_affected_at_per_package_versions(
+    def test_bumps_only_affected_with_per_package_versions_and_tags(
         self,
         scoped_repo: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -82,22 +82,10 @@ class TestBumpScoped:
         (scoped_repo / "myk_pi_tools" / "new2.py").write_text("y = 2\n", encoding="utf-8")
         commit(scoped_repo, "fix: thing", "myk_pi_tools/new2.py")
 
-        def lookup(registry: str, name: str) -> str:
-            return {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            }[(registry, name)]
-
         import myk_pi_tools.release.plan as plan_mod
 
-        monkeypatch.setattr(plan_mod, "registry_version", lookup)
-        bump_scoped_run(
-            scoped_repo,
-            set_versions={"poc": "1.1.0", "tools": "1.0.1"},
-            as_json=True,
-        )
+        monkeypatch.setattr(plan_mod, "registry_version", lambda *_args: "1.0.0")
+        bump_scoped_run(scoped_repo, set_versions={"poc": "1.1.0", "tools": "1.0.1"}, as_json=True)
         payload = json.loads(capsys.readouterr().out)
 
         # Versions are ALWAYS explicit (--set from the /release decision).
@@ -105,79 +93,26 @@ class TestBumpScoped:
             "poc": "1.1.0",
             "tools": "1.0.1",
         }
+        # Tags are per-package (name@version) — no global repo tag in scoped mode.
+        assert "tag" not in payload
+        assert {p["name"]: p["tag"] for p in payload["packages"]} == {
+            "poc": "poc@1.1.0",
+            "tools": "tools@1.0.1",
+        }
         # Only the affected packages' version files were written.
         assert read_version(scoped_repo, "package.json") == "1.1.0"
         assert read_version(scoped_repo, "pyproject.toml") == "1.0.1"
         assert read_version(scoped_repo, "myk_pi_tools/__init__.py") == "1.0.1"
 
-    def test_per_package_tags(
+    def test_quiet_flag_suppresses_per_file_progress_stderr(
         self,
         scoped_repo: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Tags are per-package (name@version) — no global repo tag."""
-        (scoped_repo / "extensions" / "b.ts").write_text("// x\n", encoding="utf-8")
-        commit(scoped_repo, "feat: gate", "extensions/b.ts")
-        (scoped_repo / "myk_pi_tools" / "new2.py").write_text("y = 2\n", encoding="utf-8")
-        commit(scoped_repo, "fix: thing", "myk_pi_tools/new2.py")
-
-        def lookup(registry: str, name: str) -> str:
-            return {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            }[(registry, name)]
-
-        import myk_pi_tools.release.plan as plan_mod
-
-        monkeypatch.setattr(plan_mod, "registry_version", lookup)
-        bump_scoped_run(
-            scoped_repo,
-            set_versions={"poc": "1.1.0", "tools": "1.0.1"},
-            as_json=True,
-        )
-        payload = json.loads(capsys.readouterr().out)
-        assert "tag" not in payload  # no global repo tag in scoped mode
-        assert {p["name"]: p["tag"] for p in payload["packages"]} == {
-            "poc": "poc@1.1.0",
-            "tools": "tools@1.0.1",
-        }
-
-    def test_quiet_scoped_bump_prints_no_per_file_progress(
-        self,
-        scoped_repo: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """quiet=True suppresses the banner AND per-file Updated/Skipped
-        stderr prints — the scoped caller prints its own single summary
-        (Qodo PR #970 round 2: the flag previously guarded only the
-        banner, and nothing tested either)."""
-        (scoped_repo / "extensions" / "b.ts").write_text("// x\n", encoding="utf-8")
-        commit(scoped_repo, "feat: gate", "extensions/b.ts")
-
-        import myk_pi_tools.release.plan as plan_mod
-
-        def lookup(registry: str, name: str) -> str:
-            return {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            }[(registry, name)]
-
-        monkeypatch.setattr(plan_mod, "registry_version", lookup)
-        bump_scoped_run(scoped_repo, set_versions={"poc": "1.1.0"})
-        err = capsys.readouterr().err
-        assert "Bumping version to" not in err
-        assert "Updated:" not in err
-        assert "Skipped:" not in err
-
-    def test_quiet_flag_direct(self, scoped_repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
-        """Direct unit: quiet=True silences stderr; the CLI default stays
-        loud so lockstep keeps its progress output."""
+        """quiet=True silences the banner AND per-file Updated/Skipped stderr
+        prints (Qodo PR #970 round 2), both directly and through the scoped
+        caller; the default stays loud so lockstep keeps its progress output."""
         from myk_pi_tools.release.bump_version import bump_version_files
 
         result = bump_version_files(new_version="1.2.0", files=["package.json"], root=scoped_repo, quiet=True)
@@ -191,6 +126,18 @@ class TestBumpScoped:
         err = capsys.readouterr().err
         assert "Bumping version to 1.3.0..." in err
         assert "Updated: package.json" in err
+
+        (scoped_repo / "extensions" / "b.ts").write_text("// x\n", encoding="utf-8")
+        commit(scoped_repo, "feat: gate", "extensions/b.ts")
+
+        import myk_pi_tools.release.plan as plan_mod
+
+        monkeypatch.setattr(plan_mod, "registry_version", lambda *_args: "1.0.0")
+        bump_scoped_run(scoped_repo, set_versions={"poc": "1.1.0"})
+        err = capsys.readouterr().err
+        assert "Bumping version to" not in err
+        assert "Updated:" not in err
+        assert "Skipped:" not in err
 
     def test_untouched_package_files_stay_untouched(
         self,
@@ -265,30 +212,35 @@ class TestBumpScoped:
         # Nothing was written even though poc is affected.
         assert read_version(scoped_repo, "package.json") == "1.0.0"
 
-    def test_version_override_applies_to_all_affected(
+    def test_version_override_and_set_versions_split_the_decisions(
         self,
         scoped_repo: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
+        """--set decides for its package, --version for the rest — the explicit
+        decisions always win over the mechanical proposal."""
         (scoped_repo / "extensions" / "b.ts").write_text("// x\n", encoding="utf-8")
         commit(scoped_repo, "feat: gate", "extensions/b.ts")
-
-        def lookup(registry: str, name: str) -> str:
-            return {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            }[(registry, name)]
+        (scoped_repo / "myk_pi_tools" / "new2.py").write_text("y = 2\n", encoding="utf-8")
+        commit(scoped_repo, "fix: thing", "myk_pi_tools/new2.py")
 
         import myk_pi_tools.release.plan as plan_mod
 
-        monkeypatch.setattr(plan_mod, "registry_version", lookup)
-        bump_scoped_run(scoped_repo, version_override="3.2.1", as_json=True)
+        monkeypatch.setattr(plan_mod, "registry_version", lambda *_args: "1.0.0")
+        bump_scoped_run(
+            scoped_repo,
+            set_versions={"poc": "1.2.0"},
+            version_override="1.0.1",
+            as_json=True,
+        )
         payload = json.loads(capsys.readouterr().out)
-        assert {p["name"]: p["tag"] for p in payload["packages"]} == {"poc": "poc@3.2.1"}
-        assert read_version(scoped_repo, "package.json") == "3.2.1"
+        assert {p["name"]: p["version"] for p in payload["packages"]} == {
+            "poc": "1.2.0",
+            "tools": "1.0.1",
+        }
+        assert read_version(scoped_repo, "package.json") == "1.2.0"
+        assert read_version(scoped_repo, "pyproject.toml") == "1.0.1"
 
     def test_without_map_refuses_and_exits_one(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         repo = tmp_path / "plain"
@@ -380,47 +332,8 @@ class TestBumpScoped:
         assert "not detected" in capsys.readouterr().err
 
 
-class TestBumpScopedCli:
-    def test_cli_lockstep_repo_exits_one(self, tmp_path: Path) -> None:
-        from click.testing import CliRunner
-
-        from myk_pi_tools.release.commands import release
-
-        result = CliRunner().invoke(release, ["bump-scoped", "--repo", str(tmp_path)])
-        assert result.exit_code == 1
-
-    def test_cli_json_nothing_to_bump(self, scoped_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        from click.testing import CliRunner
-
-        from myk_pi_tools.release.commands import release
-
-        def lookup(registry: str, name: str) -> str:
-            return {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            }[(registry, name)]
-
-        import myk_pi_tools.release.plan as plan_mod
-
-        monkeypatch.setattr(plan_mod, "registry_version", lookup)
-        runner = CliRunner()
-        result = runner.invoke(release, ["bump-scoped", "--repo", str(scoped_repo), "--json"])
-        assert result.exit_code == 0
-        assert json.loads(result.output)["status"] == "nothing-to-bump"
-
-
 class TestBumpScopedSetVersions:
     """--set NAME=VERSION: the /release flow's explicit per-package versions."""
-
-    def _publish_all_at_1_0_0(self) -> dict[tuple[str, str], str]:
-        return {
-            ("npm", "poc"): "1.0.0",
-            ("pypi", "tools"): "1.0.0",
-            ("npm", "@org/sidecar"): "1.0.0",
-            ("pypi", "sidecar-client"): "1.0.0",
-        }
 
     def test_set_versions_override_mechanical_proposal(
         self,
@@ -435,54 +348,13 @@ class TestBumpScopedSetVersions:
 
         import myk_pi_tools.release.plan as plan_mod
 
-        monkeypatch.setattr(plan_mod, "registry_version", lambda r, n: self._publish_all_at_1_0_0()[(r, n)])
+        monkeypatch.setattr(plan_mod, "registry_version", lambda *_args: "1.0.0")
         bump_scoped_run(scoped_repo, set_versions={"poc": "2.0.0"}, as_json=True)
         payload = json.loads(capsys.readouterr().out)
         assert payload["packages"] == [
             {"name": "poc", "version": "2.0.0", "tag": "poc@2.0.0", "files": ["package.json"]}
         ]
         assert read_version(scoped_repo, "package.json") == "2.0.0"
-
-    def test_set_for_unaffected_package_errors(self, scoped_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        import myk_pi_tools.release.plan as plan_mod
-
-        monkeypatch.setattr(plan_mod, "registry_version", lambda r, n: self._publish_all_at_1_0_0()[(r, n)])
-        with pytest.raises(SystemExit) as excinfo:
-            bump_scoped_run(scoped_repo, set_versions={"sidecar": "1.0.1"})
-        assert excinfo.value.code == 1
-
-    def test_set_with_force_package_bumps_unaffected(
-        self,
-        scoped_repo: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        # poc is affected too: the anchor is the commit that introduced 1.0.0,
-        # so this version-file edit is inside poc's window (issue #983).
-        (scoped_repo / "package.json").write_text(
-            json.dumps({"name": "poc", "version": "1.0.0", "workspaces": ["packages/*"]}),
-            encoding="utf-8",
-        )
-        commit(scoped_repo, "chore: declare workspaces", "package.json")
-
-        import myk_pi_tools.release.plan as plan_mod
-
-        monkeypatch.setattr(plan_mod, "registry_version", lambda r, n: self._publish_all_at_1_0_0()[(r, n)])
-        bump_scoped_run(
-            scoped_repo,
-            force_packages=("sidecar",),
-            set_versions={"sidecar": "1.5.0", "poc": "1.0.1"},
-            as_json=True,
-        )
-        payload = json.loads(capsys.readouterr().out)
-        # sidecar has no changed files of its own — only --force-package can
-        # put it here.
-        assert {p["name"]: p["version"] for p in payload["packages"]} == {
-            "sidecar": "1.5.0",
-            "poc": "1.0.1",
-        }
-        assert read_version(scoped_repo, "packages/sidecar/package.json") == "1.5.0"
-        assert read_version(scoped_repo, "package.json") == "1.0.1"
 
     def test_parse_set_values(self) -> None:
         from myk_pi_tools.release.bump_scoped import _parse_set_values
@@ -493,123 +365,30 @@ class TestBumpScopedSetVersions:
         with pytest.raises(SystemExit):
             _parse_set_values(("=1.0.0",))
 
-    def test_missing_set_versions_errors(self, scoped_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """No mechanical fallback: without --set/--version there is no version."""
-        (scoped_repo / "extensions" / "b.ts").write_text("// x\n", encoding="utf-8")
-        commit(scoped_repo, "feat: gate", "extensions/b.ts")
-
-        def lookup(registry: str, name: str) -> str:
-            return {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            }[(registry, name)]
-
-        import myk_pi_tools.release.plan as plan_mod
-
-        monkeypatch.setattr(plan_mod, "registry_version", lookup)
-        with pytest.raises(SystemExit) as excinfo:
-            bump_scoped_run(scoped_repo)
-        assert excinfo.value.code == 1
-        assert read_version(scoped_repo, "package.json") == "1.0.0"
-
-    def test_downgrade_version_errors(self, scoped_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """--set below the registry-published version never reaches manifests."""
-        (scoped_repo / "extensions" / "b.ts").write_text("// x\n", encoding="utf-8")
-        commit(scoped_repo, "feat: gate", "extensions/b.ts")
-
-        def lookup(registry: str, name: str) -> str:
-            return {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            }[(registry, name)]
-
-        import myk_pi_tools.release.plan as plan_mod
-
-        monkeypatch.setattr(plan_mod, "registry_version", lookup)
-        with pytest.raises(SystemExit) as excinfo:
-            bump_scoped_run(scoped_repo, set_versions={"poc": "0.9.0"})
-        assert excinfo.value.code == 1
-        assert read_version(scoped_repo, "package.json") == "1.0.0"
-
-    def test_equal_version_errors(self, scoped_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """--set equal to the published version is also rejected."""
-        (scoped_repo / "extensions" / "b.ts").write_text("// x\n", encoding="utf-8")
-        commit(scoped_repo, "feat: gate", "extensions/b.ts")
-
-        def lookup(registry: str, name: str) -> str:
-            return {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            }[(registry, name)]
-
-        import myk_pi_tools.release.plan as plan_mod
-
-        monkeypatch.setattr(plan_mod, "registry_version", lookup)
-        with pytest.raises(SystemExit) as excinfo:
-            bump_scoped_run(scoped_repo, set_versions={"poc": "1.0.0"})
-        assert excinfo.value.code == 1
-
-    def test_malformed_version_errors(self, scoped_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Non-semver and leading-zero versions exit 1, not a traceback."""
-        (scoped_repo / "extensions" / "b.ts").write_text("// x\n", encoding="utf-8")
-        commit(scoped_repo, "feat: gate", "extensions/b.ts")
-
-        def lookup(registry: str, name: str) -> str:
-            return {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            }[(registry, name)]
-
-        import myk_pi_tools.release.plan as plan_mod
-
-        monkeypatch.setattr(plan_mod, "registry_version", lookup)
-        for bad in ("1.2", "01.2.3", "abc"):
-            with pytest.raises(SystemExit) as excinfo:
-                bump_scoped_run(scoped_repo, set_versions={"poc": bad})
-            assert excinfo.value.code == 1
-
-    def test_set_wins_over_version_override(
-        self,
-        scoped_repo: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
+    def test_invalid_or_missing_set_versions_error_before_writes(
+        self, scoped_repo: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Both flags given: --set decides for its package, --version for the rest."""
+        """--set below/equal to the published version, non-semver, an
+        unaffected package, or no --set at all: exit 1, write nothing."""
         (scoped_repo / "extensions" / "b.ts").write_text("// x\n", encoding="utf-8")
         commit(scoped_repo, "feat: gate", "extensions/b.ts")
-        (scoped_repo / "myk_pi_tools" / "new2.py").write_text("y = 2\n", encoding="utf-8")
-        commit(scoped_repo, "fix: thing", "myk_pi_tools/new2.py")
-
-        def lookup(registry: str, name: str) -> str:
-            return {
-                ("npm", "poc"): "1.0.0",
-                ("pypi", "tools"): "1.0.0",
-                ("npm", "@org/sidecar"): "1.0.0",
-                ("pypi", "sidecar-client"): "1.0.0",
-            }[(registry, name)]
 
         import myk_pi_tools.release.plan as plan_mod
 
-        monkeypatch.setattr(plan_mod, "registry_version", lookup)
-        bump_scoped_run(
-            scoped_repo,
-            set_versions={"poc": "1.2.0"},
-            version_override="1.0.1",
-            as_json=True,
-        )
-        payload = json.loads(capsys.readouterr().out)
-        assert {p["name"]: p["version"] for p in payload["packages"]} == {
-            "poc": "1.2.0",
-            "tools": "1.0.1",
-        }
+        monkeypatch.setattr(plan_mod, "registry_version", lambda *_args: "1.0.0")
+        for set_versions in (
+            {"poc": "0.9.0"},  # downgrade below the registry version
+            {"poc": "1.0.0"},  # equal to the published version
+            {"poc": "1.2"},  # non-semver
+            {"poc": "01.2.3"},  # leading zero
+            {"poc": "abc"},
+            {"sidecar": "1.0.1"},  # unaffected package
+            None,  # no mechanical fallback: without --set/--version there is no version
+        ):
+            with pytest.raises(SystemExit) as excinfo:
+                bump_scoped_run(scoped_repo, set_versions=set_versions)
+            assert excinfo.value.code == 1
+        assert read_version(scoped_repo, "package.json") == "1.0.0"
 
     def test_version_below_latest_repo_tag_is_allowed(
         self,

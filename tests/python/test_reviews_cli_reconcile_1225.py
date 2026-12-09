@@ -187,8 +187,10 @@ def test_fetch_review_threads_queries_and_extracts_resolved_by_across_pages() ->
 # ---------------------------------------------------------------------------
 
 
-def test_reconcile_open_cli_finding_resolved_on_github_with_human_reply() -> None:
-    """Open CLI finding whose GitHub thread was replied to & resolved by a human."""
+def test_reconcile_open_cli_finding_resolved_on_github() -> None:
+    """Open CLI finding whose GitHub thread was resolved: replies/is_resolved/
+    resolved_by are inherited and the finding is auto-skipped — with or without
+    a `resolved_by` login."""
     reply = {"author": "myakove", "body": "Its ok, I approve it", "created_at": "2026-11-20T11:00:00Z"}
     cli = [_cli_finding(thread_id="PRRT_kwDO1")]
     twin = _gh_qodo_twin(thread_id="PRRT_kwDO1", is_resolved=True, resolved_by="myakove", replies=[reply])
@@ -205,9 +207,7 @@ def test_reconcile_open_cli_finding_resolved_on_github_with_human_reply() -> Non
     assert t.get("skip_reason") is None
     assert _is_addressable(t) is False
 
-
-def test_reconcile_open_cli_finding_resolved_without_resolved_by_login() -> None:
-    """Resolved GitHub thread without `resolved_by` stays skipped without a dismissal skip_reason."""
+    # Without a resolved_by login the twin still yields a clean auto-skip.
     cli = [_cli_finding(thread_id="PRRT_kwDO1")]
     twin = _gh_qodo_twin(thread_id="PRRT_kwDO1", is_resolved=True, resolved_by=None, replies=[])
 
@@ -509,6 +509,43 @@ def test_reconcile_null_thread_id_matches_by_comment_id() -> None:
 
 
 # ---------------------------------------------------------------------------
+def _gh_node(
+    thread_id: str,
+    *,
+    is_resolved: bool,
+    resolved_by: str | None,
+    comments: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """A GraphQL reviewThread node for fetch_run scenarios."""
+    return {
+        "id": thread_id,
+        "isResolved": is_resolved,
+        "resolvedBy": {"login": resolved_by} if resolved_by else None,
+        "comments": {"nodes": comments},
+    }
+
+
+def _gh_node_comment(
+    node_id: str,
+    database_id: int,
+    login: str,
+    path: str,
+    line: int,
+    body: str,
+    created_at: str = "2026-11-20T10:00:00Z",
+) -> dict[str, Any]:
+    """A GraphQL comment node for fetch_run scenarios."""
+    return {
+        "id": node_id,
+        "databaseId": database_id,
+        "author": {"login": login},
+        "path": path,
+        "line": line,
+        "body": body,
+        "createdAt": created_at,
+    }
+
+
 # 4. End-to-end fetch.run() + reviews.db compatibility
 # ---------------------------------------------------------------------------
 
@@ -587,102 +624,64 @@ def test_fetch_run_reconciles_resolved_and_replied_qodo_threads_when_include_res
     ]
     graphql_nodes = [
         # Resolved Qodo thread matching CLI finding #1 (thread_id=None on CLI)
-        {
-            "id": "PRRT_resolved_qodo",
-            "isResolved": True,
-            "resolvedBy": {"login": "myakove"},
-            "comments": {
-                "nodes": [
-                    {
-                        "id": "PRRC_rq_1",
-                        "databaseId": 2001,
-                        "author": {"login": "qodo-code-review[bot]"},
-                        "path": "src/app.py",
-                        "line": 42,
-                        "body": (
-                            '<img src="https://img.shields.io/badge/High" alt="High">\n\n'
-                            "1\\. Missing null check <code>\U0001f41e Bug</code>\n\n<pre>Details</pre>"
-                        ),
-                        "createdAt": "2026-11-20T10:00:00Z",
-                    },
-                    {
-                        "id": "PRRC_rq_2",
-                        "databaseId": 2002,
-                        "author": {"login": "myakove"},
-                        "path": "src/app.py",
-                        "line": 42,
-                        "body": "Its ok, I approve it",
-                        "createdAt": "2026-11-20T10:30:00Z",
-                    },
-                ]
-            },
-        },
+        _gh_node(
+            "PRRT_resolved_qodo",
+            is_resolved=True,
+            resolved_by="myakove",
+            comments=[
+                _gh_node_comment(
+                    "PRRC_rq_1",
+                    2001,
+                    "qodo-code-review[bot]",
+                    "src/app.py",
+                    42,
+                    '<img src="https://img.shields.io/badge/High" alt="High">\n\n'
+                    "1\\. Missing null check <code>\U0001f41e Bug</code>\n\n<pre>Details</pre>",
+                ),
+                _gh_node_comment(
+                    "PRRC_rq_2", 2002, "myakove", "src/app.py", 42, "Its ok, I approve it", "2026-11-20T10:30:00Z"
+                ),
+            ],
+        ),
         # Unresolved Qodo thread with human reply matching CLI finding #2
-        {
-            "id": "PRRT_open_replied",
-            "isResolved": False,
-            "resolvedBy": None,
-            "comments": {
-                "nodes": [
-                    {
-                        "id": "PRRC_oq_1",
-                        "databaseId": 2003,
-                        "author": {"login": "qodo-code-review[bot]"},
-                        "path": "src/open.py",
-                        "line": 25,
-                        "body": "**Handle empty list**\n\nMay index error.",
-                        "createdAt": "2026-11-20T10:00:00Z",
-                    },
-                    {
-                        "id": "PRRC_oq_2",
-                        "databaseId": 2004,
-                        "author": {"login": "myakove"},
-                        "path": "src/open.py",
-                        "line": 25,
-                        "body": "Please also add a regression test",
-                        "createdAt": "2026-11-20T10:45:00Z",
-                    },
-                ]
-            },
-        },
+        _gh_node(
+            "PRRT_open_replied",
+            is_resolved=False,
+            resolved_by=None,
+            comments=[
+                _gh_node_comment(
+                    "PRRC_oq_1",
+                    2003,
+                    "qodo-code-review[bot]",
+                    "src/open.py",
+                    25,
+                    "**Handle empty list**\n\nMay index error.",
+                ),
+                _gh_node_comment(
+                    "PRRC_oq_2",
+                    2004,
+                    "myakove",
+                    "src/open.py",
+                    25,
+                    "Please also add a regression test",
+                    "2026-11-20T10:45:00Z",
+                ),
+            ],
+        ),
         # Resolved human thread — must stay hidden when include_resolved=False
-        {
-            "id": "PRRT_human_resolved",
-            "isResolved": True,
-            "resolvedBy": {"login": "reviewer"},
-            "comments": {
-                "nodes": [
-                    {
-                        "id": "PRRC_hr_1",
-                        "databaseId": 2005,
-                        "author": {"login": "reviewer"},
-                        "path": "src/h.py",
-                        "line": 5,
-                        "body": "Resolved human nit",
-                        "createdAt": "2026-11-20T09:00:00Z",
-                    }
-                ]
-            },
-        },
+        _gh_node(
+            "PRRT_human_resolved",
+            is_resolved=True,
+            resolved_by="reviewer",
+            comments=[_gh_node_comment("PRRC_hr_1", 2005, "reviewer", "src/h.py", 5, "Resolved human nit")],
+        ),
         # Unresolved human thread — must remain visible
-        {
-            "id": "PRRT_human_open",
-            "isResolved": False,
-            "resolvedBy": None,
-            "comments": {
-                "nodes": [
-                    {
-                        "id": "PRRC_ho_1",
-                        "databaseId": 2006,
-                        "author": {"login": "reviewer"},
-                        "path": "src/h.py",
-                        "line": 9,
-                        "body": "Open human comment",
-                        "createdAt": "2026-11-20T09:15:00Z",
-                    }
-                ]
-            },
-        },
+        _gh_node(
+            "PRRT_human_open",
+            is_resolved=False,
+            resolved_by=None,
+            comments=[_gh_node_comment("PRRC_ho_1", 2006, "reviewer", "src/h.py", 9, "Open human comment")],
+        ),
     ]
 
     result = _run_fetch_scenario(
@@ -758,32 +757,24 @@ def test_fetch_run_reconciles_resolved_and_replied_qodo_threads_when_include_res
     db = ReviewDB(db_path=db_path)
     assert db.get_dismissed_comments("org", "repo") == []
     monkeypatch.setattr(fetch_mod, "ReviewDB", lambda db_path=None: db)  # noqa: ARG005
-    later_pr_threads = [
+    later_pr_threads: list[dict[str, Any]] = [
         {
             "thread_id": "PRRT_later_human",
             "node_id": "PRRC_lh_1",
             "comment_id": 9001,
-            "author": "reviewer",
+            "author": author,
             "path": "src/app.py",
             "line": 42,
             "body": "**Missing null check**\n\nCan raise on None.",
             "created_at": "2026-11-22T10:00:00Z",
             "replies": [],
             "is_resolved": False,
-        },
-        {
-            "thread_id": "PRRT_later_cr",
-            "node_id": "PRRC_lcr_1",
-            "comment_id": 9002,
-            "author": "coderabbitai[bot]",
-            "path": "src/app.py",
-            "line": 42,
-            "body": "**Missing null check**\n\nCan raise on None.",
-            "created_at": "2026-11-22T10:00:00Z",
-            "replies": [],
-            "is_resolved": False,
-        },
+        }
+        for author in ("reviewer", "coderabbitai[bot]")
     ]
+    later_pr_threads[1]["thread_id"] = "PRRT_later_cr"
+    later_pr_threads[1]["node_id"] = "PRRC_lcr_1"
+    later_pr_threads[1]["comment_id"] = 9002
     categorized = fetch_mod.process_and_categorize(later_pr_threads, "org", "repo", pr_number=99)
     assert categorized["human"][0]["status"] == "pending"
     assert not categorized["human"][0].get("is_auto_skipped")
@@ -802,54 +793,28 @@ def test_dismissed_queries_exclude_legacy_github_resolved_rows_on_later_pr(
         store_mod.create_tables(conn)
         review_id = store_mod.insert_review(conn, "org", "repo", 42, HEAD_SHA)
         # Legacy persisted rows from GitHub resolution (with and without login, and via reply)
-        store_mod.insert_comment(
-            conn,
-            review_id,
-            "qodo",
-            {
-                "thread_id": "PRRT_legacy_by",
-                "author": "qodo-code-review",
-                "path": "src/app.py",
-                "line": 10,
-                "body": "**Missing null check**\n\nCan raise on None.",
-                "status": "skipped",
-                "skip_reason": "Resolved on GitHub by myakove",
-                "reply": None,
-                "type": "qodo_bug",
-            },
-        )
-        store_mod.insert_comment(
-            conn,
-            review_id,
-            "qodo",
-            {
-                "thread_id": "PRRT_legacy_generic",
-                "author": "qodo-code-review",
-                "path": "src/app.py",
-                "line": 11,
-                "body": "**Missing null check**\n\nCan raise on None.",
-                "status": "skipped",
-                "skip_reason": "Resolved on GitHub",
-                "reply": "Resolved on GitHub",
-                "type": "qodo_bug",
-            },
-        )
-        store_mod.insert_comment(
-            conn,
-            review_id,
-            "qodo",
-            {
-                "thread_id": "PRRT_legacy_reply_only",
-                "author": "qodo-code-review",
-                "path": "src/app.py",
-                "line": 12,
-                "body": "**Missing null check**\n\nCan raise on None.",
-                "status": "skipped",
-                "skip_reason": None,
-                "reply": "Resolved on GitHub by alice",
-                "type": "qodo_bug",
-            },
-        )
+        legacy_rows = [
+            ("PRRT_legacy_by", 10, "Resolved on GitHub by myakove", None),
+            ("PRRT_legacy_generic", 11, "Resolved on GitHub", "Resolved on GitHub"),
+            ("PRRT_legacy_reply_only", 12, None, "Resolved on GitHub by alice"),
+        ]
+        for thread_id, line, skip_reason, reply in legacy_rows:
+            store_mod.insert_comment(
+                conn,
+                review_id,
+                "qodo",
+                {
+                    "thread_id": thread_id,
+                    "author": "qodo-code-review",
+                    "path": "src/app.py",
+                    "line": line,
+                    "body": "**Missing null check**\n\nCan raise on None.",
+                    "status": "skipped",
+                    "skip_reason": skip_reason,
+                    "reply": reply,
+                    "type": "qodo_bug",
+                },
+            )
         # Real reusable dismissal on another file — must remain visible
         store_mod.insert_comment(
             conn,
@@ -930,51 +895,28 @@ def test_fetch_run_include_resolved_true_dedups_fallback_matched_qodo_twin(
         )
     ]
     graphql_nodes = [
-        {
-            "id": "PRRT_resolved_qodo",
-            "isResolved": True,
-            "resolvedBy": {"login": "myakove"},
-            "comments": {
-                "nodes": [
-                    {
-                        "id": "PRRC_rq_1",
-                        "databaseId": 2001,
-                        "author": {"login": "qodo-code-review[bot]"},
-                        "path": "src/app.py",
-                        "line": 42,
-                        "body": "**Missing null check**\n\nCan raise on None.",
-                        "createdAt": "2026-11-20T10:00:00Z",
-                    },
-                    {
-                        "id": "PRRC_rq_2",
-                        "databaseId": 2002,
-                        "author": {"login": "myakove"},
-                        "path": "src/app.py",
-                        "line": 42,
-                        "body": "Approved",
-                        "createdAt": "2026-11-20T10:30:00Z",
-                    },
-                ]
-            },
-        },
-        {
-            "id": "PRRT_human_resolved",
-            "isResolved": True,
-            "resolvedBy": {"login": "reviewer"},
-            "comments": {
-                "nodes": [
-                    {
-                        "id": "PRRC_hr_1",
-                        "databaseId": 2005,
-                        "author": {"login": "reviewer"},
-                        "path": "src/h.py",
-                        "line": 5,
-                        "body": "Resolved human nit",
-                        "createdAt": "2026-11-20T09:00:00Z",
-                    }
-                ]
-            },
-        },
+        _gh_node(
+            "PRRT_resolved_qodo",
+            is_resolved=True,
+            resolved_by="myakove",
+            comments=[
+                _gh_node_comment(
+                    "PRRC_rq_1",
+                    2001,
+                    "qodo-code-review[bot]",
+                    "src/app.py",
+                    42,
+                    "**Missing null check**\n\nCan raise on None.",
+                ),
+                _gh_node_comment("PRRC_rq_2", 2002, "myakove", "src/app.py", 42, "Approved"),
+            ],
+        ),
+        _gh_node(
+            "PRRT_human_resolved",
+            is_resolved=True,
+            resolved_by="reviewer",
+            comments=[_gh_node_comment("PRRC_hr_1", 2005, "reviewer", "src/h.py", 5, "Resolved human nit")],
+        ),
     ]
 
     result = _run_fetch_scenario(

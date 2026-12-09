@@ -95,16 +95,14 @@ describe("session API key", () => {
     }
   };
 
-  it("preserves provider status for non-string auth error stacks", async () => {
-    const error = new Error("non-string stack");
-    Object.defineProperty(error, "stack", { value: 42 });
-    await expectSafeAuthFailure(error);
-  });
+  it("preserves provider status for non-string and throwing auth error stacks", async () => {
+    const nonString = new Error("non-string stack");
+    Object.defineProperty(nonString, "stack", { value: 42 });
+    await expectSafeAuthFailure(nonString);
 
-  it("preserves provider status for throwing auth error stack getters", async () => {
-    const error = new Error("throwing stack");
-    Object.defineProperty(error, "stack", { get: () => { throw new Error(secret); } });
-    await expectSafeAuthFailure(error);
+    const throwing = new Error("throwing stack");
+    Object.defineProperty(throwing, "stack", { get: () => { throw new Error(secret); } });
+    await expectSafeAuthFailure(throwing);
   });
 
   it("reports session key capability independently of ambient authentication", async () => {
@@ -210,13 +208,9 @@ describe("session API key", () => {
     return provider;
   };
 
-  it("reports key capability for an unmarked generic provider replacing a legacy agent", async () => {
+  it("reports key capability for an unmarked generic provider replacing a legacy agent and accepts its session key", async () => {
     const provider = registerGenericOverLegacy();
     assert.equal((await store.getProviderStatus(provider)).supportsSessionApiKey, true);
-  });
-
-  it("accepts a session key for an unmarked generic provider replacing a legacy agent", async () => {
-    const provider = registerGenericOverLegacy();
     const id = await store.create({ provider, model: "local", systemPrompt: "hi", cwd, agentDir: cwd, tools: [], apiKey: secret });
     store.delete(id);
   });
@@ -249,17 +243,13 @@ describe("session API key", () => {
       (error: any) => error.statusCode === 400 && /headless/.test(error.message));
   });
 
-  it("redacts the key in session creation errors", async () => {
-    await assert.rejects(() => store.create({ provider: secret, model: "missing", systemPrompt: "hi", cwd, apiKey: secret }),
-      (error: any) => !error.message.includes(secret) && !error.message.includes(escaped) && error.message.includes("[REDACTED]"));
-  });
-
-  it("redacts the key in session creation logs", async () => {
+  it("redacts the key in session creation errors and logs", async () => {
     const oldError = logger.error;
     const logs: string[] = [];
     logger.error = (...args) => { logs.push(args.join(" ")); };
     try {
-      await assert.rejects(() => store.create({ provider: secret, model: "missing", systemPrompt: "hi", cwd, apiKey: secret }));
+      await assert.rejects(() => store.create({ provider: secret, model: "missing", systemPrompt: "hi", cwd, apiKey: secret }),
+        (error: any) => !error.message.includes(secret) && !error.message.includes(escaped) && error.message.includes("[REDACTED]"));
       assert.ok(logs.some((message) => message.includes("[REDACTED]")));
       assert.ok(logs.every((message) => !message.includes(secret) && !message.includes(escaped)));
     } finally { logger.error = oldError; }
@@ -279,34 +269,25 @@ describe("session API key", () => {
     } finally { logger.error = oldError; }
   });
 
-  it("matches percent-escape hex case", () => {
+  it("redactApiKey matches percent escapes case-insensitively but raw/JSON-escaped keys case-sensitively", () => {
     assert.equal(redactApiKey("a%2fb a%2Fb", "a/b"), "[REDACTED] [REDACTED]");
     assert.equal(redactApiKey("%c2%af %C2%AF %c2%AF", "¯"), "[REDACTED] [REDACTED] [REDACTED]");
-  });
-
-  it("keeps raw key matching case-sensitive", () => {
     assert.equal(redactApiKey('Ab ab', 'Ab'), '[REDACTED] ab');
-  });
-
-  it("keeps JSON-escaped key matching case-sensitive", () => {
     assert.equal(redactApiKey('A\\nB a\\nB', 'A\nB'), '[REDACTED] a\\nB');
   });
 
-  it("rejects unpaired surrogate keys before session creation", async () => {
-    for (const key of ["\ud800", "\udc00", "x\ud800y", "\ud800\ud800\udc00"]) {
+  it("rejects unpaired surrogate and blank keys before session creation", async () => {
+    for (const key of ["\ud800", "\udc00", "x\ud800y", "\ud800\ud800\udc00", "   "]) {
       await assert.rejects(() => create(key), (error: any) => error.statusCode === 400 && !error.message.includes(key));
     }
   });
 
-  it("rejects blank keys", async () => {
-    await assert.rejects(() => create("   "), (error: any) => error.statusCode === 400);
-  });
-
-  it("uses the session key for prompts", async () => {
-    const id = await create("direct-key");
+  it("uses the session key for prompts and redacts echoed keys in prompt text", async () => {
+    const id = await create(secret);
     try {
-      assert.equal((await store.prompt(id, "hi")).text, "[REDACTED]");
-      assert.equal(seen.at(-1), "direct-key");
+      const result = await store.prompt(id, "hi");
+      assert.equal(result.text, "[REDACTED]");
+      assert.equal(seen.at(-1), secret);
     } finally { store.delete(id); }
   });
 
@@ -315,48 +296,37 @@ describe("session API key", () => {
     provider: keyOnlyProvider, model: "local", systemPrompt: "hi", cwd, agentDir: cwd, tools: [], apiKey,
   });
 
-  it("accepts a private key-backed model", async () => {
+  it("accepts private key-backed sessions without leaking them into shared availability", async () => {
     const count = store.count();
+    await runtime.getAvailable();
+    const before = await store.getModels();
+    assert.ok(!before.some((m) => m.provider === keyOnlyProvider));
+    const snapshot = runtime.getAvailableSnapshot();
     const id = await createKeyOnly("view-key"); // pragma: allowlist secret — test sentinel
     try {
       assert.equal(store.count(), count + 1);
-    } finally { store.delete(id); }
-  });
-
-  it("does not add a private key-backed model to shared availability", async () => {
-    const before = await store.getModels();
-    assert.ok(!before.some((m) => m.provider === keyOnlyProvider));
-    const id = await createKeyOnly("view-key"); // pragma: allowlist secret — test sentinel
-    try {
-      assert.deepEqual(await store.getModels(), before);
-    } finally { store.delete(id); }
-  });
-
-  it("filters private models from the shared provider catalog", async () => {
-    const id = await createKeyOnly("view-key"); // pragma: allowlist secret — test sentinel
-    try {
       const models = await store.getModels();
+      assert.deepEqual(models, before);
       assert.deepEqual(models.filter((model) => model.provider === keyOnlyProvider), []);
+      assert.deepEqual(runtime.getAvailableSnapshot(), snapshot);
     } finally { store.delete(id); }
   });
 
-  it("keeps another provider usable with ambient credentials", async () => {
-    const id = await createKeyOnly("view-key"); // pragma: allowlist secret — test sentinel
+  it("keeps other providers usable on ambient credentials alongside keyed sessions", async () => {
+    const keyed = await createKeyOnly("view-key"); // pragma: allowlist secret — test sentinel
     try {
       const other = await create();
       try {
         assert.equal((await store.prompt(other, "hi")).text, "ambient");
       } finally { store.delete(other); }
-    } finally { store.delete(id); }
-  });
+    } finally { store.delete(keyed); }
 
-  it("preserves the shared availability snapshot after private session creation", async () => {
-    await runtime.getAvailable();
-    const snapshot = runtime.getAvailableSnapshot();
-    const id = await createKeyOnly("view-key"); // pragma: allowlist secret — test sentinel
+    const privateSession = await create("private-key");
+    const ambient = await create();
     try {
-      assert.deepEqual(runtime.getAvailableSnapshot(), snapshot);
-    } finally { store.delete(id); }
+      assert.equal((await store.prompt(ambient, "hi")).text, "ambient");
+      assert.equal(seen.at(-1), "");
+    } finally { store.delete(privateSession); store.delete(ambient); }
   });
 
   it("accepts supplied auth for a builtin provider without ambient credentials", async () => {
@@ -367,22 +337,6 @@ describe("session API key", () => {
     store.delete(id);
   });
 
-  it("keeps another provider's prompt on ambient credentials", async () => {
-    const id = await create("private-key");
-    const other = await create();
-    try {
-      assert.equal((await store.prompt(other, "hi")).text, "ambient");
-      assert.equal(seen.at(-1), "");
-    } finally { store.delete(id); store.delete(other); }
-  });
-
-  it("redacts echoed keys in prompt text", async () => {
-    const id = await create(secret);
-    const result = await store.prompt(id, "hi");
-    assert.equal(result.text, "[REDACTED]");
-    store.delete(id);
-  });
-
   const providerError = async () => {
     const id = await create(secret);
     echoError = true;
@@ -390,21 +344,10 @@ describe("session API key", () => {
     finally { echoError = false; store.delete(id); }
   };
 
-  it("redacts URL-encoded keys in provider errors", async () => {
+  it("redacts raw, JSON-escaped, and URL-encoded keys in provider errors", async () => {
     const result = await providerError();
-    assert.ok(!JSON.stringify(result).includes(encodeURIComponent(secret)));
-    assert.match(result.error ?? "", /\[REDACTED\]/);
-  });
-
-  it("redacts raw keys in provider errors", async () => {
-    const result = await providerError();
-    assert.ok(!JSON.stringify(result).includes(secret));
-    assert.match(result.error ?? "", /\[REDACTED\]/);
-  });
-
-  it("redacts JSON-escaped keys in provider errors", async () => {
-    const result = await providerError();
-    assert.ok(!JSON.stringify(result).includes(escaped));
+    const serialized = JSON.stringify(result);
+    assert.ok(!serialized.includes(secret) && !serialized.includes(escaped) && !serialized.includes(encodeURIComponent(secret)));
     assert.match(result.error ?? "", /\[REDACTED\]/);
   });
 
@@ -442,18 +385,29 @@ describe("session API key", () => {
 });
 
 describe("session key HTTP validation", () => {
-  it("returns a public capability without revealing ambient credentials", async () => {
+  /** Start a sidecar on an ephemeral port with PI_OFFLINE=1; call fn(port), then clean up. */
+  async function withSidecar(fn: (port: number) => Promise<void>): Promise<void> {
     const blocker = createServer();
     await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", resolve));
     const address = blocker.address();
     const port = typeof address === "object" && address ? address.port : 0;
     await new Promise<void>((resolve) => blocker.close(() => resolve()));
     const offline = process.env.PI_OFFLINE;
-    const ambient = process.env.OPENAI_API_KEY;
     process.env.PI_OFFLINE = "1";
     const handle = startSidecar({ port, host: "127.0.0.1" });
     try {
       await handle.ready;
+      await fn(port);
+    } finally {
+      await handle.close();
+      if (offline === undefined) delete process.env.PI_OFFLINE;
+      else process.env.PI_OFFLINE = offline;
+    }
+  }
+
+  it("returns a public capability without revealing ambient credentials", async () => {
+    const ambient = process.env.OPENAI_API_KEY;
+    await withSidecar(async (port) => {
       for (const configured of [false, true]) {
         if (configured) process.env.OPENAI_API_KEY = secret;
         else delete process.env.OPENAI_API_KEY;
@@ -466,69 +420,46 @@ describe("session key HTTP validation", () => {
       const unknown = await fetch(`http://127.0.0.1:${port}/models/totally-unknown-provider-xyz/status`);
       assert.equal(unknown.status, 404);
       assert.equal((await unknown.json()).supportsSessionApiKey, false);
-    } finally {
-      await handle.close();
-      if (offline === undefined) delete process.env.PI_OFFLINE;
-      else process.env.PI_OFFLINE = offline;
-      if (ambient === undefined) delete process.env.OPENAI_API_KEY;
-      else process.env.OPENAI_API_KEY = ambient;
-    }
+    });
+    if (ambient === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = ambient;
   });
 
   it("returns 400 for unknown models after successful empty discovery", async () => {
-    const blocker = createServer();
-    await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", resolve));
-    const address = blocker.address();
-    const port = typeof address === "object" && address ? address.port : 0;
-    await new Promise<void>((resolve) => blocker.close(() => resolve()));
-    const offline = process.env.PI_OFFLINE;
-    process.env.PI_OFFLINE = "1";
     const originalFetch = globalThis.fetch;
     globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
       String(input).startsWith("https://api.openai.com/")
         ? Promise.resolve(new Response(JSON.stringify({ data: [] }), { status: 200 }))
         : originalFetch(input, init)) as typeof fetch;
-    const handle = startSidecar({ port, host: "127.0.0.1" });
     const logs: string[] = [];
     const oldError = logger.error;
     const oldWarn = logger.warn;
     logger.error = (...args) => { logs.push(args.join(" ")); };
     logger.warn = (...args) => { logs.push(args.join(" ")); };
     try {
-      await handle.ready;
-      for (const [api_key, model] of [["a/b", "a%2fb"], ["o", "o"]]) {
-        const response = await fetch(`http://127.0.0.1:${port}/sessions`, {
-          method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ provider: "openai", model, system_prompt: "hi", api_key }),
-        });
-        const body = await response.text();
-        assert.equal(response.status, 400, body);
-        assert.match(body, /\[REDACTED\]/);
-        assert.ok(!body.includes(`'${api_key}'`) && !body.includes(`'${model}'`), body);
-        assert.ok(logs.filter((line) => line.includes("Session creation rejected") || line.includes("REQUEST_FAILED"))
-          .every((line) => !line.includes(`'${api_key}'`) && !line.includes(`'${model}'`)));
-      }
+      await withSidecar(async (port) => {
+        for (const [api_key, model] of [["a/b", "a%2fb"], ["o", "o"]]) {
+          const response = await fetch(`http://127.0.0.1:${port}/sessions`, {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ provider: "openai", model, system_prompt: "hi", api_key }),
+          });
+          const body = await response.text();
+          assert.equal(response.status, 400, body);
+          assert.match(body, /\[REDACTED\]/);
+          assert.ok(!body.includes(`'${api_key}'`) && !body.includes(`'${model}'`), body);
+          assert.ok(logs.filter((line) => line.includes("Session creation rejected") || line.includes("REQUEST_FAILED"))
+            .every((line) => !line.includes(`'${api_key}'`) && !line.includes(`'${model}'`)));
+        }
+      });
     } finally {
       logger.error = oldError;
       logger.warn = oldWarn;
-      await handle.close();
       globalThis.fetch = originalFetch;
-      if (offline === undefined) delete process.env.PI_OFFLINE;
-      else process.env.PI_OFFLINE = offline;
     }
   });
 
   it("returns 400 without echoing an unpaired surrogate key", async () => {
-    const blocker = createServer();
-    await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", resolve));
-    const address = blocker.address();
-    const port = typeof address === "object" && address ? address.port : 0;
-    await new Promise<void>((resolve) => blocker.close(() => resolve()));
-    const offline = process.env.PI_OFFLINE;
-    process.env.PI_OFFLINE = "1";
-    const handle = startSidecar({ port, host: "127.0.0.1" });
-    try {
-      await handle.ready;
+    await withSidecar(async (port) => {
       const key = "\ud800";
       const response = await fetch(`http://127.0.0.1:${port}/sessions`, {
         method: "POST", headers: { "content-type": "application/json" },
@@ -538,24 +469,11 @@ describe("session key HTTP validation", () => {
       assert.equal(response.status, 400, body);
       assert.match(body, /api_key/);
       assert.ok(!body.includes(key) && !body.includes("\\ud800"), body);
-    } finally {
-      await handle.close();
-      if (offline === undefined) delete process.env.PI_OFFLINE;
-      else process.env.PI_OFFLINE = offline;
-    }
+    });
   });
 
   it("rejects invalid keys without echoing their input", async () => {
-    const blocker = createServer();
-    await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", resolve));
-    const address = blocker.address();
-    const port = typeof address === "object" && address ? address.port : 0;
-    await new Promise<void>((resolve) => blocker.close(() => resolve()));
-    const offline = process.env.PI_OFFLINE;
-    process.env.PI_OFFLINE = "1";
-    const handle = startSidecar({ port, host: "127.0.0.1" });
-    try {
-      await handle.ready;
+    await withSidecar(async (port) => {
       for (const api_key of [null, "", "  ", 42, { password: secret }]) {
         const response = await fetch(`http://127.0.0.1:${port}/sessions`, {
           method: "POST", headers: { "content-type": "application/json" },
@@ -566,10 +484,6 @@ describe("session key HTTP validation", () => {
         assert.match(body, /api_key must be a non-empty string/);
         assert.ok(!body.includes(secret));
       }
-    } finally {
-      await handle.close();
-      if (offline === undefined) delete process.env.PI_OFFLINE;
-      else process.env.PI_OFFLINE = offline;
-    }
+    });
   });
 });

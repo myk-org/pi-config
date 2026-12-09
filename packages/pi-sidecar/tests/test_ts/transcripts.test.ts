@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { SessionStore } from "../../src/sessions.js";
 import {
@@ -31,6 +31,38 @@ function tempTranscriptsDir(): string {
 
 /** Redactor that masks a planted fake credential, like createApiKeyRedactor. */
 const REDACT = (value: string) => value.replaceAll("sk-SECRET-1234", "[REDACTED]");
+
+/** SessionStore over an in-memory runtime whose prompt() runs `script(emit)`. */
+function scriptedStore(script: (emit: (event: unknown) => void) => Promise<void> | void): SessionStore {
+  let emit: (event: unknown) => void = () => {};
+  return new SessionStore({
+    runtime: new InMemoryProviderRuntime({
+      ready: true,
+      allowAnyModel: true,
+      sessionFactory: () => ({
+        subscribe: (cb: (event: unknown) => void) => {
+          emit = cb;
+          return () => {};
+        },
+        prompt: async () => {
+          await script(emit);
+        },
+        dispose: () => {},
+        abort: async () => {},
+      }),
+    }),
+  });
+}
+
+/** Create a session on a scripted store and return both. */
+async function scriptedSession(
+  script: (emit: (event: unknown) => void) => Promise<void> | void,
+  systemPrompt: string,
+): Promise<{ store: SessionStore; id: string }> {
+  const store = scriptedStore(script);
+  const id = await store.create({ provider: "test", model: "test", systemPrompt, cwd: "/tmp" });
+  return { store, id };
+}
 
 describe("transcripts toggle", () => {
   const ENV_KEYS = ["RECORD_TRANSCRIPTS", "PI_SIDECAR_TRANSCRIPTS_DIR"] as const;
@@ -63,7 +95,7 @@ describe("transcripts toggle", () => {
 });
 
 describe("redactStructured", () => {
-  it("redacts every string in nested tool args and results", () => {
+  it("redacts every string in nested tool args/results and property names keyed by the credential (#923 review)", () => {
     const input = {
       toolCall: { toolCallId: "tc1", toolName: "bash", arguments: { command: "echo sk-SECRET-1234" } },
       nested: [{ deep: { key: "sk-SECRET-1234" } }],
@@ -74,39 +106,35 @@ describe("redactStructured", () => {
     assert.ok(!out.includes("sk-SECRET-1234"), "credential must not survive");
     assert.equal((out.match(/\[REDACTED\]/g) ?? []).length, 2, "both occurrences redacted");
     assert.ok(out.includes('"count":3'), "numbers pass through");
+
+    const keyed = redactStructured({ toolResult: { "sk-SECRET-1234": "token-value" } }, REDACT) as Record<string, Record<string, unknown>>;
+    assert.ok(!("sk-SECRET-1234" in keyed.toolResult), "credential-bearing key must not survive");
+    assert.equal(Object.keys(keyed.toolResult)[0], "[REDACTED]");
+    assert.equal(keyed.toolResult["[REDACTED]"], "token-value", "value preserved");
   });
-  it("redacts property names keyed by the credential (#923 review)", () => {
-    const input = { toolResult: { "sk-SECRET-1234": "token-value" } };
-    const out = redactStructured(input, REDACT) as Record<string, Record<string, unknown>>;
-    assert.ok(!("sk-SECRET-1234" in out.toolResult), "credential-bearing key must not survive");
-    assert.equal(Object.keys(out.toolResult)[0], "[REDACTED]");
-    assert.equal(out.toolResult["[REDACTED]"], "token-value", "value preserved");
-  });
-  it("preserves a __proto__ own property from JSON payloads (#923 review)", () => {
+
+  it("preserves structure: __proto__ own properties, circular refs, binary, toJSON (#923 review)", () => {
     // JSON.parse creates an OWN __proto__ property (unlike an object literal);
     // the transcript must not silently drop it.
-    const input = JSON.parse('{"a":1,"__proto__":{"x":"v"}}');
-    const out = redactStructured(input, (v) => v) as Record<string, unknown>;
+    const parsed = JSON.parse('{"a":1,"__proto__":{"x":"v"}}');
+    const out = redactStructured(parsed, (v) => v) as Record<string, unknown>;
     assert.ok(Object.prototype.hasOwnProperty.call(out, "__proto__"), "__proto__ own property preserved");
     // Object literals cannot express an own __proto__ property (the key would
     // set the prototype), so verify the value and the JSON round-trip instead.
     const protoProp = (out as { __proto__: { x?: string } }).__proto__;
     assert.equal(protoProp?.x, "v", "own __proto__ value preserved");
     assert.ok(JSON.stringify(out).includes('"__proto__"'), "serialized record keeps the field");
-  });
-  it("handles circular references", () => {
+
     const circular: Record<string, unknown> = { name: "x" };
     circular.self = circular;
-    const out = redactStructured({ circular }, (v) => v) as Record<string, unknown>;
-    assert.equal((out.circular as Record<string, unknown>).self, "[circular]");
-  });
-  it("replaces binary values with a placeholder", () => {
-    const out = redactStructured({ buf: new Uint8Array([1, 2, 3]) }, (v) => v) as Record<string, unknown>;
-    assert.equal(out.buf, "[binary omitted]");
-  });
-  it("serializes toJSON objects (Date)", () => {
-    const out = redactStructured({ when: new Date(0) }, (v) => v) as Record<string, unknown>;
-    assert.equal(out.when, "1970-01-01T00:00:00.000Z");
+    const circ = redactStructured({ circular }, (v) => v) as Record<string, unknown>;
+    assert.equal((circ.circular as Record<string, unknown>).self, "[circular]");
+
+    const binary = redactStructured({ buf: new Uint8Array([1, 2, 3]) }, (v) => v) as Record<string, unknown>;
+    assert.equal(binary.buf, "[binary omitted]");
+
+    const dated = redactStructured({ when: new Date(0) }, (v) => v) as Record<string, unknown>;
+    assert.equal(dated.when, "1970-01-01T00:00:00.000Z");
   });
 });
 
@@ -121,7 +149,7 @@ describe("JSONL records", () => {
     delete process.env.PI_SIDECAR_TRANSCRIPTS_DIR;
   });
 
-  it("writes a session header on creation, then turn records with the full message array", async () => {
+  it("writes a session header on creation, then turn records with the full message array, redacting every caller-supplied field (#923 review)", async () => {
     await writeSessionHeader({
       sessionId: "s1",
       provider: "rits",
@@ -161,9 +189,8 @@ describe("JSONL records", () => {
     assert.equal(lines[1].final_text, "done — [REDACTED] redacted", "final_text present and redacted (#923 review)");
     assert.equal(lines[1].stop_reason, "end_turn");
     assert.equal(lines[1].usage.cost_usd, 0.001);
-  });
 
-  it("redacts every caller-supplied header field (#923 review)", async () => {
+    // Every caller-supplied header field carries the redactor, not just the prompt.
     await writeSessionHeader({
       sessionId: "s-sec",
       provider: "p-sk-SECRET-1234",
@@ -190,7 +217,7 @@ describe("JSONL records", () => {
     // reaching here means both failures were swallowed
   });
 
-  it("bounds record size in UTF-8 bytes — non-ASCII content (#923 review)", async () => {
+  it("bounds oversized records and headers in UTF-8 bytes (#923 review)", async () => {
     // 3-byte chars: 3M chars = 9 MB > 8 MiB cap while the character count
     // (3M) stays well under an 8M-character threshold.
     await appendTurn({
@@ -206,9 +233,7 @@ describe("JSONL records", () => {
     assert.equal(parsed.note, "record over size cap omitted");
     assert.equal(parsed.session_id, "s-utf8");
     assert.equal(parsed.turn_number, 1);
-  });
 
-  it("replaces oversized headers with the bounded placeholder too (#923 review)", async () => {
     await writeSessionHeader({
       sessionId: "s-big-header",
       provider: "p",
@@ -216,14 +241,14 @@ describe("JSONL records", () => {
       systemPrompt: "€".repeat(3 * 1024 * 1024), // 3-byte chars → 9 MB > 8 MiB cap
       redact: (v) => v,
     });
-    const raw = readFileSync(join(dir, "s-big-header.jsonl"), "utf-8");
-    assert.ok(Buffer.byteLength(raw, "utf-8") < 1024, "oversized header replaced");
-    const parsed = JSON.parse(raw.trim());
-    assert.equal(parsed.type, "session_header");
-    assert.equal(parsed.note, "record over size cap omitted");
+    const headerRaw = readFileSync(join(dir, "s-big-header.jsonl"), "utf-8");
+    assert.ok(Buffer.byteLength(headerRaw, "utf-8") < 1024, "oversized header replaced");
+    const header = JSON.parse(headerRaw.trim());
+    assert.equal(header.type, "session_header");
+    assert.equal(header.note, "record over size cap omitted");
   });
 
-  it("chains queued turns in turn order (#923 review)", async () => {
+  it("chains queued turns in turn order and drainTranscriptWrites waits for them (#923 review)", async () => {
     // Queue three turns back-to-back with no await between them: the
     // per-session chain must serialize them as 1, 2, 3 regardless of
     // payload size or scheduling.
@@ -236,14 +261,10 @@ describe("JSONL records", () => {
         redact: (v) => v,
       });
     }
+    queueTurn({ sessionId: "s-drain", turnNumber: 1, messages: [], usage: {}, redact: (v) => v });
     await drainTranscriptWrites();
     const lines = readFileSync(join(dir, "s-order.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
     assert.deepEqual(lines.map((l) => l.turn_number), [1, 2, 3], "strict turn order");
-  });
-
-  it("drainTranscriptWrites waits for queued turns (#923 review)", async () => {
-    queueTurn({ sessionId: "s-drain", turnNumber: 1, messages: [], usage: {}, redact: (v) => v });
-    await drainTranscriptWrites();
     assert.ok(existsSync(join(dir, "s-drain.jsonl")), "record is on disk when drain resolves");
   });
 });
@@ -263,28 +284,14 @@ describe("retention", () => {
     delete process.env.PI_SIDECAR_TRANSCRIPTS_MAX_SIZE_MB;
   });
 
-  it("no budgets set → nothing removed", async () => {
+  it("is a no-op without budgets or a directory; age enforcement never removes an active session's transcript (#923 review)", async () => {
     writeFileSync(join(dir, "old.jsonl"), "data");
     await enforceRetention();
-    assert.ok(existsSync(join(dir, "old.jsonl")));
-  });
+    assert.ok(existsSync(join(dir, "old.jsonl")), "no budgets set → nothing removed");
+    process.env.PI_SIDECAR_TRANSCRIPTS_DIR = join(dir, "never-created");
+    await enforceRetention(); // missing directory is a no-op
+    process.env.PI_SIDECAR_TRANSCRIPTS_DIR = dir;
 
-  it("removes files older than the max age", async () => {
-    process.env.PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS = "7";
-    const oldPath = join(dir, "old.jsonl");
-    const freshPath = join(dir, "fresh.jsonl");
-    writeFileSync(oldPath, "data");
-    writeFileSync(freshPath, "data");
-    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
-    const now = new Date();
-    utimesSync(oldPath, tenDaysAgo, tenDaysAgo);
-    utimesSync(freshPath, now, now);
-    await enforceRetention();
-    assert.ok(!existsSync(oldPath), "old file removed");
-    assert.ok(existsSync(freshPath), "fresh file kept");
-  });
-
-  it("never removes an active session's transcript (#923 review)", async () => {
     process.env.PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS = "7";
     const activePath = join(dir, "live-session.jsonl");
     const closedPath = join(dir, "closed-session.jsonl");
@@ -316,11 +323,6 @@ describe("retention", () => {
     assert.ok(existsSync(join(dir, names[2])), "newest kept");
   });
 
-  it("missing directory is a no-op", async () => {
-    process.env.PI_SIDECAR_TRANSCRIPTS_DIR = join(dir, "never-created");
-    await enforceRetention();
-  });
-
   it("maybeEnforceRetention throttles to one scan per interval (#923 review)", async () => {
     process.env.PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS = "7";
     const firstPath = join(dir, "first-old.jsonl");
@@ -337,16 +339,6 @@ describe("retention", () => {
     maybeEnforceRetention(new Set());
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.ok(existsSync(secondPath), "second scan throttled within the interval");
-  });
-});
-
-describe("disabled means zero I/O", () => {
-  it("appendTurn/writeSessionHeader are only called by the store when enabled (contract check)", () => {
-    // The store gates on transcriptsEnabled() before calling either writer;
-    // with the env unset the module-level writers are never invoked. This is
-    // asserted end-to-end by the session-store tests' disabled paths.
-    delete process.env.RECORD_TRANSCRIPTS;
-    assert.equal(transcriptsEnabled(), false);
   });
 });
 
@@ -401,15 +393,6 @@ describe("store wiring (end-to-end through prompt())", () => {
     return { store, id };
   }
 
-  async function waitForFile(path: string, timeoutMs = 2000): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (existsSync(path)) return true;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    return false;
-  }
-
   it("disabled: prompt() writes zero transcript files", async () => {
     const { store, id } = await emittingStore();
     const result = await store.prompt(id, "run the tool");
@@ -446,32 +429,14 @@ describe("store wiring (end-to-end through prompt())", () => {
 
   it("enabled: a rejected prompt still leaves a turn record (#923 review)", async () => {
     process.env.RECORD_TRANSCRIPTS = "1";
-    let emit: (event: unknown) => void = () => {};
-    const store = new SessionStore({
-      runtime: new InMemoryProviderRuntime({
-        ready: true,
-        allowAnyModel: true,
-        sessionFactory: () => ({
-          subscribe: (cb: (event: unknown) => void) => {
-            emit = cb;
-            return () => {};
-          },
-          prompt: async () => {
-            // Partial text, then a rejection with NO agent_end event.
-            emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial answer" } });
-            throw new Error("provider exploded mid-turn");
-          },
-          dispose: () => {},
-          abort: async () => {},
-        }),
-      }),
-    });
-    const id = await store.create({
-      provider: "test",
-      model: "test",
-      systemPrompt: "reject test",
-      cwd: "/tmp/job-reject",
-    });
+    const { store, id } = await scriptedSession(
+      (emit) => {
+        // Partial text, then a rejection with NO agent_end event.
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial answer" } });
+        throw new Error("provider exploded mid-turn");
+      },
+      "reject test",
+    );
     const result = await store.prompt(id, "hello");
     assert.ok(result.error, "structured partial result returned");
     await drainTranscriptWrites();
@@ -491,38 +456,23 @@ describe("store wiring (end-to-end through prompt())", () => {
 
   it("enabled: multi-message responses get separator-matching final_text (#923 review)", async () => {
     process.env.RECORD_TRANSCRIPTS = "1";
-    let emit: (event: unknown) => void = () => {};
-    const store = new SessionStore({
-      runtime: new InMemoryProviderRuntime({
-        ready: true,
-        allowAnyModel: true,
-        sessionFactory: () => ({
-          subscribe: (cb: (event: unknown) => void) => { emit = cb; return () => {}; },
-          prompt: async () => {
-            emit({ type: "message_start", message: { role: "assistant" } });
-            emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "part one" } });
-            emit({ type: "message_start", message: { role: "assistant" } });
-            emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "part two" } });
-            emit({
-              type: "agent_end",
-              messages: [
-                { role: "user", content: [{ type: "text", text: "hi" }] },
-                { role: "assistant", content: [{ type: "text", text: "part one" }], usage: { input: 3, output: 2 }, stopReason: "end_turn" },
-                { role: "assistant", content: [{ type: "text", text: "part two" }], usage: { input: 3, output: 2 }, stopReason: "end_turn" },
-              ],
-            });
-          },
-          dispose: () => {},
-          abort: async () => {},
-        }),
-      }),
-    });
-    const id = await store.create({
-      provider: "test",
-      model: "test",
-      systemPrompt: "multi test",
-      cwd: "/tmp/job-multi",
-    });
+    const { store, id } = await scriptedSession(
+      (emit) => {
+        emit({ type: "message_start", message: { role: "assistant" } });
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "part one" } });
+        emit({ type: "message_start", message: { role: "assistant" } });
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "part two" } });
+        emit({
+          type: "agent_end",
+          messages: [
+            { role: "user", content: [{ type: "text", text: "hi" }] },
+            { role: "assistant", content: [{ type: "text", text: "part one" }], usage: { input: 3, output: 2 }, stopReason: "end_turn" },
+            { role: "assistant", content: [{ type: "text", text: "part two" }], usage: { input: 3, output: 2 }, stopReason: "end_turn" },
+          ],
+        });
+      },
+      "multi test",
+    );
     const result = await store.prompt(id, "hi");
     assert.equal(result.text, "part one\n\npart two", "boundary separator applied to the response");
     await drainTranscriptWrites();
@@ -532,34 +482,19 @@ describe("store wiring (end-to-end through prompt())", () => {
 
   it("enabled: completed turns with error events keep the errors array (#923 review)", async () => {
     process.env.RECORD_TRANSCRIPTS = "1";
-    let emit: (event: unknown) => void = () => {};
-    const store = new SessionStore({
-      runtime: new InMemoryProviderRuntime({
-        ready: true,
-        allowAnyModel: true,
-        sessionFactory: () => ({
-          subscribe: (cb: (event: unknown) => void) => { emit = cb; return () => {}; },
-          prompt: async () => {
-            emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "best effort" } });
-            emit({
-              type: "agent_end",
-              messages: [
-                { role: "user", content: [{ type: "text", text: "hi" }] },
-                { role: "assistant", content: [{ type: "text", text: "best effort" }], usage: { input: 3, output: 2 }, stopReason: "error", errorMessage: "tool timeout" },
-              ],
-            });
-          },
-          dispose: () => {},
-          abort: async () => {},
-        }),
-      }),
-    });
-    const id = await store.create({
-      provider: "test",
-      model: "test",
-      systemPrompt: "errmsg test",
-      cwd: "/tmp/job-errmsg",
-    });
+    const { store, id } = await scriptedSession(
+      (emit) => {
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "best effort" } });
+        emit({
+          type: "agent_end",
+          messages: [
+            { role: "user", content: [{ type: "text", text: "hi" }] },
+            { role: "assistant", content: [{ type: "text", text: "best effort" }], usage: { input: 3, output: 2 }, stopReason: "error", errorMessage: "tool timeout" },
+          ],
+        });
+      },
+      "errmsg test",
+    );
     const result = await store.prompt(id, "hi");
     assert.ok(result.error, "caller sees the error");
     await drainTranscriptWrites();
@@ -638,7 +573,7 @@ describe("runtime recording override (#935)", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("override wins over env in both directions; recordingState reports source", () => {
+  it("override wins over env in both directions; reset restores env; clearing without one is a no-op", () => {
     const store = new SessionStore();
     assert.deepEqual(store.recordingState(), { enabled: false, source: "env" }, "off, env, by default");
     store.setRecordingOverride(true);
@@ -648,20 +583,14 @@ describe("runtime recording override (#935)", () => {
     store.setRecordingOverride(false);
     assert.equal(store.isRecordingEnabled(), false, "override false beats env on");
     assert.deepEqual(store.recordingState(), { enabled: false, source: "override" });
-  });
 
-  it("reset restores the env default", () => {
-    const store = new SessionStore();
-    process.env.RECORD_TRANSCRIPTS = "1";
-    store.setRecordingOverride(false);
     store.clearRecordingOverride();
-    assert.deepEqual(store.recordingState(), { enabled: true, source: "env" });
-  });
+    assert.deepEqual(store.recordingState(), { enabled: true, source: "env" }, "reset restores the env default");
+    delete process.env.RECORD_TRANSCRIPTS;
 
-  it("clearing without an override set is a no-op", () => {
-    const store = new SessionStore();
-    store.clearRecordingOverride(); // must not throw
-    assert.deepEqual(store.recordingState(), { enabled: false, source: "env" });
+    const fresh = new SessionStore();
+    fresh.clearRecordingOverride(); // must not throw
+    assert.deepEqual(fresh.recordingState(), { enabled: false, source: "env" });
   });
 
   it("override state is per store instance, not module-global (Qodo 26046bd3)", () => {
@@ -687,37 +616,19 @@ describe("runtime recording override (#935)", () => {
   });
 
   it("a failed header write skips the turn — the transcript stays header-first (Qodo 7dad2203)", async () => {
-    let emit: (event: unknown) => void = () => {};
-    const store = new SessionStore({
-      runtime: new InMemoryProviderRuntime({
-        ready: true,
-        allowAnyModel: true,
-        sessionFactory: () => ({
-          subscribe: (cb: (event: unknown) => void) => {
-            emit = cb;
-            return () => {};
-          },
-          prompt: async () => {
-            emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "ok" } });
-            emit({
-              type: "agent_end",
-              messages: [
-                { role: "user", content: [{ type: "text", text: "hi" }] },
-                { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 3, output: 1 }, stopReason: "end_turn" },
-              ],
-            });
-          },
-          dispose: () => {},
-          abort: async () => {},
-        }),
-      }),
-    });
-    const id = await store.create({
-      provider: "test",
-      model: "test",
-      systemPrompt: "hdr fail test",
-      cwd: "/tmp/hdr-fail",
-    });
+    const { store, id } = await scriptedSession(
+      (emit) => {
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "ok" } });
+        emit({
+          type: "agent_end",
+          messages: [
+            { role: "user", content: [{ type: "text", text: "hi" }] },
+            { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 3, output: 1 }, stopReason: "end_turn" },
+          ],
+        });
+      },
+      "hdr fail test",
+    );
     store.setRecordingOverride(true);
     // Break the transcripts dir: its parent is a regular file, so mkdir and
     // every append fail. The lazy header fire AND the inline turn-slot retry
@@ -748,37 +659,19 @@ describe("runtime recording override (#935)", () => {
     // Session prompts once with recording off (zero I/O), then recording is
     // enabled at runtime: the next prompt must produce header-then-turn, in
     // that order, with turn numbering starting at 1.
-    let emit: (event: unknown) => void = () => {};
-    const store = new SessionStore({
-      runtime: new InMemoryProviderRuntime({
-        ready: true,
-        allowAnyModel: true,
-        sessionFactory: () => ({
-          subscribe: (cb: (event: unknown) => void) => {
-            emit = cb;
-            return () => {};
-          },
-          prompt: async () => {
-            emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "ok" } });
-            emit({
-              type: "agent_end",
-              messages: [
-                { role: "user", content: [{ type: "text", text: "hi" }] },
-                { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 3, output: 1 }, stopReason: "end_turn" },
-              ],
-            });
-          },
-          dispose: () => {},
-          abort: async () => {},
-        }),
-      }),
-    });
-    const id = await store.create({
-      provider: "test",
-      model: "test",
-      systemPrompt: "mid toggle test",
-      cwd: "/tmp/mid-toggle",
-    });
+    const { store, id } = await scriptedSession(
+      (emit) => {
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "ok" } });
+        emit({
+          type: "agent_end",
+          messages: [
+            { role: "user", content: [{ type: "text", text: "hi" }] },
+            { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input: 3, output: 1 }, stopReason: "end_turn" },
+          ],
+        });
+      },
+      "mid toggle test",
+    );
     await store.prompt(id, "hi");
     assert.equal(readdirSyncSafe(dir).length, 0, "disabled: zero I/O");
 
@@ -790,7 +683,7 @@ describe("runtime recording override (#935)", () => {
     store.setRecordingOverride(true);
     await store.prompt(id, "again");
     const file = join(dir, `${id}.jsonl`);
-    assert.ok(await waitForFileLazy(file), "turn written after enabling");
+    assert.ok(await waitForFile(file), "turn written after enabling");
     await drainTranscriptWrites();
     const lines = readFileSync(file, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(lines.length, 2);
@@ -883,6 +776,7 @@ describe("runtime recording override (#935)", () => {
         assert.ok(remaining.includes(`fresh-${i}.jsonl`));
       }
     } finally {
+      rmSync(testDir, { recursive: true, force: true });
       if (savedMaxAge === undefined) delete process.env.PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS;
       else process.env.PI_SIDECAR_TRANSCRIPTS_MAX_AGE_DAYS = savedMaxAge;
       if (savedMaxSize === undefined) delete process.env.PI_SIDECAR_TRANSCRIPTS_MAX_SIZE_MB;
@@ -891,7 +785,7 @@ describe("runtime recording override (#935)", () => {
   });
 });
 
-async function waitForFileLazy(path: string, timeoutMs = 2000): Promise<boolean> {
+async function waitForFile(path: string, timeoutMs = 2000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (existsSync(path)) return true;

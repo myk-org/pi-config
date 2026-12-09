@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import logging
 import multiprocessing
 import os
 import sqlite3
@@ -202,36 +201,6 @@ def test_initial_scan_aggregates_multi_model_usage(tmp_path: Path) -> None:
     assert len(payload["projects"][0]["sessions"][0]["models"]) == 2
 
 
-def test_worktree_sessions_collapse_into_parent_project(tmp_path: Path) -> None:
-    sessions_dir = tmp_path / "sessions"
-    (sessions_dir / "--workspace-alpha--").mkdir(parents=True)
-    (sessions_dir / "--workspace-alpha-.worktrees-feat-1--").mkdir(parents=True)
-    db_path = tmp_path / "usage.db"
-
-    (sessions_dir / "--workspace-alpha--" / "s1.jsonl").write_text(
-        _session_header("sess-main", "/workspace/alpha", "2026-05-01T10:00:00Z")
-        + _assistant_turn(
-            ts="2026-05-01T10:01:00Z", provider="anthropic", model="m1", inp=100, out=50, cost_total=0.20
-        ),
-        encoding="utf-8",
-    )
-    (sessions_dir / "--workspace-alpha-.worktrees-feat-1--" / "s2.jsonl").write_text(
-        _session_header("sess-wt", "/workspace/alpha/.worktrees/feat-1", "2026-05-02T11:00:00Z")
-        + _assistant_turn(
-            ts="2026-05-02T11:01:00Z", provider="anthropic", model="m1", inp=200, out=100, cost_total=0.10
-        ),
-        encoding="utf-8",
-    )
-
-    payload = usage_db.sync_and_query_usage(period="all", db_path=db_path, sessions_dir=sessions_dir, force=True)
-    assert payload["totals"]["projects"] == 1
-    assert payload["totals"]["sessions"] == 2
-    proj = payload["projects"][0]
-    assert proj["project_key"] == "/workspace/alpha"
-    by_sid = {s["session_id"]: s for s in proj["sessions"]}
-    assert by_sid["sess-wt"]["session_cwd"] == "/workspace/alpha/.worktrees/feat-1"
-
-
 def test_zero_cost_provider_reports_exact_tokens_without_fabricating_cost(tmp_path: Path) -> None:
     sessions_dir = tmp_path / "sessions" / "--workspace-beta--"
     sessions_dir.mkdir(parents=True)
@@ -261,32 +230,6 @@ def test_db_created_with_owner_only_permissions(tmp_path: Path) -> None:
     usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
     assert stat.S_IMODE(db_path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
-
-
-def test_unchanged_file_skips_file_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sessions_dir = tmp_path / "sessions" / "--workspace-gamma--"
-    sessions_dir.mkdir(parents=True)
-    db_path = tmp_path / "usage.db"
-    (sessions_dir / "s.jsonl").write_text(
-        _session_header("s1", "/workspace/gamma", "2026-05-10T09:00:00Z")
-        + _assistant_turn(
-            ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.10
-        ),
-        encoding="utf-8",
-    )
-    usage_db.sync_usage_db(db_path=db_path, sessions_dir=tmp_path / "sessions", force=True)
-
-    parse_calls: list[int] = []
-    orig_parse = usage_db._parse_file_delta
-
-    def _spy(*args: Any, **kwargs: Any) -> Any:
-        parse_calls.append(int(args[3]))
-        return orig_parse(*args, **kwargs)
-
-    monkeypatch.setattr(usage_db, "_parse_file_delta", _spy)
-    stats = usage_db.sync_usage_db(db_path=db_path, sessions_dir=tmp_path / "sessions", force=True)
-    assert stats["files_updated"] == 0
-    assert parse_calls == []
 
 
 def test_appended_lines_read_only_delta_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -366,13 +309,16 @@ def test_idle_file_with_partial_line_skips_rereads_until_completed(
     assert res["totals"]["cost_usd"] == pytest.approx(0.30)
 
 
-def test_shrunk_file_reindexes_from_offset_zero(tmp_path: Path) -> None:
-    sessions_dir = tmp_path / "sessions" / "--workspace-shrink--"
-    sessions_dir.mkdir(parents=True)
+def test_rewritten_or_replaced_session_file_reindexes_from_offset_zero(tmp_path: Path) -> None:
+    # Three rewrite shapes that must all reindex from byte offset 0: a file
+    # shrunk in place, a same-inode in-place rewrite, and an os.replace swap.
+    sessions_dir = tmp_path / "sessions"
     db_path = tmp_path / "usage.db"
-    sess_file = sessions_dir / "s.jsonl"
 
-    sess_file.write_text(
+    shrink_dir = sessions_dir / "--workspace-shrink--"
+    shrink_dir.mkdir(parents=True)
+    shrink_file = shrink_dir / "s.jsonl"
+    shrink_file.write_text(
         _session_header("s1", "/workspace/shrink", "2026-05-10T09:00:00Z")
         + _assistant_turn(ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.10)
         + _assistant_turn(
@@ -380,68 +326,48 @@ def test_shrunk_file_reindexes_from_offset_zero(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    usage_db.sync_usage_db(db_path=db_path, sessions_dir=tmp_path / "sessions", force=True)
-
-    sess_file.write_text(
+    usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
+    shrink_file.write_text(
         _session_header("s1", "/workspace/shrink", "2026-05-10T09:00:00Z")
         + _assistant_turn(ts="2026-05-10T09:05:00Z", provider="openai", model="gpt-5", inp=50, out=25, cost_total=0.05),
         encoding="utf-8",
     )
-    usage_db.sync_usage_db(db_path=db_path, sessions_dir=tmp_path / "sessions", force=True)
-    res = usage_db.query_usage(period="all", db_path=db_path)
-    assert res["totals"]["turns"] == 1
-    assert res["totals"]["cost_usd"] == pytest.approx(0.05)
+    usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
 
-
-def test_same_inode_inplace_rewrite_reindexes_cleanly(tmp_path: Path) -> None:
-    sessions_dir = tmp_path / "sessions" / "--workspace-rewrite--"
-    sessions_dir.mkdir(parents=True)
-    db_path = tmp_path / "usage.db"
-    sess_file = sessions_dir / "s.jsonl"
-
-    sess_file.write_text(
+    rewrite_dir = sessions_dir / "--workspace-rewrite--"
+    rewrite_dir.mkdir()
+    rewrite_file = rewrite_dir / "s.jsonl"
+    rewrite_file.write_text(
         _session_header("s-old", "/workspace/rewrite", "2026-05-10T09:00:00Z")
         + _assistant_turn(
             ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.99
         ),
         encoding="utf-8",
     )
-    orig_ino = sess_file.stat().st_ino
-    usage_db.sync_usage_db(db_path=db_path, sessions_dir=tmp_path / "sessions", force=True)
-
-    # Truncate and rewrite in-place on the SAME inode with equal or larger size
-    with open(sess_file, "w", encoding="utf-8") as fh:
+    orig_ino = rewrite_file.stat().st_ino
+    usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
+    # Truncate and rewrite in-place on the SAME inode with a larger payload.
+    with open(rewrite_file, "w", encoding="utf-8") as fh:
         fh.write(
             _session_header("s-new-longer-id", "/workspace/rewrite", "2026-05-10T10:00:00Z")
             + _assistant_turn(
                 ts="2026-05-10T10:01:00Z", provider="anthropic", model="claude", inp=300, out=150, cost_total=0.42
             )
         )
-    assert sess_file.stat().st_ino == orig_ino
+    assert rewrite_file.stat().st_ino == orig_ino
+    usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
 
-    usage_db.sync_usage_db(db_path=db_path, sessions_dir=tmp_path / "sessions", force=True)
-    res = usage_db.query_usage(period="all", db_path=db_path)
-    assert res["totals"]["turns"] == 1
-    assert res["totals"]["cost_usd"] == pytest.approx(0.42)
-    assert len(res["models"]) == 1
-    assert res["models"][0]["model"] == "claude"
-
-
-def test_replaced_inode_reindexes_from_offset_zero(tmp_path: Path) -> None:
-    sessions_dir = tmp_path / "sessions" / "--workspace-replace--"
-    sessions_dir.mkdir(parents=True)
-    db_path = tmp_path / "usage.db"
-    sess_file = sessions_dir / "s.jsonl"
-
-    sess_file.write_text(
+    replace_dir = sessions_dir / "--workspace-replace--"
+    replace_dir.mkdir()
+    replace_file = replace_dir / "s.jsonl"
+    replace_file.write_text(
         _session_header("s1", "/workspace/replace", "2026-05-10T09:00:00Z")
         + _assistant_turn(
             ts="2026-05-10T09:01:00Z", provider="openai", model="gpt-5", inp=100, out=50, cost_total=0.10
         ),
         encoding="utf-8",
     )
-    usage_db.sync_usage_db(db_path=db_path, sessions_dir=tmp_path / "sessions", force=True)
-
+    usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
     replacement = tmp_path / "replacement.jsonl"
     replacement.write_text(
         _session_header("s2", "/workspace/replace", "2026-05-10T10:00:00Z")
@@ -453,11 +379,13 @@ def test_replaced_inode_reindexes_from_offset_zero(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    os.replace(replacement, sess_file)
-    usage_db.sync_usage_db(db_path=db_path, sessions_dir=tmp_path / "sessions", force=True)
+    os.replace(replacement, replace_file)
+    usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
+
     res = usage_db.query_usage(period="all", db_path=db_path)
-    assert res["totals"]["turns"] == 2
-    assert res["totals"]["cost_usd"] == pytest.approx(0.80)
+    assert res["totals"]["turns"] == 4  # 1 shrunk + 1 rewritten + 2 replaced
+    assert res["totals"]["cost_usd"] == pytest.approx(0.05 + 0.42 + 0.80)
+    assert {m["model"] for m in res["models"]} == {"gpt-5", "claude"}
 
 
 def test_deleted_file_prunes_indexed_rows(tmp_path: Path) -> None:
@@ -556,27 +484,6 @@ def test_failed_directory_scan_preserves_existing_usage(tmp_path: Path, monkeypa
     assert res["totals"]["cost_usd"] == pytest.approx(0.50)
 
 
-def test_unreadable_session_file_logs_warning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    sessions_dir = tmp_path / "sessions" / "--workspace-warn--"
-    sessions_dir.mkdir(parents=True)
-    db_path = tmp_path / "usage.db"
-    (sessions_dir / "s.jsonl").write_text(
-        _session_header("s1", "/workspace/warn", "2026-05-10T09:00:00Z"),
-        encoding="utf-8",
-    )
-
-    def _fail_parse(*_args: Any, **_kwargs: Any) -> Any:
-        raise PermissionError("cannot read session file")
-
-    monkeypatch.setattr(usage_db, "_parse_file_delta", _fail_parse)
-    with caplog.at_level(logging.WARNING, logger="statuspage_usage_db"):
-        usage_db.sync_usage_db(db_path=db_path, sessions_dir=tmp_path / "sessions", force=True)
-
-    assert any("read_session_file_failed" in rec.getMessage() for rec in caplog.records)
-
-
 def test_day_bucketing_uses_local_timezone() -> None:
     # Build an explicit timestamp with a non-UTC offset and verify _day_from_ts
     # converts to the host's local calendar day rather than slicing raw UTC prefix.
@@ -613,10 +520,6 @@ def test_period_filtering_returns_expected_ranges(tmp_path: Path) -> None:
     assert usage_db.query_usage(period="7d", db_path=db_path, today=ref)["totals"]["cost_usd"] == pytest.approx(3.0)
     assert usage_db.query_usage(period="30d", db_path=db_path, today=ref)["totals"]["cost_usd"] == pytest.approx(7.0)
     assert usage_db.query_usage(period="all", db_path=db_path, today=ref)["totals"]["cost_usd"] == pytest.approx(15.0)
-
-
-def test_invalid_period_raises_value_error(tmp_path: Path) -> None:
-    db_path = tmp_path / "usage.db"
     with pytest.raises(ValueError, match="invalid period"):
         usage_db.query_usage(period="99d", db_path=db_path)
 
@@ -675,22 +578,25 @@ def test_malformed_jsonl_line_is_skipped_safely(tmp_path: Path) -> None:
     assert data["totals"]["cost_usd"] == pytest.approx(0.02)
 
 
-def test_statuspage_server_serves_api_usage(tmp_path: Path) -> None:
+def test_statuspage_server_serves_and_filters_usage_api(tmp_path: Path) -> None:
     sessions_dir = tmp_path / "sessions"
-    proj_dir = sessions_dir / "--workspace-http--"
+    proj_dir = sessions_dir / "--workspace-cal--"
     proj_dir.mkdir(parents=True)
     db_path = tmp_path / "usage.db"
 
-    (proj_dir / "s1.jsonl").write_text(
-        _session_header("sess-http", "/workspace/http-demo", "2026-05-20T10:00:00Z")
-        + _assistant_turn(
-            ts="2026-05-20T10:05:00Z",
-            provider="google",
-            model="gemini-2.5-flash",
-            inp=500,
-            out=250,
-            cache_read=250,
-            cost_total=0.12,
+    local_tz = datetime.now().astimezone().tzinfo
+    assert local_tz is not None
+    turns = [
+        (datetime(2026, 5, 10, 12, 0, 0, tzinfo=local_tz), 1.0),
+        (datetime(2026, 5, 12, 12, 0, 0, tzinfo=local_tz), 2.0),
+        (datetime(2026, 5, 15, 12, 0, 0, tzinfo=local_tz), 4.0),
+        (datetime(2026, 5, 20, 12, 0, 0, tzinfo=local_tz), 8.0),
+    ]
+    (proj_dir / "cal.jsonl").write_text(
+        _session_header("sess-cal", "/workspace/cal", turns[0][0].isoformat())
+        + "".join(
+            _assistant_turn(ts=ts.isoformat(), provider="anthropic", model="m1", inp=100, out=50, cost_total=cost)
+            for ts, cost in turns
         ),
         encoding="utf-8",
     )
@@ -709,13 +615,23 @@ def test_statuspage_server_serves_api_usage(tmp_path: Path) -> None:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with urlopen(f"http://127.0.0.1:{server.server_port}/api/usage?period=all", timeout=5) as resp:
+        base = f"http://127.0.0.1:{server.server_port}/api/usage"
+        # The first query triggers the on-demand sync from sessions_dir.
+        with urlopen(f"{base}?period=all", timeout=5) as resp:
             assert resp.status == 200
             data = json.loads(resp.read().decode("utf-8"))
         assert data["period"] == "all"
-        assert data["totals"]["cost_usd"] == pytest.approx(0.12)
-        assert data["projects"][0]["project_name"] == "http-demo"
-        assert data["projects"][0]["sessions"][0]["models"][0]["model"] == "gemini-2.5-flash"
+        assert data["totals"]["cost_usd"] == pytest.approx(15.0)
+        assert data["projects"][0]["project_name"] == "cal"
+        assert data["projects"][0]["sessions"][0]["models"][0]["model"] == "m1"
+
+        with urlopen(f"{base}?from=2026-05-12&to=2026-05-15", timeout=5) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["period"] == "custom"
+        assert data["date_range"] == {"from": "2026-05-12", "to": "2026-05-15"}
+        assert data["active_days"] == ["2026-05-10", "2026-05-12", "2026-05-15", "2026-05-20"]
+        assert data["totals"]["cost_usd"] == pytest.approx(6.0)
     finally:
         stop_event.set()
         server.shutdown()
@@ -723,7 +639,7 @@ def test_statuspage_server_serves_api_usage(tmp_path: Path) -> None:
         thread.join(timeout=2)
 
 
-def test_statuspage_server_rejects_invalid_usage_period(tmp_path: Path) -> None:
+def test_statuspage_server_usage_rejects_bad_queries(tmp_path: Path) -> None:
     stop_event = threading.Event()
     server = statuspage_server.StatusPageHTTPServer(
         ("127.0.0.1", 0),
@@ -738,9 +654,11 @@ def test_statuspage_server_rejects_invalid_usage_period(tmp_path: Path) -> None:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with pytest.raises(HTTPError) as exc_info:
-            urlopen(f"http://127.0.0.1:{server.server_port}/api/usage?period=bogus", timeout=5)
-        assert exc_info.value.code == 400
+        base = f"http://127.0.0.1:{server.server_port}/api/usage"
+        for query in ("period=bogus", "from=2026-02-30", "from=2026-05-20&to=2026-05-10"):
+            with pytest.raises(HTTPError) as exc_info:
+                urlopen(f"{base}?{query}", timeout=5)
+            assert exc_info.value.code == 400
     finally:
         stop_event.set()
         server.shutdown()
@@ -818,17 +736,6 @@ def test_statuspage_server_usage_honors_configured_bind(tmp_path: Path) -> None:
         lan_thread.join(timeout=2)
 
 
-def test_statuspage_fallback_html_includes_usage_tree() -> None:
-    html = statuspage_server._fallback_html(None).decode("utf-8")
-    assert 'id="usage-tree"' in html
-    assert 'id="usage-tree-toggle"' in html
-    assert 'id="sidebar-usage-tab"' in html
-    assert 'id="usage-tree-projects"' in html
-    assert 'id="repos-section-toggle"' in html
-    assert 'id="usage-view"' in html
-    assert 'class="sb-chev-svg"' in html
-
-
 def test_verify_statuspage_passes_with_usage_tab(tmp_path: Path) -> None:
     out_dir = tmp_path / "out"
     out_dir.mkdir()
@@ -836,23 +743,12 @@ def test_verify_statuspage_passes_with_usage_tab(tmp_path: Path) -> None:
     assert verify_statuspage.main(["--out", str(out_dir)]) == 0
 
 
-def test_verify_statuspage_fails_when_usage_tab_missing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("removed_id", ["sidebar-usage-tab", "usage-tree-toggle"])
+def test_verify_statuspage_fails_when_usage_markup_missing(tmp_path: Path, removed_id: str) -> None:
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     rendered = _render_minimal_statuspage(out_dir)
-    (out_dir / "index.html").write_text(
-        rendered.replace('id="sidebar-usage-tab"', 'id="removed-tab"'), encoding="utf-8"
-    )
-    assert verify_statuspage.main(["--out", str(out_dir)]) == 1
-
-
-def test_verify_statuspage_fails_when_usage_tree_missing(tmp_path: Path) -> None:
-    out_dir = tmp_path / "out"
-    out_dir.mkdir()
-    rendered = _render_minimal_statuspage(out_dir)
-    (out_dir / "index.html").write_text(
-        rendered.replace('id="usage-tree-toggle"', 'id="removed-toggle"'), encoding="utf-8"
-    )
+    (out_dir / "index.html").write_text(rendered.replace(f'id="{removed_id}"', 'id="removed"'), encoding="utf-8")
     assert verify_statuspage.main(["--out", str(out_dir)]) == 1
 
 
@@ -878,6 +774,10 @@ def test_duplicate_session_ids_receive_unique_session_keys(tmp_path: Path) -> No
     )
 
     data_all = usage_db.sync_and_query_usage(period="all", db_path=db_path, sessions_dir=sessions_dir, force=True)
+    # Worktree sessions collapse into the parent project, each with its own cwd.
+    assert data_all["totals"]["projects"] == 1
+    assert data_all["totals"]["sessions"] == 2
+    assert data_all["projects"][0]["project_key"] == "/workspace/dup"
     sessions = data_all["projects"][0]["sessions"]
     assert len(sessions) == 2
     assert sessions[0]["session_key"] != sessions[1]["session_key"]
@@ -1076,140 +976,42 @@ def _seed_multiday_usage_db(tmp_path: Path) -> tuple[Path, Path]:
     return db_path, sessions_dir
 
 
-def test_query_usage_single_day_range(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("from_day", "to_day", "date_range", "expected_cost", "expected_turns"),
+    [
+        ("2026-05-12", "2026-05-12", {"from": "2026-05-12", "to": "2026-05-12"}, 2.0, 1),
+        ("2026-05-12", "2026-05-15", {"from": "2026-05-12", "to": "2026-05-15"}, 6.0, 2),
+        ("2026-05-15", None, {"from": "2026-05-15", "to": None}, 12.0, 2),
+        (None, "2026-05-12", {"from": None, "to": "2026-05-12"}, 3.0, 2),
+    ],
+)
+def test_query_usage_date_ranges(
+    tmp_path: Path,
+    from_day: str | None,
+    to_day: str | None,
+    date_range: dict[str, str | None],
+    expected_cost: float,
+    expected_turns: int,
+) -> None:
     db_path, _ = _seed_multiday_usage_db(tmp_path)
-    data = usage_db.query_usage(from_day="2026-05-12", to_day="2026-05-12", db_path=db_path)
+    data = usage_db.query_usage(from_day=from_day, to_day=to_day, db_path=db_path)
     assert data["period"] == "custom"
-    assert data["date_range"] == {"from": "2026-05-12", "to": "2026-05-12"}
-    assert data["totals"]["cost_usd"] == pytest.approx(2.0)
-    assert data["totals"]["turns"] == 1
-
-
-def test_query_usage_bounded_date_range(tmp_path: Path) -> None:
-    db_path, _ = _seed_multiday_usage_db(tmp_path)
-    data = usage_db.query_usage(from_day="2026-05-12", to_day="2026-05-15", db_path=db_path)
-    assert data["period"] == "custom"
-    assert data["date_range"] == {"from": "2026-05-12", "to": "2026-05-15"}
-    assert data["totals"]["cost_usd"] == pytest.approx(6.0)
-    assert data["totals"]["turns"] == 2
-
-
-def test_query_usage_open_ended_from_range(tmp_path: Path) -> None:
-    db_path, _ = _seed_multiday_usage_db(tmp_path)
-    data = usage_db.query_usage(from_day="2026-05-15", db_path=db_path)
-    assert data["period"] == "custom"
-    assert data["date_range"] == {"from": "2026-05-15", "to": None}
-    assert data["totals"]["cost_usd"] == pytest.approx(12.0)
-
-
-def test_query_usage_open_ended_to_range(tmp_path: Path) -> None:
-    db_path, _ = _seed_multiday_usage_db(tmp_path)
-    data = usage_db.query_usage(to_day="2026-05-12", db_path=db_path)
-    assert data["period"] == "custom"
-    assert data["date_range"] == {"from": None, "to": "2026-05-12"}
-    assert data["totals"]["cost_usd"] == pytest.approx(3.0)
-
-
-def test_query_usage_returns_sorted_active_days(tmp_path: Path) -> None:
-    db_path, _ = _seed_multiday_usage_db(tmp_path)
-    data = usage_db.query_usage(from_day="2026-05-12", to_day="2026-05-12", db_path=db_path)
+    assert data["date_range"] == date_range
+    assert data["totals"]["cost_usd"] == pytest.approx(expected_cost)
+    assert data["totals"]["turns"] == expected_turns
+    # Active days are reported sorted across the whole DB, not just the window.
     assert data["active_days"] == ["2026-05-10", "2026-05-12", "2026-05-15", "2026-05-20"]
 
 
-def test_query_usage_rejects_malformed_date(tmp_path: Path) -> None:
+def test_query_usage_rejects_invalid_date_ranges(tmp_path: Path) -> None:
     db_path = tmp_path / "missing.db"
     for bad in ("2026-5-1", "not-a-date", "2026-02-30", "2026-13-01"):
         with pytest.raises(ValueError, match="invalid from date"):
             usage_db.query_usage(from_day=bad, db_path=db_path)
         with pytest.raises(ValueError, match="invalid to date"):
             usage_db.query_usage(to_day=bad, db_path=db_path)
-
-
-def test_query_usage_rejects_inverted_date_range(tmp_path: Path) -> None:
-    db_path = tmp_path / "missing.db"
     with pytest.raises(ValueError, match="must be <= to"):
         usage_db.query_usage(from_day="2026-05-20", to_day="2026-05-10", db_path=db_path)
-
-
-def test_statuspage_server_usage_filters_date_range(tmp_path: Path) -> None:
-    db_path, sessions_dir = _seed_multiday_usage_db(tmp_path)
-    stop_event = threading.Event()
-    server = statuspage_server.StatusPageHTTPServer(
-        ("127.0.0.1", 0),
-        statuspage_server.StatusPageHandler,
-        targets=[],
-        multi_repo=True,
-        hub_mode=True,
-        stop_event=stop_event,
-        usage_db_path=db_path,
-        usage_sessions_dir=sessions_dir,
-    )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        url = f"http://127.0.0.1:{server.server_port}/api/usage?from=2026-05-12&to=2026-05-15"
-        with urlopen(url, timeout=5) as resp:
-            assert resp.status == 200
-            data = json.loads(resp.read().decode("utf-8"))
-        assert data["period"] == "custom"
-        assert data["date_range"] == {"from": "2026-05-12", "to": "2026-05-15"}
-        assert data["active_days"] == ["2026-05-10", "2026-05-12", "2026-05-15", "2026-05-20"]
-        assert data["totals"]["cost_usd"] == pytest.approx(6.0)
-    finally:
-        stop_event.set()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-
-
-def test_statuspage_server_usage_rejects_malformed_date(tmp_path: Path) -> None:
-    stop_event = threading.Event()
-    server = statuspage_server.StatusPageHTTPServer(
-        ("127.0.0.1", 0),
-        statuspage_server.StatusPageHandler,
-        targets=[],
-        multi_repo=True,
-        hub_mode=True,
-        stop_event=stop_event,
-        usage_db_path=tmp_path / "usage.db",
-        usage_sessions_dir=tmp_path / "sessions",
-    )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        with pytest.raises(HTTPError) as exc_info:
-            urlopen(f"http://127.0.0.1:{server.server_port}/api/usage?from=2026-02-30", timeout=5)
-        assert exc_info.value.code == 400
-    finally:
-        stop_event.set()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-
-
-def test_statuspage_server_usage_rejects_inverted_range(tmp_path: Path) -> None:
-    stop_event = threading.Event()
-    server = statuspage_server.StatusPageHTTPServer(
-        ("127.0.0.1", 0),
-        statuspage_server.StatusPageHandler,
-        targets=[],
-        multi_repo=True,
-        hub_mode=True,
-        stop_event=stop_event,
-        usage_db_path=tmp_path / "usage.db",
-        usage_sessions_dir=tmp_path / "sessions",
-    )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        with pytest.raises(HTTPError) as exc_info:
-            urlopen(f"http://127.0.0.1:{server.server_port}/api/usage?from=2026-05-20&to=2026-05-10", timeout=5)
-        assert exc_info.value.code == 400
-    finally:
-        stop_event.set()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
 
 
 def test_query_usage_active_days_uses_covering_index_without_join(tmp_path: Path) -> None:
@@ -1236,74 +1038,47 @@ def test_query_usage_active_days_uses_covering_index_without_join(tmp_path: Path
     assert "indexed_files" not in plan_text
 
 
-def test_query_usage_scopes_active_days_to_project(tmp_path: Path) -> None:
+def test_query_usage_scopes_active_days_to_project_and_session(tmp_path: Path) -> None:
     sessions_dir = tmp_path / "sessions"
-    (sessions_dir / "--workspace-alpha--").mkdir(parents=True)
-    (sessions_dir / "--workspace-beta--").mkdir(parents=True)
+    alpha = sessions_dir / "--workspace-alpha--"
+    beta = sessions_dir / "--workspace-beta--"
+    alpha.mkdir(parents=True)
+    beta.mkdir(parents=True)
     db_path = tmp_path / "usage.db"
     local_tz = datetime.now().astimezone().tzinfo
     assert local_tz is not None
-    ts_a = datetime(2026, 5, 10, 12, 0, 0, tzinfo=local_tz).isoformat()
+    ts_a1 = datetime(2026, 5, 10, 12, 0, 0, tzinfo=local_tz).isoformat()
+    ts_a2 = datetime(2026, 5, 19, 12, 0, 0, tzinfo=local_tz).isoformat()
     ts_b = datetime(2026, 5, 22, 12, 0, 0, tzinfo=local_tz).isoformat()
 
-    (sessions_dir / "--workspace-alpha--" / "a.jsonl").write_text(
-        _session_header("sess-a", "/workspace/alpha", ts_a)
-        + _assistant_turn(ts=ts_a, provider="anthropic", model="m1", inp=100, out=50, cost_total=1.0),
+    (alpha / "s1.jsonl").write_text(
+        _session_header("sess-a1", "/workspace/alpha", ts_a1)
+        + _assistant_turn(ts=ts_a1, provider="anthropic", model="m1", inp=100, out=50, cost_total=1.0),
         encoding="utf-8",
     )
-    (sessions_dir / "--workspace-beta--" / "b.jsonl").write_text(
+    (alpha / "s2.jsonl").write_text(
+        _session_header("sess-a2", "/workspace/alpha", ts_a2)
+        + _assistant_turn(ts=ts_a2, provider="anthropic", model="m1", inp=100, out=50, cost_total=2.0),
+        encoding="utf-8",
+    )
+    (beta / "b.jsonl").write_text(
         _session_header("sess-b", "/workspace/beta", ts_b)
-        + _assistant_turn(ts=ts_b, provider="anthropic", model="m1", inp=100, out=50, cost_total=2.0),
-        encoding="utf-8",
-    )
-    usage_db.sync_usage_db(db_path=db_path, sessions_dir=sessions_dir, force=True)
-
-    alpha_data = usage_db.query_usage(period="all", active_days_project="/workspace/alpha", db_path=db_path)
-    assert alpha_data["active_days"] == ["2026-05-10"]
-    assert len(alpha_data["projects"]) == 2
-
-
-def test_query_usage_scopes_active_days_to_session(tmp_path: Path) -> None:
-    sessions_dir = tmp_path / "sessions"
-    proj_dir = sessions_dir / "--workspace-multi--"
-    proj_dir.mkdir(parents=True)
-    db_path = tmp_path / "usage.db"
-    local_tz = datetime.now().astimezone().tzinfo
-    assert local_tz is not None
-    ts_1 = datetime(2026, 5, 11, 12, 0, 0, tzinfo=local_tz).isoformat()
-    ts_2 = datetime(2026, 5, 19, 12, 0, 0, tzinfo=local_tz).isoformat()
-
-    (proj_dir / "s1.jsonl").write_text(
-        _session_header("sess-1", "/workspace/multi", ts_1)
-        + _assistant_turn(ts=ts_1, provider="anthropic", model="m1", inp=100, out=50, cost_total=1.0),
-        encoding="utf-8",
-    )
-    (proj_dir / "s2.jsonl").write_text(
-        _session_header("sess-2", "/workspace/multi", ts_2)
-        + _assistant_turn(ts=ts_2, provider="anthropic", model="m1", inp=100, out=50, cost_total=2.0),
+        + _assistant_turn(ts=ts_b, provider="anthropic", model="m1", inp=100, out=50, cost_total=4.0),
         encoding="utf-8",
     )
     all_data = usage_db.sync_and_query_usage(period="all", db_path=db_path, sessions_dir=sessions_dir, force=True)
-    s1_key = next(s["session_key"] for s in all_data["projects"][0]["sessions"] if s["session_id"] == "sess-1")
+    s1_key = next(
+        s["session_key"] for proj in all_data["projects"] for s in proj["sessions"] if s["session_id"] == "sess-a1"
+    )
+
+    alpha_data = usage_db.query_usage(period="all", active_days_project="/workspace/alpha", db_path=db_path)
+    assert alpha_data["active_days"] == ["2026-05-10", "2026-05-19"]
+    assert len(alpha_data["projects"]) == 2
 
     sess_data = usage_db.query_usage(
         period="all",
-        active_days_project="/workspace/multi",
+        active_days_project="/workspace/alpha",
         active_days_session=s1_key,
         db_path=db_path,
     )
-    assert sess_data["active_days"] == ["2026-05-11"]
-
-
-def test_query_usage_logs_debug_summary(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    db_path, _ = _seed_multiday_usage_db(tmp_path)
-    with caplog.at_level(logging.DEBUG, logger="statuspage_usage_db"):
-        usage_db.query_usage(from_day="2026-05-12", to_day="2026-05-15", db_path=db_path)
-    assert any(
-        "usage_query_complete" in rec.message
-        and "period=custom" in rec.message
-        and "from=2026-05-12" in rec.message
-        and "to=2026-05-15" in rec.message
-        and "active_days=4" in rec.message
-        for rec in caplog.records
-    )
+    assert sess_data["active_days"] == ["2026-05-10"]

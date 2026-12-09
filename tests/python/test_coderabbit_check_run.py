@@ -106,29 +106,20 @@ class TestFindCoderabbitCheckRun:
         assert found["id"] == 77
         assert found["head_sha"] == _SHA
 
-    def test_ignores_non_coderabbit_app_with_same_name(self) -> None:
+    def test_ignores_impostor_check_runs(self) -> None:
+        """Only the CodeRabbit app slug AND check name match; anything else is ignored."""
         impostor = _make_check_run(run_id=10, name=CODERABBIT_CHECK_NAME, app_slug="other-app")
-        with patch.object(
-            utils,
-            "run_gh_api_result",
-            side_effect=[({"head": {"sha": _SHA}}, ""), ({"check_runs": [impostor]}, "")],
-        ):
-            found, err = find_coderabbit_check_run("owner/repo", 1)
-
-        assert found is None
-        assert err == ""
-
-    def test_ignores_coderabbit_app_with_different_name(self) -> None:
         other = _make_check_run(run_id=11, name="CodeRabbit Finishing Touches", app_slug=CODERABBIT_APP_SLUG)
-        with patch.object(
-            utils,
-            "run_gh_api_result",
-            side_effect=[({"head": {"sha": _SHA}}, ""), ({"check_runs": [other]}, "")],
-        ):
-            found, err = find_coderabbit_check_run("owner/repo", 1)
+        for run in (impostor, other):
+            with patch.object(
+                utils,
+                "run_gh_api_result",
+                side_effect=[({"head": {"sha": _SHA}}, ""), ({"check_runs": [run]}, "")],
+            ):
+                found, err = find_coderabbit_check_run("owner/repo", 1)
 
-        assert found is None
-        assert err == ""
+            assert found is None
+            assert err == ""
 
     def test_newer_success_supersedes_older_neutral_rate_limited_run(self) -> None:
         older_neutral = _make_check_run(
@@ -240,28 +231,26 @@ class TestFindCoderabbitCheckRun:
         assert found is None
         assert err == ""
 
-    def test_returns_error_on_pr_api_failure(self) -> None:
+    def test_returns_error_on_api_failures(self) -> None:
+        # PR metadata API failure
         with patch.object(utils, "run_gh_api_result", return_value=(None, "HTTP 502")):
             found, err = find_coderabbit_check_run("owner/repo", 1)
-
         assert found is None
         assert "HTTP 502" in err
 
-    def test_returns_error_when_pr_head_sha_missing(self) -> None:
+        # PR head sha missing
         with patch.object(utils, "run_gh_api_result", return_value=({"head": {}}, "")):
             found, err = find_coderabbit_check_run("owner/repo", 1)
-
         assert found is None
         assert err != ""
 
-    def test_returns_error_on_check_runs_api_failure(self) -> None:
+        # Check-runs API failure
         with patch.object(
             utils,
             "run_gh_api_result",
             side_effect=[({"head": {"sha": _SHA}}, ""), (None, "rate limit exceeded")],
         ):
             found, err = find_coderabbit_check_run("owner/repo", 1)
-
         assert found is None
         assert "rate limit exceeded" in err
 
@@ -280,26 +269,16 @@ class TestFindRateLimitReplyComment:
         assert found is not None
         assert found["id"] == 11
 
-    def test_rejects_stale_reply_older_than_300s_before_completed_at(self) -> None:
+    def test_rejects_replies_outside_the_300s_window(self) -> None:
+        """Replies older than 300s before or later than 300s after completed_at are rejected."""
         stale = _make_comment(comment_id=10, created_at="2026-04-01T09:55:59Z")
-        found, err = find_rate_limit_reply_comment(
-            "owner/repo",
-            6743,
-            completed_at="2026-04-01T10:01:00Z",
-            comments=[stale],
-        )
-
-        assert found is None
-        assert err == ""
-
-    def test_rejects_future_reply_after_300s_lookahead_from_completed_at(self) -> None:
         just_past = _make_comment(comment_id=12, created_at="2026-04-01T10:06:01Z")
         much_later = _make_comment(comment_id=13, created_at="2026-04-01T12:01:00Z")
         found, err = find_rate_limit_reply_comment(
             "owner/repo",
             6743,
             completed_at="2026-04-01T10:01:00Z",
-            comments=[just_past, much_later],
+            comments=[stale, just_past, much_later],
         )
 
         assert found is None
@@ -318,30 +297,21 @@ class TestFindRateLimitReplyComment:
         assert found is not None
         assert found["id"] == 14
 
-    def test_ignores_summary_comment_even_when_mentioning_rate_limit(self) -> None:
+    def test_ignores_summary_and_unrelated_comments(self) -> None:
+        """Summary comments (even mentioning rate limit), human comments, and
+        non-rate-limit bot replies are all ignored."""
         summary = _make_comment(
             comment_id=20,
             body=f"{SUMMARY_MARKER}\nNote: previous rate limit cleared.",
             created_at="2026-04-01T10:00:50Z",
         )
-        found, err = find_rate_limit_reply_comment(
-            "owner/repo",
-            1,
-            completed_at="2026-04-01T10:01:00Z",
-            comments=[summary],
-        )
-
-        assert found is None
-        assert err == ""
-
-    def test_ignores_non_coderabbit_comments_and_non_rate_limit_replies(self) -> None:
         human = _make_comment(comment_id=30, login="octocat", body="Rate limit hit? Wait 10 minutes.")
         normal_reply = _make_comment(comment_id=31, login=CODERABBIT_BOT_LOGIN, body="Review triggered.")
         found, err = find_rate_limit_reply_comment(
             "owner/repo",
             1,
             completed_at="2026-04-01T10:01:00Z",
-            comments=[human, normal_reply],
+            comments=[summary, human, normal_reply],
         )
 
         assert found is None
@@ -469,7 +439,10 @@ class TestDetectRateLimitAndRunCheck:
         assert payload["wait_seconds"] == 1200
         assert "fallback" not in payload
 
-    def test_detect_rate_limit_sets_wait_reference_at_to_reply_created_at(self) -> None:
+    def test_detect_rate_limit_derives_wait_reference_at(self) -> None:
+        """The wait reference is the reply's created_at when a reply carries the
+        wait, and completed_at for output-embedded waits and the fallback."""
+        # A reply comment with a parsed wait -> reference is the reply's created_at.
         check_run = _make_check_run(
             run_id=9012,
             conclusion="neutral",
@@ -495,7 +468,8 @@ class TestDetectRateLimitAndRunCheck:
         assert status.updated_at == "2026-04-01T10:01:00Z"
         assert status.wait_reference_at == "2026-04-01T09:59:00Z"
 
-    def test_detect_rate_limit_sets_wait_reference_at_to_completed_at_for_output_wait(self) -> None:
+        # A wait embedded in the check-run output -> reference is completed_at,
+        # and the reply comment fetch is skipped entirely.
         check_run = _make_check_run(
             run_id=9013,
             conclusion="neutral",
@@ -504,7 +478,10 @@ class TestDetectRateLimitAndRunCheck:
             text="Your next included review will be available in 25 minutes.",
             completed_at="2026-04-01T10:01:00Z",
         )
-        with patch.object(rate_limit, "_find_coderabbit_check_run", return_value=(check_run, "")):
+        with (
+            patch.object(rate_limit, "_find_coderabbit_check_run", return_value=(check_run, "")),
+            patch.object(rate_limit, "_find_rate_limit_reply_comment") as mock_find_reply,
+        ):
             status, err = detect_rate_limit("owner/repo", 1)
 
         assert err == ""
@@ -512,8 +489,9 @@ class TestDetectRateLimitAndRunCheck:
         assert status.parsed_wait_seconds == 1500
         assert status.updated_at == "2026-04-01T10:01:00Z"
         assert status.wait_reference_at == "2026-04-01T10:01:00Z"
+        mock_find_reply.assert_not_called()
 
-    def test_detect_rate_limit_sets_wait_reference_at_to_completed_at_on_fallback(self) -> None:
+        # Fallback (no reply, no parsed wait) -> reference is completed_at.
         check_run = _make_check_run(
             run_id=9014,
             conclusion="neutral",
@@ -560,10 +538,12 @@ class TestDetectRateLimitAndRunCheck:
         assert payload["updated_at"] == "2026-04-01T10:01:00Z"
         assert "fallback" not in payload
 
-    def test_neutral_rate_limited_without_reply_uses_fallback_from_completed_at(
+    def test_neutral_rate_limited_degrades_to_completed_at_fallback(
         self,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
+        """Without a usable reply (missing, stale, or API error), the wait falls
+        back to the 1-hour window minus elapsed time since completed_at."""
         now = datetime(2026, 4, 1, 10, 41, 0, tzinfo=UTC)
         completed_at = (now - timedelta(minutes=40)).isoformat()
         check_run = _make_check_run(run_id=9002, conclusion="neutral", completed_at=completed_at)
@@ -581,13 +561,9 @@ class TestDetectRateLimitAndRunCheck:
         assert payload["wait_seconds"] == 1200  # 3600 - 40*60
         assert payload["check_run_id"] == 9002
 
-    def test_neutral_rate_limited_with_stale_reply_degrades_to_fallback(
-        self,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
+        # A stale reply (outside the lookback window) also degrades to the fallback.
         now = datetime(2026, 4, 1, 10, 11, 0, tzinfo=UTC)
-        completed_at = "2026-04-01T10:01:00Z"
-        check_run = _make_check_run(run_id=9003, conclusion="neutral", completed_at=completed_at)
+        check_run = _make_check_run(run_id=9003, conclusion="neutral", completed_at="2026-04-01T10:01:00Z")
         stale_reply = _make_comment(
             comment_id=3,
             body="Rate limit exceeded. Please wait **5 minutes and 0 seconds**.",
@@ -606,11 +582,7 @@ class TestDetectRateLimitAndRunCheck:
         assert payload["fallback"] is True
         assert payload["wait_seconds"] == 3000  # 3600 - 10*60
 
-    def test_neutral_rate_limited_with_reply_api_error_degrades_to_fallback(
-        self,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        now = datetime(2026, 4, 1, 10, 11, 0, tzinfo=UTC)
+        # A reply-comment API error also degrades to the fallback.
         check_run = _make_check_run(run_id=9004, conclusion="neutral", completed_at="2026-04-01T10:01:00Z")
         with (
             patch.object(rate_limit, "_find_coderabbit_check_run", return_value=(check_run, "")),
@@ -624,26 +596,6 @@ class TestDetectRateLimitAndRunCheck:
         assert payload["rate_limited"] is True
         assert payload["fallback"] is True
         assert payload["wait_seconds"] == 3000
-
-    def test_neutral_with_wait_in_output_skips_reply_comment_fetch(self) -> None:
-        check_run = _make_check_run(
-            run_id=9005,
-            conclusion="neutral",
-            title="Review rate limited",
-            summary="Rate limit hit.",
-            text="Your next included review will be available in 25 minutes.",
-        )
-        with (
-            patch.object(rate_limit, "_find_coderabbit_check_run", return_value=(check_run, "")),
-            patch.object(rate_limit, "_find_rate_limit_reply_comment") as mock_find_reply,
-        ):
-            status, err = detect_rate_limit("owner/repo", 1)
-
-        assert err == ""
-        assert status is not None
-        assert status.rate_limited is True
-        assert status.parsed_wait_seconds == 1500
-        mock_find_reply.assert_not_called()
 
     def test_success_conclusion_is_not_rate_limited_even_with_old_rate_limit_comments(
         self,
@@ -672,59 +624,47 @@ class TestDetectRateLimitAndRunCheck:
             "title": "Review completed",
         }
 
-    def test_skipped_conclusion_is_not_rate_limited(self, capsys: pytest.CaptureFixture[str]) -> None:
-        check_run = _make_check_run(run_id=9007, conclusion="skipped", title="Review skipped", summary="Draft PR")
-        with patch.object(rate_limit, "_find_coderabbit_check_run", return_value=(check_run, "")):
-            rc = run_check("owner/repo", 1)
+    def test_other_conclusions_are_not_rate_limited(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """Skipped, in-progress, and neutral-without-rate-limit-text runs are not rate limited."""
+        cases = [
+            (_make_check_run(run_id=9007, conclusion="skipped", title="Review skipped", summary="Draft PR"), "skipped"),
+            (
+                _make_check_run(
+                    run_id=9008,
+                    status="in_progress",
+                    conclusion=None,
+                    title="Review in progress",
+                    summary="",
+                    completed_at=None,
+                ),
+                None,
+            ),
+            (
+                _make_check_run(
+                    run_id=9009,
+                    conclusion="neutral",
+                    title="Reviews paused",
+                    summary="Auto-paused after too many commits.",
+                ),
+                "neutral",
+            ),
+        ]
+        for check_run, expected_conclusion in cases:
+            with patch.object(rate_limit, "_find_coderabbit_check_run", return_value=(check_run, "")):
+                rc = run_check("owner/repo", 1)
 
-        assert rc == 0
-        payload = json.loads(capsys.readouterr().out)
-        assert payload["rate_limited"] is False
-        assert payload["conclusion"] == "skipped"
+            assert rc == 0
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["rate_limited"] is False
+            assert payload["conclusion"] == expected_conclusion
 
-    def test_in_progress_run_is_not_rate_limited(self, capsys: pytest.CaptureFixture[str]) -> None:
-        check_run = _make_check_run(
-            run_id=9008,
-            status="in_progress",
-            conclusion=None,
-            title="Review in progress",
-            summary="",
-            completed_at=None,
-        )
-        with patch.object(rate_limit, "_find_coderabbit_check_run", return_value=(check_run, "")):
-            rc = run_check("owner/repo", 1)
-
-        assert rc == 0
-        payload = json.loads(capsys.readouterr().out)
-        assert payload["rate_limited"] is False
-        assert payload["conclusion"] is None
-
-    def test_neutral_without_rate_limit_text_is_not_rate_limited(self, capsys: pytest.CaptureFixture[str]) -> None:
-        check_run = _make_check_run(
-            run_id=9009,
-            conclusion="neutral",
-            title="Reviews paused",
-            summary="Auto-paused after too many commits.",
-        )
-        with patch.object(rate_limit, "_find_coderabbit_check_run", return_value=(check_run, "")):
-            rc = run_check("owner/repo", 1)
-
-        assert rc == 0
-        payload = json.loads(capsys.readouterr().out)
-        assert payload["rate_limited"] is False
-        assert payload["conclusion"] == "neutral"
-
-    def test_no_coderabbit_check_run_outputs_minimal_false_json(self, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_missing_check_run_and_api_failure_outputs(self, capsys: pytest.CaptureFixture[str]) -> None:
         with patch.object(rate_limit, "_find_coderabbit_check_run", return_value=(None, "")):
             rc = run_check("owner/repo", 1)
 
         assert rc == 0
         assert json.loads(capsys.readouterr().out) == {"rate_limited": False}
 
-    def test_api_failure_exits_1_with_stderr_error_and_empty_stdout(
-        self,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
         with patch.object(rate_limit, "_find_coderabbit_check_run", return_value=(None, "GitHub API error: 500")):
             rc = run_check("owner/repo", 1)
 

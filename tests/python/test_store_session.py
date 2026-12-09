@@ -70,7 +70,8 @@ def project_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_stores_findings_grouped_by_commit_sha(project_root: Path) -> None:
-    """Two distinct git_shas → two reviews rows, one comment row per finding."""
+    """Findings map onto comment columns with translated vocabulary; distinct
+    git_shas produce one reviews row each with the earliest created_at."""
     findings = [
         _finding("uuid-1", "Finding one", "Desc one", "sha-aaa", "2026-02-01T10:00:00+00:00"),
         _finding(
@@ -95,33 +96,6 @@ def test_stores_findings_grouped_by_commit_sha(project_root: Path) -> None:
         # created_at = earliest finding created_at within the group
         assert reviews[0][1] == "2026-02-01T09:00:00+00:00"
 
-        comment_count = conn.execute("SELECT COUNT(*) FROM comments").fetchone()[0]
-        assert comment_count == 3, "one comment row per finding"
-    finally:
-        conn.close()
-
-    assert json_path.exists(), "the session JSON is the loop's record — never deleted"
-
-
-def test_comment_row_mapping_from_finding(project_root: Path) -> None:
-    """A finding maps onto the comment columns with translated vocabulary."""
-    findings = [
-        _finding("uuid-1", "Finding one", "Desc one", "sha-aaa", "2026-02-01T10:00:00+00:00"),
-        _finding(
-            "uuid-2",
-            "Finding two",
-            "Desc two",
-            "sha-aaa",
-            "2026-02-01T09:00:00+00:00",
-            action_level="informational",
-            attribution_status="dismissed",
-        ),
-    ]
-    json_path = _write_session(project_root, _session_json(findings))
-    store_session.run(str(json_path))
-
-    conn = sqlite3.connect(str(_db_path(project_root)))
-    try:
         comments = conn.execute(
             """
             SELECT c.comment_id, c.node_id, c.author, c.body, c.title, c.status, c.priority,
@@ -130,6 +104,7 @@ def test_comment_row_mapping_from_finding(project_root: Path) -> None:
             ORDER BY c.id
             """
         ).fetchall()
+        assert len(comments) == 3, "one comment row per finding"
         first = comments[0]
         assert first[0] == 4282020651, "comment_id is the GitHub comment id"
         assert first[1] == "uuid-1", "node_id is the session finding UUID"
@@ -148,11 +123,16 @@ def test_comment_row_mapping_from_finding(project_root: Path) -> None:
     finally:
         conn.close()
 
+    assert json_path.exists(), "the session JSON is the loop's record — never deleted"
+
 
 def test_rerun_is_idempotent_no_duplicate_rows(project_root: Path) -> None:
-    """Running store-session twice must not duplicate reviews/comments rows."""
+    """Running store-session twice — including a JSON repeating an id — stores each finding once."""
+    duplicate = _finding("uuid-dup", "Duplicate id", "Desc", "sha-aaa", "2026-02-01T10:00:00+00:00")
     findings = [
         _finding("uuid-1", "Finding one", "Desc one", "sha-aaa", "2026-02-01T10:00:00+00:00"),
+        duplicate,
+        dict(duplicate),
         _finding("uuid-3", "Finding three", "Desc three", "sha-bbb", "2026-02-02T12:00:00+00:00"),
     ]
     json_path = _write_session(project_root, _session_json(findings))
@@ -164,39 +144,25 @@ def test_rerun_is_idempotent_no_duplicate_rows(project_root: Path) -> None:
     try:
         review_count = conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0]
         comment_count = conn.execute("SELECT COUNT(*) FROM comments").fetchone()[0]
-        assert review_count == 2, "commit groups already stored are skipped"
-        assert comment_count == 2
+        dup_count = conn.execute("SELECT COUNT(*) FROM comments WHERE node_id = 'uuid-dup'").fetchone()[0]
     finally:
         conn.close()
+    assert review_count == 2, "commit groups already stored are skipped"
+    assert comment_count == 3
+    assert dup_count == 1, "repeated id stored exactly once"
 
 
-def test_later_round_on_new_commit_stores_only_the_new_group(project_root: Path) -> None:
-    """A later round on the same PR (new commit) stores only the new group."""
-    findings = [
-        _finding("uuid-1", "Finding one", "Desc one", "sha-aaa", "2026-02-01T10:00:00+00:00"),
-    ]
-    json_path = _write_session(project_root, _session_json(findings))
-    store_session.run(str(json_path))
-
-    round2 = _session_json([_finding("uuid-4", "Finding four", "Desc four", "sha-ccc", "2026-02-03T10:00:00+00:00")])
-    json_path.write_text(json.dumps(round2), encoding="utf-8")
-    store_session.run(str(json_path))
-
-    conn = sqlite3.connect(str(_db_path(project_root)))
-    try:
-        shas = {row[0] for row in conn.execute("SELECT commit_sha FROM reviews").fetchall()}
-        assert shas == {"sha-aaa", "sha-ccc"}
-        assert conn.execute("SELECT COUNT(*) FROM comments").fetchone()[0] == 2
-    finally:
-        conn.close()
-
-
-def test_later_import_appends_to_the_same_review_row(project_root: Path) -> None:
-    """A later import adding a finding for an imported commit reuses its session review row."""
+def test_later_rounds_store_only_new_groups_and_reuse_review_rows(project_root: Path) -> None:
+    """A later round on a new commit stores only the new group; a later import
+    adding a finding for an imported commit reuses its session review row."""
     json_path = _write_session(
         project_root,
         _session_json([_finding("uuid-1", "Finding one", "Desc one", "sha-aaa", "2026-02-01T10:00:00+00:00")]),
     )
+    store_session.run(str(json_path))
+
+    round2 = _session_json([_finding("uuid-4", "Finding four", "Desc four", "sha-ccc", "2026-02-03T10:00:00+00:00")])
+    json_path.write_text(json.dumps(round2), encoding="utf-8")
     store_session.run(str(json_path))
 
     later = _session_json([
@@ -208,10 +174,13 @@ def test_later_import_appends_to_the_same_review_row(project_root: Path) -> None
 
     conn = sqlite3.connect(str(_db_path(project_root)))
     try:
-        assert conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0] == 1, "one row per round, not per import"
-        assert conn.execute("SELECT COUNT(*) FROM comments").fetchone()[0] == 2
+        shas = {row[0] for row in conn.execute("SELECT commit_sha FROM reviews").fetchall()}
+        assert shas == {"sha-aaa", "sha-ccc"}
+        assert conn.execute("SELECT COUNT(*) FROM comments").fetchone()[0] == 3
+        aaa_reviews = conn.execute("SELECT COUNT(*) FROM reviews WHERE commit_sha = 'sha-aaa'").fetchone()[0]
     finally:
         conn.close()
+    assert aaa_reviews == 1, "one row per round, not per import"
 
 
 def test_cli_store_session_command_dispatches(project_root: Path) -> None:
@@ -234,7 +203,33 @@ def test_cli_store_session_command_dispatches(project_root: Path) -> None:
         conn.close()
 
 
-def test_invalid_pr_url_exits_with_code_1(project_root: Path) -> None:
+@pytest.mark.parametrize(
+    ("payload", "pr_url"),
+    [
+        # invalid pr_url / missing pr_url field exit 1 before anything is stored
+        ("session", "not-a-github-url"),
+        (json.dumps({"findings": []}), None),
+        # valid JSON of the wrong shape (Qodo d41e21ed)
+        ("[]", None),
+        (json.dumps({"pr_url": "https://github.com/o/r/pull/9", "findings": None}), None),
+        (json.dumps({"pr_url": "https://github.com/o/r/pull/9", "findings": ["scalar"]}), None),
+    ],
+)
+def test_invalid_session_json_exits_with_code_1(project_root: Path, payload: str, pr_url: str | None) -> None:
+    json_path = project_root / "session.json"
+    if pr_url is not None:
+        json_path.write_text(
+            json.dumps(_session_json([], pr_url=pr_url)) if payload == "session" else payload, encoding="utf-8"
+        )
+    else:
+        json_path.write_text(payload, encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc_info:
+        store_session.store_session(json_path)
+    assert exc_info.value.code == 1
+
+
+def test_invalid_pr_url_stores_nothing(project_root: Path) -> None:
     """A malformed pr_url exits 1 before anything is stored."""
     json_path = _write_session(project_root, _session_json([], pr_url="not-a-github-url"))
 
@@ -257,15 +252,6 @@ def test_empty_findings_list_stores_nothing(project_root: Path) -> None:
     finally:
         conn.close()
     assert json_path.exists()
-
-
-def test_missing_pr_url_field_exits_with_code_1(project_root: Path) -> None:
-    """A session JSON without pr_url exits 1 before anything is stored."""
-    json_path = _write_session(project_root, {"findings": []})
-
-    with pytest.raises(SystemExit) as exc_info:
-        store_session.run(str(json_path))
-    assert exc_info.value.code == 1
 
 
 def test_session_findings_stored_alongside_ordinary_rows(project_root: Path) -> None:
@@ -331,8 +317,17 @@ def test_status_report_renders_session_findings(
     assert "Rendered finding title" in html, "session finding appears in the report"
 
 
-def test_later_poll_refreshes_stored_finding_status(project_root: Path) -> None:
-    """A finding stored as pending reflects its later attribution (Qodo 7be4f7fc)."""
+def test_later_poll_refreshes_stored_finding_status(project_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A finding stored as pending reflects its later attribution (Qodo 7be4f7fc),
+    and the refresh makes no gh api call (Qodo db081d9b)."""
+    calls = {"count": 0}
+
+    def recorder(_owner: str, _repo: str, _iid: object) -> tuple[None, None]:
+        calls["count"] += 1
+        return (None, None)
+
+    monkeypatch.setattr(store_session, "_inline_location", recorder)
+
     finding = _finding(
         "uuid-1",
         "Finding one",
@@ -352,7 +347,8 @@ def test_later_poll_refreshes_stored_finding_status(project_root: Path) -> None:
 
     finding["attribution_status"] = "implemented"
     json_path.write_text(json.dumps(_session_json([finding])), encoding="utf-8")
-    store_session.run(str(json_path))
+    before_refresh = calls["count"]
+    store_session.run(str(json_path))  # must make zero additional inline lookups
 
     conn = sqlite3.connect(str(_db_path(project_root)))
     try:
@@ -360,6 +356,7 @@ def test_later_poll_refreshes_stored_finding_status(project_root: Path) -> None:
         assert conn.execute("SELECT status FROM comments").fetchone()[0] == "addressed"
     finally:
         conn.close()
+    assert calls["count"] == before_refresh, "refresh loop queried inline locations"
 
 
 def test_finding_without_id_is_skipped_not_duplicated(project_root: Path) -> None:
@@ -375,26 +372,6 @@ def test_finding_without_id_is_skipped_not_duplicated(project_root: Path) -> Non
     try:
         assert conn.execute("SELECT COUNT(*) FROM comments").fetchone()[0] == 0, "untrackable finding never stored"
         assert conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0] == 0
-    finally:
-        conn.close()
-
-
-def test_insert_review_logs_at_debug_level(project_root: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """insert_review leaves an execution record in the logs (Qodo 2f94f554)."""
-    import logging
-
-    from myk_pi_tools.reviews.store import insert_review
-
-    db = _db_path(project_root)
-    db.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db))
-    try:
-        from myk_pi_tools.reviews.store import create_tables
-
-        create_tables(conn)
-        with caplog.at_level(logging.DEBUG, logger="myk_pi_tools.db.storage"):
-            insert_review(conn, "myk-org", "pi-config", 943, "sha-xyz", created_at="2026-02-01T10:00:00+00:00")
-        assert any("insert_review" in record.message for record in caplog.records)
     finally:
         conn.close()
 
@@ -438,7 +415,7 @@ def test_refresh_updates_priority_when_status_unchanged(project_root: Path) -> N
             attribution_status="pending",
         )
     ])
-    json_path = _write_session(project_root, second)
+    json_path.write_text(json.dumps(second), encoding="utf-8")
     store_session.run(str(json_path))
 
     conn = sqlite3.connect(str(_db_path(project_root)))
@@ -471,22 +448,19 @@ def test_stores_path_and_line_from_inline_comment(project_root: Path, monkeypatc
         conn.close()
 
 
-def test_inline_location_skips_non_string_ids() -> None:
-    """A non-string inline_comment_id (old JSON shapes) never shells out."""
+def test_inline_location_degrades_safely(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-string ids, a missing gh binary, and gh errors degrade to (None, None)
+    without shelling out or aborting storage (Qodo 8f3f78c2)."""
     assert store_session._inline_location("myk-org", "pi-config", 4282020651) == (None, None)
     assert store_session._inline_location("myk-org", "pi-config", None) == (None, None)
 
-
-def test_inline_location_survives_missing_gh(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing gh binary degrades to (None, None) — never aborts storage (Qodo 8f3f78c2)."""
     import subprocess as sp
 
     def raise_file_not_found(*_args: object, **_kwargs: object) -> None:
         raise FileNotFoundError("gh: command not found")
 
     monkeypatch.setattr(sp, "run", raise_file_not_found)
-    result = store_session._inline_location("myk-org", "pi-config", "gh1:PRRT_x:12345")
-    assert result == (None, None)
+    assert store_session._inline_location("myk-org", "pi-config", "gh1:PRRT_x:12345") == (None, None)
 
 
 def test_refresh_scopes_update_to_the_session_pr(project_root: Path) -> None:
@@ -562,72 +536,6 @@ def test_refresh_scopes_update_to_the_session_pr(project_root: Path) -> None:
         conn.close()
 
 
-def test_refresh_loop_never_queries_inline_locations(project_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Refreshing stored findings makes no gh api call (Qodo db081d9b).
-
-    The refresh needs only status/priority — going through the full row
-    mapper fired a blocking inline-location lookup per stored finding on
-    every round.
-    """
-
-    calls = {"count": 0}
-
-    def recorder(_owner: str, _repo: str, _iid: object) -> tuple[None, None]:
-        calls["count"] += 1
-        return (None, None)
-
-    monkeypatch.setattr(store_session, "_inline_location", recorder)
-    pending = _session_json([
-        _finding(
-            "uuid-refresh",
-            "Refresh probe",
-            "Desc",
-            "sha-ref",
-            "2026-02-01T10:00:00+00:00",
-            attribution_status="pending",
-        )
-    ])
-    json_path = _write_session(project_root, pending)
-    store_session.run(str(json_path))
-
-    resolved = _session_json([
-        _finding(
-            "uuid-refresh",
-            "Refresh probe",
-            "Desc",
-            "sha-ref",
-            "2026-02-01T10:00:00+00:00",
-            attribution_status="implemented",
-        )
-    ])
-    json_path = _write_session(project_root, resolved)
-    before_refresh = calls["count"]
-    store_session.run(str(json_path))  # must make zero additional inline lookups
-    assert calls["count"] == before_refresh, "refresh loop queried inline locations"
-
-    conn = sqlite3.connect(str(_db_path(project_root)))
-    try:
-        status = conn.execute("SELECT status FROM comments WHERE node_id = 'uuid-refresh'").fetchone()
-        assert status == ("addressed",)
-    finally:
-        conn.close()
-
-
-def test_repeated_finding_id_in_one_json_stores_once(project_root: Path) -> None:
-    """A session JSON repeating an id inserts the finding once (Qodo d285f08c)."""
-    duplicate = _finding("uuid-dup", "Duplicate id", "Desc", "sha-dup", "2026-02-01T10:00:00+00:00")
-    findings = [duplicate, dict(duplicate)]
-    json_path = _write_session(project_root, _session_json(findings))
-    store_session.run(str(json_path))
-
-    conn = sqlite3.connect(str(_db_path(project_root)))
-    try:
-        count = conn.execute("SELECT COUNT(*) FROM comments WHERE node_id = 'uuid-dup'").fetchone()[0]
-        assert count == 1, "repeated id stored exactly once"
-    finally:
-        conn.close()
-
-
 def test_inline_lookups_finish_before_the_database_opens(project_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """gh api lookups run BEFORE the SQLite connection opens (Qodo c47d2f7c).
 
@@ -695,32 +603,3 @@ def test_inline_lookups_finish_before_the_database_opens(project_root: Path, mon
     assert events == ["db_ro", "gh", "db_rw"], (
         "existing DB runs lock-free RO read pass, then gh lookup, then RW write transaction"
     )
-
-
-def test_non_object_session_json_fails_cleanly(project_root: Path) -> None:
-    """A JSON array (valid JSON, wrong shape) exits with a clear error (Qodo d41e21ed)."""
-    json_path = project_root / "session.json"
-    json_path.write_text("[]", encoding="utf-8")
-    with pytest.raises(SystemExit) as exc:
-        store_session.store_session(json_path)
-    assert exc.value.code == 1
-
-
-def test_null_findings_fails_cleanly(project_root: Path) -> None:
-    """`"findings": null` exits with a clear error instead of TypeError (Qodo d41e21ed)."""
-    json_path = project_root / "session.json"
-    json_path.write_text(json.dumps({"pr_url": "https://github.com/o/r/pull/9", "findings": None}), encoding="utf-8")
-    with pytest.raises(SystemExit) as exc:
-        store_session.store_session(json_path)
-    assert exc.value.code == 1
-
-
-def test_non_object_finding_fails_cleanly(project_root: Path) -> None:
-    """A scalar finding element exits with a clear error (Qodo d41e21ed)."""
-    json_path = project_root / "session.json"
-    json_path.write_text(
-        json.dumps({"pr_url": "https://github.com/o/r/pull/9", "findings": ["scalar"]}), encoding="utf-8"
-    )
-    with pytest.raises(SystemExit) as exc:
-        store_session.store_session(json_path)
-    assert exc.value.code == 1

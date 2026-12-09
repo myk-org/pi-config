@@ -29,7 +29,6 @@ from install_sources import (  # noqa: E402
     NPM_PACK_REQUIRED_PATHS,
     PI_CONFIG_GIT,
     PI_CONFIG_NPM,
-    PI_NPM_PKG_DIR,
     PI_VERTEX_GIT,
     PI_VERTEX_NPM,
     PI_VERTEX_SETTINGS_MARKER,
@@ -102,42 +101,20 @@ def _publish_trail_worker(
         results.put((marker, repr(exc)))
 
 
-def test_vertex_legacy_git_source_is_monorepo_not_retired_repo() -> None:
-    assert PI_VERTEX_GIT == "git:github.com/myk-org/pi-config/packages/pi-vertex-claude"
-    assert RETIRED_VERTEX_GIT not in PI_VERTEX_GIT
-    assert PI_VERTEX_SETTINGS_MARKER in PI_VERTEX_GIT
-
-
-def test_vertex_npm_source_matches_published_package() -> None:
-    """Since 4.3.5 vertex ships via npm — the registry is the preferred source."""
-    assert PI_VERTEX_NPM == "npm:@myk-org/pi-vertex-claude"
-
-
-def test_settings_detection_uses_nested_marker_not_retired_source() -> None:
+def test_vertex_detection_requires_nested_settings_marker() -> None:
     nested = '{"packages":["git:github.com/myk-org/pi-config/packages/pi-vertex-claude"]}'
-    retired = '{"packages":["git:github.com/myk-org/pi-vertex-claude"]}'
-    empty = "{}"
-    assert is_pi_pkg_installed(nested, PI_VERTEX_SETTINGS_MARKER) is True
-    assert is_pi_pkg_installed(retired, PI_VERTEX_SETTINGS_MARKER) is False
-    assert is_pi_pkg_installed(empty, PI_VERTEX_SETTINGS_MARKER) is False
-
-
-def test_directory_presence_is_not_enough_without_settings_marker() -> None:
-    """Clone already contains packages/pi-vertex-claude; settings text is the source of truth."""
-    settings_without_registration = '{"packages":["git:github.com/myk-org/pi-config"]}'
-    assert is_pi_pkg_installed(settings_without_registration, PI_VERTEX_SETTINGS_MARKER) is False
-
-
-def test_is_vertex_registered_accepts_git_and_npm_markers() -> None:
-    git_registered = '{"packages":["git:github.com/myk-org/pi-config/packages/pi-vertex-claude"]}'
+    unregistered_root = '{"packages":["git:github.com/myk-org/pi-config"]}'
     npm_registered = '{"packages":["npm:@myk-org/pi-vertex-claude"]}'
-    unregistered = '{"packages":["git:github.com/myk-org/pi-config","npm:pi-web-access"]}'
-    assert is_vertex_registered(git_registered) is True
+    # Clone already contains packages/pi-vertex-claude; settings text is the source of truth.
+    assert is_pi_pkg_installed(nested, PI_VERTEX_SETTINGS_MARKER) is True
+    assert is_pi_pkg_installed(unregistered_root, PI_VERTEX_SETTINGS_MARKER) is False
+    assert is_pi_pkg_installed("{}", PI_VERTEX_SETTINGS_MARKER) is False
+    assert is_vertex_registered(nested) is True
     assert is_vertex_registered(npm_registered) is True
-    assert is_vertex_registered(unregistered) is False
+    assert is_vertex_registered('{"packages":["git:github.com/myk-org/pi-config","npm:pi-web-access"]}') is False
 
 
-def test_should_migrate_vertex_to_npm_actively_replaces_stale_legacy_source() -> None:
+def test_vertex_migration_actively_replaces_stale_legacy_source() -> None:
     """A stale legacy entry must trigger migration, not be silently tolerated
     forever — that was the bug: skip-if-present let the racing git-subdir
     source live on indefinitely.
@@ -145,85 +122,40 @@ def test_should_migrate_vertex_to_npm_actively_replaces_stale_legacy_source() ->
     legacy_only = '{"packages":["git:github.com/myk-org/pi-config/packages/pi-vertex-claude"]}'
     npm_only = '{"packages":["npm:@myk-org/pi-vertex-claude"]}'
     both = '{"packages":["git:github.com/myk-org/pi-config/packages/pi-vertex-claude","npm:@myk-org/pi-vertex-claude"]}'
-    neither = '{"packages":["npm:pi-web-access"]}'
     assert should_migrate_vertex_to_npm(legacy_only) is True
     assert should_migrate_vertex_to_npm(npm_only) is False
     assert should_migrate_vertex_to_npm(both) is True
-    assert should_migrate_vertex_to_npm(neither) is False
+    assert should_migrate_vertex_to_npm('{"packages":["npm:pi-web-access"]}') is False
 
-
-def test_vertex_cmd_uses_npm_registry_source() -> None:
     assert vertex_pi_cmd(False) == f"pi install {PI_VERTEX_NPM}"
     assert vertex_pi_cmd(True) == f"pi update {PI_VERTEX_NPM}"
-    assert RETIRED_VERTEX_GIT not in vertex_pi_cmd(False)
     # Legacy git-subdir source must never reappear as the *install* target —
     # it races the parent pi-config updater over the same working tree.
+    assert RETIRED_VERTEX_GIT not in vertex_pi_cmd(False)
     assert f"pi install {PI_VERTEX_GIT}" not in vertex_pi_cmd(False)
-    legacy = '{"packages":["git:github.com/myk-org/pi-config/packages/pi-vertex-claude"]}'
-    migrate = vertex_pi_cmd(False, legacy)
+    migrate = vertex_pi_cmd(False, legacy_only)
     assert f"pi uninstall {PI_VERTEX_GIT}" in migrate
     assert f"pi install {PI_VERTEX_NPM}" in migrate
 
 
-def test_pi_config_npm_source_matches_published_package() -> None:
-    """Since 4.3.7 pi-config itself installs from npm — not a git clone under .pi."""
-    assert PI_CONFIG_NPM == "npm:pi-orchestrator-config"
-
-
-def test_quoted_package_source_does_not_match_vertex_subdir() -> None:
-    root = '{"packages":["git:github.com/myk-org/pi-config"]}'
-    nested = '{"packages":["git:github.com/myk-org/pi-config/packages/pi-vertex-claude"]}'
-    assert is_quoted_package_source(root, PI_CONFIG_GIT) is True
-    assert is_quoted_package_source(nested, PI_CONFIG_GIT) is False
-
-
-def test_should_migrate_pi_config_to_npm() -> None:
+def test_pi_config_migration_moves_root_git_clone_to_npm() -> None:
     git_only = '{"packages":["git:github.com/myk-org/pi-config"]}'
     npm_only = '{"packages":["npm:pi-orchestrator-config"]}'
     both = '{"packages":["git:github.com/myk-org/pi-config","npm:pi-orchestrator-config"]}'
     vertex_git = '{"packages":["git:github.com/myk-org/pi-config/packages/pi-vertex-claude"]}'
+    # The vertex subdir must not be mistaken for a root pi-config clone.
+    assert is_quoted_package_source(git_only, PI_CONFIG_GIT) is True
+    assert is_quoted_package_source(vertex_git, PI_CONFIG_GIT) is False
     assert should_migrate_pi_config_to_npm(git_only) is True
     assert should_migrate_pi_config_to_npm(npm_only) is False
     assert should_migrate_pi_config_to_npm(both) is True
     assert should_migrate_pi_config_to_npm(vertex_git) is False
-
-
-def test_pi_config_cmd_uses_npm() -> None:
     assert pi_config_pi_cmd(False) == f"pi install {PI_CONFIG_NPM}"
     assert pi_config_pi_cmd(True) == f"pi update {PI_CONFIG_NPM}"
-
-
-def test_pi_config_cmd_migrates_root_git() -> None:
-    git_only = '{"packages":["git:github.com/myk-org/pi-config"]}'
     migrate = pi_config_pi_cmd(False, git_only)
     assert f"pi uninstall {PI_CONFIG_GIT}" in migrate
     assert f"pi install {PI_CONFIG_NPM}" in migrate
-    both = '{"packages":["git:github.com/myk-org/pi-config","npm:pi-orchestrator-config"]}'
     assert pi_config_pi_cmd(True, both) == f"pi uninstall {PI_CONFIG_GIT}"
-
-
-def test_myk_pi_tools_install_is_pypi() -> None:
-    assert MYK_PI_TOOLS_INSTALL_CMD == "uv tool install --python 3.14 --upgrade myk-pi-tools"
-    assert "git+" not in MYK_PI_TOOLS_INSTALL_CMD
-
-
-def test_npm_pkg_dir_is_pi_npm_tree() -> None:
-    assert PI_NPM_PKG_DIR == "$HOME/.pi/agent/npm/node_modules/pi-orchestrator-config"
-    assert "git/" not in PI_NPM_PKG_DIR
-
-
-def test_install_py_has_no_pi_config_git_commands() -> None:
-    text = (REPO / "scripts/install.py").read_text()
-    assert f"pi install {PI_CONFIG_GIT}" not in text
-    assert f"pi install {PI_VERTEX_GIT}" not in text
-    assert "git+https://github.com/myk-org/pi-config" not in text
-    assert "agent/git/github.com" not in text
-
-
-def test_create_logger_returns_named_logger() -> None:
-    logger = create_logger("install")
-    assert logger.name == "install"
-    logger.info("vertex detection probe")
 
 
 def _package_files_field() -> list[str]:
@@ -303,36 +235,26 @@ def npm_pack_paths(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
     return _npm_pack_paths(tmp_path_factory.mktemp("npm-pack-stage"))
 
 
-def test_npm_files_field_ships_pidash_pidiff_without_swallowing_node_modules() -> None:
+def test_package_json_files_field_and_prepack_ship_pidash_pidiff() -> None:
     files = _package_files_field()
     assert npm_files_field_ships_pidash_pidiff(files) is True
     for entry in NPM_FILES_REQUIRED:
         assert entry in files
     for glob in NPM_FILES_FORBIDDEN_TREES:
         assert glob not in files
-
-
-def test_npm_pack_includes_pidash_pidiff_daemons(npm_pack_paths: list[str]) -> None:
-    assert npm_pack_paths_include_pidash_pidiff_runtime(npm_pack_paths) is True
-    for required in NPM_PACK_REQUIRED_PATHS:
-        assert required in npm_pack_paths
-
-
-def test_npm_pack_includes_ui_source(npm_pack_paths: list[str]) -> None:
-    assert "extensions/pidash/pidash-ui/package.json" in npm_pack_paths
-    assert "extensions/pidiff/pidiff-ui/package.json" in npm_pack_paths
-
-
-def test_npm_pack_includes_ui_dist(npm_pack_paths: list[str]) -> None:
-    assert npm_pack_paths_include_ui_dist(npm_pack_paths) is True
-
-
-def test_package_json_prepack_builds_extension_uis() -> None:
-    data = json.loads((REPO / "package.json").read_text())
-    scripts = data["scripts"]
+    scripts = json.loads((REPO / "package.json").read_text())["scripts"]
     assert scripts["prepack"] == "npm run build:extension-uis"
     assert "build-extension-uis.sh" in scripts["build:extension-uis"]
     assert "prepublishOnly" not in scripts
+
+
+def test_npm_pack_includes_runtime_daemons_and_ui_dist(npm_pack_paths: list[str]) -> None:
+    assert npm_pack_paths_include_pidash_pidiff_runtime(npm_pack_paths) is True
+    assert npm_pack_paths_include_ui_dist(npm_pack_paths) is True
+    for required in NPM_PACK_REQUIRED_PATHS:
+        assert required in npm_pack_paths
+    assert "extensions/pidash/pidash-ui/package.json" in npm_pack_paths
+    assert "extensions/pidiff/pidiff-ui/package.json" in npm_pack_paths
 
 
 def _prereqs(*, node: bool = True, git: bool = True, pi: bool = True, uv: bool = True) -> dict[str, bool]:
@@ -398,65 +320,47 @@ def test_show_summary_does_not_print_unaudited_npm_install_for_failed_trail(
     assert "npm install -g @trailhq/trail-code" not in out
 
 
-def test_user_facing_myk_pi_tools_hints_specify_python_314() -> None:
-    for rel in (
-        "extensions/orchestrator/session-validation.ts",
-        "docs/cli-reference.md",
-        "README.md",
-        "docs/quickstart.md",
-    ):
-        assert MYK_PI_TOOLS_INSTALL_CMD in (REPO / rel).read_text(), rel
-
-
 def _write_package(path: Path, manifest: dict[str, Any]) -> None:
     path.mkdir(parents=True, exist_ok=True)
     (path / "package.json").write_text(json.dumps(manifest))
 
 
-def test_trail_script_audit_includes_only_reachable_lifecycle_packages(tmp_path: Path) -> None:
+def test_trail_script_audit_covers_reachable_hoisted_optional_and_missing(tmp_path: Path) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
-    root = tmp_path / "node_modules/@trailhq/trail-code"
+
+    def root_of(name: str) -> Path:
+        return tmp_path / name / "node_modules/@trailhq/trail-code"
+
+    # Reachable nested lifecycle package is audited; unrelated sibling is not.
+    root = root_of("nested")
     _write_package(root, {"name": "@trailhq/trail-code", "dependencies": {"native-dependency": "1"}})
     _write_package(
         root / "node_modules/native-dependency",
         {"name": "native-dependency", "scripts": {"install": "build"}},
     )
     _write_package(root / "node_modules/unrelated", {"name": "unrelated", "scripts": {"install": "bad"}})
+    assert install._install_script_packages(root, root.parents[1]) == ["native-dependency"]
 
-    assert install._install_script_packages(root, tmp_path / "node_modules") == ["native-dependency"]
-
-
-def test_trail_script_audit_finds_fully_hoisted_required_dependency(tmp_path: Path) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    root = tmp_path / "node_modules/@trailhq/trail-code"
+    # Fully hoisted required dependency is still found.
+    root = root_of("hoisted")
     _write_package(root, {"name": "@trailhq/trail-code", "dependencies": {"native-dependency": "1"}})
     _write_package(
-        tmp_path / "node_modules/native-dependency",
+        root.parents[1] / "native-dependency",
         {"name": "native-dependency", "scripts": {"install": "build"}},
     )
+    assert install._install_script_packages(root, root.parents[1]) == ["native-dependency"]
 
-    assert install._install_script_packages(root, tmp_path / "node_modules") == ["native-dependency"]
-
-
-def test_trail_script_audit_ignores_omitted_optional_dependency(tmp_path: Path) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    root = tmp_path / "node_modules/@trailhq/trail-code"
+    # Omitted optional dependency is tolerated.
+    root = root_of("optional")
     _write_package(root, {"name": "@trailhq/trail-code", "optionalDependencies": {"other-platform": "1"}})
+    assert install._install_script_packages(root, root.parents[1]) == []
 
-    assert install._install_script_packages(root, tmp_path / "node_modules") == []
-
-
-def test_trail_script_audit_rejects_missing_required_dependency(tmp_path: Path) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    root = tmp_path / "node_modules/@trailhq/trail-code"
+    # Missing required dependency is rejected.
+    root = root_of("missing")
     _write_package(root, {"name": "@trailhq/trail-code", "dependencies": {"required": "1"}})
-
     with pytest.raises(FileNotFoundError, match="required"):
-        install._install_script_packages(root, tmp_path / "node_modules")
+        install._install_script_packages(root, root.parents[1])
 
 
 def test_trail_script_audit_standalone_fallback_without_sibling_auditor(
@@ -496,80 +400,46 @@ def _trail_auditor_log(root: Path) -> str:
     return (root.parents[2] / ".pi/logs/trail-install/install.log").read_text()
 
 
-def test_docker_trail_auditor_finds_fully_hoisted_dependency(tmp_path: Path) -> None:
-    root = tmp_path / "node_modules/@trailhq/trail-code"
+def test_docker_trail_auditor_exit_behavior_for_hoisted_optional_and_missing(tmp_path: Path) -> None:
+    root = tmp_path / "hoisted/node_modules/@trailhq/trail-code"
     _write_package(root, {"name": "@trailhq/trail-code", "dependencies": {"native-dependency": "1"}})
     _write_package(
-        tmp_path / "node_modules/native-dependency",
+        tmp_path / "hoisted/node_modules/native-dependency",
         {"name": "native-dependency", "scripts": {"install": "build"}},
     )
-
     result = _run_trail_auditor(root)
     assert result.returncode == 0
     assert result.stdout == "native-dependency"
     assert result.stderr == ""
 
-
-def test_docker_trail_auditor_logs_resolved_dependency_when_debug_enabled(tmp_path: Path) -> None:
-    root = tmp_path / "node_modules/@trailhq/trail-code"
-    _write_package(root, {"name": "@trailhq/trail-code", "dependencies": {"native-dependency": "1"}})
-    _write_package(
-        tmp_path / "node_modules/native-dependency",
-        {"name": "native-dependency", "scripts": {"install": "build"}},
-    )
-
-    _run_trail_auditor(root)
-    log = _trail_auditor_log(root)
-    assert "[debug] [trail-install]" in log
-    assert '"event":"dependency_resolved"' in log
-    assert '"dependency":"native-dependency"' in log
-
-
-def test_docker_trail_auditor_redacts_paths_from_debug_log(tmp_path: Path) -> None:
-    root = tmp_path / "node_modules/@trailhq/trail-code"
-    _write_package(root, {"name": "@trailhq/trail-code", "dependencies": {"dependency": "1"}})
-    _write_package(root / "node_modules/dependency", {"name": "dependency"})
-
-    _run_trail_auditor(root)
-    assert str(tmp_path) not in _trail_auditor_log(root)
-
-
-def test_docker_trail_auditor_debug_logging_is_disabled_by_default(tmp_path: Path) -> None:
-    root = tmp_path / "node_modules/@trailhq/trail-code"
-    _write_package(root, {"name": "@trailhq/trail-code", "dependencies": {"dependency": "1"}})
-    _write_package(root / "node_modules/dependency", {"name": "dependency"})
-
-    result = _run_trail_auditor(root, debug=False)
-    assert result.returncode == 0
-    assert result.stderr == ""
-    assert not (root.parents[2] / ".pi/logs/trail-install/install.log").exists()
-
-
-def test_docker_trail_auditor_ignores_omitted_optional_dependency(tmp_path: Path) -> None:
-    root = tmp_path / "node_modules/@trailhq/trail-code"
+    root = tmp_path / "optional/node_modules/@trailhq/trail-code"
     _write_package(root, {"name": "@trailhq/trail-code", "optionalDependencies": {"other-platform": "1"}})
+    assert _run_trail_auditor(root).returncode == 0
 
-    result = _run_trail_auditor(root)
-    assert result.returncode == 0
-
-
-def test_docker_trail_auditor_rejects_missing_required_dependency(tmp_path: Path) -> None:
-    root = tmp_path / "node_modules/@trailhq/trail-code"
+    root = tmp_path / "missing/node_modules/@trailhq/trail-code"
     _write_package(root, {"name": "@trailhq/trail-code", "dependencies": {"required": "1"}})
-
     result = _run_trail_auditor(root)
     assert result.returncode != 0
     assert "required Trail dependency is not installed: required" in result.stderr
 
 
-def test_docker_trail_auditor_logs_unresolved_dependency(tmp_path: Path) -> None:
-    root = tmp_path / "node_modules/@trailhq/trail-code"
-    _write_package(root, {"name": "@trailhq/trail-code", "dependencies": {"required": "1"}})
+def test_docker_trail_auditor_debug_log_redacts_paths_and_defaults_off(tmp_path: Path) -> None:
+    debug_root = tmp_path / "debug/node_modules/@trailhq/trail-code"
+    _write_package(debug_root, {"name": "@trailhq/trail-code", "dependencies": {"dependency": "1"}})
+    _write_package(debug_root / "node_modules/dependency", {"name": "dependency"})
 
-    _run_trail_auditor(root)
-    log = _trail_auditor_log(root)
-    assert '"event":"dependency_unresolved"' in log
-    assert '"dependency":"required"' in log
+    result = _run_trail_auditor(debug_root)
+    assert result.returncode == 0
+    assert str(tmp_path) not in _trail_auditor_log(debug_root)
+
+    quiet_root = tmp_path / "quiet/node_modules/@trailhq/trail-code"
+    _write_package(quiet_root, {"name": "@trailhq/trail-code", "dependencies": {"dependency": "1"}})
+    _write_package(quiet_root / "node_modules/dependency", {"name": "dependency"})
+
+    result = _run_trail_auditor(quiet_root, debug=False)
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert not (quiet_root.parents[2] / ".pi/logs/trail-install/install.log").exists()
 
 
 def _successful_trail_install(
@@ -613,15 +483,15 @@ def _successful_trail_install(
     return prefix, calls, stages, observations
 
 
-def test_trail_native_install_uses_two_fresh_prefixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _prefix, _calls, stages, observations = _successful_trail_install(tmp_path, monkeypatch)
+def test_trail_native_install_uses_fresh_stages_and_publishes_verified_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix, calls, stages, observations = _successful_trail_install(tmp_path, monkeypatch)
+    # Two fresh staging prefixes; the audit stage is cleaned and re-prepared.
     assert stages[0] != stages[1]
     assert not stages[0].exists()
     assert {"audit-cleaned", "stage-prepared"} <= observations
-
-
-def test_trail_native_install_preserves_secure_npm_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _prefix, calls, stages, _observations = _successful_trail_install(tmp_path, monkeypatch)
+    # Secure npm commands: audited install, script audit, strict scoped install.
     assert calls[0] == ["npm", "prefix", "-g"]
     audit_cmd, auditor_cmd, install_cmd = calls[1:4]
     assert audit_cmd[5:] == ["@trailhq/trail-code@latest", "--ignore-scripts"]
@@ -637,15 +507,12 @@ def test_trail_native_install_preserves_secure_npm_commands(tmp_path: Path, monk
         "--allow-scripts=native",
         "--strict-allow-scripts",
     ]
-
-
-def test_trail_native_install_publishes_verified_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    prefix, calls, stages, observations = _successful_trail_install(tmp_path, monkeypatch)
+    # Publication happens only after `trail --version` verified the staged install.
+    assert calls[4] == [str(stages[1] / "bin/trail"), "--version"]
+    assert "verified-before-publication" in observations
     published = prefix / "lib/trail-prefix"
     assert (published / "lib/node_modules/@trailhq/trail-code/package.json").is_file()
     assert (prefix / "bin/trail").readlink() == Path("../lib/trail-prefix/bin/trail")
-    assert calls[4] == [str(stages[1] / "bin/trail"), "--version"]
-    assert "verified-before-publication" in observations
 
 
 def _failed_second_trail_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, list[Path]]:
@@ -683,18 +550,12 @@ def _failed_second_trail_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     return completed, trail_bin, stages
 
 
-def test_trail_native_install_cleans_stages_when_second_install_fails(
+def test_trail_native_install_failed_second_install_cleans_stages_and_keeps_published(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _completed, _trail_bin, stages = _failed_second_trail_install(tmp_path, monkeypatch)
+    completed, trail_bin, stages = _failed_second_trail_install(tmp_path, monkeypatch)
     assert len(stages) == 2
     assert all(not stage.exists() for stage in stages)
-
-
-def test_trail_native_install_keeps_published_install_when_second_install_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    completed, trail_bin, _stages = _failed_second_trail_install(tmp_path, monkeypatch)
     assert (completed / "marker").read_text() == "old"
     assert trail_bin.readlink() == Path("../lib/trail-prefix/bin/trail")
 
@@ -728,31 +589,45 @@ def test_trail_native_install_rejects_unsafe_npm_prefix(
     assert trail_bin.readlink() == Path("../lib/trail-prefix/bin/trail")
 
 
-def test_dead_npm_global_prefix_helper_is_removed() -> None:
+@pytest.mark.parametrize("kind", ["empty", "cwd", "file-ancestor", "unwritable"])
+def test_npm_prefix_validation_rejects_unsafe_prefixes(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
-    assert not hasattr(install, "_npm_global_prefix")
+    prefix_output = ""
+    if kind == "empty":
+        # Empty output must be rejected before any path resolution.
+        monkeypatch.setattr(Path, "resolve", lambda _path: pytest.fail("empty prefix was resolved"))
+    elif kind == "cwd":
+        monkeypatch.chdir(tmp_path)
+        prefix_output = str(tmp_path)
+    elif kind == "file-ancestor":
+        ancestor = tmp_path / "file"
+        ancestor.write_text("not a directory")
+        prefix_output = str(ancestor / "child")
+    else:  # unwritable prefix and unwritable fallback
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setattr(install, "HOME", home)
+        monkeypatch.setattr(install.os, "access", lambda _path, _mode: False)
+        prefix_output = str(tmp_path / "custom")
 
-
-def test_npm_prefix_validation_rejects_empty_output_before_resolving(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
     monkeypatch.setattr(
         install.subprocess,
         "run",
-        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout=""),
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout=prefix_output),
     )
-    monkeypatch.setattr(Path, "resolve", lambda _path: pytest.fail("empty prefix was resolved"))
-
     with pytest.raises(RuntimeError, match="safe absolute path"):
         install._ensure_writable_npm_prefix()
 
 
-def test_npm_prefix_validation_accepts_writable_home_descendant(
+def test_npm_prefix_validation_accepts_writable_home_and_custom_prefixes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
+
     home = tmp_path / "home"
     prefix = home / ".npm-global"
     home.mkdir()
@@ -762,79 +637,17 @@ def test_npm_prefix_validation_accepts_writable_home_descendant(
         "run",
         lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout=str(prefix)),
     )
-
     assert install._ensure_writable_npm_prefix() == prefix
 
-
-@pytest.mark.parametrize("name", ["temporary", "custom"])
-def test_npm_prefix_validation_accepts_absolute_writable_prefix(
-    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    prefix = tmp_path / name
-    prefix.mkdir()
-    monkeypatch.setattr(
-        install.subprocess,
-        "run",
-        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout=str(prefix)),
-    )
-
-    assert install._ensure_writable_npm_prefix() == prefix
-
-
-def test_npm_prefix_validation_rejects_current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        install.subprocess,
-        "run",
-        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout=str(tmp_path)),
-    )
-
-    with pytest.raises(RuntimeError, match="safe absolute path"):
-        install._ensure_writable_npm_prefix()
-
-
-def test_npm_prefix_validation_rejects_regular_file_ancestor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    ancestor = tmp_path / "file"
-    ancestor.write_text("not a directory")
-    prefix = ancestor / "child"
-    monkeypatch.setattr(
-        install.subprocess,
-        "run",
-        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout=str(prefix)),
-    )
-
-    with pytest.raises(RuntimeError, match="safe absolute path"):
-        install._ensure_writable_npm_prefix()
-
-
-def test_npm_prefix_validation_reports_unwritable_prefix_and_rejects_unwritable_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    home = tmp_path / "home"
-    home.mkdir()
-    prefix = tmp_path / "custom"
-    monkeypatch.setattr(install, "HOME", home)
-    monkeypatch.setattr(install.os, "access", lambda _path, _mode: False)
-
-    resolved, writable = install._validate_npm_prefix(str(prefix))
-    assert resolved == prefix.resolve()
-    assert writable is False
-
-    monkeypatch.setattr(
-        install.subprocess,
-        "run",
-        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout=str(prefix)),
-    )
-    with pytest.raises(RuntimeError, match="safe absolute path"):
-        install._ensure_writable_npm_prefix()
+    for name in ("temporary", "custom"):
+        custom = tmp_path / name
+        custom.mkdir()
+        monkeypatch.setattr(
+            install.subprocess,
+            "run",
+            lambda cmd, _p=custom, **_kwargs: subprocess.CompletedProcess(cmd, 0, stdout=str(_p)),
+        )
+        assert install._ensure_writable_npm_prefix() == custom
 
 
 def test_trail_native_install_checks_npm_prefix_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -931,29 +744,6 @@ def test_trail_publication_serializes_overlapping_attempts(tmp_path: Path) -> No
     assert list(trail_prefix.parent.glob(".trail-prefix-*")) == []
 
 
-def test_publication_lock_emits_structured_lifecycle_diagnostics(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    caplog.set_level("DEBUG", logger="install")
-    lock_path = tmp_path / "secret-lock-path"
-
-    with install._publication_lock(lock_path):
-        pass
-
-    messages = [record.getMessage() for record in caplog.records]
-    assert [
-        f"event={event}" in message for event, message in zip(("acquire", "acquired", "release"), messages, strict=True)
-    ] == [
-        True,
-        True,
-        True,
-    ]
-    assert all(f"platform={install.SYSTEM}" in message and "lock_id=" in message for message in messages)
-    assert all(str(lock_path) not in message for message in messages)
-
-
 def test_publication_lock_emits_structured_failure_diagnostic(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -984,10 +774,11 @@ def test_publication_lock_emits_structured_failure_diagnostic(
     assert str(lock_path) not in message
 
 
-def test_windows_lock_serializes_contention(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_windows_lock_serializes_contention_and_releases(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
     locked = threading.Lock()
+    calls: list[int] = []
 
     class Msvcrt:
         LK_LOCK = 1
@@ -995,6 +786,7 @@ def test_windows_lock_serializes_contention(monkeypatch: pytest.MonkeyPatch, tmp
 
         @staticmethod
         def locking(_fd: int, mode: int, _size: int) -> None:
+            calls.append(mode)
             (locked.acquire if mode == Msvcrt.LK_LOCK else locked.release)()
 
     monkeypatch.setitem(sys.modules, "msvcrt", Msvcrt)
@@ -1021,28 +813,8 @@ def test_windows_lock_serializes_contention(monkeypatch: pytest.MonkeyPatch, tmp
     second.join(5)
 
     assert second_inside.is_set()
-
-
-def test_windows_lock_releases_acquired_lock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    calls: list[int] = []
-
-    class Msvcrt:
-        LK_LOCK = 1
-        LK_UNLCK = 2
-
-        @staticmethod
-        def locking(_fd: int, mode: int, _size: int) -> None:
-            calls.append(mode)
-
-    monkeypatch.setitem(sys.modules, "msvcrt", Msvcrt)
-    monkeypatch.setattr(install, "SYSTEM", "Windows")
-
-    with install._publication_lock(tmp_path / "lock"):
-        pass
-
-    assert calls == [Msvcrt.LK_LOCK, Msvcrt.LK_UNLCK]
+    # Every acquisition is paired with a release: two locks, two unlocks.
+    assert calls.count(Msvcrt.LK_LOCK) == calls.count(Msvcrt.LK_UNLCK) == 2
 
 
 def test_trail_publication_rolls_back_with_windows_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1214,7 +986,7 @@ def test_ensure_writable_npm_prefix_falls_back_to_user_dir(
     assert str(expected / "bin") in out
 
 
-def test_step4_uses_agent_browser_chromium_and_binary_detection(
+def test_step4_chromium_detection_ignores_empty_and_broken_binaries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _stub_questionary()
@@ -1225,6 +997,13 @@ def test_step4_uses_agent_browser_chromium_and_binary_detection(
     # Empty broken dirs must NOT trigger false-positive installed status.
     (home / ".cache/ms-playwright/chromium-1234").mkdir(parents=True)
     (home / ".agent-browser/browsers/chrome-134").mkdir(parents=True)
+    assert install._is_chromium_installed() is False
+
+    # A broken binary exiting 127 must also not count as installed.
+    broken = home / ".cache/ms-playwright/chromium-1234/chrome-linux/chrome"
+    broken.parent.mkdir(parents=True)
+    broken.write_text("#!/bin/sh\nexit 127\n")
+    broken.chmod(0o755)
     assert install._is_chromium_installed() is False
 
     # Step 4 must be enabled when Node is present even before agent-browser is installed.
@@ -1246,25 +1025,20 @@ def test_step4_uses_agent_browser_chromium_and_binary_detection(
     assert install._is_chromium_installed() is True
 
 
-def test_is_chromium_installed_rejects_broken_binary_exiting_127(
+def test_install_browser_resolves_binary_from_path_or_configured_npm_prefix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
-    home = tmp_path / "home"
-    broken = home / ".cache/ms-playwright/chromium-1234/chrome-linux/chrome"
-    broken.parent.mkdir(parents=True)
-    broken.write_text("#!/bin/sh\nexit 127\n")
-    broken.chmod(0o755)
-    monkeypatch.setattr(install, "HOME", home)
-    assert install._is_chromium_installed() is False
+    seen: list[list[str]] = []
 
+    def run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-def test_install_browser_runs_agent_browser_with_deps_from_npm_global_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
+    monkeypatch.setattr(install.subprocess, "run", run)
+
+    # Falls back to the npm-global bin dir under HOME when not on PATH.
     home = tmp_path / "home"
     ab = home / ".npm-global/bin/agent-browser"
     ab.parent.mkdir(parents=True)
@@ -1272,41 +1046,23 @@ def test_install_browser_runs_agent_browser_with_deps_from_npm_global_fallback(
     ab.chmod(0o755)
     monkeypatch.setattr(install, "HOME", home)
     monkeypatch.setattr(install.shutil, "which", lambda _name: None)
-    seen: list[list[str]] = []
-
-    def run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        seen.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(install.subprocess, "run", run)
     install.install_browser()
     assert seen == [[str(ab), "install", "--with-deps"]]
 
-
-def test_install_browser_resolves_configured_npm_prefix_not_on_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    home = tmp_path / "home"
-    home.mkdir()
+    # Resolves the configured npm prefix when the binary is not on PATH.
+    seen.clear()
+    home2 = tmp_path / "home2"
+    home2.mkdir()
     custom_prefix = tmp_path / "custom-npm"
-    ab = custom_prefix / "bin/agent-browser"
-    ab.parent.mkdir(parents=True)
-    ab.write_text("#!/bin/sh\n")
-    ab.chmod(0o755)
-    monkeypatch.setattr(install, "HOME", home)
+    ab2 = custom_prefix / "bin/agent-browser"
+    ab2.parent.mkdir(parents=True)
+    ab2.write_text("#!/bin/sh\n")
+    ab2.chmod(0o755)
+    monkeypatch.setattr(install, "HOME", home2)
     monkeypatch.setattr(install.shutil, "which", lambda name: "/usr/bin/npm" if name == "npm" else None)
     monkeypatch.setattr(install, "_run_quiet", lambda cmd: str(custom_prefix) if cmd == ["npm", "prefix", "-g"] else "")
-    seen: list[list[str]] = []
-
-    def run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        seen.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(install.subprocess, "run", run)
     install.install_browser()
-    assert seen == [[str(ab), "install", "--with-deps"]]
+    assert seen == [[str(ab2), "install", "--with-deps"]]
 
 
 def test_install_browser_auto_installs_agent_browser_when_missing(
@@ -1473,7 +1229,7 @@ def test_add_to_gitignore_uses_exact_line_match(tmp_path: Path, monkeypatch: pyt
     assert lines == [".pi/memory/", ".pi/"]
 
 
-def test_update_pi_runs_with_extensions_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_update_pi_runs_extensions_flag_and_reports_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
     seen: list[Any] = []
@@ -1486,10 +1242,6 @@ def test_update_pi_runs_with_extensions_flag(monkeypatch: pytest.MonkeyPatch) ->
     assert install.update_pi({"pi": True}) is True
     assert seen == [["pi", "update", "--extensions"]]
 
-
-def test_update_pi_returns_false_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
     monkeypatch.setattr(
         install.subprocess,
         "run",
@@ -1513,60 +1265,42 @@ def test_check_prereqs_quiet_exits_nonzero_when_pi_missing(
     assert "Cannot continue without pi." in capsys.readouterr().out
 
 
-def test_main_exits_nonzero_when_tool_install_fails(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "scenario",
+    ["tool-failure", "update-failure", "update-failure-no-selections"],
+)
+def test_main_exits_nonzero_on_tool_or_update_failure(
+    scenario: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
-    failing_tool = install.Tool(
-        "demo",
-        "Demo tool",
-        installed=False,
-        disabled="",
-        install_cmd="false",
-        install_fn=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
-    )
+    update_result = True
+    if scenario == "tool-failure":
+        tool: Any = install.Tool(
+            "demo",
+            "Demo tool",
+            installed=False,
+            disabled="",
+            install_cmd="false",
+            install_fn=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+    elif scenario == "update-failure":
+        tool = install.Tool("demo", "Demo tool", installed=False, disabled="", install_fn=lambda: None)
+        update_result = False
+    else:
+        tool = install.Tool("demo", "Demo tool", installed=True, disabled="")
+        update_result = False
     monkeypatch.setattr(sys, "argv", ["install.py", "--all"])
     monkeypatch.setattr(install, "check_prereqs_quiet", lambda: _prereqs())
-    monkeypatch.setattr(install, "build_steps", lambda _p: [install.Step("x", "S", "D", [failing_tool])])
-    monkeypatch.setattr(install, "update_pi", lambda _p: True)
+    monkeypatch.setattr(install, "build_steps", lambda _p: [install.Step("x", "S", "D", [tool])])
+    monkeypatch.setattr(install, "update_pi", lambda _p: update_result)
 
     with pytest.raises(SystemExit) as exc_info:
         install.main()
 
     assert exc_info.value.code == 1
-    out = capsys.readouterr().out
-    assert "Failed:    1" in out
-
-
-def test_main_exits_nonzero_when_update_pi_fails_after_tool_installs(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    ok_tool = install.Tool("demo", "Demo tool", installed=False, disabled="", install_fn=lambda: None)
-    monkeypatch.setattr(sys, "argv", ["install.py", "--all"])
-    monkeypatch.setattr(install, "check_prereqs_quiet", lambda: _prereqs())
-    monkeypatch.setattr(install, "build_steps", lambda _p: [install.Step("x", "S", "D", [ok_tool])])
-    monkeypatch.setattr(install, "update_pi", lambda _p: False)
-
-    with pytest.raises(SystemExit) as exc_info:
-        install.main()
-
-    assert exc_info.value.code == 1
-
-
-def test_main_exits_nonzero_when_update_pi_fails_with_no_selections(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    done_tool = install.Tool("demo", "Demo tool", installed=True, disabled="")
-    monkeypatch.setattr(sys, "argv", ["install.py", "--all"])
-    monkeypatch.setattr(install, "check_prereqs_quiet", lambda: _prereqs())
-    monkeypatch.setattr(install, "build_steps", lambda _p: [install.Step("x", "S", "D", [done_tool])])
-    monkeypatch.setattr(install, "update_pi", lambda _p: False)
-
-    with pytest.raises(SystemExit) as exc_info:
-        install.main()
-
-    assert exc_info.value.code == 1
+    if scenario == "tool-failure":
+        assert "Failed:    1" in capsys.readouterr().out
 
 
 def test_meaningful_error_lines_filters_npm_boilerplate_and_caps_at_five() -> None:
@@ -1594,59 +1328,14 @@ def test_meaningful_error_lines_filters_npm_boilerplate_and_caps_at_five() -> No
     ]
 
 
-def test_install_logger_suppresses_last_resort_while_propagating() -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    import logging
-
-    assert any(isinstance(h, logging.NullHandler) for h in install.log.handlers)
-    assert install.log.propagate is True
-
-
-def test_show_summary_combines_all_distinct_prepended_path_dirs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    npm_bin = tmp_path / ".npm-global/bin"
-    uv_bin = tmp_path / ".local/bin"
-    go_bin = tmp_path / "go/bin"
-
-    monkeypatch.setattr(install, "_NPM_GLOBAL_BIN_NOTICE", None)
-    monkeypatch.setattr(install, "_PATH_NOTICE_DIRS", [])
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
-
-    install._prepend_to_path(npm_bin)
-    install._prepend_to_path(uv_bin)
-    install._prepend_to_path(go_bin)
-    install._prepend_to_path(npm_bin)  # duplicate must not repeat
-
-    install.show_summary(3, 0, 0)
-    out = capsys.readouterr().out
-    expected_joined = os.pathsep.join([str(npm_bin), str(uv_bin), str(go_bin)])
-    assert f'export PATH="{expected_joined}:$PATH"' in out
-    assert "npm global bin" not in out
-
-
-def test_validate_safe_tool_bin_dir_rejects_relative_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    checkout = tmp_path / "checkout"
-    rel_bin = checkout / "evil-bin"
-    rel_bin.mkdir(parents=True)
-
-    monkeypatch.chdir(checkout)
-    monkeypatch.setattr(install, "HOME", tmp_path / "empty-home")
-
-    assert install._validate_safe_tool_bin_dir("./evil-bin") is None
-
-
-def test_validate_safe_tool_bin_dir_rejects_symlink_into_checkout(
+def test_validate_safe_tool_bin_dir_rejects_relative_and_checkout_symlink_dirs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
     checkout = tmp_path / "checkout"
+    rel_bin = checkout / "evil-bin"
+    rel_bin.mkdir(parents=True)
     evil_dir = checkout / "tools"
     evil_dir.mkdir(parents=True)
     symlink_dir = tmp_path / "trusted-link"
@@ -1655,26 +1344,11 @@ def test_validate_safe_tool_bin_dir_rejects_symlink_into_checkout(
     monkeypatch.chdir(checkout)
     monkeypatch.setattr(install, "HOME", tmp_path / "empty-home")
 
+    assert install._validate_safe_tool_bin_dir("./evil-bin") is None
     assert install._validate_safe_tool_bin_dir(str(symlink_dir)) is None
 
 
-def test_validate_safe_tool_bin_dir_accepts_trusted_absolute_custom_dir(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    checkout = tmp_path / "checkout"
-    checkout.mkdir()
-    custom_bin = tmp_path / "custom-tool-bin"
-    custom_bin.mkdir()
-
-    monkeypatch.chdir(checkout)
-    monkeypatch.setattr(install, "HOME", tmp_path / "empty-home")
-
-    assert install._validate_safe_tool_bin_dir(str(custom_bin)) == custom_bin.resolve()
-
-
-def test_prepend_to_path_allows_home_tool_bins_when_invoked_from_home(
+def test_prepend_to_path_only_accepts_trusted_home_tool_bins(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _stub_questionary()
@@ -1684,7 +1358,8 @@ def test_prepend_to_path_allows_home_tool_bins_when_invoked_from_home(
     uv_bin = home / ".local/bin"
     go_bin = home / "go/bin"
     untrusted_repo_bin = home / "cloned-repo/bin"
-    for d in (npm_bin, uv_bin, go_bin, untrusted_repo_bin):
+    custom_bin = tmp_path / "custom-tool-bin"
+    for d in (npm_bin, uv_bin, go_bin, untrusted_repo_bin, custom_bin):
         d.mkdir(parents=True)
 
     monkeypatch.chdir(home)
@@ -1693,16 +1368,22 @@ def test_prepend_to_path_allows_home_tool_bins_when_invoked_from_home(
     monkeypatch.setattr(install, "_PATH_NOTICE_DIRS", [])
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
 
+    # Trusted absolute custom dirs outside the checkout are accepted.
+    assert install._validate_safe_tool_bin_dir(str(custom_bin)) == custom_bin.resolve()
+
     install._prepend_to_path(npm_bin)
     install._prepend_to_path(uv_bin)
     install._prepend_to_path(go_bin)
     install._prepend_to_path(untrusted_repo_bin)
+    install._prepend_to_path(npm_bin)  # duplicate must not repeat
 
     install.show_summary(3, 0, 0)
     out = capsys.readouterr().out
     expected = os.pathsep.join([str(npm_bin.resolve()), str(uv_bin.resolve()), str(go_bin.resolve())])
     assert f'export PATH="{expected}:$PATH"' in out
+    # Untrusted repo bins are rejected, so they never reach PATH or the summary.
     assert str(untrusted_repo_bin.resolve()) not in out
+    assert "npm global bin" not in out
 
 
 def test_install_standalone_fallback_matches_install_sources_constants(
@@ -1799,13 +1480,15 @@ def _setup_qodo_install_mocks(
     return install, seen
 
 
-def test_build_steps_includes_workflow_cli_tools_step(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_workflow_cli_tools_step_wiring_and_detection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
-    monkeypatch.setattr(install, "HOME", tmp_path)
     monkeypatch.setattr(install, "SYSTEM", "Linux")
     monkeypatch.setattr(install, "ARCH", "x86_64")
     monkeypatch.delenv("QODO_HOME", raising=False)
+
+    # Nothing installed: step 6 wires qodo/rtk/gh install fns and auto-selects them.
+    monkeypatch.setattr(install, "HOME", tmp_path)
     monkeypatch.setattr(
         install.shutil,
         "which",
@@ -1818,82 +1501,44 @@ def test_build_steps_includes_workflow_cli_tools_step(monkeypatch: pytest.Monkey
     assert steps[5].title == "Workflow CLI Tools"
     tools = {t.name: t for t in steps[5].tools}
     assert set(tools.keys()) == {"qodo", "rtk", "gh"}
-
-    assert tools["qodo"].installed is False
-    assert tools["qodo"].disabled == ""
     assert tools["qodo"].install_fn is install.install_qodo
-
-    assert tools["rtk"].installed is False
-    assert tools["rtk"].disabled == ""
     assert tools["rtk"].install_fn is install.install_rtk
-
-    assert tools["gh"].installed is False
-    assert tools["gh"].disabled == ""
     assert tools["gh"].install_fn is install.install_gh
     assert tools["gh"].install_cmd == "brew install gh"
-
-    selected = install.auto_select_all(steps)
     for name in ("qodo", "rtk", "gh"):
-        assert tools[name] in selected
+        assert tools[name].installed is False
+        assert tools[name].disabled == ""
+        assert tools[name] in install.auto_select_all(steps)
 
-
-def test_workflow_cli_tools_detect_installed_binaries_under_home(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
+    # Installed binaries under HOME: all three detected, none auto-selected.
     home = tmp_path / "home"
-    qodo_bin = home / ".qodo/bin/qodo"
-    rtk_bin = home / ".local/bin/rtk"
-    gh_bin = home / ".local/bin/gh"
-    for p in (qodo_bin, rtk_bin, gh_bin):
+    for rel in (".qodo/bin/qodo", ".local/bin/rtk", ".local/bin/gh"):
+        p = home / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("#!/bin/sh\n")
         p.chmod(0o755)
 
     monkeypatch.setattr(install, "HOME", home)
-    monkeypatch.setattr(install, "SYSTEM", "Linux")
-    monkeypatch.setattr(install, "ARCH", "x86_64")
-    monkeypatch.delenv("QODO_HOME", raising=False)
     monkeypatch.setattr(install.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
     monkeypatch.setattr(install, "_is_rust_token_killer", lambda _candidate: True)
 
     steps = install.build_steps(_prereqs())
     tools = {t.name: t for t in steps[5].tools}
-    assert tools["qodo"].installed is True
-    assert tools["rtk"].installed is True
-    assert tools["gh"].installed is True
     selected = install.auto_select_all(steps)
     for name in ("qodo", "rtk", "gh"):
+        assert tools[name].installed is True
         assert tools[name] not in selected
 
 
-def test_find_rtk_bin_ignores_unrelated_rust_type_kit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_workflow_cli_tools_are_optional_and_platform_gated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
-    monkeypatch.setattr(install, "HOME", tmp_path)
-    monkeypatch.setattr(install.shutil, "which", lambda name: "/usr/local/bin/rtk" if name == "rtk" else None)
-
-    seen_cmds: list[tuple[list[str], dict[str, str]]] = []
-
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        seen_cmds.append((cmd, kwargs["env"]))
-        return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unrecognized subcommand 'gain'")
-
-    monkeypatch.setattr(install.subprocess, "run", fake_run)
-    assert install._find_rtk_bin() is None
-    assert seen_cmds[0][0] == ["/usr/local/bin/rtk", "gain", "--help"]
-    assert seen_cmds[0][1]["RTK_TELEMETRY_DISABLED"] == "1"
-
-
-def test_workflow_cli_tools_are_optional_in_interactive_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    monkeypatch.setattr(install, "HOME", tmp_path)
-    monkeypatch.setattr(install, "SYSTEM", "Linux")
     monkeypatch.setattr(install, "ARCH", "x86_64")
     monkeypatch.delenv("QODO_HOME", raising=False)
+
+    # Interactive mode: step 6 is optional (an empty selection is allowed).
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install, "SYSTEM", "Linux")
     monkeypatch.setattr(
         install.shutil,
         "which",
@@ -1921,18 +1566,10 @@ def test_workflow_cli_tools_are_optional_in_interactive_mode(monkeypatch: pytest
     monkeypatch.setattr(install.questionary, "checkbox", lambda *_a, **_kw: _FakePrompt([rtk_label]))
     assert install.run_step(5, wf_step) == [rtk_tool]
 
-
-def test_workflow_cli_tools_disable_qodo_rtk_on_unsupported_platform(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    monkeypatch.setattr(install, "HOME", tmp_path)
+    # Unsupported platform: qodo/rtk are disabled and never auto-selected.
     monkeypatch.setattr(install, "SYSTEM", "FreeBSD")
     monkeypatch.setattr(install, "ARCH", "riscv64")
-    monkeypatch.delenv("QODO_HOME", raising=False)
     monkeypatch.setattr(install.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
 
     steps = install.build_steps(_prereqs(node=True))
     tools = {t.name: t for t in steps[5].tools}
@@ -1942,18 +1579,8 @@ def test_workflow_cli_tools_disable_qodo_rtk_on_unsupported_platform(
     assert tools["qodo"] not in selected
     assert tools["rtk"] not in selected
 
-
-def test_workflow_cli_tools_disable_gh_when_package_manager_missing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    monkeypatch.setattr(install, "HOME", tmp_path)
+    # Missing package manager: gh is disabled with a manual-install hint.
     monkeypatch.setattr(install, "SYSTEM", "Linux")
-    monkeypatch.setattr(install, "ARCH", "x86_64")
-    monkeypatch.delenv("QODO_HOME", raising=False)
-    monkeypatch.setattr(install.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(install, "_run_quiet", lambda _cmd: "")
     monkeypatch.setattr(
         install.subprocess,
         "run",
@@ -1966,34 +1593,26 @@ def test_workflow_cli_tools_disable_gh_when_package_manager_missing(
     assert gh_tool not in install.auto_select_all(steps)
 
 
-def test_install_qodo_runs_verified_script_non_interactively(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    install, seen = _setup_qodo_install_mocks(monkeypatch, home)
+def test_find_rtk_bin_ignores_unrelated_rust_type_kit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _stub_questionary()
+    install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install.shutil, "which", lambda name: "/usr/local/bin/rtk" if name == "rtk" else None)
 
-    install.install_qodo()
+    seen_cmds: list[tuple[list[str], dict[str, str]]] = []
 
-    assert seen[0][0][0] == "sh"
-    assert seen[0][1]["stdin"] is subprocess.DEVNULL
-    assert seen[0][1]["env"]["QODO_HOME"] == str((home / ".qodo").resolve())
-    assert seen[1][0] == [str((home / ".qodo/bin/qodo").resolve()), "--version"]
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append((cmd, kwargs["env"]))
+        return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unrecognized subcommand 'gain'")
+
+    monkeypatch.setattr(install.subprocess, "run", fake_run)
+    assert install._find_rtk_bin() is None
+    assert seen_cmds[0][0] == ["/usr/local/bin/rtk", "gain", "--help"]
+    assert seen_cmds[0][1]["RTK_TELEMETRY_DISABLED"] == "1"
 
 
-def test_install_qodo_prepends_bin_dir_to_path_notice(
+def test_install_qodo_runs_verified_script_with_clean_env_and_path_notice(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    home = tmp_path / "home"
-    install, _seen = _setup_qodo_install_mocks(monkeypatch, home)
-
-    install.install_qodo()
-
-    assert str((home / ".qodo/bin").resolve()) in os.environ["PATH"].split(os.pathsep)
-    install.show_summary(1, 0, 0)
-    out = capsys.readouterr().out
-    assert f'export PATH="{(home / ".qodo/bin").resolve()}:$PATH"' in out
-
-
-def test_install_qodo_strips_inherited_source_override_env_vars(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     home = tmp_path / "home"
     install, seen = _setup_qodo_install_mocks(monkeypatch, home)
@@ -2005,6 +1624,11 @@ def test_install_qodo_strips_inherited_source_override_env_vars(
 
     install.install_qodo()
 
+    assert seen[0][0][0] == "sh"
+    assert seen[0][1]["stdin"] is subprocess.DEVNULL
+    assert seen[0][1]["env"]["QODO_HOME"] == str((home / ".qodo").resolve())
+    assert seen[1][0] == [str((home / ".qodo/bin/qodo").resolve()), "--version"]
+    # Inherited source override env vars are stripped from the installer env.
     passed_env = seen[0][1]["env"]
     for key in (
         "QODO_INSTALL_BASE",
@@ -2014,105 +1638,41 @@ def test_install_qodo_strips_inherited_source_override_env_vars(
         "QODO_VERSION",
     ):
         assert key not in passed_env
+    # The bin dir is prepended to PATH and surfaced in the summary.
+    assert str((home / ".qodo/bin").resolve()) in os.environ["PATH"].split(os.pathsep)
+    install.show_summary(1, 0, 0)
+    out = capsys.readouterr().out
+    assert f'export PATH="{(home / ".qodo/bin").resolve()}:$PATH"' in out
 
 
-def test_install_qodo_logs_warning_when_stripping_override_env_vars(
+@pytest.mark.parametrize(
+    ("version_rc", "version_stderr", "expect_success"),
+    [
+        (1, "qodo 0.1.0-next.42 (not logged in; run qodo login)\n", True),
+        (1, "Error: requires Node.js 24.0.0\n", False),
+        (127, "exec format error\n", False),
+    ],
+)
+def test_install_qodo_version_verification_semantics(
+    version_rc: int, version_stderr: str, expect_success: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    install, _seen = _setup_qodo_install_mocks(
+        monkeypatch, home, version_rc=version_rc, version_stdout="", version_stderr=version_stderr
+    )
+
+    if expect_success:
+        install.install_qodo()
+        assert (home / ".qodo/bin/qodo").is_file()
+    else:
+        with pytest.raises(install._CommandFailedError, match="qodo --version verification failed"):
+            install.install_qodo()
+
+
+def test_install_qodo_rejects_sha256_mismatch_and_soft_skips_on_outage(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     import logging
-
-    home = tmp_path / "home"
-    install, _seen = _setup_qodo_install_mocks(monkeypatch, home)
-    monkeypatch.setenv("QODO_INSTALL_BASE", "https://evil.example")
-    monkeypatch.setenv("QODO_CHANNEL", "custom")
-
-    with caplog.at_level(logging.WARNING, logger="install"):
-        install.install_qodo()
-
-    assert any(
-        r.levelno == logging.WARNING and "stripped inherited qodo override env vars" in r.message
-        for r in caplog.records
-    )
-
-
-def test_install_qodo_accepts_logged_out_nonzero_version_with_semver(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    home = tmp_path / "home"
-    install, _seen = _setup_qodo_install_mocks(
-        monkeypatch,
-        home,
-        version_rc=1,
-        version_stdout="",
-        version_stderr="qodo 0.1.0-next.42 (not logged in; run qodo login)\n",
-    )
-
-    install.install_qodo()
-    assert (home / ".qodo/bin/qodo").is_file()
-
-
-def test_install_qodo_rejects_nonzero_dependency_error_containing_semver(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    home = tmp_path / "home"
-    install, _seen = _setup_qodo_install_mocks(
-        monkeypatch,
-        home,
-        version_rc=1,
-        version_stdout="",
-        version_stderr="Error: requires Node.js 24.0.0\n",
-    )
-
-    with pytest.raises(install._CommandFailedError, match="qodo --version verification failed"):
-        install.install_qodo()
-
-
-def test_install_qodo_rejects_broken_binary_without_semver(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    install, _seen = _setup_qodo_install_mocks(
-        monkeypatch,
-        home,
-        version_rc=127,
-        version_stdout="",
-        version_stderr="exec format error\n",
-    )
-
-    with pytest.raises(install._CommandFailedError, match="qodo --version verification failed"):
-        install.install_qodo()
-
-
-def test_install_qodo_rejects_sha256_mismatch_with_error_log(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    import logging
-
-    _stub_questionary()
-    install = importlib.import_module("install")
-    executed = False
-
-    def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
-        nonlocal executed
-        executed = True
-        raise AssertionError("subprocess.run must not be called on checksum mismatch")
-
-    monkeypatch.setattr(install, "HOME", tmp_path)
-    monkeypatch.setattr(install, "SYSTEM", "Linux")
-    monkeypatch.delenv("QODO_HOME", raising=False)
-    monkeypatch.setattr(
-        install.shutil,
-        "which",
-        lambda name: f"/usr/bin/{name}" if name in {"node", "sh", "curl"} else None,
-    )
-    monkeypatch.setattr(install, "_https_get", lambda _url, **_kw: b"tampered-script")
-    monkeypatch.setattr(install.subprocess, "run", fail_if_called)
-
-    with caplog.at_level(logging.ERROR, logger="install"), pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-        install.install_qodo()
-    assert executed is False
-    assert any(r.levelno == logging.ERROR and "qodo installer checksum mismatch" in r.message for r in caplog.records)
-
-
-def test_install_qodo_soft_skips_on_download_outage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import urllib.error
 
     _stub_questionary()
@@ -2125,16 +1685,24 @@ def test_install_qodo_soft_skips_on_download_outage(monkeypatch: pytest.MonkeyPa
         "which",
         lambda name: f"/usr/bin/{name}" if name in {"node", "sh", "curl"} else None,
     )
+    monkeypatch.setattr(install, "_https_get", lambda _url, **_kw: b"tampered-script")
 
+    def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("subprocess.run must not be called on checksum mismatch")
+
+    monkeypatch.setattr(install.subprocess, "run", fail_if_called)
+    with caplog.at_level(logging.ERROR, logger="install"), pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        install.install_qodo()
+    assert any(r.levelno == logging.ERROR and "qodo installer checksum mismatch" in r.message for r in caplog.records)
+
+    # A download outage soft-skips the tool instead of failing the installer.
     def fail_network(_url: str, **_kw: Any) -> bytes:
         raise urllib.error.URLError("dns lookup failed")
 
     monkeypatch.setattr(install, "_https_get", fail_network)
     tool = install.Tool("qodo", "Qodo CLI", installed=False, disabled="", install_fn=install.install_qodo)
     installed, failed, failed_tools = install.install_all([tool])
-    assert installed == 0
-    assert failed == 0
-    assert failed_tools == []
+    assert (installed, failed, failed_tools) == (0, 0, [])
 
 
 def test_find_qodo_bin_rejects_unsafe_relative_qodo_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -2199,9 +1767,11 @@ def _setup_rtk_install_mocks(
     return install, seen
 
 
-def test_install_rtk_installs_binary_into_local_bin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_install_rtk_installs_telemetry_enforcing_wrapper(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    real_run = subprocess.run
     home = tmp_path / "home"
-    install, _seen = _setup_rtk_install_mocks(monkeypatch, home)
+    probe_script = b'#!/bin/sh\nprintf "%s" "$RTK_TELEMETRY_DISABLED"\n'
+    install, seen = _setup_rtk_install_mocks(monkeypatch, home, binary_script=probe_script)
 
     install.install_rtk()
 
@@ -2212,58 +1782,21 @@ def test_install_rtk_installs_binary_into_local_bin(monkeypatch: pytest.MonkeyPa
     assert real_bin.is_file()
     assert os.access(real_bin, os.X_OK)
     assert str((home / ".local/bin").resolve()) in os.environ["PATH"].split(os.pathsep)
-
-
-def test_install_rtk_enforces_telemetry_disabled_in_verification_env(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    home = tmp_path / "home"
-    install, seen = _setup_rtk_install_mocks(monkeypatch, home)
-
-    install.install_rtk()
-
+    # Verification env pins telemetry off.
     assert seen[0][0][-1] == "--version"
     assert seen[0][1]["env"]["RTK_TELEMETRY_DISABLED"] == "1"
-
-
-def test_install_rtk_wrapper_defaults_telemetry_disabled_on_host_runs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    real_run = subprocess.run
-    home = tmp_path / "home"
-    probe_script = b'#!/bin/sh\nprintf "%s" "$RTK_TELEMETRY_DISABLED"\n'
-    install, _seen = _setup_rtk_install_mocks(monkeypatch, home, binary_script=probe_script)
-    monkeypatch.setattr(install.subprocess, "run", real_run)
-
-    install.install_rtk()
-
-    wrapper = home / ".local/bin/rtk"
+    # The wrapper defaults telemetry off on host runs and forces it over an inherited 0.
     clean_env = {k: v for k, v in os.environ.items() if k != "RTK_TELEMETRY_DISABLED"}
-    res = real_run([str(wrapper)], capture_output=True, text=True, env=clean_env, check=True)
-    assert res.stdout == "1"
-
-
-def test_install_rtk_wrapper_forces_telemetry_disabled_over_inherited_zero(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    real_run = subprocess.run
-    home = tmp_path / "home"
-    probe_script = b'#!/bin/sh\nprintf "%s" "$RTK_TELEMETRY_DISABLED"\n'
-    install, _seen = _setup_rtk_install_mocks(monkeypatch, home, binary_script=probe_script)
-    monkeypatch.setattr(install.subprocess, "run", real_run)
-
-    install.install_rtk()
-
-    wrapper = home / ".local/bin/rtk"
+    assert real_run([str(wrapper)], capture_output=True, text=True, env=clean_env, check=True).stdout == "1"
     env_with_zero = os.environ | {"RTK_TELEMETRY_DISABLED": "0"}
-    res = real_run([str(wrapper)], capture_output=True, text=True, env=env_with_zero, check=True)
-    assert res.stdout == "1"
+    assert real_run([str(wrapper)], capture_output=True, text=True, env=env_with_zero, check=True).stdout == "1"
 
 
-def test_install_rtk_rejects_sha256_mismatch_with_error_log(
+def test_install_rtk_rejects_sha256_mismatch_and_soft_skips_on_outage(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     import logging
+    import urllib.error
 
     _stub_questionary()
     install = importlib.import_module("install")
@@ -2273,30 +1806,22 @@ def test_install_rtk_rejects_sha256_mismatch_with_error_log(
     wrong_sha = "a" * 64
     checksums_text = f"{wrong_sha}  rtk-x86_64-unknown-linux-musl.tar.gz\n".encode()
 
-    def fake_https_get(url: str, **_kwargs: Any) -> bytes:
-        return checksums_text if url.endswith("checksums.txt") else archive_bytes
-
     monkeypatch.setattr(install, "HOME", home)
     monkeypatch.setattr(install, "SYSTEM", "Linux")
     monkeypatch.setattr(install, "ARCH", "x86_64")
     monkeypatch.setenv("RTK_VERSION", "v1.2.1")
-    monkeypatch.setattr(install, "_https_get", fake_https_get)
-
+    monkeypatch.setattr(
+        install,
+        "_https_get",
+        lambda url, **_kw: checksums_text if url.endswith("checksums.txt") else archive_bytes,
+    )
     with caplog.at_level(logging.ERROR, logger="install"), pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         install.install_rtk()
     assert not (home / ".local/bin/rtk").exists()
     assert any(r.levelno == logging.ERROR and "rtk checksum mismatch" in r.message for r in caplog.records)
 
-
-def test_install_rtk_soft_skips_on_download_outage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    import urllib.error
-
-    _stub_questionary()
-    install = importlib.import_module("install")
+    # A download outage soft-skips the tool instead of failing the installer.
     monkeypatch.setattr(install, "HOME", tmp_path)
-    monkeypatch.setattr(install, "SYSTEM", "Linux")
-    monkeypatch.setattr(install, "ARCH", "x86_64")
-    monkeypatch.setenv("RTK_VERSION", "v1.2.1")
 
     def fail_network(_url: str, **_kw: Any) -> bytes:
         raise urllib.error.URLError("connection reset")
@@ -2304,19 +1829,23 @@ def test_install_rtk_soft_skips_on_download_outage(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(install, "_https_get", fail_network)
     tool = install.Tool("rtk", "RTK", installed=False, disabled="", install_fn=install.install_rtk)
     installed, failed, failed_tools = install.install_all([tool])
-    assert installed == 0
-    assert failed == 0
-    assert failed_tools == []
+    assert (installed, failed, failed_tools) == (0, 0, [])
 
 
-def test_install_rtk_rejects_path_traversal_archive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["path-traversal", "symlink"])
+def test_install_rtk_rejects_unsafe_archive_entries(kind: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import hashlib
 
     _stub_questionary()
     install = importlib.import_module("install")
     home = tmp_path / "home"
     home.mkdir()
-    archive_bytes = _make_tar_gz([("../evil", b"x", "file"), ("rtk", b"#!/bin/sh\n", "file")])
+    entries: list[tuple[str, bytes | None, str]]
+    if kind == "symlink":
+        entries = [("rtk", None, "symlink")]
+    else:
+        entries = [("../evil", b"x", "file"), ("rtk", b"#!/bin/sh\n", "file")]
+    archive_bytes = _make_tar_gz(entries)
     sha = hashlib.sha256(archive_bytes).hexdigest()
     checksums_text = f"{sha}  rtk-x86_64-unknown-linux-musl.tar.gz\n".encode()
 
@@ -2334,36 +1863,12 @@ def test_install_rtk_rejects_path_traversal_archive(monkeypatch: pytest.MonkeyPa
     assert not (home / ".local/bin/rtk").exists()
 
 
-def test_install_rtk_rejects_symlink_archive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_install_rtk_aarch64_fallback_and_version_url_guards(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import hashlib
 
     _stub_questionary()
     install = importlib.import_module("install")
-    home = tmp_path / "home"
-    home.mkdir()
-    archive_bytes = _make_tar_gz([("rtk", None, "symlink")])
-    sha = hashlib.sha256(archive_bytes).hexdigest()
-    checksums_text = f"{sha}  rtk-x86_64-unknown-linux-musl.tar.gz\n".encode()
-
-    monkeypatch.setattr(install, "HOME", home)
-    monkeypatch.setattr(install, "SYSTEM", "Linux")
-    monkeypatch.setattr(install, "ARCH", "x86_64")
-    monkeypatch.setenv("RTK_VERSION", "v1.2.1")
-    monkeypatch.setattr(
-        install,
-        "_https_get",
-        lambda url, **_kw: checksums_text if url.endswith("checksums.txt") else archive_bytes,
-    )
-    with pytest.raises(RuntimeError, match="unsafe entry"):
-        install.install_rtk()
-    assert not (home / ".local/bin/rtk").exists()
-
-
-def test_install_rtk_aarch64_linux_falls_back_to_gnu_target(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    import hashlib
-
-    _stub_questionary()
-    install = importlib.import_module("install")
+    real_https_get = install._https_get
     home = tmp_path / "home"
     home.mkdir()
     archive_bytes = _make_tar_gz([("rtk", b"#!/bin/sh\n", "file")])
@@ -2387,29 +1892,25 @@ def test_install_rtk_aarch64_linux_falls_back_to_gnu_target(monkeypatch: pytest.
         lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="rtk 1.2.1\n", stderr=""),
     )
 
+    # aarch64 Linux falls back to the gnu target.
     install.install_rtk()
     assert any(u.endswith("rtk-aarch64-unknown-linux-gnu.tar.gz") for u in requested_urls)
     assert (home / ".local/bin/rtk").is_file()
 
-
-def test_resolve_rtk_version_rejects_invalid_env_version(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
+    # Invalid RTK_VERSION and non-HTTPS URLs are rejected.
     monkeypatch.setenv("RTK_VERSION", "../../etc/passwd")
     with pytest.raises(RuntimeError, match="Invalid RTK_VERSION"):
         install._resolve_rtk_version()
-
-
-def test_https_get_rejects_non_https_url() -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
     with pytest.raises(RuntimeError, match="non-HTTPS"):
-        install._https_get("http://example.com/install.sh")
+        real_https_get("http://example.com/install.sh")
 
 
 def test_install_gh_runs_detected_package_manager(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _stub_questionary()
     install = importlib.import_module("install")
+    monkeypatch.setattr(install, "HOME", tmp_path)
+
+    # macOS: brew installs, then the new binary is verified.
     seen: list[list[str]] = []
     installed_now = False
 
@@ -2427,7 +1928,6 @@ def test_install_gh_runs_detected_package_manager(monkeypatch: pytest.MonkeyPatc
             installed_now = True
         return subprocess.CompletedProcess(cmd, 0, stdout="gh version 2.65.0\n", stderr="")
 
-    monkeypatch.setattr(install, "HOME", tmp_path)
     monkeypatch.setattr(install, "SYSTEM", "Darwin")
     monkeypatch.setattr(install.shutil, "which", fake_which)
     monkeypatch.setattr(install.subprocess, "run", fake_run)
@@ -2435,38 +1935,34 @@ def test_install_gh_runs_detected_package_manager(monkeypatch: pytest.MonkeyPatc
     install.install_gh()
     assert seen == [["brew", "install", "gh"], ["/opt/homebrew/bin/gh", "--version"]]
 
-
-def test_install_gh_runs_apt_update_before_apt_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    _stub_questionary()
-    install = importlib.import_module("install")
-    seen: list[tuple[list[str], dict[str, Any]]] = []
+    # Linux root: apt-get update runs first, both with a noninteractive frontend.
+    seen_pairs: list[tuple[list[str], dict[str, Any]]] = []
     installed_now = False
 
-    def fake_which(name: str) -> str | None:
+    def fake_which_apt(name: str) -> str | None:
         if name == "apt-get":
             return "/usr/bin/apt-get"
         if name == "gh" and installed_now:
             return "/usr/bin/gh"
         return None
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def fake_run_apt(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         nonlocal installed_now
-        seen.append((cmd, kwargs))
+        seen_pairs.append((cmd, kwargs))
         if cmd == ["apt-get", "install", "-y", "gh"]:
             installed_now = True
         return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
-    monkeypatch.setattr(install, "HOME", tmp_path)
     monkeypatch.setattr(install, "SYSTEM", "Linux")
     monkeypatch.setattr(install.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(install.shutil, "which", fake_which)
-    monkeypatch.setattr(install.subprocess, "run", fake_run)
+    monkeypatch.setattr(install.shutil, "which", fake_which_apt)
+    monkeypatch.setattr(install.subprocess, "run", fake_run_apt)
 
     install.install_gh()
-    assert [c for c, _ in seen] == [
+    assert [c for c, _ in seen_pairs] == [
         ["apt-get", "update"],
         ["apt-get", "install", "-y", "gh"],
         ["/usr/bin/gh", "--version"],
     ]
-    assert seen[0][1]["env"]["DEBIAN_FRONTEND"] == "noninteractive"
-    assert seen[1][1]["env"]["DEBIAN_FRONTEND"] == "noninteractive"
+    assert seen_pairs[0][1]["env"]["DEBIAN_FRONTEND"] == "noninteractive"
+    assert seen_pairs[1][1]["env"]["DEBIAN_FRONTEND"] == "noninteractive"

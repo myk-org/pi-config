@@ -96,301 +96,113 @@ describe("message boundary separator", () => {
     return responseText;
   }
 
-  // ===== TEXT RESPONSES (separators inserted) =====
+  /** Build events where each message contributes one delta chunk. */
+  function stream(chunks: string[]): Array<{ message: object; delta: string }> {
+    return chunks.map((delta) => ({ message: {}, delta }));
+  }
 
-  it("single text message — no separator", () => {
+  it("prose messages get \\n\\n separators (single message and reused message ref do not)", () => {
     const msg = {};
-    const result = concatenateDeltas([
-      { message: msg, delta: "Hello " },
-      { message: msg, delta: "world" },
-    ]);
-    assert.equal(result, "Hello world");
+    assert.equal(
+      concatenateDeltas([
+        { message: msg, delta: "Hello " },
+        { message: msg, delta: "world" },
+      ]),
+      "Hello world",
+    );
+    assert.equal(
+      concatenateDeltas([
+        { message: msg, delta: "chunk1 " },
+        { message: msg, delta: "chunk2 " },
+        { message: msg, delta: "chunk3" },
+      ]),
+      "chunk1 chunk2 chunk3",
+    );
+    const cases: Array<{ name: string; chunks: string[]; expected: string }> = [
+      { name: "two messages", chunks: ["First part.", "Second part."], expected: "First part.\n\nSecond part." },
+      { name: "three messages", chunks: ["A.", "B.", "C."], expected: "A.\n\nB.\n\nC." },
+      {
+        name: "five messages",
+        chunks: ["One.", "Two.", "Three.", "Four.", "Five."],
+        expected: "One.\n\nTwo.\n\nThree.\n\nFour.\n\nFive.",
+      },
+    ];
+    for (const { name, chunks, expected } of cases) {
+      assert.equal(concatenateDeltas(stream(chunks)), expected, name);
+    }
   });
 
-  it("two text messages — separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: "First part." },
-      { message: msg2, delta: "Second part." },
-    ]);
-    assert.equal(result, "First part.\n\nSecond part.");
+  it("non-JSON text with braces/brackets still gets separators", () => {
+    const cases: Array<{ name: string; chunks: string[]; expected: string }> = [
+      { name: "braces in middle", chunks: ["Here is a result.", "It has {braces} in it."], expected: "Here is a result.\n\nIt has {braces} in it." },
+      { name: "malformed JSON braces", chunks: ["{invalid", " json}"], expected: "{invalid\n\n json}" },
+      { name: "leading [ but not JSON", chunks: ["[INFO] Starting process.", "Process complete."], expected: "[INFO] Starting process.\n\nProcess complete." },
+      {
+        name: "markdown JSON fence (not bare JSON)",
+        chunks: ['```json\n{"key": "value"}\n```', "Here is the explanation."],
+        expected: '```json\n{"key": "value"}\n```\n\nHere is the explanation.',
+      },
+      { name: "square brackets, not JSON array", chunks: ["[note: this is", " not json]"], expected: "[note: this is\n\n not json]" },
+    ];
+    for (const { name, chunks, expected } of cases) {
+      assert.equal(concatenateDeltas(stream(chunks)), expected, name);
+    }
   });
 
-  it("three text messages — two separators", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const msg3 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: "A." },
-      { message: msg2, delta: "B." },
-      { message: msg3, delta: "C." },
-    ]);
-    assert.equal(result, "A.\n\nB.\n\nC.");
+  it("pure JSON responses pass through unchanged (no separators)", () => {
+    const cases: Array<{ name: string; chunks: string[]; expected: string }> = [
+      { name: "JSON object", chunks: ['{"project_', 'name": "test"}'], expected: '{"project_name": "test"}' },
+      { name: "JSON array", chunks: ['[{"id":', ' 1}]'], expected: '[{"id": 1}]' },
+      { name: "leading/trailing whitespace", chunks: ['  {"key":', ' "value"}  '], expected: '  {"key": "value"}  ' },
+      { name: "nested object", chunks: ['{"nav": [{"group":', ' "Overview", "pages":', ' []}]}'], expected: '{"nav": [{"group": "Overview", "pages": []}]}' },
+      { name: "empty object", chunks: ["{", "}"], expected: "{}" },
+      { name: "array of strings", chunks: ['["hello",', ' "world"]'], expected: '["hello", "world"]' },
+      { name: "newlines inside", chunks: ['{\n  "key":', ' "value"\n}'], expected: '{\n  "key": "value"\n}' },
+      { name: "single-message JSON", chunks: ['{"name": "test", "version": "1.0.0"}'], expected: '{"name": "test", "version": "1.0.0"}' },
+    ];
+    for (const { name, chunks, expected } of cases) {
+      const result = concatenateDeltas(stream(chunks));
+      assert.equal(result, expected, name);
+      assert.doesNotThrow(() => JSON.parse(result), `${name}: must be valid JSON`);
+    }
+    // Degenerate streams: empty input and a lone message pass through untouched.
+    assert.equal(concatenateDeltas([]), "");
+    assert.equal(concatenateDeltas(stream(["Only message"])), "Only message");
   });
 
-  it("same message reference reused — no separator", () => {
-    const msg = {};
-    const result = concatenateDeltas([
-      { message: msg, delta: "chunk1 " },
-      { message: msg, delta: "chunk2 " },
-      { message: msg, delta: "chunk3" },
-    ]);
-    assert.equal(result, "chunk1 chunk2 chunk3");
-  });
+  it("boundaries inside JSON (mid-key, mid-value, after prose) must not corrupt it", () => {
+    // Pure JSON split mid-key: {"project_ | name": ...}
+    let result = concatenateDeltas(stream(['{"project_', 'name": "test"}']));
+    assert.doesNotThrow(() => JSON.parse(result), "mid-key boundary: JSON must remain valid");
+    assert.ok(!result.includes("\n\n"), "no \\n\\n should be inside JSON");
 
-  it("text with braces in middle — separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: "Here is a result." },
-      { message: msg2, delta: "It has {braces} in it." },
-    ]);
-    assert.equal(result, "Here is a result.\n\nIt has {braces} in it.");
-  });
+    // Pure JSON split mid-value: "do | cite"
+    result = concatenateDeltas(stream(['{"name": "do', 'csite"}']));
+    assert.equal(JSON.parse(result).name, "docsite", "mid-value boundary must not split the string");
 
-  it("malformed JSON with braces — separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: "{invalid" },
-      { message: msg2, delta: " json}" },
-    ]);
-    assert.equal(result, "{invalid\n\n json}");
-  });
-
-  it("text starting with [ but not JSON — separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: "[INFO] Starting process." },
-      { message: msg2, delta: "Process complete." },
-    ]);
-    assert.equal(result, "[INFO] Starting process.\n\nProcess complete.");
-  });
-
-  it("markdown with JSON fence — separator inserted (not valid JSON)", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: '```json\n{"key": "value"}\n```' },
-      { message: msg2, delta: "Here is the explanation." },
-    ]);
-    assert.equal(result, '```json\n{"key": "value"}\n```\n\nHere is the explanation.');
-  });
-
-  it("text with square brackets wrapping — separator inserted (not valid JSON array)", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: "[note: this is" },
-      { message: msg2, delta: " not json]" },
-    ]);
-    assert.equal(result, "[note: this is\n\n not json]");
-  });
-
-  // ===== JSON RESPONSES (no separators) =====
-
-  it("JSON object — no separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: '{"project_' },
-      { message: msg2, delta: 'name": "test"}' },
-    ]);
-    assert.equal(result, '{"project_name": "test"}');
-    // Verify it's actually valid JSON
-    assert.doesNotThrow(() => JSON.parse(result));
-  });
-
-  it("JSON array — no separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: '[{"id":' },
-      { message: msg2, delta: ' 1}]' },
-    ]);
-    assert.equal(result, '[{"id": 1}]');
-    assert.doesNotThrow(() => JSON.parse(result));
-  });
-
-  it("JSON with leading/trailing whitespace — no separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: '  {"key":' },
-      { message: msg2, delta: ' "value"}  ' },
-    ]);
-    assert.equal(result, '  {"key": "value"}  ');
-    assert.doesNotThrow(() => JSON.parse(result));
-  });
-
-  it("nested JSON object — no separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const msg3 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: '{"nav": [{"group":' },
-      { message: msg2, delta: ' "Overview", "pages":' },
-      { message: msg3, delta: ' []}]}' },
-    ]);
-    assert.equal(result, '{"nav": [{"group": "Overview", "pages": []}]}');
-    assert.doesNotThrow(() => JSON.parse(result));
-  });
-
-  it("empty JSON object — no separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: "{" },
-      { message: msg2, delta: "}" },
-    ]);
-    assert.equal(result, "{}");
-    assert.doesNotThrow(() => JSON.parse(result));
-  });
-
-  it("JSON array of strings — no separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: '["hello",' },
-      { message: msg2, delta: ' "world"]' },
-    ]);
-    assert.equal(result, '["hello", "world"]');
-    assert.doesNotThrow(() => JSON.parse(result));
-  });
-
-  it("JSON with newlines inside — no separator inserted", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: '{\n  "key":' },
-      { message: msg2, delta: ' "value"\n}' },
-    ]);
-    assert.equal(result, '{\n  "key": "value"\n}');
-    assert.doesNotThrow(() => JSON.parse(result));
-  });
-
-  // ===== EDGE CASES =====
-
-  it("single-message JSON — no boundaries, passes through unchanged", () => {
-    const msg = {};
-    const result = concatenateDeltas([
-      { message: msg, delta: '{"name": "test", "version": "1.0.0"}' },
-    ]);
-    assert.equal(result, '{"name": "test", "version": "1.0.0"}');
-    assert.doesNotThrow(() => JSON.parse(result));
-  });
-
-  it("empty response — no processing", () => {
-    const result = concatenateDeltas([]);
-    assert.equal(result, "");
-  });
-
-  it("no leading separator when first message has no prior text", () => {
-    const msg = {};
-    const result = concatenateDeltas([
-      { message: msg, delta: "Only message" },
-    ]);
-    assert.equal(result, "Only message");
-  });
-
-  it("multi-chunk text with many boundaries — all separators inserted", () => {
-    const msgs = [{}, {}, {}, {}, {}];
-    const result = concatenateDeltas([
-      { message: msgs[0], delta: "One." },
-      { message: msgs[1], delta: "Two." },
-      { message: msgs[2], delta: "Three." },
-      { message: msgs[3], delta: "Four." },
-      { message: msgs[4], delta: "Five." },
-    ]);
-    assert.equal(result, "One.\n\nTwo.\n\nThree.\n\nFour.\n\nFive.");
-  });
-
-  // ===== PROSE + JSON (boundary must not corrupt JSON) =====
-
-  it("prose preamble then JSON — \\n\\n must not corrupt JSON content", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const msg3 = {};
-    // AI reads files (msg1), writes preamble (msg2), then outputs JSON (msg3)
-    const result = concatenateDeltas([
-      { message: msg1, delta: "I'll explore the repo." },
-      { message: msg2, delta: 'Here is the plan: ' },
-      { message: msg3, delta: '{"project_name": "acme-docs", "pages": ["overview"]}' },
-    ]);
-    // The JSON portion must remain parseable
+    // Prose preamble then JSON: whole response is not valid JSON, so only
+    // the prose boundary may receive a separator.
+    result = concatenateDeltas(stream(["I'll explore the repo.", 'Here is the plan: ', '{"project_name": "acme-docs", "pages": ["overview"]}']));
     const jsonMatch = result.match(/\{.*\}/s);
     assert.ok(jsonMatch, "should contain a JSON object");
-    assert.doesNotThrow(() => JSON.parse(jsonMatch![0]), "JSON inside response must be valid");
-  });
+    assert.doesNotThrow(() => JSON.parse(jsonMatch![0]), "JSON after prose must be valid");
 
-  it("prose + JSON with boundary mid-JSON-key — must not split key", () => {
-    const msg1 = {};
-    const msg2 = {};
-    // Boundary falls inside a JSON key: {"project_ | name": ...}
-    const result = concatenateDeltas([
-      { message: msg1, delta: '{"project_' },
-      { message: msg2, delta: 'name": "test"}' },
-    ]);
-    // This is pure JSON — must not be corrupted
-    assert.doesNotThrow(() => JSON.parse(result), "JSON must remain valid");
-    assert.ok(!result.includes('\n\n'), "no \\n\\n should be inside JSON");
-  });
+    // Real streaming bug: prose, then JSON split mid-key across messages.
+    result = concatenateDeltas(stream(["Here is the plan: ", '{"project_', 'name": "acme-docs", "pages": ["overview"]}']));
+    const bugMatch = result.match(/\{.*\}/s);
+    assert.ok(bugMatch, "should contain JSON");
+    assert.doesNotThrow(() => JSON.parse(bugMatch![0]), `JSON must be valid, got: ${bugMatch![0]}`);
 
-  it("multi-tool response: prose then JSON plan (docsite scenario)", () => {
-    const msg1 = {};
-    const msg2 = {};
-    const msg3 = {};
-    const msg4 = {};
-    const jsonPlan = '{"project_name": "pi-sidecar", "navigation": [{"group": "Overview", "pages": [{"slug": "intro"}]}]}';
-    const result = concatenateDeltas([
-      { message: msg1, delta: "Let me analyze the codebase." },
-      { message: msg2, delta: "I've read the main files." },
-      { message: msg3, delta: "Here is the documentation plan:\n" },
-      { message: msg4, delta: jsonPlan },
-    ]);
-    // Extract JSON from the response and verify it's valid
-    const jsonMatch = result.match(/\{.*\}/s);
-    assert.ok(jsonMatch, "should contain JSON");
-    assert.doesNotThrow(() => JSON.parse(jsonMatch![0]), "JSON plan must be parseable");
-    // Verify the JSON content is intact
-    const parsed = JSON.parse(jsonMatch![0]);
-    assert.equal(parsed.project_name, "pi-sidecar");
-  });
-
-  it("boundary splits JSON key mid-word across messages (real streaming bug)", () => {
-    // Real scenario: AI streams JSON across messages, boundary falls mid-token
-    // msg1 ends with '{"project_' and msg2 starts with 'name": "acme-docs"}'
-    // With prose before JSON, the whole response doesn't start with { so
-    // looksLikeJson is false, and \n\n gets injected at the boundary
-    const msg1 = {};
-    const msg2 = {};
-    const msg3 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: "Here is the plan: " },
-      { message: msg2, delta: '{"project_' },
-      { message: msg3, delta: 'name": "acme-docs", "pages": ["overview"]}' },
-    ]);
-    // The JSON must NOT have \n\n injected inside it
-    const jsonMatch = result.match(/\{.*\}/s);
-    assert.ok(jsonMatch, "should contain JSON");
-    assert.doesNotThrow(() => JSON.parse(jsonMatch![0]),
-      `JSON must be valid, got: ${jsonMatch![0]}`);
-  });
-
-  it("boundary inside JSON value mid-word (corrupts string content)", () => {
-    // Boundary falls inside a JSON string value: "do | cite"
-    const msg1 = {};
-    const msg2 = {};
-    const result = concatenateDeltas([
-      { message: msg1, delta: '{"name": "do' },
-      { message: msg2, delta: 'csite"}' },
-    ]);
-    // Pure JSON — should not be corrupted
-    assert.doesNotThrow(() => JSON.parse(result), `JSON must be valid, got: ${result}`);
-    const parsed = JSON.parse(result);
-    assert.equal(parsed.name, "docsite", "value must not be split");
+    // Docsite scenario: multi-tool prose then a JSON documentation plan.
+    result = concatenateDeltas(stream([
+      "Let me analyze the codebase.",
+      "I've read the main files.",
+      "Here is the documentation plan:\n",
+      '{"project_name": "pi-sidecar", "navigation": [{"group": "Overview", "pages": [{"slug": "intro"}]}]}',
+    ]));
+    const plan = result.match(/\{.*\}/s);
+    assert.ok(plan, "should contain JSON");
+    assert.equal(JSON.parse(plan![0]).project_name, "pi-sidecar");
   });
 
   it("SessionStore.prompt handles pathological unclosed braces in linear time and protects inner JSON (#1256)", async () => {

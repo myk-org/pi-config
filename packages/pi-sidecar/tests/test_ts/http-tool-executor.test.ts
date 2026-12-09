@@ -8,42 +8,18 @@ import { interpolate, createHttpToolExecutor, normalizeHttpToolConfig, type Http
 // ---------------------------------------------------------------------------
 
 describe("interpolate", () => {
-  it("replaces single placeholder", () => {
+  it("replaces placeholders (single, multiple, repeated) and leaves non-templates alone", () => {
     assert.equal(interpolate("Hello {name}", { name: "World" }), "Hello World");
-  });
-
-  it("replaces multiple placeholders", () => {
-    assert.equal(
-      interpolate("{greeting} {name}!", { greeting: "Hi", name: "Alice" }),
-      "Hi Alice!",
-    );
-  });
-
-  it("leaves unmatched placeholders as-is", () => {
-    assert.equal(interpolate("{known} and {unknown}", { known: "yes" }), "yes and {unknown}");
-  });
-
-  it("handles empty params", () => {
-    assert.equal(interpolate("{a} {b}", {}), "{a} {b}");
-  });
-
-  it("handles no placeholders", () => {
+    assert.equal(interpolate("{greeting} {name}!", { greeting: "Hi", name: "Alice" }), "Hi Alice!");
+    assert.equal(interpolate("{x}+{x}={y}", { x: "1", y: "2" }), "1+1=2");
     assert.equal(interpolate("no placeholders here", { foo: "bar" }), "no placeholders here");
   });
 
-  it("stringifies non-string values", () => {
+  it("leaves unmatched placeholders as-is and stringifies non-string values", () => {
+    assert.equal(interpolate("{known} and {unknown}", { known: "yes" }), "yes and {unknown}");
+    assert.equal(interpolate("{a} {b}", {}), "{a} {b}");
     assert.equal(interpolate("count={n}", { n: 42 }), "count=42");
-  });
-
-  it("stringifies object values as JSON", () => {
-    assert.equal(
-      interpolate("data={obj}", { obj: { key: "val" } }),
-      'data={"key":"val"}',
-    );
-  });
-
-  it("replaces same placeholder multiple times", () => {
-    assert.equal(interpolate("{x}+{x}={y}", { x: "1", y: "2" }), "1+1=2");
+    assert.equal(interpolate("data={obj}", { obj: { key: "val" } }), 'data={"key":"val"}');
   });
 });
 
@@ -52,7 +28,7 @@ describe("interpolate", () => {
 // ---------------------------------------------------------------------------
 
 describe("normalizeHttpToolConfig", () => {
-  it("passes through camelCase properties as-is", () => {
+  it("passes through camelCase properties and handles missing optionals", () => {
     const config = normalizeHttpToolConfig({
       method: "POST",
       url: "https://example.com",
@@ -66,9 +42,15 @@ describe("normalizeHttpToolConfig", () => {
     assert.deepEqual(config.queryParams, { q: "test" });
     assert.deepEqual(config.bodyTemplate, { key: "{val}" });
     assert.equal(config.timeoutMs, 5000);
+
+    const minimal = normalizeHttpToolConfig({ method: "DELETE", url: "https://example.com/item" });
+    assert.equal(minimal.method, "DELETE");
+    assert.equal(minimal.queryParams, undefined);
+    assert.equal(minimal.bodyTemplate, undefined);
+    assert.equal(minimal.timeoutMs, undefined);
   });
 
-  it("converts snake_case wire format to camelCase", () => {
+  it("converts snake_case wire format to camelCase; camelCase wins when both provided", () => {
     const config = normalizeHttpToolConfig({
       method: "GET",
       url: "https://example.com",
@@ -79,10 +61,8 @@ describe("normalizeHttpToolConfig", () => {
     assert.deepEqual(config.queryParams, { q: "test" });
     assert.equal(config.bodyTemplate, '{"key": "val"}');
     assert.equal(config.timeoutMs, 10000);
-  });
 
-  it("prefers camelCase over snake_case when both provided", () => {
-    const config = normalizeHttpToolConfig({
+    const both = normalizeHttpToolConfig({
       method: "GET",
       url: "https://example.com",
       queryParams: { camel: "wins" },
@@ -90,19 +70,8 @@ describe("normalizeHttpToolConfig", () => {
       bodyTemplate: "camel body",
       body_template: "snake body",
     });
-    assert.deepEqual(config.queryParams, { camel: "wins" });
-    assert.equal(config.bodyTemplate, "camel body");
-  });
-
-  it("handles missing optional properties", () => {
-    const config = normalizeHttpToolConfig({
-      method: "DELETE",
-      url: "https://example.com/item",
-    });
-    assert.equal(config.method, "DELETE");
-    assert.equal(config.queryParams, undefined);
-    assert.equal(config.bodyTemplate, undefined);
-    assert.equal(config.timeoutMs, undefined);
+    assert.deepEqual(both.queryParams, { camel: "wins" });
+    assert.equal(both.bodyTemplate, "camel body");
   });
 });
 
@@ -136,229 +105,141 @@ describe("createHttpToolExecutor", () => {
 
   // -- Basic requests --
 
-  it("makes GET request with interpolated URL", async () => {
+  it("makes GET requests with interpolated URL, query parameters, and headers", async () => {
     mockFetch("response body");
 
     const config: HttpToolConfig = {
       method: "GET",
       url: "https://api.example.com/users/{userId}",
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({ userId: "123" });
-
-    assert.equal(result, "response body");
-
-    const { url, options } = getFetchCall();
-    assert.equal(url, "https://api.example.com/users/123");
-    assert.equal(options.method, "GET");
-  });
-
-  it("appends interpolated query parameters", async () => {
-    mockFetch("ok");
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/search",
       queryParams: { q: "{query}", limit: "{limit}" },
-    };
-    const executor = createHttpToolExecutor(config);
-    await executor({ query: "test term", limit: "10" });
-
-    const { url } = getFetchCall();
-    assert.ok(url.includes("q=test+term") || url.includes("q=test%20term"), `URL should contain encoded query: ${url}`);
-    assert.ok(url.includes("limit=10"), `URL should contain limit: ${url}`);
-  });
-
-  it("sends interpolated headers", async () => {
-    mockFetch("ok");
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/data",
       headers: { Authorization: "Bearer {token}", "X-Request-Id": "{reqId}" },
     };
     const executor = createHttpToolExecutor(config);
-    await executor({ token: "abc123", reqId: "req-42" });
+    const result = await executor({ userId: "123", query: "test term", limit: "10", token: "abc123", reqId: "req-42" });
 
-    const { options } = getFetchCall();
+    assert.equal(result, "response body");
+    const { url, options } = getFetchCall();
+    assert.equal(url, "https://api.example.com/users/123?q=test+term&limit=10");
+    assert.equal(options.method, "GET");
     assert.equal(options.headers.Authorization, "Bearer abc123");
     assert.equal(options.headers["X-Request-Id"], "req-42");
   });
 
-  it("sends interpolated string body template", async () => {
-    mockFetch("created");
+  it("sends interpolated string and object body templates", async () => {
+    mockFetch("ok");
 
-    const config: HttpToolConfig = {
+    const stringBody = createHttpToolExecutor({
       method: "POST",
       url: "https://api.example.com/items",
       bodyTemplate: '{"name": "{itemName}", "count": {itemCount}}',
-    };
-    const executor = createHttpToolExecutor(config);
-    await executor({ itemName: "widget", itemCount: 5 });
+    });
+    await stringBody({ itemName: "widget", itemCount: 5 });
+    assert.equal(getFetchCall().options.body, '{"name": "widget", "count": 5}');
 
-    const { options } = getFetchCall();
-    assert.equal(options.body, '{"name": "widget", "count": 5}');
-  });
-
-  it("sends interpolated object body template", async () => {
-    mockFetch("ok");
-
-    const config: HttpToolConfig = {
+    const objectBody = createHttpToolExecutor({
       method: "PUT",
       url: "https://api.example.com/items/{id}",
       bodyTemplate: { name: "{itemName}", active: true },
-    };
-    const executor = createHttpToolExecutor(config);
-    await executor({ id: "42", itemName: "updated-widget" });
-
-    const { url, options } = getFetchCall();
+    });
+    await objectBody({ id: "42", itemName: "updated-widget" });
+    const { url, options } = getFetchCall(1);
     assert.equal(url, "https://api.example.com/items/42");
     const body = JSON.parse(options.body);
     assert.equal(body.name, "updated-widget");
     assert.equal(body.active, true);
   });
 
-  // -- Content-Type handling --
-
-  it("sets Content-Type to application/json when body is present and no Content-Type header", async () => {
-    mockFetch("ok");
-
-    const config: HttpToolConfig = {
-      method: "POST",
-      url: "https://api.example.com/items",
-      bodyTemplate: '{"key": "value"}',
-    };
-    const executor = createHttpToolExecutor(config);
-    await executor({});
-
-    const { options } = getFetchCall();
-    assert.equal(options.headers["Content-Type"], "application/json");
-  });
-
-  it("does not override existing Content-Type header", async () => {
-    mockFetch("ok");
-
-    const config: HttpToolConfig = {
-      method: "POST",
-      url: "https://api.example.com/items",
-      headers: { "Content-Type": "text/plain" },
-      bodyTemplate: "raw text {data}",
-    };
-    const executor = createHttpToolExecutor(config);
-    await executor({ data: "hello" });
-
-    const { options } = getFetchCall();
-    assert.equal(options.headers["Content-Type"], "text/plain");
-  });
-
-  // -- Error handling --
-
-  it("returns error string on HTTP error status", async () => {
-    mockFetch("Not Found", 404);
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/missing",
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({});
-
-    assert.equal(result, "HTTP 404: Not Found");
-  });
-
-  it("returns error string on network failure (does not throw)", async () => {
-    globalThis.fetch = mock.fn(async () => {
-      throw new Error("Connection refused");
-    }) as any;
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/down",
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({});
-
-    assert.equal(result, "HTTP request failed: Connection refused");
-  });
-
-  it("handles DELETE request without body", async () => {
+  it("handles DELETE without a body, and appends query params to URLs with existing queries or fragments", async () => {
     mockFetch("");
 
-    const config: HttpToolConfig = {
+    const executor = createHttpToolExecutor({
       method: "DELETE",
       url: "https://api.example.com/items/{id}",
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({ id: "99" });
-
-    assert.equal(result, "");
-
-    const { url, options } = getFetchCall();
+    });
+    assert.equal(await executor({ id: "99" }), "");
+    let { url, options } = getFetchCall();
     assert.equal(url, "https://api.example.com/items/99");
     assert.equal(options.method, "DELETE");
     assert.equal(options.body, undefined);
-  });
 
-  it("appends query params to URL that already has a query string", async () => {
-    mockFetch("ok");
-
-    const config: HttpToolConfig = {
+    const withQuery = createHttpToolExecutor({
       method: "GET",
       url: "https://api.example.com/search?base=true",
       queryParams: { q: "{query}" },
-    };
-    const executor = createHttpToolExecutor(config);
-    await executor({ query: "hello" });
-
-    const { url } = getFetchCall();
+    });
+    await withQuery({ query: "hello" });
+    url = getFetchCall(1).url;
     assert.ok(url.startsWith("https://api.example.com/search?base=true&"), `URL should use & separator: ${url}`);
     assert.ok(url.includes("q=hello"), `URL should contain q=hello: ${url}`);
-  });
 
-  it("inserts query params before URL fragment", async () => {
-    mockFetch("ok");
-
-    const config: HttpToolConfig = {
+    const withFragment = createHttpToolExecutor({
       method: "GET",
       url: "https://api.example.com/docs#section",
       queryParams: { q: "{query}" },
-    };
-    const executor = createHttpToolExecutor(config);
-    await executor({ query: "test" });
-
-    const { url } = getFetchCall();
+    });
+    await withFragment({ query: "test" });
+    url = getFetchCall(2).url;
     assert.ok(url.includes("?q=test#section"), `Query should come before fragment: ${url}`);
     assert.ok(!url.includes("#section?"), `Fragment should not come before query: ${url}`);
   });
 
-  // -- Security: SSRF / path traversal prevention --
+  // -- Content-Type handling --
 
-  it("URI-encodes path parameters to prevent path traversal", async () => {
+  it("defaults Content-Type to application/json for bodies but never overrides an explicit header", async () => {
     mockFetch("ok");
 
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/users/{userId}/profile",
-    };
-    const executor = createHttpToolExecutor(config);
-    await executor({ userId: "../../admin" });
+    const executor = createHttpToolExecutor({
+      method: "POST",
+      url: "https://api.example.com/items",
+      bodyTemplate: '{"key": "value"}',
+    });
+    await executor({});
+    assert.equal(getFetchCall().options.headers["Content-Type"], "application/json");
 
-    const { url } = getFetchCall();
-    assert.equal(url, "https://api.example.com/users/..%2F..%2Fadmin/profile");
-    assert.ok(!url.includes("../../"), "URL must not contain raw path traversal");
+    const explicit = createHttpToolExecutor({
+      method: "POST",
+      url: "https://api.example.com/items",
+      headers: { "Content-Type": "text/plain" },
+      bodyTemplate: "raw text {data}",
+    });
+    await explicit({ data: "hello" });
+    assert.equal(getFetchCall(1).options.headers["Content-Type"], "text/plain");
   });
 
-  it("URI-encodes special URL characters in path parameters", async () => {
+  // -- Error handling --
+
+  it("returns error strings for HTTP error status and network failure (does not throw)", async () => {
+    mockFetch("Not Found", 404);
+    const executor = createHttpToolExecutor({ method: "GET", url: "https://api.example.com/missing" });
+    assert.equal(await executor({}), "HTTP 404: Not Found");
+
+    globalThis.fetch = mock.fn(async () => {
+      throw new Error("Connection refused");
+    }) as any;
+    const executor2 = createHttpToolExecutor({ method: "GET", url: "https://api.example.com/down" });
+    assert.equal(await executor2({}), "HTTP request failed: Connection refused");
+  });
+
+  // -- Security: SSRF / path traversal prevention --
+
+  it("URI-encodes path parameters to prevent path traversal and special URL characters", async () => {
     mockFetch("ok");
 
-    const config: HttpToolConfig = {
+    const executor = createHttpToolExecutor({
+      method: "GET",
+      url: "https://api.example.com/users/{userId}/profile",
+    });
+    await executor({ userId: "../../admin" });
+    let { url } = getFetchCall();
+    assert.equal(url, "https://api.example.com/users/..%2F..%2Fadmin/profile");
+    assert.ok(!url.includes("../../"), "URL must not contain raw path traversal");
+
+    const named = createHttpToolExecutor({
       method: "GET",
       url: "https://api.example.com/items/{name}",
-    };
-    const executor = createHttpToolExecutor(config);
-    await executor({ name: "foo bar/baz?x=1&y=2#frag" });
-
-    const { url } = getFetchCall();
+    });
+    await named({ name: "foo bar/baz?x=1&y=2#frag" });
+    url = getFetchCall(1).url;
     assert.ok(!url.includes(" "), "URL must not contain raw spaces");
     assert.ok(url.includes("foo%20bar"), `URL should encode spaces: ${url}`);
     assert.ok(url.includes("%2Fbaz"), `URL should encode slashes: ${url}`);
@@ -385,94 +266,47 @@ describe("createHttpToolExecutor", () => {
 
   // -- Security: JSON injection prevention in object body templates --
 
-  it("JSON-escapes string values in object body templates to prevent injection", async () => {
+  it("JSON-escapes string values (quotes, backslashes, control chars) in object body templates", async () => {
     mockFetch("ok");
 
-    const config: HttpToolConfig = {
+    const executor = createHttpToolExecutor({
       method: "POST",
       url: "https://api.example.com/items",
       bodyTemplate: { name: "{itemName}", type: "widget" },
-    };
-    const executor = createHttpToolExecutor(config);
+    });
     await executor({ itemName: 'foo"bar' });
-
-    const { options } = getFetchCall();
-    // The body should be valid JSON despite the quote in the value
-    const parsed = JSON.parse(options.body);
+    const parsed = JSON.parse(getFetchCall().options.body);
     assert.equal(parsed.name, 'foo"bar');
     assert.equal(parsed.type, "widget");
-  });
 
-  it("handles backslashes and special chars in object body template values", async () => {
-    mockFetch("ok");
-
-    const config: HttpToolConfig = {
+    const tricky = createHttpToolExecutor({
       method: "POST",
       url: "https://api.example.com/items",
       bodyTemplate: { path: "{filePath}" },
-    };
-    const executor = createHttpToolExecutor(config);
-    await executor({ filePath: 'C:\\Users\\test\t"hello"\nnewline' });
-
-    const { options } = getFetchCall();
-    const parsed = JSON.parse(options.body);
-    assert.equal(parsed.path, 'C:\\Users\\test\t"hello"\nnewline');
+    });
+    await tricky({ filePath: 'C:\\Users\\test\t"hello"\nnewline' });
+    assert.equal(JSON.parse(getFetchCall(1).options.body).path, 'C:\\Users\\test\t"hello"\nnewline');
   });
 
   // -- Security: URL scheme validation --
 
-  it("blocks non-http/https URL schemes", async () => {
+  it("allows http and https URLs", async () => {
+    mockFetch("ok");
+    assert.equal(await createHttpToolExecutor({ method: "GET", url: "https://api.example.com/data" })({}), "ok");
+    assert.equal(await createHttpToolExecutor({ method: "GET", url: "http://internal-api.local/data" })({}), "ok");
+  });
+
+  it("blocks non-http/https schemes and invalid URLs without calling fetch", async () => {
     mockFetch("should not reach");
 
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "file:///etc/passwd",
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({});
+    const blocked = await createHttpToolExecutor({ method: "GET", url: "file:///etc/passwd" })({});
+    assert.ok(blocked.includes("Unsupported URL scheme"), `Should block file: scheme: ${blocked}`);
 
-    assert.ok(result.includes("Unsupported URL scheme"), `Should block file: scheme: ${result}`);
+    const invalid = await createHttpToolExecutor({ method: "GET", url: "not-a-url" })({});
+    assert.ok(invalid.includes("Invalid URL"), `Should reject invalid URL: ${invalid}`);
+
     const fetchMock = globalThis.fetch as ReturnType<typeof mock.fn>;
-    assert.equal(fetchMock.mock.callCount(), 0, "fetch should not be called for blocked schemes");
-  });
-
-  it("allows https URLs", async () => {
-    mockFetch("ok");
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/data",
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({});
-
-    assert.equal(result, "ok");
-  });
-
-  it("allows http URLs", async () => {
-    mockFetch("ok");
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "http://internal-api.local/data",
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({});
-
-    assert.equal(result, "ok");
-  });
-
-  it("returns error for invalid URLs", async () => {
-    mockFetch("should not reach");
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "not-a-url",
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({});
-
-    assert.ok(result.includes("Invalid URL"), `Should reject invalid URL: ${result}`);
+    assert.equal(fetchMock.mock.callCount(), 0, "fetch should not be called for blocked/invalid URLs");
   });
 
   // -- Timeout --
@@ -503,18 +337,13 @@ describe("createHttpToolExecutor", () => {
     assert.ok(result.includes("50ms"), `Should mention timeout duration: ${result}`);
   });
 
-  it("uses default 30s timeout when timeoutMs not specified", async () => {
-    // Just verify the signal is set (don't wait for actual timeout)
+  it("passes an abort signal to fetch by default (30s timeout)", async () => {
     globalThis.fetch = mock.fn(async (_url: string, init: any) => {
       assert.ok(init.signal, "AbortController signal should be passed to fetch");
       return new Response("ok", { status: 200 });
     }) as any;
 
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/fast",
-    };
-    const executor = createHttpToolExecutor(config);
+    const executor = createHttpToolExecutor({ method: "GET", url: "https://api.example.com/fast" });
     await executor({});
   });
 
@@ -534,10 +363,39 @@ describe("createHttpToolExecutor", () => {
     const result = await executor({}, controller.signal);
 
     assert.equal(result, "HTTP request failed: Request aborted");
-    // fetch should not have been called
     const fetchMock = globalThis.fetch as ReturnType<typeof mock.fn>;
     assert.equal(fetchMock.mock.callCount(), 0);
   });
+
+  it("aborts when external signal fires during request", async () => {
+    const externalController = new AbortController();
+
+    globalThis.fetch = mock.fn(async (_url: string, init: any) => {
+      return new Promise<Response>((_resolve, reject) => {
+        if (init?.signal) {
+          init.signal.addEventListener("abort", () => {
+            const err = new Error("The operation was aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        }
+        // Trigger external abort after a short delay
+        setTimeout(() => externalController.abort(), 10);
+      });
+    }) as any;
+
+    const config: HttpToolConfig = {
+      method: "GET",
+      url: "https://api.example.com/slow",
+      timeoutMs: 60_000, // Long timeout so it doesn't interfere
+    };
+    const executor = createHttpToolExecutor(config);
+    const result = await executor({}, externalController.signal);
+
+    assert.ok(result.includes("Request aborted"), `Should mention abort: ${result}`);
+  });
+
+  // -- Security: log injection prevention --
 
   it("sanitizes url_template in error log to prevent log injection", async () => {
     const loggedMessages: string[] = [];
@@ -575,33 +433,5 @@ describe("createHttpToolExecutor", () => {
     } finally {
       console.error = originalError;
     }
-  });
-
-  it("aborts when external signal fires during request", async () => {
-    const externalController = new AbortController();
-
-    globalThis.fetch = mock.fn(async (_url: string, init: any) => {
-      return new Promise<Response>((_resolve, reject) => {
-        if (init?.signal) {
-          init.signal.addEventListener("abort", () => {
-            const err = new Error("The operation was aborted");
-            err.name = "AbortError";
-            reject(err);
-          });
-        }
-        // Trigger external abort after a short delay
-        setTimeout(() => externalController.abort(), 10);
-      });
-    }) as any;
-
-    const config: HttpToolConfig = {
-      method: "GET",
-      url: "https://api.example.com/slow",
-      timeoutMs: 60_000, // Long timeout so it doesn't interfere
-    };
-    const executor = createHttpToolExecutor(config);
-    const result = await executor({}, externalController.signal);
-
-    assert.ok(result.includes("Request aborted"), `Should mention abort: ${result}`);
   });
 });

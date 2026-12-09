@@ -86,6 +86,23 @@ function makeStubServices(): AgentSessionServices {
   } as unknown as AgentSessionServices;
 }
 
+/** Write a models.json with one offline fake provider whose contextWindow is given. */
+function writeModelsJson(dir: string, providerId: string, contextWindow: number | string): void {
+  writeFileSync(
+    join(dir, "models.json"),
+    JSON.stringify({
+      providers: {
+        [providerId]: {
+          baseUrl: "http://127.0.0.1:9/v1",
+          api: "openai-completions",
+          apiKey: "test-key-1489", // pragma: allowlist secret — synthetic test credential
+          models: [{ id: "m1", name: "M1", contextWindow }],
+        },
+      },
+    }),
+  );
+}
+
 describe("logUnreportedRuntimeDiagnostics", () => {
   it("logs each diagnostic once with mapped levels and skips duplicates on subsequent drains", () => {
     const initial: AgentSessionRuntimeDiagnostic[] = [
@@ -263,38 +280,34 @@ describe("logUnreportedRuntimeDiagnostics", () => {
 });
 
 describe("collectServiceDiagnostics", () => {
-  it("returns an empty array when services.diagnostics is absent", () => {
+  it("passes well-formed diagnostics through, filters malformed ones, and appends extension load errors", () => {
     assert.deepEqual(collectServiceDiagnostics({}), []);
-  });
 
-  it("preserves Pi 1.8.0+ services.diagnostics warnings", () => {
     const rawError = "Invalid models.json schema:\n  - providers.acme.models.0.contextWindow: must be number";
-    const result = collectServiceDiagnostics({
-      diagnostics: [{ type: "warning", message: `models.json error: ${rawError}` }],
-    });
-    assert.deepEqual(result, [
-      { type: "warning", message: `models.json error: ${rawError}` },
-    ]);
-  });
+    assert.deepEqual(
+      collectServiceDiagnostics({ diagnostics: [{ type: "warning", message: `models.json error: ${rawError}` }] }),
+      [{ type: "warning", message: `models.json error: ${rawError}` }],
+    );
 
-  it("ignores malformed diagnostic entries and appends extension load errors", () => {
-    const result = collectServiceDiagnostics({
-      diagnostics: [
-        null,
-        { type: "unknown", message: "skip me" },
-        { type: "warning", message: 123 },
+    assert.deepEqual(
+      collectServiceDiagnostics({
+        diagnostics: [
+          null,
+          { type: "unknown", message: "skip me" },
+          { type: "warning", message: 123 },
+          { type: "warning", message: "kept warning" },
+        ],
+        resourceLoader: {
+          getExtensions: () => ({
+            errors: [{ path: "/ext/broken.ts", error: "syntax error" }],
+          }),
+        },
+      }),
+      [
         { type: "warning", message: "kept warning" },
+        { type: "error", message: 'Failed to load extension "/ext/broken.ts": syntax error' },
       ],
-      resourceLoader: {
-        getExtensions: () => ({
-          errors: [{ path: "/ext/broken.ts", error: "syntax error" }],
-        }),
-      },
-    });
-    assert.deepEqual(result, [
-      { type: "warning", message: "kept warning" },
-      { type: "error", message: 'Failed to load extension "/ext/broken.ts": syntax error' },
-    ]);
+    );
   });
 
   it("redacts inline credentials while preserving schema field paths", () => {
@@ -335,95 +348,50 @@ describe("models.json startup and refresh diagnostics", { concurrency: false }, 
     else process.env.PI_OFFLINE = offline;
   });
 
-  it("logs and retains a warning when models.json has a string contextWindow while still serving built-in providers", async () => {
-    const tempDir = makeTempDir("sidecar-diag-1489-schema-");
-    writeFileSync(
-      join(tempDir, "models.json"),
-      JSON.stringify({
-        providers: {
-          "acme-bad-1489": {
-            baseUrl: "http://127.0.0.1:9/v1",
-            api: "openai-completions",
-            apiKey: "test-key-1489", // pragma: allowlist secret — synthetic test credential
-            models: [{ id: "m1", name: "M1", contextWindow: "32000" }],
-          },
-        },
-      }),
-    );
-
-    const store = new SessionStore({ agentDir: tempDir });
-    const stub = stubLogger();
+  it("logs and retains a startup warning for invalid models.json (schema or syntax) while still serving built-in providers", async () => {
+    const variants: Array<{ name: string; dir: string; expected: string }> = [
+      { name: "string contextWindow", dir: makeTempDir("sidecar-diag-1489-schema-"), expected: "contextWindow" },
+      { name: "invalid JSON syntax", dir: makeTempDir("sidecar-diag-1489-syntax-"), expected: "syntax" },
+    ];
     try {
-      const providers = await store.getProviders();
-      assert.ok(providers.length > 0, "built-in providers should still be served");
+      for (const { name, dir, expected } of variants) {
+        if (name === "string contextWindow") writeModelsJson(dir, "acme-bad-1489", "32000");
+        else writeFileSync(join(dir, "models.json"), "{ providers: broken");
 
-      const warnings = diagnosticCalls(stub.calls).filter((entry) => entry.level === "warn");
-      assert.ok(
-        warnings.some(
-          (entry) =>
-            entry.line.includes("models.json error:") && entry.line.includes("contextWindow"),
-        ),
-        `expected models.json contextWindow warning log, got: ${JSON.stringify(warnings)}`,
-      );
+        const store = new SessionStore({ agentDir: dir });
+        const stub = stubLogger();
+        try {
+          const providers = await store.getProviders();
+          assert.ok(providers.length > 0, `${name}: built-in providers should still be served`);
 
-      const retained = store.getInternalDiagnostics();
-      assert.ok(
-        retained.some(
-          (diag) =>
-            diag.type === "warning" &&
-            diag.message.includes("models.json error:") &&
-            diag.message.includes("contextWindow"),
-        ),
-        `expected retained models.json warning, got: ${JSON.stringify(retained)}`,
-      );
+          const warnings = diagnosticCalls(stub.calls).filter((entry) => entry.level === "warn");
+          assert.ok(
+            warnings.some((entry) => entry.line.includes("models.json error:")),
+            `${name}: expected models.json warning log, got: ${JSON.stringify(warnings)}`,
+          );
+
+          const retained = store.getInternalDiagnostics();
+          assert.ok(
+            retained.some((diag) => diag.type === "warning" && diag.message.includes("models.json error:")),
+            `${name}: expected retained models.json warning, got: ${JSON.stringify(retained)}`,
+          );
+          if (expected === "contextWindow") {
+            assert.ok(retained.some((diag) => diag.message.includes("contextWindow")), name);
+          }
+        } finally {
+          stub.restore();
+          await store.disposeAll();
+        }
+      }
     } finally {
-      stub.restore();
-      await store.disposeAll();
-      rmSync(tempDir, { recursive: true, force: true });
+      for (const { dir } of variants) rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("logs and retains a warning when models.json has invalid JSON syntax", async () => {
-    const tempDir = makeTempDir("sidecar-diag-1489-syntax-");
-    writeFileSync(join(tempDir, "models.json"), "{ providers: broken");
-
-    const store = new SessionStore({ agentDir: tempDir });
-    const stub = stubLogger();
-    try {
-      await store.getProviders();
-      const warnings = diagnosticCalls(stub.calls).filter((entry) => entry.level === "warn");
-      assert.ok(
-        warnings.some((entry) => entry.line.includes("models.json error:")),
-        `expected models.json syntax warning log, got: ${JSON.stringify(warnings)}`,
-      );
-      assert.ok(
-        store
-          .getInternalDiagnostics()
-          .some((diag) => diag.type === "warning" && diag.message.includes("models.json error:")),
-        "expected retained models.json syntax warning",
-      );
-    } finally {
-      stub.restore();
-      await store.disposeAll();
-      rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("logs a structured warning during refreshModels() when models.json becomes invalid after startup", async () => {
+  it("refreshModels() logs a structured warning and updates getInternalDiagnostics() when models.json becomes invalid", async () => {
     const tempDir = makeTempDir("sidecar-diag-1489-refresh-");
-    writeFileSync(
-      join(tempDir, "models.json"),
-      JSON.stringify({
-        providers: {
-          "acme-refresh-1489": {
-            baseUrl: "http://127.0.0.1:9/v1",
-            api: "openai-completions",
-            apiKey: "test-key-1489", // pragma: allowlist secret — synthetic test credential
-            models: [{ id: "m1", name: "M1", contextWindow: 32000 }],
-          },
-        },
-      }),
-    );
+    const modelsPath = join(tempDir, "models.json");
+    writeModelsJson(tempDir, "acme-refresh-1489", 32000);
 
     const store = new SessionStore({ agentDir: tempDir });
     const stub = stubLogger();
@@ -431,22 +399,11 @@ describe("models.json startup and refresh diagnostics", { concurrency: false }, 
       await store.refreshModels();
       assert.deepEqual(store.getInternalDiagnostics(), []);
 
-      writeFileSync(
-        join(tempDir, "models.json"),
-        JSON.stringify({
-          providers: {
-            "acme-refresh-1489": {
-              baseUrl: "http://127.0.0.1:9/v1",
-              api: "openai-completions",
-              apiKey: "test-key-1489", // pragma: allowlist secret — synthetic test credential
-              models: [{ id: "m1", name: "M1", contextWindow: "32000" }],
-            },
-          },
-        }),
-      );
+      // Break models.json with a schema error and refresh.
+      writeModelsJson(tempDir, "acme-refresh-1489", "32000");
       stub.calls.length = 0;
-
       await store.refreshModels();
+
       const refreshWarns = stub.calls.filter(
         (c) =>
           c.level === "warn" &&
@@ -462,51 +419,7 @@ describe("models.json startup and refresh diagnostics", { concurrency: false }, 
           meta.message.includes("contextWindow"),
         `expected contextWindow warning in refresh metadata, got: ${JSON.stringify(meta)}`,
       );
-    } finally {
-      stub.restore();
-      await store.disposeAll();
-      rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
 
-  it("updates getInternalDiagnostics() when models.json becomes invalid or changes error on refreshModels()", async () => {
-    const tempDir = makeTempDir("sidecar-diag-1489-refresh-getter-");
-    const modelsPath = join(tempDir, "models.json");
-    writeFileSync(
-      modelsPath,
-      JSON.stringify({
-        providers: {
-          "acme-refresh-getter": {
-            baseUrl: "http://127.0.0.1:9/v1",
-            api: "openai-completions",
-            apiKey: "test-key-1489", // pragma: allowlist secret — synthetic test credential
-            models: [{ id: "m1", name: "M1", contextWindow: 32000 }],
-          },
-        },
-      }),
-    );
-
-    const store = new SessionStore({ agentDir: tempDir });
-    const stub = stubLogger();
-    try {
-      await store.refreshModels();
-      assert.deepEqual(store.getInternalDiagnostics(), []);
-
-      // Break models.json with a schema error and refresh.
-      writeFileSync(
-        modelsPath,
-        JSON.stringify({
-          providers: {
-            "acme-refresh-getter": {
-              baseUrl: "http://127.0.0.1:9/v1",
-              api: "openai-completions",
-              apiKey: "test-key-1489", // pragma: allowlist secret — synthetic test credential
-              models: [{ id: "m1", name: "M1", contextWindow: "32000" }],
-            },
-          },
-        }),
-      );
-      await store.refreshModels();
       const afterSchemaError = store.getInternalDiagnostics();
       assert.equal(afterSchemaError.length, 1);
       assert.equal(afterSchemaError[0].type, "warning");
@@ -543,19 +456,7 @@ describe("models.json startup and refresh diagnostics", { concurrency: false }, 
       join(extDir, "index.ts"),
       'throw new Error("synthetic extension load failure 1489");\n',
     );
-    writeFileSync(
-      modelsPath,
-      JSON.stringify({
-        providers: {
-          "acme-refresh-clear": {
-            baseUrl: "http://127.0.0.1:9/v1",
-            api: "openai-completions",
-            apiKey: "test-key-1489", // pragma: allowlist secret — synthetic test credential
-            models: [{ id: "m1", name: "M1", contextWindow: "32000" }],
-          },
-        },
-      }),
-    );
+    writeModelsJson(tempDir, "acme-refresh-clear", "32000");
 
     const store = new SessionStore({ agentDir: tempDir });
     const stub = stubLogger();
@@ -574,19 +475,7 @@ describe("models.json startup and refresh diagnostics", { concurrency: false }, 
       );
 
       // Fix models.json and refresh: models.json warning clears, extension error remains.
-      writeFileSync(
-        modelsPath,
-        JSON.stringify({
-          providers: {
-            "acme-refresh-clear": {
-              baseUrl: "http://127.0.0.1:9/v1",
-              api: "openai-completions",
-              apiKey: "test-key-1489", // pragma: allowlist secret — synthetic test credential
-              models: [{ id: "m1", name: "M1", contextWindow: 32000 }],
-            },
-          },
-        }),
-      );
+      writeModelsJson(tempDir, "acme-refresh-clear", 32000);
       await store.refreshModels();
       const afterFix = store.getInternalDiagnostics();
       assert.ok(

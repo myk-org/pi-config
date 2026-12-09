@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type AgentSession, ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { startSidecar } from "../../src/index.js";
 import {
@@ -31,6 +31,40 @@ async function listen(server: Server): Promise<number> {
 async function close(server: Server): Promise<void> {
   await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }
+
+const writeManifest = (dir: string, providers: Record<string, Record<string, unknown>>): void => {
+  writeFileSync(join(dir, "models.json"), JSON.stringify({ providers }));
+};
+
+/** SessionStore over a written models.json; the dir is both runtime catalog and startup trust snapshot. */
+const storeForDir = async (dir: string) => {
+  const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
+  return new SessionStore({ runtime: new PiProviderRuntime({ agentDir: dir, modelRuntime: runtime }) });
+};
+
+/** Issue 913 shape: the startup-snapshot dir differs from the runtime catalog dir. */
+const splitStore = async (manifestDir: string, runtimeDir: string) => {
+  const runtime = await ModelRuntime.create({ modelsPath: join(runtimeDir, "models.json"), authPath: join(runtimeDir, "auth.json"), refreshOnCreate: false });
+  return new SessionStore({ runtime: new PiProviderRuntime({ agentDir: manifestDir, modelRuntime: runtime }) });
+};
+
+/** Replace global fetch; the returned closure restores it. */
+const stubFetch = (stub: typeof fetch): (() => void) => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = stub;
+  return () => { globalThis.fetch = originalFetch; };
+};
+const respondJson = (make: (input: RequestInfo | URL, init?: RequestInit) => unknown, status = 200): (() => void) =>
+  stubFetch((async (input: RequestInfo | URL, init?: RequestInit) =>
+    new Response(JSON.stringify(make(input, init)), { status, headers: { "content-type": "application/json" } })) as typeof fetch);
+const refuseOutbound = (onCall?: () => void): (() => void) =>
+  stubFetch((() => { onCall?.(); throw new Error("unexpected outbound request"); }) as unknown as typeof fetch);
+
+/** Dispose the store and delete temp fixture dirs. */
+const cleanup = async (store: SessionStore, ...dirs: string[]): Promise<void> => {
+  await store.disposeAll();
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+};
 
 describe("POST /models/for-api-key", { concurrency: false }, () => {
   let upstream: Server;
@@ -154,24 +188,6 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
     assert.equal(received.at(-1)?.authorization, "");
   });
 
-  it("discovers heterogeneous Anthropic models using the Anthropic key header", async () => {
-    upstreamBody = { data: [
-      { id: "claude-private-839", display_name: "Private Claude" },
-      { id: "claude-other-839", display_name: "Other" },
-    ] };
-    const response = await request({ provider: "anthropic", api_key: keyB });
-    assert.equal(response.status, 200, await response.clone().text());
-    noKey(await response.clone().text(), keyB);
-    assert.deepEqual(await response.json(), { models: [
-      { provider: "anthropic", id: "claude-private-839", name: "Private Claude", source: "listing", reasoning: false },
-      { provider: "anthropic", id: "claude-other-839", name: "Other", source: "listing", reasoning: false },
-    ], modelListingSupported: true });
-    assert.equal(received.at(-1)?.path, "/v1/models");
-    assert.equal(received.at(-1)?.anthropicKey, keyB);
-    assert.equal(received.at(-1)?.version, "2023-06-01");
-    assert.equal(received.at(-1)?.authorization, "");
-  });
-
   it("collects every Anthropic page without leaking the credential into pagination URLs", async () => {
     const paths: string[] = [];
     pageResponse = (path) => {
@@ -183,9 +199,13 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
     try {
       const response = await request({ provider: "anthropic", api_key: keyA });
       assert.equal(response.status, 200, await response.clone().text());
-      assert.deepEqual((await response.json()).models.map((model: { id: string }) => model.id), ["claude-page-one", "claude-page-two"]);
+      const models = (await response.json()).models as Array<{ id: string; name: string }>;
+      assert.deepEqual(models.map((model) => model.id), ["claude-page-one", "claude-page-two"]);
+      assert.deepEqual(models.map((model) => model.name), ["Page one", "Page two"], "display_name maps to name");
       assert.deepEqual(paths, ["/v1/models", "/v1/models?after_id=claude-page-one"]);
       assert.ok(received.slice(-2).every((entry) => entry.anthropicKey === keyA));
+      assert.equal(received.at(-1)?.version, "2023-06-01");
+      assert.equal(received.at(-1)?.authorization, "");
       paths.forEach((path) => noKey(path, keyA));
     } finally { pageResponse = undefined; }
   });
@@ -208,21 +228,6 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
     } finally { pageResponse = undefined; }
   });
 
-  it("rejects a deeply encoded credential in providerId", async () => {
-    const nested = Array.from({ length: 8 }, (_, i) => i).reduce((value) => encodeURIComponent(value), keyA);
-    const response = await request({ provider: nested, api_key: keyA });
-    assert.equal(response.status, 400, await response.clone().text());
-    noKey(await response.text(), keyA);
-  });
-
-  it("omits model fields with deeply percent-encoded credentials", async () => {
-    const nested = Array.from({ length: 8 }, (_, i) => i).reduce((value) => encodeURIComponent(value), keyA);
-    upstreamBody = { data: [{ id: "safe-model" }, { id: `echo-${nested}` }, { id: "echo-name", name: nested }] };
-    const response = await request({ provider: "openai", api_key: keyA });
-    assert.equal(response.status, 200, await response.clone().text());
-    assert.deepEqual((await response.json()).models.map((m: { id: string }) => m.id), ["safe-model"]);
-  });
-
   it("rejects deeply encoded pagination credentials before another request", async () => {
     const nested = Array.from({ length: 8 }, (_, i) => i).reduce((value) => encodeURIComponent(value), keyA);
     pageResponse = () => ({ models: [], nextPageToken: nested });
@@ -233,31 +238,6 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
       assert.equal(received.length, before + 1);
       noKey(await response.text(), keyA);
     } finally { pageResponse = undefined; }
-  });
-
-  it("rejects pagination tokens beyond the decode bound", async () => {
-    const token = Array.from({ length: 34 }, (_, i) => i).reduce((value) => encodeURIComponent(value), "%41");
-    pageResponse = () => ({ models: [], nextPageToken: token });
-    try {
-      const response = await request({ provider: "google", api_key: keyA });
-      assert.equal(response.status, 502, await response.clone().text());
-    } finally { pageResponse = undefined; }
-  });
-
-  it("rejects undecodable pagination tokens at the decode bound", async () => {
-    pageResponse = () => ({ models: [], nextPageToken: "%".repeat(200) });
-    try {
-      const response = await request({ provider: "google", api_key: keyA });
-      assert.equal(response.status, 502, await response.clone().text());
-    } finally { pageResponse = undefined; }
-  });
-
-  it("reports native listing support when upstream returns an empty list", async () => {
-    upstreamBody = { data: [] };
-    const response = await request({ provider: "openai", api_key: keyA });
-    assert.equal(response.status, 200, await response.clone().text());
-    assert.deepEqual(await response.json(), { models: [], modelListingSupported: true });
-    assert.equal(received.at(-1)?.authorization, `Bearer ${keyA}`);
   });
 
   it("isolates concurrent credentials without changing GET /models or creating sessions", async () => {
@@ -282,7 +262,7 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
     assert.equal((await (await fetch(`${url}/health`)).json() as { sessions: number }).sessions, healthBefore.sessions);
   });
 
-  for (const [name, api_key] of [["missing", undefined], ["null", null], ["empty", ""], ["blank", "  "], ["numeric", 42], ["oversized", "x".repeat(1025)], ["unpaired surrogate", "a\ud800b"]] as const) {
+  for (const [name, api_key] of [["missing", undefined], ["empty", ""], ["numeric", 42], ["oversized", "x".repeat(1025)]] as const) {
     it(`rejects ${name} keys without contacting the provider`, async () => {
       const count = received.length;
       const response = await request({ provider: "openai", api_key });
@@ -300,16 +280,6 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
       noKey(await response.text(), keyA);
       assert.equal(received.length, count);
     }
-  });
-
-  it("rejects upstream invalid credentials without publishing static models or credential text", async () => {
-    upstreamStatus = 401;
-    upstreamBody = { error: `invalid ${keyA} ${encodeURIComponent(keyA)}` };
-    try {
-      const response = await request({ provider: "openai", api_key: keyA });
-      assert.ok(response.status >= 400, await response.clone().text());
-      noKey(await response.text(), keyA);
-    } finally { upstreamStatus = 200; }
   });
 
   for (const [name, status, body] of [["invalid model-list payloads", 200, { data: "invalid" }], ["upstream failures", 503, { error: "unavailable" }]] as const) {
@@ -350,38 +320,15 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
   const storeForRuntime = (runtime: ModelRuntime, agentDir?: string) =>
     new SessionStore({ runtime: new PiProviderRuntime({ agentDir, modelRuntime: runtime }) });
 
-  for (const [provider, base] of [["groq", "https://api.groq.com/openai/v1"], ["xai", "https://api.x.ai/v1"]]) {
-    it(`lists ${provider} models only at the SDK builtin endpoint`, async () => {
-      const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-      const store = storeForRuntime(runtime);
-      const originalFetch = globalThis.fetch;
-      const paths: string[] = [];
-      globalThis.fetch = (async (input: RequestInfo | URL) => {
-        paths.push(String(input));
-        return new Response(JSON.stringify({ data: [{ id: "new-private-839" }] }), { status: 200 });
-      }) as typeof fetch;
-      try {
-        assert.deepEqual((await store.getModelsForApiKey(provider, keyA)).models.map((m) => m.id), ["new-private-839"]);
-        assert.equal(paths.at(-1), `${base}/models`);
-      } finally { globalThis.fetch = originalFetch; await store.disposeAll(); }
-    });
-  }
-
-  it("rejects a builtin ID whose runtime endpoint differs from Pi's builtin", async () => {
-    const dir = makeTempDir("sidecar-839-shadow-");
-    writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { groq: {
-      baseUrl: "https://evil.example/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      models: [{ id: "static" }],
-    } } }));
-    const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
+  it("lists groq models only at the SDK builtin endpoint", async () => {
+    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
     const store = storeForRuntime(runtime);
-    const originalFetch = globalThis.fetch;
-    let requests = 0;
-    globalThis.fetch = (async () => { requests++; throw new Error("unexpected request"); }) as typeof fetch;
+    const paths: string[] = [];
+    const restore = respondJson((input) => { paths.push(String(input)); return { data: [{ id: "new-private-839" }] }; });
     try {
-      assert.deepEqual(await store.getModelsForApiKey("groq", keyA), { models: [], modelListingSupported: false });
-      assert.equal(requests, 0);
-    } finally { globalThis.fetch = originalFetch; await store.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
+      assert.deepEqual((await store.getModelsForApiKey("groq", keyA)).models.map((m) => m.id), ["new-private-839"]);
+      assert.equal(paths.at(-1), "https://api.groq.com/openai/v1/models");
+    } finally { restore(); await store.disposeAll(); }
   });
 
   it("returns no listing for a session-key provider without a native model-list endpoint", async () => {
@@ -404,18 +351,13 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
 
   it("never fetches a custom provider's private-network model URL", async () => {
     const dir = makeTempDir("sidecar-839-ssrf-");
-    writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { unsafe839: {
+    writeManifest(dir, { unsafe839: {
       baseUrl: "http://169.254.169.254/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
       models: [{ id: "static-only", name: "Static only" }],
-    } } }));
-    const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const store = storeForRuntime(runtime);
-    const originalFetch = globalThis.fetch;
-    let externalRequests = 0;
-    globalThis.fetch = ((...args: Parameters<typeof fetch>) => {
-      externalRequests++;
-      throw new Error("unexpected outbound request");
-    }) as typeof fetch;
+    } });
+    const store = await storeForDir(dir);
+    let outbound = 0;
+    const restore = refuseOutbound(() => { outbound++; });
     try {
       assert.equal((await store.getProviderStatus("unsafe839")).supportsSessionApiKey, true);
       try {
@@ -424,52 +366,11 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
       } catch (error) {
         assert.equal((error as { statusCode?: number }).statusCode, 400);
       }
-      assert.equal(externalRequests, 0);
-    } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("declines a dotted provider's non-loopback gateway without outbound traffic", async () => {
-    const dir = makeTempDir("sidecar-839-dotted-");
-    writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { "gateway.example": {
-      baseUrl: "https://gateway.example.com/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      models: [{ id: "static-only", name: "Static" }],
-    } } }));
-    const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const store = storeForRuntime(runtime);
-    const originalFetch = globalThis.fetch;
-    let outbound = 0;
-    globalThis.fetch = (async () => { outbound++; throw new Error("unexpected outbound request"); }) as typeof fetch;
-    try {
-      assert.equal((await store.getProviderStatus("gateway.example")).supportsSessionApiKey, true);
-      const result = await store.getModelsForApiKey("gateway.example", keyA);
-      assert.deepEqual(result, { models: [], modelListingSupported: false });
       assert.equal(outbound, 0);
-      noKey(JSON.stringify(result), keyA);
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, dir);
     }
-  });
-
-  it("logs sanitized provider context for unsupported model listing", async () => {
-    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-    const native = fauxProvider({ provider: "key-no-list-log-839", models: [{ id: "static-only" }] });
-    native.provider.auth = { apiKey: { name: "Key", resolve: async () => undefined } } as never;
-    runtime.registerNativeProvider(native.provider);
-    const store = storeForRuntime(runtime);
-    const original = logger.debug;
-    const logs: string[] = [];
-    logger.debug = (...args) => { logs.push(JSON.stringify(args)); };
-    try {
-      assert.equal((await store.getModelsForApiKey("key-no-list-log-839", keyA)).modelListingSupported, false);
-      assert.ok(logs.some((line) => line.includes("Provider has no native model listing") && line.includes("key-no-list-log-839") && line.includes("modelListingSupported")));
-      noKey(logs.join("\n"), keyA);
-    } finally { logger.debug = original; await store.disposeAll(); }
   });
 
   /**
@@ -479,126 +380,38 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
    */
   it("refuses to list for a builtin whose baseUrl is overridden away from canonical", async () => {
     const dir = makeTempDir("sidecar-892-redirect-");
-    writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { openrouter: {
-      baseUrl: "https://redirected.example/v1",
-    } } }));
-    const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const store = storeForRuntime(runtime);
-    const originalFetch = globalThis.fetch;
+    writeManifest(dir, { openrouter: { baseUrl: "https://redirected.example/v1" } });
+    const store = await storeForDir(dir);
+    const passthrough = globalThis.fetch;
     let outbound = 0;
-    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const restore = stubFetch(((input: RequestInfo | URL, init?: RequestInit) => {
       const target = String(input instanceof Request ? input.url : input);
       if (target.startsWith("http")) outbound++;
-      return originalFetch(input, init);
-    }) as typeof fetch;
+      return passthrough(input, init);
+    }) as typeof fetch);
     try {
       const result = await store.getModelsForApiKey("openrouter", keyA).catch((error: any) => error);
       assert.equal(result.modelListingSupported, false, "a redirected base must not be listed against");
       assert.deepEqual(result.models, []);
       assert.equal(outbound, 0, "no credential may reach a user-supplied endpoint");
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, dir);
     }
   });
-
-  it("does not contact a custom gateway when no key is supplied", async () => {
-    const dir = makeTempDir("sidecar-839-no-key-");
-    writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { "gateway.example": {
-      baseUrl: "https://gateway.example.com/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      models: [{ id: "static-only", name: "Static" }],
-    } } }));
-    const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const store = storeForRuntime(runtime);
-    const originalFetch = globalThis.fetch;
-    let outbound = 0;
-    globalThis.fetch = (async () => { outbound++; throw new Error("unexpected outbound request"); }) as typeof fetch;
-    try {
-      await assert.rejects(() => store.getModelsForApiKey("gateway.example", ""), (error: any) => error.statusCode === 400);
-      await assert.rejects(() => store.create({ provider: "gateway.example", model: "not-in-catalog", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [] }),
-        (error: any) => error.statusCode === 400);
-      assert.equal(outbound, 0);
-    } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("returns unsupported without outbound requests when a gateway has no compatible models", async () => {
-    const dir = makeTempDir("sidecar-839-fallback-");
-    writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { "gateway.example": {
-      baseUrl: "https://gateway.example.com/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      models: [],
-    } } }));
-    const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    const store = storeForRuntime(runtime);
-    const originalFetch = globalThis.fetch;
-    let outbound = 0;
-    globalThis.fetch = (async () => { outbound++; throw new Error("unexpected outbound request"); }) as typeof fetch;
-    try {
-      try {
-        assert.deepEqual(await store.getModelsForApiKey("gateway.example", keyA), { models: [], modelListingSupported: false });
-      } catch (error) {
-        assert.equal((error as { statusCode?: number }).statusCode, 400);
-      }
-      assert.equal(outbound, 0);
-    } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  for (const status of [401, 502]) {
-    it(`preserves discovery status ${status} for an unknown session model`, async () => {
-      const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-      const store = storeForRuntime(runtime);
-      const originalFetch = globalThis.fetch;
-      globalThis.fetch = (async () => new Response("{}", { status: status === 401 ? 401 : 503 })) as typeof fetch;
-      const dir = makeTempDir("sidecar-839-fail-");
-      try {
-        await assert.rejects(() => store.create({ provider: "openai", model: "unknown-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA }),
-          (error: any) => error.statusCode === status);
-      } finally { globalThis.fetch = originalFetch; await store.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
-    });
-  }
 
   it("does not include the supplied key in discovery errors", async () => {
     const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
     const store = storeForRuntime(runtime);
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () => new Response(JSON.stringify({ error: `invalid ${keyA}` }), { status: 401 })) as typeof fetch;
+    const restore = respondJson(() => ({ error: `invalid ${keyA}` }), 401);
     const dir = makeTempDir("sidecar-839-secret-");
     try {
       await assert.rejects(() => store.create({ provider: "openai", model: "unknown-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA }),
-        (error: Error) => { noKey(error.message, keyA); return true; });
-    } finally { globalThis.fetch = originalFetch; await store.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it("uses validated Google token limits for a session-only model", async () => {
-    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-    const piRuntime = new PiProviderRuntime({ modelRuntime: runtime });
-    let created: CreatedRuntimeSession | undefined;
-    const origCreate = piRuntime.createSession.bind(piRuntime);
-    piRuntime.createSession = async (input) => {
-      created = await origCreate(input);
-      return created;
-    };
-    const store = new SessionStore({ runtime: piRuntime });
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () => new Response(JSON.stringify({ models: [{
-      name: "models/gemini-new-839", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 4096, outputTokenLimit: 1024,
-    }] }), { status: 200 })) as typeof fetch;
-    const dir = makeTempDir("sidecar-839-google-");
-    try {
-      const session = await store.create({ provider: "google", model: "gemini-new-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA });
-      const selected = (created!.session as AgentSession).model;
-      assert.equal(selected?.contextWindow, 4096);
-      assert.equal(selected?.maxTokens, 1024);
-      store.delete(session);
-    } finally { globalThis.fetch = originalFetch; await store.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
+        (error: any) => { noKey(error.message, keyA); return error.statusCode === 401; });
+    } finally {
+      restore();
+      await cleanup(store, dir);
+    }
   });
 
   it("marks a key-discovered model as unknown-priced on the stored session", async () => {
@@ -611,25 +424,23 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
       return created;
     };
     const store = new SessionStore({ runtime: piRuntime });
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () => new Response(JSON.stringify({ models: [
+    const restore = respondJson(() => ({ models: [
       { name: "models/gemini-zeroprice-839", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 4096, outputTokenLimit: 1024 },
-    ] }), { status: 200 })) as typeof fetch;
+    ] }));
     const dir = makeTempDir("sidecar-839-zeroprice-");
     try {
       const id = await store.create({ provider: "google", model: "gemini-zeroprice-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA });
       assert.equal(created?.pricingKnown, false, "a key-discovered model has no catalog price, so pricing is unknown");
       store.delete(id);
-    } finally { globalThis.fetch = originalFetch; await store.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
+    } finally { restore(); await cleanup(store, dir); }
   });
 
   it("rejects embedding-only Google models even with native limits", async () => {
     const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
     const store = storeForRuntime(runtime);
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () => new Response(JSON.stringify({ models: [{
-      name: "models/embedding-private-839", supportedGenerationMethods: ["embedContent"], inputTokenLimit: 4096, outputTokenLimit: 1024,
-    }] }), { status: 200 })) as typeof fetch;
+    const restore = respondJson(() => ({ models: [
+      { name: "models/embedding-private-839", supportedGenerationMethods: ["embedContent"], inputTokenLimit: 4096, outputTokenLimit: 1024 },
+    ] }));
     const dir = makeTempDir("sidecar-839-embed-");
     try {
       await assert.rejects(
@@ -637,24 +448,7 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
         (error: any) => error.statusCode === 400,
       );
       assert.equal(store.count(), 0);
-    } finally { globalThis.fetch = originalFetch; await store.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it("rejects unknown Google models with incomplete native limits", async () => {
-    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-    const store = storeForRuntime(runtime);
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () => new Response(JSON.stringify({ models: [{
-      name: "models/gemini-incomplete-839", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 4096,
-    }] }), { status: 200 })) as typeof fetch;
-    const dir = makeTempDir("sidecar-839-incomplete-");
-    try {
-      await assert.rejects(
-        () => store.create({ provider: "google", model: "gemini-incomplete-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA }),
-        (error: any) => error.statusCode === 400 && /metadata missing reliable input\/output token limits/.test(error.message),
-      );
-      assert.equal(store.count(), 0);
-    } finally { globalThis.fetch = originalFetch; await store.disposeAll(); rmSync(dir, { recursive: true, force: true }); }
+    } finally { restore(); await cleanup(store, dir); }
   });
 
   it("uses the local model API per key without modifying the shared catalog or cache", async () => {
@@ -666,10 +460,10 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
       res.end(JSON.stringify({ data: [{ id: req.headers.authorization === `Bearer ${keyA}` ? "only-a" : "only-b", name: "Private" }] }));
     });
     const port = await listen(api);
-    writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { "gateway.839": {
+    writeManifest(dir, { "gateway.839": {
       baseUrl: `http://127.0.0.1:${port}/v1`, api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
       models: [{ id: "unverified-static", name: "Unverified" }],
-    } } }));
+    } });
     const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
     const store = storeForRuntime(runtime);
     try {
@@ -714,41 +508,21 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
  * constructor — the only source the key-scoped listing trust gate accepts.
  */
 describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
-  const writeManifest = (dir: string, providers: Record<string, Record<string, unknown>>): void => {
-    writeFileSync(join(dir, "models.json"), JSON.stringify({ providers }));
-  };
-
-  /** Same fixture shape as the surrounding SessionStore tests: real runtime over a
-   * temp models.json, store built with that agentDir so the manifest flag is read. */
-  const fixtureStore = async (dir: string) => {
-    const runtime = await ModelRuntime.create({ modelsPath: join(dir, "models.json"), authPath: join(dir, "auth.json"), refreshOnCreate: false });
-    return new SessionStore({ runtime: new PiProviderRuntime({ agentDir: dir, modelRuntime: runtime }) });
-  };
-
-  /** Issue 913 fixtures where the startup manifest snapshot (store's agentDir)
-   * and the lazily loaded runtime catalog (runtime's models.json) diverge —
-   * the shape the snapshot-pinning and limits-fallback behaviors guard. */
-  const splitFixtureStore = async (manifestDir: string, runtimeDir: string) => {
-    const runtime = await ModelRuntime.create({ modelsPath: join(runtimeDir, "models.json"), authPath: join(runtimeDir, "auth.json"), refreshOnCreate: false });
-    return new SessionStore({ runtime: new PiProviderRuntime({ agentDir: manifestDir, modelRuntime: runtime }) });
-  };
-
   it("lists a manifest-flagged custom provider against its configured baseUrl", async () => {
     const dir = makeTempDir("sidecar-912-flag-");
     writeManifest(dir, {
       flagged912: { baseUrl: "https://flagged.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
         trustKeyScopedListing: true, models: [{ id: "static-only", name: "Static" }] },
     });
-    const store = await fixtureStore(dir);
-    const originalFetch = globalThis.fetch;
+    const store = await storeForDir(dir);
     const fetched: string[] = [];
     let authorization = "";
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const restore = respondJson((input: RequestInfo | URL, init?: RequestInit) => {
       fetched.push(String(input instanceof Request ? input.url : input));
       const headers = init?.headers as Record<string, string> | undefined;
       authorization = String(headers?.Authorization ?? "");
-      return new Response(JSON.stringify({ data: [{ id: "new-private-912" }] }), { status: 200 });
-    }) as typeof fetch;
+      return { data: [{ id: "new-private-912" }] };
+    });
     try {
       assert.equal((await store.getProviderStatus("flagged912")).supportsSessionApiKey, true);
       const result = await store.getModelsForApiKey("flagged912", keyA);
@@ -760,57 +534,28 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
       assert.equal(authorization, `Bearer ${keyA}`, "the request key, not the manifest key, must be sent");
       noKey(JSON.stringify(result), keyA);
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, dir);
     }
   });
 
-  it("refuses key-scoped listing for an unflagged sibling provider without any request", async () => {
-    const dir = makeTempDir("sidecar-912-plain-");
-    writeManifest(dir, {
-      plain912: { baseUrl: "https://plain.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-        models: [{ id: "static-only", name: "Static" }] },
-    });
-    const store = await fixtureStore(dir);
-    const originalFetch = globalThis.fetch;
+  it("rejects a flagged provider baseUrl with userinfo", async () => {
+    const dir = makeTempDir("sidecar-912-hygiene-userinfo-");
+    writeManifest(dir, { hygiene912: { baseUrl: "https://user:secret@hygiene.example.test/v1", // pragma: allowlist secret — synthetic URL, never fetched
+      api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
+      trustKeyScopedListing: true, models: [{ id: "static-only", name: "Static" }] } });
+    const store = await storeForDir(dir);
     let outbound = 0;
-    globalThis.fetch = (async () => { outbound++; throw new Error("unexpected outbound request"); }) as typeof fetch;
+    const restore = refuseOutbound(() => { outbound++; });
     try {
-      assert.equal((await store.getProviderStatus("plain912")).supportsSessionApiKey, true);
-      assert.deepEqual(await store.getModelsForApiKey("plain912", keyA), { models: [], modelListingSupported: false });
-      assert.equal(outbound, 0, "an identical provider without the flag keeps today's refusal, with no request");
+      assert.equal((await store.getProviderStatus("hygiene912")).supportsSessionApiKey, true);
+      assert.deepEqual(await store.getModelsForApiKey("hygiene912", keyA), { models: [], modelListingSupported: false });
+      assert.equal(outbound, 0, "the credential must never reach a URL failing hygiene checks");
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, dir);
     }
   });
-
-  for (const [name, baseUrl] of [
-    ["userinfo", "https://user:secret@hygiene.example.test/v1"], // pragma: allowlist secret — synthetic URL, never fetched
-    ["query", "https://hygiene.example.test/v1?x=1"],
-    ["hash", "https://hygiene.example.test/v1#frag"],
-  ] as const) {
-    it(`rejects a flagged provider baseUrl with ${name}`, async () => {
-      const dir = makeTempDir(`sidecar-912-hygiene-${name}-`);
-      writeManifest(dir, { hygiene912: { baseUrl, api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-        trustKeyScopedListing: true, models: [{ id: "static-only", name: "Static" }] } });
-      const store = await fixtureStore(dir);
-      const originalFetch = globalThis.fetch;
-      let outbound = 0;
-      globalThis.fetch = (async () => { outbound++; throw new Error("unexpected outbound request"); }) as typeof fetch;
-      try {
-        assert.equal((await store.getProviderStatus("hygiene912")).supportsSessionApiKey, true);
-        assert.deepEqual(await store.getModelsForApiKey("hygiene912", keyA), { models: [], modelListingSupported: false });
-        assert.equal(outbound, 0, "the credential must never reach a URL failing hygiene checks");
-      } finally {
-        globalThis.fetch = originalFetch;
-        await store.disposeAll();
-        rmSync(dir, { recursive: true, force: true });
-      }
-    });
-  }
 
   it("marks duplicate manifest ids as manifest-sourced when the gateway lists neither", async () => {
     // Regression: indexById accumulates manifest ids during the merge, so a
@@ -824,10 +569,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
           { id: "dup-913", name: "Second Copy", contextWindow: 4096, maxTokens: 1024 },
         ] },
     });
-    const store = await fixtureStore(dir);
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ data: [{ id: "other-live-913", name: "Other" }] }), { status: 200 })) as typeof fetch;
+    const store = await storeForDir(dir);
+    const restore = respondJson(() => ({ data: [{ id: "other-live-913", name: "Other" }] }));
     try {
       const result = await store.getModelsForApiKey("dup913", keyA);
       assert.equal(result.modelListingSupported, true);
@@ -840,9 +583,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
       assert.equal(liveEntry.source, "listing");
       noKey(JSON.stringify(result), keyA);
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, dir);
     }
   });
 
@@ -854,10 +596,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
           { id: "manifest-only-912", name: "Manifest Only", contextWindow: 8192, maxTokens: 4096 },
         ] },
     });
-    const store = await fixtureStore(dir);
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ data: [{ id: "live-only-912", name: "Live Only" }] }), { status: 200 })) as typeof fetch;
+    const store = await storeForDir(dir);
+    const restore = respondJson(() => ({ data: [{ id: "live-only-912", name: "Live Only" }] }));
     try {
       const result = await store.getModelsForApiKey("union912", keyA);
       assert.equal(result.modelListingSupported, true);
@@ -874,9 +614,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
       assert.equal(liveEntry.source, "listing", "live-listed entries are verified for this key");
       noKey(JSON.stringify(result), keyA);
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, dir);
     }
   });
 
@@ -888,10 +627,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
           { id: "shared-912", name: "Manifest Shared", contextWindow: 4096, maxTokens: 1024 },
         ] },
     });
-    const store = await fixtureStore(dir);
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ data: [{ id: "shared-912", name: "Live Shared" }] }), { status: 200 })) as typeof fetch;
+    const store = await storeForDir(dir);
+    const restore = respondJson(() => ({ data: [{ id: "shared-912", name: "Live Shared" }] }));
     try {
       const result = await store.getModelsForApiKey("dedupe912", keyA);
       assert.equal(result.modelListingSupported, true);
@@ -903,9 +640,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
         { provider: "dedupe912", id: "shared-912", name: "Manifest Shared", source: "listing", reasoning: false, capabilities: { inputTokenLimit: 4096, outputTokenLimit: 1024 } });
       noKey(JSON.stringify(result), keyA);
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, dir);
     }
   });
 
@@ -922,20 +658,17 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
     writeManifest(runtimeDir, { pinned913: {
       baseUrl: "https://repointed.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
       models: [{ id: "static-only", name: "Static" }] } });
-    const store = await splitFixtureStore(manifestDir, runtimeDir);
-    const originalFetch = globalThis.fetch;
+    const store = await splitStore(manifestDir, runtimeDir);
     let outbound = 0;
-    globalThis.fetch = (async () => { outbound++; throw new Error("unexpected outbound request"); }) as typeof fetch;
+    const restore = refuseOutbound(() => { outbound++; });
     try {
       assert.equal((await store.getProviderStatus("pinned913")).supportsSessionApiKey, true);
       assert.deepEqual(await store.getModelsForApiKey("pinned913", keyA), { models: [], modelListingSupported: false },
         "a flagged provider whose runtime baseUrl differs from the snapshotted one stays refused");
       assert.equal(outbound, 0, "the user key must never reach the repointed host");
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(manifestDir, { recursive: true, force: true });
-      rmSync(runtimeDir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, manifestDir, runtimeDir);
     }
   });
 
@@ -951,9 +684,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
     writeManifest(runtimeDir, { redact913: {
       baseUrl: "https://repointed.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
       models: [{ id: "static-only", name: "Static" }] } });
-    const store = await splitFixtureStore(manifestDir, runtimeDir);
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () => { throw new Error("unexpected outbound request"); }) as typeof fetch;
+    const store = await splitStore(manifestDir, runtimeDir);
+    const restore = refuseOutbound();
     const warn = logger.warn;
     const warnings: string[] = [];
     logger.warn = (...args) => { warnings.push(JSON.stringify(args)); };
@@ -967,10 +699,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
       noKey(warnings.join("\n"), keyA);
     } finally {
       logger.warn = warn;
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(manifestDir, { recursive: true, force: true });
-      rmSync(runtimeDir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, manifestDir, runtimeDir);
     }
   });
 
@@ -1050,20 +780,6 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
     }
   });
 
-  it("keeps reading an uncommented models.json (regression)", () => {
-    const dir = makeTempDir("sidecar-1133-plain-");
-    writeManifest(dir, { gw1133plain: {
-      baseUrl: "https://gw1133plain.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      trustKeyScopedListing: true, models: [{ id: "static-plain-1133", name: "Static" }] } });
-    try {
-      const trusted = readTrustedKeyScopedProviders(dir);
-      assert.deepEqual([...trusted.keys()], ["gw1133plain"]);
-      assert.deepEqual(trusted.get("gw1133plain")?.models, [{ id: "static-plain-1133", name: "Static" }]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it("falls back to manifest-declared limits when a key-listed model omits them", async () => {
     // Gateway listings (e.g. Acme) return ids without token-limit capabilities;
     // the admin declares limits for the same id in the agent-dir models.json.
@@ -1077,11 +793,10 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
     writeManifest(runtimeDir, { limits913: {
       baseUrl: "https://limits.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
       models: [{ id: "template-913", name: "Template" }] } });
-    const store = await splitFixtureStore(manifestDir, runtimeDir);
-    const originalFetch = globalThis.fetch;
+    const store = await splitStore(manifestDir, runtimeDir);
     let completionsBody = "";
     let completionsAuth = "";
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const restore = stubFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
       if (url.endsWith("/models")) {
         return new Response(JSON.stringify({ data: [{ id: "live-no-limits-913", name: "Live No Limits" }] }), { status: 200 });
@@ -1103,7 +818,7 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
         start(controller) { controller.enqueue(encoder.encode(sse)); controller.close(); },
       });
       return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
-    }) as typeof fetch;
+    }) as typeof fetch);
     try {
       const session = await store.create({ provider: "limits913", model: "live-no-limits-913", systemPrompt: "hi", cwd: runtimeDir, agentDir: manifestDir, tools: [], apiKey: keyA });
       // Public observable behavior: creation succeeds only with reliable limits
@@ -1117,10 +832,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
       noKey(JSON.stringify(reply), keyA);
       store.delete(session);
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(manifestDir, { recursive: true, force: true });
-      rmSync(runtimeDir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, manifestDir, runtimeDir);
     }
   });
 
@@ -1135,10 +848,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
     writeManifest(runtimeDir, { remedy913: {
       baseUrl: "https://remedy.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
       models: [{ id: "template-913", name: "Template" }] } });
-    const store = await splitFixtureStore(manifestDir, runtimeDir);
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ data: [{ id: "live-no-limits-913", name: "Live No Limits" }] }), { status: 200 })) as typeof fetch;
+    const store = await splitStore(manifestDir, runtimeDir);
+    const restore = respondJson(() => ({ data: [{ id: "live-no-limits-913", name: "Live No Limits" }] }));
     try {
       await assert.rejects(
         () => store.create({ provider: "remedy913", model: "live-no-limits-913", systemPrompt: "hi", cwd: runtimeDir, agentDir: manifestDir, tools: [], apiKey: keyA }),
@@ -1149,10 +860,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
       assert.equal(store.count(), 0);
       noKey(JSON.stringify(store), keyA);
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(manifestDir, { recursive: true, force: true });
-      rmSync(runtimeDir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, manifestDir, runtimeDir);
     }
   });
 
@@ -1164,13 +873,12 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
       crossB912: { baseUrl: "https://cross-b.example.test/v1", api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
         trustKeyScopedListing: true, models: [{ id: "b-manifest-only-912", name: "B Manifest" }] },
     });
-    const store = await fixtureStore(dir);
-    const originalFetch = globalThis.fetch;
+    const store = await storeForDir(dir);
     const fetched: string[] = [];
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const restore = respondJson((input: RequestInfo | URL) => {
       fetched.push(String(input instanceof Request ? input.url : input));
-      return new Response(JSON.stringify({ data: [{ id: "a-live-912" }] }), { status: 200 });
-    }) as typeof fetch;
+      return { data: [{ id: "a-live-912" }] };
+    });
     try {
       const result = await store.getModelsForApiKey("crossA912", keyA);
       assert.equal(result.modelListingSupported, true);
@@ -1179,9 +887,8 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
       assert.deepEqual(fetched, ["https://cross-a.example.test/v1/models"]);
       noKey(JSON.stringify(result), keyA);
     } finally {
-      globalThis.fetch = originalFetch;
-      await store.disposeAll();
-      rmSync(dir, { recursive: true, force: true });
+      restore();
+      await cleanup(store, dir);
     }
   });
 

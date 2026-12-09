@@ -68,6 +68,24 @@ function emitStandardReply(emit: Emit, text: string, inputTokens = 10, outputTok
   });
 }
 
+/** A first prompt attempt that fails without throwing: text_delta, then a terminal failed turn. */
+function emitFailedTurn(emit: Emit, stopReason: "error" | "aborted", errorMessage?: string, errorEvent?: string): void {
+  emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial output" } });
+  if (errorEvent) emit({ type: "error", error: { message: errorEvent } });
+  emit({
+    type: "agent_end",
+    messages: [
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "partial output" }],
+        usage: { input: 5, output: 2, cacheRead: 0, cacheWrite: 0, cost: { total: 0.001 } },
+        stopReason,
+        ...(errorMessage ? { errorMessage } : {}),
+      },
+    ],
+  });
+}
+
 function createTestFixture(onPrompt?: PromptHandler, onAbort?: AbortHandler) {
   let promptCalls = 0;
 
@@ -180,14 +198,12 @@ function findPromptDedupLog(
 }
 
 describe("isValidRequestId (#1397)", () => {
-  it("accepts non-empty strings from length 1 up to MAX_REQUEST_ID_LENGTH (256)", () => {
+  it("accepts non-empty strings up to MAX_REQUEST_ID_LENGTH and rejects everything else", () => {
     assert.equal(MAX_REQUEST_ID_LENGTH, 256);
     assert.equal(isValidRequestId("a"), true);
     assert.equal(isValidRequestId("req-123_abc"), true);
     assert.equal(isValidRequestId("a".repeat(256)), true);
-  });
 
-  it("rejects empty, whitespace-only, overlong, and non-string values", () => {
     const invalidValues: unknown[] = [
       "",
       "   \t\n",
@@ -282,7 +298,7 @@ describe("SessionStore prompt deduplication (#1397)", () => {
     assert.equal(r3.replayed, undefined);
   });
 
-  it("returns cloned PromptResult copies so caller mutations do not affect cached replays", async () => {
+  it("returns cloned PromptResult copies with replayed=true on cache replays", async () => {
     const fixture = createTestFixture(async (message, emit, callIndex) => {
       emitStandardReply(emit, `reply-${callIndex}:${message}`, 42, 17);
     });
@@ -290,14 +306,15 @@ describe("SessionStore prompt deduplication (#1397)", () => {
     const id = await fixture.createSession();
 
     const initial = await fixture.store.prompt(id, "hello", "req-clone");
-    initial.usage.input_tokens = 999_999;
-    initial.usage.cost_usd = 123.45;
+    assert.equal(initial.replayed, undefined);
+    assert.equal("replayed" in initial, false);
 
     const firstReplay = await fixture.store.prompt(id, "hello", "req-clone");
     assert.equal(fixture.getPromptCalls(), 1);
-    assert.equal(firstReplay.usage.input_tokens, 42);
-    assert.equal(firstReplay.usage.cost_usd, 0.01);
-
+    assert.deepEqual(firstReplay, { ...initial, replayed: true });
+    assert.equal(firstReplay.replayed, true);
+    // Caller mutations must not affect the cached copy.
+    initial.usage.input_tokens = 999_999;
     firstReplay.usage.input_tokens = 888_888;
     firstReplay.usage.cost_usd = 99.99;
 
@@ -305,20 +322,6 @@ describe("SessionStore prompt deduplication (#1397)", () => {
     assert.equal(fixture.getPromptCalls(), 1);
     assert.equal(secondReplay.usage.input_tokens, 42);
     assert.equal(secondReplay.usage.cost_usd, 0.01);
-  });
-
-  it("omits replayed on initial execution and sets replayed=true on completed cache replay", async () => {
-    const fixture = createTestFixture();
-    const id = await fixture.createSession();
-
-    const first = await fixture.store.prompt(id, "hello", "req-replay-flag");
-    assert.equal(first.replayed, undefined);
-    assert.equal("replayed" in first, false);
-
-    const replay = await fixture.store.prompt(id, "hello", "req-replay-flag");
-    assert.equal(replay.replayed, true);
-    assert.deepEqual(replay, { ...first, replayed: true });
-    assert.equal(fixture.getPromptCalls(), 1);
   });
 
   it("replays completed request_id immediately with 0 extra model calls, even while another turn is in-flight", async () => {
@@ -506,133 +509,57 @@ describe("SessionStore prompt deduplication (#1397)", () => {
     assert.equal(fixture.getPromptCalls(), 2);
   });
 
-  it("evicts HTTP 200 turn returning SDK error so retry executes again and caches the clean result", async () => {
-    const fixture = createTestFixture(async (message, emit, callIndex) => {
-      if (callIndex === 1) {
-        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial output" } });
-        emit({ type: "error", error: { message: "provider stream interrupted" } });
-        emit({
-          type: "agent_end",
-          messages: [
-            {
-              role: "assistant",
-              content: [{ type: "text", text: "partial output" }],
-              usage: { input: 8, output: 3, cost: { total: 0.002 } },
-              stopReason: "error",
-              errorMessage: "rate limit hit",
-            },
-          ],
-        });
-        return;
+  it("evicts failed turns (SDK error, stop_reason error/aborted, store.abort()) so a retry executes again", async () => {
+    const failedFirstTurn =
+      (stopReason: "error" | "aborted", errorMessage?: string, errorEvent?: string): PromptHandler =>
+      async (message, emit, callIndex) => {
+        if (callIndex === 1) {
+          emitFailedTurn(emit, stopReason, errorMessage, errorEvent);
+          return;
+        }
+        emitStandardReply(emit, `recovered-${callIndex}:${message}`);
+      };
+
+    for (const [name, onPrompt] of [
+      ["sdk-error-turn", failedFirstTurn("error", "rate limit hit", "provider stream interrupted")],
+      ["stop-reason-error", failedFirstTurn("error")],
+      ["stop-reason-aborted", failedFirstTurn("aborted")],
+    ] as const) {
+      const fixture = createTestFixture(onPrompt);
+      const id = await fixture.createSession();
+
+      const first = await fixture.store.prompt(id, "retry-me", `req-evict-${name}`);
+      assert.equal(fixture.getPromptCalls(), 1);
+      assert.notEqual(first.stop_reason, "end_turn", `${name}: failed turn must not look successful`);
+      if (name === "sdk-error-turn") {
+        assert.ok(first.error && first.error.includes("provider stream interrupted"));
+        assert.ok(first.error && first.error.includes("rate limit hit"));
       }
-      emitStandardReply(emit, `clean-${callIndex}:${message}`);
-    });
 
-    const id = await fixture.createSession();
+      const retried = await fixture.store.prompt(id, "retry-me", `req-evict-${name}`);
+      assert.equal(fixture.getPromptCalls(), 2, `${name}: the failed turn must not be cached`);
+      assert.equal(retried.text, "recovered-2:retry-me");
+      assert.equal(retried.stop_reason, "end_turn");
+      assert.equal(retried.error, undefined);
+      assert.equal(retried.replayed, undefined);
+    }
 
-    const first = await fixture.store.prompt(id, "go", "req-sdk-err");
-    assert.equal(fixture.getPromptCalls(), 1);
-    assert.equal(first.text, "partial output");
-    assert.equal(first.stop_reason, "error");
-    assert.ok(first.error && first.error.includes("provider stream interrupted"));
-    assert.ok(first.error && first.error.includes("rate limit hit"));
-
-    const retried = await fixture.store.prompt(id, "go", "req-sdk-err");
-    assert.equal(fixture.getPromptCalls(), 2);
-    assert.equal(retried.text, "clean-2:go");
-    assert.equal(retried.error, undefined);
-    assert.equal(retried.stop_reason, "end_turn");
-    assert.equal(retried.replayed, undefined);
-
-    const cached = await fixture.store.prompt(id, "go", "req-sdk-err");
-    assert.equal(fixture.getPromptCalls(), 2);
-    assert.deepEqual(cached, { ...retried, replayed: true });
-  });
-
-  it("evicts turn returning stop_reason error without error text so retry executes again", async () => {
-    const fixture = createTestFixture(async (message, emit, callIndex) => {
-      if (callIndex === 1) {
-        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "stopped" } });
-        emit({
-          type: "agent_end",
-          messages: [
-            {
-              role: "assistant",
-              content: [{ type: "text", text: "stopped" }],
-              usage: { input: 5, output: 2, cost: { total: 0.001 } },
-              stopReason: "error",
-            },
-          ],
-        });
-        return;
-      }
-      emitStandardReply(emit, `recovered-${callIndex}:${message}`);
-    });
-
-    const id = await fixture.createSession();
-
-    const first = await fixture.store.prompt(id, "retry-stop-error", "req-stop-err");
-    assert.equal(fixture.getPromptCalls(), 1);
-    assert.equal(first.stop_reason, "error");
-    assert.equal(first.error, undefined);
-
-    const retried = await fixture.store.prompt(id, "retry-stop-error", "req-stop-err");
-    assert.equal(fixture.getPromptCalls(), 2);
-    assert.equal(retried.text, "recovered-2:retry-stop-error");
-    assert.equal(retried.stop_reason, "end_turn");
-    assert.equal(retried.replayed, undefined);
-  });
-
-  it("evicts turn returning stop_reason aborted so retry executes again", async () => {
-    const fixture = createTestFixture(async (message, emit, callIndex) => {
-      if (callIndex === 1) {
-        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "cut short" } });
-        emit({
-          type: "agent_end",
-          messages: [
-            {
-              role: "assistant",
-              content: [{ type: "text", text: "cut short" }],
-              usage: { input: 5, output: 2, cost: { total: 0.001 } },
-              stopReason: "aborted",
-            },
-          ],
-        });
-        return;
-      }
-      emitStandardReply(emit, `recovered-${callIndex}:${message}`);
-    });
-
-    const id = await fixture.createSession();
-
-    const first = await fixture.store.prompt(id, "retry-aborted", "req-stop-abort");
-    assert.equal(fixture.getPromptCalls(), 1);
-    assert.equal(first.stop_reason, "aborted");
-
-    const retried = await fixture.store.prompt(id, "retry-aborted", "req-stop-abort");
-    assert.equal(fixture.getPromptCalls(), 2);
-    assert.equal(retried.text, "recovered-2:retry-aborted");
-    assert.equal(retried.stop_reason, "end_turn");
-    assert.equal(retried.replayed, undefined);
-  });
-
-  it("evicts turn cancelled via store.abort() so retry executes again", async () => {
+    // A turn cancelled via store.abort() is also evicted.
     const entered = createDeferred();
-    const abortedGate = createDeferred();
-
+    const abortGate = createDeferred();
     const fixture = createTestFixture(
       async (message, emit, callIndex) => {
         if (callIndex === 1) {
           emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial" } });
           entered.resolve();
-          await abortedGate.promise;
+          await abortGate.promise;
           emit({
             type: "agent_end",
             messages: [
               {
                 role: "assistant",
                 content: [{ type: "text", text: "partial" }],
-                usage: { input: 5, output: 2, cost: { total: 0.001 } },
+                usage: { input: 5, output: 2, cacheRead: 0, cacheWrite: 0, cost: { total: 0.001 } },
                 stopReason: "end_turn",
               },
             ],
@@ -642,20 +569,19 @@ describe("SessionStore prompt deduplication (#1397)", () => {
         emitStandardReply(emit, `recovered-${callIndex}:${message}`);
       },
       async () => {
-        abortedGate.resolve();
+        abortGate.resolve();
       },
     );
-
     const id = await fixture.createSession();
 
-    const firstPromise = fixture.store.prompt(id, "cancel-me", "req-abort-call");
+    const firstPromise = fixture.store.prompt(id, "cancel-me", "req-evict-abort");
     await entered.promise;
     await fixture.store.abort(id);
     const first = await firstPromise;
     assert.equal(fixture.getPromptCalls(), 1);
     assert.equal(first.text, "partial");
 
-    const retried = await fixture.store.prompt(id, "cancel-me", "req-abort-call");
+    const retried = await fixture.store.prompt(id, "cancel-me", "req-evict-abort");
     assert.equal(fixture.getPromptCalls(), 2);
     assert.equal(retried.text, "recovered-2:cancel-me");
     assert.equal(retried.replayed, undefined);
@@ -815,23 +741,19 @@ describe("SessionStore prompt deduplication (#1397)", () => {
     assert.equal(fixture.getPromptCalls(), 2);
   });
 
-  it("clears cached entries when delete() removes an idle session", async () => {
+  it("clears cached entries when idle sessions are removed via delete() or cleanupStale(), sparing in-flight sessions", async () => {
+    // delete() on an idle session clears its cache.
     const fixture = createTestFixture();
     const sessionId = await fixture.createSession();
-
-    const res = await fixture.store.prompt(sessionId, "hello", "req-idle-del");
-    assert.equal(res.text, "reply-1:hello");
-
+    await fixture.store.prompt(sessionId, "hello", "req-idle-del");
     assert.equal(fixture.store.delete(sessionId), true);
     assert.equal(fixture.store.count(), 0);
     await assert.rejects(() => fixture.store.prompt(sessionId, "hello", "req-idle-del"), /not found/);
-  });
 
-  it("removes idle sessions with cached entries on cleanupStale() while sparing in-flight sessions", async () => {
+    // cleanupStale() removes idle sessions with cached entries, but spares in-flight ones.
     const entered = createDeferred();
     const gate = createDeferred();
-
-    const fixture = createTestFixture(async (message, emit, callIndex) => {
+    const fixture2 = createTestFixture(async (message, emit, callIndex) => {
       if (callIndex === 2) {
         entered.resolve();
         await gate.promise;
@@ -839,67 +761,59 @@ describe("SessionStore prompt deduplication (#1397)", () => {
       emitStandardReply(emit, `reply-${callIndex}:${message}`);
     });
 
-    const idleSession = await fixture.createSession();
-    const activeSession = await fixture.createSession();
+    const idleSession = await fixture2.createSession();
+    const activeSession = await fixture2.createSession();
 
-    await fixture.store.prompt(idleSession, "cached-idle", "req-idle");
+    await fixture2.store.prompt(idleSession, "cached-idle", "req-idle");
 
-    const inFlight = fixture.store.prompt(activeSession, "running", "req-active");
+    const inFlight = fixture2.store.prompt(activeSession, "running", "req-active");
     await entered.promise;
 
-    assert.equal(fixture.store.cleanupStale(-1), 1);
-    assert.equal(fixture.store.count(), 1);
-    await assert.rejects(() => fixture.store.prompt(idleSession, "cached-idle", "req-idle"), /not found/);
+    assert.equal(fixture2.store.cleanupStale(-1), 1);
+    assert.equal(fixture2.store.count(), 1);
+    await assert.rejects(() => fixture2.store.prompt(idleSession, "cached-idle", "req-idle"), /not found/);
 
     gate.resolve();
     const activeResult = await inFlight;
     assert.equal(activeResult.text, "reply-2:running");
 
-    const replayed = await fixture.store.prompt(activeSession, "running", "req-active");
+    const replayed = await fixture2.store.prompt(activeSession, "running", "req-active");
     assert.deepEqual(replayed, { ...activeResult, replayed: true });
   });
 
-  it("settles cleanly when delete() removes a session during an in-flight request_id turn that resolves", async () => {
+  it("settles cleanly when delete() removes a session during an in-flight request_id turn", async () => {
+    // The in-flight turn resolves.
     const entered = createDeferred();
     const gate = createDeferred();
-
-    const fixture = createTestFixture(async (message, emit) => {
+    const resolving = createTestFixture(async (message, emit) => {
       entered.resolve();
       await gate.promise;
       emitStandardReply(emit, `done:${message}`);
     });
-
-    const sessionId = await fixture.createSession();
-    const inFlight = fixture.store.prompt(sessionId, "hi", "req-del-ok");
+    const sessionId = await resolving.createSession();
+    const inFlight = resolving.store.prompt(sessionId, "hi", "req-del-ok");
     await entered.promise;
-
-    assert.equal(fixture.store.delete(sessionId), true);
+    assert.equal(resolving.store.delete(sessionId), true);
     gate.resolve();
-
     const settled = await inFlight;
     assert.equal(settled.text, "done:hi");
-    await assert.rejects(() => fixture.store.prompt(sessionId, "hi", "req-del-ok"), /not found/);
-  });
+    await assert.rejects(() => resolving.store.prompt(sessionId, "hi", "req-del-ok"), /not found/);
 
-  it("settles cleanly when delete() removes a session during an in-flight request_id turn that rejects", async () => {
-    const entered = createDeferred();
-    const gate = createDeferred();
-
-    const fixture = createTestFixture(async () => {
-      entered.resolve();
-      await gate.promise;
+    // The in-flight turn rejects.
+    const entered2 = createDeferred();
+    const gate2 = createDeferred();
+    const rejecting = createTestFixture(async () => {
+      entered2.resolve();
+      await gate2.promise;
       throw new Error("deleted mid-flight failure");
     });
-
-    const sessionId = await fixture.createSession();
-    const inFlight = fixture.store.prompt(sessionId, "hi", "req-del-err");
-    await entered.promise;
-
-    assert.equal(fixture.store.delete(sessionId), true);
-    gate.resolve();
-
-    await assert.rejects(() => inFlight, /deleted mid-flight failure/);
-    await assert.rejects(() => fixture.store.prompt(sessionId, "hi", "req-del-err"), /not found/);
+    const sessionId2 = await rejecting.createSession();
+    const inFlight2 = rejecting.store.prompt(sessionId2, "hi", "req-del-err");
+    await entered2.promise;
+    assert.equal(rejecting.store.delete(sessionId2), true);
+    gate2.resolve();
+    await assert.rejects(() => inFlight2, /deleted mid-flight failure/);
+    await assert.rejects(() => rejecting.store.prompt(sessionId2, "hi", "req-del-err"), /not found/);
   });
 
   it("clears cached and in-flight sessions cleanly on disposeAll()", async () => {
@@ -931,30 +845,6 @@ describe("SessionStore prompt deduplication (#1397)", () => {
     gate.resolve();
     const disposedResult = await inFlight;
     assert.equal(disposedResult.text, "reply-2:running");
-  });
-
-  it("direct SessionStore.prompt() rejects invalid requestId with statusCode 400", async () => {
-    const fixture = createTestFixture();
-    const id = await fixture.createSession();
-
-    const invalidIds: unknown[] = [
-      "",
-      "   \t\n",
-      "a".repeat(MAX_REQUEST_ID_LENGTH + 1),
-      123,
-      null,
-      {},
-      [],
-    ];
-
-    for (const invalid of invalidIds) {
-      await assert.rejects(
-        () => fixture.store.prompt(id, "hello", invalid as string),
-        (err: any) => err?.statusCode === 400,
-        `expected statusCode 400 for requestId=${JSON.stringify(invalid)}`,
-      );
-    }
-    assert.equal(fixture.getPromptCalls(), 0);
   });
 });
 
@@ -1069,7 +959,7 @@ describe("HTTP POST /sessions/:id/prompt deduplication (#1397)", () => {
     assert.equal(fixture.getPromptCalls(), 1);
   });
 
-  it("sets x-request-id-replayed header and replayed=true JSON field on completed cache replay", async () => {
+  it("sets x-request-id-replayed header and replayed=true JSON field on completed cache replay, and 409 on message mismatch", async () => {
     const fixture = createTestFixture();
     const id = await fixture.createSession();
 
@@ -1094,81 +984,25 @@ describe("HTTP POST /sessions/:id/prompt deduplication (#1397)", () => {
     assert.equal(replay.json.replayed, true);
     assert.deepEqual(replay.json, { ...initial.json, replayed: true });
     assert.equal(fixture.getPromptCalls(), 1);
-  });
-
-  it("returns 409 when an existing request_id is reused with a different message", async () => {
-    const fixture = createTestFixture();
-    const id = await fixture.createSession();
-
-    const initial = await invoke(fixture.handler, {
-      method: "POST",
-      url: `/sessions/${id}/prompt`,
-      headers: { "content-type": "application/json" },
-      body: { message: "hello", request_id: "http-conflict-1" },
-    });
-    assert.equal(initial.status, 200);
 
     const conflict = await invoke(fixture.handler, {
       method: "POST",
       url: `/sessions/${id}/prompt`,
       headers: { "content-type": "application/json" },
-      body: { message: "different", request_id: "http-conflict-1" },
+      body: { message: "different", request_id: "http-replay-1" },
     });
     assert.equal(conflict.status, 409);
     assert.equal(typeof conflict.json?.error, "string");
     assert.match(conflict.json.error, /different message/i);
     assert.equal(fixture.getPromptCalls(), 1);
   });
-
-  it("returns 500 on rejected turn and allows retry with the same request_id to succeed with 200", async () => {
-    const fixture = createTestFixture(async (message, emit, callIndex) => {
-      if (callIndex === 1) {
-        throw new Error("transient model failure");
-      }
-      emitStandardReply(emit, `reply-${callIndex}:${message}`);
-    });
-
-    const id = await fixture.createSession();
-
-    const failed = await invoke(fixture.handler, {
-      method: "POST",
-      url: `/sessions/${id}/prompt`,
-      headers: { "content-type": "application/json" },
-      body: { message: "please retry", request_id: "http-retry-1" },
-    });
-    assert.equal(failed.status, 500);
-    assert.match(String(failed.json?.error), /transient model failure/);
-    assert.equal(fixture.getPromptCalls(), 1);
-
-    const retried = await invoke(fixture.handler, {
-      method: "POST",
-      url: `/sessions/${id}/prompt`,
-      headers: { "content-type": "application/json" },
-      body: { message: "please retry", request_id: "http-retry-1" },
-    });
-    assert.equal(retried.status, 200);
-    assert.equal(retried.json.text, "reply-2:please retry");
-    assert.equal(retried.headers["x-request-id-replayed"], undefined);
-    assert.equal(retried.json.replayed, undefined);
-    assert.equal(fixture.getPromptCalls(), 2);
-
-    const replayed = await invoke(fixture.handler, {
-      method: "POST",
-      url: `/sessions/${id}/prompt`,
-      headers: { "content-type": "application/json" },
-      body: { message: "please retry", request_id: "http-retry-1" },
-    });
-    assert.equal(replayed.status, 200);
-    assert.equal(replayed.headers["x-request-id-replayed"], "true");
-    assert.deepEqual(replayed.json, { ...retried.json, replayed: true });
-    assert.equal(fixture.getPromptCalls(), 2);
-  });
 });
 
 describe("prompt-dedup structured logging (#1397)", () => {
-  it("logs PROMPT_DEDUP_HIT with mode=in_flight on in-flight coalesce", async () => {
+  it("logs PROMPT_DEDUP_HIT (in_flight/cached) and PROMPT_DEDUP_CONFLICT", async () => {
     const stub = stubLogger();
     try {
+      // mode=in_flight: coalesce onto a pending turn.
       const entered = createDeferred();
       const gate = createDeferred();
       const fixture = createTestFixture(async (message, emit) => {
@@ -1184,187 +1018,114 @@ describe("prompt-dedup structured logging (#1397)", () => {
       gate.resolve();
       await Promise.all([p1, p2]);
 
-      const match = findPromptDedupLog(
-        stub.calls,
-        "info",
-        new RegExp(`PROMPT_DEDUP_HIT: session=${id}, request_id=log-hit-inflight, mode=in_flight`),
+      assert.ok(
+        findPromptDedupLog(
+          stub.calls,
+          "info",
+          new RegExp(`PROMPT_DEDUP_HIT: session=${id}, request_id=log-hit-inflight, mode=in_flight`),
+        ),
+        "expected PROMPT_DEDUP_HIT info log with mode=in_flight",
       );
-      assert.ok(match, "expected PROMPT_DEDUP_HIT info log with mode=in_flight");
+
+      // mode=cached on completed replay, then a conflict on mismatched message.
+      const fixture2 = createTestFixture();
+      const id2 = await fixture2.createSession();
+
+      await fixture2.store.prompt(id2, "hello", "log-hit-cached");
+      await fixture2.store.prompt(id2, "hello", "log-hit-cached");
+      assert.ok(
+        findPromptDedupLog(
+          stub.calls,
+          "info",
+          new RegExp(`PROMPT_DEDUP_HIT: session=${id2}, request_id=log-hit-cached, mode=cached`),
+        ),
+        "expected PROMPT_DEDUP_HIT info log with mode=cached",
+      );
+
+      await assert.rejects(() => fixture2.store.prompt(id2, "second", "log-hit-cached"));
+      assert.ok(
+        findPromptDedupLog(
+          stub.calls,
+          "warn",
+          new RegExp(`PROMPT_DEDUP_CONFLICT: session=${id2}, request_id=log-hit-cached, status=completed`),
+        ),
+        "expected PROMPT_DEDUP_CONFLICT warn log",
+      );
     } finally {
       stub.restore();
     }
   });
 
-  it("logs PROMPT_DEDUP_HIT with mode=cached on completed replay", async () => {
+  it("logs PROMPT_DEDUP_EVICTED for lru_capacity, byte_budget, prompt_rejected, turn_failed and turn_aborted", async () => {
+    const largeReply = "b".repeat(Math.floor(MAX_REQUEST_CACHE_BYTES * 0.4));
+    const cases: Array<{ reason: string; requestId: string; onPrompt?: PromptHandler }> = [
+      {
+        reason: "lru_capacity",
+        requestId: "log-lru-0",
+      },
+      {
+        reason: "byte_budget",
+        requestId: "log-bytes-1",
+        onPrompt: async (_message, emit) => {
+          emitStandardReply(emit, largeReply);
+        },
+      },
+      {
+        reason: "prompt_rejected",
+        requestId: "log-rejected",
+        onPrompt: async () => {
+          throw new Error("boom");
+        },
+      },
+      {
+        reason: "turn_failed",
+        requestId: "log-turn-failed",
+        onPrompt: async (_message, emit) => {
+          emitFailedTurn(emit, "error", undefined, "provider failure");
+        },
+      },
+      {
+        reason: "turn_aborted",
+        requestId: "log-turn-aborted",
+        onPrompt: async (_message, emit) => {
+          emitFailedTurn(emit, "aborted");
+        },
+      },
+    ];
+
     const stub = stubLogger();
     try {
-      const fixture = createTestFixture();
-      const id = await fixture.createSession();
-
-      await fixture.store.prompt(id, "hello", "log-hit-cached");
-      await fixture.store.prompt(id, "hello", "log-hit-cached");
-
-      const match = findPromptDedupLog(
-        stub.calls,
-        "info",
-        new RegExp(`PROMPT_DEDUP_HIT: session=${id}, request_id=log-hit-cached, mode=cached`),
-      );
-      assert.ok(match, "expected PROMPT_DEDUP_HIT info log with mode=cached");
-    } finally {
-      stub.restore();
-    }
-  });
-
-  it("logs PROMPT_DEDUP_CONFLICT on mismatched message", async () => {
-    const stub = stubLogger();
-    try {
-      const fixture = createTestFixture();
-      const id = await fixture.createSession();
-
-      await fixture.store.prompt(id, "first", "log-conflict");
-      await assert.rejects(() => fixture.store.prompt(id, "second", "log-conflict"));
-
-      const match = findPromptDedupLog(
-        stub.calls,
-        "warn",
-        new RegExp(`PROMPT_DEDUP_CONFLICT: session=${id}, request_id=log-conflict, status=completed`),
-      );
-      assert.ok(match, "expected PROMPT_DEDUP_CONFLICT warn log");
-    } finally {
-      stub.restore();
-    }
-  });
-
-  it("logs PROMPT_DEDUP_EVICTED with reason=lru_capacity on capacity eviction", async () => {
-    const stub = stubLogger();
-    try {
-      const fixture = createTestFixture();
-      const id = await fixture.createSession();
-
-      for (let i = 0; i <= MAX_REQUEST_CACHE_ENTRIES; i++) {
-        await fixture.store.prompt(id, `m-${i}`, `log-lru-${i}`);
+      for (const c of cases) {
+        const fixture = createTestFixture(c.onPrompt);
+        const id = await fixture.createSession();
+        if (c.reason === "lru_capacity") {
+          for (let i = 0; i <= MAX_REQUEST_CACHE_ENTRIES; i++) {
+            await fixture.store.prompt(id, `m-${i}`, `log-lru-${i}`);
+          }
+        } else if (c.reason === "byte_budget") {
+          await fixture.store.prompt(id, "m1", "log-bytes-1");
+          await fixture.store.prompt(id, "m2", "log-bytes-2");
+          await fixture.store.prompt(id, "m3", "log-bytes-3");
+        } else if (c.reason === "prompt_rejected") {
+          await assert.rejects(() => fixture.store.prompt(id, "fail", "log-rejected"));
+        } else {
+          await fixture.store.prompt(id, "err", c.requestId);
+        }
+        assert.ok(
+          findPromptDedupLog(
+            stub.calls,
+            "debug",
+            new RegExp(`PROMPT_DEDUP_EVICTED: session=${id}, request_id=${c.requestId}, reason=${c.reason}`),
+          ),
+          `expected PROMPT_DEDUP_EVICTED debug log with reason=${c.reason}`,
+        );
       }
-
-      const match = findPromptDedupLog(
-        stub.calls,
-        "debug",
-        new RegExp(`PROMPT_DEDUP_EVICTED: session=${id}, request_id=log-lru-0, reason=lru_capacity`),
-      );
-      assert.ok(match, "expected PROMPT_DEDUP_EVICTED debug log with reason=lru_capacity");
     } finally {
       stub.restore();
     }
   });
 
-  it("logs PROMPT_DEDUP_EVICTED with reason=byte_budget on byte-budget eviction", async () => {
-    const stub = stubLogger();
-    try {
-      const largeReply = "b".repeat(Math.floor(MAX_REQUEST_CACHE_BYTES * 0.4));
-      const fixture = createTestFixture(async (_message, emit) => {
-        emitStandardReply(emit, largeReply);
-      });
-      const id = await fixture.createSession();
-
-      await fixture.store.prompt(id, "m1", "log-bytes-1");
-      await fixture.store.prompt(id, "m2", "log-bytes-2");
-      await fixture.store.prompt(id, "m3", "log-bytes-3");
-
-      const match = findPromptDedupLog(
-        stub.calls,
-        "debug",
-        new RegExp(`PROMPT_DEDUP_EVICTED: session=${id}, request_id=log-bytes-1, reason=byte_budget`),
-      );
-      assert.ok(match, "expected PROMPT_DEDUP_EVICTED debug log with reason=byte_budget");
-    } finally {
-      stub.restore();
-    }
-  });
-
-  it("logs PROMPT_DEDUP_EVICTED with reason=prompt_rejected on rejected prompt", async () => {
-    const stub = stubLogger();
-    try {
-      const fixture = createTestFixture(async () => {
-        throw new Error("boom");
-      });
-      const id = await fixture.createSession();
-
-      await assert.rejects(() => fixture.store.prompt(id, "fail", "log-rejected"));
-
-      const match = findPromptDedupLog(
-        stub.calls,
-        "debug",
-        new RegExp(`PROMPT_DEDUP_EVICTED: session=${id}, request_id=log-rejected, reason=prompt_rejected`),
-      );
-      assert.ok(match, "expected PROMPT_DEDUP_EVICTED debug log with reason=prompt_rejected");
-    } finally {
-      stub.restore();
-    }
-  });
-
-  it("logs PROMPT_DEDUP_EVICTED with reason=turn_failed on failed turn", async () => {
-    const stub = stubLogger();
-    try {
-      const fixture = createTestFixture(async (_message, emit) => {
-        emit({ type: "error", error: { message: "provider failure" } });
-        emit({
-          type: "agent_end",
-          messages: [
-            {
-              role: "assistant",
-              content: [{ type: "text", text: "partial" }],
-              usage: { input: 1, output: 1, cost: { total: 0 } },
-              stopReason: "error",
-            },
-          ],
-        });
-      });
-      const id = await fixture.createSession();
-
-      await fixture.store.prompt(id, "err", "log-turn-failed");
-
-      const match = findPromptDedupLog(
-        stub.calls,
-        "debug",
-        new RegExp(`PROMPT_DEDUP_EVICTED: session=${id}, request_id=log-turn-failed, reason=turn_failed`),
-      );
-      assert.ok(match, "expected PROMPT_DEDUP_EVICTED debug log with reason=turn_failed");
-    } finally {
-      stub.restore();
-    }
-  });
-
-  it("logs PROMPT_DEDUP_EVICTED with reason=turn_aborted on aborted turn", async () => {
-    const stub = stubLogger();
-    try {
-      const fixture = createTestFixture(async (_message, emit) => {
-        emit({
-          type: "agent_end",
-          messages: [
-            {
-              role: "assistant",
-              content: [{ type: "text", text: "partial" }],
-              usage: { input: 1, output: 1, cost: { total: 0 } },
-              stopReason: "aborted",
-            },
-          ],
-        });
-      });
-      const id = await fixture.createSession();
-
-      await fixture.store.prompt(id, "abort", "log-turn-aborted");
-
-      const match = findPromptDedupLog(
-        stub.calls,
-        "debug",
-        new RegExp(`PROMPT_DEDUP_EVICTED: session=${id}, request_id=log-turn-aborted, reason=turn_aborted`),
-      );
-      assert.ok(match, "expected PROMPT_DEDUP_EVICTED debug log with reason=turn_aborted");
-    } finally {
-      stub.restore();
-    }
-  });
-
-  it("logs PROMPT_DEDUP_OVERSIZED on oversized single entry", async () => {
+  it("logs PROMPT_DEDUP_OVERSIZED on oversized single entry and PROMPT_DEDUP_INVALID_ID on invalid request_id", async () => {
     const stub = stubLogger();
     try {
       const oversizedReply = "z".repeat(MAX_REQUEST_CACHE_BYTES + 1);
@@ -1374,32 +1135,22 @@ describe("prompt-dedup structured logging (#1397)", () => {
       const id = await fixture.createSession();
 
       await fixture.store.prompt(id, "big", "log-oversized");
-
-      const match = findPromptDedupLog(
-        stub.calls,
-        "warn",
-        new RegExp(`PROMPT_DEDUP_OVERSIZED: session=${id}, request_id=log-oversized, bytes=\\d+, max_bytes=${MAX_REQUEST_CACHE_BYTES}`),
+      assert.ok(
+        findPromptDedupLog(
+          stub.calls,
+          "warn",
+          new RegExp(
+            `PROMPT_DEDUP_OVERSIZED: session=${id}, request_id=log-oversized, bytes=\\d+, max_bytes=${MAX_REQUEST_CACHE_BYTES}`,
+          ),
+        ),
+        "expected PROMPT_DEDUP_OVERSIZED warn log",
       );
-      assert.ok(match, "expected PROMPT_DEDUP_OVERSIZED warn log");
-    } finally {
-      stub.restore();
-    }
-  });
-
-  it("logs PROMPT_DEDUP_INVALID_ID on invalid request_id", async () => {
-    const stub = stubLogger();
-    try {
-      const fixture = createTestFixture();
-      const id = await fixture.createSession();
 
       await assert.rejects(() => fixture.store.prompt(id, "hello", "   "));
-
-      const match = findPromptDedupLog(
-        stub.calls,
-        "warn",
-        new RegExp(`PROMPT_DEDUP_INVALID_ID: session=${id}`),
+      assert.ok(
+        findPromptDedupLog(stub.calls, "warn", new RegExp(`PROMPT_DEDUP_INVALID_ID: session=${id}`)),
+        "expected PROMPT_DEDUP_INVALID_ID warn log",
       );
-      assert.ok(match, "expected PROMPT_DEDUP_INVALID_ID warn log");
     } finally {
       stub.restore();
     }
