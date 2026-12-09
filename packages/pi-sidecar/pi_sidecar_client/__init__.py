@@ -1031,17 +1031,19 @@ async def call_ai(
     created_session = False
     try:
         if not session_id:
-            session_id = await client.create_session(
-                provider=ai_provider,
-                model=ai_model,
-                system_prompt=system_prompt or "You are a helpful assistant.",
-                cwd=cwd or DEFAULT_CWD,
-                agent_dir=agent_dir,
-                custom_tools=custom_tools,
-                tools=tools,
-                api_key=api_key,
-                thinking_level=thinking_level,
-            )
+            create_kwargs: dict[str, Any] = {
+                "provider": ai_provider,
+                "model": ai_model,
+                "system_prompt": system_prompt or "You are a helpful assistant.",
+                "cwd": cwd or DEFAULT_CWD,
+                "agent_dir": agent_dir,
+                "custom_tools": custom_tools,
+                "tools": tools,
+                "api_key": api_key,
+            }
+            if thinking_level is not None:
+                create_kwargs["thinking_level"] = thinking_level
+            session_id = await client.create_session(**create_kwargs)
             created_session = True
         else:
             logger.debug("call_ai: reusing existing session=%s", session_id)
@@ -1114,19 +1116,20 @@ async def call_ai_once(
             tools if api_key is None else "[omitted for keyed session]",
             thinking_level,
         )
-    result = await call_ai(
-        prompt,
-        ai_provider=ai_provider,
-        ai_model=ai_model,
-        cwd=cwd,
-        agent_dir=agent_dir,
-        system_prompt=system_prompt,
-        ai_call_timeout=ai_call_timeout,
-        custom_tools=custom_tools,
-        tools=tools,
-        api_key=api_key,
-        thinking_level=thinking_level,
-    )
+    call_kwargs: dict[str, Any] = {
+        "ai_provider": ai_provider,
+        "ai_model": ai_model,
+        "cwd": cwd,
+        "agent_dir": agent_dir,
+        "system_prompt": system_prompt,
+        "ai_call_timeout": ai_call_timeout,
+        "custom_tools": custom_tools,
+        "tools": tools,
+        "api_key": api_key,
+    }
+    if thinking_level is not None:
+        call_kwargs["thinking_level"] = thinking_level
+    result = await call_ai(prompt, **call_kwargs)
     # Always clean up — this is a single-shot call
     if result.session_id:
         try:

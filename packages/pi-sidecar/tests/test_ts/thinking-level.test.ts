@@ -9,9 +9,16 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 
 import {
+  PiProviderRuntime,
   SessionStore,
   THINKING_LEVELS,
+  type BackupFailoverConfig,
+  type BackupModelCandidate,
+  type CreatedRuntimeSession,
+  type ProviderRuntime,
   type SavedThinkingLevel,
+  type SidecarBackupFailoverInput,
+  type StoredSession,
 } from "../../src/sessions.js";
 import { createRequestHandler } from "../../src/request-handler.js";
 import { InMemoryProviderRuntime } from "./helpers/in-memory-runtime.js";
@@ -453,5 +460,430 @@ describe("PiProviderRuntime thinking_level & model reasoning flag (offline model
     assert.equal(res.json.thinking_level, "off");
     assert.equal(store.getThinkingLevel(res.json.session_id), "off");
     store.delete(res.json.session_id);
+  });
+
+  it("does not drop non-reasoning models in POST /models/for-api-key when key is 'false'", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ data: [{ id: PLAIN_MODEL, name: "Live Plain" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    try {
+      const res = await invoke(handler, {
+        method: "POST",
+        url: "/models/for-api-key",
+        headers: { "content-type": "application/json" },
+        body: { provider: PROVIDER, api_key: "false" }, // pragma: allowlist secret — synthetic literal test key
+      });
+      assert.equal(res.status, 200, res.body);
+      const ids = (res.json.models as Array<{ id: string }>).map((m) => m.id);
+      assert.ok(ids.includes(PLAIN_MODEL), "non-reasoning model must not be dropped when api_key is 'false'");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("uses Gemini upstream thinking=true on POST /models/for-api-key for catalog-absent models", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          models: [
+            {
+              name: "models/gemini-future-thinker-1715",
+              displayName: "Future Thinker",
+              supportedGenerationMethods: ["generateContent"],
+              inputTokenLimit: 65536,
+              outputTokenLimit: 8192,
+              thinking: true,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    try {
+      const listed = await invoke(handler, {
+        method: "POST",
+        url: "/models/for-api-key",
+        headers: { "content-type": "application/json" },
+        body: {
+          provider: "google",
+          api_key: "synthetic-google-key-1715", // pragma: allowlist secret — synthetic test credential
+        },
+      });
+      assert.equal(listed.status, 200, listed.body);
+      const entry = (listed.json.models as Array<{ id: string; reasoning: unknown }>).find(
+        (m) => m.id === "gemini-future-thinker-1715",
+      );
+      assert.ok(entry, "unknown Gemini model must be returned");
+      assert.strictEqual(entry.reasoning, true);
+
+      const created = await invoke(handler, {
+        method: "POST",
+        url: "/sessions",
+        headers: { "content-type": "application/json" },
+        body: {
+          provider: "google",
+          model: "gemini-future-thinker-1715",
+          system_prompt: "gemini thinking test",
+          api_key: "synthetic-google-key-1715", // pragma: allowlist secret — synthetic test credential
+          thinking_level: "high",
+        },
+      });
+      assert.equal(created.status, 201, created.body);
+      assert.equal(created.json.thinking_level, "high");
+      store.delete(created.json.session_id);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("Qodo regressions: refresh reasoning, manifest thinkingLevelMap, and failover thinking", () => {
+  it("prefers refreshed live catalog reasoning flag over stale startup manifest snapshot", async () => {
+    const dir = makeTempDir("sidecar-think-refresh-1715-");
+    const offline = process.env.PI_OFFLINE;
+    process.env.PI_OFFLINE = "1";
+    const modelsFile = join(dir, "models.json");
+    const providerId = "refresh-think-1715";
+    const modelId = "flip-model-1715";
+    writeFileSync(
+      modelsFile,
+      JSON.stringify({
+        providers: {
+          [providerId]: {
+            baseUrl: "http://127.0.0.1:9/v1",
+            api: "openai-completions",
+            apiKey: "refresh-test-key", // pragma: allowlist secret — synthetic test credential
+            trustKeyScopedListing: true,
+            models: [{ id: modelId, name: "Flip Model", reasoning: false, contextWindow: 8192, maxTokens: 2048 }],
+          },
+        },
+      }),
+    );
+    const store = new SessionStore({ agentDir: dir });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ data: [{ id: modelId, name: "Flip Model" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    try {
+      await store.refreshModels();
+      // Admin updates models.json to enable reasoning and triggers POST /models/refresh.
+      writeFileSync(
+        modelsFile,
+        JSON.stringify({
+          providers: {
+            [providerId]: {
+              baseUrl: "http://127.0.0.1:9/v1",
+              api: "openai-completions",
+              apiKey: "refresh-test-key", // pragma: allowlist secret — synthetic test credential
+              trustKeyScopedListing: true,
+              models: [{ id: modelId, name: "Flip Model", reasoning: true, contextWindow: 8192, maxTokens: 2048 }],
+            },
+          },
+        }),
+      );
+      await store.refreshModels();
+      const discovered = await store.getModelsForApiKey(providerId, "synthetic-user-key-refresh"); // pragma: allowlist secret — synthetic test credential
+      const entry = discovered.models.find((m) => m.id === modelId);
+      assert.ok(entry);
+      assert.strictEqual(entry.reasoning, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await store.disposeAll();
+      if (offline === undefined) delete process.env.PI_OFFLINE;
+      else process.env.PI_OFFLINE = offline;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves manifest thinkingLevelMap when creating a keyed fallback session absent from live catalog", async () => {
+    const manifestDir = makeTempDir("sidecar-think-manifest-1715-");
+    const runtimeDir = makeTempDir("sidecar-think-runtime-1715-");
+    const offline = process.env.PI_OFFLINE;
+    process.env.PI_OFFLINE = "1";
+    const providerId = "split-think-1715";
+    writeFileSync(
+      join(manifestDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          [providerId]: {
+            baseUrl: "http://127.0.0.1:9/v1",
+            api: "openai-completions",
+            apiKey: "unused-ambient", // pragma: allowlist secret — synthetic test credential
+            trustKeyScopedListing: true,
+            models: [
+              {
+                id: "fallback-reasoner-1715",
+                name: "Fallback Reasoner",
+                reasoning: true,
+                contextWindow: 16384,
+                maxTokens: 4096,
+                thinkingLevelMap: { off: null, minimal: null, low: "low", high: "high", xhigh: "xhigh" },
+              },
+            ],
+          },
+        },
+      }),
+    );
+    writeFileSync(
+      join(runtimeDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          [providerId]: {
+            baseUrl: "http://127.0.0.1:9/v1",
+            api: "openai-completions",
+            apiKey: "unused-ambient", // pragma: allowlist secret — synthetic test credential
+            models: [{ id: "template-only-1715", name: "Template Only" }],
+          },
+        },
+      }),
+    );
+    const backing = new PiProviderRuntime({ agentDir: runtimeDir });
+    const store = new SessionStore({
+      runtime: new PiProviderRuntime({
+        agentDir: manifestDir,
+        createInternalRuntime: async () => {
+          await backing.refreshModels();
+          return (backing as any).internalRuntime;
+        },
+      }),
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ data: [{ id: "fallback-reasoner-1715", name: "Live" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    try {
+      const idXhigh = await store.create({
+        provider: providerId,
+        model: "fallback-reasoner-1715",
+        systemPrompt: "hi",
+        cwd: "/tmp",
+        apiKey: "synthetic-key-1715", // pragma: allowlist secret — synthetic test credential
+        thinkingLevel: "xhigh",
+      });
+      assert.equal(store.getThinkingLevel(idXhigh), "xhigh");
+      store.delete(idXhigh);
+
+      const idDefault = await store.create({
+        provider: providerId,
+        model: "fallback-reasoner-1715",
+        systemPrompt: "hi",
+        cwd: "/tmp",
+        apiKey: "synthetic-key-1715", // pragma: allowlist secret — synthetic test credential
+      });
+      assert.equal(store.getThinkingLevel(idDefault), "low");
+      store.delete(idDefault);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await store.disposeAll();
+      await backing.dispose();
+      if (offline === undefined) delete process.env.PI_OFFLINE;
+      else process.env.PI_OFFLINE = offline;
+      rmSync(manifestDir, { recursive: true, force: true });
+      rmSync(runtimeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves original requested thinkingLevel across multi-hop backup failover through a non-reasoning backup", async () => {
+    const primary: BackupModelCandidate = { provider: "p", id: "primary-reasoner", contextWindow: 200_000, reasoning: true };
+    const backup1: BackupModelCandidate = { provider: "p", id: "backup-plain", contextWindow: 200_000, reasoning: false };
+    const backup2: BackupModelCandidate = { provider: "p", id: "backup-reasoner", contextWindow: 200_000, reasoning: true };
+    const available = [primary, backup1, backup2];
+    const config: BackupFailoverConfig = {
+      enabled: true,
+      backupModels: ["p/backup-plain", "p/backup-reasoner"],
+      cooldownMinutes: 10,
+    };
+    const realRuntime = new PiProviderRuntime({ backupFailoverConfig: config });
+    const registry = {
+      getAvailable: () => available,
+      find: (p: string, id: string) => available.find((m) => m.provider === p && m.id === id),
+    };
+    const observedLevels: Array<{ model: string; level: string }> = [];
+    let currentModel: BackupModelCandidate = primary;
+    let currentLevel: SavedThinkingLevel = "high";
+    let listeners: Array<(event: any) => void> = [];
+    const session: StoredSession = {
+      get model() {
+        return currentModel as any;
+      },
+      get thinkingLevel() {
+        return currentLevel;
+      },
+      setModel: async (m: any) => {
+        currentModel = m;
+      },
+      setThinkingLevel: (lvl: any) => {
+        currentLevel = lvl;
+        observedLevels.push({ model: currentModel.id, level: String(lvl) });
+      },
+      subscribe: (cb: any) => {
+        listeners.push(cb);
+        return () => {
+          listeners = listeners.filter((l) => l !== cb);
+        };
+      },
+      prompt: async () => {
+        if (currentModel.id === "primary-reasoner" || currentModel.id === "backup-plain") {
+          throw new Error("HTTP 503 service unavailable");
+        }
+        for (const l of listeners) {
+          l({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "ok" } });
+          l({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" }] });
+        }
+      },
+      abort: async () => {},
+      dispose: () => {},
+    };
+    const runtime: ProviderRuntime = {
+      ready: true,
+      discoveryError: null,
+      getBackupFailoverConfig: () => realRuntime.getBackupFailoverConfig(),
+      selectBackupModelForSession: (input: SidecarBackupFailoverInput) =>
+        realRuntime.selectBackupModelForSession({ ...input, modelRegistry: registry }),
+      getProviders: async () => [],
+      getModels: async () => [],
+      refreshModels: async () => [],
+      getProviderStatus: async (provider) => ({
+        provider,
+        registered: true,
+        modelCount: 3,
+        supportsSessionApiKey: true,
+        authStatus: null,
+        authCheck: null,
+      }),
+      getModelsForApiKey: async () => ({ models: [], modelListingSupported: false }),
+      createSession: async (): Promise<CreatedRuntimeSession> => ({
+        session,
+        pricingKnown: true,
+        customToolNames: [],
+        modelRegistry: registry,
+        primaryModel: primary,
+        thinkingLevel: "high",
+      }),
+      dispose: async () => {
+        await realRuntime.dispose();
+      },
+    };
+    const store = new SessionStore({ runtime });
+    try {
+      const id = await store.create({
+        provider: "p",
+        model: "primary-reasoner",
+        systemPrompt: "hi",
+        cwd: "/tmp",
+        thinkingLevel: "high",
+        backupModels: ["p/backup-plain", "p/backup-reasoner"],
+      });
+      const result = await store.prompt(id, "hello");
+      assert.equal(result.text, "ok");
+      assert.equal(result.model, "backup-reasoner");
+      assert.deepEqual(observedLevels, [
+        { model: "backup-plain", level: "off" },
+        { model: "backup-reasoner", level: "high" },
+      ]);
+    } finally {
+      await store.disposeAll();
+    }
+  });
+
+  it("still fails over when a reasoning model emits only an empty thinking_start before transient failure", async () => {
+    const primary: BackupModelCandidate = { provider: "p", id: "primary-reasoner", contextWindow: 200_000, reasoning: true };
+    const backup: BackupModelCandidate = { provider: "p", id: "backup-reasoner", contextWindow: 200_000, reasoning: true };
+    const available = [primary, backup];
+    const config: BackupFailoverConfig = {
+      enabled: true,
+      backupModels: ["p/backup-reasoner"],
+      cooldownMinutes: 10,
+    };
+    const realRuntime = new PiProviderRuntime({ backupFailoverConfig: config });
+    const registry = {
+      getAvailable: () => available,
+      find: (p: string, id: string) => available.find((m) => m.provider === p && m.id === id),
+    };
+    let currentModel: BackupModelCandidate = primary;
+    let listeners: Array<(event: any) => void> = [];
+    const session: StoredSession = {
+      get model() {
+        return currentModel as any;
+      },
+      thinkingLevel: "high",
+      setModel: async (m: any) => {
+        currentModel = m;
+      },
+      setThinkingLevel: () => {},
+      subscribe: (cb: any) => {
+        listeners.push(cb);
+        return () => {
+          listeners = listeners.filter((l) => l !== cb);
+        };
+      },
+      prompt: async () => {
+        if (currentModel.id === "primary-reasoner") {
+          for (const l of listeners) {
+            l({ type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+          }
+          throw new Error("HTTP 503 service unavailable");
+        }
+        for (const l of listeners) {
+          l({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "recovered" } });
+          l({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "recovered" }], stopReason: "stop" }] });
+        }
+      },
+      abort: async () => {},
+      dispose: () => {},
+    };
+    const runtime: ProviderRuntime = {
+      ready: true,
+      discoveryError: null,
+      getBackupFailoverConfig: () => realRuntime.getBackupFailoverConfig(),
+      selectBackupModelForSession: (input: SidecarBackupFailoverInput) =>
+        realRuntime.selectBackupModelForSession({ ...input, modelRegistry: registry }),
+      getProviders: async () => [],
+      getModels: async () => [],
+      refreshModels: async () => [],
+      getProviderStatus: async (provider) => ({
+        provider,
+        registered: true,
+        modelCount: 2,
+        supportsSessionApiKey: true,
+        authStatus: null,
+        authCheck: null,
+      }),
+      getModelsForApiKey: async () => ({ models: [], modelListingSupported: false }),
+      createSession: async (): Promise<CreatedRuntimeSession> => ({
+        session,
+        pricingKnown: true,
+        customToolNames: [],
+        modelRegistry: registry,
+        primaryModel: primary,
+        thinkingLevel: "high",
+      }),
+      dispose: async () => {
+        await realRuntime.dispose();
+      },
+    };
+    const store = new SessionStore({ runtime });
+    try {
+      const id = await store.create({
+        provider: "p",
+        model: "primary-reasoner",
+        systemPrompt: "hi",
+        cwd: "/tmp",
+        thinkingLevel: "high",
+        backupModels: ["p/backup-reasoner"],
+      });
+      const result = await store.prompt(id, "hello");
+      assert.equal(result.text, "recovered");
+      assert.equal(result.model, "backup-reasoner");
+    } finally {
+      await store.disposeAll();
+    }
   });
 });

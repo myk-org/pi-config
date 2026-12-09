@@ -255,9 +255,6 @@ const SIDECAR_STREAMED_CONTENT_EVENT_TYPES = new Set([
   "text_start",
   "text_delta",
   "text_end",
-  "thinking_start",
-  "thinking_delta",
-  "thinking_end",
   "toolcall_start",
   "toolcall_delta",
   "toolcall_end",
@@ -1288,6 +1285,18 @@ export class SessionStore {
         const evType = event.assistantMessageEvent?.type;
         if (typeof evType === "string" && SIDECAR_STREAMED_CONTENT_EVENT_TYPES.has(evType)) {
           streamedAnyOutput = true;
+        } else if (
+          evType === "thinking_delta"
+          && typeof (event.assistantMessageEvent as { delta?: unknown }).delta === "string"
+          && (event.assistantMessageEvent as { delta: string }).delta.length > 0
+        ) {
+          streamedAnyOutput = true;
+        } else if (
+          evType === "thinking_end"
+          && typeof (event.assistantMessageEvent as { content?: unknown }).content === "string"
+          && (event.assistantMessageEvent as { content: string }).content.length > 0
+        ) {
+          streamedAnyOutput = true;
         }
         if (evType === "text_delta") {
           const prevLen = responseText.length;
@@ -1416,7 +1425,13 @@ export class SessionStore {
       const prevModel = entry.activeModel;
       const prevPricingKnown = entry.pricingKnown;
       const prevModelObj = entry.session.model ?? entry.modelRegistry?.find?.(prevProvider, prevModel);
-      const prevThinkingLevel = entry.session.thinkingLevel ?? "off";
+      const prevThinkingLevel = entry.session.thinkingLevel ?? entry.primaryThinkingLevel ?? "off";
+      // Once failover is active, evaluate subsequent backup hops against the
+      // session's original primary preference rather than a level already
+      // clamped down by an intermediate non-reasoning backup.
+      const requestedThinkingLevel = entry.failoverActiveSinceMs !== undefined
+        ? (entry.primaryThinkingLevel ?? prevThinkingLevel)
+        : prevThinkingLevel;
       const prevFailoverActiveSinceMs = entry.failoverActiveSinceMs;
       const base = {
         prevProvider,
@@ -1451,7 +1466,7 @@ export class SessionStore {
           aborted: entry.abortState.requested,
           upstreamContextOverflow: upstreamOverflow,
           triedModels,
-          thinkingLevel: entry.session.thinkingLevel ?? "off",
+          thinkingLevel: requestedThinkingLevel,
           sessionApiKeyProvider: entry.sessionApiKeyProvider,
           sessionBackupModels: entry.sessionBackupModels,
           modelRegistry: entry.modelRegistry,

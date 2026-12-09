@@ -181,9 +181,9 @@ Body size limit: 1 MiB. Concurrent prompts on the same session return `409` unle
 
 Pass an optional `thinking_level` in the `POST /sessions` body to enable reasoning/thinking for a session. Allowed values (`THINKING_LEVELS`): `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`.
 
-- **Default:** `"off"` when omitted.
+- **Default:** Requests `"off"` when omitted. Models that allow `"off"` return `"off"`; always-on reasoning models whose `thinkingLevelMap` disallows `"off"` (for example `off: null`) clamp upward to their lowest supported level.
 - **Validation:** Non-string or unknown values return HTTP `400`.
-- **Clamping:** Valid levels are clamped cleanly to what the selected model supports (non-reasoning models always clamp to `"off"`, and unsupported levels such as `"xhigh"` or `"max"` clamp to the closest supported level) — a valid `thinking_level` never returns `400` on a non-reasoning model.
+- **Clamping:** Valid levels are clamped cleanly to what the selected model supports (never `400` on a non-reasoning model): non-reasoning models always clamp to `"off"`; reasoning models try the lowest supported level above the requested level first, then fall back to the highest supported level below it (matching Pi SDK `clampThinkingLevel`).
 - **Response:** `POST /sessions` returns HTTP `201` with `{ "session_id": "...", "thinking_level": "<effective>" }` reporting the clamped effective level.
 - **Model metadata:** `GET /models` and `POST /models/for-api-key` include `reasoning: boolean` on every model entry so UIs can hide or disable thinking controls for non-reasoning models.
 
