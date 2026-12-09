@@ -148,7 +148,7 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
     const response = await request({ provider: "google", api_key: keyA });
     assert.equal(response.status, 200, await response.clone().text());
     noKey(await response.clone().text(), keyA);
-    assert.deepEqual(await response.json(), { models: [{ provider: "google", id: "gemini-private-839", name: "Private Gemini", source: "listing", capabilities: { supportedGenerationMethods: ["generateContent", "countTokens"], inputTokenLimit: 8192, outputTokenLimit: 2048 } }], modelListingSupported: true });
+    assert.deepEqual(await response.json(), { models: [{ provider: "google", id: "gemini-private-839", name: "Private Gemini", source: "listing", reasoning: false, capabilities: { supportedGenerationMethods: ["generateContent", "countTokens"], inputTokenLimit: 8192, outputTokenLimit: 2048 } }], modelListingSupported: true });
     assert.equal(received.at(-1)?.path, "/v1beta/models");
     assert.equal(received.at(-1)?.googleKey, keyA);
     assert.equal(received.at(-1)?.authorization, "");
@@ -163,8 +163,8 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
     assert.equal(response.status, 200, await response.clone().text());
     noKey(await response.clone().text(), keyB);
     assert.deepEqual(await response.json(), { models: [
-      { provider: "anthropic", id: "claude-private-839", name: "Private Claude", source: "listing" },
-      { provider: "anthropic", id: "claude-other-839", name: "Other", source: "listing" },
+      { provider: "anthropic", id: "claude-private-839", name: "Private Claude", source: "listing", reasoning: false },
+      { provider: "anthropic", id: "claude-other-839", name: "Other", source: "listing", reasoning: false },
     ], modelListingSupported: true });
     assert.equal(received.at(-1)?.path, "/v1/models");
     assert.equal(received.at(-1)?.anthropicKey, keyB);
@@ -900,7 +900,7 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
       // the live one (explicit configuration outranks an inferred listing entry),
       // but keeps source "listing" — the gateway did list the id for this key.
       assert.deepEqual(result.models[0],
-        { provider: "dedupe912", id: "shared-912", name: "Manifest Shared", source: "listing", capabilities: { inputTokenLimit: 4096, outputTokenLimit: 1024 } });
+        { provider: "dedupe912", id: "shared-912", name: "Manifest Shared", source: "listing", reasoning: false, capabilities: { inputTokenLimit: 4096, outputTokenLimit: 1024 } });
       noKey(JSON.stringify(result), keyA);
     } finally {
       globalThis.fetch = originalFetch;

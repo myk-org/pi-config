@@ -11,11 +11,14 @@ import { isAbsolute } from "node:path";
 
 import {
   createApiKeyRedactor,
+  isThinkingLevel,
   isValidApiKey,
   isValidRequestId,
   MAX_REQUEST_ID_LENGTH,
   parseProviderModelSpec,
   redactDiagnostic,
+  THINKING_LEVELS,
+  type SavedThinkingLevel,
   type SessionStore,
 } from "./sessions.js";
 import { createLogger, logger } from "./logger.js";
@@ -200,7 +203,7 @@ export function createRequestHandler(
       // POST /sessions
       if (method === "POST" && url === "/sessions") {
         const body = await parseBody(req);
-        const { provider, model, system_prompt, cwd, custom_tools, tools, agent_dir, api_key, backup_models } = body;
+        const { provider, model, system_prompt, cwd, custom_tools, tools, agent_dir, api_key, backup_models, thinking_level } = body;
         const rejectValidation = (
           field: string,
           error: string,
@@ -335,6 +338,18 @@ export function createRequestHandler(
             normalizedBackupModels.push(`${parsed.provider}/${parsed.model}`);
           }
         }
+        let normalizedThinkingLevel: SavedThinkingLevel | undefined;
+        if (thinking_level !== undefined) {
+          if (!isThinkingLevel(thinking_level)) {
+            rejectValidation(
+              "thinking_level",
+              `thinking_level must be one of: ${THINKING_LEVELS.join(", ")}`,
+              { reason: "invalid thinking_level" },
+            );
+            return;
+          }
+          normalizedThinkingLevel = thinking_level;
+        }
         const sessionId = await store.create({
           provider,
           model,
@@ -345,9 +360,11 @@ export function createRequestHandler(
           tools,
           customTools: custom_tools,
           backupModels: normalizedBackupModels,
+          thinkingLevel: normalizedThinkingLevel,
         });
-        logger.info(`[sidecar] POST /sessions 201 ${Date.now() - requestStart}ms session=${sessionId}`);
-        sendJson(res, 201, { session_id: sessionId });
+        const effectiveThinkingLevel = store.getThinkingLevel(sessionId) ?? "off";
+        logger.info(`[sidecar] POST /sessions 201 ${Date.now() - requestStart}ms session=${sessionId} thinking_level=${effectiveThinkingLevel}`);
+        sendJson(res, 201, { session_id: sessionId, thinking_level: effectiveThinkingLevel });
         return;
       }
 

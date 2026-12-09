@@ -71,7 +71,7 @@ print(result.text)
 To override the server's stored/environment API key for one session, pass
 `api_key=user_api_key` to `SidecarClient.create_session`, `call_ai`, or
 `call_ai_once`. The wire field is `api_key` in `POST /sessions` (a non-empty
-string of at most 1,024 characters); the response remains `{ "session_id": "..." }`. The key applies only
+string of at most 1,024 characters); the response is `{ "session_id": "...", "thinking_level": "..." }`. The key applies only
 to the selected provider and that session, takes precedence over server
 credentials, and is held in memory until the session is deleted or expires.
 Omitting it preserves server credential fallback. Providers without Pi API-key
@@ -79,6 +79,32 @@ auth capability reject it with HTTP 400; OAuth, Vertex/ADC and CLI login state
 are not configured by this field. Keys are not saved in session files, returned
 in API responses, or passed to nested agents. Treat sidecar access as privileged:
 its default loopback bind is not an authentication boundary against local users.
+
+### Thinking level (`thinking_level`)
+
+Pass `thinking_level` on `POST /sessions` (or `thinking_level=...` to
+`SidecarClient.create_session`, `call_ai`, or `call_ai_once`) to configure
+reasoning depth per session. Supported values (`THINKING_LEVELS` exported from
+both `@myk-org/pi-sidecar` and `pi_sidecar_client`):
+`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`.
+
+- Omitting `thinking_level` requests `"off"` (and the Python client omits the
+  field from JSON when `None` for compatibility with older sidecars); always-on
+  reasoning models whose `thinkingLevelMap` disallows `"off"` clamp upward to
+  their lowest supported level.
+- Non-string or unknown values return HTTP `400` on `POST /sessions` (and raise
+  `ValueError` in `create_session()` or return an error `AIResult` in
+  `call_ai()` / `call_ai_once()`; passing `thinking_level` with an existing
+  `session_id` in `call_ai()` also returns an error `AIResult`).
+- Valid levels are clamped to model capabilities without returning `400`:
+  non-reasoning models always clamp to `"off"`; on reasoning models, unsupported
+  levels clamp upward to the lowest supported level above the request first,
+  then fall back to the highest supported level below it. `POST /sessions`
+  returns the effective clamped level in
+  `{ "session_id": "...", "thinking_level": "..." }`.
+- Every model returned by `GET /models` and `POST /models/for-api-key` includes
+  `reasoning: boolean` so UIs can disable or hide thinking controls for
+  non-reasoning models.
 
 ```bash
 # Start the sidecar

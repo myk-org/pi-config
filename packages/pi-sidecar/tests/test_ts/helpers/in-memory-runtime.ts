@@ -10,6 +10,12 @@ import {
   type ProviderStatus,
   type StoredSession,
 } from "../../../src/provider-runtime.js";
+import { clampBackupThinkingLevel } from "../../../src/backup-failover.js";
+
+export type InMemoryModelInput = Omit<DiscoveredModel, "reasoning"> & {
+  reasoning?: boolean;
+  thinkingLevelMap?: Record<string, unknown>;
+};
 
 export interface InMemoryProviderRuntimeOptions {
   /** Initial ready state (defaults to false so discovery-on-demand can be tested). */
@@ -19,9 +25,9 @@ export interface InMemoryProviderRuntimeOptions {
   /** Simulate failed discovery where runtime became ready without an available backend (503). */
   unavailable?: boolean;
   /** Available models returned by getModels()/refreshModels(). */
-  available?: DiscoveredModel[];
+  available?: InMemoryModelInput[];
   /** Per-provider catalog returned by getProviderStatus() and createSession(). */
-  providerModels?: Record<string, DiscoveredModel[]>;
+  providerModels?: Record<string, InMemoryModelInput[]>;
   /** Providers supporting per-session API keys (defaults to none unless listed). */
   keyCapableProviders?: Iterable<string>;
   /** Allow createSession() for any non-excluded provider/model without catalog registration. */
@@ -56,8 +62,8 @@ function isCreatedRuntimeSession(value: Partial<CreatedRuntimeSession> | StoredS
  * without touching the Pi SDK, filesystem, or network.
  */
 export class InMemoryProviderRuntime implements ProviderRuntime {
-  available: DiscoveredModel[];
-  providerModels: Record<string, DiscoveredModel[]>;
+  available: InMemoryModelInput[];
+  providerModels: Record<string, InMemoryModelInput[]>;
   refreshCalls = 0;
   disposed = false;
 
@@ -74,8 +80,8 @@ export class InMemoryProviderRuntime implements ProviderRuntime {
 
   constructor(options: InMemoryProviderRuntimeOptions = {}) {
     this.available = options.available ?? [
-      { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", provider: "google" },
-      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: "google" },
+      { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", provider: "google", reasoning: true },
+      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: "google", reasoning: true },
     ];
     this.providerModels = options.providerModels ?? {
       google: this.available.filter((m) => m.provider === "google"),
@@ -131,7 +137,7 @@ export class InMemoryProviderRuntime implements ProviderRuntime {
     await this.ensureDiscoveryComplete();
     return this.available
       .filter((m) => !HEADLESS_EXCLUDED_PROVIDERS.has(m.provider))
-      .map((m) => ({ id: m.id, name: m.name, provider: m.provider }));
+      .map((m) => ({ id: m.id, name: m.name, provider: m.provider, reasoning: Boolean(m.reasoning) }));
   }
 
   async refreshModels(): Promise<DiscoveredModel[]> {
@@ -204,17 +210,27 @@ export class InMemoryProviderRuntime implements ProviderRuntime {
         400,
       );
     }
-    if (!this.allowAnyModel) {
-      const models = this.providerModels[options.provider] ?? [];
-      const found = this.available.some((m) => m.provider === options.provider && m.id === options.model)
-        || models.some((m) => m.id === options.model);
-      if (!found) {
-        throw httpError(
-          `Model '${options.model}' not found for provider '${options.provider}'. Use GET /models to list available models.`,
-          400,
-        );
-      }
+    const models = this.providerModels[options.provider] ?? [];
+    const matched = this.available.find((m) => m.provider === options.provider && m.id === options.model)
+      ?? models.find((m) => m.id === options.model);
+    if (!this.allowAnyModel && !matched) {
+      throw httpError(
+        `Model '${options.model}' not found for provider '${options.provider}'. Use GET /models to list available models.`,
+        400,
+      );
     }
+
+    const clampedThinkingLevel = matched
+      ? clampBackupThinkingLevel(
+          {
+            id: matched.id,
+            provider: matched.provider,
+            reasoning: Boolean(matched.reasoning),
+            thinkingLevelMap: matched.thinkingLevelMap,
+          },
+          options.thinkingLevel ?? "off",
+        )
+      : (options.thinkingLevel ?? "off");
 
     const customToolNames = (options.customTools ?? [])
       .filter((t) => typeof t?.name === "string" && t.name.length > 0)
@@ -227,12 +243,14 @@ export class InMemoryProviderRuntime implements ProviderRuntime {
           session: built.session ?? createNoopStoredSession(),
           pricingKnown: built.pricingKnown ?? true,
           customToolNames: built.customToolNames ?? customToolNames,
+          thinkingLevel: built.thinkingLevel ?? clampedThinkingLevel,
         };
       }
       return {
         session: built,
         pricingKnown: true,
         customToolNames,
+        thinkingLevel: clampedThinkingLevel,
       };
     }
 
@@ -240,6 +258,7 @@ export class InMemoryProviderRuntime implements ProviderRuntime {
       session: createNoopStoredSession(),
       pricingKnown: true,
       customToolNames,
+      thinkingLevel: clampedThinkingLevel,
     };
   }
 

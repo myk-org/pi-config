@@ -231,6 +231,40 @@ Headless-excluded and ambient-auth providers report false. Unsupported API-key a
 API responses, and are not inherited by nested agents. Keep sidecar access
 restricted to trusted callers, particularly when binding beyond loopback.
 
+### Thinking level (`thinking_level`)
+
+```python
+from pi_sidecar_client import THINKING_LEVELS, call_ai_once
+
+result = await call_ai_once(
+    "Diagnose this flaky test",
+    ai_provider="google",
+    ai_model="gemini-2.5-pro",
+    thinking_level="medium",
+)
+```
+
+`SidecarClient.create_session(..., thinking_level=...)`, `call_ai(..., thinking_level=...)`,
+and `call_ai_once(..., thinking_level=...)` accept an optional `thinking_level`
+from `THINKING_LEVELS` (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`).
+When `None` (default), the Python client omits `thinking_level` from the `POST /sessions`
+body for backward compatibility with older sidecars, and the sidecar requests `"off"`
+(clamped upward to the lowest supported level on always-on reasoning models that
+disallow `"off"`).
+
+- Non-string or unknown values return HTTP `400` from `POST /sessions`. Locally,
+  `create_session()` raises `ValueError`, while `call_ai()` and `call_ai_once()`
+  return an error `AIResult` (passing `thinking_level` alongside an existing
+  `session_id` in `call_ai()` also returns an error `AIResult`).
+- Valid levels are clamped to model capabilities without returning `400`:
+  non-reasoning models always clamp to `"off"`; reasoning models clamp
+  unsupported levels upward to the lowest supported level above the request
+  first, then fall back to the highest supported level below it. `POST /sessions`
+  returns HTTP `201` with `{ "session_id": "...", "thinking_level": "<effective>" }`.
+- Model entries from `GET /models` and `POST /models/for-api-key` include
+  `reasoning: boolean` so UIs can hide or disable thinking selectors for
+  non-reasoning models.
+
 ### Custom tools
 
 ```python

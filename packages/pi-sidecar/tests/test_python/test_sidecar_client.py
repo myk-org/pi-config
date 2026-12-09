@@ -21,6 +21,7 @@ import pytest
 
 import pi_sidecar_client
 from pi_sidecar_client import (
+    THINKING_LEVELS,
     AIResult,
     AITokenUsage,
     ProviderDiscovery,
@@ -2247,3 +2248,253 @@ class TestPerfAndDedupR2:
         assert pi_sidecar_client._extract_error_detail(raw_resp, "fb") == "bad gateway"
         empty_resp = httpx.Response(500, text="")
         assert pi_sidecar_client._extract_error_detail(empty_resp, "HTTP 500") == "HTTP 500"
+
+
+@contextmanager
+def _thinking_loopback_server() -> Generator[tuple[str, list[dict[str, Any]]], None, None]:
+    """Local HTTP server handling POST /sessions, POST /sessions/:id/prompt, and DELETE /sessions/:id."""
+    received: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length)) if length else {}
+            received.append({"method": "POST", "path": self.path, "body": body})
+            if self.path == "/sessions":
+                payload = json.dumps({
+                    "session_id": "sess-loopback",
+                    "thinking_level": body.get("thinking_level", "off"),
+                }).encode()
+                status = 201
+            else:
+                payload = json.dumps({"text": "done", "usage": {}, "stop_reason": "stop"}).encode()
+                status = 200
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_DELETE(self) -> None:
+            received.append({"method": "DELETE", "path": self.path})
+            payload = b'{"deleted":true,"existed":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", received
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+class TestThinkingLevel:
+    """Focused tests for THINKING_LEVELS and thinking_level validation & forwarding (#1715)."""
+
+    def test_thinking_levels_constant_exported(self) -> None:
+        assert THINKING_LEVELS == ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+        assert "THINKING_LEVELS" in pi_sidecar_client.__all__
+
+    @pytest.mark.asyncio
+    async def test_create_session_omits_thinking_level_when_none(self) -> None:
+        with session_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                session_id = await client.create_session(
+                    provider="google",
+                    model="gemini-2.5-flash",
+                    system_prompt="hi",
+                )
+        assert session_id == "sess-key"
+        assert len(received) == 1
+        assert "thinking_level" not in received[0]["body"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level", THINKING_LEVELS)
+    async def test_create_session_forwards_valid_thinking_level(self, level: str) -> None:
+        with session_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                session_id = await client.create_session(
+                    provider="google",
+                    model="gemini-2.5-pro",
+                    system_prompt="hi",
+                    thinking_level=level,
+                )
+        assert session_id == "sess-key"
+        assert len(received) == 1
+        assert received[0]["body"]["thinking_level"] == level
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["", "   ", "HIGH", " medium ", "ultra", 123, True])
+    async def test_create_session_rejects_invalid_thinking_level_before_http(self, bad: Any) -> None:
+        with session_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                with pytest.raises(ValueError, match="Invalid thinking_level"):
+                    await client.create_session(
+                        provider="google",
+                        model="gemini-2.5-pro",
+                        system_prompt="hi",
+                        thinking_level=bad,
+                    )
+        assert received == []
+
+    @pytest.mark.asyncio
+    async def test_call_ai_forwards_thinking_level_over_http(self) -> None:
+        with _thinking_loopback_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
+                    result = await call_ai(
+                        "analyze",
+                        ai_provider="gemini",
+                        ai_model="gemini-2.5-pro",
+                        thinking_level="high",
+                    )
+        assert result.success is True
+        assert result.session_id == "sess-loopback"
+        assert received[0]["path"] == "/sessions"
+        assert received[0]["body"]["thinking_level"] == "high"
+        assert received[1]["path"] == "/sessions/sess-loopback/prompt"
+
+    @pytest.mark.asyncio
+    async def test_call_ai_omits_thinking_level_over_http_when_none(self) -> None:
+        with _thinking_loopback_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
+                    result = await call_ai("analyze", ai_provider="gemini", ai_model="gemini-2.5-flash")
+        assert result.success is True
+        assert received[0]["path"] == "/sessions"
+        assert "thinking_level" not in received[0]["body"]
+
+    @pytest.mark.asyncio
+    async def test_call_ai_keeps_legacy_create_session_adapter_working_when_omitted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with _thinking_loopback_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+
+                async def legacy_create_session(
+                    self: SidecarClient,
+                    *,
+                    provider: str,
+                    model: str,
+                    system_prompt: str,
+                    cwd: str = "",
+                    agent_dir: str | None = None,
+                    custom_tools: list | None = None,
+                    tools: list[str] | None = None,
+                    api_key: str | None = None,
+                ) -> str:
+                    return "sess-legacy"
+
+                monkeypatch.setattr(SidecarClient, "create_session", legacy_create_session)
+                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
+                    result = await call_ai("analyze", ai_provider="gemini", ai_model="gemini-2.5-flash")
+        assert result.success is True
+        assert result.session_id == "sess-legacy"
+        assert received[0]["path"] == "/sessions/sess-legacy/prompt"
+
+    @pytest.mark.asyncio
+    async def test_call_ai_once_keeps_legacy_call_ai_adapter_working_when_omitted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with _thinking_loopback_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+
+                async def legacy_call_ai(
+                    prompt: str,
+                    *,
+                    ai_provider: str = "",
+                    ai_model: str = "",
+                    cwd: str | None = None,
+                    agent_dir: str | None = None,
+                    system_prompt: str = "",
+                    ai_call_timeout: int | None = None,
+                    session_id: str | None = None,
+                    custom_tools: list | None = None,
+                    tools: list[str] | None = None,
+                    api_key: str | None = None,
+                ) -> AIResult:
+                    return AIResult(success=True, text="legacy-ok", session_id="sess-legacy-once")
+
+                monkeypatch.setattr(pi_sidecar_client, "call_ai", legacy_call_ai)
+                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
+                    result = await call_ai_once("summarize", ai_provider="gemini", ai_model="gemini-2.5-flash")
+        assert result.success is True
+        assert result.text == "legacy-ok"
+        assert result.session_id is None
+        assert received == [{"method": "DELETE", "path": "/sessions/sess-legacy-once"}]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["", "ultra", "MEDIUM", 42])
+    async def test_call_ai_rejects_invalid_thinking_level_without_network(self, bad: Any) -> None:
+        with _thinking_loopback_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
+                    result = await call_ai(
+                        "analyze",
+                        ai_provider="gemini",
+                        ai_model="gemini-2.5-pro",
+                        thinking_level=bad,
+                    )
+        assert result.success is False
+        assert result.error is not None and "Invalid thinking_level" in result.error
+        assert received == []
+
+    @pytest.mark.asyncio
+    async def test_call_ai_reuse_rejects_thinking_level_without_prompt(self) -> None:
+        with _thinking_loopback_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
+                    result = await call_ai(
+                        "follow up",
+                        session_id="existing-sess",
+                        thinking_level="low",
+                    )
+        assert result.success is False
+        assert result.session_id == "existing-sess"
+        assert result.error == "thinking_level cannot be supplied with an existing session_id"
+        assert received == []
+
+    @pytest.mark.asyncio
+    async def test_call_ai_once_forwards_thinking_level_over_http(self) -> None:
+        with _thinking_loopback_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
+                    result = await call_ai_once(
+                        "summarize",
+                        ai_provider="gemini",
+                        ai_model="gemini-2.5-pro",
+                        thinking_level="medium",
+                    )
+        assert result.success is True
+        assert result.session_id is None
+        assert [r["method"] for r in received] == ["POST", "POST", "DELETE"]
+        assert received[0]["path"] == "/sessions"
+        assert received[0]["body"]["thinking_level"] == "medium"
+        assert received[1]["path"] == "/sessions/sess-loopback/prompt"
+        assert received[2]["path"] == "/sessions/sess-loopback"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["", "bogus", False])
+    async def test_call_ai_once_rejects_invalid_thinking_level_without_network(self, bad: Any) -> None:
+        with _thinking_loopback_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                with patch("pi_sidecar_client.get_sidecar_client", return_value=client):
+                    result = await call_ai_once(
+                        "summarize",
+                        ai_provider="gemini",
+                        ai_model="gemini-2.5-pro",
+                        thinking_level=bad,
+                    )
+        assert result.success is False
+        assert result.error is not None and "Invalid thinking_level" in result.error
+        assert received == []

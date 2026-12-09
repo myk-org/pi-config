@@ -30,15 +30,18 @@ import {
   redactorLiteralHoldback,
 } from "./provider-runtime.js";
 import {
+  THINKING_LEVELS,
   assistantMessageHasOutput,
   canReturnToPrimaryModel,
   clampBackupThinkingLevel,
+  isThinkingLevel,
   normalizeCooldownMinutes,
   parseProviderModelSpec,
   type BackupModelCandidate,
   type BackupModelRegistryLike,
   type FailedErrorInput,
   type FailoverContextInfo,
+  type SavedThinkingLevel,
 } from "./backup-failover.js";
 import {
   drainTranscriptWrites,
@@ -252,9 +255,6 @@ const SIDECAR_STREAMED_CONTENT_EVENT_TYPES = new Set([
   "text_start",
   "text_delta",
   "text_end",
-  "thinking_start",
-  "thinking_delta",
-  "thinking_end",
   "toolcall_start",
   "toolcall_delta",
   "toolcall_end",
@@ -621,6 +621,8 @@ interface SessionEntry {
   /** Original primary model metadata & thinking level (for cooldown auto-return). */
   primaryModel?: BackupModelCandidate;
   primaryThinkingLevel?: string;
+  /** Caller-requested thinking level from POST /sessions (pre-clamping), preserved for reasoning backups. */
+  requestedThinkingLevel?: SavedThinkingLevel;
   /** Timestamp (ms) when failover switched away from primary (or last failed primary re-probe). */
   failoverActiveSinceMs?: number;
   /** SSE feed hub for this entry (#1019) — dies with the session. */
@@ -746,6 +748,22 @@ export class SessionStore {
     return this.sessions.size;
   }
 
+  /** Effective thinking level for an active session, or undefined if not found. */
+  getThinkingLevel(id: string): SavedThinkingLevel | undefined {
+    const entry = this.sessions.get(id);
+    if (!entry) {
+      sessionStoreLog.debug(`getThinkingLevel: session not found`);
+      return undefined;
+    }
+    const level: SavedThinkingLevel = isThinkingLevel(entry.session.thinkingLevel)
+      ? entry.session.thinkingLevel
+      : isThinkingLevel(entry.primaryThinkingLevel)
+        ? entry.primaryThinkingLevel
+        : "off";
+    sessionStoreLog.debug(`getThinkingLevel: session=${id}, level=${level}`);
+    return level;
+  }
+
   /** Active SSE subscriber count for one session, or process-wide when `id` is omitted. */
   streamCount(id?: string): number {
     if (id !== undefined) return this.sessions.get(id)?.streams.size ?? 0;
@@ -837,6 +855,9 @@ export class SessionStore {
     if (apiKey !== undefined && !isValidApiKey(apiKey)) { // pragma: allowlist secret — field validation, not a credential
       throw httpError("api_key must be a non-empty string with well-formed Unicode and at most 1024 characters", 400);
     }
+    if (options.thinkingLevel !== undefined && !isThinkingLevel(options.thinkingLevel)) {
+      throw httpError(`thinking_level must be one of: ${THINKING_LEVELS.join(", ")}`, 400);
+    }
     const redact = createApiKeyRedactor(apiKey);
     const id = randomUUID();
     try {
@@ -873,6 +894,12 @@ export class SessionStore {
           if (parsed) normalizedSessionBackupModels.push(`${parsed.provider}/${parsed.model}`);
         }
       }
+      const effectiveThinkingLevel: SavedThinkingLevel =
+        created.thinkingLevel
+        ?? (isThinkingLevel(created.session.thinkingLevel) ? created.session.thinkingLevel : undefined)
+        ?? (created.primaryModel
+          ? clampBackupThinkingLevel(created.primaryModel, options.thinkingLevel ?? "off")
+          : (options.thinkingLevel ?? "off"));
       const newEntry: SessionEntry = {
         session: created.session,
         lastActivity: Date.now(),
@@ -887,7 +914,8 @@ export class SessionStore {
         sessionBackupModels: normalizedSessionBackupModels,
         modelRegistry: created.modelRegistry,
         primaryModel: created.primaryModel ?? (created.session.model as BackupModelCandidate | undefined),
-        primaryThinkingLevel: created.session.thinkingLevel ?? "off",
+        primaryThinkingLevel: effectiveThinkingLevel,
+        requestedThinkingLevel: options.thinkingLevel,
         turnCount: 0,
         transcriptHeader,
         headerWritten: false,
@@ -898,7 +926,7 @@ export class SessionStore {
         requestCacheBytes: 0,
       };
       this.sessions.set(id, newEntry);
-      sessionCreateLog.info(`[sidecar] Session created: ${id} (provider=${redactDiagnostic(options.provider, redact)}, model=${redactDiagnostic(options.model, redact)}, tools=${tools.length}, customTools=${created.customToolNames.length})`);
+      sessionCreateLog.info(`[sidecar] Session created: ${id} (provider=${redactDiagnostic(options.provider, redact)}, model=${redactDiagnostic(options.model, redact)}, thinkingLevel=${effectiveThinkingLevel}, tools=${tools.length}, customTools=${created.customToolNames.length})`);
       // Transcript recording (issue #922) — OFF unless RECORD_TRANSCRIPTS is
       // truthy (or the #935 runtime override is set); the header write is
       // fail-soft and awaited so it precedes any turn record for this session.
@@ -1260,6 +1288,18 @@ export class SessionStore {
         const evType = event.assistantMessageEvent?.type;
         if (typeof evType === "string" && SIDECAR_STREAMED_CONTENT_EVENT_TYPES.has(evType)) {
           streamedAnyOutput = true;
+        } else if (
+          evType === "thinking_delta"
+          && typeof (event.assistantMessageEvent as { delta?: unknown }).delta === "string"
+          && (event.assistantMessageEvent as { delta: string }).delta.length > 0
+        ) {
+          streamedAnyOutput = true;
+        } else if (
+          evType === "thinking_end"
+          && typeof (event.assistantMessageEvent as { content?: unknown }).content === "string"
+          && (event.assistantMessageEvent as { content: string }).content.length > 0
+        ) {
+          streamedAnyOutput = true;
         }
         if (evType === "text_delta") {
           const prevLen = responseText.length;
@@ -1388,7 +1428,14 @@ export class SessionStore {
       const prevModel = entry.activeModel;
       const prevPricingKnown = entry.pricingKnown;
       const prevModelObj = entry.session.model ?? entry.modelRegistry?.find?.(prevProvider, prevModel);
-      const prevThinkingLevel = entry.session.thinkingLevel ?? "off";
+      const prevThinkingLevel = entry.session.thinkingLevel ?? entry.primaryThinkingLevel ?? "off";
+      // Prefer the caller's pre-clamping requested thinking level so failover
+      // from a non-reasoning primary (or an intermediate non-reasoning backup)
+      // to a reasoning backup preserves the requested reasoning depth.
+      const requestedThinkingLevel = entry.requestedThinkingLevel
+        ?? (entry.failoverActiveSinceMs !== undefined
+          ? (entry.primaryThinkingLevel ?? prevThinkingLevel)
+          : prevThinkingLevel);
       const prevFailoverActiveSinceMs = entry.failoverActiveSinceMs;
       const base = {
         prevProvider,
@@ -1423,7 +1470,7 @@ export class SessionStore {
           aborted: entry.abortState.requested,
           upstreamContextOverflow: upstreamOverflow,
           triedModels,
-          thinkingLevel: entry.session.thinkingLevel ?? "off",
+          thinkingLevel: requestedThinkingLevel,
           sessionApiKeyProvider: entry.sessionApiKeyProvider,
           sessionBackupModels: entry.sessionBackupModels,
           modelRegistry: entry.modelRegistry,

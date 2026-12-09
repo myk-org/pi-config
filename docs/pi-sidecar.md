@@ -166,16 +166,39 @@ Default built-in tools when you omit `tools`: `read`, `grep`, `find`, `ls`, `bas
 | :--- | :--- | :--- |
 | `GET` | `/health` | Readiness (`ok` / `starting` / `degraded`) |
 | `GET` | `/providers` | Registered providers, even with no models or credentials |
-| `GET` | `/models` | List discovered models |
+| `GET` | `/models` | List discovered models (`{ id, name, provider, reasoning }`) |
 | `POST` | `/models/refresh` | Re-run discovery |
-| `POST` | `/models/for-api-key` | Discover models for a caller-supplied `api_key` |
+| `POST` | `/models/for-api-key` | Discover models for a caller-supplied `api_key` (each entry includes `reasoning: boolean`) |
 | `GET` | `/models/:provider/status` | Registration, model count, auth (redacted off-loopback) |
-| `POST` | `/sessions` | Create session → `{ session_id }` |
+| `POST` | `/sessions` | Create session (accepts optional `thinking_level`) → `{ session_id, thinking_level }` |
 | `POST` | `/sessions/:id/prompt` | Send `{ "message": "...", "request_id"?: "..." }` |
 | `POST` | `/sessions/:id/abort` | Cancel in-flight prompt |
 | `DELETE` | `/sessions/:id` | Destroy session |
 
 Body size limit: 1 MiB. Concurrent prompts on the same session return `409` unless they share the active `request_id` and `message`.
+
+### Configurable thinking level (`thinking_level`)
+
+Pass an optional `thinking_level` in the `POST /sessions` body to enable reasoning/thinking for a session. Allowed values (`THINKING_LEVELS`): `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`.
+
+- **Default:** Requests `"off"` when omitted. Models that allow `"off"` return `"off"`; always-on reasoning models whose `thinkingLevelMap` disallows `"off"` (for example `off: null`) clamp upward to their lowest supported level.
+- **Validation:** Non-string or unknown values return HTTP `400`.
+- **Clamping:** Valid levels are clamped cleanly to what the selected model supports (never `400` on a non-reasoning model): non-reasoning models always clamp to `"off"`; reasoning models try the lowest supported level above the requested level first, then fall back to the highest supported level below it (matching Pi SDK `clampThinkingLevel`).
+- **Response:** `POST /sessions` returns HTTP `201` with `{ "session_id": "...", "thinking_level": "<effective>" }` reporting the clamped effective level.
+- **Model metadata:** `GET /models` and `POST /models/for-api-key` include `reasoning: boolean` on every model entry so UIs can hide or disable thinking controls for non-reasoning models.
+
+In Python, `THINKING_LEVELS` is exported from `pi_sidecar_client`, and `thinking_level: str | None = None` is accepted by `SidecarClient.create_session()`, `call_ai()`, and `call_ai_once()`. When `None`, `thinking_level` is omitted from the request body for backward compatibility with older sidecars. Invalid values raise `ValueError` in `create_session()` and return an error `AIResult` in `call_ai()` / `call_ai_once()` (supplying `thinking_level` with an existing `session_id` in `call_ai()` also returns an error `AIResult`).
+
+```python
+from pi_sidecar_client import THINKING_LEVELS, call_ai_once
+
+result = await call_ai_once(
+    "Analyze this failure trace.",
+    ai_provider="gemini",
+    ai_model="gemini-2.5-pro",
+    thinking_level="high",
+)
+```
 
 ### Idempotent prompts (`request_id`)
 
