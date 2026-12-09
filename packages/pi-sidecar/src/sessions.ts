@@ -30,15 +30,18 @@ import {
   redactorLiteralHoldback,
 } from "./provider-runtime.js";
 import {
+  THINKING_LEVELS,
   assistantMessageHasOutput,
   canReturnToPrimaryModel,
   clampBackupThinkingLevel,
+  isThinkingLevel,
   normalizeCooldownMinutes,
   parseProviderModelSpec,
   type BackupModelCandidate,
   type BackupModelRegistryLike,
   type FailedErrorInput,
   type FailoverContextInfo,
+  type SavedThinkingLevel,
 } from "./backup-failover.js";
 import {
   drainTranscriptWrites,
@@ -746,6 +749,22 @@ export class SessionStore {
     return this.sessions.size;
   }
 
+  /** Effective thinking level for an active session, or undefined if not found. */
+  getThinkingLevel(id: string): SavedThinkingLevel | undefined {
+    const entry = this.sessions.get(id);
+    if (!entry) {
+      sessionStoreLog.debug(`getThinkingLevel: session not found`);
+      return undefined;
+    }
+    const level: SavedThinkingLevel = isThinkingLevel(entry.session.thinkingLevel)
+      ? entry.session.thinkingLevel
+      : isThinkingLevel(entry.primaryThinkingLevel)
+        ? entry.primaryThinkingLevel
+        : "off";
+    sessionStoreLog.debug(`getThinkingLevel: session=${id}, level=${level}`);
+    return level;
+  }
+
   /** Active SSE subscriber count for one session, or process-wide when `id` is omitted. */
   streamCount(id?: string): number {
     if (id !== undefined) return this.sessions.get(id)?.streams.size ?? 0;
@@ -837,6 +856,9 @@ export class SessionStore {
     if (apiKey !== undefined && !isValidApiKey(apiKey)) { // pragma: allowlist secret — field validation, not a credential
       throw httpError("api_key must be a non-empty string with well-formed Unicode and at most 1024 characters", 400);
     }
+    if (options.thinkingLevel !== undefined && !isThinkingLevel(options.thinkingLevel)) {
+      throw httpError(`thinking_level must be one of: ${THINKING_LEVELS.join(", ")}`, 400);
+    }
     const redact = createApiKeyRedactor(apiKey);
     const id = randomUUID();
     try {
@@ -873,6 +895,12 @@ export class SessionStore {
           if (parsed) normalizedSessionBackupModels.push(`${parsed.provider}/${parsed.model}`);
         }
       }
+      const effectiveThinkingLevel: SavedThinkingLevel =
+        created.thinkingLevel
+        ?? (isThinkingLevel(created.session.thinkingLevel) ? created.session.thinkingLevel : undefined)
+        ?? (created.primaryModel
+          ? clampBackupThinkingLevel(created.primaryModel, options.thinkingLevel ?? "off")
+          : (options.thinkingLevel ?? "off"));
       const newEntry: SessionEntry = {
         session: created.session,
         lastActivity: Date.now(),
@@ -887,7 +915,7 @@ export class SessionStore {
         sessionBackupModels: normalizedSessionBackupModels,
         modelRegistry: created.modelRegistry,
         primaryModel: created.primaryModel ?? (created.session.model as BackupModelCandidate | undefined),
-        primaryThinkingLevel: created.session.thinkingLevel ?? "off",
+        primaryThinkingLevel: effectiveThinkingLevel,
         turnCount: 0,
         transcriptHeader,
         headerWritten: false,
@@ -898,7 +926,7 @@ export class SessionStore {
         requestCacheBytes: 0,
       };
       this.sessions.set(id, newEntry);
-      sessionCreateLog.info(`[sidecar] Session created: ${id} (provider=${redactDiagnostic(options.provider, redact)}, model=${redactDiagnostic(options.model, redact)}, tools=${tools.length}, customTools=${created.customToolNames.length})`);
+      sessionCreateLog.info(`[sidecar] Session created: ${id} (provider=${redactDiagnostic(options.provider, redact)}, model=${redactDiagnostic(options.model, redact)}, thinkingLevel=${effectiveThinkingLevel}, tools=${tools.length}, customTools=${created.customToolNames.length})`);
       // Transcript recording (issue #922) — OFF unless RECORD_TRANSCRIPTS is
       // truthy (or the #935 runtime override is set); the header write is
       // fail-soft and awaited so it precedes any turn record for this session.

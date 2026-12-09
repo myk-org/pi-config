@@ -21,6 +21,7 @@ import pytest
 
 import pi_sidecar_client
 from pi_sidecar_client import (
+    THINKING_LEVELS,
     AIResult,
     AITokenUsage,
     ProviderDiscovery,
@@ -2247,3 +2248,145 @@ class TestPerfAndDedupR2:
         assert pi_sidecar_client._extract_error_detail(raw_resp, "fb") == "bad gateway"
         empty_resp = httpx.Response(500, text="")
         assert pi_sidecar_client._extract_error_detail(empty_resp, "HTTP 500") == "HTTP 500"
+
+
+class TestThinkingLevel:
+    """Focused tests for THINKING_LEVELS and thinking_level validation & forwarding (#1715)."""
+
+    def test_thinking_levels_constant_exported(self) -> None:
+        assert THINKING_LEVELS == ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+        assert "THINKING_LEVELS" in pi_sidecar_client.__all__
+
+    @pytest.mark.asyncio
+    async def test_create_session_omits_thinking_level_when_none(self) -> None:
+        with session_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                session_id = await client.create_session(
+                    provider="google",
+                    model="gemini-2.5-flash",
+                    system_prompt="hi",
+                )
+        assert session_id == "sess-key"
+        assert len(received) == 1
+        assert "thinking_level" not in received[0]["body"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level", THINKING_LEVELS)
+    async def test_create_session_forwards_valid_thinking_level(self, level: str) -> None:
+        with session_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                session_id = await client.create_session(
+                    provider="google",
+                    model="gemini-2.5-pro",
+                    system_prompt="hi",
+                    thinking_level=level,
+                )
+        assert session_id == "sess-key"
+        assert len(received) == 1
+        assert received[0]["body"]["thinking_level"] == level
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["", "   ", "HIGH", " medium ", "ultra", 123, True])
+    async def test_create_session_rejects_invalid_thinking_level_before_http(self, bad: Any) -> None:
+        with session_server() as (url, received):
+            async with SidecarClient(base_url=url) as client:
+                with pytest.raises(ValueError, match="Invalid thinking_level"):
+                    await client.create_session(
+                        provider="google",
+                        model="gemini-2.5-pro",
+                        system_prompt="hi",
+                        thinking_level=bad,
+                    )
+        assert received == []
+
+    @pytest.mark.asyncio
+    async def test_call_ai_forwards_thinking_level_at_creation(self) -> None:
+        mock_client = AsyncMock(spec=SidecarClient)
+        mock_client.create_session = AsyncMock(return_value="sess-think")
+        mock_client.prompt = AsyncMock(return_value=AIResult(success=True, text="done"))
+        with patch("pi_sidecar_client.get_sidecar_client", return_value=mock_client):
+            result = await call_ai(
+                "analyze",
+                ai_provider="gemini",
+                ai_model="gemini-2.5-pro",
+                thinking_level="high",
+            )
+        assert result.success is True
+        assert result.session_id == "sess-think"
+        assert mock_client.create_session.await_args.kwargs["thinking_level"] == "high"
+
+    @pytest.mark.asyncio
+    async def test_call_ai_passes_none_thinking_level_when_omitted(self) -> None:
+        mock_client = AsyncMock(spec=SidecarClient)
+        mock_client.create_session = AsyncMock(return_value="sess-default")
+        mock_client.prompt = AsyncMock(return_value=AIResult(success=True, text="done"))
+        with patch("pi_sidecar_client.get_sidecar_client", return_value=mock_client):
+            result = await call_ai("analyze", ai_provider="gemini", ai_model="gemini-2.5-flash")
+        assert result.success is True
+        assert mock_client.create_session.await_args.kwargs["thinking_level"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["", "ultra", "MEDIUM", 42])
+    async def test_call_ai_rejects_invalid_thinking_level_without_network(self, bad: Any) -> None:
+        mock_client = AsyncMock(spec=SidecarClient)
+        with patch("pi_sidecar_client.get_sidecar_client", return_value=mock_client):
+            result = await call_ai(
+                "analyze",
+                ai_provider="gemini",
+                ai_model="gemini-2.5-pro",
+                thinking_level=bad,
+            )
+        assert result.success is False
+        assert result.error is not None and "Invalid thinking_level" in result.error
+        mock_client.create_session.assert_not_called()
+        mock_client.prompt.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_call_ai_reuse_rejects_thinking_level_without_prompt(self) -> None:
+        mock_client = AsyncMock(spec=SidecarClient)
+        with patch("pi_sidecar_client.get_sidecar_client", return_value=mock_client):
+            result = await call_ai(
+                "follow up",
+                session_id="existing-sess",
+                thinking_level="low",
+            )
+        assert result.success is False
+        assert result.session_id == "existing-sess"
+        assert result.error == "thinking_level cannot be supplied with an existing session_id"
+        mock_client.create_session.assert_not_called()
+        mock_client.prompt.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_call_ai_once_forwards_thinking_level(self) -> None:
+        mock_client = AsyncMock(spec=SidecarClient)
+        mock_client.create_session = AsyncMock(return_value="sess-once-think")
+        mock_client.prompt = AsyncMock(return_value=AIResult(success=True, text="ok"))
+        mock_client.delete_session = AsyncMock()
+        with patch("pi_sidecar_client.get_sidecar_client", return_value=mock_client):
+            result = await call_ai_once(
+                "summarize",
+                ai_provider="gemini",
+                ai_model="gemini-2.5-pro",
+                thinking_level="medium",
+            )
+        assert result.success is True
+        assert result.session_id is None
+        assert mock_client.create_session.await_args.kwargs["thinking_level"] == "medium"
+        mock_client.delete_session.assert_awaited_once_with("sess-once-think")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["", "bogus", False])
+    async def test_call_ai_once_rejects_invalid_thinking_level_without_network(self, bad: Any) -> None:
+        mock_client = AsyncMock(spec=SidecarClient)
+        with patch("pi_sidecar_client.get_sidecar_client", return_value=mock_client):
+            result = await call_ai_once(
+                "summarize",
+                ai_provider="gemini",
+                ai_model="gemini-2.5-pro",
+                thinking_level=bad,
+            )
+        assert result.success is False
+        assert result.error is not None and "Invalid thinking_level" in result.error
+        mock_client.create_session.assert_not_called()
+        mock_client.prompt.assert_not_called()
+        mock_client.delete_session.assert_not_called()

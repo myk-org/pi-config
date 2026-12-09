@@ -28,6 +28,8 @@ import { createLogger, logger } from "./logger.js";
 import { readBoundedResponseBytes, sanitizeUrlForLog } from "./http-helpers.js";
 import { createHttpToolExecutor, normalizeHttpToolConfig } from "./http-tool-executor.js";
 import {
+  clampBackupThinkingLevel,
+  isThinkingLevel,
   normalizeCooldownMinutes,
   parseProviderModelSpec,
   readSidecarBackupFailoverConfig,
@@ -515,6 +517,7 @@ export interface ManifestModelSnapshot {
   name: string;
   contextWindow?: number;
   maxTokens?: number;
+  reasoning?: boolean;
 }
 
 /** Startup snapshot of a provider flagged `trustKeyScopedListing: true`:
@@ -542,7 +545,7 @@ function readManifestModels(config: Record<string, unknown>, providerId: string)
       agentDirLog.warn("Skipping malformed manifest model entry: not an object", { providerId });
       continue;
     }
-    const { id, name, contextWindow, maxTokens } = entry as Record<string, unknown>;
+    const { id, name, contextWindow, maxTokens, reasoning } = entry as Record<string, unknown>;
     if (typeof id !== "string" || !id.trim() || typeof name !== "string") {
       agentDirLog.warn("Skipping manifest model entry with invalid id or name", { providerId, modelId: typeof id === "string" ? id : undefined });
       continue;
@@ -550,6 +553,7 @@ function readManifestModels(config: Record<string, unknown>, providerId: string)
     const snapshot: ManifestModelSnapshot = { id, name };
     if (isPositiveSafeInt(contextWindow)) snapshot.contextWindow = contextWindow;
     if (isPositiveSafeInt(maxTokens)) snapshot.maxTokens = maxTokens;
+    if (typeof reasoning === "boolean") snapshot.reasoning = reasoning;
     models.push(snapshot);
   }
   return models;
@@ -648,14 +652,16 @@ function mergeManifestModels(
     // Collision keeps "listing": the gateway did list this id for this key, so
     // it stays verified even though the manifest supplied the entry's data.
     const source: "listing" | "manifest" = liveIds.has(entry.id) ? "listing" : "manifest";
-    const model: KeyScopedModel = { provider: providerId, id: entry.id, name: entry.name, source };
+    const index = indexById.get(entry.id);
+    const existing = index !== undefined ? models[index] : undefined;
+    const reasoning = entry.reasoning ?? existing?.reasoning ?? false;
+    const model: KeyScopedModel = { provider: providerId, id: entry.id, name: entry.name, source, reasoning };
     if (entry.contextWindow !== undefined || entry.maxTokens !== undefined) {
       const capabilities: Record<string, unknown> = {};
       if (entry.contextWindow !== undefined) capabilities.inputTokenLimit = entry.contextWindow;
       if (entry.maxTokens !== undefined) capabilities.outputTokenLimit = entry.maxTokens;
       model.capabilities = capabilities;
     }
-    const index = indexById.get(entry.id);
     if (index === undefined) {
       indexById.set(entry.id, models.length);
       models.push(model);
@@ -1034,6 +1040,8 @@ export interface CreateSessionOptions {
    * intersected with deployment `backup_models`.
    */
   backupModels?: string[];
+  /** Optional requested thinking/reasoning level (clamped to model capabilities; defaults to "off"). */
+  thinkingLevel?: SavedThinkingLevel;
 }
 
 export interface ProviderStatus {
@@ -1056,6 +1064,7 @@ export interface DiscoveredModel {
   id: string;
   name: string;
   provider: string;
+  reasoning: boolean;
 }
 
 export interface KeyScopedModel {
@@ -1063,6 +1072,7 @@ export interface KeyScopedModel {
   id: string;
   name: string;
   source: "listing" | "manifest";
+  reasoning: boolean;
   capabilities?: Record<string, unknown>;
 }
 
@@ -1084,6 +1094,8 @@ export interface CreatedRuntimeSession {
   modelRegistry?: BackupModelRegistryLike;
   /** Original resolved primary model (used for cooldown auto-return after backup failover). */
   primaryModel?: BackupModelCandidate;
+  /** Effective (clamped) thinking level applied to the created session. */
+  thinkingLevel?: SavedThinkingLevel;
 }
 
 export interface SidecarBackupFailoverInput {
@@ -1460,6 +1472,7 @@ export class PiProviderRuntime implements ProviderRuntime {
         id: m.id,
         name: m.name,
         provider: m.provider,
+        reasoning: Boolean(m.reasoning),
       }));
 
     logger.debug(`[sidecar] MODELS_LISTED: count=${models.length}`);
@@ -1720,7 +1733,14 @@ export class PiProviderRuntime implements ProviderRuntime {
           const name = kind === "google" ? item.displayName : kind === "anthropic" ? item.display_name : item.name;
           if (!id || id.length > 512 || /[\x00-\x1f\x7f]/.test(id) ||
               (name !== undefined && (typeof name !== "string" || name.length > 512 || /[\x00-\x1f\x7f]/.test(name)))) continue;
-          const model: KeyScopedModel = { provider: providerId, id, name: name ?? id, source: "listing" };
+          const runtimeModel = this.modelRuntime!.getModel(providerId, id);
+          const model: KeyScopedModel = {
+            provider: providerId,
+            id,
+            name: name ?? id,
+            source: "listing",
+            reasoning: Boolean(runtimeModel?.reasoning),
+          };
           // Capabilities are included only when returned by this key-scoped upstream.
           if (kind === "google") {
             const capabilities: Record<string, unknown> = {};
@@ -1731,7 +1751,7 @@ export class PiProviderRuntime implements ProviderRuntime {
           }
           // Drop records that echo the key, including nested percent/JSON-escaped forms.
           // An unknown ID requires an unambiguous same-provider runtime template at create time.
-          if ((uniformCatalog || this.modelRuntime!.getModel(providerId, id)) && isKeyFree(JSON.stringify(model), redact)) models.push(model);
+          if ((uniformCatalog || runtimeModel) && isKeyFree(JSON.stringify(model), redact)) models.push(model);
         }
         const body = payload as { has_more?: unknown; last_id?: unknown; nextPageToken?: unknown };
         const token = kind === "anthropic" && body.has_more === true ? body.last_id
@@ -1836,7 +1856,7 @@ export class PiProviderRuntime implements ProviderRuntime {
         model = {
           id: discovered.id, name: discovered.name, provider: options.provider,
           api: template.api, baseUrl: template.baseUrl,
-          reasoning: false, input: ["text"],
+          reasoning: Boolean(discovered.reasoning), input: ["text"],
           // Pi requires numeric prices and limits; zero means unknown pricing here, not free.
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           contextWindow,
@@ -2020,12 +2040,20 @@ export class PiProviderRuntime implements ProviderRuntime {
       }
     }
 
-    sessionCreateLog.debug(`[sidecar] Session setup: id=${sessionId}, extensions=${extensionPaths.length}, tools=${customTools.length} custom`);
+    const requestedThinkingLevel: SavedThinkingLevel = options.thinkingLevel ?? "off";
+    const clampedThinkingLevel = clampBackupThinkingLevel(model, requestedThinkingLevel);
+    if (clampedThinkingLevel !== requestedThinkingLevel) {
+      sessionCreateLog.debug(
+        `[sidecar] THINKING_LEVEL_CLAMPED: session=${sessionId}, provider=${redactDiagnostic(options.provider, redact)}, model=${redactDiagnostic(options.model, redact)}, requested=${requestedThinkingLevel}, effective=${clampedThinkingLevel}`,
+      );
+    }
+
+    sessionCreateLog.debug(`[sidecar] Session setup: id=${sessionId}, extensions=${extensionPaths.length}, tools=${customTools.length} custom, thinkingLevel=${clampedThinkingLevel}`);
 
     const { session } = await createAgentSession({
       cwd: options.cwd,
       model,
-      thinkingLevel: "off",
+      thinkingLevel: clampedThinkingLevel,
       tools: allToolNames as string[],
       customTools,
       resourceLoader: loader,
@@ -2045,12 +2073,17 @@ export class PiProviderRuntime implements ProviderRuntime {
       throw httpError("Sidecar is shutting down", 503);
     }
 
+    const effectiveThinkingLevel: SavedThinkingLevel = isThinkingLevel(session.thinkingLevel)
+      ? session.thinkingLevel
+      : clampedThinkingLevel;
+
     return {
       session,
       pricingKnown: hasKnownPricing(model),
       customToolNames,
       modelRegistry: apiKey === undefined ? this.modelRegistry : new ModelRegistry(modelRuntime),
       primaryModel: model,
+      thinkingLevel: effectiveThinkingLevel,
     };
   }
 

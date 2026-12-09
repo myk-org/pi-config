@@ -57,6 +57,18 @@ def _normalize_sidecar_url(value: str) -> str:
 MAX_API_KEY_LENGTH = 1024
 MAX_ERROR_DETAIL_LENGTH = 2048
 
+THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def _validate_thinking_level(thinking_level: Any) -> str | None:
+    """Return a safe validation error, or None for a valid thinking level."""
+    valid = isinstance(thinking_level, str) and thinking_level in THINKING_LEVELS
+    logger.debug("Thinking level validation: valid=%s", valid)
+    if not valid:
+        return f"Invalid thinking_level: must be one of {', '.join(THINKING_LEVELS)}"
+    return None
+
+
 # JavaScript String.trim whitespace (Python str.strip also strips C1 controls).
 _JS_WHITESPACE = "\t\n\v\f\r \u00a0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff" + "".join(
     chr(codepoint) for codepoint in range(0x2000, 0x200B)
@@ -174,6 +186,7 @@ __all__ = [
     "RecordingState",
     "SIDECAR_URL",
     "SidecarClient",
+    "THINKING_LEVELS",
     "call_ai",
     "call_ai_once",
     "check_sidecar_available",
@@ -562,6 +575,7 @@ class SidecarClient:
         custom_tools: list | None = None,
         tools: list[str] | None = None,
         api_key: str | None = None,
+        thinking_level: str | None = None,
     ) -> str:
         """Create a new AI session. Returns session_id.
 
@@ -573,13 +587,19 @@ class SidecarClient:
 
         The ``agent_dir`` parameter points to the global agent directory for
         user-level skills, extensions, auth, and model configs (e.g., ``~/.pi/agent/``).
+
+        The ``thinking_level`` parameter sets the requested reasoning level
+        (one of ``THINKING_LEVELS``). Omitted from the request body when ``None``
+        for backward compatibility with older sidecars.
         """
         if api_key is not None and (error := _validate_api_key(api_key)):
+            raise ValueError(error)
+        if thinking_level is not None and (error := _validate_thinking_level(thinking_level)):
             raise ValueError(error)
         sidecar_provider, sidecar_model = _map_provider_model(provider, model, api_key)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
-                "Creating session: provider=%s→%s, model=%s→%s, cwd=%s, agent_dir=%s, custom_tools=%d, tools=%s",
+                "Creating session: provider=%s→%s, model=%s→%s, cwd=%s, agent_dir=%s, custom_tools=%d, tools=%s, thinking_level=%s",
                 _redact_api_key(provider, api_key),
                 _redact_api_key(sidecar_provider, api_key),
                 _redact_api_key(model, api_key),
@@ -588,6 +608,7 @@ class SidecarClient:
                 _redact_api_key(agent_dir, api_key) if agent_dir else None,
                 len(custom_tools or []),
                 tools if api_key is None else "[omitted for keyed session]",
+                thinking_level,
             )
         body: dict[str, Any] = {
             "provider": sidecar_provider,
@@ -603,6 +624,8 @@ class SidecarClient:
             body["tools"] = tools
         if api_key is not None:
             body["api_key"] = api_key
+        if thinking_level is not None:
+            body["thinking_level"] = thinking_level
         logger.debug("Creating session request: api_key_supplied=%s", api_key is not None)
         try:
             resp = await self._client.post("/sessions", json=body)
@@ -962,6 +985,7 @@ async def call_ai(
     custom_tools: list | None = None,
     tools: list[str] | None = None,
     api_key: str | None = None,
+    thinking_level: str | None = None,
 ) -> AIResult:
     """Call AI via the sidecar.
 
@@ -983,9 +1007,11 @@ async def call_ai(
     """
     if api_key is not None and (error := _validate_api_key(api_key)):
         return AIResult(success=False, text=error, error=error)
+    if thinking_level is not None and (error := _validate_thinking_level(thinking_level)):
+        return AIResult(success=False, text=error, error=error)
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug(
-            "call_ai: provider=%s, model=%s, session_id=%s, prompt_length=%d, agent_dir=%s, tools=%s, api_key_supplied=%s",
+            "call_ai: provider=%s, model=%s, session_id=%s, prompt_length=%d, agent_dir=%s, tools=%s, api_key_supplied=%s, thinking_level=%s",
             _redact_api_key(ai_provider, api_key),
             _redact_api_key(ai_model, api_key),
             session_id or "new",
@@ -993,9 +1019,13 @@ async def call_ai(
             _redact_api_key(agent_dir, api_key) if agent_dir else None,
             tools if api_key is None else "[omitted for keyed session]",
             api_key is not None,
+            thinking_level,
         )
     if session_id and api_key is not None:
         error = "api_key cannot be supplied with an existing session_id"
+        return AIResult(success=False, text=error, error=error, session_id=session_id)
+    if session_id and thinking_level is not None:
+        error = "thinking_level cannot be supplied with an existing session_id"
         return AIResult(success=False, text=error, error=error, session_id=session_id)
     client = get_sidecar_client()
     created_session = False
@@ -1010,6 +1040,7 @@ async def call_ai(
                 custom_tools=custom_tools,
                 tools=tools,
                 api_key=api_key,
+                thinking_level=thinking_level,
             )
             created_session = True
         else:
@@ -1060,6 +1091,7 @@ async def call_ai_once(
     custom_tools: list | None = None,
     tools: list[str] | None = None,
     api_key: str | None = None,
+    thinking_level: str | None = None,
 ) -> AIResult:
     """Single-shot AI call with automatic session cleanup.
 
@@ -1070,14 +1102,17 @@ async def call_ai_once(
     """
     if api_key is not None and (error := _validate_api_key(api_key)):
         return AIResult(success=False, text=error, error=error)
+    if thinking_level is not None and (error := _validate_thinking_level(thinking_level)):
+        return AIResult(success=False, text=error, error=error)
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug(
-            "call_ai_once: provider=%s, model=%s, prompt_length=%d, agent_dir=%s, tools=%s",
+            "call_ai_once: provider=%s, model=%s, prompt_length=%d, agent_dir=%s, tools=%s, thinking_level=%s",
             _redact_api_key(ai_provider, api_key),
             _redact_api_key(ai_model, api_key),
             len(prompt),
             _redact_api_key(agent_dir, api_key) if agent_dir else None,
             tools if api_key is None else "[omitted for keyed session]",
+            thinking_level,
         )
     result = await call_ai(
         prompt,
@@ -1090,6 +1125,7 @@ async def call_ai_once(
         custom_tools=custom_tools,
         tools=tools,
         api_key=api_key,
+        thinking_level=thinking_level,
     )
     # Always clean up — this is a single-shot call
     if result.session_id:
