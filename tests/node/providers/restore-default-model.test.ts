@@ -206,30 +206,10 @@ describe("resolveDefaultModel + restoreDefaultModelOnSessionStart", () => {
     assert.equal(selected, projTarget);
   });
 
-  it("retries when setModel fails transiently or model resolves on a later attempt, and stops after max retries", async () => {
-    let attempts = 0;
+  it("retries when model resolves on a later attempt or setModel fails transiently, and stops after max retries", async () => {
     const sleeps: number[] = [];
-    assert.equal(
-      await restoreDefaultModelOnSessionStart({
-        settingsPath,
-        reason: "startup",
-        argv: ["node", "pi"],
-        registeredProviders: ["foo"],
-        retries: 5,
-        delayMs: 25,
-        sleep: async (ms) => { sleeps.push(ms); },
-        ctx: {
-          model: { id: "bar-model", provider: "bar" },
-          modelRegistry: { find: () => (attempts >= 1 ? target : undefined), getAvailable: () => [] },
-        },
-        setModel: async () => { attempts += 1; return attempts >= 2; },
-      }),
-      false,
-    );
-
     let finds = 0;
     let setCalls = 0;
-    sleeps.length = 0;
     assert.equal(
       await restoreDefaultModelOnSessionStart({
         settingsPath,

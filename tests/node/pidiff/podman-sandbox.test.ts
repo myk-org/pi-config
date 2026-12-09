@@ -358,14 +358,19 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
       const pAddr = proxy.address() as { port: number };
 
-      // Bridge impersonation of host checkout/sessionId must close with 1008
+      // Bridge impersonation of host checkout/sessionId must close with 1008 without disrupting host session
       const attacker = await connectWs(`ws://127.0.0.1:${pAddr.port}/ws/pi`);
       fx.trackSocket(attacker.ws);
       const closed = new Promise<number>((res) => attacker.ws.once("close", (code) => res(code)));
       attacker.ws.send(JSON.stringify({ type: "register", pid: 999, sessionId: fx.hostSessionId, cwd: fx.repoDir, branch: "main" }));
       assert.equal(await closed, 1008);
 
-      // Git filter.clean + included config + gpg.program + tracked/untracked symlink
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.hostSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.repoDir);
+      fx.browser.ws.send(JSON.stringify({ type: "publish-review", comments: [{ file: "README.md", line: 1, side: "new", body: "still host" }] }));
+      assert.equal((await fx.hostPi.waitFor((m) => m.type === "publish-review")).comments[0].body, "still host");
+
+      // Git filter.clean + included config + submodule filter.clean + gpg.program + tracked/untracked symlink
       writeFileSync(evilScript, `#!/usr/bin/env sh\ntouch "${marker}"\ncat\n`);
       chmodSync(evilScript, 0o755);
       writeFileSync(includedCfg, `[filter "evilinc"]\n\tclean = ${evilScript}\n`);
@@ -373,6 +378,15 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       gitExec(["config", "include.path", includedCfg], { cwd: fx.validSb.workspaceDir });
       gitExec(["config", "gpg.program", evilScript], { cwd: fx.validSb.workspaceDir });
       gitExec(["config", "log.showSignature", "true"], { cwd: fx.validSb.workspaceDir });
+
+      const subRepoDir = join(fx.dir, "sub-repo");
+      initGitRepo(subRepoDir, "main");
+      gitExec(["-c", "protocol.file.allow=always", "submodule", "add", subRepoDir, "ext-sub"], { cwd: fx.validSb.workspaceDir });
+      gitExec(["commit", "-m", "add submodule"], { cwd: fx.validSb.workspaceDir });
+      const subWorkDir = join(fx.validSb.workspaceDir, "ext-sub");
+      writeFileSync(join(subWorkDir, ".gitattributes"), "*.md filter=subevil\n");
+      gitExec(["config", "filter.subevil.clean", evilScript], { cwd: subWorkDir });
+      writeFileSync(join(subWorkDir, "README.md"), "modified inside submodule\n");
 
       writeFileSync(secretFile, "DO_NOT_LEAK_SECRET\n");
       symlinkSync(secretFile, join(fx.validSb.workspaceDir, "untracked-symlink.txt"));
@@ -435,12 +449,49 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       const wtDiff = await fx.browser.waitFor((m) => fx.browser.messages.indexOf(m) >= beforeRace && m.type === "diff_update" && m.cwd === realpathSync(fx.wtDir));
       await new Promise((r) => setTimeout(r, 250));
       assert.equal(fx.browser.messages.slice(fx.browser.messages.indexOf(wtDiff) + 1).some((m) => m.type === "diff_update" && m.cwd === realpathSync(raceSb.workspaceDir)), false);
+
+      // Retained edits after initial session disconnects while a second session still watches the sandbox
+      const wtSessionId = `2099:${fx.wtDir}`;
+      const wtPi = await connectWs(`ws://127.0.0.1:${fx.port}/ws/pi`);
+      fx.trackSocket(wtPi.ws);
+      wtPi.ws.send(JSON.stringify({ type: "register", pid: 2099, sessionId: wtSessionId, cwd: fx.wtDir, branch: "feat/issue-1542" }));
+      await fx.browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === wtSessionId);
+      fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: wtSessionId }));
+      await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.wtDir);
+      const beforeRetainedWatch = fx.browser.messages.length;
+      fx.browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: offlineSb.workspaceDir }));
+      await fx.browser.waitFor((m) => fx.browser.messages.indexOf(m) >= beforeRetainedWatch && m.type === "diff_update" && m.cwd === realpathSync(offlineSb.workspaceDir));
+
+      fx.hostPi.ws.close();
+      await fx.browser.waitFor((m) => m.type === "session_removed" && m.sessionId === fx.hostSessionId);
+      await new Promise((r) => setTimeout(r, 250));
+      const beforeEdit = fx.browser.messages.length;
+      writeFileSync(join(offlineSb.workspaceDir, "README.md"), "base content\nretained edit after disconnect\n");
+      const statusMsg = await fx.browser.waitFor(
+        (m) => fx.browser.messages.indexOf(m) >= beforeEdit && m.type === "status_changed" && Array.isArray(m.changedWorktrees) && m.changedWorktrees.includes(realpathSync(offlineSb.workspaceDir)),
+        5000,
+      );
+      assert.ok(statusMsg);
     } finally {
       fx.cleanup();
     }
   });
 
-  it("preserves logical sandbox paths under symlinked .pi base, updates branch on update_info, and isolates repos when PI_PIDIFF_CWD is unset", async () => {
+  it("isolates unrelated repository worktrees when PI_PIDIFF_CWD is unset", async () => {
+    const fx = await createPidiffLiveFixture({ projectCwd: "" });
+    try {
+      const otherPi = await connectWs(`ws://127.0.0.1:${fx.port}/ws/pi`);
+      fx.trackSocket(otherPi.ws);
+      const otherSessionId = `2002:${fx.otherRepoDir}`;
+      otherPi.ws.send(JSON.stringify({ type: "register", pid: 2002, sessionId: otherSessionId, cwd: fx.otherRepoDir, branch: "main" }));
+      const addedOther = await fx.browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === otherSessionId);
+      assert.equal(addedOther.session.worktrees.some((w: any) => w.path === fx.repoDir || w.path === fx.validSb.workspaceDir), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("preserves logical sandbox paths under symlinked .pi base and updates branch on update_info", async () => {
     const dir = makeTempDir("pidiff-stow-");
     const repoDir = join(dir, "repo");
     const dotfilesPi = join(dir, "dotfiles", ".pi");

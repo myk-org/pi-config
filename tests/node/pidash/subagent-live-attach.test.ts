@@ -253,6 +253,30 @@ describe("subagent child env propagation (#1610, #1618)", () => {
       const wtSpec = buildSubagentChildSpec({ mode: "async", agentName: "worker", agent: { systemPrompt: "x" }, task: "x", cwd: extWt, persistSession: false, parentPidashSessionId: `300:${extWt}`, argv: ["--coms", "--project", "main-repo"] });
       assert.equal(realpathSync(wtSpec.env.PI_PIDASH_PROJECT_ROOT!), realpathSync(mainRepo));
       assert.equal(wtSpec.env.PI_PIDASH_PROJECT, "main-repo");
+
+      // Child running in its own real git repo prefers its own repo over inherited spawner env
+      const repoB = path.join(root, "repo-b");
+      mkdirSync(repoB, { recursive: true });
+      execFileSync("git", ["init", "-q"], { cwd: repoB, env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.email", "t@e.com"], { cwd: repoB, env: isolatedGitEnv() });
+      execFileSync("git", ["config", "user.name", "T"], { cwd: repoB, env: isolatedGitEnv() });
+      writeFileSync(path.join(repoB, "README.md"), "b\n");
+      execFileSync("git", ["add", "README.md"], { cwd: repoB, env: isolatedGitEnv() });
+      execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoB, env: isolatedGitEnv() });
+      const restoreCross = saveAndSetEnv({
+        PI_COMS_SUPERVISED_PEER: "1",
+        PI_COMS_PARENT_SESSION_ID: "100:/home/dev/git/repo-a",
+        PI_PIDASH_PROJECT_ROOT: "/home/dev/git/repo-a",
+        PI_PIDASH_PROJECT: "home__dev__git__repo-a",
+        PI_PEER_PROJECT: undefined,
+      });
+      try {
+        const ownRepoSpec = buildSubagentChildSpec({ mode: "async", agentName: "worker", agent: { systemPrompt: "x" }, task: "x", cwd: repoB, persistSession: false, parentPidashSessionId: `200:${repoB}` });
+        assert.equal(realpathSync(ownRepoSpec.env.PI_PIDASH_PROJECT_ROOT!), realpathSync(repoB));
+        assert.equal(ownRepoSpec.env.PI_PIDASH_PROJECT, undefined);
+      } finally {
+        restoreCross();
+      }
     } finally {
       restore();
       rmSync(root, { recursive: true, force: true });

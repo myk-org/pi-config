@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
+import { builtinModules } from "node:module";
 import path from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import ts from "typescript";
 import { WebSocketServer } from "ws";
 import * as rootReact from "react";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
@@ -77,33 +79,52 @@ describe("Standalone daemon zero-TUI runtime import boundary", () => {
   function collectTransitiveRuntimeImports(entryFile: string): string[] {
     const visited = new Set<string>();
     const externalPackages = new Set<string>();
+    const builtins = new Set(builtinModules.flatMap((m) => [m, `node:${m}`]));
     const queue = [path.resolve(entryFile)];
-
-    // Match runtime `import ... from "..."` and `export ... from "..."` (skipping `import type` / `export type`).
-    const specRe = /^\s*(?:import|export)\s+(?!type\b)[\s\S]*?\bfrom\s+["']([^"']+)["']/gm;
 
     while (queue.length > 0) {
       const current = queue.pop()!;
       if (visited.has(current)) continue;
       visited.add(current);
       if (!fs.existsSync(current)) continue;
-      const src = fs.readFileSync(current, "utf8");
-      for (const match of src.matchAll(specRe)) {
-        const spec = match[1];
-        if (!spec) continue;
-        if (spec.startsWith("node:")) continue;
+      const sf = ts.createSourceFile(current, fs.readFileSync(current, "utf8"), ts.ScriptTarget.Latest, true);
+      const specs: string[] = [];
+      const visit = (node: ts.Node): void => {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+          const c = node.importClause;
+          const allTypeOnly =
+            c?.isTypeOnly ||
+            (c && !c.name && c.namedBindings && ts.isNamedImports(c.namedBindings) && c.namedBindings.elements.length > 0 && c.namedBindings.elements.every((e) => e.isTypeOnly));
+          if (!allTypeOnly) specs.push(node.moduleSpecifier.text);
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+          const allTypeOnly =
+            node.isTypeOnly ||
+            (node.exportClause && ts.isNamedExports(node.exportClause) && node.exportClause.elements.length > 0 && node.exportClause.elements.every((e) => e.isTypeOnly));
+          if (!allTypeOnly) specs.push(node.moduleSpecifier.text);
+        } else if (ts.isCallExpression(node) && node.arguments.length >= 1 && ts.isStringLiteral(node.arguments[0])) {
+          if (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require")) {
+            specs.push(node.arguments[0].text);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+
+      for (const spec of specs) {
+        if (spec.startsWith("node:") || builtins.has(spec)) continue;
         if (!spec.startsWith(".")) {
           externalPackages.add(spec);
           continue;
         }
-        const dir = path.dirname(current);
-        const base = path.resolve(dir, spec);
+        const base = path.resolve(path.dirname(current), spec);
         const candidates = [
           base,
           base.replace(/\.js$/, ".ts"),
           base.replace(/\.js$/, ".mjs"),
           `${base}.ts`,
+          `${base}.js`,
           `${base}.mjs`,
+          path.join(base, "index.ts"),
         ];
         const resolved = candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile());
         if (resolved) queue.push(resolved);
@@ -112,10 +133,24 @@ describe("Standalone daemon zero-TUI runtime import boundary", () => {
     return [...externalPackages].sort();
   }
 
-  it("keeps extensions/coms/coms-registry.ts free of transitive @earendil-works/pi-tui runtime imports", () => {
-    const externals = collectTransitiveRuntimeImports("extensions/coms/coms-registry.ts");
-    assert.equal(externals.some((pkg) => pkg.startsWith("@earendil-works/pi-tui")), false, `unexpected pi-tui import: ${externals.join(", ")}`);
-    assert.equal(externals.some((pkg) => pkg.startsWith("@earendil-works/pi-coding-agent")), false, `unexpected pi-coding-agent import: ${externals.join(", ")}`);
+  it("keeps standalone daemon entrypoints and coms-registry free of disallowed transitive runtime imports", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as { dependencies?: Record<string, string> };
+    for (const entry of [
+      "scripts/pidash-server.ts",
+      "scripts/pidiff-server.ts",
+      "scripts/pidiff-git-diff.ts",
+      "extensions/coms/coms-registry.ts",
+    ]) {
+      const externals = collectTransitiveRuntimeImports(entry);
+      assert.equal(externals.some((pkgName) => pkgName.startsWith("@earendil-works/")), false, `${entry}: unexpected @earendil-works import: ${externals.join(", ")}`);
+      if (entry === "scripts/pidash-server.ts") {
+        assert.equal(externals.includes("typebox"), false, `${entry}: unexpected typebox import`);
+        for (const ext of externals) {
+          const pkgName = ext.startsWith("@") ? ext.split("/").slice(0, 2).join("/") : ext.split("/")[0];
+          assert.ok(pkg.dependencies?.[pkgName], `${entry}: ${pkgName} missing from package.json dependencies`);
+        }
+      }
+    }
   });
 });
 

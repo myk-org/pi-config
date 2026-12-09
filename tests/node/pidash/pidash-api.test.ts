@@ -483,6 +483,18 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal((await invokeRouter(router, { urlPath: `/api/review?cwd=${encodeURIComponent(cleanDir)}` })).response.json().status, "none");
     assert.equal(fs.existsSync(path.join(cleanDir, ".pi")), false);
 
+    // Legacy memory-scores.json stays unmigrated and untouched without creating state.db
+    const legacyMemDir = path.join(tmpRoot, "proj-mem-legacy");
+    fs.mkdirSync(path.join(legacyMemDir, ".pi", "memory", "topics"), { recursive: true });
+    fs.mkdirSync(path.join(legacyMemDir, ".pi", "data"), { recursive: true });
+    fs.writeFileSync(path.join(legacyMemDir, ".pi", "memory", "topics", "lessons.md"), "- [lesson] keep GET read-only\n", "utf8");
+    const legacyScoresPath = path.join(legacyMemDir, ".pi", "data", "memory-scores.json");
+    const legacyContent = JSON.stringify({ entries: { deadbeef: { topic: "lessons", stability: 1 } } });
+    fs.writeFileSync(legacyScoresPath, legacyContent, "utf8");
+    assert.equal((await invokeRouter(router, { urlPath: `/api/memory?cwd=${encodeURIComponent(legacyMemDir)}` })).response.statusCode, 200);
+    assert.equal(fs.existsSync(path.join(legacyMemDir, ".pi", "data", "state.db")), false);
+    assert.equal(fs.readFileSync(legacyScoresPath, "utf8"), legacyContent);
+
     const projDir = path.join(tmpRoot, "proj-mem-rev");
     const topicsDir = path.join(projDir, ".pi", "memory", "topics");
     const dataDir = path.join(projDir, ".pi", "data");

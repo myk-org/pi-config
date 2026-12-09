@@ -119,6 +119,7 @@ describe("pidash /api/usage loopback API (#1632)", () => {
     assert.equal(empty.statusCode, 200);
     assert.equal(empty.json.db_available, false);
     assert.equal(fs.existsSync(missingDb), false);
+    assert.equal(fs.existsSync(path.dirname(missingDb)), false);
 
     assert.equal((await invokeRouter(missingRouter, { urlPath: "/api/usage", remoteAddress: "192.168.1.99" })).statusCode, 403);
     assert.equal((await invokeRouter(missingRouter, { urlPath: "/api/usage", method: "POST" })).statusCode, 405);

@@ -166,6 +166,23 @@ describe("isPidashConnectableCtx & registration identity (#1470)", () => {
       hStop.events.emit("pidash:coms-identity", { name: null, purpose: null });
       assert.equal((await updP).comsProject, null);
 
+      const secondRegP = new Promise<Record<string, unknown>>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error("peer did not reconnect")), 3000);
+        t.unref();
+        sockets.once("connection", (socket) => {
+          socket.on("message", (raw) => {
+            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            if (parsed.type === "register") { clearTimeout(t); resolve(parsed); }
+          });
+        });
+      });
+      for (const c of sockets.clients) c.terminate();
+      hStop.emitPi("tool_result", { toolName: "read" }, stopCtx);
+      const reg2 = await secondRegP;
+      assert.equal(reg2.comsName, null);
+      assert.equal(reg2.comsPurpose, null);
+      assert.equal(reg2.comsProject, null);
+
       const sessions = new Map<string, PiClient>();
       registerPidashSession(sessions, { send: () => {} }, { sessionId: "s-1", pid: 42, cwd: "/repo", comsName: "lead", comsProject: "pi-config" }, () => {});
       const reconnected = registerPidashSession(sessions, { send: () => {} }, { sessionId: "s-1", pid: 42, cwd: "/repo", comsName: null, comsPurpose: null, comsProject: null }, () => {});

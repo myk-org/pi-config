@@ -289,10 +289,11 @@ describe("Status Page Usage calendar picker (#1645)", () => {
 
       dom.window.document.getElementById("usage-calendar-trigger").click();
       await new Promise((r) => setTimeout(r, 20));
+      const beforeClear = fetchedUrls.length;
       dom.window.document.getElementById("usage-date-clear").click();
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(dom.window.location.search.includes("from="), false);
-      assert.ok(fetchedUrls.some((u) => u.includes("period=all") || u.includes("period=today")));
+      assert.ok(fetchedUrls.slice(beforeClear).some((u) => u.includes("period=all") || u.includes("period=today")));
     } finally {
       dom.window.close();
     }

@@ -307,6 +307,13 @@ describe("createDiffSessionController — URL deep-link, Podman sandboxes & unav
     assert.equal(ctrl.getState().diffData.files[0]?.name, "peer.ts");
     ctrl.dispose();
 
+    // Branch-only deep-link selects owning session and matching worktree
+    const branchCtrl = createDiffSessionController({ send: () => true, locationSearch: "?branch=feat%2Fa" });
+    branchCtrl.handleMessage({ type: "sessions-list", sessions: [sMain] });
+    assert.equal(branchCtrl.getState().activeSession?.sessionId, "main-1");
+    assert.equal(branchCtrl.getState().activeWorktree?.path, "/repo/wt-a");
+    branchCtrl.dispose();
+
     // Branch fallback & late peer arrival vs manual switch
     const sOther = makeSession({ sessionId: "other-1", cwd: "/repo/other", branch: "other", worktrees: [{ path: "/repo/other", branch: "other", head: "111", isMain: true }, WORKTREE_B] });
     const lateCtrl = createDiffSessionController({ send: () => true, locationSearch: "?session=peer-1&worktree=%2Frepo%2Fwt-a&branch=feat%2Fa" });
@@ -344,6 +351,17 @@ describe("createDiffSessionController — URL deep-link, Podman sandboxes & unav
     assert.equal(ctrl.getState().activeWorktree, null);
     assert.deepEqual(sent, [{ type: "watch", sessionId: "main-1" }]);
     ctrl.dispose();
+
+    // Background canonical sandbox status_changed does not mark active host worktree tab stale
+    const hostWt: Worktree = { path: "/repo/main", branch: "main", head: "aaa", isMain: false };
+    const sPodman = makeSession({ sessionId: `7:${logical}`, cwd: logical, canonicalPath: canonical, branch: "feat/stow", sandbox: "podman", worktrees: [{ ...sandboxWt, isMain: true }, hostWt] });
+    const bgCtrl = createDiffSessionController({ send: () => true });
+    bgCtrl.handleMessage({ type: "sessions-list", sessions: [sPodman] });
+    bgCtrl.switchWorktree(hostWt);
+    bgCtrl.handleMessage({ type: "status_changed", sessionId: sPodman.sessionId, changedWorktrees: [canonical] });
+    assert.equal(bgCtrl.getState().stale, false);
+    assert.equal(bgCtrl.getState().staleWorktrees.has(canonical), true);
+    bgCtrl.dispose();
 
     // Rejects same containerName under different sandbox base
     const badCtrl = createDiffSessionController({ send: () => true, locationSearch: `?worktree=${encodeURIComponent("/tmp/other/pi-peer-proj-stow-0001/workspace")}` });
