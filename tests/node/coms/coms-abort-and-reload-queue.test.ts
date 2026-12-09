@@ -231,12 +231,12 @@ async function startPeer(opts: {
 	const ctx = makeCtx(opts.cwd, opts.sessionId, { isIdle: opts.isIdle, abort: opts.abort });
 	const self = await runtime.start(ctx, { flags: { cname: opts.name, project: opts.project }, reload: opts.reload });
 	assert.ok(self, `peer ${opts.name} failed to start`);
-	if (process.platform !== "win32") await waitUntil(() => existsSync(`${self.endpoint}.ping`));
+	activePeers.push({ shutdown: () => runtime.stop({ reason: "test_cleanup" }) });
+	if (process.platform !== "win32") await waitUntil(() => existsSync(`${self.endpoint}.ping`), 15_000);
 	const peer: TestPeer = {
 		name: opts.name, sessionId: opts.sessionId, project: opts.project, comsDir: opts.comsDir, registryFile: self.registryFile,
 		tools, handlers, messages, ctx, runtime, shutdown: (stopOpts) => runtime.stop(stopOpts),
 	};
-	activePeers.push({ shutdown: () => runtime.stop({ reason: "test_cleanup" }) });
 	return peer;
 }
 
