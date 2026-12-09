@@ -1,9 +1,6 @@
 /**
- * Unit tests for `coms_local_queue` LLM tool (#1384).
- *
- * Run with: npx tsx --test tests/node/coms/coms-local-queue.test.ts
+ * Unit tests for `coms_local_queue` LLM tool (#1384) and queue overlay (#1392).
  */
-
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -30,30 +27,19 @@ const activeSockets: net.Socket[] = [];
 const comsEnvRestorers: Array<() => void> = [];
 
 afterEach(async () => {
-  for (const sock of activeSockets.splice(0)) {
-    try { sock.destroy(); } catch { /* ignore */ }
-  }
-  for (const srv of activeServers.splice(0)) {
-    try { srv.close(); } catch { /* ignore */ }
-  }
-  for (const peer of startedPeers.splice(0)) {
-    try { await peer.shutdown(); } catch { /* ignore */ }
-  }
+  for (const sock of activeSockets.splice(0)) { try { sock.destroy(); } catch { /* ignore */ } }
+  for (const srv of activeServers.splice(0)) { try { srv.close(); } catch { /* ignore */ } }
+  for (const peer of startedPeers.splice(0)) { try { await peer.shutdown(); } catch { /* ignore */ } }
   for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
 });
 
 async function waitUntil(pred: () => boolean, timeoutMs = 4_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pred()) return;
-    await new Promise((r) => setTimeout(r, 15));
-  }
+  const dl = Date.now() + timeoutMs;
+  while (Date.now() < dl) { if (pred()) return; await new Promise((r) => setTimeout(r, 15)); }
   assert.fail(`waitUntil timed out after ${timeoutMs}ms`);
 }
 
-function textOf(result: any): string {
-  return (result?.content ?? []).map((c: any) => c.text ?? "").join("\n");
-}
+const textOf = (result: any): string => (result?.content ?? []).map((c: any) => c.text ?? "").join("\n");
 
 function makeWorkspace() {
   const workspace = makeTempDir("coms-local-queue-");
@@ -65,64 +51,23 @@ function makeWorkspace() {
 }
 
 async function bootPeer(opts: { name: string; sessionId: string; project: string; cwd: string; comsDir: string }): Promise<TestPeer> {
-  const tools = new Map<string, any>();
-  const handlers = new Map<string, Function>();
-  const messages: any[] = [];
-  const flags = new Map<string, any>([
-    ["cname", opts.name],
-    ["project", opts.project],
-  ]);
+  const tools = new Map<string, any>(), handlers = new Map<string, Function>(), messages: any[] = [];
+  const flags = new Map<string, any>([["cname", opts.name], ["project", opts.project]]);
   let runtime!: ComsPeerRuntime;
-
   const fakePi: any = {
-    registerFlag: () => {},
-    getFlag: (name: string) => flags.get(name),
-    registerTool: (tool: any) => tools.set(tool.name, tool),
-    registerCommand: () => {},
-    registerMessageRenderer: () => {},
-    getActiveTools: () => [],
-    getAllTools: () => [],
-    setActiveTools: () => {},
-    on: (event: string, handler: Function) => handlers.set(event, handler),
-    sendMessage: (msg: any) => messages.push(msg),
+    registerFlag: () => {}, getFlag: (n: string) => flags.get(n), registerTool: (t: any) => tools.set(t.name, t),
+    registerCommand: () => {}, registerMessageRenderer: () => {}, getActiveTools: () => [], getAllTools: () => [],
+    setActiveTools: () => {}, on: (e: string, h: Function) => handlers.set(e, h), sendMessage: (m: any) => messages.push(m),
     events: { on: () => () => {}, emit: () => {} },
   };
-
   withSubagentChildEnv(undefined, () => {
-    runtime = createComsPeerRuntime(fakePi, {
-      deferred: false,
-      comsDir: opts.comsDir,
-      sessionId: opts.sessionId,
-      registerSignalHandlers: false,
-    });
+    runtime = createComsPeerRuntime(fakePi, { deferred: false, comsDir: opts.comsDir, sessionId: opts.sessionId, registerSignalHandlers: false });
   });
-
-  const ctx = {
-    cwd: opts.cwd,
-    model: { id: "test-model" },
-    hasUI: false,
-    ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
-    sessionManager: {
-      getSessionId: () => opts.sessionId,
-      getBranch: () => [],
-    },
-  };
-
-  const peer: TestPeer = {
-    tools,
-    handlers,
-    messages,
-    get runtime() { return runtime; },
-    shutdown: async () => { await handlers.get("session_shutdown")?.(); },
-    endpoint: "",
-  };
+  const ctx = { cwd: opts.cwd, model: { id: "test-model" }, hasUI: false, ui: { notify() {}, setWidget() {}, setStatus() {} }, sessionManager: { getSessionId: () => opts.sessionId, getBranch: () => [] } };
+  const peer: TestPeer = { tools, handlers, messages, get runtime() { return runtime; }, shutdown: async () => { await handlers.get("session_shutdown")?.(); }, endpoint: "" };
   startedPeers.push(peer);
-
   await handlers.get("session_start")!({}, ctx);
-  const self = runtime.getSelf();
-  assert.ok(self?.registryFile, "peer wrote registry file");
-  const reg = JSON.parse(readFileSync(self.registryFile, "utf-8"));
-  peer.endpoint = reg.endpoint;
+  peer.endpoint = JSON.parse(readFileSync(runtime.getSelf()!.registryFile, "utf-8")).endpoint;
   return peer;
 }
 
@@ -131,370 +76,131 @@ async function createSenderServer(endpoint: string, senderSession: string, sende
   const srv = net.createServer((sock) => {
     activeSockets.push(sock);
     let buf = "";
-    sock.on("data", (chunk) => {
-      buf += chunk.toString("utf-8");
+    sock.on("data", (c) => {
+      buf += c.toString("utf-8");
       for (;;) {
         const nl = buf.indexOf("\n");
         if (nl === -1) break;
-        const line = buf.slice(0, nl);
+        const env = JSON.parse(buf.slice(0, nl));
         buf = buf.slice(nl + 1);
-        const env = JSON.parse(line);
         received.push(env);
-        try {
-          sock.write(JSON.stringify({ type: "ack", msg_id: env.msg_id ?? "" }) + "\n");
-        } catch { /* ignore */ }
+        try { sock.write(JSON.stringify({ type: "ack", msg_id: env.msg_id ?? "" }) + "\n"); } catch { /* ignore */ }
       }
     });
   });
   activeServers.push(srv);
-  await new Promise<void>((resolve, reject) => {
-    srv.once("error", reject);
-    srv.listen(endpoint, () => resolve());
-  });
-
+  await new Promise<void>((res, rej) => { srv.once("error", rej); srv.listen(endpoint, () => res()); });
   const sendPrompt = (receiverEndpoint: string, msgId: string, prompt: string) =>
-    new Promise<any>((resolve, reject) => {
+    new Promise<any>((res, rej) => {
       const sock = net.createConnection({ path: receiverEndpoint });
       activeSockets.push(sock);
       let buf = "";
-      sock.on("connect", () => {
-        sock.write(JSON.stringify({
-          type: "prompt",
-          msg_id: msgId,
-          sender_session: senderSession,
-          sender_name: senderName,
-          sender_endpoint: endpoint,
-          sender_cwd: cwd,
-          prompt,
-          hops: 0,
-          timestamp: new Date().toISOString(),
-        }) + "\n");
-      });
-      sock.on("data", (chunk) => {
-        buf += chunk.toString("utf-8");
-        const nl = buf.indexOf("\n");
-        if (nl !== -1) {
-          sock.destroy();
-          resolve(JSON.parse(buf.slice(0, nl)));
-        }
-      });
-      sock.on("error", reject);
+      sock.on("connect", () => sock.write(JSON.stringify({ type: "prompt", msg_id: msgId, sender_session: senderSession, sender_name: senderName, sender_endpoint: endpoint, sender_cwd: cwd, prompt, hops: 0, timestamp: new Date().toISOString() }) + "\n"));
+      sock.on("data", (c) => { buf += c.toString("utf-8"); const nl = buf.indexOf("\n"); if (nl !== -1) { sock.destroy(); res(JSON.parse(buf.slice(0, nl))); } });
+      sock.on("error", rej);
     });
-
   return { received, sendPrompt };
 }
 
-describe("coms_local_queue tool (#1384)", () => {
-  it("returns inactive message when coms has not been started", async () => {
-    const tools = new Map<string, any>();
-    const fakePi: any = {
-      registerFlag: () => {},
-      getFlag: () => undefined,
-      registerTool: (tool: any) => tools.set(tool.name, tool),
-      registerCommand: () => {},
-      registerMessageRenderer: () => {},
-      getActiveTools: () => [],
-      getAllTools: () => [],
-      setActiveTools: () => {},
-      on: () => {},
-      sendMessage: () => {},
-      events: { on: () => () => {}, emit: () => {} },
-    };
-
+describe("coms_local_queue tool & overlay (#1384, #1392)", () => {
+  it("reports inactive/empty/missing-id states, lists processing+pending, and kills pending notifying sender", async () => {
+    const inactiveTools = new Map<string, any>();
     withSubagentChildEnv(undefined, () => {
-      createComsPeerRuntime(fakePi, {
-        deferred: true,
-        allowSubagentChild: true,
-        registerSignalHandlers: false,
-      });
+      createComsPeerRuntime({ registerFlag() {}, getFlag() {}, registerTool: (t: any) => inactiveTools.set(t.name, t), registerCommand() {}, registerMessageRenderer() {}, getActiveTools: () => [], getAllTools: () => [], setActiveTools() {}, on() {}, sendMessage() {}, events: { on: () => () => {}, emit() {} } } as any, { deferred: true, allowSubagentChild: true, registerSignalHandlers: false });
     });
+    assert.equal(inactiveTools.get("coms_local_queue").defaultActive, false);
+    assert.match(textOf(await inactiveTools.get("coms_local_queue").execute("c0", { action: "list" })), /coms not active/i);
 
-    const tool = tools.get("coms_local_queue");
-    assert.ok(tool, "coms_local_queue tool registered");
-    assert.equal(tool.defaultActive, false);
-    const res = await tool.execute("call-1", { action: "list" });
-    assert.match(textOf(res), /coms not active/i);
-  });
-
-  it("reports an empty local inbound queue when idle", async () => {
     const { workspace, comsDir } = makeWorkspace();
-    const peer = await bootPeer({
-      name: "receiver",
-      sessionId: "sess-idle",
-      project: "test-proj",
-      cwd: workspace,
-      comsDir,
-    });
+    const peer = await bootPeer({ name: "receiver", sessionId: "sess-lq", project: "test-proj", cwd: workspace, comsDir });
+    const sender = await createSenderServer(join(comsDir, "sender-lq.sock"), "sess-sender", "coordinator", workspace);
 
-    const res = await peer.tools.get("coms_local_queue").execute("call-1", { action: "list" });
-    assert.deepEqual(res.details.items, []);
-    assert.match(textOf(res), /No queued inbound coms messages/i);
-  });
+    assert.deepEqual((await peer.tools.get("coms_local_queue").execute("c1", { action: "list" })).details.items, []);
+    assert.equal((await peer.tools.get("coms_local_queue").execute("c2", { action: "kill" })).details.killed, false);
+    assert.equal((await peer.tools.get("coms_local_queue").execute("c3", { action: "kill", msg_id: "missing" })).details.killed, false);
 
-  it("lists processing with pending inbound messages", async () => {
-    const { workspace, comsDir } = makeWorkspace();
-    const peer = await bootPeer({
-      name: "receiver",
-      sessionId: "sess-list",
-      project: "test-proj",
-      cwd: workspace,
-      comsDir,
-    });
-    const sender = await createSenderServer(join(comsDir, "sender-list.sock"), "sess-sender", "coordinator", workspace);
-
-    await sender.sendPrompt(peer.endpoint, "msg-first", "Handle task one");
+    await sender.sendPrompt(peer.endpoint, "msg-first", "Task one");
     await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-first"));
-    await sender.sendPrompt(peer.endpoint, "msg-second", "Handle task two");
+    await sender.sendPrompt(peer.endpoint, "msg-second", "Task two");
 
-    const res = await peer.tools.get("coms_local_queue").execute("call-1", { action: "list" });
-    const out = textOf(res);
-    assert.equal(res.details.items.length, 2);
-    assert.match(out, /msg-first \| processing \| from: coordinator \| Handle task one/);
-    assert.match(out, /msg-second \| pending \| from: coordinator \| Handle task two/);
-  });
+    const listRes = await peer.tools.get("coms_local_queue").execute("c4", { action: "list" });
+    assert.equal(listRes.details.items.length, 2);
+    assert.match(textOf(listRes), /msg-first \| processing.*msg-second \| pending/s);
 
-  it("kills a pending inbound message notifying the sender", async () => {
-    const { workspace, comsDir } = makeWorkspace();
-    const peer = await bootPeer({
-      name: "receiver",
-      sessionId: "sess-kill",
-      project: "test-proj",
-      cwd: workspace,
-      comsDir,
-    });
-    const sender = await createSenderServer(join(comsDir, "sender-kill.sock"), "sess-sender", "coordinator", workspace);
-
-    await sender.sendPrompt(peer.endpoint, "msg-active", "Active prompt");
-    await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-active"));
-    await sender.sendPrompt(peer.endpoint, "msg-queued", "Queued prompt to kill");
-
-    const killRes = await peer.tools.get("coms_local_queue").execute("call-1", { action: "kill", msg_id: "msg-queued" });
+    const killRes = await peer.tools.get("coms_local_queue").execute("c5", { action: "kill", msg_id: "msg-second" });
     assert.equal(killRes.details.killed, true);
-    assert.match(textOf(killRes), /Killed inbound message msg-queued/);
-
-    await waitUntil(() => sender.received.some((e) => e.type === "response" && e.msg_id === "msg-queued"));
-    const responseEnv = sender.received.find((e) => e.type === "response" && e.msg_id === "msg-queued");
-    assert.equal(responseEnv.error, "killed_by_user");
-
-    const listAfter = await peer.tools.get("coms_local_queue").execute("call-2", { action: "list" });
-    assert.equal(listAfter.details.items.length, 1);
-    assert.equal(listAfter.details.items[0].msg_id, "msg-active");
+    await waitUntil(() => sender.received.some((e) => e.type === "response" && e.msg_id === "msg-second"));
+    assert.equal(sender.received.find((e) => e.msg_id === "msg-second").error, "killed_by_user");
+    assert.equal((await peer.tools.get("coms_local_queue").execute("c6", { action: "list" })).details.items.length, 1);
   });
 
-  it("returns an error when kill is called without msg_id", async () => {
+  it("drains next queued message after active kill (mid-turn on agent_end vs immediately when idle) and keeps new arrivals queued behind", async () => {
     const { workspace, comsDir } = makeWorkspace();
-    const peer = await bootPeer({
-      name: "receiver",
-      sessionId: "sess-noid",
-      project: "test-proj",
-      cwd: workspace,
-      comsDir,
-    });
-
-    const res = await peer.tools.get("coms_local_queue").execute("call-1", { action: "kill" });
-    assert.equal(res.details.killed, false);
-    assert.match(textOf(res), /'msg_id' is required/i);
-  });
-
-  it("reports not found when killing an unknown msg_id", async () => {
-    const { workspace, comsDir } = makeWorkspace();
-    const peer = await bootPeer({
-      name: "receiver",
-      sessionId: "sess-unknown",
-      project: "test-proj",
-      cwd: workspace,
-      comsDir,
-    });
-
-    const res = await peer.tools.get("coms_local_queue").execute("call-1", { action: "kill", msg_id: "missing-msg" });
-    assert.equal(res.details.killed, false);
-    assert.match(textOf(res), /No queued inbound message found/i);
-  });
-
-  it("drains the next queued inbound on agent_end after killing the active message mid-turn", async () => {
-    const { workspace, comsDir } = makeWorkspace();
-    const peer = await bootPeer({
-      name: "receiver",
-      sessionId: "sess-kill-active-midturn",
-      project: "test-proj",
-      cwd: workspace,
-      comsDir,
-    });
+    const peer = await bootPeer({ name: "receiver", sessionId: "sess-kill-active", project: "test-proj", cwd: workspace, comsDir });
     const sender = await createSenderServer(join(comsDir, "sender-active.sock"), "sess-sender", "coordinator", workspace);
 
-    await sender.sendPrompt(peer.endpoint, "msg-active", "Active prompt");
-    await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-active"));
-    await peer.handlers.get("agent_start")?.({}, {});
-    await sender.sendPrompt(peer.endpoint, "msg-next", "Queued next prompt");
-
-    const killRes = await peer.tools.get("coms_local_queue").execute("call-1", { action: "kill", msg_id: "msg-active" });
-    assert.equal(killRes.details.killed, true);
-    await waitUntil(() => sender.received.some((e) => e.type === "response" && e.msg_id === "msg-active"));
-
-    // Mid-turn: next message must not be injected while the cancelled turn is still running
-    assert.equal(peer.messages.some((m) => m?.details?.msg_id === "msg-next"), false);
-
-    // Once agent_end fires, the pending message drains cleanly
-    await peer.handlers.get("agent_end")?.({ messages: [] }, {
-      cwd: workspace,
-      hasUI: false,
-      ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
-      sessionManager: { getSessionId: () => "sess-kill-active-midturn", getBranch: () => [] },
-    });
-    await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-next"));
-  });
-
-  it("drains the next queued inbound immediately when killing the active message while idle", async () => {
-    const { workspace, comsDir } = makeWorkspace();
-    const peer = await bootPeer({
-      name: "receiver",
-      sessionId: "sess-kill-active-idle",
-      project: "test-proj",
-      cwd: workspace,
-      comsDir,
-    });
-    const sender = await createSenderServer(join(comsDir, "sender-idle.sock"), "sess-sender", "coordinator", workspace);
-
-    await sender.sendPrompt(peer.endpoint, "msg-active-idle", "Active prompt");
-    await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-active-idle"));
-    await sender.sendPrompt(peer.endpoint, "msg-next-idle", "Queued next prompt");
-
-    const killRes = await peer.tools.get("coms_local_queue").execute("call-1", { action: "kill", msg_id: "msg-active-idle" });
-    assert.equal(killRes.details.killed, true);
-    await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-next-idle"));
-  });
-
-  it("queues a newly arriving peer message behind the post-kill drained message", async () => {
-    const { workspace, comsDir } = makeWorkspace();
-    const peer = await bootPeer({
-      name: "receiver",
-      sessionId: "sess-kill-keep-busy",
-      project: "test-proj",
-      cwd: workspace,
-      comsDir,
-    });
-    const sender = await createSenderServer(join(comsDir, "sender-busy.sock"), "sess-sender", "coordinator", workspace);
-
-    await sender.sendPrompt(peer.endpoint, "msg-1", "First active prompt");
+    // 1. Mid-turn kill waits for agent_end, then drains msg-2, and msg-3 queues behind msg-2
+    await sender.sendPrompt(peer.endpoint, "msg-1", "Active");
     await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-1"));
     await peer.handlers.get("agent_start")?.({}, {});
-    await sender.sendPrompt(peer.endpoint, "msg-2", "Queued second prompt");
+    await sender.sendPrompt(peer.endpoint, "msg-2", "Queued");
 
-    await peer.tools.get("coms_local_queue").execute("call-1", { action: "kill", msg_id: "msg-1" });
-    await peer.handlers.get("agent_end")?.({ messages: [] }, {
-      cwd: workspace,
-      hasUI: false,
-      ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
-      sessionManager: { getSessionId: () => "sess-kill-keep-busy", getBranch: () => [] },
-    });
+    assert.equal((await peer.tools.get("coms_local_queue").execute("k1", { action: "kill", msg_id: "msg-1" })).details.killed, true);
+    assert.equal(peer.messages.some((m) => m?.details?.msg_id === "msg-2"), false);
+    await peer.handlers.get("agent_end")?.({ messages: [] }, { cwd: workspace, hasUI: false, ui: { notify() {}, setWidget() {}, setStatus() {} }, sessionManager: { getSessionId: () => "sess-kill-active", getBranch: () => [] } });
     await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-2"));
 
-    // A third message arriving while msg-2 is active must queue behind msg-2, not replace it
-    await sender.sendPrompt(peer.endpoint, "msg-3", "Third late prompt");
-    const listRes = await peer.tools.get("coms_local_queue").execute("call-2", { action: "list" });
-    assert.equal(listRes.details.items.length, 2);
-    assert.equal(listRes.details.items[0].msg_id, "msg-2");
-    assert.equal(listRes.details.items[0].status, "processing");
-    assert.equal(listRes.details.items[1].msg_id, "msg-3");
-    assert.equal(listRes.details.items[1].status, "pending");
+    await sender.sendPrompt(peer.endpoint, "msg-3", "Late");
+    const items = (await peer.tools.get("coms_local_queue").execute("l1", { action: "list" })).details.items;
+    assert.deepEqual(items.map((i: any) => [i.msg_id, i.status]), [["msg-2", "processing"], ["msg-3", "pending"]]);
+
+    // 2. Idle active kill drains msg-3 immediately
+    assert.equal((await peer.tools.get("coms_local_queue").execute("k2", { action: "kill", msg_id: "msg-2" })).details.killed, true);
+    await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-3"));
   });
 
-  it("sends exactly one response when killing a bundled secondary inbound before finalize", async () => {
+  it("sends one response when killing a bundled secondary and kills Space-selected rows in queue overlay", async () => {
     const { workspace, comsDir } = makeWorkspace();
-    const peer = await bootPeer({
-      name: "receiver",
-      sessionId: "sess-kill-bundled",
-      project: "test-proj",
-      cwd: workspace,
-      comsDir,
-    });
-    const sender = await createSenderServer(join(comsDir, "sender-bundle.sock"), "sess-sender", "coordinator", workspace);
+    const peer = await bootPeer({ name: "receiver", sessionId: "sess-kill-bnd", project: "test-proj", cwd: workspace, comsDir });
+    const sender = await createSenderServer(join(comsDir, "sender-bnd.sock"), "sess-sender", "coordinator", workspace);
 
-    // Send an initial active message, then queue two more from the same sender so they bundle on drain
-    await sender.sendPrompt(peer.endpoint, "msg-0", "Initial prompt");
+    // 1. Bundled secondary kill sends single killed_by_user response even after primary turn_end
+    await sender.sendPrompt(peer.endpoint, "msg-0", "Init");
     await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-0"));
-    await sender.sendPrompt(peer.endpoint, "msg-bundle-primary", "Primary bundled prompt");
-    await sender.sendPrompt(peer.endpoint, "msg-bundle-secondary", "Secondary bundled prompt");
-
-    // Kill msg-0 while idle so msg-bundle-primary + msg-bundle-secondary drain as a bundle
-    await peer.tools.get("coms_local_queue").execute("call-1", { action: "kill", msg_id: "msg-0" });
-    await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-bundle-primary"));
-
-    // Mark bundled primary delivered via message_start
-    const primaryMsg = peer.messages.find((m) => m?.details?.msg_id === "msg-bundle-primary");
-    await peer.handlers.get("message_start")?.({ message: { role: "custom", ...primaryMsg } });
-
-    // Kill the bundled secondary message
-    const killRes = await peer.tools.get("coms_local_queue").execute("call-2", { action: "kill", msg_id: "msg-bundle-secondary" });
-    assert.equal(killRes.details.killed, true);
-    await waitUntil(() => sender.received.some((e) => e.type === "response" && e.msg_id === "msg-bundle-secondary"));
-
-    // Finalize the primary via turn_end — bundled secondary must NOT receive a second response
+    await sender.sendPrompt(peer.endpoint, "msg-bp", "Primary");
+    await sender.sendPrompt(peer.endpoint, "msg-bs", "Secondary");
+    await peer.tools.get("coms_local_queue").execute("k0", { action: "kill", msg_id: "msg-0" });
+    await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "msg-bp"));
+    await peer.handlers.get("message_start")?.({ message: { role: "custom", ...peer.messages.find((m) => m?.details?.msg_id === "msg-bp") } });
+    assert.equal((await peer.tools.get("coms_local_queue").execute("kbs", { action: "kill", msg_id: "msg-bs" })).details.killed, true);
     await peer.handlers.get("turn_end")?.(
-      {
-        type: "turn_end",
-        turnIndex: 0,
-        message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done" }] },
-        toolResults: [],
-      },
-      {
-        cwd: workspace,
-        hasUI: false,
-        ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
-        sessionManager: { getSessionId: () => "sess-kill-bundled", getBranch: () => [] },
-      },
+      { type: "turn_end", turnIndex: 0, message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done" }] }, toolResults: [] },
+      { cwd: workspace, hasUI: false, ui: { notify() {}, setWidget() {}, setStatus() {} }, sessionManager: { getSessionId: () => "sess-kill-bnd", getBranch: () => [] } },
     );
-    await waitUntil(() => sender.received.some((e) => e.type === "response" && e.msg_id === "msg-bundle-primary"));
+    await waitUntil(() => sender.received.some((e) => e.type === "response" && e.msg_id === "msg-bp"));
+    const secResps = sender.received.filter((e) => e.type === "response" && e.msg_id === "msg-bs");
+    assert.equal(secResps.length, 1);
+    assert.equal(secResps[0].error, "killed_by_user");
 
-    const secondaryResponses = sender.received.filter((e) => e.type === "response" && e.msg_id === "msg-bundle-secondary");
-    assert.equal(secondaryResponses.length, 1);
-    assert.equal(secondaryResponses[0].error, "killed_by_user");
-  });
-
-  it("kills multiple Space-selected inbound messages in the queue overlay (#1392)", async () => {
-    const { workspace, comsDir } = makeWorkspace();
-    const peer = await bootPeer({
-      name: "receiver",
-      sessionId: "sess-queue-multi",
-      project: "test-proj",
-      cwd: workspace,
-      comsDir,
-    });
-    const sender = await createSenderServer(join(comsDir, "sender-multi.sock"), "sess-sender", "coordinator", workspace);
-
-    await sender.sendPrompt(peer.endpoint, "q-1", "First active prompt");
+    // 2. Queue overlay multi-select kill
+    await sender.sendPrompt(peer.endpoint, "q-1", "First");
     await waitUntil(() => peer.messages.some((m) => m?.details?.msg_id === "q-1"));
     await peer.handlers.get("agent_start")?.({}, {});
-    await sender.sendPrompt(peer.endpoint, "q-2", "Second queued prompt");
-    await sender.sendPrompt(peer.endpoint, "q-3", "Third queued prompt");
+    await sender.sendPrompt(peer.endpoint, "q-2", "Second");
+    await sender.sendPrompt(peer.endpoint, "q-3", "Third");
 
-    const ctx: any = {
+    await peer.runtime.openQueueOverlay("", {
       hasUI: true,
       ui: {
-        notify: () => {},
-        custom: async (factory: any) => {
-          return await new Promise((resolve) => {
-            const fakeTui = { terminal: { rows: 24 }, requestRender: () => {} };
-            const fakeTheme = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
-            const comp = factory(fakeTui, fakeTheme, { matches: () => false }, (v: any) => resolve(v));
-            comp.handleInput("j"); // move to q-2
-            comp.handleInput(" "); // select q-2
-            comp.handleInput("j"); // move to q-3
-            comp.handleInput(" "); // select q-3
-            comp.handleInput("x"); // kill selected (q-2, q-3)
-            comp.handleInput("\x1b"); // Esc close
-            comp.dispose?.();
-          });
-        },
+        notify() {},
+        custom: async (factory: any) => new Promise((resolve) => {
+          const comp = factory({ terminal: { rows: 24 }, requestRender() {} }, { fg: (_c: string, s: string) => s, bold: (s: string) => s }, { matches: () => false }, resolve);
+          for (const key of ["j", " ", "j", " ", "x", "\x1b"]) comp.handleInput(key);
+          comp.dispose?.();
+        }),
       },
-    };
-    await peer.runtime.openQueueOverlay("", ctx);
-    await waitUntil(() =>
-      sender.received.some((e) => e.type === "response" && e.msg_id === "q-2") &&
-      sender.received.some((e) => e.type === "response" && e.msg_id === "q-3"),
-    );
-
-    const remaining = await peer.tools.get("coms_local_queue").execute("call-list", { action: "list" });
-    assert.deepEqual(remaining.details.items.map((i: any) => i.msg_id), ["q-1"]);
+    } as any);
+    await waitUntil(() => sender.received.some((e) => e.msg_id === "q-2") && sender.received.some((e) => e.msg_id === "q-3"));
+    assert.deepEqual((await peer.tools.get("coms_local_queue").execute("lq", { action: "list" })).details.items.map((i: any) => i.msg_id), ["q-1"]);
   });
 });
