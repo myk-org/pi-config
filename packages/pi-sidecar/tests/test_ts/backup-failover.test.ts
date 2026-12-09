@@ -961,8 +961,11 @@ describe("pi-sidecar backup-failover (#1580)", () => {
 
   it("SessionStore skips primary auto-return when the primary is unavailable, the context exceeds its window, or setModel throws", async () => {
     // Each variant: turn 1 fails over to the backup; turn 2 (past cooldown) must stay on backup.
-    const runVariant = async (name: string, setup: () => Promise<SessionStore>) => {
-      const store = await setup();
+    const runVariant = async (
+      name: string,
+      setup: () => Promise<{ store: SessionStore; afterTurn1?: () => void }>,
+    ) => {
+      const { store, afterTurn1 } = await setup();
       try {
         const sid = await store.create({
           provider: "anthropic",
@@ -972,6 +975,7 @@ describe("pi-sidecar backup-failover (#1580)", () => {
           backupModels: ["openai/gpt-4o"],
         });
         await store.prompt(sid, "turn 1");
+        afterTurn1?.();
         clockMs += 5 * 60_000;
         const turn2 = await store.prompt(sid, name === "context-window" ? "x".repeat(40_000) : "turn 2");
         assert.equal(turn2.text, "ran-on:openai/gpt-4o", `variant ${name} must stay on backup`);
@@ -984,44 +988,65 @@ describe("pi-sidecar backup-failover (#1580)", () => {
 
     let clockMs = 1_000_000;
 
-    // Primary disappears from the available models before cooldown expires.
+    // Primary disappears from available models after turn 1; primary would succeed if mistakenly tried on turn 2.
     await runVariant("unavailable", async () => {
+      let failedOnce = false;
       const available: BackupModelCandidate[] = [primaryModel(), backupModel()];
       const failover = makeFailoverStore({
         config: { enabled: true, backupModels: ["openai/gpt-4o"], cooldownMinutes: 5 },
         availableModels: available,
         primary: primaryModel(),
         now: () => clockMs,
-        failWhen: (spec) => spec.startsWith("anthropic"),
+        failWhen: (spec) => {
+          if (spec.startsWith("anthropic") && !failedOnce) {
+            failedOnce = true;
+            return true;
+          }
+          return false;
+        },
       });
-      available.splice(0, 1); // remove the primary before turn 2
-      return failover.store;
+      return { store: failover.store, afterTurn1: () => { available.splice(0, 1); } };
     });
 
     // Context grows past 90% of the (small) primary window: 40_000 chars ~= 10_000 tokens.
+    // Primary is healthy on turn 2 so an accidental switch back would return ran-on:anthropic.
     await runVariant("context-window", async () => {
+      let failedOnce = false;
       const smallPrimary = makeModel({ provider: "anthropic", id: "claude-opus-4-6", contextWindow: 10_000, reasoning: true });
       const failover = makeFailoverStore({
         config: { enabled: true, backupModels: ["openai/gpt-4o"], cooldownMinutes: 5 },
         availableModels: [smallPrimary, backupModel()],
         primary: smallPrimary,
         now: () => clockMs,
-        failWhen: (spec) => spec.startsWith("anthropic"),
+        failWhen: (spec) => {
+          if (spec.startsWith("anthropic") && !failedOnce) {
+            failedOnce = true;
+            return true;
+          }
+          return false;
+        },
       });
-      return failover.store;
+      return { store: failover.store };
     });
 
     // setModel throws while switching back to the primary.
     await runVariant("setModel-throws", async () => {
+      let failedOnce = false;
       const failover = makeFailoverStore({
         config: { enabled: true, backupModels: ["openai/gpt-4o"], cooldownMinutes: 5 },
         availableModels: [primaryModel(), backupModel()],
         primary: primaryModel(),
         now: () => clockMs,
-        failWhen: (spec) => spec.startsWith("anthropic"),
+        failWhen: (spec) => {
+          if (spec.startsWith("anthropic") && !failedOnce) {
+            failedOnce = true;
+            return true;
+          }
+          return false;
+        },
         setModelThrowsOnProvider: "anthropic",
       });
-      return failover.store;
+      return { store: failover.store };
     });
   });
 

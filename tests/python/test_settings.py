@@ -46,7 +46,8 @@ def _isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_get_settings_all_keys_return_values(_isolated_settings: Path) -> None:
     result = get_settings(())
     assert set(result.keys()) == set(SETTINGS_KEYS.keys())
-    assert all(v is not None for v in result.values())
+    for key, meta in SETTINGS_KEYS.items():
+        assert result[key] == meta["default"], f"default mismatch for {key}"
 
 
 def test_get_settings_specific_keys(_isolated_settings: Path) -> None:

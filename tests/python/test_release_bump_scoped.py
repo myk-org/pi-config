@@ -521,3 +521,29 @@ class TestBumpScopedLockfile:
         assert "uv lock" in captured.err
         # Version files were written anyway.
         assert read_version(scoped_repo, "package.json") == "1.1.0"
+
+
+class TestBumpScopedCli:
+    def test_cli_lockstep_and_json_noop(
+        self, tmp_path: Path, scoped_repo: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from click.testing import CliRunner
+
+        import myk_pi_tools.release.plan as plan_mod
+        from myk_pi_tools.release.commands import release
+
+        runner = CliRunner()
+        lockstep = tmp_path / "lockstep"
+        lockstep.mkdir()
+        assert runner.invoke(release, ["bump-scoped", "--repo", str(lockstep)]).exit_code == 1
+
+        published = {
+            ("npm", "poc"): "1.0.0",
+            ("pypi", "tools"): "1.0.0",
+            ("npm", "@org/sidecar"): "1.0.0",
+            ("pypi", "sidecar-client"): "1.0.0",
+        }
+        monkeypatch.setattr(plan_mod, "registry_version", lambda reg, name: published[(reg, name)])
+        result = runner.invoke(release, ["bump-scoped", "--repo", str(scoped_repo), "--json"])
+        assert result.exit_code == 0
+        assert json.loads(result.output)["status"] == "nothing-to-bump"

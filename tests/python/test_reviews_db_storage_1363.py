@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import sqlite3
 import stat
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -485,3 +487,14 @@ class TestUnifiedReviewDBOperations:
             assert matched[0]["title"] == "Validate user input before constructing SQLite URI"
         finally:
             conn.close()
+
+
+def test_importing_cli_skips_storage_and_sqlite_helpers() -> None:
+    code = (
+        "import sys, myk_pi_tools.cli; "
+        "heavy = ('sqlite3', 'myk_pi_tools.db.storage', "
+        "'myk_pi_tools.db.sqlite_helpers', 'myk_pi_tools.db.query'); "
+        "print(','.join(m for m in heavy if m in sys.modules))"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == ""

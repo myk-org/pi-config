@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from myk_pi_tools.release.plan import (
+    PackagePlan,
     ReleasePlanner,
     _find_anchor,
 )
@@ -652,6 +653,19 @@ class TestClickCommand:
         write_map(tmp_path, "not [ valid")
         result = CliRunner().invoke(release, ["plan", "--repo", str(tmp_path)])
         assert result.exit_code == 1
+
+    def test_command_unknown_force_exits_one(self, fixture_repo: Path) -> None:
+        from click.testing import CliRunner
+
+        from myk_pi_tools.release.commands import release
+
+        result = CliRunner().invoke(release, ["plan", "--repo", str(fixture_repo), "--force-package", "nope"])
+        assert result.exit_code == 1
+
+    def test_plan_to_dict_serializes_affected_flag(self) -> None:
+        d = PackagePlan(name="x", registry="npm", affected=True).to_dict()
+        assert d["name"] == "x"
+        assert d["affected"] is True
 
 
 class TestErroredPresentation:

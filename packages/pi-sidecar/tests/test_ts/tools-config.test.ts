@@ -6,9 +6,15 @@ import { isAbsolute, join } from "node:path";
 import { accessSync, statSync, writeFileSync, unlinkSync, rmSync } from "node:fs";
 
 import { resolveExtensionPath, resolveExtensionPathDetailed } from "../../src/provider-runtime.js";
-import { parseBody } from "../../src/index.js";
+import { DEFAULT_TOOLS, parseBody } from "../../src/index.js";
 import { createHttpToolExecutor, normalizeHttpToolConfig, type HttpToolConfig } from "../../src/http-tool-executor.js";
 import { makeTempDir } from "./helpers/temp-dirs.js";
+
+describe("DEFAULT_TOOLS", () => {
+  it("exports the expected fallback tool grant set", () => {
+    assert.deepEqual([...DEFAULT_TOOLS], ["read", "grep", "find", "ls", "bash"]);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // POST /sessions input validation (tools, custom_tools, scalar fields)

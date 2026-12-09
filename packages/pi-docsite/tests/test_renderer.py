@@ -477,6 +477,15 @@ def test_render_page_badge_uses_the_default_and_custom_labels() -> None:
     # The label used to be the literal "pi-config", so every vendored site rendered
     # a badge naming this repo while linking to the consumer's own repository.
     def page(badge_label: str | None = None) -> str:
+        if badge_label is None:
+            return render_page(
+                markdown_content="# T",
+                page_title="T",
+                project_name="p",
+                tagline="",
+                navigation=[],
+                current_slug="t",
+            )
         return render_page(
             markdown_content="# T",
             page_title="T",
@@ -484,7 +493,7 @@ def test_render_page_badge_uses_the_default_and_custom_labels() -> None:
             tagline="",
             navigation=[],
             current_slug="t",
-            **({"badge_label": badge_label} if badge_label is not None else {}),
+            badge_label=badge_label,
         )
 
     default_html = page()

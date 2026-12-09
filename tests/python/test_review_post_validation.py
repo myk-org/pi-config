@@ -149,7 +149,7 @@ def test_run_graphql_redacts_secret_crossing_preview_boundary(monkeypatch: pytes
     assert "[REDACTED]" in error
 
 
-@pytest.mark.parametrize("field", ["access_token", "client_secret"])
+@pytest.mark.parametrize("field", ["access_token", "client_secret", "api_key"])
 def test_run_graphql_redacts_common_response_secret_fields(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
     """Response secret fields are redacted even when they were not request variables."""
     secret = "response-only-secret"  # pragma: allowlist secret

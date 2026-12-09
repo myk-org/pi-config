@@ -507,3 +507,58 @@ def test_generation_failure_stub_with_frontmatter_excluded_from_ai_indexes(
     assert "broken.md" not in (docs / "llms.txt").read_text(encoding="utf-8")
     assert "Source: broken.md" not in (docs / "llms-full.txt").read_text(encoding="utf-8")
     assert (docs / "broken.html").is_file()
+
+
+def test_published_packages_declare_a_readme() -> None:
+    root = Path(__file__).resolve().parents[3]
+    for rel in ("packages/pi-docsite/pyproject.toml", "packages/pi-sidecar/pyproject.toml"):
+        data = tomllib.loads((root / rel).read_text(encoding="utf-8"))
+        readme = data["project"].get("readme")
+        assert readme, f"{rel} declares no readme, so its PyPI page has no description"
+        assert (root / rel).parent.joinpath(readme).is_file(), f"{rel} points at a missing {readme}"
+
+
+def test_review_notice_follows_a_parent_component_across_a_symlink(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    outside = tmp_path / "outside"
+    (outside / "site").mkdir(parents=True)
+    (outside / "site" / "alpha.md").write_text(FRONT + "# Alpha\n\nBody of alpha.\n", encoding="utf-8")
+    (outside / ".pr_agent.toml").write_text("[config]\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "docs").symlink_to(outside / "site")
+    monkeypatch.chdir(repo)
+
+    assert generate_docs.main(["--docs-dir", "docs/.."]) == 0
+    out = capsys.readouterr().out
+    assert '"*.html"' in out
+    assert ".." not in out
+
+    array = out.split("[ignore]\nglob = ", 1)[1].split("\n", 1)[0]
+    (outside / ".pr_agent.toml").write_text(f"[ignore]\nglob = {array}\n", encoding="utf-8")
+    assert generate_docs.main(["--docs-dir", "docs/.."]) == 0
+    assert "[ignore]" not in capsys.readouterr().out
+
+
+def test_review_notice_keeps_the_repo_when_the_dotdot_only_respells_the_path(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    outside = tmp_path / "outside"
+    (outside / "site").mkdir(parents=True)
+    (outside / "site" / "alpha.md").write_text(FRONT + "# Alpha\n\nBody of alpha.\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    (repo / "real").mkdir(parents=True)
+    (repo / "docs").symlink_to(outside / "site")
+    (repo / ".pr_agent.toml").write_text("[config]\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+
+    assert generate_docs.main(["--docs-dir", "real/../docs"]) == 0
+    out = capsys.readouterr().out
+    assert '"docs/*.html"' in out
+    assert str(tmp_path) not in out
+
+    array = out.split("[ignore]\nglob = ", 1)[1].split("\n", 1)[0]
+    (repo / ".pr_agent.toml").write_text(f"[ignore]\nglob = {array}\n", encoding="utf-8")
+    assert generate_docs.main(["--docs-dir", "real/../docs"]) == 0
+    assert "[ignore]" not in capsys.readouterr().out

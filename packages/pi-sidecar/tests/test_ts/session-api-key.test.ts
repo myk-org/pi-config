@@ -407,22 +407,25 @@ describe("session key HTTP validation", () => {
 
   it("returns a public capability without revealing ambient credentials", async () => {
     const ambient = process.env.OPENAI_API_KEY;
-    await withSidecar(async (port) => {
-      for (const configured of [false, true]) {
-        if (configured) process.env.OPENAI_API_KEY = secret;
-        else delete process.env.OPENAI_API_KEY;
-        const response = await fetch(`http://127.0.0.1:${port}/models/openai/status`);
-        const body = await response.text();
-        assert.equal(response.status, 200, body);
-        assert.equal(JSON.parse(body).supportsSessionApiKey, true);
-        assert.ok(!body.includes(secret) && !body.includes(escaped));
-      }
-      const unknown = await fetch(`http://127.0.0.1:${port}/models/totally-unknown-provider-xyz/status`);
-      assert.equal(unknown.status, 404);
-      assert.equal((await unknown.json()).supportsSessionApiKey, false);
-    });
-    if (ambient === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = ambient;
+    try {
+      await withSidecar(async (port) => {
+        for (const configured of [false, true]) {
+          if (configured) process.env.OPENAI_API_KEY = secret;
+          else delete process.env.OPENAI_API_KEY;
+          const response = await fetch(`http://127.0.0.1:${port}/models/openai/status`);
+          const body = await response.text();
+          assert.equal(response.status, 200, body);
+          assert.equal(JSON.parse(body).supportsSessionApiKey, true);
+          assert.ok(!body.includes(secret) && !body.includes(escaped));
+        }
+        const unknown = await fetch(`http://127.0.0.1:${port}/models/totally-unknown-provider-xyz/status`);
+        assert.equal(unknown.status, 404);
+        assert.equal((await unknown.json()).supportsSessionApiKey, false);
+      });
+    } finally {
+      if (ambient === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = ambient;
+    }
   });
 
   it("returns 400 for unknown models after successful empty discovery", async () => {

@@ -228,16 +228,29 @@ describe("POST /models/for-api-key", { concurrency: false }, () => {
     } finally { pageResponse = undefined; }
   });
 
-  it("rejects deeply encoded pagination credentials before another request", async () => {
+  it("rejects deeply encoded credentials in providerId, model fields, and pagination tokens", async () => {
     const nested = Array.from({ length: 8 }, (_, i) => i).reduce((value) => encodeURIComponent(value), keyA);
-    pageResponse = () => ({ models: [], nextPageToken: nested });
-    const before = received.length;
-    try {
-      const response = await request({ provider: "google", api_key: keyA });
-      assert.equal(response.status, 502, await response.clone().text());
-      assert.equal(received.length, before + 1);
-      noKey(await response.text(), keyA);
-    } finally { pageResponse = undefined; }
+
+    const badProvider = await request({ provider: nested, api_key: keyA });
+    assert.equal(badProvider.status, 400, await badProvider.clone().text());
+    noKey(await badProvider.text(), keyA);
+
+    upstreamBody = { data: [{ id: "safe-model" }, { id: `echo-${nested}` }, { id: "echo-name", name: nested }] };
+    const filtered = await request({ provider: "openai", api_key: keyA });
+    assert.equal(filtered.status, 200, await filtered.clone().text());
+    assert.deepEqual((await filtered.json()).models.map((m: { id: string }) => m.id), ["safe-model"]);
+
+    const overBoundToken = Array.from({ length: 34 }, (_, i) => i).reduce((value) => encodeURIComponent(value), "%41");
+    for (const badToken of [nested, overBoundToken, "%".repeat(200)]) {
+      pageResponse = () => ({ models: [], nextPageToken: badToken });
+      const before = received.length;
+      try {
+        const response = await request({ provider: "google", api_key: keyA });
+        assert.equal(response.status, 502, await response.clone().text());
+        assert.equal(received.length, before + 1);
+        noKey(await response.text(), keyA);
+      } finally { pageResponse = undefined; }
+    }
   });
 
   it("isolates concurrent credentials without changing GET /models or creating sessions", async () => {
@@ -539,21 +552,27 @@ describe("trustKeyScopedListing manifest flag", { concurrency: false }, () => {
     }
   });
 
-  it("rejects a flagged provider baseUrl with userinfo", async () => {
-    const dir = makeTempDir("sidecar-912-hygiene-userinfo-");
-    writeManifest(dir, { hygiene912: { baseUrl: "https://user:secret@hygiene.example.test/v1", // pragma: allowlist secret — synthetic URL, never fetched
-      api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
-      trustKeyScopedListing: true, models: [{ id: "static-only", name: "Static" }] } });
-    const store = await storeForDir(dir);
-    let outbound = 0;
-    const restore = refuseOutbound(() => { outbound++; });
-    try {
-      assert.equal((await store.getProviderStatus("hygiene912")).supportsSessionApiKey, true);
-      assert.deepEqual(await store.getModelsForApiKey("hygiene912", keyA), { models: [], modelListingSupported: false });
-      assert.equal(outbound, 0, "the credential must never reach a URL failing hygiene checks");
-    } finally {
-      restore();
-      await cleanup(store, dir);
+  it("rejects a flagged provider baseUrl with userinfo, query, or fragment", async () => {
+    for (const [name, baseUrl] of [
+      ["userinfo", "https://user:secret@hygiene.example.test/v1"], // pragma: allowlist secret — synthetic URL, never fetched
+      ["query", "https://hygiene.example.test/v1?x=1"],
+      ["hash", "https://hygiene.example.test/v1#frag"],
+    ] as const) {
+      const dir = makeTempDir(`sidecar-912-hygiene-${name}-`);
+      writeManifest(dir, { hygiene912: { baseUrl,
+        api: "openai-completions", apiKey: "unused-ambient", // pragma: allowlist secret — synthetic config
+        trustKeyScopedListing: true, models: [{ id: "static-only", name: "Static" }] } });
+      const store = await storeForDir(dir);
+      let outbound = 0;
+      const restore = refuseOutbound(() => { outbound++; });
+      try {
+        assert.equal((await store.getProviderStatus("hygiene912")).supportsSessionApiKey, true);
+        assert.deepEqual(await store.getModelsForApiKey("hygiene912", keyA), { models: [], modelListingSupported: false });
+        assert.equal(outbound, 0, `the credential must never reach a URL failing ${name} hygiene checks`);
+      } finally {
+        restore();
+        await cleanup(store, dir);
+      }
     }
   });
 

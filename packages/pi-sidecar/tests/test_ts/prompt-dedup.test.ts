@@ -996,6 +996,46 @@ describe("HTTP POST /sessions/:id/prompt deduplication (#1397)", () => {
     assert.match(conflict.json.error, /different message/i);
     assert.equal(fixture.getPromptCalls(), 1);
   });
+
+  it("returns 500 on rejected turn, retries with same request_id to 200, and replays cleanly", async () => {
+    const fixture = createTestFixture(async (message, emit, callIndex) => {
+      if (callIndex === 1) throw new Error("transient model failure");
+      emitStandardReply(emit, `reply-${callIndex}:${message}`);
+    });
+    const id = await fixture.createSession();
+
+    const failed = await invoke(fixture.handler, {
+      method: "POST",
+      url: `/sessions/${id}/prompt`,
+      headers: { "content-type": "application/json" },
+      body: { message: "please retry", request_id: "http-retry-1" },
+    });
+    assert.equal(failed.status, 500);
+    assert.match(String(failed.json?.error), /transient model failure/);
+    assert.equal(fixture.getPromptCalls(), 1);
+
+    const retried = await invoke(fixture.handler, {
+      method: "POST",
+      url: `/sessions/${id}/prompt`,
+      headers: { "content-type": "application/json" },
+      body: { message: "please retry", request_id: "http-retry-1" },
+    });
+    assert.equal(retried.status, 200);
+    assert.equal(retried.headers["x-request-id-replayed"], undefined);
+    assert.equal(retried.json.text, "reply-2:please retry");
+    assert.equal(fixture.getPromptCalls(), 2);
+
+    const replayed = await invoke(fixture.handler, {
+      method: "POST",
+      url: `/sessions/${id}/prompt`,
+      headers: { "content-type": "application/json" },
+      body: { message: "please retry", request_id: "http-retry-1" },
+    });
+    assert.equal(replayed.status, 200);
+    assert.equal(replayed.headers["x-request-id-replayed"], "true");
+    assert.equal(replayed.json.replayed, true);
+    assert.equal(fixture.getPromptCalls(), 2);
+  });
 });
 
 describe("prompt-dedup structured logging (#1397)", () => {

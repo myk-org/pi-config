@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import multiprocessing
 import os
 import sqlite3
@@ -482,6 +483,27 @@ def test_failed_directory_scan_preserves_existing_usage(tmp_path: Path, monkeypa
     assert stats["files_indexed"] == 1
     res = usage_db.query_usage(period="all", db_path=db_path)
     assert res["totals"]["cost_usd"] == pytest.approx(0.50)
+
+
+def test_unreadable_session_file_logs_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sessions_dir = tmp_path / "sessions" / "--workspace-warn--"
+    sessions_dir.mkdir(parents=True)
+    db_path = tmp_path / "usage.db"
+    (sessions_dir / "s.jsonl").write_text(
+        _session_header("s1", "/workspace/warn", "2026-05-10T09:00:00Z"),
+        encoding="utf-8",
+    )
+
+    def _fail_parse(*_args: Any, **_kwargs: Any) -> Any:
+        raise PermissionError("cannot read session file")
+
+    monkeypatch.setattr(usage_db, "_parse_file_delta", _fail_parse)
+    with caplog.at_level(logging.WARNING, logger="statuspage_usage_db"):
+        usage_db.sync_usage_db(db_path=db_path, sessions_dir=tmp_path / "sessions", force=True)
+
+    assert any("read_session_file_failed" in rec.getMessage() for rec in caplog.records)
 
 
 def test_day_bucketing_uses_local_timezone() -> None:

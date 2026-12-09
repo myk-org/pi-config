@@ -1612,8 +1612,13 @@ def test_find_rtk_bin_ignores_unrelated_rust_type_kit(monkeypatch: pytest.Monkey
 
 
 def test_install_qodo_runs_verified_script_with_clean_env_and_path_notice(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    import logging
+
     home = tmp_path / "home"
     install, seen = _setup_qodo_install_mocks(monkeypatch, home)
     monkeypatch.setenv("QODO_INSTALL_BASE", "https://evil.example")
@@ -1622,7 +1627,13 @@ def test_install_qodo_runs_verified_script_with_clean_env_and_path_notice(
     monkeypatch.setenv("QODO_AUTH_URL", "https://evil.example/auth")
     monkeypatch.setenv("QODO_VERSION", "9.9.9")
 
-    install.install_qodo()
+    with caplog.at_level(logging.WARNING, logger="install"):
+        install.install_qodo()
+
+    assert any(
+        r.levelno == logging.WARNING and "stripped inherited qodo override env vars" in r.message
+        for r in caplog.records
+    )
 
     assert seen[0][0][0] == "sh"
     assert seen[0][1]["stdin"] is subprocess.DEVNULL
