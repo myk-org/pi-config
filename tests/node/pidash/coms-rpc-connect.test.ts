@@ -157,8 +157,8 @@ describe("isPidashConnectableCtx & registration identity (#1470)", () => {
       assert.equal(tuiReg.comsProject, undefined);
 
       registerPidash(hStop.pi, { reconnectPollIntervalMs: 30 });
-      const stopReg1 = waitForFrame(sockets, (p) => p.type === "register" && p.comsName === "lead");
-      const stopCtx = makeCtx("tui");
+      const stopCtx = makeCtx("tui", { cwd: "/tmp/stop-peer-cwd" });
+      const stopReg1 = waitForFrame(sockets, (p) => p.type === "register" && p.cwd === stopCtx.cwd && p.comsName === "lead");
       hStop.emitPi("session_start", { reason: "startup" }, stopCtx);
       await stopReg1;
 
@@ -167,14 +167,22 @@ describe("isPidashConnectableCtx & registration identity (#1470)", () => {
       assert.equal((await updP).comsProject, null);
 
       const secondRegP = new Promise<Record<string, unknown>>((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error("peer did not reconnect")), 3000);
-        t.unref();
-        sockets.once("connection", (socket) => {
+        const onConn = (socket: import("ws").WebSocket) => {
           socket.on("message", (raw) => {
             const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
-            if (parsed.type === "register") { clearTimeout(t); resolve(parsed); }
+            if (parsed.type === "register" && parsed.cwd === stopCtx.cwd) {
+              clearTimeout(t);
+              sockets.off("connection", onConn);
+              resolve(parsed);
+            }
           });
-        });
+        };
+        const t = setTimeout(() => {
+          sockets.off("connection", onConn);
+          reject(new Error("stopped peer did not reconnect"));
+        }, 3000);
+        t.unref();
+        sockets.on("connection", onConn);
       });
       for (const c of sockets.clients) c.terminate();
       hStop.emitPi("tool_result", { toolName: "read" }, stopCtx);

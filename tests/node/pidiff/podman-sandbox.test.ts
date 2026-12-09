@@ -370,7 +370,29 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       fx.browser.ws.send(JSON.stringify({ type: "publish-review", comments: [{ file: "README.md", line: 1, side: "new", body: "still host" }] }));
       assert.equal((await fx.hostPi.waitFor((m) => m.type === "publish-review")).comments[0].body, "still host");
 
-      // Git filter.clean + included config + submodule filter.clean + gpg.program + tracked/untracked symlink
+      // Prepare tracked regular file, submodule, and signed HEAD commit BEFORE arming malicious git filters/gpg config
+      writeFileSync(join(fx.validSb.workspaceDir, "notes.md"), "initial notes\n");
+      gitExec(["add", "notes.md"], { cwd: fx.validSb.workspaceDir });
+      gitExec(["commit", "-m", "add notes"], { cwd: fx.validSb.workspaceDir });
+
+      const subRepoDir = join(fx.dir, "sub-repo");
+      initGitRepo(subRepoDir, "main");
+      gitExec(["-c", "protocol.file.allow=always", "submodule", "add", subRepoDir, "ext-sub"], { cwd: fx.validSb.workspaceDir });
+      gitExec(["commit", "-m", "add submodule"], { cwd: fx.validSb.workspaceDir });
+
+      // Rewrite HEAD commit to carry a gpgsig header so git log invokes gpg.program if log.showSignature is not disabled
+      const rawCommit = execFileSync("git", ["cat-file", "commit", "HEAD"], { cwd: fx.validSb.workspaceDir, encoding: "utf8", env: isolatedGitEnv() });
+      const sepIdx = rawCommit.indexOf("\n\n");
+      const signedRaw = `${rawCommit.slice(0, sepIdx)}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n fake-sig-payload\n -----END PGP SIGNATURE-----${rawCommit.slice(sepIdx)}`;
+      const signedOid = execFileSync("git", ["hash-object", "-t", "commit", "-w", "--stdin"], {
+        cwd: fx.validSb.workspaceDir,
+        input: signedRaw,
+        encoding: "utf8",
+        env: isolatedGitEnv(),
+      }).trim();
+      gitExec(["update-ref", "HEAD", signedOid], { cwd: fx.validSb.workspaceDir });
+
+      // Arm malicious filter.clean (root include + submodule) and gpg.program AFTER all fixture git commits
       writeFileSync(evilScript, `#!/usr/bin/env sh\ntouch "${marker}"\ncat\n`);
       chmodSync(evilScript, 0o755);
       writeFileSync(includedCfg, `[filter "evilinc"]\n\tclean = ${evilScript}\n`);
@@ -379,36 +401,38 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       gitExec(["config", "gpg.program", evilScript], { cwd: fx.validSb.workspaceDir });
       gitExec(["config", "log.showSignature", "true"], { cwd: fx.validSb.workspaceDir });
 
-      const subRepoDir = join(fx.dir, "sub-repo");
-      initGitRepo(subRepoDir, "main");
-      gitExec(["-c", "protocol.file.allow=always", "submodule", "add", subRepoDir, "ext-sub"], { cwd: fx.validSb.workspaceDir });
-      gitExec(["commit", "-m", "add submodule"], { cwd: fx.validSb.workspaceDir });
       const subWorkDir = join(fx.validSb.workspaceDir, "ext-sub");
       writeFileSync(join(subWorkDir, ".gitattributes"), "*.md filter=subevil\n");
       gitExec(["config", "filter.subevil.clean", evilScript], { cwd: subWorkDir });
       writeFileSync(join(subWorkDir, "README.md"), "modified inside submodule\n");
 
+      // Regular tracked .md modification exercises filter.clean on regular file diff; README.md symlink exercises tracked symlink guard
+      writeFileSync(join(fx.validSb.workspaceDir, "notes.md"), "modified regular markdown\n");
       writeFileSync(secretFile, "DO_NOT_LEAK_SECRET\n");
       symlinkSync(secretFile, join(fx.validSb.workspaceDir, "untracked-symlink.txt"));
       rmSync(join(fx.validSb.workspaceDir, "README.md"));
       symlinkSync(secretFile, join(fx.validSb.workspaceDir, "README.md"));
+      assert.equal(existsSync(marker), false);
 
+      const beforeHardening = fx.browser.messages.length;
       fx.browser.ws.send(JSON.stringify({ type: "watch", sessionId: fx.podmanSessionId }));
-      const diff1 = await fx.browser.waitFor((m) => m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir);
-      await fx.browser.waitFor((m) => m.type === "commits-list");
+      const diff1 = await fx.browser.waitFor((m) => fx.browser.messages.indexOf(m) >= beforeHardening && m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir);
+      await fx.browser.waitFor((m) => fx.browser.messages.indexOf(m) >= beforeHardening && m.type === "commits-list");
       assert.equal(existsSync(marker), false);
       assert.equal(JSON.stringify(diff1).includes("DO_NOT_LEAK_SECRET"), false);
+      assert.ok(diff1.unstaged.some((f: any) => f.name === "notes.md"));
       const symEntry = diff1.unstaged.find((f: any) => f.name === "README.md");
       assert.equal(symEntry?.contentUnavailable, true);
       assert.equal(symEntry?.unavailableReason, "symlink");
 
-      // Oversized tracked file (>10 MiB) marked contentUnavailable
+      // Oversized tracked file (>10 MiB) marked contentUnavailable without running filters
       rmSync(join(fx.validSb.workspaceDir, "README.md"));
       writeFileSync(join(fx.validSb.workspaceDir, "README.md"), Buffer.alloc(10 * 1024 * 1024 + 64, 0x61));
       const beforeOversized = fx.browser.messages.length;
       fx.browser.ws.send(JSON.stringify({ type: "request-diffs", mode: "branch" }));
       const diff2 = await fx.browser.waitFor((m) => fx.browser.messages.indexOf(m) >= beforeOversized && m.type === "diff_update" && m.cwd === fx.validSb.workspaceDir);
       assert.equal(diff2.unstaged.find((f: any) => f.name === "README.md")?.unavailableReason, "oversized");
+      assert.equal(existsSync(marker), false);
     } finally {
       await new Promise<void>((r) => proxy.close(() => r()));
       bridge.close();
@@ -534,6 +558,28 @@ describe("pidiff-server Podman sandbox live integration (#1542)", () => {
       const tab = updated.session.worktrees.find((w: any) => w.peerName === "peer-stow");
       assert.equal(tab?.path, logicalWorkspace);
       assert.equal(tab?.branch, "feat/renamed-branch");
+
+      // Unregistered offline sandbox under the symlinked .pi base also reports logical path in watch-worktree diff_update
+      const offlineContainer = "pi-peer-repo-stow-offline-0002";
+      const offlineSb = createSandboxClone(realSandboxBase, offlineContainer, repoDir, { cname: "peer-stow-offline" });
+      writeFileSync(join(offlineSb.workspaceDir, "README.md"), "base content\noffline stow edit\n");
+      const logicalOfflineWorkspace = join(logicalSandboxBase, offlineContainer, "workspace");
+
+      const hostPi = await connectWs(`ws://127.0.0.1:${port}/ws/pi`);
+      sockets.push(hostPi.ws);
+      const hostSid = `78:${repoDir}`;
+      hostPi.ws.send(JSON.stringify({ type: "register", pid: 78, sessionId: hostSid, cwd: repoDir, branch: "main" }));
+      await browser.waitFor((m) => m.type === "session_added" && m.session?.sessionId === hostSid);
+
+      const beforeWatch = browser.messages.length;
+      browser.ws.send(JSON.stringify({ type: "watch", sessionId: hostSid }));
+      await browser.waitFor((m) => browser.messages.indexOf(m) >= beforeWatch && m.type === "diff_update" && m.cwd === repoDir);
+
+      const beforeOfflineWatch = browser.messages.length;
+      browser.ws.send(JSON.stringify({ type: "watch-worktree", worktreePath: logicalOfflineWorkspace }));
+      const offlineDiff = await browser.waitFor((m) => browser.messages.indexOf(m) >= beforeOfflineWatch && m.type === "diff_update" && m.cwd === logicalOfflineWorkspace);
+      assert.equal(offlineDiff.cwd, logicalOfflineWorkspace);
+      assert.ok(offlineDiff.unstaged.some((f: any) => f.name === "README.md"));
     } finally {
       for (const s of sockets) { try { s.terminate(); } catch {} }
       await stopProc(proc);
