@@ -71,31 +71,17 @@ function writeProviderExtension(dir: string, extName: string, providerId: string
 }
 
 describe("resolveInternalAgentDir", () => {
-  it("explicit option wins over env var", () => {
-    log.debug("testing explicit option precedence over PI_SIDECAR_AGENT_DIR");
+  it("resolves precedence: explicit option > PI_SIDECAR_AGENT_DIR > default; blank env is ignored", () => {
+    log.debug("testing resolveInternalAgentDir precedence chain");
     withAgentDirEnv("/from-env", () => {
       assert.equal(resolveInternalAgentDir("/explicit/dir"), "/explicit/dir");
-    });
-  });
-
-  it("env var wins over default", () => {
-    log.debug("testing PI_SIDECAR_AGENT_DIR precedence over default");
-    withAgentDirEnv("/from-env", () => {
       assert.equal(resolveInternalAgentDir(), "/from-env");
     });
-  });
-
-  it("empty or whitespace env var is ignored", () => {
-    log.debug("testing empty/whitespace PI_SIDECAR_AGENT_DIR falls back to default");
     for (const value of ["", "   ", "\t"]) {
       withAgentDirEnv(value, () => {
         assert.equal(resolveInternalAgentDir(), INTERNAL_AGENT_DIR);
       });
     }
-  });
-
-  it("resolves the default when nothing is set", () => {
-    log.debug("testing default resolution with no option and no env");
     withAgentDirEnv(undefined, () => {
       assert.equal(resolveInternalAgentDir(), "/tmp/pi-sidecar-agent");
     });
@@ -203,59 +189,27 @@ describe("readSettingsSeed", () => {
     }
   });
 
-  it("returns {} when settings.json is missing", () => {
-    log.debug("testing readSettingsSeed falls back to {} for a missing settings.json");
+  it("returns {} for missing, unparseable, non-object, or absent settings.json", () => {
+    log.debug("testing readSettingsSeed fallbacks");
     const dir = makeTempDir("sidecar-settings-902-");
     try {
-      assert.deepEqual(readSettingsSeed(dir), {});
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("returns {} when settings.json is unparseable", () => {
-    log.debug("testing readSettingsSeed falls back to {} for an unparseable settings.json");
-    const dir = makeTempDir("sidecar-settings-902-");
-    try {
+      assert.deepEqual(readSettingsSeed(dir), {}, "missing settings.json");
       writeFileSync(join(dir, "settings.json"), "{ not json");
-      assert.deepEqual(readSettingsSeed(dir), {});
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("returns {} when settings.json is not a JSON object", () => {
-    log.debug("testing readSettingsSeed falls back to {} for a non-object settings.json");
-    const dir = makeTempDir("sidecar-settings-902-");
-    try {
+      assert.deepEqual(readSettingsSeed(dir), {}, "unparseable settings.json");
       writeFileSync(join(dir, "settings.json"), JSON.stringify(["not", "an", "object"]));
-      assert.deepEqual(readSettingsSeed(dir), {});
+      assert.deepEqual(readSettingsSeed(dir), {}, "non-object settings.json");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("returns {} when no agent dir is given", () => {
-    log.debug("testing readSettingsSeed falls back to {} without an agent dir");
-    assert.deepEqual(readSettingsSeed(undefined), {});
+    assert.deepEqual(readSettingsSeed(undefined), {}, "no agent dir");
   });
 });
 
 describe("createSessionSettingsManager settings seeding", () => {
-  it("seeds settings from the startup snapshot seed object", () => {
-    log.debug("testing the settings manager applies the seed object");
-    const manager = createSessionSettingsManager({ defaultProvider: "foo" });
-    assert.equal(manager.getDefaultProvider(), "foo");
-  });
-
-  it("uses empty settings for an empty seed", () => {
-    log.debug("testing the settings manager defaults without a seed");
-    const manager = createSessionSettingsManager();
-    assert.equal(manager.getDefaultProvider(), undefined);
-  });
-
-  it("keeps compaction disabled even when the seed enables it", () => {
-    log.debug("testing compaction stays disabled regardless of the seed");
+  it("seeds settings from the snapshot, defaults empty, and keeps compaction disabled", () => {
+    log.debug("testing the settings manager seed handling");
+    assert.equal(createSessionSettingsManager({ defaultProvider: "foo" }).getDefaultProvider(), "foo");
+    assert.equal(createSessionSettingsManager().getDefaultProvider(), undefined);
     const manager = createSessionSettingsManager({ compaction: { enabled: true } });
     assert.equal(manager.getSettings().compaction?.enabled, false);
   });

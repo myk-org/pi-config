@@ -37,15 +37,11 @@ function createTestStore(options: InMemoryProviderRuntimeOptions = {}): {
 }
 
 describe("SessionStore (in-memory runtime adapter)", () => {
-  it("is not ready before any discovery has run", () => {
-    const { store } = createTestStore();
+  it("refreshModels() marks ready and returns the mocked catalog, hitting runtime refresh on every call", async () => {
+    const { store, runtime } = createTestStore();
     assert.equal(store.ready, false);
     assert.equal(store.discoveryError, null);
     assert.equal(store.count(), 0);
-  });
-
-  it("refreshModels() marks ready and returns the mocked available catalog", async () => {
-    const { store, runtime } = createTestStore();
 
     const models = await store.refreshModels();
     assert.equal(store.ready, true);
@@ -53,6 +49,10 @@ describe("SessionStore (in-memory runtime adapter)", () => {
     assert.equal(models.length, runtime.available.length);
     assert.ok(models.every((m: DiscoveredModel) => m.provider === "google"));
     assert.equal(runtime.refreshCalls, 1);
+
+    const second = await store.refreshModels();
+    assert.equal(second.length, models.length);
+    assert.equal(runtime.refreshCalls, 2);
   });
 
   it("refreshModels() returns an empty available catalog without treating it as failure", async () => {
@@ -71,40 +71,23 @@ describe("SessionStore (in-memory runtime adapter)", () => {
     assert.equal(google.modelCount, 1);
   });
 
-  it("refreshModels() hits runtime refresh on repeated calls", async () => {
-    const { store, runtime } = createTestStore();
-
-    const first = await store.refreshModels();
-    const second = await store.refreshModels();
-    assert.equal(second.length, first.length);
-    assert.equal(runtime.refreshCalls, 2);
-    assert.equal(store.discoveryError, null);
-  });
-
-  it("getModels() matches the most recent refreshModels() snapshot", async () => {
-    const { store } = createTestStore();
-
+  it("getModels() matches the latest refresh snapshot, triggers discovery when not ready, and coalesces concurrent calls", async () => {
+    let { store } = createTestStore();
     const refreshed = await store.refreshModels();
     const listed = await store.getModels();
     assert.deepEqual(
       listed.map((m: DiscoveredModel) => m.id).sort(),
       refreshed.map((m: DiscoveredModel) => m.id).sort(),
     );
-  });
 
-  it("getModels() triggers discovery when store is not yet ready", async () => {
-    const { store } = createTestStore();
-
+    ({ store } = createTestStore());
     assert.equal(store.ready, false);
-    const listed = await store.getModels();
+    const discovered = await store.getModels();
     assert.equal(store.ready, true);
-    assert.ok(listed.length >= 1);
-  });
+    assert.ok(discovered.length >= 1);
 
-  it("concurrent getModels() before ready share one refreshModels pass", async () => {
-    const { store, runtime } = createTestStore();
-
-    const [a, b] = await Promise.all([store.getModels(), store.getModels()]);
+    const { store: concurrentStore, runtime } = createTestStore();
+    const [a, b] = await Promise.all([concurrentStore.getModels(), concurrentStore.getModels()]);
     assert.deepEqual(
       a.map((m: DiscoveredModel) => m.id).sort(),
       b.map((m: DiscoveredModel) => m.id).sort(),
@@ -112,7 +95,7 @@ describe("SessionStore (in-memory runtime adapter)", () => {
     assert.equal(runtime.refreshCalls, 1);
   });
 
-  it("getProviderStatus() reports a registered builtin provider with a positive model count", async () => {
+  it("getProviderStatus() reports registered builtins and unknown providers", async () => {
     const { store } = createTestStore();
     await store.refreshModels();
     const status = await store.getProviderStatus("google");
@@ -120,14 +103,11 @@ describe("SessionStore (in-memory runtime adapter)", () => {
     assert.equal(status.registered, true);
     assert.ok(status.modelCount > 0);
     assert.ok(status.authStatus && typeof status.authStatus.configured === "boolean");
-  });
 
-  it("getProviderStatus() reports registered=false and modelCount=0 for an unknown provider", async () => {
-    const { store } = createTestStore();
-    const status = await store.getProviderStatus("totally-unknown-provider-xyz");
-    assert.equal(status.registered, false);
-    assert.equal(status.modelCount, 0);
-    assert.equal(status.supportsSessionApiKey, false);
+    const unknown = await store.getProviderStatus("totally-unknown-provider-xyz");
+    assert.equal(unknown.registered, false);
+    assert.equal(unknown.modelCount, 0);
+    assert.equal(unknown.supportsSessionApiKey, false);
   });
 
   it("create() rejects an unknown builtin model", async () => {
@@ -402,9 +382,10 @@ describe("SessionStore (in-memory runtime adapter)", () => {
    * null instead of accumulating a numeric zero.
    *
    * A provider can still report a real turn cost for such a model, so a
-   * *positive* total must always be kept.
+   * *positive* total must always be kept. Token accounting is independent of
+   * pricing: withholding an unknown cost must not disturb the token counts.
    */
-  it("prompt() distinguishes unknown pricing from a reported zero", async () => {
+  it("prompt() distinguishes unknown pricing from a reported zero while keeping token counts intact", async () => {
     const priced = await promptWithReportedCost(true, 0.42);
     assert.equal(priced.usage.cost_usd, 0.42, "a priced model reports its cost");
 
@@ -421,6 +402,14 @@ describe("SessionStore (in-memory runtime adapter)", () => {
       1.75,
       "a driver-reported positive cost must survive even when catalog pricing is unknown",
     );
+
+    for (const pricingKnown of [true, false]) {
+      const result = await promptWithReportedCost(pricingKnown, 0);
+      assert.equal(result.usage.input_tokens, 10, `input tokens intact (pricingKnown=${pricingKnown})`);
+      assert.equal(result.usage.output_tokens, 4, `output tokens intact (pricingKnown=${pricingKnown})`);
+      assert.equal(result.usage.cache_read_tokens, 3, `cache reads intact (pricingKnown=${pricingKnown})`);
+      assert.equal(result.usage.cache_write_tokens, 2, `cache writes intact (pricingKnown=${pricingKnown})`);
+    }
   });
 
   /**
@@ -444,97 +433,49 @@ describe("SessionStore (in-memory runtime adapter)", () => {
   });
 
   /**
-   * Token accounting is independent of pricing: withholding an unknown cost must
-   * not disturb the token counts, for either a priced or an unknown-priced model.
-   */
-  it("prompt() keeps token counts intact regardless of pricing", async () => {
-    for (const pricingKnown of [true, false]) {
-      const result = await promptWithReportedCost(pricingKnown, 0);
-      assert.equal(result.usage.input_tokens, 10, `input tokens intact (pricingKnown=${pricingKnown})`);
-      assert.equal(result.usage.output_tokens, 4, `output tokens intact (pricingKnown=${pricingKnown})`);
-      assert.equal(result.usage.cache_read_tokens, 3, `cache reads intact (pricingKnown=${pricingKnown})`);
-      assert.equal(result.usage.cache_write_tokens, 2, `cache writes intact (pricingKnown=${pricingKnown})`);
-    }
-  });
-
-  /**
    * A prompt can mix a turn whose cost the driver reported with a turn whose zero
-   * report means unknowable. The accumulated amount is then a floor, not a total,
-   * and `cost_partial` must say so rather than let a partial figure read as complete.
+   * report means unknowable (or a turn that omits cost entirely). The accumulated
+   * amount is then a floor, not a total, and `cost_partial` must say so rather
+   * than let a partial figure read as complete.
    */
-  it("prompt() flags a cost as partial when an unknown turn contributes nothing", async () => {
-    let emit: (event: unknown) => void = () => {};
-    const { store } = createTestStore({
-      ready: true,
-      allowAnyModel: true,
-      sessionFactory: () => ({
-        session: {
-          subscribe: (cb: (event: unknown) => void) => {
-            emit = cb;
-            return () => {};
+  it("prompt() flags a cost as partial when an unknown turn reports zero or no cost at all", async () => {
+    for (const unknownTurn of [
+      { usage: { input: 5, output: 2, cost: { total: 0 } } },
+      { usage: { input: 5, output: 2 } },
+    ]) {
+      let emit: (event: unknown) => void = () => {};
+      const { store } = createTestStore({
+        ready: true,
+        allowAnyModel: true,
+        sessionFactory: () => ({
+          session: {
+            subscribe: (cb: (event: unknown) => void) => {
+              emit = cb;
+              return () => {};
+            },
+            prompt: async () => {
+              emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "a" } });
+              emit({ type: "agent_end", messages: [
+                { role: "assistant", content: [{ type: "text", text: "a" }], usage: { input: 5, output: 2, cost: { total: 2.5 } } },
+                { role: "assistant", content: [{ type: "text", text: "b" }], ...unknownTurn },
+              ] });
+            },
+            dispose: () => {},
+            abort: async () => {},
           },
-          prompt: async () => {
-            emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "a" } });
-            emit({ type: "agent_end", messages: [
-              { role: "assistant", content: [{ type: "text", text: "a" }], usage: { input: 5, output: 2, cost: { total: 1.25 } } },
-              { role: "assistant", content: [{ type: "text", text: "b" }], usage: { input: 5, output: 2, cost: { total: 0 } } },
-            ] });
-          },
-          dispose: () => {},
-          abort: async () => {},
-        },
-        pricingKnown: false,
-      }),
-    });
-    const id = await store.create({
-      provider: "test",
-      model: "test",
-      systemPrompt: "partial cost test",
-      cwd: "/tmp/job-pricing",
-    });
-    const result = await store.prompt(id, "hi") as { usage: { cost_usd: number | null; cost_partial: boolean } };
-    assert.equal(result.usage.cost_usd, 1.25, "the reported amount is kept");
-    assert.equal(result.usage.cost_partial, true, "but the total is only a lower bound");
-  });
-
-  /**
-   * An unknown-priced turn may omit cost entirely rather than report zero. That
-   * turn's spend is equally unknowable, so it must mark the total partial too —
-   * otherwise a mixed prompt returns a lower bound flagged as complete.
-   */
-  it("prompt() flags a cost as partial when an unknown turn reports no cost at all", async () => {
-    let emit: (event: unknown) => void = () => {};
-    const { store } = createTestStore({
-      ready: true,
-      allowAnyModel: true,
-      sessionFactory: () => ({
-        session: {
-          subscribe: (cb: (event: unknown) => void) => {
-            emit = cb;
-            return () => {};
-          },
-          prompt: async () => {
-            emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "a" } });
-            emit({ type: "agent_end", messages: [
-              { role: "assistant", content: [{ type: "text", text: "a" }], usage: { input: 5, output: 2, cost: { total: 2.5 } } },
-              { role: "assistant", content: [{ type: "text", text: "b" }], usage: { input: 5, output: 2 } },
-            ] });
-          },
-          dispose: () => {},
-          abort: async () => {},
-        },
-        pricingKnown: false,
-      }),
-    });
-    const id = await store.create({
-      provider: "test",
-      model: "test",
-      systemPrompt: "omitted cost test",
-      cwd: "/tmp/job-pricing",
-    });
-    const result = await store.prompt(id, "hi") as { usage: { cost_usd: number | null; cost_partial: boolean } };
-    assert.equal(result.usage.cost_usd, 2.5, "the reported amount is kept");
-    assert.equal(result.usage.cost_partial, true, "an omitted cost is unknown, so the total is a lower bound");
+          pricingKnown: false,
+        }),
+      });
+      const id = await store.create({
+        provider: "test",
+        model: "test",
+        systemPrompt: "partial cost test",
+        cwd: "/tmp/job-pricing",
+      });
+      const result = await store.prompt(id, "hi") as { usage: { cost_usd: number | null; cost_partial: boolean } };
+      assert.equal(result.usage.cost_usd, 2.5, "the reported amount is kept");
+      assert.equal(result.usage.cost_partial, true, "an unknown turn makes the total a lower bound");
+    }
   });
 
   /**
@@ -546,15 +487,13 @@ describe("SessionStore (in-memory runtime adapter)", () => {
    * so. A catalog all-zero cost means the opposite: the price is known to be
    * zero (an OpenRouter `:free` variant), which must report as a real $0.
    */
-  it("hasKnownPricing() reads the model's price metadata", () => {
+  it("hasKnownPricing() reads the model's price metadata and trusts the unknown marker over numeric values", () => {
     assert.equal(hasKnownPricing({ cost: { input: 0, output: 0.000003, cacheRead: 0, cacheWrite: 0 } }), true,
       "any priced component means the price is known");
     assert.equal(hasKnownPricing({ cost: {} }), false, "price metadata with no component means unknown");
     assert.equal(hasKnownPricing({}), false, "absent price metadata means unknown");
     assert.equal(hasKnownPricing(undefined), false, "an absent model means unknown");
-  });
 
-  it("hasKnownPricing() trusts the unknown marker over the numeric value", () => {
     const fabricated = { cost: { input: 2, output: 6, cacheRead: 0, cacheWrite: 0 } };
     (fabricated as Record<symbol, unknown>)[Symbol.for("pi-config.pricingUnknown")] = true;
     assert.equal(hasKnownPricing(fabricated), false,
@@ -565,19 +504,25 @@ describe("SessionStore (in-memory runtime adapter)", () => {
     assert.equal(hasKnownPricing(sourced), true, "only a true marker withholds the price");
   });
 
+  /** Find a catalog model matching a predicate across all builtin providers. */
+  function findCatalogModel(predicate: (prices: number[]) => boolean) {
+    return builtinProviders()
+      .flatMap((provider) => provider.getModels().map((model) => ({ provider: provider.id, model })))
+      .find(({ model }) => predicate(Object.values(model.cost ?? {})));
+  }
+
   /**
    * An unmarked all-zero cost is authoritative only when pi-ai's generated
    * catalog declares that model free. Pi's provider composer fills a models.json
    * definition that omits `cost` with zeros and marks nothing, so an unmarked
    * zero cost with no catalog entry behind it is unknown spend, not free spend.
+   * Sharing a free catalog model's provider and id is not evidence of anything:
+   * the catalog check also verifies the model still points at the catalog's api
+   * and endpoint, and a zero-filled cost must never stand in for a catalog price
+   * the catalog publishes as non-zero.
    */
-  it("hasKnownPricing() accepts an all-zero cost only from the generated catalog", () => {
-    const catalogFree = builtinProviders()
-      .flatMap((provider) => provider.getModels().map((model) => ({ provider: provider.id, model })))
-      .find(({ model }) => {
-        const prices = Object.values(model.cost ?? {});
-        return prices.length > 0 && prices.every((value) => value === 0);
-      });
+  it("hasKnownPricing() accepts an all-zero cost only from the generated catalog it still matches", () => {
+    const catalogFree = findCatalogModel((prices) => prices.length > 0 && prices.every((value) => value === 0));
     assert.ok(catalogFree, "pi-ai ships at least one genuinely free catalog model");
     assert.equal(
       hasKnownPricing({
@@ -590,66 +535,7 @@ describe("SessionStore (in-memory runtime adapter)", () => {
       true,
       "a catalog free model, as the runtime resolves it, is a known $0",
     );
-
-    assert.equal(
-      hasKnownPricing({
-        provider: "my-custom-gateway",
-        id: "some-model",
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      }),
-      false,
-      "a models.json / custom-provider model with Pi-supplied zeros is unknown, not free",
-    );
-
-    assert.equal(
-      hasKnownPricing({
-        provider: "openrouter",
-        id: "definitely-not-a-real-model-id",
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      }),
-      false,
-      "an all-zero cost with no catalog entry behind it stays unknown",
-    );
-  });
-
-  it("hasKnownPricing() keeps a priced model known regardless of catalog membership", () => {
-    assert.equal(
-      hasKnownPricing({
-        provider: "my-custom-gateway",
-        id: "some-model",
-        cost: { input: 2, output: 6, cacheRead: 0, cacheWrite: 0 },
-      }),
-      true,
-      "a positive component is authoritative on its own",
-    );
-  });
-
-    /**
-   * Sharing a free catalog model's provider and id is not evidence of anything:
-   * pi's provider composer fills an omitted cost with zeros, so the catalog check
-   * also verifies the model still points at the catalog's api and endpoint.
-   */
-  it("hasKnownPricing() rejects an unpriced override of a free catalog model", () => {
-    const catalogFree = builtinProviders()
-      .flatMap((provider) => provider.getModels().map((model) => ({ provider: provider.id, model })))
-      .find(({ model }) => {
-        const prices = Object.values(model.cost ?? {});
-        return prices.length > 0 && prices.every((value) => value === 0);
-      });
-    assert.ok(catalogFree, "pi-ai ships at least one genuinely free catalog model");
     const { provider: providerId, model } = catalogFree;
-
-    assert.equal(
-      hasKnownPricing({
-        provider: providerId,
-        id: model.id,
-        api: model.api,
-        baseUrl: model.baseUrl,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      }),
-      true,
-      "the catalog's own free entry is a known $0",
-    );
     assert.equal(
       hasKnownPricing({
         provider: providerId,
@@ -666,12 +552,8 @@ describe("SessionStore (in-memory runtime adapter)", () => {
       false,
       "without the api and endpoint, the identifier alone is not proof of provenance",
     );
-  });
 
-  it("hasKnownPricing() rejects an unpriced override of a priced catalog model", () => {
-    const priced = builtinProviders()
-      .flatMap((provider) => provider.getModels().map((model) => ({ provider: provider.id, model })))
-      .find(({ model }) => Object.values(model.cost ?? {}).some((value) => value > 0));
+    const priced = findCatalogModel((prices) => prices.some((value) => value > 0));
     assert.ok(priced, "pi-ai ships priced models");
     assert.equal(
       hasKnownPricing({
@@ -683,6 +565,25 @@ describe("SessionStore (in-memory runtime adapter)", () => {
       }),
       false,
       "a zero-filled cost must never stand in for a catalog price the catalog publishes as non-zero",
+    );
+
+    assert.equal(
+      hasKnownPricing({
+        provider: "my-custom-gateway",
+        id: "some-model",
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      }),
+      false,
+      "a models.json / custom-provider model with Pi-supplied zeros is unknown, not free",
+    );
+    assert.equal(
+      hasKnownPricing({
+        provider: "my-custom-gateway",
+        id: "some-model",
+        cost: { input: 2, output: 6, cacheRead: 0, cacheWrite: 0 },
+      }),
+      true,
+      "a positive component is authoritative on its own, regardless of catalog membership",
     );
   });
 

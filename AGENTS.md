@@ -30,7 +30,7 @@
    `prek run --all-files` + `tox` + `typecheck` right before committing). Use `tox` (plus `prek run --all-files` when linters
    have not run) for non-commit full-repo verification.
 2. Update docs when code/features change:
-   - New, changed, or removed feature/command/tool → `docs/features.md` + `README.md` feature table (sync enforced by `tests/python/test_features_doc.py`);
+   - New, changed, or removed feature/command/tool → `docs/features.md` + `README.md` feature table;
      new prompt template → `docs/features.md` + `README.md` prompt table; new CLI tool/dep → `docs/features.md` + `README.md` tools table.
    - New/modified extension module → `contributing/repo-structure.md`; new/removed agent → `contributing/repo-structure.md` +
      `rules/10-agent-routing.md` + `rules/50-agent-bug-reporting.md`; dev workflow → `DEVELOPMENT.md`.

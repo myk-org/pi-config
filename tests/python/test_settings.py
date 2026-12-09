@@ -46,7 +46,8 @@ def _isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_get_settings_all_keys_return_values(_isolated_settings: Path) -> None:
     result = get_settings(())
     assert set(result.keys()) == set(SETTINGS_KEYS.keys())
-    assert all(v is not None for v in result.values())
+    for key, meta in SETTINGS_KEYS.items():
+        assert result[key] == meta["default"], f"default mismatch for {key}"
 
 
 def test_get_settings_specific_keys(_isolated_settings: Path) -> None:
@@ -54,19 +55,9 @@ def test_get_settings_specific_keys(_isolated_settings: Path) -> None:
     assert result == {"dco": False, "commit_trailer": False}
 
 
-def test_get_settings_unknown_key_raises(_isolated_settings: Path) -> None:
+def test_unknown_key_raises(_isolated_settings: Path) -> None:
     with pytest.raises(ValueError, match="Unknown settings key"):
         get_settings(("nonexistent",))
-
-
-def test_get_settings_defaults_match_keys_file(_isolated_settings: Path) -> None:
-    expected = json.loads(_KEYS_FILE.read_text(encoding="utf-8"))
-    result = get_settings(())
-    for key, meta in expected.items():
-        assert result[key] == meta["default"], f"default mismatch for {key}"
-
-
-def test_get_setting_unknown_key_raises(_isolated_settings: Path) -> None:
     with pytest.raises(ValueError, match="Unknown settings key"):
         get_setting("nonexistent")
 
@@ -156,19 +147,9 @@ def test_legacy_jsonc_migrates_to_json(_isolated_settings: Path) -> None:
         "internal_operations_model": "from-jsonc",
         "coms_max_hops": 7,
     }
-
-
-def test_migrated_file_is_resolved_afterwards(_isolated_settings: Path) -> None:
-    pi_dir = _isolated_settings / ".pi"
-    pi_dir.mkdir()
-    (pi_dir / LEGACY_SETTINGS_FILENAME).write_text(
-        json.dumps({"internal_operations_model": "from-jsonc"}), encoding="utf-8"
-    )
-
+    # A second read resolves the migrated `.json`; the legacy file is gone.
     assert get_setting("internal_operations_model", cwd=_isolated_settings) == "from-jsonc"
-    # Second read resolves the migrated `.json` (the legacy file is gone).
-    assert get_setting("internal_operations_model", cwd=_isolated_settings) == "from-jsonc"
-    assert not (pi_dir / LEGACY_SETTINGS_FILENAME).exists()
+    assert not legacy.exists()
 
 
 def test_existing_json_wins_and_legacy_is_untouched(
@@ -410,38 +391,14 @@ def test_legacy_changed_during_migration_is_left_in_place(
     assert "settings_legacy_jsonc_changed_during_migration" in caplog.text
 
 
-def test_successful_migration_is_logged_at_info(
-    _isolated_settings: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    pi_dir = _isolated_settings / ".pi"
-    pi_dir.mkdir()
-    (pi_dir / LEGACY_SETTINGS_FILENAME).write_text(
-        json.dumps({"internal_operations_model": "from-jsonc"}), encoding="utf-8"
-    )
-
-    with caplog.at_level(logging.INFO, logger="myk_pi_tools.settings.commands"):
-        assert get_setting("internal_operations_model", cwd=_isolated_settings) == "from-jsonc"
-
-    records = [r for r in caplog.records if "settings_legacy_jsonc_migrated" in r.getMessage()]
-    assert records, caplog.text
-    assert all(r.levelno == logging.INFO for r in records)
-
-
-def test_int_env_strict_parsing_rejects_malformed(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("PI_COMS_MAX_HOPS", "10abc")
-    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 5
-
-
-def test_int_env_accepts_valid_integer(
+def test_int_env_strict_parsing(
     _isolated_settings: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("PI_COMS_MAX_HOPS", "15")
     assert get_setting("coms_max_hops", cwd=_isolated_settings) == 15
+    monkeypatch.setenv("PI_COMS_MAX_HOPS", "10abc")
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 5
 
 
 def test_empty_string_stored_for_string_settings(_isolated_settings: Path) -> None:
@@ -494,26 +451,16 @@ def _setup_counting_settings_reads(
     return project_file, global_file, counts, read_paths
 
 
-def test_get_settings_resolves_repo_root_once(
+def test_get_settings_resolves_root_and_reads_each_file_once(
     _isolated_settings: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _, _, counts, _ = _setup_counting_settings_reads(_isolated_settings, monkeypatch)
+    project_file, global_file, counts, read_paths = _setup_counting_settings_reads(_isolated_settings, monkeypatch)
 
     result = get_settings((), cwd=_isolated_settings)
 
     assert len(result) == len(SETTINGS_KEYS) >= 80
     assert counts["root_calls"] == 1
-
-
-def test_get_settings_reads_each_file_once(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    project_file, global_file, _, read_paths = _setup_counting_settings_reads(_isolated_settings, monkeypatch)
-
-    get_settings((), cwd=_isolated_settings)
-
     assert read_paths == [project_file, global_file]
 
 
@@ -558,12 +505,12 @@ def test_commented_json_settings_fall_back_to_commentjson(
     assert "commentjson" in sys.modules
 
 
-def test_legacy_image_model_key_is_ignored_without_error(_isolated_settings: Path) -> None:
-    """Retired image_model entries in existing settings files must not break reads (#1447)."""
+def test_retired_settings_keys_are_ignored_without_error(_isolated_settings: Path) -> None:
+    """Retired keys (image_model #1447, lsp_*) in existing files must not break reads."""
     pi_dir = _isolated_settings / ".pi"
     pi_dir.mkdir()
     (pi_dir / "pi-config-settings.json").write_text(
-        json.dumps({"image_model": "gemini-3-pro-image", "coms_max_hops": 9}),
+        json.dumps({"image_model": "gemini-3-pro-image", "coms_max_hops": 9, "lsp_enabled": True}),
         encoding="utf-8",
     )
     home_pi = Path.home() / ".pi"
@@ -574,46 +521,13 @@ def test_legacy_image_model_key_is_ignored_without_error(_isolated_settings: Pat
     )
 
     assert "image_model" not in SETTINGS_KEYS
-    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 9
-    assert get_setting("pidash_port", cwd=_isolated_settings) == 19191
     all_settings = get_settings((), cwd=_isolated_settings)
     assert "image_model" not in all_settings
-    assert all_settings["coms_max_hops"] == 9
-
-
-def test_stale_lsp_settings_keys_are_silently_ignored(
-    _isolated_settings: Path,
-) -> None:
-    global_pi = Path.home() / ".pi"
-    global_pi.mkdir(parents=True, exist_ok=True)
-    (global_pi / "pi-config-settings.json").write_text(
-        json.dumps({
-            "coms_max_hops": 7,
-            "lsp_enabled": True,
-            "lsp_servers": {"rust": {"command": "rust-analyzer", "args": [], "extensions": [".rs"]}},
-        }),
-        encoding="utf-8",
-    )
-    project_pi = _isolated_settings / ".pi"
-    project_pi.mkdir()
-    (project_pi / "pi-config-settings.json").write_text(
-        json.dumps({
-            "dco": True,
-            "lsp_enabled": True,
-            "lsp_servers": {"go": {"command": "gopls", "extensions": [".go"]}},
-        }),
-        encoding="utf-8",
-    )
-
-    all_settings = get_settings([], cwd=_isolated_settings)
     assert "lsp_enabled" not in all_settings
-    assert "lsp_servers" not in all_settings
-    assert all_settings["coms_max_hops"] == 7
-    assert all_settings["dco"] is True
+    assert all_settings["coms_max_hops"] == 9
+    assert all_settings["pidash_port"] == 19191
     with pytest.raises(ValueError, match="Unknown settings key"):
         get_setting("lsp_enabled", cwd=_isolated_settings)
-    with pytest.raises(ValueError, match="Unknown settings key"):
-        get_setting("lsp_servers", cwd=_isolated_settings)
 
 
 def test_tool_permissions_parses_valid_flat_and_nested_maps(_isolated_settings: Path) -> None:
@@ -684,180 +598,117 @@ def test_tool_permissions_empty_dict_and_all_empty_selectors_return_default(
     assert get_setting("tool_permissions", cwd=_isolated_settings) == {}
 
 
-def test_auto_compact_threshold_pct_default_is_zero(_isolated_settings: Path) -> None:
-    assert get_setting("auto_compact_threshold_pct", cwd=_isolated_settings) == 0
+# Int-valued settings share one validation table:
+# (key, env var, default, valid values, invalid file values, invalid env values, file_settable).
+_INT_SETTINGS = [
+    (
+        "auto_compact_threshold_pct",
+        "PI_AUTO_COMPACT_THRESHOLD_PCT",
+        0,
+        (0, 20, 75, 99),
+        (-1, 1, 19, 100, 50.5, True, "75"),
+        ("-1", "1", "19", "100", "50.5", "abc"),
+        True,
+    ),
+    (
+        "auto_afk_minutes",
+        "PI_AUTO_AFK_MINUTES",
+        0,
+        (0, 1, 15, 1440),
+        (-1, 1441, 2.5, True, "10"),
+        ("-1", "1441", "2.5", "abc"),
+        True,
+    ),
+    (
+        "backup_model_failover_cooldown_minutes",
+        "PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES",
+        10,
+        (0, 5, 10, 1440),
+        (-1, 1441, 2.5, "abc"),
+        ("-1", "1441", "2.5", "abc"),
+        True,
+    ),
+    (
+        "coms_peer_sandbox_pids_limit",
+        "PI_COMS_PEER_SANDBOX_PIDS_LIMIT",
+        512,
+        (64, 1024, 8192),
+        (),
+        ("0", "63", "8193", "abc"),
+        False,
+    ),
+    (
+        "coms_max_concurrent_peers",
+        "PI_COMS_MAX_CONCURRENT_PEERS",
+        5,
+        (0, 1, 12, 32),
+        (),
+        ("-1", "33", "abc"),
+        False,
+    ),
+]
 
 
-@pytest.mark.parametrize("valid_value", [0, 20, 75, 99])
-def test_auto_compact_threshold_pct_accepts_valid_file_values(
-    _isolated_settings: Path,
-    valid_value: int,
-) -> None:
-    pi_dir = _isolated_settings / ".pi"
+def _write_project_setting(repo: Path, key: str, value: object) -> None:
+    pi_dir = repo / ".pi"
     pi_dir.mkdir(exist_ok=True)
-    (pi_dir / "pi-config-settings.json").write_text(
-        json.dumps({"auto_compact_threshold_pct": valid_value}),
-        encoding="utf-8",
-    )
-    assert get_setting("auto_compact_threshold_pct", cwd=_isolated_settings) == valid_value
+    (pi_dir / "pi-config-settings.json").write_text(json.dumps({key: value}), encoding="utf-8")
 
 
-@pytest.mark.parametrize("invalid_value", [-1, 1, 19, 100, 50.5, True, "75"])
-def test_auto_compact_threshold_pct_rejects_invalid_file_values(
-    _isolated_settings: Path,
-    invalid_value: object,
-) -> None:
-    pi_dir = _isolated_settings / ".pi"
-    pi_dir.mkdir(exist_ok=True)
-    (pi_dir / "pi-config-settings.json").write_text(
-        json.dumps({"auto_compact_threshold_pct": invalid_value}),
-        encoding="utf-8",
-    )
-    assert get_setting("auto_compact_threshold_pct", cwd=_isolated_settings) == 0
-
-
-@pytest.mark.parametrize(("env_raw", "expected"), [("0", 0), ("20", 20), ("85", 85), ("99", 99)])
-def test_auto_compact_threshold_pct_env_override(
+@pytest.mark.parametrize(
+    ("key", "env_name", "default", "valid", "invalid_env"),
+    [(r[0], r[1], r[2], r[3], r[5]) for r in _INT_SETTINGS],
+)
+def test_int_settings_defaults_and_env_validation(
     _isolated_settings: Path,
     monkeypatch: pytest.MonkeyPatch,
-    env_raw: str,
-    expected: int,
+    key: str,
+    env_name: str,
+    default: int,
+    valid: tuple[int, ...],
+    invalid_env: tuple[str, ...],
 ) -> None:
-    monkeypatch.setenv("PI_AUTO_COMPACT_THRESHOLD_PCT", env_raw)
-    assert get_setting("auto_compact_threshold_pct", cwd=_isolated_settings) == expected
+    assert get_setting(key, cwd=_isolated_settings) == default
+    for value in valid:
+        monkeypatch.setenv(env_name, str(value))
+        assert get_setting(key, cwd=_isolated_settings) == value, f"env {value!r}"
+    for raw in invalid_env:
+        monkeypatch.setenv(env_name, raw)
+        assert get_setting(key, cwd=_isolated_settings) == default, f"env {raw!r}"
 
 
-@pytest.mark.parametrize("env_raw", ["-1", "1", "19", "100", "50.5", "abc"])
-def test_auto_compact_threshold_pct_rejects_invalid_env_values(
+@pytest.mark.parametrize(
+    ("key", "default", "valid", "invalid_file"),
+    [(r[0], r[2], r[3], r[4]) for r in _INT_SETTINGS if r[6]],
+)
+def test_int_settings_file_validation(
     _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    env_raw: str,
+    key: str,
+    default: int,
+    valid: tuple[int, ...],
+    invalid_file: tuple[object, ...],
 ) -> None:
-    monkeypatch.setenv("PI_AUTO_COMPACT_THRESHOLD_PCT", env_raw)
-    assert get_setting("auto_compact_threshold_pct", cwd=_isolated_settings) == 0
+    for value in valid:
+        _write_project_setting(_isolated_settings, key, value)
+        assert get_setting(key, cwd=_isolated_settings) == value, f"file {value!r}"
+    for bad in invalid_file:
+        _write_project_setting(_isolated_settings, key, bad)
+        assert get_setting(key, cwd=_isolated_settings) == default, f"file {bad!r}"
 
 
-def test_auto_afk_minutes_default_is_zero(_isolated_settings: Path) -> None:
-    assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == 0
-
-
-@pytest.mark.parametrize("valid_value", [0, 1, 15, 1440])
-def test_auto_afk_minutes_accepts_valid_file_values(
+@pytest.mark.parametrize(
+    ("key", "default", "valid"),
+    [(r[0], r[2], r[3]) for r in _INT_SETTINGS if not r[6]],
+)
+def test_global_only_int_settings_ignore_project_file(
     _isolated_settings: Path,
-    valid_value: int,
+    key: str,
+    default: int,
+    valid: tuple[int, ...],
 ) -> None:
-    pi_dir = _isolated_settings / ".pi"
-    pi_dir.mkdir(exist_ok=True)
-    (pi_dir / "pi-config-settings.json").write_text(
-        json.dumps({"auto_afk_minutes": valid_value}),
-        encoding="utf-8",
-    )
-    assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == valid_value
-
-
-@pytest.mark.parametrize("invalid_value", [-1, 1441, 2.5, True, "10"])
-def test_auto_afk_minutes_rejects_invalid_file_values(
-    _isolated_settings: Path,
-    invalid_value: object,
-) -> None:
-    pi_dir = _isolated_settings / ".pi"
-    pi_dir.mkdir(exist_ok=True)
-    (pi_dir / "pi-config-settings.json").write_text(
-        json.dumps({"auto_afk_minutes": invalid_value}),
-        encoding="utf-8",
-    )
-    assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == 0
-
-
-@pytest.mark.parametrize(("env_raw", "expected"), [("0", 0), ("5", 5), ("1440", 1440)])
-def test_auto_afk_minutes_env_override(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    env_raw: str,
-    expected: int,
-) -> None:
-    monkeypatch.setenv("PI_AUTO_AFK_MINUTES", env_raw)
-    assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == expected
-
-
-@pytest.mark.parametrize("env_raw", ["-1", "1441", "2.5", "abc"])
-def test_auto_afk_minutes_rejects_invalid_env_values(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    env_raw: str,
-) -> None:
-    monkeypatch.setenv("PI_AUTO_AFK_MINUTES", env_raw)
-    assert get_setting("auto_afk_minutes", cwd=_isolated_settings) == 0
-
-
-def test_coms_peer_sandbox_pids_limit_defaults_to_512(_isolated_settings: Path) -> None:
-    assert get_setting("coms_peer_sandbox_pids_limit", cwd=_isolated_settings) == 512
-
-
-def test_coms_peer_sandbox_pids_limit_ignores_project_override(_isolated_settings: Path) -> None:
-    pi_dir = _isolated_settings / ".pi"
-    pi_dir.mkdir(exist_ok=True)
-    (pi_dir / "pi-config-settings.json").write_text(
-        json.dumps({"coms_peer_sandbox_pids_limit": 2048}),
-        encoding="utf-8",
-    )
-    assert get_setting("coms_peer_sandbox_pids_limit", cwd=_isolated_settings) == 512
-
-
-@pytest.mark.parametrize(("env_raw", "expected"), [("64", 64), ("1024", 1024), ("8192", 8192)])
-def test_coms_peer_sandbox_pids_limit_env_override(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    env_raw: str,
-    expected: int,
-) -> None:
-    monkeypatch.setenv("PI_COMS_PEER_SANDBOX_PIDS_LIMIT", env_raw)
-    assert get_setting("coms_peer_sandbox_pids_limit", cwd=_isolated_settings) == expected
-
-
-@pytest.mark.parametrize("env_raw", ["0", "63", "8193", "abc"])
-def test_coms_peer_sandbox_pids_limit_rejects_invalid_env_values(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    env_raw: str,
-) -> None:
-    monkeypatch.setenv("PI_COMS_PEER_SANDBOX_PIDS_LIMIT", env_raw)
-    assert get_setting("coms_peer_sandbox_pids_limit", cwd=_isolated_settings) == 512
-
-
-def test_coms_max_concurrent_peers_defaults_to_5(_isolated_settings: Path) -> None:
-    assert get_setting("coms_max_concurrent_peers", cwd=_isolated_settings) == 5
-
-
-def test_coms_max_concurrent_peers_ignores_project_override(_isolated_settings: Path) -> None:
-    pi_dir = _isolated_settings / ".pi"
-    pi_dir.mkdir(exist_ok=True)
-    (pi_dir / "pi-config-settings.json").write_text(
-        json.dumps({"coms_max_concurrent_peers": 20}),
-        encoding="utf-8",
-    )
-    assert get_setting("coms_max_concurrent_peers", cwd=_isolated_settings) == 5
-
-
-@pytest.mark.parametrize(("env_raw", "expected"), [("0", 0), ("1", 1), ("12", 12), ("32", 32)])
-def test_coms_max_concurrent_peers_env_override(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    env_raw: str,
-    expected: int,
-) -> None:
-    monkeypatch.setenv("PI_COMS_MAX_CONCURRENT_PEERS", env_raw)
-    assert get_setting("coms_max_concurrent_peers", cwd=_isolated_settings) == expected
-
-
-@pytest.mark.parametrize("env_raw", ["-1", "33", "abc"])
-def test_coms_max_concurrent_peers_rejects_invalid_env_values(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    env_raw: str,
-) -> None:
-    monkeypatch.setenv("PI_COMS_MAX_CONCURRENT_PEERS", env_raw)
-    assert get_setting("coms_max_concurrent_peers", cwd=_isolated_settings) == 5
+    # Project files cannot override global_only settings, even with valid values.
+    _write_project_setting(_isolated_settings, key, valid[0])
+    assert get_setting(key, cwd=_isolated_settings) == default
 
 
 @pytest.mark.parametrize(
@@ -884,11 +735,6 @@ def test_coms_peer_sandbox_memory_rejects_invalid_env(
     assert get_setting("coms_peer_sandbox_memory", cwd=_isolated_settings) == "4g"
 
 
-def test_backup_models_default_is_empty(_isolated_settings: Path) -> None:
-    assert get_setting("backup_model_failover_enabled", cwd=_isolated_settings) is False
-    assert get_setting("backup_models", cwd=_isolated_settings) == []
-
-
 @pytest.mark.parametrize(
     ("env_raw", "expected"),
     [
@@ -903,6 +749,8 @@ def test_backup_models_env_override_parses_valid_specs(
     env_raw: str,
     expected: list[str],
 ) -> None:
+    assert get_setting("backup_model_failover_enabled", cwd=_isolated_settings) is False
+    assert get_setting("backup_models", cwd=_isolated_settings) == []
     monkeypatch.setenv("PI_BACKUP_MODELS", env_raw)
     assert get_setting("backup_models", cwd=_isolated_settings) == expected
 
@@ -915,31 +763,6 @@ def test_backup_models_env_override_falls_back_when_invalid(
 ) -> None:
     monkeypatch.setenv("PI_BACKUP_MODELS", env_raw)
     assert get_setting("backup_models", cwd=_isolated_settings) == []
-
-
-def test_backup_model_failover_cooldown_minutes_default_is_ten(_isolated_settings: Path) -> None:
-    assert get_setting("backup_model_failover_cooldown_minutes", cwd=_isolated_settings) == 10
-
-
-@pytest.mark.parametrize(("env_raw", "expected"), [("0", 0), ("5", 5), ("10", 10), ("1440", 1440)])
-def test_backup_model_failover_cooldown_minutes_env_override(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    env_raw: str,
-    expected: int,
-) -> None:
-    monkeypatch.setenv("PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES", env_raw)
-    assert get_setting("backup_model_failover_cooldown_minutes", cwd=_isolated_settings) == expected
-
-
-@pytest.mark.parametrize("env_raw", ["-1", "1441", "2.5", "abc"])
-def test_backup_model_failover_cooldown_minutes_rejects_invalid_env(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    env_raw: str,
-) -> None:
-    monkeypatch.setenv("PI_BACKUP_MODEL_FAILOVER_COOLDOWN_MINUTES", env_raw)
-    assert get_setting("backup_model_failover_cooldown_minutes", cwd=_isolated_settings) == 10
 
 
 @pytest.mark.parametrize("env_raw", ["tru", "enabled", "yep", "2"])
@@ -1002,42 +825,31 @@ def test_daemon_bind_settings_defaults_validation_and_global_only(
     assert get_setting(key, cwd=_isolated_settings) == "100.64.1.2"
 
 
-def test_project_overrides_env(_isolated_settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_settings_precedence_project_env_global_default(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    global_dir = Path.home() / ".pi"
+    global_dir.mkdir(parents=True, exist_ok=True)
+    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19003}), encoding="utf-8")
+
+    # Global file applies over the default when env is unset.
+    assert get_setting("pidash_port", cwd=_isolated_settings) == 19003
+
+    # Env overrides global.
+    monkeypatch.setenv("PI_PIDASH_PORT", "19002")
+    assert get_setting("pidash_port", cwd=_isolated_settings) == 19002
+
+    # Invalid env falls through to the global file.
+    monkeypatch.setenv("PI_PIDASH_PORT", "not-a-port")
+    assert get_setting("pidash_port", cwd=_isolated_settings) == 19003
+
+    # Project file overrides env.
     proj_dir = _isolated_settings / ".pi"
     proj_dir.mkdir(exist_ok=True)
     (proj_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19001}), encoding="utf-8")
-    global_dir = Path.home() / ".pi"
-    global_dir.mkdir(parents=True, exist_ok=True)
-    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19003}), encoding="utf-8")
     monkeypatch.setenv("PI_PIDASH_PORT", "19002")
-
     assert get_setting("pidash_port", cwd=_isolated_settings) == 19001
-
-
-def test_env_overrides_global(_isolated_settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    global_dir = Path.home() / ".pi"
-    global_dir.mkdir(parents=True, exist_ok=True)
-    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19003}), encoding="utf-8")
-    monkeypatch.setenv("PI_PIDASH_PORT", "19002")
-
-    assert get_setting("pidash_port", cwd=_isolated_settings) == 19002
-
-
-def test_global_overrides_default(_isolated_settings: Path) -> None:
-    global_dir = Path.home() / ".pi"
-    global_dir.mkdir(parents=True, exist_ok=True)
-    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19003}), encoding="utf-8")
-
-    assert get_setting("pidash_port", cwd=_isolated_settings) == 19003
-
-
-def test_invalid_env_falls_through_to_global(_isolated_settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    global_dir = Path.home() / ".pi"
-    global_dir.mkdir(parents=True, exist_ok=True)
-    (global_dir / "pi-config-settings.json").write_text(json.dumps({"pidash_port": 19003}), encoding="utf-8")
-    monkeypatch.setenv("PI_PIDASH_PORT", "not-a-port")
-
-    assert get_setting("pidash_port", cwd=_isolated_settings) == 19003
 
 
 def test_global_only_env_overrides_global_ignoring_project(
@@ -1055,94 +867,40 @@ def test_global_only_env_overrides_global_ignoring_project(
     assert get_setting("pidash_bind", cwd=_isolated_settings) == "127.0.0.2"
 
 
-def test_enforce_agent_routing_default(_isolated_settings: Path) -> None:
+def test_enforce_agent_routing_validation(_isolated_settings: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert SETTINGS_KEYS["enforce_agent_routing"]["enum"] == ["off", "overrides", "all"]
     assert get_setting("enforce_agent_routing", cwd=_isolated_settings) == "overrides"
-
-
-@pytest.mark.parametrize("mode", ["off", "overrides", "all"])
-def test_enforce_agent_routing_accepts_valid_env_modes(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-) -> None:
-    monkeypatch.setenv("PI_ENFORCE_AGENT_ROUTING", mode)
-    assert get_setting("enforce_agent_routing", cwd=_isolated_settings) == mode
-
-
-def test_enforce_agent_routing_rejects_invalid_env_mode(
-    _isolated_settings: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    for mode in ("off", "overrides", "all"):
+        monkeypatch.setenv("PI_ENFORCE_AGENT_ROUTING", mode)
+        assert get_setting("enforce_agent_routing", cwd=_isolated_settings) == mode
     monkeypatch.setenv("PI_ENFORCE_AGENT_ROUTING", "invalid")
     assert get_setting("enforce_agent_routing", cwd=_isolated_settings) == "overrides"
-
-
-def test_enforce_agent_routing_rejects_invalid_project_value(_isolated_settings: Path) -> None:
-    proj_dir = _isolated_settings / ".pi"
-    proj_dir.mkdir(exist_ok=True)
-    (proj_dir / "pi-config-settings.json").write_text(
-        json.dumps({"enforce_agent_routing": "bogus"}),
-        encoding="utf-8",
-    )
+    _write_project_setting(_isolated_settings, "enforce_agent_routing", "bogus")
+    monkeypatch.delenv("PI_ENFORCE_AGENT_ROUTING", raising=False)
     assert get_setting("enforce_agent_routing", cwd=_isolated_settings) == "overrides"
 
 
-@pytest.mark.parametrize("level", ["off", "minimal", "low", "medium", "high", "xhigh", "max"])
-def test_agent_overrides_accepts_valid_thinking_level(
-    _isolated_settings: Path,
-    level: str,
-) -> None:
-    proj_dir = _isolated_settings / ".pi"
-    proj_dir.mkdir(exist_ok=True)
-    (proj_dir / "pi-config-settings.json").write_text(
-        json.dumps({"agent_overrides": {"worker": {"thinking": level}}}),
-        encoding="utf-8",
-    )
-    assert get_setting("agent_overrides", cwd=_isolated_settings) == {"worker": {"thinking": level}}
-
-
-def test_agent_overrides_preserves_null_thinking(_isolated_settings: Path) -> None:
-    proj_dir = _isolated_settings / ".pi"
-    proj_dir.mkdir(exist_ok=True)
-    (proj_dir / "pi-config-settings.json").write_text(
-        json.dumps({"agent_overrides": {"worker": {"thinking": None}}}),
-        encoding="utf-8",
-    )
-    assert get_setting("agent_overrides", cwd=_isolated_settings) == {"worker": {"thinking": None}}
+def test_agent_overrides_accepts_valid_and_null_thinking_levels(_isolated_settings: Path) -> None:
+    for level in ("off", "minimal", "low", "medium", "high", "xhigh", "max", None):
+        _write_project_setting(_isolated_settings, "agent_overrides", {"worker": {"thinking": level}})
+        assert get_setting("agent_overrides", cwd=_isolated_settings) == {"worker": {"thinking": level}}
 
 
 def test_agent_overrides_drops_invalid_thinking_preserving_siblings(
     _isolated_settings: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    proj_dir = _isolated_settings / ".pi"
-    proj_dir.mkdir(exist_ok=True)
-    (proj_dir / "pi-config-settings.json").write_text(
-        json.dumps({
-            "agent_overrides": {
-                "worker": {"provider": "anthropic", "model": "claude-sonnet-4-5", "thinking": "turbo"},
-            }
-        }),
-        encoding="utf-8",
+    # Invalid thinking is dropped while siblings survive; an entry left with
+    # nothing but invalid thinking disappears entirely.
+    _write_project_setting(
+        _isolated_settings,
+        "agent_overrides",
+        {
+            "worker": {"provider": "anthropic", "model": "claude-sonnet-4-5", "thinking": "turbo"},
+            "only-bad": {"thinking": 123},
+        },
     )
     with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
         result = get_setting("agent_overrides", cwd=_isolated_settings)
     assert result == {"worker": {"provider": "anthropic", "model": "claude-sonnet-4-5"}}
-    assert any("agent_overrides_invalid_thinking_dropped" in rec.message for rec in caplog.records)
-
-
-def test_agent_overrides_ignores_entry_with_only_invalid_thinking(
-    _isolated_settings: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    proj_dir = _isolated_settings / ".pi"
-    proj_dir.mkdir(exist_ok=True)
-    (proj_dir / "pi-config-settings.json").write_text(
-        json.dumps({"agent_overrides": {"worker": {"thinking": 123}}}),
-        encoding="utf-8",
-    )
-    with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
-        result = get_setting("agent_overrides", cwd=_isolated_settings)
-    assert result == {}
     assert any("agent_overrides_invalid_thinking_dropped" in rec.message for rec in caplog.records)

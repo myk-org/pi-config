@@ -13,6 +13,41 @@ const INDEX = [
 	{ slug: "config", title: "Configuration", content: "Everything is a flag." },
 ];
 
+// How each failure class is explained to the reader. Permanent client errors
+// must not send the reader round a retry loop that never ends; transient ones
+// must get retry advice. A failing server says nothing about the index file
+// itself, so no status gets "rebuild" advice the reader cannot act on.
+interface StatusCase {
+	status: number;
+	requires: RegExp;
+	forbidden: RegExp[];
+}
+
+const UNRECOVERABLE: number[] = [401, 403, 400, 410];
+const TRANSIENT: number[] = [408, 429, 500, 503];
+
+const STATUS_CASES: StatusCase[] = [
+	{ status: 404, requires: /not found/i, forbidden: [/No results found/] },
+	...UNRECOVERABLE.map(
+		(status): StatusCase => ({
+			status,
+			requires: /access/i,
+			forbidden: [/Try again/i],
+		}),
+	),
+	// 408 and 429 are the explicit exceptions in the client range: both clear on
+	// their own, so they get the retry message, not the access one.
+	...TRANSIENT.map(
+		(status): StatusCase => ({
+			status,
+			requires: /Try again shortly/,
+			// A 500 says nothing about the index file: it may be perfectly intact,
+			// so "rebuild" advice cannot help there either.
+			forbidden: [/access/i, ...(status === 500 ? [/rebuild/i] : [])],
+		}),
+	),
+];
+
 describe("search.js", () => {
 	it("reports results for a query typed before the index resolved", async () => {
 		let release: (() => void) | undefined;
@@ -47,91 +82,59 @@ describe("search.js", () => {
 		assert.ok(asset.errors.length > 0, "the underlying error stays in the console");
 	});
 
-	it("records a non-OK HTTP response as a load failure", async () => {
-		const asset = loadAsset("search.js", { fetch: async () => errorResponse(404) });
-
-		search(asset, "quick");
-		await asset.flush();
-
-		assert.match(resultText(asset), /not found/i);
-		assert.doesNotMatch(resultText(asset), /No results found/);
-	});
-
-	it("does not tell the reader to rebuild when the server failed", async () => {
-		// A 500 says nothing about the index file: it may be perfectly intact.
-		const asset = loadAsset("search.js", { fetch: async () => errorResponse(500) });
-
-		search(asset, "quick");
-		await asset.flush();
-
-		const text = resultText(asset);
-		assert.match(text, /HTTP 500/);
-		assert.doesNotMatch(text, /rebuild/i);
-	});
-
-	it("does not send the reader round the retry loop on an access denial", async () => {
-		// 401/403 and the other permanent 4xx are not fixed by waiting: retry
-		// advice there sends the reader round a loop that never ends.
-		for (const status of [401, 403, 400, 410]) {
+	for (const { status, requires, forbidden } of STATUS_CASES) {
+		it(`guides the reader correctly for HTTP ${status}`, async () => {
 			const asset = loadAsset("search.js", { fetch: async () => errorResponse(status) });
 
 			search(asset, "quick");
 			await asset.flush();
 
 			const text = resultText(asset);
-			assert.match(text, new RegExp(`HTTP ${status}`), `status ${status} is reported`);
-			assert.match(text, /access/i, `status ${status} gets access guidance`);
-			assert.doesNotMatch(text, /Try again/i, `status ${status} must not get retry advice`);
-		}
-	});
-
-	it("keeps retry advice for a transient response", async () => {
-		// 408 and 429 are the explicit exceptions in the client range: both clear
-		// on their own, so they get the retry message, not the access one.
-		for (const status of [408, 429, 500, 503]) {
-			const asset = loadAsset("search.js", { fetch: async () => errorResponse(status) });
-
-			search(asset, "quick");
-			await asset.flush();
-
-			const text = resultText(asset);
-			assert.match(text, /Try again shortly/, `status ${status} is retryable`);
-			assert.doesNotMatch(text, /access/i, `status ${status} must not get access advice`);
-		}
-	});
+			// 404 gets its own dedicated sentence; every other status is quoted.
+			if (status !== 404) {
+				assert.match(text, new RegExp(`HTTP ${status}`), `status ${status} is reported`);
+			}
+			assert.match(text, requires, `status ${status} gets the right guidance`);
+			for (const banned of forbidden) {
+				assert.doesNotMatch(text, banned, `status ${status} must not say this`);
+			}
+			assert.doesNotMatch(text, /Loading search index/);
+		});
+	}
 
 	it("distinguishes a network or parse failure from a server error", async () => {
-		const network = loadAsset("search.js", {
-			fetch: async () => {
-				throw new TypeError("Failed to fetch");
+		const assets = [
+			{
+				hint: "network",
+				asset: loadAsset("search.js", {
+					fetch: async () => {
+						throw new TypeError("Failed to fetch");
+					},
+				}),
 			},
-		});
-		search(network, "quick");
-		await network.flush();
-		const networkText = resultText(network);
+			{
+				hint: "malformed JSON",
+				asset: loadAsset("search.js", {
+					fetch: async () => ({
+						ok: true,
+						status: 200,
+						json: () => Promise.reject(new SyntaxError("Unexpected token < in JSON")),
+					}),
+				}),
+			},
+			{ hint: "server", asset: loadAsset("search.js", { fetch: async () => errorResponse(503) }) },
+		];
+		const texts = new Map<string, string>();
+		for (const { hint, asset } of assets) {
+			search(asset, "quick");
+			await asset.flush();
+			texts.set(hint, resultText(asset));
+		}
 
-		const server = loadAsset("search.js", { fetch: async () => errorResponse(503) });
-		search(server, "quick");
-		await server.flush();
-
-		assert.match(networkText, /could not be loaded/i);
-		assert.notStrictEqual(networkText, resultText(server));
-	});
-
-	it("records malformed JSON as a load failure", async () => {
-		const asset = loadAsset("search.js", {
-			fetch: async () => ({
-				ok: true,
-				status: 200,
-				json: () => Promise.reject(new SyntaxError("Unexpected token < in JSON")),
-			}),
-		});
-
-		search(asset, "quick");
-		await asset.flush();
-
-		assert.doesNotMatch(resultText(asset), /Loading search index/);
-		assert.ok(asset.errors.length > 0);
+		assert.match(texts.get("network")!, /could not be loaded/i);
+		assert.doesNotMatch(texts.get("malformed JSON")!, /Loading search index/);
+		assert.ok(assets[1].asset.errors.length > 0);
+		assert.notStrictEqual(texts.get("server"), texts.get("network"));
 	});
 
 	it("blames the file protocol only on a file: page (issue #875)", async () => {
@@ -170,21 +173,19 @@ describe("search.js", () => {
 		assert.equal(fetched, false);
 	});
 
-	it("does not render when the index arrives and nothing was typed", async () => {
-		const asset = loadAsset("search.js", { fetch: async () => jsonResponse(INDEX) });
-		const renders = countRenders(asset, ".search-modal-results");
+	it("re-renders only in response to a query", async () => {
+		// The index arrives and nothing was typed: no render at all.
+		const idle = loadAsset("search.js", { fetch: async () => jsonResponse(INDEX) });
+		const idleRenders = countRenders(idle, ".search-modal-results");
+		await idle.flush();
+		assert.equal(idleRenders(), 0, "no query means no render");
 
-		await asset.flush();
-		assert.equal(renders(), 0, "no query means no render");
-	});
-
-	it("renders exactly once more when a failure lands on a live query", async () => {
-		const asset = loadAsset("search.js", { fetch: async () => errorResponse(500) });
-		const renders = countRenders(asset, ".search-modal-results");
-
-		search(asset, "quick");
+		// A failure lands on a live query: exactly one more render.
+		const failing = loadAsset("search.js", { fetch: async () => errorResponse(500) });
+		const renders = countRenders(failing, ".search-modal-results");
+		search(failing, "quick");
 		const afterTyping = renders();
-		await asset.flush();
+		await failing.flush();
 		assert.equal(renders(), afterTyping + 1, "the rejection re-renders the pending query");
 	});
 

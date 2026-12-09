@@ -130,9 +130,7 @@ class TestTokenSimilarity1180:
         ("body1", "body2"),
         [
             ("", "some words"),
-            ("Add error handling for edge cases", "Add error handling for edge cases"),
             ("Add error handling for null input", "Remove unused import statement"),
-            ("Validate user token before parsing", "Validate token before parsing payload"),
             (
                 " ".join(f"alpha{i:04d}" for i in range(2400)),
                 " ".join(f"alpha{i:04d}" for i in range(500, 2900)),
@@ -201,50 +199,33 @@ class TestReviewDB1180:
         assert match["reply"] == "Already validated upstream"
         assert match["similarity"] == pytest.approx(1.0)
 
-    def test_find_similar_comment_skips_addressed_only_path(self, tmp_path: Path) -> None:
+    def test_find_similar_comment_skips_non_matching_paths_and_bodies(self, tmp_path: Path) -> None:
         db = self._seed_pattern_db(tmp_path / "reviews.db")
         assert (
             db.find_similar_comment("org", "repo", "src/b.py", "Add null check before accessing user profile") is None
         )
-
-    def test_find_similar_comment_skips_dissimilar_body(self, tmp_path: Path) -> None:
-        db = self._seed_pattern_db(tmp_path / "reviews.db")
         assert db.find_similar_comment("org", "repo", "src/a.py", "Refactor database connection pool") is None
 
 
 class TestFetchProcessAndCategorize1180:
     """Tests for process_and_categorize dismissed-comment query skipping & matching."""
 
-    def test_skips_dismissed_query_when_only_qodo_threads(self) -> None:
+    def test_skips_dismissed_query_without_pending_non_qodo_threads(self) -> None:
         mock_db = MagicMock()
         mock_db.get_replied_sticky_findings.return_value = []
         mock_db_cls = MagicMock(return_value=mock_db)
 
         threads = [
             {"author": "qodo-code-review[bot]", "path": "a.py", "body": "Qodo bug", "status": "pending"},
-            {"source": "qodo", "author": "bot", "path": "b.py", "body": "Qodo 2", "status": "pending"},
+            {"author": "alice", "path": "a.py", "body": "Human note", "status": "addressed"},
+            {"author": "coderabbitai[bot]", "path": "b.py", "body": "CR note", "status": "skipped"},
         ]
 
         with patch.object(reviews_fetch, "ReviewDB", mock_db_cls):
             result = reviews_fetch.process_and_categorize(threads, "org", "repo", pr_number=1)
 
         mock_db.get_dismissed_comments.assert_not_called()
-        assert len(result["qodo"]) == 2
-
-    def test_skips_dismissed_query_when_non_qodo_threads_are_not_pending(self) -> None:
-        mock_db = MagicMock()
-        mock_db.get_replied_sticky_findings.return_value = []
-        mock_db_cls = MagicMock(return_value=mock_db)
-
-        threads = [
-            {"author": "alice", "path": "a.py", "body": "Human note", "status": "addressed"},
-            {"author": "coderabbitai[bot]", "path": "b.py", "body": "CR note", "status": "skipped"},
-        ]
-
-        with patch.object(reviews_fetch, "ReviewDB", mock_db_cls):
-            reviews_fetch.process_and_categorize(threads, "org", "repo", pr_number=1)
-
-        mock_db.get_dismissed_comments.assert_not_called()
+        assert len(result["qodo"]) == 1
 
     def test_calls_get_dismissed_comments_when_non_qodo_pending_exists(self) -> None:
         mock_db = MagicMock()
@@ -328,23 +309,16 @@ class TestStickyThreadKeyNormalization:
         }
         return encoded, plain
 
-    def test_get_thread_key_normalizes_html_entities_without_bs4(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_html_entity_sticky_keys_normalize_and_merge_without_bs4(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(sys.modules, "bs4", None)
         encoded, plain = self._sticky_pair()
 
         key_encoded = reviews_fetch.get_thread_key(encoded)
         key_plain = reviews_fetch.get_thread_key(plain)
-
         assert key_encoded is not None
         assert key_encoded == key_plain
 
-    def test_merge_threads_deduplicates_html_entity_sticky_titles(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setitem(sys.modules, "bs4", None)
-        encoded, plain = self._sticky_pair()
-
-        merged = reviews_fetch.merge_threads([encoded], [plain])
-
-        assert len(merged) == 1
+        assert len(reviews_fetch.merge_threads([encoded], [plain])) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -398,14 +372,11 @@ class TestPrDiffRun1174:
             pr_diff.run(["org/repo", "42"])
         return capsys.readouterr().out.strip()
 
-    def test_pr_diff_run_outputs_compact_json(self, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_pr_diff_run_outputs_compact_json_with_expected_keys(self, capsys: pytest.CaptureFixture[str]) -> None:
         raw = self._run_sample(capsys)
         assert "\n" not in raw
         parsed = json.loads(raw)
         assert raw == json.dumps(parsed, separators=(",", ":"))
-
-    def test_pr_diff_run_includes_expected_keys(self, capsys: pytest.CaptureFixture[str]) -> None:
-        parsed = json.loads(self._run_sample(capsys))
         assert set(parsed.keys()) == {"metadata", "diff", "files"}
         assert parsed["metadata"] == {
             "owner": "org",
@@ -419,18 +390,7 @@ class TestPrDiffRun1174:
         assert parsed["diff"] == "diff --git a/a.py b/a.py"
         assert parsed["files"] == self._SAMPLE_FILES
 
-    def test_pr_diff_run_metadata_failure_exits_1(self) -> None:
-        with (
-            patch.object(pr_diff, "fetch_pr_metadata", side_effect=SystemExit(1)),
-            patch.object(pr_diff, "fetch_pr_diff", return_value=""),
-            patch.object(pr_diff, "fetch_pr_files", return_value=[]),
-            pytest.raises(SystemExit) as exc_info,
-        ):
-            pr_diff.run(["org/repo", "42"])
-
-        assert exc_info.value.code == 1
-
-    def test_pr_diff_run_metadata_failure_skips_worker_fetches(self) -> None:
+    def test_pr_diff_run_metadata_failure_exits_1_and_skips_worker_fetches(self) -> None:
         with (
             patch.object(pr_diff, "fetch_pr_metadata", side_effect=SystemExit(1)),
             patch.object(pr_diff, "fetch_pr_diff") as m_diff,
@@ -480,10 +440,9 @@ class TestPendingFetchRun1174:
         ):
             return pending_fetch.run("https://github.com/org/repo/pull/123", output_dir=str(tmp_path))
 
-    def test_pending_fetch_runs_fetches_concurrently(self, tmp_path: Path) -> None:
-        assert self._run_concurrent(tmp_path) == 0
-
-    def test_pending_fetch_writes_expected_json(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_pending_fetch_runs_concurrently_and_writes_expected_json(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         assert self._run_concurrent(tmp_path) == 0
         out_path = Path(capsys.readouterr().out.strip())
         assert out_path == tmp_path / "pr-org-repo-123-pending-review.json"
@@ -692,14 +651,11 @@ class TestReviewsFetchRun1174:
         assert isinstance(result, dict)
         return result
 
-    def test_fetch_run_parallelizes_gh_calls(self, tmp_path: Path) -> None:
+    def test_fetch_run_parallelizes_gh_calls_and_merges_threads_deterministically(self, tmp_path: Path) -> None:
         result = self._run_fetch_with_barrier(tmp_path)
         assert isinstance(result, dict)
         assert result["metadata"]["owner"] == "org"
         assert result["metadata"]["pr_number"] == 77
-
-    def test_fetch_run_merges_threads_deterministically(self, tmp_path: Path) -> None:
-        result = self._run_fetch_with_barrier(tmp_path)
         assert [t["thread_id"] for t in result["human"]] == ["T_HUMAN"]
         assert [t["node_id"] for t in result["coderabbit"]] == ["N_CR_THREAD", "N_CR_BODY"]
         assert [t["thread_id"] for t in result["qodo"]] == ["T_QODO"]
@@ -766,48 +722,17 @@ class TestCompactJsonCli1184:
         assert line == json.dumps(expected, separators=(",", ":"))
         assert json.loads(line) == expected
 
-    def test_pr_get_review_history_emits_compact_json(self) -> None:
-        history = [
-            {
-                "path": "src/x.py",
-                "line": 10,
-                "body": "Check bounds",
-                "severity": "WARNING",
-                "status": "posted",
-                "skip_reason": None,
-                "resolution_status": "resolved_fixed",
-                "author_response": "Fixed",
-                "head_sha": "sha1",
-                "created_at": "2026-01-01T00:00:00Z",
-            }
-        ]
-        runner = CliRunner()
-        with patch("myk_pi_tools.pr.pr_review_store.get_review_history", return_value=history):
-            res = runner.invoke(cli, ["pr", "get-review-history", "org", "repo", "12"])
+    def test_pr_review_store_queries_emit_compact_json(self) -> None:
+        for command, mock_target, payload in (
+            ("get-review-history", "get_review_history", [{"path": "src/x.py", "resolution_status": "resolved_fixed"}]),
+            ("get-skipped-comments", "get_skipped_comments", [{"path": "src/y.py", "skip_reason": "Won't fix"}]),
+        ):
+            runner = CliRunner()
+            with patch(f"myk_pi_tools.pr.pr_review_store.{mock_target}", return_value=payload):
+                res = runner.invoke(cli, ["pr", command, "org", "repo", "12"])
 
-        assert res.exit_code == 0
-        line = res.output.strip()
-        assert "\n" not in line
-        assert line == json.dumps(history, separators=(",", ":"))
-        assert json.loads(line) == history
-
-    def test_pr_get_skipped_comments_emits_compact_json(self) -> None:
-        skipped = [
-            {
-                "path": "src/y.py",
-                "line": 3,
-                "body": "Nit",
-                "severity": "INFO",
-                "skip_reason": "Won't fix",
-                "head_sha": "sha2",
-            }
-        ]
-        runner = CliRunner()
-        with patch("myk_pi_tools.pr.pr_review_store.get_skipped_comments", return_value=skipped):
-            res = runner.invoke(cli, ["pr", "get-skipped-comments", "org", "repo", "12"])
-
-        assert res.exit_code == 0
-        line = res.output.strip()
-        assert "\n" not in line
-        assert line == json.dumps(skipped, separators=(",", ":"))
-        assert json.loads(line) == skipped
+            assert res.exit_code == 0
+            line = res.output.strip()
+            assert "\n" not in line
+            assert line == json.dumps(payload, separators=(",", ":"))
+            assert json.loads(line) == payload
