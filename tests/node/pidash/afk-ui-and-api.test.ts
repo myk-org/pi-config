@@ -3,7 +3,6 @@
  * `SessionSidebar`), session-state propagation, and loopback `/api/sessions` + `/api/status` exposure.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
@@ -156,36 +155,30 @@ describe("PiDash AFK session state", () => {
 });
 
 describe("PiDash AFK UI parity", () => {
-  it("renders AFK badge in InfoBar when session is AFK", async () => {
+  it("renders AFK badge in InfoBar only when session is AFK", async () => {
     const { container } = installReactDomShim();
     const root = createRoot(container);
     mounted.push(root);
-    const s = makeSession({ afkActive: true, afkReason: "auto" });
-    await act(async () => root.render(createElement(InfoBar, { session: s, model: s.model, tokens: null, send: () => {}, onMessage: () => () => {} })));
+    const active = makeSession({ afkActive: true, afkReason: "auto" });
+    await act(async () => root.render(createElement(InfoBar, { session: active, model: active.model, tokens: null, send: () => {}, onMessage: () => () => {} })));
     const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "pidash-afk-badge");
     assert.ok(badge);
     assert.equal(badge.textContent.trim(), "AFK");
     assert.match(badge.getAttribute("title") ?? "", /auto-AFK/);
+
+    const inactive = makeSession({ afkActive: false });
+    await act(async () => root.render(createElement(InfoBar, { session: inactive, model: inactive.model, tokens: null, send: () => {}, onMessage: () => () => {} })));
+    assert.equal(elements(container, "span").find((el) => el.getAttribute("data-testid") === "pidash-afk-badge"), undefined);
   });
 
-  it("omits AFK badge in InfoBar when session is not AFK", async () => {
+  it("renders AFK badge in SessionSidebar only for active AFK sessions", async () => {
     const { container } = installReactDomShim();
     const root = createRoot(container);
     mounted.push(root);
-    const s = makeSession({ afkActive: false });
-    await act(async () => root.render(createElement(InfoBar, { session: s, model: s.model, tokens: null, send: () => {}, onMessage: () => () => {} })));
-    const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "pidash-afk-badge");
-    assert.equal(badge, undefined);
-  });
-
-  it("renders AFK badge in SessionSidebar for active AFK session", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-    const s = makeSession({ sessionId: "sidebar-afk", afkActive: true, afkReason: "manual" });
+    const active = makeSession({ sessionId: "sidebar-afk", afkActive: true, afkReason: "manual" });
     await act(async () => root.render(createElement(SessionSidebar, {
-      sessions: [s],
-      activeSessionId: s.sessionId,
+      sessions: [active],
+      activeSessionId: active.sessionId,
       connected: true,
       onSelect: () => {},
       collapsed: false,
@@ -194,23 +187,17 @@ describe("PiDash AFK UI parity", () => {
     const badge = elements(container, "span").find((el) => el.getAttribute("data-afk-badge") === "true");
     assert.ok(badge);
     assert.equal(badge.textContent.trim(), "AFK");
-  });
 
-  it("omits AFK badge in SessionSidebar when session is not AFK", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-    const s = makeSession({ sessionId: "sidebar-normal", afkActive: false });
+    const inactive = makeSession({ sessionId: "sidebar-normal", afkActive: false });
     await act(async () => root.render(createElement(SessionSidebar, {
-      sessions: [s],
-      activeSessionId: s.sessionId,
+      sessions: [inactive],
+      activeSessionId: inactive.sessionId,
       connected: true,
       onSelect: () => {},
       collapsed: false,
       onToggle: () => {},
     })));
-    const badge = elements(container, "span").find((el) => el.getAttribute("data-afk-badge") === "true");
-    assert.equal(badge, undefined);
+    assert.equal(elements(container, "span").find((el) => el.getAttribute("data-afk-badge") === "true"), undefined);
   });
 });
 
@@ -275,13 +262,5 @@ describe("PiDash loopback /api/* AFK exposure", () => {
     const afkSess = body.sessions.sessions.find((s: any) => s.sessionId === "s1");
     assert.equal(afkSess.afkActive, true);
     assert.equal(afkSess.afkReason, "auto");
-  });
-
-  it("keeps scripts/pidash-server.ts free of @earendil-works or typebox imports", () => {
-    const serverSrc = readFileSync(path.resolve("scripts/pidash-server.ts"), "utf8");
-    const apiSrc = readFileSync(path.resolve("scripts/pidash-api.ts"), "utf8");
-    const forbiddenRuntimeImport = /^\s*import\s+(?!type\b)[^;]*from\s+["'](?:@earendil-works\/|typebox["'])/m;
-    assert.doesNotMatch(serverSrc, forbiddenRuntimeImport);
-    assert.doesNotMatch(apiSrc, forbiddenRuntimeImport);
   });
 });

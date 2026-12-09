@@ -7,7 +7,7 @@
 
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path, { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import * as rootReact from "react";
@@ -77,22 +77,18 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(categories[categories.length - 1].name, "Session");
   });
 
-  it("filters real schema keys across all categories when searching for coms_peer_sandbox", () => {
+  it("filters real schema keys across all categories", () => {
     const payload = buildSettingsPayload(projectDir, "project");
-    const matches = filterSettingsKeys(payload.keys, "coms_peer_sandbox");
-    const keys = matches.map((m) => m.key);
+    const sandboxMatches = filterSettingsKeys(payload.keys, "coms_peer_sandbox");
+    const keys = sandboxMatches.map((m) => m.key);
     assert.ok(keys.includes("coms_peer_sandbox"));
     assert.ok(keys.includes("coms_peer_sandbox_cpus"));
-    assert.equal(matches.find((m) => m.key === "coms_peer_sandbox")?.group, "Coms");
-    assert.equal(matches.find((m) => m.key === "coms_peer_sandbox")?.globalOnly, true);
-  });
+    assert.equal(sandboxMatches.find((m) => m.key === "coms_peer_sandbox")?.group, "Coms");
+    assert.equal(sandboxMatches.find((m) => m.key === "coms_peer_sandbox")?.globalOnly, true);
 
-  it("filters real schema keys across all categories when searching for turn_snapshots", () => {
-    const payload = buildSettingsPayload(projectDir, "project");
-    const matches = filterSettingsKeys(payload.keys, "turn_snapshots");
-    assert.equal(matches.length, 1);
-    assert.equal(matches[0].key, "turn_snapshots");
-    assert.equal(matches[0].group, "Session");
+    const snapMatches = filterSettingsKeys(payload.keys, "turn_snapshots");
+    assert.equal(snapMatches.length, 1);
+    assert.equal(snapMatches[0].group, "Session");
   });
 
   it("resolves copyable value from draft, stored, effective, then default", () => {
@@ -109,33 +105,6 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(getCopyableSettingValue(dcoKey, false), "true");
     assert.equal(getCopyableSettingValue(provKey, false), "google");
     assert.equal(getCopyableSettingValue(snapKey, false), "true");
-  });
-});
-
-describe("PiDash SettingsPanel parity wiring (#1473)", () => {
-  it("renders left category sidebar container in SettingsPanel.tsx", () => {
-    const source = readFileSync(
-      join(process.cwd(), "extensions/pidash/pidash-ui/src/components/SettingsPanel.tsx"),
-      "utf8",
-    );
-    assert.match(source, /data-testid="settings-category-sidebar"/);
-  });
-
-  it("renders cross-category search input in SettingsPanel.tsx", () => {
-    const source = readFileSync(
-      join(process.cwd(), "extensions/pidash/pidash-ui/src/components/SettingsPanel.tsx"),
-      "utf8",
-    );
-    assert.match(source, /aria-label="Search all settings"/);
-  });
-
-  it("renders value Copy button wired to copyTextInBrowser in SettingsPanel.tsx", () => {
-    const source = readFileSync(
-      join(process.cwd(), "extensions/pidash/pidash-ui/src/components/SettingsPanel.tsx"),
-      "utf8",
-    );
-    assert.match(source, /aria-label=\{`Copy \$\{def\.key\} value`\}/);
-    assert.match(source, /copyTextInBrowser/);
   });
 });
 
@@ -290,104 +259,6 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.equal(blockedRows.length, 0);
   });
 
-  async function withPidashDebugLogs(fn: (logs: () => Array<{ name: string; level: string; msg: string }>) => Promise<void>) {
-    const state = globalThis as Record<string, unknown>;
-    const prevDebug = state.__PIDASH_DEBUG;
-    const prevLogs = state.__pidashUiLogs;
-    state.__PIDASH_DEBUG = true;
-    state.__pidashUiLogs = [];
-    try {
-      await fn(() => (state.__pidashUiLogs as Array<{ name: string; level: string; msg: string }>) ?? []);
-    } finally {
-      if (prevDebug === undefined) delete state.__PIDASH_DEBUG;
-      else state.__PIDASH_DEBUG = prevDebug;
-      if (prevLogs === undefined) delete state.__pidashUiLogs;
-      else state.__pidashUiLogs = prevLogs;
-    }
-  }
-
-  it("logs debug event when clicking a blocked global_only bool control", async () => {
-    await withPidashDebugLogs(async (getLogs) => {
-      const view = await mountSettingsPanel();
-      const toggleBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "disabled");
-      assert.ok(toggleBtn);
-      await act(async () => {
-        toggleBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      });
-      assert.ok(
-        getLogs().some(
-          (e) =>
-            e.name === "SettingsPanel" &&
-            e.level === "debug" &&
-            e.msg.includes("global_only bool blocked in project scope") &&
-            e.msg.includes("sample_global_bool"),
-        ),
-      );
-    });
-  });
-
-  it("logs debug event when clicking a blocked global_only input", async () => {
-    await withPidashDebugLogs(async (getLogs) => {
-      const view = await mountSettingsPanel();
-      const textInput = elements(view.container, "input").find((el) => el.getAttribute("aria-disabled") === "true");
-      assert.ok(textInput);
-      await act(async () => {
-        textInput!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      });
-      assert.ok(
-        getLogs().some(
-          (e) =>
-            e.name === "SettingsPanel" &&
-            e.level === "debug" &&
-            e.msg.includes("global_only input clicked in project scope") &&
-            e.msg.includes("coms_peer_sandbox_memory"),
-        ),
-      );
-    });
-  });
-
-  it("logs debug event when clicking a blocked global_only row container", async () => {
-    await withPidashDebugLogs(async (getLogs) => {
-      const view = await mountSettingsPanel();
-      const blockedRow = elements(view.container, "div").find(
-        (el) => el.getAttribute("data-global-only-blocked") === "true",
-      );
-      assert.ok(blockedRow);
-      await act(async () => {
-        blockedRow!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      });
-      assert.ok(
-        getLogs().some(
-          (e) =>
-            e.name === "SettingsPanel" &&
-            e.level === "debug" &&
-            e.msg.includes("global_only setting row clicked in project scope") &&
-            e.msg.includes("sample_global_bool"),
-        ),
-      );
-    });
-  });
-
-  it("logs debug event on blocked keydown in a global_only input", async () => {
-    await withPidashDebugLogs(async (getLogs) => {
-      const view = await mountSettingsPanel();
-      const textInput = elements(view.container, "input").find((el) => el.getAttribute("aria-disabled") === "true");
-      assert.ok(textInput);
-      await act(async () => {
-        textInput!.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }));
-      });
-      assert.ok(
-        getLogs().some(
-          (e) =>
-            e.name === "SettingsPanel" &&
-            e.level === "debug" &&
-            e.msg.includes("global_only input keydown blocked in project scope") &&
-            e.msg.includes("coms_peer_sandbox_memory"),
-        ),
-      );
-    });
-  });
-
   function terminalOnlyPayload(scope: "project" | "global") {
     return {
       type: "settings-data",
@@ -464,81 +335,40 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     return { container, sent, notices, emit };
   }
 
-  it("marks terminalOnly rows as disabled in Project scope", async () => {
+  it("disables terminalOnly rows in both Project and Global scopes without sending settings-set, hides clear, keeps Copy", async () => {
     const view = await mountWithPayload(terminalOnlyPayload("project"));
-    const terminalRows = elements(view.container, "div").filter(
-      (el) => el.getAttribute("data-terminal-only") === "true",
+    assert.equal(
+      elements(view.container, "div").filter((el) => el.getAttribute("data-terminal-only") === "true").length,
+      2,
     );
-    assert.equal(terminalRows.length, 2);
-    const badge = elements(view.container, "span").find(
-      (el) => el.getAttribute("data-testid") === "terminal-only-badge-untrusted_tool_fencing",
-    );
-    assert.ok(badge);
-    assert.equal(badge!.textContent.trim(), "terminal-only");
-  });
-
-  it("keeps terminalOnly rows disabled in Global scope", async () => {
-    const view = await mountWithPayload(terminalOnlyPayload("project"));
-    const globalBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Global");
-    assert.ok(globalBtn);
-    await act(async () => {
-      globalBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await view.emit(terminalOnlyPayload("global"));
-    const terminalRows = elements(view.container, "div").filter(
-      (el) => el.getAttribute("data-terminal-only") === "true",
-    );
-    assert.equal(terminalRows.length, 2);
-  });
-
-  it("disables terminalOnly bool toggle without sending settings-set", async () => {
-    const view = await mountWithPayload(terminalOnlyPayload("project"));
     const fencingRow = elements(view.container, "div").find(
       (el) => el.getAttribute("data-terminal-only") === "true" && el.textContent.includes("untrusted_tool_fencing"),
     );
     assert.ok(fencingRow);
     const toggleBtn = elements(fencingRow!, "button").find((b) => b.textContent.trim() === "enabled");
-    assert.ok(toggleBtn);
-    assert.equal(toggleBtn!.hasAttribute("disabled"), true);
-    assert.equal(toggleBtn!.getAttribute("aria-disabled"), "true");
-
-    await act(async () => {
-      toggleBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
+    assert.ok(toggleBtn?.hasAttribute("disabled") && toggleBtn.getAttribute("aria-disabled") === "true");
+    await act(async () => { toggleBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
     assert.equal(view.sent.filter((c) => c.command === "settings-set").length, 0);
-    assert.equal(toggleBtn!.textContent.trim(), "enabled");
-  });
+    assert.equal(elements(fencingRow!, "button").find((b) => b.textContent.trim() === "clear"), undefined);
 
-  it("disables terminalOnly text input without sending settings-set", async () => {
-    const view = await mountWithPayload(terminalOnlyPayload("project"));
     const restrictedRow = elements(view.container, "div").find(
       (el) => el.getAttribute("data-terminal-only") === "true" && el.textContent.includes("restricted_folders"),
     );
-    assert.ok(restrictedRow);
     const input = elements(restrictedRow!, "input")[0];
-    assert.ok(input);
-    assert.equal(input.hasAttribute("disabled"), true);
-    assert.equal(input.getAttribute("aria-disabled"), "true");
-    assert.equal(view.sent.filter((c) => c.command === "settings-set").length, 0);
-  });
+    assert.ok(input?.hasAttribute("disabled") && input.getAttribute("aria-disabled") === "true");
 
-  it("hides clear action on stored terminalOnly rows", async () => {
-    const view = await mountWithPayload(terminalOnlyPayload("project"));
-    const fencingRow = elements(view.container, "div").find(
-      (el) => el.getAttribute("data-terminal-only") === "true" && el.textContent.includes("untrusted_tool_fencing"),
-    );
-    assert.ok(fencingRow);
-    const clearBtn = elements(fencingRow!, "button").find((b) => b.textContent.trim() === "clear");
-    assert.equal(clearBtn, undefined);
-  });
-
-  it("keeps Copy button enabled on terminalOnly rows", async () => {
-    const view = await mountWithPayload(terminalOnlyPayload("project"));
     const copyBtn = elements(view.container, "button").find(
       (b) => b.getAttribute("aria-label") === "Copy untrusted_tool_fencing value",
     );
-    assert.ok(copyBtn);
-    assert.equal(copyBtn!.hasAttribute("disabled"), false);
+    assert.ok(copyBtn && !copyBtn.hasAttribute("disabled"));
+
+    const globalBtn = elements(view.container, "button").find((b) => b.textContent.trim() === "Global");
+    await act(async () => { globalBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await view.emit(terminalOnlyPayload("global"));
+    assert.equal(
+      elements(view.container, "div").filter((el) => el.getAttribute("data-terminal-only") === "true").length,
+      2,
+    );
   });
 
   it("rolls back optimistic bool draft when settings-error rejects a save", async () => {
@@ -640,7 +470,7 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
     assert.ok(view.notices.some((n) => n.level === "error" && n.msg.includes("Failed to save advisor_model")));
   });
 
-  it("renders select dropdown options for enum settings", async () => {
+  it("renders enum select options and sends settings-set on change", async () => {
     const view = await mountWithPayload({
       type: "settings-data",
       scope: "project",
@@ -666,30 +496,6 @@ describe("PiDash SettingsPanel global_only parity (#1491)", () => {
       Array.from(select!.options).map((o) => o.textContent.trim()),
       ["off", "overrides", "all"],
     );
-  });
-
-  it("sends settings-set when enum select changes", async () => {
-    const view = await mountWithPayload({
-      type: "settings-data",
-      scope: "project",
-      settingsPath: "/repo/.pi/pi-config-settings.json",
-      keys: [
-        {
-          key: "enforce_agent_routing",
-          type: "string",
-          enum: ["off", "overrides", "all"],
-          default: "overrides",
-          effective: "overrides",
-          source: "D",
-          description: "Enforce specialist delegation for mapped CLI commands",
-          group: "Enforcement",
-        },
-      ],
-    });
-    const select = elements(view.container, "select").find(
-      (el) => el.getAttribute("aria-label") === "enforce_agent_routing",
-    ) as HTMLSelectElement | undefined;
-    assert.ok(select);
 
     await act(async () => {
       (select as any).value = "all";

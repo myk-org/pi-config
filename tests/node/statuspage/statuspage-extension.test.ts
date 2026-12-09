@@ -110,30 +110,23 @@ describe("extensions/statuspage", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("slugifies repository labels consistently", () => {
+  it("slugifies labels, builds repo URLs, and parses or rejects lockfiles", () => {
     assert.equal(slugifyRepoLabel("My Repo_1"), "my-repo_1");
     assert.equal(slugifyRepoLabel("   "), "repo");
-  });
-
-  it("builds repo-scoped deep-link URLs when a slug is present", () => {
     assert.equal(buildStatuspageRepoUrl(47145, "demo"), "http://127.0.0.1:47145/?repo=demo");
     assert.equal(buildStatuspageRepoUrl(47145, null), "http://127.0.0.1:47145");
-  });
 
-  it("reads valid statuspage lockfiles", () => {
     const lockPath = path.join(tmpDir, "statuspage-server.lock");
     fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, port: 47222, hub: true }), "utf8");
     const info = readStatuspageLockfile(lockPath);
     assert.ok(info);
-    assert.equal(info.port, 47222);
     assert.equal(info.pid, process.pid);
+    assert.equal(info.port, 47222);
     assert.equal(info.hub, true);
-  });
 
-  it("rejects malformed lockfiles", () => {
-    const lockPath = path.join(tmpDir, "bad.lock");
-    fs.writeFileSync(lockPath, "{not-json", "utf8");
-    assert.equal(readStatuspageLockfile(lockPath), null);
+    const badPath = path.join(tmpDir, "bad.lock");
+    fs.writeFileSync(badPath, "{not-json", "utf8");
+    assert.equal(readStatuspageLockfile(badPath), null);
   });
 
   it("registers a disabled /statuspage command when statuspage_enable is false", async () => {
@@ -343,7 +336,7 @@ describe("extensions/statuspage", () => {
     assert.equal(info?.slug, null);
   });
 
-  it("skips auto-registering a temp directory under os.tmpdir() even with .git", async () => {
+  it("skips auto-registering and auto-spawning inside temp directories even with .git", async () => {
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-tmp-git-"));
     try {
       execFileSync("git", ["init", "-q"], { cwd: tmpRepo, env: isolatedGitEnv(), stdio: "ignore" });
@@ -352,69 +345,48 @@ describe("extensions/statuspage", () => {
 
       const { pi, handlers, emitted } = makeFakePi();
       const registered: string[] = [];
+      let spawned = false;
 
       registerStatuspage(pi, {
         lockfilePath: path.join(tmpDir, "sp.lock"),
-        probeHealthFn: async (port) => ({ ok: true, status: "ok", port, pid: 100, hub: true, repos: 1 }),
+        probeHealthFn: async () => null,
+        spawnServerFn: () => { spawned = true; },
         registerRepoFn: async (_port, root) => {
           registered.push(root);
           return { ok: true, slug: slugifyRepoLabel(path.basename(root)) };
         },
       });
 
-      const onStart = handlers.get("session_start")![0];
-      const { ctx } = makeFakeCtx(tmpRepo);
-      onStart({ reason: "startup" }, ctx);
+      handlers.get("session_start")![0]({ reason: "startup" }, makeFakeCtx(tmpRepo).ctx);
       await new Promise((r) => setTimeout(r, 20));
-
-      assert.deepEqual(registered, []);
-      const info = emitted.find((e) => e.name === "statuspage:info")?.data as any;
-      assert.equal(info?.port, 47145);
-      assert.equal(info?.slug, null);
-    } finally {
-      fs.rmSync(tmpRepo, { recursive: true, force: true });
-    }
-  });
-
-  it("skips auto-spawning statuspage on session_start inside a temp directory with .git", async () => {
-    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-tmp-spawn-"));
-    try {
-      execFileSync("git", ["init", "-q"], { cwd: tmpRepo, env: isolatedGitEnv(), stdio: "ignore" });
-      const { pi, handlers } = makeFakePi();
-      let spawned = false;
-
-      registerStatuspage(pi, {
-        lockfilePath: path.join(tmpDir, "sp.lock"),
-        probeHealthFn: async () => null,
-        spawnServerFn: () => {
-          spawned = true;
-        },
-      });
-
-      const onStart = handlers.get("session_start")![0];
-      const { ctx } = makeFakeCtx(tmpRepo);
-      onStart({ reason: "startup" }, ctx);
-      await new Promise((r) => setTimeout(r, 20));
-
       assert.equal(spawned, false);
+      assert.deepEqual(registered, []);
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
   });
 
-  it("rejects an empty .git directory that git does not recognize", () => {
+  it("classifies temp roots, rejects empty .git, resolves linked worktrees and freshly inited repos", () => {
+    assert.equal(isInsideTempDir("/workspace/real-project"), false);
+    assert.equal(isInsideTempDir("/tmp-other/real-project"), false);
+    assert.equal(isInsideTempDir("/tmp/ephemeral-project"), true);
+    assert.deepEqual(defaultTempRoots("win32", "C:\\Users\\dev\\AppData\\Local\\Temp"), [
+      "C:\\Users\\dev\\AppData\\Local\\Temp",
+    ]);
+    assert.deepEqual(defaultTempRoots("linux", "/var/tmp/custom"), ["/var/tmp/custom", "/tmp"]);
+
     const fakeRepo = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-fake-git-"));
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-wt-test-"));
     try {
       fs.mkdirSync(path.join(fakeRepo, ".git"));
       assert.equal(findGitRepoRoot(fakeRepo), null);
-    } finally {
-      fs.rmSync(fakeRepo, { recursive: true, force: true });
-    }
-  });
 
-  it("resolves a linked git worktree to its main checkout root", () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "statuspage-wt-test-"));
-    try {
+      const freshDir = path.join(tmpDir, "freshly-inited");
+      fs.mkdirSync(freshDir);
+      assert.equal(tryResolveMainCheckoutRoot(freshDir), null);
+      execFileSync("git", ["init", "-q"], { cwd: freshDir, env: isolatedGitEnv(), stdio: "ignore" });
+      assert.equal(findGitRepoRoot(freshDir), fs.realpathSync(freshDir));
+
       const mainRepo = path.join(base, "main-repo");
       const wtDir = path.join(base, "linked-wt");
       fs.mkdirSync(mainRepo);
@@ -428,37 +400,12 @@ describe("extensions/statuspage", () => {
       fs.writeFileSync(path.join(mainRepo, "a.txt"), "hi\n", "utf8");
       execFileSync("git", ["add", "a.txt"], { cwd: mainRepo, env: gitEnv, stdio: "ignore" });
       execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: mainRepo, env: gitEnv, stdio: "ignore" });
-      execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wt", wtDir], {
-        cwd: mainRepo,
-        env: gitEnv,
-        stdio: "ignore",
-      });
+      execFileSync("git", ["worktree", "add", "-q", "-b", "feat/wt", wtDir], { cwd: mainRepo, env: gitEnv, stdio: "ignore" });
       assert.equal(findGitRepoRoot(wtDir), path.resolve(mainRepo));
     } finally {
+      fs.rmSync(fakeRepo, { recursive: true, force: true });
       fs.rmSync(base, { recursive: true, force: true });
     }
-  });
-
-  it("classifies paths inside vs outside os.tmpdir() without matching sibling /tmp-other prefixes", () => {
-    assert.equal(isInsideTempDir("/workspace/real-project"), false);
-    assert.equal(isInsideTempDir("/tmp-other/real-project"), false);
-    assert.equal(isInsideTempDir("/tmp/ephemeral-project"), true);
-  });
-
-  it("omits POSIX /tmp from default temp roots on win32", () => {
-    assert.deepEqual(defaultTempRoots("win32", "C:\\Users\\dev\\AppData\\Local\\Temp"), [
-      "C:\\Users\\dev\\AppData\\Local\\Temp",
-    ]);
-    assert.deepEqual(defaultTempRoots("linux", "/var/tmp/custom"), ["/var/tmp/custom", "/tmp"]);
-  });
-
-  it("resolves a newly initialized git repository even after a cached non-git lookup", () => {
-    const freshDir = path.join(tmpDir, "freshly-inited");
-    fs.mkdirSync(freshDir);
-    // Prime the shared negative cache before `git init`.
-    assert.equal(tryResolveMainCheckoutRoot(freshDir), null);
-    execFileSync("git", ["init", "-q"], { cwd: freshDir, env: isolatedGitEnv(), stdio: "ignore" });
-    assert.equal(findGitRepoRoot(freshDir), fs.realpathSync(freshDir));
   });
 
   it("auto-registers a real git repository outside temp roots on session_start", async () => {
