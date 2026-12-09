@@ -122,23 +122,14 @@ describe("extensions/providers/index.ts direct tests (#1360)", () => {
     rmSync(projectDir, { recursive: true, force: true });
   });
 
-  it("skips registration for pi --help / --version meta invocations", () => {
+  it("skips meta invocations (--help/--version) and registers single handlers otherwise", () => {
     for (const flag of ["--help", "-h", "--version", "-v"]) {
       const fake = createFakePi();
-      providersExtension(fake.pi, {
-        thinkingStatePath: statePath,
-        argv: ["node", "pi", flag],
-      });
+      providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi", flag] });
       assert.equal(fake.handlers.size, 0, `expected no handlers for ${flag}`);
     }
-  });
-
-  it("registers single handlers for each session restore lifecycle event", () => {
     const fake = createFakePi();
-    providersExtension(fake.pi, {
-      thinkingStatePath: statePath,
-      argv: ["node", "pi"],
-    });
+    providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi"] });
     assert.equal(fake.handlers.get("session_start")?.length, 1);
     assert.equal(fake.handlers.get("model_select")?.length, 1);
     assert.equal(fake.handlers.get("thinking_level_select")?.length, 1);
@@ -240,147 +231,57 @@ describe("extensions/providers/index.ts direct tests (#1360)", () => {
     assert.equal(fake.level(), "medium");
   });
 
-  it("merges project settings when isProjectTrusted returns true", async () => {
+  it("merges project settings only when isProjectTrusted returns true (fails closed on false or throw)", async () => {
     mkdirSync(join(projectDir, ".pi"), { recursive: true });
     writeFileSync(
       join(projectDir, ".pi", "settings.json"),
       JSON.stringify({ defaultProvider: "proj", defaultModel: "proj-model" }),
     );
-    const registry = {
-      find: (provider: string, id: string) => fakeModel({ provider, id, reasoning: true }),
-    };
-    const fake = createFakePi();
-    providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi"] });
-    const ctx = {
-      cwd: projectDir,
-      isProjectTrusted: () => true,
-      model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }),
-      modelRegistry: registry,
-    };
-    fake.setCtx(ctx);
-    fake.emit("session_start", { reason: "startup" }, ctx);
-    assert.equal(await until(() => fake.setModelCalls.length === 1), true);
-    assert.deepEqual(fake.setModelCalls, [{ provider: "proj", id: "proj-model" }]);
+    const registry = { find: (provider: string, id: string) => fakeModel({ provider, id, reasoning: true }) };
+
+    for (const [probe, expected] of [
+      [() => true, { provider: "proj", id: "proj-model" }],
+      [() => false, { provider: "foo", id: "foo-model" }],
+      [() => { throw new Error("trust probe boom"); }, { provider: "foo", id: "foo-model" }],
+    ] as const) {
+      const fake = createFakePi();
+      providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi"] });
+      const ctx = {
+        cwd: projectDir,
+        isProjectTrusted: probe,
+        model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }),
+        modelRegistry: registry,
+      };
+      fake.setCtx(ctx);
+      fake.emit("session_start", { reason: "startup" }, ctx);
+      assert.equal(await until(() => fake.setModelCalls.length === 1), true);
+      assert.deepEqual(fake.setModelCalls, [expected]);
+    }
   });
 
-  it("ignores project settings when isProjectTrusted returns false", async () => {
-    mkdirSync(join(projectDir, ".pi"), { recursive: true });
-    writeFileSync(
-      join(projectDir, ".pi", "settings.json"),
-      JSON.stringify({ defaultProvider: "proj", defaultModel: "proj-model" }),
-    );
-    const registry = {
-      find: (provider: string, id: string) => fakeModel({ provider, id, reasoning: true }),
-    };
-    const fake = createFakePi();
-    providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi"] });
-    const ctx = {
-      cwd: projectDir,
-      isProjectTrusted: () => false,
-      model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }),
-      modelRegistry: registry,
-    };
-    fake.setCtx(ctx);
-    fake.emit("session_start", { reason: "startup" }, ctx);
-    assert.equal(await until(() => fake.setModelCalls.length === 1), true);
-    assert.deepEqual(fake.setModelCalls, [{ provider: "foo", id: "foo-model" }]);
-  });
-
-  it("fails closed to global settings when isProjectTrusted throws", async () => {
-    mkdirSync(join(projectDir, ".pi"), { recursive: true });
-    writeFileSync(
-      join(projectDir, ".pi", "settings.json"),
-      JSON.stringify({ defaultProvider: "proj", defaultModel: "proj-model" }),
-    );
-    const registry = {
-      find: (provider: string, id: string) => fakeModel({ provider, id, reasoning: true }),
-    };
-    const fake = createFakePi();
-    providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi"] });
-    const ctx = {
-      cwd: projectDir,
-      isProjectTrusted: () => { throw new Error("trust probe boom"); },
-      model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }),
-      modelRegistry: registry,
-    };
-    fake.setCtx(ctx);
-    fake.emit("session_start", { reason: "startup" }, ctx);
-    assert.equal(await until(() => fake.setModelCalls.length === 1), true);
-    assert.deepEqual(fake.setModelCalls, [{ provider: "foo", id: "foo-model" }]);
-  });
-
-  it("restores saved thinking level from legacy single-slash key", async () => {
+  it("honors CLI --thinking override and enabledModels scope", async () => {
     mkdirSync(join(agentDir, "state"), { recursive: true });
-    writeFileSync(
-      statePath,
-      JSON.stringify({ version: 2, models: { "foo/foo-model": "high" } }),
-    );
-    const registry = {
-      find: (provider: string, id: string) => fakeModel({ provider, id, reasoning: true }),
-    };
-    const fake = createFakePi();
-    providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi"] });
-    const ctx = {
-      model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }),
-      modelRegistry: registry,
-    };
-    fake.setCtx(ctx);
-    fake.emit("session_start", { reason: "startup" }, ctx);
-    assert.equal(await until(() => fake.level() === "high"), true);
-  });
-
-  it("CLI --thinking override preserves thinking level across startup/model_select", async () => {
-    mkdirSync(join(agentDir, "state"), { recursive: true });
-    writeFileSync(
-      statePath,
-      JSON.stringify({ version: 2, models: { "foo/foo-model": "high" } }),
-    );
-    const registry = {
-      find: (provider: string, id: string) => fakeModel({ provider, id, reasoning: true }),
-    };
+    writeFileSync(statePath, JSON.stringify({ version: 2, models: { "foo/foo-model": "high" } }));
+    const registry = { find: (provider: string, id: string) => fakeModel({ provider, id, reasoning: true }) };
     const fake = createFakePi({ initialLevel: "low" });
-    providersExtension(fake.pi, {
-      thinkingStatePath: statePath,
-      argv: ["node", "pi", "--thinking=low"],
-    });
-    const ctx = {
-      model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }),
-      modelRegistry: registry,
-    };
+    providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi", "--thinking=low"] });
+    const ctx = { model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }), modelRegistry: registry };
     fake.setCtx(ctx);
     fake.emit("session_start", { reason: "startup" }, ctx);
     assert.equal(await until(() => fake.setModelCalls.length === 1), true);
     await settle(50);
     assert.equal(fake.level(), "low");
 
-    const other = fakeModel({ provider: "foo", id: "foo-model", reasoning: true });
-    ctx.model = other;
-    fake.emit("model_select", { model: other, source: "set" }, ctx);
-    assert.equal(fake.level(), "low");
-  });
-
-  it("enabledModels scope blocks cold-start default model restore", async () => {
-    const registry = {
-      find: (provider: string, id: string) => fakeModel({ provider, id, reasoning: true }),
-    };
     writeFileSync(
       join(agentDir, "settings.json"),
-      JSON.stringify({
-        defaultProvider: "foo",
-        defaultModel: "foo-model",
-        enabledModels: ["bar/bar-model"],
-      }),
+      JSON.stringify({ defaultProvider: "foo", defaultModel: "foo-model", enabledModels: ["bar/bar-model"] }),
     );
-    const fake = createFakePi();
-    providersExtension(fake.pi, { thinkingStatePath: statePath, argv: ["node", "pi"] });
-    const ctx = {
-      model: fakeModel({ provider: "bar", id: "bar-model", reasoning: true }),
-      modelRegistry: registry,
-    };
-    fake.setCtx(ctx);
-    fake.emit("session_start", { reason: "startup" }, ctx);
+    const scoped = createFakePi();
+    providersExtension(scoped.pi, { thinkingStatePath: statePath, argv: ["node", "pi"] });
+    scoped.setCtx(ctx);
+    scoped.emit("session_start", { reason: "startup" }, ctx);
     await settle();
-    assert.deepEqual(fake.setModelCalls, []);
+    assert.deepEqual(scoped.setModelCalls, []);
   });
 
   it("cleans up pending retry timers on session_shutdown with no further attempts", async () => {

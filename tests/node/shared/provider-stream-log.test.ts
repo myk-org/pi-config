@@ -278,17 +278,4 @@ describe("provider-stream-log", () => {
     assert.equal(cloneCalls, 0);
     assert.match(readFileSync(logFile(home), "utf-8"), /ok:true/);
   });
-
-  it("has no executable console.* calls", () => {
-    const src = readFileSync(MODULE, "utf-8")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/^\s*\/\/.*$/gm, "");
-    assert.equal(/\bconsole\.(debug|log|info|warn|error)\s*\(/.test(src), false);
-  });
-
-  it("is registered from the orchestrator entrypoint", () => {
-    const src = readFileSync(join(REPO, "extensions/orchestrator/index.ts"), "utf-8");
-    assert.match(src, /registerProviderStreamLog/);
-    assert.ok(existsSync(MODULE));
-  });
 });

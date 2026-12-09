@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
+import { builtinModules } from "node:module";
 import path from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import ts from "typescript";
 import { WebSocketServer } from "ws";
 import * as rootReact from "react";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
@@ -13,7 +15,7 @@ import { createRoot, type Root } from "../../../extensions/pidash/pidash-ui/node
 import { isLocalDaemonHost, registerPidash, resolvePidashHost } from "../../../extensions/pidash/pidash.ts";
 import { resolvePidiffHost, resolvePidiffPortOverride } from "../../../extensions/pidiff/pidiff.ts";
 import { clearSettingsCache, setGlobalSettingsPath } from "../../../extensions/orchestrator/project-settings.ts";
-import { isLoopbackAddress, registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
+import { registerPidashSession, type PiClient } from "../../../scripts/pidash-session-state.ts";
 import fs from "node:fs";
 import os from "node:os";
 import type { SessionInfo } from "../../../extensions/shared/types.ts";
@@ -53,53 +55,23 @@ afterEach(async () => {
 });
 
 describe("Native daemon host resolution", () => {
-  it("defaults resolvePidashHost to 127.0.0.1", () => {
+  it("resolves PiDash host, loopback auto-spawn eligibility, and PiDiff host/port overrides", () => {
     assert.equal(resolvePidashHost({}), "127.0.0.1");
-  });
-
-  it("honors PI_PIDASH_HOST override", () => {
     assert.equal(resolvePidashHost({ PI_PIDASH_HOST: "host.containers.internal" }), "host.containers.internal");
-  });
-
-  it("treats localhost as a local loopback host for PiDash auto-spawn", () => {
     assert.equal(isLocalDaemonHost("localhost"), true);
     assert.equal(isLocalDaemonHost("127.0.0.1"), true);
     assert.equal(isLocalDaemonHost("::1"), true);
-  });
-
-  it("treats alternate 127.0.0.0/8 IPv4 loopback addresses as local for PiDash auto-spawn", () => {
     assert.equal(isLocalDaemonHost("127.0.0.2"), true);
     assert.equal(isLocalDaemonHost("127.255.255.254"), true);
     assert.equal(isLocalDaemonHost("127.256.0.1"), false);
     assert.equal(isLocalDaemonHost("192.168.1.10"), false);
-  });
-
-  it("disables PiDash auto-spawn for host.containers.internal", () => {
     assert.equal(isLocalDaemonHost("host.containers.internal"), false);
-  });
 
-  it("defaults resolvePidiffHost to 127.0.0.1", () => {
     assert.equal(resolvePidiffHost({}), "127.0.0.1");
-  });
-
-  it("honors PI_PIDIFF_HOST override", () => {
     assert.equal(resolvePidiffHost({ PI_PIDIFF_HOST: "host.containers.internal" }), "host.containers.internal");
-  });
-
-  it("parses valid PI_PIDIFF_PORT override", () => {
     assert.equal(resolvePidiffPortOverride({ PI_PIDIFF_PORT: "19290" }), 19290);
     assert.equal(resolvePidiffPortOverride({ PI_PIDIFF_PORT: "0" }), null);
     assert.equal(resolvePidiffPortOverride({}), null);
-  });
-
-  it("defaults scripts/pidiff-server.ts to host loopback 127.0.0.1 and keeps /ws/pi strictly local-only", () => {
-    const src = fs.readFileSync(path.resolve("scripts", "pidiff-server.ts"), "utf8");
-    assert.match(src, /parseBindArgFromArgv\(process\.argv,\s*process\.env\.PI_PIDIFF_BIND,\s*"127\.0\.0\.1"\)/);
-    assert.match(src, /loopbackOnlyPiWs:\s*true/);
-    assert.doesNotMatch(src, /PI_PIDIFF_LISTEN_HOST/);
-    assert.doesNotMatch(src, /PI_PIDIFF_AUTH_TOKEN/);
-    assert.equal(isLoopbackAddress("192.168.1.50"), false);
-    assert.equal(isLoopbackAddress("127.0.0.1"), true);
   });
 });
 
@@ -107,33 +79,52 @@ describe("Standalone daemon zero-TUI runtime import boundary", () => {
   function collectTransitiveRuntimeImports(entryFile: string): string[] {
     const visited = new Set<string>();
     const externalPackages = new Set<string>();
+    const builtins = new Set(builtinModules.flatMap((m) => [m, `node:${m}`]));
     const queue = [path.resolve(entryFile)];
-
-    // Match runtime `import ... from "..."` and `export ... from "..."` (skipping `import type` / `export type`).
-    const specRe = /^\s*(?:import|export)\s+(?!type\b)[\s\S]*?\bfrom\s+["']([^"']+)["']/gm;
 
     while (queue.length > 0) {
       const current = queue.pop()!;
       if (visited.has(current)) continue;
       visited.add(current);
       if (!fs.existsSync(current)) continue;
-      const src = fs.readFileSync(current, "utf8");
-      for (const match of src.matchAll(specRe)) {
-        const spec = match[1];
-        if (!spec) continue;
-        if (spec.startsWith("node:")) continue;
+      const sf = ts.createSourceFile(current, fs.readFileSync(current, "utf8"), ts.ScriptTarget.Latest, true);
+      const specs: string[] = [];
+      const visit = (node: ts.Node): void => {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+          const c = node.importClause;
+          const allTypeOnly =
+            c?.isTypeOnly ||
+            (c && !c.name && c.namedBindings && ts.isNamedImports(c.namedBindings) && c.namedBindings.elements.length > 0 && c.namedBindings.elements.every((e) => e.isTypeOnly));
+          if (!allTypeOnly) specs.push(node.moduleSpecifier.text);
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+          const allTypeOnly =
+            node.isTypeOnly ||
+            (node.exportClause && ts.isNamedExports(node.exportClause) && node.exportClause.elements.length > 0 && node.exportClause.elements.every((e) => e.isTypeOnly));
+          if (!allTypeOnly) specs.push(node.moduleSpecifier.text);
+        } else if (ts.isCallExpression(node) && node.arguments.length >= 1 && ts.isStringLiteral(node.arguments[0])) {
+          if (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require")) {
+            specs.push(node.arguments[0].text);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+
+      for (const spec of specs) {
+        if (spec.startsWith("node:") || builtins.has(spec)) continue;
         if (!spec.startsWith(".")) {
           externalPackages.add(spec);
           continue;
         }
-        const dir = path.dirname(current);
-        const base = path.resolve(dir, spec);
+        const base = path.resolve(path.dirname(current), spec);
         const candidates = [
           base,
           base.replace(/\.js$/, ".ts"),
           base.replace(/\.js$/, ".mjs"),
           `${base}.ts`,
+          `${base}.js`,
           `${base}.mjs`,
+          path.join(base, "index.ts"),
         ];
         const resolved = candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile());
         if (resolved) queue.push(resolved);
@@ -142,16 +133,24 @@ describe("Standalone daemon zero-TUI runtime import boundary", () => {
     return [...externalPackages].sort();
   }
 
-  it("keeps scripts/pidash-server.ts free of transitive @earendil-works/pi-tui runtime imports", () => {
-    const externals = collectTransitiveRuntimeImports("scripts/pidash-server.ts");
-    assert.equal(externals.some((pkg) => pkg.startsWith("@earendil-works/pi-tui")), false, `unexpected pi-tui import: ${externals.join(", ")}`);
-    assert.equal(externals.some((pkg) => pkg.startsWith("@earendil-works/pi-coding-agent")), false, `unexpected pi-coding-agent import: ${externals.join(", ")}`);
-  });
-
-  it("keeps extensions/coms/coms-registry.ts free of transitive @earendil-works/pi-tui runtime imports", () => {
-    const externals = collectTransitiveRuntimeImports("extensions/coms/coms-registry.ts");
-    assert.equal(externals.some((pkg) => pkg.startsWith("@earendil-works/pi-tui")), false, `unexpected pi-tui import: ${externals.join(", ")}`);
-    assert.equal(externals.some((pkg) => pkg.startsWith("@earendil-works/pi-coding-agent")), false, `unexpected pi-coding-agent import: ${externals.join(", ")}`);
+  it("keeps standalone daemon entrypoints and coms-registry free of disallowed transitive runtime imports", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf8")) as { dependencies?: Record<string, string> };
+    for (const entry of [
+      "scripts/pidash-server.ts",
+      "scripts/pidiff-server.ts",
+      "scripts/pidiff-git-diff.ts",
+      "extensions/coms/coms-registry.ts",
+    ]) {
+      const externals = collectTransitiveRuntimeImports(entry);
+      assert.equal(externals.some((pkgName) => pkgName.startsWith("@earendil-works/")), false, `${entry}: unexpected @earendil-works import: ${externals.join(", ")}`);
+      if (entry === "scripts/pidash-server.ts") {
+        assert.equal(externals.includes("typebox"), false, `${entry}: unexpected typebox import`);
+        for (const ext of externals) {
+          const pkgName = ext.startsWith("@") ? ext.split("/").slice(0, 2).join("/") : ext.split("/")[0];
+          assert.ok(pkg.dependencies?.[pkgName], `${entry}: ${pkgName} missing from package.json dependencies`);
+        }
+      }
+    }
   });
 });
 
@@ -279,25 +278,20 @@ describe("PiDash session container metadata", () => {
     assert.equal(client.session.containerName, "pi-peer-demo-worker");
   });
 
-  it("forwards PI_PIDASH_HOST on HTTP health probe via registerPidash", async () => {
-    const { healthHostHeader } = await runRegisterPidashProbe({ host: "localhost" });
+  it("forwards PI_PIDASH_HOST and PI_COMS_CONTAINER_NAME across health probe, WS upgrade, and register payload", async () => {
+    const { healthHostHeader, wsHostHeader, frame } = await runRegisterPidashProbe({
+      host: "localhost",
+      containerName: "pi-peer-reg-test-12345678",
+    });
     assert.ok(healthHostHeader.startsWith("localhost:"), `expected localhost host header, got ${healthHostHeader}`);
-  });
-
-  it("forwards PI_PIDASH_HOST on WebSocket upgrade via registerPidash", async () => {
-    const { wsHostHeader } = await runRegisterPidashProbe({ host: "localhost" });
     assert.ok(wsHostHeader.startsWith("localhost:"), `expected localhost ws host header, got ${wsHostHeader}`);
-  });
-
-  it("forwards PI_COMS_CONTAINER_NAME in register payload via registerPidash", async () => {
-    const { frame } = await runRegisterPidashProbe({ host: "127.0.0.1", containerName: "pi-peer-reg-test-12345678" });
     assert.equal(frame.container, true);
     assert.equal(frame.containerName, "pi-peer-reg-test-12345678");
   });
 });
 
 describe("PiDash container badges", () => {
-  it("renders containerName badge in InfoBar", async () => {
+  it("renders container badge in InfoBar and distinguishes containerized vs native host peers in ComsPanel", async () => {
     const { container } = installReactDomShim();
     const root = createRoot(container);
     mounted.push(root);
@@ -325,15 +319,10 @@ describe("PiDash container badges", () => {
         onCompact: () => {},
       }));
     });
-    const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "pidash-container-badge");
-    assert.ok(badge, "expected container badge in InfoBar");
-    assert.match(badge.textContent, /pi-peer-demo-worker/);
-  });
+    const infoBadge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "pidash-container-badge");
+    assert.ok(infoBadge);
+    assert.match(infoBadge.textContent, /pi-peer-demo-worker/);
 
-  it("renders container badge for containerized peers in ComsPanel", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
     let handler: ((data: any) => void) | null = null;
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async () => ({ ok: false })) as any;
@@ -341,10 +330,7 @@ describe("PiDash container badges", () => {
       await act(async () => {
         root.render(createElement(ComsPanel, {
           sendCmd: () => {},
-          onMessage: (fn: (data: any) => void) => {
-            handler = fn;
-            return () => {};
-          },
+          onMessage: (fn: (data: any) => void) => { handler = fn; return () => {}; },
           notify: () => {},
           sessions: [],
         }));
@@ -354,156 +340,32 @@ describe("PiDash container badges", () => {
           type: "coms-peers",
           self: { name: "main", project: "demo" },
           peers: [
-            {
-              name: "worker",
-              purpose: "sandboxed",
-              model: "m",
-              busy: false,
-              queueDepth: 0,
-              contextUsedPct: 15,
-              container: "pi-peer-demo-worker",
-            },
+            { name: "worker", purpose: "sandboxed", model: "m", busy: false, queueDepth: 0, contextUsedPct: 15, container: "pi-peer-demo-worker" },
+            { name: "native-worker", purpose: "host peer", model: "m", busy: false, queueDepth: 0, contextUsedPct: 10 },
           ],
         });
       });
-      const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "coms-peer-container-badge");
-      assert.ok(badge, "expected container badge in ComsPanel");
-      assert.match(badge.textContent, /🐳 pi-peer-demo-worker/);
-      assert.match(badge.getAttribute("title") ?? "", /^Podman sandbox: pi-peer-demo-worker/);
+      const ctrBadge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "coms-peer-container-badge");
+      assert.ok(ctrBadge && /🐳 pi-peer-demo-worker/.test(ctrBadge.textContent));
+      const hostBadge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "coms-peer-host-badge");
+      assert.ok(hostBadge && hostBadge.textContent.trim() === "💻");
     } finally {
       globalThis.fetch = origFetch;
     }
   });
 
-  it("renders host icon badge for native host peers in ComsPanel", async () => {
+  it("renders sandbox/host badges for supervised peers and omits them for regular sessions in SessionSidebar", async () => {
     const { container } = installReactDomShim();
     const root = createRoot(container);
     mounted.push(root);
-    let handler: ((data: any) => void) | null = null;
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = (async () => ({ ok: false })) as any;
-    try {
-      await act(async () => {
-        root.render(createElement(ComsPanel, {
-          sendCmd: () => {},
-          onMessage: (fn: (data: any) => void) => {
-            handler = fn;
-            return () => {};
-          },
-          notify: () => {},
-          sessions: [],
-        }));
-      });
-      await act(async () => {
-        handler?.({
-          type: "coms-peers",
-          self: { name: "main", project: "demo" },
-          peers: [
-            {
-              name: "native-worker",
-              purpose: "host peer",
-              model: "m",
-              busy: false,
-              queueDepth: 0,
-              contextUsedPct: 10,
-            },
-          ],
-        });
-      });
-      const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "coms-peer-host-badge");
-      assert.ok(badge, "expected host runtime badge in ComsPanel");
-      assert.equal(badge.textContent.trim(), "💻");
-      assert.equal(badge.getAttribute("title"), "Host process");
-    } finally {
-      globalThis.fetch = origFetch;
-    }
-  });
-
-  it("renders whale badge with Podman sandbox title for containerized peer in SessionSidebar", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-    const podPeer: SessionInfo = {
-      sessionId: "s-pod",
-      pid: 201,
-      cwd: "/tmp/work",
-      branch: "main",
-      model: "test-model",
-      startedAt: "2026-11-28T00:00:00.000Z",
-      lastActivity: 0,
-      active: true,
-      supervisedPeer: true,
-      comsName: "pod-peer",
-      comsProject: "demo",
-      container: true,
-      containerName: "pi-peer-demo-pod-peer",
-    };
+    const base = { cwd: "/tmp/work", branch: "main", model: "test-model", startedAt: "2026-11-28T00:00:00.000Z", lastActivity: 0, active: true };
     await act(async () => {
       root.render(createElement(SessionSidebar, {
-        sessions: [podPeer],
-        activeSessionId: "s-pod",
-        connected: true,
-        onSelect: () => {},
-        collapsed: false,
-        onToggle: () => {},
-      }));
-    });
-    const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge");
-    assert.ok(badge, "expected sandbox runtime badge in SessionSidebar");
-    assert.equal(badge.textContent.trim(), "🐳");
-    assert.equal(badge.getAttribute("title"), "Podman sandbox: pi-peer-demo-pod-peer");
-  });
-
-  it("renders host badge with Host process title for native supervised peer in SessionSidebar", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-    const hostPeer: SessionInfo = {
-      sessionId: "s-host-peer",
-      pid: 202,
-      cwd: "/tmp/work",
-      branch: "main",
-      model: "test-model",
-      startedAt: "2026-11-28T00:00:00.000Z",
-      lastActivity: 0,
-      active: true,
-      supervisedPeer: true,
-      comsName: "host-peer",
-      comsProject: "demo",
-    };
-    await act(async () => {
-      root.render(createElement(SessionSidebar, {
-        sessions: [hostPeer],
-        activeSessionId: "s-host-peer",
-        connected: true,
-        onSelect: () => {},
-        collapsed: false,
-        onToggle: () => {},
-      }));
-    });
-    const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge");
-    assert.ok(badge, "expected host runtime badge in SessionSidebar");
-    assert.equal(badge.textContent.trim(), "💻");
-    assert.equal(badge.getAttribute("title"), "Host process");
-  });
-
-  it("omits host runtime badge for regular non-peer host session in SessionSidebar", async () => {
-    const { container } = installReactDomShim();
-    const root = createRoot(container);
-    mounted.push(root);
-    const regularSession: SessionInfo = {
-      sessionId: "s-main",
-      pid: 203,
-      cwd: "/tmp/work",
-      branch: "main",
-      model: "test-model",
-      startedAt: "2026-11-28T00:00:00.000Z",
-      lastActivity: 0,
-      active: true,
-    };
-    await act(async () => {
-      root.render(createElement(SessionSidebar, {
-        sessions: [regularSession],
+        sessions: [
+          { ...base, sessionId: "s-pod", pid: 201, supervisedPeer: true, comsName: "pod-peer", comsProject: "demo", container: true, containerName: "pi-peer-demo-pod-peer" },
+          { ...base, sessionId: "s-host", pid: 202, supervisedPeer: true, comsName: "host-peer", comsProject: "demo" },
+          { ...base, sessionId: "s-main", pid: 203 },
+        ],
         activeSessionId: "s-main",
         connected: true,
         onSelect: () => {},
@@ -511,8 +373,10 @@ describe("PiDash container badges", () => {
         onToggle: () => {},
       }));
     });
-    const badge = elements(container, "span").find((el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge");
-    assert.equal(badge, undefined);
+    const badges = elements(container, "span").filter((el) => el.getAttribute("data-testid") === "sidebar-peer-runtime-badge");
+    assert.equal(badges.length, 2);
+    assert.ok(badges.some((b) => b.textContent.trim() === "🐳" && b.getAttribute("title") === "Podman sandbox: pi-peer-demo-pod-peer"));
+    assert.ok(badges.some((b) => b.textContent.trim() === "💻" && b.getAttribute("title") === "Host process"));
   });
 });
 

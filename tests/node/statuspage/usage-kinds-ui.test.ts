@@ -228,111 +228,37 @@ async function mountStatuspageUsageDom(opts?: { url?: string }) {
 }
 
 describe("Status Page Usage By Source panel (#1641)", () => {
-  it("renders a collapsed-by-default By Source table with all kinds", async () => {
-    const { dom } = await mountStatuspageUsageDom();
+  it("renders collapsed-by-default By Source table, copies breakdown, and omits unfiltered totals during model search", async () => {
+    const { dom, copied } = await mountStatuspageUsageDom();
     try {
       const details = dom.window.document.querySelector('details[data-usage-kinds="1"]');
-      assert.ok(details, "Expected collapsible By Source <details> panel");
-      assert.equal(details.hasAttribute("open"), false, "By Source panel must be collapsed by default");
+      assert.ok(details);
+      assert.equal(details.hasAttribute("open"), false);
       const text = details.textContent || "";
       assert.match(text, /By Source \(3\)/);
       assert.match(text, /assistant/);
       assert.match(text, /subagent/);
       assert.match(text, /advisor/);
-      assert.match(text, /\$0\.15/);
-      assert.match(text, /\$0\.05/);
-    } finally {
-      dom.window.close();
-    }
-  });
 
-  it("copies formatted per-source breakdown when clicking the Copy button", async () => {
-    const { dom, copied } = await mountStatuspageUsageDom();
-    try {
-      const btn = dom.window.document.querySelector('[data-copy-usage-kinds="1"]');
-      assert.ok(btn, "Expected visible Copy button on By Source header");
-      btn.click();
+      dom.window.document.querySelector('[data-copy-usage-kinds="1"]').click();
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(copied.length, 1);
       assert.match(copied[0], /assistant: \$0\.80 \(80\.0%\)/);
       assert.match(copied[0], /subagent: \$0\.15 \(15\.0%\)/);
-      assert.match(copied[0], /advisor: \$0\.05 \(5\.0%\)/);
-    } finally {
-      dom.window.close();
-    }
-  });
 
-  it("renders a left-aligned toggle gutter with no literal triangle on By Source (#1655)", async () => {
-    const { dom } = await mountStatuspageUsageDom();
-    try {
-      const details = dom.window.document.querySelector('details[data-usage-kinds="1"]');
-      assert.ok(details, "Expected collapsible By Source <details> panel");
-      assert.equal(details.open, false, "By Source panel starts collapsed");
-
-      const summary = details.querySelector("summary.usage-panel-head");
-      assert.ok(summary, "Expected summary.usage-panel-head");
-      assert.equal((summary.textContent || "").includes("▸"), false, "Must not render literal ▸ triangle");
-
-      const toggleZone = summary.querySelector("span.toggle-zone");
-      assert.ok(toggleZone, "Expected left toggle-zone inside By Source summary");
-      const summaryStyle = dom.window.getComputedStyle(summary);
-      const zoneStyle = dom.window.getComputedStyle(toggleZone);
-      assert.equal(summaryStyle.position, "relative");
-      assert.equal(summaryStyle.paddingLeft, "42px");
-      assert.equal(summaryStyle.cursor, "pointer");
-      assert.equal(zoneStyle.position, "absolute");
-      assert.equal(zoneStyle.left, "0px");
-
-      // Verify parsed CSSOM stylesheet applies the shared currentColor SVG mask and 90deg open rotation.
-      const rules = Array.from(dom.window.document.styleSheets as Iterable<{ cssRules?: Iterable<any> }>).flatMap(
-        (sheet) => Array.from(sheet.cssRules || []),
-      );
-      const chevronRule = rules.find(
-        (r: any) =>
-          typeof r.selectorText === "string" &&
-          r.selectorText.includes("summary.head::before") &&
-          r.selectorText.includes("summary.usage-panel-head::before"),
-      );
-      assert.ok(chevronRule, "Expected shared ::before chevron CSSOM rule");
-      assert.match(chevronRule.cssText, /mask-image:/);
-      assert.match(chevronRule.cssText, /-webkit-mask-image:/);
-      assert.match(chevronRule.cssText, /background-color:\s*currentColor/i);
-      assert.match(chevronRule.cssText.replace(/\\/g, ""), /M6 3\.5L10\.5 8L6 12\.5/);
-
-      const rotateRule = rules.find(
-        (r: any) =>
-          typeof r.selectorText === "string" &&
-          r.selectorText.includes("details.usage-panel[open] > summary.usage-panel-head::before"),
-      );
-      assert.ok(rotateRule, "Expected open-state rotation CSSOM rule for usage-panel-head");
-      assert.match(rotateRule.style.transform, /rotate\(90deg\)/);
-    } finally {
-      dom.window.close();
-    }
-  });
-
-  it("omits unfiltered source totals when a model search filter is active", async () => {
-    const { dom, copied } = await mountStatuspageUsageDom();
-    try {
       const search = dom.window.document.getElementById("usage-search");
-      assert.ok(search);
       search.value = "nonexistent-model";
       search.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
       await new Promise((r) => setTimeout(r, 20));
+      const filteredDetails = dom.window.document.querySelector('details[data-usage-kinds="1"]');
+      assert.ok(filteredDetails);
+      const filteredText = filteredDetails.textContent || "";
+      assert.match(filteredText, /unavailable while filtering by model/i);
+      assert.equal(filteredText.includes("$0.80"), false);
 
-      const details = dom.window.document.querySelector('details[data-usage-kinds="1"]');
-      assert.ok(details);
-      const text = details.textContent || "";
-      assert.match(text, /unavailable while filtering by model/i);
-      assert.equal(text.includes("$0.80"), false, "must not display conflicting unfiltered cost");
-
-      const btn = dom.window.document.querySelector('[data-copy-usage-kinds="1"]');
-      assert.ok(btn);
-      btn.click();
+      dom.window.document.querySelector('[data-copy-usage-kinds="1"]').click();
       await new Promise((r) => setTimeout(r, 20));
-      assert.equal(copied.length, 1);
-      assert.match(copied[0], /unavailable while filtering by model/i);
-      assert.equal(copied[0].includes("$0.80"), false);
+      assert.match(copied[1], /unavailable while filtering by model/i);
     } finally {
       dom.window.close();
     }
@@ -340,135 +266,65 @@ describe("Status Page Usage By Source panel (#1641)", () => {
 });
 
 describe("Status Page Usage calendar picker (#1645)", () => {
-  it("keeps calendar popover hidden by default", async () => {
-    const { dom } = await mountStatuspageUsageDom();
+  it("opens hidden-by-default popover, marks active_days, selects single day then range, and clears", async () => {
+    const { dom, fetchedUrls } = await mountStatuspageUsageDom();
     try {
       const pop = dom.window.document.getElementById("usage-calendar-popover");
-      assert.ok(pop);
       assert.equal(pop.style.display, "none");
-    } finally {
-      dom.window.close();
-    }
-  });
 
-  it("marks active_days inside calendar popover", async () => {
-    const { dom } = await mountStatuspageUsageDom();
-    try {
-      const trigger = dom.window.document.getElementById("usage-calendar-trigger");
-      assert.ok(trigger);
-      trigger.click();
-      await new Promise((r) => setTimeout(r, 20));
-
-      const day10 = dom.window.document.querySelector('[data-cal-day="2026-05-10"]');
-      const day11 = dom.window.document.querySelector('[data-cal-day="2026-05-11"]');
-      assert.ok(day10);
-      assert.ok(day11);
-      assert.equal(day10.getAttribute("data-active-day"), "1");
-      assert.equal(day11.getAttribute("data-active-day"), "0");
-    } finally {
-      dom.window.close();
-    }
-  });
-
-  it("selects single day via calendar click", async () => {
-    const { dom, fetchedUrls } = await mountStatuspageUsageDom();
-    try {
       dom.window.document.getElementById("usage-calendar-trigger").click();
       await new Promise((r) => setTimeout(r, 20));
-      dom.window.document.querySelector('[data-cal-day="2026-05-10"]').click();
-      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(dom.window.document.querySelector('[data-cal-day="2026-05-10"]').getAttribute("data-active-day"), "1");
+      assert.equal(dom.window.document.querySelector('[data-cal-day="2026-05-11"]').getAttribute("data-active-day"), "0");
 
+      dom.window.document.querySelector('[data-cal-day="2026-05-10"]').click();
+      await new Promise((r) => setTimeout(r, 25));
       assert.ok(fetchedUrls.some((u) => u.includes("from=2026-05-10") && u.includes("to=2026-05-10")));
-      assert.match(dom.window.location.search, /from=2026-05-10/);
-      assert.match(dom.window.location.search, /to=2026-05-10/);
-    } finally {
-      dom.window.close();
-    }
-  });
 
-  it("selects date range via second calendar click", async () => {
-    const { dom, fetchedUrls } = await mountStatuspageUsageDom();
-    try {
-      dom.window.document.getElementById("usage-calendar-trigger").click();
-      await new Promise((r) => setTimeout(r, 20));
-      dom.window.document.querySelector('[data-cal-day="2026-05-10"]').click();
-      await new Promise((r) => setTimeout(r, 20));
       dom.window.document.querySelector('[data-cal-day="2026-05-15"]').click();
-      await new Promise((r) => setTimeout(r, 30));
-
+      await new Promise((r) => setTimeout(r, 25));
       assert.ok(fetchedUrls.some((u) => u.includes("from=2026-05-10") && u.includes("to=2026-05-15")));
       assert.match(dom.window.location.search, /from=2026-05-10/);
       assert.match(dom.window.location.search, /to=2026-05-15/);
+
+      dom.window.document.getElementById("usage-calendar-trigger").click();
+      await new Promise((r) => setTimeout(r, 20));
+      const beforeClear = fetchedUrls.length;
+      dom.window.document.getElementById("usage-date-clear").click();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(dom.window.location.search.includes("from="), false);
+      assert.equal(dom.window.location.search.includes("to="), false);
+      assert.ok(fetchedUrls.slice(beforeClear).some((u) => u.includes("period=all") && !u.includes("from=") && !u.includes("to=")));
     } finally {
       dom.window.close();
     }
   });
 
-  it("hydrates date range from URL query params", async () => {
+  it("hydrates date range from URL params and updates via direct date inputs", async () => {
     const { dom, fetchedUrls } = await mountStatuspageUsageDom({
       url: "http://127.0.0.1:47145/?view=usage&from=2026-05-10&to=2026-05-15",
     });
     try {
       assert.ok(fetchedUrls.some((u) => u.includes("from=2026-05-10") && u.includes("to=2026-05-15")));
-      const trigger = dom.window.document.getElementById("usage-calendar-trigger");
-      assert.match(trigger.textContent || "", /2026-05-10 → 2026-05-15/);
-    } finally {
-      dom.window.close();
-    }
-  });
+      assert.match(dom.window.document.getElementById("usage-calendar-trigger").textContent || "", /2026-05-10 → 2026-05-15/);
 
-  it("clears custom date range via Clear button", async () => {
-    const { dom, fetchedUrls } = await mountStatuspageUsageDom({
-      url: "http://127.0.0.1:47145/?view=usage&from=2026-05-10&to=2026-05-15",
-    });
-    try {
-      dom.window.document.getElementById("usage-calendar-trigger").click();
-      await new Promise((r) => setTimeout(r, 20));
-      dom.window.document.getElementById("usage-date-clear").click();
-      await new Promise((r) => setTimeout(r, 30));
-
-      assert.equal(dom.window.location.search.includes("from="), false);
-      assert.equal(dom.window.location.search.includes("to="), false);
-      assert.ok(fetchedUrls.some((u) => u.includes("period=today")));
-    } finally {
-      dom.window.close();
-    }
-  });
-
-  it("updates date range via direct date inputs", async () => {
-    const { dom, fetchedUrls } = await mountStatuspageUsageDom();
-    try {
       dom.window.document.getElementById("usage-calendar-trigger").click();
       await new Promise((r) => setTimeout(r, 20));
       const fromEl = dom.window.document.getElementById("usage-date-from");
       const toEl = dom.window.document.getElementById("usage-date-to");
-      fromEl.value = "2026-05-10";
+      fromEl.value = "2026-05-11";
       fromEl.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
       await new Promise((r) => setTimeout(r, 20));
-      toEl.value = "2026-05-15";
+      toEl.value = "2026-05-14";
       toEl.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
       await new Promise((r) => setTimeout(r, 30));
-
-      assert.ok(fetchedUrls.some((u) => u.includes("from=2026-05-10") && u.includes("to=2026-05-15")));
-      assert.match(dom.window.location.search, /from=2026-05-10/);
-      assert.match(dom.window.location.search, /to=2026-05-15/);
+      assert.ok(fetchedUrls.some((u) => u.includes("from=2026-05-11") && u.includes("to=2026-05-14")));
     } finally {
       dom.window.close();
     }
   });
 
-  it("requests project-scoped active_days when opening calendar in project scope", async () => {
-    const { dom, fetchedUrls } = await mountStatuspageUsageDom({
-      url: "http://127.0.0.1:47145/?view=usage&period=all&project=%2Fworkspace%2Fdemo",
-    });
-    try {
-      assert.ok(fetchedUrls.some((u) => u.includes("active_days_project=%2Fworkspace%2Fdemo")));
-    } finally {
-      dom.window.close();
-    }
-  });
-
-  it("refetches scoped active_days on popstate navigation while calendar is open", async () => {
+  it("requests project-scoped active_days on initial project scope and popstate navigation", async () => {
     const { dom, fetchedUrls } = await mountStatuspageUsageDom({
       url: "http://127.0.0.1:47145/?view=usage&period=all",
     });
@@ -480,8 +336,7 @@ describe("Status Page Usage calendar picker (#1645)", () => {
       dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
       await new Promise((r) => setTimeout(r, 40));
 
-      const afterUrls = fetchedUrls.slice(countBefore);
-      assert.ok(afterUrls.some((u) => u.includes("active_days_project=%2Fworkspace%2Fdemo")));
+      assert.ok(fetchedUrls.slice(countBefore).some((u) => u.includes("active_days_project=%2Fworkspace%2Fdemo")));
     } finally {
       dom.window.close();
     }

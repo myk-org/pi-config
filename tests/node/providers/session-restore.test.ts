@@ -122,24 +122,26 @@ describe("session-restore lifecycle (#901 / #1360)", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("registers one handler per session restore lifecycle event", () => {
-    const h = harness({ thinkingStatePath: statePath });
-    assert.equal(h.handlerCounts.get("session_start"), 1);
-    assert.equal(h.handlerCounts.get("model_select"), 1);
-    assert.equal(h.handlerCounts.get("thinking_level_select"), 1);
-    assert.equal(h.handlerCounts.get("session_shutdown"), 1);
-  });
+  it("skips model restore on /new with selection, --model argv override, fork, and reload (#901)", async () => {
+    writeLastThinkingLevel("high", statePath);
+    for (const reason of ["new", "fork", "reload"]) {
+      const h = harness({ thinkingStatePath: statePath });
+      const ctx = { model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }), modelRegistry: registry };
+      h.setCtx(ctx);
+      h.emit("session_start", { reason }, ctx);
+      await h.handle.waitForPendingRestore();
+      assert.deepEqual(h.setModelCalls, []);
+      if (reason !== "new") assert.equal(h.level(), "off");
+    }
 
-  it("new keeps a selected model — setModel never called (#901 regression)", async () => {
-    const h = harness({ thinkingStatePath: statePath });
-    const ctx = {
-      model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }),
-      modelRegistry: registry,
-    };
-    h.setCtx(ctx);
-    h.emit("session_start", { reason: "new" }, ctx);
-    await h.handle.waitForPendingRestore();
-    assert.deepEqual(h.setModelCalls, []);
+    const cliH = harness({ argv: ["node", "pi", "--model", "bar/bar-model"], thinkingStatePath: statePath });
+    for (const model of [fakeModel({ id: "bar-model", provider: "bar" }), undefined]) {
+      const ctx = { model, modelRegistry: registry };
+      cliH.setCtx(ctx);
+      cliH.emit("session_start", { reason: "new" }, ctx);
+      await cliH.handle.waitForPendingRestore();
+    }
+    assert.deepEqual(cliH.setModelCalls, []);
   });
 
   it("startup restores default model first, then restores per-model thinking level", async () => {
@@ -171,83 +173,23 @@ describe("session-restore lifecycle (#901 / #1360)", () => {
     ]);
   });
 
-  it("resume restores the default model when current differs without overwriting thinking level", async () => {
-    writeLastThinkingLevel("high", statePath);
-    const h = harness({ thinkingStatePath: statePath });
-    const ctx = {
-      model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }),
-      modelRegistry: registry,
-    };
-    h.setCtx(ctx);
-    h.emit("session_start", { reason: "resume" }, ctx);
-    assert.equal(await h.handle.waitForPendingRestore(), false);
-    assert.deepEqual(h.setModelCalls, [
-      { id: DEFAULT_MODEL, provider: DEFAULT_PROVIDER },
-    ]);
-    assert.equal(h.level(), "off");
-  });
-
-  it("new with no selected model fills empty selection with default", async () => {
-    const h = harness({ thinkingStatePath: statePath });
-    const ctx = { model: undefined as any, modelRegistry: registry };
-    h.setCtx(ctx);
-    h.emit("session_start", { reason: "new" }, ctx);
-    await h.handle.waitForPendingRestore();
-    assert.deepEqual(h.setModelCalls, [
-      { id: DEFAULT_MODEL, provider: DEFAULT_PROVIDER },
-    ]);
-  });
-
-  it("new with no selected model restores saved thinking level after default fill", async () => {
+  it("resume restores default without overwriting thinking level; empty /new fills default and restores thinking", async () => {
     writeLastThinkingLevel("medium", statePath);
-    const h = harness({ thinkingStatePath: statePath });
-    const ctx = { model: undefined as any, modelRegistry: registry };
-    h.setCtx(ctx);
-    h.emit("session_start", { reason: "new" }, ctx);
-    assert.equal(await h.handle.waitForPendingRestore(), true);
-    assert.equal(h.level(), "medium");
-  });
+    const hResume = harness({ thinkingStatePath: statePath });
+    const resumeCtx = { model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }), modelRegistry: registry };
+    hResume.setCtx(resumeCtx);
+    hResume.emit("session_start", { reason: "resume" }, resumeCtx);
+    assert.equal(await hResume.handle.waitForPendingRestore(), false);
+    assert.deepEqual(hResume.setModelCalls, [{ id: DEFAULT_MODEL, provider: DEFAULT_PROVIDER }]);
+    assert.equal(hResume.level(), "off");
 
-  it("new with --model in argv never calls setModel (selected or empty)", async () => {
-    const h = harness({
-      argv: ["node", "pi", "--model", "bar/bar-model"],
-      thinkingStatePath: statePath,
-    });
-    for (const model of [fakeModel({ id: "bar-model", provider: "bar" }), undefined]) {
-      const ctx = { model, modelRegistry: registry };
-      h.setCtx(ctx);
-      h.emit("session_start", { reason: "new" }, ctx);
-      await h.handle.waitForPendingRestore();
-    }
-    assert.deepEqual(h.setModelCalls, []);
-  });
-
-  it("fork skips model restore", async () => {
-    writeLastThinkingLevel("high", statePath);
-    const h = harness({ thinkingStatePath: statePath });
-    const ctx = {
-      model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }),
-      modelRegistry: registry,
-    };
-    h.setCtx(ctx);
-    h.emit("session_start", { reason: "fork" }, ctx);
-    assert.equal(await h.handle.waitForPendingRestore(), false);
-    assert.deepEqual(h.setModelCalls, []);
-    assert.equal(h.level(), "off");
-  });
-
-  it("reload skips model restore", async () => {
-    writeLastThinkingLevel("high", statePath);
-    const h = harness({ thinkingStatePath: statePath });
-    const ctx = {
-      model: fakeModel({ id: "bar-model", provider: "bar", reasoning: true }),
-      modelRegistry: registry,
-    };
-    h.setCtx(ctx);
-    h.emit("session_start", { reason: "reload" }, ctx);
-    assert.equal(await h.handle.waitForPendingRestore(), false);
-    assert.deepEqual(h.setModelCalls, []);
-    assert.equal(h.level(), "off");
+    const hNew = harness({ thinkingStatePath: statePath });
+    const newCtx = { model: undefined as any, modelRegistry: registry };
+    hNew.setCtx(newCtx);
+    hNew.emit("session_start", { reason: "new" }, newCtx);
+    assert.equal(await hNew.handle.waitForPendingRestore(), true);
+    assert.deepEqual(hNew.setModelCalls, [{ id: DEFAULT_MODEL, provider: DEFAULT_PROVIDER }]);
+    assert.equal(hNew.level(), "medium");
   });
 
   it("startup still restores thinking level when modelRegistry.find throws", async () => {
