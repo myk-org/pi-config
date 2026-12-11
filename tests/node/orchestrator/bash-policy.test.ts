@@ -759,4 +759,53 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       assert.equal(res.action, "block", cmd);
     }
   });
+
+  it("blocks Podman sandbox rm targeting host-mounted .pi/memory or .pi/data and strips trailing paren in reason", async () => {
+    const sandboxRoot = makeTempDir("pi-bash-policy-1733-sbx-memdata-");
+    const workspace = join(sandboxRoot, "workspace");
+    const comsDir = join(sandboxRoot, "coms");
+    mkdirSync(join(workspace, ".pi", "memory"), { recursive: true });
+    mkdirSync(join(workspace, ".pi", "data"), { recursive: true });
+    mkdirSync(join(workspace, ".pi", "tmp", "scratch"), { recursive: true });
+    mkdirSync(comsDir, { recursive: true });
+
+    for (const cmd of [
+      "(rm -rf .pi/memory)",
+      "(rm -rf .pi/data)",
+      "(rm -rf .pi)",
+      "(rm -rf .pi/memory/lessons.md)",
+      `(echo ok && cd .pi/tmp && echo done) && (rm -rf .pi/memory)`,
+    ]) {
+      const res = await evaluateBashPolicy({
+        command: cmd,
+        cwd: workspace,
+        inContainer: true,
+        comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+        comsDir,
+        ui: null,
+      });
+      assert.equal(res.action, "block", `expected block for: ${cmd}`);
+    }
+
+    const comsVarRes = await evaluateBashPolicy({
+      command: `(rm -rf "$PI_COMS_DIR")`,
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(comsVarRes.action, "block");
+    assert.ok(!comsVarRes.reason.includes('$PI_COMS_DIR)"'), `trailing paren leaked into reason: ${comsVarRes.reason}`);
+
+    const tmpRes = await evaluateBashPolicy({
+      command: "(rm -rf .pi/tmp/scratch)",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(tmpRes.action, "allow");
+  });
 });

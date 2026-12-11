@@ -24,6 +24,7 @@ import {
   loadGlobalSettings,
   loadProjectSettings,
   readSettingsFile,
+  resolveMainCheckoutRoot,
   SETTINGS_FILENAMES,
   withSettingsFileLock,
   writeSettingsFile,
@@ -8341,7 +8342,10 @@ function pathsOverlapProtectedRoot(candidate: string, protectedRoot: string): bo
   return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 }
 
-function buildPodmanProtectedRoots(comsDirOverride?: string): { home: string | null; protectedComsRoots: string[] } {
+function buildPodmanProtectedRoots(
+  comsDirOverride?: string,
+  sessionCwd?: string,
+): { home: string | null; protectedComsRoots: string[] } {
   let home: string | null = null;
   try {
     home = normalizeAbsPath(homedir());
@@ -8357,8 +8361,31 @@ function buildPodmanProtectedRoots(comsDirOverride?: string): { home: string | n
   };
   const configuredComs = (comsDirOverride !== undefined ? comsDirOverride : process.env.PI_COMS_DIR)?.trim() || "";
   if (configuredComs) addRoot(configuredComs);
-  if (home) addRoot(path.join(home, ".pi", "coms"));
+  if (home) {
+    addRoot(path.join(home, ".pi", "coms"));
+    addRoot(path.join(home, ".pi", "memory"));
+    addRoot(path.join(home, ".pi", "data"));
+  }
   addRoot(path.join(PODMAN_PEER_HOME, ".pi", "coms"));
+  addRoot(path.join(PODMAN_PEER_HOME, ".pi", "memory"));
+  addRoot(path.join(PODMAN_PEER_HOME, ".pi", "data"));
+  const addIfExists = (raw: string) => {
+    try {
+      lstatSync(raw);
+      addRoot(raw);
+    } catch { /* absent in workspace */ }
+  };
+  if (sessionCwd) {
+    addIfExists(path.join(sessionCwd, ".pi", "memory"));
+    addIfExists(path.join(sessionCwd, ".pi", "data"));
+    try {
+      const repoRoot = resolveMainCheckoutRoot(sessionCwd);
+      if (repoRoot) {
+        addIfExists(path.join(repoRoot, ".pi", "memory"));
+        addIfExists(path.join(repoRoot, ".pi", "data"));
+      }
+    } catch { /* ignore */ }
+  }
   return { home, protectedComsRoots: [...roots] };
 }
 
@@ -9613,7 +9640,7 @@ function evaluatePodmanSandboxRelaxation(
   const { stripped: normalizedKeySource, openIndices, closeIndices } = scanSubshellStructure(normalized);
   const homeMutatedInCmd = /(?:^|[\s;&|(])HOME=/.test(normalized);
   const cdpathSetInCmd = /(?:^|[\s;&|(])CDPATH=/.test(normalized);
-  const { home, protectedComsRoots } = buildPodmanProtectedRoots(comsDir);
+  const { home, protectedComsRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
 
   const chainSpans: Array<{ start: number; end: number }> = [];
   const chainSepRe = /\n|;|&&|(?<!>)&|\|\|/g;
@@ -9711,7 +9738,12 @@ function evaluatePodmanSandboxRelaxation(
             allowProjectTmpVar,
             priorSymlinkRisk,
           };
-          const safety = checkPodmanSandboxStageSafety(stage, matchedRules, stages.slice(0, s), ctx);
+          const safety = checkPodmanSandboxStageSafety(
+            stageKey,
+            matchedRules,
+            stageEntries.slice(0, s).map((e) => e.key),
+            ctx,
+          );
           if (!safety.safe) {
             return {
               kind: "block_protected",
@@ -9726,7 +9758,7 @@ function evaluatePodmanSandboxRelaxation(
         }
       }
 
-      const cdUpdate = updateCwdFromStage(stage, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
+      const cdUpdate = updateCwdFromStage(stageKey, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
       if (stages.length === 1) {
         cwdStack[cwdStack.length - 1] = cdUpdate.nextCwd;
         if (matchedRules.length === 0 && !cdUpdate.isSimpleCd && stageMayCreateSymlinks(stage)) {
@@ -9975,8 +10007,8 @@ async function checkDangerousCommands(
         block: true,
         reason:
           `⛔ Blocked inside Podman peer sandbox: destructive command targets a protected path ` +
-          `($PI_COMS_DIR, ~/.pi/coms, $HOME, /home/peer, or /) or an unresolvable dynamic target ` +
-          `(${sandboxEval.reason}). Shared host COMS mounts and root/home directories remain strictly protected.`,
+          `($PI_COMS_DIR, ~/.pi/coms, .pi/memory, .pi/data, $HOME, /home/peer, or /) or an unresolvable dynamic target ` +
+          `(${sandboxEval.reason}). Shared host COMS/memory/data mounts and root/home directories remain strictly protected.`,
       };
     }
     if (
