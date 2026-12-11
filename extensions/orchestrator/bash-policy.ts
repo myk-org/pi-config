@@ -9951,6 +9951,7 @@ function evaluatePodmanSandboxRelaxation(
         const outerCtx: SandboxCheckCtx = { ...stageCtx, effectiveCwd: cwdStack[outerIdx] ?? null };
         let normRedirText = "";
         let q: "'" | '"' | null = null;
+        let atWordStart = true;
         for (let ri = 0; ri < seg.text.length; ) {
           const ch = seg.text[ri]!;
           if (q) {
@@ -9962,46 +9963,58 @@ function evaluatePodmanSandboxRelaxation(
             normRedirText += ch;
             if (ch === q) q = null;
             ri++;
+            atWordStart = false;
             continue;
           }
-          // Preserve unquoted backslash escapes (e.g. `\>` in a filename) without splitting (#1733).
+          // Preserve unquoted backslash escapes (e.g. `\>` or `\ ` in a filename) without splitting (#1733).
           if (ch === "\\" && ri + 1 < seg.text.length) {
             normRedirText += ch + seg.text[ri + 1]!;
             ri += 2;
+            atWordStart = false;
             continue;
           }
           if (ch === "'" || ch === '"') {
             q = ch;
             normRedirText += ch;
             ri++;
+            atWordStart = false;
             continue;
           }
-          // Strictly O(n) redirect-operator splitter: consume optional fd digits only at word start.
-          const atWordStart = ri === 0 || /\s/.test(seg.text[ri - 1]!);
+          if (/\s/.test(ch)) {
+            normRedirText += ch;
+            ri++;
+            atWordStart = true;
+            continue;
+          }
+          // Strictly O(n) redirect-operator splitter: consume optional fd digits only at true unescaped word start.
           if (atWordStart && ch >= "0" && ch <= "9") {
             let di = ri;
             while (di < seg.text.length && seg.text[di]! >= "0" && seg.text[di]! <= "9") di++;
             const afterDigits = seg.text.slice(di);
-            const opAfter = /^(?:>>|>\|?|<>|<<?)/.exec(afterDigits);
+            const opAfter = /^(?:>>|>\|?|>&|<>|<<?|<&)/.exec(afterDigits);
             if (opAfter) {
               normRedirText += ` ${seg.text.slice(ri, di)}${opAfter[0]} `;
               ri = di + opAfter[0].length;
+              atWordStart = true;
               continue;
             }
             normRedirText += seg.text.slice(ri, di);
             ri = di;
+            atWordStart = false;
             continue;
           }
           if (ch === ">" || ch === "<" || ch === "&") {
-            const opMatch = /^(?:>>|>\|?|&>>?|<>|<<?)/.exec(seg.text.slice(ri));
+            const opMatch = /^(?:>>|>\|?|>&|&>>?|<>|<<?|<&)/.exec(seg.text.slice(ri));
             if (opMatch) {
               normRedirText += ` ${opMatch[0]} `;
               ri += opMatch[0].length;
+              atWordStart = true;
               continue;
             }
           }
           normRedirText += ch;
           ri++;
+          atWordStart = false;
         }
         const groupRedir = filterRedirectsAndValidate(tokenizeSandboxWords(normRedirText), outerCtx);
         if (!groupRedir.ok || groupRedir.filtered.length > 0) {
