@@ -25,6 +25,7 @@ import {
   resolveCommitTrailerModelId,
   segmentRunsGit,
   skipToCommandWord,
+  splitBashStatements,
   type BashPolicyUi,
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
@@ -490,5 +491,92 @@ describe("dangerous command approval prompt formatting (#1601)", () => {
     const ticksCmd = 'bash -c \'printf "```"\'';
     const widened = await captureTitle(ticksCmd);
     assert.ok(widened.startsWith(`⚠️ Dangerous statement (of the full command):\n\n\`\`\`\`sh\n${ticksCmd}\n\`\`\`\`\n\n`));
+  });
+});
+
+describe("splitBashStatements subshell grouping & allowlist matching (#1733)", () => {
+  it("strips balanced unquoted subshell parens while preserving substitutions, quotes, and non-subshell parens", () => {
+    const cases: Array<[string, string, string[]]> = [
+      ["simple subshell", "(cd /dir && bash development/deploy-all.sh)", ["cd /dir", "bash development/deploy-all.sh"]],
+      ["nested adjacent subshells", "((a && b))", ["a", "b"]],
+      ["nested spaced subshells", "( (cd /a && (cd /b && bash deploy.sh)) )", ["cd /a", "cd /b", "bash deploy.sh"]],
+      ["multiline subshell + tail", "(\n  cd /dir\n  bash deploy.sh\n) && echo done", ["cd /dir", "bash deploy.sh", "echo done"]],
+      ["subshell after negation keyword", "! (cd /dir && bash deploy.sh)", ["!  cd /dir", "bash deploy.sh"]],
+      ["command substitution preserved", "echo $(date)", ["echo $(date)"]],
+      ["arithmetic expansion preserved", "echo $(( (1 + 2) * 3 ))", ["echo $(( (1 + 2) * 3 ))"]],
+      ["quoted command substitution inside subshell", '(cd /dir && bash deploy.sh "$(git rev-parse HEAD)")', ["cd /dir", 'bash deploy.sh "$(git rev-parse HEAD)"']],
+      ["assignment command substitution inside subshell", '(x=$(echo "a)b") && bash deploy.sh)', ['x=$(echo "a)b")', "bash deploy.sh"]],
+      ["process substitution <(...) preserved", "diff <(cat a) <(cat b)", ["diff <(cat a) <(cat b)"]],
+      ["process substitution >(...) inside subshell", "(cd /dir && tee >(grep err))", ["cd /dir", "tee >(grep err)"]],
+      ["quoted & escaped parens preserved", "(cd /dir && echo '(hi)' \"(bye)\" $'(a\\')' \\(esc\\))", ["cd /dir", "echo '(hi)' \"(bye)\" $'(a\\')' \\(esc\\)"]],
+      ["array literal inside subshell", "(arr=(a b c) && bash deploy.sh)", ["arr=(a b c)", "bash deploy.sh"]],
+      ["extglob preserved", "!(foo)", ["!(foo)"]],
+      ["function definition preserved", "foo() { echo hi; }", ["foo() { echo hi", "}"]],
+      ["unbalanced open paren preserved", "(cd /dir && rm -rf /tmp/x", ["(cd /dir", "rm -rf /tmp/x"]],
+      ["case pattern close paren preserved", "case $x in foo) echo 1;; esac", ["case $x in foo) echo 1", "esac"]],
+    ];
+    for (const [label, command, expected] of cases) {
+      assert.deepStrictEqual(splitBashStatements(command), expected, label);
+    }
+  });
+
+  it("matches dangerous_command_allowlist through subshells, renders clean prompts, and preserves security guards", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-");
+    writeProjectSettings(dir, { dangerous_command_allowlist: ["bash development/deploy-all.sh"] });
+
+    for (const cmd of [
+      "(cd /dir && bash development/deploy-all.sh)",
+      "((cd /dir && bash development/deploy-all.sh))",
+      "(cd /dir && bash development/deploy-all.sh) 2>&1",
+    ]) {
+      const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
+      assert.equal(res.action, "allow", cmd);
+    }
+
+    // Non-plumbing redirect outside subshell must NOT silently inherit allowlist
+    const redirected = await evaluateBashPolicy({
+      command: "(cd /dir && bash development/deploy-all.sh) > /tmp/out.log",
+      cwd: dir,
+      ui: null,
+    });
+    assert.equal(redirected.action, "block");
+
+    // Unlisted subshell command renders clean statement without stray trailing ')'
+    let seenTitle = "";
+    const promptRes = await evaluateBashPolicy({
+      command: "(cd /dir && bash development/other.sh)",
+      cwd: dir,
+      ui: {
+        select: async (title) => {
+          seenTitle = title;
+          return "No";
+        },
+        notify: () => {},
+      },
+    });
+    assert.equal(promptRes.action, "block");
+    assert.ok(seenTitle.includes("```sh\nbash development/other.sh\n```"), seenTitle);
+
+    // Security invariants inside subshells remain enforced
+    const substRm = await evaluateBashPolicy({
+      command: '(cd /dir && echo "checking $(rm -rf /var/tmp/x)")',
+      cwd: dir,
+      ui: null,
+    });
+    assert.equal(substRm.action, "block");
+
+    const stdinSubshell = await evaluateBashPolicy({
+      command: "(echo hi | bash)",
+      cwd: dir,
+      sessionId: "s-1733",
+      ui: {
+        select: async (_title, options) => {
+          assert.equal(options.some((o) => o.startsWith("Allow for this session:") || o.startsWith("Always allow")), false);
+          return "No";
+        },
+        notify: () => {},
+      },
+    });
+    assert.equal(stdinSubshell.action, "block");
   });
 });

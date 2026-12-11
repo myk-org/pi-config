@@ -4518,13 +4518,150 @@ const READ_ONLY_WRAPPER_PREFIX_RE =
   // the DANGEROUS pattern check instead.
   /^\s*(?:\S+=\S*\s+|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:--|(?:proxy|bypass)(?:\s+-\S+)*))?\s+|(?:command|builtin|exec)\s+|env(?:\s+(?:-(?:u|C|P)(?:\s+\S+)?|-i|--ignore-environment|--unset(?:\s+\S+)?|--chdir[= ]\S*|\S+=\S*))*\s+|timeout\s+(?:-\S+\s+)*\S+\s+|nice(?:\s+(?:-n\s+\S+|--adjustment[= ]\S*))*\s+|nohup\s+)+/;
 
+const SUBSHELL_PREFIX_KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until"]);
+const SUBSHELL_SPACE_PREFIX_KEYWORDS = new Set(["!", "time", "{"]);
+
+/**
+ * Replace balanced unquoted subshell grouping `(` and `)` with spaces so
+ * statements inside `(cd /dir && bash deploy.sh)` split cleanly without stray
+ * parens, while preserving `$(...)`, `$((...))`, `<(...)`, `>(...)`,
+ * non-subshell parens (`arr=(...)`, `foo()`, extglobs), escapes, comments, and
+ * quoted regions.
+ */
+function stripSubshellGroupingParens(input: string): string {
+  if (!input.includes("(")) return input;
+
+  const stripIndices = new Set<number>();
+  const stack: Array<{ kind: "subshell"; openIdx: number } | { kind: "other" }> = [];
+  let atCommandStart = true;
+  let i = 0;
+
+  while (i < input.length) {
+    const ch = input[i]!;
+
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      i++;
+      continue;
+    }
+
+    if (ch === "#" && (i === 0 || /[\s(;&|]/.test(input[i - 1]!))) {
+      i = skipLineComment(input, i);
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < input.length) {
+      atCommandStart = false;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "$" && input[i + 1] === "'") {
+      const close = scanAnsiCQuoteEnd(input, i + 1);
+      atCommandStart = false;
+      i = close !== null ? close + 1 : i + 2;
+      continue;
+    }
+
+    if ((ch === "$" || ch === "<" || ch === ">") && input[i + 1] === "(") {
+      const close = matchingSubstParenIndex(input, i + 1);
+      atCommandStart = false;
+      if (close !== null) {
+        i = close + 1;
+      } else {
+        stack.push({ kind: "other" });
+        i += 2;
+      }
+      continue;
+    }
+
+    if (ch === "'") {
+      const close = input.indexOf("'", i + 1);
+      atCommandStart = false;
+      i = close !== -1 ? close + 1 : i + 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      const close = scanDoubleQuoteEnd(input, i, { honorBacktick: true });
+      atCommandStart = false;
+      i = close !== null ? close + 1 : i + 1;
+      continue;
+    }
+
+    if (ch === "`") {
+      const close = scanBacktickEnd(input, i);
+      atCommandStart = false;
+      i = close !== null ? close + 1 : i + 1;
+      continue;
+    }
+
+    if ((ch === ">" && input[i + 1] === "&") || (ch === "&" && input[i + 1] === ">")) {
+      atCommandStart = false;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "\n" || ch === ";" || ch === "|" || ch === "&") {
+      atCommandStart = true;
+      i++;
+      continue;
+    }
+
+    if (ch === "(") {
+      stack.push(atCommandStart ? { kind: "subshell", openIdx: i } : { kind: "other" });
+      i++;
+      continue;
+    }
+
+    if (ch === ")") {
+      const top = stack.pop();
+      if (top?.kind === "subshell") {
+        stripIndices.add(top.openIdx);
+        stripIndices.add(i);
+      }
+      atCommandStart = false;
+      i++;
+      continue;
+    }
+
+    if (atCommandStart) {
+      const start = i;
+      while (i < input.length && !/[\s;|&()'"`\\<>#$]/.test(input[i]!)) {
+        i++;
+      }
+      if (i === start) {
+        atCommandStart = false;
+        i++;
+      } else {
+        const word = input.slice(start, i);
+        const followedBySpace = i < input.length && (input[i] === " " || input[i] === "\t" || input[i] === "\r");
+        atCommandStart =
+          SUBSHELL_PREFIX_KEYWORDS.has(word) ||
+          (SUBSHELL_SPACE_PREFIX_KEYWORDS.has(word) && followedBySpace);
+      }
+      continue;
+    }
+
+    i++;
+  }
+
+  if (stripIndices.size === 0) return input;
+  enfLog.debug("split_bash_statements_stripped_subshell_parens", { pairs: stripIndices.size / 2 });
+  let out = "";
+  for (let idx = 0; idx < input.length; idx++) {
+    out += stripIndices.has(idx) ? " " : input[idx]!;
+  }
+  return out;
+}
+
 /**
  * Split a command into individual statements for the dangerous-command
- * check: strip heredoc bodies, collapse line continuations, then split on
- * statement separators AND pipes. Single `&` (background operator) is a
- * separator too (Qodo PR #948): `echo ok & rm -rf x` must not let a
- * read-only verdict for `echo` skip the deletion that follows it.
- * `&&` and `||` are matched before `&`/`|` by alternation order.
+ * check: strip heredoc bodies, collapse line continuations, strip balanced
+ * unquoted subshell grouping parens, then split on statement separators AND
+ * pipes. Single `&` (background operator) is a separator too (Qodo PR #948):
+ * `echo ok & rm -rf x` must not let a read-only verdict for `echo` skip the
+ * deletion that follows it. `&&` and `||` are matched before `&`/`|` by
+ * alternation order.
  * NOTE: Pipe split does not respect shell quoting — biases toward false
  * positives (extra prompts), which is acceptable for security.
  */
@@ -4536,7 +4673,7 @@ export function splitBashStatements(command: string): string[] {
   // are matched before `&`/`|` by alternation order.
   // NOTE: Pipe split does not respect shell quoting — biases toward false
   // positives (extra prompts), which is acceptable for security.
-  const normalized = stripHeredocBodies(command).replace(/\\\r?\n/g, " ");
+  const normalized = stripSubshellGroupingParens(stripHeredocBodies(command).replace(/\\\r?\n/g, " "));
   return normalized
     .split(/\n|;|&&|(?<!>)&|\|\||\|/)
     .map((s: string) => s.trim())
