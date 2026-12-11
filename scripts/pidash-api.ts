@@ -7,7 +7,7 @@
  *   1.  GET /api/peers?project=<slug|*>&format=array
  *   2.  GET /api/worktrees?cwd=<repo>
  *   3.  GET /api/tasks?cwd=<repo>&session=<id>&assignee=<user|llm|all>
- *   4.  GET /api/agents?session=<id>
+ *   4.  GET /api/agents?session=<id>&cwd=<repo>
  *   5.  GET /api/crons?cwd=<repo>
  *   6.  GET /api/settings?cwd=<repo>&category=<cat>&only_overrides=true
  *   7.  GET /api/memory?cwd=<repo>
@@ -54,6 +54,7 @@ import {
   resolveLocalProbeHost,
 } from "../extensions/shared/lan-host.ts";
 import { createLogger } from "../extensions/shared/logger.ts";
+import { extractAgentDirFromArgv, normalizeAgentDir } from "../extensions/shared/pi-agent-dir-parser.mjs";
 import { MIN_PI_VERSION, getPiVersion } from "../extensions/shared/pi-version.ts";
 import { ComsRegistry, isRegistryRowAlive, resolveComsDir } from "../extensions/coms/coms-registry.ts";
 import {
@@ -658,9 +659,359 @@ export function collectTasks(
   };
 }
 
-export function collectAgents(deps: PidashApiDeps, sessionParam: string | null) {
+interface AvailableAgentSummary {
+  name: string;
+  description: string;
+  tools: string[];
+  source: "package" | "user" | "project";
+}
+
+const FRONTMATTER_MAX_BYTES = 8_192;
+const AVAILABLE_AGENTS_DIR_CACHE_MAX = 32;
+
+interface DirAgentCacheEntry {
+  dirMtimeMs: number;
+  realDir: string;
+  fileMeta: Map<string, { mtimeMs: number; size: number; realPath: string }>;
+  entries: Array<{ name: string; description: string; tools: string[] }>;
+}
+
+const availableAgentsDirCache = new Map<string, DirAgentCacheEntry>();
+
+function isPathContainedInDir(targetRealPath: string, rootRealPath: string): boolean {
+  return targetRealPath === rootRealPath || targetRealPath.startsWith(rootRealPath + path.sep);
+}
+
+function readFrontmatterPrefix(filePath: string): string {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(FRONTMATTER_MAX_BYTES);
+    const bytesRead = fs.readSync(fd, buf, 0, FRONTMATTER_MAX_BYTES, 0);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function decodeYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith('"')) {
+    // Find closing unescaped double quote (ignoring trailing comment)
+    let end = -1;
+    for (let i = 1; i < trimmed.length; i++) {
+      if (trimmed[i] === "\\") {
+        i++;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        end = i;
+        break;
+      }
+    }
+    if (end > 0) {
+      const quoted = trimmed.slice(0, end + 1);
+      try {
+        return String(JSON.parse(quoted)).trim();
+      } catch {
+        return trimmed.slice(1, end).trim();
+      }
+    }
+  }
+  if (trimmed.startsWith("'")) {
+    let out = "";
+    for (let i = 1; i < trimmed.length; i++) {
+      if (trimmed[i] === "'") {
+        if (trimmed[i + 1] === "'") {
+          out += "'";
+          i++;
+          continue;
+        }
+        return out.trim();
+      }
+      out += trimmed[i];
+    }
+  }
+  // Unquoted scalar: strip inline `#` comment preceded by whitespace
+  const commentIdx = trimmed.search(/\s+#/);
+  const cleaned = commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed;
+  return cleaned.trim();
+}
+
+function parseYamlToolsValue(val: string, blockItems: string[]): string[] {
+  if (blockItems.length > 0) {
+    return blockItems.map((item) => decodeYamlScalar(item)).filter(Boolean);
+  }
+  const trimmed = val.trim();
+  if (!trimmed) return [];
+  const inner = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  return inner
+    .split(",")
+    .map((t) => decodeYamlScalar(t))
+    .filter(Boolean);
+}
+
+function parseAgentFrontmatterSummary(content: string): { name: string; description: string; tools: string[] } | null {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+  if (!match) return null;
+
+  const lines = match[1].split(/\r?\n/);
+  let name = "";
+  let description = "";
+  let toolsRaw = "";
+  const toolsBlockItems: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    if (!rawLine || /^\s*#/.test(rawLine) || /^\s+/.test(rawLine)) continue;
+    const idx = rawLine.indexOf(":");
+    if (idx <= 0) continue;
+    const key = rawLine.slice(0, idx).trim();
+    const rest = rawLine.slice(idx + 1);
+    const scalarHead = decodeYamlScalar(rest);
+
+    if (key !== "name" && key !== "description" && key !== "tools") continue;
+
+    // Handle YAML folded (> / >- / >+) and literal (| / |- / |+) block scalars
+    if (/^[>|][+-]?$/.test(scalarHead)) {
+      const folded = scalarHead.startsWith(">");
+      const blockLines: string[] = [];
+      let minIndent = Infinity;
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const nextLine = lines[j];
+        if (nextLine.trim() === "") {
+          blockLines.push("");
+          continue;
+        }
+        const indentMatch = /^([ \t]+)/.exec(nextLine);
+        if (!indentMatch) break;
+        minIndent = Math.min(minIndent, indentMatch[1].length);
+        blockLines.push(nextLine);
+      }
+      i = j - 1;
+      const stripped = blockLines.map((l) => (l === "" ? "" : l.slice(Number.isFinite(minIndent) ? minIndent : 0)));
+      while (stripped.length > 0 && stripped[stripped.length - 1] === "") stripped.pop();
+      let combined: string;
+      if (folded) {
+        const paragraphs: string[] = [];
+        let current: string[] = [];
+        for (const line of stripped) {
+          if (line === "") {
+            if (current.length > 0) {
+              paragraphs.push(current.join(" "));
+              current = [];
+            }
+          } else {
+            current.push(line.trim());
+          }
+        }
+        if (current.length > 0) paragraphs.push(current.join(" "));
+        combined = paragraphs.join("\n").trim();
+      } else {
+        combined = stripped.join("\n").trim();
+      }
+      if (key === "name") name = combined;
+      else if (key === "description") description = combined;
+      else if (key === "tools") toolsRaw = combined;
+      continue;
+    }
+
+    // Handle YAML block sequence for tools:
+    if (key === "tools" && scalarHead === "") {
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const seqMatch = /^[ \t]+-[ \t]+(.+)$/.exec(lines[j]);
+        if (!seqMatch) {
+          if (lines[j].trim() === "" || /^[ \t]+#/.test(lines[j])) continue;
+          break;
+        }
+        toolsBlockItems.push(seqMatch[1]);
+      }
+      i = j - 1;
+      continue;
+    }
+
+    if (key === "name") name = scalarHead;
+    else if (key === "description") description = scalarHead;
+    else if (key === "tools") toolsRaw = scalarHead;
+  }
+
+  if (!name || !description) return null;
+  const tools = parseYamlToolsValue(toolsRaw, toolsBlockItems);
+  return { name, description, tools };
+}
+
+function loadAvailableAgentsFromDirCached(
+  dir: string,
+  authorizedRoot: string,
+): Array<{ name: string; description: string; tools: string[] }> {
+  let dirStat: fs.Stats;
+  let realDir: string;
+  let realRoot: string;
+  try {
+    dirStat = fs.statSync(dir);
+    if (!dirStat.isDirectory()) return [];
+    realDir = fs.realpathSync(dir);
+    realRoot = fs.realpathSync(authorizedRoot);
+  } catch {
+    availableAgentsDirCache.delete(dir);
+    return [];
+  }
+
+  // Confine directory to its authorized root (blocks symlink escapes outside workspace/package/user agent dir)
+  if (!isPathContainedInDir(realDir, realRoot)) {
+    log.warn("available_agents_dir_escape_blocked", { dir, realDir, authorizedRoot });
+    return [];
+  }
+
+  const cached = availableAgentsDirCache.get(dir);
+  if (cached && cached.dirMtimeMs === dirStat.mtimeMs && cached.realDir === realDir) {
+    let valid = true;
+    for (const [filePath, meta] of cached.fileMeta) {
+      try {
+        const st = fs.statSync(filePath);
+        if (st.mtimeMs !== meta.mtimeMs || st.size !== meta.size || fs.realpathSync(filePath) !== meta.realPath) {
+          valid = false;
+          break;
+        }
+      } catch {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      availableAgentsDirCache.delete(dir);
+      availableAgentsDirCache.set(dir, cached);
+      return cached.entries;
+    }
+  }
+
+  let dirEntries: fs.Dirent[];
+  try {
+    dirEntries = fs.readdirSync(realDir, { withFileTypes: true });
+  } catch {
+    availableAgentsDirCache.delete(dir);
+    return [];
+  }
+
+  const entries: Array<{ name: string; description: string; tools: string[] }> = [];
+  const fileMeta = new Map<string, { mtimeMs: number; size: number; realPath: string }>();
+  let complete = true;
+
+  for (const entry of dirEntries) {
+    if (entry.name.startsWith("_") || !entry.name.endsWith(".md")) continue;
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    const filePath = path.join(realDir, entry.name);
+    try {
+      const realFile = fs.realpathSync(filePath);
+      if (!isPathContainedInDir(realFile, realDir)) {
+        log.warn("available_agent_file_escape_blocked", { filePath, realFile, realDir });
+        continue;
+      }
+      const st = fs.statSync(realFile);
+      if (!st.isFile()) continue;
+      fileMeta.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, realPath: realFile });
+      const parsed = parseAgentFrontmatterSummary(readFrontmatterPrefix(realFile));
+      if (parsed) entries.push(parsed);
+    } catch (err: any) {
+      complete = false;
+      log.warn("available_agent_read_failed", { filePath, error: String(err?.message ?? err) });
+    }
+  }
+
+  if (complete) {
+    if (availableAgentsDirCache.size >= AVAILABLE_AGENTS_DIR_CACHE_MAX) {
+      const oldest = availableAgentsDirCache.keys().next().value;
+      if (oldest !== undefined) availableAgentsDirCache.delete(oldest);
+    }
+    availableAgentsDirCache.set(dir, { dirMtimeMs: dirStat.mtimeMs, realDir, fileMeta, entries });
+  } else {
+    availableAgentsDirCache.delete(dir);
+  }
+
+  return entries;
+}
+
+function resolveUserAgentRootReadOnly(deps: PidashApiDeps): string {
+  const env = deps.env ?? process.env;
+  const envDir = typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  if (envDir) return normalizeAgentDir(envDir);
+  if (!deps.homeDir) {
+    const cliDir = extractAgentDirFromArgv(process.argv);
+    if (cliDir) return normalizeAgentDir(cliDir);
+  }
+  const homeDir = deps.homeDir ?? os.homedir();
+  return path.join(homeDir, ".pi", "agent");
+}
+
+function findNearestProjectAgentsDirBounded(cwd: string): { dir: string; authorizedRoot: string } | null {
+  const resolvedCwd = path.resolve(cwd);
+  const boundary = path.resolve(resolveWorktreeRoot(resolvedCwd));
+  const realBoundary = tryRealPath(boundary);
+  let current = resolvedCwd;
+  while (true) {
+    const realCurrent = tryRealPath(current);
+    if (!isPathContainedInDir(realCurrent, realBoundary)) return null;
+    const candidate = path.join(current, ".pi", "agents");
+    try {
+      if (fs.statSync(candidate).isDirectory()) {
+        return { dir: candidate, authorizedRoot: current };
+      }
+    } catch {
+      // ignore missing/unreadable candidate
+    }
+    if (realCurrent === realBoundary) return null;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function collectAvailableAgents(
+  deps: PidashApiDeps,
+  cwd: string,
+  options: { remoteCaller?: boolean } = {},
+): AvailableAgentSummary[] {
+  const remoteCaller = options.remoteCaller === true;
+  const packageRoot = deps.packageRoot ?? defaultPackageRoot();
+
+  const sources: Array<{ dir: string; authorizedRoot: string; source: "package" | "user" | "project" }> = [
+    { dir: path.join(packageRoot, "agents"), authorizedRoot: packageRoot, source: "package" },
+  ];
+
+  // Never disclose user or project filesystem agent metadata to non-loopback remote callers
+  if (!remoteCaller) {
+    const userAgentRoot = resolveUserAgentRootReadOnly(deps);
+    sources.push({ dir: path.join(userAgentRoot, "agents"), authorizedRoot: userAgentRoot, source: "user" });
+
+    const nearestProject = findNearestProjectAgentsDirBounded(cwd);
+    if (nearestProject) {
+      sources.push({ dir: nearestProject.dir, authorizedRoot: nearestProject.authorizedRoot, source: "project" });
+    }
+  }
+
+  const byName = new Map<string, AvailableAgentSummary>();
+  for (const { dir, authorizedRoot, source } of sources) {
+    for (const entry of loadAvailableAgentsFromDirCached(dir, authorizedRoot)) {
+      byName.set(entry.name, { ...entry, source });
+    }
+  }
+
+  const available = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  log.debug("available_agents_collected", { cwd, remoteCaller, count: available.length });
+  return available;
+}
+
+export function collectAgents(
+  deps: PidashApiDeps,
+  sessionParam: string | null,
+  cwd?: string,
+  options: { remoteCaller?: boolean } = {},
+) {
   const now = (deps.now ?? Date.now)();
   const sessionFilter = sessionParam ? sessionParam.trim() : null;
+  const effectiveCwd = cwd ?? deps.defaultCwd ?? process.cwd();
   const seen = new Set<string>();
   const agents = [];
 
@@ -712,11 +1063,14 @@ export function collectAgents(deps: PidashApiDeps, sessionParam: string | null) 
     });
   }
 
+  const available = collectAvailableAgents(deps, effectiveCwd, options);
+
   return {
     session: sessionFilter,
     count: agents.length,
     agents,
     subagentSessions,
+    available,
   };
 }
 
@@ -2648,8 +3002,15 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
         return;
       }
 
+      const remoteCaller = !isLoopbackAddress(remoteAddress);
+
       if (pathname === "/api/agents") {
-        sendJson(res, 200, collectAgents(deps, url.searchParams.get("session")));
+        const cwdCheck = resolveRequestedCwd(url, deps);
+        if (!cwdCheck.ok) {
+          sendJson(res, 400, { error: cwdCheck.error });
+          return;
+        }
+        sendJson(res, 200, collectAgents(deps, url.searchParams.get("session"), cwdCheck.cwd, { remoteCaller }));
         return;
       }
 
@@ -2736,7 +3097,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
 
           const peers = collectPeers(deps, projectParam, cwd);
           const tasksRes = collectTasks(cwd, sessionParam, "all", env);
-          const agents = collectAgents(deps, sessionParam);
+          const agents = collectAgents(deps, sessionParam, cwd, { remoteCaller });
           const crons = collectCrons(cwd);
           const settingsAll = collectSettings(cwd, null, null);
           const settingsOverrides = settingsAll.settings.filter((s) => s.source !== "D");

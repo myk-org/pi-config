@@ -17,7 +17,9 @@
 | Git merge/rebase/cherry-pick conflicts | `conflict-resolver` (`git-expert` is blocked from resolving them) *(enforced)* |
 | GitHub (PRs, issues, releases, workflows) | `github-expert` *(enforced for `gh` CLI via `enforce_agent_routing`)* |
 | Running existing tests / analyzing failures | `test-runner` *(enforced for test runners via `enforce_agent_routing`)* |
-| Creating or modifying tests / test strategy | `test-automator` |
+| Creating or modifying automated unit/integration tests | `test-automator` |
+| Creating real E2E test plans (positive, negative, security, UI/UX, API, CLI) | `e2e-test-planner` |
+| Executing real E2E test plans live | `e2e-test-executor` |
 | Debugging | `debugger` |
 | API docs | `api-documenter` |
 | External repo security audit | `security-auditor` |
@@ -27,8 +29,11 @@
 
 Route by intent, not just tool:
 
-- Running tests / analyzing failures (incl. Python) → `test-runner`; changing Python tests → `test-automator`; editing Python production code (even via sed/awk) →
-  `python-expert`.
+- Running tests / analyzing failures (incl. Python) → `test-runner`; changing Python unit/integration tests →
+  `test-automator`; editing Python production code (even via sed/awk) → `python-expert`.
+- Testing boundary (zero overlap): running existing automated test suites or analyzing failures → `test-runner`; creating or modifying automated unit/integration test
+  code (`pytest`, `node:test`, `vitest`, fixtures, CI test setup) → `test-automator`; designing real E2E test plans as executable Markdown checklists (no execution, no
+  code edits) → `e2e-test-planner`; executing an E2E test plan live against the real running system → `e2e-test-executor`.
 - Creating a PR → `github-expert` (not `git-expert`).
 - Unmerged paths from merge/rebase/cherry-pick → `conflict-resolver` (`git-expert` is mechanically blocked).
 - **Mechanical delegation gate (`enforce_agent_routing`) *(enforced)*:** controlled by `enforce_agent_routing` (`"overrides"` default, `"all"`, or `"off"`;

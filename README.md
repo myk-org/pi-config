@@ -77,15 +77,16 @@ Single extension that provides:
 | **Command arg completions** | Tab-complete arguments for slash commands — branches for `/review-local`, PR numbers for `/pr-review`, and more |
 | **Discord bot** | Control pi sessions from your phone via Discord DMs — send prompts, answer ask_user dialogs, switch sessions |
 
-### Agents (26)
+### Agents (32)
 
 | Category | Agents |
 | --- | --- |
 | Languages | python-expert, go-expert, ts-expert, java-expert, bash-expert |
 | Infrastructure | docker-expert, kubernetes-expert, jenkins-expert |
-| Dev workflow | git-expert, github-expert, conflict-resolver, test-runner, test-automator, debugger |
+| Dev workflow | git-expert, github-expert, conflict-resolver, test-runner, test-automator, e2e-test-planner, e2e-test-executor, debugger |
 | Documentation | technical-documentation-writer, api-documenter, docs-fetcher |
 | Code review | code-reviewer-quality, code-reviewer-guidelines, code-reviewer-security, code-reviewer-docs, code-reviewer-spec |
+| Issue review | issue-reviewer-spec, issue-reviewer-feasibility, issue-reviewer-scope |
 | Security | security-auditor |
 | Workflow | scout, planner, worker, reviewer |
 

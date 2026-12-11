@@ -2960,6 +2960,40 @@ def test_collect_running_agents_scopes_to_repo_paths_and_worktrees(
     ]
 
 
+def test_collect_running_agents_ignores_available_catalog_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/api/agents `available` catalog entries (incl. e2e-test-planner/executor) are never counted as running agents."""
+    repo = tmp_path / "pi-config"
+    repo.mkdir()
+
+    def fake_fetch(path: str) -> Any:
+        if path == "/api/agents":
+            return {
+                "agents": [_agent(str(repo), agent_id="live-e2e")],
+                "subagentSessions": [],
+                "available": [
+                    {
+                        "name": "e2e-test-planner",
+                        "description": "Designs E2E plans",
+                        "tools": ["read", "write", "bash"],
+                        "source": "package",
+                    },
+                    {
+                        "name": "e2e-test-executor",
+                        "description": "Executes E2E plans",
+                        "tools": ["read", "write", "edit", "bash"],
+                        "source": "package",
+                    },
+                ],
+            }
+        return None
+
+    monkeypatch.setattr(sp, "_fetch_pidash_json", fake_fetch)
+    running = sp.collect_running_agents(repo, sessions_data=[])
+    assert [a["id"] for a in running] == ["live-e2e"]
+
+
 def test_collect_running_agents_attributed_podman_sandboxes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Podman sandboxes are attributed via container slug, source.json, subagentSessions, and /api/sessions metadata."""
     repo = tmp_path / "pi-config"

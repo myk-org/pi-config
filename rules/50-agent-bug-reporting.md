@@ -6,7 +6,8 @@ in their instructions (not runtime failures, user code bugs, or expected behavio
 ## Agents Covered by This Rule
 
 `api-documenter`, `bash-expert`, `code-reviewer-docs`, `code-reviewer-guidelines`, `code-reviewer-quality`, `code-reviewer-security`, `code-reviewer-spec`,
-`conflict-resolver`, `debugger`, `docker-expert`, `docs-fetcher`, `git-expert`, `github-expert`, `go-expert`, `issue-reviewer-feasibility`, `issue-reviewer-scope`,
+`conflict-resolver`, `debugger`, `docker-expert`, `docs-fetcher`, `e2e-test-executor`, `e2e-test-planner`, `git-expert`, `github-expert`, `go-expert`,
+`issue-reviewer-feasibility`, `issue-reviewer-scope`,
 `issue-reviewer-spec`, `java-expert`, `jenkins-expert`, `kubernetes-expert`, `planner`, `python-expert`, `reviewer`, `scout`, `security-auditor`,
 `technical-documentation-writer`, `test-automator`, `test-runner`, `ts-expert`, `worker`. (Keep in sync whenever an agent is added, renamed, or removed under `agents/`.)
 
