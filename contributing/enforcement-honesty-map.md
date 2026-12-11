@@ -30,6 +30,20 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `eval $(curl)`, nested `$(bash -c "$(curl)")`, prefix assignments (`VAR=$(curl) cmd`), and path-prefixed exec
   (`/bin/bash -c`), while allowing a safe `VAR=$(curl ...)` capture followed by an unrelated interpreter/`eval` call
   (still blocking if exec consumes the captured var or reads untrackable stdin/file input)
+- Working-directory boundary (`outside_cwd_access`, `outside_cwd_allowlist`, `outside_symlinks_cwd_allowlist`
+  in `cwd-boundary.ts`, wired through `enforcement.ts` and `subagent-child-spec.ts`): governed by
+  `outside_cwd_access` (`"allow"` default, `"ask"`, `"deny"`, env `PI_OUTSIDE_CWD_ACCESS`; most-restrictive-wins
+  `deny > ask > allow` between global and project layers; all three keys are terminal-only and agent-edit
+  protected, with project allowlists honored only when `.pi/pi-config-settings.json` is untracked).
+  Blocks or prompts on outside-`cwd` targets across `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`,
+  `subagent` (`cwd`, `tasks[]`, `chain[]`), `coms_peer_spawn`, and local-file `fetch_content` (with canonical
+  symlink resolution, separate `outside_cwd_allowlist` for real external paths vs `outside_symlinks_cwd_allowlist`
+  with optional `link -> target` pinning for symlinks inside `cwd`, prefix-boundary safety, and headless/AFK
+  fail-closed). Wraps `bash` in Linux `bwrap` write-only kernel containment (`--ro-bind / /`, `--bind <cwd>` +
+  allowlisted paths, ephemeral `/tmp`, and copy-on-write `--tmp-overlay` on `~/.cache` & `~/.npm` when supported)
+  so scripts written inside `cwd` get kernel `EROFS` if they attempt to write outside `cwd`. Honest limit:
+  under write-only containment (`--ro-bind / /`), opaque scripts inside `bash` can still read host-readable
+  files unless running inside full container isolation (`coms_peer_sandbox: "podman"`)
 - Runaway loop guards: `sleep`-loop and long-sleep blocking in `bash-policy.ts`
   (`enforcement_loop_sleep_threshold_s` / `enforcement_sleep_threshold_s`, orchestrator only) and streaming
   repetition abort in `stream-loop-guard.ts`; repeated identical bash commands are intentionally allowed

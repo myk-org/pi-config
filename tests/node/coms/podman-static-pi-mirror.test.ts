@@ -468,8 +468,16 @@ describe("Read-only global settings & direct :rw memory/data bind-mounts (#1606)
     const badArgv = buildPodmanRunArgs({ ...BASE_RUN_OPTS, hostGlobalMemoryDir: "/tmp/has:colon/memory", hostGlobalDataDir: "/tmp/has:colon/data" });
     assert.equal(badArgv.some((a) => a.includes("has:colon")), false);
 
-    // /var/tmp home resolution
-    if (fs.existsSync("/var/tmp")) {
+    // /var/tmp home resolution (only when /var/tmp is writable on this host/sandbox)
+    const canWriteVarTmp = (() => {
+      try {
+        fs.accessSync("/var/tmp", fs.constants.W_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    if (canWriteVarTmp) {
       const varHome = fs.mkdtempSync(path.join("/var/tmp", "pi-var-home-"));
       tempDirs.push(varHome);
       fs.mkdirSync(path.join(varHome, ".pi", "memory"), { recursive: true });

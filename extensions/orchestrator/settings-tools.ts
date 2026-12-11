@@ -95,6 +95,9 @@ function isSameProviderValue(hadOld: boolean, oldValue: unknown, newValue: unkno
 export const PROTECTED_SETTING_KEYS: ReadonlySet<string> = new Set([
   "dangerous_command_allowlist",
   "restricted_folders",
+  "outside_cwd_access",
+  "outside_cwd_allowlist",
+  "outside_symlinks_cwd_allowlist",
   "tool_permissions",
   "orchestrator_edit_write_block",
   "enforce_agent_routing",

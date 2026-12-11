@@ -240,21 +240,31 @@ describe("single settings filename", () => {
 		assert.equal(findSettingsFile(join(host, "checkout-link", ".pi")), join(host, "checkout-link", ".pi", JSON_NAME));
 
 		// 4. Test sandbox refuses migration through .pi symlink pointing outside temp tree
-		const outsideTmp = `/var/tmp/pi-config-legacy-${process.pid}-${Date.now()}`;
-		mkdirSync(outsideTmp, { recursive: true });
-		writeFileSync(join(outsideTmp, LEGACY_SETTINGS_FILENAME), '{"dco":true}');
-		const fixture = join(root, "linked-fixture");
-		mkdirSync(fixture, { recursive: true });
-		symlinkSync(outsideTmp, join(fixture, ".pi"));
-		const saved = process.env.NODE_TEST_CONTEXT;
-		process.env.NODE_TEST_CONTEXT = "1";
-		try {
-			migrateLegacySettingsFile(join(fixture, ".pi"));
-			assert.equal(existsSync(join(outsideTmp, JSON_NAME)), false);
-		} finally {
-			if (saved === undefined) delete process.env.NODE_TEST_CONTEXT;
-			else process.env.NODE_TEST_CONTEXT = saved;
-			rmSync(outsideTmp, { recursive: true, force: true });
+		const canWriteVarTmp = (() => {
+			try {
+				fs.accessSync("/var/tmp", fs.constants.W_OK);
+				return true;
+			} catch {
+				return false;
+			}
+		})();
+		if (canWriteVarTmp) {
+			const outsideTmp = `/var/tmp/pi-config-legacy-${process.pid}-${Date.now()}`;
+			mkdirSync(outsideTmp, { recursive: true });
+			writeFileSync(join(outsideTmp, LEGACY_SETTINGS_FILENAME), '{"dco":true}');
+			const fixture = join(root, "linked-fixture");
+			mkdirSync(fixture, { recursive: true });
+			symlinkSync(outsideTmp, join(fixture, ".pi"));
+			const saved = process.env.NODE_TEST_CONTEXT;
+			process.env.NODE_TEST_CONTEXT = "1";
+			try {
+				migrateLegacySettingsFile(join(fixture, ".pi"));
+				assert.equal(existsSync(join(outsideTmp, JSON_NAME)), false);
+			} finally {
+				if (saved === undefined) delete process.env.NODE_TEST_CONTEXT;
+				else process.env.NODE_TEST_CONTEXT = saved;
+				rmSync(outsideTmp, { recursive: true, force: true });
+			}
 		}
 	});
 });

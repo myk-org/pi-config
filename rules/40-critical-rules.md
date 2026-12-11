@@ -97,6 +97,23 @@ Users can run `/undo` to revert the last mutating turn's working-tree changes an
 ---
 {{/IF}}
 
+{{IF:outside_cwd_access!=allow}}
+
+## Working-Directory Boundary (`outside_cwd_access`) *(enforced)*
+
+This session enforces a working-directory boundary around `cwd` (configured via `outside_cwd_access`;
+global-vs-project most-restrictive-wins `deny > ask > allow`).
+
+- Keep `read`/`write`/`edit`/`grep`/`find`/`ls`/`bash`/`subagent`/`coms_peer_spawn` inside `cwd`
+  (or paths explicitly listed in `outside_cwd_allowlist` / `outside_symlinks_cwd_allowlist`;
+  read-only Pi install docs and truncated spill logs remain readable).
+- Under `deny`, outside paths are blocked and `bash` runs inside Linux `bwrap` write-only kernel
+  containment (scripts writing outside `cwd` get kernel `EROFS`). Under `ask`, outside access
+  prompts the user (fails closed when headless/subagent/AFK; session grants clear via `/forget-approvals`).
+
+---
+{{/IF}}
+
 {{IF:use_worktrees}}
 
 ## Multi-PR / Multi-Branch Work

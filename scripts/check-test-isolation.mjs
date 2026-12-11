@@ -1127,6 +1127,32 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
     }
   }
 
+  // ── Rule 2c: ModelRuntime.create(...) without valid isolated authPath / agentDir ──
+  // Without an explicit temp `authPath`, `ModelRuntime.create()` falls back
+  // to `~/.pi/agent/auth.json` and creates `<HOME>/.pi/agent/auth.json.lock`
+  // inside the user's real home/dotfiles directory (caught by bwrap EROFS).
+  const modelRuntimeCreateRe = /\bModelRuntime\.create\s*\(/g;
+  for (const m of joined.matchAll(modelRuntimeCreateRe)) {
+    const startLine = lineForOffset(lineStarts, m.index);
+    const colOnLine = m.index - lineStarts[startLine - 1];
+    if (isInsideInlineQuote(codeLines[startLine - 1], colOnLine)) continue;
+    const parenIdx = m.index + m[0].length - 1;
+    const callArgs = extractBalanced(joined, parenIdx, "(", ")");
+    const propMatch = /(?:^|[{,\s])(authPath|agentDir)\s*:\s*([^,}\n]+)/.exec(callArgs);
+    const propVal = propMatch?.[2]?.trim() ?? "";
+    const missingOrUnset = !propMatch || /^(?:undefined|null|""|''|``)$/.test(propVal);
+    const pointsToRealHome =
+      /\b(?:homedir|os\.homedir)\s*\(\s*\)/.test(propVal) ||
+      JS_HARDCODED_HOME_QUOTED_RE.test(propVal);
+    if (missingOrUnset || pointsToRealHome) {
+      addViolation(
+        RULES.DIRECT_HOME_IO,
+        startLine,
+        "ModelRuntime.create() called without explicit temp `authPath` — falls back to real ~/.pi/agent/auth.json.lock",
+      );
+    }
+  }
+
   // ── Multi-line `env: { ... }` inspection for Rule 1 & Rule 3 ───────────
   const envObjStartRe = /\benv\s*:\s*\{/g;
   for (const m of joined.matchAll(envObjStartRe)) {

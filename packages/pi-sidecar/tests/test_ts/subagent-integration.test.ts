@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { accessSync, rmSync } from "node:fs";
+import { join } from "node:path";
 
 import { type AgentSession, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
@@ -66,7 +67,7 @@ describe("subagent extension integration", () => {
   it("omits Vertex/Subagent extensions for default sessions (#1195)", async () => {
     const cwd = makeTempDir("sidecar-ext-default-");
     const faux = fauxProvider({ provider: "test-ext-default", models: [{ id: "local" }] });
-    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(cwd, "auth.json"), refreshOnCreate: false });
     runtime.registerNativeProvider(faux.provider);
     const piRuntime = new PiProviderRuntime({ modelRuntime: runtime });
     let created: CreatedRuntimeSession | undefined;
@@ -97,7 +98,7 @@ describe("subagent extension integration", () => {
   it("caches Subagent resolution while omitting Vertex when subagent tool is requested (#1195)", async () => {
     const cwd = makeTempDir("sidecar-ext-cache-");
     const faux = fauxProvider({ provider: "test-ext-cache", models: [{ id: "local" }] });
-    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(cwd, "auth.json"), refreshOnCreate: false });
     runtime.registerNativeProvider(faux.provider);
     const piRuntime = new PiProviderRuntime({ modelRuntime: runtime });
     const createdSessions: CreatedRuntimeSession[] = [];

@@ -182,8 +182,11 @@ describe("session-targeted task helpers", () => {
 describe("pitasks telemetry bridge", () => {
 	it("forwards activation and deactivation to the current widget", async () => {
 		const child = process.env.PI_SUBAGENT_CHILD;
+		const piTasks = process.env.PI_TASKS;
+		const dir = makeTempDir("pitasks-bridge-");
 		const handlers = new Map<string, Function>();
 		delete process.env.PI_SUBAGENT_CHILD;
+		process.env.PI_TASKS = join(dir, "tasks.json");
 		try {
 			const api = { on(name: string, handler: Function) { handlers.set(name, handler); }, registerTool() {}, registerCommand() {}, events: { on() { return () => {}; }, emit() {} } };
 			pitasks(api as any);
@@ -202,6 +205,9 @@ describe("pitasks telemetry bridge", () => {
 			resetSessionBridge({ all: true });
 			if (child === undefined) delete process.env.PI_SUBAGENT_CHILD;
 			else process.env.PI_SUBAGENT_CHILD = child;
+			if (piTasks === undefined) delete process.env.PI_TASKS;
+			else process.env.PI_TASKS = piTasks;
+			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 

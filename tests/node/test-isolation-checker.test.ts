@@ -299,6 +299,24 @@ describe("test-isolation static checker (scripts/check-test-isolation.mjs, #1627
     assert.deepEqual(checkSource("tests/python/test_isolated_home.py", pySrc), []);
   });
 
+  it("flags ModelRuntime.create() without valid isolated authPath/agentDir and allows isolated authPath", () => {
+    const bad = [
+      'const rt1 = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });',
+      'const rt2 = await ModelRuntime.create({ modelsPath: null, authPath: undefined, refreshOnCreate: false });',
+      'const rt3 = await ModelRuntime.create({ modelsPath: null, authPath: join(homedir(), ".pi/agent/auth.json") });',
+    ].join("\n") + "\n";
+    const good = 'const rt = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });\n';
+    assert.deepEqual(
+      checkSource("packages/pi-sidecar/tests/test_ts/bad-runtime.test.ts", bad).map((v) => ({ rule: v.rule, line: v.line })),
+      [
+        { rule: RULES.DIRECT_HOME_IO, line: 1 },
+        { rule: RULES.DIRECT_HOME_IO, line: 2 },
+        { rule: RULES.DIRECT_HOME_IO, line: 3 },
+      ],
+    );
+    assert.deepEqual(checkSource("packages/pi-sidecar/tests/test_ts/good-runtime.test.ts", good), []);
+  });
+
   // ── Rule 3: unisolated-child-home ───────────────────────────────────────
 
   it("flags process.env spread overriding HOME without XDG or GIT_CONFIG isolation in TS", () => {

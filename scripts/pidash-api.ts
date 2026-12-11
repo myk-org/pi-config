@@ -75,8 +75,13 @@ import {
   getHostResources,
   getSetting,
   parseSettingsFile,
+  resolveEffectiveOutsideCwdAccess,
   tryResolveMainCheckoutRoot,
 } from "../extensions/orchestrator/project-settings.ts";
+import {
+  loadOutsideCwdAllowlists,
+  probeBwrapCapabilities,
+} from "../extensions/orchestrator/cwd-boundary.ts";
 import {
   buildSettingBreakdown,
   sanitizeSettingValueForModel,
@@ -2040,10 +2045,21 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string) {
       ? (sanitizeSettingValueForModel("advisor_model", rawAdvisorModel.trim()) as string)
       : null;
 
+  const outsideCwdMode = resolveEffectiveOutsideCwdAccess(cwd);
+  const bwrapCaps = probeBwrapCapabilities();
+  const outsideAllowlists = loadOutsideCwdAllowlists(cwd);
+
   return {
     cwd,
     secret_obfuscation: Boolean(getSetting(cwd, "secret_obfuscation")),
     untrusted_tool_fencing: Boolean(getSetting(cwd, "untrusted_tool_fencing")),
+    outside_cwd_access: {
+      mode: outsideCwdMode,
+      bwrapAvailable: bwrapCaps.available,
+      bwrapOverlaySupported: bwrapCaps.overlaySupported,
+      allowlistCount: outsideAllowlists.outsidePaths.length,
+      symlinkAllowlistCount: outsideAllowlists.outsideSymlinks.length,
+    },
     restricted_folders: {
       count: restrictedFolderSet.size,
       persistentApprovalCount: folderApprovals,

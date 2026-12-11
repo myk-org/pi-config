@@ -35,7 +35,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { getSetting } from "../orchestrator/project-settings.js";
+import { getSetting, resolveEffectiveOutsideCwdAccess } from "../orchestrator/project-settings.js";
 import {
     isValidPeerContainerName,
     readBuildStatus,
@@ -1599,7 +1599,15 @@ export function registerComs(pi: ExtensionAPI, options: RegisterComsOptions = {}
             if (configuredComsDir) env.PI_COMS_DIR = configuredComsDir;
             // Propagate spawning session's PiDash sessionId (`${pid}:${cwd}`) so PiDash can
             // nest same-project supervised peers directly beneath their parent LLM (#1527).
-            env.PI_COMS_PARENT_SESSION_ID = `${process.pid}:${process.cwd()}`;
+            const parentCwd = liveCtx?.cwd || process.cwd();
+            env.PI_COMS_PARENT_SESSION_ID = `${process.pid}:${parentCwd}`;
+            // Propagate effective outside_cwd_access policy so spawned host peers cannot drop
+            // parent workspace restrictions by spawning inside a nested repo (#1732).
+            const parentBoundaryMode = resolveEffectiveOutsideCwdAccess(parentCwd);
+            if (parentBoundaryMode !== "allow") {
+                env.PI_CWD_BOUNDARY_MODE = parentBoundaryMode;
+                env.PI_CWD_BOUNDARY_ROOT = parentCwd;
+            }
             if (shouldWakeOnJoin) {
                 const spawnInstanceId = randomUUID();
                 env.PI_COMS_SPAWN_INSTANCE_ID = spawnInstanceId;
