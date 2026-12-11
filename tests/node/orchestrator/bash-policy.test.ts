@@ -611,6 +611,7 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       '(export PROJECT_TMP_DIR=/etc && rm -rf "$PROJECT_TMP_DIR")',
       '(unset PROJECT_TMP_DIR && rm -rf "$PROJECT_TMP_DIR")',
       '(printf -v PROJECT_TMP_DIR /etc && rm -rf "$PROJECT_TMP_DIR")',
+      '(printf "%n" PROJECT_TMP_DIR && rm -rf "$PROJECT_TMP_DIR")',
       'for PROJECT_TMP_DIR in /etc; do rm -rf "$PROJECT_TMP_DIR"; done',
       'v=PROJECT_TMP_DIR; printf -v "$v" /etc; (rm -rf "$PROJECT_TMP_DIR")',
       'v=PROJECT_TMP_DIR; declare "$v=/etc"; (rm -rf "$PROJECT_TMP_DIR")',
@@ -627,12 +628,22 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
   it("allows scratch rm when PROJECT_TMP_DIR= appears only in log text", async () => {
     const dir = makeTempDir("pi-bash-policy-1733-tmplog-");
     mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
-    const res = await evaluateBashPolicy({
-      command: `(echo "debug PROJECT_TMP_DIR=/tmp" && rm -rf "\${PROJECT_TMP_DIR}/run1")`,
-      cwd: dir,
-      ui: null,
-    });
-    assert.equal(res.action, "allow");
+    for (const cmd of [
+      `(echo "debug PROJECT_TMP_DIR=/tmp" && rm -rf "\${PROJECT_TMP_DIR}/run1")`,
+      `(/bin/echo "debug PROJECT_TMP_DIR=/tmp" && rm -rf "\${PROJECT_TMP_DIR}/run1")`,
+      `(rm -rf "\${PROJECT_TMP_DIR}/run1" &>/dev/null)`,
+    ]) {
+      const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
+      assert.equal(res.action, "allow", cmd);
+    }
+  });
+
+  it("handles repeated unclosed parameter-expansion prefixes in linear time", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-linear-");
+    mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
+    const noisy = `echo "${"${".repeat(4000)}" && rm -rf "\${PROJECT_TMP_DIR}/run1"`;
+    const res = await evaluateBashPolicy({ command: noisy, cwd: dir, ui: null });
+    assert.equal(res.action, "block");
   });
 
   it("blocks dangerous command substitutions inside subshells", async () => {

@@ -9753,7 +9753,6 @@ function evaluatePodmanSandboxRelaxation(
 const SAFE_NON_MUTATING_SCRATCH_CMDS = new Set([
   "rm",
   "echo",
-  "printf",
   "cd",
   "pwd",
   "ls",
@@ -9770,34 +9769,40 @@ const SAFE_NON_MUTATING_SCRATCH_CMDS = new Set([
   "[",
 ]);
 
+/** Linear-time check for shell parameter assignments (`${VAR=val}`, `${VAR:=val}`,
+ *  nested/unclosed `${...`) and arithmetic expansions (`$((...))`). */
+function hasMutatingParamOrArithExpansion(s: string): boolean {
+  if (s.includes("$((")) return true;
+  let i = 0;
+  while ((i = s.indexOf("${", i)) !== -1) {
+    const close = s.indexOf("}", i + 2);
+    if (close === -1) return true;
+    const body = s.slice(i + 2, close);
+    if (body.includes("=") || body.includes("${")) return true;
+    i = close + 1;
+  }
+  return false;
+}
+
 /**
  * Positive allowlist for the `$PROJECT_TMP_DIR` scratch-path exemption:
  * only trust `$PROJECT_TMP_DIR` to hold its configured value when EVERY
  * statement in the command is a simple, non-mutating command (no assignments,
- * functions, brace groups, variable builtins, indirect writes, `printf -v`,
- * `${VAR=...}` parameter assignments, or `$((...))` arithmetic expressions).
- * Fails closed to requiring a literal absolute path for everything else.
+ * functions, brace groups, variable builtins, `printf`, `${VAR=...}` parameter
+ * assignments, or `$((...))` arithmetic expressions). Fails closed to
+ * requiring a literal absolute path for everything else.
  */
 function canTrustProjectTmpDirVar(statements: readonly string[]): boolean {
   if (!statements.some((s) => s.includes("PROJECT_TMP_DIR"))) return false;
   for (const stmt of statements) {
-    const unquotedOrDouble = stripSingleQuotedRegions(stmt);
-    // Reject shell-level variable-mutating expansions (`${VAR=val}`, `${VAR:=val}`, `$((VAR=val))`)
-    if (/\$\(\(|\$\{[^}]*=/.test(unquotedOrDouble)) return false;
+    if (hasMutatingParamOrArithExpansion(stripSingleQuotedRegions(stmt))) return false;
+    // Allow trailing `/dev/null` redirect fragment produced when `splitBashStatements` splits `&>/dev/null`
+    if (/^>{1,2}\s*\/dev\/null$/.test(stmt.trim())) continue;
 
     const tokens = tokenize(stmt);
     if (tokens.length === 0) return false;
-    const head = tokens[0]!;
-    const bareCmd = head === "/bin/rm" || head === "/usr/bin/rm" ? "rm" : head;
+    const bareCmd = tokens[0]!.replace(/^\/(?:usr\/)?bin\//, "");
     if (bareCmd.includes("/") || !SAFE_NON_MUTATING_SCRATCH_CMDS.has(bareCmd)) return false;
-
-    if (bareCmd === "printf") {
-      for (let a = 1; a < tokens.length; a++) {
-        const tok = tokens[a]!;
-        if (tok === "--") break;
-        if (/^-[a-zA-Z]*v/.test(tok)) return false;
-      }
-    }
   }
   return true;
 }
