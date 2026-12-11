@@ -729,7 +729,7 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
               if (fi === value.length - 1) bundleConsumesNext = true;
               break;
             }
-            if (c === "r" || c === "R") { recursive = true; break; }
+            if (c === "r" || c === "R") { recursive = true; continue; }
             if (c === "d") {
               if (fi === value.length - 1) {
                 bundleConsumesNext = true;
