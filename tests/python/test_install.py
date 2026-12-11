@@ -1500,11 +1500,12 @@ def test_workflow_cli_tools_step_wiring_and_detection(monkeypatch: pytest.Monkey
     assert len(steps) == install.TOTAL_STEPS == 6
     assert steps[5].title == "Workflow CLI Tools"
     tools = {t.name: t for t in steps[5].tools}
-    assert set(tools.keys()) == {"qodo", "rtk", "gh"}
+    assert set(tools.keys()) == {"qodo", "rtk", "gh", "bubblewrap"}
     assert tools["qodo"].install_fn is install.install_qodo
     assert tools["rtk"].install_fn is install.install_rtk
     assert tools["gh"].install_fn is install.install_gh
     assert tools["gh"].install_cmd == "brew install gh"
+    assert tools["bubblewrap"].installed is False
     for name in ("qodo", "rtk", "gh"):
         assert tools[name].installed is False
         assert tools[name].disabled == ""

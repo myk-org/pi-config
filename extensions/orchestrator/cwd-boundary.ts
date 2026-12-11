@@ -1,0 +1,1194 @@
+/**
+ * Working-directory (`cwd`) boundary guard & `bwrap` write-only kernel containment (issue #1732).
+ *
+ * Enforces the `outside_cwd_access` setting (`allow` | `ask` | `deny`, default `allow`):
+ * - `allow`: unrestricted (fast no-op, identical to legacy Pi behavior).
+ * - `ask`: prompts via bridged TUI/PiDash UI before any tool accesses paths outside `cwd`
+ *   (fail-closed in headless/subagent/AFK contexts), and runs `bash` inside `bwrap` with
+ *   a read-only host filesystem (`--ro-bind / /`) + writable `cwd` + explicitly approved paths.
+ * - `deny`: blocks all outside-`cwd` tool access (`read`/`write`/`edit`/`grep`/`find`/`ls`/
+ *   `bash`/`subagent`/`coms_peer_spawn`/local-file `fetch_content`) and wraps every `bash`
+ *   command in `bwrap` write-only kernel containment so scripts written inside `cwd` get
+ *   kernel `EROFS` if they try to modify files outside `cwd`.
+ *
+ * Reuses hardened path/symlink normalization primitives from `restricted-folders.ts` and
+ * shell segmentation from `bash-policy.ts`. Keeps runtime imports strictly free of
+ * `@earendil-works/*` and `typebox` so `scripts/pidash-api.ts` stays architecture-clean.
+ */
+
+import { spawn, spawnSync } from "node:child_process";
+import { constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
+import { access as fsAccess } from "node:fs/promises";
+import { constants as osConstants, homedir } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { BashOperations } from "@earendil-works/pi-coding-agent";
+import { createLogger, type Logger } from "../shared/logger.js";
+import {
+  preprocessAnsiCQuotes,
+  resolveEffectiveCwd,
+  tokenize,
+  unquotedSegments,
+} from "./bash-policy.js";
+import {
+  type OutsideCwdAccessMode,
+  resolveEffectiveOutsideCwdAccess,
+} from "./project-settings.js";
+import {
+  expandHomePath,
+  isPathInsideFolder,
+  normalizeToolPath,
+  resolveCanonicalPath,
+  type RestrictedFolderPromptUi,
+} from "./restricted-folders.js";
+
+const defaultLog = createLogger("cwd-boundary");
+
+export type CwdBoundaryDecision = { block: true; reason: string } | undefined;
+
+export interface CwdBoundarySessionGrant {
+  scope: "path" | "directory";
+  targetPath: string;
+  createdAt: string;
+}
+
+export interface EvaluateCwdBoundaryInput {
+  toolName: string;
+  input: Record<string, unknown>;
+  cwd: string;
+  toolCallId?: string | null;
+  sessionId?: string | null;
+  ui?: RestrictedFolderPromptUi | null;
+  /** Optional explicit mode override (defaults to `resolveEffectiveOutsideCwdAccess(cwd, env)`). */
+  mode?: OutsideCwdAccessMode;
+  /** Optional explicit boundary root override (defaults to `resolveCwdBoundaryRoot(cwd, env, homeDir)`). */
+  boundaryRoot?: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  log?: Logger;
+}
+
+export interface BwrapCapabilities {
+  available: boolean;
+  overlaySupported: boolean;
+  reason?: string;
+}
+
+// ── Choice Labels ──────────────────────────────────────────────────────────
+
+export const CWD_CHOICE_DENY = "Deny";
+export const CWD_CHOICE_ALLOW_ONCE = "Allow Once";
+export const CWD_CHOICE_ALLOW_PATH_SESSION = "Allow Path (this session)";
+export const CWD_CHOICE_ALLOW_DIR_SESSION = "Allow Directory (this session)";
+export const CWD_CHOICE_DECLINE_BWRAP_INSTALL = "No — do not install";
+
+export function bwrapInstallChoice(label: string): string {
+  return `Install bubblewrap now (${label})`;
+}
+
+// ── Session Grants & Per-Call Approved Writable Paths ──────────────────────
+
+const SESSION_GRANTS_KEY = "__piConfigCwdBoundarySessionGrants";
+const PER_CALL_WRITABLE_KEY = "__piConfigCwdBoundaryPerCallWritable";
+
+function getSessionGrantMap(): Map<string, CwdBoundarySessionGrant[]> {
+  const g = globalThis as Record<string, unknown>;
+  let map = g[SESSION_GRANTS_KEY] as Map<string, CwdBoundarySessionGrant[]> | undefined;
+  if (!map) {
+    map = new Map<string, CwdBoundarySessionGrant[]>();
+    g[SESSION_GRANTS_KEY] = map;
+  }
+  return map;
+}
+
+function getPerCallWritableMap(): Map<string, Set<string>> {
+  const g = globalThis as Record<string, unknown>;
+  let map = g[PER_CALL_WRITABLE_KEY] as Map<string, Set<string>> | undefined;
+  if (!map) {
+    map = new Map<string, Set<string>>();
+    g[PER_CALL_WRITABLE_KEY] = map;
+  }
+  return map;
+}
+
+function normalizeSessionKey(sessionId?: string | null): string | null {
+  if (typeof sessionId !== "string") return null;
+  const trimmed = sessionId.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function addCwdBoundarySessionGrant(
+  sessionId: string | null | undefined,
+  grant: Omit<CwdBoundarySessionGrant, "createdAt">,
+): boolean {
+  const key = normalizeSessionKey(sessionId);
+  if (!key) return false;
+  const map = getSessionGrantMap();
+  const list = map.get(key) ?? [];
+  const exists = list.some((g) => g.scope === grant.scope && g.targetPath === grant.targetPath);
+  if (!exists) {
+    list.push({ ...grant, createdAt: new Date().toISOString() });
+    map.set(key, list);
+  }
+  return true;
+}
+
+export function listCwdBoundarySessionGrants(sessionId?: string | null): CwdBoundarySessionGrant[] {
+  const key = normalizeSessionKey(sessionId);
+  if (!key) return [];
+  return [...(getSessionGrantMap().get(key) ?? [])];
+}
+
+export function clearCwdBoundarySessionGrants(sessionId?: string | null): number {
+  const map = getSessionGrantMap();
+  const key = normalizeSessionKey(sessionId);
+  if (!key) return 0;
+  const count = map.get(key)?.length ?? 0;
+  map.delete(key);
+  return count;
+}
+
+export function countAllCwdBoundarySessionGrants(): number {
+  let total = 0;
+  for (const list of getSessionGrantMap().values()) {
+    total += list.length;
+  }
+  return total;
+}
+
+function grantMatchesTarget(grant: CwdBoundarySessionGrant, canonicalTarget: string): boolean {
+  if (grant.scope === "path") return canonicalTarget === grant.targetPath;
+  return isPathInsideFolder(canonicalTarget, grant.targetPath);
+}
+
+function recordPerCallWritablePath(toolCallId: string | null | undefined, canonicalPath: string): void {
+  if (!toolCallId) return;
+  const map = getPerCallWritableMap();
+  let set = map.get(toolCallId);
+  if (!set) {
+    set = new Set<string>();
+    map.set(toolCallId, set);
+  }
+  set.add(canonicalPath);
+}
+
+export function consumePerCallWritablePaths(toolCallId?: string | null): string[] {
+  if (!toolCallId) return [];
+  const map = getPerCallWritableMap();
+  const set = map.get(toolCallId);
+  if (!set) return [];
+  map.delete(toolCallId);
+  return [...set];
+}
+
+export function collectApprovedWritablePaths(
+  sessionId: string | null | undefined,
+  toolCallId?: string | null,
+): string[] {
+  const out = new Set<string>();
+  for (const g of listCwdBoundarySessionGrants(sessionId)) {
+    out.add(g.targetPath);
+  }
+  for (const p of consumePerCallWritablePaths(toolCallId)) {
+    out.add(p);
+  }
+  return [...out];
+}
+
+// ── Boundary Root & Safe Exemptions ────────────────────────────────────────
+
+export function resolveCwdBoundaryRoot(
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir = homedir(),
+): string {
+  const canonicalCwd = resolveCanonicalPath(cwd, cwd, homeDir);
+  if (env.PI_SUBAGENT_CHILD === "1" && typeof env.PI_CWD_BOUNDARY_ROOT === "string" && env.PI_CWD_BOUNDARY_ROOT.trim()) {
+    const inheritedRoot = resolveCanonicalPath(env.PI_CWD_BOUNDARY_ROOT.trim(), cwd, homeDir);
+    if (isPathInsideFolder(canonicalCwd, inheritedRoot)) {
+      return inheritedRoot;
+    }
+  }
+  return canonicalCwd;
+}
+
+/**
+ * Resolve the shared `.git` directory when `cwd` is a git worktree (`.git` is a file
+ * containing `gitdir: ...`), so `git add`/`git commit` continue working inside `bwrap`.
+ */
+export function resolveWorktreeGitCommonDir(boundaryRoot: string, homeDir = homedir()): string | null {
+  try {
+    const dotGit = join(boundaryRoot, ".git");
+    if (!existsSync(dotGit) || !statSync(dotGit).isFile()) return null;
+    const raw = readFileSync(dotGit, "utf8");
+    const match = /^gitdir:\s*(.+)$/m.exec(raw);
+    if (!match) return null;
+    const gitDir = resolveCanonicalPath(match[1]!.trim(), boundaryRoot, homeDir);
+    if (isPathInsideFolder(gitDir, boundaryRoot)) return null;
+    const commonDirFile = join(gitDir, "commondir");
+    if (existsSync(commonDirFile) && statSync(commonDirFile).isFile()) {
+      const relCommon = readFileSync(commonDirFile, "utf8").trim();
+      if (relCommon) {
+        const commonDir = resolveCanonicalPath(relCommon, gitDir, homeDir);
+        if (existsSync(commonDir) && statSync(commonDir).isDirectory()) {
+          return commonDir;
+        }
+      }
+    }
+    return existsSync(gitDir) && statSync(gitDir).isDirectory() ? gitDir : null;
+  } catch {
+    return null;
+  }
+}
+
+const PI_CONFIG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const PI_BASH_SPILL_LOG_RE = /^\/tmp\/pi-bash-[^/]+\.log$/;
+const SAFE_DEV_PATH_RE = /^\/dev\/(null|stdin|stdout|stderr|zero|urandom|random|fd\/\d+)$/;
+
+/**
+ * Read-only Pi internal paths exempt ONLY for the `read` tool so installed skills,
+ * Pi harness docs, and truncated tool-output spill logs remain usable under `deny`/`ask`.
+ * Never exempt for `write`, `edit`, `bash`, `subagent`, or `coms_peer_spawn`.
+ */
+export function isReadOnlyPiInternalPath(
+  canonicalTarget: string,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir = homedir(),
+): boolean {
+  if (PI_BASH_SPILL_LOG_RE.test(canonicalTarget)) return true;
+
+  const agentDir = (env.PI_CODING_AGENT_DIR || "").trim() || join(homeDir, ".pi", "agent");
+  const canonAgentDir = resolveCanonicalPath(agentDir, homeDir, homeDir);
+  const canonHome = resolveCanonicalPath(homeDir, homeDir, homeDir);
+
+  const allowedReadRoots = [
+    join(canonAgentDir, "skills"),
+    join(canonAgentDir, "git"),
+    join(canonAgentDir, "install"),
+    join(canonAgentDir, "npm", "node_modules", "pi-orchestrator-config", "skills"),
+    join(canonHome, ".agents", "skills"),
+    join(resolveCanonicalPath(PI_CONFIG_ROOT, PI_CONFIG_ROOT, homeDir), "skills"),
+  ];
+
+  for (const root of allowedReadRoots) {
+    if (isPathInsideFolder(canonicalTarget, root)) return true;
+  }
+
+  // Session spill logs under ~/.pi/agent/sessions/.../local/*.log
+  const sessionsRoot = join(canonAgentDir, "sessions");
+  if (
+    isPathInsideFolder(canonicalTarget, sessionsRoot) &&
+    canonicalTarget.includes(`${sep}local${sep}`) &&
+    canonicalTarget.endsWith(".log")
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+// ── Static Bash Target Extraction (CWD Boundary) ───────────────────────────
+
+const SHELL_OPERATORS = new Set(["|", "||", "&&", ";", "&", "(", ")", "{", "}", "!", "\n"]);
+const SHELL_WRAPPERS = new Set(["env", "sudo", "nice", "nohup", "command", "exec", "time", "builtin"]);
+const CD_TARGET_RE = /(?:^|[;&|(\n])\s*(?:builtin\s+)?(?:cd|pushd)(?:\s+-[LP]+)*(?:\s+--)?\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|)\n]+))/;
+const DYNAMIC_EXPANSION_RE = /\$\{|\$\(|`|\$[A-Za-z_@*#?0-9-]/;
+const REDIR_OP_ONLY_RE = /^[0-9]*(?:>>|>\|?|<<?|<&|>&|&>>?)$/;
+const REDIR_ATTACHED_RE = /^[0-9]*(?:>>|>\|?|<|&>>?)(.+)$/;
+const NESTED_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+
+interface BashBoundaryScanResult {
+  targets: Array<{ path: string; isDirectoryHint: boolean }>;
+  unresolved: Array<{ raw: string; reason: string }>;
+}
+
+function stripOuterQuotes(tok: string): string {
+  if (tok.length >= 2) {
+    if ((tok.startsWith('"') && tok.endsWith('"')) || (tok.startsWith("'") && tok.endsWith("'"))) {
+      return tok.slice(1, -1);
+    }
+  }
+  return tok;
+}
+
+function expandKnownVars(str: string, vars: Map<string, string>): string {
+  return str
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, name: string) => vars.get(name) ?? m)
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, name: string) => vars.get(name) ?? m);
+}
+
+function looksLikePathToken(token: string): boolean {
+  if (!token) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(token)) return false; // URL
+  if (token.startsWith("/") || token.startsWith("~") || token === ".." || token.startsWith("../") || token.startsWith("./")) {
+    return true;
+  }
+  return token.includes("/") && !/^[A-Za-z0-9_.-]+=[A-Za-z0-9_.-]+$/.test(token);
+}
+
+function extractNestedShellBodies(tokens: string[]): string[] {
+  const bodies: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const base = tokens[i]!.split("/").pop() ?? "";
+    if (!NESTED_SHELLS.has(base)) continue;
+    for (let j = i + 1; j < tokens.length; j++) {
+      const tok = tokens[j]!;
+      if (tok === "--") break;
+      if (/^-[a-zA-Z]*c$/.test(tok) && j + 1 < tokens.length) {
+        const body = stripOuterQuotes(tokens[j + 1]!);
+        if (body) bodies.push(body);
+        break;
+      }
+      const attached = /^-[a-zA-Z]*c(.+)$/.exec(tok);
+      if (attached) {
+        const body = stripOuterQuotes(attached[1]!);
+        if (body) bodies.push(body);
+        break;
+      }
+    }
+  }
+  return bodies;
+}
+
+/**
+ * Extract outside-CWD targets from a bash command while avoiding false positives on:
+ * - command executables in `argv[0]` position (e.g. `/usr/bin/python3`, `~/.local/bin/uv`)
+ * - safe `/dev/null|stdin|stdout|stderr|...` device files
+ * - `/tmp/...` paths when `bwrap` isolates `/tmp` via ephemeral `--tmpfs /tmp`
+ */
+export function scanBashOutsideCwdTargets(
+  rawCommand: string,
+  sessionCwd: string,
+  boundaryRoot: string,
+  homeDir = homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+  parentVars?: Map<string, string>,
+  depth = 0,
+): BashBoundaryScanResult {
+  const dirSet = new Set<string>();
+  const fileSet = new Set<string>();
+  const unresolved: Array<{ raw: string; reason: string }> = [];
+
+  if (depth > 4) {
+    unresolved.push({ raw: rawCommand.slice(0, 80), reason: "nested shell depth exceeded static inspection limit" });
+    return { targets: [], unresolved };
+  }
+
+  const command = preprocessAnsiCQuotes(rawCommand);
+  const effCwd = resolveEffectiveCwd(command, sessionCwd);
+  if (effCwd !== sessionCwd) dirSet.add(effCwd);
+
+  const running: string[] = [sessionCwd];
+  const vars = parentVars ? new Map(parentVars) : new Map<string, string>();
+  if (!parentVars) {
+    for (const [k, v] of Object.entries(env)) {
+      if (typeof v === "string" && v.length > 0 && !DYNAMIC_EXPANSION_RE.test(v)) vars.set(k, v);
+    }
+    vars.set("HOME", homeDir);
+    vars.set("PWD", sessionCwd);
+  }
+
+  for (const seg of unquotedSegments(command)) {
+    if (running.length > seg.depth + 1) running.length = seg.depth + 1;
+    while (running.length <= seg.depth) running.push(running[running.length - 1]!);
+
+    const curCwd = running[seg.depth]!;
+    const tokens = tokenize(seg.text);
+
+    // Track static shell assignments (`d=/etc`)
+    for (const tok of tokens) {
+      if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare") continue;
+      const am = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
+      if (!am) break;
+      const varName = am[1]!;
+      const val = expandKnownVars(stripOuterQuotes(am[2]!), vars);
+      if (!DYNAMIC_EXPANSION_RE.test(val)) vars.set(varName, val);
+      else vars.delete(varName);
+    }
+
+    // 1. Track cd / pushd directory changes (flag unresolved dynamic cd targets)
+    const cdMatch = CD_TARGET_RE.exec(seg.text);
+    if (cdMatch) {
+      const rawDest = cdMatch[1] ?? cdMatch[2] ?? cdMatch[3] ?? "";
+      const expandedDest = expandKnownVars(rawDest, vars);
+      if (expandedDest === "-") {
+        unresolved.push({ raw: rawDest, reason: "cd - destination (OLDPWD) cannot be statically verified inside cwd" });
+      } else if (DYNAMIC_EXPANSION_RE.test(expandedDest)) {
+        unresolved.push({ raw: rawDest, reason: `dynamic cd/pushd target (${rawDest}) could leave cwd` });
+      } else if (expandedDest) {
+        const nextDir = resolve(curCwd, expandHomePath(expandedDest, homeDir));
+        dirSet.add(nextDir);
+        if (!seg.backgrounded) running[seg.depth] = nextDir;
+      }
+    }
+
+    const activeCwd = running[seg.depth]!;
+
+    // 2. Recursively inspect nested `bash -c` / `sh -c` scripts
+    for (const inner of extractNestedShellBodies(tokens)) {
+      const nested = scanBashOutsideCwdTargets(inner, activeCwd, boundaryRoot, homeDir, env, vars, depth + 1);
+      for (const t of nested.targets) {
+        if (t.isDirectoryHint) dirSet.add(t.path);
+        else fileSet.add(t.path);
+      }
+      unresolved.push(...nested.unresolved);
+    }
+
+    // 3. Scan file operands and redirection targets while skipping argv[0] command executables
+    let seenCommand = false;
+    let expectRedirTarget = false;
+    for (const rawTok of tokens) {
+      if (!rawTok || SHELL_OPERATORS.has(rawTok)) {
+        seenCommand = false;
+        expectRedirTarget = false;
+        continue;
+      }
+
+      if (REDIR_OP_ONLY_RE.test(rawTok)) {
+        expectRedirTarget = true;
+        continue;
+      }
+
+      let candidate: string | null = null;
+      if (expectRedirTarget) {
+        expectRedirTarget = false;
+        candidate = rawTok;
+      } else {
+        const redirAttached = REDIR_ATTACHED_RE.exec(rawTok);
+        if (redirAttached) {
+          candidate = redirAttached[1]!;
+        } else if (!seenCommand) {
+          // Leading env assignments (`FOO=bar cmd ...`) and wrapper binaries (`env`, `timeout`, `sudo`)
+          if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTok)) {
+            continue;
+          }
+          const base = stripOuterQuotes(rawTok).split("/").pop() ?? "";
+          if (SHELL_WRAPPERS.has(base)) {
+            continue;
+          }
+          // Skip argv[0] itself (e.g. `/usr/bin/python3`, `~/.local/bin/uv`)
+          seenCommand = true;
+          continue;
+        } else {
+          // Operand or `--flag=path`
+          if (rawTok.startsWith("-")) {
+            const eq = rawTok.indexOf("=");
+            if (eq === -1) continue;
+            candidate = rawTok.slice(eq + 1);
+          } else {
+            candidate = rawTok;
+          }
+        }
+      }
+
+      if (!candidate) continue;
+      const unquoted = stripOuterQuotes(candidate);
+      const varExpanded = expandKnownVars(unquoted, vars);
+      if (!looksLikePathToken(varExpanded)) continue;
+      if (DYNAMIC_EXPANSION_RE.test(varExpanded)) continue;
+
+      const resolvedPath = resolve(activeCwd, expandHomePath(varExpanded, homeDir));
+      const canon = resolveCanonicalPath(resolvedPath, activeCwd, homeDir);
+      if (SAFE_DEV_PATH_RE.test(canon)) continue;
+      if (isPathInsideFolder(canon, boundaryRoot)) continue;
+      fileSet.add(resolvedPath);
+    }
+  }
+
+  const targets: Array<{ path: string; isDirectoryHint: boolean }> = [];
+  for (const d of dirSet) {
+    const canon = resolveCanonicalPath(d, sessionCwd, homeDir);
+    if (!isPathInsideFolder(canon, boundaryRoot) && !SAFE_DEV_PATH_RE.test(canon)) {
+      targets.push({ path: d, isDirectoryHint: true });
+    }
+  }
+  for (const f of fileSet) {
+    if (!dirSet.has(f)) {
+      targets.push({ path: f, isDirectoryHint: false });
+    }
+  }
+  return { targets, unresolved };
+}
+
+// ── Target Extraction Across All Guarded Tools ─────────────────────────────
+
+interface OutsideTarget {
+  rawTarget: string;
+  canonicalTarget: string;
+  isDirectoryHint: boolean;
+}
+
+function collectOutsideTargets(
+  toolName: string,
+  input: Record<string, unknown>,
+  cwd: string,
+  boundaryRoot: string,
+  env: NodeJS.ProcessEnv,
+  homeDir: string,
+): { outside: OutsideTarget[]; unresolved: Array<{ raw: string; reason: string }> } {
+  const outside: OutsideTarget[] = [];
+  const unresolved: Array<{ raw: string; reason: string }> = [];
+
+  const checkPath = (rawPath: string, isDirectoryHint: boolean, allowPiInternalRead: boolean) => {
+    const clean = normalizeToolPath(rawPath);
+    if (!clean) return;
+    const canon = resolveCanonicalPath(clean, cwd, homeDir);
+    if (isPathInsideFolder(canon, boundaryRoot)) return;
+    if (allowPiInternalRead && isReadOnlyPiInternalPath(canon, env, homeDir)) return;
+    outside.push({ rawTarget: rawPath, canonicalTarget: canon, isDirectoryHint });
+  };
+
+  switch (toolName) {
+    case "read":
+      if (typeof input.path === "string") checkPath(input.path, false, true);
+      break;
+    case "write":
+    case "edit":
+      if (typeof input.path === "string") checkPath(input.path, false, false);
+      break;
+    case "ls":
+    case "grep":
+    case "find":
+      if (typeof input.path === "string" && input.path.trim() !== "") {
+        checkPath(input.path, true, false);
+      }
+      break;
+    case "bash": {
+      const cmd = typeof input.command === "string" ? input.command : "";
+      if (cmd) {
+        const res = scanBashOutsideCwdTargets(cmd, cwd, boundaryRoot, homeDir, env);
+        for (const t of res.targets) {
+          const canon = resolveCanonicalPath(t.path, cwd, homeDir);
+          if (!isPathInsideFolder(canon, boundaryRoot)) {
+            outside.push({ rawTarget: t.path, canonicalTarget: canon, isDirectoryHint: t.isDirectoryHint });
+          }
+        }
+        unresolved.push(...res.unresolved);
+      }
+      break;
+    }
+    case "subagent": {
+      if (typeof input.cwd === "string" && input.cwd.trim()) {
+        checkPath(input.cwd, true, false);
+      }
+      if (Array.isArray(input.tasks)) {
+        for (const t of input.tasks) {
+          if (t && typeof t === "object" && typeof (t as any).cwd === "string" && (t as any).cwd.trim()) {
+            checkPath((t as any).cwd, true, false);
+          }
+        }
+      }
+      if (Array.isArray(input.chain)) {
+        for (const s of input.chain) {
+          if (s && typeof s === "object" && typeof (s as any).cwd === "string" && (s as any).cwd.trim()) {
+            checkPath((s as any).cwd, true, false);
+          }
+        }
+      }
+      break;
+    }
+    case "coms_peer_spawn":
+      if (typeof input.cwd === "string" && input.cwd.trim()) {
+        checkPath(input.cwd, true, false);
+      }
+      break;
+    case "fetch_content": {
+      const candidates: string[] = [];
+      if (typeof input.url === "string" && input.url.trim()) candidates.push(input.url.trim());
+      if (Array.isArray(input.urls)) {
+        for (const u of input.urls) {
+          if (typeof u === "string" && u.trim()) candidates.push(u.trim());
+        }
+      }
+      for (const item of candidates) {
+        if (/^https?:\/\//i.test(item)) continue;
+        checkPath(item, false, false);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  // Deduplicate by canonicalTarget
+  const deduped: OutsideTarget[] = [];
+  const seen = new Set<string>();
+  for (const item of outside) {
+    if (!seen.has(item.canonicalTarget)) {
+      seen.add(item.canonicalTarget);
+      deduped.push(item);
+    }
+  }
+  return { outside: deduped, unresolved };
+}
+
+// ── Main Policy Evaluator ──────────────────────────────────────────────────
+
+export async function evaluateCwdBoundaryAccess(
+  opts: EvaluateCwdBoundaryInput,
+): Promise<CwdBoundaryDecision> {
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? homedir();
+  const log = opts.log ?? defaultLog;
+  const mode = opts.mode ?? resolveEffectiveOutsideCwdAccess(opts.cwd, env);
+  if (mode === "allow") return undefined;
+
+  const boundaryRoot = opts.boundaryRoot
+    ? resolveCanonicalPath(opts.boundaryRoot, opts.cwd, homeDir)
+    : resolveCwdBoundaryRoot(opts.cwd, env, homeDir);
+
+  const { outside, unresolved } = collectOutsideTargets(
+    opts.toolName,
+    opts.input,
+    opts.cwd,
+    boundaryRoot,
+    env,
+    homeDir,
+  );
+
+  if (outside.length === 0 && unresolved.length === 0) return undefined;
+
+  // 1. Handle unresolved dynamic bash cd targets
+  if (unresolved.length > 0) {
+    const first = unresolved[0]!;
+    if (mode === "deny") {
+      log.info("cwd_boundary_deny_unresolved", { tool: opts.toolName, raw: first.raw });
+      return {
+        block: true,
+        reason: `⛔ Outside working directory access is denied (outside_cwd_access="deny"): ${first.reason}. Working directory: ${boundaryRoot}`,
+      };
+    }
+    if (!opts.ui) {
+      log.warn("cwd_boundary_headless_deny_unresolved", { tool: opts.toolName, raw: first.raw });
+      return {
+        block: true,
+        reason: `⛔ Outside working directory access requires interactive approval (outside_cwd_access="ask"), but no interactive UI is available: ${first.reason}`,
+      };
+    }
+    const choice = await opts.ui.select(
+      `⚠️ Working-directory boundary (outside_cwd_access="ask")\nTool: ${opts.toolName}\nReason: ${first.reason}\nWorking dir: ${boundaryRoot}`,
+      [CWD_CHOICE_DENY, CWD_CHOICE_ALLOW_ONCE],
+    );
+    if (choice !== CWD_CHOICE_ALLOW_ONCE) {
+      return {
+        block: true,
+        reason: `⛔ User denied outside working directory access for ${opts.toolName} (${first.raw}).`,
+      };
+    }
+  }
+
+  // 2. Handle concrete outside-cwd targets
+  const sessionGrants = listCwdBoundarySessionGrants(opts.sessionId);
+
+  for (const target of outside) {
+    if (mode === "deny") {
+      log.info("cwd_boundary_deny", {
+        tool: opts.toolName,
+        target: target.canonicalTarget,
+        boundaryRoot,
+      });
+      return {
+        block: true,
+        reason:
+          `⛔ Access outside working directory is disabled (outside_cwd_access="deny").\n` +
+          `Tool: ${opts.toolName}\n` +
+          `Target: ${target.canonicalTarget}\n` +
+          `Allowed root: ${boundaryRoot}\n` +
+          `Change via /pi-config-settings (outside_cwd_access) if outside access is needed.`,
+      };
+    }
+
+    // mode === "ask"
+    if (sessionGrants.some((g) => grantMatchesTarget(g, target.canonicalTarget))) {
+      log.debug("cwd_boundary_session_grant_hit", {
+        tool: opts.toolName,
+        target: target.canonicalTarget,
+      });
+      continue;
+    }
+
+    if (!opts.ui) {
+      log.warn("cwd_boundary_headless_deny", {
+        tool: opts.toolName,
+        target: target.canonicalTarget,
+        boundaryRoot,
+      });
+      return {
+        block: true,
+        reason:
+          `⛔ Access outside working directory requires user approval (outside_cwd_access="ask"), ` +
+          `but this session is headless/non-interactive.\n` +
+          `Tool: ${opts.toolName}\nTarget: ${target.canonicalTarget}\nWorking dir: ${boundaryRoot}`,
+      };
+    }
+
+    const dirForGrant = target.isDirectoryHint
+      ? target.canonicalTarget
+      : (() => {
+          try {
+            return existsSync(target.canonicalTarget) && statSync(target.canonicalTarget).isDirectory()
+              ? target.canonicalTarget
+              : dirname(target.canonicalTarget);
+          } catch {
+            return dirname(target.canonicalTarget);
+          }
+        })();
+
+    const canSaveSession = Boolean(normalizeSessionKey(opts.sessionId));
+    const options = canSaveSession
+      ? [
+          CWD_CHOICE_DENY,
+          CWD_CHOICE_ALLOW_ONCE,
+          CWD_CHOICE_ALLOW_PATH_SESSION,
+          CWD_CHOICE_ALLOW_DIR_SESSION,
+        ]
+      : [CWD_CHOICE_DENY, CWD_CHOICE_ALLOW_ONCE];
+
+    const title =
+      `🔒 Outside working directory access (outside_cwd_access="ask")\n` +
+      `Tool: ${opts.toolName}\n` +
+      `Target: ${target.canonicalTarget}\n` +
+      `Working dir: ${boundaryRoot}`;
+
+    const choice = await opts.ui.select(title, options);
+    if (choice === CWD_CHOICE_ALLOW_ONCE) {
+      recordPerCallWritablePath(opts.toolCallId, target.canonicalTarget);
+      log.info("cwd_boundary_allow_once", { tool: opts.toolName, target: target.canonicalTarget });
+      continue;
+    }
+    if (choice === CWD_CHOICE_ALLOW_PATH_SESSION) {
+      addCwdBoundarySessionGrant(opts.sessionId, { scope: "path", targetPath: target.canonicalTarget });
+      recordPerCallWritablePath(opts.toolCallId, target.canonicalTarget);
+      log.info("cwd_boundary_allow_path_session", { tool: opts.toolName, target: target.canonicalTarget });
+      continue;
+    }
+    if (choice === CWD_CHOICE_ALLOW_DIR_SESSION) {
+      addCwdBoundarySessionGrant(opts.sessionId, { scope: "directory", targetPath: dirForGrant });
+      recordPerCallWritablePath(opts.toolCallId, dirForGrant);
+      log.info("cwd_boundary_allow_dir_session", { tool: opts.toolName, dir: dirForGrant });
+      continue;
+    }
+
+    log.info("cwd_boundary_user_denied", { tool: opts.toolName, target: target.canonicalTarget });
+    return {
+      block: true,
+      reason: `⛔ User denied outside working directory access for ${opts.toolName} (${target.canonicalTarget}).`,
+    };
+  }
+
+  return undefined;
+}
+
+// ── Bubblewrap (bwrap) Write-Only Kernel Containment for Bash ──────────────
+
+let cachedBwrapProbe: BwrapCapabilities | null = null;
+
+/** Test hook: override or reset cached `bwrap` probe result. */
+export function setBwrapCapabilitiesForTests(caps: BwrapCapabilities | null): void {
+  cachedBwrapProbe = caps;
+}
+
+export interface BwrapInstallPlan {
+  label: string;
+  commands: string[][];
+  manualHint: string;
+}
+
+function defaultWhich(bin: string): boolean {
+  const res = spawnSync("which", [bin], { stdio: "ignore", timeout: 3_000 });
+  return !res.error && res.status === 0;
+}
+
+function defaultPasswordlessSudo(): boolean {
+  const res = spawnSync("sudo", ["-n", "true"], { stdio: "ignore", timeout: 5_000 });
+  return !res.error && res.status === 0;
+}
+
+/**
+ * Detect a Linux package manager command to install `bubblewrap`.
+ * Uses direct commands when root, `sudo -n` when passwordless sudo is available,
+ * and returns `null` when automatic non-interactive installation is unavailable.
+ */
+export function detectBubblewrapInstallPlan(opts?: {
+  platform?: NodeJS.Platform;
+  which?: (bin: string) => boolean;
+  isRoot?: boolean;
+  hasPasswordlessSudo?: () => boolean;
+}): BwrapInstallPlan | null {
+  const platform = opts?.platform ?? process.platform;
+  if (platform !== "linux") return null;
+  const which = opts?.which ?? defaultWhich;
+  const isRoot = opts?.isRoot ?? (typeof process.getuid === "function" && process.getuid() === 0);
+
+  let baseCommands: string[][] | null = null;
+  let manualHint = "sudo dnf install -y bubblewrap  # or: sudo apt-get install -y bubblewrap";
+  if (which("dnf")) {
+    baseCommands = [["dnf", "install", "-y", "bubblewrap"]];
+    manualHint = "sudo dnf install -y bubblewrap";
+  } else if (which("apt-get")) {
+    baseCommands = [
+      ["apt-get", "update"],
+      ["apt-get", "install", "-y", "bubblewrap"],
+    ];
+    manualHint = "sudo apt-get update && sudo apt-get install -y bubblewrap";
+  } else if (which("pacman")) {
+    baseCommands = [["pacman", "-S", "--noconfirm", "bubblewrap"]];
+    manualHint = "sudo pacman -S --noconfirm bubblewrap";
+  } else if (which("zypper")) {
+    baseCommands = [["zypper", "install", "-y", "bubblewrap"]];
+    manualHint = "sudo zypper install -y bubblewrap";
+  }
+  if (!baseCommands) return null;
+
+  if (isRoot) {
+    return {
+      label: baseCommands.map((c) => c.join(" ")).join(" && "),
+      commands: baseCommands,
+      manualHint,
+    };
+  }
+  const checkSudo = opts?.hasPasswordlessSudo ?? defaultPasswordlessSudo;
+  if (which("sudo") && checkSudo()) {
+    const prefixed = baseCommands.map((c) => ["sudo", "-n", ...c]);
+    return {
+      label: prefixed.map((c) => c.join(" ")).join(" && "),
+      commands: prefixed,
+      manualHint,
+    };
+  }
+  return null;
+}
+
+const BWRAP_DECLINED_KEY = "__piConfigBwrapInstallDeclinedSessions";
+
+function getBwrapDeclinedSet(): Set<string> {
+  const g = globalThis as Record<string, unknown>;
+  let set = g[BWRAP_DECLINED_KEY] as Set<string> | undefined;
+  if (!set) {
+    set = new Set<string>();
+    g[BWRAP_DECLINED_KEY] = set;
+  }
+  return set;
+}
+
+export function clearBwrapDeclinedSessions(): void {
+  getBwrapDeclinedSet().clear();
+}
+
+export interface EnsureBwrapResult {
+  caps: BwrapCapabilities;
+  prompted: boolean;
+  declined: boolean;
+  installError?: string;
+}
+
+/**
+ * When `outside_cwd_access` is `"deny"` or `"ask"` on host Linux and `bwrap` is missing,
+ * ask the user interactively whether to install `bubblewrap` right now.
+ * Never prompts headless, inside containers, or repeatedly after a decline in `ask` mode.
+ */
+export async function ensureBwrapOrPromptInstall(opts: {
+  mode: OutsideCwdAccessMode;
+  inContainer?: boolean;
+  sessionId?: string | null;
+  ui?: RestrictedFolderPromptUi | null;
+  probe?: () => BwrapCapabilities;
+  detectPlan?: () => BwrapInstallPlan | null;
+  runCommand?: (cmd: string[]) => { ok: boolean; stderr: string };
+  log?: Logger;
+}): Promise<EnsureBwrapResult> {
+  const log = opts.log ?? defaultLog;
+  const probe = opts.probe ?? probeBwrapCapabilities;
+  const initial = probe();
+  if (initial.available || opts.inContainer || !opts.ui) {
+    return { caps: initial, prompted: false, declined: false };
+  }
+
+  const sessionKey = normalizeSessionKey(opts.sessionId) ?? "__anon__";
+  const declinedSet = getBwrapDeclinedSet();
+  if (opts.mode === "ask" && declinedSet.has(sessionKey)) {
+    return { caps: initial, prompted: false, declined: true };
+  }
+
+  const plan = (opts.detectPlan ?? detectBubblewrapInstallPlan)();
+  if (!plan) {
+    await opts.ui.notify?.(
+      `bubblewrap (bwrap) is not installed (${initial.reason ?? "unavailable"}). Install it manually: sudo dnf install -y bubblewrap / sudo apt-get install -y bubblewrap`,
+      "warning",
+    );
+    return { caps: initial, prompted: false, declined: false };
+  }
+
+  const installOpt = bwrapInstallChoice(plan.label);
+  const title =
+    `⚠️ bubblewrap (bwrap) is not installed (outside_cwd_access="${opts.mode}")\n` +
+    `bwrap enforces kernel-level write containment so scripts inside cwd cannot modify files outside cwd.\n` +
+    `Install bubblewrap now?`;
+  const choice = await opts.ui.select(title, [installOpt, CWD_CHOICE_DECLINE_BWRAP_INSTALL]);
+  if (choice !== installOpt) {
+    declinedSet.add(sessionKey);
+    log.info("bwrap_install_declined", { mode: opts.mode });
+    return { caps: initial, prompted: true, declined: true };
+  }
+
+  const execCmd =
+    opts.runCommand ??
+    ((cmd: string[]) => {
+      const env = process.env;
+      const isApt = cmd.includes("apt-get");
+      const res = spawnSync(cmd[0]!, cmd.slice(1), {
+        encoding: "utf8",
+        timeout: 300_000,
+        env: isApt ? { ...env, DEBIAN_FRONTEND: "noninteractive" } : env,
+      });
+      return {
+        ok: !res.error && res.status === 0,
+        stderr: res.error ? res.error.message : (res.stderr || res.stdout || "").trim(),
+      };
+    });
+
+  log.info("bwrap_install_started", { label: plan.label });
+  for (const cmd of plan.commands) {
+    const res = execCmd(cmd);
+    if (!res.ok) {
+      log.error("bwrap_install_failed", { cmd: cmd.join(" "), stderr: res.stderr.slice(0, 300) });
+      await opts.ui.notify?.(
+        `Failed to install bubblewrap (${res.stderr.slice(0, 140) || "command failed"}). Install manually: ${plan.manualHint}`,
+        "error",
+      );
+      return { caps: initial, prompted: true, declined: false, installError: res.stderr || "install failed" };
+    }
+  }
+
+  // Reset cached probe and re-verify bwrap now works
+  if (!opts.probe) cachedBwrapProbe = null;
+  const refreshed = probe();
+  if (refreshed.available) {
+    declinedSet.delete(sessionKey);
+    log.info("bwrap_install_verified", { overlaySupported: refreshed.overlaySupported });
+    await opts.ui.notify?.("✅ bubblewrap installed — kernel write containment is now active.", "info");
+  } else {
+    log.error("bwrap_install_probe_failed", { reason: refreshed.reason });
+    await opts.ui.notify?.(
+      `bubblewrap installed but probe failed (${refreshed.reason ?? "unknown"}). Manual hint: ${plan.manualHint}`,
+      "error",
+    );
+  }
+  return { caps: refreshed, prompted: true, declined: false };
+}
+
+export function probeBwrapCapabilities(): BwrapCapabilities {
+  if (cachedBwrapProbe) return cachedBwrapProbe;
+  if (process.platform !== "linux") {
+    cachedBwrapProbe = { available: false, overlaySupported: false, reason: "bwrap requires Linux" };
+    return cachedBwrapProbe;
+  }
+
+  const basic = spawnSync(
+    "bwrap",
+    ["--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"],
+    { stdio: "ignore", timeout: 5_000 },
+  );
+  if (basic.error || basic.status !== 0) {
+    const reason = basic.error
+      ? (basic.error as NodeJS.ErrnoException).code === "ENOENT"
+        ? "bwrap binary not found in PATH"
+        : basic.error.message
+      : `bwrap exited with status ${basic.status}`;
+    cachedBwrapProbe = { available: false, overlaySupported: false, reason };
+    return cachedBwrapProbe;
+  }
+
+  // Probe copy-on-write tmp-overlay support (bwrap >= 0.9) on a real disk dir (/usr — never /tmp,
+  // because Linux overlayfs rejects stacking a tmp-overlay over a tmpfs mount!).
+  const overlay = spawnSync(
+    "bwrap",
+    [
+      "--die-with-parent",
+      "--ro-bind", "/", "/",
+      "--dev", "/dev",
+      "--proc", "/proc",
+      "--overlay-src", "/usr",
+      "--tmp-overlay", "/usr",
+      "--",
+      "/bin/true",
+    ],
+    { stdio: "ignore", timeout: 5_000 },
+  );
+  cachedBwrapProbe = {
+    available: true,
+    overlaySupported: !overlay.error && overlay.status === 0,
+  };
+  return cachedBwrapProbe;
+}
+
+export interface BuildBwrapArgsOptions {
+  boundaryRoot: string;
+  cwd: string;
+  writablePaths?: readonly string[];
+  homeDir?: string;
+  overlaySupported: boolean;
+}
+
+/**
+ * Build `bwrap` arguments for write-only kernel containment + read-only host:
+ * - Entire host mounted `--ro-bind / /`
+ * - Ephemeral RAM `--tmpfs /tmp`
+ * - Copy-on-write `--tmp-overlay` on existing `~/.cache` and `~/.npm` (if supported) so
+ *   `uv`/`npm` caches work at full speed without writing to the host
+ * - Read-write `--bind` ONLY for `boundaryRoot`, worktree `.git` common dir (if worktree),
+ *   and any explicitly user-approved outside paths (in `ask` mode)
+ */
+export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
+  const homeDir = opts.homeDir ?? homedir();
+  const canonHome = resolveCanonicalPath(homeDir, homeDir, homeDir);
+  const canonRoot = resolveCanonicalPath(opts.boundaryRoot, opts.cwd, homeDir);
+  const canonCwd = resolveCanonicalPath(opts.cwd, opts.cwd, homeDir);
+
+  const args: string[] = [
+    "--die-with-parent",
+    "--ro-bind", "/", "/",
+    "--dev", "/dev",
+    "--proc", "/proc",
+    "--tmpfs", "/tmp",
+  ];
+
+  // Ephemeral copy-on-write overlays for package manager caches so uv/npm work read-only on host
+  if (opts.overlaySupported) {
+    for (const rel of [".cache", ".npm"]) {
+      const cacheDir = join(canonHome, rel);
+      if (
+        !isPathInsideFolder(cacheDir, canonRoot) &&
+        existsSync(cacheDir) &&
+        statSync(cacheDir).isDirectory()
+      ) {
+        args.push("--overlay-src", cacheDir, "--tmp-overlay", cacheDir);
+      }
+    }
+  }
+
+  // Writable binds (deduplicated)
+  const bindSet = new Set<string>([canonRoot]);
+  const gitCommon = resolveWorktreeGitCommonDir(canonRoot, homeDir);
+  if (gitCommon) bindSet.add(gitCommon);
+
+  for (const rawPath of opts.writablePaths ?? []) {
+    const canon = resolveCanonicalPath(rawPath, opts.cwd, homeDir);
+    if (isPathInsideFolder(canon, canonRoot)) continue;
+    if (existsSync(canon)) {
+      bindSet.add(canon);
+    } else {
+      // Non-existent target approved by user in `ask` mode: bind immediate existing parent
+      // only if it is neither `/` nor `$HOME` directly.
+      const parent = dirname(canon);
+      if (parent !== "/" && parent !== canonHome && existsSync(parent)) {
+        bindSet.add(parent);
+      }
+    }
+  }
+
+  for (const p of bindSet) {
+    args.push("--bind", p, p);
+  }
+
+  const chdirTarget = isPathInsideFolder(canonCwd, canonRoot) ? canonCwd : canonRoot;
+  args.push("--chdir", chdirTarget);
+  return args;
+}
+
+/**
+ * Create a `BashOperations` backend that executes commands inside `bwrap` write-only
+ * kernel containment when `outside_cwd_access` is `deny` or `ask`.
+ */
+export function createBwrapBashOperations(opts: {
+  boundaryRoot: string;
+  writablePaths?: readonly string[];
+  homeDir?: string;
+  overlaySupported: boolean;
+  shellPath?: string;
+  log?: Logger;
+}): BashOperations {
+  const log = opts.log ?? defaultLog;
+  const homeDir = opts.homeDir ?? homedir();
+  const shellPath = opts.shellPath || "/bin/bash";
+
+  return {
+    exec: async (command, cwd, { onData, signal, timeout, env }) => {
+      if (signal?.aborted) throw new Error("aborted");
+      try {
+        await fsAccess(cwd, fsConstants.F_OK);
+      } catch {
+        throw new Error(`Working directory does not exist: ${cwd}\nCannot execute bash commands.`);
+      }
+
+      const bwrapArgs = buildBwrapArgs({
+        boundaryRoot: opts.boundaryRoot,
+        cwd,
+        writablePaths: opts.writablePaths,
+        homeDir,
+        overlaySupported: opts.overlaySupported,
+      });
+
+      const childEnv: NodeJS.ProcessEnv = { ...(env ?? process.env) };
+      if (!opts.overlaySupported) {
+        if (!childEnv.UV_CACHE_DIR) childEnv.UV_CACHE_DIR = "/tmp/uv-cache";
+        if (!childEnv.npm_config_cache) childEnv.npm_config_cache = "/tmp/npm-cache";
+      }
+
+      log.debug("bwrap_exec", { cwd, boundaryRoot: opts.boundaryRoot, writableCount: opts.writablePaths?.length ?? 0 });
+
+      const child = spawn("bwrap", [...bwrapArgs, "--", shellPath, "-c", command], {
+        cwd,
+        detached: true,
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const killTree = () => {
+        if (!child.pid) return;
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            /* ignore */
+          }
+        }
+      };
+
+      let timedOut = false;
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      if (timeout !== undefined && Number.isFinite(timeout) && timeout > 0) {
+        timeoutHandle = setTimeout(() => {
+          timedOut = true;
+          killTree();
+        }, timeout * 1000);
+      }
+
+      const onAbort = () => killTree();
+      if (signal) {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      child.stdout?.on("data", onData);
+      child.stderr?.on("data", onData);
+
+      try {
+        const result = await new Promise<{ code: number | null; sig: NodeJS.Signals | null }>((res, rej) => {
+          child.once("error", rej);
+          child.once("close", (code, sig) => res({ code, sig }));
+        });
+        if (signal?.aborted) throw new Error("aborted");
+        if (timedOut) throw new Error(`timeout:${timeout}`);
+        const exitCode =
+          result.code ?? (result.sig ? 128 + ((osConstants.signals as Record<string, number>)[result.sig] ?? 1) : 1);
+        return { exitCode };
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        if (signal) signal.removeEventListener("abort", onAbort);
+      }
+    },
+  };
+}

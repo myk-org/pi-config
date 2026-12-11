@@ -58,9 +58,10 @@ pi-config/
 │   │   ├── dreaming.ts              # Background memory consolidation (inspired by OpenClaw) + memory_dream tool
 │   │   ├── skill-maintenance.ts     # /adopt-skill + skill_adopt tool, marked-skill write guard, in-turn nudge, provenance + one-line notice, silent procedure-candidates.jsonl Dreaming queue (#1582, #1636)
 │   │   ├── bash-policy.ts           # Deep bash enforcement policy — unified shell lexing/scanning, DANGEROUS_RULES, git/conflict/trailer/dangerous evaluation
-│   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-policy.ts, restricted-folders.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts
+│   │   ├── enforcement.ts           # Thin enforcement hook adapter over bash-policy.ts, restricted-folders.ts, cwd-boundary.ts, tool-permissions.ts, enforcement-rules.ts, and pi-config-review-state.ts
 │   │   ├── enforcement-rules.ts     # Enforcement rules engine — trigger matching + action execution for memory-based enforcement
 │   │   ├── restricted-folders.ts    # Symlink-safe, boundary-safe restricted_folders gate, tiered session/SQLite approval grants, and /forget-approvals (#1416)
+│   │   ├── cwd-boundary.ts          # Working-directory boundary guard (`outside_cwd_access`: allow/ask/deny) and `bwrap` write-only kernel containment for bash (#1732)
 │   │   ├── tool-permissions.ts      # Declarative last-match-wins glob tool_permissions, Pi 1.6 annotations selectors, per-host fetch_content approvals, and HMAC SQLite grants (#1450)
 │   │   ├── secret-obfuscation.ts    # Opt-in reversible secret obfuscation for context/tool_result (via redaction-spans.ts) and tool_call placeholder restoration (#1413, #1582)
 │   │   ├── untrusted-content.ts     # Delimiter-neutralized <untrusted_tool_result> data fencing for external web/MCP tool results (#1576)

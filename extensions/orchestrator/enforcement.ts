@@ -6,7 +6,7 @@
 import { spawnSync } from "node:child_process";
 import path, { dirname, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
@@ -26,6 +26,15 @@ import {
   resolveEffectiveCwd,
   type BashPolicyUi,
 } from "./bash-policy.js";
+import {
+  clearCwdBoundarySessionGrants,
+  collectApprovedWritablePaths,
+  createBwrapBashOperations,
+  ensureBwrapOrPromptInstall,
+  evaluateCwdBoundaryAccess,
+  probeBwrapCapabilities,
+  resolveCwdBoundaryRoot,
+} from "./cwd-boundary.js";
 import { executeAction, loadEnforcedEntries, matchBashCommand, matchToolCall } from "./enforcement-rules.js";
 import {
   isCommitAllowed,
@@ -36,7 +45,7 @@ import {
   statePath,
   subjectLabel,
 } from "./pi-config-review-state.js";
-import { getSetting, nearestRealPath } from "./project-settings.js";
+import { getSetting, nearestRealPath, resolveEffectiveOutsideCwdAccess } from "./project-settings.js";
 import {
   clearSessionApprovals as clearRestrictedFolderSessionApprovals,
   evaluateRestrictedFolderAccess,
@@ -98,11 +107,13 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     const sessionId = sessionIdOf(ctx);
     clearDangerousSessionApprovals(sessionId);
     const clearedRestricted = clearRestrictedFolderSessionApprovals(sessionId);
+    const clearedCwdGrants = clearCwdBoundarySessionGrants(sessionId);
     log.debug("dangerous_session_approvals_cleared", { reason: event?.reason, hasSessionId: sessionId !== null });
-    if (clearedRestricted > 0) {
+    if (clearedRestricted > 0 || clearedCwdGrants > 0) {
       log.debug("restricted_folder_session_approvals_cleared", {
         reason: event?.reason,
         cleared: clearedRestricted,
+        cwdBoundaryCleared: clearedCwdGrants,
       });
     }
   });
@@ -294,6 +305,20 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       if (restrictedBash) return withAfkDeferredNote(restrictedBash);
       pendingBashDecision = decision;
       toolPermInput = { ...event.input, command: effectiveCommand };
+    }
+
+    // Working-directory boundary guard (`outside_cwd_access`, issue #1732).
+    // Runs strictly AFTER restricted_folders and BEFORE tool_permissions so user tool rules can never weaken it.
+    if (eventToolName) {
+      const cwdBoundaryDecision = await evaluateCwdBoundaryAccess({
+        toolName: eventToolName,
+        input: toolPermInput,
+        cwd: ctx.cwd,
+        toolCallId: typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null,
+        sessionId: sessionIdOf(ctx),
+        ui,
+      });
+      if (cwdBoundaryDecision) return withAfkDeferredNote(cwdBoundaryDecision);
     }
 
     // Declarative tool_permissions & domain-scoped fetch_content approvals (#1450).
@@ -544,11 +569,13 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       const raw = (args ?? "").trim().toLowerCase();
       const mode: "all" | "session" | "persistent" =
         raw === "session" || raw === "persistent" ? raw : "all";
-      const { sessionCleared, persistentCleared: folderPersistentCleared } = forgetApprovals(
+      const { sessionCleared: folderSessionCleared, persistentCleared: folderPersistentCleared } = forgetApprovals(
         ctx.cwd,
         sessionIdOf(ctx),
         mode,
       );
+      const cwdSessionCleared = mode === "persistent" ? 0 : clearCwdBoundarySessionGrants(sessionIdOf(ctx));
+      const sessionCleared = folderSessionCleared + cwdSessionCleared;
       const hostResult = forgetToolHostApprovals(ctx.cwd, mode);
       if (hostResult.failed) {
         const errSummary =
@@ -592,6 +619,84 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       const state = readReviewState(targetCwd);
       const enabled = getSetting(ctx.cwd, "review_loop_enforcement");
       ctx.ui.notify(formatReviewStateSummary(state, enabled, { mode: "ui", worktreePath }), "info");
+    },
+  });
+
+  // ── Bubblewrap write-only kernel containment for `bash` (#1732) ──────
+  // When `outside_cwd_access` is "allow" (default), passes straight through to
+  // Pi's built-in local bash execution with zero overhead. When "deny" or "ask",
+  // wraps bash commands in `bwrap` (`--ro-bind / /` + `--bind <cwd>` + `--tmpfs /tmp`)
+  // so even scripts written inside `cwd` get kernel EROFS on outside writes.
+  let warnedBwrapUnavailable = false;
+  const baseBashTool = createBashToolDefinition(process.cwd());
+  pi.registerTool({
+    ...baseBashTool,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const activeCwd = ctx?.cwd || process.cwd();
+      const mode = resolveEffectiveOutsideCwdAccess(activeCwd);
+      if (mode === "allow") {
+        return createBashToolDefinition(activeCwd).execute(toolCallId, params, signal, onUpdate, ctx);
+      }
+
+      const boundaryRoot = resolveCwdBoundaryRoot(activeCwd);
+      const writablePaths = mode === "ask" ? collectApprovedWritablePaths(sessionIdOf(ctx), toolCallId) : [];
+      const bashUi = hasInteractiveTui(ctx)
+        ? {
+            select: (title: string, options: string[]) =>
+              bridgedUi.select(ctx, title, options, { blockedKind: "permission" }),
+            notify: (message: string, level: "info" | "warning" | "error") => ctx.ui.notify(message, level),
+          }
+        : null;
+
+      let caps = probeBwrapCapabilities();
+      if (!caps.available && !inContainer) {
+        const ensured = await ensureBwrapOrPromptInstall({
+          mode,
+          inContainer,
+          sessionId: sessionIdOf(ctx),
+          ui: bashUi,
+        });
+        caps = ensured.caps;
+      }
+
+      if (!caps.available) {
+        if (!inContainer && mode === "deny") {
+          const afkState = getAfkState(ctx);
+          const afkSuffix = afkState.afkActive ? `\n\n${buildAfkDeferredApprovalNote(afkState)}` : "";
+          const msg =
+            `⛔ outside_cwd_access="deny" requires bubblewrap (bwrap) on Linux for kernel write containment ` +
+            `(${caps.reason ?? "unavailable"}). Install bubblewrap (e.g. sudo dnf install bubblewrap / sudo apt install bubblewrap ` +
+            `or run scripts/install.py) or switch outside_cwd_access to "ask"/"allow".${afkSuffix}`;
+          log.error("bwrap_unavailable_deny_block", { cwd: activeCwd, reason: caps.reason });
+          return {
+            content: [{ type: "text", text: msg }],
+            details: { error: "bwrap_unavailable" },
+            isError: true,
+          } as any;
+        }
+        if (!warnedBwrapUnavailable) {
+          warnedBwrapUnavailable = true;
+          log.warn("bwrap_unavailable_fallback", {
+            mode,
+            inContainer: Boolean(inContainer),
+            reason: caps.reason,
+          });
+        }
+        return createBashToolDefinition(activeCwd).execute(toolCallId, params, signal, onUpdate, ctx);
+      }
+
+      const bwrapOps = createBwrapBashOperations({
+        boundaryRoot,
+        writablePaths,
+        overlaySupported: caps.overlaySupported,
+      });
+      return createBashToolDefinition(activeCwd, { operations: bwrapOps }).execute(
+        toolCallId,
+        params,
+        signal,
+        onUpdate,
+        ctx,
+      );
     },
   });
 

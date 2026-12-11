@@ -810,6 +810,18 @@
     "default": [],
     "group": "Enforcement"
   },
+  "outside_cwd_access": {
+    "description": "Control access to paths outside the current working directory (cwd): allow (unrestricted, default), ask (prompt on outside paths + read-only host bwrap for bash), or deny (block outside paths + write-only bwrap kernel containment for bash). Global-vs-project precedence is most-restrictive-wins (deny > ask > allow)",
+    "type": "string",
+    "enum": [
+      "allow",
+      "ask",
+      "deny"
+    ],
+    "env": "PI_OUTSIDE_CWD_ACCESS",
+    "default": "allow",
+    "group": "Enforcement"
+  },
   "tool_permissions": {
     "description": "Declarative last-match-wins glob permission rules per tool (allow/ask/deny), optional Pi 1.6 annotation selectors (destructive, openWorld), and per-host fetch_content rules (agent-edit protected)",
     "type": "tool_permissions",

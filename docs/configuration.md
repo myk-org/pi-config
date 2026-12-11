@@ -779,6 +779,12 @@ Run `/forget-approvals` (or `/forget-approvals session` / `/forget-approvals per
 }
 ```
 
+### `outside_cwd_access`
+
+| Parameter | Type | Default | Environment variable | Description | Effect |
+|---|---|---|---|---|---|
+| `outside_cwd_access` | `"allow"` \| `"ask"` \| `"deny"` | `"allow"` | `PI_OUTSIDE_CWD_ACCESS` | Control access to paths outside the current working directory (`cwd`). | Global and project layers use **most-restrictive-wins** (`deny > ask > allow`) so a cloned repo's `.pi/pi-config-settings.json` cannot weaken a stricter global setting. Guards `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `subagent` (`cwd`, `tasks[]`, `chain[]`), `coms_peer_spawn`, and local-file `fetch_content` (symlink-resolved, boundary-safe, auto-allowing read-only Pi skills/docs/spill logs for `read`). Under `"deny"` and `"ask"`, wraps `bash` in Linux `bubblewrap` (`bwrap`) write-only kernel containment (`--ro-bind / /`, `--bind <cwd>`, ephemeral `/tmp`, and copy-on-write `--tmp-overlay` on `~/.cache` & `~/.npm` when supported) so scripts written inside `cwd` get kernel `EROFS` on outside writes. Headless/subagent/AFK sessions fail closed on `"ask"`; session grants clear on shutdown and `/forget-approvals`. |
+
 ### `tool_permissions`
 
 | Parameter | Type | Default | Environment variable | Description | Effect |

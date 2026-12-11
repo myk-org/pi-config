@@ -1,0 +1,466 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, it } from "node:test";
+import {
+  buildBwrapArgs,
+  bwrapInstallChoice,
+  clearBwrapDeclinedSessions,
+  clearCwdBoundarySessionGrants,
+  collectApprovedWritablePaths,
+  createBwrapBashOperations,
+  CWD_CHOICE_ALLOW_DIR_SESSION,
+  CWD_CHOICE_ALLOW_ONCE,
+  CWD_CHOICE_ALLOW_PATH_SESSION,
+  CWD_CHOICE_DECLINE_BWRAP_INSTALL,
+  CWD_CHOICE_DENY,
+  detectBubblewrapInstallPlan,
+  ensureBwrapOrPromptInstall,
+  evaluateCwdBoundaryAccess,
+  isReadOnlyPiInternalPath,
+  probeBwrapCapabilities,
+  resolveCwdBoundaryRoot,
+  resolveWorktreeGitCommonDir,
+  scanBashOutsideCwdTargets,
+} from "../../../extensions/orchestrator/cwd-boundary.js";
+import {
+  clearSettingsCache,
+  resolveEffectiveOutsideCwdAccess,
+} from "../../../extensions/orchestrator/project-settings.js";
+import { withIsolatedHome } from "../helpers/isolated-env.js";
+import { makeTempDir } from "../helpers/temp-dirs.js";
+
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()!();
+  clearSettingsCache();
+});
+
+function setupSandbox() {
+  const dir = makeTempDir("cwd-boundary-");
+  const home = join(dir, "home");
+  const repo = join(dir, "repo");
+  const sibling = join(dir, "repo-other");
+  mkdirSync(join(home, ".pi", "agent", "skills", "demo"), { recursive: true });
+  mkdirSync(join(repo, "sub"), { recursive: true });
+  mkdirSync(sibling, { recursive: true });
+  writeFileSync(join(repo, "inside.txt"), "ok");
+  writeFileSync(join(sibling, "secret.txt"), "outside");
+  writeFileSync(join(home, ".pi", "agent", "skills", "demo", "SKILL.md"), "# skill");
+  return { dir, home, repo, sibling };
+}
+
+describe("resolveEffectiveOutsideCwdAccess (global-vs-project precedence)", () => {
+  it("enforces most-restrictive-wins between global and project layers plus env & subagent tightening", () => {
+    const cases: Array<{
+      name: string;
+      globalVal?: string;
+      projectVal?: string;
+      envVal?: string;
+      inherited?: string;
+      expected: string;
+    }> = [
+      { name: "defaults to allow", expected: "allow" },
+      { name: "project tightens allow -> ask", globalVal: "allow", projectVal: "ask", expected: "ask" },
+      { name: "project cannot weaken global deny -> allow", globalVal: "deny", projectVal: "allow", expected: "deny" },
+      { name: "project cannot weaken global ask -> allow", globalVal: "ask", projectVal: "allow", expected: "ask" },
+      { name: "project tightens global ask -> deny", globalVal: "ask", projectVal: "deny", expected: "deny" },
+      { name: "explicit env overrides file layers", globalVal: "deny", envVal: "allow", expected: "allow" },
+      { name: "subagent inherited mode tightens allow -> deny", globalVal: "allow", inherited: "deny", expected: "deny" },
+    ];
+
+    for (const tc of cases) {
+      const dir = makeTempDir("cwd-pref-");
+      const home = join(dir, "home");
+      const repo = join(dir, "proj");
+      mkdirSync(join(repo, ".pi"), { recursive: true });
+      mkdirSync(join(home, ".pi"), { recursive: true });
+      if (tc.globalVal) {
+        writeFileSync(join(home, ".pi", "pi-config-settings.json"), JSON.stringify({ outside_cwd_access: tc.globalVal }));
+      }
+      if (tc.projectVal) {
+        writeFileSync(join(repo, ".pi", "pi-config-settings.json"), JSON.stringify({ outside_cwd_access: tc.projectVal }));
+      }
+      const restoreHome = withIsolatedHome(home);
+      clearSettingsCache();
+      try {
+        const env: NodeJS.ProcessEnv = {};
+        if (tc.envVal) env.PI_OUTSIDE_CWD_ACCESS = tc.envVal;
+        if (tc.inherited) env.PI_CWD_BOUNDARY_MODE = tc.inherited;
+        assert.equal(resolveEffectiveOutsideCwdAccess(repo, env), tc.expected, tc.name);
+      } finally {
+        restoreHome();
+        clearSettingsCache();
+      }
+    }
+  });
+});
+
+describe("evaluateCwdBoundaryAccess (deny & allow modes)", () => {
+  it("fast-paths allow mode and enforces path, symlink, prefix, tool, and Pi-internal rules in deny mode", async () => {
+    const { home, repo, sibling } = setupSandbox();
+    const escapeLink = join(repo, "escape-link");
+    symlinkSync(sibling, escapeLink);
+    const repoLink = join(home, "repo-symlink");
+    symlinkSync(repo, repoLink);
+
+    // allow mode permits outside access
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "write",
+        input: { path: join(sibling, "x.txt") },
+        cwd: repo,
+        mode: "allow",
+        homeDir: home,
+      }),
+      undefined,
+    );
+
+    // Table-driven deny cases
+    const cases: Array<{
+      name: string;
+      toolName: string;
+      input: Record<string, unknown>;
+      cwd?: string;
+      blocked: boolean;
+    }> = [
+      { name: "read inside cwd", toolName: "read", input: { path: "inside.txt" }, blocked: false },
+      { name: "read inside symlinked cwd", toolName: "read", input: { path: "inside.txt" }, cwd: repoLink, blocked: false },
+      { name: "read sibling prefix collision (/repo-other)", toolName: "read", input: { path: join(sibling, "secret.txt") }, blocked: true },
+      { name: "read through symlink escaping cwd", toolName: "read", input: { path: join(escapeLink, "secret.txt") }, blocked: true },
+      { name: "write new file under escaping symlink", toolName: "write", input: { path: join(escapeLink, "new.txt") }, blocked: true },
+      { name: "edit outside file", toolName: "edit", input: { path: "../repo-other/secret.txt" }, blocked: true },
+      { name: "grep outside dir", toolName: "grep", input: { path: sibling }, blocked: true },
+      { name: "ls omitted path defaults inside cwd", toolName: "ls", input: {}, blocked: false },
+      { name: "read installed skill auto-allowed", toolName: "read", input: { path: join(home, ".pi", "agent", "skills", "demo", "SKILL.md") }, blocked: false },
+      { name: "write to installed skill still blocked", toolName: "write", input: { path: join(home, ".pi", "agent", "skills", "demo", "SKILL.md") }, blocked: true },
+      { name: "bash argv[0] binary + /dev/null allowed", toolName: "bash", input: { command: "/usr/bin/env bash -c 'echo hi 2>/dev/null'" }, blocked: false },
+      { name: "bash reading outside file blocked", toolName: "bash", input: { command: `cat ${join(sibling, "secret.txt")}` }, blocked: true },
+      { name: "bash cd outside blocked", toolName: "bash", input: { command: `cd ${sibling} && ls` }, blocked: true },
+      { name: "bash dynamic cd blocked", toolName: "bash", input: { command: "cd $UNKNOWN_DIR && ls" }, blocked: true },
+      { name: "bash redirect outside blocked", toolName: "bash", input: { command: `echo x > ${join(sibling, "out.txt")}` }, blocked: true },
+      { name: "subagent outside cwd blocked", toolName: "subagent", input: { agent: "worker", cwd: sibling, task: "hi" }, blocked: true },
+      { name: "subagent tasks[] outside cwd blocked", toolName: "subagent", input: { tasks: [{ agent: "worker", cwd: sibling, task: "hi" }] }, blocked: true },
+      { name: "subagent inside subdir allowed", toolName: "subagent", input: { agent: "worker", cwd: join(repo, "sub"), task: "hi" }, blocked: false },
+      { name: "coms_peer_spawn outside cwd blocked", toolName: "coms_peer_spawn", input: { cname: "p", cwd: sibling }, blocked: true },
+      { name: "fetch_content HTTP URL allowed", toolName: "fetch_content", input: { url: "https://example.com/page" }, blocked: false },
+      { name: "fetch_content outside local file blocked", toolName: "fetch_content", input: { url: join(sibling, "video.mp4") }, blocked: true },
+    ];
+
+    for (const tc of cases) {
+      const res = await evaluateCwdBoundaryAccess({
+        toolName: tc.toolName,
+        input: tc.input,
+        cwd: tc.cwd ?? repo,
+        mode: "deny",
+        homeDir: home,
+        env: { PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+      });
+      assert.equal(Boolean(res?.block), tc.blocked, `${tc.name}: expected blocked=${tc.blocked}, got ${JSON.stringify(res)}`);
+    }
+  });
+});
+
+describe("evaluateCwdBoundaryAccess (ask mode, headless fail-closed, session grants)", () => {
+  it("fails closed when headless and honors Deny, Allow Once, Allow Path, and Allow Directory grants", async () => {
+    const { home, repo, sibling } = setupSandbox();
+    const targetA = join(sibling, "secret.txt");
+    const targetB = join(sibling, "other.txt");
+    const sid = "sess-cwd-ask-1";
+    cleanups.push(() => clearCwdBoundarySessionGrants(sid));
+
+    // Headless fails closed
+    const headless = await evaluateCwdBoundaryAccess({
+      toolName: "read",
+      input: { path: targetA },
+      cwd: repo,
+      mode: "ask",
+      sessionId: sid,
+      ui: null,
+      homeDir: home,
+    });
+    assert.equal(headless?.block, true);
+
+    // Deny choice blocks
+    const denied = await evaluateCwdBoundaryAccess({
+      toolName: "write",
+      input: { path: targetA },
+      cwd: repo,
+      mode: "ask",
+      sessionId: sid,
+      ui: { select: async () => CWD_CHOICE_DENY },
+      homeDir: home,
+    });
+    assert.equal(denied?.block, true);
+
+    // Allow Once permits once and records per-call writable path
+    let prompts = 0;
+    const once = await evaluateCwdBoundaryAccess({
+      toolName: "bash",
+      input: { command: `echo hi > ${targetA}` },
+      cwd: repo,
+      toolCallId: "tc-1",
+      mode: "ask",
+      sessionId: sid,
+      ui: {
+        select: async () => {
+          prompts++;
+          return CWD_CHOICE_ALLOW_ONCE;
+        },
+      },
+      homeDir: home,
+    });
+    assert.equal(once, undefined);
+    assert.equal(prompts, 1);
+    assert.deepEqual(collectApprovedWritablePaths(sid, "tc-1"), [targetA]);
+    // Per-call writable path consumed once
+    assert.deepEqual(collectApprovedWritablePaths(sid, "tc-1"), []);
+
+    // Allow Path caches exact path only
+    const pathAllow = await evaluateCwdBoundaryAccess({
+      toolName: "read",
+      input: { path: targetA },
+      cwd: repo,
+      mode: "ask",
+      sessionId: sid,
+      ui: {
+        select: async () => {
+          prompts++;
+          return CWD_CHOICE_ALLOW_PATH_SESSION;
+        },
+      },
+      homeDir: home,
+    });
+    assert.equal(pathAllow, undefined);
+    assert.equal(prompts, 2);
+    // Repeat on targetA does not re-prompt
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: targetA },
+        cwd: repo,
+        mode: "ask",
+        sessionId: sid,
+        ui: {
+          select: async () => {
+            prompts++;
+            return CWD_CHOICE_DENY;
+          },
+        },
+        homeDir: home,
+      }),
+      undefined,
+    );
+    assert.equal(prompts, 2);
+
+    // Allow Directory caches sibling files under the same directory
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: targetB },
+        cwd: repo,
+        mode: "ask",
+        sessionId: sid,
+        ui: {
+          select: async () => {
+            prompts++;
+            return CWD_CHOICE_ALLOW_DIR_SESSION;
+          },
+        },
+        homeDir: home,
+      }),
+      undefined,
+    );
+    assert.equal(prompts, 3);
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "write",
+        input: { path: join(sibling, "new.txt") },
+        cwd: repo,
+        mode: "ask",
+        sessionId: sid,
+        ui: {
+          select: async () => {
+            prompts++;
+            return CWD_CHOICE_DENY;
+          },
+        },
+        homeDir: home,
+      }),
+      undefined,
+    );
+    assert.equal(prompts, 3);
+
+    // Clearing session grants forces prompt again
+    assert.equal(clearCwdBoundarySessionGrants(sid), 2);
+  });
+});
+
+describe("helpers & real bwrap write-only kernel containment", () => {
+  it("resolves worktree .git common dir, subagent inherited boundary root, and bwrap args", () => {
+    const { dir, home, repo, sibling } = setupSandbox();
+    const mainGit = join(dir, "main-repo", ".git");
+    const wtGitDir = join(mainGit, "worktrees", "wt1");
+    const wt = join(dir, "wt1");
+    mkdirSync(wtGitDir, { recursive: true });
+    mkdirSync(wt, { recursive: true });
+    writeFileSync(join(wtGitDir, "commondir"), "../..\n");
+    writeFileSync(join(wt, ".git"), `gitdir: ${wtGitDir}\n`);
+
+    assert.equal(resolveWorktreeGitCommonDir(wt, home), mainGit);
+    assert.equal(
+      resolveCwdBoundaryRoot(join(repo, "sub"), { PI_SUBAGENT_CHILD: "1", PI_CWD_BOUNDARY_ROOT: repo }, home),
+      repo,
+    );
+    assert.equal(isReadOnlyPiInternalPath("/tmp/pi-bash-abc123.log", {}, home), true);
+    assert.equal(isReadOnlyPiInternalPath(join(sibling, "secret.txt"), {}, home), false);
+
+    const args = buildBwrapArgs({
+      boundaryRoot: wt,
+      cwd: wt,
+      writablePaths: [sibling],
+      homeDir: home,
+      overlaySupported: false,
+    });
+    assert.ok(args.includes("--ro-bind"));
+    assert.ok(args.includes("--tmpfs"));
+    assert.ok(args.includes(wt));
+    assert.ok(args.includes(mainGit));
+    assert.ok(args.includes(sibling));
+    assert.equal(scanBashOutsideCwdTargets("echo ok > /tmp/outside.txt", repo, repo, home).targets.length, 1);
+  });
+
+  it("blocks a script written inside cwd from modifying files outside cwd via Linux bwrap kernel containment", async (t) => {
+    const caps = probeBwrapCapabilities();
+    if (!caps.available) {
+      t.skip(`bwrap unavailable: ${caps.reason}`);
+      return;
+    }
+
+    const { home, repo, sibling } = setupSandbox();
+    const outsideTarget = join(sibling, "should-not-change.txt");
+    writeFileSync(outsideTarget, "original");
+    const insideTarget = join(repo, "written-inside.txt");
+
+    // Script lives INSIDE cwd (so `write` would allow creating it), then attempts an outside write!
+    const scriptPath = join(repo, "escape.mjs");
+    writeFileSync(
+      scriptPath,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(insideTarget)}, "inside-ok");
+try {
+  writeFileSync(${JSON.stringify(outsideTarget)}, "pwned");
+  process.stdout.write("OUTSIDE_WRITE_ESCAPED\\n");
+} catch (err) {
+  process.stdout.write("OUTSIDE_WRITE_BLOCKED:" + err.code + "\\n");
+}
+`,
+    );
+
+    const ops = createBwrapBashOperations({
+      boundaryRoot: repo,
+      homeDir: home,
+      overlaySupported: caps.overlaySupported,
+    });
+
+    let out = "";
+    const res = await ops.exec(`node ${JSON.stringify(scriptPath)}`, repo, {
+      onData: (chunk) => {
+        out += chunk.toString("utf8");
+      },
+    });
+
+    assert.equal(res.exitCode, 0);
+    // Paths under host /tmp are hidden by --tmpfs /tmp (ENOENT); all other host paths are --ro-bind (EROFS).
+    assert.match(out, /OUTSIDE_WRITE_BLOCKED:(EROFS|ENOENT)/);
+    assert.equal(readFileSync(outsideTarget, "utf8"), "original");
+    assert.equal(existsSync(insideTarget), true);
+    assert.equal(readFileSync(insideTarget, "utf8"), "inside-ok");
+  });
+
+  it("prompts to install bubblewrap when missing in deny/ask mode and respects user choice & headless safety", async () => {
+    cleanups.push(() => clearBwrapDeclinedSessions());
+    const dnfPlan = detectBubblewrapInstallPlan({
+      platform: "linux",
+      which: (b) => b === "dnf" || b === "sudo",
+      isRoot: false,
+      hasPasswordlessSudo: () => true,
+    });
+    assert.deepEqual(dnfPlan?.commands, [["sudo", "-n", "dnf", "install", "-y", "bubblewrap"]]);
+    assert.equal(
+      detectBubblewrapInstallPlan({
+        platform: "linux",
+        which: (b) => b === "dnf",
+        isRoot: false,
+        hasPasswordlessSudo: () => false,
+      }),
+      null,
+    );
+
+    // Headless never prompts or installs
+    let ran = 0;
+    const headless = await ensureBwrapOrPromptInstall({
+      mode: "deny",
+      sessionId: "s-headless",
+      ui: null,
+      probe: () => ({ available: false, overlaySupported: false, reason: "missing" }),
+      detectPlan: () => dnfPlan,
+      runCommand: () => {
+        ran++;
+        return { ok: true, stderr: "" };
+      },
+    });
+    assert.equal(headless.caps.available, false);
+    assert.equal(headless.prompted, false);
+    assert.equal(ran, 0);
+
+    // Interactive decline in ask mode caches decline so we do not re-prompt
+    let promptCount = 0;
+    const askDecline1 = await ensureBwrapOrPromptInstall({
+      mode: "ask",
+      sessionId: "s-ask-decline",
+      ui: {
+        select: async () => {
+          promptCount++;
+          return CWD_CHOICE_DECLINE_BWRAP_INSTALL;
+        },
+      },
+      probe: () => ({ available: false, overlaySupported: false, reason: "missing" }),
+      detectPlan: () => dnfPlan,
+    });
+    assert.equal(askDecline1.declined, true);
+    assert.equal(promptCount, 1);
+    const askDecline2 = await ensureBwrapOrPromptInstall({
+      mode: "ask",
+      sessionId: "s-ask-decline",
+      ui: {
+        select: async () => {
+          promptCount++;
+          return CWD_CHOICE_DECLINE_BWRAP_INSTALL;
+        },
+      },
+      probe: () => ({ available: false, overlaySupported: false, reason: "missing" }),
+      detectPlan: () => dnfPlan,
+    });
+    assert.equal(askDecline2.prompted, false);
+    assert.equal(promptCount, 1);
+
+    // Interactive approve runs install command and re-probes available=true
+    let installed = false;
+    const approved = await ensureBwrapOrPromptInstall({
+      mode: "deny",
+      sessionId: "s-deny-install",
+      ui: { select: async () => bwrapInstallChoice(dnfPlan!.label), notify: () => {} },
+      probe: () => ({ available: installed, overlaySupported: installed }),
+      detectPlan: () => dnfPlan,
+      runCommand: () => {
+        installed = true;
+        return { ok: true, stderr: "" };
+      },
+    });
+    assert.equal(approved.prompted, true);
+    assert.equal(approved.caps.available, true);
+    assert.equal(approved.caps.overlaySupported, true);
+  });
+});

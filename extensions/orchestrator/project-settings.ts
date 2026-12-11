@@ -79,6 +79,7 @@ export type AgentOverrideEntry = {
 };
 export type AgentOverrides = Record<string, AgentOverrideEntry>;
 export type ToolPermissionAction = "allow" | "ask" | "deny";
+export type OutsideCwdAccessMode = "allow" | "ask" | "deny";
 export type ToolPermissionRuleValue = ToolPermissionAction | Record<string, ToolPermissionAction>;
 export type ToolPermissions = Record<string, ToolPermissionRuleValue>;
 
@@ -86,6 +87,7 @@ type SpecialSettingValueMap = {
   commit_trailer: boolean | string;
   dangerous_command_allowlist: string[];
   restricted_folders: string[];
+  outside_cwd_access: OutsideCwdAccessMode;
   statuspage_required_checks: string[];
   backup_models: string[];
   tool_permissions: ToolPermissions;
@@ -1497,6 +1499,44 @@ export function resolveSetting(
   if (!def) return null;
   const audit = options?.audit === true;
 
+  if (key === "outside_cwd_access") {
+    const envVal = parseOutsideCwdMode(process.env.PI_OUTSIDE_CWD_ACCESS);
+    const inherited = parseOutsideCwdMode(process.env.PI_CWD_BOUNDARY_MODE);
+    let value: OutsideCwdAccessMode;
+    let source: SettingSource;
+    let filePath: string | undefined;
+    if (envVal) {
+      value = envVal;
+      source = "E";
+    } else {
+      const projectLayer = readCachedLayer("project", cwd);
+      const globalLayer = readCachedLayer("global", cwd);
+      const projectMode = parseOutsideCwdMode((projectLayer.parsed as Record<string, unknown>)[key]);
+      const globalMode = parseOutsideCwdMode((globalLayer.parsed as Record<string, unknown>)[key]);
+      const pEff: OutsideCwdAccessMode = projectMode ?? "allow";
+      const gEff: OutsideCwdAccessMode = globalMode ?? "allow";
+      if (OUTSIDE_CWD_RANK[gEff] >= OUTSIDE_CWD_RANK[pEff] && globalMode && globalMode !== "allow") {
+        value = gEff;
+        source = "G";
+        filePath = globalLayer.file ?? undefined;
+      } else if (projectMode !== null) {
+        value = pEff;
+        source = "P";
+        filePath = projectLayer.file ?? undefined;
+      } else {
+        value = "allow";
+        source = "D";
+      }
+    }
+    if (inherited && OUTSIDE_CWD_RANK[inherited] > OUTSIDE_CWD_RANK[value]) {
+      value = inherited;
+      source = "E";
+      filePath = undefined;
+    }
+    if (audit) log.debug("resolved setting", { key, source, value });
+    return filePath ? { value, source, path: filePath } : { value, source };
+  }
+
   if (!def.global_only) {
     const projectLayer = readCachedLayer("project", cwd);
     const projectVal = (projectLayer.parsed as Record<string, unknown>)[key];
@@ -1575,6 +1615,51 @@ export function resolveSettingForScope(
   }
 
   return { value: cloneDefaultValue(def), source: "D" };
+}
+
+const OUTSIDE_CWD_RANK: Record<OutsideCwdAccessMode, number> = {
+  allow: 0,
+  ask: 1,
+  deny: 2,
+};
+
+function parseOutsideCwdMode(raw: unknown): OutsideCwdAccessMode | null {
+  if (typeof raw !== "string") return null;
+  const norm = raw.trim().toLowerCase();
+  return norm === "allow" || norm === "ask" || norm === "deny" ? norm : null;
+}
+
+function stricterOutsideCwdMode(a: OutsideCwdAccessMode, b: OutsideCwdAccessMode): OutsideCwdAccessMode {
+  return OUTSIDE_CWD_RANK[a] >= OUTSIDE_CWD_RANK[b] ? a : b;
+}
+
+/**
+ * Resolve effective `outside_cwd_access` mode with security-first precedence:
+ * - Global and project layers use **most-restrictive-wins** (`deny > ask > allow`)
+ *   so a cloned repo's `.pi/pi-config-settings.json` can never weaken a stricter global setting.
+ * - Explicit `PI_OUTSIDE_CWD_ACCESS` env var overrides the file layers (operator override).
+ * - Inherited `PI_CWD_BOUNDARY_MODE` (propagated to subagent children) can only tighten,
+ *   never loosen, the active mode.
+ */
+export function resolveEffectiveOutsideCwdAccess(
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+): OutsideCwdAccessMode {
+  const envOverride = parseOutsideCwdMode(env.PI_OUTSIDE_CWD_ACCESS);
+  let effective: OutsideCwdAccessMode;
+  if (envOverride) {
+    effective = envOverride;
+  } else {
+    const layers = getCachedSettingsLayers(cwd, { verifyFresh: true });
+    const globalMode = parseOutsideCwdMode((layers.global as Record<string, unknown>).outside_cwd_access) ?? "allow";
+    const projectMode = parseOutsideCwdMode((layers.project as Record<string, unknown>).outside_cwd_access) ?? "allow";
+    effective = stricterOutsideCwdMode(globalMode, projectMode);
+  }
+  const inherited = parseOutsideCwdMode(env.PI_CWD_BOUNDARY_MODE);
+  if (inherited) {
+    effective = stricterOutsideCwdMode(effective, inherited);
+  }
+  return effective;
 }
 
 /**

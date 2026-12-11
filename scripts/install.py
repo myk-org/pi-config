@@ -1095,6 +1095,62 @@ def install_gh() -> None:
     log.info("gh installation verified bin=%s", gh_bin)
 
 
+def _find_bwrap_bin() -> str | None:
+    return shutil.which("bwrap")
+
+
+def _bwrap_manual_hint() -> str:
+    if SYSTEM == "Linux":
+        return "install manually: sudo dnf install bubblewrap / sudo apt-get install bubblewrap"
+    return f"Linux-only (unsupported OS: {SYSTEM})"
+
+
+def _bwrap_install_cmd() -> list[str] | None:
+    if SYSTEM != "Linux":
+        return None
+    pkg_cmd: list[str] | None = None
+    if shutil.which("dnf"):
+        pkg_cmd = ["dnf", "install", "-y", "bubblewrap"]
+    elif shutil.which("apt-get"):
+        pkg_cmd = ["apt-get", "install", "-y", "bubblewrap"]
+    if not pkg_cmd:
+        return None
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return pkg_cmd
+    if shutil.which("sudo"):
+        try:
+            probe = subprocess.run(["sudo", "-n", "true"], capture_output=True, text=True, timeout=5)
+            if probe.returncode == 0:
+                return ["sudo", "-n", *pkg_cmd]
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return None
+
+
+def install_bubblewrap() -> None:
+    cmd = _bwrap_install_cmd()
+    if not cmd:
+        raise RuntimeError(f"Cannot install bubblewrap automatically; {_bwrap_manual_hint()}")
+    env = os.environ | ({"DEBIAN_FRONTEND": "noninteractive"} if "apt-get" in cmd else {})
+    if "apt-get" in cmd:
+        sudo_prefix = cmd[:2] if cmd[:2] == ["sudo", "-n"] else []
+        update_res = subprocess.run(
+            [*sudo_prefix, "apt-get", "update"], capture_output=True, text=True, timeout=300, env=env
+        )
+        if update_res.returncode != 0:
+            raise _OptionalToolUnavailableError(f"apt-get update failed; {_bwrap_manual_hint()}")
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
+    if result.returncode != 0:
+        raise _OptionalToolUnavailableError(f"{' '.join(cmd)} failed; {_bwrap_manual_hint()}")
+    bwrap_bin = _find_bwrap_bin()
+    if not bwrap_bin:
+        raise RuntimeError("bwrap binary not found on PATH after installation")
+    probe = subprocess.run([bwrap_bin, "--version"], capture_output=True, text=True, timeout=15)
+    if probe.returncode != 0:
+        raise _CommandFailedError("bwrap --version verification failed", probe.stderr or probe.stdout)
+    log.info("bubblewrap installation verified bin=%s", bwrap_bin)
+
+
 # ── Prerequisites ──────────────────────────────────────────────────────────
 
 
@@ -1344,10 +1400,14 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
     gh_cmd = None if gh_installed else _gh_install_cmd()
     gh_disabled = "" if (gh_installed or gh_cmd) else _gh_manual_hint()
 
+    bwrap_installed = bool(_find_bwrap_bin())
+    bwrap_cmd = None if bwrap_installed else _bwrap_install_cmd()
+    bwrap_disabled = "" if (bwrap_installed or bwrap_cmd) else _bwrap_manual_hint()
+
     step6 = Step(
         "🛠️",
         "Workflow CLI Tools",
-        "Optional CLIs for reviews, output compaction, and GitHub workflows",
+        "Optional CLIs for reviews, output compaction, GitHub workflows, and CWD sandboxing",
         [
             Tool(
                 "qodo",
@@ -1370,6 +1430,14 @@ def build_steps(prereqs: dict[str, bool]) -> list[Step]:
                 disabled=gh_disabled,
                 install_cmd=" ".join(gh_cmd) if gh_cmd else "",
                 install_fn=install_gh if gh_cmd else None,
+            ),
+            Tool(
+                "bubblewrap",
+                "Linux bwrap kernel sandbox for outside_cwd_access write containment",
+                installed=bwrap_installed,
+                disabled=bwrap_disabled,
+                install_cmd=" ".join(bwrap_cmd) if bwrap_cmd else "",
+                install_fn=install_bubblewrap if bwrap_cmd else None,
             ),
         ],
     )
