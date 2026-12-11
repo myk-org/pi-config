@@ -406,6 +406,8 @@ export function scanEscapingSymlinksInCwd(
         if (current.depth >= maxDepth) continue;
         if (SYMLINK_SCAN_SKIP_DIRS.has(name)) continue;
         if (relPosix === ".pi/tmp" || relPosix.startsWith(".pi/tmp/")) continue;
+        // Skip nested git repositories / submodules so their tracked symlinks are never auto-allowlisted (#1732).
+        if (existsSync(join(fullPath, ".git"))) continue;
         queue.push({ dir: fullPath, depth: current.depth + 1 });
       }
     }
@@ -473,13 +475,19 @@ export function syncExistingOutsideSymlinksToAllowlist(
   }
 
   // Never auto-allowlist git-tracked symlinks shipped by a cloned repository (#1732).
-  // Only untracked local symlinks (e.g. user-created `.pi/skills/<name>`) are eligible.
+  // Works from repo root OR any checkout subdirectory via `git rev-parse --is-inside-work-tree`.
   // Fail closed if `git ls-files` errors inside a git repo so tracked symlinks can never slip through.
   const boundaryRoot = resolveCwdBoundaryRoot(cwd, env);
   const trackedSet = new Set<string>();
-  const isGitCheckout = existsSync(join(boundaryRoot, ".git"));
+  const gitProbe = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], {
+    cwd: boundaryRoot,
+    encoding: "utf8",
+    timeout: 3_000,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const isGitCheckout = !gitProbe.error && gitProbe.status === 0 && gitProbe.stdout.trim() === "true";
   if (isGitCheckout) {
-    const gitTracked = spawnSync("git", ["ls-files", "-z"], {
+    const gitTracked = spawnSync("git", ["ls-files", "-z", "--recurse-submodules"], {
       cwd: boundaryRoot,
       encoding: "utf8",
       timeout: 5_000,
@@ -832,23 +840,31 @@ function stripOuterQuotes(tok: string): string {
   return tok;
 }
 
-function expandKnownVars(str: string, vars: Map<string, string>, depth = 0): string {
+function expandKnownVars(
+  str: string,
+  vars: Map<string, string>,
+  dynamicVars?: ReadonlySet<string>,
+  depth = 0,
+): string {
   if (depth > 4) return str;
-  // Expand bash default-value forms `${VAR:-default}` and `${VAR-default}` first.
+  // Expand bash default-value forms `${VAR:-default}` and `${VAR-default}` ONLY when
+  // `name` is not a runtime-only/dynamically-assigned variable (if `dynamicVars.has(name)`,
+  // leave unexpanded so the scanner fails closed instead of substituting a safe default).
   const withDefaults = str.replace(
     /\$\{([A-Za-z_][A-Za-z0-9_]*)(:-|-|:=)([^{}]*)\}/g,
     (m, name: string, op: string, fallback: string) => {
+      if (dynamicVars?.has(name)) return m;
       const val = vars.get(name);
       if (op === "-") {
-        return val !== undefined ? val : expandKnownVars(fallback, vars, depth + 1);
+        return val !== undefined ? val : expandKnownVars(fallback, vars, dynamicVars, depth + 1);
       }
       if (val !== undefined && val !== "") return val;
-      return op === ":-" ? expandKnownVars(fallback, vars, depth + 1) : m;
+      return op === ":-" ? expandKnownVars(fallback, vars, dynamicVars, depth + 1) : m;
     },
   );
   return withDefaults
-    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, name: string) => vars.get(name) ?? m)
-    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, name: string) => vars.get(name) ?? m);
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, name: string) => (dynamicVars?.has(name) ? m : (vars.get(name) ?? m)))
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, name: string) => (dynamicVars?.has(name) ? m : (vars.get(name) ?? m)));
 }
 
 function looksLikePathToken(token: string): boolean {
@@ -930,9 +946,15 @@ export function scanBashOutsideCwdTargets(
 
   const running: string[] = [sessionCwd];
   const vars = parentVars ? new Map(parentVars) : new Map<string, string>();
+  const dynamicVars = new Set<string>();
   if (!parentVars) {
     for (const [k, v] of Object.entries(env)) {
-      if (typeof v === "string" && v.length > 0 && !DYNAMIC_EXPANSION_RE.test(v)) vars.set(k, v);
+      if (typeof v !== "string") continue;
+      if (DYNAMIC_EXPANSION_RE.test(v)) {
+        dynamicVars.add(k);
+      } else if (v.length > 0) {
+        vars.set(k, v);
+      }
     }
     vars.set("HOME", homeDir);
     vars.set("PWD", sessionCwd);
@@ -945,22 +967,27 @@ export function scanBashOutsideCwdTargets(
     const curCwd = running[seg.depth]!;
     const tokens = tokenize(seg.text);
 
-    // Track static shell assignments (`d=/etc`)
+    // Track static shell assignments (`d=/etc`) and mark runtime-assigned vars dynamic
     for (const tok of tokens) {
       if (tok === "export" || tok === "local" || tok === "readonly" || tok === "declare") continue;
       const am = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
       if (!am) break;
       const varName = am[1]!;
-      const val = expandKnownVars(stripOuterQuotes(am[2]!), vars);
-      if (!DYNAMIC_EXPANSION_RE.test(val)) vars.set(varName, val);
-      else vars.delete(varName);
+      const val = expandKnownVars(stripOuterQuotes(am[2]!), vars, dynamicVars);
+      if (!DYNAMIC_EXPANSION_RE.test(val)) {
+        vars.set(varName, val);
+        dynamicVars.delete(varName);
+      } else {
+        vars.delete(varName);
+        dynamicVars.add(varName);
+      }
     }
 
     // 1. Track cd / pushd directory changes (flag unresolved dynamic cd targets)
     const cdMatch = CD_TARGET_RE.exec(seg.text);
     if (cdMatch) {
       const rawDest = cdMatch[1] ?? cdMatch[2] ?? cdMatch[3] ?? "";
-      const expandedDest = expandKnownVars(rawDest, vars);
+      const expandedDest = expandKnownVars(rawDest, vars, dynamicVars);
       if (expandedDest === "-") {
         unresolved.push({ raw: rawDest, reason: "cd - destination (OLDPWD) cannot be statically verified inside cwd" });
       } else if (DYNAMIC_EXPANSION_RE.test(expandedDest)) {
@@ -1097,7 +1124,7 @@ export function scanBashOutsideCwdTargets(
 
       if (!candidate) continue;
       const unquoted = stripOuterQuotes(candidate);
-      const varExpanded = expandKnownVars(unquoted, vars);
+      const varExpanded = expandKnownVars(unquoted, vars, dynamicVars);
 
       // Dynamic redirect targets (`> "$OUTSIDE"`) or path-shaped dynamic expansions (`$OUTSIDE/file`,
       // `/tmp/$NAME`) cannot be statically verified inside cwd — surface as unresolved (#1732).
@@ -1767,23 +1794,32 @@ const BWRAP_SCRUB_IPC_ENV_KEYS = [
 ];
 
 /**
- * Inline readable `Include <path>` directives (such as Fedora/RHEL
- * `Include /etc/crypto-policies/back-ends/openssh.config`) into a user-owned
- * SSH config drop-in so unprivileged `bwrap` preserves host SSH site policies
- * without hitting UID-65534 (`nobody`) ownership errors in OpenSSH (#1732).
+ * Stage readable `Include <path>` targets (such as Fedora/RHEL
+ * `Include /etc/crypto-policies/back-ends/openssh.config`) as separate user-owned
+ * files under `stageDir` and rewrite each `Include` line to point at the staged
+ * files. Preserves OpenSSH `Host`/`Match` boundary restoration on `Include` return
+ * and resolves relative system-config paths against `/etc/ssh` per `ssh_config(5)` (#1732).
  */
-function inlineSshConfigIncludes(rawText: string, baseDir: string, depth = 0): string {
+function rewriteSshConfigIncludes(
+  rawText: string,
+  stageDir: string,
+  counter: { next: number },
+  depth = 0,
+): string {
   if (depth > 3) return rawText;
   const out: string[] = [];
   for (const line of rawText.split(/\r?\n/)) {
-    const inc = /^\s*Include\s+(.+)$/i.exec(line);
+    const inc = /^(\s*Include\s+)(.+)$/i.exec(line);
     if (!inc) {
       out.push(line);
       continue;
     }
-    const patterns = inc[1]!.trim().split(/\s+/).filter(Boolean);
+    const patterns = inc[2]!.trim().split(/\s+/).filter(Boolean);
+    const stagedTargets: string[] = [];
     for (const pat of patterns) {
-      const fullPat = pat.startsWith("/") ? pat : join(baseDir, pat);
+      // OpenSSH resolves relative Include paths in system config against /etc/ssh.
+      const fullPat = pat.startsWith("/") ? pat : join("/etc/ssh", pat);
+      const matchedFiles: string[] = [];
       if (fullPat.includes("*") || fullPat.includes("?")) {
         const dir = dirname(fullPat);
         const globName = fullPat.slice(dir.length + 1);
@@ -1793,19 +1829,30 @@ function inlineSshConfigIncludes(rawText: string, baseDir: string, depth = 0): s
             if (!rx.test(f)) continue;
             const childPath = join(dir, f);
             try {
-              if (statSync(childPath).isFile()) {
-                out.push(inlineSshConfigIncludes(readFileSync(childPath, "utf8"), dir, depth + 1));
-              }
+              if (statSync(childPath).isFile()) matchedFiles.push(childPath);
             } catch { /* skip unreadable include */ }
           }
         } catch { /* skip missing dir */ }
       } else {
         try {
-          if (statSync(fullPat).isFile()) {
-            out.push(inlineSshConfigIncludes(readFileSync(fullPat, "utf8"), dirname(fullPat), depth + 1));
-          }
+          if (statSync(fullPat).isFile()) matchedFiles.push(fullPat);
         } catch { /* skip missing/unreadable include */ }
       }
+      for (const childPath of matchedFiles) {
+        try {
+          const childContent = readFileSync(childPath, "utf8");
+          const stagedName = `.inc-${counter.next++}.conf`;
+          const stagedFile = join(stageDir, stagedName);
+          writeFileSync(stagedFile, rewriteSshConfigIncludes(childContent, stageDir, counter, depth + 1), {
+            mode: 0o644,
+          });
+          // Mounted inside bwrap at `/etc/ssh/ssh_config.d`, so point Include at that path.
+          stagedTargets.push(join("/etc/ssh/ssh_config.d", stagedName));
+        } catch { /* skip unreadable include */ }
+      }
+    }
+    if (stagedTargets.length > 0) {
+      out.push(`${inc[1]}${stagedTargets.join(" ")}`);
     }
   }
   return out.join("\n") + "\n";
@@ -1817,13 +1864,14 @@ function prepareBwrapSshConfigDir(): string | null {
   try {
     const entries = readdirSync(srcDir, { withFileTypes: true });
     const stageDir = mkdtempSync(join(tmpdir(), "pi-bwrap-sshcfg-"));
+    const counter = { next: 0 };
     for (const entry of entries) {
       if (!entry.isFile() && !entry.isSymbolicLink()) continue;
       const srcFile = join(srcDir, entry.name);
       const dstFile = join(stageDir, entry.name);
       try {
         const content = readFileSync(srcFile, "utf8");
-        writeFileSync(dstFile, inlineSshConfigIncludes(content, srcDir), { mode: 0o644 });
+        writeFileSync(dstFile, rewriteSshConfigIncludes(content, stageDir, counter), { mode: 0o644 });
       } catch {
         try {
           copyFileSync(srcFile, dstFile);
@@ -1928,8 +1976,9 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
   }
 
   // Lock `<pRoot>/.pi` read-only AFTER binding `canonRoot` writable (while re-binding only
-  // runtime subdirs `.pi/{tmp,data,memory,run,tasks,cron,logs}` writable) so opaque workspace
-  // scripts can neither modify existing `.pi/pi-config-settings.json(c)` nor create new ones (#1732).
+  // non-symlink runtime subdirs `.pi/{tmp,data,memory,run,tasks,cron,logs}` inside `canonRoot`
+  // writable) so opaque workspace scripts can neither modify existing `.pi/pi-config-settings.json(c)`
+  // nor create new ones, and symlinked runtime dirs or linked main-checkout dirs cannot escape (#1732).
   const policyRoots = new Set<string>([canonRoot]);
   try {
     policyRoots.add(resolveCanonicalPath(resolveMainCheckoutRoot(canonRoot), canonRoot, homeDir));
@@ -1937,20 +1986,34 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
   const runtimePiSubdirs = ["tmp", "data", "memory", "run", "tasks", "cron", "logs"];
   for (const pRoot of policyRoots) {
     const piDir = join(pRoot, ".pi");
-    if (existsSync(piDir) && statSync(piDir).isDirectory()) {
-      args.push("--ro-bind", piDir, piDir);
-      for (const sub of runtimePiSubdirs) {
-        const subPath = join(piDir, sub);
-        if (existsSync(subPath) && statSync(subPath).isDirectory()) {
-          args.push("--bind", subPath, subPath);
+    try {
+      const piLstat = existsSync(piDir) ? lstatSync(piDir) : null;
+      if (piLstat && !piLstat.isSymbolicLink() && piLstat.isDirectory()) {
+        args.push("--ro-bind", piDir, piDir);
+        // Only re-bind runtime subdirs for the active boundary root itself (never main checkout
+        // when running in a linked worktree) and reject any symlink or external realpath.
+        if (pRoot === canonRoot) {
+          for (const sub of runtimePiSubdirs) {
+            const subPath = join(piDir, sub);
+            try {
+              const subLstat = lstatSync(subPath);
+              if (subLstat.isSymbolicLink() || !subLstat.isDirectory()) continue;
+              const subReal = realpathSync(subPath);
+              if (!isPathInsideFolder(subReal, canonRoot)) continue;
+              args.push("--bind", subPath, subPath);
+            } catch { /* absent or unreadable */ }
+          }
         }
       }
-    }
+    } catch { /* ignore */ }
     for (const fname of SETTINGS_FILENAMES) {
       const policyFile = join(pRoot, ".pi", fname);
-      if (existsSync(policyFile) && statSync(policyFile).isFile()) {
-        args.push("--ro-bind", policyFile, policyFile);
-      }
+      try {
+        const pfLstat = lstatSync(policyFile);
+        if (!pfLstat.isSymbolicLink() && pfLstat.isFile()) {
+          args.push("--ro-bind", policyFile, policyFile);
+        }
+      } catch { /* absent */ }
     }
   }
 

@@ -577,6 +577,9 @@ describe("helpers & real bwrap write-only kernel containment", () => {
     const defaultFallback = scanBashOutsideCwdTargets('python3 "${UNSET_DIR:-$HOME/.pi/agent/scripts}/run.py"', repo, repo, home);
     assert.equal(defaultFallback.unresolved.length, 0);
     assert.equal(defaultFallback.targets[0]?.path, join(home, ".pi", "agent", "scripts", "run.py"));
+    // Runtime/dynamically assigned variable with a safe default MUST stay unresolved (#1732)
+    const dynFallback = scanBashOutsideCwdTargets('D=$(pwd); cat "${D:-./README.md}"', repo, repo, home);
+    assert.ok(dynFallback.unresolved.length > 0);
   });
 
   it("blocks a script written inside cwd from modifying files outside cwd via Linux bwrap kernel containment", async (t) => {

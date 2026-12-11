@@ -128,6 +128,11 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     }
   });
 
+  // Track session-scoped approvals to run bash without Linux bwrap write containment
+  // when `outside_cwd_access = "ask"` and `bwrap` is unavailable (#1732).
+  // Cleared on `session_shutdown` (non-reload) and `/forget-approvals`.
+  const uncontainedBashApprovedSessions = new Set<string>();
+
   // Session-scoped dangerous-command approvals die with the session (issue
   // #1073). "reload" is the one reason that must NOT clear them: it rebinds
   // the extension while the same session keeps running, and the store lives
@@ -138,6 +143,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     clearDangerousSessionApprovals(sessionId);
     const clearedRestricted = clearRestrictedFolderSessionApprovals(sessionId);
     const clearedCwdGrants = clearCwdBoundarySessionGrants(sessionId);
+    uncontainedBashApprovedSessions.delete(sessionId ?? "__default__");
     log.debug("dangerous_session_approvals_cleared", { reason: event?.reason, hasSessionId: sessionId !== null });
     if (clearedRestricted > 0 || clearedCwdGrants > 0) {
       log.debug("restricted_folder_session_approvals_cleared", {
@@ -609,8 +615,11 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
         sessionIdOf(ctx),
         mode,
       );
-      const cwdSessionCleared = mode === "persistent" ? 0 : clearCwdBoundarySessionGrants(sessionIdOf(ctx));
-      const sessionCleared = folderSessionCleared + cwdSessionCleared;
+      const sessId = sessionIdOf(ctx);
+      const cwdSessionCleared = mode === "persistent" ? 0 : clearCwdBoundarySessionGrants(sessId);
+      const uncontainedCleared =
+        mode !== "persistent" && uncontainedBashApprovedSessions.delete(sessId ?? "__default__") ? 1 : 0;
+      const sessionCleared = folderSessionCleared + cwdSessionCleared + uncontainedCleared;
       const hostResult = forgetToolHostApprovals(ctx.cwd, mode);
       if (hostResult.failed) {
         const errSummary =
@@ -663,7 +672,6 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
   // wraps bash commands in `bwrap` (`--ro-bind / /` + `--bind <cwd>` + `--tmpfs /tmp`)
   // so even scripts written inside `cwd` get kernel EROFS on outside writes.
   let warnedBwrapUnavailable = false;
-  const uncontainedBashApprovedSessions = new Set<string>();
   const baseBashTool = createBashToolDefinition(process.cwd());
   pi.registerTool({
     ...baseBashTool,
