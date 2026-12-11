@@ -17,7 +17,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -485,7 +485,17 @@ export function syncExistingOutsideSymlinksToAllowlist(
     timeout: 3_000,
     stdio: ["ignore", "pipe", "ignore"],
   });
-  const isGitCheckout = !gitProbe.error && gitProbe.status === 0 && gitProbe.stdout.trim() === "true";
+  // Fail closed on git probe errors/timeouts: only exit code 128 ("not a git repository")
+  // proves there is no checkout; any spawn error or non-128 failure must skip auto-allowlisting (#1732).
+  if (gitProbe.error || (gitProbe.status !== 0 && gitProbe.status !== 128)) {
+    log.warn("outside_symlinks_sync_skipped_git_probe_failed", {
+      cwd: boundaryRoot,
+      status: gitProbe.status,
+      error: gitProbe.error?.message,
+    });
+    return { added: [], total: 0, skippedReason: "git_probe_failed" };
+  }
+  const isGitCheckout = gitProbe.status === 0 && gitProbe.stdout.trim() === "true";
   if (isGitCheckout) {
     const gitTracked = spawnSync("git", ["ls-files", "-z", "--recurse-submodules"], {
       cwd: boundaryRoot,
@@ -930,6 +940,7 @@ export function scanBashOutsideCwdTargets(
   env: NodeJS.ProcessEnv = process.env,
   parentVars?: Map<string, string>,
   depth = 0,
+  parentDynamicVars?: ReadonlySet<string>,
 ): BashBoundaryScanResult {
   const dirSet = new Set<string>();
   const fileSet = new Set<string>();
@@ -946,7 +957,7 @@ export function scanBashOutsideCwdTargets(
 
   const running: string[] = [sessionCwd];
   const vars = parentVars ? new Map(parentVars) : new Map<string, string>();
-  const dynamicVars = new Set<string>();
+  const dynamicVars = parentDynamicVars ? new Set(parentDynamicVars) : new Set<string>();
   if (!parentVars) {
     for (const [k, v] of Object.entries(env)) {
       if (typeof v !== "string") continue;
@@ -1003,7 +1014,7 @@ export function scanBashOutsideCwdTargets(
 
     // 2. Recursively inspect nested `bash -c` / `sh -c` scripts
     for (const inner of extractNestedShellBodies(tokens)) {
-      const nested = scanBashOutsideCwdTargets(inner, activeCwd, boundaryRoot, homeDir, env, vars, depth + 1);
+      const nested = scanBashOutsideCwdTargets(inner, activeCwd, boundaryRoot, homeDir, env, vars, depth + 1, dynamicVars);
       for (const t of nested.targets) {
         if (t.isDirectoryHint) dirSet.add(t.path);
         else fileSet.add(t.path);
@@ -1800,6 +1811,18 @@ const BWRAP_SCRUB_IPC_ENV_KEYS = [
  * files. Preserves OpenSSH `Host`/`Match` boundary restoration on `Include` return
  * and resolves relative system-config paths against `/etc/ssh` per `ssh_config(5)` (#1732).
  */
+/** Tokenize OpenSSH `Include` arguments respecting `"quoted paths with spaces"`. */
+function tokenizeSshIncludeArgs(raw: string): string[] {
+  const tokens: string[] = [];
+  const rx = /"([^"]+)"|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = rx.exec(raw)) !== null) {
+    const tok = m[1] ?? m[2] ?? "";
+    if (tok) tokens.push(tok);
+  }
+  return tokens;
+}
+
 function rewriteSshConfigIncludes(
   rawText: string,
   stageDir: string,
@@ -1814,13 +1837,14 @@ function rewriteSshConfigIncludes(
       out.push(line);
       continue;
     }
-    const patterns = inc[2]!.trim().split(/\s+/).filter(Boolean);
+    const patterns = tokenizeSshIncludeArgs(inc[2]!.trim());
     const stagedTargets: string[] = [];
     for (const pat of patterns) {
       // OpenSSH resolves relative Include paths in system config against /etc/ssh.
       const fullPat = pat.startsWith("/") ? pat : join("/etc/ssh", pat);
+      const isGlob = fullPat.includes("*") || fullPat.includes("?");
       const matchedFiles: string[] = [];
-      if (fullPat.includes("*") || fullPat.includes("?")) {
+      if (isGlob) {
         const dir = dirname(fullPat);
         const globName = fullPat.slice(dir.length + 1);
         const rx = new RegExp(`^${globName.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
@@ -1836,7 +1860,13 @@ function rewriteSshConfigIncludes(
       } else {
         try {
           if (statSync(fullPat).isFile()) matchedFiles.push(fullPat);
-        } catch { /* skip missing/unreadable include */ }
+        } catch {
+          // Preserve unstageable/existing-but-unreadable literal targets so OpenSSH fails loudly
+          // instead of silently dropping host-key or proxy policy (#1732).
+          if (existsSync(fullPat)) {
+            stagedTargets.push(pat.includes(" ") ? `"${pat}"` : pat);
+          }
+        }
       }
       for (const childPath of matchedFiles) {
         try {
@@ -1848,7 +1878,10 @@ function rewriteSshConfigIncludes(
           });
           // Mounted inside bwrap at `/etc/ssh/ssh_config.d`, so point Include at that path.
           stagedTargets.push(join("/etc/ssh/ssh_config.d", stagedName));
-        } catch { /* skip unreadable include */ }
+        } catch {
+          // Preserve unstageable file so OpenSSH reports the error instead of silently dropping policy.
+          stagedTargets.push(childPath.includes(" ") ? `"${childPath}"` : childPath);
+        }
       }
     }
     if (stagedTargets.length > 0) {
@@ -1978,11 +2011,18 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
   // Lock `<pRoot>/.pi` read-only AFTER binding `canonRoot` writable (while re-binding only
   // non-symlink runtime subdirs `.pi/{tmp,data,memory,run,tasks,cron,logs}` inside `canonRoot`
   // writable) so opaque workspace scripts can neither modify existing `.pi/pi-config-settings.json(c)`
-  // nor create new ones, and symlinked runtime dirs or linked main-checkout dirs cannot escape (#1732).
+  // nor create new ones — including in fresh workspaces where `.pi` does not exist yet (masked with
+  // ephemeral `--tmpfs` so forged policies vanish on exit) or nested checkouts under child `cwd` (#1732).
   const policyRoots = new Set<string>([canonRoot]);
-  try {
-    policyRoots.add(resolveCanonicalPath(resolveMainCheckoutRoot(canonRoot), canonRoot, homeDir));
-  } catch { /* ignore */ }
+  if (isPathInsideFolder(canonCwd, canonRoot)) {
+    policyRoots.add(canonCwd);
+  }
+  for (const base of [canonRoot, canonCwd]) {
+    try {
+      const mainRoot = resolveCanonicalPath(resolveMainCheckoutRoot(base), base, homeDir);
+      policyRoots.add(mainRoot);
+    } catch { /* ignore */ }
+  }
   const runtimePiSubdirs = ["tmp", "data", "memory", "run", "tasks", "cron", "logs"];
   for (const pRoot of policyRoots) {
     const piDir = join(pRoot, ".pi");
@@ -2004,6 +2044,10 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
             } catch { /* absent or unreadable */ }
           }
         }
+      } else if (!piLstat && isPathInsideFolder(pRoot, canonRoot)) {
+        // Fresh workspace without `.pi/`: mount ephemeral `--tmpfs` at `<pRoot>/.pi` so any
+        // forged `.pi/pi-config-settings.json(c)` stays in RAM and disappears on exit (#1732).
+        args.push("--tmpfs", piDir);
       }
     } catch { /* ignore */ }
     for (const fname of SETTINGS_FILENAMES) {
@@ -2048,6 +2092,9 @@ export function createBwrapBashOperations(opts: {
       }
 
       const sshConfigBindDir = prepareBwrapSshConfigDir();
+      // Track any non-existent `.pi` mountpoints that `bwrap --tmpfs` creates empty on the host
+      // so we remove only those empty mountpoints in `finally` without polluting fresh workspaces.
+      const preExistingPiDirs = new Set<string>();
       const bwrapArgs = buildBwrapArgs({
         boundaryRoot: opts.boundaryRoot,
         cwd,
@@ -2056,6 +2103,14 @@ export function createBwrapBashOperations(opts: {
         overlaySupported: opts.overlaySupported,
         sshConfigBindDir,
       });
+      const ephemeralPiMountpoints: string[] = [];
+      for (let bi = 0; bi + 1 < bwrapArgs.length; bi++) {
+        if (bwrapArgs[bi] === "--tmpfs" && bwrapArgs[bi + 1]!.endsWith("/.pi")) {
+          const mp = bwrapArgs[bi + 1]!;
+          if (existsSync(mp)) preExistingPiDirs.add(mp);
+          else ephemeralPiMountpoints.push(mp);
+        }
+      }
 
       const childEnv: NodeJS.ProcessEnv = { ...(env ?? process.env) };
       for (const ipcKey of BWRAP_SCRUB_IPC_ENV_KEYS) {
@@ -2121,6 +2176,11 @@ export function createBwrapBashOperations(opts: {
         if (signal) signal.removeEventListener("abort", onAbort);
         if (sshConfigBindDir) {
           try { rmSync(sshConfigBindDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+        for (const mp of ephemeralPiMountpoints) {
+          if (!preExistingPiDirs.has(mp)) {
+            try { rmdirSync(mp); } catch { /* non-empty or still mounted */ }
+          }
         }
       }
     },
