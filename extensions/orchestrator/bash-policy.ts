@@ -9129,18 +9129,38 @@ function validateGitResetCleanStage(
             stdio: ["ignore", "pipe", "ignore"],
           },
         );
+        // Also ensure targetRef does not replace `.pi` itself with a non-directory (file/symlink),
+        // which would cause `git reset --hard` to recursively remove `.pi/` and its mounts (#1733).
+        const dotPiEntryCheck = spawnSync(
+          "git",
+          ["-C", repoTopLevel, "ls-tree", targetRef, "--", ".pi"],
+          {
+            encoding: "utf8",
+            timeout: 3_000,
+            stdio: ["ignore", "pipe", "ignore"],
+          },
+        );
+        const dotPiLine = (dotPiEntryCheck.stdout ?? "").trim();
+        const dotPiSafe =
+          !dotPiEntryCheck.error &&
+          dotPiEntryCheck.status === 0 &&
+          (dotPiLine === "" || dotPiLine.startsWith("040000 tree "));
         if (
           !idxCheck.error &&
           idxCheck.status === 0 &&
           idxCheck.stdout.trim() === "" &&
           !treeCheck.error &&
           treeCheck.status === 0 &&
-          treeCheck.stdout.trim() === ""
+          treeCheck.stdout.trim() === "" &&
+          dotPiSafe
         ) {
           resetTargetCleanOfMounts = true;
         }
       }
     }
+  }
+  if (subcmd === "reset" && wsMountSet.size > 0 && !resetTargetCleanOfMounts) {
+    return { safe: false, reason: "git reset could not be verified disjoint from protected workspace mounts (.pi/memory, .pi/data)" };
   }
   const gitCwdCtx =
     resetTargetCleanOfMounts
@@ -9762,7 +9782,7 @@ function evaluatePodmanSandboxRelaxation(
   const { stripped: normalizedKeySource, openIndices, closeIndices } = scanSubshellStructure(normalized);
   const homeMutatedInCmd = /(?:^|[\s;&|(])HOME=/.test(normalized);
   const cdpathSetInCmd = /(?:^|[\s;&|(])CDPATH=/.test(normalized);
-  const dotglobRisk = /\bdotglob\b/.test(normalized);
+  const dotglobRisk = /\b(?:dotglob|GLOBIGNORE)\b/.test(normalized);
   const { home, protectedComsRoots, workspaceMountRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
 
   const chainSpans: Array<{ start: number; end: number; separator: string }> = [];
@@ -9778,6 +9798,7 @@ function evaluatePodmanSandboxRelaxation(
   if (normalized.slice(chainCursor).trim()) {
     chainSpans.push({ start: chainCursor, end: normalized.length, separator: "" });
   }
+  const hasBackgroundJob = chainSpans.some((s) => s.separator === "&");
 
   const initialCwd = normalizeAbsPath(sessionCwd);
   const cwdStack: Array<string | null> = [initialCwd];
@@ -9916,14 +9937,17 @@ function evaluatePodmanSandboxRelaxation(
       }
       // Validate group-level redirects unconditionally on any stage that closes a subshell,
       // even when the closing stage itself is benign (e.g. `(rm -rf foo && echo done) > .pi/memory/x`).
+      // Normalize attached quoted redirect targets (`>".pi/memory/x"` → `> ".pi/memory/x"`) so
+      // `tokenizeSandboxWords` does not mark the operator itself as quoted (#1733).
       for (const seg of groupRedirectSegments) {
         const outerIdx = Math.max(0, cwdStack.length - 1 - seg.poppedCount);
         const outerCtx: SandboxCheckCtx = { ...stageCtx, effectiveCwd: cwdStack[outerIdx] ?? null };
-        const groupRedir = filterRedirectsAndValidate(tokenizeSandboxWords(seg.text), outerCtx);
-        if (!groupRedir.ok) {
+        const normRedirText = seg.text.replace(/(^|\s)([0-9]*(?:>>|>\|?|&>>?|<>|<))(?=["'])/g, "$1$2 ");
+        const groupRedir = filterRedirectsAndValidate(tokenizeSandboxWords(normRedirText), outerCtx);
+        if (!groupRedir.ok || groupRedir.filtered.length > 0) {
           return {
             kind: "block_protected",
-            reason: groupRedir.reason,
+            reason: !groupRedir.ok ? groupRedir.reason : `unexpected trailing tokens after subshell close: ${seg.text}`,
             rules: matchedRules.length > 0 ? matchedRules.map((r) => r.label) : ["subshell redirect"],
           };
         }
@@ -9934,12 +9958,11 @@ function evaluatePodmanSandboxRelaxation(
 
       const cdUpdate = updateCwdFromStage(innerStageKey || stageKey, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
       if (stages.length === 1) {
-        // Only trust a `cd` destination for the next chained command when separated by `&&`
-        // AND not entered via an `||` fallback branch (which Bash may skip entirely):
-        // after `;`, `\n`, `||`, or inside an `||` fallback, fail closed (#1733).
+        // Only trust a `cd` destination for the next chained command when separated by `&&`,
+        // not entered via an `||` fallback branch, and not in a command with `&` backgrounding (#1733).
         if (
           cdUpdate.isSimpleCd &&
-          (prevSeparator === "||" || (chainSpan.separator !== "" && chainSpan.separator !== "&&"))
+          (hasBackgroundJob || prevSeparator === "||" || (chainSpan.separator !== "" && chainSpan.separator !== "&&"))
         ) {
           cwdStack[cwdStack.length - 1] = null;
         } else {

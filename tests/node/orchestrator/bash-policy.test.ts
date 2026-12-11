@@ -852,13 +852,16 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
 
     for (const blocked of [
       "(cd .pi/tmp && rm -rf scratch) > .pi/memory/pwn.md",
+      "(cd .pi/tmp && rm -rf scratch) >\".pi/memory/pwn.md\"",
       "((cd .pi/tmp && rm -rf scratch) > .pi/memory/pwn.md)",
       "(rm -rf .pi/tmp/scratch && echo done) > .pi/memory/pwn.md",
       "(cd nonexistent; rm -rf .pi/memory)",
       "(cd nonexistent; rm -rf build)",
+      "(cd .pi/tmp && echo ok & rm -rf build)",
       "cd .pi/tmp && false || rm -rf build",
       "true || cd .pi/tmp && rm -rf build",
       "shopt -s dotglob && rm -rf *.tmp",
+      "GLOBIGNORE=foo rm -rf *.tmp",
       "rm -rf {foo,.pi}",
       "git reset --hard HEAD && git reset --hard HEAD~0",
     ]) {
