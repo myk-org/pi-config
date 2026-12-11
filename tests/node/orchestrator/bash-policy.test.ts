@@ -602,7 +602,7 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
     }
   });
 
-  it("blocks recursive rm when PROJECT_TMP_DIR is mutated in the same command", async () => {
+  it("blocks recursive rm when PROJECT_TMP_DIR can be mutated directly, indirectly, or via shell functions", async () => {
     const dir = makeTempDir("pi-bash-policy-1733-tmpmut-");
     mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
     for (const cmd of [
@@ -612,6 +612,12 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       '(unset PROJECT_TMP_DIR && rm -rf "$PROJECT_TMP_DIR")',
       '(printf -v PROJECT_TMP_DIR /etc && rm -rf "$PROJECT_TMP_DIR")',
       'for PROJECT_TMP_DIR in /etc; do rm -rf "$PROJECT_TMP_DIR"; done',
+      'v=PROJECT_TMP_DIR; printf -v "$v" /etc; (rm -rf "$PROJECT_TMP_DIR")',
+      'v=PROJECT_TMP_DIR; declare "$v=/etc"; (rm -rf "$PROJECT_TMP_DIR")',
+      'f() { PROJECT_TMP_DIR=/etc; }; f; (rm -rf "$PROJECT_TMP_DIR")',
+      'mutate_tmp && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${PROJECT_TMP_DIR:=/etc}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo $((PROJECT_TMP_DIR=0)) && (rm -rf "$PROJECT_TMP_DIR")',
     ]) {
       const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
       assert.equal(res.action, "block", cmd);
@@ -707,20 +713,26 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
     assert.equal(res.action, "block");
   });
 
-  it("blocks Podman sandbox rm on PROJECT_TMP_DIR after reassignment", async () => {
+  it("blocks Podman sandbox rm on PROJECT_TMP_DIR after direct, indirect, or function writes", async () => {
     const sandboxRoot = makeTempDir("pi-bash-policy-1733-sbx-tmpmut-");
     const workspace = join(sandboxRoot, "sandboxes", "pi-peer-myproj-worker-a1b2c3d4", "workspace");
     const comsDir = join(sandboxRoot, "coms");
     mkdirSync(join(workspace, ".pi", "tmp"), { recursive: true });
     mkdirSync(comsDir, { recursive: true });
-    const res = await evaluateBashPolicy({
-      command: `(PROJECT_TMP_DIR=${comsDir} && rm -rf "$PROJECT_TMP_DIR")`,
-      cwd: workspace,
-      inContainer: true,
-      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
-      comsDir,
-      ui: null,
-    });
-    assert.equal(res.action, "block");
+    for (const cmd of [
+      `(PROJECT_TMP_DIR=${comsDir} && rm -rf "$PROJECT_TMP_DIR")`,
+      `v=PROJECT_TMP_DIR; printf -v "$v" ${comsDir}; (rm -rf "$PROJECT_TMP_DIR")`,
+      `f() { PROJECT_TMP_DIR=${comsDir}; }; f; (rm -rf "$PROJECT_TMP_DIR")`,
+    ]) {
+      const res = await evaluateBashPolicy({
+        command: cmd,
+        cwd: workspace,
+        inContainer: true,
+        comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+        comsDir,
+        ui: null,
+      });
+      assert.equal(res.action, "block", cmd);
+    }
   });
 });

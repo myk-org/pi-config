@@ -8370,7 +8370,7 @@ interface SandboxCheckCtx {
   home: string | null;
   protectedRoots: readonly string[];
   homeMutatedInCmd: boolean;
-  projectTmpDirMutatedInCmd: boolean;
+  allowProjectTmpVar: boolean;
   priorSymlinkRisk: boolean;
 }
 
@@ -8439,7 +8439,7 @@ function isSandboxTargetSafe(word: SandboxShellWord, ctx: SandboxCheckCtx): Sand
   let hasGlob = word.hasGlob;
 
   if (word.hasDynamicExpansion) {
-    const projTmpMatch = !ctx.projectTmpDirMutatedInCmd
+    const projTmpMatch = ctx.allowProjectTmpVar
       ? val.match(/^\$(?:\{PROJECT_TMP_DIR\}|PROJECT_TMP_DIR)(?:$|\/)/)
       : null;
     if (!projTmpMatch) {
@@ -9604,7 +9604,7 @@ function evaluatePodmanSandboxRelaxation(
   command: string,
   sessionCwd: string,
   comsDir?: string,
-  projectTmpDirMutatedInCmd = false,
+  allowProjectTmpVar = false,
 ): PodmanSandboxEvalResult {
   const normalized = stripHeredocBodies(command).replace(/\\\r?\n/g, " ");
   // Same-length copy + balanced subshell paren offsets so exempted stage keys
@@ -9708,7 +9708,7 @@ function evaluatePodmanSandboxRelaxation(
             home,
             protectedRoots: protectedComsRoots,
             homeMutatedInCmd,
-            projectTmpDirMutatedInCmd,
+            allowProjectTmpVar,
             priorSymlinkRisk,
           };
           const safety = checkPodmanSandboxStageSafety(stage, matchedRules, stages.slice(0, s), ctx);
@@ -9750,75 +9750,56 @@ function evaluatePodmanSandboxRelaxation(
   return { kind: "passthrough", exemptStatements, rules: [...exemptRules] };
 }
 
-const VAR_DECL_BUILTINS = new Set(["export", "declare", "typeset", "local", "readonly"]);
+const SAFE_NON_MUTATING_SCRATCH_CMDS = new Set([
+  "rm",
+  "echo",
+  "printf",
+  "cd",
+  "pwd",
+  "ls",
+  "mkdir",
+  "rmdir",
+  "true",
+  "false",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "stat",
+  "test",
+  "[",
+]);
 
 /**
- * Linear-time, quote-aware check for statements that mutate or unset
- * `PROJECT_TMP_DIR` so quoted log messages containing `PROJECT_TMP_DIR=` do
- * not block valid scratch cleanups while real reassignments disable the
- * scratch exemption.
+ * Positive allowlist for the `$PROJECT_TMP_DIR` scratch-path exemption:
+ * only trust `$PROJECT_TMP_DIR` to hold its configured value when EVERY
+ * statement in the command is a simple, non-mutating command (no assignments,
+ * functions, brace groups, variable builtins, indirect writes, `printf -v`,
+ * `${VAR=...}` parameter assignments, or `$((...))` arithmetic expressions).
+ * Fails closed to requiring a literal absolute path for everything else.
  */
-function commandMutatesProjectTmpDir(statements: readonly string[]): boolean {
+function canTrustProjectTmpDirVar(statements: readonly string[]): boolean {
   if (!statements.some((s) => s.includes("PROJECT_TMP_DIR"))) return false;
   for (const stmt of statements) {
+    const unquotedOrDouble = stripSingleQuotedRegions(stmt);
+    // Reject shell-level variable-mutating expansions (`${VAR=val}`, `${VAR:=val}`, `$((VAR=val))`)
+    if (/\$\(\(|\$\{[^}]*=/.test(unquotedOrDouble)) return false;
+
     const tokens = tokenize(stmt);
-    let idx = 0;
-    // Skip leading shell control keywords, brace-group openers, redirects, and transparent prefixes
-    while (idx < tokens.length) {
-      const tok = tokens[idx]!;
-      if (/^(?:if|then|elif|else|do|while|until|!|time|builtin|command|\{)$/.test(tok)) {
-        idx++;
-        if (tok === "time" && tokens[idx] === "-p") idx++;
-        continue;
-      }
-      if (REDIRECT_TOKEN.test(tok)) {
-        idx += /^(?:[0-9]*>{1,2}|&>|[0-9]*<)$/.test(tok) ? 2 : 1;
-        continue;
-      }
-      break;
-    }
-    // Check leading shell assignments (`PROJECT_TMP_DIR=...`, `PROJECT_TMP_DIR+=...`)
-    while (idx < tokens.length && /^[A-Za-z_]\w*\+?=/.test(tokens[idx]!)) {
-      if (/^PROJECT_TMP_DIR\+?=/.test(tokens[idx]!)) return true;
-      idx++;
-    }
-    if (idx >= tokens.length) continue;
-    const cmd = basename(tokens[idx]!).toLowerCase();
-    const args = tokens.slice(idx + 1);
-    if (cmd === "local") {
-      if (args.some((a) => /^PROJECT_TMP_DIR(?:[+=]|$)/.test(a))) return true;
-    } else if (VAR_DECL_BUILTINS.has(cmd)) {
-      if (args.some((a) => /^PROJECT_TMP_DIR\+?=/.test(a))) return true;
-    } else if (cmd === "unset" || cmd === "read" || cmd === "mapfile" || cmd === "readarray" || cmd === "getopts") {
-      if (args.some((a) => a === "PROJECT_TMP_DIR")) return true;
-    } else if (cmd === "for" || cmd === "select") {
-      if (args[0] === "PROJECT_TMP_DIR") return true;
-    } else if (cmd === "let") {
-      if (args.some((a) => /\bPROJECT_TMP_DIR\b/.test(a))) return true;
-    } else if (cmd === "printf") {
-      for (let a = 0; a < args.length; a++) {
-        const tok = args[a]!;
-        if (tok === "-vPROJECT_TMP_DIR" || (tok === "-v" && args[a + 1] === "PROJECT_TMP_DIR")) return true;
-      }
-    } else if (cmd === "env") {
-      for (let a = 0; a < args.length; a++) {
-        const tok = args[a]!;
+    if (tokens.length === 0) return false;
+    const head = tokens[0]!;
+    const bareCmd = head === "/bin/rm" || head === "/usr/bin/rm" ? "rm" : head;
+    if (bareCmd.includes("/") || !SAFE_NON_MUTATING_SCRATCH_CMDS.has(bareCmd)) return false;
+
+    if (bareCmd === "printf") {
+      for (let a = 1; a < tokens.length; a++) {
+        const tok = tokens[a]!;
         if (tok === "--") break;
-        if (
-          tok === "-i" ||
-          tok === "--ignore-environment" ||
-          tok === "--unset=PROJECT_TMP_DIR" ||
-          /^PROJECT_TMP_DIR\+?=/.test(tok) ||
-          ((tok === "-u" || tok === "--unset") && args[a + 1] === "PROJECT_TMP_DIR")
-        ) {
-          return true;
-        }
+        if (/^-[a-zA-Z]*v/.test(tok)) return false;
       }
-    } else if ((cmd === "eval" || tokens[idx]!.startsWith("((")) && stmt.includes("PROJECT_TMP_DIR")) {
-      return true;
     }
   }
-  return false;
+  return true;
 }
 
 /** Wrap command text in a Markdown shell code fence wide enough to avoid inner-backtick breakout. */
@@ -9850,8 +9831,8 @@ async function checkDangerousCommands(
   });
   if (dangerousRawStatements.length === 0) return undefined;
 
-  const projectTmpDirMutated = commandMutatesProjectTmpDir(statements);
-  const rmOpts = { allowProjectTmpVar: !projectTmpDirMutated };
+  const allowProjectTmpVar = canTrustProjectTmpDirVar(statements);
+  const rmOpts = { allowProjectTmpVar };
 
   let podmanExemptStatements: Set<string> | null = null;
   if (podmanSandbox) {
@@ -9859,7 +9840,7 @@ async function checkDangerousCommands(
       command,
       cwd,
       podmanSandbox.comsDir,
-      projectTmpDirMutated,
+      allowProjectTmpVar,
     );
     if (sandboxEval.kind === "block_protected") {
       enfLog.warn("dangerous_gate_podman_sandbox_protected_target", {
