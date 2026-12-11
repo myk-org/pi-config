@@ -1,6 +1,6 @@
 # Agent Reference
 
-Pi ships 30 specialist agents in `agents/`. Each one is a markdown file with YAML frontmatter (`name`, `description`, `tools`) followed by a system prompt. This page lists every bundled agent, what its description says, and how the orchestrator decides which one to use.
+Pi ships 32 specialist agents in `agents/`. Each one is a markdown file with YAML frontmatter (`name`, `description`, `tools`) followed by a system prompt. This page lists every bundled agent, what its description says, and how the orchestrator decides which one to use.
 
 Specialists are meant to be **delegated to, not imitated**. The orchestrator reads the routing rules, spawns the matching specialist through the `subagent` tool, and merges the result — it does not do the specialist's job inline.
 
@@ -10,9 +10,9 @@ Specialists are meant to be **delegated to, not imitated**. The orchestrator rea
 
 Routing is defined in `rules/10-agent-routing.md`, not by the model guessing from agent names. Three layers:
 
-1. **Domain-to-agent table.** File types and tools map to a named agent — `.py` → `python-expert`, `.go` → `go-expert`, JS/TS/React/Vue/Angular → `ts-expert`, `.java` → `java-expert`, `.sh` → `bash-expert`, `.md` → `technical-documentation-writer`, Docker → `docker-expert`, Kubernetes/OpenShift → `kubernetes-expert`, Jenkins/CI/Groovy → `jenkins-expert`, local git → `git-expert`, GitHub (PRs, issues, releases, workflows) → `github-expert`, unresolved merge/rebase conflicts → `conflict-resolver`, external library docs → `docs-fetcher`, running or analyzing tests → `test-runner`, writing tests → `test-automator`, debugging → `debugger`, API docs → `api-documenter`, external-repo security audit → `security-auditor`.
+1. **Domain-to-agent table.** File types and tools map to a named agent — `.py` → `python-expert`, `.go` → `go-expert`, JS/TS/React/Vue/Angular → `ts-expert`, `.java` → `java-expert`, `.sh` → `bash-expert`, `.md` → `technical-documentation-writer`, Docker → `docker-expert`, Kubernetes/OpenShift → `kubernetes-expert`, Jenkins/CI/Groovy → `jenkins-expert`, local git → `git-expert`, GitHub (PRs, issues, releases, workflows) → `github-expert`, unresolved merge/rebase conflicts → `conflict-resolver`, external library docs → `docs-fetcher`, running or analyzing automated tests → `test-runner`, writing automated unit/integration tests → `test-automator`, creating real E2E test plans → `e2e-test-planner`, executing real E2E test plans live → `e2e-test-executor`, debugging → `debugger`, API docs → `api-documenter`, external-repo security audit → `security-auditor`.
 
-2. **Intent overrides the tool.** The same file type routes differently by goal: running existing Python tests → `test-runner`; fixing Python production code after failures → `python-expert`; creating or changing Python tests → `test-automator`; editing Python production files → `python-expert` even via `sed`/`awk`; creating a PR → `github-expert`, never `git-expert`.
+2. **Intent overrides the tool.** The same file type routes differently by goal: running existing Python tests → `test-runner`; fixing Python production code after failures → `python-expert`; creating or changing Python unit/integration tests → `test-automator`; designing a real E2E test plan → `e2e-test-planner`; executing an E2E test plan live → `e2e-test-executor`; editing Python production files → `python-expert` even via `sed`/`awk`; creating a PR → `github-expert`, never `git-expert`.
 
 3. **Fallback.** If no specialist matches, the orchestrator uses `worker`, which has full tool access.
 
@@ -57,12 +57,14 @@ Both `git-expert` and `github-expert` are read-only on the file system, but `bas
 
 ## Testing
 
-Running tests and writing tests are separate agents. `test-runner` is analysis-only; a completed `test-runner` or `test-automator` subagent does not prove the test command passed — the exit status does.
+Testing is split across four non-overlapping specialists so each phase can run on its own model via `agent_overrides`. `test-runner` runs existing automated suites and analyzes failures (analysis-only; a completed `test-runner` or `test-automator` subagent does not prove the test command passed — the exit status does). `test-automator` writes automated unit and integration test code. `e2e-test-planner` designs real E2E test plans as executable Markdown checklists without running tests or editing code, and `e2e-test-executor` runs those plans live against the real running system and records observed evidence.
 
 | Agent | Description | Tools |
 | :--- | :--- | :--- |
 | [`test-runner`](#test-runner) | Run tests and analyze failures. Returns detailed failure analysis without making fixes. | `bash, read` |
-| [`test-automator`](#test-automator) | Create comprehensive test suites with unit, integration, and e2e tests. Sets up CI pipelines, mocking strategies, and test data. | `read, write, edit, bash` |
+| [`test-automator`](#test-automator) | Create automated unit and integration test suites, fixtures, mocking strategies, and CI test pipelines. For E2E test planning use e2e-test-planner; for live E2E plan execution use e2e-test-executor. | `read, write, edit, bash` |
+| [`e2e-test-planner`](#e2e-test-planner) | Designs comprehensive real E2E test plans from code changes, issues, or PRs and saves them as executable Markdown checklists without editing production code or running tests. | `read, write, bash` |
+| [`e2e-test-executor`](#e2e-test-executor) | Executes Markdown E2E test plans live against the real running system, records pass/fail evidence in the plan file, cleans up fixtures, and reports results without editing production code. | `read, write, edit, bash` |
 
 ## Documentation
 
@@ -122,7 +124,8 @@ Spawned together by `/issue-review`, all read-only, all returning JSON findings 
 
 ## Tool access at a glance
 
-- **Full access** (`read, write, edit, bash`) — 13 agents: the five language specialists, `docker-expert`, `kubernetes-expert`, `jenkins-expert`, `api-documenter`, `technical-documentation-writer`, `test-automator`, `conflict-resolver`, `worker`.
+- **Full access** (`read, write, edit, bash`) — 14 agents: the five language specialists, `docker-expert`, `kubernetes-expert`, `jenkins-expert`, `api-documenter`, `technical-documentation-writer`, `test-automator`, `e2e-test-executor`, `conflict-resolver`, `worker`.
+- **Plan-writing** (`read, write, bash`) — 1 agent: `e2e-test-planner` (writes only the Markdown E2E test plan; never edits production or test code).
 - **Read-only** (`read, bash`) — the other 17: every reviewer, every issue reviewer, `git-expert`, `github-expert`, `test-runner`, `debugger`, `planner`, `scout`, `docs-fetcher`, `security-auditor`.
 
 Restricting `tools:` is the first lever when a bundled specialist has more authority than you want; see [Managing Custom Agents](managing-custom-agents.html).

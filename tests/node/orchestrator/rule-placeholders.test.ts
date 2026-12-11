@@ -862,6 +862,9 @@ describe("assembleRuleText", () => {
 		assert.doesNotMatch(routingOut, /External AI agents/);
 		// No blank line between consecutive table rows
 		assert.doesNotMatch(routingOut, /\|\n\n\|/);
+		for (const testingAgent of ["test-runner", "test-automator", "e2e-test-planner", "e2e-test-executor"]) {
+			assert.match(routingOut, new RegExp(`\`${testingAgent}\``));
+		}
 	});
 });
 

@@ -415,15 +415,46 @@ describe("pidash loopback /api/* surface", () => {
 
     const deps = makeBaseDeps(tmpRoot, {
       now: () => now,
+      packageRoot: undefined,
       getPiClients: () => piClients,
       getAsyncAgents: () => reg.agents.values(),
       getSyncAgents: () => [{ id: "sync-1", name: "python-expert", agent: "python-expert", mode: "sync", task: "SECRET_SYNC", cwd: tmpRoot, sessionId: "sess-1", taskId: null, startedAt: now - 4_000, currentTool: "read", text: "" }],
     });
     const router = createPidashApiRouter(deps);
     const agentsRes = await invokeRouter(router, { urlPath: "/api/agents?session=sess-1" });
-    assert.equal(agentsRes.response.json().count, 2);
+    const agentsJson = agentsRes.response.json();
+    assert.equal(agentsJson.count, 2);
     assert.equal(agentsRes.response.bodyText.includes("PRIVATE_OUTPUT"), false);
     assert.equal(agentsRes.response.bodyText.includes("SECRET_TASK"), false);
+
+    // Dynamic catalog of available bundled agents (incl. e2e-test-planner & e2e-test-executor) without systemPrompt leaks
+    const available: Array<{ name: string; description: string; tools: string[]; source: string; systemPrompt?: unknown }> = agentsJson.available;
+    for (const [name, expectedTools] of [
+      ["e2e-test-planner", ["read", "write", "bash"]],
+      ["e2e-test-executor", ["read", "write", "edit", "bash"]],
+    ] as const) {
+      const entry = available.find((a) => a.name === name);
+      assert.ok(entry, `expected ${name} in /api/agents available list`);
+      assert.equal(entry.source, "package");
+      assert.deepEqual(entry.tools, [...expectedTools]);
+      assert.equal(entry.systemPrompt, undefined);
+    }
+
+    // Project override precedence on /api/agents?cwd=... without leaking prompt body
+    const overrideProj = path.join(tmpRoot, "proj-agents-override");
+    fs.mkdirSync(path.join(overrideProj, ".pi", "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(overrideProj, ".pi", "agents", "e2e-test-planner.md"),
+      "---\nname: e2e-test-planner\ndescription: Project custom planner\ntools: read, write\n---\n\nSECRET_PROMPT_BODY\n",
+      "utf8",
+    );
+    const overrideRes = await invokeRouter(router, { urlPath: `/api/agents?cwd=${encodeURIComponent(overrideProj)}` });
+    assert.equal(overrideRes.response.statusCode, 200);
+    assert.equal(overrideRes.response.bodyText.includes("SECRET_PROMPT_BODY"), false);
+    const overriddenPlanner = overrideRes.response.json().available.find((a: any) => a.name === "e2e-test-planner");
+    assert.equal(overriddenPlanner?.source, "project");
+    assert.equal(overriddenPlanner?.description, "Project custom planner");
+    assert.deepEqual(overriddenPlanner?.tools, ["read", "write"]);
 
     const projDir = path.join(tmpRoot, "proj-crons");
     fs.mkdirSync(path.join(projDir, ".pi", "cron"), { recursive: true });

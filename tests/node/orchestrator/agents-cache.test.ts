@@ -331,4 +331,22 @@ describe("package cache & discoverAgentByName (#1292)", () => {
 		assert.equal(missing.agent, undefined);
 		assert.equal(missing.projectAgentsDir, dir);
 	});
+
+	it("discovers bundled testing specialists with valid frontmatter and expected tool boundaries (#1737)", () => {
+		clearAgentsCache();
+		const { agents } = discoverAgents(process.cwd(), "user");
+		const expected: Array<[string, string[]]> = [
+			["e2e-test-planner", ["read", "write", "bash"]],
+			["e2e-test-executor", ["read", "write", "edit", "bash"]],
+			["test-automator", ["read", "write", "edit", "bash"]],
+			["test-runner", ["bash", "read"]],
+		];
+		for (const [name, expectedTools] of expected) {
+			const agent = agents.find((a) => a.name === name && a.source === "package");
+			assert.ok(agent, `missing bundled agent ${name}`);
+			assert.ok(agent.description.length > 0, `${name} missing description`);
+			assert.deepEqual(agent.tools, expectedTools, `${name} tools mismatch`);
+			assert.ok(agent.systemPrompt.trim().length > 0, `${name} missing systemPrompt`);
+		}
+	});
 });

@@ -7,7 +7,7 @@
  *   1.  GET /api/peers?project=<slug|*>&format=array
  *   2.  GET /api/worktrees?cwd=<repo>
  *   3.  GET /api/tasks?cwd=<repo>&session=<id>&assignee=<user|llm|all>
- *   4.  GET /api/agents?session=<id>
+ *   4.  GET /api/agents?session=<id>&cwd=<repo>
  *   5.  GET /api/crons?cwd=<repo>
  *   6.  GET /api/settings?cwd=<repo>&category=<cat>&only_overrides=true
  *   7.  GET /api/memory?cwd=<repo>
@@ -653,9 +653,100 @@ export function collectTasks(
   };
 }
 
-export function collectAgents(deps: PidashApiDeps, sessionParam: string | null) {
+interface AvailableAgentSummary {
+  name: string;
+  description: string;
+  tools: string[];
+  source: "package" | "user" | "project";
+}
+
+function parseAgentFrontmatterSummary(content: string): { name: string; description: string; tools: string[] } | null {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+  if (!match) return null;
+  let name = "";
+  let description = "";
+  let toolsRaw = "";
+  for (const rawLine of match[1].split(/\r?\n/)) {
+    const idx = rawLine.indexOf(":");
+    if (idx <= 0) continue;
+    const key = rawLine.slice(0, idx).trim();
+    let val = rawLine.slice(idx + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1).trim();
+    }
+    if (key === "name") name = val;
+    else if (key === "description") description = val;
+    else if (key === "tools") toolsRaw = val;
+  }
+  if (!name || !description) return null;
+  const tools = toolsRaw
+    ? toolsRaw
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean)
+    : [];
+  return { name, description, tools };
+}
+
+function findNearestProjectAgentsDirReadOnly(cwd: string): string | null {
+  let current = path.resolve(cwd);
+  while (true) {
+    const candidate = path.join(current, ".pi", "agents");
+    try {
+      if (fs.statSync(candidate).isDirectory()) return candidate;
+    } catch {
+      // ignore missing/unreadable candidate
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function collectAvailableAgents(deps: PidashApiDeps, cwd: string): AvailableAgentSummary[] {
+  const homeDir = deps.homeDir ?? os.homedir();
+  const packageRoot = deps.packageRoot ?? defaultPackageRoot();
+  const projectAgentsDir = findNearestProjectAgentsDirReadOnly(cwd);
+  const sources: Array<{ dir: string; source: "package" | "user" | "project" }> = [
+    { dir: path.join(packageRoot, "agents"), source: "package" },
+    { dir: path.join(homeDir, ".pi", "agent", "agents"), source: "user" },
+  ];
+  if (projectAgentsDir) {
+    sources.push({ dir: projectAgentsDir, source: "project" });
+  }
+
+  const byName = new Map<string, AvailableAgentSummary>();
+  for (const { dir, source } of sources) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith("_") || !entry.name.endsWith(".md")) continue;
+      if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+      const filePath = path.join(dir, entry.name);
+      try {
+        if (!fs.statSync(filePath).isFile()) continue;
+        const parsed = parseAgentFrontmatterSummary(fs.readFileSync(filePath, "utf8"));
+        if (!parsed) continue;
+        byName.set(parsed.name, { ...parsed, source });
+      } catch (err: any) {
+        log.warn("available_agent_read_failed", { filePath, error: String(err?.message ?? err) });
+      }
+    }
+  }
+
+  const available = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  log.debug("available_agents_collected", { cwd, count: available.length });
+  return available;
+}
+
+export function collectAgents(deps: PidashApiDeps, sessionParam: string | null, cwd?: string) {
   const now = (deps.now ?? Date.now)();
   const sessionFilter = sessionParam ? sessionParam.trim() : null;
+  const effectiveCwd = cwd ?? deps.defaultCwd ?? process.cwd();
   const seen = new Set<string>();
   const agents = [];
 
@@ -707,11 +798,14 @@ export function collectAgents(deps: PidashApiDeps, sessionParam: string | null) 
     });
   }
 
+  const available = collectAvailableAgents(deps, effectiveCwd);
+
   return {
     session: sessionFilter,
     count: agents.length,
     agents,
     subagentSessions,
+    available,
   };
 }
 
@@ -2633,7 +2727,14 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
       }
 
       if (pathname === "/api/agents") {
-        sendJson(res, 200, collectAgents(deps, url.searchParams.get("session")));
+        const cwdCheck = url.searchParams.has("cwd")
+          ? resolveRequestedCwd(url, deps)
+          : { ok: true as const, cwd: deps.defaultCwd ?? process.cwd() };
+        if (!cwdCheck.ok) {
+          sendJson(res, 400, { error: cwdCheck.error });
+          return;
+        }
+        sendJson(res, 200, collectAgents(deps, url.searchParams.get("session"), cwdCheck.cwd));
         return;
       }
 
@@ -2720,7 +2821,7 @@ export function createPidashApiRouter(deps: PidashApiDeps) {
 
           const peers = collectPeers(deps, projectParam, cwd);
           const tasksRes = collectTasks(cwd, sessionParam, "all", env);
-          const agents = collectAgents(deps, sessionParam);
+          const agents = collectAgents(deps, sessionParam, cwd);
           const crons = collectCrons(cwd);
           const settingsAll = collectSettings(cwd, null, null);
           const settingsOverrides = settingsAll.settings.filter((s) => s.source !== "D");
