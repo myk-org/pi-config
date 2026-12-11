@@ -469,6 +469,7 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         [`find .pi/extensions -name '*.md' "$[1+1]" grep needle src/auth.ts '{}' +`, false, "find with Bash arithmetic $[...] expansion stays fail-closed"],
         [`find .pi/extensions -name '*.md' $ACT grep needle src/auth.ts '{}' +`, false, "find with unquoted variable in expression stays fail-closed"],
         [`fd -e md . .pi/extensions`, true, "fd -e is extension flag, dot is pattern, path is unindexed"],
+        [`fd -etxt . .pi/extensions`, true, "fd attached -etxt value containing x is not -x exec"],
         [`fd -e ts . src`, false, "fd -e with indexed path stays blocked"],
         [`fd -x echo . .pi/extensions`, false, "fd -x exec stays fail-closed even on unindexed paths"],
         [`fd -X echo . .pi/extensions`, false, "fd -X exec-batch stays fail-closed even on unindexed paths"],
@@ -525,6 +526,7 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         `echo hi | find .pi/tmp -name '*.md'`,
         `# comment with ; rg foo src/auth.ts\necho ok`,
         `cat << 'EOF'\n; find src -name '*.ts'\nEOF`,
+        `cat << 'EOF' && find .pi/tmp -name '*.md'\n; rg foo src/auth.ts\nEOF`,
         `f() { echo hi; rg foo src/auth.ts; }`,
       ]) {
         assert.equal(await callBash(allowed), undefined, `expected allowed: ${allowed}`);
@@ -533,6 +535,11 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         `echo hi | find .pi/tmp -exec grep foo src/auth.ts {} +`,
         `echo hi | find -name '*.ts'`,
         `echo hi | rg foo src/auth.ts`,
+        `echo hi | git grep auth`,
+        `echo hi | grep -r auth`,
+        `cd .pi/tmp | find -name '*.ts'`,
+        `cat << 'EOF' && rg foo src/auth.ts\nbody\nEOF`,
+        `f() { echo hi; }; rg foo src/auth.ts`,
       ]) {
         const res = await callBash(blocked);
         assert.equal(res?.block, true, `expected blocked: ${blocked}`);
