@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
-import { REDIRECT_TOKEN, skipToCommandWord, unquotedSegments, type ShellSegment } from "./bash-policy.js";
+import { REDIRECT_TOKEN, skipToCommandWord, stripHeredocBodies, unquotedSegments, type ShellSegment } from "./bash-policy.js";
 import type { ExtensionAPI, ToolAnnotations } from "@earendil-works/pi-coding-agent";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { Type } from "typebox";
@@ -405,7 +405,7 @@ const FD_VALUE_FLAGS = new Set([
   "--exact-depth", "-c", "--color", "-S", "--size", "--changed-within", "--changed-before",
   "-j", "--threads", "--max-results", "--format", "-o", "--owner",
 ]);
-const FD_FAIL_CLOSED_FLAGS = new Set(["-x", "--exec", "-X", "--exec-batch", "--base-directory", "--search-path"]);
+const FD_FAIL_CLOSED_FLAGS = new Set(["-x", "--exec", "-X", "--exec-batch", "-C", "--base-directory", "--search-path"]);
 
 function valueFlagsFor(binary: string): Set<string> {
   if (binary === "rg") return RG_VALUE_FLAGS;
@@ -670,6 +670,7 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
       if (
         binary === "fd" &&
         (FD_FAIL_CLOSED_FLAGS.has(value) ||
+          (!value.startsWith("--") && /^-[A-Za-z]*[xXC]/.test(value)) ||
           value.startsWith("--base-directory=") ||
           value.startsWith("--search-path=") ||
           value.startsWith("--exec=") ||
@@ -682,6 +683,11 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
         patternFromFlag = true;
       }
       if (valueFlags.has(value) && i + 1 < raw.length) {
+        // For `fd`, fail closed if a value flag's argument contains active shell expansion
+        // (e.g. `fd -e $EXT . .pi/tmp` could word-split an indexed path into argv) (#1735).
+        if (binary === "fd" && hasActiveShellExpansion(raw[i + 1]!, shell)) {
+          return { operands, patternFromFlag, failClosed: true };
+        }
         // `--iglob x`, `-e PATTERN` (grep/rg), `-e md` (fd): drop the flag's value token (already quote-intact).
         i++;
         continue;
@@ -852,7 +858,8 @@ export function unindexedSearch(
       const stagedPaths = STDIN_DASH_BINARIES.has(staged.binary)
         ? rawStagedPaths.filter(op => op.value !== "-")
         : rawStagedPaths;
-      if (stagedPaths.length === 0) continue; // a filter: searches no directory
+      // `find`/`fd` never read stdin: empty paths mean search `stagedBase` (not a stdin filter).
+      if (stagedPaths.length === 0 && staged.binary !== "find" && staged.binary !== "fd") continue;
       // `git -C repo grep …` searches repo, which the stage's own base must reflect.
       let stagedBase = base;
       for (const directory of staged.directories) {
@@ -861,6 +868,7 @@ export function unindexedSearch(
         stagedBase = next;
       }
       if (!exemptSegment(staged, stagedBase, mapPaths, root, logger, home, shell, stagedPaths, mapDirs)) return false;
+      sawSearch = true;
       continue;
     }
     const cd = /^cd(?:\s+(.*))?$/.exec(segment.text);
@@ -1062,12 +1070,25 @@ function searchTool(event: any, logger: Logger = log): boolean {
   if (["grep", "find", "glob", "search"].includes(tool)) return true;
   if (tool !== "bash" && tool !== "powershell") return false;
   const shell: ShellKind = tool === "powershell" ? "powershell" : "bash";
-  let binary = searchBinary(event?.input?.command, shell);
+  const rawCmd = String(event?.input?.command ?? "");
+  // Strip heredoc bodies & full-line comments, and skip shell function definitions (which declare
+  // a body without executing it) before scanning chained/piped segments (#1735).
+  const sanitized = (shell === "bash" ? stripHeredocBodies(rawCmd) : rawCmd)
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join("\n")
+    .trim();
+  if (!sanitized || /^(?:function\s|[A-Za-z_]\w*\s*\(\))/.test(sanitized)) {
+    logger.debug("gate_search_classified", { tool, binary: null });
+    return false;
+  }
+  let binary = searchBinary(sanitized, shell);
   if (binary === null) {
     // Also inspect chained and piped segments so `echo hi | find ... -exec ...` or
     // `echo hi | rg foo src/` cannot bypass the gate, while pure stdin filters
     // (`echo hi | grep foo`, `cat log | rg -i err`) stay allowed (#1735).
-    for (const seg of commandSegments(event?.input?.command, logger, shell).segments) {
+    for (const seg of commandSegments(sanitized, logger, shell).segments) {
+      if (/^\s*#/.test(seg.text)) continue;
       const staged = searchCommand(seg.text, shell);
       if (!staged) continue;
       if (!seg.pipelineStage || staged.unclosedQuote || staged.failClosed || staged.binary === "find" || staged.binary === "fd") {

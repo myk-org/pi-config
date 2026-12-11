@@ -470,7 +470,15 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         [`find .pi/extensions -name '*.md' $ACT grep needle src/auth.ts '{}' +`, false, "find with unquoted variable in expression stays fail-closed"],
         [`fd -e md . .pi/extensions`, true, "fd -e is extension flag, dot is pattern, path is unindexed"],
         [`fd -e ts . src`, false, "fd -e with indexed path stays blocked"],
-        [`fd -e md . .pi/extensions -x grep needle src/auth.ts`, false, "fd -x exec stays fail-closed"],
+        [`fd -x echo . .pi/extensions`, false, "fd -x exec stays fail-closed even on unindexed paths"],
+        [`fd -X echo . .pi/extensions`, false, "fd -X exec-batch stays fail-closed even on unindexed paths"],
+        [`fd -xecho . .pi/extensions`, false, "fd attached -x stays fail-closed"],
+        [`fd -C . . .pi/extensions`, false, "fd -C base-directory stays fail-closed"],
+        [`fd --base-directory=. . .pi/extensions`, false, "fd --base-directory stays fail-closed"],
+        [`fd --search-path=. . .pi/extensions`, false, "fd --search-path stays fail-closed"],
+        [`fd -e $EXT . .pi/extensions`, false, "fd value flag with active shell expansion stays fail-closed"],
+        [`echo hi | find .pi/extensions -name '*.md'`, true, "piped unindexed find sets sawSearch and stays allowed"],
+        [`echo hi | find -name '*.ts'`, false, "piped default-root find stays blocked"],
       ];
       for (const [cmd, expected, label] of searchCases) {
         assert.equal(trail.unindexedSearch(cmd, mapPaths, root, silentLogger, "bash", mapDirs), expected, `unindexedSearch: ${label} (${cmd})`);
@@ -485,6 +493,52 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
       rmSync(root, { recursive: true, force: true });
       rmSync(sibling, { recursive: true, force: true });
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("gates piped/chained filesystem searches via tool_call while allowing stdin filters, comments, and heredocs", async () => {
+    const root = makeTempDir("trail-1735-pipe-hook-");
+    try {
+      mkdirSync(join(root, "graft/.graph"), { recursive: true });
+      mkdirSync(join(root, "src"), { recursive: true });
+      mkdirSync(join(root, ".pi/tmp"), { recursive: true });
+      writeFileSync(join(root, "src/auth.ts"), "export const auth = 1;\n");
+      writeFileSync(join(root, "graft/.graph/wiring.json"), JSON.stringify({
+        meta: { nodeCount: 1 },
+        nodes: [{ id: "n1", name: "auth", path: "src/auth.ts" }],
+        edges: [],
+      }));
+      const r = register({
+        worktree: () => root,
+        results: [{ stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "auth", pointer: "src/auth.ts:L1-L1" }] }) }],
+      });
+      const c = await start(r, ctx(root));
+      await r.handlers.get("before_agent_start")![0](
+        { prompt: "locate the authentication implementation", systemPromptOptions: { sections: {} } },
+        c,
+      );
+      const callBash = (command: string) =>
+        r.handlers.get("tool_call")![0]({ toolName: "bash", input: { command } }, c);
+
+      for (const allowed of [
+        `echo hi | grep hi`,
+        `echo hi | find .pi/tmp -name '*.md'`,
+        `# comment with ; rg foo src/auth.ts\necho ok`,
+        `cat << 'EOF'\n; find src -name '*.ts'\nEOF`,
+        `f() { echo hi; rg foo src/auth.ts; }`,
+      ]) {
+        assert.equal(await callBash(allowed), undefined, `expected allowed: ${allowed}`);
+      }
+      for (const blocked of [
+        `echo hi | find .pi/tmp -exec grep foo src/auth.ts {} +`,
+        `echo hi | find -name '*.ts'`,
+        `echo hi | rg foo src/auth.ts`,
+      ]) {
+        const res = await callBash(blocked);
+        assert.equal(res?.block, true, `expected blocked: ${blocked}`);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
