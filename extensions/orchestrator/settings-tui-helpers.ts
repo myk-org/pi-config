@@ -141,6 +141,7 @@ export function sanitizeSettingValueForModel(key: string, value: unknown, def?: 
 export const TERMINAL_ONLY_SETTING_KEYS: ReadonlySet<string> = new Set([
   "dangerous_command_allowlist",
   "restricted_folders",
+  "outside_cwd_access",
   "tool_permissions",
   "untrusted_tool_fencing",
 ]);
