@@ -334,18 +334,20 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
     new SessionStore({ runtime: new PiProviderRuntime({ agentDir, modelRuntime: runtime }) });
 
   it("lists groq models only at the SDK builtin endpoint", async () => {
-    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+    const dir = makeTempDir("sidecar-839-groq-");
+    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
     const store = storeForRuntime(runtime);
     const paths: string[] = [];
     const restore = respondJson((input) => { paths.push(String(input)); return { data: [{ id: "new-private-839" }] }; });
     try {
       assert.deepEqual((await store.getModelsForApiKey("groq", keyA)).models.map((m) => m.id), ["new-private-839"]);
       assert.equal(paths.at(-1), "https://api.groq.com/openai/v1/models");
-    } finally { restore(); await store.disposeAll(); }
+    } finally { restore(); await cleanup(store, dir); }
   });
 
   it("returns no listing for a session-key provider without a native model-list endpoint", async () => {
-    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+    const dir = makeTempDir("sidecar-839-nolist-");
+    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
     const native = fauxProvider({ provider: "key-no-list-839", models: [{ id: "static-only" }] });
     native.provider.auth = { apiKey: { name: "Key", resolve: async () => undefined } } as never;
     runtime.registerNativeProvider(native.provider);
@@ -358,7 +360,7 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
       });
       assert.equal(store.count(), 0);
     } finally {
-      await store.disposeAll();
+      await cleanup(store, dir);
     }
   });
 
@@ -414,10 +416,10 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
   });
 
   it("does not include the supplied key in discovery errors", async () => {
-    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+    const dir = makeTempDir("sidecar-839-secret-");
+    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
     const store = storeForRuntime(runtime);
     const restore = respondJson(() => ({ error: `invalid ${keyA}` }), 401);
-    const dir = makeTempDir("sidecar-839-secret-");
     try {
       await assert.rejects(() => store.create({ provider: "openai", model: "unknown-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA }),
         (error: any) => { noKey(error.message, keyA); return error.statusCode === 401; });
@@ -428,7 +430,8 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
   });
 
   it("marks a key-discovered model as unknown-priced on the stored session", async () => {
-    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+    const dir = makeTempDir("sidecar-839-zeroprice-");
+    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
     const piRuntime = new PiProviderRuntime({ modelRuntime: runtime });
     let created: CreatedRuntimeSession | undefined;
     const origCreate = piRuntime.createSession.bind(piRuntime);
@@ -440,7 +443,6 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
     const restore = respondJson(() => ({ models: [
       { name: "models/gemini-zeroprice-839", supportedGenerationMethods: ["generateContent"], inputTokenLimit: 4096, outputTokenLimit: 1024 },
     ] }));
-    const dir = makeTempDir("sidecar-839-zeroprice-");
     try {
       const id = await store.create({ provider: "google", model: "gemini-zeroprice-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA });
       assert.equal(created?.pricingKnown, false, "a key-discovered model has no catalog price, so pricing is unknown");
@@ -449,12 +451,12 @@ describe("SessionStore key-scoped OpenAI-compatible discovery", { concurrency: f
   });
 
   it("rejects embedding-only Google models even with native limits", async () => {
-    const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+    const dir = makeTempDir("sidecar-839-embed-");
+    const runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
     const store = storeForRuntime(runtime);
     const restore = respondJson(() => ({ models: [
       { name: "models/embedding-private-839", supportedGenerationMethods: ["embedContent"], inputTokenLimit: 4096, outputTokenLimit: 1024 },
     ] }));
-    const dir = makeTempDir("sidecar-839-embed-");
     try {
       await assert.rejects(
         () => store.create({ provider: "google", model: "embedding-private-839", systemPrompt: "hi", cwd: dir, agentDir: dir, tools: [], apiKey: keyA }),

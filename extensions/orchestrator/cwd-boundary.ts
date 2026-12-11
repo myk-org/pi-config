@@ -770,6 +770,13 @@ function extractNestedShellBodies(tokens: string[]): string[] {
  * - safe `/dev/null|stdin|stdout|stderr|...` device files
  * - `/tmp/...` paths when `bwrap` isolates `/tmp` via ephemeral `--tmpfs /tmp`
  */
+const SEARCH_PATTERN_BINARIES = new Set(["rg", "grep", "egrep", "fgrep"]);
+const SEARCH_NON_PATH_VALUE_FLAGS = new Set([
+  "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not",
+  "-m", "--max-count", "-A", "-B", "-C", "--context", "--after-context",
+  "--before-context", "--color", "--max-depth", "--max-filesize",
+]);
+
 export function scanBashOutsideCwdTargets(
   rawCommand: string,
   sessionCwd: string,
@@ -850,10 +857,18 @@ export function scanBashOutsideCwdTargets(
 
     // 3. Scan file operands and redirection targets while skipping argv[0] command executables
     let seenCommand = false;
+    let cmdBase = "";
+    let seenSearchPattern = false;
+    let skipNextNonPathArg = false;
+    let endOfOptions = false;
     let expectRedirTarget = false;
     for (const rawTok of tokens) {
       if (!rawTok || SHELL_OPERATORS.has(rawTok)) {
         seenCommand = false;
+        cmdBase = "";
+        seenSearchPattern = false;
+        skipNextNonPathArg = false;
+        endOfOptions = false;
         expectRedirTarget = false;
         continue;
       }
@@ -882,15 +897,58 @@ export function scanBashOutsideCwdTargets(
           }
           // Skip argv[0] itself (e.g. `/usr/bin/python3`, `~/.local/bin/uv`)
           seenCommand = true;
+          cmdBase = base;
           continue;
         } else {
-          // Operand or `--flag=path`
-          if (rawTok.startsWith("-")) {
-            const eq = rawTok.indexOf("=");
-            if (eq === -1) continue;
-            candidate = rawTok.slice(eq + 1);
+          if (skipNextNonPathArg) {
+            skipNextNonPathArg = false;
+            continue;
+          }
+          const unqTok = stripOuterQuotes(rawTok);
+          if (!endOfOptions && unqTok === "--") {
+            endOfOptions = true;
+            continue;
+          }
+          if (SEARCH_PATTERN_BINARIES.has(cmdBase)) {
+            if (!endOfOptions && (unqTok === "-e" || unqTok === "--regexp")) {
+              seenSearchPattern = true;
+              skipNextNonPathArg = true;
+              continue;
+            }
+            if (!endOfOptions && (/^-e./.test(unqTok) || unqTok.startsWith("--regexp="))) {
+              seenSearchPattern = true;
+              continue;
+            }
+            if (!endOfOptions && (unqTok === "-f" || unqTok === "--file")) {
+              seenSearchPattern = true;
+              continue; // next token IS a pattern-file path — scan it normally
+            }
+            if (!endOfOptions && SEARCH_NON_PATH_VALUE_FLAGS.has(unqTok)) {
+              skipNextNonPathArg = true;
+              continue;
+            }
+            if (!endOfOptions && rawTok.startsWith("-")) {
+              const eq = rawTok.indexOf("=");
+              if (eq === -1) continue;
+              const flagName = rawTok.slice(0, eq);
+              if (SEARCH_NON_PATH_VALUE_FLAGS.has(flagName)) continue;
+              candidate = rawTok.slice(eq + 1);
+            } else if (!seenSearchPattern) {
+              // First positional operand of rg/grep/egrep/fgrep is the search pattern, not a path
+              seenSearchPattern = true;
+              continue;
+            } else {
+              candidate = rawTok;
+            }
           } else {
-            candidate = rawTok;
+            // Operand or `--flag=path`
+            if (!endOfOptions && rawTok.startsWith("-")) {
+              const eq = rawTok.indexOf("=");
+              if (eq === -1) continue;
+              candidate = rawTok.slice(eq + 1);
+            } else {
+              candidate = rawTok;
+            }
           }
         }
       }
@@ -1544,6 +1602,9 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
     "--proc", "/proc",
     "--tmpfs", "/tmp",
   ];
+  if (existsSync("/var/tmp")) {
+    args.push("--tmpfs", "/var/tmp");
+  }
 
   // Ephemeral copy-on-write overlays for package manager caches so uv/npm work read-only on host
   if (opts.overlaySupported) {

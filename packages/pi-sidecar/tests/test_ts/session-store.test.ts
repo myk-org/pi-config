@@ -222,19 +222,24 @@ describe("SessionStore (in-memory runtime adapter)", () => {
     const disposePromise = store.disposeAll();
     assert.equal(store.disposed, true);
 
-    const modelRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
-    releaseInit({
-      services: { modelRuntime },
-      diagnostics: [],
-      takeUnreportedDiagnostics: () => [],
-      dispose: async () => {
-        runtimeDisposed = true;
-      },
-    });
+    const dir = makeTempDir("sidecar-init-dispose-");
+    try {
+      const modelRuntime = await ModelRuntime.create({ modelsPath: null, authPath: join(dir, "auth.json"), refreshOnCreate: false });
+      releaseInit({
+        services: { modelRuntime },
+        diagnostics: [],
+        takeUnreportedDiagnostics: () => [],
+        dispose: async () => {
+          runtimeDisposed = true;
+        },
+      });
 
-    await disposePromise;
-    await assert.rejects(pendingProviders, (err: any) => err?.statusCode === 503);
-    assert.equal(runtimeDisposed, true, "runtime created during awaited init must be disposed");
+      await disposePromise;
+      await assert.rejects(pendingProviders, (err: any) => err?.statusCode === 503);
+      assert.equal(runtimeDisposed, true, "runtime created during awaited init must be disposed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("disposeAll() still drains transcript writes when runtime disposal rejects", async () => {

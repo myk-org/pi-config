@@ -95,7 +95,10 @@ describe("resolveEffectiveOutsideCwdAccess (global-vs-project precedence)", () =
       try {
         const env: NodeJS.ProcessEnv = {};
         if (tc.envVal) env.PI_OUTSIDE_CWD_ACCESS = tc.envVal;
-        if (tc.inherited) env.PI_CWD_BOUNDARY_MODE = tc.inherited;
+        if (tc.inherited) {
+          env.PI_SUBAGENT_CHILD = "1";
+          env.PI_CWD_BOUNDARY_MODE = tc.inherited;
+        }
         assert.equal(resolveEffectiveOutsideCwdAccess(repo, env), tc.expected, tc.name);
       } finally {
         restoreHome();
@@ -526,6 +529,8 @@ describe("helpers & real bwrap write-only kernel containment", () => {
     assert.ok(args.includes(mainGit));
     assert.ok(args.includes(sibling));
     assert.equal(scanBashOutsideCwdTargets("echo ok > /tmp/outside.txt", repo, repo, home).targets.length, 1);
+    assert.equal(scanBashOutsideCwdTargets('rg -n "/var/tmp" inside.txt', repo, repo, home).targets.length, 0);
+    assert.equal(scanBashOutsideCwdTargets('rg -n "/var/tmp" /etc/hosts', repo, repo, home).targets.length, 1);
   });
 
   it("blocks a script written inside cwd from modifying files outside cwd via Linux bwrap kernel containment", async (t) => {

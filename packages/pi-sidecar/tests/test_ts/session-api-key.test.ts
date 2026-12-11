@@ -40,7 +40,7 @@ describe("session API key", () => {
         ? fauxAssistantMessage("", { stopReason: "error", errorMessage: options?.apiKey ? `failed ${secret} / ${escaped} / ${encodeURIComponent(secret)}` : "provider failed without key" })
         : fauxAssistantMessage(options?.apiKey ?? "ambient");
     }));
-    runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+    runtime = await ModelRuntime.create({ modelsPath: null, authPath: join(cwd, "auth.json"), refreshOnCreate: false });
     runtime.registerNativeProvider(faux.provider);
     const keyOnly = fauxProvider({ provider: "test-key-only", models: [{ id: "local" }] });
     keyOnly.provider.auth = { apiKey: { name: "Key only", resolve: async ({ credential }: any) => credential ? { auth: { apiKey: credential.key }, source: "key" } : undefined } } as never; // pragma: allowlist secret — fake provider
@@ -139,7 +139,7 @@ describe("session API key", () => {
     const ids = ["ambient-overlaid"];
     const modelsPath = join(cwd, "models.json");
     writeFileSync(modelsPath, JSON.stringify({ providers: Object.fromEntries(ids.map((id) => [id, { modelOverrides: { local: { name: "Overlay" } } }])) }));
-    const overlaidRuntime = await ModelRuntime.create({ modelsPath, refreshOnCreate: false });
+    const overlaidRuntime = await ModelRuntime.create({ modelsPath, authPath: join(cwd, "overlaid-auth.json"), refreshOnCreate: false });
     const overlaidStore = new SessionStore({ runtime: new PiProviderRuntime({ modelRuntime: overlaidRuntime }) });
     try {
       for (const provider of ids) {
@@ -182,7 +182,7 @@ describe("session API key", () => {
     // shared runtime other tests iterate for availability snapshots.
     const vertex = fauxProvider({ provider: "google-vertex-claude", models: [] });
     vertex.provider.auth = { apiKey: "$GOOGLE_CLOUD_PROJECT" } as never; // pragma: allowlist secret — synthetic env-var ref, not a credential
-    const isolatedRuntime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+    const isolatedRuntime = await ModelRuntime.create({ modelsPath: null, authPath: join(cwd, "isolated-auth.json"), refreshOnCreate: false });
     const isolatedLegacy = new WeakSet<Provider>();
     const isolatedStore = new SessionStore({
       runtime: new PiProviderRuntime({ modelRuntime: isolatedRuntime, legacyAmbientProviders: isolatedLegacy }),

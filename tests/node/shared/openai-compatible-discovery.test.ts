@@ -68,6 +68,7 @@ describe("OpenAI-compatible provider discovery", { concurrency: false }, () => {
     const { ModelRegistry, ModelRuntime } = await import("./pi-model-runtime.mts");
     const runtime = await ModelRuntime.create({
       modelsPath: join(agentDir, "models.json"),
+      authPath: join(agentDir, "auth.json"),
       modelsStorePath: join(agentDir, "model-cache"),
       refreshOnCreate: false,
     });
