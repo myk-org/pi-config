@@ -532,6 +532,9 @@ describe("helpers & real bwrap write-only kernel containment", () => {
     assert.equal(scanBashOutsideCwdTargets('rg -n "/var/tmp" inside.txt', repo, repo, home).targets.length, 0);
     assert.equal(scanBashOutsideCwdTargets('rtk rg -n "/var/tmp" inside.txt', repo, repo, home).targets.length, 0);
     assert.equal(scanBashOutsideCwdTargets('rtk rg -n "/var/tmp" /etc/hosts', repo, repo, home).targets[0]?.path, "/etc/hosts");
+    assert.equal(scanBashOutsideCwdTargets('gh pr comment 1736 --body "/verified cancel"', repo, repo, home).targets.length, 0);
+    assert.equal(scanBashOutsideCwdTargets('gh pr comment 1736 --body-file /etc/hosts', repo, repo, home).targets[0]?.path, "/etc/hosts");
+    assert.equal(scanBashOutsideCwdTargets('git commit -m "/reload fix"', repo, repo, home).targets.length, 0);
   });
 
   it("blocks a script written inside cwd from modifying files outside cwd via Linux bwrap kernel containment", async (t) => {

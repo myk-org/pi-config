@@ -776,6 +776,15 @@ const SEARCH_NON_PATH_VALUE_FLAGS = new Set([
   "-m", "--max-count", "-A", "-B", "-C", "--context", "--after-context",
   "--before-context", "--color", "--max-depth", "--max-filesize",
 ]);
+// Flags whose argument is free-form prose/metadata (e.g. `gh pr comment --body "/verified cancel"`,
+// `git commit -m "/reload fix"`), never a filesystem path.
+const GENERAL_TEXT_VALUE_FLAGS = new Set([
+  "--body", "--message", "--title", "--notes", "--subject", "--description", "--prompt", "--purpose",
+]);
+const CMD_SHORT_TEXT_FLAGS: Record<string, ReadonlySet<string>> = {
+  gh: new Set(["-b", "-t"]),
+  git: new Set(["-m"]),
+};
 
 export function scanBashOutsideCwdTargets(
   rawCommand: string,
@@ -941,10 +950,20 @@ export function scanBashOutsideCwdTargets(
               candidate = rawTok;
             }
           } else {
+            // Skip free-form prose flags (`--body "/verified cancel"`, `git commit -m "/reload"`).
+            if (
+              !endOfOptions &&
+              (GENERAL_TEXT_VALUE_FLAGS.has(unqTok) || CMD_SHORT_TEXT_FLAGS[cmdBase]?.has(unqTok))
+            ) {
+              skipNextNonPathArg = true;
+              continue;
+            }
             // Operand or `--flag=path`
             if (!endOfOptions && rawTok.startsWith("-")) {
               const eq = rawTok.indexOf("=");
               if (eq === -1) continue;
+              const flagName = rawTok.slice(0, eq);
+              if (GENERAL_TEXT_VALUE_FLAGS.has(flagName)) continue;
               candidate = rawTok.slice(eq + 1);
             } else {
               candidate = rawTok;
