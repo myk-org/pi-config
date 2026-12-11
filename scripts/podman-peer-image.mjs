@@ -4324,6 +4324,11 @@ export function buildPodmanRunArgs(opts) {
     "-e", `PI_PEER_CNAME=${opts.cname}`,
     "-e", `PI_PEER_PROJECT=${opts.project}`,
   ];
+  const inheritedBoundaryMode = String(opts.env?.PI_CWD_BOUNDARY_MODE ?? process.env.PI_CWD_BOUNDARY_MODE ?? "").trim().toLowerCase();
+  if (inheritedBoundaryMode === "ask" || inheritedBoundaryMode === "deny") {
+    envFlags.push("-e", `PI_CWD_BOUNDARY_MODE=${inheritedBoundaryMode}`);
+    envFlags.push("-e", `PI_CWD_BOUNDARY_ROOT=${opts.workspacePath}`);
+  }
   if (effectivePidashPort) {
     envFlags.push("-e", `PI_PIDASH_PORT=${effectivePidashPort}`);
   }

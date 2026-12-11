@@ -515,11 +515,15 @@ describe("helpers & real bwrap write-only kernel containment", () => {
 
     assert.equal(resolveWorktreeGitCommonDir(wt, home), mainGit);
 
-    // Crafted .git pointing to a non-git external directory must be rejected (#1732)
+    // Crafted .git pointing to a non-git external directory or symlinked .git must be rejected (#1732)
     const fakeWt = join(dir, "fake-wt");
     mkdirSync(fakeWt, { recursive: true });
     writeFileSync(join(fakeWt, ".git"), `gitdir: ${sibling}\n`);
     assert.equal(resolveWorktreeGitCommonDir(fakeWt, home), null);
+    const symlinkWt = join(dir, "symlink-wt");
+    mkdirSync(symlinkWt, { recursive: true });
+    symlinkSync(join(wt, ".git"), join(symlinkWt, ".git"));
+    assert.equal(resolveWorktreeGitCommonDir(symlinkWt, home), null);
 
     assert.equal(
       resolveCwdBoundaryRoot(join(repo, "sub"), { PI_SUBAGENT_CHILD: "1", PI_CWD_BOUNDARY_ROOT: repo }, home),

@@ -474,17 +474,30 @@ export function syncExistingOutsideSymlinksToAllowlist(
 
   // Never auto-allowlist git-tracked symlinks shipped by a cloned repository (#1732).
   // Only untracked local symlinks (e.g. user-created `.pi/skills/<name>`) are eligible.
+  // Fail closed if `git ls-files` errors inside a git repo so tracked symlinks can never slip through.
   const boundaryRoot = resolveCwdBoundaryRoot(cwd, env);
   const trackedSet = new Set<string>();
-  const gitTracked = spawnSync("git", ["ls-files", "-z"], {
-    cwd: boundaryRoot,
-    encoding: "utf8",
-    timeout: 3_000,
-    stdio: ["ignore", "pipe", "ignore"],
-  });
-  if (!gitTracked.error && gitTracked.status === 0 && gitTracked.stdout) {
-    for (const relPath of gitTracked.stdout.split("\0")) {
-      if (relPath) trackedSet.add(relPath);
+  const isGitCheckout = existsSync(join(boundaryRoot, ".git"));
+  if (isGitCheckout) {
+    const gitTracked = spawnSync("git", ["ls-files", "-z"], {
+      cwd: boundaryRoot,
+      encoding: "utf8",
+      timeout: 5_000,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (gitTracked.error || gitTracked.status !== 0) {
+      log.warn("outside_symlinks_sync_skipped_git_ls_failed", {
+        cwd: boundaryRoot,
+        status: gitTracked.status,
+        error: gitTracked.error?.message,
+      });
+      return { added: [], total: 0, skippedReason: "git_ls_files_failed" };
+    }
+    if (gitTracked.stdout) {
+      for (const relPath of gitTracked.stdout.split("\0")) {
+        if (relPath) trackedSet.add(relPath);
+      }
     }
   }
   const untrackedDiscovered = discovered.filter((sym) => !trackedSet.has(sym.symlinkPath));
@@ -700,7 +713,10 @@ export function resolveCwdBoundaryRoot(
 export function resolveWorktreeGitCommonDir(boundaryRoot: string, homeDir = homedir()): string | null {
   try {
     const dotGit = join(boundaryRoot, ".git");
-    if (!existsSync(dotGit) || !statSync(dotGit).isFile()) return null;
+    if (!existsSync(dotGit)) return null;
+    // Reject symlinked `.git` files so a workspace symlink cannot authenticate an unrelated repo (#1732).
+    const dotGitLstat = lstatSync(dotGit);
+    if (dotGitLstat.isSymbolicLink() || !dotGitLstat.isFile()) return null;
     const raw = readFileSync(dotGit, "utf8");
     const match = /^gitdir:\s*(.+)$/m.exec(raw);
     if (!match) return null;
@@ -1383,7 +1399,7 @@ export async function evaluateCwdBoundaryAccess(
 
       const choice = await opts.ui.select(title, options);
       if (choice === CWD_CHOICE_ALLOW_ONCE) {
-        if (opts.toolName === "bash") recordPerCallWritablePath(opts.toolCallId, symlinkInfo.canonicalLinkTarget);
+        if (opts.toolName === "bash") recordPerCallWritablePath(opts.toolCallId, target.canonicalTarget);
         log.info("cwd_boundary_allow_once_symlink", { tool: opts.toolName, symlink: relLink });
         continue;
       }
@@ -1857,6 +1873,19 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
       args.push("--tmpfs", runUserDir);
     }
   }
+  // Mask host system container/IPC sockets (Docker, root Podman, system D-Bus) visible under /run & /var/run (#1732).
+  for (const sysSock of [
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/var/run/podman/podman.sock",
+    "/run/dbus/system_bus_socket",
+    "/var/run/dbus/system_bus_socket",
+  ]) {
+    if (existsSync(sysSock)) {
+      args.push("--ro-bind", "/dev/null", sysSock);
+    }
+  }
   // Preserve host `/etc/ssh/ssh_config.d` drop-ins via a user-owned read-only copy when
   // available so OpenSSH accepts them inside unprivileged user namespaces without dropping site policy.
   if (existsSync("/etc/ssh/ssh_config.d")) {
@@ -1898,13 +1927,25 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
     args.push("--bind", p, p);
   }
 
-  // Re-lock project policy files read-only AFTER binding `canonRoot` writable so opaque
-  // workspace scripts cannot overwrite `.pi/pi-config-settings.json(c)` to weaken the boundary (#1732).
+  // Lock `<pRoot>/.pi` read-only AFTER binding `canonRoot` writable (while re-binding only
+  // runtime subdirs `.pi/{tmp,data,memory,run,tasks,cron,logs}` writable) so opaque workspace
+  // scripts can neither modify existing `.pi/pi-config-settings.json(c)` nor create new ones (#1732).
   const policyRoots = new Set<string>([canonRoot]);
   try {
     policyRoots.add(resolveCanonicalPath(resolveMainCheckoutRoot(canonRoot), canonRoot, homeDir));
   } catch { /* ignore */ }
+  const runtimePiSubdirs = ["tmp", "data", "memory", "run", "tasks", "cron", "logs"];
   for (const pRoot of policyRoots) {
+    const piDir = join(pRoot, ".pi");
+    if (existsSync(piDir) && statSync(piDir).isDirectory()) {
+      args.push("--ro-bind", piDir, piDir);
+      for (const sub of runtimePiSubdirs) {
+        const subPath = join(piDir, sub);
+        if (existsSync(subPath) && statSync(subPath).isDirectory()) {
+          args.push("--bind", subPath, subPath);
+        }
+      }
+    }
     for (const fname of SETTINGS_FILENAMES) {
       const policyFile = join(pRoot, ".pi", fname);
       if (existsSync(policyFile) && statSync(policyFile).isFile()) {
