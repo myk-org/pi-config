@@ -10020,7 +10020,17 @@ function evaluatePodmanSandboxRelaxation(
           ri++;
           atWordStart = false;
         }
-        const groupRedir = filterRedirectsAndValidate(tokenizeSandboxWords(normRedirText), outerCtx);
+        const groupWords = tokenizeSandboxWords(normRedirText);
+        // Reject any dynamic expansion or command substitution (`$(...)`, backticks, `<(...)`)
+        // in group redirects even on read-only `<` inputs, since Bash evaluates them when opening (#1733).
+        if (groupWords.some((w) => w.hasDynamicExpansion || w.unterminatedQuote)) {
+          return {
+            kind: "block_protected",
+            reason: `dynamic expansion or command substitution in subshell group redirect: ${seg.text}`,
+            rules: matchedRules.length > 0 ? matchedRules.map((r) => r.label) : ["subshell redirect"],
+          };
+        }
+        const groupRedir = filterRedirectsAndValidate(groupWords, outerCtx);
         if (!groupRedir.ok || groupRedir.filtered.length > 0) {
           return {
             kind: "block_protected",
