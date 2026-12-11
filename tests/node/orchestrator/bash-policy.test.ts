@@ -621,6 +621,9 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       'echo "${LABEL:-${PROJECT_TMP_DIR:=/etc}}" && (rm -rf "$PROJECT_TMP_DIR")',
       'echo "${LABEL:-don\'t ${PROJECT_TMP_DIR:=/etc}}" && (rm -rf "$PROJECT_TMP_DIR")',
       'echo "${arr[PROJECT_TMP_DIR=0]}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${x:PROJECT_TMP_DIR=0}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${x:0:PROJECT_TMP_DIR=0}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${x@P}" && (rm -rf "$PROJECT_TMP_DIR")',
       'echo $((PROJECT_TMP_DIR=0)) && (rm -rf "$PROJECT_TMP_DIR")',
       'echo $[PROJECT_TMP_DIR=0] && (rm -rf "$PROJECT_TMP_DIR")',
       `echo $'foo\\'' $((PROJECT_TMP_DIR=0)) 'bar' && (rm -rf "$PROJECT_TMP_DIR")`,
@@ -644,12 +647,16 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
     }
   });
 
-  it("blocks repeated unclosed parameter-expansion prefixes", async () => {
+  it("blocks repeated unclosed parameter-expansion prefixes within a linear-time budget", async () => {
     const dir = makeTempDir("pi-bash-policy-1733-unclosed-");
     mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
-    const noisy = `echo "${"${".repeat(4000)}" && rm -rf "\${PROJECT_TMP_DIR}/run1"`;
+    // 20,000 unclosed `${` prefixes (~40KB): O(N) finishes in milliseconds whereas O(N^2) scans ~200M chars
+    const noisy = `echo "${"${".repeat(20_000)}" && rm -rf "\${PROJECT_TMP_DIR}/run1"`;
+    const startMs = performance.now();
     const res = await evaluateBashPolicy({ command: noisy, cwd: dir, ui: null });
+    const elapsedMs = performance.now() - startMs;
     assert.equal(res.action, "block");
+    assert.ok(elapsedMs < 1500, `expected linear-time scan (<1500ms), took ${elapsedMs.toFixed(1)}ms`);
   });
 
   it("blocks dangerous command substitutions inside subshells", async () => {

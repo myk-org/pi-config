@@ -9870,18 +9870,25 @@ function hasMutatingParamOrArithExpansion(s: string): boolean {
         continue;
       }
       if (!top.seenOp) {
-        if (ch === "=" || (ch === ":" && s[i + 1] === "=") || ch === "[") {
-          // `${VAR=val}`, `${VAR:=val}`, or arithmetic subscript `${arr[expr]}`
+        if (ch === "=" || ch === "[") {
+          // `${VAR=val}` or arithmetic subscript `${arr[expr]}`
           return true;
         }
-        if (ch === ":" && (s[i + 1] === "-" || s[i + 1] === "+" || s[i + 1] === "?")) {
-          top.seenOp = true;
-          i += 2;
-          continue;
+        if (ch === ":") {
+          const next = s[i + 1];
+          if (next === "-" || next === "+" || next === "?") {
+            top.seenOp = true;
+            i += 2;
+            continue;
+          }
+          // `${VAR:=val}` assignment OR `${VAR:offset[:length]}` arithmetic substring expansion
+          return true;
         }
-        if (!/[A-Za-z0-9_#!@*?$-]/.test(ch)) {
-          top.seenOp = true;
-        } else if (ch === "-" && i > 0 && s[i - 1] !== "{") {
+        if (ch === "@" && i > 0 && s[i - 1] !== "{") {
+          // Parameter transformation `${VAR@P}` etc. can trigger expansions
+          return true;
+        }
+        if (!/[A-Za-z0-9_#!@*?$-]/.test(ch) || (ch === "-" && i > 0 && s[i - 1] !== "{")) {
           top.seenOp = true;
         }
       }
