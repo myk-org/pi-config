@@ -14,6 +14,8 @@ pi-config/
 │   ├── debugger.md
 │   ├── docker-expert.md
 │   ├── docs-fetcher.md
+│   ├── e2e-test-executor.md
+│   ├── e2e-test-planner.md
 │   ├── ts-expert.md
 │   ├── git-expert.md
 │   ├── conflict-resolver.md

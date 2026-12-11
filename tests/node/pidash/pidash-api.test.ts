@@ -415,15 +415,117 @@ describe("pidash loopback /api/* surface", () => {
 
     const deps = makeBaseDeps(tmpRoot, {
       now: () => now,
+      packageRoot: undefined,
       getPiClients: () => piClients,
       getAsyncAgents: () => reg.agents.values(),
       getSyncAgents: () => [{ id: "sync-1", name: "python-expert", agent: "python-expert", mode: "sync", task: "SECRET_SYNC", cwd: tmpRoot, sessionId: "sess-1", taskId: null, startedAt: now - 4_000, currentTool: "read", text: "" }],
     });
     const router = createPidashApiRouter(deps);
     const agentsRes = await invokeRouter(router, { urlPath: "/api/agents?session=sess-1" });
-    assert.equal(agentsRes.response.json().count, 2);
+    const agentsJson = agentsRes.response.json();
+    assert.equal(agentsJson.count, 2);
     assert.equal(agentsRes.response.bodyText.includes("PRIVATE_OUTPUT"), false);
     assert.equal(agentsRes.response.bodyText.includes("SECRET_TASK"), false);
+
+    // Dynamic catalog of available bundled agents (incl. e2e-test-planner & e2e-test-executor) without systemPrompt leaks
+    const available: Array<{ name: string; description: string; tools: string[]; source: string; systemPrompt?: unknown }> = agentsJson.available;
+    for (const [name, expectedTools] of [
+      ["e2e-test-planner", ["read", "write", "bash"]],
+      ["e2e-test-executor", ["read", "write", "edit", "bash"]],
+    ] as const) {
+      const entry = available.find((a) => a.name === name);
+      assert.ok(entry, `expected ${name} in /api/agents available list`);
+      assert.equal(entry.source, "package");
+      assert.deepEqual(entry.tools, [...expectedTools]);
+      assert.equal(entry.systemPrompt, undefined);
+    }
+
+    // Project override precedence on /api/agents?cwd=... without leaking prompt body
+    const overrideProj = path.join(tmpRoot, "proj-agents-override");
+    fs.mkdirSync(path.join(overrideProj, ".pi", "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(overrideProj, ".pi", "agents", "e2e-test-planner.md"),
+      "---\nname: e2e-test-planner # inline comment\ndescription: >-\n  Project custom\n  folded planner\ntools: [read, write]\n---\n\nSECRET_PROMPT_BODY\n",
+      "utf8",
+    );
+    // Symlink escape inside .pi/agents pointing outside workspace must be ignored
+    const outsideSecret = path.join(tmpRoot, "outside-secret-agent.md");
+    fs.writeFileSync(
+      outsideSecret,
+      "---\nname: escaped-agent\ndescription: Should never appear\ntools: bash\n---\n\nBODY\n",
+      "utf8",
+    );
+    fs.symlinkSync(outsideSecret, path.join(overrideProj, ".pi", "agents", "escaped-agent.md"));
+
+    const overrideRes = await invokeRouter(router, { urlPath: `/api/agents?cwd=${encodeURIComponent(overrideProj)}` });
+    assert.equal(overrideRes.response.statusCode, 200);
+    assert.equal(overrideRes.response.bodyText.includes("SECRET_PROMPT_BODY"), false);
+    const overrideAvail = overrideRes.response.json().available as Array<any>;
+    const overriddenPlanner = overrideAvail.find((a) => a.name === "e2e-test-planner");
+    assert.equal(overriddenPlanner?.source, "project");
+    assert.equal(overriddenPlanner?.description, "Project custom folded planner");
+    assert.deepEqual(overriddenPlanner?.tools, ["read", "write"]);
+    assert.equal(overrideAvail.some((a) => a.name === "escaped-agent"), false);
+
+    // Omitting ?cwd= resolves active session's cwd (not daemon defaultCwd) and honors PI_CODING_AGENT_DIR
+    const customUserAgentDir = path.join(tmpRoot, "custom-agent-dir");
+    fs.mkdirSync(path.join(customUserAgentDir, "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(customUserAgentDir, "agents", "custom-user.md"),
+      "---\nname: custom-user-agent\ndescription: From PI_CODING_AGENT_DIR\ntools:\n  - read\n  - bash\n---\n\nBODY\n",
+      "utf8",
+    );
+    const activeClients = new Map<string, PiClient>();
+    registerPidashSession(activeClients, {}, { sessionId: "sess-active", cwd: overrideProj }, () => {});
+    const activeRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        packageRoot: undefined,
+        defaultCwd: tmpRoot,
+        env: { PI_CODING_AGENT_DIR: customUserAgentDir },
+        getPiClients: () => activeClients,
+        getBind: () => "0.0.0.0",
+      }),
+    );
+    const implicitCwdRes = await invokeRouter(activeRouter, { urlPath: "/api/agents" });
+    const implicitAvail = implicitCwdRes.response.json().available as Array<any>;
+    assert.equal(implicitAvail.find((a) => a.name === "e2e-test-planner")?.source, "project");
+    assert.deepEqual(implicitAvail.find((a) => a.name === "custom-user-agent")?.tools, ["read", "bash"]);
+
+    // Non-loopback remote caller never sees user or project agents (even for an active session cwd)
+    const remoteRes = await invokeRouter(activeRouter, {
+      urlPath: `/api/agents?cwd=${encodeURIComponent(overrideProj)}`,
+      remoteAddress: "100.64.0.10",
+      host: "100.64.0.1:19190",
+    });
+    assert.equal(remoteRes.response.statusCode, 200);
+    const remoteAvail = remoteRes.response.json().available as Array<any>;
+    assert.equal(remoteAvail.some((a) => a.source !== "package"), false);
+    assert.equal(remoteAvail.some((a) => a.name === "custom-user-agent"), false);
+    assert.equal(remoteAvail.find((a) => a.name === "e2e-test-planner")?.source, "package");
+
+    // Nested workspace inside a git repo selects only the nearest .pi/agents (matching orchestrator runtime)
+    const monoRepo = path.join(tmpRoot, "mono-repo");
+    const pkgDir = path.join(monoRepo, "packages", "web");
+    const deepSub = path.join(pkgDir, "src");
+    fs.mkdirSync(monoRepo, { recursive: true });
+    execFileSync("git", ["init", "-q", monoRepo], { env: isolatedGitEnv() });
+    fs.mkdirSync(path.join(monoRepo, ".pi", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(pkgDir, ".pi", "agents"), { recursive: true });
+    fs.mkdirSync(deepSub, { recursive: true });
+    fs.writeFileSync(
+      path.join(monoRepo, ".pi", "agents", "root-only.md"),
+      "---\nname: root-only-agent\ndescription: Root level only\ntools: read\n---\n\nBODY\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, ".pi", "agents", "pkg-override.md"),
+      "---\nname: pkg-only-agent\ndescription: Nearest package agent\ntools: read\n---\n\nBODY\n",
+      "utf8",
+    );
+    const nestedRes = await invokeRouter(router, { urlPath: `/api/agents?cwd=${encodeURIComponent(deepSub)}` });
+    const nestedAvail = nestedRes.response.json().available as Array<any>;
+    assert.equal(nestedAvail.some((a) => a.name === "pkg-only-agent" && a.source === "project"), true);
+    assert.equal(nestedAvail.some((a) => a.name === "root-only-agent"), false);
 
     const projDir = path.join(tmpRoot, "proj-crons");
     fs.mkdirSync(path.join(projDir, ".pi", "cron"), { recursive: true });

@@ -904,3 +904,12 @@ def test_agent_overrides_drops_invalid_thinking_preserving_siblings(
         result = get_setting("agent_overrides", cwd=_isolated_settings)
     assert result == {"worker": {"provider": "anthropic", "model": "claude-sonnet-4-5"}}
     assert any("agent_overrides_invalid_thinking_dropped" in rec.message for rec in caplog.records)
+
+
+def test_agent_overrides_supports_independent_e2e_testing_specialists(_isolated_settings: Path) -> None:
+    overrides = {
+        "e2e-test-planner": {"provider": "anthropic", "model": "claude-opus-4-6", "thinking": "high"},
+        "e2e-test-executor": {"provider": "openai", "model": "gpt-5", "thinking": "low"},
+    }
+    _write_project_setting(_isolated_settings, "agent_overrides", overrides)
+    assert get_setting("agent_overrides", cwd=_isolated_settings) == overrides

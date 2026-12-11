@@ -862,6 +862,15 @@ describe("assembleRuleText", () => {
 		assert.doesNotMatch(routingOut, /External AI agents/);
 		// No blank line between consecutive table rows
 		assert.doesNotMatch(routingOut, /\|\n\n\|/);
+		const expectedRows: Array<[RegExp, string]> = [
+			[/\|\s*Running existing tests \/ analyzing failures\s*\|\s*`test-runner`/, "test-runner"],
+			[/\|\s*Creating or modifying automated unit\/integration tests\s*\|\s*`test-automator`\s*\|/, "test-automator"],
+			[/\|\s*Creating real E2E test plans \([^)]+\)\s*\|\s*`e2e-test-planner`\s*\|/, "e2e-test-planner"],
+			[/\|\s*Executing real E2E test plans live\s*\|\s*`e2e-test-executor`\s*\|/, "e2e-test-executor"],
+		];
+		for (const [rowRe, agent] of expectedRows) {
+			assert.match(routingOut, rowRe, `missing expected routing table row for ${agent}`);
+		}
 	});
 });
 
