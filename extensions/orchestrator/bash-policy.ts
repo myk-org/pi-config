@@ -10071,15 +10071,18 @@ function evaluatePodmanSandboxRelaxation(
       }
 
       const stageForCd = innerStageKey || stageKey;
-      // Match `!` anywhere in unquoted leading tokens (catches `! cd`, `time ! cd`, `time -p ! cd`) (#1733).
+      // Match `!` anywhere in unquoted leading tokens (catches `! cd`, `time ! cd`, `time -p ! cd`),
+      // and fail closed if the `cd` stage contains any redirect (`<`/`>`) so a leading redirect
+      // like `cd &> /dev/null .pi` can never be mistaken for the destination directory (#1733).
       const isNegatedStage = tokenizeSandboxWords(stageForCd).some((w) => !w.quoted && w.value === "!");
+      const hasRedirInCd = /[<>]/.test(stageForCd);
       const cdUpdate = updateCwdFromStage(stageForCd, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
       if (stages.length === 1) {
         // Only trust a `cd` destination for the next chained command when separated by `&&`,
-        // not negated (`! cd`), not entered via an `||` fallback branch, and not in a command with `&` (#1733).
+        // not negated (`! cd`), without redirects, not entered via an `||` fallback branch, and not in a command with `&` (#1733).
         if (
           cdUpdate.isSimpleCd &&
-          (isNegatedStage || hasBackgroundJob || prevSeparator === "||" || (chainSpan.separator !== "" && chainSpan.separator !== "&&"))
+          (isNegatedStage || hasRedirInCd || hasBackgroundJob || prevSeparator === "||" || (chainSpan.separator !== "" && chainSpan.separator !== "&&"))
         ) {
           cwdStack[cwdStack.length - 1] = null;
         } else {
