@@ -736,10 +736,27 @@ const SHELL_META_RE = /[*?[\]$`{]/;
  *  can never hide a symlink traversal back into the checkout. */
 const HAS_PARENT_REF_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 
-function isStrictlyOutsideRoot(candidate: string, realRoot: string): boolean {
-  const rel = relative(realRoot, candidate);
-  const outside = rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
-  return outside && candidate !== realRoot && !realRoot.startsWith(dirPrefix(candidate));
+/**
+ * Whether a canonically resolved path targets files tracked by Trail:
+ *  1. `resolvedPath` is `realRoot` or an ancestor of `realRoot` (searching it walks into the checkout), OR
+ *  2. `resolvedPath` lies inside `realRoot` and matches `mapPaths` directly or as an ancestor directory.
+ *
+ * Every other resolved path (outside checkout, unindexed file/dir, or missing path inside checkout
+ * with zero `mapPaths` entries at or beneath it) returns `false` and does not trigger the gate.
+ */
+export function targetsTrailMap(resolvedPath: string, realRoot: string, mapPaths: ReadonlySet<string>): boolean {
+  const target = resolve(resolvedPath);
+  const canonicalRoot = resolve(realRoot);
+  if (target === canonicalRoot || canonicalRoot.startsWith(dirPrefix(target))) return true;
+  const rel = relative(canonicalRoot, target);
+  if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return false;
+  const inside = rel.split(sep).join("/");
+  if (mapPaths.has(inside)) return true;
+  const prefix = `${inside}/`;
+  for (const mapped of mapPaths) {
+    if (mapped.startsWith(prefix)) return true;
+  }
+  return false;
 }
 
 /** Resolve an ENOENT target by walking up to its nearest existing ancestor, resolving symlinks
@@ -771,14 +788,13 @@ function resolveMissingPath(absolute: string): string | null {
 }
 
 /**
- * A search that only touches files this map does not index cannot be answered by
+ * A search that only touches paths outside Trail's map cannot be answered by
  * Trail, so blocking it would force a pointless `trail_*` call. Every path operand
- * must resolve to an unindexed file or empty-of-map directory inside this checkout,
- * or strictly outside the checkout (neither the root nor an ancestor of it). Missing
- * paths whose nearest-existing-ancestor resolution is strictly outside the checkout
- * are exempted (`outside_checkout_missing`); missing paths inside the checkout,
- * dangling symlinks, symlinks targeting the checkout, `..` missing paths, mixed-quote
- * or unquoted-escape missing paths, and shell-metacharacter paths stay fail-closed.
+ * is resolved canonically (or via nearest existing ancestor on ENOENT) and tested
+ * with `targetsTrailMap`: only operands hitting `realRoot`/an ancestor, a mapped
+ * path (or directory above one), or statically unknowable syntax (unclosed quotes,
+ * active shell expansions, `..` over missing paths, dangling symlinks, unquoted
+ * quotes/escapes on missing paths, non-ENOENT errors) keep the gate armed.
  */
 function exemptSegment(
   search: { binary: string; operands: SearchOperand[]; patternFromFlag: boolean; unclosedQuote: boolean },
@@ -821,14 +837,12 @@ function exemptSegment(
     // `/tmp/ext/link-into-repo/../auth.ts`) resolves through the symlink rather than being
     // collapsed lexically by JavaScript realpathSync / path.resolve on Node 22.
     const rawTarget = isAbsolute(expanded) ? expanded : `${dirPrefix(base)}${expanded}`;
-    let real: string;
-    let info;
+    let resolved: string | null = null;
     try {
-      real = realpathSync.native(rawTarget);
-      info = statSync(real);
+      resolved = realpathSync.native(rawTarget);
     } catch (err) {
       // Unquoted quotes or (in bash) unquoted backslashes mean the shell will rewrite this
-      // operand before invoking the search binary, so never grant a missing-path exemption.
+      // operand before invoking the search binary, so never grant a missing-path resolution.
       const hasUnquotedShellSyntax = operand.quote === null && (shell === "powershell" ? /["']/.test(expanded) : /[\\"']/.test(expanded));
       if (
         (err as NodeJS.ErrnoException)?.code === "ENOENT" &&
@@ -837,25 +851,12 @@ function exemptSegment(
         !HAS_PARENT_REF_RE.test(expanded) &&
         !hasUnquotedShellSyntax
       ) {
-        const resolved = resolveMissingPath(resolve(base, expanded));
-        if (resolved !== null && isStrictlyOutsideRoot(resolved, realRoot)) {
-          return verdict(path, true, "outside_checkout_missing");
-        }
+        resolved = resolveMissingPath(resolve(base, expanded));
       }
-      return verdict(path, false, "unresolvable"); // missing or unreadable: keep the gate
     }
-    const rel = relative(realRoot, real);
-    const outside = rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
-    if (outside) return verdict(path, real !== realRoot && !realRoot.startsWith(dirPrefix(real)), "outside_checkout");
-    if (real === realRoot) return verdict(path, false, "checkout_root");
-    const inside = rel.split(sep).join("/");
-    if (mapPaths.has(inside)) return verdict(path, false, "indexed_file");
-    if (info.isFile()) return verdict(path, true, "unindexed_file");
-    if (!info.isDirectory()) return verdict(path, true, "not_a_directory");
-    for (const mapped of mapPaths) {
-      if (mapped === inside || mapped.startsWith(`${inside}/`)) return verdict(path, false, "mapped_beneath");
-    }
-    return verdict(path, true, "map_holds_nothing"); // no retrieval could replace this search
+    if (resolved === null) return verdict(path, false, "unresolvable");
+    const targeted = targetsTrailMap(resolved, realRoot, mapPaths);
+    return verdict(path, !targeted, targeted ? "targets_trail_map" : "outside_trail_map");
   });
 }
 function searchTool(event: any, logger: Logger = log): boolean {

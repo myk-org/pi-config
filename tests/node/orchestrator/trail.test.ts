@@ -379,3 +379,72 @@ describe("Trail savings persistence, build locking, child dirty signals, and wir
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
+
+describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
+  it("blocks only operands targeting realRoot, ancestors, mapPaths, or statically unknowable paths", () => {
+    const root = makeTempDir("trail-1735-root-");
+    const sibling = makeTempDir("trail-1735-sibling-");
+    const home = makeTempDir("trail-1735-home-");
+    const restoreHome = withIsolatedHome(home);
+    const mapPaths = new Set(["src/auth.ts", "src/deleted-indexed.ts", "pkg/removed/index.ts"]);
+    try {
+      mkdirSync(join(root, "src"), { recursive: true });
+      writeFileSync(join(root, "src/auth.ts"), "export const auth = 1;\n");
+      mkdirSync(join(home, ".pi/agent/npm/node_modules/pi-orchestrator-config"), { recursive: true });
+      mkdirSync(join(home, ".pi/agent/extensions"), { recursive: true });
+      symlinkSync(join(root, "src/auth.ts"), join(sibling, "link-auth.ts"));
+      symlinkSync(root, join(sibling, "back-link"));
+      symlinkSync(join(root, "src/does-not-exist.ts"), join(sibling, "dangling"));
+
+      const predicateCases: Array<[string, boolean, string]> = [
+        [root, true, "checkout root"],
+        [dirname(root), true, "ancestor of checkout root"],
+        [join(root, "src/auth.ts"), true, "exact mapPath"],
+        [join(root, "src"), true, "ancestor dir of mapPath"],
+        [join(root, "pkg/removed"), true, "missing dir with mapped child"],
+        [join(root, "src2"), false, "prefix-similar unindexed dir"],
+        [join(root, ".pi/extensions"), false, "missing unindexed internal dir"],
+        [join(sibling, "other.ts"), false, "outside checkout"],
+      ];
+      for (const [resolvedPath, expected, label] of predicateCases) {
+        assert.equal(trail.targetsTrailMap(resolvedPath, root, mapPaths), expected, `targetsTrailMap: ${label}`);
+      }
+
+      const searchCases: Array<[string, boolean, string]> = [
+        [
+          `rg -L -n -g '*.{ts,js,mjs}' "skill-maintenance" ~/.pi/agent/npm/node_modules/pi-orchestrator-config/ ~/.pi/agent/extensions/ ~/.pi/agent/git/ .pi/extensions/ 2>/dev/null | head -30`,
+          true,
+          "exact #1735 repro with mixed external and missing .pi/extensions/",
+        ],
+        [`rg "needle" .pi/extensions/`, true, "missing internal unindexed path"],
+        [`rg "needle" nonexistent/nested/dir/`, true, "missing nested internal unindexed path"],
+        [`rg "needle" ${sibling} .pi/extensions/`, true, "mixed external and missing internal unindexed paths"],
+        [`rg "needle" src/deleted-indexed.ts`, false, "missing internal path present in mapPaths"],
+        [`rg "needle" pkg/removed`, false, "missing internal dir with mapPaths beneath"],
+        [`rg "needle" src/auth.ts`, false, "existing indexed file"],
+        [`rg "needle" src`, false, "existing indexed dir"],
+        [`rg "needle" .`, false, "checkout root"],
+        [`rg "needle" ..`, false, "ancestor of checkout root"],
+        [`rg "needle" ${sibling}/link-auth.ts`, false, "symlink into checkout targeting indexed file"],
+        [`rg "needle" ${sibling}/back-link/src/deleted-indexed.ts`, false, "symlink into checkout with missing indexed tail"],
+        [`rg "needle" ${sibling}/dangling`, false, "dangling symlink"],
+        [`rg "needle" .pi/missing/../src/auth.ts`, false, "parent traversal over missing path"],
+        [`rg "needle" src/*`, false, "active unquoted glob"],
+        [`rg "needle" "$DIR"`, false, "double-quoted variable expansion"],
+        [`rg "unclosed .pi/extensions/`, false, "unclosed quote"],
+        [`rg "needle" ""${root}/src/auth.ts`, false, "unquoted quote on missing path"],
+        [`rg "needle" .pi/ext\\ensions/`, false, "unquoted escape on missing path"],
+        [`git -C ${root} grep needle`, false, "git -C into checkout"],
+        [`rg "needle" .pi/extensions/ | rg "secret" src/auth.ts`, false, "pipeline stage targeting indexed path"],
+      ];
+      for (const [cmd, expected, label] of searchCases) {
+        assert.equal(trail.unindexedSearch(cmd, mapPaths, root, silentLogger), expected, `unindexedSearch: ${label} (${cmd})`);
+      }
+    } finally {
+      restoreHome();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(sibling, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
