@@ -34,6 +34,7 @@ import {
   evaluateCwdBoundaryAccess,
   probeBwrapCapabilities,
   resolveCwdBoundaryRoot,
+  syncExistingOutsideSymlinksToAllowlist,
 } from "./cwd-boundary.js";
 import { executeAction, loadEnforcedEntries, matchBashCommand, matchToolCall } from "./enforcement-rules.js";
 import {
@@ -90,11 +91,39 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     cachedTrailerSelection = null;
     // Prime the monotonic restricted_folders floor at session start before any tool runs.
     loadRestrictedFolders(ctx.cwd);
+    if (ctx.hasUI && process.env.NODE_TEST_CONTEXT === undefined) {
+      try {
+        syncExistingOutsideSymlinksToAllowlist(ctx.cwd, { interactive: true });
+      } catch (err) {
+        log.warn("outside_symlinks_sync_failed", {
+          cwd: ctx.cwd,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     if (getSetting(ctx.cwd, "comment_signature")) {
       const modelId = resolveCommentSignatureModelId((ctx as any).model?.id);
       process.env.PI_COMMENT_SIGNATURE = `Assisted-by: PI (${modelId})`;
     } else {
       delete process.env.PI_COMMENT_SIGNATURE;
+    }
+  });
+
+  // Also sync existing escaping symlinks immediately when `outside_cwd_access` is switched
+  // to `ask` or `deny` mid-session via `/pi-config-settings` or `settings_set`.
+  pi.events?.on?.("orchestrator:settings-changed", (data: unknown) => {
+    if (process.env.NODE_TEST_CONTEXT !== undefined) return;
+    if (!data || typeof data !== "object") return;
+    const payload = data as { key?: unknown; cwd?: unknown };
+    if (payload.key !== "outside_cwd_access" || typeof payload.cwd !== "string" || !payload.cwd) return;
+    if (resolveEffectiveOutsideCwdAccess(payload.cwd) === "allow") return;
+    try {
+      syncExistingOutsideSymlinksToAllowlist(payload.cwd, { interactive: true });
+    } catch (err) {
+      log.warn("outside_symlinks_sync_on_setting_change_failed", {
+        cwd: payload.cwd,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   });
 

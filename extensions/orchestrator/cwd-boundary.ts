@@ -17,7 +17,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { constants as fsConstants, existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import { constants as fsConstants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants, homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -310,6 +310,176 @@ export interface EscapingSymlinkInfo {
   symlinkPath: string;
   /** Canonical resolved target of that symlink outside `boundaryRoot`. */
   canonicalLinkTarget: string;
+}
+
+const SYMLINK_SCAN_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  "venv",
+  ".worktrees",
+  ".tox",
+  ".mypy_cache",
+  ".pytest_cache",
+  ".ruff_cache",
+  "__pycache__",
+  "dist",
+  "build",
+  ".next",
+  "target",
+]);
+
+const DEFAULT_SYMLINK_SCAN_MAX_DEPTH = 8;
+const DEFAULT_SYMLINK_SCAN_MAX_ENTRIES = 10_000;
+
+/**
+ * Scan `cwd` (bounded walk, skipping heavy/ephemeral dirs including `.pi/tmp`) for symlinks
+ * whose canonical target resolves outside the working-directory boundary root.
+ * Never follows symlinked directories and skips dangling/unreadable symlinks.
+ */
+export function scanEscapingSymlinksInCwd(
+  cwd: string,
+  options?: { maxDepth?: number; maxEntries?: number; env?: NodeJS.ProcessEnv; homeDir?: string },
+): EscapingSymlinkInfo[] {
+  const env = options?.env ?? process.env;
+  const homeDir = options?.homeDir ?? homedir();
+  const boundaryRoot = resolveCwdBoundaryRoot(cwd, env);
+  const canonicalRoot = resolveCanonicalPath(boundaryRoot, boundaryRoot, homeDir);
+  const maxDepth = options?.maxDepth ?? DEFAULT_SYMLINK_SCAN_MAX_DEPTH;
+  const maxEntries = options?.maxEntries ?? DEFAULT_SYMLINK_SCAN_MAX_ENTRIES;
+
+  const found: EscapingSymlinkInfo[] = [];
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: boundaryRoot, depth: 0 }];
+  let scanned = 0;
+
+  while (queue.length > 0 && scanned < maxEntries) {
+    const current = queue.shift()!;
+    let entries;
+    try {
+      entries = readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (scanned >= maxEntries) break;
+      scanned++;
+      const name = entry.name;
+      const fullPath = join(current.dir, name);
+      const rel = relative(boundaryRoot, fullPath);
+      const relPosix = rel.split(sep).join("/");
+
+      if (entry.isSymbolicLink()) {
+        let canonicalTarget: string;
+        try {
+          canonicalTarget = realpathSync(fullPath);
+        } catch {
+          continue; // skip broken/dangling symlinks
+        }
+        if (!isPathInsideFolder(canonicalTarget, canonicalRoot)) {
+          found.push({ symlinkPath: relPosix, canonicalLinkTarget: canonicalTarget });
+        }
+        continue; // never recurse into symlink targets
+      }
+
+      if (entry.isDirectory()) {
+        if (current.depth >= maxDepth) continue;
+        if (SYMLINK_SCAN_SKIP_DIRS.has(name)) continue;
+        if (relPosix === ".pi/tmp" || relPosix.startsWith(".pi/tmp/")) continue;
+        queue.push({ dir: fullPath, depth: current.depth + 1 });
+      }
+    }
+  }
+
+  found.sort((a, b) => a.symlinkPath.localeCompare(b.symlinkPath));
+  return found;
+}
+
+export interface SyncOutsideSymlinksResult {
+  added: string[];
+  total: number;
+  skippedReason?: string;
+}
+
+/**
+ * Populate existing escaping symlinks inside `cwd` into untracked project
+ * `outside_symlinks_cwd_allowlist` as target-pinned `<rel-path> -> <real-target>` entries.
+ *
+ * Security invariants:
+ * - Only runs in interactive host sessions (never in `PI_SUBAGENT_CHILD=1`,
+ *   `PI_COMS_SUPERVISED_PEER=1`, or headless runs).
+ * - Only writes when `projectSettingsTrust(cwd) === "untracked"` (never mutates tracked
+ *   settings or pollutes global settings with repo-relative paths).
+ * - Preserves existing pins: if a symlink path is already recorded in project or global
+ *   `outside_symlinks_cwd_allowlist` (even pinned to a different target after repointing),
+ *   it is NEVER overwritten or duplicated on reload.
+ */
+export function syncExistingOutsideSymlinksToAllowlist(
+  cwd: string,
+  options?: {
+    interactive?: boolean;
+    env?: NodeJS.ProcessEnv;
+    homeDir?: string;
+    log?: Logger;
+    maxDepth?: number;
+    maxEntries?: number;
+  },
+): SyncOutsideSymlinksResult {
+  const env = options?.env ?? process.env;
+  const homeDir = options?.homeDir ?? homedir();
+  const log = options?.log ?? defaultLog;
+
+  if (env.PI_SUBAGENT_CHILD === "1" || env.PI_COMS_SUPERVISED_PEER === "1" || options?.interactive === false) {
+    return { added: [], total: 0, skippedReason: "non_interactive" };
+  }
+
+  const trust = projectSettingsTrust(cwd);
+  if (trust !== "untracked") {
+    log.debug("outside_symlinks_sync_skipped_untrusted", { cwd, trust });
+    return { added: [], total: 0, skippedReason: `trust_${trust}` };
+  }
+
+  const discovered = scanEscapingSymlinksInCwd(cwd, {
+    maxDepth: options?.maxDepth,
+    maxEntries: options?.maxEntries,
+    env,
+    homeDir,
+  });
+
+  const layers = getCachedSettingsLayers(cwd, { verifyFresh: true });
+  const currentProject = stringListOf((layers.project as Record<string, unknown>).outside_symlinks_cwd_allowlist);
+  const currentGlobal = stringListOf((layers.global as Record<string, unknown>).outside_symlinks_cwd_allowlist);
+
+  if (discovered.length === 0) {
+    return { added: [], total: currentProject.length };
+  }
+
+  const boundaryRoot = resolveCwdBoundaryRoot(cwd, env);
+  const knownLinkPaths = new Set<string>();
+  for (const raw of [...currentProject, ...currentGlobal]) {
+    const parsed = parseSymlinkAllowEntry(raw, cwd, boundaryRoot, homeDir);
+    if (parsed) knownLinkPaths.add(parsed.lexicalLinkPath);
+  }
+
+  const added: string[] = [];
+  for (const sym of discovered) {
+    const lexicalLinkPath = resolve(boundaryRoot, sym.symlinkPath);
+    if (knownLinkPaths.has(lexicalLinkPath)) continue;
+    knownLinkPaths.add(lexicalLinkPath);
+    added.push(`${sym.symlinkPath} -> ${sym.canonicalLinkTarget}`);
+  }
+
+  if (added.length === 0) {
+    return { added: [], total: currentProject.length };
+  }
+
+  const merged = [...currentProject, ...added];
+  const res = updateSetting(cwd, "project", "outside_symlinks_cwd_allowlist", merged);
+  if (!res.ok) {
+    log.warn("outside_symlinks_sync_persist_failed", { cwd, count: added.length, error: res.error });
+    return { added: [], total: currentProject.length, skippedReason: res.error ?? "persist_failed" };
+  }
+  log.info("outside_symlinks_auto_populated", { cwd, addedCount: added.length, total: merged.length });
+  return { added, total: merged.length };
 }
 
 /**

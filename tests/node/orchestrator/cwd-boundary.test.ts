@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
@@ -28,6 +28,8 @@ import {
   resolveCwdBoundaryRoot,
   resolveWorktreeGitCommonDir,
   scanBashOutsideCwdTargets,
+  scanEscapingSymlinksInCwd,
+  syncExistingOutsideSymlinksToAllowlist,
 } from "../../../extensions/orchestrator/cwd-boundary.js";
 import {
   clearSettingsCache,
@@ -426,6 +428,65 @@ describe("evaluateCwdBoundaryAccess (ask mode, headless fail-closed, session gra
       assert.ok(loaded.outsidePaths.includes(otherOutside));
       assert.ok(loaded.outsidePaths.includes(join(sibling, "secret.txt")));
       assert.ok(loaded.outsideSymlinks.includes(`my-link -> ${sibling}`));
+    } finally {
+      restoreHome();
+      clearSettingsCache();
+    }
+  });
+
+  it("auto-populates existing escaping symlinks into outside_symlinks_cwd_allowlist without overwriting pins on repoint", () => {
+    const { dir, home, repo, sibling } = setupSandbox();
+    const otherOutside = join(dir, "other-outside");
+    mkdirSync(otherOutside, { recursive: true });
+    writeFileSync(join(otherOutside, "secret.txt"), "repointed");
+
+    // Escaping symlink (should be discovered & pinned), internal symlink, broken symlink, and .pi/tmp symlink (all skipped)
+    mkdirSync(join(repo, ".pi", "skills"), { recursive: true });
+    mkdirSync(join(repo, ".pi", "tmp"), { recursive: true });
+    mkdirSync(join(repo, "node_modules"), { recursive: true });
+    symlinkSync(sibling, join(repo, ".pi", "skills", "ext-skill"));
+    symlinkSync(join(repo, "inside.txt"), join(repo, "internal-link.txt"));
+    symlinkSync(join(dir, "does-not-exist"), join(repo, "broken-link"));
+    symlinkSync(sibling, join(repo, ".pi", "tmp", "scratch-link"));
+    symlinkSync(sibling, join(repo, "node_modules", "ignored-link"));
+
+    const found = scanEscapingSymlinksInCwd(repo, { homeDir: home });
+    assert.deepEqual(found, [{ symlinkPath: ".pi/skills/ext-skill", canonicalLinkTarget: sibling }]);
+
+    const restoreHome = withIsolatedHome(home);
+    try {
+      clearSettingsCache();
+      // Non-interactive / subagent / supervised peer must never mutate settings
+      assert.equal(
+        syncExistingOutsideSymlinksToAllowlist(repo, { interactive: false, homeDir: home }).skippedReason,
+        "non_interactive",
+      );
+      assert.equal(
+        syncExistingOutsideSymlinksToAllowlist(repo, {
+          interactive: true,
+          env: { PI_COMS_SUPERVISED_PEER: "1" },
+          homeDir: home,
+        }).skippedReason,
+        "non_interactive",
+      );
+
+      // Interactive startup/reload populates target-pinned entry
+      const first = syncExistingOutsideSymlinksToAllowlist(repo, { interactive: true, env: {}, homeDir: home });
+      assert.deepEqual(first.added, [`.pi/skills/ext-skill -> ${sibling}`]);
+      assert.equal(first.total, 1);
+
+      // Idempotent on repeat reload
+      const second = syncExistingOutsideSymlinksToAllowlist(repo, { interactive: true, env: {}, homeDir: home });
+      assert.deepEqual(second.added, []);
+      assert.equal(second.total, 1);
+
+      // Anti-repoint: repointing the symlink + reloading must NOT overwrite or duplicate the original pin
+      unlinkSync(join(repo, ".pi", "skills", "ext-skill"));
+      symlinkSync(otherOutside, join(repo, ".pi", "skills", "ext-skill"));
+      const afterRepoint = syncExistingOutsideSymlinksToAllowlist(repo, { interactive: true, env: {}, homeDir: home });
+      assert.deepEqual(afterRepoint.added, []);
+      const loaded = loadOutsideCwdAllowlists(repo);
+      assert.deepEqual(loaded.outsideSymlinks, [`.pi/skills/ext-skill -> ${sibling}`]);
     } finally {
       restoreHome();
       clearSettingsCache();
