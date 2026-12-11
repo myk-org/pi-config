@@ -530,7 +530,8 @@ describe("helpers & real bwrap write-only kernel containment", () => {
     assert.ok(args.includes(sibling));
     assert.equal(scanBashOutsideCwdTargets("echo ok > /tmp/outside.txt", repo, repo, home).targets.length, 1);
     assert.equal(scanBashOutsideCwdTargets('rg -n "/var/tmp" inside.txt', repo, repo, home).targets.length, 0);
-    assert.equal(scanBashOutsideCwdTargets('rg -n "/var/tmp" /etc/hosts', repo, repo, home).targets.length, 1);
+    assert.equal(scanBashOutsideCwdTargets('rtk rg -n "/var/tmp" inside.txt', repo, repo, home).targets.length, 0);
+    assert.equal(scanBashOutsideCwdTargets('rtk rg -n "/var/tmp" /etc/hosts', repo, repo, home).targets[0]?.path, "/etc/hosts");
   });
 
   it("blocks a script written inside cwd from modifying files outside cwd via Linux bwrap kernel containment", async (t) => {
