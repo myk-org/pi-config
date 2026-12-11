@@ -1605,6 +1605,12 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
   if (existsSync("/var/tmp")) {
     args.push("--tmpfs", "/var/tmp");
   }
+  // In unprivileged bwrap user namespaces, root-owned drop-ins under /etc/ssh/ssh_config.d
+  // appear owned by nobody (65534), causing OpenSSH Include permission checks to reject
+  // `git fetch`/`git push` over SSH. Shadowing the drop-in dir keeps ~/.ssh/config working.
+  if (existsSync("/etc/ssh/ssh_config.d")) {
+    args.push("--tmpfs", "/etc/ssh/ssh_config.d");
+  }
 
   // Ephemeral copy-on-write overlays for package manager caches so uv/npm work read-only on host
   if (opts.overlaySupported) {
