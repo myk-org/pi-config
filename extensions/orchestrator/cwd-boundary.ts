@@ -1826,10 +1826,11 @@ function tokenizeSshIncludeArgs(raw: string): string[] {
       i = end + 1;
     } else {
       let start = i;
-      while (i < raw.length && !/\s/.test(raw[i]!) && raw[i] !== "#") i++;
+      // OpenSSH recognizes `#` as a comment only at token start (checked above),
+      // so `#` inside an unquoted pathname is a literal filename character (#1732).
+      while (i < raw.length && !/\s/.test(raw[i]!)) i++;
       const tok = raw.slice(start, i);
       if (tok) tokens.push(tok);
-      if (i < raw.length && raw[i] === "#") break;
     }
   }
   return tokens;
@@ -2189,20 +2190,18 @@ export function createBwrapBashOperations(opts: {
         if (sshConfigBindDir) {
           try { rmSync(sshConfigBindDir, { recursive: true, force: true }); } catch { /* ignore */ }
         }
+        // Only remove an ephemeral empty `.pi` mountpoint directly under `canonBoundary`
+        // (which is itself the bwrap `--bind` mountpoint root and cannot be swapped for a
+        // symlink by any contained process — zero ancestor-swap TOCTOU) (#1732).
         const canonBoundary = resolveCanonicalPath(opts.boundaryRoot, opts.boundaryRoot, homeDir);
-        for (const mp of ephemeralPiMountpoints) {
-          if (!preExistingPiDirs.has(mp)) {
-            try {
-              const mpLstat = lstatSync(mp);
-              if (mpLstat.isSymbolicLink() || !mpLstat.isDirectory()) continue;
-              const parentReal = realpathSync(dirname(mp));
-              const mpReal = realpathSync(mp);
-              if (!isPathInsideFolder(parentReal, canonBoundary) || !isPathInsideFolder(mpReal, canonBoundary)) {
-                continue;
-              }
-              rmdirSync(mp);
-            } catch { /* non-empty, already gone, or still mounted */ }
-          }
+        const rootPiMountpoint = join(canonBoundary, ".pi");
+        if (ephemeralPiMountpoints.includes(rootPiMountpoint) && !preExistingPiDirs.has(rootPiMountpoint)) {
+          try {
+            const mpLstat = lstatSync(rootPiMountpoint);
+            if (!mpLstat.isSymbolicLink() && mpLstat.isDirectory()) {
+              rmdirSync(rootPiMountpoint);
+            }
+          } catch { /* non-empty, already gone, or still mounted */ }
         }
       }
     },
