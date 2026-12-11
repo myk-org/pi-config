@@ -9790,7 +9790,7 @@ function evaluatePodmanSandboxRelaxation(
   const { home, protectedComsRoots, workspaceMountRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
 
   const chainSpans: Array<{ start: number; end: number; separator: string }> = [];
-  const chainSepRe = /\n|;|&&|(?<!>)&|\|\|/g;
+  const chainSepRe = /\n|;|&&|(?<![<>])&|\|\|/g;
   let chainCursor = 0;
   let chainMatch: RegExpExecArray | null;
   while ((chainMatch = chainSepRe.exec(normalized)) !== null) {
@@ -9954,6 +9954,15 @@ function evaluatePodmanSandboxRelaxation(
       for (const seg of groupRedirectSegments) {
         const outerIdx = Math.max(0, cwdStack.length - 1 - seg.poppedCount);
         const outerCtx: SandboxCheckCtx = { ...stageCtx, effectiveCwd: cwdStack[outerIdx] ?? null };
+        // Reject process substitutions (`<(...)`, `>(...)`) and here-strings (`<<<`) before normalizing
+        // so neither `<<<` nor `<(` gets split into separate tokens (#1733).
+        if (/(?:<<<|[<>]\()/.test(seg.text)) {
+          return {
+            kind: "block_protected",
+            reason: `process substitution or here-string in subshell group redirect: ${seg.text}`,
+            rules: matchedRules.length > 0 ? matchedRules.map((r) => r.label) : ["subshell redirect"],
+          };
+        }
         let normRedirText = "";
         let q: "'" | '"' | null = null;
         let atWordStart = true;
