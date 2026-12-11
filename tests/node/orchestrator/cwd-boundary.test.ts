@@ -503,23 +503,49 @@ describe("helpers & real bwrap write-only kernel containment", () => {
     const mainGit = join(dir, "main-repo", ".git");
     const wtGitDir = join(mainGit, "worktrees", "wt1");
     const wt = join(dir, "wt1");
+    mkdirSync(join(mainGit, "objects"), { recursive: true });
+    mkdirSync(join(mainGit, "refs"), { recursive: true });
+    writeFileSync(join(mainGit, "HEAD"), "ref: refs/heads/main\n");
     mkdirSync(wtGitDir, { recursive: true });
     mkdirSync(wt, { recursive: true });
+    writeFileSync(join(wtGitDir, "HEAD"), "ref: refs/heads/wt1\n");
+    writeFileSync(join(wtGitDir, "gitdir"), `${join(wt, ".git")}\n`);
     writeFileSync(join(wtGitDir, "commondir"), "../..\n");
     writeFileSync(join(wt, ".git"), `gitdir: ${wtGitDir}\n`);
 
     assert.equal(resolveWorktreeGitCommonDir(wt, home), mainGit);
+
+    // Crafted .git pointing to a non-git external directory must be rejected (#1732)
+    const fakeWt = join(dir, "fake-wt");
+    mkdirSync(fakeWt, { recursive: true });
+    writeFileSync(join(fakeWt, ".git"), `gitdir: ${sibling}\n`);
+    assert.equal(resolveWorktreeGitCommonDir(fakeWt, home), null);
+
     assert.equal(
       resolveCwdBoundaryRoot(join(repo, "sub"), { PI_SUBAGENT_CHILD: "1", PI_CWD_BOUNDARY_ROOT: repo }, home),
       repo,
     );
+    assert.equal(
+      resolveCwdBoundaryRoot(join(repo, "sub"), { PI_COMS_SUPERVISED_PEER: "1", PI_CWD_BOUNDARY_ROOT: repo }, home),
+      repo,
+    );
     assert.equal(isReadOnlyPiInternalPath("/tmp/pi-bash-abc123.log", {}, home), true);
+    assert.equal(
+      isReadOnlyPiInternalPath(join(home, ".pi", "agent", "npm", "node_modules", "@earendil-works", "pi-coding-agent", "docs", "extensions.md"), {}, home),
+      true,
+    );
     assert.equal(isReadOnlyPiInternalPath(join(sibling, "secret.txt"), {}, home), false);
 
+    // Missing approved file must NOT bind its parent directory writable; project settings file is re-locked --ro-bind
+    mkdirSync(join(wt, ".pi"), { recursive: true });
+    const policyFile = join(wt, ".pi", "pi-config-settings.json");
+    writeFileSync(policyFile, JSON.stringify({ outside_cwd_access: "deny" }));
+    const missingParent = join(dir, "never-bind-parent");
+    mkdirSync(missingParent, { recursive: true });
     const args = buildBwrapArgs({
       boundaryRoot: wt,
       cwd: wt,
-      writablePaths: [sibling],
+      writablePaths: [sibling, join(missingParent, "new-file.txt")],
       homeDir: home,
       overlaySupported: false,
     });
@@ -528,6 +554,14 @@ describe("helpers & real bwrap write-only kernel containment", () => {
     assert.ok(args.includes(wt));
     assert.ok(args.includes(mainGit));
     assert.ok(args.includes(sibling));
+    assert.equal(args.includes(missingParent), false, "must not bind parent dir of non-existent approved file");
+    const roIdx = args.lastIndexOf(policyFile);
+    assert.ok(roIdx > 0 && args[roIdx - 2] === "--ro-bind", "project settings file must be re-bound --ro-bind");
+
+    // Bare escaping symlink + dynamic redirect target caught by static bash scanner
+    symlinkSync(sibling, join(repo, "bare_escape_link"));
+    assert.equal(scanBashOutsideCwdTargets("cat bare_escape_link", repo, repo, home).targets.length, 1);
+    assert.equal(scanBashOutsideCwdTargets('echo hi > "$OUTSIDE_FILE"', repo, repo, home).unresolved.length, 1);
     assert.equal(scanBashOutsideCwdTargets("echo ok > /tmp/outside.txt", repo, repo, home).targets.length, 1);
     assert.equal(scanBashOutsideCwdTargets('rg -n "/var/tmp" inside.txt', repo, repo, home).targets.length, 0);
     assert.equal(scanBashOutsideCwdTargets('rtk rg -n "/var/tmp" inside.txt', repo, repo, home).targets.length, 0);

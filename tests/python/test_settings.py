@@ -40,6 +40,8 @@ def _isolated_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(Path, "home", lambda: home)
     for env_name in ENV_BY_KEY.values():
         monkeypatch.delenv(env_name, raising=False)
+    for boundary_env in ("PI_CWD_BOUNDARY_MODE", "PI_CWD_BOUNDARY_ROOT"):
+        monkeypatch.delenv(boundary_env, raising=False)
     return repo
 
 
@@ -904,3 +906,27 @@ def test_agent_overrides_drops_invalid_thinking_preserving_siblings(
         result = get_setting("agent_overrides", cwd=_isolated_settings)
     assert result == {"worker": {"provider": "anthropic", "model": "claude-sonnet-4-5"}}
     assert any("agent_overrides_invalid_thinking_dropped" in rec.message for rec in caplog.records)
+
+
+def test_outside_cwd_access_uses_most_restrictive_wins_precedence(
+    _isolated_settings: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PI_OUTSIDE_CWD_ACCESS", raising=False)
+    monkeypatch.delenv("PI_CWD_BOUNDARY_MODE", raising=False)
+    monkeypatch.delenv("PI_SUBAGENT_CHILD", raising=False)
+    global_pi = Path.home() / ".pi"
+    global_pi.mkdir(exist_ok=True)
+    global_file = global_pi / "pi-config-settings.json"
+
+    global_file.write_text(json.dumps({"outside_cwd_access": "deny"}), encoding="utf-8")
+    _write_project_setting(_isolated_settings, "outside_cwd_access", "allow")
+    assert get_setting("outside_cwd_access", cwd=_isolated_settings) == "deny"
+
+    global_file.write_text(json.dumps({"outside_cwd_access": "ask"}), encoding="utf-8")
+    _write_project_setting(_isolated_settings, "outside_cwd_access", "allow")
+    assert get_setting("outside_cwd_access", cwd=_isolated_settings) == "ask"
+
+    global_file.write_text(json.dumps({"outside_cwd_access": "allow"}), encoding="utf-8")
+    _write_project_setting(_isolated_settings, "outside_cwd_access", "deny")
+    assert get_setting("outside_cwd_access", cwd=_isolated_settings) == "deny"

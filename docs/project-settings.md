@@ -9,7 +9,13 @@ covers the machinery underneath: the schema source, the CLI, prompt injection, a
 Settings live in `.pi/pi-config-settings.json` at the repository root; a global fallback lives at
 `~/.pi/pi-config-settings.json`. Values resolve project file → environment variable → global file →
 default (`global_only` keys skip the project layer and resolve environment variable → global file →
-default). When a global value is deep-equal to the schema default and neither project nor env
+default). **Security exception (`outside_cwd_access`):** resolves with most-restrictive-wins
+precedence (`deny > ask > allow`) across global and project scopes (and inherited
+`PI_CWD_BOUNDARY_MODE` in subagent/peer children) so a project setting can never weaken a stricter
+global restriction. Its paired allowlists (`outside_cwd_allowlist` for external paths and
+`outside_symlinks_cwd_allowlist` for symlinks inside `cwd`) are terminal-only, agent-edit protected,
+and honor global entries plus **untracked** project settings only (mirroring
+`dangerous_command_allowlist`). When a global value is deep-equal to the schema default and neither project nor env
 overrides it, resolvers report source `D` rather than `G` so TUI/PiDash badges and `only_overrides`
 filters stay focused on real overrides.
 

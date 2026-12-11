@@ -29,6 +29,7 @@ import {
 import {
   clearCwdBoundarySessionGrants,
   collectAllowedBwrapWritablePaths,
+  consumePerCallWritablePaths,
   createBwrapBashOperations,
   ensureBwrapOrPromptInstall,
   evaluateCwdBoundaryAccess,
@@ -377,6 +378,11 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
 
   // ── Memory-based enforcement (tool_result hook) ───────────────────
   pi.on("tool_result", async (event, ctx) => {
+    // Always reclaim any per-call bwrap writable grant if a bash call failed or was blocked
+    // downstream after `evaluateCwdBoundaryAccess` recorded it (#1732).
+    if (typeof (event as any).toolCallId === "string") {
+      consumePerCallWritablePaths((event as any).toolCallId);
+    }
     if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
     const toolName = (event as any).toolName as string;
@@ -689,7 +695,8 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       }
 
       if (!caps.available) {
-        if (!inContainer && mode === "deny") {
+        const isLinux = process.platform === "linux";
+        if (!inContainer && isLinux && mode === "deny") {
           const afkState = getAfkState(ctx);
           const afkSuffix = afkState.afkActive ? `\n\n${buildAfkDeferredApprovalNote(afkState)}` : "";
           const msg =
@@ -703,13 +710,33 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
             isError: true,
           } as any;
         }
+        if (!inContainer && isLinux && mode === "ask" && !bashUi) {
+          const msg =
+            `⛔ outside_cwd_access="ask" cannot run bash without bubblewrap (bwrap) in a headless Linux session ` +
+            `(${caps.reason ?? "unavailable"}). Install bubblewrap or switch outside_cwd_access to "allow".`;
+          log.error("bwrap_unavailable_headless_ask_block", { cwd: activeCwd, reason: caps.reason });
+          return {
+            content: [{ type: "text", text: msg }],
+            details: { error: "bwrap_unavailable" },
+            isError: true,
+          } as any;
+        }
         if (!warnedBwrapUnavailable) {
           warnedBwrapUnavailable = true;
           log.warn("bwrap_unavailable_fallback", {
             mode,
+            platform: process.platform,
             inContainer: Boolean(inContainer),
             reason: caps.reason,
           });
+          if (bashUi) {
+            const detail = inContainer
+              ? "Running inside a container — container isolation replaces host bwrap write containment."
+              : !isLinux
+                ? `Kernel write containment (bwrap) is Linux-only (${process.platform}); tool-layer boundary checks remain active.`
+                : `bubblewrap (bwrap) unavailable (${caps.reason ?? "declined"}) — tool-layer boundary checks remain active without kernel write containment.`;
+            await bashUi.notify(detail, "warning");
+          }
         }
         return createBashToolDefinition(activeCwd).execute(toolCallId, params, signal, onUpdate, ctx);
       }

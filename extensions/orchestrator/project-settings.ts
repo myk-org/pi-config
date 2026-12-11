@@ -1657,7 +1657,8 @@ export function resolveEffectiveOutsideCwdAccess(
     const projectMode = parseOutsideCwdMode((layers.project as Record<string, unknown>).outside_cwd_access) ?? "allow";
     effective = stricterOutsideCwdMode(globalMode, projectMode);
   }
-  const inherited = env.PI_SUBAGENT_CHILD === "1" ? parseOutsideCwdMode(env.PI_CWD_BOUNDARY_MODE) : null;
+  const isInheritedChild = env.PI_SUBAGENT_CHILD === "1" || env.PI_COMS_SUPERVISED_PEER === "1";
+  const inherited = isInheritedChild ? parseOutsideCwdMode(env.PI_CWD_BOUNDARY_MODE) : null;
   if (inherited) {
     effective = stricterOutsideCwdMode(effective, inherited);
   }

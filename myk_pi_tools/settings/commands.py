@@ -822,8 +822,40 @@ def _extract_file_value(source: dict[str, Any], key: str, meta: dict[str, Any]) 
     return value
 
 
+_OUTSIDE_CWD_MODE_RANK: dict[str, int] = {"allow": 0, "ask": 1, "deny": 2}
+
+
+def _resolve_outside_cwd_access(ctx: _SettingsContext) -> str:
+    """Resolve `outside_cwd_access` using most-restrictive-wins precedence (deny > ask > allow)."""
+    meta = SETTINGS_KEYS["outside_cwd_access"]
+    env_val = _resolve_env("outside_cwd_access", meta)
+    if isinstance(env_val, str) and env_val in _OUTSIDE_CWD_MODE_RANK:
+        effective = env_val
+    else:
+        global_val = _extract_file_value(ctx.global_settings, "outside_cwd_access", meta)
+        project_val = _extract_file_value(ctx.project, "outside_cwd_access", meta)
+        g_mode = global_val if isinstance(global_val, str) and global_val in _OUTSIDE_CWD_MODE_RANK else "allow"
+        p_mode = project_val if isinstance(project_val, str) and project_val in _OUTSIDE_CWD_MODE_RANK else "allow"
+        effective = g_mode if _OUTSIDE_CWD_MODE_RANK[g_mode] >= _OUTSIDE_CWD_MODE_RANK[p_mode] else p_mode
+    if os.environ.get("PI_SUBAGENT_CHILD") == "1" or os.environ.get("PI_COMS_SUPERVISED_PEER") == "1":
+        inherited = (os.environ.get("PI_CWD_BOUNDARY_MODE") or "").strip().lower()
+        if (
+            inherited in _OUTSIDE_CWD_MODE_RANK
+            and _OUTSIDE_CWD_MODE_RANK[inherited] > _OUTSIDE_CWD_MODE_RANK[effective]
+        ):
+            effective = inherited
+    return effective
+
+
 def _resolve_key(key: str, ctx: _SettingsContext) -> SettingValue:
-    """Resolve one setting: project (skipped for global_only) → env → global → default."""
+    """Resolve one setting: project (skipped for global_only) → env → global → default.
+
+    Special case: `outside_cwd_access` uses most-restrictive-wins (`deny > ask > allow`)
+    so a project setting can never weaken a stricter global or env restriction.
+    """
+    if key == "outside_cwd_access":
+        return _resolve_outside_cwd_access(ctx)
+
     meta = SETTINGS_KEYS[key]
 
     if not meta.get("global_only"):

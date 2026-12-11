@@ -1127,7 +1127,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
     }
   }
 
-  // ── Rule 2c: ModelRuntime.create(...) without authPath / agentDir ──────
+  // ── Rule 2c: ModelRuntime.create(...) without valid isolated authPath / agentDir ──
   // Without an explicit temp `authPath`, `ModelRuntime.create()` falls back
   // to `~/.pi/agent/auth.json` and creates `<HOME>/.pi/agent/auth.json.lock`
   // inside the user's real home/dotfiles directory (caught by bwrap EROFS).
@@ -1138,7 +1138,13 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
     if (isInsideInlineQuote(codeLines[startLine - 1], colOnLine)) continue;
     const parenIdx = m.index + m[0].length - 1;
     const callArgs = extractBalanced(joined, parenIdx, "(", ")");
-    if (!/\b(?:authPath|agentDir)\s*:/.test(callArgs)) {
+    const propMatch = /(?:^|[{,\s])(authPath|agentDir)\s*:\s*([^,}\n]+)/.exec(callArgs);
+    const propVal = propMatch?.[2]?.trim() ?? "";
+    const missingOrUnset = !propMatch || /^(?:undefined|null|""|''|``)$/.test(propVal);
+    const pointsToRealHome =
+      /\b(?:homedir|os\.homedir)\s*\(\s*\)/.test(propVal) ||
+      JS_HARDCODED_HOME_QUOTED_RE.test(propVal);
+    if (missingOrUnset || pointsToRealHome) {
       addViolation(
         RULES.DIRECT_HOME_IO,
         startLine,
