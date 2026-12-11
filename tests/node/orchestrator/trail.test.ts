@@ -466,11 +466,17 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         [`cd ${sibling}; find . -exec grep needle ${root}/src/auth.ts {} +`, false, "find -exec stays fail-closed even from outside checkout"],
         [`cd ${sibling}; echo hi | find . -exec grep needle ${root}/src/auth.ts {} +`, false, "find -exec in pipeline stage stays fail-closed even from outside checkout"],
         [`find .pi/extensions -name '*.md' "$ACT" grep needle src/auth.ts '{}' +`, false, "find with double-quoted variable in expression stays fail-closed"],
+        [`find .pi/extensions -name '*.md' "$[1+1]" grep needle src/auth.ts '{}' +`, false, "find with Bash arithmetic $[...] expansion stays fail-closed"],
         [`find .pi/extensions -name '*.md' $ACT grep needle src/auth.ts '{}' +`, false, "find with unquoted variable in expression stays fail-closed"],
       ];
       for (const [cmd, expected, label] of searchCases) {
         assert.equal(trail.unindexedSearch(cmd, mapPaths, root, silentLogger, "bash", mapDirs), expected, `unindexedSearch: ${label} (${cmd})`);
       }
+      assert.equal(
+        trail.unindexedSearch(`find .pi/extensions -name '*.md' "$α" grep needle src/auth.ts '{}' +`, mapPaths, root, silentLogger, "powershell", mapDirs),
+        false,
+        "unindexedSearch: PowerShell non-ASCII double-quoted variable stays fail-closed",
+      );
     } finally {
       restoreHome();
       rmSync(root, { recursive: true, force: true });
