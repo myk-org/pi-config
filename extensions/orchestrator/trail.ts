@@ -709,25 +709,34 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
         }
       }
       if (isGrepFamily) {
+        const isRecurseAction = (val: string, rawTok: string): boolean =>
+          hasActiveShellExpansion(rawTok, shell) || (val !== "read" && val !== "skip");
         if (
           value === "--recursive" ||
           value === "--dereference-recursive" ||
-          value === "--directories=recurse" ||
-          ((value === "-d" || value === "--directories") && i + 1 < raw.length && stripOuterQuotes(raw[i + 1]!, shell).value === "recurse")
+          (value.startsWith("--directories=") && isRecurseAction(value.slice("--directories=".length), token)) ||
+          ((value === "-d" || value === "--directories") &&
+            i + 1 < raw.length &&
+            isRecurseAction(stripOuterQuotes(raw[i + 1]!, shell).value, raw[i + 1]!))
         ) {
           recursive = true;
         } else if (!value.startsWith("--") && value.startsWith("-") && value.length > 1) {
           let bundleConsumesNext = false;
           for (let fi = 1; fi < value.length; fi++) {
             const c = value[fi]!;
+            if (c === "e" || c === "f") {
+              patternFromFlag = true;
+              if (fi === value.length - 1) bundleConsumesNext = true;
+              break;
+            }
             if (c === "r" || c === "R") { recursive = true; break; }
             if (c === "d") {
               if (fi === value.length - 1) {
                 bundleConsumesNext = true;
-                if (i + 1 < raw.length && stripOuterQuotes(raw[i + 1]!, shell).value === "recurse") {
+                if (i + 1 < raw.length && isRecurseAction(stripOuterQuotes(raw[i + 1]!, shell).value, raw[i + 1]!)) {
                   recursive = true;
                 }
-              } else if (value.slice(fi + 1) === "recurse") {
+              } else if (isRecurseAction(value.slice(fi + 1), token)) {
                 recursive = true;
               }
               break;
