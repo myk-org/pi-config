@@ -496,6 +496,10 @@ const FIND_ONE_ARG_PREDICATES = new Set([
   "-printf", "-fprint", "-fprint0", "-fls", "-context", "-used",
 ]);
 
+// Characters that start a shell expansion after `$` inside double quotes (Bash/POSIX + PowerShell).
+// A trailing `$` before `"` (e.g. `-regex ".*[.]ts$"`) or non-expansion punctuation is literal.
+const DOUBLE_QUOTE_DOLLAR_EXPANSION_RE = /^[A-Za-z0-9_{(@*#?$!^-]/;
+
 /** True when a raw shell token contains active (unquoted/unescaped) expansion syntax that can
  *  change argv words or execute subcommands (`$`, backticks, unquoted globs/braces). */
 function hasActiveShellExpansion(raw: string, shell: ShellKind): boolean {
@@ -511,7 +515,12 @@ function hasActiveShellExpansion(raw: string, shell: ShellKind): boolean {
       if (backslashEscapes && ch === "\\" && i + 1 < raw.length) { i++; continue; }
       if (!backslashEscapes && ch === "`" && i + 1 < raw.length) { i++; continue; }
       if (ch === '"') { quote = null; continue; }
-      if (ch === "$" || (backslashEscapes && ch === "`")) return true;
+      if (
+        (ch === "$" && DOUBLE_QUOTE_DOLLAR_EXPANSION_RE.test(raw[i + 1] ?? "")) ||
+        (backslashEscapes && ch === "`")
+      ) {
+        return true;
+      }
       continue;
     }
     if (ch === "'" || ch === '"') { quote = ch; continue; }

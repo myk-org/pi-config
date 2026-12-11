@@ -453,6 +453,7 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         [`find -P -O3 -D stat -f .pi/extensions -- .pi/other \\( -name '*.md' -o -name '*.ts' \\)`, true, "find with pre-path flags, BSD -f, --, and escaped expression group"],
         [`find .pi/extensions -name -exec`, true, "find literal -exec argument to -name stays allowed"],
         [`find .pi/extensions -path '*/-exec' -o -name -okdir`, true, "find literal action names as predicate args stay allowed"],
+        [`find .pi/extensions -regex ".*[.]ts$"`, true, "find double-quoted end-anchored regex stays allowed"],
         [`cd ${sibling}; find -name '*.ts'`, true, "read-only find with default starting point outside checkout"],
         [`find src -maxdepth 1 -name '*.ts'`, false, "find targeting indexed dir"],
         [`find -name '*.ts'`, false, "find without starting point defaults to checkout root"],
@@ -464,8 +465,8 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         [`find .pi/extensions -name '*.md' -okdir cat {} ';'`, false, "find with -okdir stays fail-closed"],
         [`cd ${sibling}; find . -exec grep needle ${root}/src/auth.ts {} +`, false, "find -exec stays fail-closed even from outside checkout"],
         [`cd ${sibling}; echo hi | find . -exec grep needle ${root}/src/auth.ts {} +`, false, "find -exec in pipeline stage stays fail-closed even from outside checkout"],
-        [`find .pi/extensions -name '*.md' "$ACT" grep needle src/auth.ts {} +`, false, "find with double-quoted variable in expression stays fail-closed"],
-        [`find .pi/extensions -name '*.md' $ACT grep needle src/auth.ts {} +`, false, "find with unquoted variable in expression stays fail-closed"],
+        [`find .pi/extensions -name '*.md' "$ACT" grep needle src/auth.ts '{}' +`, false, "find with double-quoted variable in expression stays fail-closed"],
+        [`find .pi/extensions -name '*.md' $ACT grep needle src/auth.ts '{}' +`, false, "find with unquoted variable in expression stays fail-closed"],
       ];
       for (const [cmd, expected, label] of searchCases) {
         assert.equal(trail.unindexedSearch(cmd, mapPaths, root, silentLogger, "bash", mapDirs), expected, `unindexedSearch: ${label} (${cmd})`);
