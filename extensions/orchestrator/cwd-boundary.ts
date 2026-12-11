@@ -1811,14 +1811,26 @@ const BWRAP_SCRUB_IPC_ENV_KEYS = [
  * files. Preserves OpenSSH `Host`/`Match` boundary restoration on `Include` return
  * and resolves relative system-config paths against `/etc/ssh` per `ssh_config(5)` (#1732).
  */
-/** Tokenize OpenSSH `Include` arguments respecting `"quoted paths with spaces"`. */
+/** Tokenize OpenSSH `Include` arguments respecting `"quoted paths"` and stopping at unquoted `#` comments. */
 function tokenizeSshIncludeArgs(raw: string): string[] {
   const tokens: string[] = [];
-  const rx = /"([^"]+)"|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = rx.exec(raw)) !== null) {
-    const tok = m[1] ?? m[2] ?? "";
-    if (tok) tokens.push(tok);
+  let i = 0;
+  while (i < raw.length) {
+    while (i < raw.length && /\s/.test(raw[i]!)) i++;
+    if (i >= raw.length || raw[i] === "#") break;
+    if (raw[i] === '"') {
+      const end = raw.indexOf('"', i + 1);
+      if (end === -1) break;
+      const tok = raw.slice(i + 1, end);
+      if (tok) tokens.push(tok);
+      i = end + 1;
+    } else {
+      let start = i;
+      while (i < raw.length && !/\s/.test(raw[i]!) && raw[i] !== "#") i++;
+      const tok = raw.slice(start, i);
+      if (tok) tokens.push(tok);
+      if (i < raw.length && raw[i] === "#") break;
+    }
   }
   return tokens;
 }
@@ -2030,9 +2042,9 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
       const piLstat = existsSync(piDir) ? lstatSync(piDir) : null;
       if (piLstat && !piLstat.isSymbolicLink() && piLstat.isDirectory()) {
         args.push("--ro-bind", piDir, piDir);
-        // Only re-bind runtime subdirs for the active boundary root itself (never main checkout
-        // when running in a linked worktree) and reject any symlink or external realpath.
-        if (pRoot === canonRoot) {
+        // Only re-bind runtime subdirs for policy roots strictly inside `canonRoot`
+        // (never main checkout when running in a linked worktree) and reject any symlink or external realpath.
+        if (isPathInsideFolder(pRoot, canonRoot)) {
           for (const sub of runtimePiSubdirs) {
             const subPath = join(piDir, sub);
             try {
@@ -2177,9 +2189,19 @@ export function createBwrapBashOperations(opts: {
         if (sshConfigBindDir) {
           try { rmSync(sshConfigBindDir, { recursive: true, force: true }); } catch { /* ignore */ }
         }
+        const canonBoundary = resolveCanonicalPath(opts.boundaryRoot, opts.boundaryRoot, homeDir);
         for (const mp of ephemeralPiMountpoints) {
           if (!preExistingPiDirs.has(mp)) {
-            try { rmdirSync(mp); } catch { /* non-empty or still mounted */ }
+            try {
+              const mpLstat = lstatSync(mp);
+              if (mpLstat.isSymbolicLink() || !mpLstat.isDirectory()) continue;
+              const parentReal = realpathSync(dirname(mp));
+              const mpReal = realpathSync(mp);
+              if (!isPathInsideFolder(parentReal, canonBoundary) || !isPathInsideFolder(mpReal, canonBoundary)) {
+                continue;
+              }
+              rmdirSync(mp);
+            } catch { /* non-empty, already gone, or still mounted */ }
           }
         }
       }
