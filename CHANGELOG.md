@@ -1,5 +1,20 @@
 # Changelog
 
+## [8.5.0] - 2026-12-11
+
+- **Working-directory boundary enforcement** — Added `outside_cwd_access` (`allow`/`ask`/`deny`),
+  `outside_cwd_allowlist`, target-pinned `outside_symlinks_cwd_allowlist`, Linux `bwrap` write-only
+  kernel containment, and PiDash `/api/security` exposure (#1738).
+- **Bundled E2E testing agents** — Added `e2e-test-planner` and `e2e-test-executor` specialists,
+  de-overlapped `test-automator`, and exposed available agents on PiDash `/api/agents` (#1739).
+- **Subshell paren stripping & Podman workspace protection** — Stripped unquoted subshell grouping
+  parens in `splitBashStatements()` for `dangerous_command_allowlist` matching and hardened Podman
+  sandbox relaxation to protect host-mounted `.pi/memory` and `.pi/data` across group redirects,
+  `cd` chains, root globs, and `git reset --hard` (#1734).
+- **Inverted Trail search gate** — Blocked shell searches in `trail.ts` only when operands target
+  Trail-indexed `mapPaths` (or are statically unknowable), with POSIX/GNU/BSD `find`, `fd`, and
+  piped/chained filesystem search parsing (#1736).
+
 ## [8.4.2] - 2026-12-10
 
 - **Test hygiene anti-patterns in `test-automator`** — Encoded the 6 mandatory test-hygiene rules
