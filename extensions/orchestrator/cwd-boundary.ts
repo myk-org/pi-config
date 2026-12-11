@@ -2041,11 +2041,20 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
     const piDir = join(pRoot, ".pi");
     try {
       const piLstat = existsSync(piDir) ? lstatSync(piDir) : null;
+      let isEmptyPiDir = false;
+      if (piLstat !== null && !piLstat.isSymbolicLink() && piLstat.isDirectory()) {
+        try {
+          isEmptyPiDir = readdirSync(piDir).length === 0;
+        } catch {
+          // Unlistable `.pi` directory (e.g. mode 0300): fail closed by treating as non-empty (`--ro-bind`).
+          isEmptyPiDir = false;
+        }
+      }
       const isNonEmptyPiDir =
         piLstat !== null &&
         !piLstat.isSymbolicLink() &&
         piLstat.isDirectory() &&
-        readdirSync(piDir).length > 0;
+        !isEmptyPiDir;
       if (isNonEmptyPiDir) {
         args.push("--ro-bind", piDir, piDir);
         // Only re-bind runtime subdirs for policy roots strictly inside `canonRoot`
