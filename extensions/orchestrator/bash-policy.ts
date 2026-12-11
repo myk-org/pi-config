@@ -4530,7 +4530,13 @@ type SubshellScanFrame =
   | { kind: "dquote" }
   | { kind: "squote"; ansiC: boolean }
   | { kind: "bquote" }
-  | { kind: "case"; phase: "header" | "pattern" | "body"; seenSubject: boolean; atPatternStart: boolean };
+  | {
+      kind: "case";
+      phase: "header" | "pattern" | "body";
+      seenSubject: boolean;
+      wordBoundary: boolean;
+      atPatternStart: boolean;
+    };
 
 function isPreservingFrame(kind: SubshellScanFrame["kind"]): boolean {
   return kind === "other-paren" || kind === "subst" || kind === "arith" || kind === "bracket";
@@ -4565,8 +4571,12 @@ function stripSubshellGroupingParens(input: string): string {
   };
   const markCaseTokenSeen = (top: SubshellScanFrame | undefined): void => {
     if (top?.kind !== "case") return;
-    if (top.phase === "header") top.seenSubject = true;
-    else if (top.phase === "pattern") top.atPatternStart = false;
+    if (top.phase === "header") {
+      top.seenSubject = true;
+      top.wordBoundary = false;
+    } else if (top.phase === "pattern") {
+      top.atPatternStart = false;
+    }
   };
 
   while (i < input.length) {
@@ -4615,6 +4625,7 @@ function stripSubshellGroupingParens(input: string): string {
     }
 
     if (ch === " " || ch === "\t" || ch === "\r") {
+      if (top?.kind === "case" && top.phase === "header") top.wordBoundary = true;
       i++;
       continue;
     }
@@ -4688,6 +4699,7 @@ function stripSubshellGroupingParens(input: string): string {
     }
 
     if (ch === "\n" || ch === ";" || ch === "|" || ch === "&") {
+      if (ch === "\n" && top?.kind === "case" && top.phase === "header") top.wordBoundary = true;
       const suppressReset =
         top?.kind === "bracket" ||
         top?.kind === "arith" ||
@@ -4780,11 +4792,13 @@ function stripSubshellGroupingParens(input: string): string {
       continue;
     }
     if (top?.kind === "case" && top.phase === "header") {
-      if (top.seenSubject && word === "in") {
+      const followedByBoundary = i >= input.length || /[\s;|&(#]/.test(input[i]!);
+      if (top.seenSubject && top.wordBoundary && word === "in" && followedByBoundary) {
         top.phase = "pattern";
         top.atPatternStart = true;
       } else {
         top.seenSubject = true;
+        top.wordBoundary = false;
       }
       atCommandStart = false;
       continue;
@@ -4801,7 +4815,7 @@ function stripSubshellGroupingParens(input: string): string {
 
     if (atCommandStart) {
       if (word === "case") {
-        pushFrame({ kind: "case", phase: "header", seenSubject: false, atPatternStart: false });
+        pushFrame({ kind: "case", phase: "header", seenSubject: false, wordBoundary: false, atPatternStart: false });
         atCommandStart = false;
       } else if (word === "esac" && top?.kind === "case") {
         popFrame();
@@ -9572,14 +9586,26 @@ function evaluatePodmanSandboxRelaxation(
   comsDir?: string,
 ): PodmanSandboxEvalResult {
   const normalized = stripHeredocBodies(command).replace(/\\\r?\n/g, " ");
+  // Same-length copy with balanced subshell grouping parens replaced by spaces so
+  // each exempted stage is keyed identically to `splitBashStatements(command)`.
+  const normalizedKeySource = stripSubshellGroupingParens(normalized);
   const homeMutatedInCmd = /(?:^|[\s;&|(])HOME=/.test(normalized);
   const cdpathSetInCmd = /(?:^|[\s;&|(])CDPATH=/.test(normalized);
   const { home, protectedComsRoots } = buildPodmanProtectedRoots(comsDir);
 
-  const chains = normalized
-    .split(/\n|;|&&|(?<!>)&|\|\|/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const chainSpans: Array<{ start: number; end: number }> = [];
+  const chainSepRe = /\n|;|&&|(?<!>)&|\|\|/g;
+  let chainCursor = 0;
+  let chainMatch: RegExpExecArray | null;
+  while ((chainMatch = chainSepRe.exec(normalized)) !== null) {
+    if (normalized.slice(chainCursor, chainMatch.index).trim()) {
+      chainSpans.push({ start: chainCursor, end: chainMatch.index });
+    }
+    chainCursor = chainMatch.index + chainMatch[0].length;
+  }
+  if (normalized.slice(chainCursor).trim()) {
+    chainSpans.push({ start: chainCursor, end: normalized.length });
+  }
 
   let currentCwd: string | null = normalizeAbsPath(sessionCwd);
   let priorSymlinkRisk = false;
@@ -9588,11 +9614,28 @@ function evaluatePodmanSandboxRelaxation(
   let exemptCount = 0;
   let nonRelaxableCount = 0;
 
-  for (const chain of chains) {
-    const stages = chain
-      .split(/\|/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+  for (const chainSpan of chainSpans) {
+    const chainSlice = normalized.slice(chainSpan.start, chainSpan.end);
+    const stageEntries: Array<{ text: string; key: string }> = [];
+    const pipeRe = /\|/g;
+    let stageCursor = 0;
+    let pipeMatch: RegExpExecArray | null;
+    while ((pipeMatch = pipeRe.exec(chainSlice)) !== null) {
+      const text = chainSlice.slice(stageCursor, pipeMatch.index).trim();
+      if (text) {
+        const key = normalizedKeySource
+          .slice(chainSpan.start + stageCursor, chainSpan.start + pipeMatch.index)
+          .trim();
+        stageEntries.push({ text, key: key || text });
+      }
+      stageCursor = pipeMatch.index + pipeMatch[0].length;
+    }
+    const tailText = chainSlice.slice(stageCursor).trim();
+    if (tailText) {
+      const tailKey = normalizedKeySource.slice(chainSpan.start + stageCursor, chainSpan.end).trim();
+      stageEntries.push({ text: tailText, key: tailKey || tailText });
+    }
+    const stages = stageEntries.map((e) => e.text);
 
     // Concurrent pipeline stages run simultaneously: if any non-dangerous stage in a
     // multi-stage pipeline can create symlinks (e.g. `rm -rf x | ln -s /coms x`),
@@ -9612,6 +9655,7 @@ function evaluatePodmanSandboxRelaxation(
 
     for (let s = 0; s < stages.length; s++) {
       const stage = stages[s]!;
+      const stageKey = stageEntries[s]!.key;
       const matchedRules = stageMatchedRules[s]!;
       if (matchedRules.length === 0) continue;
 
@@ -9637,6 +9681,7 @@ function evaluatePodmanSandboxRelaxation(
         };
       }
       exemptStatements.add(stage);
+      exemptStatements.add(stageKey);
       exemptCount += 1;
       for (const r of matchedRules) exemptRules.add(r.label);
     }
@@ -9664,6 +9709,61 @@ function evaluatePodmanSandboxRelaxation(
     return { kind: "exempt_all", exemptStatements, rules: [...exemptRules], exemptCount };
   }
   return { kind: "passthrough", exemptStatements, rules: [...exemptRules] };
+}
+
+const VAR_DECL_BUILTINS = new Set(["export", "declare", "typeset", "local", "readonly"]);
+
+/**
+ * Linear-time, quote-aware check for statements that mutate or unset
+ * `PROJECT_TMP_DIR` so quoted log messages containing `PROJECT_TMP_DIR=` do
+ * not block valid scratch cleanups while real reassignments disable the
+ * scratch exemption.
+ */
+function commandMutatesProjectTmpDir(statements: readonly string[]): boolean {
+  if (!statements.some((s) => s.includes("PROJECT_TMP_DIR"))) return false;
+  for (const stmt of statements) {
+    const tokens = tokenize(stmt);
+    let idx = 0;
+    // Skip leading shell control keywords and transparent builtin prefixes
+    while (idx < tokens.length && /^(?:if|then|elif|else|do|while|until|!|time|builtin|command)$/.test(tokens[idx]!)) {
+      idx++;
+    }
+    // Check leading shell assignments (`PROJECT_TMP_DIR=...`, `PROJECT_TMP_DIR+=...`)
+    while (idx < tokens.length && /^[A-Za-z_]\w*\+?=/.test(tokens[idx]!)) {
+      if (/^PROJECT_TMP_DIR\+?=/.test(tokens[idx]!)) return true;
+      idx++;
+    }
+    if (idx >= tokens.length) continue;
+    const cmd = basename(tokens[idx]!).toLowerCase();
+    const args = tokens.slice(idx + 1);
+    if (VAR_DECL_BUILTINS.has(cmd)) {
+      if (args.some((a) => /^PROJECT_TMP_DIR\+?=/.test(a))) return true;
+    } else if (cmd === "unset" || cmd === "read") {
+      if (args.some((a) => a === "PROJECT_TMP_DIR")) return true;
+    } else if (cmd === "printf") {
+      for (let a = 0; a < args.length; a++) {
+        const tok = args[a]!;
+        if (tok === "-vPROJECT_TMP_DIR" || (tok === "-v" && args[a + 1] === "PROJECT_TMP_DIR")) return true;
+      }
+    } else if (cmd === "env") {
+      for (let a = 0; a < args.length; a++) {
+        const tok = args[a]!;
+        if (tok === "--") break;
+        if (
+          tok === "-i" ||
+          tok === "--ignore-environment" ||
+          tok === "--unset=PROJECT_TMP_DIR" ||
+          /^PROJECT_TMP_DIR\+?=/.test(tok) ||
+          ((tok === "-u" || tok === "--unset") && args[a + 1] === "PROJECT_TMP_DIR")
+        ) {
+          return true;
+        }
+      }
+    } else if (cmd === "eval" && stmt.includes("PROJECT_TMP_DIR")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Wrap command text in a Markdown shell code fence wide enough to avoid inner-backtick breakout. */
@@ -9736,12 +9836,7 @@ async function checkDangerousCommands(
     }
   }
 
-  const strippedForVarCheck = stripHeredocBodies(command).replace(/\\\r?\n/g, " ");
-  const projectTmpDirMutated =
-    /(?:^|[\s;&|(\n])(?:(?:export|declare|typeset|local|readonly)\s+(?:-\S+\s+)*)?PROJECT_TMP_DIR\+?=|\b(?:unset|read|env)\b[^\n;|&]*\bPROJECT_TMP_DIR\b|-v\s+PROJECT_TMP_DIR\b/.test(
-      strippedForVarCheck,
-    );
-  const rmOpts = { allowProjectTmpVar: !projectTmpDirMutated };
+  const rmOpts = { allowProjectTmpVar: !commandMutatesProjectTmpDir(statements) };
 
   const relativeRm = statements
     .map((stmt) => ({
