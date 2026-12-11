@@ -10,7 +10,7 @@ import { createLogger } from "../shared/logger.js";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as path from "node:path";
 import { basename, dirname, join, resolve } from "node:path";
 import { isValidPeerContainerName } from "../coms/podman-peer-helpers.js";
@@ -24,6 +24,7 @@ import {
   loadGlobalSettings,
   loadProjectSettings,
   readSettingsFile,
+  resolveMainCheckoutRoot,
   SETTINGS_FILENAMES,
   withSettingsFileLock,
   writeSettingsFile,
@@ -4518,13 +4519,356 @@ const READ_ONLY_WRAPPER_PREFIX_RE =
   // the DANGEROUS pattern check instead.
   /^\s*(?:\S+=\S*\s+|rtk(?:\s+(?:--\S+|-(?!-)\S+))*(?:\s+(?:--|(?:proxy|bypass)(?:\s+-\S+)*))?\s+|(?:command|builtin|exec)\s+|env(?:\s+(?:-(?:u|C|P)(?:\s+\S+)?|-i|--ignore-environment|--unset(?:\s+\S+)?|--chdir[= ]\S*|\S+=\S*))*\s+|timeout\s+(?:-\S+\s+)*\S+\s+|nice(?:\s+(?:-n\s+\S+|--adjustment[= ]\S*))*\s+|nohup\s+)+/;
 
+const SUBSHELL_PREFIX_KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until"]);
+const SUBSHELL_SPACE_PREFIX_KEYWORDS = new Set(["!", "time", "{"]);
+
+type SubshellScanFrame =
+  | { kind: "subshell"; openIdx: number }
+  | { kind: "other-paren" }
+  | { kind: "subst" }
+  | { kind: "arith" }
+  | { kind: "bracket" }
+  | { kind: "dquote" }
+  | { kind: "squote"; ansiC: boolean }
+  | { kind: "bquote" }
+  | {
+      kind: "case";
+      phase: "header" | "pattern" | "body";
+      seenSubject: boolean;
+      wordBoundary: boolean;
+      atPatternStart: boolean;
+    };
+
+function isPreservingFrame(kind: SubshellScanFrame["kind"]): boolean {
+  return kind === "other-paren" || kind === "subst" || kind === "arith" || kind === "bracket";
+}
+
+const EMPTY_INDEX_SET = new Set<number>();
+
+interface SubshellScanResult {
+  stripped: string;
+  openIndices: Set<number>;
+  closeIndices: Set<number>;
+}
+
+/**
+ * Single-pass O(N) iterative scanner (zero recursion, zero backtracking) that
+ * identifies balanced unquoted subshell grouping `(` and `)` at command
+ * position and replaces them with spaces so adjacent tokens never fuse.
+ * Preserves `$(...)`, `$((...))`, `<(...)`, `>(...)`, `((...))` arithmetic
+ * commands, `[[...]]` conditional expressions, `case ... in ... esac`
+ * patterns, non-subshell parens (`arr=(...)`, `foo()`, extglobs), escapes,
+ * comments, and quoted regions.
+ */
+function scanSubshellStructure(input: string): SubshellScanResult {
+  if (!input.includes("(")) {
+    return { stripped: input, openIndices: EMPTY_INDEX_SET, closeIndices: EMPTY_INDEX_SET };
+  }
+
+  const openIndices = new Set<number>();
+  const closeIndices = new Set<number>();
+  const frames: SubshellScanFrame[] = [];
+  let preserveDepth = 0;
+  let atCommandStart = true;
+  let i = 0;
+
+  const pushFrame = (frame: SubshellScanFrame): void => {
+    frames.push(frame);
+    if (isPreservingFrame(frame.kind)) preserveDepth++;
+  };
+  const popFrame = (): SubshellScanFrame | undefined => {
+    const popped = frames.pop();
+    if (popped && isPreservingFrame(popped.kind)) preserveDepth--;
+    return popped;
+  };
+  const markCaseTokenSeen = (top: SubshellScanFrame | undefined): void => {
+    if (top?.kind !== "case") return;
+    if (top.phase === "header") {
+      top.seenSubject = true;
+      top.wordBoundary = false;
+    } else if (top.phase === "pattern") {
+      top.atPatternStart = false;
+    }
+  };
+
+  while (i < input.length) {
+    const ch = input[i]!;
+    const top = frames[frames.length - 1];
+
+    if (top?.kind === "squote") {
+      if (top.ansiC && ch === "\\" && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") popFrame();
+      i++;
+      continue;
+    }
+
+    if (top?.kind === "bquote") {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") popFrame();
+      i++;
+      continue;
+    }
+
+    if (top?.kind === "dquote") {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "$" && input[i + 1] === "(") {
+        pushFrame({ kind: "subst" });
+        atCommandStart = true;
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        pushFrame({ kind: "bquote" });
+        i++;
+        continue;
+      }
+      if (ch === '"') popFrame();
+      i++;
+      continue;
+    }
+
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      if (top?.kind === "case" && top.phase === "header") top.wordBoundary = true;
+      i++;
+      continue;
+    }
+
+    if (ch === "#" && (i === 0 || /[\s(;&|]/.test(input[i - 1]!))) {
+      i = skipLineComment(input, i);
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < input.length) {
+      markCaseTokenSeen(top);
+      atCommandStart = false;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "$" && input[i + 1] === "'") {
+      markCaseTokenSeen(top);
+      atCommandStart = false;
+      pushFrame({ kind: "squote", ansiC: true });
+      i += 2;
+      continue;
+    }
+
+    if ((ch === "$" || ch === "<" || ch === ">") && input[i + 1] === "(") {
+      markCaseTokenSeen(top);
+      pushFrame({ kind: "subst" });
+      atCommandStart = true;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "'") {
+      markCaseTokenSeen(top);
+      atCommandStart = false;
+      pushFrame({ kind: "squote", ansiC: false });
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      markCaseTokenSeen(top);
+      atCommandStart = false;
+      pushFrame({ kind: "dquote" });
+      i++;
+      continue;
+    }
+
+    if (ch === "`") {
+      markCaseTokenSeen(top);
+      atCommandStart = false;
+      pushFrame({ kind: "bquote" });
+      i++;
+      continue;
+    }
+
+    // Case arm terminators (`;;&`, `;;`, `;&`) return to pattern phase
+    if (top?.kind === "case" && top.phase === "body" && ch === ";" && (input[i + 1] === ";" || input[i + 1] === "&")) {
+      const step = input[i + 1] === ";" && input[i + 2] === "&" ? 3 : 2;
+      top.phase = "pattern";
+      top.atPatternStart = true;
+      atCommandStart = false;
+      i += step;
+      continue;
+    }
+
+    if ((ch === ">" && input[i + 1] === "&") || (ch === "&" && input[i + 1] === ">")) {
+      atCommandStart = false;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "\n" || ch === ";" || ch === "|" || ch === "&") {
+      if (ch === "\n" && top?.kind === "case" && top.phase === "header") top.wordBoundary = true;
+      const suppressReset =
+        top?.kind === "bracket" ||
+        top?.kind === "arith" ||
+        (top?.kind === "case" && top.phase !== "body");
+      if (!suppressReset) atCommandStart = true;
+      i++;
+      continue;
+    }
+
+    if (ch === "(") {
+      if (top?.kind === "case" && top.phase === "pattern") {
+        // Optional leading `(` of a case pattern (`(echo|cat)`) is NOT a subshell
+        if (top.atPatternStart) {
+          top.atPatternStart = false;
+        } else {
+          // Extglob or grouped sub-pattern (`@(a|b)`) inside a case pattern
+          pushFrame({ kind: "other-paren" });
+        }
+        i++;
+        continue;
+      }
+      if (preserveDepth === 0 && atCommandStart && !(top?.kind === "case" && top.phase === "header")) {
+        if (input[i + 1] === "(") {
+          // Arithmetic command `(( ... ))` — never a subshell in Bash
+          pushFrame({ kind: "arith" });
+          atCommandStart = false;
+          i += 2;
+          continue;
+        }
+        pushFrame({ kind: "subshell", openIdx: i });
+        atCommandStart = true;
+        i++;
+        continue;
+      }
+      pushFrame({ kind: "other-paren" });
+      atCommandStart = false;
+      i++;
+      continue;
+    }
+
+    if (ch === ")") {
+      if (top?.kind === "case" && top.phase === "pattern") {
+        top.phase = "body";
+        atCommandStart = true;
+        i++;
+        continue;
+      }
+      if (top?.kind === "arith" && input[i + 1] === ")") {
+        popFrame();
+        atCommandStart = false;
+        i += 2;
+        continue;
+      }
+      if (top?.kind === "subshell") {
+        popFrame();
+        openIndices.add(top.openIdx);
+        closeIndices.add(i);
+        atCommandStart = false;
+        i++;
+        continue;
+      }
+      if (top?.kind === "other-paren" || top?.kind === "subst") {
+        popFrame();
+      }
+      atCommandStart = false;
+      i++;
+      continue;
+    }
+
+    // Bare word scan
+    const start = i;
+    while (i < input.length && !/[\s;|&()'"`\\<>#$]/.test(input[i]!)) {
+      i++;
+    }
+    if (i === start) {
+      markCaseTokenSeen(top);
+      atCommandStart = false;
+      i++;
+      continue;
+    }
+
+    const word = input.slice(start, i);
+    if (top?.kind === "bracket") {
+      if (word === "]]") popFrame();
+      atCommandStart = false;
+      continue;
+    }
+    if (top?.kind === "arith") {
+      atCommandStart = false;
+      continue;
+    }
+    if (top?.kind === "case" && top.phase === "header") {
+      const followedByBoundary = i >= input.length || /[\s;|&(#]/.test(input[i]!);
+      if (top.seenSubject && top.wordBoundary && word === "in" && followedByBoundary) {
+        top.phase = "pattern";
+        top.atPatternStart = true;
+      } else {
+        top.seenSubject = true;
+        top.wordBoundary = false;
+      }
+      atCommandStart = false;
+      continue;
+    }
+    if (top?.kind === "case" && top.phase === "pattern") {
+      if (top.atPatternStart && word === "esac") {
+        popFrame();
+      } else {
+        top.atPatternStart = false;
+      }
+      atCommandStart = false;
+      continue;
+    }
+
+    if (atCommandStart) {
+      if (word === "case") {
+        pushFrame({ kind: "case", phase: "header", seenSubject: false, wordBoundary: false, atPatternStart: false });
+        atCommandStart = false;
+      } else if (word === "esac" && top?.kind === "case") {
+        popFrame();
+        atCommandStart = false;
+      } else if (word === "[[") {
+        pushFrame({ kind: "bracket" });
+        atCommandStart = false;
+      } else {
+        const followedBySpace = i < input.length && (input[i] === " " || input[i] === "\t" || input[i] === "\r");
+        atCommandStart =
+          SUBSHELL_PREFIX_KEYWORDS.has(word) ||
+          (SUBSHELL_SPACE_PREFIX_KEYWORDS.has(word) && followedBySpace);
+      }
+    } else {
+      atCommandStart = false;
+    }
+  }
+
+  if (openIndices.size === 0) {
+    return { stripped: input, openIndices: EMPTY_INDEX_SET, closeIndices: EMPTY_INDEX_SET };
+  }
+  enfLog.debug("split_bash_statements_stripped_subshell_parens", { pairs: openIndices.size });
+  let out = "";
+  for (let idx = 0; idx < input.length; idx++) {
+    out += openIndices.has(idx) || closeIndices.has(idx) ? " " : input[idx]!;
+  }
+  return { stripped: out, openIndices, closeIndices };
+}
+
+function stripSubshellGroupingParens(input: string): string {
+  return scanSubshellStructure(input).stripped;
+}
+
 /**
  * Split a command into individual statements for the dangerous-command
- * check: strip heredoc bodies, collapse line continuations, then split on
- * statement separators AND pipes. Single `&` (background operator) is a
- * separator too (Qodo PR #948): `echo ok & rm -rf x` must not let a
- * read-only verdict for `echo` skip the deletion that follows it.
- * `&&` and `||` are matched before `&`/`|` by alternation order.
+ * check: strip heredoc bodies, collapse line continuations, strip balanced
+ * unquoted subshell grouping parens, then split on statement separators AND
+ * pipes. Single `&` (background operator) is a separator too (Qodo PR #948):
+ * `echo ok & rm -rf x` must not let a read-only verdict for `echo` skip the
+ * deletion that follows it. `&&` and `||` are matched before `&`/`|` by
+ * alternation order.
  * NOTE: Pipe split does not respect shell quoting — biases toward false
  * positives (extra prompts), which is acceptable for security.
  */
@@ -4536,7 +4880,7 @@ export function splitBashStatements(command: string): string[] {
   // are matched before `&`/`|` by alternation order.
   // NOTE: Pipe split does not respect shell quoting — biases toward false
   // positives (extra prompts), which is acceptable for security.
-  const normalized = stripHeredocBodies(command).replace(/\\\r?\n/g, " ");
+  const normalized = stripSubshellGroupingParens(stripHeredocBodies(command).replace(/\\\r?\n/g, " "));
   return normalized
     .split(/\n|;|&&|(?<!>)&|\|\||\|/)
     .map((s: string) => s.trim())
@@ -5132,7 +5476,11 @@ const RM_LEADING_WRAPPERS_RE =
  * statement text, so a relative target would approve the identical text in
  * ANY directory; an absolute path binds the approval to exactly one folder.
  */
-export function relativeRecursiveRmTarget(stmt: string): string | null {
+export function relativeRecursiveRmTarget(
+  stmt: string,
+  opts?: { allowProjectTmpVar?: boolean },
+): string | null {
+  const allowProjectTmpVar = opts?.allowProjectTmpVar ?? true;
   if (!RM_PATTERN.test(stmt)) return null;
   // rm must be the COMMAND, not a word inside another command (Qodo PR
   // #964): `git rm -r --cached build` and `git commit -m "chore: rm -rf
@@ -5168,7 +5516,7 @@ export function relativeRecursiveRmTarget(stmt: string): string | null {
       .replace(/^\$\{PROJECT_TMP_DIR\}/, "")
       .replace(/^\$PROJECT_TMP_DIR(?![\w$])/, "");
     const suffixLiteral = !/[$`*?[\]]/.test(suffix) && !t.includes("..");
-    if (projTmpVar && p.quote !== "'" && suffixLiteral) continue;
+    if (allowProjectTmpVar && projTmpVar && p.quote !== "'" && suffixLiteral) continue;
     if (p.quote === "'") {
       // Single quotes: fully literal. A quoted tilde does NOT expand (it
       // is a relative path), and $/glob chars are inert — only a quoted
@@ -5202,7 +5550,12 @@ export function relativeRecursiveRmTarget(stmt: string): string | null {
  * Returns true if the command should be silently allowed.
  * Note: bare /tmp (without subpath) is NOT allowed — only /tmp/<file-or-folder>.
  */
-export function isRmInProjectTmp(stmt: string, cwd: string): boolean {
+export function isRmInProjectTmp(
+  stmt: string,
+  cwd: string,
+  opts?: { allowProjectTmpVar?: boolean },
+): boolean {
+  const allowProjectTmpVar = opts?.allowProjectTmpVar ?? true;
   // Only applies to direct rm commands, not find/xargs variants
   if (!RM_PATTERN.test(stmt)) return false;
 
@@ -5255,8 +5608,8 @@ export function isRmInProjectTmp(stmt: string, cwd: string): boolean {
   }
 
   for (const p of paths) {
-    // Substitute ${PROJECT_TMP_DIR} or $PROJECT_TMP_DIR
-    const expanded = p.replace(/\$\{?PROJECT_TMP_DIR\}?/g, projectTmpDir);
+    // Substitute ${PROJECT_TMP_DIR} or $PROJECT_TMP_DIR only when command has not mutated it
+    const expanded = allowProjectTmpVar ? p.replace(/\$\{?PROJECT_TMP_DIR\}?/g, projectTmpDir) : p;
     // Refuse `..` outright. `path.resolve` collapses it LEXICALLY, while the kernel applies it to
     // where a preceding symlink actually points — so `~/.pi/tmp/link/../.ssh/key` looks in-scratch
     // here and deletes `~/.ssh/key` there. Nothing legitimate needs `..` in a scratch operand.
@@ -7989,7 +8342,10 @@ function pathsOverlapProtectedRoot(candidate: string, protectedRoot: string): bo
   return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 }
 
-function buildPodmanProtectedRoots(comsDirOverride?: string): { home: string | null; protectedComsRoots: string[] } {
+function buildPodmanProtectedRoots(
+  comsDirOverride?: string,
+  sessionCwd?: string,
+): { home: string | null; protectedComsRoots: string[]; workspaceMountRoots: string[] } {
   let home: string | null = null;
   try {
     home = normalizeAbsPath(homedir());
@@ -7997,17 +8353,46 @@ function buildPodmanProtectedRoots(comsDirOverride?: string): { home: string | n
     home = null;
   }
   const roots = new Set<string>();
-  const addRoot = (raw: string) => {
+  const wsMounts = new Set<string>();
+  const addRoot = (raw: string, isWorkspaceMount = false) => {
     const abs = normalizeAbsPath(raw);
     roots.add(abs);
+    if (isWorkspaceMount) wsMounts.add(abs);
     const real = realpathNearestExisting(abs);
-    if (real) roots.add(normalizeAbsPath(real));
+    if (real) {
+      const normReal = normalizeAbsPath(real);
+      roots.add(normReal);
+      if (isWorkspaceMount) wsMounts.add(normReal);
+    }
   };
   const configuredComs = (comsDirOverride !== undefined ? comsDirOverride : process.env.PI_COMS_DIR)?.trim() || "";
   if (configuredComs) addRoot(configuredComs);
-  if (home) addRoot(path.join(home, ".pi", "coms"));
+  if (home) {
+    addRoot(path.join(home, ".pi", "coms"));
+    addRoot(path.join(home, ".pi", "memory"));
+    addRoot(path.join(home, ".pi", "data"));
+  }
   addRoot(path.join(PODMAN_PEER_HOME, ".pi", "coms"));
-  return { home, protectedComsRoots: [...roots] };
+  addRoot(path.join(PODMAN_PEER_HOME, ".pi", "memory"));
+  addRoot(path.join(PODMAN_PEER_HOME, ".pi", "data"));
+  const addIfExists = (raw: string) => {
+    try {
+      lstatSync(raw);
+      addRoot(raw, true);
+    } catch { /* absent in workspace */ }
+  };
+  if (sessionCwd) {
+    addIfExists(path.join(sessionCwd, ".pi", "memory"));
+    addIfExists(path.join(sessionCwd, ".pi", "data"));
+    try {
+      const repoRoot = resolveMainCheckoutRoot(sessionCwd);
+      if (repoRoot) {
+        addIfExists(path.join(repoRoot, ".pi", "memory"));
+        addIfExists(path.join(repoRoot, ".pi", "data"));
+      }
+    } catch { /* ignore */ }
+  }
+  return { home, protectedComsRoots: [...roots], workspaceMountRoots: [...wsMounts] };
 }
 
 type SandboxTargetCheck = { safe: true } | { safe: false; reason: string };
@@ -8017,7 +8402,14 @@ interface SandboxCheckCtx {
   sessionCwd: string;
   home: string | null;
   protectedRoots: readonly string[];
+  /** Subset of `protectedRoots` mounted beneath the workspace (e.g. `.pi/memory`, `.pi/data`). */
+  workspaceMountRoots?: readonly string[];
+  /** True when the command references `dotglob` (so `*` may match `.pi`). */
+  dotglobRisk?: boolean;
+  /** True when an earlier stage already ran `git reset` (so HEAD-relative refs may shift). */
+  priorGitReset?: boolean;
   homeMutatedInCmd: boolean;
+  allowProjectTmpVar: boolean;
   priorSymlinkRisk: boolean;
 }
 
@@ -8086,7 +8478,9 @@ function isSandboxTargetSafe(word: SandboxShellWord, ctx: SandboxCheckCtx): Sand
   let hasGlob = word.hasGlob;
 
   if (word.hasDynamicExpansion) {
-    const projTmpMatch = val.match(/^\$(?:\{PROJECT_TMP_DIR\}|PROJECT_TMP_DIR)(?:$|\/)/);
+    const projTmpMatch = ctx.allowProjectTmpVar
+      ? val.match(/^\$(?:\{PROJECT_TMP_DIR\}|PROJECT_TMP_DIR)(?:$|\/)/)
+      : null;
     if (!projTmpMatch) {
       return { safe: false, reason: `dynamic variable or command substitution in "${val}"` };
     }
@@ -8134,7 +8528,29 @@ function isSandboxTargetSafe(word: SandboxShellWord, ctx: SandboxCheckCtx): Sand
     const staticPrefix = val.slice(0, Math.max(0, firstGlobIndex));
     const lastSlash = staticPrefix.lastIndexOf("/");
     const dirPrefix = lastSlash === -1 ? "." : lastSlash === 0 ? "/" : staticPrefix.slice(0, lastSlash);
-    const dirCheck = checkLiteralPathSafe(dirPrefix, ctx);
+    const basePattern = lastSlash === -1 ? val : val.slice(lastSlash + 1);
+    // In bash, a non-dotfile glob without brace/bracket dot-matching (e.g. `*.tmp`) never
+    // matches `.pi` (`.pi/memory`, `.pi/data`). Reject leading `.`, `[` (e.g. `[.]pi`),
+    // and any `{` brace expansion (e.g. `{a,.pi}`) so they stay checked against workspace mounts.
+    const wsMountSet = new Set(ctx.workspaceMountRoots ?? []);
+    const globDirCtx =
+      !ctx.dotglobRisk &&
+      !basePattern.startsWith(".") &&
+      !basePattern.startsWith("[") &&
+      !basePattern.includes("{") &&
+      wsMountSet.size > 0 &&
+      ctx.effectiveCwd !== null
+        ? (() => {
+            const normDir = path.isAbsolute(dirPrefix)
+              ? normalizeAbsPath(dirPrefix)
+              : normalizeAbsPath(path.resolve(ctx.effectiveCwd!, dirPrefix));
+            const filtered = ctx.protectedRoots.filter(
+              (r) => !(wsMountSet.has(r) && r.startsWith(normDir + "/.pi/")),
+            );
+            return { ...ctx, protectedRoots: filtered };
+          })()
+        : ctx;
+    const dirCheck = checkLiteralPathSafe(dirPrefix, globDirCtx);
     if (!dirCheck.safe) return dirCheck;
     const resolvedDir = path.isAbsolute(dirPrefix)
       ? normalizeAbsPath(dirPrefix)
@@ -8332,14 +8748,16 @@ function filterRedirectsAndValidate(
   for (let i = 0; i < args.length; i++) {
     const w = args[i]!;
     if (!w.quoted && REDIRECT_TOKEN.test(w.value)) {
-      const bareOp = /^(?:[0-9]*>{1,2}|&>|[0-9]*<>|[0-9]*<)$/.test(w.value);
+      // Heredocs are already stripped upstream, so `<<` is never a live redirect operator here (#1733).
+      const bareOp = /^(?:&>>|&>|[0-9]*(?:>>|>\||>&|<>|<&|>|<))$/.test(w.value);
       const isReadOnlyInput = /^[0-9]*<(?!>)/.test(w.value);
+      const isFdDupOp = /^[0-9]*>&/.test(w.value);
       let targetWord: SandboxShellWord | null = null;
       if (bareOp) {
         targetWord = args[i + 1] ?? null;
         i += 1;
       } else {
-        const strippedTarget = w.value.replace(/^(?:[0-9]*>{1,2}|&>|[0-9]*<>|[0-9]*<)/, "");
+        const strippedTarget = w.value.replace(/^(?:&>>|&>|[0-9]*(?:>>|>\||>&|<>|<&|>|<))/, "");
         if (strippedTarget && !/^&\d+$/.test(strippedTarget) && strippedTarget !== "/dev/null") {
           targetWord = { ...w, value: strippedTarget };
         }
@@ -8348,7 +8766,10 @@ function filterRedirectsAndValidate(
         if (!targetWord && bareOp) {
           return { ok: false, reason: "redirect missing destination target" };
         }
-        if (targetWord && !/^&\d+$/.test(targetWord.value) && targetWord.value !== "/dev/null") {
+        const isSafeFdDup =
+          targetWord !== null &&
+          ((isFdDupOp && /^(?:\d+|-)$/.test(targetWord.value)) || /^&\d+$/.test(targetWord.value));
+        if (targetWord && !isSafeFdDup && targetWord.value !== "/dev/null") {
           const check = isSandboxTargetSafe(targetWord, ctx);
           if (!check.safe) return { ok: false, reason: `redirect ${check.reason}` };
         }
@@ -8577,6 +8998,7 @@ function validateGitResetCleanStage(
   }
 
   let effectiveGitCwd = ctx.effectiveCwd;
+  let hasCustomGitSelector = false;
   const args = redir.filtered;
   let i = 0;
   let subcmd: string | null = null;
@@ -8608,6 +9030,7 @@ function validateGitResetCleanStage(
       if (!dirWord) return { safe: false, reason: `git ${v} missing directory` };
       const check = isSandboxTargetSafe(dirWord, { ...ctx, effectiveCwd: effectiveGitCwd });
       if (!check.safe) return check;
+      hasCustomGitSelector = true;
       i += 2;
       continue;
     }
@@ -8615,6 +9038,7 @@ function validateGitResetCleanStage(
       const dirWord: SandboxShellWord = { ...w, value: v.slice(v.indexOf("=") + 1) };
       const check = isSandboxTargetSafe(dirWord, { ...ctx, effectiveCwd: effectiveGitCwd });
       if (!check.safe) return check;
+      hasCustomGitSelector = true;
       i += 1;
       continue;
     }
@@ -8624,12 +9048,14 @@ function validateGitResetCleanStage(
     if (!w.quoted && v === "-c") {
       const cfgCheck = validateGitConfigOption(args[i + 1]);
       if (!cfgCheck.safe) return cfgCheck;
+      hasCustomGitSelector = true;
       i += 2;
       continue;
     }
     if (!w.quoted && v.startsWith("-c") && v.length > 2) {
       const cfgCheck = validateGitConfigOption({ ...w, value: v.slice(2) });
       if (!cfgCheck.safe) return cfgCheck;
+      hasCustomGitSelector = true;
       i += 1;
       continue;
     }
@@ -8650,8 +9076,111 @@ function validateGitResetCleanStage(
     return { safe: false, reason: `unexpected git subcommand "${subcmd ?? ""}"` };
   }
 
-  const cwdCheck = checkLiteralPathSafe(".", { ...ctx, effectiveCwd: effectiveGitCwd });
+  // `git reset --hard` can overwrite files in `.pi/memory` or `.pi/data` ONLY if the git
+  // index or the reset target ref tracks paths inside those directories. Anchor probes to
+  // `git rev-parse --show-toplevel` (so subdirectory resets still check repo-root mounts),
+  // refuse exemption when `--git-dir`/`--work-tree`/`-c` or a prior `git reset` is present,
+  // and fail closed on any git error (#1733).
+  const wsMountSet = new Set(ctx.workspaceMountRoots ?? []);
+  let resetTargetCleanOfMounts = false;
+  let repoTopLevel: string | null = null;
+  if (
+    subcmd === "reset" &&
+    wsMountSet.size > 0 &&
+    effectiveGitCwd !== null &&
+    !hasCustomGitSelector &&
+    !ctx.priorGitReset
+  ) {
+    let targetRef = "HEAD";
+    let refFound = false;
+    let opaqueRef = false;
+    for (let j = i; j < args.length; j++) {
+      const aw = args[j]!;
+      const av = aw.value;
+      if (!aw.quoted && av === "--") break;
+      if (!aw.quoted && av.startsWith("-")) continue;
+      if (aw.hasDynamicExpansion || aw.hasGlob) {
+        opaqueRef = true;
+        break;
+      }
+      if (!refFound) {
+        targetRef = av;
+        refFound = true;
+      } else {
+        opaqueRef = true;
+        break;
+      }
+    }
+    if (!opaqueRef) {
+      const topCheck = spawnSync("git", ["-C", effectiveGitCwd, "rev-parse", "--show-toplevel"], {
+        encoding: "utf8",
+        timeout: 3_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (!topCheck.error && topCheck.status === 0 && topCheck.stdout.trim()) {
+        repoTopLevel = topCheck.stdout.trim();
+        const mountRels = [":(top).pi/memory", ":(top).pi/data"];
+        const idxCheck = spawnSync("git", ["-C", repoTopLevel, "ls-files", "--", ...mountRels], {
+          encoding: "utf8",
+          timeout: 3_000,
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        const treeCheck = spawnSync(
+          "git",
+          ["-C", repoTopLevel, "ls-tree", "-r", "--name-only", targetRef, "--", ".pi/memory", ".pi/data"],
+          {
+            encoding: "utf8",
+            timeout: 3_000,
+            stdio: ["ignore", "pipe", "ignore"],
+          },
+        );
+        // Also ensure targetRef does not replace `.pi` itself with a non-directory (file/symlink),
+        // which would cause `git reset --hard` to recursively remove `.pi/` and its mounts (#1733).
+        const dotPiEntryCheck = spawnSync(
+          "git",
+          ["-C", repoTopLevel, "ls-tree", targetRef, "--", ".pi"],
+          {
+            encoding: "utf8",
+            timeout: 3_000,
+            stdio: ["ignore", "pipe", "ignore"],
+          },
+        );
+        const dotPiLine = (dotPiEntryCheck.stdout ?? "").trim();
+        const dotPiSafe =
+          !dotPiEntryCheck.error &&
+          dotPiEntryCheck.status === 0 &&
+          (dotPiLine === "" || dotPiLine.startsWith("040000 tree "));
+        if (
+          !idxCheck.error &&
+          idxCheck.status === 0 &&
+          idxCheck.stdout.trim() === "" &&
+          !treeCheck.error &&
+          treeCheck.status === 0 &&
+          treeCheck.stdout.trim() === "" &&
+          dotPiSafe
+        ) {
+          resetTargetCleanOfMounts = true;
+        }
+      }
+    }
+  }
+  if (subcmd === "reset" && wsMountSet.size > 0 && !resetTargetCleanOfMounts) {
+    return { safe: false, reason: "git reset could not be verified disjoint from protected workspace mounts (.pi/memory, .pi/data)" };
+  }
+  const gitCwdCtx =
+    resetTargetCleanOfMounts
+      ? {
+          ...ctx,
+          effectiveCwd: effectiveGitCwd,
+          protectedRoots: ctx.protectedRoots.filter((r) => !wsMountSet.has(r)),
+        }
+      : { ...ctx, effectiveCwd: effectiveGitCwd };
+  const cwdCheck = checkLiteralPathSafe(".", gitCwdCtx);
   if (!cwdCheck.safe) return cwdCheck;
+  if (repoTopLevel) {
+    const topPathCheck = checkLiteralPathSafe(repoTopLevel, gitCwdCtx);
+    if (!topPathCheck.safe) return topPathCheck;
+  }
 
   if (subcmd === "clean") {
     let pastSep = false;
@@ -9234,7 +9763,7 @@ function checkPodmanSandboxStageSafety(
 }
 
 type PodmanSandboxEvalResult =
-  | { kind: "exempt_all"; rules: string[]; exemptCount: number }
+  | { kind: "exempt_all"; exemptStatements: Set<string>; rules: string[]; exemptCount: number }
   | { kind: "block_protected"; reason: string; rules: string[] }
   | { kind: "passthrough"; exemptStatements: Set<string>; rules: string[] };
 
@@ -9249,29 +9778,113 @@ function evaluatePodmanSandboxRelaxation(
   command: string,
   sessionCwd: string,
   comsDir?: string,
+  allowProjectTmpVar = false,
 ): PodmanSandboxEvalResult {
   const normalized = stripHeredocBodies(command).replace(/\\\r?\n/g, " ");
+  // Same-length copy + balanced subshell paren offsets so exempted stage keys
+  // match `splitBashStatements(command)` and `cd` inside subshells never leaks
+  // into subsequent outer stages.
+  const { stripped: normalizedKeySource, openIndices, closeIndices } = scanSubshellStructure(normalized);
   const homeMutatedInCmd = /(?:^|[\s;&|(])HOME=/.test(normalized);
   const cdpathSetInCmd = /(?:^|[\s;&|(])CDPATH=/.test(normalized);
-  const { home, protectedComsRoots } = buildPodmanProtectedRoots(comsDir);
+  const { home, protectedComsRoots, workspaceMountRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
 
-  const chains = normalized
-    .split(/\n|;|&&|(?<!>)&|\|\|/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const chainSpans: Array<{ start: number; end: number; separator: string }> = [];
+  const chainSepRe = /\n|;|&&|&|\|\|/g;
+  let chainCursor = 0;
+  let chainMatch: RegExpExecArray | null;
+  while ((chainMatch = chainSepRe.exec(normalized)) !== null) {
+    if (chainMatch[0] === "&") {
+      const prevIdx = chainMatch.index - 1;
+      const prevCh = prevIdx >= 0 ? normalized[prevIdx] : "";
+      const nextCh = normalized[chainMatch.index + 1] ?? "";
+      // Skip `&` only when part of an unescaped redirect (`&>`, `>&`, `<&`):
+      // count backslashes before `prevIdx` so `\<&` / `\>&` stays a background `&` (#1733).
+      if (nextCh === ">") {
+        let bs = 0;
+        for (let bi = prevIdx; bi >= 0 && normalized[bi] === "\\"; bi--) bs++;
+        if (bs % 2 === 0) continue;
+      }
+      if (prevCh === ">" || prevCh === "<") {
+        let bs = 0;
+        for (let bi = prevIdx - 1; bi >= 0 && normalized[bi] === "\\"; bi--) bs++;
+        if (bs % 2 === 0) continue;
+      }
+    }
+    if (normalized.slice(chainCursor, chainMatch.index).trim()) {
+      chainSpans.push({ start: chainCursor, end: chainMatch.index, separator: chainMatch[0] });
+    }
+    chainCursor = chainMatch.index + chainMatch[0].length;
+  }
+  if (normalized.slice(chainCursor).trim()) {
+    chainSpans.push({ start: chainCursor, end: normalized.length, separator: "" });
+  }
+  const hasBackgroundJob = chainSpans.some((s) => s.separator === "&");
+  // Any multi-statement command, pipeline, inline env assignment (`=`), or `dotglob`/`GLOBIGNORE`
+  // reference disables the root-level non-dotfile glob exemption so neither `shopt`, `GLOBIGNORE`,
+  // nor obfuscated builtins (`p'r'intf -v`, `env ...=...`) can cause `*.tmp` to match `.pi` (#1733).
+  const dotglobRisk =
+    chainSpans.length > 1 ||
+    normalized.includes("|") ||
+    /(?:^|\s)[^\s]*=/.test(normalized) ||
+    /\b(?:dotglob|GLOBIGNORE)\b/.test(normalized);
 
-  let currentCwd: string | null = normalizeAbsPath(sessionCwd);
+  const initialCwd = normalizeAbsPath(sessionCwd);
+  const cwdStack: Array<string | null> = [initialCwd];
   let priorSymlinkRisk = false;
+  let priorGitReset = false;
   const exemptStatements = new Set<string>();
   const exemptRules = new Set<string>();
   let exemptCount = 0;
   let nonRelaxableCount = 0;
 
-  for (const chain of chains) {
-    const stages = chain
-      .split(/\|/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+  const countSubshellBounds = (start: number, end: number): { opens: number; closes: number; closeIdxs: number[] } => {
+    let opens = 0;
+    let closes = 0;
+    const closeIdxs: number[] = [];
+    if (openIndices.size > 0) {
+      for (let idx = start; idx < end; idx++) {
+        if (openIndices.has(idx)) opens++;
+        if (closeIndices.has(idx)) {
+          closes++;
+          closeIdxs.push(idx);
+        }
+      }
+    }
+    return { opens, closes, closeIdxs };
+  };
+
+  let prevSeparator = "";
+  for (const chainSpan of chainSpans) {
+    // When entering an `||` fallback branch after an earlier `cd` changed the frame's cwd,
+    // the fallback can execute after `cd` failed (leaving Bash in the pre-`cd` directory) —
+    // fail closed by clearing the current frame's assumed cwd (#1733).
+    if (prevSeparator === "||" && cwdStack[cwdStack.length - 1] !== initialCwd) {
+      cwdStack[cwdStack.length - 1] = null;
+    }
+    const chainSlice = normalized.slice(chainSpan.start, chainSpan.end);
+    const stageEntries: Array<{ text: string; key: string; start: number; end: number }> = [];
+    const pipeRe = /\|/g;
+    let stageCursor = 0;
+    let pipeMatch: RegExpExecArray | null;
+    while ((pipeMatch = pipeRe.exec(chainSlice)) !== null) {
+      const start = chainSpan.start + stageCursor;
+      const end = chainSpan.start + pipeMatch.index;
+      const text = chainSlice.slice(stageCursor, pipeMatch.index).trim();
+      if (text) {
+        const key = normalizedKeySource.slice(start, end).trim();
+        stageEntries.push({ text, key: key || text, start, end });
+      }
+      stageCursor = pipeMatch.index + pipeMatch[0].length;
+    }
+    const tailStart = chainSpan.start + stageCursor;
+    const tailEnd = chainSpan.end;
+    const tailText = chainSlice.slice(stageCursor).trim();
+    if (tailText) {
+      const tailKey = normalizedKeySource.slice(tailStart, tailEnd).trim();
+      stageEntries.push({ text: tailText, key: tailKey || tailText, start: tailStart, end: tailEnd });
+    }
+    const stages = stageEntries.map((e) => e.text);
 
     // Concurrent pipeline stages run simultaneously: if any non-dangerous stage in a
     // multi-stage pipeline can create symlinks (e.g. `rm -rf x | ln -s /coms x`),
@@ -9290,59 +9903,385 @@ function evaluatePodmanSandboxRelaxation(
     }
 
     for (let s = 0; s < stages.length; s++) {
-      const stage = stages[s]!;
-      const matchedRules = stageMatchedRules[s]!;
-      if (matchedRules.length === 0) continue;
+      const entry = stageEntries[s]!;
+      const stage = entry.text;
+      const stageKey = entry.key;
+      const { opens, closes, closeIdxs } = countSubshellBounds(entry.start, entry.end);
+      for (let k = 0; k < opens; k++) cwdStack.push(cwdStack[cwdStack.length - 1] ?? null);
+      const currentCwd = cwdStack[cwdStack.length - 1] ?? null;
 
-      if (!matchedRules.every((r) => r.podmanSandboxRelaxable === true)) {
-        nonRelaxableCount += 1;
-        continue;
+      // Separate any group-level redirects attached AFTER each closing `)` of (possibly nested)
+      // subshells (bounded by `entry.end`) so each redirect segment is validated against its
+      // exact enclosing `cwdStack` frame rather than an inner subshell's `cd` (#1733).
+      const firstCloseIdx = closeIdxs.length > 0 ? closeIdxs[0]! : -1;
+      const innerStageKey =
+        firstCloseIdx >= entry.start
+          ? normalizedKeySource.slice(entry.start, firstCloseIdx + 1).trim()
+          : stageKey;
+      const groupRedirectSegments: Array<{ text: string; poppedCount: number }> = [];
+      for (let ci = 0; ci < closeIdxs.length; ci++) {
+        const segStart = closeIdxs[ci]! + 1;
+        const segEnd = ci + 1 < closeIdxs.length ? closeIdxs[ci + 1]! : entry.end;
+        const segText = normalizedKeySource.slice(segStart, segEnd).trim();
+        if (segText) {
+          groupRedirectSegments.push({ text: segText, poppedCount: ci + 1 });
+        }
       }
 
-      const ctx: SandboxCheckCtx = {
+      const stageCtx: SandboxCheckCtx = {
         effectiveCwd: currentCwd,
         sessionCwd,
         home,
         protectedRoots: protectedComsRoots,
+        workspaceMountRoots,
+        dotglobRisk,
+        priorGitReset,
         homeMutatedInCmd,
+        allowProjectTmpVar,
         priorSymlinkRisk,
       };
-      const safety = checkPodmanSandboxStageSafety(stage, matchedRules, stages.slice(0, s), ctx);
-      if (!safety.safe) {
-        return {
-          kind: "block_protected",
-          reason: safety.reason,
-          rules: matchedRules.map((r) => r.label),
-        };
-      }
-      exemptStatements.add(stage);
-      exemptCount += 1;
-      for (const r of matchedRules) exemptRules.add(r.label);
-    }
-
-    if (stages.length === 1) {
-      const cdUpdate = updateCwdFromStage(stages[0]!, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
-      currentCwd = cdUpdate.nextCwd;
-      if (stageMatchedRules[0]!.length === 0 && !cdUpdate.isSimpleCd && stageMayCreateSymlinks(stages[0]!)) {
-        priorSymlinkRisk = true;
-      }
-    } else {
-      // A `cd`/`pushd`/`popd` inside a pipeline runs in a subshell (or lastpipe) and never
-      // reliably updates the parent shell's cwd — fail closed instead of persisting it.
-      for (let s = 0; s < stages.length; s++) {
-        const st = stages[s]!;
-        const cdUpdate = updateCwdFromStage(st, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
-        if (cdUpdate.isSimpleCd || cdUpdate.nextCwd === null || cdUpdate.nextCwd !== currentCwd) {
-          currentCwd = null;
+      const matchedRules = stageMatchedRules[s]!;
+      if (matchedRules.length > 0) {
+        if (!matchedRules.every((r) => r.podmanSandboxRelaxable === true)) {
+          nonRelaxableCount += 1;
+        } else {
+          const safety = checkPodmanSandboxStageSafety(
+            innerStageKey || stageKey,
+            matchedRules,
+            stageEntries.slice(0, s).map((e) => e.key),
+            stageCtx,
+          );
+          if (!safety.safe) {
+            return {
+              kind: "block_protected",
+              reason: safety.reason,
+              rules: matchedRules.map((r) => r.label),
+            };
+          }
+          exemptStatements.add(stage);
+          exemptStatements.add(stageKey);
+          exemptCount += 1;
+          for (const r of matchedRules) exemptRules.add(r.label);
         }
       }
+      // Validate group-level redirects unconditionally on any stage that closes a subshell,
+      // even when the closing stage itself is benign (e.g. `(rm -rf foo && echo done) > .pi/memory/x`).
+      // Quote-aware split around unquoted redirect operators handles BOTH attached quotes
+      // (`>".pi/memory/x"`) AND adjacent redirects (`>a>.pi/memory/x`) (#1733).
+      for (const seg of groupRedirectSegments) {
+        const outerIdx = Math.max(0, cwdStack.length - 1 - seg.poppedCount);
+        const outerCtx: SandboxCheckCtx = { ...stageCtx, effectiveCwd: cwdStack[outerIdx] ?? null };
+        // Reject process substitutions (`<(...)`, `>(...)`) and here-strings (`<<<`) before normalizing
+        // so neither `<<<` nor `<(` gets split into separate tokens (#1733).
+        if (/(?:<<<|[<>]\()/.test(seg.text)) {
+          return {
+            kind: "block_protected",
+            reason: `process substitution or here-string in subshell group redirect: ${seg.text}`,
+            rules: matchedRules.length > 0 ? matchedRules.map((r) => r.label) : ["subshell redirect"],
+          };
+        }
+        let normRedirText = "";
+        let q: "'" | '"' | null = null;
+        let atWordStart = true;
+        for (let ri = 0; ri < seg.text.length; ) {
+          const ch = seg.text[ri]!;
+          if (q) {
+            if (q === '"' && ch === "\\" && ri + 1 < seg.text.length) {
+              normRedirText += ch + seg.text[ri + 1]!;
+              ri += 2;
+              continue;
+            }
+            normRedirText += ch;
+            if (ch === q) q = null;
+            ri++;
+            atWordStart = false;
+            continue;
+          }
+          // Preserve unquoted backslash escapes (e.g. `\>` or `\ ` in a filename) without splitting (#1733).
+          if (ch === "\\" && ri + 1 < seg.text.length) {
+            normRedirText += ch + seg.text[ri + 1]!;
+            ri += 2;
+            atWordStart = false;
+            continue;
+          }
+          if (ch === "'" || ch === '"') {
+            q = ch;
+            normRedirText += ch;
+            ri++;
+            atWordStart = false;
+            continue;
+          }
+          if (/\s/.test(ch)) {
+            normRedirText += ch;
+            ri++;
+            atWordStart = true;
+            continue;
+          }
+          // Strictly O(n) redirect-operator splitter: consume optional fd digits only at true unescaped word start.
+          if (atWordStart && ch >= "0" && ch <= "9") {
+            let di = ri;
+            while (di < seg.text.length && seg.text[di]! >= "0" && seg.text[di]! <= "9") di++;
+            const afterDigits = seg.text.slice(di);
+            const opAfter = /^(?:>>|>\||>&|<>|<<|<&|>|<)/.exec(afterDigits);
+            if (opAfter) {
+              normRedirText += ` ${seg.text.slice(ri, di)}${opAfter[0]} `;
+              ri = di + opAfter[0].length;
+              atWordStart = true;
+              continue;
+            }
+            normRedirText += seg.text.slice(ri, di);
+            ri = di;
+            atWordStart = false;
+            continue;
+          }
+          if (ch === ">" || ch === "<" || ch === "&") {
+            const opMatch = /^(?:&>>|&>|>>|>\||>&|<>|<<|<&|>|<)/.exec(seg.text.slice(ri));
+            if (opMatch) {
+              normRedirText += ` ${opMatch[0]} `;
+              ri += opMatch[0].length;
+              atWordStart = true;
+              continue;
+            }
+          }
+          normRedirText += ch;
+          ri++;
+          atWordStart = false;
+        }
+        const groupWords = tokenizeSandboxWords(normRedirText);
+        // Reject any dynamic expansion or command substitution (`$(...)`, backticks, `<(...)`)
+        // in group redirects even on read-only `<` inputs, since Bash evaluates them when opening (#1733).
+        if (groupWords.some((w) => w.hasDynamicExpansion || w.unterminatedQuote)) {
+          return {
+            kind: "block_protected",
+            reason: `dynamic expansion or command substitution in subshell group redirect: ${seg.text}`,
+            rules: matchedRules.length > 0 ? matchedRules.map((r) => r.label) : ["subshell redirect"],
+          };
+        }
+        const groupRedir = filterRedirectsAndValidate(groupWords, outerCtx);
+        if (!groupRedir.ok || groupRedir.filtered.length > 0) {
+          return {
+            kind: "block_protected",
+            reason: !groupRedir.ok ? groupRedir.reason : `unexpected trailing tokens after subshell close: ${seg.text}`,
+            rules: matchedRules.length > 0 ? matchedRules.map((r) => r.label) : ["subshell redirect"],
+          };
+        }
+      }
+      if (/\bgit\b[^\n;|&]*\breset\b/.test(innerStageKey || stageKey)) {
+        priorGitReset = true;
+      }
+
+      const stageForCd = innerStageKey || stageKey;
+      // Match `!` anywhere in unquoted leading tokens (catches `! cd`, `time ! cd`, `time -p ! cd`),
+      // and fail closed if the `cd` stage contains any redirect (`<`/`>`) so a leading redirect
+      // like `cd &> /dev/null .pi` can never be mistaken for the destination directory (#1733).
+      const isNegatedStage = tokenizeSandboxWords(stageForCd).some((w) => !w.quoted && w.value === "!");
+      const hasRedirInCd = /[<>]/.test(stageForCd);
+      const cdUpdate = updateCwdFromStage(stageForCd, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
+      if (stages.length === 1) {
+        // Only trust a `cd` destination for the next chained command when separated by `&&`,
+        // not negated (`! cd`), without redirects, not entered via an `||` fallback branch, and not in a command with `&` (#1733).
+        if (
+          cdUpdate.isSimpleCd &&
+          (isNegatedStage || hasRedirInCd || hasBackgroundJob || prevSeparator === "||" || (chainSpan.separator !== "" && chainSpan.separator !== "&&"))
+        ) {
+          cwdStack[cwdStack.length - 1] = null;
+        } else {
+          cwdStack[cwdStack.length - 1] = cdUpdate.nextCwd;
+        }
+        if (matchedRules.length === 0 && !cdUpdate.isSimpleCd && stageMayCreateSymlinks(innerStageKey || stageKey)) {
+          priorSymlinkRisk = true;
+        }
+      } else {
+        // A `cd`/`pushd`/`popd` inside a pipeline runs in a subshell (or lastpipe) and never
+        // reliably updates the parent shell's cwd — fail closed instead of persisting it.
+        if (cdUpdate.isSimpleCd || cdUpdate.nextCwd === null || cdUpdate.nextCwd !== currentCwd) {
+          cwdStack[cwdStack.length - 1] = null;
+        }
+      }
+
+      for (let k = 0; k < closes && cwdStack.length > 1; k++) cwdStack.pop();
     }
+    prevSeparator = chainSpan.separator;
   }
 
   if (nonRelaxableCount === 0 && exemptCount > 0) {
-    return { kind: "exempt_all", rules: [...exemptRules], exemptCount };
+    return { kind: "exempt_all", exemptStatements, rules: [...exemptRules], exemptCount };
   }
   return { kind: "passthrough", exemptStatements, rules: [...exemptRules] };
+}
+
+const SAFE_NON_MUTATING_SCRATCH_CMDS = new Set([
+  "rm",
+  "echo",
+  "cd",
+  "pwd",
+  "ls",
+  "mkdir",
+  "rmdir",
+  "true",
+  "false",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "stat",
+  "test",
+  "[",
+]);
+
+type ScratchExpansionFrame =
+  | { kind: "dquote" }
+  | { kind: "squote"; ansiC: boolean }
+  | { kind: "bquote" }
+  | { kind: "param"; seenOp: boolean };
+
+/** Single-pass O(N) quote-aware check (honoring `'...'`, ANSI-C `$'...'`,
+ *  `"..."`, backticks, and backslash escapes) for Bash expansions that can
+ *  assign shell variables: `$((...))`, legacy `$[...]`, `${VAR=val}` /
+ *  `${VAR:=val}`, array-subscript arithmetic `${arr[...]}`, or unclosed
+ *  quotes/expansions. Read-only nested expansions like
+ *  `"${LABEL:-${DEFAULT_LABEL}}"` pass. */
+function hasMutatingParamOrArithExpansion(s: string): boolean {
+  if (!s.includes("$")) return false;
+  const frames: ScratchExpansionFrame[] = [];
+  let dquoteDepth = 0;
+  let i = 0;
+
+  while (i < s.length) {
+    const ch = s[i]!;
+    const top = frames[frames.length - 1];
+
+    if (top?.kind === "squote") {
+      if (top.ansiC && ch === "\\" && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") frames.pop();
+      i++;
+      continue;
+    }
+
+    if (top?.kind === "bquote") {
+      if (ch === "\\" && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") frames.pop();
+      i++;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < s.length) {
+      i += 2;
+      continue;
+    }
+
+    // Active expansions work unquoted, inside `"..."`, and inside `${...}`
+    if (ch === "$") {
+      const next = s[i + 1];
+      if (next === "'" && dquoteDepth === 0) {
+        frames.push({ kind: "squote", ansiC: true });
+        i += 2;
+        continue;
+      }
+      if ((next === "(" && s[i + 2] === "(") || next === "[") {
+        return true;
+      }
+      if (next === "{") {
+        frames.push({ kind: "param", seenOp: false });
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === "`") {
+      frames.push({ kind: "bquote" });
+      i++;
+      continue;
+    }
+
+    if (top?.kind === "dquote") {
+      if (ch === '"') {
+        frames.pop();
+        dquoteDepth--;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === "'" && dquoteDepth === 0) {
+      frames.push({ kind: "squote", ansiC: false });
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      frames.push({ kind: "dquote" });
+      dquoteDepth++;
+      i++;
+      continue;
+    }
+
+    if (top?.kind === "param") {
+      if (ch === "}") {
+        frames.pop();
+        i++;
+        continue;
+      }
+      if (!top.seenOp) {
+        if (ch === "=" || ch === "[") {
+          // `${VAR=val}` or arithmetic subscript `${arr[expr]}`
+          return true;
+        }
+        if (ch === ":") {
+          const next = s[i + 1];
+          if (next === "-" || next === "+" || next === "?") {
+            top.seenOp = true;
+            i += 2;
+            continue;
+          }
+          // `${VAR:=val}` assignment OR `${VAR:offset[:length]}` arithmetic substring expansion
+          return true;
+        }
+        if (ch === "@" && i > 0 && s[i - 1] !== "{") {
+          // Parameter transformation `${VAR@P}` etc. can trigger expansions
+          return true;
+        }
+        if (!/[A-Za-z0-9_#!@*?$-]/.test(ch) || (ch === "-" && i > 0 && s[i - 1] !== "{")) {
+          top.seenOp = true;
+        }
+      }
+    }
+
+    i++;
+  }
+
+  // Unclosed quote or `${...` fails closed
+  return frames.length > 0;
+}
+
+/**
+ * Positive allowlist for the `$PROJECT_TMP_DIR` scratch-path exemption:
+ * only trust `$PROJECT_TMP_DIR` to hold its configured value when EVERY
+ * statement in the command is a simple, non-mutating command (no assignments,
+ * functions, brace groups, variable builtins, `printf`, `${VAR=...}` parameter
+ * assignments, `$((...))` / `$[...]` arithmetic expansions). Fails closed to
+ * requiring a literal absolute path for everything else.
+ */
+function canTrustProjectTmpDirVar(statements: readonly string[]): boolean {
+  if (!statements.some((s) => s.includes("PROJECT_TMP_DIR"))) return false;
+  for (const stmt of statements) {
+    if (hasMutatingParamOrArithExpansion(stmt)) return false;
+    // Allow trailing `/dev/null` redirect fragment produced when `splitBashStatements` splits `&>/dev/null`
+    if (/^>{1,2}\s*\/dev\/null$/.test(stmt.trim())) continue;
+
+    const tokens = tokenize(stmt);
+    if (tokens.length === 0) return false;
+    const bareCmd = tokens[0]!.replace(/^\/(?:usr\/)?bin\//, "");
+    if (bareCmd.includes("/") || !SAFE_NON_MUTATING_SCRATCH_CMDS.has(bareCmd)) return false;
+  }
+  return true;
 }
 
 /** Wrap command text in a Markdown shell code fence wide enough to avoid inner-backtick breakout. */
@@ -9362,7 +10301,7 @@ async function checkDangerousCommands(
   podmanSandbox?: { containerName: string; comsDir?: string } | null,
 ): Promise<EnforcementResult> {
   const statements = splitBashStatements(command);
-  const hasDangerous = statements.some((stmt) => {
+  const dangerousRawStatements = statements.filter((stmt) => {
     if (isReadOnlyStatement(stmt)) return false;
     if (isNoexecSyntaxCheck(stmt)) {
       enfLog.info("dangerous_gate_noexec_syntax_check", {
@@ -9372,11 +10311,19 @@ async function checkDangerousCommands(
     }
     return DANGEROUS.some((p) => p.test(stmt));
   });
-  if (!hasDangerous) return undefined;
+  if (dangerousRawStatements.length === 0) return undefined;
+
+  const allowProjectTmpVar = canTrustProjectTmpDirVar(statements);
+  const rmOpts = { allowProjectTmpVar };
 
   let podmanExemptStatements: Set<string> | null = null;
   if (podmanSandbox) {
-    const sandboxEval = evaluatePodmanSandboxRelaxation(command, cwd, podmanSandbox.comsDir);
+    const sandboxEval = evaluatePodmanSandboxRelaxation(
+      command,
+      cwd,
+      podmanSandbox.comsDir,
+      allowProjectTmpVar,
+    );
     if (sandboxEval.kind === "block_protected") {
       enfLog.warn("dangerous_gate_podman_sandbox_protected_target", {
         container: podmanSandbox.containerName,
@@ -9388,11 +10335,14 @@ async function checkDangerousCommands(
         block: true,
         reason:
           `⛔ Blocked inside Podman peer sandbox: destructive command targets a protected path ` +
-          `($PI_COMS_DIR, ~/.pi/coms, $HOME, /home/peer, or /) or an unresolvable dynamic target ` +
-          `(${sandboxEval.reason}). Shared host COMS mounts and root/home directories remain strictly protected.`,
+          `($PI_COMS_DIR, ~/.pi/coms, .pi/memory, .pi/data, $HOME, /home/peer, or /) or an unresolvable dynamic target ` +
+          `(${sandboxEval.reason}). Shared host COMS/memory/data mounts and root/home directories remain strictly protected.`,
       };
     }
-    if (sandboxEval.kind === "exempt_all") {
+    if (
+      sandboxEval.kind === "exempt_all" &&
+      dangerousRawStatements.every((stmt) => sandboxEval.exemptStatements.has(stmt))
+    ) {
       enfLog.info("dangerous_gate_podman_sandbox_exempt", {
         container: podmanSandbox.containerName,
         rules: sandboxEval.rules,
@@ -9418,7 +10368,7 @@ async function checkDangerousCommands(
       target:
         isReadOnlyStatement(stmt) || podmanExemptStatements?.has(stmt)
           ? null
-          : relativeRecursiveRmTarget(stmt),
+          : relativeRecursiveRmTarget(stmt, rmOpts),
     }))
     .find((r) => r.target !== null);
   if (relativeRm && relativeRm.target !== null) {
@@ -9440,16 +10390,8 @@ async function checkDangerousCommands(
     };
   }
 
-  const allRmInTmp = statements
-    .filter(
-      (stmt) =>
-        DANGEROUS.some((p) => p.test(stmt)) &&
-        !isReadOnlyStatement(stmt) &&
-        !isNoexecSyntaxCheck(stmt) &&
-        !podmanExemptStatements?.has(stmt),
-    )
-    .every((stmt) => isRmInProjectTmp(stmt, cwd));
-  if (allRmInTmp) {
+  const activeDangerous = dangerousRawStatements.filter((stmt) => !podmanExemptStatements?.has(stmt));
+  if (activeDangerous.every((stmt) => isRmInProjectTmp(stmt, cwd, rmOpts))) {
     enfLog.info("dangerous_gate_rm_scratch_exempt", {
       statements: statements.length,
       statementHash: createHash("sha256").update(statements.join("\n")).digest("hex").slice(0, 12),
@@ -9457,19 +10399,7 @@ async function checkDangerousCommands(
     return undefined;
   }
 
-  const dangerousStmts = [
-    ...new Set(
-      statements
-        .filter(
-          (stmt) =>
-            DANGEROUS.some((p) => p.test(stmt)) &&
-            !isReadOnlyStatement(stmt) &&
-            !isNoexecSyntaxCheck(stmt) &&
-            !podmanExemptStatements?.has(stmt),
-        )
-        .map((stmt) => normalizeDangerousStatement(stmt)),
-    ),
-  ];
+  const dangerousStmts = [...new Set(activeDangerous.map((stmt) => normalizeDangerousStatement(stmt)))];
   const unapproved: string[] = [];
   const allowlists = loadDangerousAllowlists(cwd);
   for (const stmt of dangerousStmts) {

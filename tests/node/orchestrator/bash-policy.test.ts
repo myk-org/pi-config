@@ -25,6 +25,7 @@ import {
   resolveCommitTrailerModelId,
   segmentRunsGit,
   skipToCommandWord,
+  splitBashStatements,
   type BashPolicyUi,
 } from "../../../extensions/orchestrator/bash-policy.js";
 import { clearSettingsCache } from "../../../extensions/orchestrator/project-settings.js";
@@ -490,5 +491,409 @@ describe("dangerous command approval prompt formatting (#1601)", () => {
     const ticksCmd = 'bash -c \'printf "```"\'';
     const widened = await captureTitle(ticksCmd);
     assert.ok(widened.startsWith(`⚠️ Dangerous statement (of the full command):\n\n\`\`\`\`sh\n${ticksCmd}\n\`\`\`\`\n\n`));
+  });
+});
+
+describe("splitBashStatements subshell grouping & allowlist matching (#1733)", () => {
+  it("strips balanced unquoted subshell parens while preserving substitutions, expressions, case patterns, quotes", () => {
+    const cases: Array<[string, string, string[]]> = [
+      ["simple subshell", "(cd /dir && bash development/deploy-all.sh)", ["cd /dir", "bash development/deploy-all.sh"]],
+      ["nested spaced subshells", "( (cd /a && (cd /b && bash deploy.sh)) )", ["cd /a", "cd /b", "bash deploy.sh"]],
+      ["multiline subshell + tail", "(\n  cd /dir\n  bash deploy.sh\n) && echo done", ["cd /dir", "bash deploy.sh", "echo done"]],
+      ["subshell after negation keyword", "! (cd /dir && bash deploy.sh)", ["!  cd /dir", "bash deploy.sh"]],
+      ["arithmetic command ((...)) preserved", "((bash))", ["((bash))"]],
+      ["conditional [[...]] parens preserved", "[[ $a && (bash == $b) ]] && (cd /dir && bash deploy.sh)", ["[[ $a", "(bash == $b) ]]", "cd /dir", "bash deploy.sh"]],
+      ["command substitution preserved", "echo $(date)", ["echo $(date)"]],
+      ["arithmetic expansion preserved", "echo $(( (1 + 2) * 3 ))", ["echo $(( (1 + 2) * 3 ))"]],
+      ["quoted command substitution inside subshell", '(cd /dir && bash deploy.sh "$(git rev-parse HEAD)")', ["cd /dir", 'bash deploy.sh "$(git rev-parse HEAD)"']],
+      ["assignment command substitution inside subshell", '(x=$(echo "a)b") && bash deploy.sh)', ['x=$(echo "a)b")', "bash deploy.sh"]],
+      ["process substitution <(...) preserved", "diff <(cat a) <(cat b)", ["diff <(cat a) <(cat b)"]],
+      ["process substitution >(...) inside subshell", "(cd /dir && tee >(grep err))", ["cd /dir", "tee >(grep err)"]],
+      ["quoted & escaped parens preserved", "(cd /dir && echo '(hi)' \"(bye)\" $'(a\\')' \\(esc\\))", ["cd /dir", "echo '(hi)' \"(bye)\" $'(a\\')' \\(esc\\)"]],
+      ["array literal inside subshell", "(arr=(a b c) && bash deploy.sh)", ["arr=(a b c)", "bash deploy.sh"]],
+      ["extglob preserved", "!(foo)", ["!(foo)"]],
+      ["function definition preserved", "foo() { echo hi; }", ["foo() { echo hi", "}"]],
+      ["unbalanced open paren preserved", "(cd /dir && rm -rf /tmp/x", ["(cd /dir", "rm -rf /tmp/x"]],
+      ["case pattern close paren preserved", "case $x in foo) echo 1;; esac", ["case $x in foo) echo 1", "esac"]],
+      ["parenthesized multiline case pattern preserved", "case $x in\n  (echo) rm -rf / ;;\nesac", ["case $x in", "(echo) rm -rf /", "esac"]],
+      ["case inside subshell keeps pattern delimiter", "(\n  case $x in\n    echo) rm -rf / ;;\n  esac\n)", ["case $x in", "echo) rm -rf /", "esac"]],
+      ["case subject glued with unquoted in preserves following subshell", 'case "$x"in in (echo) ok ;; esac && (cd /dir && bash deploy.sh)', ['case "$x"in in (echo) ok', "esac", "cd /dir", "bash deploy.sh"]],
+    ];
+    for (const [label, command, expected] of cases) {
+      assert.deepStrictEqual(splitBashStatements(command), expected, label);
+    }
+  });
+
+  it("scans deeply nested quoted substitutions without stack overflow", () => {
+    const deepNested = "echo " + '"$('.repeat(2000) + "hi" + ')"'.repeat(2000);
+    assert.deepStrictEqual(splitBashStatements(deepNested), [deepNested]);
+  });
+
+  it("scans thousands of unmatched substitution openers without throwing", () => {
+    const unmatched = "echo " + "$(".repeat(4000) + "hi";
+    assert.deepStrictEqual(splitBashStatements(unmatched), [unmatched]);
+  });
+
+  it("matches dangerous_command_allowlist for subshell-wrapped statements", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-allow-");
+    writeProjectSettings(dir, { dangerous_command_allowlist: ["bash development/deploy-all.sh"] });
+
+    for (const cmd of [
+      "(cd /dir && bash development/deploy-all.sh)",
+      "( (cd /dir && bash development/deploy-all.sh) )",
+      "(cd /dir && bash development/deploy-all.sh) 2>&1",
+      "(cd .worktrees/issue-1733 && bash development/deploy-all.sh)",
+    ]) {
+      const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
+      assert.equal(res.action, "allow", cmd);
+    }
+  });
+
+  it("blocks non-plumbing redirects outside allowlisted subshells", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-redir-");
+    writeProjectSettings(dir, { dangerous_command_allowlist: ["bash development/deploy-all.sh"] });
+
+    const redirected = await evaluateBashPolicy({
+      command: "(cd /dir && bash development/deploy-all.sh) > /tmp/out.log",
+      cwd: dir,
+      ui: null,
+    });
+    assert.equal(redirected.action, "block");
+  });
+
+  it("renders clean prompt titles without stray parens for unlisted subshell commands", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-prompt-");
+    let seenTitle = "";
+    const promptRes = await evaluateBashPolicy({
+      command: "(cd /dir && bash development/other.sh)",
+      cwd: dir,
+      ui: {
+        select: async (title) => {
+          seenTitle = title;
+          return "No";
+        },
+        notify: () => {},
+      },
+    });
+    assert.equal(promptRes.action, "block");
+    assert.ok(seenTitle.includes("```sh\nbash development/other.sh\n```"), seenTitle);
+  });
+
+  it("allows arithmetic ((bash)) expressions without false bare-shell prompts", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-arith-");
+    const res = await evaluateBashPolicy({ command: "((bash))", cwd: dir, ui: null });
+    assert.equal(res.action, "allow");
+  });
+
+  it("allows conditional [[ ... (bash == $b) ]] expressions without false bare-shell prompts", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-cond-");
+    const res = await evaluateBashPolicy({ command: "[[ $a && (bash == $b) ]]", cwd: dir, ui: null });
+    assert.equal(res.action, "allow");
+  });
+
+  it("blocks destructive commands inside parenthesized or subshell-wrapped case arms", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-case-");
+    for (const cmd of [
+      "case $x in\n  (echo) rm -rf / ;;\nesac",
+      "(\n  case $x in\n    echo) rm -rf / ;;\n  esac\n)",
+    ]) {
+      const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
+      assert.equal(res.action, "block", cmd);
+    }
+  });
+
+  it("blocks recursive rm when PROJECT_TMP_DIR can be mutated directly, indirectly, or via shell functions", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-tmpmut-");
+    mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
+    for (const cmd of [
+      '(PROJECT_TMP_DIR=/etc && rm -rf "$PROJECT_TMP_DIR")',
+      '{ PROJECT_TMP_DIR=/etc; rm -rf "$PROJECT_TMP_DIR"; }',
+      '(export PROJECT_TMP_DIR=/etc && rm -rf "$PROJECT_TMP_DIR")',
+      '(unset PROJECT_TMP_DIR && rm -rf "$PROJECT_TMP_DIR")',
+      '(printf -v PROJECT_TMP_DIR /etc && rm -rf "$PROJECT_TMP_DIR")',
+      '(printf "%n" PROJECT_TMP_DIR && rm -rf "$PROJECT_TMP_DIR")',
+      'for PROJECT_TMP_DIR in /etc; do rm -rf "$PROJECT_TMP_DIR"; done',
+      'v=PROJECT_TMP_DIR; printf -v "$v" /etc; (rm -rf "$PROJECT_TMP_DIR")',
+      'v=PROJECT_TMP_DIR; declare "$v=/etc"; (rm -rf "$PROJECT_TMP_DIR")',
+      'f() { PROJECT_TMP_DIR=/etc; }; f; (rm -rf "$PROJECT_TMP_DIR")',
+      'mutate_tmp && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${PROJECT_TMP_DIR:=/etc}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${LABEL:-${PROJECT_TMP_DIR:=/etc}}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${LABEL:-don\'t ${PROJECT_TMP_DIR:=/etc}}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${arr[PROJECT_TMP_DIR=0]}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${x:PROJECT_TMP_DIR=0}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${x:0:PROJECT_TMP_DIR=0}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${x@P}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo $((PROJECT_TMP_DIR=0)) && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo $[PROJECT_TMP_DIR=0] && (rm -rf "$PROJECT_TMP_DIR")',
+      `echo $'foo\\'' $((PROJECT_TMP_DIR=0)) 'bar' && (rm -rf "$PROJECT_TMP_DIR")`,
+    ]) {
+      const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
+      assert.equal(res.action, "block", cmd);
+    }
+  });
+
+  it("allows scratch rm when PROJECT_TMP_DIR= appears only in log text", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-tmplog-");
+    mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
+    for (const cmd of [
+      `(echo "debug PROJECT_TMP_DIR=/tmp" && rm -rf "\${PROJECT_TMP_DIR}/run1")`,
+      `(/bin/echo "debug PROJECT_TMP_DIR=/tmp" && rm -rf "\${PROJECT_TMP_DIR}/run1")`,
+      `(echo "\${LABEL:-\${DEFAULT_LABEL}}" && rm -rf "\${PROJECT_TMP_DIR}/run1")`,
+      `(rm -rf "\${PROJECT_TMP_DIR}/run1" &>/dev/null)`,
+    ]) {
+      const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
+      assert.equal(res.action, "allow", cmd);
+    }
+  });
+
+  it("blocks repeated unclosed parameter-expansion prefixes within a linear-time budget", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-unclosed-");
+    mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
+    // 20,000 unclosed `${` prefixes (~40KB): O(N) finishes in milliseconds whereas O(N^2) scans ~200M chars
+    const noisy = `echo "${"${".repeat(20_000)}" && rm -rf "\${PROJECT_TMP_DIR}/run1"`;
+    const startMs = performance.now();
+    const res = await evaluateBashPolicy({ command: noisy, cwd: dir, ui: null });
+    const elapsedMs = performance.now() - startMs;
+    assert.equal(res.action, "block");
+    assert.ok(elapsedMs < 1500, `expected linear-time scan (<1500ms), took ${elapsedMs.toFixed(1)}ms`);
+  });
+
+  it("blocks dangerous command substitutions inside subshells", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-subst-");
+    const res = await evaluateBashPolicy({
+      command: '(cd /dir && echo "checking $(rm -rf /var/tmp/x)")',
+      cwd: dir,
+      ui: null,
+    });
+    assert.equal(res.action, "block");
+  });
+
+  it("restricts stdin-fed shells inside subshells to run-once approval", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-stdin-");
+    const res = await evaluateBashPolicy({
+      command: "(echo hi | bash)",
+      cwd: dir,
+      sessionId: "s-1733",
+      ui: {
+        select: async (_title, options) => {
+          assert.equal(options.some((o) => o.startsWith("Allow for this session:") || o.startsWith("Always allow")), false);
+          return "No";
+        },
+        notify: () => {},
+      },
+    });
+    assert.equal(res.action, "block");
+  });
+
+  it("blocks subshell-wrapped bare shells paired with Podman-relaxed rm", async () => {
+    const sandboxRoot = makeTempDir("pi-bash-policy-1733-sbx-block-");
+    const workspace = join(sandboxRoot, "sandboxes", "pi-peer-myproj-worker-a1b2c3d4", "workspace");
+    const comsDir = join(sandboxRoot, "coms");
+    mkdirSync(join(workspace, "build"), { recursive: true });
+    mkdirSync(comsDir, { recursive: true });
+    const res = await evaluateBashPolicy({
+      command: "rm -rf build && (bash evil.sh)",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(res.action, "block");
+  });
+
+  it("allows Podman-verified subshell-wrapped relative rm inside workspace", async () => {
+    const sandboxRoot = makeTempDir("pi-bash-policy-1733-sbx-allow-");
+    const workspace = join(sandboxRoot, "sandboxes", "pi-peer-myproj-worker-a1b2c3d4", "workspace");
+    const comsDir = join(sandboxRoot, "coms");
+    mkdirSync(join(workspace, "build"), { recursive: true });
+    mkdirSync(comsDir, { recursive: true });
+    const res = await evaluateBashPolicy({
+      command: "(rm -rf build)",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(res.action, "allow");
+  });
+
+  it("blocks Podman sandbox rm targeting protected mount after interior subshell cd", async () => {
+    const sandboxRoot = makeTempDir("pi-bash-policy-1733-sbx-subcd-");
+    const safeDir = join(sandboxRoot, "safe");
+    const comsDir = join(sandboxRoot, "coms");
+    mkdirSync(safeDir, { recursive: true });
+    mkdirSync(comsDir, { recursive: true });
+    const res = await evaluateBashPolicy({
+      command: `(echo ok && cd ${safeDir} && echo done) && (rm -rf coms)`,
+      cwd: sandboxRoot,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(res.action, "block");
+  });
+
+  it("blocks Podman sandbox rm on PROJECT_TMP_DIR after direct, indirect, or function writes", async () => {
+    const sandboxRoot = makeTempDir("pi-bash-policy-1733-sbx-tmpmut-");
+    const workspace = join(sandboxRoot, "sandboxes", "pi-peer-myproj-worker-a1b2c3d4", "workspace");
+    const comsDir = join(sandboxRoot, "coms");
+    mkdirSync(join(workspace, ".pi", "tmp"), { recursive: true });
+    mkdirSync(comsDir, { recursive: true });
+    for (const cmd of [
+      `(PROJECT_TMP_DIR=${comsDir} && rm -rf "$PROJECT_TMP_DIR")`,
+      `v=PROJECT_TMP_DIR; printf -v "$v" ${comsDir}; (rm -rf "$PROJECT_TMP_DIR")`,
+      `f() { PROJECT_TMP_DIR=${comsDir}; }; f; (rm -rf "$PROJECT_TMP_DIR")`,
+    ]) {
+      const res = await evaluateBashPolicy({
+        command: cmd,
+        cwd: workspace,
+        inContainer: true,
+        comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+        comsDir,
+        ui: null,
+      });
+      assert.equal(res.action, "block", cmd);
+    }
+  });
+
+  it("blocks Podman sandbox rm targeting host-mounted .pi/memory or .pi/data and strips trailing paren in reason", async () => {
+    const sandboxRoot = makeTempDir("pi-bash-policy-1733-sbx-memdata-");
+    const workspace = join(sandboxRoot, "workspace");
+    const comsDir = join(sandboxRoot, "coms");
+    mkdirSync(join(workspace, ".pi", "memory"), { recursive: true });
+    mkdirSync(join(workspace, ".pi", "data"), { recursive: true });
+    mkdirSync(join(workspace, ".pi", "tmp", "scratch"), { recursive: true });
+    mkdirSync(comsDir, { recursive: true });
+
+    for (const cmd of [
+      "(rm -rf .pi/memory)",
+      "(rm -rf .pi/data)",
+      "(rm -rf .pi)",
+      "(rm -rf .pi/memory/lessons.md)",
+      `(echo ok && cd .pi/tmp && echo done) && (rm -rf .pi/memory)`,
+    ]) {
+      const res = await evaluateBashPolicy({
+        command: cmd,
+        cwd: workspace,
+        inContainer: true,
+        comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+        comsDir,
+        ui: null,
+      });
+      assert.equal(res.action, "block", `expected block for: ${cmd}`);
+    }
+
+    const comsVarRes = await evaluateBashPolicy({
+      command: `(rm -rf "$PI_COMS_DIR")`,
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(comsVarRes.action, "block");
+    assert.ok(!comsVarRes.reason.includes('$PI_COMS_DIR)"'), `trailing paren leaked into reason: ${comsVarRes.reason}`);
+
+    const tmpRes = await evaluateBashPolicy({
+      command: "(rm -rf .pi/tmp/scratch)",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(tmpRes.action, "allow");
+
+    // Non-dotfile root glob and git reset --hard (when .pi/memory & .pi/data are untracked)
+    // stay allowed in mounted workspaces, while brace globs, nested redirects, `||` fallbacks
+    // after `cd`, and resets when mounts are tracked stay blocked (#1733).
+    const globRes = await evaluateBashPolicy({
+      command: "rm -rf *.tmp",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(globRes.action, "allow");
+
+    // Trailing unrelated statement after closing `)` must not break safe cleanup (#1733).
+    const afterCloseRes = await evaluateBashPolicy({
+      command: "(rm -rf .pi/tmp/scratch) ; echo hi > .pi/tmp/out.txt",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(afterCloseRes.action, "allow");
+
+    // Initialize clean git repo with untracked .pi/memory & .pi/data → git reset --hard HEAD allowed.
+    execFileSync("git", ["init", "-q"], { cwd: workspace, env: GIT_ENV });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workspace, env: GIT_ENV });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: workspace, env: GIT_ENV });
+    writeFileSync(join(workspace, "README.md"), "hi\n");
+    execFileSync("git", ["add", "README.md"], { cwd: workspace, env: GIT_ENV });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: workspace, env: GIT_ENV });
+
+    const resetRes = await evaluateBashPolicy({
+      command: "git reset --hard HEAD",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(resetRes.action, "allow");
+
+    for (const blocked of [
+      "(cd .pi/tmp && rm -rf scratch) > .pi/memory/pwn.md",
+      "(cd .pi/tmp && rm -rf scratch) >\".pi/memory/pwn.md\"",
+      "(cd .pi/tmp && rm -rf scratch) >&.pi/memory/pwn.md",
+      "(cd .pi/tmp && rm -rf scratch) >.pi/tmp/a\\ 2>.pi/memory/pwn.md",
+      "(cd .pi/tmp && rm -rf scratch) >.pi/tmp/a>.pi/memory/pwn.md",
+      "(rm -rf .pi/tmp/scratch) < $(echo pwn)",
+      "((cd .pi/tmp && rm -rf scratch) > .pi/memory/pwn.md)",
+      "(rm -rf .pi/tmp/scratch && echo done) > .pi/memory/pwn.md",
+      "(cd nonexistent; rm -rf .pi/memory)",
+      "(cd nonexistent; rm -rf build)",
+      "! cd .pi/tmp && rm -rf build",
+      "(cd .pi/tmp && echo ok & rm -rf build)",
+      "cd .pi/tmp && false || rm -rf build",
+      "true || cd .pi/tmp && rm -rf build",
+      "shopt -s dotglob && rm -rf *.tmp",
+      "GLOBIGNORE=foo rm -rf *.tmp",
+      "printf -v 'GLOB''IGNORE' 'foo' && rm -rf *.tmp",
+      "rm -rf {foo,.pi}",
+      "git reset --hard HEAD && git reset --hard HEAD~0",
+    ]) {
+      const r = await evaluateBashPolicy({
+        command: blocked,
+        cwd: workspace,
+        inContainer: true,
+        comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+        comsDir,
+        ui: null,
+      });
+      assert.equal(r.action, "block", `expected block for: ${blocked}`);
+    }
+
+    // Once a file inside .pi/memory is tracked in git, git reset --hard HEAD MUST block (#1733).
+    writeFileSync(join(workspace, ".pi", "memory", "tracked.md"), "tracked\n");
+    execFileSync("git", ["add", "-f", ".pi/memory/tracked.md"], { cwd: workspace, env: GIT_ENV });
+    execFileSync("git", ["commit", "-q", "-m", "track memory"], { cwd: workspace, env: GIT_ENV });
+    const trackedResetRes = await evaluateBashPolicy({
+      command: "git reset --hard HEAD",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(trackedResetRes.action, "block");
   });
 });
