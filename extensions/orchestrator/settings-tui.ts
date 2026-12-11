@@ -445,8 +445,16 @@ export function buildCategoryItems(
               ? (raw[key] as string[]).filter((e): e is string => typeof e === "string")
               : [];
             log.debug("settings_string_list_open", key, editScope, scopeList.length);
+            const listTitle =
+              key === "restricted_folders"
+                ? `${key} — folders`
+                : key === "outside_cwd_allowlist"
+                  ? `${key} — paths`
+                  : key === "outside_symlinks_cwd_allowlist"
+                    ? `${key} — symlinks`
+                    : `${key} — patterns`;
             return new StringListSubmenu(
-              key === "restricted_folders" ? `${key} — folders` : `${key} — patterns`,
+              listTitle,
               scopeList,
               theme,
               done,

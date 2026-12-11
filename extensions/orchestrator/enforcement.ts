@@ -28,7 +28,7 @@ import {
 } from "./bash-policy.js";
 import {
   clearCwdBoundarySessionGrants,
-  collectApprovedWritablePaths,
+  collectAllowedBwrapWritablePaths,
   createBwrapBashOperations,
   ensureBwrapOrPromptInstall,
   evaluateCwdBoundaryAccess,
@@ -639,7 +639,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       }
 
       const boundaryRoot = resolveCwdBoundaryRoot(activeCwd);
-      const writablePaths = mode === "ask" ? collectApprovedWritablePaths(sessionIdOf(ctx), toolCallId) : [];
+      const writablePaths = collectAllowedBwrapWritablePaths(activeCwd, sessionIdOf(ctx), toolCallId, mode);
       const bashUi = hasInteractiveTui(ctx)
         ? {
             select: (title: string, options: string[]) =>

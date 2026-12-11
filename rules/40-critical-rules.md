@@ -105,7 +105,8 @@ This session enforces a working-directory boundary around `cwd` (configured via 
 global-vs-project most-restrictive-wins `deny > ask > allow`).
 
 - Keep `read`/`write`/`edit`/`grep`/`find`/`ls`/`bash`/`subagent`/`coms_peer_spawn` inside `cwd`
-  (read-only Pi skills, docs, and truncated spill logs remain readable).
+  (or paths explicitly listed in `outside_cwd_allowlist` / `outside_symlinks_cwd_allowlist`;
+  read-only Pi install docs and truncated spill logs remain readable).
 - Under `deny`, outside paths are blocked and `bash` runs inside Linux `bwrap` write-only kernel
   containment (scripts writing outside `cwd` get kernel `EROFS`). Under `ask`, outside access
   prompts the user (fails closed when headless/subagent/AFK; session grants clear via `/forget-approvals`).

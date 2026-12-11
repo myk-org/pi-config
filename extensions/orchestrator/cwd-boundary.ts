@@ -17,22 +17,25 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
+import { constants as fsConstants, existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants, homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
   preprocessAnsiCQuotes,
+  projectSettingsTrust,
   resolveEffectiveCwd,
   tokenize,
   unquotedSegments,
 } from "./bash-policy.js";
 import {
+  getCachedSettingsLayers,
   type OutsideCwdAccessMode,
   resolveEffectiveOutsideCwdAccess,
+  updateSetting,
 } from "./project-settings.js";
 import {
   expandHomePath,
@@ -63,9 +66,16 @@ export interface EvaluateCwdBoundaryInput {
   mode?: OutsideCwdAccessMode;
   /** Optional explicit boundary root override (defaults to `resolveCwdBoundaryRoot(cwd, env, homeDir)`). */
   boundaryRoot?: string;
+  /** Optional explicit allowlists override for unit tests (defaults to settings layers). */
+  allowlists?: OutsideCwdAllowlists;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   log?: Logger;
+}
+
+export interface OutsideCwdAllowlists {
+  outsidePaths: string[];
+  outsideSymlinks: string[];
 }
 
 export interface BwrapCapabilities {
@@ -80,6 +90,10 @@ export const CWD_CHOICE_DENY = "Deny";
 export const CWD_CHOICE_ALLOW_ONCE = "Allow Once";
 export const CWD_CHOICE_ALLOW_PATH_SESSION = "Allow Path (this session)";
 export const CWD_CHOICE_ALLOW_DIR_SESSION = "Allow Directory (this session)";
+export const CWD_CHOICE_ALLOW_SYMLINK_SESSION = "Allow Symlink (this session)";
+export const CWD_CHOICE_ALWAYS_ALLOW_PATH = "Always Allow Path (add to outside_cwd_allowlist)";
+export const CWD_CHOICE_ALWAYS_ALLOW_DIR = "Always Allow Directory (add to outside_cwd_allowlist)";
+export const CWD_CHOICE_ALWAYS_ALLOW_SYMLINK = "Always Allow Symlink (add to outside_symlinks_cwd_allowlist)";
 export const CWD_CHOICE_DECLINE_BWRAP_INSTALL = "No — do not install";
 
 export function bwrapInstallChoice(label: string): string {
@@ -191,6 +205,236 @@ export function collectApprovedWritablePaths(
   }
   for (const p of consumePerCallWritablePaths(toolCallId)) {
     out.add(p);
+  }
+  return [...out];
+}
+
+// ── Persistent Allowlists (`outside_cwd_allowlist` & `outside_symlinks_cwd_allowlist`) ──
+
+export type OutsideCwdAllowlistKey = "outside_cwd_allowlist" | "outside_symlinks_cwd_allowlist";
+
+function stringListOf(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((v): v is string => typeof v === "string")
+    .map((v) => v.trim())
+    .filter((v) => v.length > 0);
+}
+
+/**
+ * Load effective `outside_cwd_allowlist` and `outside_symlinks_cwd_allowlist`:
+ * global entries always apply; project entries apply only when `.pi/pi-config-settings.json`
+ * is untracked & non-symlinked (`projectSettingsTrust(cwd) === "untracked"`), matching
+ * `dangerous_command_allowlist` so a cloned repo cannot smuggle allowlist entries.
+ */
+export function loadOutsideCwdAllowlists(cwd: string): OutsideCwdAllowlists {
+  const layers = getCachedSettingsLayers(cwd, { verifyFresh: true });
+  const trustProject = projectSettingsTrust(cwd) === "untracked";
+
+  const gPaths = stringListOf((layers.global as Record<string, unknown>).outside_cwd_allowlist);
+  const pPaths = trustProject
+    ? stringListOf((layers.project as Record<string, unknown>).outside_cwd_allowlist)
+    : [];
+  const gLinks = stringListOf((layers.global as Record<string, unknown>).outside_symlinks_cwd_allowlist);
+  const pLinks = trustProject
+    ? stringListOf((layers.project as Record<string, unknown>).outside_symlinks_cwd_allowlist)
+    : [];
+
+  return {
+    outsidePaths: Array.from(new Set([...gPaths, ...pPaths])),
+    outsideSymlinks: Array.from(new Set([...gLinks, ...pLinks])),
+  };
+}
+
+/**
+ * Persist one entry into `outside_cwd_allowlist` or `outside_symlinks_cwd_allowlist`.
+ * Mirrors `addDangerousAllowlistEntry`: writes to project scope when untracked, falls
+ * back to global scope when project settings is tracked/symlinked, and refuses when trust
+ * is unknown.
+ */
+export function addOutsideCwdAllowlistEntry(
+  cwd: string,
+  key: OutsideCwdAllowlistKey,
+  entry: string,
+  log: Logger = defaultLog,
+): { ok: true; scope: "project" | "global" } | { ok: false; error: string } {
+  const trimmed = entry.trim();
+  if (!trimmed) return { ok: false, error: "empty allowlist entry" };
+
+  const trust = projectSettingsTrust(cwd);
+  if (trust === "unknown") {
+    log.warn("outside_cwd_allowlist_persist_refused_trust_unknown", { key, cwd });
+    return { ok: false, error: "cannot verify project settings trust (git check failed)" };
+  }
+  const scope: "project" | "global" = trust === "untracked" ? "project" : "global";
+  const layers = getCachedSettingsLayers(cwd, { verifyFresh: true });
+  const current = stringListOf(((scope === "project" ? layers.project : layers.global) as Record<string, unknown>)[key]);
+  if (current.includes(trimmed)) {
+    return { ok: true, scope };
+  }
+  const res = updateSetting(cwd, scope, key, [...current, trimmed]);
+  if (!res.ok) {
+    log.error("outside_cwd_allowlist_persist_failed", { key, scope, error: res.error });
+    return { ok: false, error: res.error ?? "failed to save setting" };
+  }
+  log.info("outside_cwd_allowlist_added", { key, scope, entry: trimmed });
+  return { ok: true, scope };
+}
+
+interface ParsedSymlinkAllowEntry {
+  lexicalLinkPath: string;
+  pinnedCanonicalTarget: string | null;
+}
+
+function parseSymlinkAllowEntry(
+  rawEntry: string,
+  cwd: string,
+  boundaryRoot: string,
+  homeDir: string,
+): ParsedSymlinkAllowEntry | null {
+  const trimmed = rawEntry.trim();
+  if (!trimmed) return null;
+  const arrowIdx = trimmed.indexOf(" -> ");
+  const linkPart = (arrowIdx === -1 ? trimmed : trimmed.slice(0, arrowIdx)).trim();
+  const targetPart = arrowIdx === -1 ? null : trimmed.slice(arrowIdx + 4).trim();
+  if (!linkPart) return null;
+
+  const expandedLink = expandHomePath(linkPart, homeDir);
+  const lexicalLinkPath = resolve(boundaryRoot, expandedLink);
+  const pinnedCanonicalTarget = targetPart ? resolveCanonicalPath(targetPart, cwd, homeDir) : null;
+  return { lexicalLinkPath, pinnedCanonicalTarget };
+}
+
+export interface EscapingSymlinkInfo {
+  /** Lexical path to the symlink inside `cwd` (relative to `boundaryRoot` when possible). */
+  symlinkPath: string;
+  /** Canonical resolved target of that symlink outside `boundaryRoot`. */
+  canonicalLinkTarget: string;
+}
+
+/**
+ * If `rawCleanPath` lies lexically inside `cwd`/`boundaryRoot` and traverses a symlink
+ * pointing outside `boundaryRoot`, return that symlink's path and canonical target.
+ */
+export function findEscapingSymlinkInCwd(
+  rawCleanPath: string,
+  cwd: string,
+  boundaryRoot: string,
+  homeDir = homedir(),
+): EscapingSymlinkInfo | null {
+  const expanded = expandHomePath(rawCleanPath, homeDir);
+  const lexicalAbs = resolve(cwd, expanded);
+  const canonCwd = resolveCanonicalPath(cwd, cwd, homeDir);
+
+  let rel: string | null = null;
+  let baseRoot = boundaryRoot;
+  if (lexicalAbs === boundaryRoot || lexicalAbs.startsWith(boundaryRoot + sep)) {
+    rel = relative(boundaryRoot, lexicalAbs);
+    baseRoot = boundaryRoot;
+  } else if (lexicalAbs === cwd || lexicalAbs.startsWith(cwd + sep)) {
+    // Handle symlinked cwd itself (lexical cwd -> canonical boundaryRoot)
+    const relFromCwd = relative(cwd, lexicalAbs);
+    const remapped = resolve(canonCwd, relFromCwd);
+    if (remapped === boundaryRoot || remapped.startsWith(boundaryRoot + sep)) {
+      rel = relative(boundaryRoot, remapped);
+      baseRoot = boundaryRoot;
+    }
+  }
+  if (!rel) return null;
+
+  const parts = rel.split(sep).filter(Boolean);
+  let cur = baseRoot;
+  for (const part of parts) {
+    cur = join(cur, part);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) {
+        const canonLink = resolveCanonicalPath(cur, cwd, homeDir);
+        if (!isPathInsideFolder(canonLink, boundaryRoot)) {
+          return { symlinkPath: cur, canonicalLinkTarget: canonLink };
+        }
+      }
+    } catch {
+      break;
+    }
+  }
+  return null;
+}
+
+function isAllowedByOutsideAllowlists(
+  canonicalTarget: string,
+  escapingSymlink: EscapingSymlinkInfo | null,
+  allowlists: OutsideCwdAllowlists,
+  cwd: string,
+  boundaryRoot: string,
+  homeDir: string,
+): boolean {
+  // 1. Real external paths (`outside_cwd_allowlist`)
+  for (const rawEntry of allowlists.outsidePaths) {
+    const allowedCanon = resolveCanonicalPath(rawEntry, cwd, homeDir);
+    if (isPathInsideFolder(canonicalTarget, allowedCanon)) {
+      return true;
+    }
+  }
+
+  // 2. Allowlisted symlinks inside cwd (`outside_symlinks_cwd_allowlist`)
+  if (escapingSymlink) {
+    for (const rawEntry of allowlists.outsideSymlinks) {
+      const parsed = parseSymlinkAllowEntry(rawEntry, cwd, boundaryRoot, homeDir);
+      if (!parsed) continue;
+      if (escapingSymlink.symlinkPath !== parsed.lexicalLinkPath) continue;
+      if (
+        parsed.pinnedCanonicalTarget !== null &&
+        escapingSymlink.canonicalLinkTarget !== parsed.pinnedCanonicalTarget
+      ) {
+        continue;
+      }
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Collect all writable paths to bind into `bwrap`:
+ * - persistent `outside_cwd_allowlist` entries
+ * - resolved targets of persistent `outside_symlinks_cwd_allowlist` entries
+ * - in `ask` mode, session grants + per-call `Allow Once` paths
+ */
+export function collectAllowedBwrapWritablePaths(
+  cwd: string,
+  sessionId: string | null | undefined,
+  toolCallId: string | null | undefined,
+  mode: OutsideCwdAccessMode,
+  homeDir = homedir(),
+  allowlists?: OutsideCwdAllowlists,
+): string[] {
+  const out = new Set<string>();
+  const boundaryRoot = resolveCwdBoundaryRoot(cwd, process.env, homeDir);
+  const lists = allowlists ?? loadOutsideCwdAllowlists(cwd);
+
+  for (const p of lists.outsidePaths) {
+    out.add(resolveCanonicalPath(p, cwd, homeDir));
+  }
+  for (const s of lists.outsideSymlinks) {
+    const parsed = parseSymlinkAllowEntry(s, cwd, boundaryRoot, homeDir);
+    if (!parsed) continue;
+    try {
+      if (lstatSync(parsed.lexicalLinkPath).isSymbolicLink()) {
+        const canonLink = resolveCanonicalPath(parsed.lexicalLinkPath, cwd, homeDir);
+        if (parsed.pinnedCanonicalTarget === null || canonLink === parsed.pinnedCanonicalTarget) {
+          out.add(canonLink);
+        }
+      }
+    } catch {
+      /* ignore missing/dangling symlink */
+    }
+  }
+
+  if (mode === "ask") {
+    for (const p of collectApprovedWritablePaths(sessionId, toolCallId)) {
+      out.add(p);
+    }
   }
   return [...out];
 }
@@ -516,6 +760,7 @@ interface OutsideTarget {
   rawTarget: string;
   canonicalTarget: string;
   isDirectoryHint: boolean;
+  escapingSymlink: EscapingSymlinkInfo | null;
 }
 
 function collectOutsideTargets(
@@ -523,6 +768,7 @@ function collectOutsideTargets(
   input: Record<string, unknown>,
   cwd: string,
   boundaryRoot: string,
+  allowlists: OutsideCwdAllowlists,
   env: NodeJS.ProcessEnv,
   homeDir: string,
 ): { outside: OutsideTarget[]; unresolved: Array<{ raw: string; reason: string }> } {
@@ -534,8 +780,10 @@ function collectOutsideTargets(
     if (!clean) return;
     const canon = resolveCanonicalPath(clean, cwd, homeDir);
     if (isPathInsideFolder(canon, boundaryRoot)) return;
+    const escapingSymlink = findEscapingSymlinkInCwd(clean, cwd, boundaryRoot, homeDir);
+    if (isAllowedByOutsideAllowlists(canon, escapingSymlink, allowlists, cwd, boundaryRoot, homeDir)) return;
     if (allowPiInternalRead && isReadOnlyPiInternalPath(canon, env, homeDir)) return;
-    outside.push({ rawTarget: rawPath, canonicalTarget: canon, isDirectoryHint });
+    outside.push({ rawTarget: rawPath, canonicalTarget: canon, isDirectoryHint, escapingSymlink });
   };
 
   switch (toolName) {
@@ -558,10 +806,7 @@ function collectOutsideTargets(
       if (cmd) {
         const res = scanBashOutsideCwdTargets(cmd, cwd, boundaryRoot, homeDir, env);
         for (const t of res.targets) {
-          const canon = resolveCanonicalPath(t.path, cwd, homeDir);
-          if (!isPathInsideFolder(canon, boundaryRoot)) {
-            outside.push({ rawTarget: t.path, canonicalTarget: canon, isDirectoryHint: t.isDirectoryHint });
-          }
+          checkPath(t.path, t.isDirectoryHint, false);
         }
         unresolved.push(...res.unresolved);
       }
@@ -636,12 +881,14 @@ export async function evaluateCwdBoundaryAccess(
   const boundaryRoot = opts.boundaryRoot
     ? resolveCanonicalPath(opts.boundaryRoot, opts.cwd, homeDir)
     : resolveCwdBoundaryRoot(opts.cwd, env, homeDir);
+  const allowlists = opts.allowlists ?? loadOutsideCwdAllowlists(opts.cwd);
 
   const { outside, unresolved } = collectOutsideTargets(
     opts.toolName,
     opts.input,
     opts.cwd,
     boundaryRoot,
+    allowlists,
     env,
     homeDir,
   );
@@ -735,14 +982,73 @@ export async function evaluateCwdBoundaryAccess(
         })();
 
     const canSaveSession = Boolean(normalizeSessionKey(opts.sessionId));
+    const symlinkInfo = target.escapingSymlink;
+
+    if (symlinkInfo) {
+      const relLink = relative(boundaryRoot, symlinkInfo.symlinkPath) || symlinkInfo.symlinkPath;
+      const pinnedEntry = `${relLink} -> ${symlinkInfo.canonicalLinkTarget}`;
+      const options = canSaveSession
+        ? [
+            CWD_CHOICE_DENY,
+            CWD_CHOICE_ALLOW_ONCE,
+            CWD_CHOICE_ALLOW_SYMLINK_SESSION,
+            CWD_CHOICE_ALWAYS_ALLOW_SYMLINK,
+          ]
+        : [CWD_CHOICE_DENY, CWD_CHOICE_ALLOW_ONCE, CWD_CHOICE_ALWAYS_ALLOW_SYMLINK];
+
+      const title =
+        `🔒 Symlink inside cwd points outside working directory (outside_cwd_access="ask")\n` +
+        `Tool: ${opts.toolName}\n` +
+        `Symlink: ${relLink} -> ${symlinkInfo.canonicalLinkTarget}\n` +
+        `Target: ${target.canonicalTarget}\n` +
+        `Working dir: ${boundaryRoot}`;
+
+      const choice = await opts.ui.select(title, options);
+      if (choice === CWD_CHOICE_ALLOW_ONCE) {
+        recordPerCallWritablePath(opts.toolCallId, symlinkInfo.canonicalLinkTarget);
+        log.info("cwd_boundary_allow_once_symlink", { tool: opts.toolName, symlink: relLink });
+        continue;
+      }
+      if (choice === CWD_CHOICE_ALLOW_SYMLINK_SESSION) {
+        addCwdBoundarySessionGrant(opts.sessionId, {
+          scope: "directory",
+          targetPath: symlinkInfo.canonicalLinkTarget,
+        });
+        recordPerCallWritablePath(opts.toolCallId, symlinkInfo.canonicalLinkTarget);
+        log.info("cwd_boundary_allow_symlink_session", { tool: opts.toolName, symlink: relLink });
+        continue;
+      }
+      if (choice === CWD_CHOICE_ALWAYS_ALLOW_SYMLINK) {
+        const saved = addOutsideCwdAllowlistEntry(opts.cwd, "outside_symlinks_cwd_allowlist", pinnedEntry, log);
+        if (!saved.ok) {
+          await opts.ui.notify?.(`Could not save to outside_symlinks_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
+        }
+        recordPerCallWritablePath(opts.toolCallId, symlinkInfo.canonicalLinkTarget);
+        continue;
+      }
+
+      log.info("cwd_boundary_user_denied_symlink", { tool: opts.toolName, symlink: relLink });
+      return {
+        block: true,
+        reason: `⛔ User denied outside symlink access for ${opts.toolName} (${relLink} -> ${symlinkInfo.canonicalLinkTarget}).`,
+      };
+    }
+
     const options = canSaveSession
       ? [
           CWD_CHOICE_DENY,
           CWD_CHOICE_ALLOW_ONCE,
           CWD_CHOICE_ALLOW_PATH_SESSION,
           CWD_CHOICE_ALLOW_DIR_SESSION,
+          CWD_CHOICE_ALWAYS_ALLOW_PATH,
+          CWD_CHOICE_ALWAYS_ALLOW_DIR,
         ]
-      : [CWD_CHOICE_DENY, CWD_CHOICE_ALLOW_ONCE];
+      : [
+          CWD_CHOICE_DENY,
+          CWD_CHOICE_ALLOW_ONCE,
+          CWD_CHOICE_ALWAYS_ALLOW_PATH,
+          CWD_CHOICE_ALWAYS_ALLOW_DIR,
+        ];
 
     const title =
       `🔒 Outside working directory access (outside_cwd_access="ask")\n` +
@@ -766,6 +1072,22 @@ export async function evaluateCwdBoundaryAccess(
       addCwdBoundarySessionGrant(opts.sessionId, { scope: "directory", targetPath: dirForGrant });
       recordPerCallWritablePath(opts.toolCallId, dirForGrant);
       log.info("cwd_boundary_allow_dir_session", { tool: opts.toolName, dir: dirForGrant });
+      continue;
+    }
+    if (choice === CWD_CHOICE_ALWAYS_ALLOW_PATH) {
+      const saved = addOutsideCwdAllowlistEntry(opts.cwd, "outside_cwd_allowlist", target.canonicalTarget, log);
+      if (!saved.ok) {
+        await opts.ui.notify?.(`Could not save to outside_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
+      }
+      recordPerCallWritablePath(opts.toolCallId, target.canonicalTarget);
+      continue;
+    }
+    if (choice === CWD_CHOICE_ALWAYS_ALLOW_DIR) {
+      const saved = addOutsideCwdAllowlistEntry(opts.cwd, "outside_cwd_allowlist", dirForGrant, log);
+      if (!saved.ok) {
+        await opts.ui.notify?.(`Could not save to outside_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
+      }
+      recordPerCallWritablePath(opts.toolCallId, dirForGrant);
       continue;
     }
 

@@ -78,7 +78,7 @@ import {
   tryResolveMainCheckoutRoot,
 } from "../extensions/orchestrator/project-settings.ts";
 import {
-  countAllCwdBoundarySessionGrants,
+  loadOutsideCwdAllowlists,
   probeBwrapCapabilities,
 } from "../extensions/orchestrator/cwd-boundary.ts";
 import {
@@ -1693,6 +1693,7 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string) {
 
   const outsideCwdMode = resolveEffectiveOutsideCwdAccess(cwd);
   const bwrapCaps = probeBwrapCapabilities();
+  const outsideAllowlists = loadOutsideCwdAllowlists(cwd);
 
   return {
     cwd,
@@ -1702,7 +1703,8 @@ export function collectSecurity(deps: PidashApiDeps, cwd: string) {
       mode: outsideCwdMode,
       bwrapAvailable: bwrapCaps.available,
       bwrapOverlaySupported: bwrapCaps.overlaySupported,
-      sessionGrantCount: countAllCwdBoundarySessionGrants(),
+      allowlistCount: outsideAllowlists.outsidePaths.length,
+      symlinkAllowlistCount: outsideAllowlists.outsideSymlinks.length,
     },
     restricted_folders: {
       count: restrictedFolderSet.size,

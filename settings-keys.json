@@ -822,6 +822,18 @@
     "default": "allow",
     "group": "Enforcement"
   },
+  "outside_cwd_allowlist": {
+    "description": "Explicit external paths/directories outside cwd allowed under outside_cwd_access (global always applies; project applies only when untracked; terminal-only, agent-edit protected)",
+    "type": "string_list",
+    "default": [],
+    "group": "Enforcement"
+  },
+  "outside_symlinks_cwd_allowlist": {
+    "description": "Allowlisted symlinks inside cwd whose targets point outside cwd (supports '<symlink-path>' or target-pinned '<symlink-path> -> <target>'; global always applies; project applies only when untracked; terminal-only, agent-edit protected)",
+    "type": "string_list",
+    "default": [],
+    "group": "Enforcement"
+  },
   "tool_permissions": {
     "description": "Declarative last-match-wins glob permission rules per tool (allow/ask/deny), optional Pi 1.6 annotation selectors (destructive, openWorld), and per-host fetch_content rules (agent-edit protected)",
     "type": "tool_permissions",

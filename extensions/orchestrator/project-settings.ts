@@ -88,6 +88,8 @@ type SpecialSettingValueMap = {
   dangerous_command_allowlist: string[];
   restricted_folders: string[];
   outside_cwd_access: OutsideCwdAccessMode;
+  outside_cwd_allowlist: string[];
+  outside_symlinks_cwd_allowlist: string[];
   statuspage_required_checks: string[];
   backup_models: string[];
   tool_permissions: ToolPermissions;

@@ -3,21 +3,27 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+  addOutsideCwdAllowlistEntry,
   buildBwrapArgs,
   bwrapInstallChoice,
   clearBwrapDeclinedSessions,
   clearCwdBoundarySessionGrants,
+  collectAllowedBwrapWritablePaths,
   collectApprovedWritablePaths,
   createBwrapBashOperations,
   CWD_CHOICE_ALLOW_DIR_SESSION,
   CWD_CHOICE_ALLOW_ONCE,
   CWD_CHOICE_ALLOW_PATH_SESSION,
+  CWD_CHOICE_ALWAYS_ALLOW_PATH,
+  CWD_CHOICE_ALWAYS_ALLOW_SYMLINK,
   CWD_CHOICE_DECLINE_BWRAP_INSTALL,
   CWD_CHOICE_DENY,
   detectBubblewrapInstallPlan,
   ensureBwrapOrPromptInstall,
   evaluateCwdBoundaryAccess,
+  findEscapingSymlinkInCwd,
   isReadOnlyPiInternalPath,
+  loadOutsideCwdAllowlists,
   probeBwrapCapabilities,
   resolveCwdBoundaryRoot,
   resolveWorktreeGitCommonDir,
@@ -294,6 +300,136 @@ describe("evaluateCwdBoundaryAccess (ask mode, headless fail-closed, session gra
 
     // Clearing session grants forces prompt again
     assert.equal(clearCwdBoundarySessionGrants(sid), 2);
+  });
+
+  it("enforces separate outside_cwd_allowlist and outside_symlinks_cwd_allowlist with target pinning & ask persistence", async () => {
+    const { dir, home, repo, sibling } = setupSandbox();
+    const otherOutside = join(dir, "other-outside");
+    mkdirSync(otherOutside, { recursive: true });
+    writeFileSync(join(otherOutside, "other.txt"), "other");
+    const linkInRepo = join(repo, "my-link");
+    symlinkSync(sibling, linkInRepo);
+    const evilLink = join(repo, "evil-link");
+    symlinkSync(otherOutside, evilLink);
+
+    const found = findEscapingSymlinkInCwd("my-link/secret.txt", repo, repo, home);
+    assert.equal(found?.symlinkPath, linkInRepo);
+    assert.equal(found?.canonicalLinkTarget, sibling);
+
+    // 1. outside_symlinks_cwd_allowlist allows ONLY access through that symlink, NOT direct external access
+    const symlinkOnly = { outsidePaths: [], outsideSymlinks: [`my-link -> ${sibling}`] };
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "my-link/secret.txt" },
+        cwd: repo,
+        mode: "deny",
+        allowlists: symlinkOnly,
+        homeDir: home,
+      }),
+      undefined,
+    );
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: join(sibling, "secret.txt") },
+          cwd: repo,
+          mode: "deny",
+          allowlists: symlinkOnly,
+          homeDir: home,
+        })
+      )?.block,
+      true,
+    );
+    // Unlisted symlink OR repointed pinned symlink is blocked
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "evil-link/other.txt" },
+          cwd: repo,
+          mode: "deny",
+          allowlists: symlinkOnly,
+          homeDir: home,
+        })
+      )?.block,
+      true,
+    );
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "my-link/secret.txt" },
+          cwd: repo,
+          mode: "deny",
+          allowlists: { outsidePaths: [], outsideSymlinks: [`my-link -> ${otherOutside}`] },
+          homeDir: home,
+        })
+      )?.block,
+      true,
+    );
+
+    // 2. outside_cwd_allowlist allows real external paths & exposes them to bwrap
+    const pathOnly = { outsidePaths: [otherOutside], outsideSymlinks: [] };
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "write",
+        input: { path: join(otherOutside, "new.txt") },
+        cwd: repo,
+        mode: "deny",
+        allowlists: pathOnly,
+        homeDir: home,
+      }),
+      undefined,
+    );
+    const bwrapPaths = collectAllowedBwrapWritablePaths(
+      repo,
+      null,
+      null,
+      "deny",
+      home,
+      { outsidePaths: [otherOutside], outsideSymlinks: [`my-link -> ${sibling}`] },
+    );
+    assert.ok(bwrapPaths.includes(otherOutside));
+    assert.ok(bwrapPaths.includes(sibling));
+
+    // 3. ask mode Always Allow persists into the matching setting key
+    const restoreHome = withIsolatedHome(home);
+    mkdirSync(join(home, ".pi"), { recursive: true });
+    mkdirSync(join(repo, ".pi"), { recursive: true });
+    clearSettingsCache();
+    try {
+      const saveDirect = addOutsideCwdAllowlistEntry(repo, "outside_cwd_allowlist", otherOutside);
+      assert.equal(saveDirect.ok, true);
+      const askSymlink = await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "my-link/secret.txt" },
+        cwd: repo,
+        mode: "ask",
+        sessionId: "s-persist",
+        ui: { select: async () => CWD_CHOICE_ALWAYS_ALLOW_SYMLINK, notify: () => {} },
+        homeDir: home,
+      });
+      assert.equal(askSymlink, undefined);
+      const askDirect = await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: join(sibling, "secret.txt") },
+        cwd: repo,
+        mode: "ask",
+        sessionId: "s-persist",
+        ui: { select: async () => CWD_CHOICE_ALWAYS_ALLOW_PATH, notify: () => {} },
+        homeDir: home,
+      });
+      assert.equal(askDirect, undefined);
+      const loaded = loadOutsideCwdAllowlists(repo);
+      assert.ok(loaded.outsidePaths.includes(otherOutside));
+      assert.ok(loaded.outsidePaths.includes(join(sibling, "secret.txt")));
+      assert.ok(loaded.outsideSymlinks.includes(`my-link -> ${sibling}`));
+    } finally {
+      restoreHome();
+      clearSettingsCache();
+    }
   });
 });
 
