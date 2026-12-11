@@ -63,8 +63,8 @@ Testing is split across four non-overlapping specialists so each phase can run o
 | :--- | :--- | :--- |
 | [`test-runner`](#test-runner) | Run tests and analyze failures. Returns detailed failure analysis without making fixes. | `bash, read` |
 | [`test-automator`](#test-automator) | Create automated unit and integration test suites, fixtures, mocking strategies, and CI test pipelines. For E2E test planning use e2e-test-planner; for live E2E plan execution use e2e-test-executor. | `read, write, edit, bash` |
-| [`e2e-test-planner`](#e2e-test-planner) | Designs comprehensive real E2E test plans from code changes, issues, or PRs and saves them as executable Markdown checklists without editing production code or running tests. | `read, write, bash` |
-| [`e2e-test-executor`](#e2e-test-executor) | Executes Markdown E2E test plans live against the real running system, records pass/fail evidence in the plan file, cleans up fixtures, and reports results without editing production code. | `read, write, edit, bash` |
+| `e2e-test-planner` | Designs comprehensive real E2E test plans from code changes, issues, or PRs and saves them as executable Markdown checklists without editing production code or running tests. | `read, write, bash` |
+| `e2e-test-executor` | Executes Markdown E2E test plans live against the real running system, records pass/fail evidence in the plan file, cleans up fixtures, and reports results without editing production code. | `read, write, edit, bash` |
 
 ## Documentation
 

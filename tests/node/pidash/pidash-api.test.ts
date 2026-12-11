@@ -445,16 +445,70 @@ describe("pidash loopback /api/* surface", () => {
     fs.mkdirSync(path.join(overrideProj, ".pi", "agents"), { recursive: true });
     fs.writeFileSync(
       path.join(overrideProj, ".pi", "agents", "e2e-test-planner.md"),
-      "---\nname: e2e-test-planner\ndescription: Project custom planner\ntools: read, write\n---\n\nSECRET_PROMPT_BODY\n",
+      "---\nname: e2e-test-planner # inline comment\ndescription: >-\n  Project custom\n  folded planner\ntools: [read, write]\n---\n\nSECRET_PROMPT_BODY\n",
       "utf8",
     );
+    // Symlink escape inside .pi/agents pointing outside workspace must be ignored
+    const outsideSecret = path.join(tmpRoot, "outside-secret-agent.md");
+    fs.writeFileSync(
+      outsideSecret,
+      "---\nname: escaped-agent\ndescription: Should never appear\ntools: bash\n---\n\nBODY\n",
+      "utf8",
+    );
+    fs.symlinkSync(outsideSecret, path.join(overrideProj, ".pi", "agents", "escaped-agent.md"));
+
     const overrideRes = await invokeRouter(router, { urlPath: `/api/agents?cwd=${encodeURIComponent(overrideProj)}` });
     assert.equal(overrideRes.response.statusCode, 200);
     assert.equal(overrideRes.response.bodyText.includes("SECRET_PROMPT_BODY"), false);
-    const overriddenPlanner = overrideRes.response.json().available.find((a: any) => a.name === "e2e-test-planner");
+    const overrideAvail = overrideRes.response.json().available as Array<any>;
+    const overriddenPlanner = overrideAvail.find((a) => a.name === "e2e-test-planner");
     assert.equal(overriddenPlanner?.source, "project");
-    assert.equal(overriddenPlanner?.description, "Project custom planner");
+    assert.equal(overriddenPlanner?.description, "Project custom folded planner");
     assert.deepEqual(overriddenPlanner?.tools, ["read", "write"]);
+    assert.equal(overrideAvail.some((a) => a.name === "escaped-agent"), false);
+
+    // Omitting ?cwd= resolves active session's cwd (not daemon defaultCwd) and honors PI_CODING_AGENT_DIR
+    const customUserAgentDir = path.join(tmpRoot, "custom-agent-dir");
+    fs.mkdirSync(path.join(customUserAgentDir, "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(customUserAgentDir, "agents", "custom-user.md"),
+      "---\nname: custom-user-agent\ndescription: From PI_CODING_AGENT_DIR\ntools:\n  - read\n  - bash\n---\n\nBODY\n",
+      "utf8",
+    );
+    const activeClients = new Map<string, PiClient>();
+    registerPidashSession(activeClients, {}, { sessionId: "sess-active", cwd: overrideProj }, () => {});
+    const activeRouter = createPidashApiRouter(
+      makeBaseDeps(tmpRoot, {
+        packageRoot: undefined,
+        defaultCwd: tmpRoot,
+        env: { PI_CODING_AGENT_DIR: customUserAgentDir },
+        getPiClients: () => activeClients,
+        getBind: () => "0.0.0.0",
+      }),
+    );
+    const implicitCwdRes = await invokeRouter(activeRouter, { urlPath: "/api/agents" });
+    const implicitAvail = implicitCwdRes.response.json().available as Array<any>;
+    assert.equal(implicitAvail.find((a) => a.name === "e2e-test-planner")?.source, "project");
+    assert.deepEqual(implicitAvail.find((a) => a.name === "custom-user-agent")?.tools, ["read", "bash"]);
+
+    // Non-loopback remote caller cannot read arbitrary ?cwd= overrides or private user agents
+    const unrelatedProj = path.join(tmpRoot, "unrelated-private-proj");
+    fs.mkdirSync(path.join(unrelatedProj, ".pi", "agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(unrelatedProj, ".pi", "agents", "private-agent.md"),
+      "---\nname: private-agent\ndescription: Private project metadata\ntools: bash\n---\n\nBODY\n",
+      "utf8",
+    );
+    const remoteRes = await invokeRouter(activeRouter, {
+      urlPath: `/api/agents?cwd=${encodeURIComponent(unrelatedProj)}`,
+      remoteAddress: "100.64.0.10",
+      host: "100.64.0.1:19190",
+    });
+    assert.equal(remoteRes.response.statusCode, 200);
+    const remoteAvail = remoteRes.response.json().available as Array<any>;
+    assert.equal(remoteAvail.some((a) => a.name === "private-agent"), false);
+    assert.equal(remoteAvail.some((a) => a.name === "custom-user-agent"), false);
+    assert.equal(remoteAvail.some((a) => a.name === "e2e-test-planner" && a.source === "package"), true);
 
     const projDir = path.join(tmpRoot, "proj-crons");
     fs.mkdirSync(path.join(projDir, ".pi", "cron"), { recursive: true });

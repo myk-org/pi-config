@@ -332,21 +332,39 @@ describe("package cache & discoverAgentByName (#1292)", () => {
 		assert.equal(missing.projectAgentsDir, dir);
 	});
 
-	it("discovers bundled testing specialists with valid frontmatter and expected tool boundaries (#1737)", () => {
+	it("discovers all bundled testing specialists with descriptions (#1737)", () => {
 		clearAgentsCache();
 		const { agents } = discoverAgents(process.cwd(), "user");
-		const expected: Array<[string, string[]]> = [
-			["e2e-test-planner", ["read", "write", "bash"]],
-			["e2e-test-executor", ["read", "write", "edit", "bash"]],
-			["test-automator", ["read", "write", "edit", "bash"]],
-			["test-runner", ["bash", "read"]],
-		];
-		for (const [name, expectedTools] of expected) {
+		const testingNames = ["e2e-test-executor", "e2e-test-planner", "test-automator", "test-runner"];
+		const found = testingNames.map((name) => {
 			const agent = agents.find((a) => a.name === name && a.source === "package");
-			assert.ok(agent, `missing bundled agent ${name}`);
-			assert.ok(agent.description.length > 0, `${name} missing description`);
-			assert.deepEqual(agent.tools, expectedTools, `${name} tools mismatch`);
-			assert.ok(agent.systemPrompt.trim().length > 0, `${name} missing systemPrompt`);
-		}
+			return {
+				name,
+				present: Boolean(agent),
+				hasDescription: Boolean(agent?.description.trim()),
+				hasPrompt: Boolean(agent?.systemPrompt.trim()),
+			};
+		});
+		assert.deepEqual(
+			found,
+			testingNames.map((name) => ({ name, present: true, hasDescription: true, hasPrompt: true })),
+		);
+	});
+
+	it("enforces exact tool boundaries for bundled testing specialists (#1737)", () => {
+		clearAgentsCache();
+		const { agents } = discoverAgents(process.cwd(), "user");
+		const actualTools = Object.fromEntries(
+			["e2e-test-executor", "e2e-test-planner", "test-automator", "test-runner"].map((name) => [
+				name,
+				agents.find((a) => a.name === name && a.source === "package")?.tools,
+			]),
+		);
+		assert.deepEqual(actualTools, {
+			"e2e-test-executor": ["read", "write", "edit", "bash"],
+			"e2e-test-planner": ["read", "write", "bash"],
+			"test-automator": ["read", "write", "edit", "bash"],
+			"test-runner": ["bash", "read"],
+		});
 	});
 });
