@@ -447,6 +447,14 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         [`git grep needle -- :/src/auth.ts`, false, "git grep repo-root pathspec must stay fail-closed"],
         [`git grep needle -- ':(top)src'`, false, "git grep magic pathspec must stay fail-closed"],
         [`rg "needle" .pi/extensions/ | rg "secret" src/auth.ts`, false, "pipeline stage targeting indexed path"],
+        [`find .pi/extensions -maxdepth 1 -name '*.md' 2>/dev/null | head -5`, true, "find on missing unindexed path with expression predicates"],
+        [`find -L .pi/extensions -type f -name '*.ts'`, true, "find with pre-path -L flag on unindexed path"],
+        [`find -P -O3 -D stat -f .pi/extensions -- .pi/other \\( -name '*.md' -o -name '*.ts' \\)`, true, "find with pre-path flags, BSD -f, --, and escaped expression group"],
+        [`find src -maxdepth 1 -name '*.ts'`, false, "find targeting indexed dir"],
+        [`find -name '*.ts'`, false, "find without starting point defaults to checkout root"],
+        [`find -f src/auth.ts -name '*.ts'`, false, "find BSD -f targeting indexed file"],
+        [`find .pi/extensions -exec grep needle src/auth.ts {} +`, false, "find with -exec stays fail-closed"],
+        [`find .pi/extensions -name '*.md' -okdir cat {} ';'`, false, "find with -okdir stays fail-closed"],
       ];
       for (const [cmd, expected, label] of searchCases) {
         assert.equal(trail.unindexedSearch(cmd, mapPaths, root, silentLogger, "bash", mapDirs), expected, `unindexedSearch: ${label} (${cmd})`);

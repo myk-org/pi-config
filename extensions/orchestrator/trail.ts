@@ -483,7 +483,93 @@ function stripOuterQuotes(raw: string, shell: ShellKind = "bash"): SearchOperand
   return { value: raw, quote: null };
 }
 
+const FIND_STANDALONE_FLAGS = new Set(["-H", "-L", "-P"]);
+const FIND_EXPR_OPS = new Set(["(", ")", "!", ","]);
+const FIND_EXEC_ACTIONS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+
+/** Decode shell quotes/escapes in a single `find` token for flag and predicate classification. */
+function decodeFindWord(raw: string, shell: ShellKind): string {
+  if (shell === "powershell") return stripOuterQuotes(raw, shell).value;
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote === "'") {
+      if (ch === "'") { quote = null; continue; }
+      out += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < raw.length && /["\\$`]/.test(raw[i + 1]!)) {
+        out += raw[++i]!;
+        continue;
+      }
+      if (ch === '"') { quote = null; continue; }
+      out += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "\\" && i + 1 < raw.length) { out += raw[++i]!; continue; }
+    out += ch;
+  }
+  return out;
+}
+
+/** Parse POSIX/GNU/BSD `find [flags] [starting-points...] [expression]`, collecting only
+ *  starting-point paths and staying fail-closed on `-exec`/`-execdir`/`-ok`/`-okdir`. */
+function findOperands(raw: string[], shell: ShellKind): { operands: SearchOperand[]; patternFromFlag: boolean } {
+  const failClosed = (): { operands: SearchOperand[]; patternFromFlag: boolean } => ({
+    operands: [{ value: ".", quote: null }],
+    patternFromFlag: false,
+  });
+  const argv: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const token = raw[i]!;
+    if (REDIRECT_TOKEN.test(token)) {
+      if (BARE_REDIRECT.test(token)) i++; // `> /dev/null`: drop the destination too
+      continue;
+    }
+    argv.push(token);
+  }
+  const operands: SearchOperand[] = [];
+  let inFlags = true;
+  let exprStart = argv.length;
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    const word = decodeFindWord(token, shell);
+    if (inFlags) {
+      if (word === "--") { inFlags = false; continue; }
+      if (FIND_STANDALONE_FLAGS.has(word) || word.startsWith("-O")) continue;
+      if (word === "-D") {
+        if (i + 1 >= argv.length) return failClosed();
+        i++;
+        continue;
+      }
+      if (word === "-f") {
+        if (i + 1 >= argv.length) return failClosed();
+        operands.push(stripOuterQuotes(argv[++i]!, shell));
+        continue;
+      }
+    }
+    if (FIND_EXPR_OPS.has(word) || (word.length > 1 && word.startsWith("-"))) {
+      exprStart = i;
+      break;
+    }
+    inFlags = false;
+    operands.push(stripOuterQuotes(token, shell));
+  }
+  for (let i = exprStart; i < argv.length; i++) {
+    const word = decodeFindWord(argv[i]!, shell);
+    if (FIND_EXEC_ACTIONS.has(word)) {
+      log.debug("find_exec_fail_closed", { action: word });
+      return failClosed();
+    }
+  }
+  return operands.length > 0 ? { operands, patternFromFlag: false } : failClosed();
+}
+
 function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"): { operands: SearchOperand[]; patternFromFlag: boolean } {
+  if (binary === "find") return findOperands(raw, shell);
   const valueFlags = valueFlagsFor(binary);
   const operands: SearchOperand[] = [];
   let patternFromFlag = false;
@@ -498,8 +584,7 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
     const value = parsed.value;
     if (!endOfOptions) {
       if (value === "--") {
-        // GNU find still parses expressions (`-print`, `-name`, ...) after `--`.
-        if (binary !== "find") endOfOptions = true;
+        endOfOptions = true;
         continue;
       }
       // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline.

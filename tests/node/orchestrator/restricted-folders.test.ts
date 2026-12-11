@@ -621,6 +621,7 @@ describe("tiered session + SQLite approval grants (#1416)", () => {
 describe("registerEnforcement integration (#1416)", () => {
   function setupEnforcementProject() {
     const cwd = trackTempDir("rf-enf-");
+    setApprovalHmacKeyPathForTests(path.join(cwd, ".test-hmac-key"));
     const restricted = path.join(cwd, "secrets");
     fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
     fs.mkdirSync(restricted, { recursive: true });
