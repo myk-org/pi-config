@@ -569,6 +569,10 @@ describe("helpers & real bwrap write-only kernel containment", () => {
     assert.equal(scanBashOutsideCwdTargets('gh pr comment 1736 --body "/verified cancel"', repo, repo, home).targets.length, 0);
     assert.equal(scanBashOutsideCwdTargets('gh pr comment 1736 --body-file /etc/hosts', repo, repo, home).targets[0]?.path, "/etc/hosts");
     assert.equal(scanBashOutsideCwdTargets('git commit -m "/reload fix"', repo, repo, home).targets.length, 0);
+    // Bash default-value fallback expansion `${VAR:-default}` resolves cleanly against allowlists / boundary
+    const defaultFallback = scanBashOutsideCwdTargets('python3 "${UNSET_DIR:-$HOME/.pi/agent/scripts}/run.py"', repo, repo, home);
+    assert.equal(defaultFallback.unresolved.length, 0);
+    assert.equal(defaultFallback.targets[0]?.path, join(home, ".pi", "agent", "scripts", "run.py"));
   });
 
   it("blocks a script written inside cwd from modifying files outside cwd via Linux bwrap kernel containment", async (t) => {

@@ -663,6 +663,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
   // wraps bash commands in `bwrap` (`--ro-bind / /` + `--bind <cwd>` + `--tmpfs /tmp`)
   // so even scripts written inside `cwd` get kernel EROFS on outside writes.
   let warnedBwrapUnavailable = false;
+  const uncontainedBashApprovedSessions = new Set<string>();
   const baseBashTool = createBashToolDefinition(process.cwd());
   pi.registerTool({
     ...baseBashTool,
@@ -710,16 +711,42 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
             isError: true,
           } as any;
         }
-        if (!inContainer && isLinux && mode === "ask" && !bashUi) {
-          const msg =
-            `⛔ outside_cwd_access="ask" cannot run bash without bubblewrap (bwrap) in a headless Linux session ` +
-            `(${caps.reason ?? "unavailable"}). Install bubblewrap or switch outside_cwd_access to "allow".`;
-          log.error("bwrap_unavailable_headless_ask_block", { cwd: activeCwd, reason: caps.reason });
-          return {
-            content: [{ type: "text", text: msg }],
-            details: { error: "bwrap_unavailable" },
-            isError: true,
-          } as any;
+        if (!inContainer && isLinux && mode === "ask") {
+          const sessKey = sessionIdOf(ctx) ?? "__default__";
+          if (!bashUi) {
+            const msg =
+              `⛔ outside_cwd_access="ask" cannot run bash without bubblewrap (bwrap) in a headless Linux session ` +
+              `(${caps.reason ?? "unavailable"}). Install bubblewrap or switch outside_cwd_access to "allow".`;
+            log.error("bwrap_unavailable_headless_ask_block", { cwd: activeCwd, reason: caps.reason });
+            return {
+              content: [{ type: "text", text: msg }],
+              details: { error: "bwrap_unavailable" },
+              isError: true,
+            } as any;
+          }
+          if (!uncontainedBashApprovedSessions.has(sessKey)) {
+            const allowOnce = "Allow Once (without bwrap write containment)";
+            const allowSession = "Allow Without bwrap (this session)";
+            const deny = "Deny";
+            const choice = await bashUi.select(
+              `⚠️ bubblewrap (bwrap) unavailable (${caps.reason ?? "not installed"}).\n` +
+                `Run bash without Linux kernel write containment? (Tool-layer boundary checks remain active.)`,
+              [deny, allowOnce, allowSession],
+            );
+            if (choice === allowSession) {
+              uncontainedBashApprovedSessions.add(sessKey);
+              log.warn("bwrap_unavailable_user_approved_session", { cwd: activeCwd, reason: caps.reason });
+            } else if (choice === allowOnce) {
+              log.warn("bwrap_unavailable_user_approved_once", { cwd: activeCwd, reason: caps.reason });
+            } else {
+              log.info("bwrap_unavailable_user_denied", { cwd: activeCwd, reason: caps.reason });
+              return {
+                content: [{ type: "text", text: "⛔ User denied running bash without bubblewrap (bwrap) write containment." }],
+                details: { error: "bwrap_unavailable" },
+                isError: true,
+              } as any;
+            }
+          }
         }
         if (!warnedBwrapUnavailable) {
           warnedBwrapUnavailable = true;

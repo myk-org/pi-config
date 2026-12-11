@@ -17,7 +17,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access as fsAccess } from "node:fs/promises";
 import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -816,8 +816,21 @@ function stripOuterQuotes(tok: string): string {
   return tok;
 }
 
-function expandKnownVars(str: string, vars: Map<string, string>): string {
-  return str
+function expandKnownVars(str: string, vars: Map<string, string>, depth = 0): string {
+  if (depth > 4) return str;
+  // Expand bash default-value forms `${VAR:-default}` and `${VAR-default}` first.
+  const withDefaults = str.replace(
+    /\$\{([A-Za-z_][A-Za-z0-9_]*)(:-|-|:=)([^{}]*)\}/g,
+    (m, name: string, op: string, fallback: string) => {
+      const val = vars.get(name);
+      if (op === "-") {
+        return val !== undefined ? val : expandKnownVars(fallback, vars, depth + 1);
+      }
+      if (val !== undefined && val !== "") return val;
+      return op === ":-" ? expandKnownVars(fallback, vars, depth + 1) : m;
+    },
+  );
+  return withDefaults
     .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, name: string) => vars.get(name) ?? m)
     .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, name: string) => vars.get(name) ?? m);
 }
@@ -1738,10 +1751,50 @@ const BWRAP_SCRUB_IPC_ENV_KEYS = [
 ];
 
 /**
- * Copy readable drop-in configs from `/etc/ssh/ssh_config.d` into a user-owned temp dir so
- * unprivileged `bwrap` preserves host SSH site policies without hitting UID-65534 (`nobody`)
- * ownership errors in OpenSSH `Include` checks (#1732).
+ * Inline readable `Include <path>` directives (such as Fedora/RHEL
+ * `Include /etc/crypto-policies/back-ends/openssh.config`) into a user-owned
+ * SSH config drop-in so unprivileged `bwrap` preserves host SSH site policies
+ * without hitting UID-65534 (`nobody`) ownership errors in OpenSSH (#1732).
  */
+function inlineSshConfigIncludes(rawText: string, baseDir: string, depth = 0): string {
+  if (depth > 3) return rawText;
+  const out: string[] = [];
+  for (const line of rawText.split(/\r?\n/)) {
+    const inc = /^\s*Include\s+(.+)$/i.exec(line);
+    if (!inc) {
+      out.push(line);
+      continue;
+    }
+    const patterns = inc[1]!.trim().split(/\s+/).filter(Boolean);
+    for (const pat of patterns) {
+      const fullPat = pat.startsWith("/") ? pat : join(baseDir, pat);
+      if (fullPat.includes("*") || fullPat.includes("?")) {
+        const dir = dirname(fullPat);
+        const globName = fullPat.slice(dir.length + 1);
+        const rx = new RegExp(`^${globName.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
+        try {
+          for (const f of readdirSync(dir).sort()) {
+            if (!rx.test(f)) continue;
+            const childPath = join(dir, f);
+            try {
+              if (statSync(childPath).isFile()) {
+                out.push(inlineSshConfigIncludes(readFileSync(childPath, "utf8"), dir, depth + 1));
+              }
+            } catch { /* skip unreadable include */ }
+          }
+        } catch { /* skip missing dir */ }
+      } else {
+        try {
+          if (statSync(fullPat).isFile()) {
+            out.push(inlineSshConfigIncludes(readFileSync(fullPat, "utf8"), dirname(fullPat), depth + 1));
+          }
+        } catch { /* skip missing/unreadable include */ }
+      }
+    }
+  }
+  return out.join("\n") + "\n";
+}
+
 function prepareBwrapSshConfigDir(): string | null {
   const srcDir = "/etc/ssh/ssh_config.d";
   if (!existsSync(srcDir)) return null;
@@ -1750,10 +1803,17 @@ function prepareBwrapSshConfigDir(): string | null {
     const stageDir = mkdtempSync(join(tmpdir(), "pi-bwrap-sshcfg-"));
     for (const entry of entries) {
       if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+      const srcFile = join(srcDir, entry.name);
+      const dstFile = join(stageDir, entry.name);
       try {
-        copyFileSync(join(srcDir, entry.name), join(stageDir, entry.name));
+        const content = readFileSync(srcFile, "utf8");
+        writeFileSync(dstFile, inlineSshConfigIncludes(content, srcDir), { mode: 0o644 });
       } catch {
-        /* skip unreadable root-only drop-in */
+        try {
+          copyFileSync(srcFile, dstFile);
+        } catch {
+          /* skip unreadable root-only drop-in */
+        }
       }
     }
     return stageDir;
