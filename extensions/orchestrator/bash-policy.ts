@@ -9769,19 +9769,129 @@ const SAFE_NON_MUTATING_SCRATCH_CMDS = new Set([
   "[",
 ]);
 
-/** Linear-time check for shell parameter assignments (`${VAR=val}`, `${VAR:=val}`,
- *  nested/unclosed `${...`) and arithmetic expansions (`$((...))`). */
+type ScratchExpansionFrame =
+  | { kind: "dquote" }
+  | { kind: "squote"; ansiC: boolean }
+  | { kind: "bquote" }
+  | { kind: "param"; seenOp: boolean };
+
+/** Single-pass O(N) quote-aware check (honoring `'...'`, ANSI-C `$'...'`,
+ *  `"..."`, backticks, and backslash escapes) for Bash expansions that can
+ *  assign shell variables: `$((...))`, legacy `$[...]`, `${VAR=val}` /
+ *  `${VAR:=val}`, array-subscript arithmetic `${arr[...]}`, or unclosed
+ *  quotes/expansions. Read-only nested expansions like
+ *  `"${LABEL:-${DEFAULT_LABEL}}"` pass. */
 function hasMutatingParamOrArithExpansion(s: string): boolean {
-  if (s.includes("$((")) return true;
+  if (!s.includes("$")) return false;
+  const frames: ScratchExpansionFrame[] = [];
+  let dquoteDepth = 0;
   let i = 0;
-  while ((i = s.indexOf("${", i)) !== -1) {
-    const close = s.indexOf("}", i + 2);
-    if (close === -1) return true;
-    const body = s.slice(i + 2, close);
-    if (body.includes("=") || body.includes("${")) return true;
-    i = close + 1;
+
+  while (i < s.length) {
+    const ch = s[i]!;
+    const top = frames[frames.length - 1];
+
+    if (top?.kind === "squote") {
+      if (top.ansiC && ch === "\\" && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") frames.pop();
+      i++;
+      continue;
+    }
+
+    if (top?.kind === "bquote") {
+      if (ch === "\\" && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") frames.pop();
+      i++;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < s.length) {
+      i += 2;
+      continue;
+    }
+
+    // Active expansions work unquoted, inside `"..."`, and inside `${...}`
+    if (ch === "$") {
+      const next = s[i + 1];
+      if (next === "'" && dquoteDepth === 0) {
+        frames.push({ kind: "squote", ansiC: true });
+        i += 2;
+        continue;
+      }
+      if ((next === "(" && s[i + 2] === "(") || next === "[") {
+        return true;
+      }
+      if (next === "{") {
+        frames.push({ kind: "param", seenOp: false });
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === "`") {
+      frames.push({ kind: "bquote" });
+      i++;
+      continue;
+    }
+
+    if (top?.kind === "dquote") {
+      if (ch === '"') {
+        frames.pop();
+        dquoteDepth--;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === "'" && dquoteDepth === 0) {
+      frames.push({ kind: "squote", ansiC: false });
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      frames.push({ kind: "dquote" });
+      dquoteDepth++;
+      i++;
+      continue;
+    }
+
+    if (top?.kind === "param") {
+      if (ch === "}") {
+        frames.pop();
+        i++;
+        continue;
+      }
+      if (!top.seenOp) {
+        if (ch === "=" || (ch === ":" && s[i + 1] === "=") || ch === "[") {
+          // `${VAR=val}`, `${VAR:=val}`, or arithmetic subscript `${arr[expr]}`
+          return true;
+        }
+        if (ch === ":" && (s[i + 1] === "-" || s[i + 1] === "+" || s[i + 1] === "?")) {
+          top.seenOp = true;
+          i += 2;
+          continue;
+        }
+        if (!/[A-Za-z0-9_#!@*?$-]/.test(ch)) {
+          top.seenOp = true;
+        } else if (ch === "-" && i > 0 && s[i - 1] !== "{") {
+          top.seenOp = true;
+        }
+      }
+    }
+
+    i++;
   }
-  return false;
+
+  // Unclosed quote or `${...` fails closed
+  return frames.length > 0;
 }
 
 /**
@@ -9789,13 +9899,13 @@ function hasMutatingParamOrArithExpansion(s: string): boolean {
  * only trust `$PROJECT_TMP_DIR` to hold its configured value when EVERY
  * statement in the command is a simple, non-mutating command (no assignments,
  * functions, brace groups, variable builtins, `printf`, `${VAR=...}` parameter
- * assignments, or `$((...))` arithmetic expressions). Fails closed to
+ * assignments, `$((...))` / `$[...]` arithmetic expansions). Fails closed to
  * requiring a literal absolute path for everything else.
  */
 function canTrustProjectTmpDirVar(statements: readonly string[]): boolean {
   if (!statements.some((s) => s.includes("PROJECT_TMP_DIR"))) return false;
   for (const stmt of statements) {
-    if (hasMutatingParamOrArithExpansion(stripSingleQuotedRegions(stmt))) return false;
+    if (hasMutatingParamOrArithExpansion(stmt)) return false;
     // Allow trailing `/dev/null` redirect fragment produced when `splitBashStatements` splits `&>/dev/null`
     if (/^>{1,2}\s*\/dev\/null$/.test(stmt.trim())) continue;
 

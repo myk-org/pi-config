@@ -524,12 +524,12 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
     }
   });
 
-  it("scans deeply nested quoted substitutions in linear time without stack overflow", () => {
+  it("scans deeply nested quoted substitutions without stack overflow", () => {
     const deepNested = "echo " + '"$('.repeat(2000) + "hi" + ')"'.repeat(2000);
     assert.deepStrictEqual(splitBashStatements(deepNested), [deepNested]);
   });
 
-  it("scans thousands of unmatched substitution openers in linear time", () => {
+  it("scans thousands of unmatched substitution openers without throwing", () => {
     const unmatched = "echo " + "$(".repeat(4000) + "hi";
     assert.deepStrictEqual(splitBashStatements(unmatched), [unmatched]);
   });
@@ -618,7 +618,12 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       'f() { PROJECT_TMP_DIR=/etc; }; f; (rm -rf "$PROJECT_TMP_DIR")',
       'mutate_tmp && (rm -rf "$PROJECT_TMP_DIR")',
       'echo "${PROJECT_TMP_DIR:=/etc}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${LABEL:-${PROJECT_TMP_DIR:=/etc}}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${LABEL:-don\'t ${PROJECT_TMP_DIR:=/etc}}" && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo "${arr[PROJECT_TMP_DIR=0]}" && (rm -rf "$PROJECT_TMP_DIR")',
       'echo $((PROJECT_TMP_DIR=0)) && (rm -rf "$PROJECT_TMP_DIR")',
+      'echo $[PROJECT_TMP_DIR=0] && (rm -rf "$PROJECT_TMP_DIR")',
+      `echo $'foo\\'' $((PROJECT_TMP_DIR=0)) 'bar' && (rm -rf "$PROJECT_TMP_DIR")`,
     ]) {
       const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
       assert.equal(res.action, "block", cmd);
@@ -631,6 +636,7 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
     for (const cmd of [
       `(echo "debug PROJECT_TMP_DIR=/tmp" && rm -rf "\${PROJECT_TMP_DIR}/run1")`,
       `(/bin/echo "debug PROJECT_TMP_DIR=/tmp" && rm -rf "\${PROJECT_TMP_DIR}/run1")`,
+      `(echo "\${LABEL:-\${DEFAULT_LABEL}}" && rm -rf "\${PROJECT_TMP_DIR}/run1")`,
       `(rm -rf "\${PROJECT_TMP_DIR}/run1" &>/dev/null)`,
     ]) {
       const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
@@ -638,8 +644,8 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
     }
   });
 
-  it("handles repeated unclosed parameter-expansion prefixes in linear time", async () => {
-    const dir = makeTempDir("pi-bash-policy-1733-linear-");
+  it("blocks repeated unclosed parameter-expansion prefixes", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-unclosed-");
     mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
     const noisy = `echo "${"${".repeat(4000)}" && rm -rf "\${PROJECT_TMP_DIR}/run1"`;
     const res = await evaluateBashPolicy({ command: noisy, cwd: dir, ui: null });
