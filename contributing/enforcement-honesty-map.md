@@ -40,9 +40,14 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   symlink resolution, separate `outside_cwd_allowlist` for real external paths vs `outside_symlinks_cwd_allowlist`
   with optional `link -> target` pinning for symlinks inside `cwd`, prefix-boundary safety, and headless/AFK
   fail-closed). Enforcement is tool-layer + explicit `bash` path checks on all platforms — no
-  bubble sandbox or Linux kernel containment at this layer. Honest limit: opaque scripts inside `bash` (anything whose effects aren't
-  captured by explicit argument/path checks) are not kernel-contained and can read host-readable files;
-  OS-level containment for opaque scripts requires Podman peers (`coms_peer_sandbox: "podman"`)
+  OS-level or kernel containment at this layer. Honest limits: opaque scripts/programs launched by
+  `bash` (anything whose effects aren't captured by explicit argument/path checks) are not
+  kernel-contained on the host — they can still write files outside `cwd` (including
+  `.pi/pi-config-settings.json` inside `cwd` or host files) or contact host daemons (D-Bus, Docker,
+  Podman) via default endpoints without naming an external path. For stronger OS-level isolation,
+  users must explicitly opt into `coms_peer_sandbox: "podman"` (`coms_peer_spawn` launches a
+  native host process by default), and even Podman peers retain writable mounts for the workspace,
+  shared `.pi/{memory,data}`, and peer coordination state.
 - Runaway loop guards: `sleep`-loop and long-sleep blocking in `bash-policy.ts`
   (`enforcement_loop_sleep_threshold_s` / `enforcement_sleep_threshold_s`, orchestrator only) and streaming
   repetition abort in `stream-loop-guard.ts`; repeated identical bash commands are intentionally allowed

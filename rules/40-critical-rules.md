@@ -109,7 +109,8 @@ global-vs-project most-restrictive-wins `deny > ask > allow`).
   read-only Pi install docs and truncated spill logs remain readable).
 - Under `deny`, outside paths are blocked; on all platforms the boundary is enforced at the tool
   layer and via explicit `bash` path checks (no OS-level containment at this layer — opaque
-  scripts need Podman peers). Under `ask`, outside access
+  scripts aren't kernel-contained; opt into `coms_peer_sandbox: "podman"` for container isolation,
+  as `coms_peer_spawn` launches a native host process by default). Under `ask`, outside access
   prompts the user (fails closed when headless/subagent/AFK; session grants clear via `/forget-approvals`).
 
 ---
