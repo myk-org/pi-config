@@ -8404,6 +8404,10 @@ interface SandboxCheckCtx {
   protectedRoots: readonly string[];
   /** Subset of `protectedRoots` mounted beneath the workspace (e.g. `.pi/memory`, `.pi/data`). */
   workspaceMountRoots?: readonly string[];
+  /** True when the command references `dotglob` (so `*` may match `.pi`). */
+  dotglobRisk?: boolean;
+  /** True when an earlier stage already ran `git reset` (so HEAD-relative refs may shift). */
+  priorGitReset?: boolean;
   homeMutatedInCmd: boolean;
   allowProjectTmpVar: boolean;
   priorSymlinkRisk: boolean;
@@ -8530,6 +8534,7 @@ function isSandboxTargetSafe(word: SandboxShellWord, ctx: SandboxCheckCtx): Sand
     // and any `{` brace expansion (e.g. `{a,.pi}`) so they stay checked against workspace mounts.
     const wsMountSet = new Set(ctx.workspaceMountRoots ?? []);
     const globDirCtx =
+      !ctx.dotglobRisk &&
       !basePattern.startsWith(".") &&
       !basePattern.startsWith("[") &&
       !basePattern.includes("{") &&
@@ -8988,6 +8993,7 @@ function validateGitResetCleanStage(
   }
 
   let effectiveGitCwd = ctx.effectiveCwd;
+  let hasCustomGitSelector = false;
   const args = redir.filtered;
   let i = 0;
   let subcmd: string | null = null;
@@ -9019,6 +9025,7 @@ function validateGitResetCleanStage(
       if (!dirWord) return { safe: false, reason: `git ${v} missing directory` };
       const check = isSandboxTargetSafe(dirWord, { ...ctx, effectiveCwd: effectiveGitCwd });
       if (!check.safe) return check;
+      hasCustomGitSelector = true;
       i += 2;
       continue;
     }
@@ -9026,6 +9033,7 @@ function validateGitResetCleanStage(
       const dirWord: SandboxShellWord = { ...w, value: v.slice(v.indexOf("=") + 1) };
       const check = isSandboxTargetSafe(dirWord, { ...ctx, effectiveCwd: effectiveGitCwd });
       if (!check.safe) return check;
+      hasCustomGitSelector = true;
       i += 1;
       continue;
     }
@@ -9035,12 +9043,14 @@ function validateGitResetCleanStage(
     if (!w.quoted && v === "-c") {
       const cfgCheck = validateGitConfigOption(args[i + 1]);
       if (!cfgCheck.safe) return cfgCheck;
+      hasCustomGitSelector = true;
       i += 2;
       continue;
     }
     if (!w.quoted && v.startsWith("-c") && v.length > 2) {
       const cfgCheck = validateGitConfigOption({ ...w, value: v.slice(2) });
       if (!cfgCheck.safe) return cfgCheck;
+      hasCustomGitSelector = true;
       i += 1;
       continue;
     }
@@ -9062,11 +9072,20 @@ function validateGitResetCleanStage(
   }
 
   // `git reset --hard` can overwrite files in `.pi/memory` or `.pi/data` ONLY if the git
-  // index or the reset target ref tracks paths inside those directories. Verify BOTH
-  // via `git ls-files` and `git ls-tree` before exempting workspace mounts (fail closed on error).
+  // index or the reset target ref tracks paths inside those directories. Anchor probes to
+  // `git rev-parse --show-toplevel` (so subdirectory resets still check repo-root mounts),
+  // refuse exemption when `--git-dir`/`--work-tree`/`-c` or a prior `git reset` is present,
+  // and fail closed on any git error (#1733).
   const wsMountSet = new Set(ctx.workspaceMountRoots ?? []);
   let resetTargetCleanOfMounts = false;
-  if (subcmd === "reset" && wsMountSet.size > 0 && effectiveGitCwd !== null) {
+  let repoTopLevel: string | null = null;
+  if (
+    subcmd === "reset" &&
+    wsMountSet.size > 0 &&
+    effectiveGitCwd !== null &&
+    !hasCustomGitSelector &&
+    !ctx.priorGitReset
+  ) {
     let targetRef = "HEAD";
     let refFound = false;
     let opaqueRef = false;
@@ -9088,26 +9107,38 @@ function validateGitResetCleanStage(
       }
     }
     if (!opaqueRef) {
-      const mountRels = [".pi/memory", ".pi/data"];
-      const idxCheck = spawnSync("git", ["-C", effectiveGitCwd, "ls-files", "--", ...mountRels], {
+      const topCheck = spawnSync("git", ["-C", effectiveGitCwd, "rev-parse", "--show-toplevel"], {
         encoding: "utf8",
         timeout: 3_000,
         stdio: ["ignore", "pipe", "ignore"],
       });
-      const treeCheck = spawnSync("git", ["-C", effectiveGitCwd, "ls-tree", "-r", "--name-only", targetRef, "--", ...mountRels], {
-        encoding: "utf8",
-        timeout: 3_000,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      if (
-        !idxCheck.error &&
-        idxCheck.status === 0 &&
-        idxCheck.stdout.trim() === "" &&
-        !treeCheck.error &&
-        treeCheck.status === 0 &&
-        treeCheck.stdout.trim() === ""
-      ) {
-        resetTargetCleanOfMounts = true;
+      if (!topCheck.error && topCheck.status === 0 && topCheck.stdout.trim()) {
+        repoTopLevel = topCheck.stdout.trim();
+        const mountRels = [":(top).pi/memory", ":(top).pi/data"];
+        const idxCheck = spawnSync("git", ["-C", repoTopLevel, "ls-files", "--", ...mountRels], {
+          encoding: "utf8",
+          timeout: 3_000,
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        const treeCheck = spawnSync(
+          "git",
+          ["-C", repoTopLevel, "ls-tree", "-r", "--name-only", targetRef, "--", ".pi/memory", ".pi/data"],
+          {
+            encoding: "utf8",
+            timeout: 3_000,
+            stdio: ["ignore", "pipe", "ignore"],
+          },
+        );
+        if (
+          !idxCheck.error &&
+          idxCheck.status === 0 &&
+          idxCheck.stdout.trim() === "" &&
+          !treeCheck.error &&
+          treeCheck.status === 0 &&
+          treeCheck.stdout.trim() === ""
+        ) {
+          resetTargetCleanOfMounts = true;
+        }
       }
     }
   }
@@ -9121,6 +9152,10 @@ function validateGitResetCleanStage(
       : { ...ctx, effectiveCwd: effectiveGitCwd };
   const cwdCheck = checkLiteralPathSafe(".", gitCwdCtx);
   if (!cwdCheck.safe) return cwdCheck;
+  if (repoTopLevel) {
+    const topPathCheck = checkLiteralPathSafe(repoTopLevel, gitCwdCtx);
+    if (!topPathCheck.safe) return topPathCheck;
+  }
 
   if (subcmd === "clean") {
     let pastSep = false;
@@ -9727,6 +9762,7 @@ function evaluatePodmanSandboxRelaxation(
   const { stripped: normalizedKeySource, openIndices, closeIndices } = scanSubshellStructure(normalized);
   const homeMutatedInCmd = /(?:^|[\s;&|(])HOME=/.test(normalized);
   const cdpathSetInCmd = /(?:^|[\s;&|(])CDPATH=/.test(normalized);
+  const dotglobRisk = /\bdotglob\b/.test(normalized);
   const { home, protectedComsRoots, workspaceMountRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
 
   const chainSpans: Array<{ start: number; end: number; separator: string }> = [];
@@ -9746,6 +9782,7 @@ function evaluatePodmanSandboxRelaxation(
   const initialCwd = normalizeAbsPath(sessionCwd);
   const cwdStack: Array<string | null> = [initialCwd];
   let priorSymlinkRisk = false;
+  let priorGitReset = false;
   const exemptStatements = new Set<string>();
   const exemptRules = new Set<string>();
   let exemptCount = 0;
@@ -9841,26 +9878,28 @@ function evaluatePodmanSandboxRelaxation(
         }
       }
 
+      const stageCtx: SandboxCheckCtx = {
+        effectiveCwd: currentCwd,
+        sessionCwd,
+        home,
+        protectedRoots: protectedComsRoots,
+        workspaceMountRoots,
+        dotglobRisk,
+        priorGitReset,
+        homeMutatedInCmd,
+        allowProjectTmpVar,
+        priorSymlinkRisk,
+      };
       const matchedRules = stageMatchedRules[s]!;
       if (matchedRules.length > 0) {
         if (!matchedRules.every((r) => r.podmanSandboxRelaxable === true)) {
           nonRelaxableCount += 1;
         } else {
-          const ctx: SandboxCheckCtx = {
-            effectiveCwd: currentCwd,
-            sessionCwd,
-            home,
-            protectedRoots: protectedComsRoots,
-            workspaceMountRoots,
-            homeMutatedInCmd,
-            allowProjectTmpVar,
-            priorSymlinkRisk,
-          };
           const safety = checkPodmanSandboxStageSafety(
             innerStageKey || stageKey,
             matchedRules,
             stageEntries.slice(0, s).map((e) => e.key),
-            ctx,
+            stageCtx,
           );
           if (!safety.safe) {
             return {
@@ -9869,30 +9908,39 @@ function evaluatePodmanSandboxRelaxation(
               rules: matchedRules.map((r) => r.label),
             };
           }
-          for (const seg of groupRedirectSegments) {
-            const outerIdx = Math.max(0, cwdStack.length - 1 - seg.poppedCount);
-            const outerCtx: SandboxCheckCtx = { ...ctx, effectiveCwd: cwdStack[outerIdx] ?? null };
-            const groupRedir = filterRedirectsAndValidate(tokenizeSandboxWords(seg.text), outerCtx);
-            if (!groupRedir.ok) {
-              return {
-                kind: "block_protected",
-                reason: groupRedir.reason,
-                rules: matchedRules.map((r) => r.label),
-              };
-            }
-          }
           exemptStatements.add(stage);
           exemptStatements.add(stageKey);
           exemptCount += 1;
           for (const r of matchedRules) exemptRules.add(r.label);
         }
       }
+      // Validate group-level redirects unconditionally on any stage that closes a subshell,
+      // even when the closing stage itself is benign (e.g. `(rm -rf foo && echo done) > .pi/memory/x`).
+      for (const seg of groupRedirectSegments) {
+        const outerIdx = Math.max(0, cwdStack.length - 1 - seg.poppedCount);
+        const outerCtx: SandboxCheckCtx = { ...stageCtx, effectiveCwd: cwdStack[outerIdx] ?? null };
+        const groupRedir = filterRedirectsAndValidate(tokenizeSandboxWords(seg.text), outerCtx);
+        if (!groupRedir.ok) {
+          return {
+            kind: "block_protected",
+            reason: groupRedir.reason,
+            rules: matchedRules.length > 0 ? matchedRules.map((r) => r.label) : ["subshell redirect"],
+          };
+        }
+      }
+      if (/\bgit\b[^\n;|&]*\breset\b/.test(innerStageKey || stageKey)) {
+        priorGitReset = true;
+      }
 
       const cdUpdate = updateCwdFromStage(innerStageKey || stageKey, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
       if (stages.length === 1) {
-        // Only trust a `cd` destination for the next chained command when separated by `&&`:
-        // after `;`, `\n`, or `||`, the next command still runs if `cd` failed, so fail closed.
-        if (cdUpdate.isSimpleCd && chainSpan.separator !== "" && chainSpan.separator !== "&&") {
+        // Only trust a `cd` destination for the next chained command when separated by `&&`
+        // AND not entered via an `||` fallback branch (which Bash may skip entirely):
+        // after `;`, `\n`, `||`, or inside an `||` fallback, fail closed (#1733).
+        if (
+          cdUpdate.isSimpleCd &&
+          (prevSeparator === "||" || (chainSpan.separator !== "" && chainSpan.separator !== "&&"))
+        ) {
           cwdStack[cwdStack.length - 1] = null;
         } else {
           cwdStack[cwdStack.length - 1] = cdUpdate.nextCwd;
