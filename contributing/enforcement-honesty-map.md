@@ -39,11 +39,10 @@ Declares what is actually code-enforced versus prompt-only. A tier is about
   `subagent` (`cwd`, `tasks[]`, `chain[]`), `coms_peer_spawn`, and local-file `fetch_content` (with canonical
   symlink resolution, separate `outside_cwd_allowlist` for real external paths vs `outside_symlinks_cwd_allowlist`
   with optional `link -> target` pinning for symlinks inside `cwd`, prefix-boundary safety, and headless/AFK
-  fail-closed). Wraps `bash` in Linux `bwrap` write-only kernel containment (`--ro-bind / /`, `--bind <cwd>` +
-  allowlisted paths, ephemeral `/tmp`, and copy-on-write `--tmp-overlay` on `~/.cache` & `~/.npm` when supported)
-  so scripts written inside `cwd` get kernel `EROFS` if they attempt to write outside `cwd`. Honest limit:
-  under write-only containment (`--ro-bind / /`), opaque scripts inside `bash` can still read host-readable
-  files unless running inside full container isolation (`coms_peer_sandbox: "podman"`)
+  fail-closed). Enforcement is tool-layer + explicit `bash` path checks on all platforms — no
+  bubble sandbox or Linux kernel containment at this layer. Honest limit: opaque scripts inside `bash` (anything whose effects aren't
+  captured by explicit argument/path checks) are not kernel-contained and can read host-readable files;
+  OS-level containment for opaque scripts requires Podman peers (`coms_peer_sandbox: "podman"`)
 - Runaway loop guards: `sleep`-loop and long-sleep blocking in `bash-policy.ts`
   (`enforcement_loop_sleep_threshold_s` / `enforcement_sleep_threshold_s`, orchestrator only) and streaming
   repetition abort in `stream-loop-guard.ts`; repeated identical bash commands are intentionally allowed
