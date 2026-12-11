@@ -4521,23 +4521,98 @@ const READ_ONLY_WRAPPER_PREFIX_RE =
 const SUBSHELL_PREFIX_KEYWORDS = new Set(["if", "then", "elif", "else", "do", "while", "until"]);
 const SUBSHELL_SPACE_PREFIX_KEYWORDS = new Set(["!", "time", "{"]);
 
+type SubshellScanFrame =
+  | { kind: "subshell"; openIdx: number }
+  | { kind: "other-paren" }
+  | { kind: "subst" }
+  | { kind: "arith" }
+  | { kind: "bracket" }
+  | { kind: "dquote" }
+  | { kind: "squote"; ansiC: boolean }
+  | { kind: "bquote" }
+  | { kind: "case"; phase: "header" | "pattern" | "body"; seenSubject: boolean; atPatternStart: boolean };
+
+function isPreservingFrame(kind: SubshellScanFrame["kind"]): boolean {
+  return kind === "other-paren" || kind === "subst" || kind === "arith" || kind === "bracket";
+}
+
 /**
- * Replace balanced unquoted subshell grouping `(` and `)` with spaces so
- * statements inside `(cd /dir && bash deploy.sh)` split cleanly without stray
- * parens, while preserving `$(...)`, `$((...))`, `<(...)`, `>(...)`,
- * non-subshell parens (`arr=(...)`, `foo()`, extglobs), escapes, comments, and
- * quoted regions.
+ * Single-pass O(N) iterative scanner (zero recursion, zero backtracking) that
+ * identifies balanced unquoted subshell grouping `(` and `)` at command
+ * position and replaces them with spaces so adjacent tokens never fuse.
+ * Preserves `$(...)`, `$((...))`, `<(...)`, `>(...)`, `((...))` arithmetic
+ * commands, `[[...]]` conditional expressions, `case ... in ... esac`
+ * patterns, non-subshell parens (`arr=(...)`, `foo()`, extglobs), escapes,
+ * comments, and quoted regions.
  */
 function stripSubshellGroupingParens(input: string): string {
   if (!input.includes("(")) return input;
 
   const stripIndices = new Set<number>();
-  const stack: Array<{ kind: "subshell"; openIdx: number } | { kind: "other" }> = [];
+  const frames: SubshellScanFrame[] = [];
+  let preserveDepth = 0;
   let atCommandStart = true;
   let i = 0;
 
+  const pushFrame = (frame: SubshellScanFrame): void => {
+    frames.push(frame);
+    if (isPreservingFrame(frame.kind)) preserveDepth++;
+  };
+  const popFrame = (): SubshellScanFrame | undefined => {
+    const popped = frames.pop();
+    if (popped && isPreservingFrame(popped.kind)) preserveDepth--;
+    return popped;
+  };
+  const markCaseTokenSeen = (top: SubshellScanFrame | undefined): void => {
+    if (top?.kind !== "case") return;
+    if (top.phase === "header") top.seenSubject = true;
+    else if (top.phase === "pattern") top.atPatternStart = false;
+  };
+
   while (i < input.length) {
     const ch = input[i]!;
+    const top = frames[frames.length - 1];
+
+    if (top?.kind === "squote") {
+      if (top.ansiC && ch === "\\" && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "'") popFrame();
+      i++;
+      continue;
+    }
+
+    if (top?.kind === "bquote") {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") popFrame();
+      i++;
+      continue;
+    }
+
+    if (top?.kind === "dquote") {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === "$" && input[i + 1] === "(") {
+        pushFrame({ kind: "subst" });
+        atCommandStart = true;
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        pushFrame({ kind: "bquote" });
+        i++;
+        continue;
+      }
+      if (ch === '"') popFrame();
+      i++;
+      continue;
+    }
 
     if (ch === " " || ch === "\t" || ch === "\r") {
       i++;
@@ -4550,48 +4625,59 @@ function stripSubshellGroupingParens(input: string): string {
     }
 
     if (ch === "\\" && i + 1 < input.length) {
+      markCaseTokenSeen(top);
       atCommandStart = false;
       i += 2;
       continue;
     }
 
     if (ch === "$" && input[i + 1] === "'") {
-      const close = scanAnsiCQuoteEnd(input, i + 1);
+      markCaseTokenSeen(top);
       atCommandStart = false;
-      i = close !== null ? close + 1 : i + 2;
+      pushFrame({ kind: "squote", ansiC: true });
+      i += 2;
       continue;
     }
 
     if ((ch === "$" || ch === "<" || ch === ">") && input[i + 1] === "(") {
-      const close = matchingSubstParenIndex(input, i + 1);
-      atCommandStart = false;
-      if (close !== null) {
-        i = close + 1;
-      } else {
-        stack.push({ kind: "other" });
-        i += 2;
-      }
+      markCaseTokenSeen(top);
+      pushFrame({ kind: "subst" });
+      atCommandStart = true;
+      i += 2;
       continue;
     }
 
     if (ch === "'") {
-      const close = input.indexOf("'", i + 1);
+      markCaseTokenSeen(top);
       atCommandStart = false;
-      i = close !== -1 ? close + 1 : i + 1;
+      pushFrame({ kind: "squote", ansiC: false });
+      i++;
       continue;
     }
 
     if (ch === '"') {
-      const close = scanDoubleQuoteEnd(input, i, { honorBacktick: true });
+      markCaseTokenSeen(top);
       atCommandStart = false;
-      i = close !== null ? close + 1 : i + 1;
+      pushFrame({ kind: "dquote" });
+      i++;
       continue;
     }
 
     if (ch === "`") {
-      const close = scanBacktickEnd(input, i);
+      markCaseTokenSeen(top);
       atCommandStart = false;
-      i = close !== null ? close + 1 : i + 1;
+      pushFrame({ kind: "bquote" });
+      i++;
+      continue;
+    }
+
+    // Case arm terminators (`;;&`, `;;`, `;&`) return to pattern phase
+    if (top?.kind === "case" && top.phase === "body" && ch === ";" && (input[i + 1] === ";" || input[i + 1] === "&")) {
+      const step = input[i + 1] === ";" && input[i + 2] === "&" ? 3 : 2;
+      top.phase = "pattern";
+      top.atPatternStart = true;
+      atCommandStart = false;
+      i += step;
       continue;
     }
 
@@ -4602,47 +4688,136 @@ function stripSubshellGroupingParens(input: string): string {
     }
 
     if (ch === "\n" || ch === ";" || ch === "|" || ch === "&") {
-      atCommandStart = true;
+      const suppressReset =
+        top?.kind === "bracket" ||
+        top?.kind === "arith" ||
+        (top?.kind === "case" && top.phase !== "body");
+      if (!suppressReset) atCommandStart = true;
       i++;
       continue;
     }
 
     if (ch === "(") {
-      stack.push(atCommandStart ? { kind: "subshell", openIdx: i } : { kind: "other" });
+      if (top?.kind === "case" && top.phase === "pattern") {
+        // Optional leading `(` of a case pattern (`(echo|cat)`) is NOT a subshell
+        if (top.atPatternStart) {
+          top.atPatternStart = false;
+        } else {
+          // Extglob or grouped sub-pattern (`@(a|b)`) inside a case pattern
+          pushFrame({ kind: "other-paren" });
+        }
+        i++;
+        continue;
+      }
+      if (preserveDepth === 0 && atCommandStart && !(top?.kind === "case" && top.phase === "header")) {
+        if (input[i + 1] === "(") {
+          // Arithmetic command `(( ... ))` — never a subshell in Bash
+          pushFrame({ kind: "arith" });
+          atCommandStart = false;
+          i += 2;
+          continue;
+        }
+        pushFrame({ kind: "subshell", openIdx: i });
+        atCommandStart = true;
+        i++;
+        continue;
+      }
+      pushFrame({ kind: "other-paren" });
+      atCommandStart = false;
       i++;
       continue;
     }
 
     if (ch === ")") {
-      const top = stack.pop();
+      if (top?.kind === "case" && top.phase === "pattern") {
+        top.phase = "body";
+        atCommandStart = true;
+        i++;
+        continue;
+      }
+      if (top?.kind === "arith" && input[i + 1] === ")") {
+        popFrame();
+        atCommandStart = false;
+        i += 2;
+        continue;
+      }
       if (top?.kind === "subshell") {
+        popFrame();
         stripIndices.add(top.openIdx);
         stripIndices.add(i);
+        atCommandStart = false;
+        i++;
+        continue;
+      }
+      if (top?.kind === "other-paren" || top?.kind === "subst") {
+        popFrame();
       }
       atCommandStart = false;
       i++;
       continue;
     }
 
-    if (atCommandStart) {
-      const start = i;
-      while (i < input.length && !/[\s;|&()'"`\\<>#$]/.test(input[i]!)) {
-        i++;
-      }
-      if (i === start) {
-        atCommandStart = false;
-        i++;
+    // Bare word scan
+    const start = i;
+    while (i < input.length && !/[\s;|&()'"`\\<>#$]/.test(input[i]!)) {
+      i++;
+    }
+    if (i === start) {
+      markCaseTokenSeen(top);
+      atCommandStart = false;
+      i++;
+      continue;
+    }
+
+    const word = input.slice(start, i);
+    if (top?.kind === "bracket") {
+      if (word === "]]") popFrame();
+      atCommandStart = false;
+      continue;
+    }
+    if (top?.kind === "arith") {
+      atCommandStart = false;
+      continue;
+    }
+    if (top?.kind === "case" && top.phase === "header") {
+      if (top.seenSubject && word === "in") {
+        top.phase = "pattern";
+        top.atPatternStart = true;
       } else {
-        const word = input.slice(start, i);
+        top.seenSubject = true;
+      }
+      atCommandStart = false;
+      continue;
+    }
+    if (top?.kind === "case" && top.phase === "pattern") {
+      if (top.atPatternStart && word === "esac") {
+        popFrame();
+      } else {
+        top.atPatternStart = false;
+      }
+      atCommandStart = false;
+      continue;
+    }
+
+    if (atCommandStart) {
+      if (word === "case") {
+        pushFrame({ kind: "case", phase: "header", seenSubject: false, atPatternStart: false });
+        atCommandStart = false;
+      } else if (word === "esac" && top?.kind === "case") {
+        popFrame();
+        atCommandStart = false;
+      } else if (word === "[[") {
+        pushFrame({ kind: "bracket" });
+        atCommandStart = false;
+      } else {
         const followedBySpace = i < input.length && (input[i] === " " || input[i] === "\t" || input[i] === "\r");
         atCommandStart =
           SUBSHELL_PREFIX_KEYWORDS.has(word) ||
           (SUBSHELL_SPACE_PREFIX_KEYWORDS.has(word) && followedBySpace);
       }
-      continue;
+    } else {
+      atCommandStart = false;
     }
-
-    i++;
   }
 
   if (stripIndices.size === 0) return input;
@@ -5269,7 +5444,11 @@ const RM_LEADING_WRAPPERS_RE =
  * statement text, so a relative target would approve the identical text in
  * ANY directory; an absolute path binds the approval to exactly one folder.
  */
-export function relativeRecursiveRmTarget(stmt: string): string | null {
+export function relativeRecursiveRmTarget(
+  stmt: string,
+  opts?: { allowProjectTmpVar?: boolean },
+): string | null {
+  const allowProjectTmpVar = opts?.allowProjectTmpVar ?? true;
   if (!RM_PATTERN.test(stmt)) return null;
   // rm must be the COMMAND, not a word inside another command (Qodo PR
   // #964): `git rm -r --cached build` and `git commit -m "chore: rm -rf
@@ -5305,7 +5484,7 @@ export function relativeRecursiveRmTarget(stmt: string): string | null {
       .replace(/^\$\{PROJECT_TMP_DIR\}/, "")
       .replace(/^\$PROJECT_TMP_DIR(?![\w$])/, "");
     const suffixLiteral = !/[$`*?[\]]/.test(suffix) && !t.includes("..");
-    if (projTmpVar && p.quote !== "'" && suffixLiteral) continue;
+    if (allowProjectTmpVar && projTmpVar && p.quote !== "'" && suffixLiteral) continue;
     if (p.quote === "'") {
       // Single quotes: fully literal. A quoted tilde does NOT expand (it
       // is a relative path), and $/glob chars are inert — only a quoted
@@ -5339,7 +5518,12 @@ export function relativeRecursiveRmTarget(stmt: string): string | null {
  * Returns true if the command should be silently allowed.
  * Note: bare /tmp (without subpath) is NOT allowed — only /tmp/<file-or-folder>.
  */
-export function isRmInProjectTmp(stmt: string, cwd: string): boolean {
+export function isRmInProjectTmp(
+  stmt: string,
+  cwd: string,
+  opts?: { allowProjectTmpVar?: boolean },
+): boolean {
+  const allowProjectTmpVar = opts?.allowProjectTmpVar ?? true;
   // Only applies to direct rm commands, not find/xargs variants
   if (!RM_PATTERN.test(stmt)) return false;
 
@@ -5392,8 +5576,8 @@ export function isRmInProjectTmp(stmt: string, cwd: string): boolean {
   }
 
   for (const p of paths) {
-    // Substitute ${PROJECT_TMP_DIR} or $PROJECT_TMP_DIR
-    const expanded = p.replace(/\$\{?PROJECT_TMP_DIR\}?/g, projectTmpDir);
+    // Substitute ${PROJECT_TMP_DIR} or $PROJECT_TMP_DIR only when command has not mutated it
+    const expanded = allowProjectTmpVar ? p.replace(/\$\{?PROJECT_TMP_DIR\}?/g, projectTmpDir) : p;
     // Refuse `..` outright. `path.resolve` collapses it LEXICALLY, while the kernel applies it to
     // where a preceding symlink actually points — so `~/.pi/tmp/link/../.ssh/key` looks in-scratch
     // here and deletes `~/.ssh/key` there. Nothing legitimate needs `..` in a scratch operand.
@@ -9371,7 +9555,7 @@ function checkPodmanSandboxStageSafety(
 }
 
 type PodmanSandboxEvalResult =
-  | { kind: "exempt_all"; rules: string[]; exemptCount: number }
+  | { kind: "exempt_all"; exemptStatements: Set<string>; rules: string[]; exemptCount: number }
   | { kind: "block_protected"; reason: string; rules: string[] }
   | { kind: "passthrough"; exemptStatements: Set<string>; rules: string[] };
 
@@ -9477,7 +9661,7 @@ function evaluatePodmanSandboxRelaxation(
   }
 
   if (nonRelaxableCount === 0 && exemptCount > 0) {
-    return { kind: "exempt_all", rules: [...exemptRules], exemptCount };
+    return { kind: "exempt_all", exemptStatements, rules: [...exemptRules], exemptCount };
   }
   return { kind: "passthrough", exemptStatements, rules: [...exemptRules] };
 }
@@ -9499,7 +9683,7 @@ async function checkDangerousCommands(
   podmanSandbox?: { containerName: string; comsDir?: string } | null,
 ): Promise<EnforcementResult> {
   const statements = splitBashStatements(command);
-  const hasDangerous = statements.some((stmt) => {
+  const dangerousRawStatements = statements.filter((stmt) => {
     if (isReadOnlyStatement(stmt)) return false;
     if (isNoexecSyntaxCheck(stmt)) {
       enfLog.info("dangerous_gate_noexec_syntax_check", {
@@ -9509,7 +9693,7 @@ async function checkDangerousCommands(
     }
     return DANGEROUS.some((p) => p.test(stmt));
   });
-  if (!hasDangerous) return undefined;
+  if (dangerousRawStatements.length === 0) return undefined;
 
   let podmanExemptStatements: Set<string> | null = null;
   if (podmanSandbox) {
@@ -9529,7 +9713,10 @@ async function checkDangerousCommands(
           `(${sandboxEval.reason}). Shared host COMS mounts and root/home directories remain strictly protected.`,
       };
     }
-    if (sandboxEval.kind === "exempt_all") {
+    if (
+      sandboxEval.kind === "exempt_all" &&
+      dangerousRawStatements.every((stmt) => sandboxEval.exemptStatements.has(stmt))
+    ) {
       enfLog.info("dangerous_gate_podman_sandbox_exempt", {
         container: podmanSandbox.containerName,
         rules: sandboxEval.rules,
@@ -9549,13 +9736,20 @@ async function checkDangerousCommands(
     }
   }
 
+  const strippedForVarCheck = stripHeredocBodies(command).replace(/\\\r?\n/g, " ");
+  const projectTmpDirMutated =
+    /(?:^|[\s;&|(\n])(?:(?:export|declare|typeset|local|readonly)\s+(?:-\S+\s+)*)?PROJECT_TMP_DIR\+?=|\b(?:unset|read|env)\b[^\n;|&]*\bPROJECT_TMP_DIR\b|-v\s+PROJECT_TMP_DIR\b/.test(
+      strippedForVarCheck,
+    );
+  const rmOpts = { allowProjectTmpVar: !projectTmpDirMutated };
+
   const relativeRm = statements
     .map((stmt) => ({
       stmt,
       target:
         isReadOnlyStatement(stmt) || podmanExemptStatements?.has(stmt)
           ? null
-          : relativeRecursiveRmTarget(stmt),
+          : relativeRecursiveRmTarget(stmt, rmOpts),
     }))
     .find((r) => r.target !== null);
   if (relativeRm && relativeRm.target !== null) {
@@ -9577,16 +9771,8 @@ async function checkDangerousCommands(
     };
   }
 
-  const allRmInTmp = statements
-    .filter(
-      (stmt) =>
-        DANGEROUS.some((p) => p.test(stmt)) &&
-        !isReadOnlyStatement(stmt) &&
-        !isNoexecSyntaxCheck(stmt) &&
-        !podmanExemptStatements?.has(stmt),
-    )
-    .every((stmt) => isRmInProjectTmp(stmt, cwd));
-  if (allRmInTmp) {
+  const activeDangerous = dangerousRawStatements.filter((stmt) => !podmanExemptStatements?.has(stmt));
+  if (activeDangerous.every((stmt) => isRmInProjectTmp(stmt, cwd, rmOpts))) {
     enfLog.info("dangerous_gate_rm_scratch_exempt", {
       statements: statements.length,
       statementHash: createHash("sha256").update(statements.join("\n")).digest("hex").slice(0, 12),
@@ -9594,19 +9780,7 @@ async function checkDangerousCommands(
     return undefined;
   }
 
-  const dangerousStmts = [
-    ...new Set(
-      statements
-        .filter(
-          (stmt) =>
-            DANGEROUS.some((p) => p.test(stmt)) &&
-            !isReadOnlyStatement(stmt) &&
-            !isNoexecSyntaxCheck(stmt) &&
-            !podmanExemptStatements?.has(stmt),
-        )
-        .map((stmt) => normalizeDangerousStatement(stmt)),
-    ),
-  ];
+  const dangerousStmts = [...new Set(activeDangerous.map((stmt) => normalizeDangerousStatement(stmt)))];
   const unapproved: string[] = [];
   const allowlists = loadDangerousAllowlists(cwd);
   for (const stmt of dangerousStmts) {

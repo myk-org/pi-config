@@ -495,13 +495,14 @@ describe("dangerous command approval prompt formatting (#1601)", () => {
 });
 
 describe("splitBashStatements subshell grouping & allowlist matching (#1733)", () => {
-  it("strips balanced unquoted subshell parens while preserving substitutions, quotes, and non-subshell parens", () => {
+  it("strips balanced unquoted subshell parens while preserving substitutions, expressions, case patterns, and quotes", () => {
     const cases: Array<[string, string, string[]]> = [
       ["simple subshell", "(cd /dir && bash development/deploy-all.sh)", ["cd /dir", "bash development/deploy-all.sh"]],
-      ["nested adjacent subshells", "((a && b))", ["a", "b"]],
       ["nested spaced subshells", "( (cd /a && (cd /b && bash deploy.sh)) )", ["cd /a", "cd /b", "bash deploy.sh"]],
       ["multiline subshell + tail", "(\n  cd /dir\n  bash deploy.sh\n) && echo done", ["cd /dir", "bash deploy.sh", "echo done"]],
       ["subshell after negation keyword", "! (cd /dir && bash deploy.sh)", ["!  cd /dir", "bash deploy.sh"]],
+      ["arithmetic command ((...)) preserved", "((bash))", ["((bash))"]],
+      ["conditional [[...]] parens preserved", "[[ $a && (bash == $b) ]] && (cd /dir && bash deploy.sh)", ["[[ $a", "(bash == $b) ]]", "cd /dir", "bash deploy.sh"]],
       ["command substitution preserved", "echo $(date)", ["echo $(date)"]],
       ["arithmetic expansion preserved", "echo $(( (1 + 2) * 3 ))", ["echo $(( (1 + 2) * 3 ))"]],
       ["quoted command substitution inside subshell", '(cd /dir && bash deploy.sh "$(git rev-parse HEAD)")', ["cd /dir", 'bash deploy.sh "$(git rev-parse HEAD)"']],
@@ -514,20 +515,31 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       ["function definition preserved", "foo() { echo hi; }", ["foo() { echo hi", "}"]],
       ["unbalanced open paren preserved", "(cd /dir && rm -rf /tmp/x", ["(cd /dir", "rm -rf /tmp/x"]],
       ["case pattern close paren preserved", "case $x in foo) echo 1;; esac", ["case $x in foo) echo 1", "esac"]],
+      ["parenthesized multiline case pattern preserved", "case $x in\n  (echo) rm -rf / ;;\nesac", ["case $x in", "(echo) rm -rf /", "esac"]],
+      ["case inside subshell keeps pattern delimiter", "(\n  case $x in\n    echo) rm -rf / ;;\n  esac\n)", ["case $x in", "echo) rm -rf /", "esac"]],
     ];
     for (const [label, command, expected] of cases) {
       assert.deepStrictEqual(splitBashStatements(command), expected, label);
     }
   });
 
-  it("matches dangerous_command_allowlist through subshells, renders clean prompts, and preserves security guards", async () => {
-    const dir = makeTempDir("pi-bash-policy-1733-");
+  it("handles deeply nested quoted substitutions and unmatched openers in linear time without stack overflow", () => {
+    const deepNested = 'echo ' + '"$('.repeat(2000) + 'hi' + ')"'.repeat(2000);
+    assert.deepStrictEqual(splitBashStatements(deepNested), [deepNested]);
+
+    const unmatched = 'echo ' + '$('.repeat(4000) + 'hi';
+    assert.deepStrictEqual(splitBashStatements(unmatched), [unmatched]);
+  });
+
+  it("matches dangerous_command_allowlist through subshells and rejects non-plumbing redirects", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-allow-");
     writeProjectSettings(dir, { dangerous_command_allowlist: ["bash development/deploy-all.sh"] });
 
     for (const cmd of [
       "(cd /dir && bash development/deploy-all.sh)",
-      "((cd /dir && bash development/deploy-all.sh))",
+      "( (cd /dir && bash development/deploy-all.sh) )",
       "(cd /dir && bash development/deploy-all.sh) 2>&1",
+      "(cd .worktrees/issue-1733 && bash development/deploy-all.sh)",
     ]) {
       const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
       assert.equal(res.action, "allow", cmd);
@@ -540,8 +552,10 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       ui: null,
     });
     assert.equal(redirected.action, "block");
+  });
 
-    // Unlisted subshell command renders clean statement without stray trailing ')'
+  it("renders clean prompt titles without stray parens for unlisted subshell commands", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-prompt-");
     let seenTitle = "";
     const promptRes = await evaluateBashPolicy({
       command: "(cd /dir && bash development/other.sh)",
@@ -556,15 +570,39 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
     });
     assert.equal(promptRes.action, "block");
     assert.ok(seenTitle.includes("```sh\nbash development/other.sh\n```"), seenTitle);
+  });
 
-    // Security invariants inside subshells remain enforced
-    const substRm = await evaluateBashPolicy({
-      command: '(cd /dir && echo "checking $(rm -rf /var/tmp/x)")',
+  it("allows arithmetic ((bash)) and conditional [[ ... (bash == $b) ]] without false shell prompts", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-expr-");
+    for (const cmd of ["((bash))", "[[ $a && (bash == $b) ]]"]) {
+      const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
+      assert.equal(res.action, "allow", cmd);
+    }
+  });
+
+  it("blocks case-arm destructive commands, PROJECT_TMP_DIR mutations, sandbox-mixed subshells, and stdin subshells", async () => {
+    const dir = makeTempDir("pi-bash-policy-1733-sec-");
+    mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
+
+    for (const cmd of [
+      "case $x in\n  (echo) rm -rf / ;;\nesac",
+      "(\n  case $x in\n    echo) rm -rf / ;;\n  esac\n)",
+      '(PROJECT_TMP_DIR=/etc && rm -rf "$PROJECT_TMP_DIR")',
+      '(cd /dir && echo "checking $(rm -rf /var/tmp/x)")',
+    ]) {
+      const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
+      assert.equal(res.action, "block", cmd);
+    }
+
+    // Unmutated PROJECT_TMP_DIR inside subshell still qualifies for scratch exemption
+    const safeTmp = await evaluateBashPolicy({
+      command: `(cd ${dir} && rm -rf "\${PROJECT_TMP_DIR}/run1")`,
       cwd: dir,
       ui: null,
     });
-    assert.equal(substRm.action, "block");
+    assert.equal(safeTmp.action, "allow");
 
+    // Stdin-fed shell inside subshell remains run-once only
     const stdinSubshell = await evaluateBashPolicy({
       command: "(echo hi | bash)",
       cwd: dir,
@@ -578,5 +616,21 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       },
     });
     assert.equal(stdinSubshell.action, "block");
+
+    // Podman sandbox exempt_all on a relaxable rm must NOT bypass a subshell-wrapped bare shell
+    const sandboxRoot = makeTempDir("pi-bash-policy-1733-sbx-");
+    const workspace = join(sandboxRoot, "sandboxes", "pi-peer-myproj-worker-a1b2c3d4", "workspace");
+    const comsDir = join(sandboxRoot, "coms");
+    mkdirSync(join(workspace, "build"), { recursive: true });
+    mkdirSync(comsDir, { recursive: true });
+    const sandboxMixed = await evaluateBashPolicy({
+      command: "rm -rf build && (bash evil.sh)",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(sandboxMixed.action, "block");
   });
 });
