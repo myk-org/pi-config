@@ -468,6 +468,9 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         [`find .pi/extensions -name '*.md' "$ACT" grep needle src/auth.ts '{}' +`, false, "find with double-quoted variable in expression stays fail-closed"],
         [`find .pi/extensions -name '*.md' "$[1+1]" grep needle src/auth.ts '{}' +`, false, "find with Bash arithmetic $[...] expansion stays fail-closed"],
         [`find .pi/extensions -name '*.md' $ACT grep needle src/auth.ts '{}' +`, false, "find with unquoted variable in expression stays fail-closed"],
+        [`fd -e md . .pi/extensions`, true, "fd -e is extension flag, dot is pattern, path is unindexed"],
+        [`fd -e ts . src`, false, "fd -e with indexed path stays blocked"],
+        [`fd -e md . .pi/extensions -x grep needle src/auth.ts`, false, "fd -x exec stays fail-closed"],
       ];
       for (const [cmd, expected, label] of searchCases) {
         assert.equal(trail.unindexedSearch(cmd, mapPaths, root, silentLogger, "bash", mapDirs), expected, `unindexedSearch: ${label} (${cmd})`);

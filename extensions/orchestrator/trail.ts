@@ -399,11 +399,19 @@ const RG_VALUE_FLAGS = new Set([
 /** `-e PATTERN` / `-f FILE` supply the pattern, so EVERY remaining operand is a path. Without this the
  *  first path was discarded as "the pattern" and an indexed search looked patternless. */
 const PATTERN_FLAGS = new Set(["-e", "-f", "--regexp", "--file"]);
+/** Non-path value flags for `fd` (never includes `--base-directory`/`--search-path` so paths cannot hide). */
+const FD_VALUE_FLAGS = new Set([
+  "-e", "--extension", "-t", "--type", "-E", "--exclude", "-d", "--max-depth", "--min-depth",
+  "--exact-depth", "-c", "--color", "-S", "--size", "--changed-within", "--changed-before",
+  "-j", "--threads", "--max-results", "--format", "-o", "--owner",
+]);
+const FD_FAIL_CLOSED_FLAGS = new Set(["-x", "--exec", "-X", "--exec-batch", "--base-directory", "--search-path"]);
 
 function valueFlagsFor(binary: string): Set<string> {
   if (binary === "rg") return RG_VALUE_FLAGS;
   if (binary === "grep" || binary === "git grep" || binary === "egrep" || binary === "fgrep") return GREP_VALUE_FLAGS;
-  // find/fd/ag/ack: skip nothing, so nothing can be mistaken for a path operand.
+  if (binary === "fd") return FD_VALUE_FLAGS;
+  // find/ag/ack: skip nothing, so nothing can be mistaken for a path operand.
   return new Set<string>();
 }
 
@@ -659,12 +667,22 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
         endOfOptions = true;
         continue;
       }
-      // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline.
-      if (PATTERN_FLAGS.has(value) || /^-[ef]./.test(value) || /^--(?:regexp|file)=/.test(value)) {
+      if (
+        binary === "fd" &&
+        (FD_FAIL_CLOSED_FLAGS.has(value) ||
+          value.startsWith("--base-directory=") ||
+          value.startsWith("--search-path=") ||
+          value.startsWith("--exec=") ||
+          value.startsWith("--exec-batch="))
+      ) {
+        return { operands, patternFromFlag, failClosed: true };
+      }
+      // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline for grep/rg (NOT `fd`, where `-e` is `--extension`).
+      if (binary !== "fd" && (PATTERN_FLAGS.has(value) || /^-[ef]./.test(value) || /^--(?:regexp|file)=/.test(value))) {
         patternFromFlag = true;
       }
       if (valueFlags.has(value) && i + 1 < raw.length) {
-        // `--iglob x`, `-e PATTERN`: drop the flag's value token (already quote-intact).
+        // `--iglob x`, `-e PATTERN` (grep/rg), `-e md` (fd): drop the flag's value token (already quote-intact).
         i++;
         continue;
       }
@@ -1043,7 +1061,29 @@ function searchTool(event: any, logger: Logger = log): boolean {
   const tool = String(event?.toolName ?? event?.name ?? "").toLowerCase();
   if (["grep", "find", "glob", "search"].includes(tool)) return true;
   if (tool !== "bash" && tool !== "powershell") return false;
-  const binary = searchBinary(event?.input?.command, tool === "powershell" ? "powershell" : "bash");
+  const shell: ShellKind = tool === "powershell" ? "powershell" : "bash";
+  let binary = searchBinary(event?.input?.command, shell);
+  if (binary === null) {
+    // Also inspect chained and piped segments so `echo hi | find ... -exec ...` or
+    // `echo hi | rg foo src/` cannot bypass the gate, while pure stdin filters
+    // (`echo hi | grep foo`, `cat log | rg -i err`) stay allowed (#1735).
+    for (const seg of commandSegments(event?.input?.command, logger, shell).segments) {
+      const staged = searchCommand(seg.text, shell);
+      if (!staged) continue;
+      if (!seg.pipelineStage || staged.unclosedQuote || staged.failClosed || staged.binary === "find" || staged.binary === "fd") {
+        binary = staged.binary;
+        break;
+      }
+      const rawPaths = staged.patternFromFlag ? staged.operands : staged.operands.slice(1);
+      const nonStdinPaths = STDIN_DASH_BINARIES.has(staged.binary)
+        ? rawPaths.filter((op) => op.value !== "-")
+        : rawPaths;
+      if (nonStdinPaths.length > 0) {
+        binary = staged.binary;
+        break;
+      }
+    }
+  }
   // Diagnostics, not decoration: a search that slips past here is a gate miss, and
   // this line is the only way to tell a miss from a turn where nothing searched.
   logger.debug("gate_search_classified", { tool, binary });
