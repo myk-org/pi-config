@@ -1,28 +1,23 @@
 /**
- * Working-directory (`cwd`) boundary guard & `bwrap` write-only kernel containment (issue #1732).
+ * Working-directory (`cwd`) boundary guard (issue #1732).
  *
  * Enforces the `outside_cwd_access` setting (`allow` | `ask` | `deny`, default `allow`):
  * - `allow`: unrestricted (fast no-op, identical to legacy Pi behavior).
  * - `ask`: prompts via bridged TUI/PiDash UI before any tool accesses paths outside `cwd`
- *   (fail-closed in headless/subagent/AFK contexts), and runs `bash` inside `bwrap` with
- *   a read-only host filesystem (`--ro-bind / /`) + writable `cwd` + explicitly approved paths.
+ *   (fail-closed in headless/subagent/AFK contexts).
  * - `deny`: blocks all outside-`cwd` tool access (`read`/`write`/`edit`/`grep`/`find`/`ls`/
- *   `bash`/`subagent`/`coms_peer_spawn`/local-file `fetch_content`) and wraps every `bash`
- *   command in `bwrap` write-only kernel containment so scripts written inside `cwd` get
- *   kernel `EROFS` if they try to modify files outside `cwd`.
+ *   `bash`/`subagent`/`coms_peer_spawn`/local-file `fetch_content`).
  *
  * Reuses hardened path/symlink normalization primitives from `restricted-folders.ts` and
  * shell segmentation from `bash-policy.ts`. Keeps runtime imports strictly free of
  * `@earendil-works/*` and `typebox` so `scripts/pidash-api.ts` stays architecture-clean.
  */
 
-import { spawn, spawnSync } from "node:child_process";
-import { constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { access as fsAccess } from "node:fs/promises";
-import { constants as osConstants, homedir, tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
   preprocessAnsiCQuotes,
@@ -35,8 +30,6 @@ import {
   getCachedSettingsLayers,
   type OutsideCwdAccessMode,
   resolveEffectiveOutsideCwdAccess,
-  resolveMainCheckoutRoot,
-  SETTINGS_FILENAMES,
   updateSettingsTransaction,
 } from "./project-settings.js";
 import {
@@ -82,12 +75,6 @@ export interface OutsideCwdAllowlists {
   outsideSymlinks: string[];
 }
 
-export interface BwrapCapabilities {
-  available: boolean;
-  overlaySupported: boolean;
-  reason?: string;
-}
-
 // ── Choice Labels ──────────────────────────────────────────────────────────
 
 export const CWD_CHOICE_DENY = "Deny";
@@ -98,16 +85,10 @@ export const CWD_CHOICE_ALLOW_SYMLINK_SESSION = "Allow Symlink (this session)";
 export const CWD_CHOICE_ALWAYS_ALLOW_PATH = "Always Allow Path (add to outside_cwd_allowlist)";
 export const CWD_CHOICE_ALWAYS_ALLOW_DIR = "Always Allow Directory (add to outside_cwd_allowlist)";
 export const CWD_CHOICE_ALWAYS_ALLOW_SYMLINK = "Always Allow Symlink (add to outside_symlinks_cwd_allowlist)";
-export const CWD_CHOICE_DECLINE_BWRAP_INSTALL = "No — do not install";
 
-export function bwrapInstallChoice(label: string): string {
-  return `Install bubblewrap now (${label})`;
-}
-
-// ── Session Grants & Per-Call Approved Writable Paths ──────────────────────
+// ── Session Grants ─────────────────────────────────────────────────────────
 
 const SESSION_GRANTS_KEY = "__piConfigCwdBoundarySessionGrants";
-const PER_CALL_WRITABLE_KEY = "__piConfigCwdBoundaryPerCallWritable";
 
 function getSessionGrantMap(): Map<string, CwdBoundarySessionGrant[]> {
   const g = globalThis as Record<string, unknown>;
@@ -115,16 +96,6 @@ function getSessionGrantMap(): Map<string, CwdBoundarySessionGrant[]> {
   if (!map) {
     map = new Map<string, CwdBoundarySessionGrant[]>();
     g[SESSION_GRANTS_KEY] = map;
-  }
-  return map;
-}
-
-function getPerCallWritableMap(): Map<string, Set<string>> {
-  const g = globalThis as Record<string, unknown>;
-  let map = g[PER_CALL_WRITABLE_KEY] as Map<string, Set<string>> | undefined;
-  if (!map) {
-    map = new Map<string, Set<string>>();
-    g[PER_CALL_WRITABLE_KEY] = map;
   }
   return map;
 }
@@ -186,40 +157,6 @@ function grantMatchesTarget(
   }
   if (grant.scope === "path") return canonicalTarget === grant.targetPath;
   return isPathInsideFolder(canonicalTarget, grant.targetPath);
-}
-
-function recordPerCallWritablePath(toolCallId: string | null | undefined, canonicalPath: string): void {
-  if (!toolCallId) return;
-  const map = getPerCallWritableMap();
-  let set = map.get(toolCallId);
-  if (!set) {
-    set = new Set<string>();
-    map.set(toolCallId, set);
-  }
-  set.add(canonicalPath);
-}
-
-export function consumePerCallWritablePaths(toolCallId?: string | null): string[] {
-  if (!toolCallId) return [];
-  const map = getPerCallWritableMap();
-  const set = map.get(toolCallId);
-  if (!set) return [];
-  map.delete(toolCallId);
-  return [...set];
-}
-
-export function collectApprovedWritablePaths(
-  sessionId: string | null | undefined,
-  toolCallId?: string | null,
-): string[] {
-  const out = new Set<string>();
-  for (const g of listCwdBoundarySessionGrants(sessionId)) {
-    out.add(g.targetPath);
-  }
-  for (const p of consumePerCallWritablePaths(toolCallId)) {
-    out.add(p);
-  }
-  return [...out];
 }
 
 // ── Persistent Allowlists (`outside_cwd_allowlist` & `outside_symlinks_cwd_allowlist`) ──
@@ -657,50 +594,6 @@ function isAllowedByOutsideAllowlists(
   return false;
 }
 
-/**
- * Collect all writable paths to bind into `bwrap`:
- * - persistent `outside_cwd_allowlist` entries
- * - resolved targets of persistent `outside_symlinks_cwd_allowlist` entries
- * - in `ask` mode, session grants + per-call `Allow Once` paths
- */
-export function collectAllowedBwrapWritablePaths(
-  cwd: string,
-  sessionId: string | null | undefined,
-  toolCallId: string | null | undefined,
-  mode: OutsideCwdAccessMode,
-  homeDir = homedir(),
-  allowlists?: OutsideCwdAllowlists,
-): string[] {
-  const out = new Set<string>();
-  const boundaryRoot = resolveCwdBoundaryRoot(cwd, process.env, homeDir);
-  const lists = allowlists ?? loadOutsideCwdAllowlists(cwd);
-
-  for (const p of lists.outsidePaths) {
-    out.add(resolveCanonicalPath(p, cwd, homeDir));
-  }
-  for (const s of lists.outsideSymlinks) {
-    const parsed = parseSymlinkAllowEntry(s, cwd, boundaryRoot, homeDir);
-    if (!parsed) continue;
-    try {
-      if (lstatSync(parsed.lexicalLinkPath).isSymbolicLink()) {
-        const canonLink = resolveCanonicalPath(parsed.lexicalLinkPath, cwd, homeDir);
-        if (parsed.pinnedCanonicalTarget === null || canonLink === parsed.pinnedCanonicalTarget) {
-          out.add(canonLink);
-        }
-      }
-    } catch {
-      /* ignore missing/dangling symlink */
-    }
-  }
-
-  if (mode === "ask") {
-    for (const p of collectApprovedWritablePaths(sessionId, toolCallId)) {
-      out.add(p);
-    }
-  }
-  return [...out];
-}
-
 // ── Boundary Root & Safe Exemptions ────────────────────────────────────────
 
 export function resolveCwdBoundaryRoot(
@@ -717,62 +610,6 @@ export function resolveCwdBoundaryRoot(
     }
   }
   return canonicalCwd;
-}
-
-/**
- * Resolve the shared `.git` directory when `cwd` is a legitimate git worktree (`.git` is a file
- * containing `gitdir: ...`), so `git add`/`git commit` continue working inside `bwrap`.
- *
- * Security (#1732): verifies the referenced worktree admin dir has a valid `HEAD`, a `gitdir`
- * back-pointer matching `<boundaryRoot>/.git`, and that the resolved common dir contains valid
- * git metadata (`HEAD`, `objects/`, `refs/`) so crafted `.git`/`commondir` files can never
- * trick `bwrap` into bind-mounting an arbitrary host directory writable.
- */
-export function resolveWorktreeGitCommonDir(boundaryRoot: string, homeDir = homedir()): string | null {
-  try {
-    const dotGit = join(boundaryRoot, ".git");
-    if (!existsSync(dotGit)) return null;
-    // Reject symlinked `.git` files so a workspace symlink cannot authenticate an unrelated repo (#1732).
-    const dotGitLstat = lstatSync(dotGit);
-    if (dotGitLstat.isSymbolicLink() || !dotGitLstat.isFile()) return null;
-    const raw = readFileSync(dotGit, "utf8");
-    const match = /^gitdir:\s*(.+)$/m.exec(raw);
-    if (!match) return null;
-    const gitDir = resolveCanonicalPath(match[1]!.trim(), boundaryRoot, homeDir);
-    if (isPathInsideFolder(gitDir, boundaryRoot)) return null;
-    if (!existsSync(gitDir) || !statSync(gitDir).isDirectory()) return null;
-
-    // Require legitimate git worktree admin metadata + reverse gitdir pointer back to this worktree
-    const worktreeHead = join(gitDir, "HEAD");
-    const backPtrFile = join(gitDir, "gitdir");
-    if (!existsSync(worktreeHead) || !statSync(worktreeHead).isFile()) return null;
-    if (!existsSync(backPtrFile) || !statSync(backPtrFile).isFile()) return null;
-    const backPtr = resolveCanonicalPath(readFileSync(backPtrFile, "utf8").trim(), gitDir, homeDir);
-    const canonDotGit = resolveCanonicalPath(dotGit, boundaryRoot, homeDir);
-    if (backPtr !== canonDotGit) return null;
-
-    const isValidGitCommonDir = (dir: string): boolean =>
-      existsSync(join(dir, "HEAD")) &&
-      existsSync(join(dir, "objects")) &&
-      statSync(join(dir, "objects")).isDirectory() &&
-      existsSync(join(dir, "refs")) &&
-      statSync(join(dir, "refs")).isDirectory();
-
-    const commonDirFile = join(gitDir, "commondir");
-    if (existsSync(commonDirFile) && statSync(commonDirFile).isFile()) {
-      const relCommon = readFileSync(commonDirFile, "utf8").trim();
-      if (relCommon) {
-        const commonDir = resolveCanonicalPath(relCommon, gitDir, homeDir);
-        if (existsSync(commonDir) && statSync(commonDir).isDirectory() && isValidGitCommonDir(commonDir)) {
-          return commonDir;
-        }
-      }
-      return null;
-    }
-    return isValidGitCommonDir(gitDir) ? gitDir : null;
-  } catch {
-    return null;
-  }
 }
 
 const PI_CONFIG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -914,7 +751,6 @@ function extractNestedShellBodies(tokens: string[]): string[] {
  * Extract outside-CWD targets from a bash command while avoiding false positives on:
  * - command executables in `argv[0]` position (e.g. `/usr/bin/python3`, `~/.local/bin/uv`)
  * - safe `/dev/null|stdin|stdout|stderr|...` device files
- * - `/tmp/...` paths when `bwrap` isolates `/tmp` via ephemeral `--tmpfs /tmp`
  */
 const SEARCH_PATTERN_BINARIES = new Set(["rg", "grep", "egrep", "fgrep"]);
 const SEARCH_NON_PATH_VALUE_FLAGS = new Set([
@@ -1437,7 +1273,6 @@ export async function evaluateCwdBoundaryAccess(
 
       const choice = await opts.ui.select(title, options);
       if (choice === CWD_CHOICE_ALLOW_ONCE) {
-        if (opts.toolName === "bash") recordPerCallWritablePath(opts.toolCallId, target.canonicalTarget);
         log.info("cwd_boundary_allow_once_symlink", { tool: opts.toolName, symlink: relLink });
         continue;
       }
@@ -1447,7 +1282,6 @@ export async function evaluateCwdBoundaryAccess(
           symlinkPath: symlinkInfo.symlinkPath,
           targetPath: symlinkInfo.canonicalLinkTarget,
         });
-        if (opts.toolName === "bash") recordPerCallWritablePath(opts.toolCallId, symlinkInfo.canonicalLinkTarget);
         log.info("cwd_boundary_allow_symlink_session", { tool: opts.toolName, symlink: relLink });
         continue;
       }
@@ -1456,7 +1290,6 @@ export async function evaluateCwdBoundaryAccess(
         if (!saved.ok) {
           await opts.ui.notify?.(`Could not save to outside_symlinks_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
         }
-        if (opts.toolName === "bash") recordPerCallWritablePath(opts.toolCallId, symlinkInfo.canonicalLinkTarget);
         continue;
       }
 
@@ -1491,19 +1324,16 @@ export async function evaluateCwdBoundaryAccess(
 
     const choice = await opts.ui.select(title, options);
     if (choice === CWD_CHOICE_ALLOW_ONCE) {
-      if (opts.toolName === "bash") recordPerCallWritablePath(opts.toolCallId, target.canonicalTarget);
       log.info("cwd_boundary_allow_once", { tool: opts.toolName, target: target.canonicalTarget });
       continue;
     }
     if (choice === CWD_CHOICE_ALLOW_PATH_SESSION) {
       addCwdBoundarySessionGrant(opts.sessionId, { scope: "path", targetPath: target.canonicalTarget });
-      if (opts.toolName === "bash") recordPerCallWritablePath(opts.toolCallId, target.canonicalTarget);
       log.info("cwd_boundary_allow_path_session", { tool: opts.toolName, target: target.canonicalTarget });
       continue;
     }
     if (choice === CWD_CHOICE_ALLOW_DIR_SESSION) {
       addCwdBoundarySessionGrant(opts.sessionId, { scope: "directory", targetPath: dirForGrant });
-      if (opts.toolName === "bash") recordPerCallWritablePath(opts.toolCallId, dirForGrant);
       log.info("cwd_boundary_allow_dir_session", { tool: opts.toolName, dir: dirForGrant });
       continue;
     }
@@ -1512,7 +1342,6 @@ export async function evaluateCwdBoundaryAccess(
       if (!saved.ok) {
         await opts.ui.notify?.(`Could not save to outside_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
       }
-      if (opts.toolName === "bash") recordPerCallWritablePath(opts.toolCallId, target.canonicalTarget);
       continue;
     }
     if (choice === CWD_CHOICE_ALWAYS_ALLOW_DIR) {
@@ -1520,7 +1349,6 @@ export async function evaluateCwdBoundaryAccess(
       if (!saved.ok) {
         await opts.ui.notify?.(`Could not save to outside_cwd_allowlist (${saved.error}); allowed for this call only.`, "warning");
       }
-      if (opts.toolName === "bash") recordPerCallWritablePath(opts.toolCallId, dirForGrant);
       continue;
     }
 
@@ -1532,693 +1360,4 @@ export async function evaluateCwdBoundaryAccess(
   }
 
   return undefined;
-}
-
-// ── Bubblewrap (bwrap) Write-Only Kernel Containment for Bash ──────────────
-
-let cachedBwrapProbe: BwrapCapabilities | null = null;
-let cachedBwrapProbeExpiresAt = 0;
-const BWRAP_FAILED_PROBE_TTL_MS = 5_000;
-
-/** Test hook: override or reset cached `bwrap` probe result. */
-export function setBwrapCapabilitiesForTests(caps: BwrapCapabilities | null): void {
-  cachedBwrapProbe = caps;
-  cachedBwrapProbeExpiresAt = caps ? Number.POSITIVE_INFINITY : 0;
-}
-
-export interface BwrapInstallPlan {
-  label: string;
-  commands: string[][];
-  manualHint: string;
-}
-
-function defaultWhich(bin: string): boolean {
-  const res = spawnSync("which", [bin], { stdio: "ignore", timeout: 3_000 });
-  return !res.error && res.status === 0;
-}
-
-function defaultPasswordlessSudo(): boolean {
-  const res = spawnSync("sudo", ["-n", "true"], { stdio: "ignore", timeout: 5_000 });
-  return !res.error && res.status === 0;
-}
-
-/**
- * Detect a Linux package manager command to install `bubblewrap`.
- * Uses direct commands when root, `sudo -n` when passwordless sudo is available,
- * and returns `null` when automatic non-interactive installation is unavailable.
- */
-export function detectBubblewrapInstallPlan(opts?: {
-  platform?: NodeJS.Platform;
-  which?: (bin: string) => boolean;
-  isRoot?: boolean;
-  hasPasswordlessSudo?: () => boolean;
-}): BwrapInstallPlan | null {
-  const platform = opts?.platform ?? process.platform;
-  if (platform !== "linux") return null;
-  const which = opts?.which ?? defaultWhich;
-  const isRoot = opts?.isRoot ?? (typeof process.getuid === "function" && process.getuid() === 0);
-
-  let baseCommands: string[][] | null = null;
-  let manualHint = "sudo dnf install -y bubblewrap  # or: sudo apt-get install -y bubblewrap";
-  if (which("dnf")) {
-    baseCommands = [["dnf", "install", "-y", "bubblewrap"]];
-    manualHint = "sudo dnf install -y bubblewrap";
-  } else if (which("apt-get")) {
-    baseCommands = [
-      ["apt-get", "update"],
-      ["apt-get", "install", "-y", "bubblewrap"],
-    ];
-    manualHint = "sudo apt-get update && sudo apt-get install -y bubblewrap";
-  } else if (which("pacman")) {
-    baseCommands = [["pacman", "-S", "--noconfirm", "bubblewrap"]];
-    manualHint = "sudo pacman -S --noconfirm bubblewrap";
-  } else if (which("zypper")) {
-    baseCommands = [["zypper", "install", "-y", "bubblewrap"]];
-    manualHint = "sudo zypper install -y bubblewrap";
-  }
-  if (!baseCommands) return null;
-
-  if (isRoot) {
-    return {
-      label: baseCommands.map((c) => c.join(" ")).join(" && "),
-      commands: baseCommands,
-      manualHint,
-    };
-  }
-  const checkSudo = opts?.hasPasswordlessSudo ?? defaultPasswordlessSudo;
-  if (which("sudo") && checkSudo()) {
-    const prefixed = baseCommands.map((c) => ["sudo", "-n", ...c]);
-    return {
-      label: prefixed.map((c) => c.join(" ")).join(" && "),
-      commands: prefixed,
-      manualHint,
-    };
-  }
-  return null;
-}
-
-const BWRAP_DECLINED_KEY = "__piConfigBwrapInstallDeclinedSessions";
-
-function getBwrapDeclinedSet(): Set<string> {
-  const g = globalThis as Record<string, unknown>;
-  let set = g[BWRAP_DECLINED_KEY] as Set<string> | undefined;
-  if (!set) {
-    set = new Set<string>();
-    g[BWRAP_DECLINED_KEY] = set;
-  }
-  return set;
-}
-
-export function clearBwrapDeclinedSessions(): void {
-  getBwrapDeclinedSet().clear();
-}
-
-export interface EnsureBwrapResult {
-  caps: BwrapCapabilities;
-  prompted: boolean;
-  declined: boolean;
-  installError?: string;
-}
-
-/**
- * When `outside_cwd_access` is `"deny"` or `"ask"` on host Linux and `bwrap` is missing,
- * ask the user interactively whether to install `bubblewrap` right now.
- * Never prompts headless, inside containers, or repeatedly after a decline in `ask` mode.
- */
-export async function ensureBwrapOrPromptInstall(opts: {
-  mode: OutsideCwdAccessMode;
-  inContainer?: boolean;
-  sessionId?: string | null;
-  ui?: RestrictedFolderPromptUi | null;
-  probe?: () => BwrapCapabilities;
-  detectPlan?: () => BwrapInstallPlan | null;
-  runCommand?: (cmd: string[]) => { ok: boolean; stderr: string };
-  log?: Logger;
-}): Promise<EnsureBwrapResult> {
-  const log = opts.log ?? defaultLog;
-  const probe = opts.probe ?? probeBwrapCapabilities;
-  const initial = probe();
-  if (initial.available || opts.inContainer || !opts.ui) {
-    return { caps: initial, prompted: false, declined: false };
-  }
-
-  const sessionKey = normalizeSessionKey(opts.sessionId) ?? "__anon__";
-  const declinedSet = getBwrapDeclinedSet();
-  if (opts.mode === "ask" && declinedSet.has(sessionKey)) {
-    return { caps: initial, prompted: false, declined: true };
-  }
-
-  const plan = (opts.detectPlan ?? detectBubblewrapInstallPlan)();
-  if (!plan) {
-    await opts.ui.notify?.(
-      `bubblewrap (bwrap) is not installed (${initial.reason ?? "unavailable"}). Install it manually: sudo dnf install -y bubblewrap / sudo apt-get install -y bubblewrap`,
-      "warning",
-    );
-    return { caps: initial, prompted: false, declined: false };
-  }
-
-  const installOpt = bwrapInstallChoice(plan.label);
-  const title =
-    `⚠️ bubblewrap (bwrap) is not installed (outside_cwd_access="${opts.mode}")\n` +
-    `bwrap enforces kernel-level write containment so scripts inside cwd cannot modify files outside cwd.\n` +
-    `Install bubblewrap now?`;
-  const choice = await opts.ui.select(title, [installOpt, CWD_CHOICE_DECLINE_BWRAP_INSTALL]);
-  if (choice !== installOpt) {
-    declinedSet.add(sessionKey);
-    log.info("bwrap_install_declined", { mode: opts.mode });
-    return { caps: initial, prompted: true, declined: true };
-  }
-
-  const execCmd =
-    opts.runCommand ??
-    ((cmd: string[]) => {
-      const env = process.env;
-      const isApt = cmd.includes("apt-get");
-      const res = spawnSync(cmd[0]!, cmd.slice(1), {
-        encoding: "utf8",
-        timeout: 300_000,
-        env: isApt ? { ...env, DEBIAN_FRONTEND: "noninteractive" } : env,
-      });
-      return {
-        ok: !res.error && res.status === 0,
-        stderr: res.error ? res.error.message : (res.stderr || res.stdout || "").trim(),
-      };
-    });
-
-  log.info("bwrap_install_started", { label: plan.label });
-  for (const cmd of plan.commands) {
-    const res = execCmd(cmd);
-    if (!res.ok) {
-      log.error("bwrap_install_failed", { cmd: cmd.join(" "), stderr: res.stderr.slice(0, 300) });
-      await opts.ui.notify?.(
-        `Failed to install bubblewrap (${res.stderr.slice(0, 140) || "command failed"}). Install manually: ${plan.manualHint}`,
-        "error",
-      );
-      return { caps: initial, prompted: true, declined: false, installError: res.stderr || "install failed" };
-    }
-  }
-
-  // Reset cached probe and re-verify bwrap now works
-  if (!opts.probe) cachedBwrapProbe = null;
-  const refreshed = probe();
-  if (refreshed.available) {
-    declinedSet.delete(sessionKey);
-    log.info("bwrap_install_verified", { overlaySupported: refreshed.overlaySupported });
-    await opts.ui.notify?.("✅ bubblewrap installed — kernel write containment is now active.", "info");
-  } else {
-    log.error("bwrap_install_probe_failed", { reason: refreshed.reason });
-    await opts.ui.notify?.(
-      `bubblewrap installed but probe failed (${refreshed.reason ?? "unknown"}). Manual hint: ${plan.manualHint}`,
-      "error",
-    );
-  }
-  return { caps: refreshed, prompted: true, declined: false };
-}
-
-export function probeBwrapCapabilities(): BwrapCapabilities {
-  if (cachedBwrapProbe && (cachedBwrapProbe.available || Date.now() < cachedBwrapProbeExpiresAt)) {
-    return cachedBwrapProbe;
-  }
-  if (process.platform !== "linux") {
-    cachedBwrapProbe = { available: false, overlaySupported: false, reason: "bwrap requires Linux" };
-    cachedBwrapProbeExpiresAt = Number.POSITIVE_INFINITY;
-    return cachedBwrapProbe;
-  }
-
-  const basic = spawnSync(
-    "bwrap",
-    ["--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"],
-    { stdio: "ignore", timeout: 5_000 },
-  );
-  if (basic.error || basic.status !== 0) {
-    const reason = basic.error
-      ? (basic.error as NodeJS.ErrnoException).code === "ENOENT"
-        ? "bwrap binary not found in PATH"
-        : basic.error.message
-      : `bwrap exited with status ${basic.status}`;
-    cachedBwrapProbe = { available: false, overlaySupported: false, reason };
-    // Short TTL on failed probe so manually installing bubblewrap works without restarting Pi (#1732).
-    cachedBwrapProbeExpiresAt = Date.now() + BWRAP_FAILED_PROBE_TTL_MS;
-    return cachedBwrapProbe;
-  }
-
-  // Probe copy-on-write tmp-overlay support (bwrap >= 0.9) on a real disk dir (/usr — never /tmp,
-  // because Linux overlayfs rejects stacking a tmp-overlay over a tmpfs mount!).
-  const overlay = spawnSync(
-    "bwrap",
-    [
-      "--die-with-parent",
-      "--ro-bind", "/", "/",
-      "--dev", "/dev",
-      "--proc", "/proc",
-      "--overlay-src", "/usr",
-      "--tmp-overlay", "/usr",
-      "--",
-      "/bin/true",
-    ],
-    { stdio: "ignore", timeout: 5_000 },
-  );
-  cachedBwrapProbe = {
-    available: true,
-    overlaySupported: !overlay.error && overlay.status === 0,
-  };
-  return cachedBwrapProbe;
-}
-
-export interface BuildBwrapArgsOptions {
-  boundaryRoot: string;
-  cwd: string;
-  writablePaths?: readonly string[];
-  homeDir?: string;
-  overlaySupported: boolean;
-  /** Optional user-owned copy of `/etc/ssh/ssh_config.d` to bind read-only over host drop-ins. */
-  sshConfigBindDir?: string | null;
-}
-
-const BWRAP_SCRUB_IPC_ENV_KEYS = [
-  "DBUS_SESSION_BUS_ADDRESS",
-  "XDG_RUNTIME_DIR",
-  "DOCKER_HOST",
-  "PODMAN_HOST",
-  "WAYLAND_DISPLAY",
-  "DISPLAY",
-];
-
-/**
- * Stage readable `Include <path>` targets (such as Fedora/RHEL
- * `Include /etc/crypto-policies/back-ends/openssh.config`) as separate user-owned
- * files under `stageDir` and rewrite each `Include` line to point at the staged
- * files. Preserves OpenSSH `Host`/`Match` boundary restoration on `Include` return
- * and resolves relative system-config paths against `/etc/ssh` per `ssh_config(5)` (#1732).
- */
-/** Tokenize OpenSSH `Include` arguments respecting `"quoted paths"` and stopping at unquoted `#` comments. */
-function tokenizeSshIncludeArgs(raw: string): string[] {
-  const tokens: string[] = [];
-  let i = 0;
-  while (i < raw.length) {
-    while (i < raw.length && /\s/.test(raw[i]!)) i++;
-    if (i >= raw.length || raw[i] === "#") break;
-    if (raw[i] === '"') {
-      const end = raw.indexOf('"', i + 1);
-      if (end === -1) break;
-      const tok = raw.slice(i + 1, end);
-      if (tok) tokens.push(tok);
-      i = end + 1;
-    } else {
-      let start = i;
-      // OpenSSH recognizes `#` as a comment only at token start (checked above),
-      // so `#` inside an unquoted pathname is a literal filename character (#1732).
-      while (i < raw.length && !/\s/.test(raw[i]!)) i++;
-      const tok = raw.slice(start, i);
-      if (tok) tokens.push(tok);
-    }
-  }
-  return tokens;
-}
-
-function rewriteSshConfigIncludes(
-  rawText: string,
-  stageDir: string,
-  counter: { next: number },
-  depth = 0,
-): string {
-  if (depth > 3) return rawText;
-  const out: string[] = [];
-  for (const line of rawText.split(/\r?\n/)) {
-    const inc = /^(\s*Include\s+)(.+)$/i.exec(line);
-    if (!inc) {
-      out.push(line);
-      continue;
-    }
-    const patterns = tokenizeSshIncludeArgs(inc[2]!.trim());
-    const stagedTargets: string[] = [];
-    for (const pat of patterns) {
-      // OpenSSH resolves relative Include paths in system config against /etc/ssh.
-      const fullPat = pat.startsWith("/") ? pat : join("/etc/ssh", pat);
-      const isGlob = fullPat.includes("*") || fullPat.includes("?");
-      const matchedFiles: string[] = [];
-      if (isGlob) {
-        const dir = dirname(fullPat);
-        const globName = fullPat.slice(dir.length + 1);
-        const rx = new RegExp(`^${globName.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
-        try {
-          for (const f of readdirSync(dir).sort()) {
-            if (!rx.test(f)) continue;
-            const childPath = join(dir, f);
-            try {
-              if (statSync(childPath).isFile()) matchedFiles.push(childPath);
-            } catch { /* skip unreadable include */ }
-          }
-        } catch { /* skip missing dir */ }
-      } else {
-        try {
-          if (statSync(fullPat).isFile()) matchedFiles.push(fullPat);
-        } catch {
-          // Preserve unstageable/existing-but-unreadable literal targets so OpenSSH fails loudly
-          // instead of silently dropping host-key or proxy policy (#1732).
-          if (existsSync(fullPat)) {
-            stagedTargets.push(pat.includes(" ") ? `"${pat}"` : pat);
-          }
-        }
-      }
-      for (const childPath of matchedFiles) {
-        try {
-          const childContent = readFileSync(childPath, "utf8");
-          const stagedName = `.inc-${counter.next++}.conf`;
-          const stagedFile = join(stageDir, stagedName);
-          writeFileSync(stagedFile, rewriteSshConfigIncludes(childContent, stageDir, counter, depth + 1), {
-            mode: 0o644,
-          });
-          // Mounted inside bwrap at `/etc/ssh/ssh_config.d`, so point Include at that path.
-          stagedTargets.push(join("/etc/ssh/ssh_config.d", stagedName));
-        } catch {
-          // Preserve unstageable file so OpenSSH reports the error instead of silently dropping policy.
-          stagedTargets.push(childPath.includes(" ") ? `"${childPath}"` : childPath);
-        }
-      }
-    }
-    if (stagedTargets.length > 0) {
-      out.push(`${inc[1]}${stagedTargets.join(" ")}`);
-    }
-  }
-  return out.join("\n") + "\n";
-}
-
-function prepareBwrapSshConfigDir(): string | null {
-  const srcDir = "/etc/ssh/ssh_config.d";
-  if (!existsSync(srcDir)) return null;
-  try {
-    const entries = readdirSync(srcDir, { withFileTypes: true });
-    const stageDir = mkdtempSync(join(tmpdir(), "pi-bwrap-sshcfg-"));
-    const counter = { next: 0 };
-    for (const entry of entries) {
-      if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-      const srcFile = join(srcDir, entry.name);
-      const dstFile = join(stageDir, entry.name);
-      try {
-        const content = readFileSync(srcFile, "utf8");
-        writeFileSync(dstFile, rewriteSshConfigIncludes(content, stageDir, counter), { mode: 0o644 });
-      } catch {
-        try {
-          copyFileSync(srcFile, dstFile);
-        } catch {
-          /* skip unreadable root-only drop-in */
-        }
-      }
-    }
-    return stageDir;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Build `bwrap` arguments for write-only kernel containment + read-only host:
- * - Entire host mounted `--ro-bind / /`
- * - Ephemeral RAM `--tmpfs /tmp` (+ `/var/tmp` and `/run/user/<uid>` IPC socket mask)
- * - Preserves host `/etc/ssh/ssh_config.d` drop-ins via user-owned copy when provided
- * - Copy-on-write `--tmp-overlay` on existing `~/.cache` and `~/.npm` (if supported) so
- *   `uv`/`npm` caches work at full speed without writing to the host
- * - Read-write `--bind` ONLY for `boundaryRoot`, verified worktree `.git` common dir,
- *   and existing user-approved/allowlisted paths (never widening missing files to parents)
- * - Re-mounts project `pi-config-settings.json(c)` read-only inside `boundaryRoot` so
- *   opaque workspace scripts cannot weaken `outside_cwd_access` or widen allowlists
- */
-export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
-  const homeDir = opts.homeDir ?? homedir();
-  const canonHome = resolveCanonicalPath(homeDir, homeDir, homeDir);
-  const canonRoot = resolveCanonicalPath(opts.boundaryRoot, opts.cwd, homeDir);
-  const canonCwd = resolveCanonicalPath(opts.cwd, opts.cwd, homeDir);
-
-  const args: string[] = [
-    "--die-with-parent",
-    "--ro-bind", "/", "/",
-    "--dev", "/dev",
-    "--proc", "/proc",
-    "--tmpfs", "/tmp",
-  ];
-  if (existsSync("/var/tmp")) {
-    args.push("--tmpfs", "/var/tmp");
-  }
-  // Mask host user runtime IPC sockets (D-Bus, Wayland, Podman/Docker) inside bwrap (#1732).
-  if (typeof process.getuid === "function") {
-    const runUserDir = `/run/user/${process.getuid()}`;
-    if (existsSync(runUserDir)) {
-      args.push("--tmpfs", runUserDir);
-    }
-  }
-  // Mask host system container/IPC sockets (Docker, root Podman, system D-Bus) visible under /run & /var/run (#1732).
-  for (const sysSock of [
-    "/var/run/docker.sock",
-    "/run/docker.sock",
-    "/run/podman/podman.sock",
-    "/var/run/podman/podman.sock",
-    "/run/dbus/system_bus_socket",
-    "/var/run/dbus/system_bus_socket",
-  ]) {
-    if (existsSync(sysSock)) {
-      args.push("--ro-bind", "/dev/null", sysSock);
-    }
-  }
-  // Preserve host `/etc/ssh/ssh_config.d` drop-ins via a user-owned read-only copy when
-  // available so OpenSSH accepts them inside unprivileged user namespaces without dropping site policy.
-  if (existsSync("/etc/ssh/ssh_config.d")) {
-    if (opts.sshConfigBindDir && existsSync(opts.sshConfigBindDir)) {
-      args.push("--ro-bind", opts.sshConfigBindDir, "/etc/ssh/ssh_config.d");
-    } else {
-      args.push("--tmpfs", "/etc/ssh/ssh_config.d");
-    }
-  }
-
-  // Ephemeral copy-on-write overlays for package manager caches so uv/npm work read-only on host
-  if (opts.overlaySupported) {
-    for (const rel of [".cache", ".npm"]) {
-      const cacheDir = join(canonHome, rel);
-      if (
-        !isPathInsideFolder(cacheDir, canonRoot) &&
-        existsSync(cacheDir) &&
-        statSync(cacheDir).isDirectory()
-      ) {
-        args.push("--overlay-src", cacheDir, "--tmp-overlay", cacheDir);
-      }
-    }
-  }
-
-  // Writable binds (deduplicated) — NEVER bind non-existent targets' parent directories (#1732).
-  const bindSet = new Set<string>([canonRoot]);
-  const gitCommon = resolveWorktreeGitCommonDir(canonRoot, homeDir);
-  if (gitCommon) bindSet.add(gitCommon);
-
-  for (const rawPath of opts.writablePaths ?? []) {
-    const canon = resolveCanonicalPath(rawPath, opts.cwd, homeDir);
-    if (isPathInsideFolder(canon, canonRoot)) continue;
-    if (existsSync(canon)) {
-      bindSet.add(canon);
-    }
-  }
-
-  for (const p of bindSet) {
-    args.push("--bind", p, p);
-  }
-
-  // Lock `<pRoot>/.pi` read-only AFTER binding `canonRoot` writable (while re-binding only
-  // non-symlink runtime subdirs `.pi/{tmp,data,memory,run,tasks,cron,logs}` inside `canonRoot`
-  // writable) so opaque workspace scripts can neither modify existing `.pi/pi-config-settings.json(c)`
-  // nor create new ones — including in fresh workspaces where `.pi` does not exist yet (masked with
-  // ephemeral `--tmpfs` so forged policies vanish on exit) or nested checkouts under child `cwd` (#1732).
-  const policyRoots = new Set<string>([canonRoot]);
-  if (isPathInsideFolder(canonCwd, canonRoot)) {
-    policyRoots.add(canonCwd);
-  }
-  for (const base of [canonRoot, canonCwd]) {
-    try {
-      const mainRoot = resolveCanonicalPath(resolveMainCheckoutRoot(base), base, homeDir);
-      policyRoots.add(mainRoot);
-    } catch { /* ignore */ }
-  }
-  const runtimePiSubdirs = ["tmp", "data", "memory", "run", "tasks", "cron", "logs"];
-  for (const pRoot of policyRoots) {
-    const piDir = join(pRoot, ".pi");
-    try {
-      const piLstat = existsSync(piDir) ? lstatSync(piDir) : null;
-      let isEmptyPiDir = false;
-      if (piLstat !== null && !piLstat.isSymbolicLink() && piLstat.isDirectory()) {
-        try {
-          isEmptyPiDir = readdirSync(piDir).length === 0;
-        } catch {
-          // Unlistable `.pi` directory (e.g. mode 0300): fail closed by treating as non-empty (`--ro-bind`).
-          isEmptyPiDir = false;
-        }
-      }
-      const isNonEmptyPiDir =
-        piLstat !== null &&
-        !piLstat.isSymbolicLink() &&
-        piLstat.isDirectory() &&
-        !isEmptyPiDir;
-      if (isNonEmptyPiDir) {
-        args.push("--ro-bind", piDir, piDir);
-        // Only re-bind runtime subdirs for policy roots strictly inside `canonRoot`
-        // (never main checkout when running in a linked worktree) and reject any symlink or external realpath.
-        if (isPathInsideFolder(pRoot, canonRoot)) {
-          for (const sub of runtimePiSubdirs) {
-            const subPath = join(piDir, sub);
-            try {
-              const subLstat = lstatSync(subPath);
-              if (subLstat.isSymbolicLink() || !subLstat.isDirectory()) continue;
-              const subReal = realpathSync(subPath);
-              if (!isPathInsideFolder(subReal, canonRoot)) continue;
-              args.push("--bind", subPath, subPath);
-            } catch { /* absent or unreadable */ }
-          }
-        }
-      } else if ((!piLstat || (!piLstat.isSymbolicLink() && piLstat.isDirectory())) && isPathInsideFolder(pRoot, canonRoot)) {
-        // Fresh workspace without `.pi/` (or with only an empty leftover `.pi/` mountpoint):
-        // mount ephemeral `--tmpfs` at `<pRoot>/.pi` so scratch writes like `.pi/tmp` keep
-        // working across calls while any forged `.pi/pi-config-settings.json(c)` vanishes on exit (#1732).
-        args.push("--tmpfs", piDir);
-      }
-    } catch { /* ignore */ }
-    for (const fname of SETTINGS_FILENAMES) {
-      const policyFile = join(pRoot, ".pi", fname);
-      try {
-        const pfLstat = lstatSync(policyFile);
-        if (!pfLstat.isSymbolicLink() && pfLstat.isFile()) {
-          args.push("--ro-bind", policyFile, policyFile);
-        }
-      } catch { /* absent */ }
-    }
-  }
-
-  const chdirTarget = isPathInsideFolder(canonCwd, canonRoot) ? canonCwd : canonRoot;
-  args.push("--chdir", chdirTarget);
-  return args;
-}
-
-/**
- * Create a `BashOperations` backend that executes commands inside `bwrap` write-only
- * kernel containment when `outside_cwd_access` is `deny` or `ask`.
- */
-export function createBwrapBashOperations(opts: {
-  boundaryRoot: string;
-  writablePaths?: readonly string[];
-  homeDir?: string;
-  overlaySupported: boolean;
-  shellPath?: string;
-  log?: Logger;
-}): BashOperations {
-  const log = opts.log ?? defaultLog;
-  const homeDir = opts.homeDir ?? homedir();
-  const shellPath = opts.shellPath || "/bin/bash";
-
-  return {
-    exec: async (command, cwd, { onData, signal, timeout, env }) => {
-      if (signal?.aborted) throw new Error("aborted");
-      try {
-        await fsAccess(cwd, fsConstants.F_OK);
-      } catch {
-        throw new Error(`Working directory does not exist: ${cwd}\nCannot execute bash commands.`);
-      }
-
-      const sshConfigBindDir = prepareBwrapSshConfigDir();
-      // Track any non-existent `.pi` mountpoints that `bwrap --tmpfs` creates empty on the host
-      // so we remove only those empty mountpoints in `finally` without polluting fresh workspaces.
-      const preExistingPiDirs = new Set<string>();
-      const bwrapArgs = buildBwrapArgs({
-        boundaryRoot: opts.boundaryRoot,
-        cwd,
-        writablePaths: opts.writablePaths,
-        homeDir,
-        overlaySupported: opts.overlaySupported,
-        sshConfigBindDir,
-      });
-      const ephemeralPiMountpoints: string[] = [];
-      for (let bi = 0; bi + 1 < bwrapArgs.length; bi++) {
-        if (bwrapArgs[bi] === "--tmpfs" && bwrapArgs[bi + 1]!.endsWith("/.pi")) {
-          const mp = bwrapArgs[bi + 1]!;
-          if (existsSync(mp)) preExistingPiDirs.add(mp);
-          else ephemeralPiMountpoints.push(mp);
-        }
-      }
-
-      const childEnv: NodeJS.ProcessEnv = { ...(env ?? process.env) };
-      for (const ipcKey of BWRAP_SCRUB_IPC_ENV_KEYS) {
-        delete childEnv[ipcKey];
-      }
-      if (!opts.overlaySupported) {
-        if (!childEnv.UV_CACHE_DIR) childEnv.UV_CACHE_DIR = "/tmp/uv-cache";
-        if (!childEnv.npm_config_cache) childEnv.npm_config_cache = "/tmp/npm-cache";
-      }
-
-      log.debug("bwrap_exec", { cwd, boundaryRoot: opts.boundaryRoot, writableCount: opts.writablePaths?.length ?? 0 });
-
-      const child = spawn("bwrap", [...bwrapArgs, "--", shellPath, "-c", command], {
-        cwd,
-        detached: true,
-        env: childEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-      const killTree = () => {
-        if (!child.pid) return;
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            /* ignore */
-          }
-        }
-      };
-
-      let timedOut = false;
-      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-      if (timeout !== undefined && Number.isFinite(timeout) && timeout > 0) {
-        timeoutHandle = setTimeout(() => {
-          timedOut = true;
-          killTree();
-        }, timeout * 1000);
-      }
-
-      const onAbort = () => killTree();
-      if (signal) {
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      child.stdout?.on("data", onData);
-      child.stderr?.on("data", onData);
-
-      try {
-        const result = await new Promise<{ code: number | null; sig: NodeJS.Signals | null }>((res, rej) => {
-          child.once("error", rej);
-          child.once("close", (code, sig) => res({ code, sig }));
-        });
-        if (signal?.aborted) throw new Error("aborted");
-        if (timedOut) throw new Error(`timeout:${timeout}`);
-        const exitCode =
-          result.code ?? (result.sig ? 128 + ((osConstants.signals as Record<string, number>)[result.sig] ?? 1) : 1);
-        return { exitCode };
-      } finally {
-        if (timeoutHandle) clearTimeout(timeoutHandle);
-        if (signal) signal.removeEventListener("abort", onAbort);
-        if (sshConfigBindDir) {
-          try { rmSync(sshConfigBindDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        }
-        // Only remove an ephemeral empty `.pi` mountpoint directly under `canonBoundary`
-        // (which is itself the bwrap `--bind` mountpoint root and cannot be swapped for a
-        // symlink by any contained process — zero ancestor-swap TOCTOU) (#1732).
-        const canonBoundary = resolveCanonicalPath(opts.boundaryRoot, opts.boundaryRoot, homeDir);
-        const rootPiMountpoint = join(canonBoundary, ".pi");
-        if (ephemeralPiMountpoints.includes(rootPiMountpoint) && !preExistingPiDirs.has(rootPiMountpoint)) {
-          try {
-            const mpLstat = lstatSync(rootPiMountpoint);
-            if (!mpLstat.isSymbolicLink() && mpLstat.isDirectory()) {
-              rmdirSync(rootPiMountpoint);
-            }
-          } catch { /* non-empty, already gone, or still mounted */ }
-        }
-      }
-    },
-  };
 }

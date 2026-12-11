@@ -811,7 +811,7 @@
     "group": "Enforcement"
   },
   "outside_cwd_access": {
-    "description": "Control access to paths outside the current working directory (cwd): allow (unrestricted, default), ask (prompt on outside paths + read-only host bwrap for bash), or deny (block outside paths + write-only bwrap kernel containment for bash). Global-vs-project precedence is most-restrictive-wins (deny > ask > allow)",
+    "description": "Control access to paths outside the current working directory (cwd): allow (unrestricted, default), ask (prompt on outside paths), or deny (block outside paths). Enforced at the tool layer across read/write/edit/grep/find/ls, explicit bash paths, subagent, and coms_peer_spawn on all platforms; opaque scripts are not kernel-contained (opt into `coms_peer_sandbox: \"podman\"` for OS-level container isolation; `coms_peer_spawn` launches a native host process by default). Global-vs-project precedence is most-restrictive-wins (deny > ask > allow)",
     "type": "string",
     "enum": [
       "allow",

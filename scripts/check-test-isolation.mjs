@@ -1130,7 +1130,7 @@ function checkJsSource(relPath, codeLines, validEscapeLines, commentOnlyLines, t
   // ── Rule 2c: ModelRuntime.create(...) without valid isolated authPath / agentDir ──
   // Without an explicit temp `authPath`, `ModelRuntime.create()` falls back
   // to `~/.pi/agent/auth.json` and creates `<HOME>/.pi/agent/auth.json.lock`
-  // inside the user's real home/dotfiles directory (caught by bwrap EROFS).
+  // inside the user's real home/dotfiles directory.
   const modelRuntimeCreateRe = /\bModelRuntime\.create\s*\(/g;
   for (const m of joined.matchAll(modelRuntimeCreateRe)) {
     const startLine = lineForOffset(lineStarts, m.index);

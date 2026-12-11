@@ -1,32 +1,21 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   addOutsideCwdAllowlistEntry,
-  buildBwrapArgs,
-  bwrapInstallChoice,
-  clearBwrapDeclinedSessions,
   clearCwdBoundarySessionGrants,
-  collectAllowedBwrapWritablePaths,
-  collectApprovedWritablePaths,
-  createBwrapBashOperations,
   CWD_CHOICE_ALLOW_DIR_SESSION,
   CWD_CHOICE_ALLOW_ONCE,
   CWD_CHOICE_ALLOW_PATH_SESSION,
   CWD_CHOICE_ALWAYS_ALLOW_PATH,
   CWD_CHOICE_ALWAYS_ALLOW_SYMLINK,
-  CWD_CHOICE_DECLINE_BWRAP_INSTALL,
   CWD_CHOICE_DENY,
-  detectBubblewrapInstallPlan,
-  ensureBwrapOrPromptInstall,
   evaluateCwdBoundaryAccess,
   findEscapingSymlinkInCwd,
   isReadOnlyPiInternalPath,
   loadOutsideCwdAllowlists,
-  probeBwrapCapabilities,
   resolveCwdBoundaryRoot,
-  resolveWorktreeGitCommonDir,
   scanBashOutsideCwdTargets,
   scanEscapingSymlinksInCwd,
   syncExistingOutsideSymlinksToAllowlist,
@@ -224,9 +213,6 @@ describe("evaluateCwdBoundaryAccess (ask mode, headless fail-closed, session gra
     });
     assert.equal(once, undefined);
     assert.equal(prompts, 1);
-    assert.deepEqual(collectApprovedWritablePaths(sid, "tc-1"), [targetA]);
-    // Per-call writable path consumed once
-    assert.deepEqual(collectApprovedWritablePaths(sid, "tc-1"), []);
 
     // Allow Path caches exact path only
     const pathAllow = await evaluateCwdBoundaryAccess({
@@ -375,7 +361,7 @@ describe("evaluateCwdBoundaryAccess (ask mode, headless fail-closed, session gra
       true,
     );
 
-    // 2. outside_cwd_allowlist allows real external paths & exposes them to bwrap
+    // 2. outside_cwd_allowlist allows real external paths directly
     const pathOnly = { outsidePaths: [otherOutside], outsideSymlinks: [] };
     assert.equal(
       await evaluateCwdBoundaryAccess({
@@ -388,16 +374,6 @@ describe("evaluateCwdBoundaryAccess (ask mode, headless fail-closed, session gra
       }),
       undefined,
     );
-    const bwrapPaths = collectAllowedBwrapWritablePaths(
-      repo,
-      null,
-      null,
-      "deny",
-      home,
-      { outsidePaths: [otherOutside], outsideSymlinks: [`my-link -> ${sibling}`] },
-    );
-    assert.ok(bwrapPaths.includes(otherOutside));
-    assert.ok(bwrapPaths.includes(sibling));
 
     // 3. ask mode Always Allow persists into the matching setting key
     const restoreHome = withIsolatedHome(home);
@@ -497,33 +473,9 @@ describe("evaluateCwdBoundaryAccess (ask mode, headless fail-closed, session gra
   });
 });
 
-describe("helpers & real bwrap write-only kernel containment", () => {
-  it("resolves worktree .git common dir, subagent inherited boundary root, and bwrap args", () => {
-    const { dir, home, repo, sibling } = setupSandbox();
-    const mainGit = join(dir, "main-repo", ".git");
-    const wtGitDir = join(mainGit, "worktrees", "wt1");
-    const wt = join(dir, "wt1");
-    mkdirSync(join(mainGit, "objects"), { recursive: true });
-    mkdirSync(join(mainGit, "refs"), { recursive: true });
-    writeFileSync(join(mainGit, "HEAD"), "ref: refs/heads/main\n");
-    mkdirSync(wtGitDir, { recursive: true });
-    mkdirSync(wt, { recursive: true });
-    writeFileSync(join(wtGitDir, "HEAD"), "ref: refs/heads/wt1\n");
-    writeFileSync(join(wtGitDir, "gitdir"), `${join(wt, ".git")}\n`);
-    writeFileSync(join(wtGitDir, "commondir"), "../..\n");
-    writeFileSync(join(wt, ".git"), `gitdir: ${wtGitDir}\n`);
-
-    assert.equal(resolveWorktreeGitCommonDir(wt, home), mainGit);
-
-    // Crafted .git pointing to a non-git external directory or symlinked .git must be rejected (#1732)
-    const fakeWt = join(dir, "fake-wt");
-    mkdirSync(fakeWt, { recursive: true });
-    writeFileSync(join(fakeWt, ".git"), `gitdir: ${sibling}\n`);
-    assert.equal(resolveWorktreeGitCommonDir(fakeWt, home), null);
-    const symlinkWt = join(dir, "symlink-wt");
-    mkdirSync(symlinkWt, { recursive: true });
-    symlinkSync(join(wt, ".git"), join(symlinkWt, ".git"));
-    assert.equal(resolveWorktreeGitCommonDir(symlinkWt, home), null);
+describe("cwd boundary helpers & bash outside-cwd target scanning", () => {
+  it("resolves subagent inherited boundary root, Pi-internal read-only paths, and static bash scanner targets", () => {
+    const { home, repo, sibling } = setupSandbox();
 
     assert.equal(
       resolveCwdBoundaryRoot(join(repo, "sub"), { PI_SUBAGENT_CHILD: "1", PI_CWD_BOUNDARY_ROOT: repo }, home),
@@ -540,29 +492,7 @@ describe("helpers & real bwrap write-only kernel containment", () => {
     );
     assert.equal(isReadOnlyPiInternalPath(join(sibling, "secret.txt"), {}, home), false);
 
-    // Missing approved file must NOT bind its parent directory writable; project settings file is re-locked --ro-bind
-    mkdirSync(join(wt, ".pi"), { recursive: true });
-    const policyFile = join(wt, ".pi", "pi-config-settings.json");
-    writeFileSync(policyFile, JSON.stringify({ outside_cwd_access: "deny" }));
-    const missingParent = join(dir, "never-bind-parent");
-    mkdirSync(missingParent, { recursive: true });
-    const args = buildBwrapArgs({
-      boundaryRoot: wt,
-      cwd: wt,
-      writablePaths: [sibling, join(missingParent, "new-file.txt")],
-      homeDir: home,
-      overlaySupported: false,
-    });
-    assert.ok(args.includes("--ro-bind"));
-    assert.ok(args.includes("--tmpfs"));
-    assert.ok(args.includes(wt));
-    assert.ok(args.includes(mainGit));
-    assert.ok(args.includes(sibling));
-    assert.equal(args.includes(missingParent), false, "must not bind parent dir of non-existent approved file");
-    const roIdx = args.lastIndexOf(policyFile);
-    assert.ok(roIdx > 0 && args[roIdx - 2] === "--ro-bind", "project settings file must be re-bound --ro-bind");
-
-    // Bare escaping symlink + dynamic redirect target caught by static bash scanner
+    // Bare escaping symlink caught by static bash scanner
     symlinkSync(sibling, join(repo, "bare_escape_link"));
     assert.equal(scanBashOutsideCwdTargets("cat bare_escape_link", repo, repo, home).targets.length, 1);
     assert.equal(scanBashOutsideCwdTargets('echo hi > "$OUTSIDE_FILE"', repo, repo, home).unresolved.length, 1);
@@ -583,138 +513,5 @@ describe("helpers & real bwrap write-only kernel containment", () => {
     assert.ok(dynFallback.unresolved.length > 0);
     const nestedDynFallback = scanBashOutsideCwdTargets('D=$(pwd); bash -c \'cd "${D:-.}"\'', repo, repo, home);
     assert.ok(nestedDynFallback.unresolved.length > 0);
-  });
-
-  it("blocks a script written inside cwd from modifying files outside cwd via Linux bwrap kernel containment", async (t) => {
-    const caps = probeBwrapCapabilities();
-    if (!caps.available) {
-      t.skip(`bwrap unavailable: ${caps.reason}`);
-      return;
-    }
-
-    const { home, repo, sibling } = setupSandbox();
-    const outsideTarget = join(sibling, "should-not-change.txt");
-    writeFileSync(outsideTarget, "original");
-    const insideTarget = join(repo, "written-inside.txt");
-
-    // Script lives INSIDE cwd (so `write` would allow creating it), then attempts an outside write!
-    const scriptPath = join(repo, "escape.mjs");
-    writeFileSync(
-      scriptPath,
-      `import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(insideTarget)}, "inside-ok");
-try {
-  writeFileSync(${JSON.stringify(outsideTarget)}, "pwned");
-  process.stdout.write("OUTSIDE_WRITE_ESCAPED\\n");
-} catch (err) {
-  process.stdout.write("OUTSIDE_WRITE_BLOCKED:" + err.code + "\\n");
-}
-`,
-    );
-
-    const ops = createBwrapBashOperations({
-      boundaryRoot: repo,
-      homeDir: home,
-      overlaySupported: caps.overlaySupported,
-    });
-
-    let out = "";
-    const res = await ops.exec(`node ${JSON.stringify(scriptPath)}`, repo, {
-      onData: (chunk) => {
-        out += chunk.toString("utf8");
-      },
-    });
-
-    assert.equal(res.exitCode, 0);
-    // Paths under host /tmp are hidden by --tmpfs /tmp (ENOENT); all other host paths are --ro-bind (EROFS).
-    assert.match(out, /OUTSIDE_WRITE_BLOCKED:(EROFS|ENOENT)/);
-    assert.equal(readFileSync(outsideTarget, "utf8"), "original");
-    assert.equal(existsSync(insideTarget), true);
-    assert.equal(readFileSync(insideTarget, "utf8"), "inside-ok");
-  });
-
-  it("prompts to install bubblewrap when missing in deny/ask mode and respects user choice & headless safety", async () => {
-    cleanups.push(() => clearBwrapDeclinedSessions());
-    const dnfPlan = detectBubblewrapInstallPlan({
-      platform: "linux",
-      which: (b) => b === "dnf" || b === "sudo",
-      isRoot: false,
-      hasPasswordlessSudo: () => true,
-    });
-    assert.deepEqual(dnfPlan?.commands, [["sudo", "-n", "dnf", "install", "-y", "bubblewrap"]]);
-    assert.equal(
-      detectBubblewrapInstallPlan({
-        platform: "linux",
-        which: (b) => b === "dnf",
-        isRoot: false,
-        hasPasswordlessSudo: () => false,
-      }),
-      null,
-    );
-
-    // Headless never prompts or installs
-    let ran = 0;
-    const headless = await ensureBwrapOrPromptInstall({
-      mode: "deny",
-      sessionId: "s-headless",
-      ui: null,
-      probe: () => ({ available: false, overlaySupported: false, reason: "missing" }),
-      detectPlan: () => dnfPlan,
-      runCommand: () => {
-        ran++;
-        return { ok: true, stderr: "" };
-      },
-    });
-    assert.equal(headless.caps.available, false);
-    assert.equal(headless.prompted, false);
-    assert.equal(ran, 0);
-
-    // Interactive decline in ask mode caches decline so we do not re-prompt
-    let promptCount = 0;
-    const askDecline1 = await ensureBwrapOrPromptInstall({
-      mode: "ask",
-      sessionId: "s-ask-decline",
-      ui: {
-        select: async () => {
-          promptCount++;
-          return CWD_CHOICE_DECLINE_BWRAP_INSTALL;
-        },
-      },
-      probe: () => ({ available: false, overlaySupported: false, reason: "missing" }),
-      detectPlan: () => dnfPlan,
-    });
-    assert.equal(askDecline1.declined, true);
-    assert.equal(promptCount, 1);
-    const askDecline2 = await ensureBwrapOrPromptInstall({
-      mode: "ask",
-      sessionId: "s-ask-decline",
-      ui: {
-        select: async () => {
-          promptCount++;
-          return CWD_CHOICE_DECLINE_BWRAP_INSTALL;
-        },
-      },
-      probe: () => ({ available: false, overlaySupported: false, reason: "missing" }),
-      detectPlan: () => dnfPlan,
-    });
-    assert.equal(askDecline2.prompted, false);
-    assert.equal(promptCount, 1);
-
-    // Interactive approve runs install command and re-probes available=true
-    let installed = false;
-    const approved = await ensureBwrapOrPromptInstall({
-      mode: "deny",
-      sessionId: "s-deny-install",
-      ui: { select: async () => bwrapInstallChoice(dnfPlan!.label), notify: () => {} },
-      probe: () => ({ available: installed, overlaySupported: installed }),
-      detectPlan: () => dnfPlan,
-      runCommand: () => {
-        installed = true;
-        return { ok: true, stderr: "" };
-      },
-    });
-    assert.equal(approved.prompted, true);
-    assert.equal(approved.caps.available, true);
-    assert.equal(approved.caps.overlaySupported, true);
   });
 });

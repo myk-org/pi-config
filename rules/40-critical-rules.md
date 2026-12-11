@@ -107,8 +107,10 @@ global-vs-project most-restrictive-wins `deny > ask > allow`).
 - Keep `read`/`write`/`edit`/`grep`/`find`/`ls`/`bash`/`subagent`/`coms_peer_spawn` inside `cwd`
   (or paths explicitly listed in `outside_cwd_allowlist` / `outside_symlinks_cwd_allowlist`;
   read-only Pi install docs and truncated spill logs remain readable).
-- Under `deny`, outside paths are blocked and `bash` runs inside Linux `bwrap` write-only kernel
-  containment (scripts writing outside `cwd` get kernel `EROFS`). Under `ask`, outside access
+- Under `deny`, outside paths are blocked; on all platforms the boundary is enforced at the tool
+  layer and via explicit `bash` path checks (no OS-level containment at this layer — opaque
+  scripts aren't kernel-contained; opt into `coms_peer_sandbox: "podman"` for container isolation,
+  as `coms_peer_spawn` launches a native host process by default). Under `ask`, outside access
   prompts the user (fails closed when headless/subagent/AFK; session grants clear via `/forget-approvals`).
 
 ---
