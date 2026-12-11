@@ -808,8 +808,9 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
     });
     assert.equal(tmpRes.action, "allow");
 
-    // Non-dotfile root glob and git reset --hard stay allowed in mounted workspaces,
-    // while group redirect after closing `)` and `;`-separated failed `cd` stay blocked (#1733).
+    // Non-dotfile root glob and git reset --hard (when .pi/memory & .pi/data are untracked)
+    // stay allowed in mounted workspaces, while brace globs, nested redirects, `||` fallbacks
+    // after `cd`, and resets when mounts are tracked stay blocked (#1733).
     const globRes = await evaluateBashPolicy({
       command: "rm -rf *.tmp",
       cwd: workspace,
@@ -819,6 +820,25 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       ui: null,
     });
     assert.equal(globRes.action, "allow");
+
+    // Trailing unrelated statement after closing `)` must not break safe cleanup (#1733).
+    const afterCloseRes = await evaluateBashPolicy({
+      command: "(rm -rf .pi/tmp/scratch) ; echo hi > .pi/tmp/out.txt",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(afterCloseRes.action, "allow");
+
+    // Initialize clean git repo with untracked .pi/memory & .pi/data → git reset --hard HEAD allowed.
+    execFileSync("git", ["init", "-q"], { cwd: workspace, env: GIT_ENV });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: workspace, env: GIT_ENV });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: workspace, env: GIT_ENV });
+    writeFileSync(join(workspace, "README.md"), "hi\n");
+    execFileSync("git", ["add", "README.md"], { cwd: workspace, env: GIT_ENV });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: workspace, env: GIT_ENV });
 
     const resetRes = await evaluateBashPolicy({
       command: "git reset --hard HEAD",
@@ -832,8 +852,11 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
 
     for (const blocked of [
       "(cd .pi/tmp && rm -rf scratch) > .pi/memory/pwn.md",
+      "((cd .pi/tmp && rm -rf scratch) > .pi/memory/pwn.md)",
       "(cd nonexistent; rm -rf .pi/memory)",
       "(cd nonexistent; rm -rf build)",
+      "cd .pi/tmp && false || rm -rf build",
+      "rm -rf {foo,.pi}",
     ]) {
       const r = await evaluateBashPolicy({
         command: blocked,
@@ -845,5 +868,19 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       });
       assert.equal(r.action, "block", `expected block for: ${blocked}`);
     }
+
+    // Once a file inside .pi/memory is tracked in git, git reset --hard HEAD MUST block (#1733).
+    writeFileSync(join(workspace, ".pi", "memory", "tracked.md"), "tracked\n");
+    execFileSync("git", ["add", "-f", ".pi/memory/tracked.md"], { cwd: workspace, env: GIT_ENV });
+    execFileSync("git", ["commit", "-q", "-m", "track memory"], { cwd: workspace, env: GIT_ENV });
+    const trackedResetRes = await evaluateBashPolicy({
+      command: "git reset --hard HEAD",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(trackedResetRes.action, "block");
   });
 });

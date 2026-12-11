@@ -10,7 +10,7 @@ import { createLogger } from "../shared/logger.js";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as path from "node:path";
 import { basename, dirname, join, resolve } from "node:path";
 import { isValidPeerContainerName } from "../coms/podman-peer-helpers.js";
@@ -8525,12 +8525,16 @@ function isSandboxTargetSafe(word: SandboxShellWord, ctx: SandboxCheckCtx): Sand
     const lastSlash = staticPrefix.lastIndexOf("/");
     const dirPrefix = lastSlash === -1 ? "." : lastSlash === 0 ? "/" : staticPrefix.slice(0, lastSlash);
     const basePattern = lastSlash === -1 ? val : val.slice(lastSlash + 1);
-    // In bash, a non-dotfile glob (e.g. `*.tmp`) never matches `.pi` (`.pi/memory`, `.pi/data`).
-    // Exclude strictly nested `.pi/{memory,data}` workspace mounts when validating the containing
-    // directory of a non-dotfile single-segment glob so `rm -rf *.tmp` still works in mounted workspaces.
+    // In bash, a non-dotfile glob without brace/bracket dot-matching (e.g. `*.tmp`) never
+    // matches `.pi` (`.pi/memory`, `.pi/data`). Reject leading `.`, `[` (e.g. `[.]pi`),
+    // and any `{` brace expansion (e.g. `{a,.pi}`) so they stay checked against workspace mounts.
     const wsMountSet = new Set(ctx.workspaceMountRoots ?? []);
     const globDirCtx =
-      !basePattern.startsWith(".") && wsMountSet.size > 0 && ctx.effectiveCwd !== null
+      !basePattern.startsWith(".") &&
+      !basePattern.startsWith("[") &&
+      !basePattern.includes("{") &&
+      wsMountSet.size > 0 &&
+      ctx.effectiveCwd !== null
         ? (() => {
             const normDir = path.isAbsolute(dirPrefix)
               ? normalizeAbsPath(dirPrefix)
@@ -9057,11 +9061,58 @@ function validateGitResetCleanStage(
     return { safe: false, reason: `unexpected git subcommand "${subcmd ?? ""}"` };
   }
 
-  // `git reset --hard` touches tracked files only (never untracked/ignored `.pi/memory` or `.pi/data`),
-  // whereas `git clean` CAN remove ignored directories and must stay blocked when those mounts exist.
+  // `git reset --hard` can overwrite files in `.pi/memory` or `.pi/data` ONLY if the git
+  // index or the reset target ref tracks paths inside those directories. Verify BOTH
+  // via `git ls-files` and `git ls-tree` before exempting workspace mounts (fail closed on error).
   const wsMountSet = new Set(ctx.workspaceMountRoots ?? []);
+  let resetTargetCleanOfMounts = false;
+  if (subcmd === "reset" && wsMountSet.size > 0 && effectiveGitCwd !== null) {
+    let targetRef = "HEAD";
+    let refFound = false;
+    let opaqueRef = false;
+    for (let j = i; j < args.length; j++) {
+      const aw = args[j]!;
+      const av = aw.value;
+      if (!aw.quoted && av === "--") break;
+      if (!aw.quoted && av.startsWith("-")) continue;
+      if (aw.hasDynamicExpansion || aw.hasGlob) {
+        opaqueRef = true;
+        break;
+      }
+      if (!refFound) {
+        targetRef = av;
+        refFound = true;
+      } else {
+        opaqueRef = true;
+        break;
+      }
+    }
+    if (!opaqueRef) {
+      const mountRels = [".pi/memory", ".pi/data"];
+      const idxCheck = spawnSync("git", ["-C", effectiveGitCwd, "ls-files", "--", ...mountRels], {
+        encoding: "utf8",
+        timeout: 3_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const treeCheck = spawnSync("git", ["-C", effectiveGitCwd, "ls-tree", "-r", "--name-only", targetRef, "--", ...mountRels], {
+        encoding: "utf8",
+        timeout: 3_000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (
+        !idxCheck.error &&
+        idxCheck.status === 0 &&
+        idxCheck.stdout.trim() === "" &&
+        !treeCheck.error &&
+        treeCheck.status === 0 &&
+        treeCheck.stdout.trim() === ""
+      ) {
+        resetTargetCleanOfMounts = true;
+      }
+    }
+  }
   const gitCwdCtx =
-    subcmd === "reset" && wsMountSet.size > 0
+    resetTargetCleanOfMounts
       ? {
           ...ctx,
           effectiveCwd: effectiveGitCwd,
@@ -9692,30 +9743,38 @@ function evaluatePodmanSandboxRelaxation(
     chainSpans.push({ start: chainCursor, end: normalized.length, separator: "" });
   }
 
-  const cwdStack: Array<string | null> = [normalizeAbsPath(sessionCwd)];
+  const initialCwd = normalizeAbsPath(sessionCwd);
+  const cwdStack: Array<string | null> = [initialCwd];
   let priorSymlinkRisk = false;
   const exemptStatements = new Set<string>();
   const exemptRules = new Set<string>();
   let exemptCount = 0;
   let nonRelaxableCount = 0;
 
-  const countSubshellBounds = (start: number, end: number): { opens: number; closes: number; lastCloseIdx: number } => {
+  const countSubshellBounds = (start: number, end: number): { opens: number; closes: number; closeIdxs: number[] } => {
     let opens = 0;
     let closes = 0;
-    let lastCloseIdx = -1;
+    const closeIdxs: number[] = [];
     if (openIndices.size > 0) {
       for (let idx = start; idx < end; idx++) {
         if (openIndices.has(idx)) opens++;
         if (closeIndices.has(idx)) {
           closes++;
-          lastCloseIdx = idx;
+          closeIdxs.push(idx);
         }
       }
     }
-    return { opens, closes, lastCloseIdx };
+    return { opens, closes, closeIdxs };
   };
 
+  let prevSeparator = "";
   for (const chainSpan of chainSpans) {
+    // When entering an `||` fallback branch after an earlier `cd` changed the frame's cwd,
+    // the fallback can execute after `cd` failed (leaving Bash in the pre-`cd` directory) —
+    // fail closed by clearing the current frame's assumed cwd (#1733).
+    if (prevSeparator === "||" && cwdStack[cwdStack.length - 1] !== initialCwd) {
+      cwdStack[cwdStack.length - 1] = null;
+    }
     const chainSlice = normalized.slice(chainSpan.start, chainSpan.end);
     const stageEntries: Array<{ text: string; key: string; start: number; end: number }> = [];
     const pipeRe = /\|/g;
@@ -9760,18 +9819,27 @@ function evaluatePodmanSandboxRelaxation(
       const entry = stageEntries[s]!;
       const stage = entry.text;
       const stageKey = entry.key;
-      const { opens, closes, lastCloseIdx } = countSubshellBounds(entry.start, entry.end);
+      const { opens, closes, closeIdxs } = countSubshellBounds(entry.start, entry.end);
       for (let k = 0; k < opens; k++) cwdStack.push(cwdStack[cwdStack.length - 1] ?? null);
       const currentCwd = cwdStack[cwdStack.length - 1] ?? null;
 
-      // Separate any group-level redirects attached AFTER the closing `)` of a subshell
-      // (e.g. `(cd safe && rm -rf foo) > .pi/memory/x`) so they are validated against the
-      // OUTER cwd rather than the subshell's interior cwd (#1733).
-      const hasGroupSuffix = lastCloseIdx >= entry.start && lastCloseIdx + 1 < entry.end;
-      const innerStageKey = hasGroupSuffix
-        ? normalizedKeySource.slice(entry.start, lastCloseIdx + 1).trim()
-        : stageKey;
-      const groupSuffix = hasGroupSuffix ? normalizedKeySource.slice(lastCloseIdx + 1).trim() : "";
+      // Separate any group-level redirects attached AFTER each closing `)` of (possibly nested)
+      // subshells (bounded by `entry.end`) so each redirect segment is validated against its
+      // exact enclosing `cwdStack` frame rather than an inner subshell's `cd` (#1733).
+      const firstCloseIdx = closeIdxs.length > 0 ? closeIdxs[0]! : -1;
+      const innerStageKey =
+        firstCloseIdx >= entry.start
+          ? normalizedKeySource.slice(entry.start, firstCloseIdx + 1).trim()
+          : stageKey;
+      const groupRedirectSegments: Array<{ text: string; poppedCount: number }> = [];
+      for (let ci = 0; ci < closeIdxs.length; ci++) {
+        const segStart = closeIdxs[ci]! + 1;
+        const segEnd = ci + 1 < closeIdxs.length ? closeIdxs[ci + 1]! : entry.end;
+        const segText = normalizedKeySource.slice(segStart, segEnd).trim();
+        if (segText) {
+          groupRedirectSegments.push({ text: segText, poppedCount: ci + 1 });
+        }
+      }
 
       const matchedRules = stageMatchedRules[s]!;
       if (matchedRules.length > 0) {
@@ -9801,10 +9869,10 @@ function evaluatePodmanSandboxRelaxation(
               rules: matchedRules.map((r) => r.label),
             };
           }
-          if (groupSuffix) {
-            const outerIdx = Math.max(0, cwdStack.length - 1 - closes);
+          for (const seg of groupRedirectSegments) {
+            const outerIdx = Math.max(0, cwdStack.length - 1 - seg.poppedCount);
             const outerCtx: SandboxCheckCtx = { ...ctx, effectiveCwd: cwdStack[outerIdx] ?? null };
-            const groupRedir = filterRedirectsAndValidate(tokenizeSandboxWords(groupSuffix), outerCtx);
+            const groupRedir = filterRedirectsAndValidate(tokenizeSandboxWords(seg.text), outerCtx);
             if (!groupRedir.ok) {
               return {
                 kind: "block_protected",
@@ -9842,6 +9910,7 @@ function evaluatePodmanSandboxRelaxation(
 
       for (let k = 0; k < closes && cwdStack.length > 1; k++) cwdStack.pop();
     }
+    prevSeparator = chainSpan.separator;
   }
 
   if (nonRelaxableCount === 0 && exemptCount > 0) {
