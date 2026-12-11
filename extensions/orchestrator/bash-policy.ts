@@ -8345,7 +8345,7 @@ function pathsOverlapProtectedRoot(candidate: string, protectedRoot: string): bo
 function buildPodmanProtectedRoots(
   comsDirOverride?: string,
   sessionCwd?: string,
-): { home: string | null; protectedComsRoots: string[] } {
+): { home: string | null; protectedComsRoots: string[]; workspaceMountRoots: string[] } {
   let home: string | null = null;
   try {
     home = normalizeAbsPath(homedir());
@@ -8353,11 +8353,17 @@ function buildPodmanProtectedRoots(
     home = null;
   }
   const roots = new Set<string>();
-  const addRoot = (raw: string) => {
+  const wsMounts = new Set<string>();
+  const addRoot = (raw: string, isWorkspaceMount = false) => {
     const abs = normalizeAbsPath(raw);
     roots.add(abs);
+    if (isWorkspaceMount) wsMounts.add(abs);
     const real = realpathNearestExisting(abs);
-    if (real) roots.add(normalizeAbsPath(real));
+    if (real) {
+      const normReal = normalizeAbsPath(real);
+      roots.add(normReal);
+      if (isWorkspaceMount) wsMounts.add(normReal);
+    }
   };
   const configuredComs = (comsDirOverride !== undefined ? comsDirOverride : process.env.PI_COMS_DIR)?.trim() || "";
   if (configuredComs) addRoot(configuredComs);
@@ -8372,7 +8378,7 @@ function buildPodmanProtectedRoots(
   const addIfExists = (raw: string) => {
     try {
       lstatSync(raw);
-      addRoot(raw);
+      addRoot(raw, true);
     } catch { /* absent in workspace */ }
   };
   if (sessionCwd) {
@@ -8386,7 +8392,7 @@ function buildPodmanProtectedRoots(
       }
     } catch { /* ignore */ }
   }
-  return { home, protectedComsRoots: [...roots] };
+  return { home, protectedComsRoots: [...roots], workspaceMountRoots: [...wsMounts] };
 }
 
 type SandboxTargetCheck = { safe: true } | { safe: false; reason: string };
@@ -8396,6 +8402,8 @@ interface SandboxCheckCtx {
   sessionCwd: string;
   home: string | null;
   protectedRoots: readonly string[];
+  /** Subset of `protectedRoots` mounted beneath the workspace (e.g. `.pi/memory`, `.pi/data`). */
+  workspaceMountRoots?: readonly string[];
   homeMutatedInCmd: boolean;
   allowProjectTmpVar: boolean;
   priorSymlinkRisk: boolean;
@@ -8516,7 +8524,24 @@ function isSandboxTargetSafe(word: SandboxShellWord, ctx: SandboxCheckCtx): Sand
     const staticPrefix = val.slice(0, Math.max(0, firstGlobIndex));
     const lastSlash = staticPrefix.lastIndexOf("/");
     const dirPrefix = lastSlash === -1 ? "." : lastSlash === 0 ? "/" : staticPrefix.slice(0, lastSlash);
-    const dirCheck = checkLiteralPathSafe(dirPrefix, ctx);
+    const basePattern = lastSlash === -1 ? val : val.slice(lastSlash + 1);
+    // In bash, a non-dotfile glob (e.g. `*.tmp`) never matches `.pi` (`.pi/memory`, `.pi/data`).
+    // Exclude strictly nested `.pi/{memory,data}` workspace mounts when validating the containing
+    // directory of a non-dotfile single-segment glob so `rm -rf *.tmp` still works in mounted workspaces.
+    const wsMountSet = new Set(ctx.workspaceMountRoots ?? []);
+    const globDirCtx =
+      !basePattern.startsWith(".") && wsMountSet.size > 0 && ctx.effectiveCwd !== null
+        ? (() => {
+            const normDir = path.isAbsolute(dirPrefix)
+              ? normalizeAbsPath(dirPrefix)
+              : normalizeAbsPath(path.resolve(ctx.effectiveCwd!, dirPrefix));
+            const filtered = ctx.protectedRoots.filter(
+              (r) => !(wsMountSet.has(r) && r.startsWith(normDir + "/.pi/")),
+            );
+            return { ...ctx, protectedRoots: filtered };
+          })()
+        : ctx;
+    const dirCheck = checkLiteralPathSafe(dirPrefix, globDirCtx);
     if (!dirCheck.safe) return dirCheck;
     const resolvedDir = path.isAbsolute(dirPrefix)
       ? normalizeAbsPath(dirPrefix)
@@ -9032,7 +9057,18 @@ function validateGitResetCleanStage(
     return { safe: false, reason: `unexpected git subcommand "${subcmd ?? ""}"` };
   }
 
-  const cwdCheck = checkLiteralPathSafe(".", { ...ctx, effectiveCwd: effectiveGitCwd });
+  // `git reset --hard` touches tracked files only (never untracked/ignored `.pi/memory` or `.pi/data`),
+  // whereas `git clean` CAN remove ignored directories and must stay blocked when those mounts exist.
+  const wsMountSet = new Set(ctx.workspaceMountRoots ?? []);
+  const gitCwdCtx =
+    subcmd === "reset" && wsMountSet.size > 0
+      ? {
+          ...ctx,
+          effectiveCwd: effectiveGitCwd,
+          protectedRoots: ctx.protectedRoots.filter((r) => !wsMountSet.has(r)),
+        }
+      : { ...ctx, effectiveCwd: effectiveGitCwd };
+  const cwdCheck = checkLiteralPathSafe(".", gitCwdCtx);
   if (!cwdCheck.safe) return cwdCheck;
 
   if (subcmd === "clean") {
@@ -9640,20 +9676,20 @@ function evaluatePodmanSandboxRelaxation(
   const { stripped: normalizedKeySource, openIndices, closeIndices } = scanSubshellStructure(normalized);
   const homeMutatedInCmd = /(?:^|[\s;&|(])HOME=/.test(normalized);
   const cdpathSetInCmd = /(?:^|[\s;&|(])CDPATH=/.test(normalized);
-  const { home, protectedComsRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
+  const { home, protectedComsRoots, workspaceMountRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
 
-  const chainSpans: Array<{ start: number; end: number }> = [];
+  const chainSpans: Array<{ start: number; end: number; separator: string }> = [];
   const chainSepRe = /\n|;|&&|(?<!>)&|\|\|/g;
   let chainCursor = 0;
   let chainMatch: RegExpExecArray | null;
   while ((chainMatch = chainSepRe.exec(normalized)) !== null) {
     if (normalized.slice(chainCursor, chainMatch.index).trim()) {
-      chainSpans.push({ start: chainCursor, end: chainMatch.index });
+      chainSpans.push({ start: chainCursor, end: chainMatch.index, separator: chainMatch[0] });
     }
     chainCursor = chainMatch.index + chainMatch[0].length;
   }
   if (normalized.slice(chainCursor).trim()) {
-    chainSpans.push({ start: chainCursor, end: normalized.length });
+    chainSpans.push({ start: chainCursor, end: normalized.length, separator: "" });
   }
 
   const cwdStack: Array<string | null> = [normalizeAbsPath(sessionCwd)];
@@ -9663,16 +9699,20 @@ function evaluatePodmanSandboxRelaxation(
   let exemptCount = 0;
   let nonRelaxableCount = 0;
 
-  const countSubshellBounds = (start: number, end: number): { opens: number; closes: number } => {
+  const countSubshellBounds = (start: number, end: number): { opens: number; closes: number; lastCloseIdx: number } => {
     let opens = 0;
     let closes = 0;
+    let lastCloseIdx = -1;
     if (openIndices.size > 0) {
       for (let idx = start; idx < end; idx++) {
         if (openIndices.has(idx)) opens++;
-        if (closeIndices.has(idx)) closes++;
+        if (closeIndices.has(idx)) {
+          closes++;
+          lastCloseIdx = idx;
+        }
       }
     }
-    return { opens, closes };
+    return { opens, closes, lastCloseIdx };
   };
 
   for (const chainSpan of chainSpans) {
@@ -9720,9 +9760,18 @@ function evaluatePodmanSandboxRelaxation(
       const entry = stageEntries[s]!;
       const stage = entry.text;
       const stageKey = entry.key;
-      const { opens, closes } = countSubshellBounds(entry.start, entry.end);
+      const { opens, closes, lastCloseIdx } = countSubshellBounds(entry.start, entry.end);
       for (let k = 0; k < opens; k++) cwdStack.push(cwdStack[cwdStack.length - 1] ?? null);
       const currentCwd = cwdStack[cwdStack.length - 1] ?? null;
+
+      // Separate any group-level redirects attached AFTER the closing `)` of a subshell
+      // (e.g. `(cd safe && rm -rf foo) > .pi/memory/x`) so they are validated against the
+      // OUTER cwd rather than the subshell's interior cwd (#1733).
+      const hasGroupSuffix = lastCloseIdx >= entry.start && lastCloseIdx + 1 < entry.end;
+      const innerStageKey = hasGroupSuffix
+        ? normalizedKeySource.slice(entry.start, lastCloseIdx + 1).trim()
+        : stageKey;
+      const groupSuffix = hasGroupSuffix ? normalizedKeySource.slice(lastCloseIdx + 1).trim() : "";
 
       const matchedRules = stageMatchedRules[s]!;
       if (matchedRules.length > 0) {
@@ -9734,12 +9783,13 @@ function evaluatePodmanSandboxRelaxation(
             sessionCwd,
             home,
             protectedRoots: protectedComsRoots,
+            workspaceMountRoots,
             homeMutatedInCmd,
             allowProjectTmpVar,
             priorSymlinkRisk,
           };
           const safety = checkPodmanSandboxStageSafety(
-            stageKey,
+            innerStageKey || stageKey,
             matchedRules,
             stageEntries.slice(0, s).map((e) => e.key),
             ctx,
@@ -9751,6 +9801,18 @@ function evaluatePodmanSandboxRelaxation(
               rules: matchedRules.map((r) => r.label),
             };
           }
+          if (groupSuffix) {
+            const outerIdx = Math.max(0, cwdStack.length - 1 - closes);
+            const outerCtx: SandboxCheckCtx = { ...ctx, effectiveCwd: cwdStack[outerIdx] ?? null };
+            const groupRedir = filterRedirectsAndValidate(tokenizeSandboxWords(groupSuffix), outerCtx);
+            if (!groupRedir.ok) {
+              return {
+                kind: "block_protected",
+                reason: groupRedir.reason,
+                rules: matchedRules.map((r) => r.label),
+              };
+            }
+          }
           exemptStatements.add(stage);
           exemptStatements.add(stageKey);
           exemptCount += 1;
@@ -9758,10 +9820,16 @@ function evaluatePodmanSandboxRelaxation(
         }
       }
 
-      const cdUpdate = updateCwdFromStage(stageKey, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
+      const cdUpdate = updateCwdFromStage(innerStageKey || stageKey, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
       if (stages.length === 1) {
-        cwdStack[cwdStack.length - 1] = cdUpdate.nextCwd;
-        if (matchedRules.length === 0 && !cdUpdate.isSimpleCd && stageMayCreateSymlinks(stage)) {
+        // Only trust a `cd` destination for the next chained command when separated by `&&`:
+        // after `;`, `\n`, or `||`, the next command still runs if `cd` failed, so fail closed.
+        if (cdUpdate.isSimpleCd && chainSpan.separator !== "" && chainSpan.separator !== "&&") {
+          cwdStack[cwdStack.length - 1] = null;
+        } else {
+          cwdStack[cwdStack.length - 1] = cdUpdate.nextCwd;
+        }
+        if (matchedRules.length === 0 && !cdUpdate.isSimpleCd && stageMayCreateSymlinks(innerStageKey || stageKey)) {
           priorSymlinkRisk = true;
         }
       } else {

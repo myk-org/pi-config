@@ -807,5 +807,43 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       ui: null,
     });
     assert.equal(tmpRes.action, "allow");
+
+    // Non-dotfile root glob and git reset --hard stay allowed in mounted workspaces,
+    // while group redirect after closing `)` and `;`-separated failed `cd` stay blocked (#1733).
+    const globRes = await evaluateBashPolicy({
+      command: "rm -rf *.tmp",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(globRes.action, "allow");
+
+    const resetRes = await evaluateBashPolicy({
+      command: "git reset --hard HEAD",
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(resetRes.action, "allow");
+
+    for (const blocked of [
+      "(cd .pi/tmp && rm -rf scratch) > .pi/memory/pwn.md",
+      "(cd nonexistent; rm -rf .pi/memory)",
+      "(cd nonexistent; rm -rf build)",
+    ]) {
+      const r = await evaluateBashPolicy({
+        command: blocked,
+        cwd: workspace,
+        inContainer: true,
+        comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+        comsDir,
+        ui: null,
+      });
+      assert.equal(r.action, "block", `expected block for: ${blocked}`);
+    }
   });
 });
