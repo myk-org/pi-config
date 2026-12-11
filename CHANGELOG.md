@@ -1,5 +1,14 @@
 # Changelog
 
+## [8.5.1] - 2026-12-11
+
+- **Remove Linux `bubblewrap` (`bwrap`) from `outside_cwd_access`** — Removed `bwrap` bash
+  wrapping and `install_bubblewrap` so real developer CLIs (`bw`/`bw-session`, Stow dotfiles,
+  `gh`, `aws`, `kubectl`, `docker`) work without `EROFS`, while keeping tool-layer working-directory
+  boundary enforcement (`read`/`write`/`edit`/`grep`/`find`/`ls`, explicit `bash` path scanning,
+  `subagent`, `coms_peer_spawn`, `outside_cwd_allowlist`, and `outside_symlinks_cwd_allowlist`)
+  intact across all platforms (#1743).
+
 ## [8.5.0] - 2026-12-11
 
 - **Working-directory boundary enforcement** — Added `outside_cwd_access` (`allow`/`ask`/`deny`),
