@@ -607,9 +607,11 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
     mkdirSync(join(dir, ".pi", "tmp", "run1"), { recursive: true });
     for (const cmd of [
       '(PROJECT_TMP_DIR=/etc && rm -rf "$PROJECT_TMP_DIR")',
+      '{ PROJECT_TMP_DIR=/etc; rm -rf "$PROJECT_TMP_DIR"; }',
       '(export PROJECT_TMP_DIR=/etc && rm -rf "$PROJECT_TMP_DIR")',
       '(unset PROJECT_TMP_DIR && rm -rf "$PROJECT_TMP_DIR")',
       '(printf -v PROJECT_TMP_DIR /etc && rm -rf "$PROJECT_TMP_DIR")',
+      'for PROJECT_TMP_DIR in /etc; do rm -rf "$PROJECT_TMP_DIR"; done',
     ]) {
       const res = await evaluateBashPolicy({ command: cmd, cwd: dir, ui: null });
       assert.equal(res.action, "block", cmd);
@@ -686,5 +688,39 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
       ui: null,
     });
     assert.equal(res.action, "allow");
+  });
+
+  it("blocks Podman sandbox rm targeting protected mount after interior subshell cd", async () => {
+    const sandboxRoot = makeTempDir("pi-bash-policy-1733-sbx-subcd-");
+    const safeDir = join(sandboxRoot, "safe");
+    const comsDir = join(sandboxRoot, "coms");
+    mkdirSync(safeDir, { recursive: true });
+    mkdirSync(comsDir, { recursive: true });
+    const res = await evaluateBashPolicy({
+      command: `(echo ok && cd ${safeDir} && echo done) && (rm -rf coms)`,
+      cwd: sandboxRoot,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(res.action, "block");
+  });
+
+  it("blocks Podman sandbox rm on PROJECT_TMP_DIR after reassignment", async () => {
+    const sandboxRoot = makeTempDir("pi-bash-policy-1733-sbx-tmpmut-");
+    const workspace = join(sandboxRoot, "sandboxes", "pi-peer-myproj-worker-a1b2c3d4", "workspace");
+    const comsDir = join(sandboxRoot, "coms");
+    mkdirSync(join(workspace, ".pi", "tmp"), { recursive: true });
+    mkdirSync(comsDir, { recursive: true });
+    const res = await evaluateBashPolicy({
+      command: `(PROJECT_TMP_DIR=${comsDir} && rm -rf "$PROJECT_TMP_DIR")`,
+      cwd: workspace,
+      inContainer: true,
+      comsContainerName: "pi-peer-myproj-worker-a1b2c3d4",
+      comsDir,
+      ui: null,
+    });
+    assert.equal(res.action, "block");
   });
 });

@@ -4542,6 +4542,14 @@ function isPreservingFrame(kind: SubshellScanFrame["kind"]): boolean {
   return kind === "other-paren" || kind === "subst" || kind === "arith" || kind === "bracket";
 }
 
+const EMPTY_INDEX_SET = new Set<number>();
+
+interface SubshellScanResult {
+  stripped: string;
+  openIndices: Set<number>;
+  closeIndices: Set<number>;
+}
+
 /**
  * Single-pass O(N) iterative scanner (zero recursion, zero backtracking) that
  * identifies balanced unquoted subshell grouping `(` and `)` at command
@@ -4551,10 +4559,13 @@ function isPreservingFrame(kind: SubshellScanFrame["kind"]): boolean {
  * patterns, non-subshell parens (`arr=(...)`, `foo()`, extglobs), escapes,
  * comments, and quoted regions.
  */
-function stripSubshellGroupingParens(input: string): string {
-  if (!input.includes("(")) return input;
+function scanSubshellStructure(input: string): SubshellScanResult {
+  if (!input.includes("(")) {
+    return { stripped: input, openIndices: EMPTY_INDEX_SET, closeIndices: EMPTY_INDEX_SET };
+  }
 
-  const stripIndices = new Set<number>();
+  const openIndices = new Set<number>();
+  const closeIndices = new Set<number>();
   const frames: SubshellScanFrame[] = [];
   let preserveDepth = 0;
   let atCommandStart = true;
@@ -4755,8 +4766,8 @@ function stripSubshellGroupingParens(input: string): string {
       }
       if (top?.kind === "subshell") {
         popFrame();
-        stripIndices.add(top.openIdx);
-        stripIndices.add(i);
+        openIndices.add(top.openIdx);
+        closeIndices.add(i);
         atCommandStart = false;
         i++;
         continue;
@@ -4834,13 +4845,19 @@ function stripSubshellGroupingParens(input: string): string {
     }
   }
 
-  if (stripIndices.size === 0) return input;
-  enfLog.debug("split_bash_statements_stripped_subshell_parens", { pairs: stripIndices.size / 2 });
+  if (openIndices.size === 0) {
+    return { stripped: input, openIndices: EMPTY_INDEX_SET, closeIndices: EMPTY_INDEX_SET };
+  }
+  enfLog.debug("split_bash_statements_stripped_subshell_parens", { pairs: openIndices.size });
   let out = "";
   for (let idx = 0; idx < input.length; idx++) {
-    out += stripIndices.has(idx) ? " " : input[idx]!;
+    out += openIndices.has(idx) || closeIndices.has(idx) ? " " : input[idx]!;
   }
-  return out;
+  return { stripped: out, openIndices, closeIndices };
+}
+
+function stripSubshellGroupingParens(input: string): string {
+  return scanSubshellStructure(input).stripped;
 }
 
 /**
@@ -8353,6 +8370,7 @@ interface SandboxCheckCtx {
   home: string | null;
   protectedRoots: readonly string[];
   homeMutatedInCmd: boolean;
+  projectTmpDirMutatedInCmd: boolean;
   priorSymlinkRisk: boolean;
 }
 
@@ -8421,7 +8439,9 @@ function isSandboxTargetSafe(word: SandboxShellWord, ctx: SandboxCheckCtx): Sand
   let hasGlob = word.hasGlob;
 
   if (word.hasDynamicExpansion) {
-    const projTmpMatch = val.match(/^\$(?:\{PROJECT_TMP_DIR\}|PROJECT_TMP_DIR)(?:$|\/)/);
+    const projTmpMatch = !ctx.projectTmpDirMutatedInCmd
+      ? val.match(/^\$(?:\{PROJECT_TMP_DIR\}|PROJECT_TMP_DIR)(?:$|\/)/)
+      : null;
     if (!projTmpMatch) {
       return { safe: false, reason: `dynamic variable or command substitution in "${val}"` };
     }
@@ -9584,11 +9604,13 @@ function evaluatePodmanSandboxRelaxation(
   command: string,
   sessionCwd: string,
   comsDir?: string,
+  projectTmpDirMutatedInCmd = false,
 ): PodmanSandboxEvalResult {
   const normalized = stripHeredocBodies(command).replace(/\\\r?\n/g, " ");
-  // Same-length copy with balanced subshell grouping parens replaced by spaces so
-  // each exempted stage is keyed identically to `splitBashStatements(command)`.
-  const normalizedKeySource = stripSubshellGroupingParens(normalized);
+  // Same-length copy + balanced subshell paren offsets so exempted stage keys
+  // match `splitBashStatements(command)` and `cd` inside subshells never leaks
+  // into subsequent outer stages.
+  const { stripped: normalizedKeySource, openIndices, closeIndices } = scanSubshellStructure(normalized);
   const homeMutatedInCmd = /(?:^|[\s;&|(])HOME=/.test(normalized);
   const cdpathSetInCmd = /(?:^|[\s;&|(])CDPATH=/.test(normalized);
   const { home, protectedComsRoots } = buildPodmanProtectedRoots(comsDir);
@@ -9607,33 +9629,47 @@ function evaluatePodmanSandboxRelaxation(
     chainSpans.push({ start: chainCursor, end: normalized.length });
   }
 
-  let currentCwd: string | null = normalizeAbsPath(sessionCwd);
+  const cwdStack: Array<string | null> = [normalizeAbsPath(sessionCwd)];
   let priorSymlinkRisk = false;
   const exemptStatements = new Set<string>();
   const exemptRules = new Set<string>();
   let exemptCount = 0;
   let nonRelaxableCount = 0;
 
+  const countSubshellBounds = (start: number, end: number): { opens: number; closes: number } => {
+    let opens = 0;
+    let closes = 0;
+    if (openIndices.size > 0) {
+      for (let idx = start; idx < end; idx++) {
+        if (openIndices.has(idx)) opens++;
+        if (closeIndices.has(idx)) closes++;
+      }
+    }
+    return { opens, closes };
+  };
+
   for (const chainSpan of chainSpans) {
     const chainSlice = normalized.slice(chainSpan.start, chainSpan.end);
-    const stageEntries: Array<{ text: string; key: string }> = [];
+    const stageEntries: Array<{ text: string; key: string; start: number; end: number }> = [];
     const pipeRe = /\|/g;
     let stageCursor = 0;
     let pipeMatch: RegExpExecArray | null;
     while ((pipeMatch = pipeRe.exec(chainSlice)) !== null) {
+      const start = chainSpan.start + stageCursor;
+      const end = chainSpan.start + pipeMatch.index;
       const text = chainSlice.slice(stageCursor, pipeMatch.index).trim();
       if (text) {
-        const key = normalizedKeySource
-          .slice(chainSpan.start + stageCursor, chainSpan.start + pipeMatch.index)
-          .trim();
-        stageEntries.push({ text, key: key || text });
+        const key = normalizedKeySource.slice(start, end).trim();
+        stageEntries.push({ text, key: key || text, start, end });
       }
       stageCursor = pipeMatch.index + pipeMatch[0].length;
     }
+    const tailStart = chainSpan.start + stageCursor;
+    const tailEnd = chainSpan.end;
     const tailText = chainSlice.slice(stageCursor).trim();
     if (tailText) {
-      const tailKey = normalizedKeySource.slice(chainSpan.start + stageCursor, chainSpan.end).trim();
-      stageEntries.push({ text: tailText, key: tailKey || tailText });
+      const tailKey = normalizedKeySource.slice(tailStart, tailEnd).trim();
+      stageEntries.push({ text: tailText, key: tailKey || tailText, start: tailStart, end: tailEnd });
     }
     const stages = stageEntries.map((e) => e.text);
 
@@ -9654,54 +9690,57 @@ function evaluatePodmanSandboxRelaxation(
     }
 
     for (let s = 0; s < stages.length; s++) {
-      const stage = stages[s]!;
-      const stageKey = stageEntries[s]!.key;
+      const entry = stageEntries[s]!;
+      const stage = entry.text;
+      const stageKey = entry.key;
+      const { opens, closes } = countSubshellBounds(entry.start, entry.end);
+      for (let k = 0; k < opens; k++) cwdStack.push(cwdStack[cwdStack.length - 1] ?? null);
+      const currentCwd = cwdStack[cwdStack.length - 1] ?? null;
+
       const matchedRules = stageMatchedRules[s]!;
-      if (matchedRules.length === 0) continue;
-
-      if (!matchedRules.every((r) => r.podmanSandboxRelaxable === true)) {
-        nonRelaxableCount += 1;
-        continue;
-      }
-
-      const ctx: SandboxCheckCtx = {
-        effectiveCwd: currentCwd,
-        sessionCwd,
-        home,
-        protectedRoots: protectedComsRoots,
-        homeMutatedInCmd,
-        priorSymlinkRisk,
-      };
-      const safety = checkPodmanSandboxStageSafety(stage, matchedRules, stages.slice(0, s), ctx);
-      if (!safety.safe) {
-        return {
-          kind: "block_protected",
-          reason: safety.reason,
-          rules: matchedRules.map((r) => r.label),
-        };
-      }
-      exemptStatements.add(stage);
-      exemptStatements.add(stageKey);
-      exemptCount += 1;
-      for (const r of matchedRules) exemptRules.add(r.label);
-    }
-
-    if (stages.length === 1) {
-      const cdUpdate = updateCwdFromStage(stages[0]!, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
-      currentCwd = cdUpdate.nextCwd;
-      if (stageMatchedRules[0]!.length === 0 && !cdUpdate.isSimpleCd && stageMayCreateSymlinks(stages[0]!)) {
-        priorSymlinkRisk = true;
-      }
-    } else {
-      // A `cd`/`pushd`/`popd` inside a pipeline runs in a subshell (or lastpipe) and never
-      // reliably updates the parent shell's cwd — fail closed instead of persisting it.
-      for (let s = 0; s < stages.length; s++) {
-        const st = stages[s]!;
-        const cdUpdate = updateCwdFromStage(st, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
-        if (cdUpdate.isSimpleCd || cdUpdate.nextCwd === null || cdUpdate.nextCwd !== currentCwd) {
-          currentCwd = null;
+      if (matchedRules.length > 0) {
+        if (!matchedRules.every((r) => r.podmanSandboxRelaxable === true)) {
+          nonRelaxableCount += 1;
+        } else {
+          const ctx: SandboxCheckCtx = {
+            effectiveCwd: currentCwd,
+            sessionCwd,
+            home,
+            protectedRoots: protectedComsRoots,
+            homeMutatedInCmd,
+            projectTmpDirMutatedInCmd,
+            priorSymlinkRisk,
+          };
+          const safety = checkPodmanSandboxStageSafety(stage, matchedRules, stages.slice(0, s), ctx);
+          if (!safety.safe) {
+            return {
+              kind: "block_protected",
+              reason: safety.reason,
+              rules: matchedRules.map((r) => r.label),
+            };
+          }
+          exemptStatements.add(stage);
+          exemptStatements.add(stageKey);
+          exemptCount += 1;
+          for (const r of matchedRules) exemptRules.add(r.label);
         }
       }
+
+      const cdUpdate = updateCwdFromStage(stage, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
+      if (stages.length === 1) {
+        cwdStack[cwdStack.length - 1] = cdUpdate.nextCwd;
+        if (matchedRules.length === 0 && !cdUpdate.isSimpleCd && stageMayCreateSymlinks(stage)) {
+          priorSymlinkRisk = true;
+        }
+      } else {
+        // A `cd`/`pushd`/`popd` inside a pipeline runs in a subshell (or lastpipe) and never
+        // reliably updates the parent shell's cwd — fail closed instead of persisting it.
+        if (cdUpdate.isSimpleCd || cdUpdate.nextCwd === null || cdUpdate.nextCwd !== currentCwd) {
+          cwdStack[cwdStack.length - 1] = null;
+        }
+      }
+
+      for (let k = 0; k < closes && cwdStack.length > 1; k++) cwdStack.pop();
     }
   }
 
@@ -9724,9 +9763,19 @@ function commandMutatesProjectTmpDir(statements: readonly string[]): boolean {
   for (const stmt of statements) {
     const tokens = tokenize(stmt);
     let idx = 0;
-    // Skip leading shell control keywords and transparent builtin prefixes
-    while (idx < tokens.length && /^(?:if|then|elif|else|do|while|until|!|time|builtin|command)$/.test(tokens[idx]!)) {
-      idx++;
+    // Skip leading shell control keywords, brace-group openers, redirects, and transparent prefixes
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (/^(?:if|then|elif|else|do|while|until|!|time|builtin|command|\{)$/.test(tok)) {
+        idx++;
+        if (tok === "time" && tokens[idx] === "-p") idx++;
+        continue;
+      }
+      if (REDIRECT_TOKEN.test(tok)) {
+        idx += /^(?:[0-9]*>{1,2}|&>|[0-9]*<)$/.test(tok) ? 2 : 1;
+        continue;
+      }
+      break;
     }
     // Check leading shell assignments (`PROJECT_TMP_DIR=...`, `PROJECT_TMP_DIR+=...`)
     while (idx < tokens.length && /^[A-Za-z_]\w*\+?=/.test(tokens[idx]!)) {
@@ -9736,10 +9785,16 @@ function commandMutatesProjectTmpDir(statements: readonly string[]): boolean {
     if (idx >= tokens.length) continue;
     const cmd = basename(tokens[idx]!).toLowerCase();
     const args = tokens.slice(idx + 1);
-    if (VAR_DECL_BUILTINS.has(cmd)) {
+    if (cmd === "local") {
+      if (args.some((a) => /^PROJECT_TMP_DIR(?:[+=]|$)/.test(a))) return true;
+    } else if (VAR_DECL_BUILTINS.has(cmd)) {
       if (args.some((a) => /^PROJECT_TMP_DIR\+?=/.test(a))) return true;
-    } else if (cmd === "unset" || cmd === "read") {
+    } else if (cmd === "unset" || cmd === "read" || cmd === "mapfile" || cmd === "readarray" || cmd === "getopts") {
       if (args.some((a) => a === "PROJECT_TMP_DIR")) return true;
+    } else if (cmd === "for" || cmd === "select") {
+      if (args[0] === "PROJECT_TMP_DIR") return true;
+    } else if (cmd === "let") {
+      if (args.some((a) => /\bPROJECT_TMP_DIR\b/.test(a))) return true;
     } else if (cmd === "printf") {
       for (let a = 0; a < args.length; a++) {
         const tok = args[a]!;
@@ -9759,7 +9814,7 @@ function commandMutatesProjectTmpDir(statements: readonly string[]): boolean {
           return true;
         }
       }
-    } else if (cmd === "eval" && stmt.includes("PROJECT_TMP_DIR")) {
+    } else if ((cmd === "eval" || tokens[idx]!.startsWith("((")) && stmt.includes("PROJECT_TMP_DIR")) {
       return true;
     }
   }
@@ -9795,9 +9850,17 @@ async function checkDangerousCommands(
   });
   if (dangerousRawStatements.length === 0) return undefined;
 
+  const projectTmpDirMutated = commandMutatesProjectTmpDir(statements);
+  const rmOpts = { allowProjectTmpVar: !projectTmpDirMutated };
+
   let podmanExemptStatements: Set<string> | null = null;
   if (podmanSandbox) {
-    const sandboxEval = evaluatePodmanSandboxRelaxation(command, cwd, podmanSandbox.comsDir);
+    const sandboxEval = evaluatePodmanSandboxRelaxation(
+      command,
+      cwd,
+      podmanSandbox.comsDir,
+      projectTmpDirMutated,
+    );
     if (sandboxEval.kind === "block_protected") {
       enfLog.warn("dangerous_gate_podman_sandbox_protected_target", {
         container: podmanSandbox.containerName,
@@ -9835,8 +9898,6 @@ async function checkDangerousCommands(
       podmanExemptStatements = sandboxEval.exemptStatements;
     }
   }
-
-  const rmOpts = { allowProjectTmpVar: !commandMutatesProjectTmpDir(statements) };
 
   const relativeRm = statements
     .map((stmt) => ({
