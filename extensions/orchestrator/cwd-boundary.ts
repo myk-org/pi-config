@@ -2041,7 +2041,12 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
     const piDir = join(pRoot, ".pi");
     try {
       const piLstat = existsSync(piDir) ? lstatSync(piDir) : null;
-      if (piLstat && !piLstat.isSymbolicLink() && piLstat.isDirectory()) {
+      const isNonEmptyPiDir =
+        piLstat !== null &&
+        !piLstat.isSymbolicLink() &&
+        piLstat.isDirectory() &&
+        readdirSync(piDir).length > 0;
+      if (isNonEmptyPiDir) {
         args.push("--ro-bind", piDir, piDir);
         // Only re-bind runtime subdirs for policy roots strictly inside `canonRoot`
         // (never main checkout when running in a linked worktree) and reject any symlink or external realpath.
@@ -2057,9 +2062,10 @@ export function buildBwrapArgs(opts: BuildBwrapArgsOptions): string[] {
             } catch { /* absent or unreadable */ }
           }
         }
-      } else if (!piLstat && isPathInsideFolder(pRoot, canonRoot)) {
-        // Fresh workspace without `.pi/`: mount ephemeral `--tmpfs` at `<pRoot>/.pi` so any
-        // forged `.pi/pi-config-settings.json(c)` stays in RAM and disappears on exit (#1732).
+      } else if ((!piLstat || (!piLstat.isSymbolicLink() && piLstat.isDirectory())) && isPathInsideFolder(pRoot, canonRoot)) {
+        // Fresh workspace without `.pi/` (or with only an empty leftover `.pi/` mountpoint):
+        // mount ephemeral `--tmpfs` at `<pRoot>/.pi` so scratch writes like `.pi/tmp` keep
+        // working across calls while any forged `.pi/pi-config-settings.json(c)` vanishes on exit (#1732).
         args.push("--tmpfs", piDir);
       }
     } catch { /* ignore */ }
