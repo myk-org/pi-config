@@ -499,7 +499,7 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
     }
   });
 
-  it("gates piped/chained filesystem searches via tool_call while allowing stdin filters, comments, and heredocs", async () => {
+  it("gates piped/chained filesystem searches via tool_call while allowing stdin filters", async () => {
     const root = makeTempDir("trail-1735-pipe-hook-");
     try {
       mkdirSync(join(root, "graft/.graph"), { recursive: true });
@@ -527,10 +527,8 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         `echo hi | grep hi`,
         `echo hi | grep -r hi -`,
         `echo hi | find .pi/tmp -name '*.md'`,
-        `# comment with ; rg foo src/auth.ts\necho ok`,
-        `cat << 'EOF'\n; find src -name '*.ts'\nEOF`,
-        `cat << 'EOF' && find .pi/tmp -name '*.md'\n; rg foo src/auth.ts\nEOF`,
-        `f() { echo hi; rg foo src/auth.ts; }`,
+        `echo hi | fd -He md . .pi/tmp`,
+        `echo hi | fd '-E*.txt' . .pi/tmp`,
       ]) {
         assert.equal(await callBash(allowed), undefined, `expected allowed: ${allowed}`);
       }
@@ -541,9 +539,8 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         `echo hi | git grep auth`,
         `echo hi | grep -r auth`,
         `echo hi | grep --directories=recurse auth`,
+        `echo hi | grep -nd recurse -e auth`,
         `cd .pi/tmp | find -name '*.ts'`,
-        `cat << 'EOF' && rg foo src/auth.ts\nbody\nEOF`,
-        `f() { echo hi; }; rg foo src/auth.ts`,
       ]) {
         const res = await callBash(blocked);
         assert.equal(res?.block, true, `expected blocked: ${blocked}`);

@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
-import { REDIRECT_TOKEN, skipToCommandWord, stripHeredocBodiesPreservingOpeners, unquotedSegments, type ShellSegment } from "./bash-policy.js";
+import { REDIRECT_TOKEN, skipToCommandWord, unquotedSegments, type ShellSegment } from "./bash-policy.js";
 import type { ExtensionAPI, ToolAnnotations } from "@earendil-works/pi-coding-agent";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { Type } from "typebox";
@@ -717,11 +717,29 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
         ) {
           recursive = true;
         } else if (!value.startsWith("--") && value.startsWith("-") && value.length > 1) {
+          let bundleConsumesNext = false;
           for (let fi = 1; fi < value.length; fi++) {
             const c = value[fi]!;
             if (c === "r" || c === "R") { recursive = true; break; }
-            if (c === "d" && value.slice(fi + 1) === "recurse") { recursive = true; break; }
-            if (valueFlags.has(`-${c}`)) break;
+            if (c === "d") {
+              if (fi === value.length - 1) {
+                bundleConsumesNext = true;
+                if (i + 1 < raw.length && stripOuterQuotes(raw[i + 1]!, shell).value === "recurse") {
+                  recursive = true;
+                }
+              } else if (value.slice(fi + 1) === "recurse") {
+                recursive = true;
+              }
+              break;
+            }
+            if (valueFlags.has(`-${c}`)) {
+              if (fi === value.length - 1) bundleConsumesNext = true;
+              break;
+            }
+          }
+          if (bundleConsumesNext && i + 1 < raw.length) {
+            i++;
+            continue;
           }
         }
       }
@@ -825,74 +843,14 @@ function isFilesystemPipelineSearch(staged: { binary: string; recursive?: boolea
   return staged.binary === "find" || staged.binary === "fd" || staged.binary === "git grep" || staged.recursive === true;
 }
 
-/** Count standalone unquoted `{` and `}` bash group-brace tokens in a segment (stopping at unquoted `#` comments
- *  and ignoring braces inside quotes or ordinary words like `echo {a,b}` or `}` inside `"}"`). */
-function countStandaloneBraces(segmentText: string, shell: ShellKind): number {
-  const { tokens } = tokenizeSegment(segmentText, shell);
-  let delta = 0;
-  for (const tok of tokens) {
-    if (tok.startsWith("#")) break; // inline comment starts here
-    if (tok === "{") delta++;
-    else if (tok === "}") delta--;
-  }
-  return delta;
-}
-
-/** Strip unquoted bash `# ...` comments (only when `#` starts a word/line, never inside quotes
- *  or mid-word like `${#var}` or `foo#bar`) while preserving newlines as command separators (#1735). */
-function stripBashComments(script: string): string {
-  let out = "";
-  let quote: "'" | '"' | null = null;
-  let atWordStart = true;
-  for (let i = 0; i < script.length; i++) {
-    const ch = script[i]!;
-    if (quote) {
-      if (quote === '"' && ch === "\\" && i + 1 < script.length) {
-        out += script.slice(i, i + 2);
-        i++;
-        continue;
-      }
-      out += ch;
-      if (ch === quote) quote = null;
-      atWordStart = false;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < script.length) {
-      out += script.slice(i, i + 2);
-      i++;
-      atWordStart = false;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ch;
-      atWordStart = false;
-      continue;
-    }
-    if (atWordStart && ch === "#") {
-      while (i < script.length && script[i] !== "\n") i++;
-      if (i < script.length && script[i] === "\n") out += "\n";
-      atWordStart = true;
-      continue;
-    }
-    out += ch;
-    atWordStart = /[\s;&|()]/.test(ch);
-  }
-  return out;
-}
-
 function commandSegments(command: unknown, logger: Logger = log, shell: ShellKind = "bash"): {
   segments: { text: string; conditional: boolean; pipelineStage: boolean; followedByPipe: boolean }[];
   backgroundJob: boolean;
 } {
-  const rawInput = String(command ?? "");
-  // Reuse bash-policy's quote/escape/compound-delimiter/`<<<`-safe heredoc stripper (preserving opener lines),
-  // then strip unquoted `#` comments quote-aware before splitting on `;`/`|`/`\n`.
-  const raw = shell === "bash" ? stripBashComments(stripHeredocBodiesPreservingOpeners(rawInput).stripped) : rawInput;
+  const raw = String(command ?? "");
   const segments: { text: string; conditional: boolean; pipelineStage: boolean; followedByPipe: boolean }[] = [];
   let backgroundJob = false;
   let previousEnd: number | null = null;
-  let fnBraceDepth = 0;
   for (const segment of unquotedSegments(raw, {
     doubleQuoteEscapes: shell !== "powershell",
     backslashEscapes: shell !== "powershell",
@@ -900,29 +858,9 @@ function commandSegments(command: unknown, logger: Logger = log, shell: ShellKin
     if (segment.depth !== 0) continue;
     const text = segment.text.trim();
     if (text.length === 0) continue;
-    const prefixBeforeSeg = raw.slice(previousEnd ?? 0, segment.start).trim();
-    const separator = previousEnd === null ? "" : prefixBeforeSeg;
+    const separator = previousEnd === null ? "" : raw.slice(previousEnd, segment.start).trim();
     previousEnd = segment.start + segment.text.length;
     if (separator === "&") backgroundJob = true;
-    // Skip unquoted full-line comments and bash function-definition bodies (`f() { ... }` / `function f { ... }`)
-    // using token-level `{`/`}` tracking so comments/quotes/word-braces never miscount, while preserving
-    // any top-level commands that follow the closing `}` (#1735).
-    if (text.startsWith("#")) continue;
-    if (fnBraceDepth > 0) {
-      fnBraceDepth = Math.max(0, fnBraceDepth + countStandaloneBraces(text, shell));
-      continue;
-    }
-    const isParenFnHeader =
-      /^\{\s*$|^\{\s/.test(text) &&
-      /(?:^|[;\n])\s*(?:function\s+)?[A-Za-z_]\w*\s*\(\s*\)$/.test(prefixBeforeSeg);
-    if (isParenFnHeader) {
-      fnBraceDepth = Math.max(0, countStandaloneBraces(text, shell));
-      continue;
-    }
-    if (/^function\s+[A-Za-z_]\w*\s*\{(?:\s|$)/.test(text)) {
-      fnBraceDepth = Math.max(0, countStandaloneBraces(text, shell));
-      continue;
-    }
     const isPipe = separator.startsWith("|") && !separator.startsWith("||");
     if (isPipe && segments.length > 0) {
       segments[segments.length - 1]!.followedByPipe = true;
