@@ -9782,7 +9782,9 @@ function evaluatePodmanSandboxRelaxation(
   const { stripped: normalizedKeySource, openIndices, closeIndices } = scanSubshellStructure(normalized);
   const homeMutatedInCmd = /(?:^|[\s;&|(])HOME=/.test(normalized);
   const cdpathSetInCmd = /(?:^|[\s;&|(])CDPATH=/.test(normalized);
-  const dotglobRisk = /\b(?:dotglob|GLOBIGNORE)\b/.test(normalized);
+  // Treat any shell option / indirect variable-assignment primitive as potential dotglob/GLOBIGNORE risk
+  // so `shopt -s dotglob`, `GLOBIGNORE=...`, or `printf -v ...` cannot let `rm -rf *.tmp` match `.pi` (#1733).
+  const dotglobRisk = /\b(?:dotglob|GLOBIGNORE|shopt|printf|eval|declare|typeset|export|local|read|source)\b/.test(normalized);
   const { home, protectedComsRoots, workspaceMountRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
 
   const chainSpans: Array<{ start: number; end: number; separator: string }> = [];
@@ -9937,12 +9939,41 @@ function evaluatePodmanSandboxRelaxation(
       }
       // Validate group-level redirects unconditionally on any stage that closes a subshell,
       // even when the closing stage itself is benign (e.g. `(rm -rf foo && echo done) > .pi/memory/x`).
-      // Normalize attached quoted redirect targets (`>".pi/memory/x"` → `> ".pi/memory/x"`) so
-      // `tokenizeSandboxWords` does not mark the operator itself as quoted (#1733).
+      // Quote-aware split around unquoted redirect operators handles BOTH attached quotes
+      // (`>".pi/memory/x"`) AND adjacent redirects (`>a>.pi/memory/x`) (#1733).
       for (const seg of groupRedirectSegments) {
         const outerIdx = Math.max(0, cwdStack.length - 1 - seg.poppedCount);
         const outerCtx: SandboxCheckCtx = { ...stageCtx, effectiveCwd: cwdStack[outerIdx] ?? null };
-        const normRedirText = seg.text.replace(/(^|\s)([0-9]*(?:>>|>\|?|&>>?|<>|<))(?=["'])/g, "$1$2 ");
+        let normRedirText = "";
+        let q: "'" | '"' | null = null;
+        for (let ri = 0; ri < seg.text.length; ) {
+          const ch = seg.text[ri]!;
+          if (q) {
+            if (q === '"' && ch === "\\" && ri + 1 < seg.text.length) {
+              normRedirText += ch + seg.text[ri + 1]!;
+              ri += 2;
+              continue;
+            }
+            normRedirText += ch;
+            if (ch === q) q = null;
+            ri++;
+            continue;
+          }
+          if (ch === "'" || ch === '"') {
+            q = ch;
+            normRedirText += ch;
+            ri++;
+            continue;
+          }
+          const opMatch = /^([0-9]*(?:>>|>\|?|&>>?|<>|<<?))/.exec(seg.text.slice(ri));
+          if (opMatch) {
+            normRedirText += ` ${opMatch[1]} `;
+            ri += opMatch[1]!.length;
+            continue;
+          }
+          normRedirText += ch;
+          ri++;
+        }
         const groupRedir = filterRedirectsAndValidate(tokenizeSandboxWords(normRedirText), outerCtx);
         if (!groupRedir.ok || groupRedir.filtered.length > 0) {
           return {
@@ -9956,13 +9987,15 @@ function evaluatePodmanSandboxRelaxation(
         priorGitReset = true;
       }
 
-      const cdUpdate = updateCwdFromStage(innerStageKey || stageKey, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
+      const stageForCd = innerStageKey || stageKey;
+      const isNegatedStage = /^\s*(?:\(\s*)*!\s/.test(stageForCd);
+      const cdUpdate = updateCwdFromStage(stageForCd, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
       if (stages.length === 1) {
         // Only trust a `cd` destination for the next chained command when separated by `&&`,
-        // not entered via an `||` fallback branch, and not in a command with `&` backgrounding (#1733).
+        // not negated (`! cd`), not entered via an `||` fallback branch, and not in a command with `&` (#1733).
         if (
           cdUpdate.isSimpleCd &&
-          (hasBackgroundJob || prevSeparator === "||" || (chainSpan.separator !== "" && chainSpan.separator !== "&&"))
+          (isNegatedStage || hasBackgroundJob || prevSeparator === "||" || (chainSpan.separator !== "" && chainSpan.separator !== "&&"))
         ) {
           cwdStack[cwdStack.length - 1] = null;
         } else {
