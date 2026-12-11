@@ -2180,7 +2180,7 @@ function getBashWritesRegexes(
  * inside unquoted (expanding) heredoc bodies. Also collapses unquoted line
  * continuations (`\\\n`) outside single quotes.
  */
-function stripHeredocBodiesPreservingOpeners(
+export function stripHeredocBodiesPreservingOpeners(
   script: string,
 ): { stripped: string; expandedSubs: string[] } {
   if (!script.includes("<<") && !script.includes("\\\n") && !script.includes("\\\r\n")) {

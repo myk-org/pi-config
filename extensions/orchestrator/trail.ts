@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { acquireTokenFileLock } from "../shared/file-lock.js";
-import { REDIRECT_TOKEN, skipToCommandWord, unquotedSegments, type ShellSegment } from "./bash-policy.js";
+import { REDIRECT_TOKEN, skipToCommandWord, stripHeredocBodiesPreservingOpeners, unquotedSegments, type ShellSegment } from "./bash-policy.js";
 import type { ExtensionAPI, ToolAnnotations } from "@earendil-works/pi-coding-agent";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
 import { Type } from "typebox";
@@ -648,12 +648,14 @@ function findOperands(raw: string[], shell: ShellKind): { operands: SearchOperan
   };
 }
 
-function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed?: boolean } {
+function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed?: boolean; recursive?: boolean } {
   if (binary === "find") return findOperands(raw, shell);
   const valueFlags = valueFlagsFor(binary);
   const operands: SearchOperand[] = [];
   let patternFromFlag = false;
+  let recursive = false;
   let endOfOptions = false;
+  const isGrepFamily = binary === "grep" || binary === "egrep" || binary === "fgrep";
   for (let i = 0; i < raw.length; i++) {
     const token = raw[i]!;
     if (REDIRECT_TOKEN.test(token)) {
@@ -677,21 +679,49 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
         ) {
           return { operands, patternFromFlag, failClosed: true };
         }
-        // Walk bundled/attached short flags left-to-right and STOP at the first value-taking flag
-        // so `-etxt` (value `txt`) is NOT mistaken for `-x`, while `-Hx` / `-xecho` / `-Cdir` fail closed (#1735).
+        // Walk bundled/attached short flags left-to-right and STOP at the first value-taking flag:
+        // - `-etxt` / `'-E*.txt'` checks raw `token` (not quote-stripped `value`) for active shell expansion
+        // - `-He md` (value-taking flag at end of bundle) consumes `md` as its value (checking expansion too)
+        // - `-Hx` / `-xecho` / `-Cdir` fail closed (#1735).
         if (!value.startsWith("--") && value.startsWith("-") && value.length > 2) {
+          let bundleConsumesNext = false;
           for (let fi = 1; fi < value.length; fi++) {
             const flagChar = value[fi]!;
             if (flagChar === "x" || flagChar === "X" || flagChar === "C") {
               return { operands, patternFromFlag, failClosed: true };
             }
             if (FD_VALUE_FLAGS.has(`-${flagChar}`)) {
-              const attachedVal = value.slice(fi + 1);
-              if (attachedVal && hasActiveShellExpansion(attachedVal, shell)) {
+              if (fi === value.length - 1) {
+                bundleConsumesNext = true;
+              } else if (hasActiveShellExpansion(token, shell)) {
                 return { operands, patternFromFlag, failClosed: true };
               }
               break;
             }
+          }
+          if (bundleConsumesNext && i + 1 < raw.length) {
+            if (hasActiveShellExpansion(raw[i + 1]!, shell)) {
+              return { operands, patternFromFlag, failClosed: true };
+            }
+            i++;
+            continue;
+          }
+        }
+      }
+      if (isGrepFamily) {
+        if (
+          value === "--recursive" ||
+          value === "--dereference-recursive" ||
+          value === "--directories=recurse" ||
+          ((value === "-d" || value === "--directories") && i + 1 < raw.length && stripOuterQuotes(raw[i + 1]!, shell).value === "recurse")
+        ) {
+          recursive = true;
+        } else if (!value.startsWith("--") && value.startsWith("-") && value.length > 1) {
+          for (let fi = 1; fi < value.length; fi++) {
+            const c = value[fi]!;
+            if (c === "r" || c === "R") { recursive = true; break; }
+            if (c === "d" && value.slice(fi + 1) === "recurse") { recursive = true; break; }
+            if (valueFlags.has(`-${c}`)) break;
           }
         }
       }
@@ -713,10 +743,10 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
     }
     operands.push(parsed);
   }
-  return { operands, patternFromFlag };
+  return { operands, patternFromFlag, recursive };
 }
 
-function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: string; operands: SearchOperand[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean; failClosed?: boolean } | null {
+function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: string; operands: SearchOperand[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean; failClosed?: boolean; recursive?: boolean } | null {
   const first = firstCommand(command, shell);
   if (!first) return null;
   const { tokens: raw, unclosedQuote } = tokenizeSegment(first.trim(), shell);
@@ -764,7 +794,7 @@ function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: s
   // Redirections are plumbing, not operands: `grep -rn E1 .pi/tmp 2>/dev/null` searches `.pi/tmp`.
   if (!SEARCH_BINARIES.has(binary)) return null;
   const parsed = searchOperands(raw.slice(index + 1), binary, shell);
-  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag, unclosedQuote, failClosed: parsed.failClosed === true };
+  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag, unclosedQuote, failClosed: parsed.failClosed === true, recursive: parsed.recursive === true };
 }
 function searchBinary(command: unknown, shell: ShellKind = "bash"): string | null { return searchCommand(command, shell)?.binary ?? null; }
 /** `prefix` with exactly one trailing separator — `/` must not become `//`, which made every
@@ -788,86 +818,81 @@ function dirPrefix(directory: string): string {
  *  Quote-aware: splitting `|` by hand cut `rg 'a|b' /f.ts` in half. The shared splitter marks a
  *  pipeline stage and a `&` job the same way (`backgrounded`), because both run in a subshell, so the
  *  separator is inspected here to tell them apart. */
-/** Strip heredoc body lines (while preserving the opening line intact!) and full-line comments
- *  so both `searchTool()` and `unindexedSearch()` evaluate identical executable command text (#1735). */
-function sanitizeShellForTrail(command: unknown, shell: ShellKind): string {
-  const raw = String(command ?? "");
-  if (shell !== "bash") return raw;
-  const lines = raw.split(/\r?\n/);
-  const out: string[] = [];
-  const pendingDelims: Array<{ delim: string; stripTabs: boolean }> = [];
-  for (const line of lines) {
-    if (pendingDelims.length > 0) {
-      const top = pendingDelims[0]!;
-      const candidate = top.stripTabs ? line.replace(/^\t+/, "") : line;
-      if (candidate === top.delim) pendingDelims.shift();
-      continue; // drop heredoc body line and closing delimiter
-    }
-    if (/^\s*#/.test(line)) continue;
-    out.push(line);
-    // Scan unquoted `<<` / `<<-` heredoc openers on this line without removing the rest of the line.
-    const openerRe = /<<(-?)\s*(?:'([^']+)'|"([^"]+)"|\\([^\s;&|()<>]+)|([^\s;&|()<>'"]+))/g;
-    let m: RegExpExecArray | null;
-    while ((m = openerRe.exec(line)) !== null) {
-      // Ignore `<<<` here-strings
-      if (line[m.index + 2] === "<") continue;
-      const delim = m[2] ?? m[3] ?? m[4] ?? m[5] ?? "";
-      if (delim) pendingDelims.push({ delim, stripTabs: m[1] === "-" });
-    }
-  }
-  // Strip bash function definition bodies (`function name { ... }` / `name() { ... }`)
-  // up to their matching closing `}` while preserving any subsequent top-level commands
-  // (`f() { echo hi; }; rg foo src/` still gets gated) (#1735).
-  const joined = out.join("\n");
-  let stripped = "";
-  const fnDefRe = /(?:^|[;\n])\s*(?:function\s+[A-Za-z_]\w*(?:\s*\(\s*\))?|[A-Za-z_]\w*\s*\(\s*\))\s*\{/g;
-  let cursor = 0;
-  let fnMatch: RegExpExecArray | null;
-  while ((fnMatch = fnDefRe.exec(joined)) !== null) {
-    const startIdx = fnMatch.index;
-    const openBraceIdx = startIdx + fnMatch[0].length - 1;
-    let braceDepth = 1;
-    let q: "'" | '"' | null = null;
-    let bi = openBraceIdx + 1;
-    for (; bi < joined.length && braceDepth > 0; bi++) {
-      const ch = joined[bi]!;
-      if (q) {
-        if (q === '"' && ch === "\\" && bi + 1 < joined.length) { bi++; continue; }
-        if (ch === q) q = null;
-        continue;
-      }
-      if (ch === "\\" && bi + 1 < joined.length) { bi++; continue; }
-      if (ch === "'" || ch === '"') { q = ch; continue; }
-      if (ch === "{") braceDepth++;
-      else if (ch === "}") braceDepth--;
-    }
-    if (braceDepth !== 0) break; // unbalanced — leave intact (fail closed)
-    stripped += joined.slice(cursor, startIdx);
-    cursor = bi;
-    fnDefRe.lastIndex = bi;
-  }
-  stripped += joined.slice(cursor);
-  return stripped;
+/** True when a search binary in a pipeline stage searches the filesystem even with zero path operands
+ *  (`find`, `fd`, `git grep`, or recursive `grep -r`/`-R`/`--recursive`/`--directories=recurse`),
+ *  using parsed options (never raw-text regexes that could match a pattern). */
+function isFilesystemPipelineSearch(staged: { binary: string; recursive?: boolean }): boolean {
+  return staged.binary === "find" || staged.binary === "fd" || staged.binary === "git grep" || staged.recursive === true;
 }
 
-/** True when a search binary in a pipeline stage searches the filesystem even with zero path operands
- *  (`find`, `fd`, `git grep`, or recursive `grep -r`/`-R`/`--recursive`), rather than filtering stdin. */
-function isFilesystemPipelineSearch(binary: string, segmentText: string): boolean {
-  if (binary === "find" || binary === "fd" || binary === "git grep") return true;
-  if (binary === "grep" || binary === "egrep" || binary === "fgrep") {
-    return /(?:^|\s)(?:-[a-zA-Z]*[rR]|--(?:dereference-)?recursive)\b/.test(segmentText);
+/** Count standalone unquoted `{` and `}` bash group-brace tokens in a segment (stopping at unquoted `#` comments
+ *  and ignoring braces inside quotes or ordinary words like `echo {a,b}` or `}` inside `"}"`). */
+function countStandaloneBraces(segmentText: string, shell: ShellKind): number {
+  const { tokens } = tokenizeSegment(segmentText, shell);
+  let delta = 0;
+  for (const tok of tokens) {
+    if (tok.startsWith("#")) break; // inline comment starts here
+    if (tok === "{") delta++;
+    else if (tok === "}") delta--;
   }
-  return false;
+  return delta;
+}
+
+/** Strip unquoted bash `# ...` comments (only when `#` starts a word/line, never inside quotes
+ *  or mid-word like `${#var}` or `foo#bar`) while preserving newlines as command separators (#1735). */
+function stripBashComments(script: string): string {
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  let atWordStart = true;
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i]!;
+    if (quote) {
+      if (quote === '"' && ch === "\\" && i + 1 < script.length) {
+        out += script.slice(i, i + 2);
+        i++;
+        continue;
+      }
+      out += ch;
+      if (ch === quote) quote = null;
+      atWordStart = false;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < script.length) {
+      out += script.slice(i, i + 2);
+      i++;
+      atWordStart = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      atWordStart = false;
+      continue;
+    }
+    if (atWordStart && ch === "#") {
+      while (i < script.length && script[i] !== "\n") i++;
+      if (i < script.length && script[i] === "\n") out += "\n";
+      atWordStart = true;
+      continue;
+    }
+    out += ch;
+    atWordStart = /[\s;&|()]/.test(ch);
+  }
+  return out;
 }
 
 function commandSegments(command: unknown, logger: Logger = log, shell: ShellKind = "bash"): {
   segments: { text: string; conditional: boolean; pipelineStage: boolean; followedByPipe: boolean }[];
   backgroundJob: boolean;
 } {
-  const raw = sanitizeShellForTrail(command, shell);
+  const rawInput = String(command ?? "");
+  // Reuse bash-policy's quote/escape/compound-delimiter/`<<<`-safe heredoc stripper (preserving opener lines),
+  // then strip unquoted `#` comments quote-aware before splitting on `;`/`|`/`\n`.
+  const raw = shell === "bash" ? stripBashComments(stripHeredocBodiesPreservingOpeners(rawInput).stripped) : rawInput;
   const segments: { text: string; conditional: boolean; pipelineStage: boolean; followedByPipe: boolean }[] = [];
   let backgroundJob = false;
   let previousEnd: number | null = null;
+  let fnBraceDepth = 0;
   for (const segment of unquotedSegments(raw, {
     doubleQuoteEscapes: shell !== "powershell",
     backslashEscapes: shell !== "powershell",
@@ -875,9 +900,29 @@ function commandSegments(command: unknown, logger: Logger = log, shell: ShellKin
     if (segment.depth !== 0) continue;
     const text = segment.text.trim();
     if (text.length === 0) continue;
-    const separator = previousEnd === null ? "" : raw.slice(previousEnd, segment.start).trim();
+    const prefixBeforeSeg = raw.slice(previousEnd ?? 0, segment.start).trim();
+    const separator = previousEnd === null ? "" : prefixBeforeSeg;
     previousEnd = segment.start + segment.text.length;
     if (separator === "&") backgroundJob = true;
+    // Skip unquoted full-line comments and bash function-definition bodies (`f() { ... }` / `function f { ... }`)
+    // using token-level `{`/`}` tracking so comments/quotes/word-braces never miscount, while preserving
+    // any top-level commands that follow the closing `}` (#1735).
+    if (text.startsWith("#")) continue;
+    if (fnBraceDepth > 0) {
+      fnBraceDepth = Math.max(0, fnBraceDepth + countStandaloneBraces(text, shell));
+      continue;
+    }
+    const isParenFnHeader =
+      /^\{\s*$|^\{\s/.test(text) &&
+      /(?:^|[;\n])\s*(?:function\s+)?[A-Za-z_]\w*\s*\(\s*\)$/.test(prefixBeforeSeg);
+    if (isParenFnHeader) {
+      fnBraceDepth = Math.max(0, countStandaloneBraces(text, shell));
+      continue;
+    }
+    if (/^function\s+[A-Za-z_]\w*\s*\{(?:\s|$)/.test(text)) {
+      fnBraceDepth = Math.max(0, countStandaloneBraces(text, shell));
+      continue;
+    }
     const isPipe = separator.startsWith("|") && !separator.startsWith("||");
     if (isPipe && segments.length > 0) {
       segments[segments.length - 1]!.followedByPipe = true;
@@ -948,12 +993,15 @@ export function unindexedSearch(
       const rawStagedPaths = staged.binary === "find" || staged.patternFromFlag
         ? staged.operands
         : staged.operands.slice(1);
-      // In a pipeline stage, a lone `-` path operand explicitly reads stdin (not a file named `-`).
+      // In a pipeline stage, a lone `-` path operand explicitly reads stdin (even with `grep -r pat -`).
+      const hadExplicitStdinDash =
+        STDIN_DASH_BINARIES.has(staged.binary) && rawStagedPaths.some((op) => op.value === "-");
       const stagedPaths = STDIN_DASH_BINARIES.has(staged.binary)
         ? rawStagedPaths.filter(op => op.value !== "-")
         : rawStagedPaths;
-      // `find`, `fd`, `git grep`, and `grep -r`/`-R` search the filesystem even without explicit paths.
-      if (stagedPaths.length === 0 && !isFilesystemPipelineSearch(staged.binary, segment.text)) continue;
+      // Only treat zero-path stages as filesystem searches when the command genuinely searches
+      // the filesystem (`find`, `fd`, `git grep`, or recursive `grep` WITHOUT explicit `-` stdin).
+      if (stagedPaths.length === 0 && (hadExplicitStdinDash || !isFilesystemPipelineSearch(staged))) continue;
       // `git -C repo grep …` searches repo, which the stage's own base must reflect.
       let stagedBase = base;
       for (const directory of staged.directories) {
@@ -1173,15 +1221,19 @@ function searchTool(event: any, logger: Logger = log): boolean {
   for (const seg of commandSegments(event?.input?.command, logger, shell).segments) {
     const staged = searchCommand(seg.text, shell);
     if (!staged) continue;
-    if (!seg.pipelineStage || staged.unclosedQuote || staged.failClosed || isFilesystemPipelineSearch(staged.binary, seg.text)) {
-      binary = staged.binary;
-      break;
-    }
-    const rawPaths = staged.patternFromFlag ? staged.operands : staged.operands.slice(1);
+    const rawPaths = staged.binary === "find" || staged.patternFromFlag ? staged.operands : staged.operands.slice(1);
+    const hadExplicitStdinDash =
+      STDIN_DASH_BINARIES.has(staged.binary) && rawPaths.some((op) => op.value === "-");
     const nonStdinPaths = STDIN_DASH_BINARIES.has(staged.binary)
       ? rawPaths.filter((op) => op.value !== "-")
       : rawPaths;
-    if (nonStdinPaths.length > 0) {
+    if (
+      !seg.pipelineStage ||
+      staged.unclosedQuote ||
+      staged.failClosed ||
+      nonStdinPaths.length > 0 ||
+      (!hadExplicitStdinDash && isFilesystemPipelineSearch(staged))
+    ) {
       binary = staged.binary;
       break;
     }
