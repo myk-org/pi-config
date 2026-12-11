@@ -853,6 +853,8 @@ describe("splitBashStatements subshell grouping & allowlist matching (#1733)", (
     for (const blocked of [
       "(cd .pi/tmp && rm -rf scratch) > .pi/memory/pwn.md",
       "(cd .pi/tmp && rm -rf scratch) >\".pi/memory/pwn.md\"",
+      "(cd .pi/tmp && rm -rf scratch) >&.pi/memory/pwn.md",
+      "(cd .pi/tmp && rm -rf scratch) >.pi/tmp/a\\ 2>.pi/memory/pwn.md",
       "(cd .pi/tmp && rm -rf scratch) >.pi/tmp/a>.pi/memory/pwn.md",
       "((cd .pi/tmp && rm -rf scratch) > .pi/memory/pwn.md)",
       "(rm -rf .pi/tmp/scratch && echo done) > .pi/memory/pwn.md",

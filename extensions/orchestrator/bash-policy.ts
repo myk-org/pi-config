@@ -8748,14 +8748,15 @@ function filterRedirectsAndValidate(
   for (let i = 0; i < args.length; i++) {
     const w = args[i]!;
     if (!w.quoted && REDIRECT_TOKEN.test(w.value)) {
-      const bareOp = /^(?:[0-9]*>{1,2}|&>|[0-9]*<>|[0-9]*<)$/.test(w.value);
+      const bareOp = /^(?:&>>|&>|[0-9]*(?:>>|>\||>&|<>|<<|<&|>|<))$/.test(w.value);
       const isReadOnlyInput = /^[0-9]*<(?!>)/.test(w.value);
+      const isFdDupOp = w.value.endsWith(">&");
       let targetWord: SandboxShellWord | null = null;
       if (bareOp) {
         targetWord = args[i + 1] ?? null;
         i += 1;
       } else {
-        const strippedTarget = w.value.replace(/^(?:[0-9]*>{1,2}|&>|[0-9]*<>|[0-9]*<)/, "");
+        const strippedTarget = w.value.replace(/^(?:&>>|&>|[0-9]*(?:>>|>\||>&|<>|<<|<&|>|<))/, "");
         if (strippedTarget && !/^&\d+$/.test(strippedTarget) && strippedTarget !== "/dev/null") {
           targetWord = { ...w, value: strippedTarget };
         }
@@ -8764,7 +8765,10 @@ function filterRedirectsAndValidate(
         if (!targetWord && bareOp) {
           return { ok: false, reason: "redirect missing destination target" };
         }
-        if (targetWord && !/^&\d+$/.test(targetWord.value) && targetWord.value !== "/dev/null") {
+        const isSafeFdDup =
+          targetWord !== null &&
+          ((isFdDupOp && /^(?:\d+|-)$/.test(targetWord.value)) || /^&\d+$/.test(targetWord.value));
+        if (targetWord && !isSafeFdDup && targetWord.value !== "/dev/null") {
           const check = isSandboxTargetSafe(targetWord, ctx);
           if (!check.safe) return { ok: false, reason: `redirect ${check.reason}` };
         }
@@ -9991,7 +9995,7 @@ function evaluatePodmanSandboxRelaxation(
             let di = ri;
             while (di < seg.text.length && seg.text[di]! >= "0" && seg.text[di]! <= "9") di++;
             const afterDigits = seg.text.slice(di);
-            const opAfter = /^(?:>>|>\|?|>&|<>|<<?|<&)/.exec(afterDigits);
+            const opAfter = /^(?:>>|>\||>&|<>|<<|<&|>|<)/.exec(afterDigits);
             if (opAfter) {
               normRedirText += ` ${seg.text.slice(ri, di)}${opAfter[0]} `;
               ri = di + opAfter[0].length;
@@ -10004,7 +10008,7 @@ function evaluatePodmanSandboxRelaxation(
             continue;
           }
           if (ch === ">" || ch === "<" || ch === "&") {
-            const opMatch = /^(?:>>|>\|?|>&|&>>?|<>|<<?|<&)/.exec(seg.text.slice(ri));
+            const opMatch = /^(?:&>>|&>|>>|>\||>&|<>|<<|<&|>|<)/.exec(seg.text.slice(ri));
             if (opMatch) {
               normRedirText += ` ${opMatch[0]} `;
               ri += opMatch[0].length;
