@@ -8748,15 +8748,16 @@ function filterRedirectsAndValidate(
   for (let i = 0; i < args.length; i++) {
     const w = args[i]!;
     if (!w.quoted && REDIRECT_TOKEN.test(w.value)) {
-      const bareOp = /^(?:&>>|&>|[0-9]*(?:>>|>\||>&|<>|<<|<&|>|<))$/.test(w.value);
+      // Heredocs are already stripped upstream, so `<<` is never a live redirect operator here (#1733).
+      const bareOp = /^(?:&>>|&>|[0-9]*(?:>>|>\||>&|<>|<&|>|<))$/.test(w.value);
       const isReadOnlyInput = /^[0-9]*<(?!>)/.test(w.value);
-      const isFdDupOp = w.value.endsWith(">&");
+      const isFdDupOp = /^[0-9]*>&/.test(w.value);
       let targetWord: SandboxShellWord | null = null;
       if (bareOp) {
         targetWord = args[i + 1] ?? null;
         i += 1;
       } else {
-        const strippedTarget = w.value.replace(/^(?:&>>|&>|[0-9]*(?:>>|>\||>&|<>|<<|<&|>|<))/, "");
+        const strippedTarget = w.value.replace(/^(?:&>>|&>|[0-9]*(?:>>|>\||>&|<>|<&|>|<))/, "");
         if (strippedTarget && !/^&\d+$/.test(strippedTarget) && strippedTarget !== "/dev/null") {
           targetWord = { ...w, value: strippedTarget };
         }
