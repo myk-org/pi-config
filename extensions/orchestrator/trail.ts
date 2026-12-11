@@ -640,7 +640,14 @@ function cdBase(current: string, targetRaw: string, logger: Logger, home: string
   }
 }
 
-export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: string, logger: Logger = log, shell: ShellKind = "bash"): boolean {
+export function unindexedSearch(
+  command: unknown,
+  mapPaths: Set<string>,
+  root: string,
+  logger: Logger = log,
+  shell: ShellKind = "bash",
+  mapDirs?: ReadonlySet<string>,
+): boolean {
   const split = commandSegments(command, logger, shell);
   // The home a `~` in THIS command names, or null when the shell's answer cannot be known.
   const home = shellExpandsTilde(String(command ?? "")) ? homedir() : null;
@@ -678,7 +685,7 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
         if (next === null) return false;
         stagedBase = next;
       }
-      if (!exemptSegment(staged, stagedBase, mapPaths, root, logger, home, shell, stagedPaths)) return false;
+      if (!exemptSegment(staged, stagedBase, mapPaths, root, logger, home, shell, stagedPaths, mapDirs)) return false;
       continue;
     }
     const cd = /^cd(?:\s+(.*))?$/.exec(segment.text);
@@ -704,7 +711,7 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
       if (next === null) return false;
       segBase = next;
     }
-    if (!exemptSegment(search, segBase, mapPaths, root, logger, home, shell)) return false;
+    if (!exemptSegment(search, segBase, mapPaths, root, logger, home, shell, undefined, mapDirs)) return false;
   }
   return sawSearch;
 }
@@ -739,12 +746,18 @@ const HAS_PARENT_REF_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 /**
  * Whether a canonically resolved path targets files tracked by Trail:
  *  1. `resolvedPath` is `realRoot` or an ancestor of `realRoot` (searching it walks into the checkout), OR
- *  2. `resolvedPath` lies inside `realRoot` and matches `mapPaths` directly or as an ancestor directory.
+ *  2. `resolvedPath` lies inside `realRoot` and matches `mapPaths` directly, or (when not a regular/non-dir
+ *     file) is an ancestor directory of an entry in `mapPaths` (O(1) via cached `mapDirs` when provided).
  *
  * Every other resolved path (outside checkout, unindexed file/dir, or missing path inside checkout
  * with zero `mapPaths` entries at or beneath it) returns `false` and does not trigger the gate.
  */
-export function targetsTrailMap(resolvedPath: string, realRoot: string, mapPaths: ReadonlySet<string>): boolean {
+export function targetsTrailMap(
+  resolvedPath: string,
+  realRoot: string,
+  mapPaths: ReadonlySet<string>,
+  options?: { mapDirs?: ReadonlySet<string>; isFile?: boolean },
+): boolean {
   const target = resolve(resolvedPath);
   const canonicalRoot = resolve(realRoot);
   if (target === canonicalRoot || canonicalRoot.startsWith(dirPrefix(target))) return true;
@@ -752,6 +765,8 @@ export function targetsTrailMap(resolvedPath: string, realRoot: string, mapPaths
   if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return false;
   const inside = rel.split(sep).join("/");
   if (mapPaths.has(inside)) return true;
+  if (options?.isFile) return false;
+  if (options?.mapDirs) return options.mapDirs.has(inside);
   const prefix = `${inside}/`;
   for (const mapped of mapPaths) {
     if (mapped.startsWith(prefix)) return true;
@@ -805,6 +820,7 @@ function exemptSegment(
   home: string | null,
   shell: ShellKind = "bash",
   explicitPaths?: SearchOperand[],
+  mapDirs?: ReadonlySet<string>,
 ): boolean {
   if (search.unclosedQuote) {
     logger.debug("gate_search_unindexed", { path: "", allowed: false, reason: "unclosed_quote", base });
@@ -838,13 +854,20 @@ function exemptSegment(
     // collapsed lexically by JavaScript realpathSync / path.resolve on Node 22.
     const rawTarget = isAbsolute(expanded) ? expanded : `${dirPrefix(base)}${expanded}`;
     let resolved: string | null = null;
+    let isFile = false;
     try {
-      resolved = realpathSync.native(rawTarget);
+      const real = realpathSync.native(rawTarget);
+      const info = statSync(real);
+      resolved = real;
+      isFile = !info.isDirectory();
     } catch (err) {
       // Unquoted quotes or (in bash) unquoted backslashes mean the shell will rewrite this
       // operand before invoking the search binary, so never grant a missing-path resolution.
+      // `git grep` also treats absent operands as tree-ishes (`HEAD`, `main`) or magic
+      // pathspecs (`:/src`, `:(top)src`), so keep missing `git grep` operands fail-closed.
       const hasUnquotedShellSyntax = operand.quote === null && (shell === "powershell" ? /["']/.test(expanded) : /[\\"']/.test(expanded));
       if (
+        search.binary !== "git grep" &&
         (err as NodeJS.ErrnoException)?.code === "ENOENT" &&
         !expanded.startsWith("~") &&
         !SHELL_META_RE.test(expanded) &&
@@ -855,7 +878,7 @@ function exemptSegment(
       }
     }
     if (resolved === null) return verdict(path, false, "unresolvable");
-    const targeted = targetsTrailMap(resolved, realRoot, mapPaths);
+    const targeted = targetsTrailMap(resolved, realRoot, mapPaths, { mapDirs, isFile });
     return verdict(path, !targeted, targeted ? "targets_trail_map" : "outside_trail_map");
   });
 }
@@ -1190,7 +1213,7 @@ export function createTrailIntegration(options: Options) {
         return { block: true, reason: trailGateReason() };
       }
       if (!searchTool(event, log)) return;
-      if ((tool === "bash" || tool === "powershell") && unindexedSearch(event?.input?.command, state.mapPaths, state.root, log, tool === "powershell" ? "powershell" : "bash")) {
+      if ((tool === "bash" || tool === "powershell") && unindexedSearch(event?.input?.command, state.mapPaths, state.root, log, tool === "powershell" ? "powershell" : "bash", state.mapDirs)) {
         log.debug("gate_allowed", { tool, pathClass: "unindexed_search" });
         return;
       }

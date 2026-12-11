@@ -386,28 +386,35 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
     const sibling = makeTempDir("trail-1735-sibling-");
     const home = makeTempDir("trail-1735-home-");
     const restoreHome = withIsolatedHome(home);
-    const mapPaths = new Set(["src/auth.ts", "src/deleted-indexed.ts", "pkg/removed/index.ts"]);
+    const mapPaths = new Set(["src/auth.ts", "src/deleted-indexed.ts", "pkg/removed/index.ts", "pkg/stale-dir/old.ts"]);
+    const mapDirs = new Set([".", "src", "pkg", "pkg/removed", "pkg/stale-dir"]);
     try {
       mkdirSync(join(root, "src"), { recursive: true });
+      mkdirSync(join(root, "pkg"), { recursive: true });
       writeFileSync(join(root, "src/auth.ts"), "export const auth = 1;\n");
+      // Regular file replacing a previously-mapped directory before Trail refreshes its graph
+      writeFileSync(join(root, "pkg/stale-dir"), "plain file\n");
       mkdirSync(join(home, ".pi/agent/npm/node_modules/pi-orchestrator-config"), { recursive: true });
       mkdirSync(join(home, ".pi/agent/extensions"), { recursive: true });
       symlinkSync(join(root, "src/auth.ts"), join(sibling, "link-auth.ts"));
       symlinkSync(root, join(sibling, "back-link"));
       symlinkSync(join(root, "src/does-not-exist.ts"), join(sibling, "dangling"));
 
-      const predicateCases: Array<[string, boolean, string]> = [
+      const predicateCases: Array<[string, boolean, string, { mapDirs?: ReadonlySet<string>; isFile?: boolean }?]> = [
         [root, true, "checkout root"],
         [dirname(root), true, "ancestor of checkout root"],
         [join(root, "src/auth.ts"), true, "exact mapPath"],
         [join(root, "src"), true, "ancestor dir of mapPath"],
+        [join(root, "src"), true, "ancestor dir via cached mapDirs", { mapDirs }],
         [join(root, "pkg/removed"), true, "missing dir with mapped child"],
+        [join(root, "pkg/stale-dir"), false, "regular file replacing stale mapped dir", { mapDirs, isFile: true }],
         [join(root, "src2"), false, "prefix-similar unindexed dir"],
         [join(root, ".pi/extensions"), false, "missing unindexed internal dir"],
+        [join(root, ".pi/extensions"), false, "missing unindexed internal dir via cached mapDirs", { mapDirs }],
         [join(sibling, "other.ts"), false, "outside checkout"],
       ];
-      for (const [resolvedPath, expected, label] of predicateCases) {
-        assert.equal(trail.targetsTrailMap(resolvedPath, root, mapPaths), expected, `targetsTrailMap: ${label}`);
+      for (const [resolvedPath, expected, label, opts] of predicateCases) {
+        assert.equal(trail.targetsTrailMap(resolvedPath, root, mapPaths, opts), expected, `targetsTrailMap: ${label}`);
       }
 
       const searchCases: Array<[string, boolean, string]> = [
@@ -434,11 +441,15 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         [`rg "unclosed .pi/extensions/`, false, "unclosed quote"],
         [`rg "needle" ""${root}/src/auth.ts`, false, "unquoted quote on missing path"],
         [`rg "needle" .pi/ext\\ensions/`, false, "unquoted escape on missing path"],
+        [`rg "needle" pkg/stale-dir`, true, "regular file replacing stale mapped dir"],
         [`git -C ${root} grep needle`, false, "git -C into checkout"],
+        [`git grep needle HEAD`, false, "git grep tree-ish ref must stay fail-closed"],
+        [`git grep needle -- :/src/auth.ts`, false, "git grep repo-root pathspec must stay fail-closed"],
+        [`git grep needle -- ':(top)src'`, false, "git grep magic pathspec must stay fail-closed"],
         [`rg "needle" .pi/extensions/ | rg "secret" src/auth.ts`, false, "pipeline stage targeting indexed path"],
       ];
       for (const [cmd, expected, label] of searchCases) {
-        assert.equal(trail.unindexedSearch(cmd, mapPaths, root, silentLogger), expected, `unindexedSearch: ${label} (${cmd})`);
+        assert.equal(trail.unindexedSearch(cmd, mapPaths, root, silentLogger, "bash", mapDirs), expected, `unindexedSearch: ${label} (${cmd})`);
       }
     } finally {
       restoreHome();
