@@ -491,24 +491,41 @@ describe("pidash loopback /api/* surface", () => {
     assert.equal(implicitAvail.find((a) => a.name === "e2e-test-planner")?.source, "project");
     assert.deepEqual(implicitAvail.find((a) => a.name === "custom-user-agent")?.tools, ["read", "bash"]);
 
-    // Non-loopback remote caller cannot read arbitrary ?cwd= overrides or private user agents
-    const unrelatedProj = path.join(tmpRoot, "unrelated-private-proj");
-    fs.mkdirSync(path.join(unrelatedProj, ".pi", "agents"), { recursive: true });
-    fs.writeFileSync(
-      path.join(unrelatedProj, ".pi", "agents", "private-agent.md"),
-      "---\nname: private-agent\ndescription: Private project metadata\ntools: bash\n---\n\nBODY\n",
-      "utf8",
-    );
+    // Non-loopback remote caller never sees user or project agents (even for an active session cwd)
     const remoteRes = await invokeRouter(activeRouter, {
-      urlPath: `/api/agents?cwd=${encodeURIComponent(unrelatedProj)}`,
+      urlPath: `/api/agents?cwd=${encodeURIComponent(overrideProj)}`,
       remoteAddress: "100.64.0.10",
       host: "100.64.0.1:19190",
     });
     assert.equal(remoteRes.response.statusCode, 200);
     const remoteAvail = remoteRes.response.json().available as Array<any>;
-    assert.equal(remoteAvail.some((a) => a.name === "private-agent"), false);
+    assert.equal(remoteAvail.some((a) => a.source !== "package"), false);
     assert.equal(remoteAvail.some((a) => a.name === "custom-user-agent"), false);
-    assert.equal(remoteAvail.some((a) => a.name === "e2e-test-planner" && a.source === "package"), true);
+    assert.equal(remoteAvail.find((a) => a.name === "e2e-test-planner")?.source, "package");
+
+    // Nested workspace inside a git repo selects only the nearest .pi/agents (matching orchestrator runtime)
+    const monoRepo = path.join(tmpRoot, "mono-repo");
+    const pkgDir = path.join(monoRepo, "packages", "web");
+    const deepSub = path.join(pkgDir, "src");
+    fs.mkdirSync(monoRepo, { recursive: true });
+    execFileSync("git", ["init", "-q", monoRepo], { env: isolatedGitEnv() });
+    fs.mkdirSync(path.join(monoRepo, ".pi", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(pkgDir, ".pi", "agents"), { recursive: true });
+    fs.mkdirSync(deepSub, { recursive: true });
+    fs.writeFileSync(
+      path.join(monoRepo, ".pi", "agents", "root-only.md"),
+      "---\nname: root-only-agent\ndescription: Root level only\ntools: read\n---\n\nBODY\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, ".pi", "agents", "pkg-override.md"),
+      "---\nname: pkg-only-agent\ndescription: Nearest package agent\ntools: read\n---\n\nBODY\n",
+      "utf8",
+    );
+    const nestedRes = await invokeRouter(router, { urlPath: `/api/agents?cwd=${encodeURIComponent(deepSub)}` });
+    const nestedAvail = nestedRes.response.json().available as Array<any>;
+    assert.equal(nestedAvail.some((a) => a.name === "pkg-only-agent" && a.source === "project"), true);
+    assert.equal(nestedAvail.some((a) => a.name === "root-only-agent"), false);
 
     const projDir = path.join(tmpRoot, "proj-crons");
     fs.mkdirSync(path.join(projDir, ".pi", "cron"), { recursive: true });

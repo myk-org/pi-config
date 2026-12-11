@@ -940,18 +940,27 @@ function resolveUserAgentRootReadOnly(deps: PidashApiDeps): string {
   return path.join(homeDir, ".pi", "agent");
 }
 
-function isRegisteredSessionWorkspace(deps: PidashApiDeps, cwd: string): boolean {
-  const targetReal = tryRealPath(cwd);
-  for (const client of deps.getPiClients().values()) {
-    const s = client?.session;
-    if (!s || !s.active) continue;
-    for (const candidate of [s.cwd, s.projectRoot]) {
-      if (typeof candidate === "string" && candidate && path.isAbsolute(candidate)) {
-        if (tryRealPath(candidate) === targetReal) return true;
+function findNearestProjectAgentsDirBounded(cwd: string): { dir: string; authorizedRoot: string } | null {
+  const resolvedCwd = path.resolve(cwd);
+  const boundary = path.resolve(resolveWorktreeRoot(resolvedCwd));
+  const realBoundary = tryRealPath(boundary);
+  let current = resolvedCwd;
+  while (true) {
+    const realCurrent = tryRealPath(current);
+    if (!isPathContainedInDir(realCurrent, realBoundary)) return null;
+    const candidate = path.join(current, ".pi", "agents");
+    try {
+      if (fs.statSync(candidate).isDirectory()) {
+        return { dir: candidate, authorizedRoot: current };
       }
+    } catch {
+      // ignore missing/unreadable candidate
     }
+    if (realCurrent === realBoundary) return null;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
   }
-  return false;
 }
 
 function collectAvailableAgents(
@@ -966,20 +975,15 @@ function collectAvailableAgents(
     { dir: path.join(packageRoot, "agents"), authorizedRoot: packageRoot, source: "package" },
   ];
 
+  // Never disclose user or project filesystem agent metadata to non-loopback remote callers
   if (!remoteCaller) {
     const userAgentRoot = resolveUserAgentRootReadOnly(deps);
     sources.push({ dir: path.join(userAgentRoot, "agents"), authorizedRoot: userAgentRoot, source: "user" });
-  }
 
-  // On non-loopback remote requests, only expose project agent overrides when cwd matches an active registered session
-  const allowProjectOverrides = !remoteCaller || isRegisteredSessionWorkspace(deps, cwd);
-  if (allowProjectOverrides) {
-    const resolvedCwd = path.resolve(cwd);
-    const mainRoot = resolveMainRootReadOnly(resolvedCwd);
-    if (path.resolve(mainRoot) !== resolvedCwd) {
-      sources.push({ dir: path.join(mainRoot, ".pi", "agents"), authorizedRoot: mainRoot, source: "project" });
+    const nearestProject = findNearestProjectAgentsDirBounded(cwd);
+    if (nearestProject) {
+      sources.push({ dir: nearestProject.dir, authorizedRoot: nearestProject.authorizedRoot, source: "project" });
     }
-    sources.push({ dir: path.join(resolvedCwd, ".pi", "agents"), authorizedRoot: resolvedCwd, source: "project" });
   }
 
   const byName = new Map<string, AvailableAgentSummary>();

@@ -46,7 +46,8 @@ Markdown E2E test plan for live verification against the real running system.
 
 ## Readiness Gate
 
-Exact prerequisites and commands to build, start, and verify the real system is healthy before running cases (e.g., build command, server start, health check, required env/credentials).
+Exact prerequisites and commands to build, start, and verify the real system is healthy before running cases (e.g., build command, server start, health check, required env).
+Note when isolated/containerized execution is required (e.g., untrusted checkouts) and list only the minimal environment variables needed.
 
 ## Dimension Coverage
 
