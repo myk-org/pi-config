@@ -9790,10 +9790,27 @@ function evaluatePodmanSandboxRelaxation(
   const { home, protectedComsRoots, workspaceMountRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
 
   const chainSpans: Array<{ start: number; end: number; separator: string }> = [];
-  const chainSepRe = /\n|;|&&|(?<![<>])&|\|\|/g;
+  const chainSepRe = /\n|;|&&|&|\|\|/g;
   let chainCursor = 0;
   let chainMatch: RegExpExecArray | null;
   while ((chainMatch = chainSepRe.exec(normalized)) !== null) {
+    if (chainMatch[0] === "&") {
+      const prevIdx = chainMatch.index - 1;
+      const prevCh = prevIdx >= 0 ? normalized[prevIdx] : "";
+      const nextCh = normalized[chainMatch.index + 1] ?? "";
+      // Skip `&` only when part of an unescaped redirect (`&>`, `>&`, `<&`):
+      // count backslashes before `prevIdx` so `\<&` / `\>&` stays a background `&` (#1733).
+      if (nextCh === ">") {
+        let bs = 0;
+        for (let bi = prevIdx; bi >= 0 && normalized[bi] === "\\"; bi--) bs++;
+        if (bs % 2 === 0) continue;
+      }
+      if (prevCh === ">" || prevCh === "<") {
+        let bs = 0;
+        for (let bi = prevIdx - 1; bi >= 0 && normalized[bi] === "\\"; bi--) bs++;
+        if (bs % 2 === 0) continue;
+      }
+    }
     if (normalized.slice(chainCursor, chainMatch.index).trim()) {
       chainSpans.push({ start: chainCursor, end: chainMatch.index, separator: chainMatch[0] });
     }
