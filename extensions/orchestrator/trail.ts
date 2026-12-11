@@ -483,9 +483,44 @@ function stripOuterQuotes(raw: string, shell: ShellKind = "bash"): SearchOperand
   return { value: raw, quote: null };
 }
 
-const FIND_STANDALONE_FLAGS = new Set(["-H", "-L", "-P"]);
-const FIND_EXPR_OPS = new Set(["(", ")", "!", ","]);
-const FIND_EXEC_ACTIONS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+const FIND_STANDALONE_FLAGS = new Set(["-H", "-L", "-P", "-x", "-E", "-X", "-s"]);
+// Only `(` and `!` (plus `-...` of length > 1) can start a `find` expression; standalone `,` and
+// `)` before the expression are valid starting-point filenames in GNU `find`.
+const FIND_EXPR_STARTERS = new Set(["(", "!"]);
+const FIND_FAIL_CLOSED_PREDICATES = new Set(["-exec", "-execdir", "-ok", "-okdir", "-files0-from"]);
+const FIND_ONE_ARG_PREDICATES = new Set([
+  "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-lname", "-ilname",
+  "-regex", "-iregex", "-regextype", "-type", "-xtype", "-maxdepth", "-mindepth", "-perm",
+  "-user", "-group", "-uid", "-gid", "-size", "-mtime", "-atime", "-ctime", "-mmin", "-amin",
+  "-cmin", "-newer", "-anewer", "-cnewer", "-samefile", "-inum", "-links", "-fstype",
+  "-printf", "-fprint", "-fprint0", "-fls", "-context", "-used",
+]);
+
+/** True when a raw shell token contains active (unquoted/unescaped) expansion syntax that can
+ *  change argv words or execute subcommands (`$`, backticks, unquoted globs/braces). */
+function hasActiveShellExpansion(raw: string, shell: ShellKind): boolean {
+  const backslashEscapes = shell !== "powershell";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (backslashEscapes && ch === "\\" && i + 1 < raw.length) { i++; continue; }
+      if (!backslashEscapes && ch === "`" && i + 1 < raw.length) { i++; continue; }
+      if (ch === '"') { quote = null; continue; }
+      if (ch === "$" || (backslashEscapes && ch === "`")) return true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (backslashEscapes && ch === "\\" && i + 1 < raw.length) { i++; continue; }
+    if (!backslashEscapes && ch === "`" && i + 1 < raw.length) { i++; continue; }
+    if (SHELL_META_RE.test(ch)) return true;
+  }
+  return false;
+}
 
 /** Decode shell quotes/escapes in a single `find` token for flag and predicate classification. */
 function decodeFindWord(raw: string, shell: ShellKind): string {
@@ -516,11 +551,13 @@ function decodeFindWord(raw: string, shell: ShellKind): string {
 }
 
 /** Parse POSIX/GNU/BSD `find [flags] [starting-points...] [expression]`, collecting only
- *  starting-point paths and staying fail-closed on `-exec`/`-execdir`/`-ok`/`-okdir`. */
-function findOperands(raw: string[], shell: ShellKind): { operands: SearchOperand[]; patternFromFlag: boolean } {
-  const failClosed = (): { operands: SearchOperand[]; patternFromFlag: boolean } => ({
+ *  starting-point paths and marking fail-closed on `-exec`/`-execdir`/`-ok`/`-okdir`/`-files0-from`
+ *  or active shell expansions that can alter which predicate runs. */
+function findOperands(raw: string[], shell: ShellKind): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed: boolean } {
+  const failClosed = (): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed: boolean } => ({
     operands: [{ value: ".", quote: null }],
     patternFromFlag: false,
+    failClosed: true,
   });
   const argv: string[] = [];
   for (let i = 0; i < raw.length; i++) {
@@ -536,12 +573,16 @@ function findOperands(raw: string[], shell: ShellKind): { operands: SearchOperan
   let exprStart = argv.length;
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
+    if (inFlags && hasActiveShellExpansion(token, shell)) {
+      log.debug("find_flag_expansion_fail_closed", { token });
+      return failClosed();
+    }
     const word = decodeFindWord(token, shell);
     if (inFlags) {
       if (word === "--") { inFlags = false; continue; }
-      if (FIND_STANDALONE_FLAGS.has(word) || word.startsWith("-O")) continue;
+      if (FIND_STANDALONE_FLAGS.has(word) || /^-O\d*$/.test(word)) continue;
       if (word === "-D") {
-        if (i + 1 >= argv.length) return failClosed();
+        if (i + 1 >= argv.length || hasActiveShellExpansion(argv[i + 1]!, shell)) return failClosed();
         i++;
         continue;
       }
@@ -551,7 +592,7 @@ function findOperands(raw: string[], shell: ShellKind): { operands: SearchOperan
         continue;
       }
     }
-    if (FIND_EXPR_OPS.has(word) || (word.length > 1 && word.startsWith("-"))) {
+    if (FIND_EXPR_STARTERS.has(word) || (word.length > 1 && word.startsWith("-"))) {
       exprStart = i;
       break;
     }
@@ -559,16 +600,37 @@ function findOperands(raw: string[], shell: ShellKind): { operands: SearchOperan
     operands.push(stripOuterQuotes(token, shell));
   }
   for (let i = exprStart; i < argv.length; i++) {
-    const word = decodeFindWord(argv[i]!, shell);
-    if (FIND_EXEC_ACTIONS.has(word)) {
+    const rawTok = argv[i]!;
+    if (hasActiveShellExpansion(rawTok, shell)) {
+      log.debug("find_expr_expansion_fail_closed", { token: rawTok });
+      return failClosed();
+    }
+    const word = decodeFindWord(rawTok, shell);
+    if (FIND_FAIL_CLOSED_PREDICATES.has(word)) {
       log.debug("find_exec_fail_closed", { action: word });
       return failClosed();
     }
+    const skipArgs = word === "-fprintf"
+      ? 2
+      : FIND_ONE_ARG_PREDICATES.has(word) || /^-newer[aBcm][aBcmt]$/.test(word)
+        ? 1
+        : 0;
+    for (let s = 0; s < skipArgs && i + 1 < argv.length; s++) {
+      const argTok = argv[++i]!;
+      if (hasActiveShellExpansion(argTok, shell)) {
+        log.debug("find_expr_expansion_fail_closed", { token: argTok });
+        return failClosed();
+      }
+    }
   }
-  return operands.length > 0 ? { operands, patternFromFlag: false } : failClosed();
+  return {
+    operands: operands.length > 0 ? operands : [{ value: ".", quote: null }],
+    patternFromFlag: false,
+    failClosed: false,
+  };
 }
 
-function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"): { operands: SearchOperand[]; patternFromFlag: boolean } {
+function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed?: boolean } {
   if (binary === "find") return findOperands(raw, shell);
   const valueFlags = valueFlagsFor(binary);
   const operands: SearchOperand[] = [];
@@ -603,7 +665,7 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
   return { operands, patternFromFlag };
 }
 
-function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: string; operands: SearchOperand[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean } | null {
+function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: string; operands: SearchOperand[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean; failClosed?: boolean } | null {
   const first = firstCommand(command, shell);
   if (!first) return null;
   const { tokens: raw, unclosedQuote } = tokenizeSegment(first.trim(), shell);
@@ -644,14 +706,14 @@ function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: s
       // A bare `grep` subcommand searches; `--grep=x` on another subcommand is a filter.
       if (token.toLowerCase() !== "grep") return null;
       const gitGrep = searchOperands(raw.slice(i + 1), "git grep", shell);
-      return { binary: "git grep", operands: gitGrep.operands, directories, patternFromFlag: gitGrep.patternFromFlag, unclosedQuote };
+      return { binary: "git grep", operands: gitGrep.operands, directories, patternFromFlag: gitGrep.patternFromFlag, unclosedQuote, failClosed: gitGrep.failClosed === true };
     }
     return null;
   }
   // Redirections are plumbing, not operands: `grep -rn E1 .pi/tmp 2>/dev/null` searches `.pi/tmp`.
   if (!SEARCH_BINARIES.has(binary)) return null;
   const parsed = searchOperands(raw.slice(index + 1), binary, shell);
-  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag, unclosedQuote };
+  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag, unclosedQuote, failClosed: parsed.failClosed === true };
 }
 function searchBinary(command: unknown, shell: ShellKind = "bash"): string | null { return searchCommand(command, shell)?.binary ?? null; }
 /** `prefix` with exactly one trailing separator — `/` must not become `//`, which made every
@@ -754,7 +816,7 @@ export function unindexedSearch(
       if (/^cd(\s|$)/.test(segment.text)) continue;
       const staged = searchCommand(segment.text, shell);
       if (!staged) continue;
-      if (staged.unclosedQuote) return false;
+      if (staged.unclosedQuote || staged.failClosed) return false;
       const rawStagedPaths = staged.binary === "find" || staged.patternFromFlag
         ? staged.operands
         : staged.operands.slice(1);
@@ -897,7 +959,7 @@ function resolveMissingPath(absolute: string): string | null {
  * quotes/escapes on missing paths, non-ENOENT errors) keep the gate armed.
  */
 function exemptSegment(
-  search: { binary: string; operands: SearchOperand[]; patternFromFlag: boolean; unclosedQuote: boolean },
+  search: { binary: string; operands: SearchOperand[]; patternFromFlag: boolean; unclosedQuote: boolean; failClosed?: boolean },
   base: string,
   mapPaths: Set<string>,
   root: string,
@@ -907,8 +969,8 @@ function exemptSegment(
   explicitPaths?: SearchOperand[],
   mapDirs?: ReadonlySet<string>,
 ): boolean {
-  if (search.unclosedQuote) {
-    logger.debug("gate_search_unindexed", { path: "", allowed: false, reason: "unclosed_quote", base });
+  if (search.unclosedQuote || search.failClosed) {
+    logger.debug("gate_search_unindexed", { path: "", allowed: false, reason: search.unclosedQuote ? "unclosed_quote" : "fail_closed", base });
     return false;
   }
   // `find` names a path first; a search with `-e`/`-f` has no positional pattern; otherwise the

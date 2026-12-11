@@ -449,12 +449,23 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         [`rg "needle" .pi/extensions/ | rg "secret" src/auth.ts`, false, "pipeline stage targeting indexed path"],
         [`find .pi/extensions -maxdepth 1 -name '*.md' 2>/dev/null | head -5`, true, "find on missing unindexed path with expression predicates"],
         [`find -L .pi/extensions -type f -name '*.ts'`, true, "find with pre-path -L flag on unindexed path"],
+        [`find -x .pi/extensions -name '*.ts'`, true, "find with BSD -x pre-path flag on unindexed path"],
         [`find -P -O3 -D stat -f .pi/extensions -- .pi/other \\( -name '*.md' -o -name '*.ts' \\)`, true, "find with pre-path flags, BSD -f, --, and escaped expression group"],
+        [`find .pi/extensions -name -exec`, true, "find literal -exec argument to -name stays allowed"],
+        [`find .pi/extensions -path '*/-exec' -o -name -okdir`, true, "find literal action names as predicate args stay allowed"],
+        [`cd ${sibling}; find -name '*.ts'`, true, "read-only find with default starting point outside checkout"],
         [`find src -maxdepth 1 -name '*.ts'`, false, "find targeting indexed dir"],
         [`find -name '*.ts'`, false, "find without starting point defaults to checkout root"],
         [`find -f src/auth.ts -name '*.ts'`, false, "find BSD -f targeting indexed file"],
+        [`find .pi/extensions , src/auth.ts`, false, "find standalone comma before expression is a path, not expression start"],
+        [`find .pi/extensions ')' src/auth.ts`, false, "find standalone closing paren before expression is a path, not expression start"],
         [`find .pi/extensions -exec grep needle src/auth.ts {} +`, false, "find with -exec stays fail-closed"],
+        [`find .pi/extensions -name -exec -exec grep needle src/auth.ts {} +`, false, "find with -exec after literal -name -exec stays fail-closed"],
         [`find .pi/extensions -name '*.md' -okdir cat {} ';'`, false, "find with -okdir stays fail-closed"],
+        [`cd ${sibling}; find . -exec grep needle ${root}/src/auth.ts {} +`, false, "find -exec stays fail-closed even from outside checkout"],
+        [`cd ${sibling}; echo hi | find . -exec grep needle ${root}/src/auth.ts {} +`, false, "find -exec in pipeline stage stays fail-closed even from outside checkout"],
+        [`find .pi/extensions -name '*.md' "$ACT" grep needle src/auth.ts {} +`, false, "find with double-quoted variable in expression stays fail-closed"],
+        [`find .pi/extensions -name '*.md' $ACT grep needle src/auth.ts {} +`, false, "find with unquoted variable in expression stays fail-closed"],
       ];
       for (const [cmd, expected, label] of searchCases) {
         assert.equal(trail.unindexedSearch(cmd, mapPaths, root, silentLogger, "bash", mapDirs), expected, `unindexedSearch: ${label} (${cmd})`);
