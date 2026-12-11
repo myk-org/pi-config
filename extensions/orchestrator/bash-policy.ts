@@ -9782,9 +9782,6 @@ function evaluatePodmanSandboxRelaxation(
   const { stripped: normalizedKeySource, openIndices, closeIndices } = scanSubshellStructure(normalized);
   const homeMutatedInCmd = /(?:^|[\s;&|(])HOME=/.test(normalized);
   const cdpathSetInCmd = /(?:^|[\s;&|(])CDPATH=/.test(normalized);
-  // Treat any shell option / indirect variable-assignment primitive as potential dotglob/GLOBIGNORE risk
-  // so `shopt -s dotglob`, `GLOBIGNORE=...`, or `printf -v ...` cannot let `rm -rf *.tmp` match `.pi` (#1733).
-  const dotglobRisk = /\b(?:dotglob|GLOBIGNORE|shopt|printf|eval|declare|typeset|export|local|read|source)\b/.test(normalized);
   const { home, protectedComsRoots, workspaceMountRoots } = buildPodmanProtectedRoots(comsDir, sessionCwd);
 
   const chainSpans: Array<{ start: number; end: number; separator: string }> = [];
@@ -9801,6 +9798,14 @@ function evaluatePodmanSandboxRelaxation(
     chainSpans.push({ start: chainCursor, end: normalized.length, separator: "" });
   }
   const hasBackgroundJob = chainSpans.some((s) => s.separator === "&");
+  // Any multi-statement command, pipeline, inline env assignment (`=`), or `dotglob`/`GLOBIGNORE`
+  // reference disables the root-level non-dotfile glob exemption so neither `shopt`, `GLOBIGNORE`,
+  // nor obfuscated builtins (`p'r'intf -v`, `env ...=...`) can cause `*.tmp` to match `.pi` (#1733).
+  const dotglobRisk =
+    chainSpans.length > 1 ||
+    normalized.includes("|") ||
+    /(?:^|\s)[^\s]*=/.test(normalized) ||
+    /\b(?:dotglob|GLOBIGNORE)\b/.test(normalized);
 
   const initialCwd = normalizeAbsPath(sessionCwd);
   const cwdStack: Array<string | null> = [initialCwd];
@@ -9959,17 +9964,41 @@ function evaluatePodmanSandboxRelaxation(
             ri++;
             continue;
           }
+          // Preserve unquoted backslash escapes (e.g. `\>` in a filename) without splitting (#1733).
+          if (ch === "\\" && ri + 1 < seg.text.length) {
+            normRedirText += ch + seg.text[ri + 1]!;
+            ri += 2;
+            continue;
+          }
           if (ch === "'" || ch === '"') {
             q = ch;
             normRedirText += ch;
             ri++;
             continue;
           }
-          const opMatch = /^([0-9]*(?:>>|>\|?|&>>?|<>|<<?))/.exec(seg.text.slice(ri));
-          if (opMatch) {
-            normRedirText += ` ${opMatch[1]} `;
-            ri += opMatch[1]!.length;
+          // Strictly O(n) redirect-operator splitter: consume optional fd digits only at word start.
+          const atWordStart = ri === 0 || /\s/.test(seg.text[ri - 1]!);
+          if (atWordStart && ch >= "0" && ch <= "9") {
+            let di = ri;
+            while (di < seg.text.length && seg.text[di]! >= "0" && seg.text[di]! <= "9") di++;
+            const afterDigits = seg.text.slice(di);
+            const opAfter = /^(?:>>|>\|?|<>|<<?)/.exec(afterDigits);
+            if (opAfter) {
+              normRedirText += ` ${seg.text.slice(ri, di)}${opAfter[0]} `;
+              ri = di + opAfter[0].length;
+              continue;
+            }
+            normRedirText += seg.text.slice(ri, di);
+            ri = di;
             continue;
+          }
+          if (ch === ">" || ch === "<" || ch === "&") {
+            const opMatch = /^(?:>>|>\|?|&>>?|<>|<<?)/.exec(seg.text.slice(ri));
+            if (opMatch) {
+              normRedirText += ` ${opMatch[0]} `;
+              ri += opMatch[0].length;
+              continue;
+            }
           }
           normRedirText += ch;
           ri++;
@@ -9988,7 +10017,8 @@ function evaluatePodmanSandboxRelaxation(
       }
 
       const stageForCd = innerStageKey || stageKey;
-      const isNegatedStage = /^\s*(?:\(\s*)*!\s/.test(stageForCd);
+      // Match `!` anywhere in unquoted leading tokens (catches `! cd`, `time ! cd`, `time -p ! cd`) (#1733).
+      const isNegatedStage = tokenizeSandboxWords(stageForCd).some((w) => !w.quoted && w.value === "!");
       const cdUpdate = updateCwdFromStage(stageForCd, currentCwd, home, homeMutatedInCmd, cdpathSetInCmd);
       if (stages.length === 1) {
         // Only trust a `cd` destination for the next chained command when separated by `&&`,
