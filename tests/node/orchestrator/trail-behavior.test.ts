@@ -361,7 +361,7 @@ describe("Shell search classification and unindexedSearch exemptions", () => {
         `rg foo "~root/.ssh/config"`,
         `HOME=${root} rg foo ~/.ssh/config`,
         `rg foo ~other/.ssh/config`,
-        `rg foo ${sibling}/back-link/src/missing.ts`,
+        `rg foo ${sibling}/back-link/src/auth.ts`,
         `rg "unclosed .pi/tmp`,
         `rg foo "src/auth.ts"`,
         `rg foo src/*.ts`,

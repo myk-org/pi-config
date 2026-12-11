@@ -399,11 +399,19 @@ const RG_VALUE_FLAGS = new Set([
 /** `-e PATTERN` / `-f FILE` supply the pattern, so EVERY remaining operand is a path. Without this the
  *  first path was discarded as "the pattern" and an indexed search looked patternless. */
 const PATTERN_FLAGS = new Set(["-e", "-f", "--regexp", "--file"]);
+/** Non-path value flags for `fd` (never includes `--base-directory`/`--search-path` so paths cannot hide). */
+const FD_VALUE_FLAGS = new Set([
+  "-e", "--extension", "-t", "--type", "-E", "--exclude", "-d", "--max-depth", "--min-depth",
+  "--exact-depth", "-c", "--color", "-S", "--size", "--changed-within", "--changed-before",
+  "-j", "--threads", "--max-results", "--format", "-o", "--owner",
+]);
+const FD_FAIL_CLOSED_FLAGS = new Set(["-x", "--exec", "-X", "--exec-batch", "-C", "--base-directory", "--search-path"]);
 
 function valueFlagsFor(binary: string): Set<string> {
   if (binary === "rg") return RG_VALUE_FLAGS;
   if (binary === "grep" || binary === "git grep" || binary === "egrep" || binary === "fgrep") return GREP_VALUE_FLAGS;
-  // find/fd/ag/ack: skip nothing, so nothing can be mistaken for a path operand.
+  if (binary === "fd") return FD_VALUE_FLAGS;
+  // find/ag/ack: skip nothing, so nothing can be mistaken for a path operand.
   return new Set<string>();
 }
 
@@ -483,11 +491,171 @@ function stripOuterQuotes(raw: string, shell: ShellKind = "bash"): SearchOperand
   return { value: raw, quote: null };
 }
 
-function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"): { operands: SearchOperand[]; patternFromFlag: boolean } {
+const FIND_STANDALONE_FLAGS = new Set(["-H", "-L", "-P", "-x", "-E", "-X", "-s"]);
+// Only `(` and `!` (plus `-...` of length > 1) can start a `find` expression; standalone `,` and
+// `)` before the expression are valid starting-point filenames in GNU `find`.
+const FIND_EXPR_STARTERS = new Set(["(", "!"]);
+const FIND_FAIL_CLOSED_PREDICATES = new Set(["-exec", "-execdir", "-ok", "-okdir", "-files0-from"]);
+const FIND_ONE_ARG_PREDICATES = new Set([
+  "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-lname", "-ilname",
+  "-regex", "-iregex", "-regextype", "-type", "-xtype", "-maxdepth", "-mindepth", "-perm",
+  "-user", "-group", "-uid", "-gid", "-size", "-mtime", "-atime", "-ctime", "-mmin", "-amin",
+  "-cmin", "-newer", "-anewer", "-cnewer", "-samefile", "-inum", "-links", "-fstype",
+  "-printf", "-fprint", "-fprint0", "-fls", "-context", "-used",
+]);
+
+// Only characters guaranteed never to start a `$` expansion inside double quotes in Bash/POSIX
+// or PowerShell (closing `"`, whitespace, regex group/alternation end `)`/`|`). Everything else
+// after `$` (including Bash `$[...]` arithmetic and PowerShell non-ASCII variables) fails closed.
+const DOUBLE_QUOTE_LITERAL_AFTER_DOLLAR_RE = /^[\s")|]?$/;
+
+/** True when a raw shell token contains active (unquoted/unescaped) expansion syntax that can
+ *  change argv words or execute subcommands (`$`, backticks, unquoted globs/braces). */
+function hasActiveShellExpansion(raw: string, shell: ShellKind): boolean {
+  const backslashEscapes = shell !== "powershell";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (backslashEscapes && ch === "\\" && i + 1 < raw.length) { i++; continue; }
+      if (!backslashEscapes && ch === "`" && i + 1 < raw.length) { i++; continue; }
+      if (ch === '"') { quote = null; continue; }
+      if (
+        (ch === "$" && !DOUBLE_QUOTE_LITERAL_AFTER_DOLLAR_RE.test(raw[i + 1] ?? "")) ||
+        (backslashEscapes && ch === "`")
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (backslashEscapes && ch === "\\" && i + 1 < raw.length) { i++; continue; }
+    if (!backslashEscapes && ch === "`" && i + 1 < raw.length) { i++; continue; }
+    if (SHELL_META_RE.test(ch)) return true;
+  }
+  return false;
+}
+
+/** Decode shell quotes/escapes in a single `find` token for flag and predicate classification. */
+function decodeFindWord(raw: string, shell: ShellKind): string {
+  if (shell === "powershell") return stripOuterQuotes(raw, shell).value;
+  let out = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote === "'") {
+      if (ch === "'") { quote = null; continue; }
+      out += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < raw.length && /["\\$`]/.test(raw[i + 1]!)) {
+        out += raw[++i]!;
+        continue;
+      }
+      if (ch === '"') { quote = null; continue; }
+      out += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "\\" && i + 1 < raw.length) { out += raw[++i]!; continue; }
+    out += ch;
+  }
+  return out;
+}
+
+/** Parse POSIX/GNU/BSD `find [flags] [starting-points...] [expression]`, collecting only
+ *  starting-point paths and marking fail-closed on `-exec`/`-execdir`/`-ok`/`-okdir`/`-files0-from`
+ *  or active shell expansions that can alter which predicate runs. */
+function findOperands(raw: string[], shell: ShellKind): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed: boolean } {
+  const failClosed = (): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed: boolean } => ({
+    operands: [{ value: ".", quote: null }],
+    patternFromFlag: false,
+    failClosed: true,
+  });
+  const argv: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const token = raw[i]!;
+    if (REDIRECT_TOKEN.test(token)) {
+      if (BARE_REDIRECT.test(token)) i++; // `> /dev/null`: drop the destination too
+      continue;
+    }
+    argv.push(token);
+  }
+  const operands: SearchOperand[] = [];
+  let inFlags = true;
+  let exprStart = argv.length;
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (inFlags && hasActiveShellExpansion(token, shell)) {
+      log.debug("find_flag_expansion_fail_closed", { token });
+      return failClosed();
+    }
+    const word = decodeFindWord(token, shell);
+    if (inFlags) {
+      if (word === "--") { inFlags = false; continue; }
+      if (FIND_STANDALONE_FLAGS.has(word) || /^-O\d*$/.test(word)) continue;
+      if (word === "-D") {
+        if (i + 1 >= argv.length || hasActiveShellExpansion(argv[i + 1]!, shell)) return failClosed();
+        i++;
+        continue;
+      }
+      if (word === "-f") {
+        if (i + 1 >= argv.length) return failClosed();
+        operands.push(stripOuterQuotes(argv[++i]!, shell));
+        continue;
+      }
+    }
+    if (FIND_EXPR_STARTERS.has(word) || (word.length > 1 && word.startsWith("-"))) {
+      exprStart = i;
+      break;
+    }
+    inFlags = false;
+    operands.push(stripOuterQuotes(token, shell));
+  }
+  for (let i = exprStart; i < argv.length; i++) {
+    const rawTok = argv[i]!;
+    if (hasActiveShellExpansion(rawTok, shell)) {
+      log.debug("find_expr_expansion_fail_closed", { token: rawTok });
+      return failClosed();
+    }
+    const word = decodeFindWord(rawTok, shell);
+    if (FIND_FAIL_CLOSED_PREDICATES.has(word)) {
+      log.debug("find_exec_fail_closed", { action: word });
+      return failClosed();
+    }
+    const skipArgs = word === "-fprintf"
+      ? 2
+      : FIND_ONE_ARG_PREDICATES.has(word) || /^-newer[aBcm][aBcmt]$/.test(word)
+        ? 1
+        : 0;
+    for (let s = 0; s < skipArgs && i + 1 < argv.length; s++) {
+      const argTok = argv[++i]!;
+      if (hasActiveShellExpansion(argTok, shell)) {
+        log.debug("find_expr_expansion_fail_closed", { token: argTok });
+        return failClosed();
+      }
+    }
+  }
+  return {
+    operands: operands.length > 0 ? operands : [{ value: ".", quote: null }],
+    patternFromFlag: false,
+    failClosed: false,
+  };
+}
+
+function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"): { operands: SearchOperand[]; patternFromFlag: boolean; failClosed?: boolean; recursive?: boolean } {
+  if (binary === "find") return findOperands(raw, shell);
   const valueFlags = valueFlagsFor(binary);
   const operands: SearchOperand[] = [];
   let patternFromFlag = false;
+  let recursive = false;
   let endOfOptions = false;
+  const isGrepFamily = binary === "grep" || binary === "egrep" || binary === "fgrep";
   for (let i = 0; i < raw.length; i++) {
     const token = raw[i]!;
     if (REDIRECT_TOKEN.test(token)) {
@@ -498,16 +666,103 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
     const value = parsed.value;
     if (!endOfOptions) {
       if (value === "--") {
-        // GNU find still parses expressions (`-print`, `-name`, ...) after `--`.
-        if (binary !== "find") endOfOptions = true;
+        endOfOptions = true;
         continue;
       }
-      // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline.
-      if (PATTERN_FLAGS.has(value) || /^-[ef]./.test(value) || /^--(?:regexp|file)=/.test(value)) {
+      if (binary === "fd") {
+        if (
+          FD_FAIL_CLOSED_FLAGS.has(value) ||
+          value.startsWith("--base-directory=") ||
+          value.startsWith("--search-path=") ||
+          value.startsWith("--exec=") ||
+          value.startsWith("--exec-batch=")
+        ) {
+          return { operands, patternFromFlag, failClosed: true };
+        }
+        // Walk bundled/attached short flags left-to-right and STOP at the first value-taking flag:
+        // - `-etxt` / `'-E*.txt'` checks raw `token` (not quote-stripped `value`) for active shell expansion
+        // - `-He md` (value-taking flag at end of bundle) consumes `md` as its value (checking expansion too)
+        // - `-Hx` / `-xecho` / `-Cdir` fail closed (#1735).
+        if (!value.startsWith("--") && value.startsWith("-") && value.length > 2) {
+          let bundleConsumesNext = false;
+          for (let fi = 1; fi < value.length; fi++) {
+            const flagChar = value[fi]!;
+            if (flagChar === "x" || flagChar === "X" || flagChar === "C") {
+              return { operands, patternFromFlag, failClosed: true };
+            }
+            if (FD_VALUE_FLAGS.has(`-${flagChar}`)) {
+              if (fi === value.length - 1) {
+                bundleConsumesNext = true;
+              } else if (hasActiveShellExpansion(token, shell)) {
+                return { operands, patternFromFlag, failClosed: true };
+              }
+              break;
+            }
+          }
+          if (bundleConsumesNext && i + 1 < raw.length) {
+            if (hasActiveShellExpansion(raw[i + 1]!, shell)) {
+              return { operands, patternFromFlag, failClosed: true };
+            }
+            i++;
+            continue;
+          }
+        }
+      }
+      if (isGrepFamily) {
+        const isRecurseAction = (val: string, rawTok: string): boolean =>
+          hasActiveShellExpansion(rawTok, shell) || (val !== "read" && val !== "skip");
+        if (
+          value === "--recursive" ||
+          value === "--dereference-recursive" ||
+          (value.startsWith("--directories=") && isRecurseAction(value.slice("--directories=".length), token)) ||
+          ((value === "-d" || value === "--directories") &&
+            i + 1 < raw.length &&
+            isRecurseAction(stripOuterQuotes(raw[i + 1]!, shell).value, raw[i + 1]!))
+        ) {
+          recursive = true;
+        } else if (!value.startsWith("--") && value.startsWith("-") && value.length > 1) {
+          let bundleConsumesNext = false;
+          for (let fi = 1; fi < value.length; fi++) {
+            const c = value[fi]!;
+            if (c === "e" || c === "f") {
+              patternFromFlag = true;
+              if (fi === value.length - 1) bundleConsumesNext = true;
+              break;
+            }
+            if (c === "r" || c === "R") { recursive = true; continue; }
+            if (c === "d") {
+              if (fi === value.length - 1) {
+                bundleConsumesNext = true;
+                if (i + 1 < raw.length && isRecurseAction(stripOuterQuotes(raw[i + 1]!, shell).value, raw[i + 1]!)) {
+                  recursive = true;
+                }
+              } else if (isRecurseAction(value.slice(fi + 1), token)) {
+                recursive = true;
+              }
+              break;
+            }
+            if (valueFlags.has(`-${c}`)) {
+              if (fi === value.length - 1) bundleConsumesNext = true;
+              break;
+            }
+          }
+          if (bundleConsumesNext && i + 1 < raw.length) {
+            i++;
+            continue;
+          }
+        }
+      }
+      // `-ePATTERN` / `--regexp=PATTERN` carry the pattern inline for grep/rg (NOT `fd`, where `-e` is `--extension`).
+      if (binary !== "fd" && (PATTERN_FLAGS.has(value) || /^-[ef]./.test(value) || /^--(?:regexp|file)=/.test(value))) {
         patternFromFlag = true;
       }
       if (valueFlags.has(value) && i + 1 < raw.length) {
-        // `--iglob x`, `-e PATTERN`: drop the flag's value token (already quote-intact).
+        // For `fd`, fail closed if a value flag's argument contains active shell expansion
+        // (e.g. `fd -e $EXT . .pi/tmp` could word-split an indexed path into argv) (#1735).
+        if (binary === "fd" && hasActiveShellExpansion(raw[i + 1]!, shell)) {
+          return { operands, patternFromFlag, failClosed: true };
+        }
+        // `--iglob x`, `-e PATTERN` (grep/rg), `-e md` (fd): drop the flag's value token (already quote-intact).
         i++;
         continue;
       }
@@ -515,10 +770,10 @@ function searchOperands(raw: string[], binary: string, shell: ShellKind = "bash"
     }
     operands.push(parsed);
   }
-  return { operands, patternFromFlag };
+  return { operands, patternFromFlag, recursive };
 }
 
-function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: string; operands: SearchOperand[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean } | null {
+function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: string; operands: SearchOperand[]; directories: string[]; patternFromFlag: boolean; unclosedQuote: boolean; failClosed?: boolean; recursive?: boolean } | null {
   const first = firstCommand(command, shell);
   if (!first) return null;
   const { tokens: raw, unclosedQuote } = tokenizeSegment(first.trim(), shell);
@@ -559,14 +814,14 @@ function searchCommand(command: unknown, shell: ShellKind = "bash"): { binary: s
       // A bare `grep` subcommand searches; `--grep=x` on another subcommand is a filter.
       if (token.toLowerCase() !== "grep") return null;
       const gitGrep = searchOperands(raw.slice(i + 1), "git grep", shell);
-      return { binary: "git grep", operands: gitGrep.operands, directories, patternFromFlag: gitGrep.patternFromFlag, unclosedQuote };
+      return { binary: "git grep", operands: gitGrep.operands, directories, patternFromFlag: gitGrep.patternFromFlag, unclosedQuote, failClosed: gitGrep.failClosed === true };
     }
     return null;
   }
   // Redirections are plumbing, not operands: `grep -rn E1 .pi/tmp 2>/dev/null` searches `.pi/tmp`.
   if (!SEARCH_BINARIES.has(binary)) return null;
   const parsed = searchOperands(raw.slice(index + 1), binary, shell);
-  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag, unclosedQuote };
+  return { binary, operands: parsed.operands, directories: [], patternFromFlag: parsed.patternFromFlag, unclosedQuote, failClosed: parsed.failClosed === true, recursive: parsed.recursive === true };
 }
 function searchBinary(command: unknown, shell: ShellKind = "bash"): string | null { return searchCommand(command, shell)?.binary ?? null; }
 /** `prefix` with exactly one trailing separator — `/` must not become `//`, which made every
@@ -590,12 +845,19 @@ function dirPrefix(directory: string): string {
  *  Quote-aware: splitting `|` by hand cut `rg 'a|b' /f.ts` in half. The shared splitter marks a
  *  pipeline stage and a `&` job the same way (`backgrounded`), because both run in a subshell, so the
  *  separator is inspected here to tell them apart. */
+/** True when a search binary in a pipeline stage searches the filesystem even with zero path operands
+ *  (`find`, `fd`, `git grep`, or recursive `grep -r`/`-R`/`--recursive`/`--directories=recurse`),
+ *  using parsed options (never raw-text regexes that could match a pattern). */
+function isFilesystemPipelineSearch(staged: { binary: string; recursive?: boolean }): boolean {
+  return staged.binary === "find" || staged.binary === "fd" || staged.binary === "git grep" || staged.recursive === true;
+}
+
 function commandSegments(command: unknown, logger: Logger = log, shell: ShellKind = "bash"): {
-  segments: { text: string; conditional: boolean; pipelineStage: boolean }[];
+  segments: { text: string; conditional: boolean; pipelineStage: boolean; followedByPipe: boolean }[];
   backgroundJob: boolean;
 } {
   const raw = String(command ?? "");
-  const segments: { text: string; conditional: boolean; pipelineStage: boolean }[] = [];
+  const segments: { text: string; conditional: boolean; pipelineStage: boolean; followedByPipe: boolean }[] = [];
   let backgroundJob = false;
   let previousEnd: number | null = null;
   for (const segment of unquotedSegments(raw, {
@@ -608,10 +870,15 @@ function commandSegments(command: unknown, logger: Logger = log, shell: ShellKin
     const separator = previousEnd === null ? "" : raw.slice(previousEnd, segment.start).trim();
     previousEnd = segment.start + segment.text.length;
     if (separator === "&") backgroundJob = true;
+    const isPipe = separator.startsWith("|") && !separator.startsWith("||");
+    if (isPipe && segments.length > 0) {
+      segments[segments.length - 1]!.followedByPipe = true;
+    }
     segments.push({
       text,
       conditional: segment.conditional === true,
-      pipelineStage: separator.startsWith("|") && !separator.startsWith("||"),
+      pipelineStage: isPipe,
+      followedByPipe: false,
     });
   }
   logger.debug("gate_search_segments", { count: segments.length, backgroundJob, command: raw.slice(0, 200) });
@@ -640,7 +907,14 @@ function cdBase(current: string, targetRaw: string, logger: Logger, home: string
   }
 }
 
-export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: string, logger: Logger = log, shell: ShellKind = "bash"): boolean {
+export function unindexedSearch(
+  command: unknown,
+  mapPaths: Set<string>,
+  root: string,
+  logger: Logger = log,
+  shell: ShellKind = "bash",
+  mapDirs?: ReadonlySet<string>,
+): boolean {
   const split = commandSegments(command, logger, shell);
   // The home a `~` in THIS command names, or null when the shell's answer cannot be known.
   const home = shellExpandsTilde(String(command ?? "")) ? homedir() : null;
@@ -662,15 +936,19 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
       if (/^cd(\s|$)/.test(segment.text)) continue;
       const staged = searchCommand(segment.text, shell);
       if (!staged) continue;
-      if (staged.unclosedQuote) return false;
+      if (staged.unclosedQuote || staged.failClosed) return false;
       const rawStagedPaths = staged.binary === "find" || staged.patternFromFlag
         ? staged.operands
         : staged.operands.slice(1);
-      // In a pipeline stage, a lone `-` path operand explicitly reads stdin (not a file named `-`).
+      // In a pipeline stage, a lone `-` path operand explicitly reads stdin (even with `grep -r pat -`).
+      const hadExplicitStdinDash =
+        STDIN_DASH_BINARIES.has(staged.binary) && rawStagedPaths.some((op) => op.value === "-");
       const stagedPaths = STDIN_DASH_BINARIES.has(staged.binary)
         ? rawStagedPaths.filter(op => op.value !== "-")
         : rawStagedPaths;
-      if (stagedPaths.length === 0) continue; // a filter: searches no directory
+      // Only treat zero-path stages as filesystem searches when the command genuinely searches
+      // the filesystem (`find`, `fd`, `git grep`, or recursive `grep` WITHOUT explicit `-` stdin).
+      if (stagedPaths.length === 0 && (hadExplicitStdinDash || !isFilesystemPipelineSearch(staged))) continue;
       // `git -C repo grep …` searches repo, which the stage's own base must reflect.
       let stagedBase = base;
       for (const directory of staged.directories) {
@@ -678,11 +956,15 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
         if (next === null) return false;
         stagedBase = next;
       }
-      if (!exemptSegment(staged, stagedBase, mapPaths, root, logger, home, shell, stagedPaths)) return false;
+      if (!exemptSegment(staged, stagedBase, mapPaths, root, logger, home, shell, stagedPaths, mapDirs)) return false;
+      sawSearch = true;
       continue;
     }
     const cd = /^cd(?:\s+(.*))?$/.exec(segment.text);
     if (cd) {
+      // A `cd` piped into another command (`cd dir | find ...`) runs in its own pipeline subshell
+      // and NEVER changes the subsequent stage's working directory (#1735).
+      if (segment.followedByPipe) continue;
       // A `cd` that only runs when an earlier command succeeded cannot be modelled:
       // `rg foo /tmp && false && cd /tmp; rg secret .` searches the checkout, not /tmp.
       if (segment.conditional) {
@@ -704,7 +986,7 @@ export function unindexedSearch(command: unknown, mapPaths: Set<string>, root: s
       if (next === null) return false;
       segBase = next;
     }
-    if (!exemptSegment(search, segBase, mapPaths, root, logger, home, shell)) return false;
+    if (!exemptSegment(search, segBase, mapPaths, root, logger, home, shell, undefined, mapDirs)) return false;
   }
   return sawSearch;
 }
@@ -736,10 +1018,35 @@ const SHELL_META_RE = /[*?[\]$`{]/;
  *  can never hide a symlink traversal back into the checkout. */
 const HAS_PARENT_REF_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
 
-function isStrictlyOutsideRoot(candidate: string, realRoot: string): boolean {
-  const rel = relative(realRoot, candidate);
-  const outside = rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
-  return outside && candidate !== realRoot && !realRoot.startsWith(dirPrefix(candidate));
+/**
+ * Whether a canonically resolved path targets files tracked by Trail:
+ *  1. `resolvedPath` is `realRoot` or an ancestor of `realRoot` (searching it walks into the checkout), OR
+ *  2. `resolvedPath` lies inside `realRoot` and matches `mapPaths` directly, or (when not a regular/non-dir
+ *     file) is an ancestor directory of an entry in `mapPaths` (O(1) via cached `mapDirs` when provided).
+ *
+ * Every other resolved path (outside checkout, unindexed file/dir, or missing path inside checkout
+ * with zero `mapPaths` entries at or beneath it) returns `false` and does not trigger the gate.
+ */
+export function targetsTrailMap(
+  resolvedPath: string,
+  realRoot: string,
+  mapPaths: ReadonlySet<string>,
+  options?: { mapDirs?: ReadonlySet<string>; isFile?: boolean },
+): boolean {
+  const target = resolve(resolvedPath);
+  const canonicalRoot = resolve(realRoot);
+  if (target === canonicalRoot || canonicalRoot.startsWith(dirPrefix(target))) return true;
+  const rel = relative(canonicalRoot, target);
+  if (rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return false;
+  const inside = rel.split(sep).join("/");
+  if (mapPaths.has(inside)) return true;
+  if (options?.isFile) return false;
+  if (options?.mapDirs) return options.mapDirs.has(inside);
+  const prefix = `${inside}/`;
+  for (const mapped of mapPaths) {
+    if (mapped.startsWith(prefix)) return true;
+  }
+  return false;
 }
 
 /** Resolve an ENOENT target by walking up to its nearest existing ancestor, resolving symlinks
@@ -771,17 +1078,16 @@ function resolveMissingPath(absolute: string): string | null {
 }
 
 /**
- * A search that only touches files this map does not index cannot be answered by
+ * A search that only touches paths outside Trail's map cannot be answered by
  * Trail, so blocking it would force a pointless `trail_*` call. Every path operand
- * must resolve to an unindexed file or empty-of-map directory inside this checkout,
- * or strictly outside the checkout (neither the root nor an ancestor of it). Missing
- * paths whose nearest-existing-ancestor resolution is strictly outside the checkout
- * are exempted (`outside_checkout_missing`); missing paths inside the checkout,
- * dangling symlinks, symlinks targeting the checkout, `..` missing paths, mixed-quote
- * or unquoted-escape missing paths, and shell-metacharacter paths stay fail-closed.
+ * is resolved canonically (or via nearest existing ancestor on ENOENT) and tested
+ * with `targetsTrailMap`: only operands hitting `realRoot`/an ancestor, a mapped
+ * path (or directory above one), or statically unknowable syntax (unclosed quotes,
+ * active shell expansions, `..` over missing paths, dangling symlinks, unquoted
+ * quotes/escapes on missing paths, non-ENOENT errors) keep the gate armed.
  */
 function exemptSegment(
-  search: { binary: string; operands: SearchOperand[]; patternFromFlag: boolean; unclosedQuote: boolean },
+  search: { binary: string; operands: SearchOperand[]; patternFromFlag: boolean; unclosedQuote: boolean; failClosed?: boolean },
   base: string,
   mapPaths: Set<string>,
   root: string,
@@ -789,9 +1095,10 @@ function exemptSegment(
   home: string | null,
   shell: ShellKind = "bash",
   explicitPaths?: SearchOperand[],
+  mapDirs?: ReadonlySet<string>,
 ): boolean {
-  if (search.unclosedQuote) {
-    logger.debug("gate_search_unindexed", { path: "", allowed: false, reason: "unclosed_quote", base });
+  if (search.unclosedQuote || search.failClosed) {
+    logger.debug("gate_search_unindexed", { path: "", allowed: false, reason: search.unclosedQuote ? "unclosed_quote" : "fail_closed", base });
     return false;
   }
   // `find` names a path first; a search with `-e`/`-f` has no positional pattern; otherwise the
@@ -821,48 +1128,63 @@ function exemptSegment(
     // `/tmp/ext/link-into-repo/../auth.ts`) resolves through the symlink rather than being
     // collapsed lexically by JavaScript realpathSync / path.resolve on Node 22.
     const rawTarget = isAbsolute(expanded) ? expanded : `${dirPrefix(base)}${expanded}`;
-    let real: string;
-    let info;
+    let resolved: string | null = null;
+    let isFile = false;
     try {
-      real = realpathSync.native(rawTarget);
-      info = statSync(real);
+      const real = realpathSync.native(rawTarget);
+      const info = statSync(real);
+      resolved = real;
+      isFile = !info.isDirectory();
     } catch (err) {
       // Unquoted quotes or (in bash) unquoted backslashes mean the shell will rewrite this
-      // operand before invoking the search binary, so never grant a missing-path exemption.
+      // operand before invoking the search binary, so never grant a missing-path resolution.
+      // `git grep` also treats absent operands as tree-ishes (`HEAD`, `main`) or magic
+      // pathspecs (`:/src`, `:(top)src`), so keep missing `git grep` operands fail-closed.
       const hasUnquotedShellSyntax = operand.quote === null && (shell === "powershell" ? /["']/.test(expanded) : /[\\"']/.test(expanded));
       if (
+        search.binary !== "git grep" &&
         (err as NodeJS.ErrnoException)?.code === "ENOENT" &&
         !expanded.startsWith("~") &&
         !SHELL_META_RE.test(expanded) &&
         !HAS_PARENT_REF_RE.test(expanded) &&
         !hasUnquotedShellSyntax
       ) {
-        const resolved = resolveMissingPath(resolve(base, expanded));
-        if (resolved !== null && isStrictlyOutsideRoot(resolved, realRoot)) {
-          return verdict(path, true, "outside_checkout_missing");
-        }
+        resolved = resolveMissingPath(resolve(base, expanded));
       }
-      return verdict(path, false, "unresolvable"); // missing or unreadable: keep the gate
     }
-    const rel = relative(realRoot, real);
-    const outside = rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
-    if (outside) return verdict(path, real !== realRoot && !realRoot.startsWith(dirPrefix(real)), "outside_checkout");
-    if (real === realRoot) return verdict(path, false, "checkout_root");
-    const inside = rel.split(sep).join("/");
-    if (mapPaths.has(inside)) return verdict(path, false, "indexed_file");
-    if (info.isFile()) return verdict(path, true, "unindexed_file");
-    if (!info.isDirectory()) return verdict(path, true, "not_a_directory");
-    for (const mapped of mapPaths) {
-      if (mapped === inside || mapped.startsWith(`${inside}/`)) return verdict(path, false, "mapped_beneath");
-    }
-    return verdict(path, true, "map_holds_nothing"); // no retrieval could replace this search
+    if (resolved === null) return verdict(path, false, "unresolvable");
+    const targeted = targetsTrailMap(resolved, realRoot, mapPaths, { mapDirs, isFile });
+    return verdict(path, !targeted, targeted ? "targets_trail_map" : "outside_trail_map");
   });
 }
 function searchTool(event: any, logger: Logger = log): boolean {
   const tool = String(event?.toolName ?? event?.name ?? "").toLowerCase();
   if (["grep", "find", "glob", "search"].includes(tool)) return true;
   if (tool !== "bash" && tool !== "powershell") return false;
-  const binary = searchBinary(event?.input?.command, tool === "powershell" ? "powershell" : "bash");
+  const shell: ShellKind = tool === "powershell" ? "powershell" : "bash";
+  let binary: string | null = null;
+  // Walk sanitized top-level segments (heredoc bodies & comments stripped while keeping opener lines;
+  // function definitions return null from searchCommand() without hiding subsequent top-level searches).
+  for (const seg of commandSegments(event?.input?.command, logger, shell).segments) {
+    const staged = searchCommand(seg.text, shell);
+    if (!staged) continue;
+    const rawPaths = staged.binary === "find" || staged.patternFromFlag ? staged.operands : staged.operands.slice(1);
+    const hadExplicitStdinDash =
+      STDIN_DASH_BINARIES.has(staged.binary) && rawPaths.some((op) => op.value === "-");
+    const nonStdinPaths = STDIN_DASH_BINARIES.has(staged.binary)
+      ? rawPaths.filter((op) => op.value !== "-")
+      : rawPaths;
+    if (
+      !seg.pipelineStage ||
+      staged.unclosedQuote ||
+      staged.failClosed ||
+      nonStdinPaths.length > 0 ||
+      (!hadExplicitStdinDash && isFilesystemPipelineSearch(staged))
+    ) {
+      binary = staged.binary;
+      break;
+    }
+  }
   // Diagnostics, not decoration: a search that slips past here is a gate miss, and
   // this line is the only way to tell a miss from a turn where nothing searched.
   logger.debug("gate_search_classified", { tool, binary });
@@ -1189,7 +1511,7 @@ export function createTrailIntegration(options: Options) {
         return { block: true, reason: trailGateReason() };
       }
       if (!searchTool(event, log)) return;
-      if ((tool === "bash" || tool === "powershell") && unindexedSearch(event?.input?.command, state.mapPaths, state.root, log, tool === "powershell" ? "powershell" : "bash")) {
+      if ((tool === "bash" || tool === "powershell") && unindexedSearch(event?.input?.command, state.mapPaths, state.root, log, tool === "powershell" ? "powershell" : "bash", state.mapDirs)) {
         log.debug("gate_allowed", { tool, pathClass: "unindexed_search" });
         return;
       }

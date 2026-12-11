@@ -379,3 +379,174 @@ describe("Trail savings persistence, build locking, child dirty signals, and wir
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
+
+describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
+  it("blocks only operands targeting realRoot, ancestors, mapPaths, or statically unknowable paths", () => {
+    const root = makeTempDir("trail-1735-root-");
+    const sibling = makeTempDir("trail-1735-sibling-");
+    const home = makeTempDir("trail-1735-home-");
+    const restoreHome = withIsolatedHome(home);
+    const mapPaths = new Set(["src/auth.ts", "src/deleted-indexed.ts", "pkg/removed/index.ts", "pkg/stale-dir/old.ts"]);
+    const mapDirs = new Set([".", "src", "pkg", "pkg/removed", "pkg/stale-dir"]);
+    try {
+      mkdirSync(join(root, "src"), { recursive: true });
+      mkdirSync(join(root, "pkg"), { recursive: true });
+      writeFileSync(join(root, "src/auth.ts"), "export const auth = 1;\n");
+      // Regular file replacing a previously-mapped directory before Trail refreshes its graph
+      writeFileSync(join(root, "pkg/stale-dir"), "plain file\n");
+      mkdirSync(join(home, ".pi/agent/npm/node_modules/pi-orchestrator-config"), { recursive: true });
+      mkdirSync(join(home, ".pi/agent/extensions"), { recursive: true });
+      symlinkSync(join(root, "src/auth.ts"), join(sibling, "link-auth.ts"));
+      symlinkSync(root, join(sibling, "back-link"));
+      symlinkSync(join(root, "src/does-not-exist.ts"), join(sibling, "dangling"));
+
+      const predicateCases: Array<[string, boolean, string, { mapDirs?: ReadonlySet<string>; isFile?: boolean }?]> = [
+        [root, true, "checkout root"],
+        [dirname(root), true, "ancestor of checkout root"],
+        [join(root, "src/auth.ts"), true, "exact mapPath"],
+        [join(root, "src"), true, "ancestor dir of mapPath"],
+        [join(root, "src"), true, "ancestor dir via cached mapDirs", { mapDirs }],
+        [join(root, "pkg/removed"), true, "missing dir with mapped child"],
+        [join(root, "pkg/stale-dir"), false, "regular file replacing stale mapped dir", { mapDirs, isFile: true }],
+        [join(root, "src2"), false, "prefix-similar unindexed dir"],
+        [join(root, ".pi/extensions"), false, "missing unindexed internal dir"],
+        [join(root, ".pi/extensions"), false, "missing unindexed internal dir via cached mapDirs", { mapDirs }],
+        [join(sibling, "other.ts"), false, "outside checkout"],
+      ];
+      for (const [resolvedPath, expected, label, opts] of predicateCases) {
+        assert.equal(trail.targetsTrailMap(resolvedPath, root, mapPaths, opts), expected, `targetsTrailMap: ${label}`);
+      }
+
+      const searchCases: Array<[string, boolean, string]> = [
+        [
+          `rg -L -n -g '*.{ts,js,mjs}' "skill-maintenance" ~/.pi/agent/npm/node_modules/pi-orchestrator-config/ ~/.pi/agent/extensions/ ~/.pi/agent/git/ .pi/extensions/ 2>/dev/null | head -30`,
+          true,
+          "exact #1735 repro with mixed external and missing .pi/extensions/",
+        ],
+        [`rg "needle" .pi/extensions/`, true, "missing internal unindexed path"],
+        [`rg "needle" nonexistent/nested/dir/`, true, "missing nested internal unindexed path"],
+        [`rg "needle" ${sibling} .pi/extensions/`, true, "mixed external and missing internal unindexed paths"],
+        [`rg "needle" src/deleted-indexed.ts`, false, "missing internal path present in mapPaths"],
+        [`rg "needle" pkg/removed`, false, "missing internal dir with mapPaths beneath"],
+        [`rg "needle" src/auth.ts`, false, "existing indexed file"],
+        [`rg "needle" src`, false, "existing indexed dir"],
+        [`rg "needle" .`, false, "checkout root"],
+        [`rg "needle" ..`, false, "ancestor of checkout root"],
+        [`rg "needle" ${sibling}/link-auth.ts`, false, "symlink into checkout targeting indexed file"],
+        [`rg "needle" ${sibling}/back-link/src/deleted-indexed.ts`, false, "symlink into checkout with missing indexed tail"],
+        [`rg "needle" ${sibling}/dangling`, false, "dangling symlink"],
+        [`rg "needle" .pi/missing/../src/auth.ts`, false, "parent traversal over missing path"],
+        [`rg "needle" src/*`, false, "active unquoted glob"],
+        [`rg "needle" "$DIR"`, false, "double-quoted variable expansion"],
+        [`rg "unclosed .pi/extensions/`, false, "unclosed quote"],
+        [`rg "needle" ""${root}/src/auth.ts`, false, "unquoted quote on missing path"],
+        [`rg "needle" .pi/ext\\ensions/`, false, "unquoted escape on missing path"],
+        [`rg "needle" pkg/stale-dir`, true, "regular file replacing stale mapped dir"],
+        [`git -C ${root} grep needle`, false, "git -C into checkout"],
+        [`git grep needle HEAD`, false, "git grep tree-ish ref must stay fail-closed"],
+        [`git grep needle -- :/src/auth.ts`, false, "git grep repo-root pathspec must stay fail-closed"],
+        [`git grep needle -- ':(top)src'`, false, "git grep magic pathspec must stay fail-closed"],
+        [`rg "needle" .pi/extensions/ | rg "secret" src/auth.ts`, false, "pipeline stage targeting indexed path"],
+        [`find .pi/extensions -maxdepth 1 -name '*.md' 2>/dev/null | head -5`, true, "find on missing unindexed path with expression predicates"],
+        [`find -L .pi/extensions -type f -name '*.ts'`, true, "find with pre-path -L flag on unindexed path"],
+        [`find -x .pi/extensions -name '*.ts'`, true, "find with BSD -x pre-path flag on unindexed path"],
+        [`find -P -O3 -D stat -f .pi/extensions -- .pi/other \\( -name '*.md' -o -name '*.ts' \\)`, true, "find with pre-path flags, BSD -f, --, and escaped expression group"],
+        [`find .pi/extensions -name -exec`, true, "find literal -exec argument to -name stays allowed"],
+        [`find .pi/extensions -path '*/-exec' -o -name -okdir`, true, "find literal action names as predicate args stay allowed"],
+        [`find .pi/extensions -regex ".*[.]ts$"`, true, "find double-quoted end-anchored regex stays allowed"],
+        [`cd ${sibling}; find -name '*.ts'`, true, "read-only find with default starting point outside checkout"],
+        [`find src -maxdepth 1 -name '*.ts'`, false, "find targeting indexed dir"],
+        [`find -name '*.ts'`, false, "find without starting point defaults to checkout root"],
+        [`find -f src/auth.ts -name '*.ts'`, false, "find BSD -f targeting indexed file"],
+        [`find .pi/extensions , src/auth.ts`, false, "find standalone comma before expression is a path, not expression start"],
+        [`find .pi/extensions ')' src/auth.ts`, false, "find standalone closing paren before expression is a path, not expression start"],
+        [`find .pi/extensions -exec grep needle src/auth.ts {} +`, false, "find with -exec stays fail-closed"],
+        [`find .pi/extensions -name -exec -exec grep needle src/auth.ts {} +`, false, "find with -exec after literal -name -exec stays fail-closed"],
+        [`find .pi/extensions -name '*.md' -okdir cat {} ';'`, false, "find with -okdir stays fail-closed"],
+        [`cd ${sibling}; find . -exec grep needle ${root}/src/auth.ts {} +`, false, "find -exec stays fail-closed even from outside checkout"],
+        [`cd ${sibling}; echo hi | find . -exec grep needle ${root}/src/auth.ts {} +`, false, "find -exec in pipeline stage stays fail-closed even from outside checkout"],
+        [`find .pi/extensions -name '*.md' "$ACT" grep needle src/auth.ts '{}' +`, false, "find with double-quoted variable in expression stays fail-closed"],
+        [`find .pi/extensions -name '*.md' "$[1+1]" grep needle src/auth.ts '{}' +`, false, "find with Bash arithmetic $[...] expansion stays fail-closed"],
+        [`find .pi/extensions -name '*.md' $ACT grep needle src/auth.ts '{}' +`, false, "find with unquoted variable in expression stays fail-closed"],
+        [`fd -e md . .pi/extensions`, true, "fd -e is extension flag, dot is pattern, path is unindexed"],
+        [`fd -etxt . .pi/extensions`, true, "fd attached -etxt value containing x is not -x exec"],
+        [`fd '-E*.txt' . .pi/extensions`, true, "fd fully quoted attached exclude glob stays allowed"],
+        [`fd -He md . .pi/extensions`, true, "fd bundled trailing value flag consumes its value arg"],
+        [`fd -e ts . src`, false, "fd -e with indexed path stays blocked"],
+        [`fd -x echo . .pi/extensions`, false, "fd -x exec stays fail-closed even on unindexed paths"],
+        [`fd -X echo . .pi/extensions`, false, "fd -X exec-batch stays fail-closed even on unindexed paths"],
+        [`fd -xecho . .pi/extensions`, false, "fd attached -x stays fail-closed"],
+        [`fd -C . . .pi/extensions`, false, "fd -C base-directory stays fail-closed"],
+        [`fd --base-directory=. . .pi/extensions`, false, "fd --base-directory stays fail-closed"],
+        [`fd --search-path=. . .pi/extensions`, false, "fd --search-path stays fail-closed"],
+        [`fd -e $EXT . .pi/extensions`, false, "fd value flag with active shell expansion stays fail-closed"],
+        [`echo hi | find .pi/extensions -name '*.md'`, true, "piped unindexed find sets sawSearch and stays allowed"],
+        [`echo hi | find -name '*.ts'`, false, "piped default-root find stays blocked"],
+      ];
+      for (const [cmd, expected, label] of searchCases) {
+        assert.equal(trail.unindexedSearch(cmd, mapPaths, root, silentLogger, "bash", mapDirs), expected, `unindexedSearch: ${label} (${cmd})`);
+      }
+      assert.equal(
+        trail.unindexedSearch(`find .pi/extensions -name '*.md' "$α" grep needle src/auth.ts '{}' +`, mapPaths, root, silentLogger, "powershell", mapDirs),
+        false,
+        "unindexedSearch: PowerShell non-ASCII double-quoted variable stays fail-closed",
+      );
+    } finally {
+      restoreHome();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(sibling, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("gates piped/chained filesystem searches via tool_call while allowing stdin filters", async () => {
+    const root = makeTempDir("trail-1735-pipe-hook-");
+    try {
+      mkdirSync(join(root, "graft/.graph"), { recursive: true });
+      mkdirSync(join(root, "src"), { recursive: true });
+      mkdirSync(join(root, ".pi/tmp"), { recursive: true });
+      writeFileSync(join(root, "src/auth.ts"), "export const auth = 1;\n");
+      writeFileSync(join(root, "graft/.graph/wiring.json"), JSON.stringify({
+        meta: { nodeCount: 1 },
+        nodes: [{ id: "n1", name: "auth", path: "src/auth.ts" }],
+        edges: [],
+      }));
+      const r = register({
+        worktree: () => root,
+        results: [{ stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "auth", pointer: "src/auth.ts:L1-L1" }] }) }],
+      });
+      const c = await start(r, ctx(root));
+      await r.handlers.get("before_agent_start")![0](
+        { prompt: "locate the authentication implementation", systemPromptOptions: { sections: {} } },
+        c,
+      );
+      const callBash = (command: string) =>
+        r.handlers.get("tool_call")![0]({ toolName: "bash", input: { command } }, c);
+
+      for (const allowed of [
+        `echo hi | grep hi`,
+        `echo hi | grep -r hi -`,
+        `echo hi | find .pi/tmp -name '*.md'`,
+        `echo hi | fd -He md . .pi/tmp`,
+        `echo hi | fd '-E*.txt' . .pi/tmp`,
+      ]) {
+        assert.equal(await callBash(allowed), undefined, `expected allowed: ${allowed}`);
+      }
+      for (const blocked of [
+        `echo hi | find .pi/tmp -exec grep foo src/auth.ts {} +`,
+        `echo hi | find -name '*.ts'`,
+        `echo hi | rg foo src/auth.ts`,
+        `echo hi | git grep auth`,
+        `echo hi | grep -r auth`,
+        `echo hi | grep --directories=recurse auth`,
+        `echo hi | grep -nd recurse -e auth`,
+        `cd .pi/tmp | find -name '*.ts'`,
+      ]) {
+        const res = await callBash(blocked);
+        assert.equal(res?.block, true, `expected blocked: ${blocked}`);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
