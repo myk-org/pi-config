@@ -1123,4 +1123,22 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		await reg.pruneStaleStartup({ inContainer: true });
 		assert.equal(existsSync(otherProjSock), true);
 	});
+
+	it("pruneStaleStartup skips orphan socket deletion when any regular registry file is oversized", async (t) => {
+		if (process.platform === "win32") {
+			t.skip("Unix orphan socket cleanup is POSIX-only");
+			return;
+		}
+		const comsDir = makeShortSocketRoot();
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("p");
+		// Non-listening socket that would return ECONNREFUSED + oversized legacy JSON record
+		const refSock = reg.makeEndpoint("u");
+		writeFileSync(refSock, "");
+		writeFileSync(join(reg.projectAgentsDir("p"), "u.json"), JSON.stringify(makeEntry({ coms_session_id: "u", purpose: "x".repeat(70_000), endpoint: refSock, cwd: comsDir })));
+
+		await reg.pruneStaleStartup();
+		assert.equal(existsSync(refSock), true);
+	});
 });

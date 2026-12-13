@@ -278,32 +278,61 @@ export function probeAlive(endpoint: string, timeoutMs = 500): Promise<boolean> 
 }
 
 /**
- * Definitive dead-socket probe for destructive orphan-socket cleanup (#1748).
- * Returns `true` ONLY on definitive dead signals (`ECONNREFUSED`, `ENOENT`, `ENOTSOCK`).
- * Live connections, timeouts, and transient errors (`EMFILE`, `EACCES`, `EAGAIN`, etc.)
- * return `false` so active peers are never disconnected.
+ * Single non-blocking Unix connect probe returning `"alive"`, `"refused"`, `"dead"`, or `"inconclusive"`.
  */
-export function probeSocketDefinitivelyDead(endpoint: string, timeoutMs = STARTUP_PING_TIMEOUT_MS): Promise<boolean> {
+function probeSocketOnce(endpoint: string, timeoutMs: number): Promise<"alive" | "refused" | "dead" | "inconclusive"> {
 	return new Promise((resolve) => {
 		const sock = net.createConnection({ path: endpoint });
 		let settled = false;
-		const finish = (definitelyDead: boolean) => {
+		const finish = (verdict: "alive" | "refused" | "dead" | "inconclusive") => {
 			if (settled) return;
 			settled = true;
 			try { sock.destroy(); } catch { /* ignore */ }
-			resolve(definitelyDead);
+			resolve(verdict);
 		};
-		const timer = setTimeout(() => finish(false), timeoutMs);
+		const timer = setTimeout(() => finish("inconclusive"), timeoutMs);
 		sock.once("connect", () => {
 			clearTimeout(timer);
-			finish(false);
+			finish("alive");
 		});
 		sock.once("error", (err: NodeJS.ErrnoException) => {
 			clearTimeout(timer);
 			const code = err?.code;
-			finish(code === "ECONNREFUSED" || code === "ENOENT" || code === "ENOTSOCK");
+			if (code === "ECONNREFUSED") finish("refused");
+			else if (code === "ENOENT" || code === "ENOTSOCK") finish("dead");
+			else finish("inconclusive");
 		});
 	});
+}
+
+/**
+ * Definitive dead-socket probe for destructive orphan-socket cleanup (#1748).
+ * Returns `true` ONLY on definitive dead signals (`ECONNREFUSED`, `ENOENT`, `ENOTSOCK`).
+ * On macOS (`darwin`), XNU can return `ECONNREFUSED` when a busy listening socket overflows
+ * `sonewconn()`, so a first `ECONNREFUSED` on a real Unix socket is re-probed after a short
+ * delay before concluding it is dead. Timeouts and transient errors (`EMFILE`, `EACCES`,
+ * `EAGAIN`, etc.) always return `false`.
+ */
+export async function probeSocketDefinitivelyDead(
+	endpoint: string,
+	timeoutMs = STARTUP_PING_TIMEOUT_MS,
+	platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+	const first = await probeSocketOnce(endpoint, timeoutMs);
+	if (first === "dead") return true;
+	if (first !== "refused") return false;
+	if (platform === "darwin") {
+		try {
+			if (fs.lstatSync(endpoint).isSocket()) {
+				await new Promise((r) => setTimeout(r, 50));
+				const second = await probeSocketOnce(endpoint, timeoutMs);
+				return second === "dead" || second === "refused";
+			}
+		} catch (err: unknown) {
+			return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+		}
+	}
+	return true;
 }
 
 /**
@@ -965,6 +994,9 @@ export class ComsRegistry {
 		const projects = this.listProjects();
 		const allEndpoints = new Set<string>();
 		const probeTasks: Array<() => Promise<void>> = [];
+		// Track whether every regular registry record was readable; if any oversized/unreadable
+		// regular file was skipped, we cannot prove an unreferenced socket is orphaned (#1748).
+		let registryScanComplete = true;
 
 		for (const proj of projects) {
 			const agentsDir = this.resolveContainedAgentsDir(proj);
@@ -973,6 +1005,7 @@ export class ComsRegistry {
 			try {
 				files = fs.readdirSync(agentsDir);
 			} catch {
+				registryScanComplete = false;
 				continue;
 			}
 			for (const file of files) {
@@ -983,6 +1016,9 @@ export class ComsRegistry {
 					if (res.reason === "syntax_error" && typeof res.dev === "number" && typeof res.ino === "number") {
 						this.unlinkContainedEntryIfUnchanged(proj, file, res.dev, res.ino);
 					} else {
+						if (res.reason === "file_too_large" || res.reason === "io_error") {
+							registryScanComplete = false;
+						}
 						// Never unlink non-regular files (FIFOs, dirs), symlinks, oversized files, or I/O errors.
 						log.debug("startup_prune_entry_skipped", { project: proj, file, reason: res.reason });
 					}
@@ -1030,11 +1066,11 @@ export class ComsRegistry {
 		}
 
 		// Cleanup orphan sockets (no matching contained registry entry).
-		// Skip inside a verified Podman container: a sandbox mounts only its own project registry
-		// while sharing socketsDir(), so sockets from other host projects are not orphans (#1748).
+		// Skip inside a verified Podman container or whenever any regular registry file was
+		// skipped (e.g. oversized legacy record or I/O error) so live peers never lose sockets (#1748).
 		const socketsDir = this.socketsDir();
 		let socketsReal: string | null = null;
-		if (!inContainer) {
+		if (!inContainer && registryScanComplete) {
 			try {
 				if (fs.statSync(socketsDir).isDirectory()) {
 					socketsReal = fs.realpathSync(socketsDir);
@@ -1069,12 +1105,19 @@ export class ComsRegistry {
 						try {
 							files = fs.readdirSync(ad);
 						} catch {
+							registryScanComplete = false;
 							continue;
 						}
 						for (const f of files) {
 							if (!f.endsWith(".json")) continue;
 							const r = readBoundedRegularJsonFile(path.join(ad, f));
-							if (!r.ok || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) continue;
+							if (!r.ok) {
+								if (r.reason === "file_too_large" || r.reason === "io_error") {
+									registryScanComplete = false;
+								}
+								continue;
+							}
+							if (!r.data || typeof r.data !== "object" || Array.isArray(r.data)) continue;
 							const ep = (r.data as Record<string, unknown>).endpoint;
 							if (typeof ep === "string" && ep) {
 								const containedEp = this.resolveContainedSocketEndpoint(ep);
@@ -1082,35 +1125,48 @@ export class ComsRegistry {
 							}
 						}
 					}
-					// Only unlink an orphan socket when a strict probe confirms a definitive dead signal
-					// (ECONNREFUSED/ENOENT/ENOTSOCK); timeouts and transient errors (EMFILE/EACCES) preserve it (#1748).
-					const orphanParentDead = new Map<string, boolean>();
-					const parentsToProbe = [...new Set(
-						orphanCandidates
-							.filter((c) => !allEndpoints.has(c.parentEndpoint))
-							.map((c) => c.parentEndpoint),
-					)];
-					for (let i = 0; i < parentsToProbe.length; i += PROBE_CONCURRENCY) {
-						await Promise.allSettled(
-							parentsToProbe.slice(i, i + PROBE_CONCURRENCY).map(async (parentEp) => {
-								const safeParent = this.resolveContainedSocketEndpoint(parentEp);
-								if (!safeParent) {
-									orphanParentDead.set(parentEp, false);
-									return;
+					if (registryScanComplete) {
+						// Only unlink an orphan socket when a strict probe confirms BOTH the main socket
+						// and any existing `.ping` sibling are definitively dead (#1748).
+						const orphanParentDead = new Map<string, boolean>();
+						const parentsToProbe = [...new Set(
+							orphanCandidates
+								.filter((c) => !allEndpoints.has(c.parentEndpoint))
+								.map((c) => c.parentEndpoint),
+						)];
+						for (let i = 0; i < parentsToProbe.length; i += PROBE_CONCURRENCY) {
+							await Promise.allSettled(
+								parentsToProbe.slice(i, i + PROBE_CONCURRENCY).map(async (parentEp) => {
+									const safeParent = this.resolveContainedSocketEndpoint(parentEp);
+									if (!safeParent) {
+										orphanParentDead.set(parentEp, false);
+										return;
+									}
+									const mainDead = await probeSocketDefinitivelyDead(safeParent, STARTUP_PING_TIMEOUT_MS);
+									if (!mainDead) {
+										orphanParentDead.set(parentEp, false);
+										return;
+									}
+									const pingPath = `${safeParent}.ping`;
+									if (fs.existsSync(pingPath)) {
+										const pingDead = await probeSocketDefinitivelyDead(pingPath, STARTUP_PING_TIMEOUT_MS);
+										orphanParentDead.set(parentEp, pingDead);
+										return;
+									}
+									orphanParentDead.set(parentEp, true);
+								}),
+							);
+						}
+						for (const { sp, parentEndpoint, dev, ino } of orphanCandidates) {
+							if (allEndpoints.has(parentEndpoint)) continue;
+							if (orphanParentDead.get(parentEndpoint) !== true) continue;
+							try {
+								const st = fs.lstatSync(sp);
+								if (!st.isSymbolicLink() && !st.isDirectory() && st.dev === dev && st.ino === ino) {
+									fs.unlinkSync(sp);
 								}
-								orphanParentDead.set(parentEp, await probeSocketDefinitivelyDead(safeParent, STARTUP_PING_TIMEOUT_MS));
-							}),
-						);
-					}
-					for (const { sp, parentEndpoint, dev, ino } of orphanCandidates) {
-						if (allEndpoints.has(parentEndpoint)) continue;
-						if (orphanParentDead.get(parentEndpoint) !== true) continue;
-						try {
-							const st = fs.lstatSync(sp);
-							if (!st.isSymbolicLink() && !st.isDirectory() && st.dev === dev && st.ino === ino) {
-								fs.unlinkSync(sp);
-							}
-						} catch { /* ignore */ }
+							} catch { /* ignore */ }
+						}
 					}
 				}
 			} catch {
