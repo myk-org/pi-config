@@ -134,8 +134,8 @@ def test_malformed_settings_debug_logs_omit_file_values(
     assert all(r.exc_info is None for r in failed)
 
 
-def test_jsonc_block_comments_trailing_comma_parses(_isolated_settings: Path) -> None:
-    """`//`, single/multi-line `/* */` comments and a trailing comma all parse (E2E T02, Qodo #1766)."""
+def test_jsonc_block_comments_parse(_isolated_settings: Path) -> None:
+    """`//`, single-line and multi-line `/* */` comments all parse (E2E T02, Qodo #1766)."""
     pi_dir = _isolated_settings / ".pi"
     pi_dir.mkdir()
     (pi_dir / "pi-config-settings.json").write_text(
@@ -145,7 +145,7 @@ def test_jsonc_block_comments_trailing_comma_parses(_isolated_settings: Path) ->
   /* single-line block comment */
   /* multi-line
      block comment */
-  "coms_max_hops": 9,
+  "coms_max_hops": 9
 }
 """,
         encoding="utf-8",
@@ -195,41 +195,34 @@ def test_block_comment_does_not_merge_split_tokens(_isolated_settings: Path) -> 
     assert get_setting("dco", cwd=_isolated_settings) is False
 
 
-def test_hash_comment_with_glob_pattern_does_not_open_block_comment(_isolated_settings: Path) -> None:
-    """A `#` comment containing a glob `/*` must be stripped whole, not treated as a block-comment opener."""
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # A `#` line comment is not JSONC: the whole file is rejected, never half-parsed.
+        '{\n  # exclude src/*.py\n  "dco": true\n}\n',
+        # `/*` inside a `#` comment must not open a block comment either — rejection is whole-file.
+        '{\n  # glob src/*.py\n  "dco": true,\n  /* real block comment */\n  "coms_max_hops": 8\n}\n',
+    ],
+)
+def test_hash_comment_settings_rejected_matching_ts(_isolated_settings: Path, raw: str) -> None:
+    """`#` comments are rejected (TS `project-settings.ts` parity), falling back to defaults."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(raw, encoding="utf-8")
+    assert get_setting("dco", cwd=_isolated_settings) is False
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 5
+
+
+def test_trailing_comma_settings_rejected_matching_ts(_isolated_settings: Path) -> None:
+    """Trailing commas are rejected cleanly (TS `project-settings.ts`, `podman-peer-image.mjs`,
+    `statuspage.py`, `backup-failover.ts` parity), falling back to defaults without crashing."""
     pi_dir = _isolated_settings / ".pi"
     pi_dir.mkdir()
     (pi_dir / "pi-config-settings.json").write_text(
-        """{
-  # exclude src/*.py
-  "dco": true,
-  "coms_max_hops": 9
-}
-""",
+        '{\n  "dco": true,\n}\n',
         encoding="utf-8",
     )
-    assert get_setting("dco", cwd=_isolated_settings) is True
-    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 9
-
-
-def test_hash_comment_with_glob_before_block_comment_preserves_intervening_settings(
-    _isolated_settings: Path,
-) -> None:
-    """`/*` inside a `#` comment must not swallow settings up to the next `*/` (Qodo #1766)."""
-    pi_dir = _isolated_settings / ".pi"
-    pi_dir.mkdir()
-    (pi_dir / "pi-config-settings.json").write_text(
-        """{
-  # glob src/*.py
-  "dco": true,
-  /* real block comment */
-  "coms_max_hops": 8
-}
-""",
-        encoding="utf-8",
-    )
-    assert get_setting("dco", cwd=_isolated_settings) is True
-    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 8
+    assert get_setting("dco", cwd=_isolated_settings) is False
 
 
 def test_unterminated_block_comment_falls_back_without_leaking_values(
@@ -346,37 +339,35 @@ def test_corrupt_legacy_is_refused(
 
 
 @pytest.mark.parametrize(
-    "error_kind",
-    ["lark_error", "json_library_exception", "parser_exception"],
+    "error",
+    [ValueError("boom"), RecursionError("deep"), MemoryError("oom")],
 )
-def test_migrate_legacy_settings_treats_commentjson_lark_errors_as_corrupt(
+def test_migrate_legacy_settings_handles_roundtrip_errors_without_commentjson(
     _isolated_settings: Path,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
-    error_kind: str,
+    error: Exception,
 ) -> None:
-    """Every commentjson/lark parse error kind must read as corrupt (#1765), never raise."""
-    # Imported inside the test so this module never pulls commentjson/lark in at collection time.
-    import commentjson
-    from lark.exceptions import LarkError
+    """A payload round-trip failure of any kind reads as corrupt (#1765), never raises."""
+    monkeypatch.setitem(sys.modules, "commentjson", None)
+    monkeypatch.setitem(sys.modules, "lark", None)
+    monkeypatch.setitem(sys.modules, "lark.exceptions", None)
 
     pi_dir = _isolated_settings / ".pi"
     pi_dir.mkdir()
     legacy = pi_dir / LEGACY_SETTINGS_FILENAME
     legacy.write_text(json.dumps({"internal_operations_model": "from-jsonc"}), encoding="utf-8")
 
-    error: Exception
-    if error_kind == "lark_error":
-        error = LarkError("unexpected token")
-    elif error_kind == "json_library_exception":
-        error = commentjson.JSONLibraryException(ValueError("boom"))
-    else:
-        error = commentjson.ParserException(ValueError("boom"))
+    real_loads = json.loads
+    calls = {"n": 0}
 
-    def _raising_loads(_text: str) -> dict[str, object]:
-        raise error
+    def loads_first_call_only(text: str) -> dict[str, object]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return real_loads(text)  # _read_legacy_settings parses the legacy file fine
+        raise error  # _migrate_legacy_settings payload verification round-trip
 
-    monkeypatch.setattr(commentjson, "loads", _raising_loads)
+    monkeypatch.setattr(settings_commands.json, "loads", loads_first_call_only)
 
     with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
         settings_commands._migrate_legacy_settings(pi_dir, scope="project")
@@ -737,20 +728,31 @@ def test_malformed_global_settings_falls_back_to_default(_isolated_settings: Pat
     assert json.loads(result.stdout) == {"coms_max_hops": 5}
 
 
-def test_commented_json_settings_fall_back_to_commentjson(
+def test_commented_json_settings_parse_without_commentjson(
     _isolated_settings: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """`//` and `/* */` comments parse via the stdlib stripper — commentjson/lark never load."""
     pi_dir = _isolated_settings / ".pi"
     pi_dir.mkdir()
     (pi_dir / "pi-config-settings.json").write_text(
-        '{\n  // comment triggers commentjson fallback\n  "coms_max_hops": 8\n}\n',
+        """{
+  // line comment
+  "dco": true,
+  /* single-line block comment */
+  /* multi-line
+     block comment */
+  "coms_max_hops": 8
+}
+""",
         encoding="utf-8",
     )
-    monkeypatch.delitem(sys.modules, "commentjson", raising=False)
+    monkeypatch.setitem(sys.modules, "commentjson", None)
+    monkeypatch.setitem(sys.modules, "lark", None)
+    monkeypatch.setitem(sys.modules, "lark.exceptions", None)
 
     assert get_setting("coms_max_hops", cwd=_isolated_settings) == 8
-    assert "commentjson" in sys.modules
+    assert get_setting("dco", cwd=_isolated_settings) is True
 
 
 def test_retired_settings_keys_are_ignored_without_error(_isolated_settings: Path) -> None:

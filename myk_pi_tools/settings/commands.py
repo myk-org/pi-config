@@ -64,11 +64,28 @@ def _read_legacy_bytes(legacy: Path) -> bytes | None:
         return fh.read()
 
 
-def _strip_json_comments(text: str, *, allow_hash: bool = False) -> str:
-    """Drop `//` and `/* */` comments (plus `#` line comments when `allow_hash=True`) outside strings.
+_MAX_SETTINGS_NESTING_DEPTH = 64
 
-    Replaces `/* */` with a space so adjacent tokens cannot merge. Raises ValueError on an
-    unterminated block comment, so a broken legacy file counts as corrupt.
+
+def _exceeds_max_depth(obj: Any, max_depth: int = _MAX_SETTINGS_NESTING_DEPTH) -> bool:
+    """Iterative nesting-depth guard against deeply nested JSON payloads."""
+    stack: list[tuple[Any, int]] = [(obj, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        if isinstance(current, dict):
+            stack.extend((v, depth + 1) for v in current.values())
+        elif isinstance(current, list):
+            stack.extend((v, depth + 1) for v in current)
+    return False
+
+
+def _strip_json_comments(text: str) -> str:
+    """Drop // and /* */ comments outside strings (matches TS strip-json-comments).
+
+    Replaces /* */ with a space so adjacent tokens cannot merge. Raises ValueError on an
+    unterminated block comment.
     """
     out: list[str] = []
     i, n = 0, len(text)
@@ -86,7 +103,7 @@ def _strip_json_comments(text: str, *, allow_hash: bool = False) -> str:
                     j += 1
             out.append(text[i:j])
             i = j
-        elif text.startswith("//", i) or (allow_hash and ch == "#"):
+        elif text.startswith("//", i):
             end = text.find("\n", i)
             i = n if end == -1 else end
         elif text.startswith("/*", i):
@@ -125,7 +142,7 @@ def _read_legacy_settings(legacy: Path) -> tuple[dict[str, Any], bytes] | None:
     except (ValueError, RecursionError, MemoryError):
         _warn_legacy_once("corrupt", "settings_legacy_jsonc_corrupt", legacy)
         return None
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or _exceeds_max_depth(raw):
         _warn_legacy_once("corrupt", "settings_legacy_jsonc_corrupt", legacy)
         return None
     return raw, raw_bytes
@@ -162,18 +179,6 @@ def _legacy_tracked(directory: Path, legacy: Path) -> bool:
         return bool(result.stdout.strip())
     log.warning("settings_legacy_jsonc_git_check_failed path=%s fallback=not migrated", legacy)
     return True
-
-
-def _loads_commentjson(text: str) -> Any:
-    """Lazily parse JSONC via commentjson, normalizing parser errors to ValueError."""
-    import commentjson
-    from lark.exceptions import LarkError
-
-    try:
-        return commentjson.loads(_strip_json_comments(text, allow_hash=True))
-    except (ValueError, commentjson.JSONLibraryException, commentjson.ParserException, LarkError) as exc:
-        # Drop the cause chain so parser diagnostics containing raw file text cannot leak.
-        raise ValueError(f"commentjson parse failed ({type(exc).__name__})") from None
 
 
 def _migrate_legacy_settings(settings_dir: Path, scope: str = "project") -> None:
@@ -218,10 +223,9 @@ def _migrate_legacy_settings(settings_dir: Path, scope: str = "project") -> None
         # `1e400` parses to inf and dumps to `Infinity`, which is not JSON — the Node reader would
         # fall back to an empty object and lose every other setting in the file.
         payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
-        # Refuse anything the `.json` reader itself cannot parse: commentjson recurses per nesting
-        # level, so a deeply nested file would crash the next resolution instead of resolving.
-        _loads_commentjson(payload)
-    except (ValueError, RecursionError):
+        # Verify the serialized payload round-trips cleanly through the standard JSON parser.
+        json.loads(payload)
+    except (ValueError, RecursionError, MemoryError):
         _warn_legacy_once("corrupt", "settings_legacy_jsonc_corrupt", legacy)
         return
 
@@ -577,7 +581,7 @@ def _coerce_file_value(key: str, meta: dict[str, Any], raw: dict[str, Any]) -> A
 
 
 def _read_settings_raw(path: Path) -> dict[str, Any] | None:
-    """Read and parse a settings file as JSON, falling back to commentjson for JSONC."""
+    """Read and parse a settings file as JSON, falling back to stripping JSONC comments."""
     if not path.is_file():
         return None
     try:
@@ -589,16 +593,21 @@ def _read_settings_raw(path: Path) -> dict[str, Any] | None:
         raw = json.loads(text)
     except json.JSONDecodeError:
         try:
-            raw = _loads_commentjson(text)
-        except (ValueError, RecursionError) as exc:
+            raw = json.loads(_strip_json_comments(text))
+        except (ValueError, RecursionError, MemoryError) as exc:
             # Log path and error class only — exception args and tracebacks can contain settings values.
             log.debug("settings_file_parse_failed path=%s error=%s", path, type(exc).__name__)
             return None
-    except (ValueError, RecursionError) as exc:
+    except (ValueError, RecursionError, MemoryError) as exc:
         # Log path and error class only — exception args and tracebacks can contain settings values.
         log.debug("settings_file_parse_failed path=%s error=%s", path, type(exc).__name__)
         return None
-    return raw if isinstance(raw, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    if _exceeds_max_depth(raw):
+        log.debug("settings_file_parse_failed path=%s error=%s", path, "MaxDepthExceeded")
+        return None
+    return raw
 
 
 def _coerce_settings_dict(raw: dict[str, Any]) -> dict[str, Any]:
