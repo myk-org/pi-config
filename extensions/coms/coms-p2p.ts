@@ -50,7 +50,7 @@ import { Worker } from "node:worker_threads";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { setLogFilePrefix } from "../shared/file-logger.js";
-import { ComsRegistry, MAX_REGISTRY_ENTRY_BYTES, fitRegistryEntry, isRegistryEntryAlive, isValidProjectNamespace, parseRegistryWorkload, probeAlive, probeStaleSocket, readBoundedRegularJsonFile, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
+import { ComsRegistry, fitRegistryEntry, isRegistryEntryAlive, isValidProjectNamespace, parseRegistryWorkload, probeAlive, probeStaleSocket, readBoundedRegularJsonFile, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
 import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon } from "./coms-registry-core.js";
 import { isUserMessageDuringInbound, computeMixedTurn } from "./mixed-turn.js";
 import { buildQueuePreview, clearLocalQueue, type QueueRecoveryItem, type QueueRecoveryPreview } from "./queue-recovery.js";
@@ -3615,10 +3615,31 @@ export function createComsPeerRuntime(
 		let registryFile: string;
 		let normalizedPurpose = purpose;
 		try {
-			// Reserve soft purpose headroom at startup so subsequent live heartbeat/workload
-			// fields fit without re-truncating, while keeping the full 64 KiB hard limit (#1748).
-			registryFile = registry.writeEntryAtomic(entry, project, ComsRegistry.STARTUP_PURPOSE_HEADROOM_BYTES);
-			normalizedPurpose = fitRegistryEntry(entry, MAX_REGISTRY_ENTRY_BYTES, ComsRegistry.STARTUP_PURPOSE_HEADROOM_BYTES).entry.purpose;
+			// Fit against the worst-case live snapshot shape (including heartbeat_at, busy,
+			// queue_depth, context_used_pct, and workload) so a peer never starts only to fail
+			// every subsequent writeLiveRegistry() heartbeat (#1748).
+			const liveProbe: RegistryEntry = {
+				...entry,
+				context_used_pct: 100,
+				queue_depth: 999_999,
+				busy: true,
+				heartbeat_at: entry.started_at,
+				workload: { agents: 999_999, tasks: 999_999, crons: 999_999 },
+			};
+			const liveFit = fitRegistryEntry(liveProbe);
+			const startupEntry: RegistryEntry = liveFit.truncated
+				? { ...entry, purpose: liveFit.entry.purpose }
+				: entry;
+			if (liveFit.truncated) {
+				log.warn("coms_registry_entry_purpose_truncated", {
+					project,
+					sessionId: entry.coms_session_id,
+					originalLength: entry.purpose.length,
+					truncatedLength: liveFit.entry.purpose.length,
+				});
+			}
+			registryFile = registry.writeEntryAtomic(startupEntry, project);
+			normalizedPurpose = startupEntry.purpose;
 		} catch (err) {
 			ctx.ui?.notify?.(`📡 coms: registry write failed — ${err instanceof Error ? err.message : String(err)}`, "error");
 			// Close main server, destroy accepted sockets, and unlink endpoint synchronously

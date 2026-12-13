@@ -11,7 +11,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, sy
 import { dirname, join } from "node:path";
 
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
-import { ComsRegistry, MAX_REGISTRY_ENTRY_BYTES, fitRegistryEntry, isRegistryEntryAlive, isVerifiedComsContainer, type RegistryEntry } from "../../../extensions/coms/coms-registry.js";
+import { ComsRegistry, MAX_REGISTRY_ENTRY_BYTES, isRegistryEntryAlive, isVerifiedComsContainer, type RegistryEntry } from "../../../extensions/coms/coms-registry.js";
 import { registerComs as registerComsWrapper } from "../../../extensions/coms/coms-wrapper.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
@@ -471,11 +471,30 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		}
 	});
 
-	it("accepts startup records between soft headroom and the 64 KiB hard limit", () => {
-		const entry = makeEntry({ model: "m".repeat(64_500), purpose: "" });
-		const fitted = fitRegistryEntry(entry, MAX_REGISTRY_ENTRY_BYTES, ComsRegistry.STARTUP_PURPOSE_HEADROOM_BYTES);
-		assert.equal(fitted.truncated, false);
-		assert.ok(Buffer.byteLength(fitted.payload, "utf-8") <= MAX_REGISTRY_ENTRY_BYTES);
+	it("rejects startup when non-purpose metadata leaves no room for live heartbeat fields", async () => {
+		const { comsDir, repoA } = setupWorkspace("coms-list-tight-live-");
+		const flags: Record<string, any> = { cname: "tight-peer", project: "proj-a", purpose: "" };
+		const pi: any = {
+			registerFlag() {}, getFlag: (n: string) => flags[n], registerTool() {}, registerCommand() {},
+			registerShortcut() {}, registerMessageRenderer() {}, getAllTools: () => [], getActiveTools: () => [],
+			setActiveTools() {}, on() {}, sendMessage() {}, appendEntry() {}, events: { emit() {}, on: () => () => {} },
+		};
+		const runtime = createComsPeerRuntime(pi, {
+			deferred: true, comsDir, sessionId: "sid-tight-live", allowSubagentChild: true, registerSignalHandlers: false,
+		});
+		// Startup snapshot alone fits < 64 KiB, but adding live heartbeat/workload fields exceeds 64 KiB
+		const ctx: any = {
+			cwd: repoA, mode: "tui", hasUI: false, model: { id: "m".repeat(MAX_REGISTRY_ENTRY_BYTES - 550) }, isIdle: () => true,
+			ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
+			sessionManager: { getSessionId: () => "sid-tight-live", getEntries: () => [], getBranch: () => [] },
+		};
+		const started = await runtime.start(ctx, { origin: "tool" });
+		assert.equal(started, null);
+		const reg = new ComsRegistry(comsDir);
+		if (process.platform !== "win32") {
+			assert.equal(existsSync(`${reg.makeEndpoint("sid-tight-live")}.ping`), false);
+			assert.equal(existsSync(reg.makeEndpoint("sid-tight-live")), false);
+		}
 	});
 
 	it("preserves padded project names verbatim", async () => {
