@@ -10,7 +10,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from myk_pi_tools.cli import cli
 from myk_pi_tools.settings import commands as settings_commands
 from myk_pi_tools.settings.commands import (
     ENV_BY_KEY,
@@ -192,6 +194,48 @@ def test_corrupt_legacy_is_refused(
     assert not _migrated_path(pi_dir).exists()
     assert "settings_legacy_jsonc_corrupt" in caplog.text
     assert "secret-value" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error_kind",
+    ["lark_error", "json_library_exception", "parser_exception"],
+)
+def test_migrate_legacy_settings_treats_commentjson_lark_errors_as_corrupt(
+    _isolated_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    error_kind: str,
+) -> None:
+    """Every commentjson/lark parse error kind must read as corrupt (#1765), never raise."""
+    # Imported inside the test so this module never pulls commentjson/lark in at collection time.
+    import commentjson
+    from lark.exceptions import LarkError
+
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    legacy = pi_dir / LEGACY_SETTINGS_FILENAME
+    legacy.write_text(json.dumps({"internal_operations_model": "from-jsonc"}), encoding="utf-8")
+
+    error: Exception
+    if error_kind == "lark_error":
+        error = LarkError("unexpected token")
+    elif error_kind == "json_library_exception":
+        error = commentjson.JSONLibraryException(ValueError("boom"))
+    else:
+        error = commentjson.ParserException(ValueError("boom"))
+
+    def _raising_loads(_text: str) -> dict[str, object]:
+        raise error
+
+    monkeypatch.setattr(commentjson, "loads", _raising_loads)
+
+    with caplog.at_level(logging.WARNING, logger="myk_pi_tools.settings.commands"):
+        settings_commands._migrate_legacy_settings(pi_dir, scope="project")
+
+    assert "settings_legacy_jsonc_corrupt" in caplog.text
+    assert legacy.exists()
+    assert not (pi_dir / SETTINGS_FILENAMES[0]).exists()
+    assert not _migrated_path(pi_dir).exists()
 
 
 def test_tracked_legacy_refused_in_project_scope(
@@ -486,9 +530,62 @@ def test_plain_json_settings_do_not_import_commentjson(
         encoding="utf-8",
     )
     monkeypatch.setitem(sys.modules, "commentjson", None)
+    monkeypatch.setitem(sys.modules, "lark", None)
+    monkeypatch.setitem(sys.modules, "lark.exceptions", None)
 
     result = get_settings(("internal_operations_model", "coms_max_hops"), cwd=_isolated_settings)
     assert result == {"internal_operations_model": "https://example.com/plain", "coms_max_hops": 9}
+
+
+def test_malformed_project_settings_falls_back_to_default(
+    _isolated_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Truncated JSON is skipped (#1765): commentjson's LarkError must not escape resolution."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text('{"desktop_notifications": ', encoding="utf-8")
+
+    with caplog.at_level(logging.DEBUG, logger="myk_pi_tools.settings.commands"):
+        assert get_setting("dco", cwd=_isolated_settings) is False
+    assert any(
+        record.levelno == logging.DEBUG and "settings_file_parse_failed" in record.getMessage()
+        for record in caplog.records
+    )
+
+    result = CliRunner().invoke(cli, ["settings", "get", "dco"])
+    assert result.exit_code == 0, result.output
+    assert result.exception is None
+    assert json.loads(result.stdout) == {"dco": False}
+
+
+def test_malformed_project_settings_falls_back_to_global(_isolated_settings: Path) -> None:
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text('{"desktop_notifications": ', encoding="utf-8")
+    home_pi = Path.home() / ".pi"
+    home_pi.mkdir()
+    (home_pi / "pi-config-settings.json").write_text(json.dumps({"coms_max_hops": 9}), encoding="utf-8")
+
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 9
+
+    result = CliRunner().invoke(cli, ["settings", "get", "coms_max_hops"])
+    assert result.exit_code == 0, result.output
+    assert result.exception is None
+    assert json.loads(result.stdout) == {"coms_max_hops": 9}
+
+
+def test_malformed_global_settings_falls_back_to_default(_isolated_settings: Path) -> None:
+    home_pi = Path.home() / ".pi"
+    home_pi.mkdir()
+    (home_pi / "pi-config-settings.json").write_text('{"desktop_notifications": ', encoding="utf-8")
+
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 5
+
+    result = CliRunner().invoke(cli, ["settings", "get", "coms_max_hops"])
+    assert result.exit_code == 0, result.output
+    assert result.exception is None
+    assert json.loads(result.stdout) == {"coms_max_hops": 5}
 
 
 def test_commented_json_settings_fall_back_to_commentjson(

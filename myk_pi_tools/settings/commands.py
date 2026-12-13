@@ -162,6 +162,17 @@ def _legacy_tracked(directory: Path, legacy: Path) -> bool:
     return True
 
 
+def _loads_commentjson(text: str) -> Any:
+    """Lazily parse JSONC via commentjson, normalizing parser errors to ValueError."""
+    import commentjson
+    from lark.exceptions import LarkError
+
+    try:
+        return commentjson.loads(text)
+    except (commentjson.JSONLibraryException, commentjson.ParserException, LarkError) as exc:
+        raise ValueError("commentjson parse failed") from exc
+
+
 def _migrate_legacy_settings(settings_dir: Path, scope: str = "project") -> None:
     """One-time migration away from the legacy `.jsonc` settings file (issue #1086).
 
@@ -206,9 +217,7 @@ def _migrate_legacy_settings(settings_dir: Path, scope: str = "project") -> None
         payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
         # Refuse anything the `.json` reader itself cannot parse: commentjson recurses per nesting
         # level, so a deeply nested file would crash the next resolution instead of resolving.
-        import commentjson
-
-        commentjson.loads(payload)
+        _loads_commentjson(payload)
     except (ValueError, RecursionError):
         _warn_legacy_once("corrupt", "settings_legacy_jsonc_corrupt", legacy)
         return
@@ -576,11 +585,9 @@ def _read_settings_raw(path: Path) -> dict[str, Any] | None:
     try:
         raw = json.loads(text)
     except json.JSONDecodeError:
-        import commentjson
-
         try:
-            raw = commentjson.loads(text)
-        except (ValueError, RecursionError, commentjson.JSONLibraryException):
+            raw = _loads_commentjson(text)
+        except (ValueError, RecursionError):
             log.debug("settings_file_parse_failed path=%s", path, exc_info=True)
             return None
     except (ValueError, RecursionError):
