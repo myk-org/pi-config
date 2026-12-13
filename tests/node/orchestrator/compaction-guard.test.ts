@@ -538,6 +538,34 @@ describe("compaction-guard", () => {
     assert.ok(room >= 2_000, `small split-turn model must retain >= 2000 output tokens, got ${room}`);
   });
 
+  it("caps previousSummary even when only 16 to 31 tokens remain after fixed overhead", () => {
+    const contextWindow = 8_192;
+    const maxOutputTokens = 4_096;
+    const customInstructions = "C".repeat(4_080); // 3000 + 4080 = 7080 chars -> 2023 tokens -> 25 remaining
+    const prep = {
+      isSplitTurn: false,
+      previousSummary: "S".repeat(12_250), // ~3500 tokens
+      messagesToSummarize: [makeUser("Manual /compact work: " + "w".repeat(2_000))],
+      turnPrefixMessages: [],
+    };
+
+    const res = guardCompactionPreparation(prep, {
+      contextWindow,
+      customInstructions,
+      reason: "manual",
+    });
+
+    assert.equal(res.previousSummaryTrimmed, true);
+    assert.equal(res.messagesToSummarize?.trimmed, true);
+    assert.ok(prep.messagesToSummarize.length > 0);
+    assert.ok(res.messagesToSummarize!.afterTokens <= res.messagesToSummarize!.budgetTokens);
+
+    const afterSerialized = serializeConversation(convertToLlm(prep.messagesToSummarize));
+    const totalChars = afterSerialized.length + 3_000 + customInstructions.length + prep.previousSummary.length;
+    const room = piClampMaxTokensToContext(contextWindow, totalChars, maxOutputTokens);
+    assert.ok(room >= 2_000, `manual compaction must retain >= 2000 output tokens, got ${room}`);
+  });
+
   it("never empties messagesToSummarize when customInstructions alone exhausts the prompt budget", () => {
     const { logger, entries } = createFakeLogger();
     const prep = {

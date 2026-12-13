@@ -943,11 +943,7 @@ export function guardCompactionPreparation(
       const maxPrevSummaryTokens = Math.max(0, remainingTokens - reservedForMessages);
       const maxPrevSummaryChars = Math.floor(maxPrevSummaryTokens * COMPACTION_CHARS_PER_TOKEN);
       const beforeSummaryTokens = Math.ceil(preparation.previousSummary.length / COMPACTION_CHARS_PER_TOKEN);
-      if (
-        remainingTokens >= MIN_GUARD_CONVERSATION_TOKENS * 2 &&
-        beforeSummaryTokens + beforeMessagesTokens > remainingTokens &&
-        beforeSummaryTokens > maxPrevSummaryTokens
-      ) {
+      if (beforeSummaryTokens + beforeMessagesTokens > remainingTokens && beforeSummaryTokens > maxPrevSummaryTokens) {
         preparation.previousSummary = capTextToMaxChars(preparation.previousSummary, maxPrevSummaryChars);
         const afterSummaryTokens = Math.ceil(preparation.previousSummary.length / COMPACTION_CHARS_PER_TOKEN);
         previousSummaryTrimmed = true;
