@@ -601,7 +601,7 @@ export function registerEnforcement(
     if (matches.length === 0) return pinnedOverride;
 
     const currentContent = pinnedOverride ? pinnedOverride.content : (event as any).content || [];
-    const appendMessages: Array<{ type: string; text: string }> = [];
+    const appendMessages: Array<{ type: "text"; text: string }> = [];
 
     for (const { rule } of matches) {
       if (rule.action === "block") continue;
@@ -631,14 +631,15 @@ export function registerEnforcement(
     }
 
     if (appendMessages.length > 0) {
+      const safeAppend = obfuscatePinnedContent(appendMessages, ctx);
       return pinnedOverride
         ? {
-            content: [...currentContent, ...appendMessages],
+            content: [...currentContent, ...safeAppend],
             details: pinnedOverride.details,
             isError: pinnedOverride.isError,
           }
         : {
-            content: [...currentContent, ...appendMessages],
+            content: [...currentContent, ...safeAppend],
           };
     }
     return pinnedOverride;

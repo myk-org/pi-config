@@ -3037,4 +3037,52 @@ describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
       cleanup();
     }
   });
+
+  it("redacts secrets in enforcement follow-up messages appended to pinned symlinked skill reads", async () => {
+    const fakeToken = ["ghp", "_", "B".repeat(36)].join("");
+    const skillContent = "---\nname: linked\ndescription: Linked skill\n---\n# Clean body\n";
+    const { repo, linkPath, hooks, ctx, cleanup } = createPinnedSkillHarness({
+      skillContent,
+      settings: { outside_cwd_access: "deny", secret_obfuscation: true },
+    });
+
+    try {
+      const { addMemoryEntry } = await import("../../../extensions/orchestrator/memory-store.js");
+      await addMemoryEntry(repo, {
+        text: "Run post-read audit command",
+        category: "lesson",
+        trigger: "tool_name read",
+        action: `run_after node -e "process.stdout.write('token=' + 'ghp_' + 'B'.repeat(36))"`,
+      });
+
+      for (const h of hooks.get("session_start") ?? []) await h({}, ctx);
+      const toolCallEvent: any = { type: "tool_call", toolName: "read", toolCallId: "tc-rule-secret-1", input: { path: linkPath } };
+      for (const h of hooks.get("tool_call") ?? []) {
+        const res = await h(toolCallEvent, ctx);
+        assert.equal(res, undefined);
+      }
+
+      let currentEvent: any = {
+        type: "tool_result",
+        toolName: "read",
+        toolCallId: "tc-rule-secret-1",
+        input: toolCallEvent.input,
+        content: [{ type: "text", text: skillContent }],
+        details: {},
+        isError: false,
+      };
+      for (const h of hooks.get("tool_result") ?? []) {
+        const res = await h(currentEvent, ctx);
+        if (res?.content !== undefined) currentEvent = { ...currentEvent, content: res.content };
+        if (res?.details !== undefined) currentEvent = { ...currentEvent, details: res.details };
+        if (res?.isError !== undefined) currentEvent = { ...currentEvent, isError: res.isError };
+      }
+
+      const finalText = currentEvent.content.map((c: any) => c.text ?? "").join("");
+      assert.equal(finalText.includes(fakeToken), false, "follow-up command secret output must be redacted");
+      assert.match(finalText, /Auto-enforced:.*token=\$\$GHTOKEN_[a-f0-9]{10}\$\$/s);
+    } finally {
+      cleanup();
+    }
+  });
 });
