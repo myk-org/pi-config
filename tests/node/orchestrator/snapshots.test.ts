@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import {
   DEFAULT_SNAPSHOT_TIMEOUT_MS,
@@ -661,18 +661,72 @@ describe("orchestrator turn snapshots (/undo & /redo)", () => {
 
   it("cleans up temporary GIT_INDEX_FILE directories unconditionally", async () => {
     const repo = initRepo(makeTempDir("pi-snap-cleanup-"));
-    const before = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("pi-snapshot-")));
+    const nonGit = makeTempDir("pi-snap-cleanup-nongit-");
+    const isolatedTmp = makeTempDir("pi-snap-tmp-");
+    const savedTmpEnv = {
+      TMPDIR: process.env.TMPDIR,
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
+    };
 
-    const tree1 = await captureShadowTree(repo);
-    assert.ok(tree1);
-    writeFileSync(join(repo, "README.md"), "# temp\n");
-    const tree2 = await captureShadowTree(repo);
-    assert.ok(tree2);
-    const res = await restoreShadowTree(repo, tree2, tree1);
-    assert.equal(res.ok, true);
+    const observedIndexDirs = new Set<string>();
+    const recordIndexDir = (env?: NodeJS.ProcessEnv): void => {
+      if (!env?.GIT_INDEX_FILE) return;
+      assert.ok(
+        env.GIT_INDEX_FILE.startsWith(join(isolatedTmp, "pi-snapshot-")),
+        `expected GIT_INDEX_FILE inside isolated temp root, got: ${env.GIT_INDEX_FILE}`,
+      );
+      observedIndexDirs.add(dirname(env.GIT_INDEX_FILE));
+    };
+    const trackingGit: typeof runGitAsync = async (args, cwd, env, timeoutMs, input) => {
+      recordIndexDir(env);
+      return runGitAsync(args, cwd, env, timeoutMs, input);
+    };
 
-    const leaked = readdirSync(tmpdir()).filter((n) => n.startsWith("pi-snapshot-") && !before.has(n));
-    assert.deepEqual(leaked, []);
+    try {
+      process.env.TMPDIR = isolatedTmp;
+      process.env.TEMP = isolatedTmp;
+      process.env.TMP = isolatedTmp;
+      assert.equal(tmpdir(), isolatedTmp);
+
+      // Success paths: capture + restore
+      const tree1 = await captureShadowTree(repo, { runGit: trackingGit });
+      assert.ok(tree1);
+      writeFileSync(join(repo, "README.md"), "# temp\n");
+      const tree2 = await captureShadowTree(repo, { runGit: trackingGit });
+      assert.ok(tree2);
+      const res = await restoreShadowTree(repo, tree2, tree1, { runGit: trackingGit });
+      assert.equal(res.ok, true);
+      assert.ok(observedIndexDirs.size >= 4, "expected temp index dirs for captures and restore");
+      assert.deepEqual(readdirSync(isolatedTmp), []);
+
+      // Failure path 1: capture outside a git repository
+      const beforeFailCapture = observedIndexDirs.size;
+      const failedCapture = await captureShadowTree(nonGit, { runGit: trackingGit });
+      assert.equal(failedCapture, null);
+      assert.ok(observedIndexDirs.size > beforeFailCapture, "expected temp index dir on failed capture");
+      assert.deepEqual(readdirSync(isolatedTmp), []);
+
+      // Failure path 2: restore fails during checkout-index (and rollback)
+      writeFileSync(join(repo, "README.md"), "# temp\n");
+      const beforeFailRestore = observedIndexDirs.size;
+      const failingRestoreGit: typeof runGitAsync = async (args, cwd, env, timeoutMs, input) => {
+        recordIndexDir(env);
+        if (args[0] === "checkout-index" && env?.GIT_INDEX_FILE) {
+          throw new Error("simulated checkout-index crash");
+        }
+        return runGitAsync(args, cwd, env, timeoutMs, input);
+      };
+      const failedRestore = await restoreShadowTree(repo, tree2, tree1, { runGit: failingRestoreGit });
+      assert.equal(failedRestore.ok, false);
+      assert.ok(observedIndexDirs.size > beforeFailRestore, "expected temp index dir on failed restore");
+      assert.deepEqual(readdirSync(isolatedTmp), []);
+    } finally {
+      for (const [k, v] of Object.entries(savedTmpEnv)) {
+        if (v === undefined) delete (process.env as Record<string, string | undefined>)[k];
+        else (process.env as Record<string, string>)[k] = v;
+      }
+    }
   });
 
   it("parseDiffTreeRawZ skips submodule gitlinks and unsafe paths", () => {
