@@ -40,6 +40,8 @@ interface ForceConfirmTarget {
   relativePath: string;
   label: string;
   reason: string;
+  head?: string;
+  branch?: string | null;
 }
 
 interface Props {
@@ -76,6 +78,18 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
   const latestDetailReqRef = useRef<{ requestId: string; path: string; timer: ReturnType<typeof setTimeout> } | null>(null);
   const pendingOpRef = useRef<{ requestId: string; op: "prune" | "remove"; force?: boolean; timer: ReturnType<typeof setTimeout> } | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const confirmCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const confirmCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const confirmSubmitBtnRef = useRef<HTMLButtonElement | null>(null);
+  const forceCloseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const forceCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const forceSubmitBtnRef = useRef<HTMLButtonElement | null>(null);
+  const backgroundRef = useRef<HTMLDivElement | null>(null);
+
+  const isForceDialogOpen = Boolean(forceConfirmTargets && forceConfirmTargets.length > 0);
+  const isNormalDialogOpen = !isForceDialogOpen && Boolean(confirmTargets && confirmTargets.length > 0);
+  const isAnyDialogOpen = isForceDialogOpen || isNormalDialogOpen;
 
   useEffect(() => {
     worktreesRef.current = worktrees;
@@ -267,6 +281,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
                 relativePath: f.relativePath || wt?.relativePath || f.path,
                 label: wt?.label || f.relativePath || f.path,
                 reason: f.reason,
+                ...(wt ? { head: wt.head, branch: wt.branch } : {}),
               };
             }),
           );
@@ -302,19 +317,59 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
     };
   }, []);
 
-  // Close confirmation modals on Escape
+  // Keep background content inert, move focus into active confirmation modal, trap Tab, and handle Escape
   useEffect(() => {
-    if (!confirmTargets && !forceConfirmTargets) return;
+    const bg = backgroundRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (bg) {
+      if (isAnyDialogOpen) {
+        bg.inert = true;
+        bg.setAttribute("inert", "");
+      } else {
+        bg.inert = false;
+        bg.removeAttribute("inert");
+      }
+    }
+    if (!isAnyDialogOpen) return;
+
+    previousFocusRef.current = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+    const focusables = (
+      isForceDialogOpen
+        ? [forceCloseBtnRef.current, forceCancelBtnRef.current, forceSubmitBtnRef.current]
+        : [confirmCloseBtnRef.current, confirmCancelBtnRef.current, confirmSubmitBtnRef.current]
+    ).filter((el): el is HTMLButtonElement => Boolean(el));
+
+    // Focus the safe Cancel button by default
+    const defaultFocus = isForceDialogOpen ? forceCancelBtnRef.current : confirmCancelBtnRef.current;
+    (defaultFocus ?? focusables[0])?.focus?.();
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         setConfirmTargets(null);
         setForceConfirmTargets(null);
+        return;
+      }
+      if (e.key === "Tab" && focusables.length > 0) {
+        e.preventDefault();
+        const active = document.activeElement as HTMLElement | null;
+        const idx = active ? focusables.indexOf(active as HTMLButtonElement) : -1;
+        const nextIdx = e.shiftKey
+          ? (idx <= 0 ? focusables.length - 1 : idx - 1)
+          : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1);
+        focusables[nextIdx]?.focus?.();
       }
     };
     document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [confirmTargets, forceConfirmTargets]);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      if (bg) {
+        bg.inert = false;
+        bg.removeAttribute("inert");
+      }
+      previousFocusRef.current?.focus?.();
+      previousFocusRef.current = null;
+    };
+  }, [isAnyDialogOpen, isForceDialogOpen]);
 
   const armPendingOp = (op: "prune" | "remove", targetCount = 1, force = false): string => {
     clearPendingOp();
@@ -341,19 +396,37 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
   const handleConfirmRemove = () => {
     if (!confirmTargets || confirmTargets.length === 0 || busyOp) return;
     const paths = confirmTargets.map((w) => w.path);
+    const expectedByPath: Record<string, { head: string; branch: string | null }> = {};
+    for (const w of confirmTargets) {
+      expectedByPath[w.path] = { head: w.head, branch: w.branch };
+    }
     setConfirmTargets(null);
     const requestId = armPendingOp("remove", paths.length, false);
     log.info("triggering guarded worktree remove", { sessionId, count: paths.length, requestId });
-    sendCmd("worktrees-remove", { paths, requestId });
+    sendCmd("worktrees-remove", { paths, expectedByPath, requestId });
   };
 
   const handleConfirmForceRemove = () => {
     if (!forceConfirmTargets || forceConfirmTargets.length === 0 || busyOp) return;
     const paths = forceConfirmTargets.map((w) => w.path);
+    const expectedByPath: Record<string, { head?: string; branch?: string | null }> = {};
+    for (const w of forceConfirmTargets) {
+      if (w.head !== undefined || w.branch !== undefined) {
+        expectedByPath[w.path] = {
+          ...(w.head !== undefined ? { head: w.head } : {}),
+          ...(w.branch !== undefined ? { branch: w.branch } : {}),
+        };
+      }
+    }
     setForceConfirmTargets(null);
     const requestId = armPendingOp("remove", paths.length, true);
     log.info("triggering forced worktree remove", { sessionId, count: paths.length, requestId });
-    sendCmd("worktrees-remove", { paths, force: true, requestId });
+    sendCmd("worktrees-remove", {
+      paths,
+      force: true,
+      ...(Object.keys(expectedByPath).length > 0 ? { expectedByPath } : {}),
+      requestId,
+    });
   };
 
   const handleToggleExpand = (wt: WorktreeItem) => {
@@ -401,6 +474,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
 
   return (
     <div className="p-3 space-y-2.5">
+      <div ref={backgroundRef} aria-hidden={isAnyDialogOpen || undefined} className="space-y-2.5">
       {/* Header */}
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
@@ -427,7 +501,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
             type="button"
             className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded bg-accent/50 hover:bg-accent text-foreground disabled:opacity-50"
             onClick={handlePrune}
-            disabled={busyOp !== null}
+            disabled={busyOp !== null || isAnyDialogOpen}
             title="Prune stale worktree metadata (git worktree prune -v) and unregistered .pi/ ghost folders under .worktrees/"
           >
             <Scissors className="h-3 w-3" />
@@ -437,7 +511,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
             type="button"
             className="inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded bg-accent/50 hover:bg-accent text-foreground disabled:opacity-50"
             onClick={() => requestList({ forceRefreshPrs: true, refreshExpanded: true })}
-            disabled={refreshing || busyOp !== null}
+            disabled={refreshing || busyOp !== null || isAnyDialogOpen}
             title="Refresh worktrees, dirty counts, peers, and open PRs"
           >
             <RefreshCw className={cn("h-3 w-3", refreshing && "animate-spin")} />
@@ -554,7 +628,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
                     aria-label={`Select worktree ${wt.label}`}
                     className="mt-0.5 shrink-0 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
                     checked={isSelected}
-                    disabled={!wt.canRemove || busyOp !== null}
+                    disabled={!wt.canRemove || busyOp !== null || isAnyDialogOpen}
                     title={wt.canRemove ? "Select for bulk removal" : wt.removeBlockedReason}
                     onChange={() => toggleSelect(wt)}
                   />
@@ -600,7 +674,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
                             ? "text-amber-500/80 hover:text-red-400 hover:bg-red-500/15"
                             : "text-muted-foreground/35 cursor-not-allowed",
                       )}
-                      disabled={(!wt.canRemove && !wt.canForceRemove) || busyOp !== null}
+                      disabled={(!wt.canRemove && !wt.canForceRemove) || busyOp !== null || isAnyDialogOpen}
                       onClick={() => {
                         if (wt.canRemove) {
                           setConfirmTargets([wt]);
@@ -611,6 +685,8 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
                               relativePath: wt.relativePath,
                               label: wt.label,
                               reason: wt.removeBlockedReason || "Worktree requires --force to remove.",
+                              head: wt.head,
+                              branch: wt.branch,
                             },
                           ]);
                         }
@@ -802,8 +878,10 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
         })}
       </div>
 
+      </div>
+
       {/* Explicit confirmation modal for guarded single/bulk remove */}
-      {confirmTargets && confirmTargets.length > 0 && (
+      {isNormalDialogOpen && confirmTargets && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
           role="dialog"
@@ -822,6 +900,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
                   : `Remove ${confirmTargets.length} worktrees?`}
               </span>
               <button
+                ref={confirmCloseBtnRef}
                 type="button"
                 className="text-muted-foreground hover:text-foreground"
                 onClick={() => setConfirmTargets(null)}
@@ -846,6 +925,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
 
             <div className="flex justify-end gap-2">
               <button
+                ref={confirmCancelBtnRef}
                 type="button"
                 className="px-3 py-1.5 text-xs rounded bg-muted/50 hover:bg-muted text-foreground"
                 onClick={() => setConfirmTargets(null)}
@@ -853,6 +933,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
                 Cancel
               </button>
               <button
+                ref={confirmSubmitBtnRef}
                 type="button"
                 className="px-3 py-1.5 text-xs rounded bg-red-600 hover:bg-red-500 text-white font-medium"
                 onClick={handleConfirmRemove}
@@ -864,7 +945,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
         </div>
       )}
       {/* Explicit confirmation modal for forced removal when --force is needed */}
-      {forceConfirmTargets && forceConfirmTargets.length > 0 && (
+      {isForceDialogOpen && forceConfirmTargets && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
           role="dialog"
@@ -883,6 +964,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
                   : `Force remove ${forceConfirmTargets.length} worktrees?`}
               </span>
               <button
+                ref={forceCloseBtnRef}
                 type="button"
                 className="text-muted-foreground hover:text-foreground"
                 onClick={() => setForceConfirmTargets(null)}
@@ -908,6 +990,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
 
             <div className="flex justify-end gap-2">
               <button
+                ref={forceCancelBtnRef}
                 type="button"
                 className="px-3 py-1.5 text-xs rounded bg-muted/50 hover:bg-muted text-foreground"
                 onClick={() => setForceConfirmTargets(null)}
@@ -915,6 +998,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
                 Cancel
               </button>
               <button
+                ref={forceSubmitBtnRef}
                 type="button"
                 className="px-3 py-1.5 text-xs rounded bg-red-600 hover:bg-red-500 text-white font-medium"
                 onClick={handleConfirmForceRemove}

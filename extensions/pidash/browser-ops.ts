@@ -383,6 +383,7 @@ export async function loadWorktreesPayload(
     const res = await loadWorktreeViewsChecked(cwd, opts.deps ?? {}, opts.forceRefresh ?? true, {
       includePrs: opts.includePrs ?? true,
       forceRefreshPrs: opts.forceRefreshPrs ?? false,
+      strictPeers: true,
     });
     if (!res.ok) {
       const error = res.error || "Failed to list git worktrees.";
@@ -539,18 +540,26 @@ export async function pruneWorktreesOp(
   }
 }
 
+export interface WorktreeExpectedIdentity {
+  head?: string;
+  branch?: string | null;
+}
+
 /**
  * Guarded single or bulk `git worktree remove [--force]` via `executeGuardedWorktreeRemove`.
  * Server-side strictly enforces main, current, locked, active COMS peer, and unverifiable
  * COMS registry protections even when `options.force` is true.
+ * When `options.expectedByPath` is provided, verifies each target's HEAD/branch still matches
+ * what the user confirmed before removing.
  */
 export async function removeWorktreesOp(
   cwd: string,
   rawPaths: unknown,
   deps: Pick<WorktreeDeps, "runGitAsync" | "readLivePeers" | "inspectLivePeers" | "onWorktreesChanged"> = {},
-  options?: { force?: boolean },
+  options?: { force?: boolean; expectedByPath?: Record<string, WorktreeExpectedIdentity> },
 ): Promise<WorktreeOpResult> {
   const force = options?.force === true;
+  const expectedByPath = options?.expectedByPath;
   const inputList = Array.isArray(rawPaths)
     ? rawPaths
     : typeof rawPaths === "string"
@@ -582,7 +591,12 @@ export async function removeWorktreesOp(
 
   for (const targetPath of paths) {
     try {
-      const res = await executeGuardedWorktreeRemove(cwd, targetPath, deps, { force });
+      const expected = expectedByPath?.[targetPath];
+      const res = await executeGuardedWorktreeRemove(cwd, targetPath, deps, {
+        force,
+        ...(expected?.head !== undefined ? { expectedHead: expected.head } : {}),
+        ...(expected?.branch !== undefined ? { expectedBranch: expected.branch } : {}),
+      });
       if (paths.length === 1) singleMessage = res.message;
       if (res.ok) {
         removed.push(targetPath);

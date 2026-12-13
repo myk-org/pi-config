@@ -363,6 +363,43 @@ describe("browser-ops worktrees (#1427)", () => {
       assert.equal(res.needsForce, undefined);
     }
     assert.equal(removeArgs.length, 0, "force: true must never bypass hard protections");
+
+    // Replacement worktree at same path with mismatched expected HEAD/branch is rejected even with force: true
+    const mismatch = await removeWorktreesOp(
+      REPO_MAIN,
+      [WT_DIRTY],
+      { runGitAsync, readLivePeers: () => [] },
+      { force: true, expectedByPath: { [WT_DIRTY]: { head: "0000000000000000000000000000000000000000", branch: "feat/dirty" } } },
+    );
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.needsForce, undefined);
+    assert.match(mismatch.message, /changed since confirmation/i);
+    assert.equal(removeArgs.length, 0);
+  });
+
+  it("loadWorktreesPayload inspects peers in strict mode so stale-heartbeat live peers block canForceRemove (#1750)", async () => {
+    const strictFlags: Array<boolean | undefined> = [];
+    const payload = await loadWorktreesPayload(REPO_MAIN, {
+      forceRefresh: true,
+      includePrs: false,
+      deps: {
+        runGitAsync: makeMockGit(),
+        inspectLivePeers: (_cwd, opts) => {
+          strictFlags.push(opts?.strict);
+          return {
+            verified: true,
+            peers: opts?.strict
+              ? [{ name: "stale-live-peer", project: "repo", cwd: WT_DIRTY, busy: false, pid: 1234, purpose: "" }]
+              : [],
+          };
+        },
+      },
+    });
+    assert.deepEqual(strictFlags, [true]);
+    const dirtyItem = payload.worktrees.find((w) => w.path === WT_DIRTY)!;
+    assert.equal(dirtyItem.canRemove, false);
+    assert.equal(dirtyItem.canForceRemove, undefined);
+    assert.match(dirtyItem.removeBlockedReason!, /stale-live-peer/);
   });
 
   it("removeWorktreesOp supports single and bulk guarded removal with deduplication", async () => {

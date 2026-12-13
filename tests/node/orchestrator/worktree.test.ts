@@ -455,10 +455,12 @@ describe("COMS peer matching & cleanup guards (#1316)", () => {
       assert.deepEqual(canRemoveWorktree(unknownDirtyWt, { force: true }), { allowed: true });
     });
 
-    it("detects git stderr errors requiring --force without matching locked worktrees (#1750)", () => {
+    it("detects git stderr errors requiring --force without matching locked worktrees or path words (#1750)", () => {
       assert.equal(isGitForceRemoveError("fatal: '/repo/.worktrees/a' contains modified or untracked files, use --force to delete it"), true);
+      assert.equal(isGitForceRemoveError("fatal: '/repo/.worktrees/fix-locked-state' contains modified or untracked files, use --force to delete it"), true);
       assert.equal(isGitForceRemoveError("fatal: working trees containing submodules cannot be moved or removed"), true);
       assert.equal(isGitForceRemoveError("fatal: cannot remove a locked working tree; use 'remove -f -f' to override"), false);
+      assert.equal(isGitForceRemoveError("fatal: '/repo/.worktrees/use --force' permission denied"), false);
       assert.equal(isGitForceRemoveError("fatal: permission denied"), false);
       assert.equal(isGitForceRemoveError(""), false);
     });
@@ -548,6 +550,29 @@ describe("COMS peer matching & cleanup guards (#1316)", () => {
     );
     assert.equal(alreadyForcedGitFail.ok, false);
     assert.equal(alreadyForcedGitFail.needsForce, undefined, "already-forced failure must not set needsForce again");
+
+    // Replacement worktree at same path with different HEAD/branch must be rejected even with { force: true }
+    calls.length = 0;
+    const headMismatch = await executeGuardedWorktreeRemove(
+      "/repo",
+      "/repo/.worktrees/feat-a",
+      { runGitAsync: dirtyRunner, readLivePeers: () => [] },
+      { force: true, expectedHead: "9999999999999999999999999999999999999999", expectedBranch: "feat/a" },
+    );
+    assert.equal(headMismatch.ok, false);
+    assert.equal(headMismatch.needsForce, undefined);
+    assert.match(headMismatch.message, /changed since confirmation/i);
+    assert.equal(calls.some((a) => a[0] === "worktree" && a[1] === "remove"), false);
+
+    const branchMismatch = await executeGuardedWorktreeRemove(
+      "/repo",
+      "/repo/.worktrees/feat-a",
+      { runGitAsync: dirtyRunner, readLivePeers: () => [] },
+      { force: true, expectedHead: "bbbbbbb22222222222222222222222222222222", expectedBranch: "feat/other" },
+    );
+    assert.equal(branchMismatch.ok, false);
+    assert.match(branchMismatch.message, /changed since confirmation/i);
+    assert.equal(calls.some((a) => a[0] === "worktree" && a[1] === "remove"), false);
   });
 
   it("refuses executeGuardedWorktreeRemove when COMS peer state cannot be verified", async () => {
@@ -1608,6 +1633,63 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
       assert.deepEqual(gitRemoveCalls, [["worktree", "remove", "--force", "/repo/.worktrees/dirty-detail"]]);
       assert.equal(dirtyRemoved, true);
       assert.ok(notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
+    });
+
+    it("cancelling force prompt after clean-to-dirty race does not report worktree as removed (#1750)", async () => {
+      const gitRemoveCalls: string[][] = [];
+      const notifications: Array<{ msg: string; level: string }> = [];
+      const runner: GitAsyncRunner = async (args) => {
+        if (args[0] === "worktree" && args[1] === "list") {
+          return {
+            stdout:
+              "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n\n" +
+              "worktree /repo/.worktrees/race-cancel\nHEAD bbbb\nbranch refs/heads/feat/race\n",
+            stderr: "",
+            code: 0,
+          };
+        }
+        if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
+        if (args[0] === "worktree" && args[1] === "remove") {
+          gitRemoveCalls.push(args);
+          return {
+            stdout: "",
+            stderr: "fatal: '/repo/.worktrees/race-cancel' contains modified or untracked files, use --force to delete it",
+            code: 128,
+          };
+        }
+        return { stdout: "", stderr: "", code: 0 };
+      };
+
+      let listOpens = 0;
+      const ctx: any = {
+        hasUI: true,
+        cwd: "/repo",
+        ui: {
+          notify: (msg: string, level: string) => notifications.push({ msg, level }),
+          confirm: async () => true,
+          select: async () => "Cancel",
+        },
+      };
+
+      await openWorktreeOverlay(ctx, {
+        runGitAsync: runner,
+        readLivePeers: () => [],
+        fetchOpenPrs: async () => new Map(),
+        openOverlay: (async (_c: any, opts: any) => {
+          listOpens++;
+          if (listOpens === 1) {
+            const items = opts.listSpec.listItems();
+            opts.listSpec.onKey("d", items.find((w: any) => w.path === "/repo/.worktrees/race-cancel"), []);
+          }
+        }) as any,
+      });
+
+      assert.deepEqual(gitRemoveCalls, [["worktree", "remove", "/repo/.worktrees/race-cancel"]]);
+      assert.equal(
+        notifications.some((n) => /removed/i.test(n.msg)),
+        false,
+        `cancelling force prompt must never claim removal, got: ${JSON.stringify(notifications)}`,
+      );
     });
   });
 });

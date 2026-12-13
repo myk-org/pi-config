@@ -425,6 +425,7 @@ describe("WorktreesPanel component (#1427)", () => {
     assert.ok(dirtyBtn && dirtyBtn.getAttribute("disabled") === null);
 
     // Clicking dirty Trash opens force modal with exact reason and Cancel / Force remove buttons
+    dirtyBtn!.focus();
     await act(async () => {
       dirtyBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
@@ -434,20 +435,35 @@ describe("WorktreesPanel component (#1427)", () => {
     assert.ok(forceDialog, "force confirmation modal must open for dirty worktree");
     assert.ok(forceDialog!.textContent.includes("2 uncommitted changes"));
 
-    // Clicking Cancel closes modal without sending worktrees-remove
-    const sentBeforeCancel = view.sent.length;
+    // Focus moves into the force dialog (defaulting to Cancel), Tab wraps inside dialog, and background controls are disabled/inert
     const cancelBtn = elements(forceDialog!, "button").find((b) => b.textContent.trim() === "Cancel");
-    assert.ok(cancelBtn);
+    const forceBtnInitial = elements(forceDialog!, "button").find((b) => b.textContent.trim() === "Force remove");
+    const closeBtnInitial = elements(forceDialog!, "button").find((b) => b.getAttribute("aria-label") === "Close force confirmation dialog");
+    assert.ok(cancelBtn && forceBtnInitial && closeBtnInitial);
+    assert.equal(document.activeElement, cancelBtn, "opening force dialog must move focus to Cancel button");
+    assert.equal(dirtyBtn!.getAttribute("disabled") !== null, true, "background row controls must be disabled while modal is open");
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    });
+    assert.equal(document.activeElement, forceBtnInitial, "Tab should move focus to Force remove inside dialog");
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    });
+    assert.equal(document.activeElement, closeBtnInitial, "Tab at end of dialog should wrap to close button, never escaping");
+
+    // Clicking Cancel closes modal without sending worktrees-remove and restores focus
+    const sentBeforeCancel = view.sent.length;
     await act(async () => {
       cancelBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     assert.equal(view.sent.length, sentBeforeCancel);
+    assert.equal(document.activeElement, dirtyBtn, "closing force dialog should restore prior focus");
     assert.equal(
       elements(view.container, "div").some((d) => d.getAttribute("aria-label") === "Confirm force worktree removal"),
       false,
     );
 
-    // Re-open and click Force remove -> sends worktrees-remove with force: true
+    // Re-open and click Force remove -> sends worktrees-remove with force: true and expectedByPath
     await act(async () => {
       dirtyBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
@@ -462,6 +478,9 @@ describe("WorktreesPanel component (#1427)", () => {
     assert.equal(view.sent.at(-1)?.command, "worktrees-remove");
     assert.deepEqual(view.sent.at(-1)?.extra?.paths, ["/repo/.worktrees/feat-dirty"]);
     assert.equal(view.sent.at(-1)?.extra?.force, true);
+    assert.deepEqual(view.sent.at(-1)?.extra?.expectedByPath, {
+      "/repo/.worktrees/feat-dirty": { head: "5555555555", branch: "feat/dirty" },
+    });
 
     await view.emit({
       type: "worktrees-op-result",

@@ -421,11 +421,14 @@ export function canRemoveWorktree(
 
 /**
  * Detect git stderr output indicating `git worktree remove` requires `--force`
- * (e.g. modified/untracked files or submodules). Never matches locked worktrees.
+ * (e.g. modified/untracked files or submodules). Strips single-quoted paths first
+ * so path segments like `locked` or `--force` never misclassify Git's diagnostic.
  */
 export function isGitForceRemoveError(detail: string): boolean {
-  if (!detail || /\blocked\b/i.test(detail)) return false;
-  return /\buse --force\b|contains modified or untracked files|working trees containing submodules/i.test(detail);
+  if (!detail) return false;
+  const diagnostic = detail.replace(/'[^']*'/g, "''");
+  if (/\blocked\b/i.test(diagnostic)) return false;
+  return /\buse --force\b|contains modified or untracked files|working trees containing submodules/i.test(diagnostic);
 }
 
 /** Primary display label: branch name, detached short SHA, or (bare). */

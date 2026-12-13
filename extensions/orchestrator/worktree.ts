@@ -712,15 +712,28 @@ async function promptForceRemoveWorktree(
     if (!isLiveExtensionCtx(ctx)) return "aborted";
     return choice === FORCE_CHOICE_REMOVE ? "force" : "cancel";
   } catch (e: any) {
-    log.debug("worktree_force_select_failed", { path: wt.path, error: e?.message || String(e) });
+    const error = e?.message || String(e);
+    log.warn("worktree_force_select_failed", { path: wt.path, error });
+    safeNotify(ctx, `Force remove prompt failed: ${error}`, "warning");
     return "aborted";
   }
+}
+
+export interface GuardedWorktreeRemoveOptions {
+  force?: boolean;
+  /** Expected HEAD SHA observed when the user confirmed removal (prevents deleting a replacement worktree). */
+  expectedHead?: string;
+  /** Expected branch name (or null when detached/bare) observed when the user confirmed removal. */
+  expectedBranch?: string | null;
 }
 
 /**
  * Guarded `git worktree remove [--force] <path>` — re-verifies live COMS peers and
  * hard protections (main, current, locked, active/unverifiable COMS peers) right before
  * executing git so state cannot drift between UI render and confirmation.
+ * When `options.expectedHead` / `options.expectedBranch` are supplied, also verifies the
+ * freshly listed worktree identity matches what the user approved so a replacement checkout
+ * created at the same path cannot be removed by mistake.
  * When `options.force` is not set and removal is blocked only by uncommitted/unknown
  * dirty state or a git error requiring `--force`, returns `{ ok: false, needsForce: true }`.
  * If git unregisters the worktree but leaves a `.pi/`/`graft`-only ghost directory behind
@@ -730,7 +743,7 @@ export async function executeGuardedWorktreeRemove(
   cwd: string,
   targetPath: string,
   deps: Pick<WorktreeDeps, "runGitAsync" | "readLivePeers" | "inspectLivePeers" | "onWorktreesChanged" | "logger"> = {},
-  options?: { force?: boolean },
+  options?: GuardedWorktreeRemoveOptions,
 ): Promise<GuardedWorktreeRemoveResult> {
   const force = options?.force === true;
   const runner = deps.runGitAsync ?? runGitAsync;
@@ -741,6 +754,25 @@ export async function executeGuardedWorktreeRemove(
     invalidateWorktreeCache(cwd);
     deps.onWorktreesChanged?.();
     return { ok: false, message: `Worktree no longer exists: ${targetPath}` };
+  }
+  if (
+    (options?.expectedHead !== undefined && fresh.head !== options.expectedHead) ||
+    (options?.expectedBranch !== undefined && fresh.branch !== options.expectedBranch)
+  ) {
+    logger.warn("worktree_remove_target_changed", {
+      path: targetPath,
+      force,
+      expectedHead: options?.expectedHead,
+      actualHead: fresh.head,
+      expectedBranch: options?.expectedBranch,
+      actualBranch: fresh.branch,
+    });
+    invalidateWorktreeCache(cwd);
+    deps.onWorktreesChanged?.();
+    return {
+      ok: false,
+      message: `Worktree changed since confirmation (${displayWorktreePath(targetPath, cwd)}) — refresh and confirm again.`,
+    };
   }
   const guard = canRemoveWorktree(fresh, { force });
   if (!guard.allowed) {
@@ -833,7 +865,7 @@ export async function openWorktreeOverlay(
   const runner = deps.runGitAsync ?? runGitAsync;
   const copyFn = deps.copyToClipboard ?? copyTextToClipboard;
 
-  let views = await loadWorktreeViews(ctx.cwd, deps, true);
+  let views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
   if (!isLiveExtensionCtx(ctx)) return;
   if (views.length === 0) {
     safeNotify(ctx, "Not in a git repository (no worktrees found).", "info");
@@ -965,16 +997,23 @@ export async function openWorktreeOverlay(
       const failed: string[] = hardBlocked.map((b) => displayWorktreePath(b.wt.path, ctx.cwd));
       let executedAny = false;
       let singleResult: GuardedWorktreeRemoveResult | null = null;
+      let needsRefreshAfterCancel = false;
 
       for (const wt of removable) {
-        executedAny = true;
-        const res = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps);
+        const res = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps, {
+          expectedHead: wt.head,
+          expectedBranch: wt.branch,
+        });
         if (!res.ok && res.needsForce) {
+          needsRefreshAfterCancel = true;
           forceCandidates.push({ wt, reason: res.message });
-        } else if (isSingleTarget) {
-          singleResult = res;
-        } else if (!res.ok) {
-          failed.push(displayWorktreePath(wt.path, ctx.cwd));
+        } else {
+          executedAny = true;
+          if (isSingleTarget) {
+            singleResult = res;
+          } else if (!res.ok) {
+            failed.push(displayWorktreePath(wt.path, ctx.cwd));
+          }
         }
       }
 
@@ -989,7 +1028,11 @@ export async function openWorktreeOverlay(
           continue;
         }
         executedAny = true;
-        const res = await executeGuardedWorktreeRemove(ctx.cwd, candidate.wt.path, deps, { force: true });
+        const res = await executeGuardedWorktreeRemove(ctx.cwd, candidate.wt.path, deps, {
+          force: true,
+          expectedHead: candidate.wt.head,
+          expectedBranch: candidate.wt.branch,
+        });
         if (isSingleTarget) {
           singleResult = res;
         } else if (!res.ok) {
@@ -998,12 +1041,18 @@ export async function openWorktreeOverlay(
       }
 
       if (!executedAny && hardBlocked.length === 0) {
+        if (needsRefreshAfterCancel) {
+          views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
+          if (!isLiveExtensionCtx(ctx) || views.length === 0) return;
+        }
         continue;
       }
 
       selectedIds.clear();
-      if (isSingleTarget && singleResult) {
-        safeNotify(ctx, singleResult.message, singleResult.ok ? "info" : "warning");
+      if (isSingleTarget) {
+        if (singleResult) {
+          safeNotify(ctx, singleResult.message, singleResult.ok ? "info" : "warning");
+        }
       } else {
         const total = action.targets.length;
         log.info("worktree_bulk_remove", { total, failed: failed.length });
@@ -1013,14 +1062,14 @@ export async function openWorktreeOverlay(
           failed.length === 0 ? "info" : "warning",
         );
       }
-      views = await loadWorktreeViews(ctx.cwd, deps, true);
+      views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
       if (!isLiveExtensionCtx(ctx) || views.length === 0) return;
       reselectId = views.find((w) => w.isCurrent)?.id ?? views[0]?.id;
       continue;
     }
 
     if (action.kind === "refresh") {
-      views = await loadWorktreeViews(ctx.cwd, deps, true, { forceRefreshPrs: true });
+      views = await loadWorktreeViews(ctx.cwd, deps, true, { forceRefreshPrs: true, strictPeers: true });
       if (!isLiveExtensionCtx(ctx) || views.length === 0) return;
       continue;
     }
@@ -1028,7 +1077,7 @@ export async function openWorktreeOverlay(
     if (action.kind === "prune") {
       const pruned = await runWorktreePrune(ctx.cwd, deps);
       safeNotify(ctx, pruned.message, pruned.ok ? "info" : "warning");
-      views = await loadWorktreeViews(ctx.cwd, deps, true);
+      views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
       if (!isLiveExtensionCtx(ctx) || views.length === 0) return;
       continue;
     }
@@ -1106,7 +1155,7 @@ export async function openWorktreeOverlay(
       }
 
       if (detailAction === "refresh") {
-        views = await loadWorktreeViews(ctx.cwd, deps, true, { forceRefreshPrs: true });
+        views = await loadWorktreeViews(ctx.cwd, deps, true, { forceRefreshPrs: true, strictPeers: true });
         if (!isLiveExtensionCtx(ctx)) return;
         currentWt = views.find((w) => w.path === targetPath);
         continue;
@@ -1115,7 +1164,7 @@ export async function openWorktreeOverlay(
       if (detailAction === "prune") {
         const pruned = await runWorktreePrune(ctx.cwd, deps);
         safeNotify(ctx, pruned.message, pruned.ok ? "info" : "warning");
-        views = await loadWorktreeViews(ctx.cwd, deps, true);
+        views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
         if (!isLiveExtensionCtx(ctx)) return;
         currentWt = views.find((w) => w.path === targetPath);
         continue;
@@ -1136,7 +1185,11 @@ export async function openWorktreeOverlay(
             log.debug("worktree_force_remove_cancelled", { path: wt.path });
             continue;
           }
-          removed = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps, { force: true });
+          removed = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps, {
+            force: true,
+            expectedHead: wt.head,
+            expectedBranch: wt.branch,
+          });
         } else {
           const label = formatWorktreeLabel(wt);
           const rel = displayWorktreePath(wt.path, ctx.cwd);
@@ -1155,22 +1208,29 @@ export async function openWorktreeOverlay(
             log.debug("worktree_remove_cancelled", { path: wt.path });
             continue;
           }
-          removed = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps);
+          removed = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps, {
+            expectedHead: wt.head,
+            expectedBranch: wt.branch,
+          });
           if (!removed.ok && removed.needsForce) {
             const decision = await promptForceRemoveWorktree(ctx, wt, removed.message);
             if (decision === "aborted") return;
             if (decision === "cancel") {
               log.debug("worktree_force_remove_cancelled", { path: wt.path });
-              views = await loadWorktreeViews(ctx.cwd, deps, true);
+              views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
               if (!isLiveExtensionCtx(ctx)) return;
               currentWt = views.find((w) => w.path === targetPath);
               continue;
             }
-            removed = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps, { force: true });
+            removed = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps, {
+              force: true,
+              expectedHead: wt.head,
+              expectedBranch: wt.branch,
+            });
           }
         }
         safeNotify(ctx, removed.message, removed.ok ? "info" : "warning");
-        views = await loadWorktreeViews(ctx.cwd, deps, true);
+        views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
         if (!isLiveExtensionCtx(ctx)) return;
         if (removed.ok) {
           reselectId = views.find((w) => w.isCurrent)?.id ?? views[0]?.id;
