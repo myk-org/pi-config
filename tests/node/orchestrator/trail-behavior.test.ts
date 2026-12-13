@@ -110,11 +110,13 @@ afterEach(() => {
 function register(opts: any = {}) {
   const mock = mockPi();
   const command = runner(opts.results);
-  trail.createTrailIntegration({ enabled: true, executable: async () => true, worktree: () => "/repo", run: command.run, logger: silentLogger, ...opts }).register(mock.pi as any);
-  return { ...mock, ...command };
+  const integration = trail.createTrailIntegration({ enabled: true, executable: async () => true, worktree: () => "/repo", run: command.run, logger: silentLogger, ...opts });
+  integration.register(mock.pi as any);
+  return { ...mock, ...command, whenReady: integration.whenReady };
 }
 async function start(r: ReturnType<typeof register>, c = ctx(), reason = "startup") {
   await r.handlers.get("session_start")![0]({ reason }, c);
+  await r.whenReady();
   return c;
 }
 const toolCall = (r: ReturnType<typeof register>, c: any, event: any) => r.handlers.get("tool_call")![0](event, c);
@@ -209,7 +211,10 @@ describe("Trail navigation gate, pointer normalization, and fail-open contract",
       const c2 = await start(r2, ctx(root));
       const resFallback = await r2.handlers.get("before_agent_start")![0](promptEvent(longTask()), c2);
       assert.equal(r2.calls.filter((x) => x.args[0] === "ask").length, 2);
-      assert.ok(String(r2.calls[1]!.args[1]).length <= 200);
+      const fallbackArgs = r2.calls[1]!.args;
+      const sepIdx = fallbackArgs.indexOf("--");
+      assert.ok(sepIdx >= 0, "ask passes -- before positional query");
+      assert.ok(String(fallbackArgs[sepIdx + 1]).length <= 200);
       assert.match(resFallback?.message?.content ?? "", /src\/auth\.ts:12/);
       await r2.handlers.get("before_agent_start")![0](promptEvent(longTask()), c2);
       assert.equal(r2.calls.filter((x) => x.args[0] === "ask").length, 3);

@@ -182,6 +182,7 @@ function activateFallbackExtensionTools(
   allTools: readonly any[],
   parsedArgv: ParsedToolArgv,
   reason: "excluded" | "not_registered",
+  onlyToolNames?: ReadonlySet<string>,
 ): number {
   if (parsedArgv.noTools || parsedArgv.allowlistPatterns !== null) {
     return 0;
@@ -198,6 +199,7 @@ function activateFallbackExtensionTools(
   for (const tool of allTools) {
     const name = typeof tool?.name === "string" ? tool.name : "";
     if (!name || activeSet.has(name)) continue;
+    if (onlyToolNames && !onlyToolNames.has(name)) continue;
     if (tool.exposure !== "codemode" && tool.exposure !== "deferred") continue;
     const nsName = tool.namespace?.name;
     if (typeof nsName !== "string" || !EXTENSION_NAMESPACE_NAMES.has(nsName)) continue;
@@ -211,8 +213,64 @@ function activateFallbackExtensionTools(
   if (toActivate.length === 0) return 0;
 
   pi.setActiveTools([...active, ...toActivate]);
-  log.info("codemode_fallback_activated", { reason, count: toActivate.length });
+  log.info("codemode_fallback_activated", { reason, count: toActivate.length, scoped: Boolean(onlyToolNames) });
   return toActivate.length;
+}
+
+/**
+ * Scoped fallback activation for tools registered asynchronously after `session_start`
+ * (e.g. Trail's background probe). Only considers tools in `toolNames` when `codemode`
+ * is absent or excluded and neither `codemode` nor `tool_search` is active, so unrelated
+ * tools disabled at runtime are never re-enabled (#1749).
+ */
+export function activateLateFallbackTools(
+  pi: ExtensionAPI,
+  toolNames: readonly string[],
+  argv: readonly string[] = process.argv,
+): number {
+  if (!toolNames.length) return 0;
+  if (
+    typeof pi.getAllTools !== "function" ||
+    typeof pi.getActiveTools !== "function" ||
+    typeof pi.setActiveTools !== "function"
+  ) {
+    return 0;
+  }
+
+  const parsedArgv = parseToolArgv(argv);
+  try {
+    const allTools = pi.getAllTools();
+    const safeAllTools = Array.isArray(allTools) ? allTools : [];
+    const active = pi.getActiveTools();
+    if (active.includes(CODEMODE_TOOL_NAME) || active.includes(TOOL_SEARCH_TOOL_NAME)) {
+      return 0;
+    }
+
+    const codemodeExcluded =
+      isToolExcludedByArgv(CODEMODE_TOOL_NAME, parsedArgv) ||
+      isToolExcludedBySettings(pi, CODEMODE_TOOL_NAME);
+    const codemodeTool = safeAllTools.find(
+      (tool: any) =>
+        tool?.name === CODEMODE_TOOL_NAME &&
+        tool?.exposure !== "hidden" &&
+        (tool?.reachesTools === undefined || typeof tool?.reachesTools === "function"),
+    );
+
+    if (!codemodeExcluded && codemodeTool) {
+      return 0;
+    }
+
+    return activateFallbackExtensionTools(
+      pi,
+      safeAllTools,
+      parsedArgv,
+      codemodeExcluded ? "excluded" : "not_registered",
+      new Set(toolNames),
+    );
+  } catch (err: unknown) {
+    log.warn("codemode_late_fallback_failed", { error: err instanceof Error ? err.message : String(err) });
+    return 0;
+  }
 }
 
 /**

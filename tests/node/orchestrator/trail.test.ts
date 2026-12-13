@@ -64,11 +64,13 @@ afterEach(() => {
 function register(opts: any = {}) {
   const mock = mockPi();
   const command = runner(opts.results);
-  trail.createTrailIntegration({ enabled: true, executable: async () => true, worktree: () => "/repo", run: command.run, logger: silentLogger, ...opts }).register(mock.pi as any);
-  return { ...mock, ...command };
+  const integration = trail.createTrailIntegration({ enabled: true, executable: async () => true, worktree: () => "/repo", run: command.run, logger: silentLogger, ...opts });
+  integration.register(mock.pi as any);
+  return { ...mock, ...command, whenReady: integration.whenReady };
 }
 async function start(r: ReturnType<typeof register>, c = ctx()) {
   await r.handlers.get("session_start")![0]({ reason: "startup" }, c);
+  await r.whenReady();
   return c;
 }
 const savings = (text: string) => [{ type: "text", text }];
@@ -88,9 +90,11 @@ describe("Trail enablement, trust, startup, and worktree seeding", () => {
     // Missing trail binary probes --version and stops
     const mock = mockPi();
     const cmd = runner([{ code: 1 }]);
-    trail.createTrailIntegration({ enabled: true, worktree: () => "/repo", run: cmd.run, logger: silentLogger }).register(mock.pi as any);
+    const integration = trail.createTrailIntegration({ enabled: true, worktree: () => "/repo", run: cmd.run, logger: silentLogger });
+    integration.register(mock.pi as any);
     const badCtx = ctx();
     await mock.handlers.get("session_start")![0]({ reason: "startup" }, badCtx);
+    await integration.whenReady();
     assert.deepEqual(cmd.calls.map((c) => c.args), [["--version"]]);
     assert.equal(mock.tools.size, 0);
 
@@ -103,6 +107,7 @@ describe("Trail enablement, trust, startup, and worktree seeding", () => {
       enabled = false;
       const nextCtx = ctx(join(root, "next"), true);
       await r.handlers.get("session_start")![0]({ reason: "new" }, nextCtx);
+      await r.whenReady();
       const res = await r.tools.get("trail_repo_map")!.execute("id", {}, undefined, undefined, nextCtx);
       assert.match(res.content[0].text, /disabled|untrusted/i);
       assert.deepEqual(r.emitted.filter((e) => e.event === "pidash:trail-savings").at(-1)?.data, { tokenSavings: 0 });
@@ -200,6 +205,7 @@ describe("Trail prompt-cache stability (#1685), deduplication, repo map, and bud
     await stalled.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), s1);
     const s2 = ctx();
     await stalled.handlers.get("session_start")![0]({ reason: "new" }, s2);
+    await stalled.whenReady();
     await stalled.handlers.get("before_agent_start")![0](promptEvent("locate the authentication implementation"), s2);
     assert.deepEqual(c1.budgets(), [[true, 20, 1], [true, 20, 2], [true, 20, 1]]);
 
@@ -259,11 +265,13 @@ describe("Trail savings persistence, build locking, child dirty signals, and wir
       const second = register({ graph: async () => "fresh" });
       const c2 = ctx(root, true, "agg-sess");
       await second.handlers.get("session_start")![0]({ reason: "reload" }, c2);
+      await second.whenReady();
       second.handlers.get("tool_result")![0]({ toolName: "trail_repo_map", input: {}, content: savings("[trail] tokens saved ≈ 350"), isError: false }, c2);
       assert.match(c2.status.at(-1)?.text ?? "", /~600 tok saved/);
 
       // New session publishes zero
       await second.handlers.get("session_start")![0]({ reason: "new" }, ctx(root, true, "new-sess"));
+      await second.whenReady();
       assert.deepEqual(second.emitted.filter((e) => e.event === "pidash:trail-savings").at(-1)?.data, { tokenSavings: 0 });
 
       // Corrupt store falls back safely
@@ -272,6 +280,7 @@ describe("Trail savings persistence, build locking, child dirty signals, and wir
       const third = register({ graph: async () => "fresh" });
       const c3 = ctx(root, true, "agg-sess");
       await third.handlers.get("session_start")![0]({ reason: "reload" }, c3);
+      await third.whenReady();
       assert.doesNotMatch(c3.status.at(-1)?.text ?? "", /tok saved/);
 
       // Footer formatting invariants
@@ -545,6 +554,367 @@ describe("Trail inverted search gate targetsTrailMap (#1735)", () => {
         const res = await callBash(blocked);
         assert.equal(res?.block, true, `expected blocked: ${blocked}`);
       }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Trail non-blocking startup, fail-open syncing, and -- option terminator (#1749)", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  it("returns from session_start immediately before slow executable or graph settles", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const execGate = deferred<boolean>();
+    const graphGate = deferred<"fresh" | "stale" | "absent">();
+    try {
+      const r = register({
+        worktree: () => root,
+        executable: () => execGate.promise,
+        graph: () => graphGate.promise,
+      });
+      const c = ctx(root);
+
+      let startDone = false;
+      await Promise.resolve(r.handlers.get("session_start")![0]({ reason: "startup" }, c)).then(() => { startDone = true; });
+      assert.equal(startDone, true);
+      assert.equal(c.status.at(-1)?.text, "◤ trail · syncing…");
+      assert.equal(r.tools.size, 0, "tools stay unregistered until binary probe succeeds");
+
+      execGate.resolve(true);
+      await new Promise((res) => setTimeout(res, 10));
+      assert.ok(r.tools.has("trail_find_code"));
+
+      graphGate.resolve("fresh");
+      await r.whenReady();
+      assert.equal(c.status.at(-1)?.text, "◤ trail · ✓ synced");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open in before_agent_start without MAP_RULE while startup probe is syncing", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const execGate = deferred<boolean>();
+    try {
+      const r = register({
+        worktree: () => root,
+        executable: () => execGate.promise,
+        graph: async () => "fresh",
+        results: [{ stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "authenticate", pointer: "src/auth.ts:12" }] }) }],
+      });
+      const c = ctx(root);
+      await r.handlers.get("session_start")![0]({ reason: "startup" }, c);
+
+      const ev = promptEvent("locate authentication handler");
+      const turn = await r.handlers.get("before_agent_start")![0](ev, c);
+      assert.match(turn?.message?.content ?? "", /background/i);
+      assert.deepEqual(ev.systemPromptOptions.promptGuidelines, [], "syncing fast path must not require trail_find_code before tools exist");
+      assert.equal(r.calls.length, 0);
+      assert.equal(await r.handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/auth.ts" } }, c), undefined);
+
+      execGate.resolve(true);
+      await r.whenReady();
+      const readyTurn = await r.handlers.get("before_agent_start")![0](promptEvent("locate authentication handler"), c);
+      assert.match(readyTurn?.message?.content ?? "", /src\/auth\.ts:12/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves trail_repo_map quota when called during initPending", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const graphGate = deferred<"fresh" | "stale" | "absent">();
+    try {
+      const r = register({
+        worktree: () => root,
+        executable: async () => true,
+        graph: () => graphGate.promise,
+        results: [{ stdout: "repo map output" }],
+      });
+      const c = ctx(root);
+      await r.handlers.get("session_start")![0]({ reason: "startup" }, c);
+      await new Promise((res) => setTimeout(res, 10));
+
+      const earlyMap = await r.tools.get("trail_repo_map")!.execute("1", {});
+      assert.match(earlyMap.content[0]!.text, /initializing/i);
+      assert.equal(r.calls.length, 0);
+
+      graphGate.resolve("fresh");
+      await r.whenReady();
+      const liveMap = await r.tools.get("trail_repo_map")!.execute("2", {});
+      assert.match(liveMap.content[0]!.text, /repo map output/);
+      assert.equal(r.calls.length, 1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels stale background startup completion on session_shutdown", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const shutdownGate = deferred<boolean>();
+    try {
+      const rShutdown = register({ worktree: () => root, executable: () => shutdownGate.promise, graph: async () => "fresh" });
+      const cShutdown = ctx(root);
+      await rShutdown.handlers.get("session_start")![0]({ reason: "startup" }, cShutdown);
+      assert.equal(cShutdown.status.at(-1)?.text, "◤ trail · syncing…");
+      await rShutdown.handlers.get("session_shutdown")![0]({}, cShutdown);
+      const countAfterShutdown = cShutdown.status.length;
+      shutdownGate.resolve(true);
+      await new Promise((res) => setTimeout(res, 15));
+      assert.equal(rShutdown.tools.size, 0, "stale probe after shutdown must not register tools");
+      assert.equal(cShutdown.status.length, countAfterShutdown, "stale probe after shutdown must not touch status");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels stale background startup completion on reload", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const gen1Exec = deferred<boolean>();
+    const gen2Exec = deferred<boolean>();
+    try {
+      let probeCall = 0;
+      const rReload = register({
+        worktree: () => root,
+        executable: () => (++probeCall === 1 ? gen1Exec.promise : gen2Exec.promise),
+        graph: async () => (probeCall === 1 ? "absent" : "fresh"),
+      });
+      const c1 = ctx(root);
+      const c2 = ctx(root);
+      await rReload.handlers.get("session_start")![0]({ reason: "startup" }, c1);
+      await rReload.handlers.get("session_start")![0]({ reason: "reload" }, c2);
+
+      gen2Exec.resolve(true);
+      await rReload.whenReady();
+      assert.equal(c2.status.at(-1)?.text, "◤ trail · ✓ synced");
+
+      gen1Exec.resolve(false);
+      await new Promise((res) => setTimeout(res, 15));
+      assert.equal(c2.status.at(-1)?.text, "◤ trail · ✓ synced");
+      assert.ok(rReload.tools.has("trail_find_code"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not report syncing after transitioning to a disabled project", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const execGate = deferred<boolean>();
+    try {
+      let enabled = true;
+      const r = register({
+        setting: () => enabled,
+        worktree: () => root,
+        executable: () => execGate.promise,
+        graph: async () => "fresh",
+      });
+      const c1 = ctx(root);
+      await r.handlers.get("session_start")![0]({ reason: "startup" }, c1);
+      enabled = false;
+      const c2 = ctx(root);
+      await r.handlers.get("session_start")![0]({ reason: "new" }, c2);
+      const turn = await r.handlers.get("before_agent_start")![0](promptEvent("locate authentication handler"), c2);
+      assert.equal(turn, undefined);
+      execGate.resolve(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("logs background session_start exceptions at error level with the caught Error", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const errors: unknown[][] = [];
+    const errLogger = { debug() {}, info() {}, warn() {}, error(...args: unknown[]) { errors.push(args); }, isDebugEnabled: () => false };
+    try {
+      const boom = new Error("nfs mount hung");
+      const r = register({
+        worktree: () => root,
+        executable: async () => { throw boom; },
+        logger: errLogger,
+      });
+      const c = ctx(root);
+      await r.handlers.get("session_start")![0]({ reason: "startup" }, c);
+      await r.whenReady();
+      assert.equal(c.status.at(-1)?.text, "◤ trail · failed");
+      assert.equal(errors.length, 1);
+      assert.equal(errors[0]![0], "session_start_failed");
+      assert.equal(errors[0]![1], boom);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("activates only late-registered trail tools via Code Mode fallback without re-enabling unrelated disabled tools", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }, { id: "b", name: "other", path: "src/other.ts" }]);
+    const execGate = deferred<boolean>();
+    try {
+      const registeredTools = new Map<string, any>([
+        ["cron_manage", { name: "cron_manage", exposure: "codemode", namespace: { name: "runtime" } }],
+      ]);
+      let activeTools: string[] = ["read", "bash"];
+      const handlers = new Map<string, Handler[]>();
+      const pi = {
+        events: { emit() {} },
+        on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
+        registerTool(tool: any) { registeredTools.set(tool.name, tool); },
+        getAllTools: () => [...registeredTools.values()],
+        getActiveTools: () => [...activeTools],
+        setActiveTools: (next: string[]) => { activeTools = [...next]; },
+      };
+      const integration = trail.createTrailIntegration({
+        enabled: true,
+        worktree: () => root,
+        executable: () => execGate.promise,
+        graph: async () => "fresh" as const,
+        run: async () => ({ stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "authenticate", pointer: "src/auth.ts:1" }] }), stderr: "", code: 0 }),
+        logger: silentLogger,
+      });
+      integration.register(pi as any);
+      await handlers.get("session_start")![0]({ reason: "startup" }, ctx(root));
+      assert.equal(activeTools.includes("trail_find_code"), false);
+
+      execGate.resolve(true);
+      await integration.whenReady();
+      assert.equal(activeTools.includes("trail_find_code"), true, "fallback must activate late-registered trail tools");
+      assert.equal(activeTools.includes("cron_manage"), false, "late fallback must never re-enable unrelated inactive tools");
+
+      // With trail_find_code active, indexed non-pointer reads are gated; without any reachable Trail tool, gate fails open
+      await handlers.get("before_agent_start")![0](promptEvent("locate authentication handler"), ctx(root));
+      assert.equal((await handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/other.ts" } }, ctx(root)))?.block, true);
+      activeTools = ["read", "bash"];
+      assert.equal(await handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/other.ts" } }, ctx(root)), undefined);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("skips late fallback activation when codemode is registered even if deactivated at runtime", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const execGate = deferred<boolean>();
+    try {
+      const registeredTools = new Map<string, any>([
+        ["codemode", { name: "codemode", exposure: "model-only" }],
+      ]);
+      let activeTools: string[] = ["read", "bash"];
+      const handlers = new Map<string, Handler[]>();
+      const pi = {
+        events: { emit() {} },
+        on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
+        registerTool(tool: any) { registeredTools.set(tool.name, tool); },
+        getAllTools: () => [...registeredTools.values()],
+        getActiveTools: () => [...activeTools],
+        setActiveTools: (next: string[]) => { activeTools = [...next]; },
+      };
+      const integration = trail.createTrailIntegration({
+        enabled: true,
+        worktree: () => root,
+        executable: () => execGate.promise,
+        graph: async () => "fresh" as const,
+        logger: silentLogger,
+      });
+      integration.register(pi as any);
+      await handlers.get("session_start")![0]({ reason: "startup" }, ctx(root));
+      execGate.resolve(true);
+      await integration.whenReady();
+      assert.deepEqual(activeTools, ["read", "bash"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails open in before_agent_start while a background refresh is in flight", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const buildGate = deferred<{ stdout: string; stderr: string; code: number }>();
+    const calls: Array<{ args: readonly string[]; cwd: string }> = [];
+    try {
+      const mock = mockPi();
+      const integration = trail.createTrailIntegration({
+        enabled: true,
+        worktree: () => root,
+        executable: async () => true,
+        run: async (args, { cwd }) => {
+          calls.push({ args, cwd });
+          if (args[0] === "build") return buildGate.promise;
+          return { stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "authenticate", pointer: "src/auth.ts:12" }] }), stderr: "", code: 0 };
+        },
+        logger: silentLogger,
+      });
+      integration.register(mock.pi as any);
+      const c = ctx(root);
+      await mock.handlers.get("session_start")![0]({ reason: "startup" }, c);
+      await integration.whenReady();
+
+      const refreshPromise = mock.tools.get("trail_refresh")!.execute("id", {});
+      await new Promise((res) => setTimeout(res, 10));
+      assert.equal(calls.filter((x) => x.args[0] === "build").length, 1);
+
+      const turn = await mock.handlers.get("before_agent_start")![0](promptEvent("locate authentication handler"), c);
+      assert.match(turn?.message?.content ?? "", /background/i);
+      assert.equal(calls.filter((x) => x.args[0] === "ask").length, 0);
+      assert.equal(await mock.handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/auth.ts" } }, c), undefined);
+
+      buildGate.resolve({ stdout: "built", stderr: "", code: 0 });
+      assert.match((await refreshPromise).content[0]!.text, /rebuilt/i);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("passes leading-dash prompts after -- in before_agent_start", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    try {
+      const r = register({
+        worktree: () => root,
+        results: [{ stdout: JSON.stringify({ coverage: 0.9, hits: [{ title: "authenticate", pointer: "src/auth.ts:1" }] }) }],
+      });
+      const c = await start(r, ctx(root));
+      const dashPrompt = "- list all authentication handlers in this repo";
+      const res = await r.handlers.get("before_agent_start")![0](promptEvent(dashPrompt), c);
+      assert.match(res?.message?.content ?? "", /src\/auth\.ts:1/);
+      assert.deepEqual(r.calls[0]?.args, ["ask", "--json", "-n", "3", "--source", "--", dashPrompt, "."]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("passes leading-dash arguments after -- in trail tools without splicing positional --in", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "src/auth.ts"), "export function authenticate() {}\n");
+    try {
+      const r = register({
+        worktree: () => root,
+        results: [
+          { stdout: "find_code ok" },
+          { code: 1, stderr: "no hits" },
+          { stdout: "grep ok" },
+          { stdout: "callers ok" },
+          { stdout: "skeleton ok" },
+        ],
+      });
+      await start(r, ctx(root));
+
+      await r.tools.get("trail_find_code")!.execute("1", { query: "- list items", limit: 5, path: "src/auth.ts" });
+      assert.deepEqual(r.calls[0]?.args, ["ask", "--limit", "5", "--in", "src/auth.ts", "--", "- list items", "."]);
+
+      await r.tools.get("trail_find_code")!.execute("2", { query: "--in" });
+      assert.equal(r.calls.length, 2, "must not retry-splice positional --in after --");
+      assert.deepEqual(r.calls[1]?.args, ["ask", "--limit", "8", "--", "--in", "."]);
+
+      await r.tools.get("trail_find_all")!.execute("3", { pattern: "-flag", fixed: true, path: "src/auth.ts" });
+      assert.deepEqual(r.calls[2]?.args, ["grep", "--fixed", "--in", "src/auth.ts", "--", "-flag"]);
+
+      await r.tools.get("trail_trace_calls")!.execute("4", { symbol: "-weirdSym", direction: "out", depth: 2 });
+      assert.deepEqual(r.calls[3]?.args, ["callers", "--direction", "out", "--depth", "2", "--", "-weirdSym"]);
+
+      await r.tools.get("trail_file_api")!.execute("5", { path: "src/auth.ts" });
+      assert.deepEqual(r.calls[4]?.args, ["skeleton", "--", "src/auth.ts"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

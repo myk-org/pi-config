@@ -156,10 +156,13 @@ describe("Real `trail` binary end-to-end", { skip: SKIP }, () => {
       const log = eventLog();
       const mock = mockPi();
       // No `run`, no `graph`, no `retrieve`: the default code paths, i.e. the CLI.
-      createTrailIntegration({ enabled: true, worktree: () => root, logger: log.logger, interactiveTimeoutMs: 30_000 }).register(mock.pi as any);
+      const integration = createTrailIntegration({ enabled: true, worktree: () => root, logger: log.logger, interactiveTimeoutMs: 30_000 });
+      integration.register(mock.pi as any);
       const c = ctx(root);
       await mock.handlers.get("session_start")![0]({ reason: "startup" }, c);
-      assert.match(c.status.at(-1)?.text ?? "", /✓ synced/, "session_start reports the freshly built map as ready");
+      assert.match(c.status.at(-1)?.text ?? "", /syncing/, "session_start returns immediately in syncing state before trail --version completes");
+      await integration.whenReady();
+      assert.match(c.status.at(-1)?.text ?? "", /✓ synced/, "background startup reports the freshly built map as ready");
 
       const event = promptEvent(PROMPT);
       const result = await mock.handlers.get("before_agent_start")![0](event, c);
@@ -173,6 +176,11 @@ describe("Real `trail` binary end-to-end", { skip: SKIP }, () => {
       assert.match(section, /src\/auth\.ts:L?\d+/, "the injected message carries a live file:line pointer for the file");
       assert.match(event.systemPromptOptions.promptGuidelines.join("\n"), /trail_find_code/);
       assert.match(c.status.at(-1)?.text ?? "", /✓ synced/, "state is ready after a successful retrieval");
+
+      // Leading-dash prompt must succeed against the real CLI via `--` (#1749).
+      const dashResult = await mock.handlers.get("before_agent_start")![0](promptEvent(`- ${PROMPT}`), c);
+      assert.equal(log.exits.at(-1)?.decision, "injected", "leading-dash prompt succeeds against real `trail ask`");
+      assert.notEqual(dashResult?.message?.content?.includes("unknown option"), true);
 
       // Gate armed by retrieval, not by a fixture: a real search shape is blocked.
       const search = { toolName: "bash", input: { command: "rg verifyToken ." } };
@@ -202,9 +210,11 @@ describe("Real `trail` binary end-to-end", { skip: SKIP }, () => {
       assertBuild(root);
       const log = eventLog();
       const mock = mockPi();
-      createTrailIntegration({ enabled: true, worktree: () => root, logger: log.logger, interactiveTimeoutMs: 30_000 }).register(mock.pi as any);
+      const integration = createTrailIntegration({ enabled: true, worktree: () => root, logger: log.logger, interactiveTimeoutMs: 30_000 });
+      integration.register(mock.pi as any);
       const c = ctx(root);
       await mock.handlers.get("session_start")![0]({ reason: "startup" }, c);
+      await integration.whenReady();
       await mock.handlers.get("before_agent_start")![0](promptEvent(PROMPT), c);
       assert.equal(log.exits.at(-1)?.decision, "injected");
       // The gate is armed: an indexed file the retrieval did not point at is blocked.
@@ -246,9 +256,11 @@ describe("Real `trail` binary end-to-end", { skip: SKIP }, () => {
       const mapDir = dirname(dirname(wiring));
       const mock = mockPi();
       // No `logger`: the real one, i.e. ~/.pi/logs/trail/<session>/main.log.
-      createTrailIntegration({ enabled: true, worktree: () => root, interactiveTimeoutMs: 30_000 }).register(mock.pi as any);
+      const integration = createTrailIntegration({ enabled: true, worktree: () => root, interactiveTimeoutMs: 30_000 });
+      integration.register(mock.pi as any);
       const c = ctx(root);
       await mock.handlers.get("session_start")![0]({ reason: "startup" }, c);
+      await integration.whenReady();
       await mock.handlers.get("before_agent_start")![0](promptEvent(PROMPT), c);
 
       const body = readFileSync(logPath, "utf8");
