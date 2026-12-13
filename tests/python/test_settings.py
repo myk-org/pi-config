@@ -195,6 +195,43 @@ def test_block_comment_does_not_merge_split_tokens(_isolated_settings: Path) -> 
     assert get_setting("dco", cwd=_isolated_settings) is False
 
 
+def test_hash_comment_with_glob_pattern_does_not_open_block_comment(_isolated_settings: Path) -> None:
+    """A `#` comment containing a glob `/*` must be stripped whole, not treated as a block-comment opener."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        """{
+  # exclude src/*.py
+  "dco": true,
+  "coms_max_hops": 9
+}
+""",
+        encoding="utf-8",
+    )
+    assert get_setting("dco", cwd=_isolated_settings) is True
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 9
+
+
+def test_hash_comment_with_glob_before_block_comment_preserves_intervening_settings(
+    _isolated_settings: Path,
+) -> None:
+    """`/*` inside a `#` comment must not swallow settings up to the next `*/` (Qodo #1766)."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        """{
+  # glob src/*.py
+  "dco": true,
+  /* real block comment */
+  "coms_max_hops": 8
+}
+""",
+        encoding="utf-8",
+    )
+    assert get_setting("dco", cwd=_isolated_settings) is True
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 8
+
+
 def test_unterminated_block_comment_falls_back_without_leaking_values(
     _isolated_settings: Path,
     caplog: pytest.LogCaptureFixture,

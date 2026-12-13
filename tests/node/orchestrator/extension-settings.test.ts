@@ -21,6 +21,7 @@ import {
 	parseReviewLoopMaxCycles,
 	parseSettingInput,
 	parseSettingsFile,
+	readSettingsFile,
 	readSettingsObject,
 	resolveMainCheckoutRoot,
 	resolveSetting,
@@ -30,6 +31,7 @@ import {
 	settingsBackupPath,
 	updateSetting,
 	validateSetting,
+	writeSettingsFile,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { resolveRepoRoot as utilsResolveRepoRoot } from "../../../extensions/orchestrator/utils.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
@@ -442,6 +444,34 @@ describe("Settings file discovery", () => {
 		clearSettingsCache();
 		assert.equal(getSetting(tmp, "internal_operations_model"), "https://example.com/model");
 		assert.equal(getSetting(tmp, "coms_max_hops"), 7);
+	});
+
+	it("the app does not ignore the JSONC settings the CLI reads (Qodo #1766)", () => {
+		mkdirSync(join(tmp, ".pi"), { recursive: true });
+		const settingsPath = join(tmp, ".pi", "pi-config-settings.json");
+		writeFileSync(
+			settingsPath,
+			`{
+  // line comment
+  "dco": true,
+  /* single-line block comment */
+  /* multi-line
+     block comment */
+  "coms_max_hops": 9,
+}
+`,
+		);
+		clearSettingsCache();
+		assert.deepEqual(readSettingsFile(settingsPath), { dco: true, coms_max_hops: 9 });
+		assert.equal(getSetting(tmp, "dco"), true);
+		assert.equal(getSetting(tmp, "coms_max_hops"), 9);
+
+		// The app must persist the same file the CLI reads, not reject it as corrupt
+		writeSettingsFile(settingsPath, { dco: true, coms_max_hops: 10 });
+		clearSettingsCache();
+		const persisted = readSettingsFile(settingsPath);
+		assert.deepEqual(persisted, { dco: true, coms_max_hops: 10 });
+		assert.equal(getSetting(tmp, "coms_max_hops"), 10);
 	});
 
 	it("ignores a legacy .jsonc next to an existing .json", () => {

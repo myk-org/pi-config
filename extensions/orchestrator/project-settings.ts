@@ -419,7 +419,7 @@ function projectDirShippedAsSymlink(dir: string): boolean {
 /** The settings object at `file`, or `null` when it is missing or not a JSON object. */
 function readSettingsObjectOrNull(file: string): Record<string, unknown> | null {
   try {
-    const value: unknown = JSON.parse(stripJsonComments(readFileSync(file, "utf8")));
+    const value: unknown = JSON.parse(stripJsonComments(readFileSync(file, "utf8"), { trailingCommas: true }));
     return typeof value === "object" && value !== null && !Array.isArray(value)
       ? (value as Record<string, unknown>)
       : null;
@@ -1265,7 +1265,7 @@ export function parseAdvisorModelSpec(raw: string): { provider: string; model: s
 export function readSettingsFile(filePath: string): Record<string, unknown> | null {
   if (!existsSync(filePath)) return {};
   try {
-    const raw = JSON.parse(stripJsonComments(readFileSync(filePath, "utf-8")));
+    const raw = JSON.parse(stripJsonComments(readFileSync(filePath, "utf-8"), { trailingCommas: true }));
     if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
       return raw as Record<string, unknown>;
     }
