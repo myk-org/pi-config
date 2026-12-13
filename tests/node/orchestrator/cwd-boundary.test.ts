@@ -515,3 +515,471 @@ describe("cwd boundary helpers & bash outside-cwd target scanning", () => {
     assert.ok(nestedDynFallback.unresolved.length > 0);
   });
 });
+
+describe("heredoc / here-string / comment handling (#1745)", () => {
+  const runBash = (command: string, repo: string, home: string) =>
+    evaluateCwdBoundaryAccess({
+      toolName: "bash",
+      input: { command },
+      cwd: repo,
+      mode: "deny",
+      homeDir: home,
+      env: { PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+    });
+
+  it("allows heredoc bodies, here-strings, and comments that never touch outside paths", async () => {
+    const { home, repo } = setupSandbox();
+    const allowed: Array<{ name: string; command: string }> = [
+      { name: "exact #1745 repro", command: "python3 - <<'PY'\nif ep == \"/api/settings/tools\":\n    pass\nPY" },
+      { name: "unquoted heredoc without substitutions", command: "python3 - <<PY\nif ep == \"/api/settings/tools\":\n    pass\nPY" },
+      { name: "tab-stripped heredoc", command: "python3 - <<-'PY'\n\tif ep == \"/api/settings/tools\":\n\t\tpass\n\tPY" },
+      { name: "backslash-escaped delimiter", command: "python3 - <<\\PY\nif ep == \"/api/settings/tools\":\n    pass\nPY" },
+      { name: "quoted delimiter with space after <<", command: "python3 - << \"PY\"\nif ep == \"/api/settings/tools\":\n    pass\nPY" },
+      { name: "multiple heredocs on one opener line", command: "python3 - <<'PY' 3<<'DATA'\nif ep == \"/api/settings/tools\": pass\nPY\n/api/other\nDATA" },
+      { name: "heredoc inside command substitution", command: "OUT=$(python3 - <<'PY'\nif ep == \"/api/settings/tools\":\n    print(\"ok\")\nPY\n)" },
+      { name: "python heredoc body mentioning cd /etc", command: "python3 - <<'PY'\nprint(\"to switch dirs run: cd /etc\")\nPY" },
+      { name: "non-shell heredoc chained with && bash inside.sh", command: "python3 - <<'PY' && bash inside.sh\nprint(\"ok\")\nPY" },
+      { name: "non-shell heredoc piped to grep bash", command: "cat <<'PY' | grep bash\nif ep == \"/api/settings/tools\":\n    pass\nPY" },
+      { name: "quoted heredoc does not expand $()", command: "cat <<'EOF'\n$(cat /etc/hosts)\nEOF" },
+      { name: "here-string double-quoted", command: 'cat <<< "/api/settings/tools"' },
+      { name: "here-string single-quoted", command: "cat <<<'/api/settings/tools'" },
+      { name: "here-string before command", command: '<<< "/api/settings/tools" cat' },
+      { name: "comment mentioning outside-looking paths", command: "# check /api/settings/tools and /etc/hosts\necho ok" },
+      { name: "shell heredoc staying inside cwd", command: "bash <<'SH'\necho ok\nSH" },
+    ];
+
+    for (const tc of allowed) {
+      const scan = scanBashOutsideCwdTargets(tc.command, repo, repo, home);
+      assert.equal(scan.targets.length, 0, `${tc.name}: unexpected targets ${JSON.stringify(scan.targets)}`);
+      assert.equal(scan.unresolved.length, 0, `${tc.name}: unexpected unresolved ${JSON.stringify(scan.unresolved)}`);
+      const res = await runBash(tc.command, repo, home);
+      assert.equal(res, undefined, `${tc.name}: expected allow, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  it("still blocks heredoc openers, redirects, expansions, and shell bodies reaching outside paths", async () => {
+    const { home, repo } = setupSandbox();
+    const blocked: Array<{ name: string; command: string }> = [
+      { name: "fake heredoc opener inside comment", command: "# example <<'EOF'\ncat /etc/hosts" },
+      { name: "opener-line redirect spaced", command: "python3 - <<'PY' > /tmp/outside.txt\nprint(\"ok\")\nPY" },
+      { name: "opener-line redirect attached unquoted", command: "cat <<EOF>/tmp/outside.txt\nhello\nEOF" },
+      { name: "opener-line redirect attached quoted", command: "cat <<'EOF'>/tmp/outside.txt\nhello\nEOF" },
+      { name: "command after closing delimiter", command: "python3 - <<'PY'\nif ep == \"/api/settings/tools\":\n    pass\nPY\ncat /etc/hosts" },
+      { name: "unquoted expanding heredoc $()", command: "cat <<EOF\n$(cat /etc/hosts)\nEOF" },
+      { name: "unquoted expanding heredoc backticks", command: "cat <<EOF\n`cat /etc/hosts`\nEOF" },
+      { name: "here-string with command substitution", command: 'cat <<< "$(cat /etc/hosts)"' },
+      { name: "bash heredoc body", command: "bash <<'SH'\ncat /etc/hosts\nSH" },
+      { name: "sh -e heredoc body", command: "sh -e <<EOF\ncd /etc && ls\nEOF" },
+      { name: "heredoc piped into bash", command: "cat <<'SH' | bash\ncat /etc/hosts\nSH" },
+      { name: "bash heredoc inside if/then", command: "if true; then bash <<'SH'\ncat /etc/hosts\nSH\nfi" },
+      { name: "bash heredoc inside command substitution", command: "OUT=$(bash <<'SH'\ncat /etc/hosts\nSH\n)" },
+    ];
+
+    for (const tc of blocked) {
+      const res = await runBash(tc.command, repo, home);
+      assert.equal(res?.block, true, `${tc.name}: expected block, got ${JSON.stringify(res)}`);
+    }
+  });
+});
+
+describe("container exec namespace path handling (#1746)", () => {
+  const runBash = (command: string, repo: string, home: string) =>
+    evaluateCwdBoundaryAccess({
+      toolName: "bash",
+      input: { command },
+      cwd: repo,
+      mode: "deny",
+      homeDir: home,
+      env: { PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+    });
+
+  it("allows container-namespace arguments after docker/podman/compose exec <container>", async () => {
+    const { home, repo } = setupSandbox();
+    writeFileSync(join(repo, "docker-compose.yml"), "services: {}");
+    const allowed: Array<{ name: string; command: string }> = [
+      { name: "exact #1746 repro", command: "docker --context=mediaserver exec wpe-screenshot-engine df -h /dev/shm /tmp" },
+      { name: "spaced global flags + exec flags", command: "docker --context mediaserver exec -it -w /app -e FOO=/bar -u 1000 wpe-screenshot-engine df -h /dev/shm /tmp" },
+      { name: "short global -c, combined -itw, attached -eFOO, --workdir=", command: "docker -c mediaserver exec -itw /app -eFOO=/bar mybox ls /tmp" },
+      { name: "nested container shell not host shell", command: "docker --context=mediaserver exec wpe-screenshot-engine sh -c 'df -h /dev/shm /tmp && cat /proc/meminfo'" },
+      { name: "end-of-options before container", command: "docker exec -- wpe-screenshot-engine df -h /dev/shm" },
+      { name: "podman exec", command: "podman --connection prod exec -it --workdir=/var/log mybox tail -n 20 /var/log/app.log" },
+      { name: "docker compose exec with cwd compose file", command: "docker --context=mediaserver compose -f docker-compose.yml exec -T web df -h /dev/shm /tmp" },
+      { name: "docker-compose exec", command: "docker-compose -p stack exec web ls /dev/shm /tmp" },
+      { name: "podman-compose exec", command: "podman-compose exec web ls /tmp" },
+      { name: "bash -c wrapping docker exec", command: "bash -c 'docker exec mybox df -h /dev/shm /tmp'" },
+    ];
+
+    for (const tc of allowed) {
+      const scan = scanBashOutsideCwdTargets(tc.command, repo, repo, home);
+      assert.equal(scan.targets.length, 0, `${tc.name}: unexpected targets ${JSON.stringify(scan.targets)}`);
+      assert.equal(scan.unresolved.length, 0, `${tc.name}: unexpected unresolved ${JSON.stringify(scan.unresolved)}`);
+      const res = await runBash(tc.command, repo, home);
+      assert.equal(res, undefined, `${tc.name}: expected allow, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  it("still blocks host-side redirects, substitutions, path flags, chaining, and non-exec subcommands", async () => {
+    const { home, repo } = setupSandbox();
+    const blocked: Array<{ name: string; command: string }> = [
+      { name: "host redirect spaced after container args", command: "docker exec mybox cat /etc/passwd > /tmp/host-dump.txt" },
+      { name: "host redirect attached after container args", command: "docker exec mybox df -h /dev/shm >/tmp/host-dump.txt" },
+      { name: "command substitution inside exec args", command: "docker exec mybox echo $(cat /etc/hosts)" },
+      { name: "nested sh -c substitution inside exec args", command: "docker exec mybox echo $(sh -c 'cat /etc/hosts')" },
+      { name: "exec --env-file spaced", command: "docker exec --env-file /tmp/outside.env mybox env" },
+      { name: "exec --env-file=", command: "docker exec --env-file=/tmp/outside.env mybox env" },
+      { name: "global --config path flag", command: "docker --config /tmp/outside-docker exec mybox ls /tmp" },
+      { name: "global --tlscert= path flag", command: "docker --tlscert=/tmp/outside-cert.pem exec mybox ls /tmp" },
+      { name: "podman global --identity path flag", command: "podman --identity /tmp/outside-key exec mybox ls /tmp" },
+      { name: "compose -f outside file", command: "docker compose -f /tmp/outside-compose.yml exec web ls /tmp" },
+      { name: "compose --file= outside file", command: "docker-compose --file=/tmp/outside-compose.yml exec web ls /tmp" },
+      { name: "compose attached -f outside file", command: "docker-compose -f/tmp/outside-compose.yml exec web ls /tmp" },
+      { name: "compose --project-directory outside dir", command: "docker compose --project-directory /tmp/outside-dir exec web ls /tmp" },
+      { name: "chained host command after exec", command: "docker exec mybox df -h /dev/shm && cat /etc/hosts" },
+      { name: "piped host command after exec", command: "docker exec mybox df -h /dev/shm | tee /tmp/host-out.txt" },
+      { name: "chained host sh -c after exec", command: "docker exec mybox df -h /dev/shm && sh -c 'cat /etc/hosts'" },
+      { name: "docker cp stays enforced", command: "docker cp /etc/hosts mybox:/tmp/hosts" },
+      { name: "docker run -v stays enforced", command: "docker run -v /etc:/mnt alpine ls /mnt" },
+    ];
+
+    for (const tc of blocked) {
+      const res = await runBash(tc.command, repo, home);
+      assert.equal(res?.block, true, `${tc.name}: expected block, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  it("allows non-path operands and flag values across text, script, interpreter, forge, and git CLIs", async () => {
+    const { home, repo } = setupSandbox();
+    const allowed: Array<{ name: string; command: string }> = [
+      { name: "echo text operands", command: 'echo "/api/settings/tools" "/dev/shm"' },
+      { name: "printf format text operands", command: 'printf "%s\\n" "/api/settings/tools"' },
+      { name: "sed script first positional", command: "sed '/\\/api\\/settings/d' inside.txt" },
+      { name: "sed -e expression", command: "sed -e '/\\/api\\/settings/s|/a|/b|' inside.txt" },
+      { name: "awk program first positional", command: "awk '/\\/api\\/settings/{print $1}' inside.txt" },
+      { name: "jq filter first positional", command: "jq '.paths[\"/api/settings/tools\"]' inside.txt" },
+      { name: "jq --arg pair value", command: "jq --arg ep \"/api/settings/tools\" '.ep == $ep' inside.txt" },
+      { name: "python3 -c code string", command: "python3 -c '\"/api/settings/tools\"'" },
+      { name: "node -e code string", command: "node -e '\"/api/settings/tools\"'" },
+      { name: "perl -ne program", command: "perl -ne 'if (/\\/api\\/settings/) { print }' inside.txt" },
+      { name: "php -r code string", command: "php -r 'echo \"/api/settings/tools\";'" },
+      { name: "deno eval code string", command: "deno eval 'console.log(\"/api/settings/tools\")'" },
+      { name: "gh api endpoint positional + --jq", command: "gh api /repos/myk-org/pi-config/pulls/1745 --jq '.title'" },
+      { name: "gh api method + raw field", command: 'gh api -X POST /repos/myk-org/pi-config/issues/1745/comments -f body="/verified"' },
+      { name: "glab api endpoint positional", command: "glab api /projects/123/merge_requests" },
+      { name: "curl header/data/URL non-paths", command: 'curl -s -H "X-Path: /api/v1" -d \'/api/settings/tools\' https://example.com/api' },
+      { name: "git log --grep text flag", command: 'git log --grep="/api/settings/tools" -n 5' },
+      { name: "git log -S pickaxe text flag", command: 'git log -S "/api/settings/tools" --oneline' },
+      { name: "git grep pattern then inside file", command: 'git grep "/api/settings/tools" inside.txt' },
+      { name: "non-path command substitution", command: 'git merge-base --is-ancestor "$(git rev-parse origin/main)" HEAD' },
+    ];
+
+    for (const tc of allowed) {
+      const scan = scanBashOutsideCwdTargets(tc.command, repo, repo, home);
+      assert.equal(scan.targets.length, 0, `${tc.name}: unexpected targets ${JSON.stringify(scan.targets)}`);
+      assert.equal(scan.unresolved.length, 0, `${tc.name}: unexpected unresolved ${JSON.stringify(scan.unresolved)}`);
+      const res = await runBash(tc.command, repo, home);
+      assert.equal(res, undefined, `${tc.name}: expected allow, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  it("blocks host paths smuggled through program-file, input, data, -C, and redirect operands", async () => {
+    const { home, repo } = setupSandbox();
+    const blocked: Array<{ name: string; command: string }> = [
+      { name: "echo redirect outside", command: 'echo "/api/v1" > /tmp/host-out.txt' },
+      { name: "printf append redirect outside", command: 'printf "%s" "/api/v1" >> /tmp/host-out.txt' },
+      { name: "sed outside file operand", command: "sed '/foo/d' /etc/hosts" },
+      { name: "sed -f outside script", command: "sed -f /tmp/script.sed inside.txt" },
+      { name: "awk outside file operand", command: "awk '/foo/{print}' /etc/hosts" },
+      { name: "awk -f outside program", command: "awk -f /tmp/prog.awk inside.txt" },
+      { name: "jq outside file operand", command: "jq '.' /etc/hosts" },
+      { name: "jq -f outside filter", command: "jq -f /tmp/filter.jq inside.txt" },
+      { name: "jq --rawfile outside file", command: "jq --rawfile data /etc/hosts '.' inside.txt" },
+      { name: "python3 outside script operand", command: "python3 /tmp/outside.py" },
+      { name: "node outside script operand", command: "node /tmp/outside.js" },
+      { name: "gh api --input outside file", command: "gh api --input /etc/hosts /repos/myk-org/pi-config/issues" },
+      { name: "gh api -F uploaded outside file", command: "gh api -F body=@/etc/hosts /repos/myk-org/pi-config/issues" },
+      { name: "curl -o outside output", command: "curl -o /tmp/out.json https://example.com/api" },
+      { name: "curl -d @outside file", command: "curl -d @/etc/hosts https://example.com/upload" },
+      { name: "curl -F uploaded outside file", command: 'curl -F "file=@/etc/hosts;type=text/plain" https://example.com/upload' },
+      { name: "git -C outside repo", command: "git -C /tmp/other-repo status" },
+      { name: "git grep pattern then outside file", command: 'git grep "/api/v1" /etc/hosts' },
+      { name: "path separators outside command substitution", command: 'cat "$(pwd)/../secret"' },
+    ];
+
+    for (const tc of blocked) {
+      const res = await runBash(tc.command, repo, home);
+      assert.equal(res?.block, true, `${tc.name}: expected block, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  it("allows foreign-namespace exec CLIs (ssh/vm/kube/nerdctl) with namespace-side paths", async () => {
+    const { home, repo } = setupSandbox();
+    const allowed: Array<{ name: string; command: string }> = [
+      { name: "docker run named volume + container command", command: "docker run --rm -w /app -v myvol:/data alpine df -h /dev/shm /tmp" },
+      { name: "docker compose run container shell", command: "docker compose run --rm web sh -c 'cat /etc/os-release'" },
+      { name: "nerdctl exec", command: "nerdctl exec mybox ls /tmp" },
+      { name: "kubectl global/target options + --", command: "kubectl --context prod -n default exec -c app mypod -- df -h /dev/shm /tmp" },
+      { name: "kubectl exec container shell", command: "kubectl exec mypod sh -c 'cat /proc/meminfo'" },
+      { name: "oc exec with namespace", command: "oc -n ns exec mypod -- ls /var/log" },
+      { name: "ssh port + safe option", command: "ssh -p 2222 -o StrictHostKeyChecking=no user@prod df -h /dev/shm /tmp" },
+      { name: "ssh remote shell", command: "ssh user@prod sh -c 'cat /etc/os-release'" },
+      { name: "mosh remote df", command: "mosh user@prod -- df -h /tmp" },
+      { name: "lxc exec", command: "lxc exec myvm -- df -h /tmp" },
+      { name: "incus exec --cwd namespace flag", command: "incus exec myvm --cwd /var/log -- tail /var/log/syslog" },
+      { name: "multipass exec", command: "multipass exec primary -- ls /tmp" },
+      { name: "limactl shell", command: "limactl shell default df -h /tmp" },
+      { name: "vagrant ssh -c command", command: "vagrant ssh -c 'df -h /dev/shm /tmp'" },
+    ];
+
+    for (const tc of allowed) {
+      const scan = scanBashOutsideCwdTargets(tc.command, repo, repo, home);
+      assert.equal(scan.targets.length, 0, `${tc.name}: unexpected targets ${JSON.stringify(scan.targets)}`);
+      assert.equal(scan.unresolved.length, 0, `${tc.name}: unexpected unresolved ${JSON.stringify(scan.unresolved)}`);
+      const res = await runBash(tc.command, repo, home);
+      assert.equal(res, undefined, `${tc.name}: expected allow, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  it("blocks host-side security invariants in foreign-namespace exec CLIs", async () => {
+    const { home, repo } = setupSandbox();
+    const blocked: Array<{ name: string; command: string }> = [
+      { name: "docker run -v host bind mount", command: "docker run -v /etc:/mnt alpine ls /mnt" },
+      { name: "docker run --volume= host bind mount", command: "docker run --volume=/etc:/mnt alpine ls /mnt" },
+      { name: "docker run -itv host bind mount", command: "docker run -itv /etc:/mnt alpine ls /mnt" },
+      { name: "docker run --mount spaced host source", command: "docker run --mount type=bind,source=/etc,target=/mnt alpine ls /mnt" },
+      { name: "docker run --mount= host source", command: "docker run --mount=type=bind,src=/etc,dst=/mnt alpine ls /mnt" },
+      { name: "docker run --cidfile host path", command: "docker run --cidfile /tmp/cid alpine ls /tmp" },
+      { name: "kubectl --kubeconfig host path", command: "kubectl --kubeconfig /tmp/kube exec mypod -- ls /tmp" },
+      { name: "kubectl exec -f host pod spec", command: "kubectl exec -f /tmp/pod.yaml -- ls /tmp" },
+      { name: "oc --client-key= host key", command: "oc --client-key=/tmp/key.pem exec mypod -- ls /tmp" },
+      { name: "ssh -i spaced host key", command: "ssh -i /tmp/outside.key user@prod ls /tmp" },
+      { name: "ssh -i attached host key", command: "ssh -i/tmp/outside.key user@prod ls /tmp" },
+      { name: "ssh -o IdentityFile= host key", command: "ssh -o IdentityFile=/tmp/outside.key user@prod ls /tmp" },
+      { name: "ssh -o quoted IdentityFile host key", command: 'ssh -o "IdentityFile /tmp/outside.key" user@prod ls /tmp' },
+      { name: "ssh -o ProxyCommand host shell", command: 'ssh -o ProxyCommand="cat /etc/hosts" user@prod ls /tmp' },
+      { name: "ssh host redirect after remote args", command: "ssh user@prod df -h /tmp > /tmp/host-dump.txt" },
+      { name: "ssh command substitution in remote args", command: "ssh user@prod echo $(cat /etc/hosts)" },
+    ];
+
+    for (const tc of blocked) {
+      const res = await runBash(tc.command, repo, home);
+      assert.equal(res?.block, true, `${tc.name}: expected block, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  it("enforces security & correctness edge cases across heredocs, foreign exec, and CLI grammars (PR #1747)", async () => {
+    const { home, repo, sibling } = setupSandbox();
+    symlinkSync(sibling, join(repo, "dir:escape"));
+    symlinkSync(sibling, join(repo, "sub:ro"));
+    const runBash = (command: string) =>
+      evaluateCwdBoundaryAccess({
+        toolName: "bash",
+        input: { command },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env: { PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+      });
+
+    const allowed: Array<{ name: string; command: string }> = [
+      {
+        name: "mixed quoted/unquoted heredoc delimiter closes cleanly",
+        command: `python3 - <<EO'F'\nif ep == "/api/settings/tools":\n    pass\nEOF`,
+      },
+      {
+        name: "same-line shell heredoc + python heredoc only scans shell body",
+        command: `bash <<'SH'; python3 - <<'PY'\necho ok\nSH\nif ep == "/api/settings/tools":\n    pass\nPY`,
+      },
+      {
+        name: "heredoc before later cd uses pre-cd directory",
+        command: `bash <<'SH'\ncat inside.txt\nSH\ncd sub`,
+      },
+      {
+        name: "kubectl exec with post-pod non-path flag before --",
+        command: "kubectl exec mypod -c app -- df -h /dev/shm /tmp",
+      },
+      {
+        name: "curl --data-urlencode literal and email values allowed",
+        command: 'curl -s --data-urlencode "email=a@b.com" --data-urlencode "=/api/settings/tools" https://example.com',
+      },
+      {
+        name: "mosh --ssh with safe host ssh options allowed",
+        command: 'mosh --ssh="ssh -p 2222" user@prod -- df -h /tmp',
+      },
+      {
+        name: "lua -e inline code allowed",
+        command: `lua -e 'print("/api/settings/tools")'`,
+      },
+    ];
+
+    for (const tc of allowed) {
+      const scan = scanBashOutsideCwdTargets(tc.command, repo, repo, home);
+      assert.deepEqual(scan, { targets: [], unresolved: [] }, `${tc.name}: unexpected scan ${JSON.stringify(scan)}`);
+      const res = await runBash(tc.command);
+      assert.equal(res, undefined, `${tc.name}: expected allow, got ${JSON.stringify(res)}`);
+    }
+
+    const blocked: Array<{ name: string; command: string }> = [
+      {
+        name: "mixed heredoc delimiter preserves post-heredoc command",
+        command: `python3 - <<EO'F'\nprint("ok")\nEOF\ncat /etc/hosts`,
+      },
+      {
+        name: "unclosed heredoc fails closed",
+        command: `cat <<'EOF'\nhello without terminator`,
+      },
+      {
+        name: "here-string cannot swallow following command",
+        command: `cat <<< "hello"\ncat /etc/hosts`,
+      },
+      {
+        name: "arithmetic $(( 1 << 2 )) cannot swallow following command",
+        command: `echo $(( 1 << 2 ))\ncat /etc/hosts`,
+      },
+      {
+        name: "arithmetic (( a << 2 )) cannot swallow following command",
+        command: `(( a << 2 ))\ncat /etc/hosts`,
+      },
+      {
+        name: "heredoc piped via |& to bash is scanned",
+        command: `cat <<'SH' |& bash\ncat /etc/hosts\nSH`,
+      },
+      {
+        name: "heredoc to sudo -u root bash is scanned",
+        command: `sudo -u root bash <<'SH'\ncat /etc/hosts\nSH`,
+      },
+      {
+        name: "heredoc to env -i bash is scanned",
+        command: `env -i FOO=1 bash <<'SH'\ncat /etc/hosts\nSH`,
+      },
+      {
+        name: "heredoc to timeout 5 bash is scanned",
+        command: `timeout 5 bash <<'SH'\ncat /etc/hosts\nSH`,
+      },
+      {
+        name: "expanding heredoc uses variable state at execution site (before later reassignment)",
+        command: `D=/etc\ncat <<EOF\n$(cat "$D/hosts")\nEOF\nD=.`,
+      },
+      {
+        name: "command substitution uses variable state at execution site (before later reassignment)",
+        command: `D=/etc; echo "$(cat "$D/hosts")"; D=.`,
+      },
+      {
+        name: "shell heredoc after cd uses execution-site cwd (before later cd)",
+        command: `cd sub\nbash <<'SH'\ncat ../../outside.txt\nSH\ncd ..`,
+      },
+      {
+        name: "podman run --authfile host path blocked",
+        command: "podman run --authfile /tmp/auth.json alpine ls /tmp",
+      },
+      {
+        name: "podman run --init-path host path blocked",
+        command: "podman run --init-path /tmp/init alpine ls /tmp",
+      },
+      {
+        name: "podman run unknown flag fails closed on host path",
+        command: "podman run --unknown-future-flag /etc/hosts alpine ls /tmp",
+      },
+      {
+        name: "kubectl exec post-pod --kubeconfig before -- blocked",
+        command: "kubectl exec mypod --kubeconfig /tmp/kube -- df -h /tmp",
+      },
+      {
+        name: "kubectl exec post-command --kubeconfig without -- blocked",
+        command: "kubectl exec mypod ls --kubeconfig /tmp/kube",
+      },
+      {
+        name: "computed file path via $(echo /etc/hosts) blocked",
+        command: 'cat "$(echo /etc/hosts)"',
+      },
+      {
+        name: "git commit -S signing flag does not swallow file path",
+        command: "git commit -S /etc/hosts",
+      },
+      {
+        name: "curl --data-urlencode @file blocked",
+        command: "curl -s --data-urlencode @/etc/hosts https://example.com",
+      },
+      {
+        name: "curl --data-urlencode name@file blocked",
+        command: "curl -s --data-urlencode field@/etc/hosts https://example.com",
+      },
+      {
+        name: "mosh --ssh local command with outside key blocked",
+        command: 'mosh --ssh="ssh -i /tmp/outside.key" user@prod ls /tmp',
+      },
+      {
+        name: "sed combined -nf script file blocked",
+        command: "sed -nf /tmp/script.sed inside.txt",
+      },
+      {
+        name: "jq -L library directory blocked",
+        command: "jq -L /tmp/lib '.' inside.txt",
+      },
+      {
+        name: "jq unknown flag fails closed before program",
+        command: "jq --unknown-opt /etc/hosts '.' inside.txt",
+      },
+      {
+        name: "lua -E boolean flag does not swallow script path",
+        command: "lua -E /tmp/evil.lua",
+      },
+      {
+        name: "heredoc to bash with redirect operand named -c still scanned",
+        command: `bash <<'SH' > -c\ncat /etc/hosts\nSH`,
+      },
+      {
+        name: "git rev-parse --resolve-git-dir with computed path blocked",
+        command: 'git rev-parse --resolve-git-dir "$(echo /etc/hosts)"',
+      },
+      {
+        name: "git rev-parse --resolve-git-dir= with computed path blocked",
+        command: 'git rev-parse --resolve-git-dir="$(echo /etc/hosts)"',
+      },
+      {
+        name: "same-line heredoc uses variable state before later same-line reassignment",
+        command: `D=/etc; cat <<EOF; D=.\n$(cat "$D/hosts")\nEOF`,
+      },
+      {
+        name: "same-line shell heredoc uses cwd before later same-line cd",
+        command: `cd sub; bash <<'SH'; cd ..\ncat ../../outside.txt\nSH`,
+      },
+      {
+        name: "podman run --rootfs with intervening flag blocks host rootfs positional",
+        command: "podman run --rootfs -it /tmp/myroot ls /tmp",
+      },
+      {
+        name: "podman run --rootfs=true with :O suffix blocks host rootfs positional",
+        command: "podman run --rootfs=true /tmp/myroot:O ls /tmp",
+      },
+      {
+        name: "podman run --rootfs with colon inside directory name does not truncate to safe prefix",
+        command: "podman run --rootfs ./dir:escape ls /tmp",
+      },
+      {
+        name: "podman run --rootfs with colon inside directory name and :O suffix still validates symlink",
+        command: "podman run --rootfs ./dir:escape:O ls /tmp",
+      },
+      {
+        name: "podman run --rootfs does not strip non-Podman :ro suffix from escaping symlink dir",
+        command: "podman run --rootfs ./sub:ro ls /tmp",
+      },
+      {
+        name: "line continuation inside unquoted heredoc delimiter preserves expansion",
+        command: `cat <<EO\\\nF\n$(cat /etc/hosts)\nEOF`,
+      },
+      {
+        name: "backslash-CRLF in heredoc delimiter matches CR-terminated closer and scans post-heredoc command",
+        command: `cat <<EO\\\r\nhello\nEO\r\ncat /etc/hosts`,
+      },
+      {
+        name: "backslash-CRLF in heredoc delimiter fails closed when unclosed",
+        command: `cat <<EO\\\r\nF\nhello\nEO\ncat /etc/hosts\nEOF`,
+      },
+    ];
+
+    for (const tc of blocked) {
+      const res = await runBash(tc.command);
+      assert.equal(res?.block, true, `${tc.name}: expected block, got ${JSON.stringify(res)}`);
+    }
+  });
+});
