@@ -17,9 +17,13 @@ import {
   SETTINGS_KEYS,
 } from "../../../extensions/orchestrator/project-settings.js";
 import {
+  EMERGENCY_ELISION_THRESHOLD_PCT,
+  EMERGENCY_KEEP_RECENT_ASSISTANT_TURNS,
+  EMERGENCY_KEEP_TURNS,
   estimateMessagesTokens,
   findProtectedTurnStartIndex,
   registerPreCompactionElision,
+  resolveEffectiveProtectedStartIndex,
 } from "../../../extensions/orchestrator/pre-compaction-elision.js";
 import {
   clearTrustedSpills,
@@ -624,6 +628,125 @@ describe("pre-compaction-elision (#1421)", () => {
       shouldCompact(tokensAfter, contextWindow, compactionSettings),
       false,
       "Pi automatic compaction threshold must no longer trigger after turn_end elision",
+    );
+  });
+
+  it("engages emergency high-water tightening at >= 90% to tighten keepTurns from 6 down to 1", () => {
+    const { emit, ctx, entries, setPercent } = setupElisionFixture(
+      { pre_compaction_elision_keep_turns: 6, pre_compaction_elision_min_chars: 500 },
+      85,
+    );
+    const messages = [
+      makeUser("turn 1"),
+      makeAssistant({ toolCallId: "tc-1" }),
+      makeToolResult({ toolCallId: "tc-1", text: "1".repeat(4000) }),
+      makeUser("turn 2"),
+      makeAssistant({ toolCallId: "tc-2" }),
+      makeToolResult({ toolCallId: "tc-2", text: "2".repeat(4000) }),
+      makeUser("turn 3"),
+      makeAssistant({ toolCallId: "tc-3" }),
+      makeToolResult({ toolCallId: "tc-3", text: "3".repeat(4000) }),
+    ];
+
+    // At 85% (< 90%), keepTurns=6 protects all 3 user turns -> no elision.
+    assert.equal(emit("context", { type: "context", messages }, ctx), undefined);
+
+    // At 90% (>= EMERGENCY_ELISION_THRESHOLD_PCT), effective keepTurns tightens to 1:
+    // turns 1 & 2 are elided while the current turn 3 remains intact.
+    setPercent(EMERGENCY_ELISION_THRESHOLD_PCT);
+    const res = emit("context", { type: "context", messages }, ctx);
+    assert.ok(res?.messages, "emergency tightening must elide older turns at >= 90%");
+    assert.match(res.messages[2].content[0].text, /^\[toolResult elided:/);
+    assert.match(res.messages[5].content[0].text, /^\[toolResult elided:/);
+    assert.equal(res.messages[8].content[0].text, "3".repeat(4000), "most recent user turn stays intact");
+    assert.ok(
+      entries.some(
+        (e) =>
+          e.level === "info" &&
+          e.args[0] === "pre_compaction_elision_applied" &&
+          e.args[1]?.emergencyTightened === true &&
+          e.args[1]?.effectiveKeepTurns === EMERGENCY_KEEP_TURNS,
+      ),
+    );
+  });
+
+  it("elides older bulky tool results inside a single massive user turn at >= 90% on turn_end while keeping recent steps intact", () => {
+    const cwd = makeTempDir("elide-emergency-turn-end-");
+    const sessionFile = path.join(cwd, "emergency.jsonl");
+    writeProjectSettings(cwd, {
+      pre_compaction_elision: true,
+      pre_compaction_elision_threshold_pct: 70,
+      pre_compaction_elision_keep_turns: 6,
+      pre_compaction_elision_min_chars: 500,
+    });
+    const { logger, entries } = createFakeLogger();
+    const { emit } = createHarness({ logger });
+
+    const sm = SessionManager.inMemory(cwd);
+    sm.appendMessage(makeUser("long single-turn agent loop"));
+    sm.appendMessage(makeAssistant({ toolCallId: "tc-s1" }));
+    const step1Id = sm.appendMessage(makeToolResult({ toolCallId: "tc-s1", text: "A".repeat(4000) }));
+    sm.appendMessage(makeAssistant({ toolCallId: "tc-s2" }));
+    const step2Id = sm.appendMessage(makeToolResult({ toolCallId: "tc-s2", text: "B".repeat(4000) }));
+    sm.appendMessage(makeAssistant({ toolCallId: "tc-s3" }));
+    sm.appendMessage(makeToolResult({ toolCallId: "tc-s3", text: "C".repeat(4000) }));
+    const lastAssistant = makeAssistant({ toolCallId: "tc-s4" });
+    const lastAssistantId = sm.appendMessage(lastAssistant);
+    sm.appendMessage(makeToolResult({ toolCallId: "tc-s4", text: "D".repeat(4000) }));
+
+    const proj = buildSessionProjection(sm.getBranch());
+
+    // Helper check: at 85% all steps are protected; at 92% only the last 2 assistant steps stay protected.
+    const normalWindow = resolveEffectiveProtectedStartIndex(proj.messages, 6, 85);
+    assert.equal(normalWindow.emergencyTightened, false);
+    assert.equal(normalWindow.protectedStartIndex, 0);
+
+    const emergencyWindow = resolveEffectiveProtectedStartIndex(proj.messages, 6, 92);
+    assert.equal(emergencyWindow.emergencyTightened, true);
+    assert.equal(emergencyWindow.effectiveKeepTurns, EMERGENCY_KEEP_TURNS);
+    assert.equal(EMERGENCY_KEEP_RECENT_ASSISTANT_TURNS, 2);
+    assert.ok(emergencyWindow.protectedStartIndex > 0);
+
+    const ctx = {
+      cwd,
+      model: { contextWindow: 100_000 },
+      sessionManager: { getSessionId: () => sm.getSessionId(), getSessionFile: () => sessionFile },
+      getContextUsage: () => ({ tokens: 92_000, contextWindow: 100_000, percent: 92 }),
+    };
+
+    const boundaryResult = emit(
+      "turn_end",
+      {
+        type: "turn_end",
+        turnIndex: 4,
+        message: lastAssistant,
+        toolResults: [],
+        messageEntryId: lastAssistantId,
+        toolResultEntryIds: [],
+        outcome: "completed",
+        entries: [],
+        continue: false,
+        context: {
+          contextEntries: proj.entries,
+          contextMessages: proj.messages,
+          llmMessages: [],
+          pendingMessages: [],
+          canContinue: false,
+        },
+      },
+      ctx,
+    );
+
+    assert.ok(boundaryResult?.entries?.length === 2, "must elide the 2 oldest bulky steps inside the active run");
+    const editedIds = boundaryResult.entries.map((d: any) => d.targetId);
+    assert.deepEqual(editedIds, [step1Id, step2Id]);
+    assert.ok(
+      entries.some(
+        (e) =>
+          e.level === "info" &&
+          e.args[0] === "pre_compaction_elision_turn_end_committed" &&
+          e.args[1]?.emergencyTightened === true,
+      ),
     );
   });
 });

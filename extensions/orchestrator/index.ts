@@ -61,6 +61,7 @@ import { registerUntrustedContentFencing } from "./untrusted-content.js";
 import { registerSessionSpill } from "./session-spill.js";
 import { registerPreCompactionElision } from "./pre-compaction-elision.js";
 import { registerAutoCompact } from "./auto-compact.js";
+import { registerCompactionGuard } from "./compaction-guard.js";
 import { registerMagicKeywords } from "./magic-keywords.js";
 import { registerAdvisor } from "./advisor.js";
 import { registerSnapshots } from "./snapshots.js";
@@ -280,6 +281,9 @@ export default function (pi: ExtensionAPI) {
   registerPreCompactionElision(pi);
   // Opt-in percentage-based LLM auto-compaction trigger on agent_settled (#1486).
   registerAutoCompact(pi);
+  // Compaction input-budget guard on session_before_compact (#1762): registered after
+  // registerRules() so spurious-overflow cancellation and standing-memory prepending run first.
+  registerCompactionGuard(pi);
   // Per-turn reasoning-effort magic keywords (`ultrathink` / `chillax`) (#1418).
   registerMagicKeywords(pi);
   // Opt-in background read-only advisor/watchdog model (default disabled) (#1419).

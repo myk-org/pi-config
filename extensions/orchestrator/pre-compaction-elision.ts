@@ -45,6 +45,13 @@ const DEFAULT_KEPT_TOOL_RESULT_IMAGES = 4;
 const IMAGE_PRUNE_BATCH_SLACK_MIN = 2;
 const IMAGE_PRUNE_BATCH_SLACK_MAX = 4;
 
+/** High-water context usage percentage that triggers emergency keepTurns tightening (#1762). */
+export const EMERGENCY_ELISION_THRESHOLD_PCT = 90;
+/** Tightened protected user-turn window under emergency (>= 90%) context pressure. */
+export const EMERGENCY_KEEP_TURNS = 1;
+/** Maximum recent assistant steps kept intact inside a single long user turn under emergency pressure. */
+export const EMERGENCY_KEEP_RECENT_ASSISTANT_TURNS = 2;
+
 /** Compute bounded discrete batch slack (`min(4, max(2, keptImages))`) for prompt-cache stability. */
 export function resolveImagePruneBatchSlack(keptImages: number): number {
   return Math.min(IMAGE_PRUNE_BATCH_SLACK_MAX, Math.max(IMAGE_PRUNE_BATCH_SLACK_MIN, Math.floor(keptImages)));
@@ -82,6 +89,8 @@ export interface PruneToolResultImagesResult {
 export interface ElisionOptions {
   sessionKey?: string;
   keepTurns: number;
+  /** Optional pre-computed protected window start index (overrides `findProtectedTurnStartIndex`). */
+  protectedStartIndex?: number;
   minChars: number;
   spillDir: string;
   elidedBlocks: Map<string, string>;
@@ -145,6 +154,56 @@ export function findProtectedTurnStartIndex(messages: readonly AgentMessage[], k
     }
   }
   return 0;
+}
+
+export interface EffectiveProtectionWindow {
+  protectedStartIndex: number;
+  effectiveKeepTurns: number;
+  emergencyTightened: boolean;
+}
+
+/**
+ * Resolve the effective protected window start index, engaging emergency high-water
+ * tightening when `usagePct >= EMERGENCY_ELISION_THRESHOLD_PCT` (90%):
+ * - Tightens `effectiveKeepTurns` down to `min(keepTurns, EMERGENCY_KEEP_TURNS)` (1 user turn).
+ * - Within a single massive active user turn with many tool-calling steps, protects only
+ *   the last `EMERGENCY_KEEP_RECENT_ASSISTANT_TURNS` (2) assistant steps so long multi-turn
+ *   runs cannot snowball past 100% before `agent_settled` fires.
+ */
+export function resolveEffectiveProtectedStartIndex(
+  messages: readonly AgentMessage[],
+  keepTurns: number,
+  usagePct: number | null,
+): EffectiveProtectionWindow {
+  if (usagePct === null || !Number.isFinite(usagePct) || usagePct < EMERGENCY_ELISION_THRESHOLD_PCT) {
+    return {
+      protectedStartIndex: findProtectedTurnStartIndex(messages, keepTurns),
+      effectiveKeepTurns: keepTurns,
+      emergencyTightened: false,
+    };
+  }
+
+  const effectiveKeepTurns = Math.min(keepTurns, EMERGENCY_KEEP_TURNS);
+  const userProtectedStart = findProtectedTurnStartIndex(messages, effectiveKeepTurns);
+
+  let assistantSteps = 0;
+  let assistantProtectedStart = userProtectedStart;
+  for (let i = messages.length - 1; i >= userProtectedStart; i--) {
+    const msg = messages[i] as any;
+    if (msg && typeof msg === "object" && msg.role === "assistant") {
+      assistantSteps++;
+      if (assistantSteps >= EMERGENCY_KEEP_RECENT_ASSISTANT_TURNS) {
+        assistantProtectedStart = i;
+        break;
+      }
+    }
+  }
+
+  return {
+    protectedStartIndex: Math.max(userProtectedStart, assistantProtectedStart),
+    effectiveKeepTurns,
+    emergencyTightened: true,
+  };
 }
 
 /**
@@ -230,7 +289,7 @@ export function elideStaleToolResults(
 ): ElisionResult {
   const log = opts.log ?? defaultLog;
   const sessionKey = opts.sessionKey ?? "__default__";
-  const protectedStartIndex = findProtectedTurnStartIndex(messages, opts.keepTurns);
+  const protectedStartIndex = opts.protectedStartIndex ?? findProtectedTurnStartIndex(messages, opts.keepTurns);
 
   let changed = false;
   let newlyElided = 0;
@@ -560,6 +619,7 @@ export function registerPreCompactionElision(
 
     const keepTurns = getSetting(cwd, "pre_compaction_elision_keep_turns");
     const minChars = getSetting(cwd, "pre_compaction_elision_min_chars");
+    const protection = resolveEffectiveProtectedStartIndex(messages, keepTurns, usagePct);
     const spillLoc = resolveSessionSpillDir({
       sessionFile: ctx?.sessionManager?.getSessionFile?.(),
       sessionId: ctx?.sessionManager?.getSessionId?.(),
@@ -568,7 +628,8 @@ export function registerPreCompactionElision(
 
     const result = elideStaleToolResults(messages, {
       sessionKey: key,
-      keepTurns,
+      keepTurns: protection.effectiveKeepTurns,
+      protectedStartIndex: protection.protectedStartIndex,
       minChars,
       spillDir: spillLoc.dir,
       elidedBlocks,
@@ -595,6 +656,8 @@ export function registerPreCompactionElision(
     log.info("pre_compaction_elision_turn_end_committed", {
       usagePct: Math.round(usagePct * 10) / 10,
       thresholdPct,
+      effectiveKeepTurns: protection.effectiveKeepTurns,
+      emergencyTightened: protection.emergencyTightened,
       edits: drafts.length,
       newlyElided: result.newlyElided,
       charsReclaimed: result.charsReclaimed,
@@ -625,6 +688,11 @@ export function registerPreCompactionElision(
       if (crossedThreshold || elidedBlocks.size > 0) {
         const keepTurns = getSetting(cwd, "pre_compaction_elision_keep_turns");
         const minChars = getSetting(cwd, "pre_compaction_elision_min_chars");
+        const protection = resolveEffectiveProtectedStartIndex(
+          current,
+          keepTurns,
+          crossedThreshold ? usagePct : null,
+        );
         const spillLoc = resolveSessionSpillDir({
           sessionFile: ctx?.sessionManager?.getSessionFile?.(),
           sessionId: ctx?.sessionManager?.getSessionId?.(),
@@ -633,7 +701,8 @@ export function registerPreCompactionElision(
 
         const result = elideStaleToolResults(current, {
           sessionKey: key,
-          keepTurns,
+          keepTurns: protection.effectiveKeepTurns,
+          protectedStartIndex: protection.protectedStartIndex,
           minChars,
           spillDir: spillLoc.dir,
           elidedBlocks,
@@ -648,6 +717,8 @@ export function registerPreCompactionElision(
             log.info("pre_compaction_elision_applied", {
               usagePct: usagePct !== null ? Math.round(usagePct * 10) / 10 : null,
               thresholdPct,
+              effectiveKeepTurns: protection.effectiveKeepTurns,
+              emergencyTightened: protection.emergencyTightened,
               newlyElided: result.newlyElided,
               replayedElided: result.replayedElided,
               charsReclaimed: result.charsReclaimed,

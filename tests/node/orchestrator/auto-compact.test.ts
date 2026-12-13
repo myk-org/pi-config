@@ -759,4 +759,142 @@ describe("registerAutoCompact", () => {
     emit("agent_settled", { aborted: false }, ctx);
     assert.equal(compactCalls.length, 0);
   });
+
+  it("logs auto_compact_deferred_pending_messages while pending messages exist", () => {
+    const cwd = createTempProject({ auto_compact_threshold_pct: 50 });
+    const { logger, entries } = createFakeLogger();
+    const { emit } = createHarness({ log: logger });
+
+    let pct = 62;
+    const { ctx, compactCalls } = createFakeCtx({
+      cwd,
+      hasPendingMessages: () => true,
+      getUsage: () => ({ tokens: pct * 1000, contextWindow: 100_000, percent: pct }),
+    });
+
+    emit("agent_settled", { aborted: false }, ctx);
+    pct = 74;
+    emit("agent_settled", { aborted: false }, ctx);
+    assert.equal(compactCalls.length, 0, "must not abort pending runs");
+
+    const deferredLogs = entries.filter(
+      (e) => e.level === "info" && e.args[0] === "auto_compact_deferred_pending_messages",
+    );
+    assert.equal(deferredLogs.length, 2);
+    assert.equal(deferredLogs[0].args[1].deferredPendingCount, 1);
+    assert.equal(deferredLogs[0].args[1].usagePct, 62);
+    assert.equal(deferredLogs[1].args[1].deferredPendingCount, 2);
+    assert.equal(deferredLogs[1].args[1].usagePct, 74);
+  });
+
+  it("triggers deferred auto-compaction once pending messages drain", () => {
+    const cwd = createTempProject({ auto_compact_threshold_pct: 50 });
+    const { logger, entries } = createFakeLogger();
+    const { emit } = createHarness({ log: logger });
+
+    let pending = true;
+    let pct = 62;
+    const { ctx, compactCalls } = createFakeCtx({
+      cwd,
+      hasPendingMessages: () => pending,
+      getUsage: () => ({ tokens: pct * 1000, contextWindow: 100_000, percent: pct }),
+      compactImpl: (call) => {
+        pct = 20;
+        call.onComplete?.();
+      },
+    });
+
+    emit("agent_settled", { aborted: false }, ctx);
+    assert.equal(compactCalls.length, 0);
+
+    pending = false;
+    emit("agent_settled", { aborted: false }, ctx);
+    assert.equal(compactCalls.length, 1);
+    const triggerLog = entries.find((e) => e.level === "info" && e.args[0] === "auto_compact_triggered");
+    assert.ok(triggerLog);
+    assert.equal(triggerLog.args[1].afterDeferredPendingCount, 1);
+
+    emit("agent_settled", { aborted: false }, ctx);
+    assert.equal(compactCalls.length, 1);
+  });
+
+  it("preserves suppression floor when a transient lower usage sample arrives with pending messages", () => {
+    const cwd = createTempProject({ auto_compact_threshold_pct: 50 });
+    const { logger, entries } = createFakeLogger();
+    const { emit } = createHarness({ log: logger });
+
+    let pending = false;
+    let pct = 65;
+    const { ctx, compactCalls } = createFakeCtx({
+      cwd,
+      hasPendingMessages: () => pending,
+      getUsage: () => ({ tokens: pct * 1000, contextWindow: 100_000, percent: pct }),
+      compactImpl: (call) => call.onComplete?.(),
+    });
+
+    // Initial compaction sets suppression floor at 65%.
+    emit("agent_settled", { aborted: false }, ctx);
+    assert.equal(compactCalls.length, 1);
+
+    // Transient lower readings (54% and 45%) while work is queued must not lower or clear the 65% floor.
+    pending = true;
+    pct = 54;
+    emit("agent_settled", { aborted: false }, ctx);
+    pct = 45;
+    emit("agent_settled", { aborted: false }, ctx);
+    assert.equal(entries.filter((e) => e.args[0] === "auto_compact_deferred_pending_messages").length, 0);
+
+    // Drained at 66% (< 65% + 10% delta) remains suppressed rather than re-triggering early.
+    pending = false;
+    pct = 66;
+    emit("agent_settled", { aborted: false }, ctx);
+    assert.equal(compactCalls.length, 1);
+  });
+
+  it("does not log auto_compact_deferred_pending_messages when usage is below threshold or suppressed", () => {
+    const cwd = createTempProject({ auto_compact_threshold_pct: 60 });
+    const { logger, entries } = createFakeLogger();
+    const { emit } = createHarness({ log: logger });
+
+    let pending = true;
+    let pct = 40;
+    const { ctx, compactCalls } = createFakeCtx({
+      cwd,
+      hasPendingMessages: () => pending,
+      getUsage: () => ({ tokens: pct * 1000, contextWindow: 100_000, percent: pct }),
+      compactImpl: (call) => call.onComplete?.(),
+    });
+
+    // Below threshold with pending messages -> no deferral log.
+    emit("agent_settled", { aborted: false }, ctx);
+    assert.equal(compactCalls.length, 0);
+    assert.equal(entries.filter((e) => e.args[0] === "auto_compact_deferred_pending_messages").length, 0);
+
+    // Trigger once at 65% (stays at 65% after compaction -> suppressed).
+    pending = false;
+    pct = 65;
+    emit("agent_settled", { aborted: false }, ctx);
+    assert.equal(compactCalls.length, 1);
+
+    // Still suppressed (68% < 65 + 10) while pending messages exist -> no spurious deferral log.
+    pending = true;
+    pct = 68;
+    emit("agent_settled", { aborted: false }, ctx);
+    assert.equal(entries.filter((e) => e.args[0] === "auto_compact_deferred_pending_messages").length, 0);
+  });
+
+  it("fails soft without throwing when ctx.hasPendingMessages throws on a stale context", () => {
+    const cwd = createTempProject({ auto_compact_threshold_pct: 50 });
+    const { emit } = createHarness();
+    const { ctx, compactCalls } = createFakeCtx({
+      cwd,
+      hasPendingMessages: () => {
+        throw new Error("Extension context is no longer active");
+      },
+      getUsage: () => ({ tokens: 80_000, contextWindow: 100_000, percent: 80 }),
+    });
+
+    assert.doesNotThrow(() => emit("agent_settled", { aborted: false }, ctx));
+    assert.equal(compactCalls.length, 0);
+  });
 });

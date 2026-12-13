@@ -84,8 +84,9 @@ pi-config/
 │   │   ├── rules.ts                 # Cache-stable rule + pinned memory injection (before_agent_start), scoped lazy rule delivery (tool_call/tool_result), pre/post-compaction hooks
 │   │   ├── session-search.ts            # Keyword search over past conversation summaries (SQLite-backed via state-db.ts)
 │   │   ├── session-spill.ts             # Session JSONL spill writer (<session-dir>/local/<N>.log) & content-addressed blob store (~/.pi/blobs/<sha256>) (#1420)
-│   │   ├── pre-compaction-elision.ts    # Deterministic zero-LLM-cost mechanical elision of old bulky tool results (`turn_end` + `context`) & old tool-result image pruning (`session_kept_images`, #1421, #1577)
-│   │   ├── auto-compact.ts              # Opt-in percentage-based LLM auto-compaction trigger on agent_settled (`auto_compact_threshold_pct`, #1486)
+│   │   ├── pre-compaction-elision.ts    # Deterministic zero-LLM-cost mechanical elision of old bulky tool results (`turn_end` + `context`), emergency >=90% tightening (#1762), & old tool-result image pruning (`session_kept_images`, #1421, #1577)
+│   │   ├── auto-compact.ts              # Opt-in percentage-based LLM auto-compaction trigger on agent_settled (`auto_compact_threshold_pct`, #1486) with pending-message deferral logging (#1762)
+│   │   ├── compaction-guard.ts          # Fail-soft compaction input-budget guard on `session_before_compact` — Stage 1 bulky tool/thinking/bash elision + Stage 2 block capping & oldest-message head-trimming so summarization never starves output tokens (#1762)
 │   │   ├── magic-keywords.ts            # Per-turn thinking magic keywords (`ultrathink` / `chillax`) with strict prose-only parser and single-turn restore (#1418)
 │   │   ├── advisor.ts                   # Opt-in background read-only advisor/watchdog model (`advisor_enabled`, `advisor_model` provider/model-id, `advisor_interval_turns`) (#1419)
 │   │   ├── usage-recording.ts           # Off-transcript session usage recording via Pi 1.8.0+ `pi.appendUsage()` for ephemeral subagents, async/cron/dream workers, and advisor (#1641)

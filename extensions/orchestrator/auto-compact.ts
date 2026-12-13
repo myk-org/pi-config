@@ -39,6 +39,13 @@ interface AutoCompactSessionState {
    * once usage grows at least `AUTO_COMPACT_REARM_DELTA_PCT` above this baseline.
    */
   suppressedAbovePct: number | null;
+  /**
+   * Consecutive `agent_settled` boundaries where auto-compaction was eligible to
+   * trigger (`usagePct >= thresholdPct` and not suppressed) but deferred because
+   * `ctx.hasPendingMessages()` was true. Cleared once messages drain and compaction
+   * triggers, usage drops below threshold, or the session resets.
+   */
+  deferredPendingCount: number;
 }
 
 export interface RegisterAutoCompactOptions {
@@ -108,7 +115,7 @@ export function registerAutoCompact(
   const getState = (key: string): AutoCompactSessionState => {
     let state = sessions.get(key);
     if (!state) {
-      state = { inFlight: false, suppressedAbovePct: null };
+      state = { inFlight: false, suppressedAbovePct: null, deferredPendingCount: 0 };
       sessions.set(key, state);
     }
     return state;
@@ -116,7 +123,7 @@ export function registerAutoCompact(
 
   pi.on("session_start", (_event, ctx) => {
     const key = sessionKey(ctx);
-    sessions.set(key, { inFlight: false, suppressedAbovePct: null });
+    sessions.set(key, { inFlight: false, suppressedAbovePct: null, deferredPendingCount: 0 });
     log.debug("auto_compact_session_reset", { sessionKey: key });
   });
 
@@ -125,6 +132,7 @@ export function registerAutoCompact(
     const state = sessions.get(key);
     if (state && !state.inFlight) {
       state.suppressedAbovePct = null;
+      state.deferredPendingCount = 0;
       log.debug("auto_compact_cleared_after_external_compact", { sessionKey: key });
     }
   });
@@ -142,7 +150,6 @@ export function registerAutoCompact(
     if (isPiOneshotInvocation(options.argv ?? process.argv)) return;
     if (!isLiveExtensionCtx(ctx)) return;
     if ((ctx as any).mode === "print" || (ctx as any).mode === "json") return;
-    if (typeof ctx.hasPendingMessages === "function" && ctx.hasPendingMessages()) return;
     if (typeof ctx.compact !== "function" || typeof ctx.getContextUsage !== "function") return;
 
     const cwd = ctx.cwd || process.cwd();
@@ -153,6 +160,7 @@ export function registerAutoCompact(
       const existing = sessions.get(key);
       if (existing && !existing.inFlight) {
         existing.suppressedAbovePct = null;
+        existing.deferredPendingCount = 0;
       }
       return;
     }
@@ -166,7 +174,35 @@ export function registerAutoCompact(
     const usagePct = resolveAutoCompactUsagePercent(ctx);
     if (usagePct === null) return;
 
+    // Check pending messages BEFORE mutating suppression state so transient usage
+    // samples during queued runs can never prematurely clear or lower `suppressedAbovePct`.
+    if (typeof ctx.hasPendingMessages === "function") {
+      let hasPending = false;
+      try {
+        hasPending = Boolean(ctx.hasPendingMessages());
+      } catch {
+        return;
+      }
+      if (hasPending) {
+        const wouldTrigger =
+          usagePct >= thresholdPct &&
+          (state.suppressedAbovePct === null ||
+            usagePct >= state.suppressedAbovePct + AUTO_COMPACT_REARM_DELTA_PCT);
+        if (wouldTrigger) {
+          state.deferredPendingCount++;
+          log.info("auto_compact_deferred_pending_messages", {
+            sessionKey: key,
+            usagePct: Math.round(usagePct * 10) / 10,
+            thresholdPct,
+            deferredPendingCount: state.deferredPendingCount,
+          });
+        }
+        return;
+      }
+    }
+
     if (usagePct < thresholdPct) {
+      state.deferredPendingCount = 0;
       if (state.suppressedAbovePct !== null) {
         state.suppressedAbovePct = null;
         log.debug("auto_compact_rearmed", {
@@ -183,6 +219,7 @@ export function registerAutoCompact(
         // Compaction reduced context (reported on the first post-compaction turn)
         // while staying >= a low threshold: ratchet down the floor without looping.
         state.suppressedAbovePct = usagePct;
+        state.deferredPendingCount = 0;
         log.debug("auto_compact_baseline_lowered", {
           sessionKey: key,
           baselinePct: Math.round(usagePct * 10) / 10,
@@ -208,12 +245,15 @@ export function registerAutoCompact(
     }
 
     const roundedPct = Math.round(usagePct * 10) / 10;
+    const deferredPendingCount = state.deferredPendingCount;
+    state.deferredPendingCount = 0;
     state.inFlight = true;
     state.suppressedAbovePct = usagePct;
     log.info("auto_compact_triggered", {
       sessionKey: key,
       usagePct: roundedPct,
       thresholdPct,
+      ...(deferredPendingCount > 0 ? { afterDeferredPendingCount: deferredPendingCount } : {}),
     });
 
     if (isLiveExtensionCtx(ctx) && ctx.hasUI) {
