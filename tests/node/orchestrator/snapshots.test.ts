@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import {
   DEFAULT_SNAPSHOT_TIMEOUT_MS,
@@ -662,21 +662,28 @@ describe("orchestrator turn snapshots (/undo & /redo)", () => {
   it("cleans up temporary GIT_INDEX_FILE directories unconditionally", async () => {
     const repo = initRepo(makeTempDir("pi-snap-cleanup-"));
     const nonGit = makeTempDir("pi-snap-cleanup-nongit-");
-    const isolatedTmp = makeTempDir("pi-snap-tmp-");
+    const isolatedTmp = resolve(makeTempDir("pi-snap-tmp-"));
     const savedTmpEnv = {
       TMPDIR: process.env.TMPDIR,
       TEMP: process.env.TEMP,
       TMP: process.env.TMP,
     };
 
+    const observedIndexFiles: string[] = [];
     const observedIndexDirs = new Set<string>();
     const recordIndexDir = (env?: NodeJS.ProcessEnv): void => {
       if (!env?.GIT_INDEX_FILE) return;
-      assert.ok(
-        env.GIT_INDEX_FILE.startsWith(join(isolatedTmp, "pi-snapshot-")),
-        `expected GIT_INDEX_FILE inside isolated temp root, got: ${env.GIT_INDEX_FILE}`,
-      );
+      observedIndexFiles.push(env.GIT_INDEX_FILE);
       observedIndexDirs.add(dirname(env.GIT_INDEX_FILE));
+    };
+    const assertAllIndexFilesIsolated = (): void => {
+      const expectedPrefix = join(isolatedTmp, "pi-snapshot-");
+      for (const indexFile of observedIndexFiles) {
+        assert.ok(
+          indexFile.startsWith(expectedPrefix),
+          `expected GIT_INDEX_FILE inside isolated temp root, got: ${indexFile}`,
+        );
+      }
     };
     const trackingGit: typeof runGitAsync = async (args, cwd, env, timeoutMs, input) => {
       recordIndexDir(env);
@@ -698,28 +705,42 @@ describe("orchestrator turn snapshots (/undo & /redo)", () => {
       const res = await restoreShadowTree(repo, tree2, tree1, { runGit: trackingGit });
       assert.equal(res.ok, true);
       assert.ok(observedIndexDirs.size >= 4, "expected temp index dirs for captures and restore");
+      assertAllIndexFilesIsolated();
       assert.deepEqual(readdirSync(isolatedTmp), []);
 
       // Failure path 1: capture outside a git repository
       const beforeFailCapture = observedIndexDirs.size;
       const failedCapture = await captureShadowTree(nonGit, { runGit: trackingGit });
       assert.equal(failedCapture, null);
-      assert.ok(observedIndexDirs.size > beforeFailCapture, "expected temp index dir on failed capture");
+      assert.equal(observedIndexDirs.size - beforeFailCapture, 1, "expected temp index dir on failed capture");
+      assertAllIndexFilesIsolated();
       assert.deepEqual(readdirSync(isolatedTmp), []);
 
       // Failure path 2: restore fails during checkout-index (and rollback)
       writeFileSync(join(repo, "README.md"), "# temp\n");
       const beforeFailRestore = observedIndexDirs.size;
+      let checkoutFailures = 0;
       const failingRestoreGit: typeof runGitAsync = async (args, cwd, env, timeoutMs, input) => {
         recordIndexDir(env);
         if (args[0] === "checkout-index" && env?.GIT_INDEX_FILE) {
+          checkoutFailures += 1;
           throw new Error("simulated checkout-index crash");
         }
         return runGitAsync(args, cwd, env, timeoutMs, input);
       };
       const failedRestore = await restoreShadowTree(repo, tree2, tree1, { runGit: failingRestoreGit });
       assert.equal(failedRestore.ok, false);
-      assert.ok(observedIndexDirs.size > beforeFailRestore, "expected temp index dir on failed restore");
+      assert.equal(checkoutFailures, 2, "expected both primary restore and rollback checkout-index to run");
+      assert.match(
+        failedRestore.error ?? "",
+        /simulated checkout-index crash \(rollback failed: simulated checkout-index crash\)/,
+      );
+      assert.equal(
+        observedIndexDirs.size - beforeFailRestore,
+        3,
+        "expected temp index dirs for current capture, failed checkout, and failed rollback",
+      );
+      assertAllIndexFilesIsolated();
       assert.deepEqual(readdirSync(isolatedTmp), []);
     } finally {
       for (const [k, v] of Object.entries(savedTmpEnv)) {
