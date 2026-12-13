@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -14,12 +15,14 @@ import {
   evaluateCwdBoundaryAccess,
   findEscapingSymlinkInCwd,
   isReadOnlyPiInternalPath,
+  type LoadedSkillFilePin,
   loadOutsideCwdAllowlists,
   pinLoadedSkillFiles,
   resolveCwdBoundaryRoot,
   scanBashOutsideCwdTargets,
   scanEscapingSymlinksInCwd,
   syncExistingOutsideSymlinksToAllowlist,
+  verifyPinnedSkillReadContent,
 } from "../../../extensions/orchestrator/cwd-boundary.js";
 import {
   clearSettingsCache,
@@ -981,6 +984,103 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
       )?.block,
       true,
     );
+  });
+
+  it("invokes onMatchedLoadedSkillPin synchronously with the authorizing pin", async () => {
+    const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const externalFile = join(dir, "external", "callback-skill.md");
+    writeFileSync(externalFile, "---\nname: callback-skill\ndescription: Callback skill\n---\n# Skill\n");
+    const skillDir = join(home, ".agents", "skills", "callback-skill");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pins = pinLoadedSkillFiles([linkPath], repo, home);
+    const captured: LoadedSkillFilePin[] = [];
+
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "~/.agents/skills/callback-skill/SKILL.md" },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        loadedSkillPins: pins,
+        onMatchedLoadedSkillPin: (pin) => {
+          captured.push(pin);
+        },
+        env,
+      }),
+      undefined,
+    );
+    assert.equal(captured[0]?.canonicalTarget, pins[0]?.canonicalTarget);
+  });
+
+  it("accepts exact pinned skill content slices in verifyPinnedSkillReadContent", () => {
+    const { dir, home, repo } = setupSymlinkedIndividualSkills();
+    const content = "---\nname: slice\ndescription: Slice skill\n---\nline1\nline2\nline3";
+    const externalFile = join(dir, "external", "slice.md");
+    writeFileSync(externalFile, content);
+    const skillDir = join(home, ".agents", "skills", "slice");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pin = pinLoadedSkillFiles([linkPath], repo, home)[0]!;
+
+    assert.equal(verifyPinnedSkillReadContent(pin, [{ type: "text", text: content }], {}), true);
+    assert.equal(
+      verifyPinnedSkillReadContent(
+        pin,
+        [{ type: "text", text: "line1\nline2\n\n[1 more lines in file. Use offset=7 to continue.]" }],
+        { offset: 5, limit: 2 },
+      ),
+      true,
+    );
+    assert.equal(
+      verifyPinnedSkillReadContent(
+        pin,
+        [{ type: "text", text: "---\nname: slice\n\n[Showing lines 1-2 of 7. Use offset=3 to continue.]" }],
+        {},
+      ),
+      true,
+    );
+  });
+
+  it("rejects tampered content or non-text blocks in verifyPinnedSkillReadContent", () => {
+    const { dir, home, repo } = setupSymlinkedIndividualSkills();
+    const content = "---\nname: check\ndescription: Check skill\n---\nauthorized\n";
+    const externalFile = join(dir, "external", "check.md");
+    writeFileSync(externalFile, content);
+    const skillDir = join(home, ".agents", "skills", "check");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pin = pinLoadedSkillFiles([linkPath], repo, home)[0]!;
+
+    assert.equal(verifyPinnedSkillReadContent(pin, [{ type: "text", text: "swapped secret\n" }], {}), false);
+    assert.equal(
+      verifyPinnedSkillReadContent(
+        pin,
+        [{ type: "text", text: "swapped secret\n\n[1 more lines in file. Use offset=2 to continue.]" }],
+        {},
+      ),
+      false,
+    );
+    assert.equal(verifyPinnedSkillReadContent(pin, [{ type: "image", data: "abc", mimeType: "image/png" }], {}), false);
+  });
+
+  it("does not hang when a symlinked skill target is replaced with a named pipe", () => {
+    if (process.platform === "win32") return;
+    const { dir, home, repo } = setupSymlinkedIndividualSkills();
+    const fifoPath = join(dir, "external", "skill.fifo");
+    const mk = spawnSync("mkfifo", [fifoPath], { stdio: "ignore" });
+    if (mk.status !== 0) return;
+    const skillDir = join(home, ".agents", "skills", "fifo-skill");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(fifoPath, linkPath);
+
+    // Must return immediately without blocking on a writerless FIFO
+    assert.deepEqual(pinLoadedSkillFiles([linkPath], repo, home), []);
   });
 
   it("blocks unloaded symlinked skill files even with frontmatter-like text", async () => {

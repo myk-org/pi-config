@@ -4,7 +4,6 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { homedir } from "node:os";
 import path, { dirname, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType, parseFrontmatter } from "@earendil-works/pi-coding-agent";
@@ -31,11 +30,10 @@ import {
   clearCwdBoundarySessionGrants,
   evaluateCwdBoundaryAccess,
   type LoadedSkillFilePin,
-  matchLoadedSkillFilePin,
   pinLoadedSkillFiles,
-  resolveCwdBoundaryRoot,
   syncExistingOutsideSymlinksToAllowlist,
   verifyLoadedSkillPinTarget,
+  verifyPinnedSkillReadContent,
 } from "./cwd-boundary.js";
 import { executeAction, loadEnforcedEntries, matchBashCommand, matchToolCall } from "./enforcement-rules.js";
 import {
@@ -51,9 +49,7 @@ import { getSetting, nearestRealPath, resolveEffectiveOutsideCwdAccess } from ".
 import {
   clearSessionApprovals as clearRestrictedFolderSessionApprovals,
   evaluateRestrictedFolderAccess,
-  expandHomePath,
   forgetApprovals,
-  isPathInsideFolder,
   isProtectedApprovalKeyPath,
   loadRestrictedFolders,
   normalizeToolPath,
@@ -375,7 +371,6 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     // Working-directory boundary guard (`outside_cwd_access`, issue #1732).
     // Runs strictly AFTER restricted_folders and BEFORE tool_permissions so user tool rules can never weaken it.
     let matchedPinnedSkillRead: LoadedSkillFilePin | null = null;
-    let matchedPinnedReadCleanPath: string | null = null;
     const toolCallId = typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null;
     if (eventToolName) {
       const cwdBoundaryDecision = await evaluateCwdBoundaryAccess({
@@ -385,35 +380,15 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
         toolCallId,
         sessionId: sessionIdOf(ctx),
         loadedSkillPins: eventToolName === "read" ? pinnedLoadedSkills : undefined,
+        onMatchedLoadedSkillPin:
+          eventToolName === "read"
+            ? (pin) => {
+                matchedPinnedSkillRead = pin;
+              }
+            : undefined,
         ui,
       });
       if (cwdBoundaryDecision) return withAfkDeferredNote(cwdBoundaryDecision);
-
-      if (
-        eventToolName === "read" &&
-        pinnedLoadedSkills &&
-        pinnedLoadedSkills.length > 0 &&
-        typeof toolPermInput.path === "string" &&
-        resolveEffectiveOutsideCwdAccess(ctx.cwd) !== "allow"
-      ) {
-        const cleanReadPath = normalizeToolPath(toolPermInput.path);
-        if (cleanReadPath) {
-          const home = homedir();
-          const canonReadPath = resolveCanonicalPath(cleanReadPath, ctx.cwd, home);
-          const boundaryRoot = resolveCwdBoundaryRoot(ctx.cwd, process.env, home);
-          if (!isPathInsideFolder(canonReadPath, boundaryRoot)) {
-            const lexicalReadAbs = resolve(ctx.cwd, expandHomePath(cleanReadPath, home));
-            matchedPinnedSkillRead = matchLoadedSkillFilePin(
-              lexicalReadAbs,
-              canonReadPath,
-              ctx.cwd,
-              home,
-              pinnedLoadedSkills,
-            );
-            if (matchedPinnedSkillRead) matchedPinnedReadCleanPath = cleanReadPath;
-          }
-        }
-      }
     }
 
     // Declarative tool_permissions & domain-scoped fetch_content approvals (#1450).
@@ -432,23 +407,25 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
 
     // Re-verify any pinned symlinked skill read right before `read` opens the file (closing
     // TOCTOU across any async tool_permissions prompt), bind the input directly to the pinned
-    // canonical path, and register the call for post-read identity verification in `tool_result`.
-    if (matchedPinnedSkillRead && matchedPinnedReadCleanPath && isToolCallEventType("read", event)) {
-      const recheckedCanon = resolveCanonicalPath(matchedPinnedReadCleanPath, ctx.cwd);
-      if (recheckedCanon !== matchedPinnedSkillRead.canonicalTarget || !verifyLoadedSkillPinTarget(matchedPinnedSkillRead)) {
+    // canonical path, and register the call for post-read content + identity verification in `tool_result`.
+    if (matchedPinnedSkillRead && isToolCallEventType("read", event)) {
+      const pin: LoadedSkillFilePin = matchedPinnedSkillRead;
+      const cleanReadPath = typeof event.input.path === "string" ? normalizeToolPath(event.input.path) : "";
+      const recheckedCanon = cleanReadPath ? resolveCanonicalPath(cleanReadPath, ctx.cwd) : "";
+      if (recheckedCanon !== pin.canonicalTarget || !verifyLoadedSkillPinTarget(pin)) {
         log.warn("cwd_boundary_pinned_skill_changed_before_read", {
-          filePath: matchedPinnedSkillRead.filePath,
-          pinnedTarget: matchedPinnedSkillRead.canonicalTarget,
+          filePath: pin.filePath,
+          pinnedTarget: pin.canonicalTarget,
           recheckedCanon,
         });
         return withAfkDeferredNote({
           block: true,
-          reason: `⛔ Outside working directory access is denied: pinned skill file changed before read (${matchedPinnedSkillRead.filePath}).`,
+          reason: `⛔ Outside working directory access is denied: pinned skill file changed before read (${pin.filePath}).`,
         });
       }
-      event.input.path = matchedPinnedSkillRead.canonicalTarget;
+      event.input.path = pin.canonicalTarget;
       if (toolCallId) {
-        pinnedSkillReads.set(toolCallId, matchedPinnedSkillRead);
+        pinnedSkillReads.set(toolCallId, pin);
       }
     }
 
@@ -469,11 +446,16 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     if (resultCallId && pinnedSkillReads.has(resultCallId)) {
       const pin = pinnedSkillReads.get(resultCallId)!;
       pinnedSkillReads.delete(resultCallId);
-      if (!verifyLoadedSkillPinTarget(pin)) {
+      const isErr = (event as any).isError === true;
+      const diskOk = verifyLoadedSkillPinTarget(pin);
+      const contentOk = isErr || verifyPinnedSkillReadContent(pin, (event as any).content, (event as any).input);
+      if (!diskOk || !contentOk) {
         log.warn("cwd_boundary_pinned_skill_changed_during_read", {
           toolCallId: resultCallId,
           filePath: pin.filePath,
           canonicalTarget: pin.canonicalTarget,
+          diskOk,
+          contentOk,
         });
         return {
           content: [

@@ -15,7 +15,18 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,6 +83,8 @@ export interface EvaluateCwdBoundaryInput {
   allowlists?: OutsideCwdAllowlists;
   /** Optional skill file identity pins captured from Pi's loaded skill registry at `session_start`. */
   loadedSkillPins?: readonly LoadedSkillFilePin[];
+  /** Optional callback invoked when a `read` exemption is granted via a `LoadedSkillFilePin` (avoids re-lookup races). */
+  onMatchedLoadedSkillPin?: (pin: LoadedSkillFilePin) => void;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   log?: Logger;
@@ -640,21 +653,26 @@ export interface LoadedSkillFilePin {
   parentCanonical?: string;
   /** Canonical file target pinned when Pi discovered the skill. */
   canonicalTarget: string;
-  /** POSIX device + inode + size + content hash pinned when Pi discovered the skill. */
+  /** POSIX device + inode + size + content hash + exact UTF-8 text pinned when Pi discovered the skill. */
   dev?: number;
   ino?: number;
   size?: number;
   contentSha256?: string;
+  contentText?: string;
 }
 
 const MAX_PINNED_SKILL_FILE_BYTES = 1024 * 1024;
+const PINNED_OPEN_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
 
 function readPinnedFileSnapshot(
   filePath: string,
 ): { dev: number; ino: number; size: number; content: Buffer; contentSha256: string } | null {
   let fd: number | null = null;
   try {
-    fd = openSync(filePath, "r");
+    // Open non-blocking with O_NOFOLLOW so a FIFO/named pipe without a writer never stalls
+    // the event loop before fstatSync rejects non-regular files (#1753).
+    fd = openSync(filePath, PINNED_OPEN_FLAGS);
     const st = fstatSync(fd);
     if (!st.isFile() || st.size > MAX_PINNED_SKILL_FILE_BYTES) return null;
     const content = readFileSync(fd);
@@ -686,6 +704,39 @@ export function verifyLoadedSkillPinTarget(pin: LoadedSkillFilePin): boolean {
   if (pin.size !== undefined && snap.size !== pin.size) return false;
   if (pin.contentSha256 !== undefined && snap.contentSha256 !== pin.contentSha256) return false;
   return true;
+}
+
+const PI_READ_CONTINUATION_FOOTER_RE =
+  /\n\n\[(?:Showing lines \d+-\d+ of \d+(?: \([^)]+ limit\))?\. Use offset=\d+ to continue\.|\d+ more lines in file\. Use offset=\d+ to continue\.)\]$/;
+
+/**
+ * Verify that the actual `tool_result` content returned by Pi's `read` tool matches the
+ * exact UTF-8 text pinned at skill discovery (`pin.contentText`) for the requested
+ * `offset`/`limit` slice. Closes swap-and-restore TOCTOU during `read` (#1753).
+ */
+export function verifyPinnedSkillReadContent(
+  pin: LoadedSkillFilePin,
+  resultContent: unknown,
+  input?: Record<string, unknown>,
+): boolean {
+  if (typeof pin.contentText !== "string") return false;
+  if (!Array.isArray(resultContent) || resultContent.length !== 1) return false;
+  const block = resultContent[0] as { type?: unknown; text?: unknown } | undefined;
+  if (!block || block.type !== "text" || typeof block.text !== "string") return false;
+
+  const allLines = pin.contentText.split("\n");
+  const rawOffset = typeof input?.offset === "number" ? input.offset : undefined;
+  const rawLimit = typeof input?.limit === "number" ? input.limit : undefined;
+  const startLine = rawOffset ? Math.max(0, rawOffset - 1) : 0;
+  const endLine = rawLimit === undefined ? undefined : Math.min(startLine + rawLimit, allLines.length);
+  const expectedSlice = allLines.slice(startLine, endLine).join("\n");
+
+  const stripped = block.text.replace(PI_READ_CONTINUATION_FOOTER_RE, "");
+  const hadFooter = stripped !== block.text;
+  if (!hadFooter) {
+    return stripped === expectedSlice;
+  }
+  return expectedSlice === stripped || expectedSlice.startsWith(`${stripped}\n`);
 }
 
 /**
@@ -745,6 +796,7 @@ export function pinLoadedSkillFiles(
         ino: snap.ino,
         size: snap.size,
         contentSha256: snap.contentSha256,
+        contentText: snap.content.toString("utf8"),
       });
     } catch {
       continue;
@@ -778,16 +830,6 @@ export function matchLoadedSkillFilePin(
     return pin;
   }
   return null;
-}
-
-function isLoadedSkillFile(
-  lexicalAbs: string,
-  canonicalTarget: string,
-  baseCwd: string,
-  homeDir: string,
-  loadedSkillPins?: readonly LoadedSkillFilePin[],
-): boolean {
-  return matchLoadedSkillFilePin(lexicalAbs, canonicalTarget, baseCwd, homeDir, loadedSkillPins) !== null;
 }
 
 function hasSkillManifest(dirPath: string): boolean {
@@ -828,6 +870,7 @@ export function isReadOnlyPiInternalPath(
   rawCleanPath?: string,
   cwd?: string,
   loadedSkillPins?: readonly LoadedSkillFilePin[],
+  onMatchedLoadedSkillPin?: (pin: LoadedSkillFilePin) => void,
 ): boolean {
   if (PI_BASH_SPILL_LOG_RE.test(canonicalTarget)) return true;
 
@@ -911,11 +954,12 @@ export function isReadOnlyPiInternalPath(
             const isTerminal = i === parts.length - 1;
             const allowedDir =
               isSkillDirectory(canonLink, baseCwd, homeDir) && isPathInsideFolder(canonicalTarget, canonLink);
-            const allowedFile =
-              isTerminal &&
-              canonicalTarget === canonLink &&
-              isLoadedSkillFile(lexicalAbs, canonicalTarget, baseCwd, homeDir, loadedSkillPins);
-            if (allowedDir || allowedFile) {
+            const matchedFilePin =
+              !allowedDir && isTerminal && canonicalTarget === canonLink
+                ? matchLoadedSkillFilePin(lexicalAbs, canonicalTarget, baseCwd, homeDir, loadedSkillPins)
+                : null;
+            if (allowedDir || matchedFilePin) {
+              if (matchedFilePin) onMatchedLoadedSkillPin?.(matchedFilePin);
               defaultLog.debug("read_only_symlinked_skill_allowed", {
                 skillRoot,
                 symlinkPath: cur,
@@ -2456,6 +2500,7 @@ function collectOutsideTargets(
   env: NodeJS.ProcessEnv,
   homeDir: string,
   loadedSkillPins?: readonly LoadedSkillFilePin[],
+  onMatchedLoadedSkillPin?: (pin: LoadedSkillFilePin) => void,
 ): { outside: OutsideTarget[]; unresolved: Array<{ raw: string; reason: string }> } {
   const outside: OutsideTarget[] = [];
   const unresolved: Array<{ raw: string; reason: string }> = [];
@@ -2467,7 +2512,12 @@ function collectOutsideTargets(
     if (isPathInsideFolder(canon, boundaryRoot)) return;
     const escapingSymlink = findEscapingSymlinkInCwd(clean, cwd, boundaryRoot, homeDir);
     if (isAllowedByOutsideAllowlists(canon, escapingSymlink, allowlists, cwd, boundaryRoot, homeDir)) return;
-    if (allowPiInternalRead && isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd, loadedSkillPins)) return;
+    if (
+      allowPiInternalRead &&
+      isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd, loadedSkillPins, onMatchedLoadedSkillPin)
+    ) {
+      return;
+    }
     outside.push({ rawTarget: rawPath, canonicalTarget: canon, isDirectoryHint, escapingSymlink });
   };
 
@@ -2577,6 +2627,7 @@ export async function evaluateCwdBoundaryAccess(
     env,
     homeDir,
     opts.loadedSkillPins,
+    opts.onMatchedLoadedSkillPin,
   );
 
   if (outside.length === 0 && unresolved.length === 0) return undefined;
