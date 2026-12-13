@@ -134,6 +134,88 @@ def test_malformed_settings_debug_logs_omit_file_values(
     assert all(r.exc_info is None for r in failed)
 
 
+def test_jsonc_block_comments_trailing_comma_parses(_isolated_settings: Path) -> None:
+    """`//`, single/multi-line `/* */` comments and a trailing comma all parse (E2E T02, Qodo #1766)."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        """{
+  // line comment
+  "dco": true,
+  /* single-line block comment */
+  /* multi-line
+     block comment */
+  "coms_max_hops": 9,
+}
+""",
+        encoding="utf-8",
+    )
+    assert get_setting("dco", cwd=_isolated_settings) is True
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 9
+    result = CliRunner().invoke(cli, ["settings", "get", "dco", "coms_max_hops"])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == {"dco": True, "coms_max_hops": 9}
+
+
+def test_jsonc_preserves_hash_in_string_value(_isolated_settings: Path) -> None:
+    """A `#` inside a string value survives the comment-stripping JSONC path."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        """{
+  // comment forcing the JSONC path
+  "internal_operations_model": "https://x/#frag"
+}
+""",
+        encoding="utf-8",
+    )
+    assert get_setting("internal_operations_model", cwd=_isolated_settings) == "https://x/#frag"
+
+
+def test_jsonc_preserves_comment_tokens_in_string_value(_isolated_settings: Path) -> None:
+    """`//` and `/*` inside a string value are not treated as comments by the JSONC path."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        """{
+  /* block comment forcing the JSONC path */
+  "internal_operations_model": "https://example.com/a/*b*/c"
+}
+""",
+        encoding="utf-8",
+    )
+    assert get_setting("internal_operations_model", cwd=_isolated_settings) == "https://example.com/a/*b*/c"
+
+
+def test_block_comment_does_not_merge_split_tokens(_isolated_settings: Path) -> None:
+    """A `/* */` comment is replaced by whitespace, so it cannot splice adjacent tokens into a value."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text('{"dco": tr/**/ue}', encoding="utf-8")
+    assert get_setting("dco", cwd=_isolated_settings) is False
+
+
+def test_unterminated_block_comment_falls_back_without_leaking_values(
+    _isolated_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unterminated `/*` rejects the file, falls back to defaults, and never logs file values."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(
+        '{"internal_operations_model": "secret-unterminated-val", /* unterminated',
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.DEBUG, logger="myk_pi_tools.settings.commands"):
+        default = SETTINGS_KEYS["internal_operations_model"]["default"]
+        assert get_setting("internal_operations_model", cwd=_isolated_settings) == default
+    assert "settings_file_parse_failed" in caplog.text
+    assert "secret-unterminated-val" not in caplog.text
+    failed = [r for r in caplog.records if "settings_file_parse_failed" in r.getMessage()]
+    assert failed
+    assert all(r.exc_info is None for r in failed)
+
+
 def test_legacy_jsonc_settings_file_is_ignored(_isolated_settings: Path) -> None:
     pi_dir = _isolated_settings / ".pi"
     pi_dir.mkdir()

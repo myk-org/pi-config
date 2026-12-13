@@ -67,7 +67,8 @@ def _read_legacy_bytes(legacy: Path) -> bytes | None:
 def _strip_json_comments(text: str) -> str:
     """Drop `//` and `/* */` comments outside strings (matches TS strip-json-comments).
 
-    Raises ValueError on an unterminated block comment, so a broken legacy file counts as corrupt.
+    Replaces `/* */` with a space so adjacent tokens cannot merge. Raises ValueError on an
+    unterminated block comment, so a broken legacy file counts as corrupt.
     """
     out: list[str] = []
     i, n = 0, len(text)
@@ -92,6 +93,7 @@ def _strip_json_comments(text: str) -> str:
             end = text.find("*/", i + 2)
             if end == -1:
                 raise ValueError("unterminated block comment")
+            out.append(" ")
             i = end + 2
         else:
             out.append(ch)
@@ -168,7 +170,7 @@ def _loads_commentjson(text: str) -> Any:
     from lark.exceptions import LarkError
 
     try:
-        return commentjson.loads(text)
+        return commentjson.loads(_strip_json_comments(text))
     except (ValueError, commentjson.JSONLibraryException, commentjson.ParserException, LarkError) as exc:
         # Drop the cause chain so parser diagnostics containing raw file text cannot leak.
         raise ValueError(f"commentjson parse failed ({type(exc).__name__})") from None
