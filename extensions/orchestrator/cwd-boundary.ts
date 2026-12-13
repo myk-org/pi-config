@@ -788,8 +788,21 @@ function openerInvokesShell(openerLine: string, openerCol?: number): string | nu
       if (!resolved || !NESTED_SHELLS.has(resolved.word)) continue;
       let hasCommandFlag = false;
       for (let j = resolved.idx + 1; j < resolved.tokens.length; j++) {
-        const tok = stripOuterQuotes(resolved.tokens[j]!);
+        const raw = resolved.tokens[j]!;
+        if (HEREDOC_OR_HERESTRING_OP_ONLY_RE.test(raw) || REDIR_OP_ONLY_RE.test(raw)) {
+          j++; // skip redirection operand (e.g. `bash <<'SH' > -c`)
+          continue;
+        }
+        if (HEREDOC_OR_HERESTRING_ATTACHED_RE.test(raw) || REDIR_ATTACHED_RE.test(raw)) {
+          continue;
+        }
+        const tok = stripOuterQuotes(raw);
         if (tok === "--") break;
+        if (tok === "-o" || tok === "+o") {
+          j++; // skip shell option name operand
+          continue;
+        }
+        if (!tok.startsWith("-") && !tok.startsWith("+")) break;
         if (/^-[a-zA-Z]*c/.test(tok)) {
           hasCommandFlag = true;
           break;
@@ -827,6 +840,7 @@ const GIT_PICKAXE_FLAGS = new Set(["-S", "-G", "--grep"]);
 const GIT_REF_ONLY_SUBCOMMANDS = new Set([
   "merge-base", "rev-parse", "symbolic-ref", "show-ref", "name-rev", "describe",
 ]);
+const GIT_REV_PARSE_PATH_FLAGS = new Set(["--resolve-git-dir", "--git-path"]);
 
 // ── Layer 1: Unified Foreign-Namespace Exec Grammar ────────────────────────
 
@@ -872,6 +886,8 @@ interface ForeignExecSpec extends FlagSpec {
   flagsAfterTarget?: boolean;
   /** Path flags that still apply in pflag-style CLIs if foreign args were entered without `--`. */
   postTargetPathFlags?: ReadonlySet<string>;
+  /** Boolean flags that turn the 1st positional target into a host filesystem path (e.g. Podman `--rootfs`). */
+  positionalIsHostPathFlags?: ReadonlySet<string>;
 }
 
 type ForeignExecStage = ForeignExecSpec | "foreign-args" | "other";
@@ -882,6 +898,8 @@ interface ForeignExecStepResult {
     | "skip"
     | "skip-foreign-arg"
     | "skip-target-keep-stage"
+    | "mark-target-host-path"
+    | "scan-target-enter-foreign"
     | "skip-next-non-path"
     | "expect-host-path-next"
     | "expect-handled-next"
@@ -998,9 +1016,10 @@ const CONTAINER_RUN_SPEC: ForeignExecSpec = {
   pathFlags: new Set([
     "--env-file", "--cidfile", "--label-file", "--device", "--authfile", "--init-path",
     "--seccomp-policy", "--conmon-pidfile", "--pidfile", "--signature-policy",
-    "--decryption-key", "--cert-dir", "--cgroup-conf", "--chrootdirs", "--rootfs",
+    "--decryption-key", "--cert-dir", "--cgroup-conf", "--chrootdirs",
     "--hooks-dir", "--passwd-entry", "--device-cgroup-rule",
   ]),
+  positionalIsHostPathFlags: new Set(["--rootfs"]),
   flagHandlers: {
     "-v": handleDockerVolumeValue,
     "--volume": handleDockerVolumeValue,
@@ -1257,6 +1276,7 @@ function stepForeignExecStage(
   unqTok: string,
   endOfOptions: boolean,
   seenForeignTarget: boolean,
+  foreignTargetIsHostPath: boolean,
 ): ForeignExecStepResult {
   if (stage === "foreign-args") return { nextStage: "foreign-args", action: "skip-foreign-arg" };
   if (stage === "other") return { nextStage: "other", action: "fallthrough" };
@@ -1269,6 +1289,19 @@ function stepForeignExecStage(
   }
 
   if (!endOfOptions && unqTok.startsWith("-")) {
+    if (stage.positionalIsHostPathFlags?.has(unqTok)) {
+      return { nextStage: stage, action: "mark-target-host-path" };
+    }
+    const eq = rawTok.indexOf("=");
+    if (eq !== -1) {
+      const flagName = stripOuterQuotes(rawTok.slice(0, eq));
+      if (stage.positionalIsHostPathFlags?.has(flagName)) {
+        const val = stripOuterQuotes(rawTok.slice(eq + 1)).trim().toLowerCase();
+        return val === "false" || val === "0"
+          ? { nextStage: stage, action: "skip" }
+          : { nextStage: stage, action: "mark-target-host-path" };
+      }
+    }
     const matched = matchFlagSpec(stage, rawTok, unqTok);
     if (matched.action === "unknown-flag") {
       // Fail closed on unrecognized options (e.g. an unlisted host-file option like `--authfile`):
@@ -1286,6 +1319,17 @@ function stepForeignExecStage(
     if (stage.flagsAfterTarget && !seenForeignTarget) {
       // Target name (e.g. kubectl pod name) — keep parsing host-side options until `--` or 2nd positional.
       return { nextStage: stage, action: "skip-target-keep-stage" };
+    }
+    if (foreignTargetIsHostPath) {
+      // Podman `--rootfs` makes the 1st positional a host directory (optionally suffixed with `:O`/`:idmap`).
+      const colonIdx = unqTok.indexOf(":");
+      const hostPath = colonIdx === -1 ? unqTok : unqTok.slice(0, colonIdx);
+      return {
+        nextStage: "foreign-args",
+        action: "scan-target-enter-foreign",
+        candidate: hostPath,
+        enteredViaDoubleDash: false,
+      };
     }
     return { nextStage: "foreign-args", action: "skip-foreign-arg", enteredViaDoubleDash: false };
   }
@@ -1553,6 +1597,7 @@ export function scanBashOutsideCwdTargets(
     let foreignExecPostTargetPathFlags: ReadonlySet<string> | null = null;
     let foreignEnteredViaDoubleDash = false;
     let seenForeignTarget = false;
+    let foreignTargetIsHostPath = false;
     let skippedForeignExecArgs = 0;
     let endOfOptions = false;
     let expectRedirTarget = false;
@@ -1575,6 +1620,7 @@ export function scanBashOutsideCwdTargets(
       foreignExecPostTargetPathFlags = null;
       foreignEnteredViaDoubleDash = false;
       seenForeignTarget = false;
+      foreignTargetIsHostPath = false;
       skippedForeignExecArgs = 0;
       endOfOptions = false;
       expectRedirTarget = false;
@@ -1612,6 +1658,7 @@ export function scanBashOutsideCwdTargets(
 
       let candidate: string | null = null;
       let isRedirect = false;
+      let candidateFromPathFlag = false;
       if (expectRedirTarget) {
         expectRedirTarget = false;
         candidate = rawTok;
@@ -1640,6 +1687,7 @@ export function scanBashOutsideCwdTargets(
           if (nextAction === "skip") continue;
           if (nextAction === "path") {
             candidate = rawTok;
+            candidateFromPathFlag = true;
           } else {
             const outcome = nextAction(rawTok);
             if (outcome.kind === "skip") continue;
@@ -1648,6 +1696,7 @@ export function scanBashOutsideCwdTargets(
               continue;
             }
             candidate = outcome.value;
+            candidateFromPathFlag = true;
           }
         } else if (foreignExecStage === "foreign-args") {
           // For pflag-style CLIs (kubectl/oc) entered without `--`, keep checking host-side
@@ -1683,46 +1732,56 @@ export function scanBashOutsideCwdTargets(
 
           if (foreignExecStage !== null && foreignExecStage !== "other") {
             const prevStage = foreignExecStage;
-            const step = stepForeignExecStage(prevStage, rawTok, unqTok, endOfOptions, seenForeignTarget);
+            const step = stepForeignExecStage(
+              prevStage,
+              rawTok,
+              unqTok,
+              endOfOptions,
+              seenForeignTarget,
+              foreignTargetIsHostPath,
+            );
             foreignExecStage = step.nextStage;
             if (step.nextStage === "foreign-args") {
               foreignEnteredViaDoubleDash = Boolean(step.enteredViaDoubleDash);
               foreignExecPostTargetPathFlags = prevStage.postTargetPathFlags ?? null;
             }
             if (step.action === "skip") continue;
-            if (step.action === "end-of-options") {
-              endOfOptions = true;
+            if (step.action === "mark-target-host-path") {
+              foreignTargetIsHostPath = true;
               continue;
             }
-            if (step.action === "skip-target-keep-stage") {
+            if (step.action === "scan-target-enter-foreign") {
+              hostTokens.pop();
+              candidate = step.candidate ?? null;
+              candidateFromPathFlag = true;
+              fallthroughToGeneral = false;
+            } else if (step.action === "end-of-options") {
+              endOfOptions = true;
+              continue;
+            } else if (step.action === "skip-target-keep-stage") {
               seenForeignTarget = true;
               hostTokens.pop();
               skippedForeignExecArgs++;
               continue;
-            }
-            if (step.action === "skip-foreign-arg") {
+            } else if (step.action === "skip-foreign-arg") {
               hostTokens.pop();
               skippedForeignExecArgs++;
               continue;
-            }
-            if (step.action === "skip-next-non-path") {
+            } else if (step.action === "skip-next-non-path") {
               pendingArgs.push("skip");
               continue;
-            }
-            if (step.action === "expect-host-path-next") {
+            } else if (step.action === "expect-host-path-next") {
               pendingArgs.push("path");
               continue;
-            }
-            if (step.action === "expect-handled-next" && step.handler) {
+            } else if (step.action === "expect-handled-next" && step.handler) {
               pendingArgs.push(step.handler);
               continue;
-            }
-            if (step.action === "scan-nested-cmd" && step.nestedCmd) {
+            } else if (step.action === "scan-nested-cmd" && step.nestedCmd) {
               mergeNestedScan(step.nestedCmd, activeCwd);
               continue;
-            }
-            if (step.action === "scan-candidate") {
+            } else if (step.action === "scan-candidate") {
               candidate = step.candidate ?? null;
+              candidateFromPathFlag = true;
               fallthroughToGeneral = false;
             }
           }
@@ -1931,6 +1990,16 @@ export function scanBashOutsideCwdTargets(
                 seenProgram = true;
                 continue;
               }
+              // `git rev-parse --resolve-git-dir` / `--git-path` take filesystem paths, not refs.
+              if (
+                !endOfOptions &&
+                cmdBase === "git" &&
+                cmdSubcommand === "rev-parse" &&
+                GIT_REV_PARSE_PATH_FLAGS.has(unqTok)
+              ) {
+                pendingArgs.push("path");
+                continue;
+              }
               // Subcommand-scoped git text/search flags (`commit -m`, `log -S/-G/--grep` — NOT `commit -S` signing!)
               const isGitMsgFlag =
                 cmdBase === "git" && GIT_MESSAGE_SUBCOMMANDS.has(cmdSubcommand ?? "") && unqTok === "-m";
@@ -1970,6 +2039,13 @@ export function scanBashOutsideCwdTargets(
                   continue;
                 }
                 candidate = rawTok.slice(eq + 1);
+                if (
+                  cmdBase === "git" &&
+                  cmdSubcommand === "rev-parse" &&
+                  GIT_REV_PARSE_PATH_FLAGS.has(flagName)
+                ) {
+                  candidateFromPathFlag = true;
+                }
               } else {
                 candidate = rawTok;
               }
@@ -1984,11 +2060,17 @@ export function scanBashOutsideCwdTargets(
 
       // Dynamic redirect targets (`> "$OUTSIDE"`) or path-shaped dynamic expansions (`$OUTSIDE/file`,
       // `/tmp/$NAME`, `cat "$(echo /etc/hosts)"`) cannot be statically verified inside cwd — surface
-      // as unresolved (#1732). Only git ref-only plumbing subcommands (e.g. `git merge-base`,
-      // `git rev-parse`) collapse `$(...)` bodies since their operands are git refs/SHAs, not host files.
+      // as unresolved (#1732). Only non-path-flag operands of git ref-only plumbing subcommands
+      // (e.g. `git merge-base`, `git rev-parse`) collapse `$(...)` bodies since their operands are
+      // git refs/SHAs, not host files.
       if (DYNAMIC_EXPANSION_RE.test(varExpanded)) {
         let shapeToCheck = varExpanded;
-        if (!isRedirect && cmdBase === "git" && GIT_REF_ONLY_SUBCOMMANDS.has(cmdSubcommand ?? "")) {
+        if (
+          !isRedirect &&
+          !candidateFromPathFlag &&
+          cmdBase === "git" &&
+          GIT_REF_ONLY_SUBCOMMANDS.has(cmdSubcommand ?? "")
+        ) {
           for (let prev = ""; prev !== shapeToCheck; ) {
             prev = shapeToCheck;
             shapeToCheck = shapeToCheck.replace(/\$\([^()]*\)/g, "$()");

@@ -2247,10 +2247,16 @@ function parseHeredocOpenerWord(
       if (!closed) return null;
       continue;
     }
+    const cont = skipLineContinuation(script, pos);
+    if (cont > 0) {
+      // POSIX line continuation (`\\\n` / `\\\r\n`) is removed before quoting and
+      // does NOT quote the heredoc delimiter or disable body expansion.
+      pos += cont;
+      continue;
+    }
     if (ch === "\\" && pos + 1 < script.length) {
       quoted = true;
-      const next = script[pos + 1]!;
-      if (next !== "\n") delim += next;
+      delim += script[pos + 1]!;
       pos += 2;
       continue;
     }
@@ -2285,6 +2291,7 @@ export function stripHeredocBodiesPreservingOpeners(
   let quote: "'" | '"' | null = null;
   const pending: HeredocSpec[] = [];
   const pendingCols: number[] = [];
+  const pendingOffsets: number[] = [];
   const arithScanOpts: BalancedParenScanOptions = {
     honorHeredocs: false,
     honorAnsiC: true,
@@ -2361,6 +2368,7 @@ export function stripHeredocBodiesPreservingOpeners(
         const openerText = script.slice(i, i + opener.length);
         pending.push({ delim: opener.delim, expand: opener.expand, stripTabs: opener.stripTabs });
         pendingCols.push(rawLine.length);
+        pendingOffsets.push(out.length);
         rawLine += openerText;
         if (omitMatchedOpeners) {
           out += " ";
@@ -2377,7 +2385,7 @@ export function stripHeredocBodiesPreservingOpeners(
     }
     if (ch === "\n" && pending.length > 0) {
       const openerLine = rawLine;
-      const strippedOffset = out.length;
+      const lineEndOffset = out.length;
       out += "\n";
       rawLine = "";
       const bodies: string[][] = pending.map(() => []);
@@ -2401,7 +2409,7 @@ export function stripHeredocBodiesPreservingOpeners(
         heredocs.push({
           openerLine,
           openerCol: pendingCols[hIdx] ?? 0,
-          strippedOffset,
+          strippedOffset: pendingOffsets[hIdx] ?? lineEndOffset,
           body: bodyText,
           expand,
           expandedSubs: hExpandedSubs,
@@ -2409,6 +2417,7 @@ export function stripHeredocBodiesPreservingOpeners(
       }
       pending.length = 0;
       pendingCols.length = 0;
+      pendingOffsets.length = 0;
       i = next - 1;
       continue;
     }

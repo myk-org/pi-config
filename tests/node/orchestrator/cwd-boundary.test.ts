@@ -921,6 +921,38 @@ describe("container exec namespace path handling (#1746)", () => {
         name: "lua -E boolean flag does not swallow script path",
         command: "lua -E /tmp/evil.lua",
       },
+      {
+        name: "heredoc to bash with redirect operand named -c still scanned",
+        command: `bash <<'SH' > -c\ncat /etc/hosts\nSH`,
+      },
+      {
+        name: "git rev-parse --resolve-git-dir with computed path blocked",
+        command: 'git rev-parse --resolve-git-dir "$(echo /etc/hosts)"',
+      },
+      {
+        name: "git rev-parse --resolve-git-dir= with computed path blocked",
+        command: 'git rev-parse --resolve-git-dir="$(echo /etc/hosts)"',
+      },
+      {
+        name: "same-line heredoc uses variable state before later same-line reassignment",
+        command: `D=/etc; cat <<EOF; D=.\n$(cat "$D/hosts")\nEOF`,
+      },
+      {
+        name: "same-line shell heredoc uses cwd before later same-line cd",
+        command: `cd sub; bash <<'SH'; cd ..\ncat ../../outside.txt\nSH`,
+      },
+      {
+        name: "podman run --rootfs with intervening flag blocks host rootfs positional",
+        command: "podman run --rootfs -it /tmp/myroot ls /tmp",
+      },
+      {
+        name: "podman run --rootfs=true with :O suffix blocks host rootfs positional",
+        command: "podman run --rootfs=true /tmp/myroot:O ls /tmp",
+      },
+      {
+        name: "line continuation inside unquoted heredoc delimiter preserves expansion",
+        command: `cat <<EO\\\nF\n$(cat /etc/hosts)\nEOF`,
+      },
     ];
 
     for (const tc of blocked) {
