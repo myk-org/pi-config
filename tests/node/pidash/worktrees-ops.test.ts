@@ -64,6 +64,7 @@ function makeMockGit(opts: {
   logByPath?: Record<string, string>;
   statusShortByPath?: Record<string, string>;
   removeCalls?: string[];
+  removeArgs?: string[][];
   pruneOutput?: { stdout: string; stderr?: string; code: number };
 } = {}): GitAsyncRunner {
   const porcelain = opts.porcelain ?? SAMPLE_PORCELAIN;
@@ -92,7 +93,9 @@ function makeMockGit(opts: {
       return opts.pruneOutput ?? { stdout: "Removing worktrees/stale: gitdir file points to non-existent location", stderr: "", code: 0 };
     }
     if (args[0] === "worktree" && args[1] === "remove") {
-      opts.removeCalls?.push(args[2] ?? "");
+      opts.removeArgs?.push(args);
+      const target = args[2] === "--force" ? (args[3] ?? "") : (args[2] ?? "");
+      opts.removeCalls?.push(target);
       return { stdout: "", stderr: "", code: 0 };
     }
     return { stdout: "", stderr: `unexpected git args: ${args.join(" ")}`, code: 1 };
@@ -134,27 +137,32 @@ describe("browser-ops worktrees (#1427)", () => {
     assert.equal(mainWt.isMain, true);
     assert.equal(mainWt.isCurrent, true);
     assert.equal(mainWt.canRemove, false);
+    assert.equal(mainWt.canForceRemove, undefined);
     assert.match(mainWt.removeBlockedReason!, /main worktree/i);
 
     const cleanWt = byPath.get(WT_CLEAN)!;
     assert.equal(cleanWt.canRemove, true);
+    assert.equal(cleanWt.canForceRemove, undefined);
     assert.equal(cleanWt.removeBlockedReason, undefined);
     assert.equal(cleanWt.dirtyText, "clean");
     assert.deepEqual(cleanWt.pr, { number: 1427, url: "https://github.com/myk-org/pi-config/pull/1427" });
 
     const dirtyWt = byPath.get(WT_DIRTY)!;
     assert.equal(dirtyWt.canRemove, false);
+    assert.equal(dirtyWt.canForceRemove, true);
     assert.equal(dirtyWt.dirty?.total, 2);
     assert.match(dirtyWt.removeBlockedReason!, /uncommitted change/i);
 
     const peerWt = byPath.get(WT_PEER)!;
     assert.equal(peerWt.canRemove, false);
+    assert.equal(peerWt.canForceRemove, undefined);
     assert.equal(peerWt.peers.length, 1);
     assert.equal(peerWt.peers[0].name, "peer-worker");
     assert.match(peerWt.removeBlockedReason!, /active COMS peer/i);
 
     const lockedWt = byPath.get(WT_LOCKED)!;
     assert.equal(lockedWt.canRemove, false);
+    assert.equal(lockedWt.canForceRemove, undefined);
     assert.match(lockedWt.removeBlockedReason!, /locked/i);
   });
 
@@ -303,9 +311,11 @@ describe("browser-ops worktrees (#1427)", () => {
     assert.equal(rCurrent.ok, false);
     assert.match(rCurrent.message, /current session/i);
 
-    // Dirty worktree rejected
+    // Dirty worktree rejected without force, surfacing needsForce: true
     const rDirty = await removeWorktreesOp(REPO_MAIN, [WT_DIRTY], deps);
     assert.equal(rDirty.ok, false);
+    assert.equal(rDirty.needsForce, true);
+    assert.equal(rDirty.failed?.[0]?.needsForce, true);
     assert.match(rDirty.message, /uncommitted/i);
 
     // Active COMS peer rejected
@@ -327,6 +337,69 @@ describe("browser-ops worktrees (#1427)", () => {
     assert.match(rUnverified.message, /Cannot verify active COMS peers/i);
 
     assert.equal(removeCalls.length, 0, "git worktree remove must never be invoked for blocked targets");
+  });
+
+  it("removeWorktreesOp supports { force: true } for dirty worktrees while still hard-blocking main/current/locked/active-peer (#1750)", async () => {
+    const removeArgs: string[][] = [];
+    const runGitAsync = makeMockGit({ removeArgs });
+    const deps = { runGitAsync, readLivePeers: () => [ACTIVE_PEER] };
+
+    // Force succeeds for dirty worktree and passes --force to git
+    const forcedDirty = await removeWorktreesOp(REPO_MAIN, [WT_DIRTY], deps, { force: true });
+    assert.equal(forcedDirty.ok, true);
+    assert.deepEqual(forcedDirty.removed, [WT_DIRTY]);
+    assert.deepEqual(removeArgs, [["worktree", "remove", "--force", WT_DIRTY]]);
+
+    // Hard-blocked targets remain rejected even when { force: true }
+    removeArgs.length = 0;
+    for (const [cwd, target] of [
+      [REPO_MAIN, REPO_MAIN],
+      [WT_CLEAN, WT_CLEAN],
+      [REPO_MAIN, WT_PEER],
+      [REPO_MAIN, WT_LOCKED],
+    ] as const) {
+      const res = await removeWorktreesOp(cwd, [target], deps, { force: true });
+      assert.equal(res.ok, false);
+      assert.equal(res.needsForce, undefined);
+    }
+    assert.equal(removeArgs.length, 0, "force: true must never bypass hard protections");
+
+    // Replacement worktree at same path with mismatched expected HEAD/branch is rejected even with force: true
+    const mismatch = await removeWorktreesOp(
+      REPO_MAIN,
+      [WT_DIRTY],
+      { runGitAsync, readLivePeers: () => [] },
+      { force: true, expectedByPath: { [WT_DIRTY]: { head: "0000000000000000000000000000000000000000", branch: "feat/dirty" } } },
+    );
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.needsForce, undefined);
+    assert.match(mismatch.message, /changed since confirmation/i);
+    assert.equal(removeArgs.length, 0);
+  });
+
+  it("loadWorktreesPayload inspects peers in strict mode so stale-heartbeat live peers block canForceRemove (#1750)", async () => {
+    const strictFlags: Array<boolean | undefined> = [];
+    const payload = await loadWorktreesPayload(REPO_MAIN, {
+      forceRefresh: true,
+      includePrs: false,
+      deps: {
+        runGitAsync: makeMockGit(),
+        inspectLivePeers: (_cwd, opts) => {
+          strictFlags.push(opts?.strict);
+          return {
+            verified: true,
+            peers: opts?.strict
+              ? [{ name: "stale-live-peer", project: "repo", cwd: WT_DIRTY, busy: false, pid: 1234, purpose: "" }]
+              : [],
+          };
+        },
+      },
+    });
+    assert.deepEqual(strictFlags, [true]);
+    const dirtyItem = payload.worktrees.find((w) => w.path === WT_DIRTY)!;
+    assert.equal(dirtyItem.canRemove, false);
+    assert.equal(dirtyItem.canForceRemove, undefined);
+    assert.match(dirtyItem.removeBlockedReason!, /stale-live-peer/);
   });
 
   it("removeWorktreesOp supports single and bulk guarded removal with deduplication", async () => {
@@ -434,9 +507,10 @@ describe("browser-ops worktrees (#1427)", () => {
       assert.equal(detail.headSubject, "initial commit");
       assert.ok(detail.statusLines.some((l) => l.includes("untracked.txt")));
 
-      // Server refuses dirty worktree
+      // Server refuses dirty worktree without force and sets needsForce: true
       const blocked = await removeWorktreesOp(repoDir, [dirtyItem.path], noPeers);
       assert.equal(blocked.ok, false);
+      assert.equal(blocked.needsForce, true);
       assert.match(blocked.message, /uncommitted/i);
 
       // Server removes clean worktree
@@ -444,8 +518,13 @@ describe("browser-ops worktrees (#1427)", () => {
       assert.equal(removed.ok, true);
       assert.deepEqual(removed.removed, [cleanItem.path]);
 
+      // Server force-removes dirty worktree when { force: true } is passed
+      const forceRemoved = await removeWorktreesOp(repoDir, [dirtyItem.path], noPeers, { force: true });
+      assert.equal(forceRemoved.ok, true);
+      assert.deepEqual(forceRemoved.removed, [dirtyItem.path]);
+
       const after = await loadWorktreesPayload(repoDir, { forceRefresh: true, includePrs: false, deps: noPeers });
-      assert.equal(after.linkedCount, 1);
+      assert.equal(after.linkedCount, 0);
 
       const pruned = await pruneWorktreesOp(repoDir);
       assert.equal(pruned.ok, true);

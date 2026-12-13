@@ -1556,9 +1556,29 @@ export function registerPidash(
           const startEpoch = sessionEpoch;
           const cwd = client.lastCtx?.cwd || process.cwd();
           const targetPaths = parsed.paths !== undefined ? parsed.paths : parsed.path;
-          const result = await removeWorktreesOp(cwd, targetPaths, {
-            onWorktreesChanged: () => { pi.events.emit("orchestrator:worktrees-changed", { source: "pidash" }); },
-          });
+          const force = parsed.force === true;
+          let expectedByPath: Record<string, { head?: string; branch?: string | null }> | undefined;
+          if (parsed.expectedByPath && typeof parsed.expectedByPath === "object" && !Array.isArray(parsed.expectedByPath)) {
+            expectedByPath = {};
+            for (const [wtPath, info] of Object.entries(parsed.expectedByPath as Record<string, unknown>)) {
+              if (!info || typeof info !== "object" || Array.isArray(info)) continue;
+              const rec = info as Record<string, unknown>;
+              const entry: { head?: string; branch?: string | null } = {};
+              if (typeof rec.head === "string") entry.head = rec.head;
+              if (typeof rec.branch === "string" || rec.branch === null) entry.branch = rec.branch;
+              if (entry.head !== undefined || entry.branch !== undefined) {
+                expectedByPath[wtPath] = entry;
+              }
+            }
+          }
+          const result = await removeWorktreesOp(
+            cwd,
+            targetPaths,
+            {
+              onWorktreesChanged: () => { pi.events.emit("orchestrator:worktrees-changed", { source: "pidash" }); },
+            },
+            { force, ...(expectedByPath ? { expectedByPath } : {}) },
+          );
           if (client.shuttingDown || !client.connected || startEpoch !== sessionEpoch) return;
           client.send({ type: "worktrees-op-result", requestId: parsed.requestId, ...result });
           const payload = await loadWorktreesPayload(cwd, { forceRefresh: true });

@@ -381,6 +381,186 @@ describe("WorktreesPanel component (#1427)", () => {
     });
     assert.equal(view.sent.at(-1)?.command, "worktrees-list");
   });
+
+  it("opens Cancel / Force remove confirmation dialog for dirty worktrees and needsForce results, sending force: true only on confirm (#1750)", async () => {
+    const view = await mountPanel();
+    const dirtyItem: WorktreeItem = {
+      id: "/repo/.worktrees/feat-dirty",
+      path: "/repo/.worktrees/feat-dirty",
+      relativePath: ".worktrees/feat-dirty",
+      label: "feat/dirty",
+      head: "5555555555",
+      branch: "feat/dirty",
+      detached: false,
+      bare: false,
+      isMain: false,
+      isCurrent: false,
+      locked: false,
+      prunable: false,
+      dirty: { modified: 1, added: 0, deleted: 0, untracked: 1, total: 2 },
+      dirtyText: "~1 ?1",
+      tags: [],
+      peers: [],
+      canRemove: false,
+      canForceRemove: true,
+      removeBlockedReason: "Worktree has 2 uncommitted changes — commit or discard them first.",
+    };
+    const items = [...sampleWorktrees(), dirtyItem];
+    await view.emit({
+      type: "worktrees-list",
+      requestId: view.sent[0].extra?.requestId,
+      sourceSessionId: "s1",
+      cwd: "/repo",
+      repoRoot: "/repo",
+      linkedCount: 4,
+      dirtyCount: 2,
+      inLinkedWorktree: false,
+      worktrees: items,
+    });
+
+    // Dirty worktree has enabled Force remove button; main and active-peer remain disabled
+    const dirtyBtn = elements(view.container, "button").find(
+      (b) => b.getAttribute("aria-label") === "Force remove worktree feat/dirty",
+    );
+    assert.ok(dirtyBtn && dirtyBtn.getAttribute("disabled") === null);
+
+    // Clicking dirty Trash opens force modal with exact reason and Cancel / Force remove buttons
+    dirtyBtn!.focus();
+    await act(async () => {
+      dirtyBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    let forceDialog = elements(view.container, "div").find(
+      (d) => d.getAttribute("aria-label") === "Confirm force worktree removal",
+    );
+    assert.ok(forceDialog, "force confirmation modal must open for dirty worktree");
+    assert.ok(forceDialog!.textContent.includes("2 uncommitted changes"));
+
+    // Focus moves into the force dialog (defaulting to Cancel), Tab wraps inside dialog, and background controls are disabled/inert
+    const cancelBtn = elements(forceDialog!, "button").find((b) => b.textContent.trim() === "Cancel");
+    const forceBtnInitial = elements(forceDialog!, "button").find((b) => b.textContent.trim() === "Force remove");
+    const closeBtnInitial = elements(forceDialog!, "button").find((b) => b.getAttribute("aria-label") === "Close force confirmation dialog");
+    assert.ok(cancelBtn && forceBtnInitial && closeBtnInitial);
+    assert.equal(document.activeElement, cancelBtn, "opening force dialog must move focus to Cancel button");
+    assert.equal(dirtyBtn!.getAttribute("disabled") !== null, true, "background row controls must be disabled while modal is open");
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    });
+    assert.equal(document.activeElement, forceBtnInitial, "Tab should move focus to Force remove inside dialog");
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    });
+    assert.equal(document.activeElement, closeBtnInitial, "Tab at end of dialog should wrap to close button, never escaping");
+
+    // Clicking Cancel closes modal without sending worktrees-remove and restores focus
+    const sentBeforeCancel = view.sent.length;
+    await act(async () => {
+      cancelBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(view.sent.length, sentBeforeCancel);
+    assert.equal(document.activeElement, dirtyBtn, "closing force dialog should restore prior focus");
+    assert.equal(
+      elements(view.container, "div").some((d) => d.getAttribute("aria-label") === "Confirm force worktree removal"),
+      false,
+    );
+
+    // Re-open and click Force remove -> sends worktrees-remove with force: true and expectedByPath
+    await act(async () => {
+      dirtyBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    forceDialog = elements(view.container, "div").find(
+      (d) => d.getAttribute("aria-label") === "Confirm force worktree removal",
+    );
+    const forceBtn = elements(forceDialog!, "button").find((b) => b.textContent.trim() === "Force remove");
+    assert.ok(forceBtn);
+    await act(async () => {
+      forceBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(view.sent.at(-1)?.command, "worktrees-remove");
+    assert.deepEqual(view.sent.at(-1)?.extra?.paths, ["/repo/.worktrees/feat-dirty"]);
+    assert.equal(view.sent.at(-1)?.extra?.force, true);
+    assert.deepEqual(view.sent.at(-1)?.extra?.expectedByPath, {
+      "/repo/.worktrees/feat-dirty": { head: "5555555555", branch: "feat/dirty" },
+    });
+
+    await view.emit({
+      type: "worktrees-op-result",
+      op: "remove",
+      ok: true,
+      message: "Removed worktree (forced): .worktrees/feat-dirty",
+      removed: ["/repo/.worktrees/feat-dirty"],
+      requestId: view.sent.at(-1)?.extra?.requestId,
+    });
+    assert.ok(view.notices.some((n) => n.msg.includes("Removed worktree (forced)")));
+
+    // Clean worktree whose remove fails with needsForce: true opens force dialog and retries with force: true
+    const cleanBtn = elements(view.container, "button").find(
+      (b) => b.getAttribute("aria-label") === "Remove worktree feat/clean",
+    );
+    await act(async () => {
+      cleanBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const normalDialog = elements(view.container, "div").find(
+      (d) => d.getAttribute("aria-label") === "Confirm worktree removal",
+    );
+    const normalConfirm = elements(normalDialog!, "button").find((b) => b.textContent.trim() === "Remove");
+    await act(async () => {
+      normalConfirm!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const cleanReqId = view.sent.at(-1)?.extra?.requestId;
+    assert.equal(view.sent.at(-1)?.extra?.force, undefined);
+
+    // Even if a concurrent worktrees-list refresh replaces feat-clean with a new HEAD/branch while the remove is in flight,
+    // the needsForce retry MUST keep the original confirmed HEAD/branch (never adopting the replacement's identity).
+    await view.emit({
+      type: "worktrees-list",
+      sourceSessionId: "s1",
+      cwd: "/repo",
+      repoRoot: "/repo",
+      linkedCount: 4,
+      dirtyCount: 2,
+      inLinkedWorktree: false,
+      worktrees: items.map((w) =>
+        w.path === "/repo/.worktrees/feat-clean"
+          ? { ...w, head: "9999999999", branch: "feat/replacement", label: "feat/replacement" }
+          : w,
+      ),
+    });
+
+    await view.emit({
+      type: "worktrees-op-result",
+      op: "remove",
+      ok: false,
+      needsForce: true,
+      message: "Failed to remove worktree: contains modified or untracked files, use --force to delete it",
+      removed: [],
+      failed: [
+        {
+          path: "/repo/.worktrees/feat-clean",
+          relativePath: ".worktrees/feat-clean",
+          reason: "Failed to remove worktree: contains modified or untracked files, use --force to delete it",
+          needsForce: true,
+        },
+      ],
+      requestId: cleanReqId,
+    });
+
+    const raceForceDialog = elements(view.container, "div").find(
+      (d) => d.getAttribute("aria-label") === "Confirm force worktree removal",
+    );
+    assert.ok(raceForceDialog, "needsForce result must open force confirmation modal");
+    assert.ok(raceForceDialog!.textContent.includes("use --force"));
+    assert.ok(raceForceDialog!.textContent.includes("feat/clean"));
+    const raceForceBtn = elements(raceForceDialog!, "button").find((b) => b.textContent.trim() === "Force remove");
+    await act(async () => {
+      raceForceBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    assert.equal(view.sent.at(-1)?.command, "worktrees-remove");
+    assert.deepEqual(view.sent.at(-1)?.extra?.paths, ["/repo/.worktrees/feat-clean"]);
+    assert.equal(view.sent.at(-1)?.extra?.force, true);
+    assert.deepEqual(view.sent.at(-1)?.extra?.expectedByPath, {
+      "/repo/.worktrees/feat-clean": { head: "2222222222", branch: "feat/clean" },
+    });
+  });
 });
 
 describe("InfoBar worktrees badge (#1427)", () => {

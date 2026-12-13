@@ -116,7 +116,16 @@ export interface WorktreeItem {
   peersUnverifiedReason?: string;
   pr?: WorktreePrInfo;
   canRemove: boolean;
+  /** True when normal removal is blocked only by uncommitted/unknown dirty state and can proceed via `--force`. */
+  canForceRemove?: boolean;
   removeBlockedReason?: string;
+}
+
+export interface WorktreeOpFailure {
+  path: string;
+  relativePath: string;
+  reason: string;
+  needsForce?: boolean;
 }
 
 export interface WorktreeListPayload {
@@ -143,11 +152,12 @@ export interface WorktreeOpResult {
   op: "prune" | "remove";
   ok: boolean;
   message: string;
+  needsForce?: boolean;
   pruned?: string[];
   removedGhosts?: string[];
   skippedGhosts?: string[];
   removed?: string[];
-  failed?: Array<{ path: string; relativePath: string; reason: string }>;
+  failed?: WorktreeOpFailure[];
   requestId?: string;
 }
 

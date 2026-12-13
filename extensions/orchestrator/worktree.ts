@@ -41,6 +41,7 @@ import {
   formatWorktreeTable,
   formatWorktreeTags,
   inspectLiveComsPeers,
+  isGitForceRemoveError,
   type GhostPruneResult,
   type PeerInspectionResult,
   type WorktreePeerInfo,
@@ -281,7 +282,9 @@ export function buildWorktreeDetailLines(
   }
 
   const guard = canRemoveWorktree(wt);
-  if (!guard.allowed) {
+  if (!guard.allowed && guard.needsForce) {
+    lines.push(kv("Remove", theme.fg("warning", `press d to force-remove (${guard.reason})`)));
+  } else if (!guard.allowed) {
     lines.push(kv("Remove", theme.fg("dim", `blocked — ${guard.reason}`)));
   } else {
     lines.push(kv("Remove", theme.fg("muted", "press d to remove (confirmation required)")));
@@ -685,9 +688,54 @@ export async function runWorktreePrune(
   return parsed;
 }
 
+export interface GuardedWorktreeRemoveResult {
+  ok: boolean;
+  message: string;
+  cleanedGhost?: boolean;
+  needsForce?: boolean;
+}
+
+const FORCE_CHOICE_CANCEL = "Cancel";
+const FORCE_CHOICE_REMOVE = "Force remove";
+
+async function promptForceRemoveWorktree(
+  ctx: ExtensionCommandContext,
+  wt: WorktreeView,
+  reason: string,
+): Promise<"force" | "cancel" | "aborted"> {
+  const rel = displayWorktreePath(wt.path, ctx.cwd);
+  const label = formatWorktreeLabel(wt);
+  const compactReason = reason.replace(/\s+/g, " ").trim();
+  const title = `Force remove "${rel}" (${label})? — ${compactReason}`;
+  try {
+    const choice = await ctx.ui.select(title, [FORCE_CHOICE_CANCEL, FORCE_CHOICE_REMOVE]);
+    if (!isLiveExtensionCtx(ctx)) return "aborted";
+    return choice === FORCE_CHOICE_REMOVE ? "force" : "cancel";
+  } catch (e: any) {
+    const error = e?.message || String(e);
+    log.warn("worktree_force_select_failed", { path: wt.path, error });
+    safeNotify(ctx, `Force remove prompt failed: ${error}`, "warning");
+    return "aborted";
+  }
+}
+
+export interface GuardedWorktreeRemoveOptions {
+  force?: boolean;
+  /** Expected HEAD SHA observed when the user confirmed removal (prevents deleting a replacement worktree). */
+  expectedHead?: string;
+  /** Expected branch name (or null when detached/bare) observed when the user confirmed removal. */
+  expectedBranch?: string | null;
+}
+
 /**
- * Guarded `git worktree remove <path>` — re-verifies clean state and live COMS peers
- * right before executing git so state cannot drift between UI render and confirmation.
+ * Guarded `git worktree remove [--force] <path>` — re-verifies live COMS peers and
+ * hard protections (main, current, locked, active/unverifiable COMS peers) right before
+ * executing git so state cannot drift between UI render and confirmation.
+ * When `options.expectedHead` / `options.expectedBranch` are supplied, also verifies the
+ * freshly listed worktree identity matches what the user approved so a replacement checkout
+ * created at the same path cannot be removed by mistake.
+ * When `options.force` is not set and removal is blocked only by uncommitted/unknown
+ * dirty state or a git error requiring `--force`, returns `{ ok: false, needsForce: true }`.
  * If git unregisters the worktree but leaves a `.pi/`/`graft`-only ghost directory behind
  * on disk, cleans up the safe ghost directory cleanly.
  */
@@ -695,7 +743,9 @@ export async function executeGuardedWorktreeRemove(
   cwd: string,
   targetPath: string,
   deps: Pick<WorktreeDeps, "runGitAsync" | "readLivePeers" | "inspectLivePeers" | "onWorktreesChanged" | "logger"> = {},
-): Promise<{ ok: boolean; message: string; cleanedGhost?: boolean }> {
+  options?: GuardedWorktreeRemoveOptions,
+): Promise<GuardedWorktreeRemoveResult> {
+  const force = options?.force === true;
   const runner = deps.runGitAsync ?? runGitAsync;
   const logger = deps.logger ?? log;
   const freshViews = await loadWorktreeViews(cwd, deps, true, { includePrs: false, strictPeers: true });
@@ -705,10 +755,38 @@ export async function executeGuardedWorktreeRemove(
     deps.onWorktreesChanged?.();
     return { ok: false, message: `Worktree no longer exists: ${targetPath}` };
   }
-  const guard = canRemoveWorktree(fresh);
+  if (
+    (options?.expectedHead !== undefined && fresh.head !== options.expectedHead) ||
+    (options?.expectedBranch !== undefined && fresh.branch !== options.expectedBranch)
+  ) {
+    logger.warn("worktree_remove_target_changed", {
+      path: targetPath,
+      force,
+      expectedHead: options?.expectedHead,
+      actualHead: fresh.head,
+      expectedBranch: options?.expectedBranch,
+      actualBranch: fresh.branch,
+    });
+    invalidateWorktreeCache(cwd);
+    deps.onWorktreesChanged?.();
+    return {
+      ok: false,
+      message: `Worktree changed since confirmation (${displayWorktreePath(targetPath, cwd)}) — refresh and confirm again.`,
+    };
+  }
+  const guard = canRemoveWorktree(fresh, { force });
   if (!guard.allowed) {
-    logger.info("worktree_remove_blocked", { path: targetPath, reason: guard.reason });
-    return { ok: false, message: guard.reason };
+    logger.info("worktree_remove_blocked", {
+      path: targetPath,
+      reason: guard.reason,
+      force,
+      needsForce: !!guard.needsForce,
+    });
+    return {
+      ok: false,
+      message: guard.reason,
+      ...(guard.needsForce ? { needsForce: true } : {}),
+    };
   }
 
   let expectedRealTarget: string | null = null;
@@ -721,7 +799,10 @@ export async function executeGuardedWorktreeRemove(
     expectedRealTarget = null;
   }
 
-  const res = await runner(["worktree", "remove", targetPath], cwd);
+  const gitArgs = force
+    ? ["worktree", "remove", "--force", targetPath]
+    : ["worktree", "remove", targetPath];
+  const res = await runner(gitArgs, cwd);
   const cleanup = await cleanupRemovedWorktreeGhost(cwd, targetPath, expectedRealTarget, runner, logger);
 
   if (res.code !== 0) {
@@ -731,6 +812,7 @@ export async function executeGuardedWorktreeRemove(
       logger.info("worktree_removed_with_ghost_cleanup", {
         path: targetPath,
         branch: fresh.branch,
+        ...(force ? { force: true } : {}),
         gitExitCode: res.code,
         leftoverEntries: cleanup.entries,
       });
@@ -741,12 +823,19 @@ export async function executeGuardedWorktreeRemove(
       };
     }
     const detail = (res.stderr || res.stdout || "git worktree remove failed").trim();
+    const needsForce = !force && isGitForceRemoveError(detail);
     logger.warn("worktree_remove_failed", {
       path: targetPath,
+      force,
+      needsForce,
       detail,
       ...(cleanup.skipReason ? { ghostSkipReason: cleanup.skipReason } : {}),
     });
-    return { ok: false, message: `Failed to remove worktree: ${detail}` };
+    return {
+      ok: false,
+      message: `Failed to remove worktree: ${detail}`,
+      ...(needsForce ? { needsForce: true } : {}),
+    };
   }
 
   invalidateWorktreeCache(cwd);
@@ -754,6 +843,7 @@ export async function executeGuardedWorktreeRemove(
   logger.info("worktree_removed", {
     path: targetPath,
     branch: fresh.branch,
+    ...(force ? { force: true } : {}),
     ...(cleanup.cleaned ? { cleanedGhost: true, leftoverEntries: cleanup.entries } : {}),
   });
   return {
@@ -761,7 +851,7 @@ export async function executeGuardedWorktreeRemove(
     ...(cleanup.cleaned ? { cleanedGhost: true } : {}),
     message: cleanup.cleaned
       ? `Removed worktree (cleaned ${cleanup.entries?.join("/") || ".pi"} leftovers): ${displayWorktreePath(targetPath, cwd)}`
-      : `Removed worktree: ${displayWorktreePath(targetPath, cwd)}`,
+      : `Removed worktree${force ? " (forced)" : ""}: ${displayWorktreePath(targetPath, cwd)}`,
   };
 }
 
@@ -775,7 +865,7 @@ export async function openWorktreeOverlay(
   const runner = deps.runGitAsync ?? runGitAsync;
   const copyFn = deps.copyToClipboard ?? copyTextToClipboard;
 
-  let views = await loadWorktreeViews(ctx.cwd, deps, true);
+  let views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
   if (!isLiveExtensionCtx(ctx)) return;
   if (views.length === 0) {
     safeNotify(ctx, "Not in a git repository (no worktrees found).", "info");
@@ -848,67 +938,123 @@ export async function openWorktreeOverlay(
 
     if (action.kind === "remove") {
       const removable: WorktreeView[] = [];
-      const blocked: Array<{ wt: WorktreeView; reason: string }> = [];
+      const forceCandidates: Array<{ wt: WorktreeView; reason: string }> = [];
+      const hardBlocked: Array<{ wt: WorktreeView; reason: string }> = [];
       for (const target of action.targets) {
         const guard = canRemoveWorktree(target);
         if (guard.allowed) removable.push(target);
-        else blocked.push({ wt: target, reason: guard.reason });
+        else if (guard.needsForce) forceCandidates.push({ wt: target, reason: guard.reason });
+        else hardBlocked.push({ wt: target, reason: guard.reason });
       }
-      if (removable.length === 0) {
+      if (removable.length === 0 && forceCandidates.length === 0) {
         const msg =
-          blocked.length === 1
-            ? blocked[0].reason
-            : `Cannot remove ${blocked.length} selected worktrees: ${blocked
+          hardBlocked.length === 1
+            ? hardBlocked[0].reason
+            : `Cannot remove ${hardBlocked.length} selected worktrees: ${hardBlocked
                 .map((b) => `${displayWorktreePath(b.wt.path, ctx.cwd)} (${b.reason})`)
                 .join("; ")}`;
         safeNotify(ctx, msg, "warning");
         continue;
       }
 
-      let confirmed = false;
-      const blockedNote =
-        blocked.length > 0
-          ? `\n(${blocked.length} selected worktree${blocked.length === 1 ? "" : "s"} skipped: protected/dirty/active)`
-          : "";
-      try {
-        if (removable.length === 1) {
-          const wt = removable[0];
-          const label = formatWorktreeLabel(wt);
-          const rel = displayWorktreePath(wt.path, ctx.cwd);
-          confirmed = await ctx.ui.confirm(
-            "Remove worktree?",
-            `Remove worktree "${rel}" (${label})?\nPath: ${wt.path}${blockedNote}`,
-          );
-        } else {
-          const listText = removable
-            .map((w) => `- ${displayWorktreePath(w.path, ctx.cwd)} (${formatWorktreeLabel(w)})`)
-            .join("\n");
-          confirmed = await ctx.ui.confirm(
-            `Remove ${removable.length} worktrees?`,
-            `Remove these worktrees?\n${listText}${blockedNote}`,
-          );
+      if (removable.length > 0) {
+        let confirmed = false;
+        const skippedCount = hardBlocked.length;
+        const blockedNote =
+          skippedCount > 0
+            ? `\n(${skippedCount} selected worktree${skippedCount === 1 ? "" : "s"} skipped: protected/locked/active)`
+            : "";
+        try {
+          if (removable.length === 1) {
+            const wt = removable[0];
+            const label = formatWorktreeLabel(wt);
+            const rel = displayWorktreePath(wt.path, ctx.cwd);
+            confirmed = await ctx.ui.confirm(
+              "Remove worktree?",
+              `Remove worktree "${rel}" (${label})?\nPath: ${wt.path}${blockedNote}`,
+            );
+          } else {
+            const listText = removable
+              .map((w) => `- ${displayWorktreePath(w.path, ctx.cwd)} (${formatWorktreeLabel(w)})`)
+              .join("\n");
+            confirmed = await ctx.ui.confirm(
+              `Remove ${removable.length} worktrees?`,
+              `Remove these worktrees?\n${listText}${blockedNote}`,
+            );
+          }
+        } catch (e: any) {
+          log.debug("worktree_confirm_failed", { count: removable.length, error: e?.message || String(e) });
+          return;
         }
-      } catch (e: any) {
-        log.debug("worktree_confirm_failed", { count: removable.length, error: e?.message || String(e) });
-        return;
+        if (!isLiveExtensionCtx(ctx)) return;
+        if (!confirmed) {
+          log.debug("worktree_remove_cancelled", { count: removable.length });
+          continue;
+        }
       }
-      if (!isLiveExtensionCtx(ctx)) return;
-      if (!confirmed) {
-        log.debug("worktree_remove_cancelled", { count: removable.length });
+
+      const isSingleTarget = action.targets.length === 1;
+      const failed: string[] = hardBlocked.map((b) => displayWorktreePath(b.wt.path, ctx.cwd));
+      let executedAny = false;
+      let singleResult: GuardedWorktreeRemoveResult | null = null;
+      let needsRefreshAfterCancel = false;
+
+      for (const wt of removable) {
+        const res = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps, {
+          expectedHead: wt.head,
+          expectedBranch: wt.branch,
+        });
+        if (!res.ok && res.needsForce) {
+          needsRefreshAfterCancel = true;
+          forceCandidates.push({ wt, reason: res.message });
+        } else {
+          executedAny = true;
+          if (isSingleTarget) {
+            singleResult = res;
+          } else if (!res.ok) {
+            failed.push(displayWorktreePath(wt.path, ctx.cwd));
+          }
+        }
+      }
+
+      for (const candidate of forceCandidates) {
+        const decision = await promptForceRemoveWorktree(ctx, candidate.wt, candidate.reason);
+        if (decision === "aborted") return;
+        if (decision === "cancel") {
+          log.debug("worktree_force_remove_cancelled", { path: candidate.wt.path });
+          if (!isSingleTarget) {
+            failed.push(displayWorktreePath(candidate.wt.path, ctx.cwd));
+          }
+          continue;
+        }
+        executedAny = true;
+        const res = await executeGuardedWorktreeRemove(ctx.cwd, candidate.wt.path, deps, {
+          force: true,
+          expectedHead: candidate.wt.head,
+          expectedBranch: candidate.wt.branch,
+        });
+        if (isSingleTarget) {
+          singleResult = res;
+        } else if (!res.ok) {
+          failed.push(displayWorktreePath(candidate.wt.path, ctx.cwd));
+        }
+      }
+
+      if (!executedAny && hardBlocked.length === 0) {
+        if (needsRefreshAfterCancel) {
+          views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
+          if (!isLiveExtensionCtx(ctx) || views.length === 0) return;
+        }
         continue;
       }
 
       selectedIds.clear();
-      if (removable.length === 1 && blocked.length === 0) {
-        const removed = await executeGuardedWorktreeRemove(ctx.cwd, removable[0].path, deps);
-        safeNotify(ctx, removed.message, removed.ok ? "info" : "warning");
-      } else {
-        const failed: string[] = blocked.map((b) => displayWorktreePath(b.wt.path, ctx.cwd));
-        for (const wt of removable) {
-          const res = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps);
-          if (!res.ok) failed.push(displayWorktreePath(wt.path, ctx.cwd));
+      if (isSingleTarget) {
+        if (singleResult) {
+          safeNotify(ctx, singleResult.message, singleResult.ok ? "info" : "warning");
         }
-        const total = removable.length + blocked.length;
+      } else {
+        const total = action.targets.length;
         log.info("worktree_bulk_remove", { total, failed: failed.length });
         safeNotify(
           ctx,
@@ -916,14 +1062,14 @@ export async function openWorktreeOverlay(
           failed.length === 0 ? "info" : "warning",
         );
       }
-      views = await loadWorktreeViews(ctx.cwd, deps, true);
+      views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
       if (!isLiveExtensionCtx(ctx) || views.length === 0) return;
       reselectId = views.find((w) => w.isCurrent)?.id ?? views[0]?.id;
       continue;
     }
 
     if (action.kind === "refresh") {
-      views = await loadWorktreeViews(ctx.cwd, deps, true, { forceRefreshPrs: true });
+      views = await loadWorktreeViews(ctx.cwd, deps, true, { forceRefreshPrs: true, strictPeers: true });
       if (!isLiveExtensionCtx(ctx) || views.length === 0) return;
       continue;
     }
@@ -931,7 +1077,7 @@ export async function openWorktreeOverlay(
     if (action.kind === "prune") {
       const pruned = await runWorktreePrune(ctx.cwd, deps);
       safeNotify(ctx, pruned.message, pruned.ok ? "info" : "warning");
-      views = await loadWorktreeViews(ctx.cwd, deps, true);
+      views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
       if (!isLiveExtensionCtx(ctx) || views.length === 0) return;
       continue;
     }
@@ -968,7 +1114,7 @@ export async function openWorktreeOverlay(
               }
               if (matchesOverlayKey(key, "d")) {
                 const guard = canRemoveWorktree(wt);
-                if (!guard.allowed) {
+                if (!guard.allowed && !guard.needsForce) {
                   safeNotify(ctx, guard.reason, "warning");
                   return "redraw";
                 }
@@ -1009,7 +1155,7 @@ export async function openWorktreeOverlay(
       }
 
       if (detailAction === "refresh") {
-        views = await loadWorktreeViews(ctx.cwd, deps, true, { forceRefreshPrs: true });
+        views = await loadWorktreeViews(ctx.cwd, deps, true, { forceRefreshPrs: true, strictPeers: true });
         if (!isLiveExtensionCtx(ctx)) return;
         currentWt = views.find((w) => w.path === targetPath);
         continue;
@@ -1018,7 +1164,7 @@ export async function openWorktreeOverlay(
       if (detailAction === "prune") {
         const pruned = await runWorktreePrune(ctx.cwd, deps);
         safeNotify(ctx, pruned.message, pruned.ok ? "info" : "warning");
-        views = await loadWorktreeViews(ctx.cwd, deps, true);
+        views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
         if (!isLiveExtensionCtx(ctx)) return;
         currentWt = views.find((w) => w.path === targetPath);
         continue;
@@ -1026,26 +1172,65 @@ export async function openWorktreeOverlay(
 
       if (detailAction === "remove") {
         if (!isLiveExtensionCtx(ctx)) return;
-        const label = formatWorktreeLabel(wt);
-        const rel = displayWorktreePath(wt.path, ctx.cwd);
-        let confirmed = false;
-        try {
-          confirmed = await ctx.ui.confirm(
-            "Remove worktree?",
-            `Remove worktree "${rel}" (${label})?\nPath: ${wt.path}`,
-          );
-        } catch (e: any) {
-          log.debug("worktree_confirm_failed", { path: wt.path, error: e?.message || String(e) });
-          return;
-        }
-        if (!isLiveExtensionCtx(ctx)) return;
-        if (!confirmed) {
-          log.debug("worktree_remove_cancelled", { path: wt.path });
+        const guard = canRemoveWorktree(wt);
+        if (!guard.allowed && !guard.needsForce) {
+          safeNotify(ctx, guard.reason, "warning");
           continue;
         }
-        const removed = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps);
+        let removed: GuardedWorktreeRemoveResult;
+        if (!guard.allowed && guard.needsForce) {
+          const decision = await promptForceRemoveWorktree(ctx, wt, guard.reason);
+          if (decision === "aborted") return;
+          if (decision === "cancel") {
+            log.debug("worktree_force_remove_cancelled", { path: wt.path });
+            continue;
+          }
+          removed = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps, {
+            force: true,
+            expectedHead: wt.head,
+            expectedBranch: wt.branch,
+          });
+        } else {
+          const label = formatWorktreeLabel(wt);
+          const rel = displayWorktreePath(wt.path, ctx.cwd);
+          let confirmed = false;
+          try {
+            confirmed = await ctx.ui.confirm(
+              "Remove worktree?",
+              `Remove worktree "${rel}" (${label})?\nPath: ${wt.path}`,
+            );
+          } catch (e: any) {
+            log.debug("worktree_confirm_failed", { path: wt.path, error: e?.message || String(e) });
+            return;
+          }
+          if (!isLiveExtensionCtx(ctx)) return;
+          if (!confirmed) {
+            log.debug("worktree_remove_cancelled", { path: wt.path });
+            continue;
+          }
+          removed = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps, {
+            expectedHead: wt.head,
+            expectedBranch: wt.branch,
+          });
+          if (!removed.ok && removed.needsForce) {
+            const decision = await promptForceRemoveWorktree(ctx, wt, removed.message);
+            if (decision === "aborted") return;
+            if (decision === "cancel") {
+              log.debug("worktree_force_remove_cancelled", { path: wt.path });
+              views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
+              if (!isLiveExtensionCtx(ctx)) return;
+              currentWt = views.find((w) => w.path === targetPath);
+              continue;
+            }
+            removed = await executeGuardedWorktreeRemove(ctx.cwd, wt.path, deps, {
+              force: true,
+              expectedHead: wt.head,
+              expectedBranch: wt.branch,
+            });
+          }
+        }
         safeNotify(ctx, removed.message, removed.ok ? "info" : "warning");
-        views = await loadWorktreeViews(ctx.cwd, deps, true);
+        views = await loadWorktreeViews(ctx.cwd, deps, true, { strictPeers: true });
         if (!isLiveExtensionCtx(ctx)) return;
         if (removed.ok) {
           reselectId = views.find((w) => w.isCurrent)?.id ?? views[0]?.id;
