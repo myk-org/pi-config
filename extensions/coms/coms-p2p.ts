@@ -50,7 +50,7 @@ import { Worker } from "node:worker_threads";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { setLogFilePrefix } from "../shared/file-logger.js";
-import { ComsRegistry, isRegistryEntryAlive, isValidProjectNamespace, parseRegistryWorkload, probeAlive, probeStaleSocket, readBoundedRegularJsonFile, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
+import { ComsRegistry, fitRegistryEntry, isRegistryEntryAlive, isValidProjectNamespace, parseRegistryWorkload, probeAlive, probeStaleSocket, readBoundedRegularJsonFile, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
 import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon } from "./coms-registry-core.js";
 import { isUserMessageDuringInbound, computeMixedTurn } from "./mixed-turn.js";
 import { buildQueuePreview, clearLocalQueue, type QueueRecoveryItem, type QueueRecoveryPreview } from "./queue-recovery.js";
@@ -1407,6 +1407,7 @@ export function createComsPeerRuntime(
 			: PENDING_SPAWN_TTL_MS;
 
 	function pendingSpawnKey(proj: string, peerName: string): string | null {
+		if (typeof proj !== "string" || typeof peerName !== "string") return null;
 		const cleanName = peerName.trim();
 		if (!cleanName) return null;
 		return `${proj.trim() || "default"}::${cleanName}`;
@@ -3608,18 +3609,30 @@ export function createComsPeerRuntime(
 			...(instanceId ? { instance_id: instanceId } : {}),
 		};
 		let registryFile: string;
+		let normalizedPurpose = purpose;
 		try {
 			registryFile = registry.writeEntryAtomic(entry, project);
+			// Retain the fitted purpose on identity so keepalive writes do not re-warn every 30s (#1748).
+			normalizedPurpose = fitRegistryEntry(entry).entry.purpose;
 		} catch (err) {
 			ctx.ui?.notify?.(`📡 coms: registry write failed — ${err instanceof Error ? err.message : String(err)}`, "error");
-			try { server?.close(); } catch { /* ignore */ }
+			if (pingWorker) {
+				const worker = pingWorker;
+				pingWorker = null;
+				pingWorkerReady = false;
+				try { await stopPingWorker(worker); } catch { /* ignore */ }
+			}
+			try { server?.close(); server = null; } catch { /* ignore */ }
+			if (process.platform !== "win32") {
+				try { fs.unlinkSync(endpoint); } catch { /* ignore */ }
+			}
 			return null;
 		}
 
 		identity = {
 			coms_session_id: comsSessionId,
 			name,
-			purpose,
+			purpose: normalizedPurpose,
 			color,
 			project,
 			explicit,

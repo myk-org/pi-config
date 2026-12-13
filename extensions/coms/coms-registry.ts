@@ -64,15 +64,18 @@ export interface RegistryEntry {
 /**
  * Validate a project namespace string (flat or contained nested segments like `team/repo`).
  * Rejects empty strings, NUL bytes, backslashes, leading/trailing slashes, `.`/`..`,
- * or excessive nesting. A literal `agents` project is allowed (`projects/agents/agents`).
+ * excessive nesting, or any non-leading `agents` segment (which collides with a parent
+ * project's peer-record `agents/` directory). A top-level `agents` project is allowed.
  */
 export function isValidProjectNamespace(project: string): boolean {
 	if (!project || project.includes("\0") || project.includes("\\")) return false;
 	if (project.startsWith("/") || project.endsWith("/")) return false;
 	const segments = project.split("/");
 	if (segments.length > MAX_PROJECT_DEPTH + 1) return false;
-	for (const seg of segments) {
+	for (let i = 0; i < segments.length; i++) {
+		const seg = segments[i];
 		if (!seg || seg === "." || seg === "..") return false;
+		if (i > 0 && seg === "agents") return false;
 	}
 	return true;
 }
@@ -80,8 +83,9 @@ export function isValidProjectNamespace(project: string): boolean {
 /**
  * Resolve an existing project directory strictly contained inside `projectsDir` without
  * following symlinks beneath `projectsDir` (an operator-relocated symlink at `projectsDir`
- * itself is permitted). Supports both flat (`proj-a`, `agents`) and nested (`team/repo`)
- * namespaces. Returns `null` if invalid, absent, symlinked, non-directory, or outside `projectsDir`.
+ * itself is permitted). Rejects child namespaces nested beneath an existing project directory
+ * (one that already has an `agents/` dir) so sandboxed peers cannot forge sibling/child projects.
+ * Returns `null` if invalid, absent, symlinked, non-directory, or outside `projectsDir`.
  */
 export function resolveContainedProjectDir(projectsDir: string, project: string): string | null {
 	if (!isValidProjectNamespace(project)) return null;
@@ -95,13 +99,22 @@ export function resolveContainedProjectDir(projectsDir: string, project: string)
 	}
 	const segments = project.split("/");
 	let current = rootReal;
-	for (const seg of segments) {
+	for (let i = 0; i < segments.length; i++) {
+		const seg = segments[i];
 		current = path.join(current, seg);
 		try {
 			const st = fs.lstatSync(current);
 			if (st.isSymbolicLink() || !st.isDirectory()) return null;
 		} catch {
 			return null;
+		}
+		// Never descend into a strict ancestor that is already a leaf project directory
+		// (prevents a sandboxed peer mounting `projects/<proj>` from forging `projects/<proj>/<sub>`).
+		if (i < segments.length - 1) {
+			try {
+				const ast = fs.lstatSync(path.join(current, "agents"));
+				if (!ast.isSymbolicLink() && ast.isDirectory()) return null;
+			} catch { /* ancestor is a namespace container, not a leaf project */ }
 		}
 	}
 	try {
@@ -277,6 +290,54 @@ export function parseRegistryWorkload(value: unknown): PeerWorkloadCounts | null
 }
 
 /**
+ * Fit a `RegistryEntry` within `MAX_REGISTRY_ENTRY_BYTES` by UTF-8/surrogate-safe truncation
+ * of `purpose` when needed. Throws if the entry still exceeds the byte limit after truncation.
+ */
+export function fitRegistryEntry(
+	entry: RegistryEntry,
+	maxBytes = MAX_REGISTRY_ENTRY_BYTES,
+): { entry: RegistryEntry; payload: string; truncated: boolean } {
+	let payload = JSON.stringify(entry, null, 2);
+	if (Buffer.byteLength(payload, "utf-8") <= maxBytes) {
+		return { entry, payload, truncated: false };
+	}
+	if (typeof entry.purpose === "string" && entry.purpose.length > 0) {
+		let lo = 0;
+		let hi = entry.purpose.length;
+		while (lo < hi) {
+			const mid = Math.ceil((lo + hi) / 2);
+			const candidate = JSON.stringify({ ...entry, purpose: entry.purpose.slice(0, mid) }, null, 2);
+			if (Buffer.byteLength(candidate, "utf-8") <= maxBytes) lo = mid;
+			else hi = mid - 1;
+		}
+		if (lo > 0) {
+			const code = entry.purpose.charCodeAt(lo - 1);
+			if (code >= 0xd800 && code <= 0xdbff) lo -= 1;
+		}
+		const trimmedPurpose = entry.purpose.slice(0, lo);
+		const normalized: RegistryEntry = { ...entry, purpose: trimmedPurpose };
+		payload = JSON.stringify(normalized, null, 2);
+		if (Buffer.byteLength(payload, "utf-8") <= maxBytes) {
+			return { entry: normalized, payload, truncated: true };
+		}
+	}
+	throw new Error(`Registry entry exceeds ${maxBytes} byte limit`);
+}
+
+/**
+ * True only when running inside a verified container runtime (`/run/.containerenv` or
+ * `/.dockerenv`) AND a non-empty `PI_COMS_CONTAINER_NAME` is present. Prevents an inherited
+ * env var on a native host from bypassing `process.kill(pid, 0)` liveness probes (#1748).
+ */
+export function isVerifiedComsContainer(
+	containerName: string | undefined = process.env.PI_COMS_CONTAINER_NAME,
+	hasContainerMarker: boolean = fs.existsSync("/run/.containerenv") || fs.existsSync("/.dockerenv"),
+): boolean {
+	const trimmed = typeof containerName === "string" ? containerName.trim() : "";
+	return hasContainerMarker && trimmed.length > 0;
+}
+
+/**
  * Synchronous liveness check for inventory rows (`/coms list`, `coms_peers`, completions, kill planning).
  * Checks heartbeat freshness first (guards against PID reuse), socket existence on POSIX, then `process.kill(pid, 0)`.
  */
@@ -284,7 +345,7 @@ export function isRegistryRowAlive(
 	row: RegistryRow,
 	now = Date.now(),
 	platform: NodeJS.Platform = process.platform,
-	inContainer = Boolean(process.env.PI_COMS_CONTAINER_NAME),
+	inContainer = isVerifiedComsContainer(),
 ): boolean {
 	// Heartbeat first: a reused pid would otherwise make a dead peer look alive. The FIRST
 	// registry write has no heartbeat yet, so a just-spawned peer falls back to its start time
@@ -326,7 +387,7 @@ export function isRegistryEntryAlive(
 	entry: RegistryEntry,
 	now = Date.now(),
 	platform: NodeJS.Platform = process.platform,
-	inContainer = Boolean(process.env.PI_COMS_CONTAINER_NAME),
+	inContainer = isVerifiedComsContainer(),
 ): boolean {
 	if (typeof entry.endpoint !== "string" || !entry.endpoint) return false;
 	return isRegistryRowAlive({
@@ -471,24 +532,26 @@ export class ComsRegistry {
 				} catch {
 					continue;
 				}
+				// Inside a namespace (depth > 0), `agents` is reserved for peer-record storage.
+				if (depth > 0 && name === "agents") continue;
 				const agentsPath = path.join(full, "agents");
 				let hasAgentsDir = false;
 				try {
 					const ast = fs.lstatSync(agentsPath);
 					hasAgentsDir = !ast.isSymbolicLink() && ast.isDirectory();
 				} catch { /* no agents dir */ }
-				// Inside a project (depth > 0), `agents/` is the peer-record storage directory unless
-				// it itself contains a nested `agents/` directory (e.g. nested project `team/agents`).
-				if (depth > 0 && name === "agents" && !hasAgentsDir) continue;
 				const rel = relPrefix ? `${relPrefix}/${name}` : name;
 				if (hasAgentsDir) {
 					found.push(rel);
+					// Stop at leaf project dirs so a sandboxed peer mounting `projects/<proj>`
+					// cannot forge nested child projects inside its writable project directory.
+					continue;
 				}
 				if (depth < MAX_PROJECT_DEPTH) {
 					const before = found.length;
 					walk(full, rel, depth + 1);
 					// Preserve legacy behavior: keep empty top-level project dirs without nested projects.
-					if (!hasAgentsDir && depth === 0 && found.length === before) {
+					if (depth === 0 && found.length === before) {
 						found.push(rel);
 					}
 				}
@@ -503,32 +566,14 @@ export class ComsRegistry {
 		fs.mkdirSync(dir, { recursive: true });
 		const final = this.registryFilePath(project, entry.coms_session_id);
 		const tmp = `${final}.tmp`;
-		let payload = JSON.stringify(entry, null, 2);
-		if (Buffer.byteLength(payload, "utf-8") > MAX_REGISTRY_ENTRY_BYTES && typeof entry.purpose === "string" && entry.purpose.length > 0) {
-			let lo = 0;
-			let hi = entry.purpose.length;
-			while (lo < hi) {
-				const mid = Math.ceil((lo + hi) / 2);
-				const candidate = JSON.stringify({ ...entry, purpose: entry.purpose.slice(0, mid) }, null, 2);
-				if (Buffer.byteLength(candidate, "utf-8") <= MAX_REGISTRY_ENTRY_BYTES) lo = mid;
-				else hi = mid - 1;
-			}
-			// Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
-			if (lo > 0) {
-				const code = entry.purpose.charCodeAt(lo - 1);
-				if (code >= 0xd800 && code <= 0xdbff) lo -= 1;
-			}
-			const trimmedPurpose = entry.purpose.slice(0, lo);
-			payload = JSON.stringify({ ...entry, purpose: trimmedPurpose }, null, 2);
+		const { entry: fitted, payload, truncated } = fitRegistryEntry(entry);
+		if (truncated) {
 			log.warn("coms_registry_entry_purpose_truncated", {
 				project,
 				sessionId: entry.coms_session_id,
 				originalLength: entry.purpose.length,
-				truncatedLength: trimmedPurpose.length,
+				truncatedLength: fitted.purpose.length,
 			});
-		}
-		if (Buffer.byteLength(payload, "utf-8") > MAX_REGISTRY_ENTRY_BYTES) {
-			throw new Error(`Registry entry exceeds ${MAX_REGISTRY_ENTRY_BYTES} byte limit`);
 		}
 		fs.writeFileSync(tmp, payload);
 		fs.renameSync(tmp, final);
@@ -577,7 +622,15 @@ export class ComsRegistry {
 				continue;
 			}
 			const parsed = res.data as RegistryEntry;
-			if (parsed && typeof parsed.coms_session_id === "string") {
+			if (
+				parsed &&
+				typeof parsed === "object" &&
+				!Array.isArray(parsed) &&
+				typeof parsed.coms_session_id === "string" &&
+				parsed.coms_session_id &&
+				typeof parsed.name === "string" &&
+				parsed.name
+			) {
 				out.push(parsed);
 			}
 		}

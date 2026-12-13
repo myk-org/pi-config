@@ -11,7 +11,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync
 import { dirname, join } from "node:path";
 
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
-import { ComsRegistry, type RegistryEntry } from "../../../extensions/coms/coms-registry.js";
+import { ComsRegistry, isRegistryEntryAlive, isVerifiedComsContainer, type RegistryEntry } from "../../../extensions/coms/coms-registry.js";
 import { registerComs as registerComsWrapper } from "../../../extensions/coms/coms-wrapper.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
@@ -127,10 +127,10 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
 			sessionManager: { getSessionId: () => opts.sessionId, getEntries: () => [], getBranch: () => [] },
 		};
-		const self = await runtime.start(ctx, { origin: "tool" });
-		assert.ok(self);
 		const shutdown = async (o?: ComsPeerStopOptions) => { await runtime.stop(o); };
 		activePeers.push({ shutdown });
+		const self = await runtime.start(ctx, { origin: "tool" });
+		assert.ok(self);
 		return { self, tools, messages, runtime };
 	}
 
@@ -281,23 +281,24 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		assert.equal(res.details.agents.length, 0);
 	});
 
-	it("keeps live host peers visible when called inside a Podman sandbox", async () => {
-		const { comsDir, repoA, repoB } = setupWorkspace("coms-list-sandbox-");
-		const caller = await bootPeer({ name: "sandbox-peer", sessionId: "sid-sandbox", project: "proj-a", cwd: repoA, comsDir });
+	it("keeps live host peers visible inside a verified container runtime", () => {
+		const { comsDir, repoB } = setupWorkspace("coms-list-sandbox-");
 		const reg = new ComsRegistry(comsDir);
 		const hostEndpoint = makePortableEndpoint(reg, "sid-host-peer");
-		// Host PID outside the container PID namespace cannot be probed via process.kill(pid, 0)
-		reg.writeEntryAtomic(makeEntry({ coms_session_id: "sid-host-peer", name: "host-peer", pid: 2_000_000_000, endpoint: hostEndpoint, cwd: repoB }), "proj-a");
+		const hostEntry = makeEntry({ coms_session_id: "sid-host-peer", name: "host-peer", pid: 2_000_000_000, endpoint: hostEndpoint, cwd: repoB });
 
-		const savedContainer = process.env.PI_COMS_CONTAINER_NAME;
-		try {
-			process.env.PI_COMS_CONTAINER_NAME = "pi-peer-sandbox-test";
-			const res = await caller.tools.get("coms_list").execute("c-sandbox", {});
-			assert.deepEqual(res.details.agents.map((a: any) => a.name), ["host-peer"]);
-		} finally {
-			if (savedContainer === undefined) delete process.env.PI_COMS_CONTAINER_NAME;
-			else process.env.PI_COMS_CONTAINER_NAME = savedContainer;
-		}
+		assert.equal(isVerifiedComsContainer("pi-peer-sandbox-test", true), true);
+		assert.equal(isRegistryEntryAlive(hostEntry, Date.now(), process.platform, true), true);
+	});
+
+	it("still probes dead PIDs on native hosts with inherited container env vars", () => {
+		const { comsDir, repoB } = setupWorkspace("coms-list-native-env-");
+		const reg = new ComsRegistry(comsDir);
+		const endpoint = makePortableEndpoint(reg, "sid-dead-native");
+		const deadEntry = makeEntry({ coms_session_id: "sid-dead-native", name: "dead-native", pid: 2_000_000_000, endpoint, cwd: repoB });
+
+		assert.equal(isVerifiedComsContainer("pi-peer-inherited", false), false);
+		assert.equal(isRegistryEntryAlive(deadEntry, Date.now(), process.platform, false), false);
 	});
 
 	it("blocks symlinked registry JSON files", async (t) => {
@@ -566,17 +567,87 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		assert.equal(res.details.agents.length, 0);
 	});
 
+	it("rejects forged child projects nested beneath an existing project directory", async () => {
+		const { comsDir, repoA, repoB } = setupWorkspace("coms-list-forged-child-");
+		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
+		const reg = new ComsRegistry(comsDir);
+		const ep1 = makePortableEndpoint(reg, "sid-forged-sub");
+		const ep2 = makePortableEndpoint(reg, "sid-forged-agents");
+		const ep3 = makePortableEndpoint(reg, "sid-mid-agents");
+		reg.writeEntryAtomic(makeEntry({ coms_session_id: "sid-forged-sub", name: "forged-sub", endpoint: ep1, cwd: repoB }), "proj-a/forged");
+		reg.writeEntryAtomic(makeEntry({ coms_session_id: "sid-forged-agents", name: "forged-agents", endpoint: ep2, cwd: repoB }), "proj-a/agents/forged");
+		reg.writeEntryAtomic(makeEntry({ coms_session_id: "sid-mid-agents", name: "mid-agents", endpoint: ep3, cwd: repoB }), "team/agents/repo");
+
+		const comsList = caller.tools.get("coms_list");
+		assert.equal((await comsList.execute("c-f-star", { project: "*" })).details.agents.length, 0);
+		assert.equal((await comsList.execute("c-f-sub", { project: "proj-a/forged" })).details.agents.length, 0);
+		assert.equal((await comsList.execute("c-f-mid", { project: "team/agents/repo" })).details.agents.length, 0);
+	});
+
+	it("stops the ping worker when startup registry write fails", async () => {
+		const { comsDir, repoA } = setupWorkspace("coms-list-fail-start-");
+		const flags: Record<string, any> = {
+			cname: "fail-start",
+			project: "proj-a",
+			purpose: "",
+		};
+		const pi: any = {
+			registerFlag() {}, getFlag: (n: string) => flags[n], registerTool() {}, registerCommand() {},
+			registerShortcut() {}, registerMessageRenderer() {}, getAllTools: () => [], getActiveTools: () => [],
+			setActiveTools() {}, on() {}, sendMessage() {}, appendEntry() {}, events: { emit() {}, on: () => () => {} },
+		};
+		const runtime = createComsPeerRuntime(pi, {
+			deferred: true,
+			comsDir,
+			sessionId: "sid-fail-start",
+			allowSubagentChild: true,
+			registerSignalHandlers: false,
+		});
+		const ctx: any = {
+			cwd: repoA, mode: "tui", hasUI: false, model: { id: "m".repeat(70_000) }, isIdle: () => true,
+			ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
+			sessionManager: { getSessionId: () => "sid-fail-start", getEntries: () => [], getBranch: () => [] },
+		};
+		const started = await runtime.start(ctx, { origin: "tool" });
+		assert.equal(started, null);
+		const reg = new ComsRegistry(comsDir);
+		if (process.platform !== "win32") {
+			assert.equal(existsSync(`${reg.makeEndpoint("sid-fail-start")}.ping`), false);
+			assert.equal(existsSync(reg.makeEndpoint("sid-fail-start")), false);
+		}
+	});
+
 	it("survives non-string name in fs.watch registry updates", async () => {
 		const { comsDir, repoA } = setupWorkspace("coms-list-badname-");
 		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
 		const reg = new ComsRegistry(comsDir);
-		const badFile = join(reg.projectAgentsDir("proj-a"), "sid-badname.json");
-		writeFileSync(badFile, JSON.stringify({ coms_session_id: "sid-badname", name: 12345, endpoint: makePortableEndpoint(reg, "sid-badname") }));
-		// Give fs.watch a tick to process the malformed entry without crashing the runtime
-		await new Promise((r) => setTimeout(r, 80));
-
-		const res = await caller.tools.get("coms_list").execute("c-badname", {});
-		assert.equal(res.details.agents.length, 0);
+		const badEndpoint = makePortableEndpoint(reg, "sid-badname");
+		const uncaught: unknown[] = [];
+		const onUncaught = (err: unknown) => uncaught.push(err);
+		process.on("uncaughtException", onUncaught);
+		try {
+			const now = new Date().toISOString();
+			const badFile = join(reg.projectAgentsDir("proj-a"), "sid-badname.json");
+			writeFileSync(badFile, JSON.stringify({
+				coms_session_id: "sid-badname",
+				name: 12345,
+				pid: process.pid,
+				endpoint: badEndpoint,
+				started_at: now,
+				heartbeat_at: now,
+			}));
+			// Follow immediately with a valid peer to prove the watcher processed events without crashing
+			const validPeer = await bootPeer({ name: "valid-after-bad", sessionId: "sid-valid-after", project: "proj-a", cwd: repoA, comsDir });
+			for (let i = 0; i < 40 && !caller.runtime.getPeerCards().some((c) => c.name === "valid-after-bad"); i++) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			assert.deepEqual(uncaught, []);
+			assert.equal(caller.runtime.getPeerCards().some((c) => c.name === "valid-after-bad"), true);
+			const res = await caller.tools.get("coms_list").execute("c-badname", {});
+			assert.deepEqual(res.details.agents.map((a: any) => a.session_id), [validPeer.self.sessionId]);
+		} finally {
+			process.off("uncaughtException", onUncaught);
+		}
 	});
 
 	it("clarifies same-project scope in the startup welcome banner", async () => {
