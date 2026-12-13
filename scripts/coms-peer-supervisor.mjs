@@ -681,7 +681,6 @@ async function startPodmanPeer() {
       removeOwnContainer();
       finalize(0, signal);
     }, STOP_TIMEOUT_MS + 3000);
-    forceTimer.unref?.();
   };
 
   const stopContainer = (signal) => {
@@ -738,7 +737,6 @@ async function startPodmanPeer() {
             });
             escalateToPodmanStop(signal);
           }, remainingGraceMs);
-          graceTimer.unref?.();
           return;
         }
         shutdownMode = "signal";
@@ -756,11 +754,24 @@ async function startPodmanPeer() {
     escalateToPodmanStop(signal);
   };
 
-  // Register termination handlers before inspecting hostPid, spawning waiter, or writing
-  // statePath so an early SIGTERM never kills the supervisor with SIG_DFL and orphans the container (#1756).
+  // Register termination handlers and attach `podman wait` before inspecting hostPid or
+  // writing statePath so early signals, crashes, or failed probes without host bridges never
+  // let the supervisor exit prematurely or orphan the container (#1756).
   process.on("SIGTERM", () => stopContainer("SIGTERM"));
   process.on("SIGINT", () => stopContainer("SIGINT"));
   process.on("SIGHUP", () => stopContainer("SIGHUP"));
+
+  waiter = spawn("podman", ["wait", "--", containerId], { stdio: ["ignore", "pipe", "ignore"] });
+  let waitOut = "";
+  waiter.stdout.on("data", (d) => { waitOut += String(d); });
+  waiter.on("exit", () => {
+    if (podmanStopStarted) return; // escalateToPodmanStop finalizes after container removal
+    const parsedCode = Number.parseInt(waitOut.trim(), 10);
+    finalize(Number.isInteger(parsedCode) ? parsedCode : null, null);
+  });
+  waiter.on("error", () => {
+    // Fall back to hostPid poll if `podman wait` fails to spawn
+  });
 
   const inspectHostPidOnce = () => new Promise((resolve) => {
     try {
@@ -787,6 +798,8 @@ async function startPodmanPeer() {
 
   // Async PID discovery yields to the event loop so signals arriving during slow/failing
   // `podman inspect` probes run `stopContainer` immediately instead of stalling up to ~100s.
+  // Keep `inspectDelayTimer` referenced (cleared by `abortHostPidInspect`) so Node stays alive
+  // across retries even when no host bridges are running and `podman wait` fails to spawn.
   for (let attempt = 0; attempt < 20 && !stopping && !exited; attempt++) {
     const parsed = await inspectHostPidOnce();
     if (stopping || exited) return;
@@ -801,23 +814,10 @@ async function startPodmanPeer() {
         inspectDelayResolve = null;
         resolve();
       }, 100);
-      inspectDelayTimer.unref?.();
     });
     if (stopping || exited) return;
   }
   if (stopping || exited) return;
-
-  waiter = spawn("podman", ["wait", "--", containerId], { stdio: ["ignore", "pipe", "ignore"] });
-  let waitOut = "";
-  waiter.stdout.on("data", (d) => { waitOut += String(d); });
-  waiter.on("exit", () => {
-    if (podmanStopStarted) return; // escalateToPodmanStop finalizes after container removal
-    const parsedCode = Number.parseInt(waitOut.trim(), 10);
-    finalize(Number.isInteger(parsedCode) ? parsedCode : null, null);
-  });
-  waiter.on("error", () => {
-    // Fall back to hostPid poll if `podman wait` fails to spawn
-  });
 
   pollTimer = setInterval(() => {
     if (!stopping && hostPid && !isPidAlive(hostPid)) {

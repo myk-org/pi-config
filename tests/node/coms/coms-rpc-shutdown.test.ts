@@ -254,14 +254,24 @@ function writeFakePodman(
 	binDir: string,
 	logPath: string,
 	cid: string,
-	opts: { envCapture?: string; waitRelease?: string; inspectMarker?: string; inspectSleepSec?: number } = {},
+	opts: {
+		envCapture?: string;
+		waitRelease?: string;
+		inspectMarker?: string;
+		inspectSleepSec?: number;
+		inspectFailCount?: number;
+		inspectCounterFile?: string;
+	} = {},
 ): void {
 	const captureLine = opts.envCapture
 		? `printf '{"instanceId":"%s","shutdownToken":"%s"}' "$PI_COMS_INSTANCE_ID" "$PI_COMS_SHUTDOWN_TOKEN" > "${opts.envCapture}"; `
 		: "";
-	const inspectBlock = opts.inspectSleepSec
-		? `${opts.inspectMarker ? `touch "${opts.inspectMarker}"; ` : ""}exec sleep ${opts.inspectSleepSec}`
-		: `echo "${process.pid}"`;
+	let inspectBlock = `echo "${process.pid}"`;
+	if (opts.inspectSleepSec) {
+		inspectBlock = `${opts.inspectMarker ? `touch "${opts.inspectMarker}"; ` : ""}exec sleep ${opts.inspectSleepSec}`;
+	} else if (opts.inspectFailCount && opts.inspectCounterFile) {
+		inspectBlock = `n=0; [ -f "${opts.inspectCounterFile}" ] && n=$(cat "${opts.inspectCounterFile}"); n=$((n + 1)); echo "$n" > "${opts.inspectCounterFile}"; if [ "$n" -le ${opts.inspectFailCount} ]; then exit 1; fi; echo "${process.pid}"`;
+	}
 	const stopReleaseLine = opts.waitRelease
 		? `if [ "$1" = "stop" ] || [ "$1" = "rm" ]; then case "$*" in *"${cid}"*) [ -f "${opts.waitRelease}" ] || echo 0 > "${opts.waitRelease}" ;; esac; exit 0; fi\n`
 		: "";
@@ -542,10 +552,10 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 		{
 			const tmpHome = createTmp("pod-inspect-h-"), binDir = createTmp("pod-inspect-b-");
 			const comsDir = join(tmpHome, ".pi", "coms"), podmanLog = join(tmpHome, "podman.log");
-			const inspectMarker = join(tmpHome, "inspect-started");
+			const inspectMarker = join(tmpHome, "inspect-started"), waitRelease = join(tmpHome, "release-wait");
 			const cname = "ctr-inspect", project = "demo", fakeCid = "1fedcba9".repeat(8);
 			const statePath = join(comsDir, "peers", `${cname}@${project}.json`);
-			writeFakePodman(binDir, podmanLog, fakeCid, { inspectMarker, inspectSleepSec: 4 });
+			writeFakePodman(binDir, podmanLog, fakeCid, { inspectMarker, inspectSleepSec: 4, waitRelease });
 
 			const sup = spawnSupervisor(
 				[cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
@@ -576,6 +586,126 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 			assert.equal(state.containerId, fakeCid);
 			assert.equal(state.stopSignal, "SIGTERM");
 			assert.ok(state.exitedAt);
+		}
+
+		// 3. Failed `podman inspect` retries without host bridges stay alive and publish peer state
+		{
+			const tmpHome = createTmp("pod-retry-h-"), binDir = createTmp("pod-retry-b-");
+			const comsDir = join(tmpHome, ".pi", "coms"), podmanLog = join(tmpHome, "podman.log");
+			const inspectCounterFile = join(tmpHome, "inspect-count"), waitRelease = join(tmpHome, "release-wait");
+			const noBridgesFile = join(tmpHome, "not-a-tmpdir");
+			writeFileSync(noBridgesFile, "force host bridges off");
+			const cname = "ctr-retry", project = "demo", fakeCid = "2fedcba9".repeat(8);
+			const statePath = join(comsDir, "peers", `${cname}@${project}.json`);
+			writeFakePodman(binDir, podmanLog, fakeCid, { inspectFailCount: 2, inspectCounterFile, waitRelease });
+
+			const sup = spawnSupervisor(
+				[cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+				tmpHome,
+				comsDir,
+				binDir,
+				2_000,
+				{ extraEnv: { TMPDIR: noBridgesFile } },
+			);
+			try {
+				assert.equal(await waitFor(() => existsSync(statePath), 8_000), true, "supervisor exited before publishing state after failed inspect probes");
+				const started = JSON.parse(readFileSync(statePath, "utf-8"));
+				assert.equal(started.childPid, process.pid);
+				assert.equal(Number.parseInt(readFileSync(inspectCounterFile, "utf-8").trim(), 10), 3);
+
+				sup.kill("SIGTERM");
+				const exit = await waitForExitWithTimeout(sup, 8_000);
+				assert.equal(exit.timedOut, false);
+				assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
+			} finally {
+				if (sup.exitCode === null && sup.signalCode === null) {
+					try { sup.kill("SIGKILL"); } catch { /* already gone */ }
+				}
+			}
+
+			const calls = readFileSync(podmanLog, "utf-8");
+			assert.match(calls, new RegExp(`stop -t \\d+ -- ${fakeCid}`));
+			assert.match(calls, new RegExp(`rm -f -- ${fakeCid}`));
+		}
+
+		// 4. Early RPC shutdown ack during slow inspect without host bridges keeps graceTimer alive and escalates to podman stop
+		{
+			const tmpHome = createTmp("pod-early-rpc-h-"), binDir = createTmp("pod-early-rpc-b-");
+			const comsDir = join(tmpHome, ".pi", "coms"), podmanLog = join(tmpHome, "podman.log");
+			const inspectMarker = join(tmpHome, "inspect-started"), envCapture = join(tmpHome, "env.json");
+			const waitRelease = join(tmpHome, "release-wait"), shutdownMarker = join(tmpHome, "saw-shutdown");
+			const noBridgesFile = join(tmpHome, "not-a-tmpdir");
+			writeFileSync(noBridgesFile, "force host bridges off");
+			const cname = "ctr-early-rpc", project = "demo", fakeCid = "3fedcba9".repeat(8);
+			const statePath = join(comsDir, "peers", `${cname}@${project}.json`);
+			const agentsDir = join(comsDir, "projects", project, "agents"), socketsDir = join(comsDir, "sockets");
+			mkdirSync(agentsDir, { recursive: true });
+			mkdirSync(socketsDir, { recursive: true });
+			const socketPath = join(socketsDir, "early-sid.sock"), registryFile = join(agentsDir, "early-sid.json");
+
+			let expectedToken = "";
+			const server = net.createServer((sock) => {
+				let buf = "";
+				sock.on("data", (chunk) => {
+					buf += chunk.toString("utf-8");
+					const nl = buf.indexOf("\n");
+					if (nl < 0) return;
+					const msg = JSON.parse(buf.slice(0, nl));
+					if (msg.type === "shutdown" && expectedToken && msg.shutdown_token === expectedToken) {
+						writeFileSync(shutdownMarker, "1");
+						// Ack but stay wedged (do NOT release waitRelease) to verify graceTimer stays ref'd and escalates
+						sock.end(`${JSON.stringify({ type: "ack", msg_id: msg.msg_id, busy: true })}\n`);
+					}
+				});
+			});
+			await new Promise<void>((r) => server.listen(socketPath, r));
+			try {
+				writeFakePodman(binDir, podmanLog, fakeCid, { envCapture, inspectMarker, inspectSleepSec: 4, waitRelease });
+				const sup = spawnSupervisor(
+					[cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+					tmpHome,
+					comsDir,
+					binDir,
+					600,
+					{ extraEnv: { TMPDIR: noBridgesFile } },
+				);
+				try {
+					assert.equal(await waitFor(() => existsSync(inspectMarker) && existsSync(envCapture), 8_000), true);
+					const captured = JSON.parse(readFileSync(envCapture, "utf-8"));
+					expectedToken = captured.shutdownToken;
+					writeFileSync(
+						registryFile,
+						JSON.stringify({
+							coms_session_id: "early-sid",
+							name: cname,
+							pid: 1,
+							container: buildPeerContainerName(project, cname),
+							endpoint: socketPath,
+							pi_session_id: "pi-early-1",
+							instance_id: captured.instanceId,
+						}),
+					);
+					sup.kill("SIGTERM");
+					const exit = await waitForExitWithTimeout(sup, 8_000);
+					assert.equal(exit.timedOut, false);
+					assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
+				} finally {
+					if (sup.exitCode === null && sup.signalCode === null) {
+						try { sup.kill("SIGKILL"); } catch { /* already gone */ }
+					}
+				}
+
+				assert.equal(existsSync(shutdownMarker), true);
+				const calls = readFileSync(podmanLog, "utf-8");
+				assert.match(calls, new RegExp(`stop -t \\d+ -- ${fakeCid}`));
+				assert.match(calls, new RegExp(`rm -f -- ${fakeCid}`));
+				const state = JSON.parse(readFileSync(statePath, "utf-8"));
+				assert.equal(state.shutdownMode, "signal");
+				assert.equal(state.stopSignal, "SIGTERM");
+				assert.ok(state.exitedAt);
+			} finally {
+				server.close();
+			}
 		}
 	});
 });
