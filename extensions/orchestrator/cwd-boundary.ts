@@ -20,9 +20,12 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
+  extractCommandSubstitutionsPreservingQuotes,
   preprocessAnsiCQuotes,
   projectSettingsTrust,
   resolveEffectiveCwd,
+  stripHeredocBodiesPreservingOpeners,
+  stripUnquotedShellComments,
   tokenize,
   unquotedSegments,
 } from "./bash-policy.js";
@@ -667,10 +670,13 @@ export function isReadOnlyPiInternalPath(
 
 const SHELL_OPERATORS = new Set(["|", "||", "&&", ";", "&", "(", ")", "{", "}", "!", "\n"]);
 const SHELL_WRAPPERS = new Set(["env", "sudo", "nice", "nohup", "command", "exec", "time", "builtin", "rtk"]);
+const SHELL_CONTROL_KEYWORDS = new Set(["if", "then", "else", "elif", "do", "while", "until", "!"]);
 const CD_TARGET_RE = /(?:^|[;&|(\n])\s*(?:builtin\s+)?(?:cd|pushd)(?:\s+-[LP]+)*(?:\s+--)?\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|)\n]+))/;
 const DYNAMIC_EXPANSION_RE = /\$\{|\$\(|`|\$[A-Za-z_@*#?0-9-]/;
-const REDIR_OP_ONLY_RE = /^[0-9]*(?:>>|>\|?|<<?|<&|>&|&>>?)$/;
+const REDIR_OP_ONLY_RE = /^[0-9]*(?:>>|>\|?|<|<&|>&|&>>?)$/;
 const REDIR_ATTACHED_RE = /^[0-9]*(?:>>|>\|?|<|&>>?)(.+)$/;
+const HEREDOC_OR_HERESTRING_OP_ONLY_RE = /^[0-9]*(?:<<-?|<<<)$/;
+const HEREDOC_OR_HERESTRING_ATTACHED_RE = /^[0-9]*(?:<<-?|<<<).+$/;
 const NESTED_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 
 interface BashBoundaryScanResult {
@@ -747,6 +753,60 @@ function extractNestedShellBodies(tokens: string[]): string[] {
   return bodies;
 }
 
+function openerInvokesShell(openerLine: string): boolean {
+  const segs = unquotedSegments(openerLine);
+  const groups: (typeof segs)[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]!;
+    const prev = i > 0 ? segs[i - 1]! : null;
+    const prevEnd = prev ? prev.start + prev.text.length : -1;
+    if (prev && openerLine.slice(prevEnd, seg.start).trim() === "|") {
+      groups[groups.length - 1]!.push(seg);
+    } else {
+      groups.push([seg]);
+    }
+  }
+
+  for (const group of groups) {
+    if (!group.some((seg) => seg.text.includes("<<"))) continue;
+    for (const seg of group) {
+      const cleaned = seg.text.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=)?\$\(\s*|^\(\s*/, "");
+      if (!cleaned) continue;
+      const tokens = tokenize(cleaned);
+      let cmdIdx = -1;
+      let cmdBase = "";
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i]!;
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
+        if (HEREDOC_OR_HERESTRING_OP_ONLY_RE.test(tok) || REDIR_OP_ONLY_RE.test(tok)) {
+          i++;
+          continue;
+        }
+        if (HEREDOC_OR_HERESTRING_ATTACHED_RE.test(tok) || REDIR_ATTACHED_RE.test(tok)) {
+          continue;
+        }
+        const base = stripOuterQuotes(tok).split("/").pop() ?? "";
+        if (SHELL_WRAPPERS.has(base) || SHELL_CONTROL_KEYWORDS.has(tok)) continue;
+        cmdIdx = i;
+        cmdBase = base;
+        break;
+      }
+      if (cmdIdx === -1 || !NESTED_SHELLS.has(cmdBase)) continue;
+      let hasCommandFlag = false;
+      for (let j = cmdIdx + 1; j < tokens.length; j++) {
+        const tok = stripOuterQuotes(tokens[j]!);
+        if (tok === "--") break;
+        if (/^-[a-zA-Z]*c/.test(tok)) {
+          hasCommandFlag = true;
+          break;
+        }
+      }
+      if (!hasCommandFlag) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Extract outside-CWD targets from a bash command while avoiding false positives on:
  * - command executables in `argv[0]` position (e.g. `/usr/bin/python3`, `~/.local/bin/uv`)
@@ -787,7 +847,12 @@ export function scanBashOutsideCwdTargets(
     return { targets: [], unresolved };
   }
 
-  const command = preprocessAnsiCQuotes(rawCommand);
+  const decoded = preprocessAnsiCQuotes(rawCommand);
+  const withoutComments = stripUnquotedShellComments(decoded);
+  const { stripped: command, expandedSubs, heredocs } = stripHeredocBodiesPreservingOpeners(withoutComments);
+  if (heredocs.length > 0) {
+    defaultLog.debug("scan_bash_heredocs_stripped", { count: heredocs.length, expandedSubs: expandedSubs.length });
+  }
   const effCwd = resolveEffectiveCwd(command, sessionCwd);
   if (effCwd !== sessionCwd) dirSet.add(effCwd);
 
@@ -806,6 +871,16 @@ export function scanBashOutsideCwdTargets(
     vars.set("HOME", homeDir);
     vars.set("PWD", sessionCwd);
   }
+
+  const mergeNestedScan = (inner: string, nestedCwd: string) => {
+    if (!inner.trim()) return;
+    const nested = scanBashOutsideCwdTargets(inner, nestedCwd, boundaryRoot, homeDir, env, vars, depth + 1, dynamicVars);
+    for (const t of nested.targets) {
+      if (t.isDirectoryHint) dirSet.add(t.path);
+      else fileSet.add(t.path);
+    }
+    unresolved.push(...nested.unresolved);
+  };
 
   for (const seg of unquotedSegments(command)) {
     if (running.length > seg.depth + 1) running.length = seg.depth + 1;
@@ -850,12 +925,7 @@ export function scanBashOutsideCwdTargets(
 
     // 2. Recursively inspect nested `bash -c` / `sh -c` scripts
     for (const inner of extractNestedShellBodies(tokens)) {
-      const nested = scanBashOutsideCwdTargets(inner, activeCwd, boundaryRoot, homeDir, env, vars, depth + 1, dynamicVars);
-      for (const t of nested.targets) {
-        if (t.isDirectoryHint) dirSet.add(t.path);
-        else fileSet.add(t.path);
-      }
-      unresolved.push(...nested.unresolved);
+      mergeNestedScan(inner, activeCwd);
     }
 
     // 3. Scan file operands and redirection targets while skipping argv[0] command executables
@@ -865,6 +935,7 @@ export function scanBashOutsideCwdTargets(
     let skipNextNonPathArg = false;
     let endOfOptions = false;
     let expectRedirTarget = false;
+    let skipNextHeredocArg = false;
     for (const rawTok of tokens) {
       if (!rawTok || SHELL_OPERATORS.has(rawTok)) {
         seenCommand = false;
@@ -873,6 +944,21 @@ export function scanBashOutsideCwdTargets(
         skipNextNonPathArg = false;
         endOfOptions = false;
         expectRedirTarget = false;
+        skipNextHeredocArg = false;
+        continue;
+      }
+
+      if (skipNextHeredocArg) {
+        skipNextHeredocArg = false;
+        continue;
+      }
+
+      if (HEREDOC_OR_HERESTRING_OP_ONLY_RE.test(rawTok)) {
+        skipNextHeredocArg = true;
+        continue;
+      }
+
+      if (HEREDOC_OR_HERESTRING_ATTACHED_RE.test(rawTok)) {
         continue;
       }
 
@@ -1004,6 +1090,26 @@ export function scanBashOutsideCwdTargets(
       if (SAFE_DEV_PATH_RE.test(canon)) continue;
       if (isPathInsideFolder(canon, boundaryRoot)) continue;
       fileSet.add(resolvedPath);
+    }
+  }
+
+  for (const sub of expandedSubs) {
+    mergeNestedScan(sub, effCwd);
+  }
+  if (
+    command.includes("$(") ||
+    command.includes("`") ||
+    command.includes("<(") ||
+    command.includes(">(")
+  ) {
+    for (const sub of extractCommandSubstitutionsPreservingQuotes(command, true)) {
+      mergeNestedScan(sub, effCwd);
+    }
+  }
+  for (const h of heredocs) {
+    if (openerInvokesShell(h.openerLine)) {
+      defaultLog.debug("scan_bash_heredoc_shell_body", { opener: h.openerLine.slice(0, 80) });
+      mergeNestedScan(h.body, effCwd);
     }
   }
 

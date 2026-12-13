@@ -2175,20 +2175,28 @@ function getBashWritesRegexes(
   return pair;
 }
 
+export interface StrippedHeredocBody {
+  openerLine: string;
+  body: string;
+  expand: boolean;
+}
+
 /**
  * Strip heredoc bodies while preserving everything on each opener line (e.g.
  * `cat <<'EOF' | tee /tmp/ok target`) and extracting any command substitutions
  * inside unquoted (expanding) heredoc bodies. Also collapses unquoted line
  * continuations (`\\\n`) outside single quotes.
  */
-function stripHeredocBodiesPreservingOpeners(
+export function stripHeredocBodiesPreservingOpeners(
   script: string,
-): { stripped: string; expandedSubs: string[] } {
+): { stripped: string; expandedSubs: string[]; heredocs: StrippedHeredocBody[] } {
   if (!script.includes("<<") && !script.includes("\\\n") && !script.includes("\\\r\n")) {
-    return { stripped: script, expandedSubs: [] };
+    return { stripped: script, expandedSubs: [], heredocs: [] };
   }
   let out = "";
+  let lineStart = 0;
   const expandedSubs: string[] = [];
+  const heredocs: StrippedHeredocBody[] = [];
   let quote: "'" | '"' | null = null;
   const pending: HeredocSpec[] = [];
   for (let i = 0; i < script.length; i++) {
@@ -2208,6 +2216,7 @@ function stripHeredocBodiesPreservingOpeners(
       }
       if (ch === quote) quote = null;
       out += ch;
+      if (ch === "\n") lineStart = out.length;
       continue;
     }
     if (ch === "\\" && i + 1 < script.length) {
@@ -2221,28 +2230,42 @@ function stripHeredocBodiesPreservingOpeners(
       continue;
     }
     if (ch === "<" && script[i + 1] === "<" && script[i + 2] !== "<") {
-      const opener = matchHeredocOpener(script.slice(i), "executable");
+      const opener = matchHeredocOpener(script.slice(i), "piped-commit");
       if (opener) {
-        pending.push({ delim: opener.delim, expand: opener.expand, stripTabs: opener.stripTabs });
+        let delim = opener.delim;
+        let expand = opener.expand;
+        if (expand && delim.includes("\\")) {
+          delim = delim.replace(/\\(.)/g, "$1");
+          expand = false;
+        }
+        pending.push({ delim, expand, stripTabs: opener.stripTabs });
         out += script.slice(i, i + opener.length);
+        const nextCh = script[i + opener.length];
+        if (nextCh === ">" || nextCh === "<" || (nextCh === "&" && script[i + opener.length + 1] === ">")) {
+          out += " ";
+        }
         i += opener.length - 1;
         continue;
       }
     }
     if (ch === "\n" && pending.length > 0) {
+      const openerLine = out.slice(lineStart);
       out += "\n";
+      lineStart = out.length;
       const bodies: string[][] = pending.map(() => []);
       const { next } = skipHeredocBody(script, i + 1, pending, {
         stripCr: true,
         onBodyLine: (line, hIdx) => {
-          if (pending[hIdx]?.expand) bodies[hIdx]!.push(line);
+          bodies[hIdx]!.push(line);
         },
       });
       // Inside an unquoted (expanding) heredoc, single and double quotes are
       // literal text and do NOT suppress `$(...)` or backtick execution.
       for (let hIdx = 0; hIdx < pending.length; hIdx++) {
-        if (!pending[hIdx]?.expand || bodies[hIdx]!.length === 0) continue;
         const bodyText = bodies[hIdx]!.join("\n");
+        const expand = Boolean(pending[hIdx]?.expand);
+        heredocs.push({ openerLine, body: bodyText, expand });
+        if (!expand || bodies[hIdx]!.length === 0) continue;
         if (!bodyText.includes("$(") && !bodyText.includes("`")) continue;
         expandedSubs.push(...extractCommandSubstitutionsPreservingQuotes(bodyText, false));
       }
@@ -2251,8 +2274,9 @@ function stripHeredocBodiesPreservingOpeners(
       continue;
     }
     out += ch;
+    if (ch === "\n") lineStart = out.length;
   }
-  return { stripped: out, expandedSubs };
+  return { stripped: out, expandedSubs, heredocs };
 }
 
 /**
@@ -2263,7 +2287,7 @@ function stripHeredocBodiesPreservingOpeners(
  * (expanding heredoc bodies), quotes are literal characters and do not suppress
  * `$(...)` or backtick substitutions.
  */
-function extractCommandSubstitutionsPreservingQuotes(
+export function extractCommandSubstitutionsPreservingQuotes(
   initialText: string,
   initialHonorOuterQuotes = true,
 ): string[] {

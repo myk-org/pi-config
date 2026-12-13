@@ -515,3 +515,69 @@ describe("cwd boundary helpers & bash outside-cwd target scanning", () => {
     assert.ok(nestedDynFallback.unresolved.length > 0);
   });
 });
+
+describe("heredoc / here-string / comment handling (#1745)", () => {
+  const runBash = (command: string, repo: string, home: string) =>
+    evaluateCwdBoundaryAccess({
+      toolName: "bash",
+      input: { command },
+      cwd: repo,
+      mode: "deny",
+      homeDir: home,
+      env: { PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+    });
+
+  it("allows heredoc bodies, here-strings, and comments that never touch outside paths", async () => {
+    const { home, repo } = setupSandbox();
+    const allowed: Array<{ name: string; command: string }> = [
+      { name: "exact #1745 repro", command: "python3 - <<'PY'\nif ep == \"/api/settings/tools\":\n    pass\nPY" },
+      { name: "unquoted heredoc without substitutions", command: "python3 - <<PY\nif ep == \"/api/settings/tools\":\n    pass\nPY" },
+      { name: "tab-stripped heredoc", command: "python3 - <<-'PY'\n\tif ep == \"/api/settings/tools\":\n\t\tpass\n\tPY" },
+      { name: "backslash-escaped delimiter", command: "python3 - <<\\PY\nif ep == \"/api/settings/tools\":\n    pass\nPY" },
+      { name: "quoted delimiter with space after <<", command: "python3 - << \"PY\"\nif ep == \"/api/settings/tools\":\n    pass\nPY" },
+      { name: "multiple heredocs on one opener line", command: "python3 - <<'PY' 3<<'DATA'\nif ep == \"/api/settings/tools\": pass\nPY\n/api/other\nDATA" },
+      { name: "heredoc inside command substitution", command: "OUT=$(python3 - <<'PY'\nif ep == \"/api/settings/tools\":\n    print(\"ok\")\nPY\n)" },
+      { name: "python heredoc body mentioning cd /etc", command: "python3 - <<'PY'\nprint(\"to switch dirs run: cd /etc\")\nPY" },
+      { name: "non-shell heredoc chained with && bash inside.sh", command: "python3 - <<'PY' && bash inside.sh\nprint(\"ok\")\nPY" },
+      { name: "non-shell heredoc piped to grep bash", command: "cat <<'PY' | grep bash\nif ep == \"/api/settings/tools\":\n    pass\nPY" },
+      { name: "quoted heredoc does not expand $()", command: "cat <<'EOF'\n$(cat /etc/hosts)\nEOF" },
+      { name: "here-string double-quoted", command: 'cat <<< "/api/settings/tools"' },
+      { name: "here-string single-quoted", command: "cat <<<'/api/settings/tools'" },
+      { name: "here-string before command", command: '<<< "/api/settings/tools" cat' },
+      { name: "comment mentioning outside-looking paths", command: "# check /api/settings/tools and /etc/hosts\necho ok" },
+      { name: "shell heredoc staying inside cwd", command: "bash <<'SH'\necho ok\nSH" },
+    ];
+
+    for (const tc of allowed) {
+      const scan = scanBashOutsideCwdTargets(tc.command, repo, repo, home);
+      assert.equal(scan.targets.length, 0, `${tc.name}: unexpected targets ${JSON.stringify(scan.targets)}`);
+      assert.equal(scan.unresolved.length, 0, `${tc.name}: unexpected unresolved ${JSON.stringify(scan.unresolved)}`);
+      const res = await runBash(tc.command, repo, home);
+      assert.equal(res, undefined, `${tc.name}: expected allow, got ${JSON.stringify(res)}`);
+    }
+  });
+
+  it("still blocks heredoc openers, redirects, expansions, and shell bodies reaching outside paths", async () => {
+    const { home, repo } = setupSandbox();
+    const blocked: Array<{ name: string; command: string }> = [
+      { name: "fake heredoc opener inside comment", command: "# example <<'EOF'\ncat /etc/hosts" },
+      { name: "opener-line redirect spaced", command: "python3 - <<'PY' > /tmp/outside.txt\nprint(\"ok\")\nPY" },
+      { name: "opener-line redirect attached unquoted", command: "cat <<EOF>/tmp/outside.txt\nhello\nEOF" },
+      { name: "opener-line redirect attached quoted", command: "cat <<'EOF'>/tmp/outside.txt\nhello\nEOF" },
+      { name: "command after closing delimiter", command: "python3 - <<'PY'\nif ep == \"/api/settings/tools\":\n    pass\nPY\ncat /etc/hosts" },
+      { name: "unquoted expanding heredoc $()", command: "cat <<EOF\n$(cat /etc/hosts)\nEOF" },
+      { name: "unquoted expanding heredoc backticks", command: "cat <<EOF\n`cat /etc/hosts`\nEOF" },
+      { name: "here-string with command substitution", command: 'cat <<< "$(cat /etc/hosts)"' },
+      { name: "bash heredoc body", command: "bash <<'SH'\ncat /etc/hosts\nSH" },
+      { name: "sh -e heredoc body", command: "sh -e <<EOF\ncd /etc && ls\nEOF" },
+      { name: "heredoc piped into bash", command: "cat <<'SH' | bash\ncat /etc/hosts\nSH" },
+      { name: "bash heredoc inside if/then", command: "if true; then bash <<'SH'\ncat /etc/hosts\nSH\nfi" },
+      { name: "bash heredoc inside command substitution", command: "OUT=$(bash <<'SH'\ncat /etc/hosts\nSH\n)" },
+    ];
+
+    for (const tc of blocked) {
+      const res = await runBash(tc.command, repo, home);
+      assert.equal(res?.block, true, `${tc.name}: expected block, got ${JSON.stringify(res)}`);
+    }
+  });
+});
