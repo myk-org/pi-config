@@ -64,7 +64,7 @@ export interface RegistryEntry {
 /**
  * Validate a project namespace string (flat or contained nested segments like `team/repo`).
  * Rejects empty strings, NUL bytes, backslashes, leading/trailing slashes, `.`/`..`,
- * excessive nesting, or any `agents` segment that would collide with the agents directory.
+ * or excessive nesting. A literal `agents` project is allowed (`projects/agents/agents`).
  */
 export function isValidProjectNamespace(project: string): boolean {
 	if (!project || project.includes("\0") || project.includes("\\")) return false;
@@ -72,30 +72,29 @@ export function isValidProjectNamespace(project: string): boolean {
 	const segments = project.split("/");
 	if (segments.length > MAX_PROJECT_DEPTH + 1) return false;
 	for (const seg of segments) {
-		if (!seg || seg === "." || seg === ".." || seg === "agents") return false;
+		if (!seg || seg === "." || seg === "..") return false;
 	}
 	return true;
 }
 
 /**
  * Resolve an existing project directory strictly contained inside `projectsDir` without
- * following symlinks at `projectsDir` or any project path segment. Supports both flat
- * (`proj-a`) and nested (`team/repo`) namespaces. Returns `null` if invalid, absent,
- * symlinked, non-directory, or outside `projectsDir`.
+ * following symlinks beneath `projectsDir` (an operator-relocated symlink at `projectsDir`
+ * itself is permitted). Supports both flat (`proj-a`, `agents`) and nested (`team/repo`)
+ * namespaces. Returns `null` if invalid, absent, symlinked, non-directory, or outside `projectsDir`.
  */
 export function resolveContainedProjectDir(projectsDir: string, project: string): string | null {
 	if (!isValidProjectNamespace(project)) return null;
 	const root = path.resolve(projectsDir);
 	let rootReal: string;
 	try {
-		const rootStat = fs.lstatSync(root);
-		if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null;
+		if (!fs.statSync(root).isDirectory()) return null;
 		rootReal = fs.realpathSync(root);
 	} catch {
 		return null;
 	}
 	const segments = project.split("/");
-	let current = root;
+	let current = rootReal;
 	for (const seg of segments) {
 		current = path.join(current, seg);
 		try {
@@ -285,6 +284,7 @@ export function isRegistryRowAlive(
 	row: RegistryRow,
 	now = Date.now(),
 	platform: NodeJS.Platform = process.platform,
+	inContainer = Boolean(process.env.PI_COMS_CONTAINER_NAME),
 ): boolean {
 	// Heartbeat first: a reused pid would otherwise make a dead peer look alive. The FIRST
 	// registry write has no heartbeat yet, so a just-spawned peer falls back to its start time
@@ -294,6 +294,10 @@ export function isRegistryRowAlive(
 	if (!fresh) return false;
 	// On Windows the endpoint is a named pipe, which fs.existsSync cannot see.
 	if (platform !== "win32" && row.endpoint && !fs.existsSync(row.endpoint)) return false;
+	// #1748: when the caller runs inside a rootless Podman sandbox, host/native peer PIDs live
+	// in another PID namespace and cannot be probed with kill(pid, 0) — fresh heartbeat +
+	// shared POSIX socket existence is authoritative.
+	if (inContainer) return true;
 	// #1512: containerized peers run in a separate PID namespace. Probe real hostPid when
 	// known; otherwise socket existence + fresh heartbeat is authoritative (never kill(containerPid, 0)).
 	if (row.hostPid && row.hostPid > 0) {
@@ -322,6 +326,7 @@ export function isRegistryEntryAlive(
 	entry: RegistryEntry,
 	now = Date.now(),
 	platform: NodeJS.Platform = process.platform,
+	inContainer = Boolean(process.env.PI_COMS_CONTAINER_NAME),
 ): boolean {
 	if (typeof entry.endpoint !== "string" || !entry.endpoint) return false;
 	return isRegistryRowAlive({
@@ -338,7 +343,7 @@ export function isRegistryEntryAlive(
 		heartbeatAt: typeof entry.heartbeat_at === "string" ? entry.heartbeat_at : null,
 		container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
 		hostPid: typeof entry.host_pid === "number" && Number.isInteger(entry.host_pid) && entry.host_pid > 0 ? entry.host_pid : null,
-	}, now, platform);
+	}, now, platform, inContainer);
 }
 
 /** Probe a `.ping` endpoint during startup pruning; returns `true` if the registry file should be unlinked. */
@@ -438,8 +443,7 @@ export class ComsRegistry {
 		const root = this.projectsDir();
 		let rootReal: string;
 		try {
-			const rootStat = fs.lstatSync(root);
-			if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
+			if (!fs.statSync(root).isDirectory()) return [];
 			rootReal = fs.realpathSync(root);
 		} catch {
 			return [];
@@ -453,7 +457,6 @@ export class ComsRegistry {
 				return;
 			}
 			for (const name of entries) {
-				if (name === "agents") continue;
 				const full = path.join(dir, name);
 				let st: fs.Stats;
 				try {
@@ -468,13 +471,16 @@ export class ComsRegistry {
 				} catch {
 					continue;
 				}
-				const rel = relPrefix ? `${relPrefix}/${name}` : name;
 				const agentsPath = path.join(full, "agents");
 				let hasAgentsDir = false;
 				try {
 					const ast = fs.lstatSync(agentsPath);
 					hasAgentsDir = !ast.isSymbolicLink() && ast.isDirectory();
 				} catch { /* no agents dir */ }
+				// Inside a project (depth > 0), `agents/` is the peer-record storage directory unless
+				// it itself contains a nested `agents/` directory (e.g. nested project `team/agents`).
+				if (depth > 0 && name === "agents" && !hasAgentsDir) continue;
+				const rel = relPrefix ? `${relPrefix}/${name}` : name;
 				if (hasAgentsDir) {
 					found.push(rel);
 				}
@@ -488,7 +494,7 @@ export class ComsRegistry {
 				}
 			}
 		};
-		walk(root, "", 0);
+		walk(rootReal, "", 0);
 		return found;
 	}
 
@@ -497,7 +503,34 @@ export class ComsRegistry {
 		fs.mkdirSync(dir, { recursive: true });
 		const final = this.registryFilePath(project, entry.coms_session_id);
 		const tmp = `${final}.tmp`;
-		fs.writeFileSync(tmp, JSON.stringify(entry, null, 2));
+		let payload = JSON.stringify(entry, null, 2);
+		if (Buffer.byteLength(payload, "utf-8") > MAX_REGISTRY_ENTRY_BYTES && typeof entry.purpose === "string" && entry.purpose.length > 0) {
+			let lo = 0;
+			let hi = entry.purpose.length;
+			while (lo < hi) {
+				const mid = Math.ceil((lo + hi) / 2);
+				const candidate = JSON.stringify({ ...entry, purpose: entry.purpose.slice(0, mid) }, null, 2);
+				if (Buffer.byteLength(candidate, "utf-8") <= MAX_REGISTRY_ENTRY_BYTES) lo = mid;
+				else hi = mid - 1;
+			}
+			// Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
+			if (lo > 0) {
+				const code = entry.purpose.charCodeAt(lo - 1);
+				if (code >= 0xd800 && code <= 0xdbff) lo -= 1;
+			}
+			const trimmedPurpose = entry.purpose.slice(0, lo);
+			payload = JSON.stringify({ ...entry, purpose: trimmedPurpose }, null, 2);
+			log.warn("coms_registry_entry_purpose_truncated", {
+				project,
+				sessionId: entry.coms_session_id,
+				originalLength: entry.purpose.length,
+				truncatedLength: trimmedPurpose.length,
+			});
+		}
+		if (Buffer.byteLength(payload, "utf-8") > MAX_REGISTRY_ENTRY_BYTES) {
+			throw new Error(`Registry entry exceeds ${MAX_REGISTRY_ENTRY_BYTES} byte limit`);
+		}
+		fs.writeFileSync(tmp, payload);
 		fs.renameSync(tmp, final);
 		return final;
 	}

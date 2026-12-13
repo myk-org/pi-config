@@ -1557,14 +1557,19 @@ export function createComsPeerRuntime(
 				if (!identity || shuttingDown) return;
 				const filePath = path.join(dir, filename);
 				if (eventType === "rename" && !fs.existsSync(filePath)) return;
-				const res = readBoundedRegularJsonFile(filePath);
-				if (!res.ok) return;
-				const entry = res.data as RegistryEntry;
-				if (!entry || !entry.coms_session_id || !entry.name) return;
-				if (eventType === "rename" && !entry.endpoint) return;
-				if (entry.coms_session_id === identity.coms_session_id) return;
-				if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
-					emitPeerJoinedNotification(entry, proj, true, true);
+				try {
+					const res = readBoundedRegularJsonFile(filePath);
+					if (!res.ok || !res.data || typeof res.data !== "object" || Array.isArray(res.data)) return;
+					const entry = res.data as RegistryEntry;
+					if (typeof entry.coms_session_id !== "string" || !entry.coms_session_id) return;
+					if (typeof entry.name !== "string" || !entry.name) return;
+					if (eventType === "rename" && (typeof entry.endpoint !== "string" || !entry.endpoint)) return;
+					if (entry.coms_session_id === identity.coms_session_id) return;
+					if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
+						emitPeerJoinedNotification(entry, proj, true, true);
+					}
+				} catch (err) {
+					log.debug("cross_project_watch_entry_error", { project: proj, file: filename, error: err instanceof Error ? err.message : String(err) });
 				}
 			});
 			watcher.on("error", (err) => {
@@ -2218,6 +2223,9 @@ export function createComsPeerRuntime(
 		const res = readBoundedRegularJsonFile(regFile);
 		if (!res.ok) {
 			return res.code === "ENOENT";
+		}
+		if (!res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
+			return false;
 		}
 		const entry = res.data as RegistryEntry;
 		const heartbeatMs = typeof entry.heartbeat_at === "string" ? Date.parse(entry.heartbeat_at) : Number.NaN;
@@ -3734,8 +3742,9 @@ Do not respond to this message.`;
 		}
 
 		const upsertPeerFromEntry = (entry: RegistryEntry, opts: { refreshOnUpdate: boolean; requireEndpoint: boolean }): void => {
-			if (!entry || !entry.coms_session_id) return;
-			if (opts.requireEndpoint && !entry.endpoint) return;
+			if (!entry || typeof entry.coms_session_id !== "string" || !entry.coms_session_id) return;
+			if (typeof entry.name !== "string" || !entry.name) return;
+			if (opts.requireEndpoint && (typeof entry.endpoint !== "string" || !entry.endpoint)) return;
 			const resolvedStorePath = resolvePeerTaskStorePath(entry);
 			if (resolvedStorePath) peerTaskStorePaths.set(entry.coms_session_id, resolvedStorePath);
 			else if (entry.task_store_path === null) peerTaskStorePaths.delete(entry.coms_session_id);
@@ -3803,9 +3812,13 @@ Do not respond to this message.`;
 
 				if (eventType === "rename") {
 					if (fs.existsSync(filePath)) {
-						const res = readBoundedRegularJsonFile(filePath);
-						if (res.ok && res.data && typeof res.data === "object") {
-							upsertPeerFromEntry(res.data as RegistryEntry, { refreshOnUpdate: true, requireEndpoint: true });
+						try {
+							const res = readBoundedRegularJsonFile(filePath);
+							if (res.ok && res.data && typeof res.data === "object" && !Array.isArray(res.data)) {
+								upsertPeerFromEntry(res.data as RegistryEntry, { refreshOnUpdate: true, requireEndpoint: true });
+							}
+						} catch (err) {
+							log.debug("fs_watch_rename_entry_error", { file: filename, error: err instanceof Error ? err.message : String(err) });
 						}
 					} else {
 						if (peerCards.has(sessionId)) {
@@ -3833,9 +3846,13 @@ Do not respond to this message.`;
 						}
 					}
 				} else if (eventType === "change") {
-					const res = readBoundedRegularJsonFile(filePath);
-					if (res.ok && res.data && typeof res.data === "object") {
-						upsertPeerFromEntry(res.data as RegistryEntry, { refreshOnUpdate: false, requireEndpoint: false });
+					try {
+						const res = readBoundedRegularJsonFile(filePath);
+						if (res.ok && res.data && typeof res.data === "object" && !Array.isArray(res.data)) {
+							upsertPeerFromEntry(res.data as RegistryEntry, { refreshOnUpdate: false, requireEndpoint: false });
+						}
+					} catch (err) {
+						log.debug("fs_watch_change_entry_error", { file: filename, error: err instanceof Error ? err.message : String(err) });
 					}
 				}
 			});
@@ -4668,6 +4685,10 @@ Do not respond to this message.`;
 					const workload = card !== undefined ? (card.workload ?? null) : parseRegistryWorkload(entry.workload);
 					const rawBusy = card?.busy ?? entry.busy ?? false;
 					const entryContainer = typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null;
+					const rawCtx = card?.context_used_pct ?? entry.context_used_pct;
+					const contextUsedPct = typeof rawCtx === "number" && Number.isFinite(rawCtx) ? Math.round(rawCtx) : null;
+					const rawQueue = card?.queue_depth ?? entry.queue_depth;
+					const queueDepth = typeof rawQueue === "number" && Number.isFinite(rawQueue) && rawQueue >= 0 ? Math.trunc(rawQueue) : 0;
 					agents.push({
 						name: entry.name,
 						session_id: entry.coms_session_id,
@@ -4676,8 +4697,8 @@ Do not respond to this message.`;
 						cwd: typeof entry.cwd === "string" ? entry.cwd : "",
 						project: proj,
 						alive: true,
-						context_used_pct: card?.context_used_pct ?? entry.context_used_pct ?? null,
-						queue_depth: card?.queue_depth ?? entry.queue_depth ?? 0,
+						context_used_pct: contextUsedPct,
+						queue_depth: queueDepth,
 						busy: isPeerBusy({ busy: rawBusy, workload }),
 						workload,
 						container: card !== undefined ? (card.container ?? null) : entryContainer,
