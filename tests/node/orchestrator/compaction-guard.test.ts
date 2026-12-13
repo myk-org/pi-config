@@ -116,8 +116,30 @@ function piClampMaxTokensToContext(contextWindow: number, promptChars: number, m
   return Math.min(maxTokens, Math.max(1, room));
 }
 
+function createGuardHarness(logger?: Logger) {
+  const handlers = new Map<string, Handler[]>();
+  const pi = {
+    on(event: string, handler: Handler) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+  } as any;
+  registerCompactionGuard(pi, logger ? { log: logger } : undefined);
+  return {
+    emitBeforeCompact(event: any, ctx: any) {
+      let result: any;
+      for (const h of handlers.get("session_before_compact") ?? []) {
+        const r = h(event, ctx);
+        if (r !== undefined) result = r;
+      }
+      return result;
+    },
+  };
+}
+
 describe("compaction-guard", () => {
-  it("is a complete zero-mutation no-op when messages are within budget", () => {
+  it("leaves messages untouched when within budget", () => {
     const userMsg = makeUser("Implement feature X in src/app.ts");
     const assistantMsg = makeAssistant({
       text: "Done editing src/app.ts",
@@ -152,16 +174,32 @@ describe("compaction-guard", () => {
     assert.ok(entries.some((e) => e.level === "debug" && e.args[0] === "compaction_guard_within_budget"));
   });
 
-  it("Stage 1 mechanically elides bulky toolResult, toolCall args, thinking, and bashExecution without mutating original objects", () => {
-    const hugeFileBody = `HEAD_MARKER_${"x".repeat(6_000)}_TAIL_MARKER`;
+  it("Stage 1 elides bulky toolResult blocks while preserving short tool results", () => {
     const hugeToolOutput = `OUT_HEAD_${"y".repeat(5_000)}_OUT_TAIL`;
-    const hugeThinking = "T".repeat(4_000);
-    const hugeBashOut = `BASH_HEAD_${"z".repeat(4_000)}_BASH_TAIL`;
+    const origBulky = makeToolResult("tc-1", hugeToolOutput, "bash");
+    const origShort = makeToolResult("tc-2", "OK: 12 passed", "bash");
+    const origSnapshot = JSON.stringify(origBulky);
 
-    const origUser = makeUser("Update extensions/orchestrator/utils.ts and run tests");
+    const messages = [makeUser("Run checks"), origBulky, origShort];
+    const res = guardCompactionMessages(messages, 300);
+
+    assert.equal(res.trimmed, true);
+    assert.equal(res.stage, 1);
+    assert.equal(res.trimmedMessages, 0);
+    assert.ok(res.afterTokens <= 300);
+    assert.equal(JSON.stringify(origBulky), origSnapshot, "original message object must stay immutable");
+
+    const nextText: string = messages[1].content[0].text;
+    assert.match(nextText, /^OUT_HEAD_/);
+    assert.match(nextText, /chars elided for compaction/);
+    assert.match(nextText, /_OUT_TAIL$/);
+    assert.equal(messages[2], origShort);
+  });
+
+  it("Stage 1 elides bulky toolCall string arguments with head/tail excerpts", () => {
+    const hugeFileBody = `HEAD_MARKER_${"x".repeat(6_000)}_TAIL_MARKER`;
     const origAssistant = makeAssistant({
       text: "Writing the file now.",
-      thinking: hugeThinking,
       toolCalls: [
         {
           id: "tc-write",
@@ -169,73 +207,105 @@ describe("compaction-guard", () => {
           arguments: {
             path: "extensions/orchestrator/utils.ts",
             content: hugeFileBody,
-            metadata: { blob: "m".repeat(1_000) },
           },
         },
       ],
     });
-    const origToolResult = makeToolResult("tc-write", hugeToolOutput, "write");
-    const origShortToolResult = makeToolResult("tc-ok", "OK: 12 passed", "bash");
-    const origBash = makeBashExecution("npm test", hugeBashOut);
+    const origSnapshot = JSON.stringify(origAssistant);
 
-    const origAssistantSnapshot = JSON.stringify(origAssistant);
-    const origToolResultSnapshot = JSON.stringify(origToolResult);
-
-    const messages = [origUser, origAssistant, origToolResult, origShortToolResult, origBash];
-    const beforeTokens = estimateSerializedConversationTokens(messages);
-    assert.ok(beforeTokens > 2_000);
-
-    const res = guardCompactionMessages(messages, 1_000);
+    const messages = [makeUser("Update utils.ts"), origAssistant];
+    const res = guardCompactionMessages(messages, 500);
 
     assert.equal(res.trimmed, true);
-    assert.equal(res.stage, 1, "Stage 1 elision alone should bring this payload within budget");
-    assert.equal(res.trimmedMessages, 0, "Stage 1 must not drop any messages");
-    assert.ok(res.elidedBlocks >= 4);
-    assert.ok(res.afterTokens <= 1_000, `afterTokens (${res.afterTokens}) must be <= budget (1000)`);
+    assert.equal(res.stage, 1);
+    assert.equal(JSON.stringify(origAssistant), origSnapshot, "copy-on-write must not mutate original assistant message");
 
-    // Copy-on-write: original message objects held by SessionManager must never be mutated.
-    assert.equal(JSON.stringify(origAssistant), origAssistantSnapshot);
-    assert.equal(JSON.stringify(origToolResult), origToolResultSnapshot);
-
-    // User prose and assistant prose preserved intact.
-    assert.equal(messages[0].content[0].text, "Update extensions/orchestrator/utils.ts and run tests");
     const nextAssistant: any = messages[1];
     assert.equal(nextAssistant.content.find((b: any) => b.type === "text").text, "Writing the file now.");
-
-    // Thinking block elided cleanly.
-    const nextThinking = nextAssistant.content.find((b: any) => b.type === "thinking").thinking;
-    assert.match(nextThinking, /thinking elided for compaction: 4000 chars/);
-
-    // toolCall preserves short path arg while eliding oversized content & nested object.
     const nextToolCall = nextAssistant.content.find((b: any) => b.type === "toolCall");
     assert.equal(nextToolCall.arguments.path, "extensions/orchestrator/utils.ts");
     assert.match(nextToolCall.arguments.content, /^HEAD_MARKER_/);
     assert.match(nextToolCall.arguments.content, /chars elided/);
     assert.match(nextToolCall.arguments.content, /_TAIL_MARKER$/);
-    assert.equal(typeof nextToolCall.arguments.metadata, "string");
-    assert.match(nextToolCall.arguments.metadata, /chars elided/);
-
-    // Bulky toolResult elided with head+tail; short toolResult untouched.
-    const nextToolText: string = messages[2].content[0].text;
-    assert.match(nextToolText, /^OUT_HEAD_/);
-    assert.match(nextToolText, /chars elided for compaction/);
-    assert.match(nextToolText, /_OUT_TAIL$/);
-    assert.equal(messages[3], origShortToolResult);
-
-    // bashExecution preserves command and elides bulky output.
-    const nextBash: any = messages[4];
-    assert.equal(nextBash.command, "npm test");
-    assert.match(nextBash.output, /^BASH_HEAD_/);
-    assert.match(nextBash.output, /chars elided for compaction/);
-    assert.match(nextBash.output, /_BASH_TAIL$/);
   });
 
-  it("Stage 2 caps giant single user/assistant blocks without dropping other messages when capping fits budget", () => {
+  it("Stage 1 elides bulky toolCall object arguments with head/tail excerpts", () => {
+    const hugeObj = { prefix: "OBJ_HEAD", blob: "m".repeat(1_000), suffix: "OBJ_TAIL" };
+    const origAssistant = makeAssistant({
+      toolCalls: [
+        {
+          id: "tc-meta",
+          name: "write",
+          arguments: {
+            path: "extensions/orchestrator/utils.ts",
+            metadata: hugeObj,
+          },
+        },
+      ],
+    });
+
+    const messages = [makeUser("Update metadata"), origAssistant];
+    const res = guardCompactionMessages(messages, 200);
+
+    assert.equal(res.trimmed, true);
+    assert.equal(res.stage, 1);
+    const nextToolCall = (messages[1] as any).content.find((b: any) => b.type === "toolCall");
+    assert.equal(nextToolCall.arguments.path, "extensions/orchestrator/utils.ts");
+    assert.equal(typeof nextToolCall.arguments.metadata, "string");
+    assert.match(nextToolCall.arguments.metadata, /OBJ_HEAD/);
+    assert.match(nextToolCall.arguments.metadata, /chars elided/);
+    assert.match(nextToolCall.arguments.metadata, /OBJ_TAIL/);
+  });
+
+  it("includes thinking blocks in conservative serialized token estimates", () => {
+    const hugeThinking = `THINK_HEAD_${"T".repeat(8_000)}_THINK_TAIL`;
+    const messages = [
+      makeUser("Explain the bug"),
+      makeAssistant({ text: "Short answer.", thinking: hugeThinking }),
+    ];
+
+    const beforeTokens = estimateSerializedConversationTokens(messages);
+    assert.ok(beforeTokens > 2_000, "thinking blocks must contribute to the conservative token estimate");
+  });
+
+  it("Stage 1 elides bulky thinking blocks with head/tail excerpts", () => {
+    const hugeThinking = `THINK_HEAD_${"T".repeat(8_000)}_THINK_TAIL`;
+    const messages = [
+      makeUser("Explain the bug"),
+      makeAssistant({ text: "Short answer.", thinking: hugeThinking }),
+    ];
+
+    const res = guardCompactionMessages(messages, 500);
+    assert.equal(res.trimmed, true);
+    assert.equal(res.stage, 1);
+    assert.ok(res.afterTokens <= 500);
+
+    const nextThinking: string = (messages[1] as any).content.find((b: any) => b.type === "thinking").thinking;
+    assert.match(nextThinking, /^THINK_HEAD_/);
+    assert.match(nextThinking, /chars elided/);
+    assert.match(nextThinking, /_THINK_TAIL$/);
+    assert.equal((messages[1] as any).content.find((b: any) => b.type === "text").text, "Short answer.");
+  });
+
+  it("Stage 1 elides bulky bashExecution output while preserving command", () => {
+    const hugeBashOut = `BASH_HEAD_${"z".repeat(4_000)}_BASH_TAIL`;
+    const messages = [makeBashExecution("npm test", hugeBashOut)];
+
+    const res = guardCompactionMessages(messages, 300);
+    assert.equal(res.trimmed, true);
+    assert.equal(res.stage, 1);
+    assert.equal((messages[0] as any).command, "npm test");
+    assert.match((messages[0] as any).output, /^BASH_HEAD_/);
+    assert.match((messages[0] as any).output, /chars elided for compaction/);
+    assert.match((messages[0] as any).output, /_BASH_TAIL$/);
+  });
+
+  it("Stage 2 caps giant single user blocks without dropping other messages", () => {
     const standing = makeStandingMemory("## Standing Project Memory\n- Always run pytest.");
     const messages = [
       standing,
       makeUser(`LOG_START_${"A".repeat(25_000)}_LOG_END`),
-      makeAssistant({ text: "Analyzed the pasted log and identified the root cause in parser.ts." }),
+      makeAssistant({ text: "Analyzed the pasted log in parser.ts." }),
     ];
 
     const res = guardCompactionMessages(messages, 1_500);
@@ -245,40 +315,35 @@ describe("compaction-guard", () => {
     assert.equal(res.trimmedMessages, 0);
     assert.ok(res.cappedBlocks >= 1);
     assert.ok(res.afterTokens <= 1_500);
-    assert.equal(messages[0], standing, "standing-project-memory must stay untouched");
+    assert.equal(messages[0], standing);
     assert.match(messages[1].content[0].text, /^LOG_START_/);
     assert.match(messages[1].content[0].text, /chars truncated for compaction/);
     assert.match(messages[1].content[0].text, /_LOG_END$/);
-    assert.equal(messages[2].content[0].text, "Analyzed the pasted log and identified the root cause in parser.ts.");
+    assert.equal(messages[2].content[0].text, "Analyzed the pasted log in parser.ts.");
   });
 
-  it("Stage 2 head-trims oldest messages with a compact omission notice while preserving standing-project-memory and newest turns", () => {
+  it("Stage 2 head-trims oldest messages with a compact omission notice", () => {
     const standing = makeStandingMemory("## Standing Memory\n- Rule 1: keep cache stable.");
     const messages: any[] = [standing];
     for (let i = 0; i < 80; i++) {
       messages.push(makeUser(`Turn ${i}: investigate module_${i}.ts with detailed context ${"u".repeat(300)}`));
-      messages.push(makeAssistant({ text: `Reply ${i}: updated module_${i}.ts and verified checks ${"a".repeat(300)}` }));
+      messages.push(makeAssistant({ text: `Reply ${i}: updated module_${i}.ts ${"a".repeat(300)}` }));
     }
 
     const res = guardCompactionMessages(messages, 1_200);
 
     assert.equal(res.trimmed, true);
     assert.equal(res.stage, 2);
-    assert.ok(res.trimmedMessages > 100, `expected oldest messages trimmed, got ${res.trimmedMessages}`);
-    assert.ok(res.afterTokens <= 1_200, `afterTokens (${res.afterTokens}) must be <= 1200`);
-
-    // Leading standing-project-memory preserved at index 0.
+    assert.ok(res.trimmedMessages > 100);
+    assert.ok(res.afterTokens <= 1_200);
     assert.equal(messages[0], standing);
-    // Compact omission notice inserted immediately after standing memory.
     assert.equal(messages[1].role, "custom");
     assert.equal(messages[1].customType, "compaction-guard-notice");
     assert.match(messages[1].content, /Compaction guard: \d+ earlier messages? \(~\d+ tokens\) omitted/);
-    // Newest turn preserved at the tail.
-    const lastText = messages[messages.length - 1].content[0].text;
-    assert.match(lastText, /Reply 79:/);
+    assert.match(messages[messages.length - 1].content[0].text, /Reply 79:/);
   });
 
-  it("Stage 2c enforces strict budget even when a single remaining message has many blocks", () => {
+  it("Stage 2c strictly enforces budget on an oversized multi-block assistant message", () => {
     const messages: any[] = [
       makeAssistant({
         text: "Final summary ".repeat(400),
@@ -296,25 +361,43 @@ describe("compaction-guard", () => {
     assert.ok(res.afterTokens <= 300, `afterTokens (${res.afterTokens}) must fit strict budget 300`);
   });
 
-  it("guards both messagesToSummarize and split-turn turnPrefixMessages independently", () => {
+  it("Stage 2c strictly enforces budget when the final kept message is a huge bashExecution", () => {
+    const standing = makeStandingMemory("S".repeat(600));
+    const messages: any[] = [
+      standing,
+      makeUser("older turn ".repeat(200)),
+      makeBashExecution("long_cmd ".repeat(300), "out_line ".repeat(400)),
+    ];
+
+    const res = guardCompactionMessages(messages, 120);
+    assert.equal(res.trimmed, true);
+    assert.equal(res.stage, 2);
+    assert.ok(res.afterTokens <= 120, `afterTokens (${res.afterTokens}) must be <= 120`);
+    assert.ok(estimateSerializedConversationTokens(messages) <= 120);
+  });
+
+  it("preserves the turn-opening user request when trimming split-turn turnPrefixMessages", () => {
     const { logger, entries } = createFakeLogger();
+    const openingRequest = makeUser("ORIGINAL_REQUEST: refactor compaction-guard.ts for split turns");
     const prep = {
       isSplitTurn: true,
       previousSummary: "## Goal\nExisting summary",
       messagesToSummarize: Array.from({ length: 40 }, (_, i) =>
         makeUser(`History turn ${i}: ${"h".repeat(1_500)}`),
       ),
-      turnPrefixMessages: Array.from({ length: 40 }, (_, i) =>
-        makeAssistant({
-          text: `Prefix step ${i}: ${"p".repeat(1_500)}`,
-          toolCalls: [{ id: `tp-${i}`, name: "write", arguments: { path: `f${i}.ts`, content: "c".repeat(4_000) } }],
-        }),
-      ),
+      turnPrefixMessages: [
+        openingRequest,
+        ...Array.from({ length: 40 }, (_, i) =>
+          makeAssistant({
+            text: `Prefix step ${i}: ${"p".repeat(1_500)}`,
+            toolCalls: [{ id: `tp-${i}`, name: "write", arguments: { path: `f${i}.ts`, content: "c".repeat(4_000) } }],
+          }),
+        ),
+      ],
     };
 
-    const contextWindow = 16_384;
     const res = guardCompactionPreparation(prep, {
-      contextWindow,
+      contextWindow: 16_384,
       reason: "overflow",
       log: logger,
     });
@@ -326,13 +409,18 @@ describe("compaction-guard", () => {
     assert.ok(res.messagesToSummarize!.afterTokens <= res.messagesToSummarize!.budgetTokens);
     assert.ok(res.turnPrefixMessages!.afterTokens <= res.turnPrefixMessages!.budgetTokens);
 
+    // Original user request stays at the head of turnPrefixMessages so Pi's split-turn
+    // summarizer can populate `## Original Request`.
+    assert.match(prep.turnPrefixMessages[0].content[0].text, /ORIGINAL_REQUEST:/);
+
     const trimLogs = entries.filter((e) => e.level === "info" && e.args[0] === "compaction_guard_trimmed");
     assert.equal(trimLogs.length, 2);
     assert.ok(trimLogs.some((e) => e.args[1]?.target === "messagesToSummarize"));
     assert.ok(trimLogs.some((e) => e.args[1]?.target === "turnPrefixMessages"));
   });
 
-  it("caps abnormally oversized previousSummary so it cannot starve summarization budget", () => {
+  it("logs previousSummary trimming when only previousSummary exceeds budget", () => {
+    const { logger, entries } = createFakeLogger();
     const prep = {
       isSplitTurn: false,
       previousSummary: "S".repeat(100_000),
@@ -343,17 +431,61 @@ describe("compaction-guard", () => {
     const res = guardCompactionPreparation(prep, {
       contextWindow: 32_768,
       reason: "manual",
+      log: logger,
     });
 
     assert.equal(res.previousSummaryTrimmed, true);
+    assert.equal(res.messagesToSummarize?.trimmed, false);
     assert.ok(prep.previousSummary.length < 40_000);
     assert.match(prep.previousSummary, /truncated/);
+
+    const summaryLog = entries.find(
+      (e) => e.level === "info" && e.args[0] === "compaction_guard_trimmed" && e.args[1]?.target === "previousSummary",
+    );
+    assert.ok(summaryLog, "previousSummary-only trim must emit compaction_guard_trimmed info log");
+    assert.ok(summaryLog.args[1].beforeTokens > summaryLog.args[1].afterTokens);
   });
 
-  it("keeps real Pi serializeConversation(convertToLlm(...)) well below clampMaxTokensToContext starvation on a 250% overflow transcript", () => {
+  it("leaves previousSummary untouched on a split turn with empty messagesToSummarize", () => {
+    const originalSummary = "P".repeat(100_000);
+    const prep = {
+      isSplitTurn: true,
+      previousSummary: originalSummary,
+      messagesToSummarize: [],
+      turnPrefixMessages: [makeUser("Short split-turn request"), makeAssistant({ text: "Step 1" })],
+    };
+
+    const res = guardCompactionPreparation(prep, {
+      contextWindow: 32_768,
+      reason: "threshold",
+    });
+
+    assert.equal(res.previousSummaryTrimmed, false);
+    assert.equal(prep.previousSummary, originalSummary);
+  });
+
+  it("preserves output headroom on small 8192-token context windows", () => {
+    const contextWindow = 8_192;
+    const maxOutputTokens = 4_096;
+    const messagesToSummarize = Array.from({ length: 30 }, (_, i) => makeUser(`Small-window msg ${i}: ${"x".repeat(800)}`));
+    const prep = {
+      isSplitTurn: false,
+      messagesToSummarize,
+      turnPrefixMessages: [],
+      previousSummary: "",
+    };
+
+    const res = guardCompactionPreparation(prep, { contextWindow, reason: "overflow" });
+    assert.equal(res.trimmed, true);
+
+    const afterSerialized = serializeConversation(convertToLlm(prep.messagesToSummarize));
+    const room = piClampMaxTokensToContext(contextWindow, afterSerialized.length + 3_000, maxOutputTokens);
+    assert.ok(room >= 2_000, `small 8192-token model must keep >= 2000 output tokens, got ${room}`);
+  });
+
+  it("prevents clampMaxTokensToContext starvation on a 250% overflow transcript", () => {
     const contextWindow = 64_000;
     const maxOutputTokens = 16_384;
-    // Simulate a runaway session at ~250% of contextWindow (~160k tokens ≈ 560k chars).
     const messagesToSummarize: any[] = [];
     for (let i = 0; i < 120; i++) {
       messagesToSummarize.push(makeUser(`Peer msg ${i}: ${"u".repeat(800)}`));
@@ -383,63 +515,51 @@ describe("compaction-guard", () => {
     const afterSerialized = serializeConversation(convertToLlm(prep.messagesToSummarize));
     const afterPromptChars = afterSerialized.length + 3_000 + prep.previousSummary.length;
     const afterRoom = piClampMaxTokensToContext(contextWindow, afterPromptChars, maxOutputTokens);
-    assert.equal(
-      afterRoom,
-      maxOutputTokens,
-      `after guard, Pi must retain full maxOutputTokens (${maxOutputTokens}), got ${afterRoom}`,
-    );
+    assert.equal(afterRoom, maxOutputTokens);
   });
 
-  it("hooks session_before_compact across manual/threshold/overflow triggers and fails soft on errors", () => {
-    const handlers = new Map<string, Handler[]>();
-    const pi = {
-      on(event: string, handler: Handler) {
-        const list = handlers.get(event) ?? [];
-        list.push(handler);
-        handlers.set(event, list);
-      },
-    } as any;
+  it("guards session_before_compact for every compaction trigger reason", () => {
+    const { emitBeforeCompact } = createGuardHarness();
 
-    const { logger, entries } = createFakeLogger();
-    registerCompactionGuard(pi, { log: logger });
-
-    const emitBeforeCompact = (event: any, ctx: any) => {
-      let result: any;
-      for (const h of handlers.get("session_before_compact") ?? []) {
-        const r = h(event, ctx);
-        if (r !== undefined) result = r;
-      }
-      return result;
-    };
-
-    // Works for manual, threshold, and overflow triggers.
     for (const reason of ["manual", "threshold", "overflow"] as const) {
       const prep = {
         isSplitTurn: false,
         messagesToSummarize: Array.from({ length: 30 }, (_, i) => makeUser(`M${i}: ${"x".repeat(2_000)}`)),
         turnPrefixMessages: [],
       };
-      const ret = emitBeforeCompact({ type: "session_before_compact", reason, preparation: prep }, { model: { contextWindow: 16_384 } });
+      const ret = emitBeforeCompact(
+        { type: "session_before_compact", reason, preparation: prep },
+        { model: { contextWindow: 16_384 } },
+      );
       assert.equal(ret, undefined, "guard must never cancel compaction");
       const budget = computeCompactionConversationBudget(16_384, 3_000).conversationBudgetTokens;
       assert.ok(estimateSerializedConversationTokens(prep.messagesToSummarize) <= budget);
     }
+  });
 
-    // Skips cleanly when contextWindow is missing.
-    const retMissingModel = emitBeforeCompact(
+  it("skips cleanly when ctx.model.contextWindow is missing", () => {
+    const { logger, entries } = createFakeLogger();
+    const { emitBeforeCompact } = createGuardHarness(logger);
+
+    const ret = emitBeforeCompact(
       { type: "session_before_compact", reason: "manual", preparation: { messagesToSummarize: [makeUser("hi")] } },
       {},
     );
-    assert.equal(retMissingModel, undefined);
+    assert.equal(ret, undefined);
     assert.ok(entries.some((e) => e.level === "debug" && e.args[0] === "compaction_guard_skipped_no_context_window"));
+  });
 
-    // Fail-soft: throwing getter on ctx.model never throws or cancels compaction.
+  it("fails soft without cancelling compaction when reading ctx.model throws", () => {
+    const { logger, entries } = createFakeLogger();
+    const { emitBeforeCompact } = createGuardHarness(logger);
+
     const throwingCtx: any = {};
     Object.defineProperty(throwingCtx, "model", {
       get() {
         throw new Error("boom reading model");
       },
     });
+
     assert.doesNotThrow(() => {
       const ret = emitBeforeCompact(
         { type: "session_before_compact", reason: "overflow", preparation: { messagesToSummarize: [makeUser("hi")] } },

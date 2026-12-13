@@ -1313,7 +1313,7 @@ Elision never rewrites user messages, assistant prose, thinking/reasoning blocks
 
 | Parameter | Type | Default | Environment variable | Description | Effect |
 |---|---|---|---|---|---|
-| `pre_compaction_elision_keep_turns` | integer `1`-`50` | `6` | `PI_PRE_COMPACTION_ELISION_KEEP_TURNS` | Number of most recent user turns kept completely intact. | Every assistant/tool exchange inside the last N user turns is never elided below 90% usage; at `>= 90%` emergency high-water pressure, the protected window tightens to the latest 1 user turn (and at most the last 2 assistant steps inside a single long multi-step turn) so runaway runs cannot snowball past 100%. |
+| `pre_compaction_elision_keep_turns` | integer `1`-`50` | `6` | `PI_PRE_COMPACTION_ELISION_KEEP_TURNS` | Number of most recent user turns kept completely intact. | Every assistant/tool exchange inside the last N user turns is never elided below 90% usage; once usage reaches both `pre_compaction_elision_threshold_pct` and `90%` emergency high-water pressure, the protected window tightens to the latest 1 user turn (and at most the last 2 assistant steps inside a single long multi-step turn) to reclaim headroom from older tool outputs during long runs. |
 
 ### `pre_compaction_elision_min_chars`
 

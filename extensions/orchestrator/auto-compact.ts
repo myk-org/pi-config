@@ -174,6 +174,33 @@ export function registerAutoCompact(
     const usagePct = resolveAutoCompactUsagePercent(ctx);
     if (usagePct === null) return;
 
+    // Check pending messages BEFORE mutating suppression state so transient usage
+    // samples during queued runs can never prematurely clear or lower `suppressedAbovePct`.
+    if (typeof ctx.hasPendingMessages === "function") {
+      let hasPending = false;
+      try {
+        hasPending = Boolean(ctx.hasPendingMessages());
+      } catch {
+        return;
+      }
+      if (hasPending) {
+        const wouldTrigger =
+          usagePct >= thresholdPct &&
+          (state.suppressedAbovePct === null ||
+            usagePct >= state.suppressedAbovePct + AUTO_COMPACT_REARM_DELTA_PCT);
+        if (wouldTrigger) {
+          state.deferredPendingCount++;
+          log.info("auto_compact_deferred_pending_messages", {
+            sessionKey: key,
+            usagePct: Math.round(usagePct * 10) / 10,
+            thresholdPct,
+            deferredPendingCount: state.deferredPendingCount,
+          });
+        }
+        return;
+      }
+    }
+
     if (usagePct < thresholdPct) {
       state.deferredPendingCount = 0;
       if (state.suppressedAbovePct !== null) {
@@ -218,30 +245,6 @@ export function registerAutoCompact(
     }
 
     const roundedPct = Math.round(usagePct * 10) / 10;
-
-    // Never call `ctx.compact()` while steering/follow-up messages are queued —
-    // `AgentSession.compact()` aborts active/pending work. Record and log the deferral
-    // without touching suppression state so compaction triggers on the very first
-    // `agent_settled` boundary after pending messages drain.
-    if (typeof ctx.hasPendingMessages === "function") {
-      let hasPending = false;
-      try {
-        hasPending = Boolean(ctx.hasPendingMessages());
-      } catch {
-        return;
-      }
-      if (hasPending) {
-        state.deferredPendingCount++;
-        log.info("auto_compact_deferred_pending_messages", {
-          sessionKey: key,
-          usagePct: roundedPct,
-          thresholdPct,
-          deferredPendingCount: state.deferredPendingCount,
-        });
-        return;
-      }
-    }
-
     const deferredPendingCount = state.deferredPendingCount;
     state.deferredPendingCount = 0;
     state.inFlight = true;

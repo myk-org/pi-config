@@ -11,11 +11,13 @@
  * `preparation.messagesToSummarize` and split-turn `preparation.turnPrefixMessages`:
  * - Under budget: complete zero-mutation no-op.
  * - Stage 1: copy-on-write mechanical elision of bulky `toolResult`, `toolCall` arguments,
- *   `thinking` blocks, and `bashExecution` outputs while preserving user/assistant prose,
- *   file paths, and short outputs.
+ *   `thinking` blocks, and `bashExecution` outputs (each retaining concise head/tail excerpts
+ *   plus a character-count marker) while preserving user/assistant prose, file paths, and
+ *   short outputs.
  * - Stage 2 (if still over budget): cap oversized single text blocks and head-trim oldest
- *   messages with a compact omission notice (preserving any leading `standing-project-memory`
- *   message) until estimated serialized tokens fit strictly within budget.
+ *   messages with a compact omission notice (preserving leading `standing-project-memory`
+ *   and, on split turns, the turn-opening request) until estimated serialized tokens fit
+ *   strictly within budget.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -51,6 +53,8 @@ const STAGE1_TOOL_CALL_ARG_HEAD_CHARS = 160;
 const STAGE1_TOOL_CALL_ARG_TAIL_CHARS = 80;
 
 const STAGE1_THINKING_MAX_CHARS = 200;
+const STAGE1_THINKING_HEAD_CHARS = 70;
+const STAGE1_THINKING_TAIL_CHARS = 50;
 
 /** Stage 2 per-block capping bounds. */
 const STAGE2_MIN_BLOCK_CHARS = 400;
@@ -75,6 +79,15 @@ export interface CompactionTargetGuardResult {
   elidedBlocks: number;
   cappedBlocks: number;
   trimmedMessages: number;
+}
+
+export interface GuardCompactionMessagesOptions {
+  /**
+   * Preserve the first turn-opening message after any leading `standing-project-memory`
+   * during Stage 2 head-trimming (used for split-turn `turnPrefixMessages` so Pi's
+   * turn-prefix summarizer always sees the original user request).
+   */
+  preserveTurnOpeningMessage?: boolean;
 }
 
 export interface CompactionGuardResult {
@@ -156,6 +169,15 @@ function isStandingMemoryMessage(msg: AgentMessage | undefined): boolean {
   );
 }
 
+function isGuardNoticeMessage(msg: AgentMessage | undefined): boolean {
+  return Boolean(
+    msg &&
+      typeof msg === "object" &&
+      (msg as any).role === "custom" &&
+      (msg as any).customType === GUARD_NOTICE_CUSTOM_TYPE,
+  );
+}
+
 function extractContentTextChars(content: unknown): number {
   if (typeof content === "string") return content.length;
   if (!Array.isArray(content)) return 0;
@@ -169,18 +191,17 @@ function extractContentTextChars(content: unknown): number {
 }
 
 /**
- * Estimate the serialized character length produced by Pi's `convertToLlm()` +
- * `serializeConversation()` for a single `AgentMessage`.
+ * Estimate the serialized character length produced for a single `AgentMessage`.
+ * Counts `thinking` blocks conservatively alongside visible text, tool calls, and
+ * tool results so reasoning-heavy transcripts never bypass the budget guard even
+ * when a serializer emits `[Assistant thinking]: ...` sections.
  */
 function estimateSerializedMessageChars(msg: AgentMessage | undefined): number {
   if (!msg || typeof msg !== "object") return 0;
   const role = (msg as any).role;
 
   switch (role) {
-    case "user": {
-      const len = extractContentTextChars((msg as any).content);
-      return len > 0 ? "[User]: ".length + len : 0;
-    }
+    case "user":
     case "custom": {
       const len = extractContentTextChars((msg as any).content);
       return len > 0 ? "[User]: ".length + len : 0;
@@ -210,6 +231,8 @@ function estimateSerializedMessageChars(msg: AgentMessage | undefined): number {
       if (!Array.isArray(content)) return 0;
       let textChars = 0;
       let hasText = false;
+      let thinkingChars = 0;
+      let thinkingCount = 0;
       let toolCallChars = 0;
       let toolCallCount = 0;
       for (const block of content) {
@@ -217,6 +240,9 @@ function estimateSerializedMessageChars(msg: AgentMessage | undefined): number {
         if (block.type === "text" && typeof block.text === "string") {
           hasText = true;
           textChars += block.text.length;
+        } else if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.length > 0) {
+          thinkingCount++;
+          thinkingChars += block.thinking.length + (thinkingCount > 1 ? 1 : 0);
         } else if (block.type === "toolCall") {
           toolCallCount++;
           const nameLen = typeof block.name === "string" ? block.name.length : 0;
@@ -230,10 +256,10 @@ function estimateSerializedMessageChars(msg: AgentMessage | undefined): number {
           }
           toolCallChars += nameLen + 2 + argsLen + (toolCallCount > 1 ? 2 : 0);
         }
-        // Note: Pi's `serializeConversation()` omits `thinking` blocks.
       }
       let total = 0;
-      if (hasText) total += "[Assistant]: ".length + textChars;
+      if (thinkingCount > 0) total += "[Assistant thinking]: ".length + thinkingChars;
+      if (hasText) total += (total > 0 ? 2 : 0) + "[Assistant]: ".length + textChars;
       if (toolCallCount > 0) total += (total > 0 ? 2 : 0) + "[Assistant tool calls]: ".length + toolCallChars;
       return total;
     }
@@ -243,8 +269,8 @@ function estimateSerializedMessageChars(msg: AgentMessage | undefined): number {
 }
 
 /**
- * Estimate the token count of `messages` once serialized by Pi's `convertToLlm` +
- * `serializeConversation`, using `@earendil-works/pi-ai`'s `3.5` chars/token ratio.
+ * Estimate the token count of `messages` once serialized for compaction summarization,
+ * using `@earendil-works/pi-ai`'s `3.5` chars/token ratio.
  */
 export function estimateSerializedConversationTokens(messages: readonly AgentMessage[]): number {
   let chars = 0;
@@ -263,7 +289,8 @@ export function estimateSerializedConversationTokens(messages: readonly AgentMes
 /**
  * Compute the safe conversation input token budget for a single compaction summarization call.
  * Ensures the full prompt (conversation + overhead) stays within `budgetRatio * contextWindow`
- * and preserves output headroom even on smaller context windows after Pi's `clampMaxTokensToContext`.
+ * and preserves meaningful output headroom even on small context windows (e.g., 8k–16k)
+ * after Pi's `clampMaxTokensToContext` subtracts its fixed `4096`-token safety margin.
  */
 export function computeCompactionConversationBudget(
   contextWindow: number,
@@ -275,12 +302,22 @@ export function computeCompactionConversationBudget(
       ? budgetRatio
       : COMPACTION_INPUT_BUDGET_RATIO;
   const ratioCap = Math.floor(contextWindow * safeRatio);
-  const minOutputHeadroom = Math.min(32_768, Math.max(4_096, Math.floor(contextWindow * 0.2)));
-  const headroomCap = contextWindow - PI_CONTEXT_SAFETY_TOKENS - minOutputHeadroom;
-  const maxPromptTokens =
-    headroomCap > 1_024 ? Math.min(ratioCap, headroomCap) : Math.max(512, Math.floor(contextWindow * 0.5));
+  const availableAfterSafety = contextWindow - PI_CONTEXT_SAFETY_TOKENS;
+  let maxPromptTokens: number;
+  if (availableAfterSafety > 0) {
+    // Keep at least half of post-safety room (up to 4096) or 20% of window (up to 32768) for output.
+    const desiredOutput = Math.min(
+      32_768,
+      Math.max(Math.min(4_096, Math.floor(availableAfterSafety * 0.5)), Math.floor(contextWindow * 0.2)),
+    );
+    const clampedOutput = Math.min(desiredOutput, Math.floor(availableAfterSafety * 0.5));
+    const headroomCap = Math.max(0, availableAfterSafety - clampedOutput);
+    maxPromptTokens = Math.min(ratioCap, headroomCap);
+  } else {
+    maxPromptTokens = Math.max(0, Math.floor(contextWindow * 0.5));
+  }
   const overheadTokens = Math.ceil(Math.max(0, overheadChars) / COMPACTION_CHARS_PER_TOKEN);
-  const conversationBudgetTokens = Math.max(256, maxPromptTokens - overheadTokens);
+  const conversationBudgetTokens = Math.max(0, maxPromptTokens - overheadTokens);
   return { maxPromptTokens, overheadTokens, conversationBudgetTokens };
 }
 
@@ -307,10 +344,14 @@ function elideToolCallArguments(args: Record<string, unknown>): { nextArgs: Reco
     } else if (value !== null && typeof value === "object") {
       const serialized = safeJsonStringify(value);
       if (serialized.length > STAGE1_TOOL_CALL_ARG_MAX_CHARS) {
-        const head = sliceSafeHead(serialized, STAGE1_TOOL_CALL_ARG_HEAD_CHARS);
-        const omitted = serialized.length - head.length;
-        const compact = `${head} ... [${omitted} chars elided]`;
-        if (compact.length < serialized.length) {
+        const compact = elideHeadTail(
+          serialized,
+          STAGE1_TOOL_CALL_ARG_MAX_CHARS,
+          STAGE1_TOOL_CALL_ARG_HEAD_CHARS,
+          STAGE1_TOOL_CALL_ARG_TAIL_CHARS,
+          (omitted) => ` ... [${omitted} chars elided] ... `,
+        );
+        if (compact !== serialized) {
           if (!nextArgs) nextArgs = { ...args };
           nextArgs[key] = compact;
           changed = true;
@@ -324,7 +365,8 @@ function elideToolCallArguments(args: Record<string, unknown>): { nextArgs: Reco
 
 /**
  * Stage 1: Copy-on-write mechanical elision of bulky `toolResult`, `toolCall` arguments,
- * `thinking` blocks, and `bashExecution` outputs. Never mutates input message objects.
+ * `thinking` blocks, and `bashExecution` outputs. Retains head/tail excerpts + char-count
+ * markers and never mutates input message objects.
  */
 function runStage1Elision(messages: readonly AgentMessage[]): { messages: AgentMessage[]; elidedBlocks: number } {
   let elidedBlocks = 0;
@@ -370,12 +412,18 @@ function runStage1Elision(messages: readonly AgentMessage[]): { messages: AgentM
           typeof block.thinking === "string" &&
           block.thinking.length > STAGE1_THINKING_MAX_CHARS
         ) {
-          if (!nextContent) nextContent = [...msg.content];
-          nextContent[j] = {
-            ...block,
-            thinking: `[thinking elided for compaction: ${block.thinking.length} chars]`,
-          };
-          elidedBlocks++;
+          const elided = elideHeadTail(
+            block.thinking,
+            STAGE1_THINKING_MAX_CHARS,
+            STAGE1_THINKING_HEAD_CHARS,
+            STAGE1_THINKING_TAIL_CHARS,
+            (omitted) => ` ... [${omitted} chars elided] ... `,
+          );
+          if (elided !== block.thinking) {
+            if (!nextContent) nextContent = [...msg.content];
+            nextContent[j] = { ...block, thinking: elided };
+            elidedBlocks++;
+          }
         } else if (
           block.type === "toolCall" &&
           block.arguments &&
@@ -420,23 +468,28 @@ function runStage1Elision(messages: readonly AgentMessage[]): { messages: AgentM
   return { messages: nextMessages, elidedBlocks };
 }
 
-/** Cap a single text string to `maxChars` (hard-enforcing the upper bound even for tiny limits). */
+/** Cap a single text string so its length is strictly `<= maxChars`. */
 function capTextToMaxChars(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  if (maxChars <= 80) {
-    return `${sliceSafeHead(text, Math.max(16, maxChars - 16))}…[truncated]`;
+  const limit = Math.max(0, Math.floor(maxChars));
+  if (text.length <= limit) return text;
+  if (limit === 0) return "";
+  if (limit <= 80) {
+    const suffix = limit >= 14 ? "…[truncated]" : "…";
+    if (limit <= suffix.length) return sliceSafeHead(text, limit);
+    return `${sliceSafeHead(text, limit - suffix.length)}${suffix}`;
   }
-  const headChars = Math.floor(maxChars * 0.55);
-  const tailChars = Math.floor(maxChars * 0.25);
+  const headChars = Math.floor(limit * 0.55);
+  const tailChars = Math.floor(limit * 0.25);
   const elided = elideHeadTail(
     text,
-    maxChars,
+    limit,
     headChars,
     tailChars,
     (omitted) => `\n[... ${omitted} chars truncated for compaction ...]\n`,
   );
-  if (elided.length <= maxChars) return elided;
-  return `${sliceSafeHead(text, Math.max(16, maxChars - 24))}\n[... truncated ...]`;
+  if (elided.length <= limit) return elided;
+  const fallbackSuffix = "\n[... truncated ...]";
+  return `${sliceSafeHead(text, Math.max(0, limit - fallbackSuffix.length))}${fallbackSuffix}`;
 }
 
 function capMessageTextBlocks(
@@ -453,13 +506,16 @@ function capMessageTextBlocks(
   let cappedBlocks = 0;
 
   if (m.role === "bashExecution" && !m.excludeFromContext) {
+    // Share `maxChars` across command + output so bash messages never double the allowance.
+    const cmdMax = Math.max(0, Math.floor(maxChars * 0.4));
+    const outMax = Math.max(0, maxChars - Math.min(cmdMax, typeof m.command === "string" ? m.command.length : 0));
     let next = m;
-    if (typeof m.command === "string" && m.command.length > maxChars) {
-      next = { ...next, command: capTextToMaxChars(m.command, maxChars) };
+    if (typeof m.command === "string" && m.command.length > cmdMax) {
+      next = { ...next, command: capTextToMaxChars(m.command, cmdMax) };
       cappedBlocks++;
     }
-    if (typeof m.output === "string" && m.output.length > maxChars) {
-      next = { ...next, output: capTextToMaxChars(m.output, maxChars) };
+    if (typeof m.output === "string" && m.output.length > outMax) {
+      next = { ...next, output: capTextToMaxChars(m.output, outMax) };
       cappedBlocks++;
     }
     return { message: next, cappedBlocks };
@@ -488,13 +544,17 @@ function capMessageTextBlocks(
         if (!nextContent) nextContent = [...m.content];
         nextContent[j] = { ...block, text: capTextToMaxChars(block.text, maxChars) };
         cappedBlocks++;
+      } else if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.length > maxChars) {
+        if (!nextContent) nextContent = [...m.content];
+        nextContent[j] = { ...block, thinking: capTextToMaxChars(block.thinking, maxChars) };
+        cappedBlocks++;
       } else if (block.type === "toolCall" && block.arguments && typeof block.arguments === "object") {
         const serialized = safeJsonStringify(block.arguments);
         if (serialized.length > maxChars) {
           if (!nextContent) nextContent = [...m.content];
           nextContent[j] = {
             ...block,
-            arguments: { _truncated: capTextToMaxChars(serialized, Math.max(48, maxChars - 24)) },
+            arguments: { _truncated: capTextToMaxChars(serialized, Math.max(0, maxChars - 24)) },
           };
           cappedBlocks++;
         }
@@ -508,6 +568,83 @@ function capMessageTextBlocks(
   return { message: msg, cappedBlocks: 0 };
 }
 
+/** Collapse any message shape to fit strictly within `maxSerializedChars`. */
+function shrinkMessageToSerializedLimit(
+  msg: AgentMessage,
+  maxSerializedChars: number,
+): { message: AgentMessage | null; capped: boolean } {
+  const limit = Math.max(0, Math.floor(maxSerializedChars));
+  if (estimateSerializedMessageChars(msg) <= limit) {
+    return { message: msg, capped: false };
+  }
+  const m = msg as any;
+  if (!m || typeof m !== "object" || limit < 16) {
+    return { message: null, capped: true };
+  }
+
+  if (m.role === "bashExecution" && !m.excludeFromContext) {
+    const framing = "[User]: Ran ``\n```\n\n```".length;
+    const payloadBudget = Math.max(0, limit - framing);
+    if (payloadBudget === 0) return { message: null, capped: true };
+    const cmdText = typeof m.command === "string" ? m.command : "";
+    const outText = typeof m.output === "string" ? m.output : "";
+    const cmdCap = Math.min(cmdText.length, Math.max(0, Math.floor(payloadBudget * 0.4)));
+    const outCap = Math.max(0, payloadBudget - cmdCap);
+    return {
+      message: {
+        ...m,
+        command: capTextToMaxChars(cmdText, cmdCap),
+        output: capTextToMaxChars(outText, outCap),
+      },
+      capped: true,
+    };
+  }
+
+  if (m.role === "branchSummary" || m.role === "compactionSummary") {
+    const framing = "[User]: ".length + 110;
+    const summaryCap = Math.max(0, limit - framing);
+    if (summaryCap === 0) return { message: null, capped: true };
+    const summary = typeof m.summary === "string" ? m.summary : "";
+    return {
+      message: { ...m, summary: capTextToMaxChars(summary, summaryCap) },
+      capped: true,
+    };
+  }
+
+  const framing = m.role === "assistant" ? "[Assistant]: ".length : m.role === "toolResult" ? "[Tool result]: ".length : "[User]: ".length;
+  const textBudget = Math.max(0, limit - framing);
+  if (textBudget === 0) return { message: null, capped: true };
+
+  if (typeof m.content === "string") {
+    return {
+      message: { ...m, content: capTextToMaxChars(m.content, textBudget) },
+      capped: true,
+    };
+  }
+
+  if (Array.isArray(m.content)) {
+    const joined = m.content
+      .map((b: any) => {
+        if (!b || typeof b !== "object") return "";
+        if (b.type === "text" && typeof b.text === "string") return b.text;
+        if (b.type === "thinking" && typeof b.thinking === "string") return b.thinking;
+        if (b.type === "toolCall") return `${b.name}(${safeJsonStringify(b.arguments)})`;
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+    return {
+      message: {
+        ...m,
+        content: [{ type: "text", text: capTextToMaxChars(joined, textBudget) }],
+      },
+      capped: true,
+    };
+  }
+
+  return { message: null, capped: true };
+}
+
 /**
  * Enforce `budgetTokens` on a mutable compaction message array in place.
  *
@@ -515,20 +652,22 @@ function capMessageTextBlocks(
  * - Stage 1: mechanically elides bulky tool results, tool call arguments, thinking
  *   blocks, and bash outputs.
  * - Stage 2: caps oversized single text blocks and head-trims oldest messages with a
- *   compact omission notice so serialized tokens stay strictly within `budgetTokens`.
+ *   compact omission notice so serialized tokens stay strictly `<= budgetTokens`.
  */
 export function guardCompactionMessages(
   messages: AgentMessage[],
   budgetTokens: number,
+  options: GuardCompactionMessagesOptions = {},
 ): CompactionTargetGuardResult {
+  const safeBudget = Math.max(0, Math.floor(budgetTokens));
   const beforeTokens = estimateSerializedConversationTokens(messages);
-  if (messages.length === 0 || beforeTokens <= budgetTokens) {
+  if (messages.length === 0 || beforeTokens <= safeBudget) {
     return {
       trimmed: false,
       stage: 0,
       beforeTokens,
       afterTokens: beforeTokens,
-      budgetTokens,
+      budgetTokens: safeBudget,
       elidedBlocks: 0,
       cappedBlocks: 0,
       trimmedMessages: 0,
@@ -538,14 +677,14 @@ export function guardCompactionMessages(
   // Stage 1: mechanical elision of bulky toolResult / toolCall / thinking / bashExecution.
   const stage1 = runStage1Elision(messages);
   const afterStage1Tokens = estimateSerializedConversationTokens(stage1.messages);
-  if (afterStage1Tokens <= budgetTokens) {
+  if (afterStage1Tokens <= safeBudget) {
     messages.splice(0, messages.length, ...stage1.messages);
     return {
       trimmed: true,
       stage: 1,
       beforeTokens,
       afterTokens: afterStage1Tokens,
-      budgetTokens,
+      budgetTokens: safeBudget,
       elidedBlocks: stage1.elidedBlocks,
       cappedBlocks: 0,
       trimmedMessages: 0,
@@ -553,7 +692,7 @@ export function guardCompactionMessages(
   }
 
   // Stage 2a: cap giant individual text blocks before dropping any messages.
-  const budgetChars = Math.floor(budgetTokens * COMPACTION_CHARS_PER_TOKEN);
+  const budgetChars = Math.floor(safeBudget * COMPACTION_CHARS_PER_TOKEN);
   const maxBlockChars = Math.max(
     STAGE2_MIN_BLOCK_CHARS,
     Math.min(STAGE2_MAX_BLOCK_CHARS, Math.floor(budgetChars / 4)),
@@ -567,25 +706,32 @@ export function guardCompactionMessages(
   }
 
   const afterCapTokens = estimateSerializedConversationTokens(stage2Capped);
-  if (afterCapTokens <= budgetTokens) {
+  if (afterCapTokens <= safeBudget) {
     messages.splice(0, messages.length, ...stage2Capped);
     return {
       trimmed: true,
       stage: 2,
       beforeTokens,
       afterTokens: afterCapTokens,
-      budgetTokens,
+      budgetTokens: safeBudget,
       elidedBlocks: stage1.elidedBlocks,
       cappedBlocks,
       trimmedMessages: 0,
     };
   }
 
-  // Stage 2b: head-trim oldest messages (preserving any leading standing-project-memory).
+  // Stage 2b: head-trim oldest messages (preserving leading standing-project-memory and,
+  // for split-turn prefixes, the turn-opening user request).
   let prefixEnd = 0;
   while (prefixEnd < stage2Capped.length && isStandingMemoryMessage(stage2Capped[prefixEnd])) {
     prefixEnd++;
   }
+  if (options.preserveTurnOpeningMessage && prefixEnd < stage2Capped.length) {
+    // Preserve the turn-opening message right after standing memory so the split-turn
+    // summarizer retains the original user request.
+    prefixEnd++;
+  }
+
   const preservedPrefix = stage2Capped.slice(0, prefixEnd);
   const trimmable = stage2Capped.slice(prefixEnd);
 
@@ -595,18 +741,23 @@ export function guardCompactionMessages(
     if (c > 0) preservedPrefixChars += (preservedPrefixChars > 0 ? 2 : 0) + c;
   }
 
-  // If even the preserved standing-memory prefix consumes more than half the budget,
-  // cap it so recent conversation messages still have room.
+  // If the preserved prefix consumes more than half the budget, cap its messages proportionally
+  // so recent tail messages still have room.
   const effectivePrefix = preservedPrefix.slice();
   if (effectivePrefix.length > 0 && preservedPrefixChars > Math.floor(budgetChars * 0.5)) {
-    const perPrefixCap = Math.max(120, Math.floor((budgetChars * 0.4) / effectivePrefix.length));
+    const perPrefixLimit = Math.max(0, Math.floor((budgetChars * 0.45) / effectivePrefix.length));
     preservedPrefixChars = 0;
     for (let i = 0; i < effectivePrefix.length; i++) {
-      const res = capMessageTextBlocks(effectivePrefix[i], perPrefixCap);
-      effectivePrefix[i] = res.message;
-      cappedBlocks += res.cappedBlocks;
-      const c = estimateSerializedMessageChars(effectivePrefix[i]);
-      if (c > 0) preservedPrefixChars += (preservedPrefixChars > 0 ? 2 : 0) + c;
+      const shrunk = shrinkMessageToSerializedLimit(effectivePrefix[i], perPrefixLimit);
+      if (shrunk.capped) cappedBlocks++;
+      if (shrunk.message) {
+        effectivePrefix[i] = shrunk.message;
+        const c = estimateSerializedMessageChars(effectivePrefix[i]);
+        if (c > 0) preservedPrefixChars += (preservedPrefixChars > 0 ? 2 : 0) + c;
+      } else {
+        effectivePrefix.splice(i, 1);
+        i--;
+      }
     }
   }
 
@@ -623,7 +774,7 @@ export function guardCompactionMessages(
     const msgChars = trimmableChars[i];
     const sep = firstKeptIdx < trimmable.length && msgChars > 0 ? 2 : 0;
     if (firstKeptIdx === trimmable.length) {
-      // Always keep at least the newest message; Step 2c caps it if it alone exceeds budget.
+      // Keep at least the newest message when trimmable is non-empty; Stage 2c enforces strict budget.
       firstKeptIdx = i;
       keptChars = msgChars;
       continue;
@@ -635,7 +786,7 @@ export function guardCompactionMessages(
     keptChars += sep + msgChars;
   }
 
-  const trimmedMessages = firstKeptIdx;
+  let trimmedMessages = firstKeptIdx;
   let omittedChars = 0;
   for (let i = 0; i < firstKeptIdx; i++) {
     omittedChars += trimmableChars[i];
@@ -655,41 +806,57 @@ export function guardCompactionMessages(
   const keptTail = trimmable.slice(firstKeptIdx);
   finalMessages.push(...keptTail);
 
-  // Stage 2c: final hard-cap safeguard when a single kept message (e.g. many text/toolCall
-  // blocks in one message) still pushes the payload over `budgetTokens`.
+  // Stage 2c: strict enforcement loop guaranteeing `afterTokens <= safeBudget` for EVERY
+  // message shape (including bashExecution, multi-block assistant messages, and tiny budgets).
   let afterTokens = estimateSerializedConversationTokens(finalMessages);
-  if (afterTokens > budgetTokens && finalMessages.length > 0) {
-    const targetIdx = finalMessages.length - 1;
-    const otherMessages = finalMessages.slice(0, targetIdx);
-    const otherTokens = estimateSerializedConversationTokens(otherMessages);
-    const remainingChars = Math.max(64, Math.floor((budgetTokens - otherTokens) * COMPACTION_CHARS_PER_TOKEN) - 48);
-    const targetMsg = finalMessages[targetIdx] as any;
-    const blockCount = Array.isArray(targetMsg?.content) ? Math.max(1, targetMsg.content.length) : 1;
-    const perBlockMax = Math.max(48, Math.floor(remainingChars / blockCount));
-    const capped = capMessageTextBlocks(targetMsg, perBlockMax);
-    finalMessages[targetIdx] = capped.message;
-    cappedBlocks += capped.cappedBlocks;
-    afterTokens = estimateSerializedConversationTokens(finalMessages);
+  if (afterTokens > safeBudget) {
+    // 1. Shrink or drop the newest kept message so it fits the remaining allowance.
+    if (finalMessages.length > 0) {
+      const targetIdx = finalMessages.length - 1;
+      const otherChars = Math.max(
+        0,
+        estimateSerializedConversationTokens(finalMessages.slice(0, targetIdx)) * COMPACTION_CHARS_PER_TOKEN,
+      );
+      const remainingChars = Math.max(0, budgetChars - otherChars - (targetIdx > 0 ? 2 : 0));
+      const shrunk = shrinkMessageToSerializedLimit(finalMessages[targetIdx], remainingChars);
+      if (shrunk.capped) cappedBlocks++;
+      if (shrunk.message) {
+        finalMessages[targetIdx] = shrunk.message;
+      } else {
+        finalMessages.splice(targetIdx, 1);
+        trimmedMessages++;
+      }
+      afterTokens = estimateSerializedConversationTokens(finalMessages);
+    }
 
-    // Extreme fallback: collapse multi-block oversized final message into one capped text block.
-    if (afterTokens > budgetTokens && Array.isArray((finalMessages[targetIdx] as any)?.content)) {
-      const m = finalMessages[targetIdx] as any;
-      const joined = m.content
-        .map((b: any) =>
-          b?.type === "text" && typeof b.text === "string"
-            ? b.text
-            : b?.type === "toolCall"
-              ? `${b.name}(${safeJsonStringify(b.arguments)})`
-              : "",
-        )
-        .filter(Boolean)
-        .join("\n");
-      const hardCap = Math.max(48, remainingChars - 24);
-      finalMessages[targetIdx] = {
-        ...m,
-        content: [{ type: "text", text: capTextToMaxChars(joined, hardCap) }],
-      };
-      cappedBlocks++;
+    // 2. If still over budget (e.g. preserved prefix + notice exceed a tiny budget), shrink
+    //    or drop notices and preserved prefix messages until strictly within `safeBudget`.
+    while (afterTokens > safeBudget && finalMessages.length > 0) {
+      const noticeIdx = finalMessages.findIndex(isGuardNoticeMessage);
+      if (noticeIdx !== -1 && finalMessages.length > 1) {
+        finalMessages.splice(noticeIdx, 1);
+        afterTokens = estimateSerializedConversationTokens(finalMessages);
+        continue;
+      }
+      const perMessageLimit = Math.floor(Math.max(0, budgetChars - (finalMessages.length - 1) * 2) / finalMessages.length);
+      let reducedAny = false;
+      for (let i = finalMessages.length - 1; i >= 0; i--) {
+        if (estimateSerializedMessageChars(finalMessages[i]) <= perMessageLimit) continue;
+        const shrunk = shrinkMessageToSerializedLimit(finalMessages[i], perMessageLimit);
+        if (shrunk.capped) cappedBlocks++;
+        if (shrunk.message && estimateSerializedMessageChars(shrunk.message) < estimateSerializedMessageChars(finalMessages[i])) {
+          finalMessages[i] = shrunk.message;
+          reducedAny = true;
+        } else {
+          finalMessages.splice(i, 1);
+          trimmedMessages++;
+          reducedAny = true;
+        }
+      }
+      if (!reducedAny) {
+        finalMessages.shift();
+        trimmedMessages++;
+      }
       afterTokens = estimateSerializedConversationTokens(finalMessages);
     }
   }
@@ -700,7 +867,7 @@ export function guardCompactionMessages(
     stage: 2,
     beforeTokens,
     afterTokens,
-    budgetTokens,
+    budgetTokens: safeBudget,
     elidedBlocks: stage1.elidedBlocks,
     cappedBlocks,
     trimmedMessages,
@@ -736,21 +903,36 @@ export function guardCompactionPreparation(
   const customInstructionsLen = typeof opts.customInstructions === "string" ? opts.customInstructions.length : 0;
   let previousSummaryTrimmed = false;
 
-  // Guard abnormally large previousSummary from consuming > 50% of the safe prompt ceiling.
-  if (typeof preparation.previousSummary === "string" && preparation.previousSummary.length > 0) {
-    const baseBudget = computeCompactionConversationBudget(contextWindow, 0, budgetRatio);
-    const maxPrevSummaryChars = Math.floor(baseBudget.maxPromptTokens * 0.4 * COMPACTION_CHARS_PER_TOKEN);
-    const prevSummaryTokens = Math.ceil(preparation.previousSummary.length / COMPACTION_CHARS_PER_TOKEN);
-    if (prevSummaryTokens > Math.floor(baseBudget.maxPromptTokens * 0.5) && maxPrevSummaryChars >= 400) {
-      preparation.previousSummary = capTextToMaxChars(preparation.previousSummary, maxPrevSummaryChars);
-      previousSummaryTrimmed = true;
-    }
-  }
-
-  const previousSummaryLen = typeof preparation.previousSummary === "string" ? preparation.previousSummary.length : 0;
+  const hasMessagesToSummarize =
+    Array.isArray(preparation.messagesToSummarize) && preparation.messagesToSummarize.length > 0;
 
   let messagesResult: CompactionTargetGuardResult | undefined;
-  if (Array.isArray(preparation.messagesToSummarize) && preparation.messagesToSummarize.length > 0) {
+  if (hasMessagesToSummarize) {
+    // Only cap `previousSummary` when a history summarization LLM call will actually send it.
+    // On split turns with empty `messagesToSummarize`, Pi preserves `previousSummary` verbatim
+    // without passing it to an LLM call.
+    if (typeof preparation.previousSummary === "string" && preparation.previousSummary.length > 0) {
+      const baseBudget = computeCompactionConversationBudget(contextWindow, 0, budgetRatio);
+      const maxPrevSummaryTokens = Math.floor(baseBudget.maxPromptTokens * 0.4);
+      const maxPrevSummaryChars = Math.floor(maxPrevSummaryTokens * COMPACTION_CHARS_PER_TOKEN);
+      const beforeSummaryTokens = Math.ceil(preparation.previousSummary.length / COMPACTION_CHARS_PER_TOKEN);
+      if (beforeSummaryTokens > Math.floor(baseBudget.maxPromptTokens * 0.5) && maxPrevSummaryChars >= 400) {
+        preparation.previousSummary = capTextToMaxChars(preparation.previousSummary, maxPrevSummaryChars);
+        const afterSummaryTokens = Math.ceil(preparation.previousSummary.length / COMPACTION_CHARS_PER_TOKEN);
+        previousSummaryTrimmed = true;
+        log.info("compaction_guard_trimmed", {
+          reason: opts.reason,
+          target: "previousSummary",
+          stage: 2,
+          beforeTokens: beforeSummaryTokens,
+          afterTokens: afterSummaryTokens,
+          budgetTokens: maxPrevSummaryTokens,
+          contextWindow,
+        });
+      }
+    }
+
+    const previousSummaryLen = typeof preparation.previousSummary === "string" ? preparation.previousSummary.length : 0;
     const budget = computeCompactionConversationBudget(
       contextWindow,
       SUMMARIZATION_OVERHEAD_CHARS + previousSummaryLen + customInstructionsLen,
@@ -793,7 +975,9 @@ export function guardCompactionPreparation(
       TURN_PREFIX_OVERHEAD_CHARS + customInstructionsLen,
       budgetRatio,
     );
-    turnPrefixResult = guardCompactionMessages(preparation.turnPrefixMessages, budget.conversationBudgetTokens);
+    turnPrefixResult = guardCompactionMessages(preparation.turnPrefixMessages, budget.conversationBudgetTokens, {
+      preserveTurnOpeningMessage: true,
+    });
     if (turnPrefixResult.trimmed) {
       log.info("compaction_guard_trimmed", {
         reason: opts.reason,
