@@ -6,7 +6,7 @@
 import { spawnSync } from "node:child_process";
 import path, { dirname, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import { isToolCallEventType, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createLogger } from "../shared/logger.js";
 import { READ_ONLY_LOCAL_ANNOTATIONS, TOOL_NAMESPACES } from "../shared/tool-namespaces.js";
@@ -29,7 +29,11 @@ import {
 import {
   clearCwdBoundarySessionGrants,
   evaluateCwdBoundaryAccess,
+  type LoadedSkillFilePin,
+  pinLoadedSkillFiles,
+  renderPinnedSkillReadResult,
   syncExistingOutsideSymlinksToAllowlist,
+  verifyLoadedSkillPinTarget,
 } from "./cwd-boundary.js";
 import { executeAction, loadEnforcedEntries, matchBashCommand, matchToolCall } from "./enforcement-rules.js";
 import {
@@ -49,7 +53,10 @@ import {
   isProtectedApprovalKeyPath,
   loadRestrictedFolders,
   normalizeToolPath,
+  resolveCanonicalPath,
 } from "./restricted-folders.js";
+import { createSecretVault } from "./secret-obfuscation.js";
+import { skillsFromCommands } from "./skill-maintenance.js";
 import { getProjectStateDbPath } from "./state-db.js";
 import { evaluateToolPermissions, forgetToolHostApprovals } from "./tool-permissions.js";
 import { resolveWorktreeRoot } from "./utils.js";
@@ -76,14 +83,73 @@ function sessionIdOf(ctx: any): string | null {
   }
 }
 
-export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): void {
+export interface RegisterEnforcementOptions {
+  /** Optional secret-obfuscation adapter so pinned skill read results stay redacted when secret_obfuscation is enabled. */
+  obfuscateToolResult?: (
+    content: readonly { type: "text"; text: string }[],
+    ctx: any,
+  ) => Array<{ type: string; text?: string }>;
+}
+
+export function registerEnforcement(
+  pi: ExtensionAPI,
+  inContainer?: boolean,
+  options?: RegisterEnforcementOptions,
+): void {
   // #968 part B: enforcement prompts (dangerous-command approvals, trailer
   // selection) are bridged — answerable from TUI or pidash browser, first
   // answer wins, same enforcement semantics either way.
   const bridgedUi = createBridgedUi(pi);
+  let pinnedLoadedSkills: LoadedSkillFilePin[] | undefined;
+  const pinnedSkillReads = new Map<string, LoadedSkillFilePin>();
+  const obfuscatePinnedContent = (
+    content: Array<{ type: "text"; text: string }>,
+    ctx: any,
+  ): Array<{ type: "text"; text: string }> => {
+    if (options?.obfuscateToolResult) {
+      return options.obfuscateToolResult(content, ctx) as Array<{ type: "text"; text: string }>;
+    }
+    if (getSetting(ctx.cwd, "secret_obfuscation")) {
+      const fallbackVault = createSecretVault({
+        cwd: ctx.cwd,
+        sessionId: sessionIdOf(ctx),
+        persistDynamicMappings: true,
+        log,
+      });
+      return fallbackVault.obfuscateToolResult(content).content as Array<{ type: "text"; text: string }>;
+    }
+    return content;
+  };
 
   pi.on("session_start", (_event, ctx) => {
     cachedTrailerSelection = null;
+    pinnedSkillReads.clear();
+    // Pin loaded skill file identities at discovery time (verifying frontmatter name +
+    // description against Pi's in-memory command registry via one open fd) so pre- or
+    // post-discovery symlink retargeting cannot bypass the outside_cwd_access guard (#1753).
+    if (typeof pi.getCommands === "function") {
+      try {
+        const commands = pi.getCommands();
+        const cmdDescByPath = new Map<string, string>();
+        for (const cmd of commands) {
+          if (cmd.source === "skill" && typeof cmd.sourceInfo?.path === "string" && typeof cmd.description === "string") {
+            cmdDescByPath.set(resolve(cmd.sourceInfo.path), cmd.description);
+          }
+        }
+        const pinInputs = skillsFromCommands(commands)
+          .map((s) => ({ filePath: s.filePath, name: s.name, description: cmdDescByPath.get(s.filePath) }))
+          .filter(
+            (entry): entry is { filePath: string; name: string; description: string } =>
+              typeof entry.description === "string" && entry.description.trim() !== "",
+          );
+        pinnedLoadedSkills = pinLoadedSkillFiles(pinInputs, ctx.cwd, undefined, parseFrontmatter);
+      } catch (err) {
+        pinnedLoadedSkills = undefined;
+        log.warn("cwd_boundary_loaded_skills_pin_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     // Prime the monotonic restricted_folders floor at session start before any tool runs.
     loadRestrictedFolders(ctx.cwd);
     if (ctx.hasUI && process.env.NODE_TEST_CONTEXT === undefined) {
@@ -127,6 +193,8 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
   // the extension while the same session keeps running, and the store lives
   // on globalThis precisely so the grants survive that.
   pi.on("session_shutdown", (event: any, ctx: any) => {
+    pinnedLoadedSkills = undefined;
+    pinnedSkillReads.clear();
     if (event?.reason === "reload") return;
     const sessionId = sessionIdOf(ctx);
     clearDangerousSessionApprovals(sessionId);
@@ -333,13 +401,22 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
 
     // Working-directory boundary guard (`outside_cwd_access`, issue #1732).
     // Runs strictly AFTER restricted_folders and BEFORE tool_permissions so user tool rules can never weaken it.
+    let matchedPinnedSkillRead: LoadedSkillFilePin | null = null;
+    const toolCallId = typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null;
     if (eventToolName) {
       const cwdBoundaryDecision = await evaluateCwdBoundaryAccess({
         toolName: eventToolName,
         input: toolPermInput,
         cwd: ctx.cwd,
-        toolCallId: typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null,
+        toolCallId,
         sessionId: sessionIdOf(ctx),
+        loadedSkillPins: eventToolName === "read" ? pinnedLoadedSkills : undefined,
+        onMatchedLoadedSkillPin:
+          eventToolName === "read"
+            ? (pin) => {
+                matchedPinnedSkillRead = pin;
+              }
+            : undefined,
         ui,
       });
       if (cwdBoundaryDecision) return withAfkDeferredNote(cwdBoundaryDecision);
@@ -359,6 +436,30 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       if (permDecision) return withAfkDeferredNote(permDecision);
     }
 
+    // Re-verify any pinned symlinked skill read right before `read` opens the file (closing
+    // TOCTOU across any async tool_permissions prompt), bind the input directly to the pinned
+    // canonical path, and register the call for post-read content + identity verification in `tool_result`.
+    if (matchedPinnedSkillRead && isToolCallEventType("read", event)) {
+      const pin: LoadedSkillFilePin = matchedPinnedSkillRead;
+      const cleanReadPath = typeof event.input.path === "string" ? normalizeToolPath(event.input.path) : "";
+      const recheckedCanon = cleanReadPath ? resolveCanonicalPath(cleanReadPath, ctx.cwd) : "";
+      if (recheckedCanon !== pin.canonicalTarget || !verifyLoadedSkillPinTarget(pin)) {
+        log.warn("cwd_boundary_pinned_skill_changed_before_read", {
+          filePath: pin.filePath,
+          pinnedTarget: pin.canonicalTarget,
+          recheckedCanon,
+        });
+        return withAfkDeferredNote({
+          block: true,
+          reason: `⛔ Outside working directory access is denied: pinned skill file changed before read (${pin.filePath}).`,
+        });
+      }
+      event.input.path = pin.canonicalTarget;
+      if (toolCallId) {
+        pinnedSkillReads.set(toolCallId, pin);
+      }
+    }
+
     if (pendingBashDecision && isToolCallEventType("bash", event)) {
       if (pendingBashDecision.stripTimeout) {
         delete event.input.timeout;
@@ -372,7 +473,39 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
 
   // ── Memory-based enforcement (tool_result hook) ───────────────────
   pi.on("tool_result", async (event, ctx) => {
-    if (process.env.PI_SUBAGENT_CHILD === "1") return;
+    let pinnedOverride:
+      | { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown>; isError: boolean }
+      | undefined;
+    const resultCallId = typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null;
+    if (resultCallId && pinnedSkillReads.has(resultCallId)) {
+      const pin = pinnedSkillReads.get(resultCallId)!;
+      pinnedSkillReads.delete(resultCallId);
+      if (!verifyLoadedSkillPinTarget(pin)) {
+        log.warn("cwd_boundary_pinned_skill_changed_during_read", {
+          toolCallId: resultCallId,
+          filePath: pin.filePath,
+          canonicalTarget: pin.canonicalTarget,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `⛔ Outside working directory read blocked: pinned skill file changed during read (${pin.filePath}).`,
+            },
+          ],
+          details: { blocked: true, reason: "pinned_skill_changed" },
+          isError: true,
+        };
+      }
+      // Always serve the verified slice directly from pin.contentText and replace details
+      // so no unpinned bytes, digits, or metadata from the disk read can reach the model or PiDash.
+      // Re-run secret obfuscation over the pinned slice so redacted secrets stay redacted in
+      // session history and PiDash even though secret-obfuscation ran before enforcement.
+      const rendered = renderPinnedSkillReadResult(pin, (event as any).input);
+      pinnedOverride = { ...rendered, content: obfuscatePinnedContent(rendered.content, ctx) };
+    }
+
+    if (process.env.PI_SUBAGENT_CHILD === "1") return pinnedOverride;
 
     const toolName = (event as any).toolName as string;
     const input = (event as any).input || {};
@@ -382,12 +515,12 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       entries = loadEnforcedEntries(ctx.cwd, (ctx as any).sessionManager?.getSessionId?.());
     } catch (e: any) {
       log.debug("enforcement: loadEnforcedEntries failed:", e?.message?.slice(0, 100));
-      return;
+      return pinnedOverride;
     }
     log.info("enforcement_loaded", entries.length);
-    if (entries.length === 0) return;
+    if (entries.length === 0) return pinnedOverride;
 
-    const isToolCallError = (event as any).isError === true;
+    const isToolCallError = pinnedOverride ? pinnedOverride.isError : (event as any).isError === true;
     if (isToolCallError && (toolName === "edit" || toolName === "write") && input?.path) {
       failedFileEditSkipMessage(toolName, input.path);
     }
@@ -465,15 +598,15 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       }
     }
 
-    if (matches.length === 0) return;
+    if (matches.length === 0) return pinnedOverride;
 
-    const currentContent = (event as any).content || [];
-    const appendMessages: Array<{ type: string; text: string }> = [];
+    const currentContent = pinnedOverride ? pinnedOverride.content : (event as any).content || [];
+    const appendMessages: Array<{ type: "text"; text: string }> = [];
 
     for (const { rule } of matches) {
       if (rule.action === "block") continue;
 
-      if (rule.action === "run_after" && rule.actionCommand && !(event as any).isError) {
+      if (rule.action === "run_after" && rule.actionCommand && !isToolCallError) {
         const result = executeAction(rule.actionCommand, ctx.cwd);
         if (result.success) {
           appendMessages.push({
@@ -498,10 +631,18 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     }
 
     if (appendMessages.length > 0) {
-      return {
-        content: [...currentContent, ...appendMessages],
-      };
+      const safeAppend = obfuscatePinnedContent(appendMessages, ctx);
+      return pinnedOverride
+        ? {
+            content: [...currentContent, ...safeAppend],
+            details: pinnedOverride.details,
+            isError: pinnedOverride.isError,
+          }
+        : {
+            content: [...currentContent, ...safeAppend],
+          };
     }
+    return pinnedOverride;
   });
 
   // ── Review state tracking (edit/write detection) ────────────────────

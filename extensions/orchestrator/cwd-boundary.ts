@@ -14,9 +14,21 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
@@ -69,6 +81,10 @@ export interface EvaluateCwdBoundaryInput {
   boundaryRoot?: string;
   /** Optional explicit allowlists override for unit tests (defaults to settings layers). */
   allowlists?: OutsideCwdAllowlists;
+  /** Optional skill file identity pins captured from Pi's loaded skill registry at `session_start`. */
+  loadedSkillPins?: readonly LoadedSkillFilePin[];
+  /** Optional callback invoked when a `read` exemption is granted via a `LoadedSkillFilePin` (avoids re-lookup races). */
+  onMatchedLoadedSkillPin?: (pin: LoadedSkillFilePin) => void;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   log?: Logger;
@@ -620,6 +636,280 @@ const PI_CONFIG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", ".
 const PI_BASH_SPILL_LOG_RE = /^\/tmp\/pi-bash-[^/]+\.log$/;
 const SAFE_DEV_PATH_RE = /^\/dev\/(null|stdin|stdout|stderr|zero|urandom|random|fd\/\d+)$/;
 
+export interface LoadedSkillPinInput {
+  filePath: string;
+  /** Exact skill name Pi loaded (without `skill:` prefix). */
+  name?: string;
+  /** Exact description string Pi parsed from frontmatter during discovery. */
+  description?: string;
+}
+
+export type FrontmatterParserFn = (content: string) => { frontmatter: Record<string, unknown> };
+
+export interface LoadedSkillFilePin {
+  /** Lexical skill path as loaded by Pi (`sourceInfo.path`). */
+  filePath: string;
+  /** Canonical parent directory pinned when Pi discovered the skill. */
+  parentCanonical?: string;
+  /** Canonical file target pinned when Pi discovered the skill. */
+  canonicalTarget: string;
+  /** POSIX device + inode + size + content hash + exact UTF-8 text pinned when Pi discovered the skill. */
+  dev?: number;
+  ino?: number;
+  size?: number;
+  contentSha256?: string;
+  contentText?: string;
+}
+
+const MAX_PINNED_SKILL_FILE_BYTES = 1024 * 1024;
+const PINNED_OPEN_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+
+function readPinnedFileSnapshot(
+  filePath: string,
+): { dev: number; ino: number; size: number; content: Buffer; contentSha256: string } | null {
+  let fd: number | null = null;
+  try {
+    // Open non-blocking with O_NOFOLLOW so a FIFO/named pipe without a writer never stalls
+    // the event loop before fstatSync rejects non-regular files (#1753).
+    fd = openSync(filePath, PINNED_OPEN_FLAGS);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_PINNED_SKILL_FILE_BYTES) return null;
+    const content = readFileSync(fd);
+    if (content.length !== st.size) return null;
+    const contentSha256 = createHash("sha256").update(content).digest("hex");
+    return { dev: st.dev, ino: st.ino, size: st.size, content, contentSha256 };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+/**
+ * Verify that `pin.canonicalTarget` still refers to the exact file identity (`dev`, `ino`,
+ * `size`, `contentSha256`) captured when Pi loaded the skill (#1753).
+ */
+export function verifyLoadedSkillPinTarget(pin: LoadedSkillFilePin): boolean {
+  const snap = readPinnedFileSnapshot(pin.canonicalTarget);
+  if (!snap) return false;
+  if (pin.dev !== undefined && snap.dev !== pin.dev) return false;
+  if (pin.ino !== undefined && snap.ino !== pin.ino) return false;
+  if (pin.size !== undefined && snap.size !== pin.size) return false;
+  if (pin.contentSha256 !== undefined && snap.contentSha256 !== pin.contentSha256) return false;
+  return true;
+}
+
+const PINNED_READ_MAX_LINES = 2000;
+const PINNED_READ_MAX_BYTES = 50 * 1024;
+
+/**
+ * Render a `read` tool result strictly from the in-memory UTF-8 text pinned at skill
+ * discovery (`pin.contentText`), discarding all bytes and details produced by Pi's disk
+ * read so swap-and-restore TOCTOU can never leak unpinned text, digits, or metadata (#1753).
+ */
+export function renderPinnedSkillReadResult(
+  pin: LoadedSkillFilePin,
+  input?: Record<string, unknown>,
+): { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown>; isError: boolean } {
+  if (typeof pin.contentText !== "string") {
+    return {
+      content: [
+        {
+          type: "text",
+          text: `⛔ Outside working directory read blocked: pinned skill text unavailable (${pin.filePath}).`,
+        },
+      ],
+      details: { blocked: true, reason: "pinned_skill_missing_text" },
+      isError: true,
+    };
+  }
+
+  const allLines = pin.contentText.split("\n");
+  const totalFileLines = allLines.length;
+  const rawOffset = typeof input?.offset === "number" && Number.isFinite(input.offset) ? input.offset : undefined;
+  const rawLimit = typeof input?.limit === "number" && Number.isFinite(input.limit) ? input.limit : undefined;
+  const startLine = rawOffset ? Math.max(0, Math.floor(rawOffset) - 1) : 0;
+  if (startLine >= totalFileLines) {
+    return {
+      content: [{ type: "text", text: `Offset ${rawOffset} is beyond end of file (${totalFileLines} lines total)` }],
+      details: { pinnedSkill: true },
+      isError: true,
+    };
+  }
+
+  const endLine =
+    rawLimit === undefined ? totalFileLines : Math.min(startLine + Math.max(0, Math.floor(rawLimit)), totalFileLines);
+  const selected = allLines.slice(startLine, endLine);
+
+  const outputLines: string[] = [];
+  let bytes = 0;
+  let truncatedBy: "lines" | "bytes" | null = null;
+  for (let i = 0; i < selected.length; i++) {
+    if (i >= PINNED_READ_MAX_LINES) {
+      truncatedBy = "lines";
+      break;
+    }
+    const line = selected[i]!;
+    const lineBytes = Buffer.byteLength(line, "utf8") + (i > 0 ? 1 : 0);
+    if (bytes + lineBytes > PINNED_READ_MAX_BYTES) {
+      truncatedBy = "bytes";
+      break;
+    }
+    outputLines.push(line);
+    bytes += lineBytes;
+  }
+
+  const startLineDisplay = startLine + 1;
+  let text = outputLines.join("\n");
+  if (truncatedBy === "bytes" && outputLines.length === 0) {
+    const firstLineBytes = Buffer.byteLength(selected[0]!, "utf8");
+    text = `[Line ${startLineDisplay} is ${firstLineBytes}B, exceeds 50.0KB limit.]`;
+  } else if (truncatedBy !== null) {
+    const endLineDisplay = startLineDisplay + outputLines.length - 1;
+    const nextOffset = endLineDisplay + 1;
+    text +=
+      truncatedBy === "lines"
+        ? `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`
+        : `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (50.0KB limit). Use offset=${nextOffset} to continue.]`;
+  } else if (endLine < totalFileLines) {
+    const remaining = totalFileLines - endLine;
+    const nextOffset = endLine + 1;
+    text += `\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
+  }
+
+  return {
+    content: [{ type: "text", text }],
+    details: { pinnedSkill: true },
+    isError: false,
+  };
+}
+
+/**
+ * Snapshot canonical target, POSIX file identity (`dev`/`ino`/`size`), and SHA-256 content
+ * digest for skill files loaded by Pi at `session_start`. When `parseFrontmatterFn` and
+ * `description`/`name` metadata are provided, parses the exact bytes read from the open fd
+ * and refuses to pin any file whose manifest no longer matches what Pi loaded (#1753).
+ */
+export function pinLoadedSkillFiles(
+  entries: ReadonlyArray<string | LoadedSkillPinInput>,
+  cwd: string,
+  homeDir = homedir(),
+  parseFrontmatterFn?: FrontmatterParserFn,
+): LoadedSkillFilePin[] {
+  const pins: LoadedSkillFilePin[] = [];
+  for (const rawEntry of entries) {
+    const entry: LoadedSkillPinInput = typeof rawEntry === "string" ? { filePath: rawEntry } : rawEntry;
+    if (!entry || typeof entry.filePath !== "string" || entry.filePath.trim() === "") continue;
+    const lexical = resolve(cwd, expandHomePath(entry.filePath, homeDir));
+    try {
+      const canon = resolveCanonicalPath(lexical, cwd, homeDir);
+      const snap = readPinnedFileSnapshot(canon);
+      if (!snap) continue;
+      if (parseFrontmatterFn && entry.description !== undefined) {
+        let frontmatter: Record<string, unknown>;
+        try {
+          ({ frontmatter } = parseFrontmatterFn(snap.content.toString("utf8")));
+        } catch {
+          defaultLog.warn("loaded_skill_pin_frontmatter_parse_failed", { filePath: lexical, canonicalTarget: canon });
+          continue;
+        }
+        if (typeof frontmatter.description !== "string" || frontmatter.description !== entry.description) {
+          defaultLog.warn("loaded_skill_pin_description_mismatch", { filePath: lexical, canonicalTarget: canon });
+          continue;
+        }
+        if (entry.name !== undefined) {
+          const parsedName =
+            typeof frontmatter.name === "string" && frontmatter.name.trim() !== ""
+              ? frontmatter.name
+              : basename(dirname(lexical));
+          if (parsedName !== entry.name) {
+            defaultLog.warn("loaded_skill_pin_name_mismatch", {
+              filePath: lexical,
+              expected: entry.name,
+              actual: parsedName,
+            });
+            continue;
+          }
+        }
+      }
+      const parentCanonical = resolveCanonicalPath(dirname(lexical), cwd, homeDir);
+      pins.push({
+        filePath: lexical,
+        parentCanonical,
+        canonicalTarget: canon,
+        dev: snap.dev,
+        ino: snap.ino,
+        size: snap.size,
+        contentSha256: snap.contentSha256,
+        contentText: snap.content.toString("utf8"),
+      });
+    } catch {
+      continue;
+    }
+  }
+  return pins;
+}
+
+/**
+ * Find and verify a matching `LoadedSkillFilePin` for a symlinked terminal file under a
+ * skill root without ever re-resolving the registered symlink at authorization time (#1753).
+ */
+export function matchLoadedSkillFilePin(
+  lexicalAbs: string,
+  canonicalTarget: string,
+  baseCwd: string,
+  homeDir: string,
+  loadedSkillPins?: readonly LoadedSkillFilePin[],
+): LoadedSkillFilePin | null {
+  if (!loadedSkillPins || loadedSkillPins.length === 0) return null;
+  const reqBase = basename(lexicalAbs);
+  const reqParentCanon = resolveCanonicalPath(dirname(lexicalAbs), baseCwd, homeDir);
+  for (const pin of loadedSkillPins) {
+    if (!pin || typeof pin.filePath !== "string" || typeof pin.canonicalTarget !== "string") continue;
+    const loadedLexical = resolve(baseCwd, expandHomePath(pin.filePath, homeDir));
+    if (basename(loadedLexical) !== reqBase) continue;
+    const pinParent = pin.parentCanonical ?? resolveCanonicalPath(dirname(loadedLexical), baseCwd, homeDir);
+    if (pinParent !== reqParentCanon) continue;
+    if (pin.canonicalTarget !== canonicalTarget) continue;
+    if (!verifyLoadedSkillPinTarget(pin)) continue;
+    return pin;
+  }
+  return null;
+}
+
+function hasSkillManifest(dirPath: string): boolean {
+  try {
+    return statSync(join(dirPath, "SKILL.md")).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when `dirPath` resolves to a directory containing a `SKILL.md` regular file
+ * whose canonical path stays inside that directory (prevents spoofing a skill dir
+ * with a `SKILL.md` symlink pointing elsewhere).
+ */
+function isSkillDirectory(dirPath: string, baseCwd: string, homeDir: string): boolean {
+  try {
+    const canonDir = resolveCanonicalPath(dirPath, baseCwd, homeDir);
+    if (!statSync(canonDir).isDirectory()) return false;
+    const manifestPath = join(canonDir, "SKILL.md");
+    if (!statSync(manifestPath).isFile()) return false;
+    const canonManifest = resolveCanonicalPath(manifestPath, baseCwd, homeDir);
+    return isPathInsideFolder(canonManifest, canonDir);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Read-only Pi internal paths exempt ONLY for the `read` tool so installed skills,
  * Pi harness docs, and truncated tool-output spill logs remain usable under `deny`/`ask`.
@@ -629,39 +919,140 @@ export function isReadOnlyPiInternalPath(
   canonicalTarget: string,
   env: NodeJS.ProcessEnv = process.env,
   homeDir = homedir(),
+  rawCleanPath?: string,
+  cwd?: string,
+  loadedSkillPins?: readonly LoadedSkillFilePin[],
+  onMatchedLoadedSkillPin?: (pin: LoadedSkillFilePin) => void,
 ): boolean {
   if (PI_BASH_SPILL_LOG_RE.test(canonicalTarget)) return true;
 
   const agentDir = (env.PI_CODING_AGENT_DIR || "").trim() || join(homeDir, ".pi", "agent");
+  const lexicalAgentDir = resolve(homeDir, expandHomePath(agentDir, homeDir));
   const canonAgentDir = resolveCanonicalPath(agentDir, homeDir, homeDir);
+  const lexicalHome = resolve(homeDir);
   const canonHome = resolveCanonicalPath(homeDir, homeDir, homeDir);
 
   const canonPiConfigRoot = resolveCanonicalPath(PI_CONFIG_ROOT, PI_CONFIG_ROOT, homeDir);
-  const allowedReadRoots = [
-    join(canonAgentDir, "skills"),
-    join(canonAgentDir, "git"),
-    join(canonAgentDir, "install"),
-    join(canonAgentDir, "npm", "node_modules", "pi-orchestrator-config", "skills"),
-    join(canonAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
-    join(canonAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
-    join(canonHome, ".agents", "skills"),
-    join(canonPiConfigRoot, "skills"),
-    join(canonPiConfigRoot, "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
-    join(canonPiConfigRoot, "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
+  const baseCwd = cwd ?? homeDir;
+  const lexicalAbs = rawCleanPath ? resolve(baseCwd, expandHomePath(rawCleanPath, homeDir)) : null;
+
+  const symlinkSkillRoots: Array<{ lexicalRoot: string; root: string }> = [
+    { lexicalRoot: join(lexicalAgentDir, "skills"), root: join(canonAgentDir, "skills") },
+    {
+      lexicalRoot: join(lexicalAgentDir, "npm", "node_modules", "pi-orchestrator-config", "skills"),
+      root: join(canonAgentDir, "npm", "node_modules", "pi-orchestrator-config", "skills"),
+    },
+    { lexicalRoot: join(lexicalHome, ".agents", "skills"), root: join(canonHome, ".agents", "skills") },
+    { lexicalRoot: join(PI_CONFIG_ROOT, "skills"), root: join(canonPiConfigRoot, "skills") },
+  ];
+  const allowedReadRoots: Array<{ lexicalRoot: string; root: string }> = [
+    ...symlinkSkillRoots,
+    { lexicalRoot: join(lexicalAgentDir, "git"), root: join(canonAgentDir, "git") },
+    { lexicalRoot: join(lexicalAgentDir, "install"), root: join(canonAgentDir, "install") },
+    {
+      lexicalRoot: join(lexicalAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
+      root: join(canonAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
+    },
+    {
+      lexicalRoot: join(lexicalAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
+      root: join(canonAgentDir, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
+    },
+    {
+      lexicalRoot: join(PI_CONFIG_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
+      root: join(canonPiConfigRoot, "node_modules", "@earendil-works", "pi-coding-agent", "docs"),
+    },
+    {
+      lexicalRoot: join(PI_CONFIG_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
+      root: join(canonPiConfigRoot, "node_modules", "@earendil-works", "pi-coding-agent", "examples"),
+    },
   ];
 
-  for (const root of allowedReadRoots) {
-    if (isPathInsideFolder(canonicalTarget, root)) return true;
+  for (const entry of allowedReadRoots) {
+    const canonRoot = resolveCanonicalPath(entry.root, homeDir, homeDir);
+    if (!isPathInsideFolder(canonicalTarget, canonRoot)) continue;
+    // When a skill/doc root itself is symlinked, require the requested path to go
+    // through the configured root so direct reads of its external destination stay guarded.
+    if (
+      canonRoot === entry.root ||
+      (lexicalAbs !== null &&
+        (isPathInsideFolder(lexicalAbs, entry.lexicalRoot) || isPathInsideFolder(lexicalAbs, entry.root)))
+    ) {
+      return true;
+    }
   }
 
-  // Session spill logs under ~/.pi/agent/sessions/.../local/*.log
-  const sessionsRoot = join(canonAgentDir, "sessions");
-  if (
-    isPathInsideFolder(canonicalTarget, sessionsRoot) &&
-    canonicalTarget.includes(`${sep}local${sep}`) &&
-    canonicalTarget.endsWith(".log")
-  ) {
-    return true;
+  // Allow read-only access to symlinked individual skill directories inside dedicated skill roots
+  // (e.g. `~/.agents/skills/rex/SKILL.md -> ~/dotfiles/.agents/skills/rex/SKILL.md`),
+  // while blocking `..` traversal, arbitrary file/non-skill symlinks, and nested re-escapes (#1753).
+  if (lexicalAbs !== null) {
+    const candidateSkillRoots = new Set<string>();
+    for (const entry of symlinkSkillRoots) {
+      candidateSkillRoots.add(entry.lexicalRoot);
+      candidateSkillRoots.add(entry.root);
+    }
+
+    for (const skillRoot of candidateSkillRoots) {
+      if (!isPathInsideFolder(lexicalAbs, skillRoot)) continue;
+      const rel = relative(skillRoot, lexicalAbs);
+      if (!rel) continue;
+      const parts = rel.split(sep).filter(Boolean);
+      let cur = skillRoot;
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!;
+        cur = join(cur, part);
+        try {
+          if (lstatSync(cur).isSymbolicLink()) {
+            const canonLink = resolveCanonicalPath(cur, baseCwd, homeDir);
+            const isTerminal = i === parts.length - 1;
+            const allowedDir =
+              isSkillDirectory(canonLink, baseCwd, homeDir) && isPathInsideFolder(canonicalTarget, canonLink);
+            const matchedFilePin =
+              !allowedDir && isTerminal && canonicalTarget === canonLink
+                ? matchLoadedSkillFilePin(lexicalAbs, canonicalTarget, baseCwd, homeDir, loadedSkillPins)
+                : null;
+            if (allowedDir || matchedFilePin) {
+              if (matchedFilePin) onMatchedLoadedSkillPin?.(matchedFilePin);
+              defaultLog.debug("read_only_symlinked_skill_allowed", {
+                skillRoot,
+                symlinkPath: cur,
+                canonicalTarget,
+              });
+              return true;
+            }
+            defaultLog.debug("read_only_symlinked_skill_rejected", {
+              skillRoot,
+              symlinkPath: cur,
+              canonLink,
+              canonicalTarget,
+            });
+            break;
+          }
+          // Mirror Pi's skill loader: once a directory already contains a SKILL.md,
+          // do not recurse into subdirectories (only allow reaching that directory's own SKILL.md).
+          if (i < parts.length - 1 && parts[i + 1] !== "SKILL.md" && hasSkillManifest(cur)) {
+            break;
+          }
+        } catch {
+          break;
+        }
+      }
+    }
+  }
+
+  // Session spill logs under ~/.pi/agent/sessions/.../<session>/local/*.log
+  const rawSessionsRoot = join(canonAgentDir, "sessions");
+  const lexicalSessionsRoot = join(lexicalAgentDir, "sessions");
+  const canonSessionsRoot = resolveCanonicalPath(rawSessionsRoot, homeDir, homeDir);
+  const sessionsViaConfiguredRoot =
+    canonSessionsRoot === rawSessionsRoot ||
+    (lexicalAbs !== null &&
+      (isPathInsideFolder(lexicalAbs, lexicalSessionsRoot) || isPathInsideFolder(lexicalAbs, rawSessionsRoot)));
+  if (sessionsViaConfiguredRoot && isPathInsideFolder(canonicalTarget, canonSessionsRoot)) {
+    const relSegments = relative(canonSessionsRoot, canonicalTarget).split(sep).filter(Boolean);
+    const localIdx = relSegments.indexOf("local");
+    if (localIdx >= 1 && localIdx === relSegments.length - 2 && relSegments[relSegments.length - 1]!.endsWith(".log")) {
+      return true;
+    }
   }
 
   return false;
@@ -2160,6 +2551,8 @@ function collectOutsideTargets(
   allowlists: OutsideCwdAllowlists,
   env: NodeJS.ProcessEnv,
   homeDir: string,
+  loadedSkillPins?: readonly LoadedSkillFilePin[],
+  onMatchedLoadedSkillPin?: (pin: LoadedSkillFilePin) => void,
 ): { outside: OutsideTarget[]; unresolved: Array<{ raw: string; reason: string }> } {
   const outside: OutsideTarget[] = [];
   const unresolved: Array<{ raw: string; reason: string }> = [];
@@ -2171,7 +2564,12 @@ function collectOutsideTargets(
     if (isPathInsideFolder(canon, boundaryRoot)) return;
     const escapingSymlink = findEscapingSymlinkInCwd(clean, cwd, boundaryRoot, homeDir);
     if (isAllowedByOutsideAllowlists(canon, escapingSymlink, allowlists, cwd, boundaryRoot, homeDir)) return;
-    if (allowPiInternalRead && isReadOnlyPiInternalPath(canon, env, homeDir)) return;
+    if (
+      allowPiInternalRead &&
+      isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd, loadedSkillPins, onMatchedLoadedSkillPin)
+    ) {
+      return;
+    }
     outside.push({ rawTarget: rawPath, canonicalTarget: canon, isDirectoryHint, escapingSymlink });
   };
 
@@ -2280,6 +2678,8 @@ export async function evaluateCwdBoundaryAccess(
     allowlists,
     env,
     homeDir,
+    opts.loadedSkillPins,
+    opts.onMatchedLoadedSkillPin,
   );
 
   if (outside.length === 0 && unresolved.length === 0) return undefined;

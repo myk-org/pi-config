@@ -917,7 +917,10 @@ function sessionIdOf(ctx: any): string | null {
 export function registerSecretObfuscation(
   pi: ExtensionAPI,
   options: RegisterSecretObfuscationOptions = {},
-): { getVault: () => SecretVault | null } {
+): {
+  getVault: () => SecretVault | null;
+  obfuscateToolResult: (content: readonly (TextContent | ImageContent)[], ctx: any) => (TextContent | ImageContent)[];
+} {
   const log = options.log ?? defaultLog;
   let vault: SecretVault | null = null;
   let vaultCwd: string | null = null;
@@ -1025,5 +1028,13 @@ export function registerSecretObfuscation(
     return { messages: res.messages };
   });
 
-  return { getVault: () => vault };
+  return {
+    getVault: () => vault,
+    obfuscateToolResult: (content, ctx) => {
+      const activeVault = ensureVault(ctx);
+      if (!activeVault) return [...content];
+      const res = activeVault.obfuscateToolResult(content);
+      return res.changed ? res.content : [...content];
+    },
+  };
 }

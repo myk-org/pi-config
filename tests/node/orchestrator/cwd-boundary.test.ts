@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
@@ -14,7 +15,10 @@ import {
   evaluateCwdBoundaryAccess,
   findEscapingSymlinkInCwd,
   isReadOnlyPiInternalPath,
+  type LoadedSkillFilePin,
   loadOutsideCwdAllowlists,
+  pinLoadedSkillFiles,
+  renderPinnedSkillReadResult,
   resolveCwdBoundaryRoot,
   scanBashOutsideCwdTargets,
   scanEscapingSymlinksInCwd,
@@ -513,6 +517,656 @@ describe("cwd boundary helpers & bash outside-cwd target scanning", () => {
     assert.ok(dynFallback.unresolved.length > 0);
     const nestedDynFallback = scanBashOutsideCwdTargets('D=$(pwd); bash -c \'cd "${D:-.}"\'', repo, repo, home);
     assert.ok(nestedDynFallback.unresolved.length > 0);
+  });
+});
+
+describe("read-only access to symlinked skill roots, symlinked skills, session spills (#1753)", () => {
+  function setupSymlinkedSkillRoot() {
+    const { dir, home, repo, sibling } = setupSandbox();
+    const externalSkills = join(dir, "dotfiles", "skills");
+    mkdirSync(join(externalSkills, "alpha"), { recursive: true });
+    writeFileSync(join(externalSkills, "alpha", "SKILL.md"), "# alpha skill\n");
+    mkdirSync(join(home, ".agents"), { recursive: true });
+    symlinkSync(externalSkills, join(home, ".agents", "skills"));
+    return { dir, home, repo, sibling, externalSkills, env: {} as NodeJS.ProcessEnv };
+  }
+
+  function setupSymlinkedIndividualSkills() {
+    const { dir, home, repo, sibling } = setupSandbox();
+    const externalRoot = join(dir, "external");
+    const externalRex = join(externalRoot, "rex");
+    const externalPiSkill = join(externalRoot, "pi-skill");
+    mkdirSync(externalRex, { recursive: true });
+    mkdirSync(externalPiSkill, { recursive: true });
+    writeFileSync(join(externalRex, "SKILL.md"), "# rex skill\n");
+    writeFileSync(join(externalPiSkill, "SKILL.md"), "# pi skill\n");
+    mkdirSync(join(home, ".agents", "skills"), { recursive: true });
+    writeFileSync(join(home, ".agents", "secret.txt"), "secret");
+    symlinkSync(join(sibling, "secret.txt"), join(externalRex, "escape"));
+    symlinkSync(externalRex, join(home, ".agents", "skills", "rex"));
+    symlinkSync(externalPiSkill, join(home, ".pi", "agent", "skills", "pi-skill"));
+    return { dir, home, repo, sibling, externalRoot, externalRex, externalPiSkill, env: {} as NodeJS.ProcessEnv };
+  }
+
+  it("allows read through a symlinked ~/.agents/skills root", async () => {
+    const { home, repo, env } = setupSymlinkedSkillRoot();
+    const skillPath = join(home, ".agents", "skills", "alpha", "SKILL.md");
+
+    assert.equal(
+      await evaluateCwdBoundaryAccess({ toolName: "read", input: { path: skillPath }, cwd: repo, mode: "deny", homeDir: home, env }),
+      undefined,
+    );
+    assert.equal(
+      await evaluateCwdBoundaryAccess({ toolName: "read", input: { path: "~/.agents/skills/alpha/SKILL.md" }, cwd: repo, mode: "deny", homeDir: home, env }),
+      undefined,
+    );
+  });
+
+  it("blocks mutating or shell tools on a symlinked ~/.agents/skills root", async () => {
+    const { home, repo, env } = setupSymlinkedSkillRoot();
+    const skillPath = join(home, ".agents", "skills", "alpha", "SKILL.md");
+
+    for (const toolName of ["write", "edit"] as const) {
+      assert.equal(
+        (await evaluateCwdBoundaryAccess({ toolName, input: { path: skillPath }, cwd: repo, mode: "deny", homeDir: home, env }))?.block,
+        true,
+        `${toolName} on symlinked skill root must be blocked`,
+      );
+    }
+    assert.equal(
+      (await evaluateCwdBoundaryAccess({ toolName: "bash", input: { command: `cat ${skillPath}` }, cwd: repo, mode: "deny", homeDir: home, env }))?.block,
+      true,
+    );
+  });
+
+  it("blocks direct read of a symlinked skill root destination outside ~/.agents/skills", async () => {
+    const { home, repo, externalSkills, env } = setupSymlinkedSkillRoot();
+    const directExternalPath = join(externalSkills, "alpha", "SKILL.md");
+
+    assert.equal(
+      (await evaluateCwdBoundaryAccess({ toolName: "read", input: { path: directExternalPath }, cwd: repo, mode: "deny", homeDir: home, env }))?.block,
+      true,
+    );
+  });
+
+  it("allows read through a symlinked individual skill directory under ~/.agents/skills", async () => {
+    const { home, repo, env } = setupSymlinkedIndividualSkills();
+    const rexPath = join(home, ".agents", "skills", "rex", "SKILL.md");
+
+    assert.equal(
+      await evaluateCwdBoundaryAccess({ toolName: "read", input: { path: rexPath }, cwd: repo, mode: "deny", homeDir: home, env }),
+      undefined,
+    );
+    assert.equal(
+      await evaluateCwdBoundaryAccess({ toolName: "read", input: { path: "~/.agents/skills/rex/SKILL.md" }, cwd: repo, mode: "deny", homeDir: home, env }),
+      undefined,
+    );
+  });
+
+  it("allows read through a symlinked individual skill directory under ~/.pi/agent/skills", async () => {
+    const { home, repo, env } = setupSymlinkedIndividualSkills();
+
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "~/.pi/agent/skills/pi-skill/SKILL.md" },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env,
+      }),
+      undefined,
+    );
+  });
+
+  it("blocks mutating or search tools on a symlinked individual skill directory", async () => {
+    const { home, repo, env } = setupSymlinkedIndividualSkills();
+    const rexPath = join(home, ".agents", "skills", "rex", "SKILL.md");
+
+    for (const [toolName, input] of [
+      ["write", { path: rexPath }],
+      ["edit", { path: rexPath }],
+      ["ls", { path: join(home, ".agents", "skills", "rex") }],
+      ["grep", { path: join(home, ".agents", "skills", "rex"), pattern: "rex" }],
+      ["find", { path: join(home, ".agents", "skills", "rex") }],
+      ["bash", { command: `cat ${rexPath}` }],
+    ] as const) {
+      assert.equal(
+        (
+          await evaluateCwdBoundaryAccess({
+            toolName,
+            input: input as Record<string, unknown>,
+            cwd: repo,
+            mode: "deny",
+            homeDir: home,
+            env,
+          })
+        )?.block,
+        true,
+        `${toolName} on symlinked skill dir must be blocked`,
+      );
+    }
+  });
+
+  it("blocks parent-directory traversal out of a symlinked skill directory", async () => {
+    const { home, repo, env } = setupSymlinkedIndividualSkills();
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/rex/../../secret.txt" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("blocks nested escaping symlinks inside a symlinked skill directory", async () => {
+    const { home, repo, env } = setupSymlinkedIndividualSkills();
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/rex/escape" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("blocks direct read of a symlinked individual skill target outside skill roots", async () => {
+    const { home, repo, externalRex, env } = setupSymlinkedIndividualSkills();
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: join(externalRex, "SKILL.md") },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("blocks escaping symlinks nested inside a regular skill directory", async () => {
+    const { home, repo, sibling, env } = setupSymlinkedIndividualSkills();
+    const regularSkillDir = join(home, ".agents", "skills", "regular");
+    mkdirSync(regularSkillDir, { recursive: true });
+    writeFileSync(join(regularSkillDir, "SKILL.md"), "# regular\n");
+    symlinkSync(join(sibling, "secret.txt"), join(regularSkillDir, "escape"));
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/regular/escape" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("blocks non-skill symlinks under skill roots or ~/.pi/agent/git", async () => {
+    const { dir, home, repo, sibling, env } = setupSymlinkedIndividualSkills();
+    // 1. Direct file symlink in ~/.agents/skills
+    symlinkSync(join(sibling, "secret.txt"), join(home, ".agents", "skills", "secret-link"));
+    // 2. Directory symlink to a non-skill directory (no SKILL.md)
+    symlinkSync(sibling, join(home, ".agents", "skills", "non-skill-dir"));
+    // 3. Directory symlink whose SKILL.md itself escapes outside the directory
+    const spoofDir = join(dir, "spoof");
+    mkdirSync(spoofDir, { recursive: true });
+    symlinkSync(join(sibling, "secret.txt"), join(spoofDir, "SKILL.md"));
+    symlinkSync(spoofDir, join(home, ".agents", "skills", "spoof"));
+    // 4. Symlink inside ~/.pi/agent/git
+    mkdirSync(join(home, ".pi", "agent", "git", "org", "pkg"), { recursive: true });
+    symlinkSync(join(sibling, "secret.txt"), join(home, ".pi", "agent", "git", "org", "pkg", "escape"));
+
+    for (const target of [
+      "~/.agents/skills/secret-link",
+      "~/.agents/skills/non-skill-dir/secret.txt",
+      "~/.agents/skills/spoof/SKILL.md",
+      "~/.pi/agent/git/org/pkg/escape",
+    ]) {
+      assert.equal(
+        (await evaluateCwdBoundaryAccess({ toolName: "read", input: { path: target }, cwd: repo, mode: "deny", homeDir: home, env }))?.block,
+        true,
+        `non-skill symlink ${target} must be blocked`,
+      );
+    }
+  });
+
+  it("allows session spill logs read through a symlinked sessions root", async () => {
+    const { dir, home, repo } = setupSandbox();
+    const externalSessions = join(dir, "local", "pi-sessions");
+    mkdirSync(join(externalSessions, "proj", "sess-1", "local"), { recursive: true });
+    writeFileSync(join(externalSessions, "proj", "sess-1", "local", "0001.log"), "spill\n");
+    symlinkSync(externalSessions, join(home, ".pi", "agent", "sessions"));
+
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "~/.pi/agent/sessions/proj/sess-1/local/0001.log" },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env: {},
+      }),
+      undefined,
+    );
+  });
+
+  it("blocks non-spill logs when a symlinked sessions root sits under an ancestor named local", async () => {
+    const { dir, home, repo } = setupSandbox();
+    const externalSessions = join(dir, "local", "pi-sessions");
+    mkdirSync(join(externalSessions, "proj", "sess-1", "local"), { recursive: true });
+    writeFileSync(join(externalSessions, "unrelated.log"), "not a spill\n");
+    writeFileSync(join(externalSessions, "proj", "sess-1", "local", "0001.log"), "spill\n");
+    symlinkSync(externalSessions, join(home, ".pi", "agent", "sessions"));
+
+    // Unrelated .log directly under the symlinked store (only ancestor dir is named "local")
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.pi/agent/sessions/unrelated.log" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env: {},
+        })
+      )?.block,
+      true,
+    );
+    // Direct read of the external session spill target without going through ~/.pi/agent/sessions
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: join(externalSessions, "proj", "sess-1", "local", "0001.log") },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          env: {},
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("allows read of a Pi-loaded symlinked SKILL.md file", async () => {
+    const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const externalFile = join(dir, "external", "linked-file.md");
+    writeFileSync(externalFile, "---\nname: linked-file\ndescription: Linked skill file\n---\n# Linked\n");
+    const skillDir = join(home, ".agents", "skills", "linked-file");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pins = pinLoadedSkillFiles([linkPath], repo, home);
+
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "~/.agents/skills/linked-file/SKILL.md" },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        loadedSkillPins: pins,
+        env,
+      }),
+      undefined,
+    );
+  });
+
+  it("allows read of a Pi-loaded symlinked root markdown skill file", async () => {
+    const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const externalFile = join(dir, "external", "quick.md");
+    writeFileSync(externalFile, "---\nname: quick\ndescription: Quick standalone skill\n---\n# Quick\n");
+    const linkPath = join(home, ".agents", "skills", "quick.md");
+    symlinkSync(externalFile, linkPath);
+    const pins = pinLoadedSkillFiles([linkPath], repo, home);
+
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "~/.agents/skills/quick.md" },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        loadedSkillPins: pins,
+        env,
+      }),
+      undefined,
+    );
+  });
+
+  it("blocks read when a pinned symlinked SKILL.md is retargeted after discovery", async () => {
+    const { dir, home, repo, sibling, env } = setupSymlinkedIndividualSkills();
+    const externalFile = join(dir, "external", "retargeted.md");
+    writeFileSync(externalFile, "---\nname: retargeted\ndescription: Initial skill\n---\n# Skill\n");
+    const skillDir = join(home, ".agents", "skills", "retargeted");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pins = pinLoadedSkillFiles([linkPath], repo, home);
+
+    // Retarget symlink after discovery to an unrelated secret file
+    unlinkSync(linkPath);
+    symlinkSync(join(sibling, "secret.txt"), linkPath);
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/retargeted/SKILL.md" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          loadedSkillPins: pins,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("blocks read when a pinned symlinked SKILL.md target file is swapped to a different inode", async () => {
+    const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const content = "---\nname: swapped\ndescription: Initial skill\n---\n# Skill\n";
+    const externalFile = join(dir, "external", "swapped.md");
+    writeFileSync(externalFile, content);
+    const skillDir = join(home, ".agents", "skills", "swapped");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pins = pinLoadedSkillFiles([linkPath], repo, home);
+
+    // Create the replacement while the original file is still alive so the OS allocates
+    // a guaranteed distinct inode (unlike unlink+create, which can reuse the freed inode).
+    const replacement = join(dir, "external", "swapped.replacement.md");
+    writeFileSync(replacement, content);
+    assert.notEqual(statSync(replacement).ino, statSync(externalFile).ino);
+    renameSync(replacement, externalFile);
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/swapped/SKILL.md" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          loadedSkillPins: pins,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("blocks read when a pinned symlinked SKILL.md target file is modified in-place", async () => {
+    const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const externalFile = join(dir, "external", "mutated.md");
+    writeFileSync(externalFile, "---\nname: mutated\ndescription: Initial skill\n---\n# Body1\n");
+    const skillDir = join(home, ".agents", "skills", "mutated");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pins = pinLoadedSkillFiles([linkPath], repo, home);
+
+    // Overwrite in-place with identical length (same inode and size, different SHA-256)
+    writeFileSync(externalFile, "---\nname: mutated\ndescription: Initial skill\n---\n# Body2\n");
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/mutated/SKILL.md" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          loadedSkillPins: pins,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("refuses to pin a symlinked skill file whose frontmatter mismatches discovery metadata", async () => {
+    const { dir, home, repo, sibling, env } = setupSymlinkedIndividualSkills();
+    const skillDir = join(home, ".agents", "skills", "pre-swapped");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    // Symlink already points to an unrelated file before session_start pinning runs
+    symlinkSync(join(sibling, "secret.txt"), linkPath);
+
+    const fakeParser = (content: string) => {
+      const m = /^description:\s*(.+)$/m.exec(content);
+      return { frontmatter: m ? { description: m[1]!.trim() } : {} };
+    };
+    const pins = pinLoadedSkillFiles(
+      [{ filePath: linkPath, name: "pre-swapped", description: "Original skill description" }],
+      repo,
+      home,
+      fakeParser,
+    );
+    assert.deepEqual(pins, []);
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/pre-swapped/SKILL.md" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          loadedSkillPins: pins,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("invokes onMatchedLoadedSkillPin synchronously with the authorizing pin", async () => {
+    const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const externalFile = join(dir, "external", "callback-skill.md");
+    writeFileSync(externalFile, "---\nname: callback-skill\ndescription: Callback skill\n---\n# Skill\n");
+    const skillDir = join(home, ".agents", "skills", "callback-skill");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pins = pinLoadedSkillFiles([linkPath], repo, home);
+    const captured: LoadedSkillFilePin[] = [];
+
+    assert.equal(
+      await evaluateCwdBoundaryAccess({
+        toolName: "read",
+        input: { path: "~/.agents/skills/callback-skill/SKILL.md" },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        loadedSkillPins: pins,
+        onMatchedLoadedSkillPin: (pin) => {
+          captured.push(pin);
+        },
+        env,
+      }),
+      undefined,
+    );
+    assert.equal(captured[0]?.canonicalTarget, pins[0]?.canonicalTarget);
+  });
+
+  it("renders exact pinned skill content slices directly from pin.contentText", () => {
+    const { dir, home, repo } = setupSymlinkedIndividualSkills();
+    const content = "---\nname: slice\ndescription: Slice skill\n---\nline1\nline2\nline3";
+    const externalFile = join(dir, "external", "slice.md");
+    writeFileSync(externalFile, content);
+    const skillDir = join(home, ".agents", "skills", "slice");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pin = pinLoadedSkillFiles([linkPath], repo, home)[0]!;
+
+    const full = renderPinnedSkillReadResult(pin, {});
+    assert.equal(full.isError, false);
+    assert.deepEqual(full.details, { pinnedSkill: true });
+    assert.equal(full.content[0]?.text, content);
+
+    const sliced = renderPinnedSkillReadResult(pin, { offset: 5, limit: 2 });
+    assert.equal(sliced.isError, false);
+    assert.equal(sliced.content[0]?.text, "line1\nline2\n\n[1 more lines in file. Use offset=7 to continue.]");
+
+    const oob = renderPinnedSkillReadResult(pin, { offset: 99 });
+    assert.equal(oob.isError, true);
+    assert.match(oob.content[0]?.text ?? "", /beyond end of file/);
+  });
+
+  it("truncates oversized pinned skill content with fixed 50.0KB cap in renderPinnedSkillReadResult", () => {
+    const { dir, home, repo } = setupSymlinkedIndividualSkills();
+    const bigBody = Array.from({ length: 700 }, (_, i) => `line-${i}-${"x".repeat(100)}`).join("\n");
+    const externalFile = join(dir, "external", "big.md");
+    writeFileSync(externalFile, `---\nname: big\ndescription: Big skill\n---\n${bigBody}`);
+    const skillDir = join(home, ".agents", "skills", "big");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pin = pinLoadedSkillFiles([linkPath], repo, home)[0]!;
+
+    const rendered = renderPinnedSkillReadResult(pin, {});
+    assert.equal(rendered.isError, false);
+    assert.deepEqual(rendered.details, { pinnedSkill: true });
+    assert.match(rendered.content[0]?.text ?? "", /\(50\.0KB limit\)\. Use offset=\d+ to continue\.\]$/);
+
+    const missingText = renderPinnedSkillReadResult({ filePath: linkPath, canonicalTarget: externalFile }, {});
+    assert.equal(missingText.isError, true);
+    assert.deepEqual(missingText.details, { blocked: true, reason: "pinned_skill_missing_text" });
+  });
+
+  it("does not hang when a symlinked skill target is replaced with a named pipe", () => {
+    if (process.platform === "win32") return;
+    const { dir, home, repo } = setupSymlinkedIndividualSkills();
+    const fifoPath = join(dir, "external", "skill.fifo");
+    const mk = spawnSync("mkfifo", [fifoPath], { stdio: "ignore" });
+    if (mk.status !== 0) return;
+    const skillDir = join(home, ".agents", "skills", "fifo-skill");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(fifoPath, linkPath);
+
+    // Must return immediately without blocking on a writerless FIFO
+    assert.deepEqual(pinLoadedSkillFiles([linkPath], repo, home), []);
+  });
+
+  it("blocks unloaded symlinked skill files even with frontmatter-like text", async () => {
+    const { dir, home, repo, sibling, env } = setupSymlinkedIndividualSkills();
+    // 1. Symlinked SKILL.md with non-string YAML description (rejected by Pi's loader)
+    const badYamlFile = join(dir, "external", "bad-yaml.md");
+    writeFileSync(badYamlFile, "---\nname: bad-yaml\ndescription: 123\n---\n# Not loaded\n");
+    const badYamlDir = join(home, ".agents", "skills", "bad-yaml");
+    mkdirSync(badYamlDir, { recursive: true });
+    symlinkSync(badYamlFile, join(badYamlDir, "SKILL.md"));
+    // 2. Symlinked SKILL.md pointing to plain secret file
+    const noFmSkillDir = join(home, ".agents", "skills", "no-fm");
+    mkdirSync(noFmSkillDir, { recursive: true });
+    symlinkSync(join(sibling, "secret.txt"), join(noFmSkillDir, "SKILL.md"));
+    // 3. Unloaded root .md symlink
+    symlinkSync(join(sibling, "secret.txt"), join(home, ".agents", "skills", "notes.md"));
+
+    for (const target of [
+      "~/.agents/skills/bad-yaml/SKILL.md",
+      "~/.agents/skills/no-fm/SKILL.md",
+      "~/.agents/skills/notes.md",
+    ]) {
+      assert.equal(
+        (
+          await evaluateCwdBoundaryAccess({
+            toolName: "read",
+            input: { path: target },
+            cwd: repo,
+            mode: "deny",
+            homeDir: home,
+            loadedSkillPins: [],
+            env,
+          })
+        )?.block,
+        true,
+        `unloaded symlink ${target} must be blocked`,
+      );
+    }
+  });
+
+  it("blocks direct read of a Pi-loaded symlinked skill file target outside skill roots", async () => {
+    const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const externalFile = join(dir, "external", "direct-linked.md");
+    writeFileSync(externalFile, "---\nname: direct-linked\ndescription: Linked skill\n---\n# Linked\n");
+    const skillDir = join(home, ".agents", "skills", "direct-linked");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pins = pinLoadedSkillFiles([linkPath], repo, home);
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: externalFile },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          loadedSkillPins: pins,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("blocks write or edit on a Pi-loaded symlinked SKILL.md file", async () => {
+    const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const externalFile = join(dir, "external", "ro-skill.md");
+    writeFileSync(externalFile, "---\nname: ro-skill\ndescription: Read-only skill\n---\n# RO\n");
+    const skillDir = join(home, ".agents", "skills", "ro-skill");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pins = pinLoadedSkillFiles([linkPath], repo, home);
+
+    for (const toolName of ["write", "edit"] as const) {
+      assert.equal(
+        (
+          await evaluateCwdBoundaryAccess({
+            toolName,
+            input: { path: "~/.agents/skills/ro-skill/SKILL.md" },
+            cwd: repo,
+            mode: "deny",
+            homeDir: home,
+            loadedSkillPins: pins,
+            env,
+          })
+        )?.block,
+        true,
+        `${toolName} on symlinked SKILL.md must be blocked`,
+      );
+    }
   });
 });
 
