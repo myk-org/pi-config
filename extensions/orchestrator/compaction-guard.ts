@@ -63,6 +63,8 @@ const STAGE2_MAX_BLOCK_CHARS = 4_000;
 const STANDING_MEMORY_CUSTOM_TYPE = "standing-project-memory";
 const GUARD_NOTICE_CUSTOM_TYPE = "compaction-guard-notice";
 const NOTICE_RESERVE_CHARS = 180;
+/** Minimum conversation token budget required to trim without risking an empty message array. */
+const MIN_GUARD_CONVERSATION_TOKENS = 16;
 
 export interface CompactionBudgetBreakdown {
   maxPromptTokens: number;
@@ -661,7 +663,7 @@ export function guardCompactionMessages(
 ): CompactionTargetGuardResult {
   const safeBudget = Math.max(0, Math.floor(budgetTokens));
   const beforeTokens = estimateSerializedConversationTokens(messages);
-  if (messages.length === 0 || beforeTokens <= safeBudget) {
+  if (messages.length === 0 || beforeTokens <= safeBudget || safeBudget < MIN_GUARD_CONVERSATION_TOKENS) {
     return {
       trimmed: false,
       stage: 0,
@@ -806,11 +808,12 @@ export function guardCompactionMessages(
   const keptTail = trimmable.slice(firstKeptIdx);
   finalMessages.push(...keptTail);
 
-  // Stage 2c: strict enforcement loop guaranteeing `afterTokens <= safeBudget` for EVERY
-  // message shape (including bashExecution, multi-block assistant messages, and tiny budgets).
+  // Stage 2c: strict enforcement loop guaranteeing `afterTokens <= safeBudget` while
+  // NEVER emptying a non-empty message array (emptying `messagesToSummarize` on a split
+  // turn causes Pi to skip history summarization and silently drop unsummarized work).
   let afterTokens = estimateSerializedConversationTokens(finalMessages);
   if (afterTokens > safeBudget) {
-    // 1. Shrink or drop the newest kept message so it fits the remaining allowance.
+    // 1. Shrink (or drop when other messages remain) the newest kept message to fit remaining room.
     if (finalMessages.length > 0) {
       const targetIdx = finalMessages.length - 1;
       const otherChars = Math.max(
@@ -822,7 +825,7 @@ export function guardCompactionMessages(
       if (shrunk.capped) cappedBlocks++;
       if (shrunk.message) {
         finalMessages[targetIdx] = shrunk.message;
-      } else {
+      } else if (finalMessages.length > 1) {
         finalMessages.splice(targetIdx, 1);
         trimmedMessages++;
       }
@@ -830,7 +833,7 @@ export function guardCompactionMessages(
     }
 
     // 2. If still over budget (e.g. preserved prefix + notice exceed a tiny budget), shrink
-    //    or drop notices and preserved prefix messages until strictly within `safeBudget`.
+    //    or drop notices and excess messages while always retaining at least one message.
     while (afterTokens > safeBudget && finalMessages.length > 0) {
       const noticeIdx = finalMessages.findIndex(isGuardNoticeMessage);
       if (noticeIdx !== -1 && finalMessages.length > 1) {
@@ -847,15 +850,27 @@ export function guardCompactionMessages(
         if (shrunk.message && estimateSerializedMessageChars(shrunk.message) < estimateSerializedMessageChars(finalMessages[i])) {
           finalMessages[i] = shrunk.message;
           reducedAny = true;
-        } else {
+        } else if (finalMessages.length > 1) {
           finalMessages.splice(i, 1);
           trimmedMessages++;
           reducedAny = true;
         }
       }
       if (!reducedAny) {
-        finalMessages.shift();
-        trimmedMessages++;
+        if (finalMessages.length > 1) {
+          finalMessages.shift();
+          trimmedMessages++;
+        } else {
+          // Single remaining message exceeds `budgetChars`: cap to a minimal non-empty text block
+          // strictly within `budgetChars` (since `safeBudget >= MIN_GUARD_CONVERSATION_TOKENS`).
+          const shrunkLast = shrinkMessageToSerializedLimit(finalMessages[0], budgetChars);
+          if (shrunkLast.message) {
+            finalMessages[0] = shrunkLast.message;
+            cappedBlocks++;
+          }
+          afterTokens = estimateSerializedConversationTokens(finalMessages);
+          break;
+        }
       }
       afterTokens = estimateSerializedConversationTokens(finalMessages);
     }
@@ -908,15 +923,21 @@ export function guardCompactionPreparation(
 
   let messagesResult: CompactionTargetGuardResult | undefined;
   if (hasMessagesToSummarize) {
+    // Budget `previousSummary` against room remaining AFTER fixed prompt overhead and
+    // `customInstructions` so capping `previousSummary` always reserves room for
+    // `messagesToSummarize` (preventing split-turn compaction from losing history).
+    const fixedOverheadChars = SUMMARIZATION_OVERHEAD_CHARS + customInstructionsLen;
+    const budgetWithoutSummary = computeCompactionConversationBudget(contextWindow, fixedOverheadChars, budgetRatio);
+
     // Only cap `previousSummary` when a history summarization LLM call will actually send it.
     // On split turns with empty `messagesToSummarize`, Pi preserves `previousSummary` verbatim
     // without passing it to an LLM call.
     if (typeof preparation.previousSummary === "string" && preparation.previousSummary.length > 0) {
-      const baseBudget = computeCompactionConversationBudget(contextWindow, 0, budgetRatio);
-      const maxPrevSummaryTokens = Math.floor(baseBudget.maxPromptTokens * 0.4);
+      const remainingTokens = budgetWithoutSummary.conversationBudgetTokens;
+      const maxPrevSummaryTokens = Math.floor(remainingTokens * 0.5);
       const maxPrevSummaryChars = Math.floor(maxPrevSummaryTokens * COMPACTION_CHARS_PER_TOKEN);
       const beforeSummaryTokens = Math.ceil(preparation.previousSummary.length / COMPACTION_CHARS_PER_TOKEN);
-      if (beforeSummaryTokens > Math.floor(baseBudget.maxPromptTokens * 0.5) && maxPrevSummaryChars >= 400) {
+      if (remainingTokens >= MIN_GUARD_CONVERSATION_TOKENS * 2 && beforeSummaryTokens > maxPrevSummaryTokens) {
         preparation.previousSummary = capTextToMaxChars(preparation.previousSummary, maxPrevSummaryChars);
         const afterSummaryTokens = Math.ceil(preparation.previousSummary.length / COMPACTION_CHARS_PER_TOKEN);
         previousSummaryTrimmed = true;
@@ -935,9 +956,19 @@ export function guardCompactionPreparation(
     const previousSummaryLen = typeof preparation.previousSummary === "string" ? preparation.previousSummary.length : 0;
     const budget = computeCompactionConversationBudget(
       contextWindow,
-      SUMMARIZATION_OVERHEAD_CHARS + previousSummaryLen + customInstructionsLen,
+      fixedOverheadChars + previousSummaryLen,
       budgetRatio,
     );
+    if (budget.conversationBudgetTokens < MIN_GUARD_CONVERSATION_TOKENS) {
+      log.warn("compaction_guard_budget_exhausted_by_overhead", {
+        reason: opts.reason,
+        target: "messagesToSummarize",
+        contextWindow,
+        maxPromptTokens: budget.maxPromptTokens,
+        overheadTokens: budget.overheadTokens,
+        conversationBudgetTokens: budget.conversationBudgetTokens,
+      });
+    }
     messagesResult = guardCompactionMessages(preparation.messagesToSummarize, budget.conversationBudgetTokens);
     if (messagesResult.trimmed) {
       log.info("compaction_guard_trimmed", {
@@ -975,6 +1006,16 @@ export function guardCompactionPreparation(
       TURN_PREFIX_OVERHEAD_CHARS + customInstructionsLen,
       budgetRatio,
     );
+    if (budget.conversationBudgetTokens < MIN_GUARD_CONVERSATION_TOKENS) {
+      log.warn("compaction_guard_budget_exhausted_by_overhead", {
+        reason: opts.reason,
+        target: "turnPrefixMessages",
+        contextWindow,
+        maxPromptTokens: budget.maxPromptTokens,
+        overheadTokens: budget.overheadTokens,
+        conversationBudgetTokens: budget.conversationBudgetTokens,
+      });
+    }
     turnPrefixResult = guardCompactionMessages(preparation.turnPrefixMessages, budget.conversationBudgetTokens, {
       preserveTurnOpeningMessage: true,
     });

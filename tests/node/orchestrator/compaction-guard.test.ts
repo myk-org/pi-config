@@ -483,6 +483,63 @@ describe("compaction-guard", () => {
     assert.ok(room >= 2_000, `small 8192-token model must keep >= 2000 output tokens, got ${room}`);
   });
 
+  it("keeps non-empty messagesToSummarize on a small-window split turn with large previousSummary plus customInstructions", () => {
+    const contextWindow = 8_192;
+    const maxOutputTokens = 4_096;
+    const customInstructions = "Focus on exact file paths and test commands. ".repeat(32); // ~1440 chars
+    const prep = {
+      isSplitTurn: true,
+      previousSummary: "S".repeat(12_250), // ~3500 tokens
+      messagesToSummarize: [
+        makeUser("History work 1: " + "h".repeat(2_000)),
+        makeAssistant({ text: "Completed step 1 in compaction-guard.ts" }),
+      ],
+      turnPrefixMessages: [
+        makeUser("Original split-turn request"),
+        makeAssistant({ text: "Turn prefix progress" }),
+      ],
+    };
+
+    const res = guardCompactionPreparation(prep, {
+      contextWindow,
+      customInstructions,
+      reason: "threshold",
+    });
+
+    assert.equal(res.previousSummaryTrimmed, true);
+    assert.ok(
+      prep.messagesToSummarize.length > 0,
+      "must never empty messagesToSummarize so Pi never skips history summarization on split turns",
+    );
+    assert.ok(res.messagesToSummarize!.afterTokens <= res.messagesToSummarize!.budgetTokens);
+
+    const afterSerialized = serializeConversation(convertToLlm(prep.messagesToSummarize));
+    const totalChars = afterSerialized.length + 3_000 + prep.previousSummary.length + customInstructions.length;
+    const room = piClampMaxTokensToContext(contextWindow, totalChars, maxOutputTokens);
+    assert.ok(room >= 2_000, `small split-turn model must retain >= 2000 output tokens, got ${room}`);
+  });
+
+  it("never empties messagesToSummarize when customInstructions alone exhausts the prompt budget", () => {
+    const { logger, entries } = createFakeLogger();
+    const prep = {
+      isSplitTurn: true,
+      previousSummary: "Short summary",
+      messagesToSummarize: [makeUser("Important unsummarized work")],
+      turnPrefixMessages: [makeUser("Split turn request")],
+    };
+
+    const res = guardCompactionPreparation(prep, {
+      contextWindow: 8_192,
+      customInstructions: "I".repeat(20_000),
+      reason: "manual",
+      log: logger,
+    });
+
+    assert.equal(prep.messagesToSummarize.length, 1, "must never wipe messagesToSummarize to empty array");
+    assert.equal(res.messagesToSummarize?.trimmed, false);
+    assert.ok(entries.some((e) => e.level === "warn" && e.args[0] === "compaction_guard_budget_exhausted_by_overhead"));
+  });
+
   it("prevents clampMaxTokensToContext starvation on a 250% overflow transcript", () => {
     const contextWindow = 64_000;
     const maxOutputTokens = 16_384;
