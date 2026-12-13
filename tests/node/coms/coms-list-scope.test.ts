@@ -13,7 +13,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
-import { ComsRegistry, MAX_REGISTRY_ENTRY_BYTES, isRegistryEntryAlive, isVerifiedComsContainer, readBoundedRegularJsonFile, type RegistryEntry } from "../../../extensions/coms/coms-registry.js";
+import { ComsRegistry, MAX_REGISTRY_ENTRY_BYTES, isRegistryEntryAlive, isVerifiedComsContainer, probeSocketDefinitivelyDead, readBoundedRegularJsonFile, type RegistryEntry } from "../../../extensions/coms/coms-registry.js";
 import { registerComs as registerComsWrapper } from "../../../extensions/coms/coms-wrapper.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
@@ -1079,5 +1079,48 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			await new Promise<void>((r) => srvLive.close(() => r()));
 			await new Promise<void>((r) => srvPing.close(() => r()));
 		}
+	});
+
+	it("probeSocketDefinitivelyDead returns true on refused sockets", async (t) => {
+		if (process.platform === "win32") {
+			t.skip("Unix domain socket probe is POSIX-only");
+			return;
+		}
+		const comsDir = makeShortSocketRoot();
+		const deadSock = join(comsDir, "d.sock");
+		writeFileSync(deadSock, "");
+		assert.equal(await probeSocketDefinitivelyDead(deadSock, 200), true);
+	});
+
+	it("probeSocketDefinitivelyDead returns false on live listening sockets", async (t) => {
+		if (process.platform === "win32") {
+			t.skip("Unix domain socket probe is POSIX-only");
+			return;
+		}
+		const comsDir = makeShortSocketRoot();
+		const liveSock = join(comsDir, "l.sock");
+		const srv = net.createServer((s) => s.destroy());
+		await new Promise<void>((r) => srv.listen(liveSock, r));
+		try {
+			assert.equal(await probeSocketDefinitivelyDead(liveSock, 200), false);
+		} finally {
+			await new Promise<void>((r) => srv.close(() => r()));
+		}
+	});
+
+	it("pruneStaleStartup skips orphan socket deletion inside a verified container", async (t) => {
+		if (process.platform === "win32") {
+			t.skip("Unix orphan socket cleanup is POSIX-only");
+			return;
+		}
+		const comsDir = makeShortSocketRoot();
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("p");
+		const otherProjSock = reg.makeEndpoint("other");
+		writeFileSync(otherProjSock, "");
+
+		await reg.pruneStaleStartup({ inContainer: true });
+		assert.equal(existsSync(otherProjSock), true);
 	});
 });
