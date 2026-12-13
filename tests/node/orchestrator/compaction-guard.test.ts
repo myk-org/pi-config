@@ -436,7 +436,7 @@ describe("compaction-guard", () => {
 
     assert.equal(res.previousSummaryTrimmed, true);
     assert.equal(res.messagesToSummarize?.trimmed, false);
-    assert.ok(prep.previousSummary.length < 40_000);
+    assert.ok(prep.previousSummary.length < 100_000);
     assert.match(prep.previousSummary, /truncated/);
 
     const summaryLog = entries.find(
@@ -444,6 +444,25 @@ describe("compaction-guard", () => {
     );
     assert.ok(summaryLog, "previousSummary-only trim must emit compaction_guard_trimmed info log");
     assert.ok(summaryLog.args[1].beforeTokens > summaryLog.args[1].afterTokens);
+  });
+
+  it("preserves previousSummary intact when summary plus new messages fit the post-overhead budget", () => {
+    const originalSummary = "P".repeat(3_150); // ~900 tokens (> half of 1,190 post-overhead budget on 8,192 window)
+    const prep = {
+      isSplitTurn: false,
+      previousSummary: originalSummary,
+      messagesToSummarize: [makeUser("Short update: " + "m".repeat(650))], // ~200 tokens -> 900 + 200 <= 1,190
+      turnPrefixMessages: [],
+    };
+
+    const res = guardCompactionPreparation(prep, {
+      contextWindow: 8_192,
+      reason: "threshold",
+    });
+
+    assert.equal(res.previousSummaryTrimmed, false);
+    assert.equal(res.trimmed, false);
+    assert.equal(prep.previousSummary, originalSummary);
   });
 
   it("leaves previousSummary untouched on a split turn with empty messagesToSummarize", () => {

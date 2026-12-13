@@ -929,15 +929,25 @@ export function guardCompactionPreparation(
     const fixedOverheadChars = SUMMARIZATION_OVERHEAD_CHARS + customInstructionsLen;
     const budgetWithoutSummary = computeCompactionConversationBudget(contextWindow, fixedOverheadChars, budgetRatio);
 
-    // Only cap `previousSummary` when a history summarization LLM call will actually send it.
+    // Only cap `previousSummary` when a history summarization LLM call will actually send it
+    // AND the combined `previousSummary + messagesToSummarize` exceeds the post-overhead budget.
     // On split turns with empty `messagesToSummarize`, Pi preserves `previousSummary` verbatim
     // without passing it to an LLM call.
     if (typeof preparation.previousSummary === "string" && preparation.previousSummary.length > 0) {
       const remainingTokens = budgetWithoutSummary.conversationBudgetTokens;
-      const maxPrevSummaryTokens = Math.floor(remainingTokens * 0.5);
+      const beforeMessagesTokens = estimateSerializedConversationTokens(preparation.messagesToSummarize);
+      const reservedForMessages = Math.max(
+        MIN_GUARD_CONVERSATION_TOKENS,
+        Math.min(beforeMessagesTokens, Math.ceil(remainingTokens * 0.5)),
+      );
+      const maxPrevSummaryTokens = Math.max(0, remainingTokens - reservedForMessages);
       const maxPrevSummaryChars = Math.floor(maxPrevSummaryTokens * COMPACTION_CHARS_PER_TOKEN);
       const beforeSummaryTokens = Math.ceil(preparation.previousSummary.length / COMPACTION_CHARS_PER_TOKEN);
-      if (remainingTokens >= MIN_GUARD_CONVERSATION_TOKENS * 2 && beforeSummaryTokens > maxPrevSummaryTokens) {
+      if (
+        remainingTokens >= MIN_GUARD_CONVERSATION_TOKENS * 2 &&
+        beforeSummaryTokens + beforeMessagesTokens > remainingTokens &&
+        beforeSummaryTokens > maxPrevSummaryTokens
+      ) {
         preparation.previousSummary = capTextToMaxChars(preparation.previousSummary, maxPrevSummaryChars);
         const afterSummaryTokens = Math.ceil(preparation.previousSummary.length / COMPACTION_CHARS_PER_TOKEN);
         previousSummaryTrimmed = true;
