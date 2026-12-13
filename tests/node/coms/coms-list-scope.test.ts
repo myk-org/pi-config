@@ -473,6 +473,19 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 
 	it("rejects startup when non-purpose metadata leaves no room for live heartbeat fields", async () => {
 		const { comsDir, repoA } = setupWorkspace("coms-list-tight-live-");
+		// Measure the exact serialized startup record byte size for this environment first,
+		// using equal-length sessionId ("sid-base-00001" vs "sid-tight-0002") and name.
+		const basePeer = await bootPeer({ name: "base-peer0", sessionId: "sid-base-00001", project: "proj-a", cwd: repoA, comsDir, purpose: "" });
+		const baseJson = readFileSync(basePeer.self.registryFile, "utf-8");
+		const baseModelLen = (JSON.parse(baseJson).model as string).length;
+		const baseOverheadBytes = Buffer.byteLength(baseJson, "utf-8") - baseModelLen;
+
+		// Leave exactly 40 bytes below 64 KiB: raw startup snapshot fits <= 64 KiB,
+		// while adding live heartbeat/busy/queue/context/workload fields (~180+ bytes) exceeds 64 KiB.
+		const tightModelLen = MAX_REGISTRY_ENTRY_BYTES - baseOverheadBytes - 40;
+		assert.ok(tightModelLen > 0);
+		assert.equal(baseOverheadBytes + tightModelLen, MAX_REGISTRY_ENTRY_BYTES - 40);
+
 		const flags: Record<string, any> = { cname: "tight-peer", project: "proj-a", purpose: "" };
 		const pi: any = {
 			registerFlag() {}, getFlag: (n: string) => flags[n], registerTool() {}, registerCommand() {},
@@ -480,20 +493,19 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			setActiveTools() {}, on() {}, sendMessage() {}, appendEntry() {}, events: { emit() {}, on: () => () => {} },
 		};
 		const runtime = createComsPeerRuntime(pi, {
-			deferred: true, comsDir, sessionId: "sid-tight-live", allowSubagentChild: true, registerSignalHandlers: false,
+			deferred: true, comsDir, sessionId: "sid-tight-0002", allowSubagentChild: true, registerSignalHandlers: false,
 		});
-		// Startup snapshot alone fits < 64 KiB, but adding live heartbeat/workload fields exceeds 64 KiB
 		const ctx: any = {
-			cwd: repoA, mode: "tui", hasUI: false, model: { id: "m".repeat(MAX_REGISTRY_ENTRY_BYTES - 550) }, isIdle: () => true,
+			cwd: repoA, mode: "tui", hasUI: false, model: { id: "m".repeat(tightModelLen) }, isIdle: () => true,
 			ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
-			sessionManager: { getSessionId: () => "sid-tight-live", getEntries: () => [], getBranch: () => [] },
+			sessionManager: { getSessionId: () => "sid-tight-0002", getEntries: () => [], getBranch: () => [] },
 		};
 		const started = await runtime.start(ctx, { origin: "tool" });
 		assert.equal(started, null);
 		const reg = new ComsRegistry(comsDir);
 		if (process.platform !== "win32") {
-			assert.equal(existsSync(`${reg.makeEndpoint("sid-tight-live")}.ping`), false);
-			assert.equal(existsSync(reg.makeEndpoint("sid-tight-live")), false);
+			assert.equal(existsSync(`${reg.makeEndpoint("sid-tight-0002")}.ping`), false);
+			assert.equal(existsSync(reg.makeEndpoint("sid-tight-0002")), false);
 		}
 	});
 
