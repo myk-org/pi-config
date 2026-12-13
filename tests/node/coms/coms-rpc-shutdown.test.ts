@@ -276,7 +276,7 @@ function writeFakePodman(
 		? `if [ "$1" = "stop" ] || [ "$1" = "rm" ]; then case "$*" in *"${cid}"*) [ -f "${opts.waitRelease}" ] || echo 0 > "${opts.waitRelease}" ;; esac; exit 0; fi\n`
 		: "";
 	const waitBlock = opts.waitRelease
-		? `while [ ! -f "${opts.waitRelease}" ]; do sleep 0.05; done\n  cat "${opts.waitRelease}"`
+		? `i=0; while [ ! -f "${opts.waitRelease}" ] && [ -d "$(dirname "${opts.waitRelease}")" ] && kill -0 "$PPID" 2>/dev/null && [ "$i" -lt 300 ]; do sleep 0.05; i=$((i + 1)); done; [ -f "${opts.waitRelease}" ] && cat "${opts.waitRelease}"`
 		: "exec sleep 30";
 	writeFileSync(
 		join(binDir, "podman"),
@@ -528,9 +528,16 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 					extraEnv: { PI_TEST_STATE_PATH: statePath, PI_TEST_PROBE_OUT: probeOut },
 				},
 			);
-			const exit = await waitForExitWithTimeout(sup, 8_000);
-			assert.equal(exit.timedOut, false, "Podman supervisor did not exit within timeout after first-write SIGTERM");
-			assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
+			try {
+				const exit = await waitForExitWithTimeout(sup, 8_000);
+				assert.equal(exit.timedOut, false, "Podman supervisor did not exit within timeout after first-write SIGTERM");
+				assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
+			} finally {
+				try { if (!existsSync(waitRelease)) writeFileSync(waitRelease, "0"); } catch { /* ignore */ }
+				if (sup.exitCode === null && sup.signalCode === null) {
+					try { sup.kill("SIGKILL"); } catch { /* already gone */ }
+				}
+			}
 
 			const probe = JSON.parse(readFileSync(probeOut, "utf-8"));
 			assert.ok(probe.sigtermListeners >= 1, "SIGTERM handler must be registered before first statePath write");
@@ -574,6 +581,7 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 				assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
 				assert.ok(elapsedMs < 3_000, `expected immediate shutdown during inspect, took ${elapsedMs}ms`);
 			} finally {
+				try { if (!existsSync(waitRelease)) writeFileSync(waitRelease, "0"); } catch { /* ignore */ }
 				if (sup.exitCode === null && sup.signalCode === null) {
 					try { sup.kill("SIGKILL"); } catch { /* already gone */ }
 				}
@@ -618,6 +626,7 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 				assert.equal(exit.timedOut, false);
 				assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
 			} finally {
+				try { if (!existsSync(waitRelease)) writeFileSync(waitRelease, "0"); } catch { /* ignore */ }
 				if (sup.exitCode === null && sup.signalCode === null) {
 					try { sup.kill("SIGKILL"); } catch { /* already gone */ }
 				}
@@ -690,6 +699,7 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 					assert.equal(exit.timedOut, false);
 					assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
 				} finally {
+					try { if (!existsSync(waitRelease)) writeFileSync(waitRelease, "0"); } catch { /* ignore */ }
 					if (sup.exitCode === null && sup.signalCode === null) {
 						try { sup.kill("SIGKILL"); } catch { /* already gone */ }
 					}
@@ -706,6 +716,80 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 			} finally {
 				server.close();
 			}
+		}
+
+		// 5. Revived peer exiting during PID discovery supersedes predecessor's stopped record and cleans up its own registry entry
+		{
+			const tmpHome = createTmp("pod-revive-exit-h-"), binDir = createTmp("pod-revive-exit-b-");
+			const comsDir = join(tmpHome, ".pi", "coms"), peersDir = join(comsDir, "peers"), podmanLog = join(tmpHome, "podman.log");
+			const inspectMarker = join(tmpHome, "inspect-started"), envCapture = join(tmpHome, "env.json"), waitRelease = join(tmpHome, "release-wait");
+			const cname = "ctr-revive", project = "demo", fakeCid = "4fedcba9".repeat(8);
+			const statePath = join(peersDir, `${cname}@${project}.json`);
+			const agentsDir = join(comsDir, "projects", project, "agents"), socketsDir = join(comsDir, "sockets");
+			mkdirSync(peersDir, { recursive: true });
+			mkdirSync(agentsDir, { recursive: true });
+			mkdirSync(socketsDir, { recursive: true });
+
+			// Predecessor's retired state record left on disk (revive flow)
+			writeFileSync(
+				statePath,
+				JSON.stringify({
+					cname,
+					project,
+					pid: 11111,
+					containerId: "00000000".repeat(8),
+					startedAt: "2020-01-01T00:00:00.000Z",
+					exitedAt: "2020-01-01T00:01:00.000Z",
+					exitCode: 0,
+				}),
+			);
+			const socketPath = join(socketsDir, "revive-sid.sock"), registryFile = join(agentsDir, "revive-sid.json");
+			writeFileSync(socketPath, "");
+			writeFakePodman(binDir, podmanLog, fakeCid, { envCapture, inspectMarker, inspectSleepSec: 4, waitRelease });
+
+			const sup = spawnSupervisor(
+				[cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+				tmpHome,
+				comsDir,
+				binDir,
+				2_000,
+			);
+			try {
+				assert.equal(await waitFor(() => existsSync(inspectMarker) && existsSync(envCapture), 8_000), true);
+				const captured = JSON.parse(readFileSync(envCapture, "utf-8"));
+				writeFileSync(
+					registryFile,
+					JSON.stringify({
+						coms_session_id: "revive-sid",
+						name: cname,
+						pid: 1,
+						container: buildPeerContainerName(project, cname),
+						endpoint: socketPath,
+						pi_session_id: "pi-revive-42",
+						instance_id: captured.instanceId,
+					}),
+				);
+				// Container exits during PID discovery (before initial state write)
+				writeFileSync(waitRelease, "42");
+				const exit = await waitForExitWithTimeout(sup, 8_000);
+				assert.equal(exit.timedOut, false);
+				assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
+			} finally {
+				try { if (!existsSync(waitRelease)) writeFileSync(waitRelease, "0"); } catch { /* ignore */ }
+				if (sup.exitCode === null && sup.signalCode === null) {
+					try { sup.kill("SIGKILL"); } catch { /* already gone */ }
+				}
+			}
+
+			assert.equal(existsSync(registryFile), false, "revived peer's own registry entry must be cleaned up on early exit");
+			assert.equal(existsSync(socketPath), false, "revived peer's own socket must be cleaned up on early exit");
+			const calls = readFileSync(podmanLog, "utf-8");
+			assert.match(calls, new RegExp(`rm -f -- ${fakeCid}`));
+			const state = JSON.parse(readFileSync(statePath, "utf-8"));
+			assert.equal(state.containerId, fakeCid);
+			assert.equal(state.exitCode, 42);
+			assert.equal(state.piSessionId, "pi-revive-42");
+			assert.ok(state.exitedAt && state.exitedAt > "2020-01-01T00:01:00.000Z");
 		}
 	});
 });

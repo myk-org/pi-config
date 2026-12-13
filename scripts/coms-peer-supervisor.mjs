@@ -215,6 +215,8 @@ function clearSupervisorStartupSlot() {
 
 process.on("exit", clearSupervisorStartupSlot);
 
+let stateRecordWritten = false;
+
 function writeStateRecord(baseFields, extra = {}) {
   const state = {
     cname,
@@ -231,6 +233,7 @@ function writeStateRecord(baseFields, extra = {}) {
   };
   try {
     fs.writeFileSync(statePath, JSON.stringify(state, null, 2), { mode: 0o600 });
+    stateRecordWritten = true;
     clearSupervisorStartupSlot();
   } catch (error) {
     log.warn("state_write_failed", { statePath, error: error?.message ?? String(error) });
@@ -242,6 +245,16 @@ function preserveSessionAndCheckOwner() {
   let owner = null;
   try { owner = JSON.parse(fs.readFileSync(statePath, "utf8")); } catch { /* no record yet */ }
   if (owner && owner.pid !== process.pid) {
+    // A revived peer starts while its predecessor's stopped/failed record is still on disk.
+    // Before this supervisor publishes its own record, supersede a retired predecessor rather
+    // than misclassifying it as a replacement supervisor.
+    const isRetiredPredecessor =
+      !stateRecordWritten
+      && Boolean(owner.exitedAt || owner.failedAt)
+      && (typeof owner.startedAt !== "string" || !owner.startedAt || owner.startedAt < startedAt);
+    if (isRetiredPredecessor) {
+      return { owned: true, preservedSessionId: {} };
+    }
     log.info("record_owned_by_replacement", { statePath, ownerPid: owner.pid });
     return { owned: false, preservedSessionId: {} };
   }
@@ -637,8 +650,13 @@ async function startPodmanPeer() {
     closeHostBridges();
     log.info("podman_peer_exited", { containerName, cid: containerId.slice(0, 12), code, signal, forced, shutdownMode, containerRemoved });
     const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-    if (!owned) process.exit(0);
+    const ownEntry = findOwnRegistryEntry();
+    if (!capturedSessionId && typeof ownEntry?.entry?.pi_session_id === "string" && ownEntry.entry.pi_session_id.trim()) {
+      capturedSessionId = ownEntry.entry.pi_session_id.trim();
+    }
+    // Always clean up THIS supervisor's exact instanceId registry entry (never touches replacements).
     cleanupOwnRegistryEntry();
+    if (!owned) process.exit(0);
     const sessionField = preservedSessionId.piSessionId
       ? preservedSessionId
       : (capturedSessionId ? { piSessionId: capturedSessionId } : {});
@@ -695,8 +713,9 @@ async function startPodmanPeer() {
       exited = true;
       stopWaiter();
       log.info("podman_stop_skipped_not_owner", { containerName, cid: containerId.slice(0, 12), signal });
-      // Still clean up ONLY our own containerId (never touching the replacement's containerName).
+      // Still clean up ONLY our own containerId and instanceId (never touching the replacement).
       removeOwnContainer();
+      cleanupOwnRegistryEntry();
       closeHostBridges();
       process.exit(0);
     }
@@ -980,8 +999,8 @@ function startNativePeer() {
     if (stopTimer) clearTimeout(stopTimer);
     log.info("native_peer_exited", { cname, code, signal, shutdownMode });
     const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-    if (!owned) process.exit(0);
     cleanupOwnRegistryEntry();
+    if (!owned) process.exit(0);
     const sessionField = preservedSessionId.piSessionId
       ? preservedSessionId
       : (capturedSessionId ? { piSessionId: capturedSessionId } : {});
