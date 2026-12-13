@@ -750,11 +750,13 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
     }
   });
 
-  it("activates late-registered trail tools via Code Mode fallback when codemode is absent", async () => {
+  it("activates only late-registered trail tools via Code Mode fallback without re-enabling unrelated disabled tools", async () => {
     const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }, { id: "b", name: "other", path: "src/other.ts" }]);
     const execGate = deferred<boolean>();
     try {
-      const registeredTools = new Map<string, any>();
+      const registeredTools = new Map<string, any>([
+        ["cron_manage", { name: "cron_manage", exposure: "codemode", namespace: { name: "runtime" } }],
+      ]);
       let activeTools: string[] = ["read", "bash"];
       const handlers = new Map<string, Handler[]>();
       const pi = {
@@ -780,12 +782,47 @@ describe("Trail non-blocking startup, fail-open syncing, and -- option terminato
       execGate.resolve(true);
       await integration.whenReady();
       assert.equal(activeTools.includes("trail_find_code"), true, "fallback must activate late-registered trail tools");
+      assert.equal(activeTools.includes("cron_manage"), false, "late fallback must never re-enable unrelated inactive tools");
 
       // With trail_find_code active, indexed non-pointer reads are gated; without any reachable Trail tool, gate fails open
       await handlers.get("before_agent_start")![0](promptEvent("locate authentication handler"), ctx(root));
       assert.equal((await handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/other.ts" } }, ctx(root)))?.block, true);
       activeTools = ["read", "bash"];
       assert.equal(await handlers.get("tool_call")![0]({ toolName: "read", input: { path: "src/other.ts" } }, ctx(root)), undefined);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("skips late fallback activation when codemode is registered even if deactivated at runtime", async () => {
+    const root = mapRoot([{ id: "a", name: "authenticate", path: "src/auth.ts" }]);
+    const execGate = deferred<boolean>();
+    try {
+      const registeredTools = new Map<string, any>([
+        ["codemode", { name: "codemode", exposure: "model-only" }],
+      ]);
+      let activeTools: string[] = ["read", "bash"];
+      const handlers = new Map<string, Handler[]>();
+      const pi = {
+        events: { emit() {} },
+        on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
+        registerTool(tool: any) { registeredTools.set(tool.name, tool); },
+        getAllTools: () => [...registeredTools.values()],
+        getActiveTools: () => [...activeTools],
+        setActiveTools: (next: string[]) => { activeTools = [...next]; },
+      };
+      const integration = trail.createTrailIntegration({
+        enabled: true,
+        worktree: () => root,
+        executable: () => execGate.promise,
+        graph: async () => "fresh" as const,
+        logger: silentLogger,
+      });
+      integration.register(pi as any);
+      await handlers.get("session_start")![0]({ reason: "startup" }, ctx(root));
+      execGate.resolve(true);
+      await integration.whenReady();
+      assert.deepEqual(activeTools, ["read", "bash"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

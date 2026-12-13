@@ -16,7 +16,7 @@ import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { findSettingsFile, getSetting, parseSettingsFile } from "./project-settings.js";
 import { clearSlot, setSlot } from "./status-bar.js";
-import { ensureCodemodeActive } from "./codemode-activation.js";
+import { activateLateFallbackTools } from "./codemode-activation.js";
 import { mainCheckoutRoot, tryResolveWorktreeRootAsync } from "./utils.js";
 import { formatCompactTotal } from "../shared/format-total.js";
 
@@ -1597,9 +1597,11 @@ export function createTrailIntegration(options: Options) {
   const register = (pi: ExtensionAPI) => {
     if (!options.enabled) return;
     state.events = pi.events;
-    const registerTools = () => {
-      if (state.toolsRegistered) return; state.toolsRegistered = true;
-      const tool = (name: string, description: string, parameters: any, args: (params: any) => string[] | null, special?: (params: any) => Promise<string> | string | null, annotations: ToolAnnotations = READ_ONLY_LOCAL_ANNOTATIONS) => pi.registerTool({ name, label: name.replace("trail_", "Trail ").replace(/_/g, " "), description, exposure: "codemode", namespace: TOOL_NAMESPACES.trail, annotations, parameters, async execute(_id, params) { const specialResult = special ? await special(params) : null; const command = specialResult ? null : args(params); return { content: [{ type: "text" as const, text: specialResult ?? (command ? await invoke(command) : "Invalid input: use an existing project-relative path.") }], details: {} }; } });
+    const registerTools = (): string[] => {
+      if (state.toolsRegistered) return [];
+      state.toolsRegistered = true;
+      const registered: string[] = [];
+      const tool = (name: string, description: string, parameters: any, args: (params: any) => string[] | null, special?: (params: any) => Promise<string> | string | null, annotations: ToolAnnotations = READ_ONLY_LOCAL_ANNOTATIONS) => { registered.push(name); pi.registerTool({ name, label: name.replace("trail_", "Trail ").replace(/_/g, " "), description, exposure: "codemode", namespace: TOOL_NAMESPACES.trail, annotations, parameters, async execute(_id, params) { const specialResult = special ? await special(params) : null; const command = specialResult ? null : args(params); return { content: [{ type: "text" as const, text: specialResult ?? (command ? await invoke(command) : "Invalid input: use an existing project-relative path.") }], details: {} }; } }); };
       tool("trail_find_code", "Find compact ranked code references in the local Trail graph.", Type.Object({ query: Type.String(), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })), path: Type.Optional(Type.String()) }), p => { const q = text(p.query), file = p.path === undefined ? undefined : projectPath(state.root, p.path); return q && (p.path === undefined || file) ? ["ask", "--limit", String(p.limit ?? 8), ...(file ? ["--in", file] : []), "--", q, "."] : null; });
       tool("trail_find_all", "Search indexed project files.", Type.Object({ pattern: Type.String(), path: Type.Optional(Type.String()), fixed: Type.Optional(Type.Boolean()) }), p => { const pattern = text(p.pattern), file = p.path === undefined ? undefined : projectPath(state.root, p.path); return pattern && (p.path === undefined || file) ? ["grep", ...(p.fixed ? ["--fixed"] : []), ...(file ? ["--in", file] : []), "--", pattern] : null; });
       tool("trail_file_api", "Get a signatures-only API view for a project file.", Type.Object({ path: Type.String() }), p => { const file = projectPath(state.root, p.path); return file ? ["skeleton", "--", file] : null; });
@@ -1609,6 +1611,7 @@ export function createTrailIntegration(options: Options) {
       // instead of running the CLI again.
       tool("trail_repo_map", "Show a compact graph-based repository map.", Type.Object({ max_dirs: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })) }), p => ["map", "--max-dirs", String(p.max_dirs ?? 16)], () => { if (state.initPending || !state.enabled || !state.root || !trusted(state.ctx)) return null; if (!state.repoMapShown) { state.repoMapShown = true; return null; } log.info("repo_map_capped", { root: state.root }); return "[trail] The repository map was already shown in this session. Use trail_find_code to search for the concept you need instead of re-orienting."; });
       if (!child) { tool("trail_refresh", "Rebuild the local Trail graph.", Type.Object({}), () => ["build"], undefined, { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }); tool("trail_blast_radius", "Find dependencies affected by the local diff.", Type.Object({ depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })) }), p => ["blast", "--depth", String(p.depth ?? 2)]); }
+      return registered;
     };
     const trailToolReachable = (): boolean => {
       if (!state.toolsRegistered) return false;
@@ -1673,11 +1676,11 @@ export function createTrailIntegration(options: Options) {
             }
           }
           state.enabled = true;
-          registerTools();
-          // Re-run fallback activation so late-registered trail_* tools become
-          // reachable when Code Mode is absent or excluded (#1749).
-          if (typeof pi.getAllTools === "function" && typeof pi.getActiveTools === "function" && typeof pi.setActiveTools === "function") {
-            ensureCodemodeActive(pi);
+          const registeredNames = registerTools();
+          // Activate only newly registered trail_* tools in fallback mode so
+          // unrelated tools disabled at runtime are never re-enabled (#1749).
+          if (registeredNames.length > 0) {
+            activateLateFallbackTools(pi, registeredNames);
           }
           // Run savings restore and map warm-up concurrently with graph status so
           // slow NFS I/O never stalls tool registration or TUI readiness.
