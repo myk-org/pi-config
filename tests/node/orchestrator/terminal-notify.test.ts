@@ -584,6 +584,9 @@ describe("terminalNotify", () => {
     const calls: Array<[string, string]> = [];
     setTerminalNotifyExecForTests((args) => calls.push(args));
 
+    // Intentional alignment with built-in pi-config getSetting() precedence (P > E > G > D)
+    // documented in docs/configuration.md#resolution-order; keeps desktop_notifications
+    // consistent with all other non-global_only settings rather than special-casing env > project.
     process.env.PI_DESKTOP_NOTIFICATIONS = "1";
     mkdirSync(join(repo, ".pi"), { recursive: true });
     writeFileSync(join(repo, ".pi", "pi-config-settings.json"), JSON.stringify({ desktop_notifications: false }), "utf-8");
