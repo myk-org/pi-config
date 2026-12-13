@@ -50,7 +50,7 @@ import { Worker } from "node:worker_threads";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { setLogFilePrefix } from "../shared/file-logger.js";
-import { ComsRegistry, probeAlive, probeStaleSocket, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
+import { ComsRegistry, parseRegistryWorkload, probeAlive, probeStaleSocket, resolveComsDir, resolveSafeProjectDir, type RegistryEntry } from "./coms-registry.js";
 import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon } from "./coms-registry-core.js";
 import { isUserMessageDuringInbound, computeMixedTurn } from "./mixed-turn.js";
 import { buildQueuePreview, clearLocalQueue, type QueueRecoveryItem, type QueueRecoveryPreview } from "./queue-recovery.js";
@@ -3698,7 +3698,7 @@ export function createComsPeerRuntime(
 				? [...peerCards.values()]
 					.map(card => `● ${card.name} (${card.model})${card.purpose ? ` — ${card.purpose}` : ""}`)
 					.join("\n")
-				: "(none yet — you are the first peer)";
+				: "(none in this project yet — use coms_list(project=\"*\") or coms_peers(project=\"*\") for other projects)";
 			const headless = isHeadlessOrSupervisedPeer(currentCtx ?? ctx);
 			const headlessLine = headless ? `\n- ${HEADLESS_PEER_ASK_USER_GUIDANCE}` : "";
 			const welcomeMsg = `📡 Connected to coms · You are "${identity.name}" on project "${identity.project}"
@@ -4604,7 +4604,11 @@ Do not respond to this message.`;
 			include_explicit: Type.Optional(Type.Boolean({ description: "Include agents launched with --explicit. Default false." })),
 		}),
 		async execute(_callId, params) {
-			const projectFilter = params.project ?? identity?.project ?? "default";
+			const defaultProject = identity?.project ?? "default";
+			const requestedProject = typeof params?.project === "string" ? params.project.trim() : "";
+			const projectFilter = requestedProject || defaultProject;
+			const scanAll = projectFilter === "*";
+			const includeExplicit = params?.include_explicit === true;
 
 			// Drop cards whose socket is gone BEFORE listing, but only announce departure when
 			// the peer is confirmed exited so a live peer transiently rebinding its socket in
@@ -4619,37 +4623,85 @@ Do not respond to this message.`;
 					log.debug("coms_list_socket_missing_peer_still_alive", { peer: card?.name ?? deadId, sid: deadId, endpoint: card?.endpoint });
 				}
 			}
-			// Read from peerCards — no pinging needed
-			const agents = [...peerCards.entries()]
-				.filter(([sid]) => identity && sid !== identity.coms_session_id)
-				.map(([sid, card]) => ({
-					name: card.name,
-					session_id: sid,
-					purpose: card.purpose,
-					model: card.model,
-					cwd: "",
-					project: identity?.project ?? "default",
-					alive: true,
-					context_used_pct: card.context_used_pct,
-					queue_depth: card.queue_depth ?? 0,
-					busy: isPeerBusy(card),
-					workload: card.workload ?? null,
-					container: card.container ?? null,
-					color: card.color,
-				}));
 
+			let targetProjects: string[];
+			if (scanAll) {
+				targetProjects = registry.listProjects().sort();
+			} else if (resolveSafeProjectDir(registry.projectsDir(), projectFilter)) {
+				targetProjects = [projectFilter];
+			} else {
+				log.warn("coms_list_invalid_project", { project: projectFilter });
+				targetProjects = [];
+			}
+
+			const seenSessions = new Set<string>();
+			const agents: Array<{
+				name: string;
+				session_id: string;
+				purpose: string;
+				model: string;
+				cwd: string;
+				project: string;
+				alive: boolean;
+				context_used_pct: number | null;
+				queue_depth: number;
+				busy: boolean;
+				workload: PeerWorkloadCounts | null;
+				container: string | null;
+				color: string;
+			}> = [];
+
+			// Read from the registry across the requested project scope (no network ping needed),
+			// merging live same-project peerCards metadata when available (#1748).
+			for (const proj of targetProjects) {
+				for (const entry of registry.readEntries(proj)) {
+					if (typeof entry.name !== "string" || !entry.name) continue;
+					if (identity && entry.coms_session_id === identity.coms_session_id) continue;
+					if (seenSessions.has(entry.coms_session_id)) continue;
+					if (!includeExplicit && entry.explicit === true) continue;
+					if (!entry.endpoint || (process.platform !== "win32" && !fs.existsSync(entry.endpoint))) continue;
+					seenSessions.add(entry.coms_session_id);
+					const card = proj === identity?.project ? peerCards.get(entry.coms_session_id) : undefined;
+					const workload = card !== undefined ? (card.workload ?? null) : parseRegistryWorkload(entry.workload);
+					const rawBusy = card?.busy ?? entry.busy ?? false;
+					const entryContainer = typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null;
+					agents.push({
+						name: card?.name ?? entry.name,
+						session_id: entry.coms_session_id,
+						purpose: card?.purpose ?? entry.purpose ?? "",
+						model: card?.model ?? entry.model ?? "",
+						cwd: typeof entry.cwd === "string" ? entry.cwd : "",
+						project: proj,
+						alive: true,
+						context_used_pct: card?.context_used_pct ?? entry.context_used_pct ?? null,
+						queue_depth: card?.queue_depth ?? entry.queue_depth ?? 0,
+						busy: isPeerBusy({ busy: rawBusy, workload }),
+						workload,
+						container: card !== undefined ? (card.container ?? null) : entryContainer,
+						color: card?.color ?? entry.color ?? "",
+					});
+				}
+			}
+
+			agents.sort((a, b) => (a.project === b.project ? a.name.localeCompare(b.name) : a.project.localeCompare(b.project)));
+			log.debug("coms_list", { project: projectFilter, include_explicit: includeExplicit, count: agents.length });
+
+			const showProject = scanAll || projectFilter !== defaultProject;
 			const busyCount = agents.filter((a) => isPeerBusy(a)).length;
 			const busyHeader = busyCount > 0 ? ` (${busyCount} busy)` : "";
 			const lines = agents.length === 0
-				? "No peer agents found."
+				? (scanAll
+					? "No peer agents found."
+					: `No peer agents found in project "${projectFilter}". Pass project="*" to scan all projects.`)
 				: agents.map((a) => {
+					const projStr = showProject ? ` [${a.project}]` : "";
 					const ctxStr = a.context_used_pct != null ? ` ${a.context_used_pct}%` : " ?%";
 					const live = a.alive ? "●" : "✗";
 					const queueStr = formatQueueStr(a.queue_depth);
 					const busyStr = formatBusyStr(a.busy);
 					const agentsCount = typeof a.workload?.agents === "number" && a.workload.agents > 0 ? a.workload.agents : 0;
 					const agentsStr = agentsCount > 0 ? ` ⏳${agentsCount}` : "";
-					return `${live} ${a.name} (${a.model})${ctxStr}${queueStr}${busyStr}${agentsStr}${a.purpose ? ` — ${a.purpose}` : ""}`;
+					return `${live} ${a.name}${projStr} (${a.model})${ctxStr}${queueStr}${busyStr}${agentsStr}${a.purpose ? ` — ${a.purpose}` : ""}`;
 				}).join("\n");
 
 			return {
@@ -4668,15 +4720,17 @@ Do not respond to this message.`;
 		renderResult(result, options, theme) {
 			const details = result.details as any;
 			const agents: any[] = details?.agents ?? [];
+			const showProject = details?.project === "*" || agents.some((a) => a.project && a.project !== (identity?.project ?? "default"));
 			const busyCount = agents.filter((a) => isPeerBusy(a)).length;
 			const header = theme.fg("accent", `📡 ${agents.length} peer(s)${busyCount > 0 ? ` (${busyCount} busy)` : ""}`);
 			const rows = agents.map((a) => {
 				const dot = a.alive ? theme.fg("success", "●") : theme.fg("error", "✗");
+				const projPart = showProject && a.project ? ` ${theme.fg("dim", `[${a.project}]`)}` : "";
 				const pct = a.context_used_pct != null ? `${a.context_used_pct}%` : "?%";
 				const busy = isPeerBusy(a) ? ` ${theme.fg("warning", "⚙busy")}` : "";
 				const agentsCount = typeof a.workload?.agents === "number" && a.workload.agents > 0 ? a.workload.agents : 0;
 				const agentsPart = agentsCount > 0 ? ` ${theme.fg("accent", `⏳${agentsCount}`)}` : "";
-				return `${dot} ${theme.fg("accent", a.name)} ${theme.fg("dim", a.model)} ${theme.fg("warning", pct)}${busy}${agentsPart}`;
+				return `${dot} ${theme.fg("accent", a.name)}${projPart} ${theme.fg("dim", a.model)} ${theme.fg("warning", pct)}${busy}${agentsPart}`;
 			}).join("\n");
 			if (options.expanded) {
 				return new Text(agents.length === 0 ? header : header + "\n" + rows, 0, 0);
@@ -4704,7 +4758,7 @@ Do not respond to this message.`;
 			"- `priority=true`: jump peer's queued backlog for urgent messages.\n\n" +
 			"⚠️ DO NOT call this to REPLY to a `[from <peer>]` inbound — your final assistant text auto-sends as the reply.",
 		parameters: Type.Object({
-			target: Type.String({ description: "Peer name (this project) or session_id (global)." }),
+			target: Type.String({ description: "Peer name (this project preferred; falls back across projects) or session_id (global)." }),
 			prompt: Type.String({ description: "Prompt to send." }),
 			conversation_id: Type.Optional(Type.String()),
 			response_schema: Type.Optional(Type.Any({ description: "Optional JSON Schema for expected reply." })),
