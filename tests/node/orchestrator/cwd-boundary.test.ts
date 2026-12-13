@@ -767,7 +767,8 @@ describe("container exec namespace path handling (#1746)", () => {
   });
 
   it("enforces security & correctness edge cases across heredocs, foreign exec, and CLI grammars (PR #1747)", async () => {
-    const { home, repo } = setupSandbox();
+    const { home, repo, sibling } = setupSandbox();
+    symlinkSync(sibling, join(repo, "dir:escape"));
     const runBash = (command: string) =>
       evaluateCwdBoundaryAccess({
         toolName: "bash",
@@ -950,8 +951,20 @@ describe("container exec namespace path handling (#1746)", () => {
         command: "podman run --rootfs=true /tmp/myroot:O ls /tmp",
       },
       {
+        name: "podman run --rootfs with colon inside directory name does not truncate to safe prefix",
+        command: "podman run --rootfs ./dir:escape ls /tmp",
+      },
+      {
+        name: "podman run --rootfs with colon inside directory name and :O suffix still validates symlink",
+        command: "podman run --rootfs ./dir:escape:O ls /tmp",
+      },
+      {
         name: "line continuation inside unquoted heredoc delimiter preserves expansion",
         command: `cat <<EO\\\nF\n$(cat /etc/hosts)\nEOF`,
+      },
+      {
+        name: "backslash-CRLF in heredoc delimiter fails closed instead of hiding post-heredoc commands",
+        command: `cat <<EO\\\r\nF\nhello\nEO\ncat /etc/hosts\nEOF`,
       },
     ];
 

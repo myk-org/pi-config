@@ -2247,11 +2247,10 @@ function parseHeredocOpenerWord(
       if (!closed) return null;
       continue;
     }
-    const cont = skipLineContinuation(script, pos);
-    if (cont > 0) {
-      // POSIX line continuation (`\\\n` / `\\\r\n`) is removed before quoting and
-      // does NOT quote the heredoc delimiter or disable body expansion.
-      pos += cont;
+    if (ch === "\\" && script[pos + 1] === "\n") {
+      // Only backslash + LF is a Bash line continuation (removed before quoting
+      // and does NOT disable heredoc expansion). Backslash + CR + LF quotes CR.
+      pos += 2;
       continue;
     }
     if (ch === "\\" && pos + 1 < script.length) {

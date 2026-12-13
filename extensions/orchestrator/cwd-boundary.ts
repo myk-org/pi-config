@@ -1321,9 +1321,15 @@ function stepForeignExecStage(
       return { nextStage: stage, action: "skip-target-keep-stage" };
     }
     if (foreignTargetIsHostPath) {
-      // Podman `--rootfs` makes the 1st positional a host directory (optionally suffixed with `:O`/`:idmap`).
-      const colonIdx = unqTok.indexOf(":");
-      const hostPath = colonIdx === -1 ? unqTok : unqTok.slice(0, colonIdx);
+      // Podman `--rootfs` makes the 1st positional a host directory; only strip a
+      // recognized Podman rootfs option suffix after the LAST colon (`:O`, `:idmap=...`, etc.)
+      // so directory names containing colons are not truncated to an unrelated prefix.
+      const lastColon = unqTok.lastIndexOf(":");
+      const suffix = lastColon === -1 ? "" : unqTok.slice(lastColon + 1);
+      const hasPodmanRootfsSuffix =
+        lastColon > 0 &&
+        /^(?:O|ro|rw|z|Z|U|nooverlay|idmap(?:=[^:]*)?)(?:,(?:O|ro|rw|z|Z|U|nooverlay|idmap(?:=[^:]*)?))*$/.test(suffix);
+      const hostPath = hasPodmanRootfsSuffix ? unqTok.slice(0, lastColon) : unqTok;
       return {
         nextStage: "foreign-args",
         action: "scan-target-enter-foreign",
