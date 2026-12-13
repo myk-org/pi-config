@@ -21,6 +21,8 @@ const log = createLogger("coms");
 
 const PROBE_CONCURRENCY = 10;
 const STARTUP_PING_TIMEOUT_MS = 500;
+const MAX_REGISTRY_ENTRY_BYTES = 64 * 1024;
+const MAX_PROJECT_DEPTH = 6;
 
 export type ProbeVerdict = "in_use" | "stale";
 
@@ -57,6 +59,103 @@ export interface RegistryEntry {
 	host_pid?: number | null;
 	/** #1488: per-launch supervisor instance UUID (`PI_COMS_INSTANCE_ID`) for safe ownership matching across PID/container reuse. */
 	instance_id?: string | null;
+}
+
+/**
+ * Validate a project namespace string (flat or contained nested segments like `team/repo`).
+ * Rejects empty strings, NUL bytes, backslashes, leading/trailing slashes, `.`/`..`,
+ * excessive nesting, or any `agents` segment that would collide with the agents directory.
+ */
+export function isValidProjectNamespace(project: string): boolean {
+	if (!project || project.includes("\0") || project.includes("\\")) return false;
+	if (project.startsWith("/") || project.endsWith("/")) return false;
+	const segments = project.split("/");
+	if (segments.length > MAX_PROJECT_DEPTH + 1) return false;
+	for (const seg of segments) {
+		if (!seg || seg === "." || seg === ".." || seg === "agents") return false;
+	}
+	return true;
+}
+
+/**
+ * Resolve an existing project directory strictly contained inside `projectsDir` without
+ * following symlinks at `projectsDir` or any project path segment. Supports both flat
+ * (`proj-a`) and nested (`team/repo`) namespaces. Returns `null` if invalid, absent,
+ * symlinked, non-directory, or outside `projectsDir`.
+ */
+export function resolveContainedProjectDir(projectsDir: string, project: string): string | null {
+	if (!isValidProjectNamespace(project)) return null;
+	const root = path.resolve(projectsDir);
+	let rootReal: string;
+	try {
+		const rootStat = fs.lstatSync(root);
+		if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null;
+		rootReal = fs.realpathSync(root);
+	} catch {
+		return null;
+	}
+	const segments = project.split("/");
+	let current = root;
+	for (const seg of segments) {
+		current = path.join(current, seg);
+		try {
+			const st = fs.lstatSync(current);
+			if (st.isSymbolicLink() || !st.isDirectory()) return null;
+		} catch {
+			return null;
+		}
+	}
+	try {
+		const real = fs.realpathSync(current);
+		if (real === rootReal || !real.startsWith(rootReal + path.sep)) return null;
+	} catch {
+		return null;
+	}
+	return current;
+}
+
+/**
+ * Read and JSON-parse a regular, non-symlink, size-bounded file without blocking on FIFOs/devices.
+ * Uses `O_NOFOLLOW | O_NONBLOCK` where supported plus `fstatSync().isFile()` and bounded `readSync`.
+ */
+export function readBoundedRegularJsonFile(
+	filePath: string,
+	maxBytes = MAX_REGISTRY_ENTRY_BYTES,
+): { ok: true; data: unknown } | { ok: false; error: string; code?: string } {
+	let fd: number | null = null;
+	try {
+		// Pre-check lstat so platforms without O_NOFOLLOW (e.g. Windows) still reject symlinks.
+		const lst = fs.lstatSync(filePath);
+		if (lst.isSymbolicLink()) return { ok: false, error: "symlink_not_allowed" };
+		if (!lst.isFile()) return { ok: false, error: "not_regular_file" };
+		const flags =
+			fs.constants.O_RDONLY |
+			(fs.constants.O_NOFOLLOW ?? 0) |
+			(fs.constants.O_NONBLOCK ?? 0);
+		fd = fs.openSync(filePath, flags);
+		const st = fs.fstatSync(fd);
+		if (!st.isFile()) return { ok: false, error: "not_regular_file" };
+		if (st.size > maxBytes) return { ok: false, error: "file_too_large" };
+		const buf = Buffer.allocUnsafe(maxBytes + 1);
+		let total = 0;
+		while (total <= maxBytes) {
+			const n = fs.readSync(fd, buf, total, buf.length - total, null);
+			if (n === 0) break;
+			total += n;
+			if (total > maxBytes) return { ok: false, error: "file_too_large" };
+		}
+		const data = JSON.parse(buf.subarray(0, total).toString("utf-8"));
+		return { ok: true, data };
+	} catch (error: unknown) {
+		const code = typeof (error as NodeJS.ErrnoException)?.code === "string"
+			? (error as NodeJS.ErrnoException).code
+			: undefined;
+		return { ok: false, error: error instanceof Error ? error.message : String(error), code };
+	} finally {
+		if (fd !== null) {
+			try { fs.closeSync(fd); } catch { /* ignore */ }
+		}
+	}
 }
 
 /**
@@ -215,6 +314,33 @@ export function isRegistryRowAlive(
 	}
 }
 
+/**
+ * Synchronous liveness check for a raw `RegistryEntry` (used by `coms_list`),
+ * sharing heartbeat, POSIX socket existence, and host/local PID liveness rules with `isRegistryRowAlive`.
+ */
+export function isRegistryEntryAlive(
+	entry: RegistryEntry,
+	now = Date.now(),
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	if (typeof entry.endpoint !== "string" || !entry.endpoint) return false;
+	return isRegistryRowAlive({
+		project: "",
+		name: typeof entry.name === "string" ? entry.name : "",
+		pid: Number.isInteger(entry.pid) ? entry.pid : null,
+		cwd: typeof entry.cwd === "string" ? entry.cwd : "",
+		purpose: typeof entry.purpose === "string" ? entry.purpose : "",
+		endpoint: entry.endpoint,
+		busy: entry.busy === true,
+		queueDepth: typeof entry.queue_depth === "number" ? entry.queue_depth : null,
+		contextUsedPct: typeof entry.context_used_pct === "number" ? entry.context_used_pct : null,
+		startedAt: typeof entry.started_at === "string" ? entry.started_at : null,
+		heartbeatAt: typeof entry.heartbeat_at === "string" ? entry.heartbeat_at : null,
+		container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
+		hostPid: typeof entry.host_pid === "number" && Number.isInteger(entry.host_pid) && entry.host_pid > 0 ? entry.host_pid : null,
+	}, now, platform);
+}
+
 /** Probe a `.ping` endpoint during startup pruning; returns `true` if the registry file should be unlinked. */
 function probePingForStartupPrune(pingEndpoint: string, timeoutMs = STARTUP_PING_TIMEOUT_MS): Promise<boolean> {
 	return new Promise((resolve) => {
@@ -310,13 +436,60 @@ export class ComsRegistry {
 
 	listProjects(): string[] {
 		const root = this.projectsDir();
+		let rootReal: string;
 		try {
-			return fs.readdirSync(root).filter((d) => {
-				try { return fs.statSync(path.join(root, d)).isDirectory(); } catch { return false; }
-			});
+			const rootStat = fs.lstatSync(root);
+			if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return [];
+			rootReal = fs.realpathSync(root);
 		} catch {
 			return [];
 		}
+		const found: string[] = [];
+		const walk = (dir: string, relPrefix: string, depth: number): void => {
+			let entries: string[];
+			try {
+				entries = fs.readdirSync(dir);
+			} catch {
+				return;
+			}
+			for (const name of entries) {
+				if (name === "agents") continue;
+				const full = path.join(dir, name);
+				let st: fs.Stats;
+				try {
+					st = fs.lstatSync(full);
+				} catch {
+					continue;
+				}
+				if (st.isSymbolicLink() || !st.isDirectory()) continue;
+				try {
+					const real = fs.realpathSync(full);
+					if (real === rootReal || !real.startsWith(rootReal + path.sep)) continue;
+				} catch {
+					continue;
+				}
+				const rel = relPrefix ? `${relPrefix}/${name}` : name;
+				const agentsPath = path.join(full, "agents");
+				let hasAgentsDir = false;
+				try {
+					const ast = fs.lstatSync(agentsPath);
+					hasAgentsDir = !ast.isSymbolicLink() && ast.isDirectory();
+				} catch { /* no agents dir */ }
+				if (hasAgentsDir) {
+					found.push(rel);
+				}
+				if (depth < MAX_PROJECT_DEPTH) {
+					const before = found.length;
+					walk(full, rel, depth + 1);
+					// Preserve legacy behavior: keep empty top-level project dirs without nested projects.
+					if (!hasAgentsDir && depth === 0 && found.length === before) {
+						found.push(rel);
+					}
+				}
+			}
+		};
+		walk(root, "", 0);
+		return found;
 	}
 
 	writeEntryAtomic(entry: RegistryEntry, project: string): string {
@@ -337,9 +510,25 @@ export class ComsRegistry {
 		}
 	}
 
+	private resolveContainedAgentsDir(project: string): string | null {
+		const projectDir = resolveContainedProjectDir(this.projectsDir(), project);
+		if (!projectDir) return null;
+		const agentsDir = path.join(projectDir, "agents");
+		try {
+			const ast = fs.lstatSync(agentsDir);
+			if (ast.isSymbolicLink() || !ast.isDirectory()) return null;
+			const rootReal = fs.realpathSync(this.projectsDir());
+			const agentsReal = fs.realpathSync(agentsDir);
+			if (!agentsReal.startsWith(rootReal + path.sep)) return null;
+			return agentsDir;
+		} catch {
+			return null;
+		}
+	}
+
 	readEntries(project: string): RegistryEntry[] {
-		const dir = this.projectAgentsDir(project);
-		if (!fs.existsSync(dir)) return [];
+		const dir = this.resolveContainedAgentsDir(project);
+		if (!dir) return [];
 		const out: RegistryEntry[] = [];
 		let files: string[];
 		try {
@@ -349,14 +538,14 @@ export class ComsRegistry {
 		}
 		for (const f of files) {
 			if (!f.endsWith(".json")) continue;
-			try {
-				const raw = fs.readFileSync(path.join(dir, f), "utf-8");
-				const parsed = JSON.parse(raw) as RegistryEntry;
-				if (parsed && typeof parsed.coms_session_id === "string") {
-					out.push(parsed);
-				}
-			} catch {
-				// skip malformed
+			const res = readBoundedRegularJsonFile(path.join(dir, f));
+			if (!res.ok) {
+				log.debug("coms_registry_entry_skipped", { project, file: f, reason: res.error });
+				continue;
+			}
+			const parsed = res.data as RegistryEntry;
+			if (parsed && typeof parsed.coms_session_id === "string") {
+				out.push(parsed);
 			}
 		}
 		return out;
@@ -376,46 +565,45 @@ export class ComsRegistry {
 	 */
 	readRows(): RegistryRow[] {
 		const rows: RegistryRow[] = [];
-		const root = this.projectsDir();
-		let projects: string[] = [];
-		try { projects = fs.readdirSync(root); } catch { return rows; }
-		for (const project of projects) {
-			const agentsDir = this.projectAgentsDir(project);
+		for (const project of this.listProjects()) {
+			const agentsDir = this.resolveContainedAgentsDir(project);
+			if (!agentsDir) continue;
 			let files: string[] = [];
 			try { files = fs.readdirSync(agentsDir); } catch { continue; }
 			for (const file of files) {
 				if (!file.endsWith(".json")) continue;
 				const filePath = path.join(agentsDir, file);
-				try {
-					const entry = JSON.parse(fs.readFileSync(filePath, "utf-8"));
-					if (!entry || typeof entry.name !== "string") continue;
-					rows.push({
-						project,
-						name: entry.name,
-						pid: Number.isInteger(entry.pid) ? entry.pid : null,
-						cwd: typeof entry.cwd === "string" ? entry.cwd : "",
-						purpose: typeof entry.purpose === "string" ? entry.purpose : "",
-						model: typeof entry.model === "string" ? entry.model : "",
-						endpoint: typeof entry.endpoint === "string" ? entry.endpoint : "",
-						busy: entry.busy === true,
-						queueDepth: typeof entry.queue_depth === "number" ? entry.queue_depth : null,
-						contextUsedPct: typeof entry.context_used_pct === "number" ? entry.context_used_pct : null,
-						startedAt: typeof entry.started_at === "string" ? entry.started_at : null,
-						heartbeatAt: typeof entry.heartbeat_at === "string" ? entry.heartbeat_at : null,
-						origin: typeof entry.origin === "string" ? entry.origin : null,
-						createdBy: null,
-						piSessionId: typeof entry.pi_session_id === "string" ? entry.pi_session_id : null,
-						// #1083: a peer that reports nothing stays null — never 0.
-						workload: parseRegistryWorkload(entry.workload),
-						container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
-						hostPid: Number.isInteger(entry.host_pid) && entry.host_pid > 0 ? entry.host_pid : null,
-					});
-				} catch (error: unknown) {
+				const res = readBoundedRegularJsonFile(filePath);
+				if (!res.ok) {
 					log.warn("coms_registry_entry_unreadable", {
 						file: filePath,
-						error: error instanceof Error ? error.message : String(error),
+						error: res.error,
 					});
+					continue;
 				}
+				const entry = res.data as Record<string, any>;
+				if (!entry || typeof entry.name !== "string") continue;
+				rows.push({
+					project,
+					name: entry.name,
+					pid: Number.isInteger(entry.pid) ? entry.pid : null,
+					cwd: typeof entry.cwd === "string" ? entry.cwd : "",
+					purpose: typeof entry.purpose === "string" ? entry.purpose : "",
+					model: typeof entry.model === "string" ? entry.model : "",
+					endpoint: typeof entry.endpoint === "string" ? entry.endpoint : "",
+					busy: entry.busy === true,
+					queueDepth: typeof entry.queue_depth === "number" ? entry.queue_depth : null,
+					contextUsedPct: typeof entry.context_used_pct === "number" ? entry.context_used_pct : null,
+					startedAt: typeof entry.started_at === "string" ? entry.started_at : null,
+					heartbeatAt: typeof entry.heartbeat_at === "string" ? entry.heartbeat_at : null,
+					origin: typeof entry.origin === "string" ? entry.origin : null,
+					createdBy: null,
+					piSessionId: typeof entry.pi_session_id === "string" ? entry.pi_session_id : null,
+					// #1083: a peer that reports nothing stays null — never 0.
+					workload: parseRegistryWorkload(entry.workload),
+					container: typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null,
+					hostPid: Number.isInteger(entry.host_pid) && entry.host_pid > 0 ? entry.host_pid : null,
+				});
 			}
 		}
 		return rows;

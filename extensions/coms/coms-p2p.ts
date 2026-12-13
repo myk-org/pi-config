@@ -50,7 +50,7 @@ import { Worker } from "node:worker_threads";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { setLogFilePrefix } from "../shared/file-logger.js";
-import { ComsRegistry, parseRegistryWorkload, probeAlive, probeStaleSocket, resolveComsDir, resolveSafeProjectDir, type RegistryEntry } from "./coms-registry.js";
+import { ComsRegistry, isRegistryEntryAlive, isValidProjectNamespace, parseRegistryWorkload, probeAlive, probeStaleSocket, readBoundedRegularJsonFile, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
 import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon } from "./coms-registry-core.js";
 import { isUserMessageDuringInbound, computeMixedTurn } from "./mixed-turn.js";
 import { buildQueuePreview, clearLocalQueue, type QueueRecoveryItem, type QueueRecoveryPreview } from "./queue-recovery.js";
@@ -1557,15 +1557,15 @@ export function createComsPeerRuntime(
 				if (!identity || shuttingDown) return;
 				const filePath = path.join(dir, filename);
 				if (eventType === "rename" && !fs.existsSync(filePath)) return;
-				try {
-					const entry = JSON.parse(fs.readFileSync(filePath, "utf-8")) as RegistryEntry;
-					if (!entry || !entry.coms_session_id || !entry.name) return;
-					if (eventType === "rename" && !entry.endpoint) return;
-					if (entry.coms_session_id === identity.coms_session_id) return;
-					if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
-						emitPeerJoinedNotification(entry, proj, true, true);
-					}
-				} catch { /* ignore transient/partial read */ }
+				const res = readBoundedRegularJsonFile(filePath);
+				if (!res.ok) return;
+				const entry = res.data as RegistryEntry;
+				if (!entry || !entry.coms_session_id || !entry.name) return;
+				if (eventType === "rename" && !entry.endpoint) return;
+				if (entry.coms_session_id === identity.coms_session_id) return;
+				if (consumePendingSpawnedPeer(proj, entry.name, entry.instance_id)) {
+					emitPeerJoinedNotification(entry, proj, true, true);
+				}
 			});
 			watcher.on("error", (err) => {
 				log.warn("cross_project_spawn_watcher_error", { project: proj, error: err instanceof Error ? err.message : String(err) });
@@ -2020,11 +2020,11 @@ export function createComsPeerRuntime(
 		let storePath = peerTaskStorePaths.get(sid);
 		if (!storePath) {
 			const regFile = registry.registryFilePath(identity.project, sid);
-			try {
-				const entry = JSON.parse(fs.readFileSync(regFile, "utf-8")) as RegistryEntry;
-				storePath = resolvePeerTaskStorePath(entry);
+			const res = readBoundedRegularJsonFile(regFile);
+			if (res.ok && res.data && typeof res.data === "object") {
+				storePath = resolvePeerTaskStorePath(res.data as RegistryEntry);
 				if (storePath) peerTaskStorePaths.set(sid, storePath);
-			} catch { /* missing or unreadable — treat as no known store */ }
+			}
 		}
 		const count = countUnfinishedComsOriginTasks(storePath, identity.coms_session_id);
 		if (count === null) {
@@ -2215,31 +2215,30 @@ export function createComsPeerRuntime(
 	function isPeerConfirmedExited(sid: string): boolean {
 		if (!identity) return true;
 		const regFile = registry.registryFilePath(identity.project, sid);
-		try {
-			const raw = fs.readFileSync(regFile, "utf-8");
-			const entry = JSON.parse(raw) as RegistryEntry;
-			const heartbeatMs = typeof entry.heartbeat_at === "string" ? Date.parse(entry.heartbeat_at) : Number.NaN;
-			if (Number.isFinite(heartbeatMs) && Date.now() - heartbeatMs > PEER_HEARTBEAT_STALE_MS) {
-				return true;
-			}
-			const checkPid =
-				typeof entry.host_pid === "number" && entry.host_pid > 0
-					? entry.host_pid
-					: !entry.container && typeof entry.pid === "number" && entry.pid > 0
-						? entry.pid
-						: null;
-			if (checkPid !== null) {
-				try {
-					process.kill(checkPid, 0);
-					return false;
-				} catch (err) {
-					return (err as NodeJS.ErrnoException)?.code === "ESRCH";
-				}
-			}
-			return !Number.isFinite(heartbeatMs);
-		} catch (err) {
-			return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+		const res = readBoundedRegularJsonFile(regFile);
+		if (!res.ok) {
+			return res.code === "ENOENT";
 		}
+		const entry = res.data as RegistryEntry;
+		const heartbeatMs = typeof entry.heartbeat_at === "string" ? Date.parse(entry.heartbeat_at) : Number.NaN;
+		if (Number.isFinite(heartbeatMs) && Date.now() - heartbeatMs > PEER_HEARTBEAT_STALE_MS) {
+			return true;
+		}
+		const checkPid =
+			typeof entry.host_pid === "number" && entry.host_pid > 0
+				? entry.host_pid
+				: !entry.container && typeof entry.pid === "number" && entry.pid > 0
+					? entry.pid
+					: null;
+		if (checkPid !== null) {
+			try {
+				process.kill(checkPid, 0);
+				return false;
+			} catch (err) {
+				return (err as NodeJS.ErrnoException)?.code === "ESRCH";
+			}
+		}
+		return !Number.isFinite(heartbeatMs);
 	}
 
 	function announcePeerLeft(sid: string, fallbackName?: string, opts?: { expectedLeave?: boolean }): boolean {
@@ -3742,6 +3741,9 @@ Do not respond to this message.`;
 			else if (entry.task_store_path === null) peerTaskStorePaths.delete(entry.coms_session_id);
 			if (peerCards.has(entry.coms_session_id)) {
 				const existing = peerCards.get(entry.coms_session_id)!;
+				existing.name = entry.name || existing.name;
+				existing.purpose = entry.purpose ?? existing.purpose;
+				existing.color = entry.color || existing.color;
 				existing.endpoint = entry.endpoint || existing.endpoint;
 				existing.context_used_pct = entry.context_used_pct ?? existing.context_used_pct;
 				existing.queue_depth = entry.queue_depth ?? existing.queue_depth;
@@ -3801,10 +3803,10 @@ Do not respond to this message.`;
 
 				if (eventType === "rename") {
 					if (fs.existsSync(filePath)) {
-						try {
-							const entry = JSON.parse(fs.readFileSync(filePath, "utf-8")) as RegistryEntry;
-							upsertPeerFromEntry(entry, { refreshOnUpdate: true, requireEndpoint: true });
-						} catch {}
+						const res = readBoundedRegularJsonFile(filePath);
+						if (res.ok && res.data && typeof res.data === "object") {
+							upsertPeerFromEntry(res.data as RegistryEntry, { refreshOnUpdate: true, requireEndpoint: true });
+						}
 					} else {
 						if (peerCards.has(sessionId)) {
 							const card = peerCards.get(sessionId);
@@ -3831,10 +3833,10 @@ Do not respond to this message.`;
 						}
 					}
 				} else if (eventType === "change") {
-					try {
-						const entry = JSON.parse(fs.readFileSync(filePath, "utf-8")) as RegistryEntry;
-						upsertPeerFromEntry(entry, { refreshOnUpdate: false, requireEndpoint: false });
-					} catch {}
+					const res = readBoundedRegularJsonFile(filePath);
+					if (res.ok && res.data && typeof res.data === "object") {
+						upsertPeerFromEntry(res.data as RegistryEntry, { refreshOnUpdate: false, requireEndpoint: false });
+					}
 				}
 			});
 			log.info("fs_watch_started", agentsDir);
@@ -4605,8 +4607,9 @@ Do not respond to this message.`;
 		}),
 		async execute(_callId, params) {
 			const defaultProject = identity?.project ?? "default";
-			const requestedProject = typeof params?.project === "string" ? params.project.trim() : "";
-			const projectFilter = requestedProject || defaultProject;
+			// Preserve non-empty project names verbatim so padded namespaces match coms_start (#1748).
+			const rawProject = typeof params?.project === "string" ? params.project : "";
+			const projectFilter = rawProject.length > 0 ? rawProject : defaultProject;
 			const scanAll = projectFilter === "*";
 			const includeExplicit = params?.include_explicit === true;
 
@@ -4627,7 +4630,7 @@ Do not respond to this message.`;
 			let targetProjects: string[];
 			if (scanAll) {
 				targetProjects = registry.listProjects().sort();
-			} else if (resolveSafeProjectDir(registry.projectsDir(), projectFilter)) {
+			} else if (isValidProjectNamespace(projectFilter)) {
 				targetProjects = [projectFilter];
 			} else {
 				log.warn("coms_list_invalid_project", { project: projectFilter });
@@ -4651,25 +4654,25 @@ Do not respond to this message.`;
 				color: string;
 			}> = [];
 
-			// Read from the registry across the requested project scope (no network ping needed),
-			// merging live same-project peerCards metadata when available (#1748).
+			// Read live registry entries across the requested project scope (no network ping needed),
+			// keeping registry identity authoritative and merging live same-project peerCards status (#1748).
 			for (const proj of targetProjects) {
 				for (const entry of registry.readEntries(proj)) {
 					if (typeof entry.name !== "string" || !entry.name) continue;
 					if (identity && entry.coms_session_id === identity.coms_session_id) continue;
 					if (seenSessions.has(entry.coms_session_id)) continue;
 					if (!includeExplicit && entry.explicit === true) continue;
-					if (!entry.endpoint || (process.platform !== "win32" && !fs.existsSync(entry.endpoint))) continue;
+					if (!isRegistryEntryAlive(entry)) continue;
 					seenSessions.add(entry.coms_session_id);
 					const card = proj === identity?.project ? peerCards.get(entry.coms_session_id) : undefined;
 					const workload = card !== undefined ? (card.workload ?? null) : parseRegistryWorkload(entry.workload);
 					const rawBusy = card?.busy ?? entry.busy ?? false;
 					const entryContainer = typeof entry.container === "string" && entry.container.trim() ? entry.container.trim() : null;
 					agents.push({
-						name: card?.name ?? entry.name,
+						name: entry.name,
 						session_id: entry.coms_session_id,
-						purpose: card?.purpose ?? entry.purpose ?? "",
-						model: card?.model ?? entry.model ?? "",
+						purpose: typeof entry.purpose === "string" ? entry.purpose : (card?.purpose ?? ""),
+						model: typeof entry.model === "string" && entry.model ? entry.model : (card?.model ?? ""),
 						cwd: typeof entry.cwd === "string" ? entry.cwd : "",
 						project: proj,
 						alive: true,
@@ -4678,7 +4681,7 @@ Do not respond to this message.`;
 						busy: isPeerBusy({ busy: rawBusy, workload }),
 						workload,
 						container: card !== undefined ? (card.container ?? null) : entryContainer,
-						color: card?.color ?? entry.color ?? "",
+						color: typeof entry.color === "string" && entry.color ? entry.color : (card?.color ?? ""),
 					});
 				}
 			}
@@ -4689,19 +4692,25 @@ Do not respond to this message.`;
 			const showProject = scanAll || projectFilter !== defaultProject;
 			const busyCount = agents.filter((a) => isPeerBusy(a)).length;
 			const busyHeader = busyCount > 0 ? ` (${busyCount} busy)` : "";
+			const safeFilter = sanitizePeerText(projectFilter, 120);
 			const lines = agents.length === 0
 				? (scanAll
 					? "No peer agents found."
-					: `No peer agents found in project "${projectFilter}". Pass project="*" to scan all projects.`)
+					: `No peer agents found in project "${safeFilter}". Pass project="*" to scan all projects.`)
 				: agents.map((a) => {
-					const projStr = showProject ? ` [${a.project}]` : "";
+					const safeName = sanitizePeerText(a.name, 80);
+					const safeProj = sanitizePeerText(a.project, 120);
+					const safeModel = sanitizePeerText(a.model, 80);
+					const safePurpose = sanitizePeerText(a.purpose, 120);
+					const safeSessionId = sanitizePeerText(a.session_id, 64);
+					const projStr = showProject ? ` [${safeProj}]` : "";
 					const ctxStr = a.context_used_pct != null ? ` ${a.context_used_pct}%` : " ?%";
 					const live = a.alive ? "●" : "✗";
 					const queueStr = formatQueueStr(a.queue_depth);
 					const busyStr = formatBusyStr(a.busy);
 					const agentsCount = typeof a.workload?.agents === "number" && a.workload.agents > 0 ? a.workload.agents : 0;
 					const agentsStr = agentsCount > 0 ? ` ⏳${agentsCount}` : "";
-					return `${live} ${a.name}${projStr} (${a.model})${ctxStr}${queueStr}${busyStr}${agentsStr}${a.purpose ? ` — ${a.purpose}` : ""}`;
+					return `${live} ${safeName}${projStr} (${safeModel})${ctxStr}${queueStr}${busyStr}${agentsStr} [id:${safeSessionId}]${safePurpose ? ` — ${safePurpose}` : ""}`;
 				}).join("\n");
 
 			return {
@@ -4710,7 +4719,7 @@ Do not respond to this message.`;
 			};
 		},
 		renderCall(args, theme) {
-			const proj = (args as any).project;
+			const proj = typeof (args as any)?.project === "string" ? sanitizePeerText((args as any).project, 120) : "";
 			const filter = proj ? ` ${proj}` : "";
 			return new Text(
 				theme.fg("toolTitle", theme.bold("coms_list")) + theme.fg("dim", filter),
@@ -4725,12 +4734,15 @@ Do not respond to this message.`;
 			const header = theme.fg("accent", `📡 ${agents.length} peer(s)${busyCount > 0 ? ` (${busyCount} busy)` : ""}`);
 			const rows = agents.map((a) => {
 				const dot = a.alive ? theme.fg("success", "●") : theme.fg("error", "✗");
-				const projPart = showProject && a.project ? ` ${theme.fg("dim", `[${a.project}]`)}` : "";
+				const safeName = sanitizePeerText(a.name, 80);
+				const safeProj = a.project ? sanitizePeerText(a.project, 120) : "";
+				const safeModel = sanitizePeerText(a.model, 80);
+				const projPart = showProject && safeProj ? ` ${theme.fg("dim", `[${safeProj}]`)}` : "";
 				const pct = a.context_used_pct != null ? `${a.context_used_pct}%` : "?%";
 				const busy = isPeerBusy(a) ? ` ${theme.fg("warning", "⚙busy")}` : "";
 				const agentsCount = typeof a.workload?.agents === "number" && a.workload.agents > 0 ? a.workload.agents : 0;
 				const agentsPart = agentsCount > 0 ? ` ${theme.fg("accent", `⏳${agentsCount}`)}` : "";
-				return `${dot} ${theme.fg("accent", a.name)}${projPart} ${theme.fg("dim", a.model)} ${theme.fg("warning", pct)}${busy}${agentsPart}`;
+				return `${dot} ${theme.fg("accent", safeName)}${projPart} ${theme.fg("dim", safeModel)} ${theme.fg("warning", pct)}${busy}${agentsPart}`;
 			}).join("\n");
 			if (options.expanded) {
 				return new Text(agents.length === 0 ? header : header + "\n" + rows, 0, 0);
