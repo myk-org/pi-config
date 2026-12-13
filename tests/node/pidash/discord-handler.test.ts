@@ -11,10 +11,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire } from "node:module";
-import { after, describe, it, mock } from "node:test";
+import { after, beforeEach, describe, it, mock } from "node:test";
 
 import { setupDiscordBot } from "../../../extensions/pidash/discord-bot.ts";
-import { getLastFileLogError, getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.ts";
+import { clearPendingLogLines, getLastFileLogError, getPiLogPath, setLogLevelPin } from "../../../extensions/shared/file-logger.ts";
 
 /** Anything the bot builds (buttons, menus, containers) is only touched by paths this test avoids. */
 function anyBuilder(): any {
@@ -236,6 +236,10 @@ function slash(name: string, replies: string[]): any {
 }
 
 describe("discord messageCreate routing", () => {
+  beforeEach(() => {
+    clearPendingLogLines();
+  });
+
   it("ordinary fallback refuses when private DM setup fails", async () => {
     const bot = startBot({ live: ["s1"], watchedSessionId: null, threads: {} });
     const replies: string[] = [];
