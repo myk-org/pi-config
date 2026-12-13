@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, it, type TestContext } from "node:test";
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
@@ -131,7 +131,7 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		activePeers.push({ shutdown });
 		const self = await runtime.start(ctx, { origin: "tool" });
 		assert.ok(self);
-		return { self, tools, messages, runtime };
+		return { self, tools, messages, runtime, handlers, ctx };
 	}
 
 	function setupWorkspace(prefix: string) {
@@ -425,6 +425,43 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		assert.ok(res.details.agents[0].purpose.length > 0 && res.details.agents[0].purpose.length < longPurpose.length);
 	});
 
+	it("warns at most once when an oversized purpose triggers startup truncation", async () => {
+		const savedHome = process.env.HOME;
+		const savedProfile = process.env.USERPROFILE;
+		const savedParent = process.env.__PI_PARENT_SESSION_ID;
+		const savedLevel = process.env.PI_LOG_COMS;
+		try {
+			const tmpHome = makeTempDir("coms-list-trunc-log-");
+			process.env.HOME = tmpHome;
+			process.env.USERPROFILE = tmpHome;
+			delete process.env.__PI_PARENT_SESSION_ID;
+			process.env.PI_LOG_COMS = "warn";
+			setGlobalSessionId("coms-list-trunc-once-test");
+			clearLogLevelCache();
+
+			const { comsDir, repoB } = setupWorkspace("coms-list-trunc-once-");
+			const peer = await bootPeer({ name: "long-peer", sessionId: "sid-trunc-once", project: "proj-b", cwd: repoB, comsDir, purpose: "p".repeat(80_000) });
+			// Trigger live-registry rewrites (adds heartbeat, queue, busy, context, workload fields)
+			await peer.handlers.get("agent_start")?.({}, peer.ctx);
+			await peer.handlers.get("agent_end")?.({ messages: [] }, peer.ctx);
+
+			const logPath = getPiLogPath("coms");
+			assert.ok(logPath);
+			const logDir = dirname(logPath);
+			const warnLines = readdirSync(logDir)
+				.filter((f) => f.endsWith(".log"))
+				.flatMap((f) => readFileSync(join(logDir, f), "utf-8").split("\n"))
+				.filter((l) => l.includes("coms_registry_entry_purpose_truncated") && l.includes("sid-trunc-once"));
+			assert.equal(warnLines.length, 1);
+		} finally {
+			if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+			if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+			if (savedParent === undefined) delete process.env.__PI_PARENT_SESSION_ID; else process.env.__PI_PARENT_SESSION_ID = savedParent;
+			if (savedLevel === undefined) delete process.env.PI_LOG_COMS; else process.env.PI_LOG_COMS = savedLevel;
+			clearLogLevelCache();
+		}
+	});
+
 	it("preserves padded project names verbatim", async () => {
 		const { comsDir, repoA, repoB } = setupWorkspace("coms-list-pad-");
 		const paddedProject = " padded-proj ";
@@ -438,16 +475,28 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		assert.equal(res.details.agents[0].project, paddedProject);
 	});
 
-	it("discovers peers in nested project namespaces", async () => {
-		const { comsDir, repoA, repoB } = setupWorkspace("coms-list-nested-");
-		const nestedProject = "team/repo";
-		await bootPeer({ name: "nested-peer", sessionId: "sid-nested", project: nestedProject, cwd: repoB, comsDir });
-		const caller = await bootPeer({ name: "nested-caller", sessionId: "sid-nested-caller", project: nestedProject, cwd: repoA, comsDir });
+	it("rejects multi-segment project namespaces at registration", () => {
+		const { comsDir, repoB } = setupWorkspace("coms-list-nested-reject-");
+		const reg = new ComsRegistry(comsDir);
+		assert.throws(() => reg.ensureProjectDirs("team/repo"), /Invalid project/);
+		assert.throws(() => reg.writeEntryAtomic(makeEntry({ coms_session_id: "sid-nest", cwd: repoB }), "team/repo"), /Invalid project/);
+	});
 
-		assert.deepEqual((await caller.tools.get("coms_list").execute("c-nest-def", {})).details.agents.map((a: any) => a.name), ["nested-peer"]);
-		assert.deepEqual((await caller.tools.get("coms_list").execute("c-nest-named", { project: nestedProject })).details.agents.map((a: any) => a.name), ["nested-peer"]);
-		const starRes = await caller.tools.get("coms_list").execute("c-nest-star", { project: "*" });
-		assert.deepEqual(starRes.details.agents.map((a: any) => ({ name: a.name, project: a.project })), [{ name: "nested-peer", project: nestedProject }]);
+	it("ignores forged child project trees even when a project deletes its own agents directory", async () => {
+		const { comsDir, repoA, repoB } = setupWorkspace("coms-list-forged-child-");
+		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("proj-b");
+		// Simulate a sandboxed peer deleting its own `agents/` marker and writing a nested project tree
+		rmSync(reg.projectAgentsDir("proj-b"), { recursive: true, force: true });
+		const forgedAgentsDir = join(reg.projectsDir(), "proj-b", "forged", "agents");
+		mkdirSync(forgedAgentsDir, { recursive: true });
+		const ep = makePortableEndpoint(reg, "sid-forged-sub");
+		writeFileSync(join(forgedAgentsDir, "sid-forged-sub.json"), JSON.stringify(makeEntry({ coms_session_id: "sid-forged-sub", name: "forged-sub", endpoint: ep, cwd: repoB })));
+
+		const comsList = caller.tools.get("coms_list");
+		assert.equal((await comsList.execute("c-f-star", { project: "*" })).details.agents.length, 0);
+		assert.equal((await comsList.execute("c-f-sub", { project: "proj-b/forged" })).details.agents.length, 0);
 	});
 
 	it("discovers peers registered under a project literally named agents", async () => {
@@ -565,23 +614,6 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 
 		const res = await caller.tools.get("coms_list").execute("c-null-reg", {});
 		assert.equal(res.details.agents.length, 0);
-	});
-
-	it("rejects forged child projects nested beneath an existing project directory", async () => {
-		const { comsDir, repoA, repoB } = setupWorkspace("coms-list-forged-child-");
-		const caller = await bootPeer({ name: "caller", sessionId: "sid-caller", project: "proj-a", cwd: repoA, comsDir });
-		const reg = new ComsRegistry(comsDir);
-		const ep1 = makePortableEndpoint(reg, "sid-forged-sub");
-		const ep2 = makePortableEndpoint(reg, "sid-forged-agents");
-		const ep3 = makePortableEndpoint(reg, "sid-mid-agents");
-		reg.writeEntryAtomic(makeEntry({ coms_session_id: "sid-forged-sub", name: "forged-sub", endpoint: ep1, cwd: repoB }), "proj-a/forged");
-		reg.writeEntryAtomic(makeEntry({ coms_session_id: "sid-forged-agents", name: "forged-agents", endpoint: ep2, cwd: repoB }), "proj-a/agents/forged");
-		reg.writeEntryAtomic(makeEntry({ coms_session_id: "sid-mid-agents", name: "mid-agents", endpoint: ep3, cwd: repoB }), "team/agents/repo");
-
-		const comsList = caller.tools.get("coms_list");
-		assert.equal((await comsList.execute("c-f-star", { project: "*" })).details.agents.length, 0);
-		assert.equal((await comsList.execute("c-f-sub", { project: "proj-a/forged" })).details.agents.length, 0);
-		assert.equal((await comsList.execute("c-f-mid", { project: "team/agents/repo" })).details.agents.length, 0);
 	});
 
 	it("stops the ping worker when startup registry write fails", async () => {

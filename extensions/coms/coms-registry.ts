@@ -21,8 +21,8 @@ const log = createLogger("coms");
 
 const PROBE_CONCURRENCY = 10;
 const STARTUP_PING_TIMEOUT_MS = 500;
-const MAX_REGISTRY_ENTRY_BYTES = 64 * 1024;
-const MAX_PROJECT_DEPTH = 6;
+export const MAX_REGISTRY_ENTRY_BYTES = 64 * 1024;
+const LIVE_REGISTRY_HEADROOM_BYTES = 1024;
 
 export type ProbeVerdict = "in_use" | "stale";
 
@@ -62,30 +62,26 @@ export interface RegistryEntry {
 }
 
 /**
- * Validate a project namespace string (flat or contained nested segments like `team/repo`).
- * Rejects empty strings, NUL bytes, backslashes, leading/trailing slashes, `.`/`..`,
- * excessive nesting, or any non-leading `agents` segment (which collides with a parent
- * project's peer-record `agents/` directory). A top-level `agents` project is allowed.
+ * Validate a single-component project namespace string (direct child of `projectsDir`).
+ * Rejects empty strings, `.`/`..`, path separators (`/` or `\`), and NUL bytes.
+ * Ordinary names like `"agents"`, `"foo..bar"`, or `" padded "` are allowed verbatim.
  */
 export function isValidProjectNamespace(project: string): boolean {
-	if (!project || project.includes("\0") || project.includes("\\")) return false;
-	if (project.startsWith("/") || project.endsWith("/")) return false;
-	const segments = project.split("/");
-	if (segments.length > MAX_PROJECT_DEPTH + 1) return false;
-	for (let i = 0; i < segments.length; i++) {
-		const seg = segments[i];
-		if (!seg || seg === "." || seg === "..") return false;
-		if (i > 0 && seg === "agents") return false;
-	}
-	return true;
+	return Boolean(
+		project &&
+		project !== "." &&
+		project !== ".." &&
+		!project.includes("/") &&
+		!project.includes("\\") &&
+		!project.includes("\0"),
+	);
 }
 
 /**
- * Resolve an existing project directory strictly contained inside `projectsDir` without
- * following symlinks beneath `projectsDir` (an operator-relocated symlink at `projectsDir`
- * itself is permitted). Rejects child namespaces nested beneath an existing project directory
- * (one that already has an `agents/` dir) so sandboxed peers cannot forge sibling/child projects.
- * Returns `null` if invalid, absent, symlinked, non-directory, or outside `projectsDir`.
+ * Resolve an existing single-component project directory strictly contained inside `projectsDir`
+ * without following symlinks beneath `projectsDir` (an operator-relocated symlink at `projectsDir`
+ * itself is permitted). Never descends past depth 0, so a sandboxed peer mounting `projects/<proj>`
+ * cannot forge child projects. Returns `null` if invalid, absent, symlinked, or non-directory.
  */
 export function resolveContainedProjectDir(projectsDir: string, project: string): string | null {
 	if (!isValidProjectNamespace(project)) return null;
@@ -97,33 +93,17 @@ export function resolveContainedProjectDir(projectsDir: string, project: string)
 	} catch {
 		return null;
 	}
-	const segments = project.split("/");
-	let current = rootReal;
-	for (let i = 0; i < segments.length; i++) {
-		const seg = segments[i];
-		current = path.join(current, seg);
-		try {
-			const st = fs.lstatSync(current);
-			if (st.isSymbolicLink() || !st.isDirectory()) return null;
-		} catch {
-			return null;
-		}
-		// Never descend into a strict ancestor that is already a leaf project directory
-		// (prevents a sandboxed peer mounting `projects/<proj>` from forging `projects/<proj>/<sub>`).
-		if (i < segments.length - 1) {
-			try {
-				const ast = fs.lstatSync(path.join(current, "agents"));
-				if (!ast.isSymbolicLink() && ast.isDirectory()) return null;
-			} catch { /* ancestor is a namespace container, not a leaf project */ }
-		}
-	}
+	const target = resolveSafeProjectDir(rootReal, project);
+	if (!target) return null;
 	try {
-		const real = fs.realpathSync(current);
-		if (real === rootReal || !real.startsWith(rootReal + path.sep)) return null;
+		const st = fs.lstatSync(target);
+		if (st.isSymbolicLink() || !st.isDirectory()) return null;
+		const real = fs.realpathSync(target);
+		if (path.dirname(real) !== rootReal) return null;
 	} catch {
 		return null;
 	}
-	return current;
+	return target;
 }
 
 /**
@@ -493,6 +473,9 @@ export class ComsRegistry {
 	}
 
 	ensureProjectDirs(project: string): void {
+		if (!resolveSafeProjectDir(this.projectsDir(), project)) {
+			throw new Error(`Invalid project: ${project}`);
+		}
 		fs.mkdirSync(this.projectAgentsDir(project), { recursive: true });
 		if (process.platform !== "win32") {
 			fs.mkdirSync(this.socketsDir(), { recursive: true });
@@ -509,64 +492,39 @@ export class ComsRegistry {
 		} catch {
 			return [];
 		}
+		let entries: string[];
+		try {
+			entries = fs.readdirSync(rootReal);
+		} catch {
+			return [];
+		}
+		// Only inspect direct non-symlink children (depth 0) so sandboxed peers mounting
+		// `projects/<proj>` read-write can never forge nested child projects (#1748).
 		const found: string[] = [];
-		const walk = (dir: string, relPrefix: string, depth: number): void => {
-			let entries: string[];
+		for (const name of entries) {
+			const full = resolveSafeProjectDir(rootReal, name);
+			if (!full) continue;
 			try {
-				entries = fs.readdirSync(dir);
-			} catch {
-				return;
-			}
-			for (const name of entries) {
-				const full = path.join(dir, name);
-				let st: fs.Stats;
-				try {
-					st = fs.lstatSync(full);
-				} catch {
-					continue;
-				}
+				const st = fs.lstatSync(full);
 				if (st.isSymbolicLink() || !st.isDirectory()) continue;
-				try {
-					const real = fs.realpathSync(full);
-					if (real === rootReal || !real.startsWith(rootReal + path.sep)) continue;
-				} catch {
-					continue;
-				}
-				// Inside a namespace (depth > 0), `agents` is reserved for peer-record storage.
-				if (depth > 0 && name === "agents") continue;
-				const agentsPath = path.join(full, "agents");
-				let hasAgentsDir = false;
-				try {
-					const ast = fs.lstatSync(agentsPath);
-					hasAgentsDir = !ast.isSymbolicLink() && ast.isDirectory();
-				} catch { /* no agents dir */ }
-				const rel = relPrefix ? `${relPrefix}/${name}` : name;
-				if (hasAgentsDir) {
-					found.push(rel);
-					// Stop at leaf project dirs so a sandboxed peer mounting `projects/<proj>`
-					// cannot forge nested child projects inside its writable project directory.
-					continue;
-				}
-				if (depth < MAX_PROJECT_DEPTH) {
-					const before = found.length;
-					walk(full, rel, depth + 1);
-					// Preserve legacy behavior: keep empty top-level project dirs without nested projects.
-					if (depth === 0 && found.length === before) {
-						found.push(rel);
-					}
-				}
+				if (path.dirname(fs.realpathSync(full)) !== rootReal) continue;
+				found.push(name);
+			} catch {
+				continue;
 			}
-		};
-		walk(rootReal, "", 0);
+		}
 		return found;
 	}
 
-	writeEntryAtomic(entry: RegistryEntry, project: string): string {
+	writeEntryAtomic(entry: RegistryEntry, project: string, maxBytes = MAX_REGISTRY_ENTRY_BYTES): string {
+		if (!resolveSafeProjectDir(this.projectsDir(), project)) {
+			throw new Error(`Invalid project: ${project}`);
+		}
 		const dir = this.projectAgentsDir(project);
 		fs.mkdirSync(dir, { recursive: true });
 		const final = this.registryFilePath(project, entry.coms_session_id);
 		const tmp = `${final}.tmp`;
-		const { entry: fitted, payload, truncated } = fitRegistryEntry(entry);
+		const { entry: fitted, payload, truncated } = fitRegistryEntry(entry, maxBytes);
 		if (truncated) {
 			log.warn("coms_registry_entry_purpose_truncated", {
 				project,
@@ -579,6 +537,9 @@ export class ComsRegistry {
 		fs.renameSync(tmp, final);
 		return final;
 	}
+
+	/** Byte budget reserved at startup so subsequent live-heartbeat fields fit without re-truncating. */
+	static readonly STARTUP_ENTRY_MAX_BYTES = MAX_REGISTRY_ENTRY_BYTES - LIVE_REGISTRY_HEADROOM_BYTES;
 
 	removeEntry(project: string, sessionId: string): void {
 		try {

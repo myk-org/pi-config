@@ -1967,6 +1967,10 @@ export function createComsPeerRuntime(
 				...(instanceId ? { instance_id: instanceId } : {}),
 			};
 			registry.writeEntryAtomic(live, identity.project);
+			const liveFit = fitRegistryEntry(live);
+			if (liveFit.truncated) {
+				identity.purpose = liveFit.entry.purpose;
+			}
 			lastReportedBusy = busy;
 			void updatePingWorkerCard({ workloadCounts: workload?.counts ?? null, tasksSummary: workload?.tasksSummary, busy });
 		} catch (err) {
@@ -3611,18 +3615,30 @@ export function createComsPeerRuntime(
 		let registryFile: string;
 		let normalizedPurpose = purpose;
 		try {
-			registryFile = registry.writeEntryAtomic(entry, project);
-			// Retain the fitted purpose on identity so keepalive writes do not re-warn every 30s (#1748).
-			normalizedPurpose = fitRegistryEntry(entry).entry.purpose;
+			// Reserve headroom at startup so subsequent live heartbeat/workload fields fit
+			// without re-truncating or re-warning every 30s (#1748).
+			registryFile = registry.writeEntryAtomic(entry, project, ComsRegistry.STARTUP_ENTRY_MAX_BYTES);
+			normalizedPurpose = fitRegistryEntry(entry, ComsRegistry.STARTUP_ENTRY_MAX_BYTES).entry.purpose;
 		} catch (err) {
 			ctx.ui?.notify?.(`📡 coms: registry write failed — ${err instanceof Error ? err.message : String(err)}`, "error");
+			// Close main server and destroy accepted sockets BEFORE awaiting ping-worker exit (#1748).
+			const activeServer = server;
+			server = null;
+			if (activeServer) {
+				try {
+					for (const connection of connections) connection.destroy();
+					connections.clear();
+					(activeServer as net.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+					activeServer.close();
+					activeServer.unref();
+				} catch { /* ignore */ }
+			}
 			if (pingWorker) {
 				const worker = pingWorker;
 				pingWorker = null;
 				pingWorkerReady = false;
 				try { await stopPingWorker(worker); } catch { /* ignore */ }
 			}
-			try { server?.close(); server = null; } catch { /* ignore */ }
 			if (process.platform !== "win32") {
 				try { fs.unlinkSync(endpoint); } catch { /* ignore */ }
 			}
