@@ -482,28 +482,90 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
     // Concurrent resetReviewState + markNeedsReview keeps marker consistent with final DB status
     const cMarker = trackTempDir("state-db-marker-race-");
     const modPath = join(import.meta.dirname, "../../../extensions/orchestrator/pi-config-review-state.ts");
-    const runFn = (fn: string, dirPath = cMarker) => new Promise<void>((res, rej) => {
+    const runFn = (fn: string) => new Promise<void>((res, rej) => {
       const ch = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
-        `import { ${fn} } from ${JSON.stringify(modPath)}; for (let i = 0; i < 6; i++) ${fn}(process.argv[1]);`, dirPath], { stdio: ["ignore", "pipe", "pipe"] });
+        `import { ${fn} } from ${JSON.stringify(modPath)}; for (let i = 0; i < 6; i++) ${fn}(process.argv[1]);`, cMarker], { stdio: ["ignore", "pipe", "pipe"] });
       let err = "";
       ch.stderr.on("data", (d) => { err += String(d); });
       ch.on("exit", (c) => c === 0 ? res() : rej(new Error(err)));
     });
     await Promise.all([runFn("resetReviewState"), runFn("markNeedsReview")]);
     assert.equal(existsSync(join(cMarker, ".pi", "run", "review-tracked")), readReviewState(cMarker).status !== "none");
+  });
 
-    // Cold-open multi-process WAL race: 6 processes simultaneously creating a brand-new DB
-    // must not fail with SQLITE_BUSY during `PRAGMA journal_mode = WAL`.
+  it("retries PRAGMA journal_mode = WAL on SQLITE_BUSY during synchronized concurrent cold-open and persists WAL mode", async () => {
     const coldDir = trackTempDir("state-db-cold-wal-race-");
-    await Promise.all([
-      runFn("markNeedsReview", coldDir),
-      runFn("resetReviewState", coldDir),
-      runFn("markNeedsReview", coldDir),
-      runFn("resetReviewState", coldDir),
-      runFn("markNeedsReview", coldDir),
-      runFn("resetReviewState", coldDir),
-    ]);
-    assert.equal(existsSync(join(coldDir, ".pi", "run", "review-tracked")), readReviewState(coldDir).status !== "none");
+    const dbPath = join(coldDir, ".pi", "data", "state.db");
+    mkdirSync(join(coldDir, ".pi", "data"), { recursive: true });
+
+    // 1. Deterministic lock-contention check: hold an EXCLUSIVE lock on a rollback-journal
+    // DB for ~150ms while a child opens it via createSqliteStateStore, forcing WAL retry.
+    const holder = new DatabaseSync(dbPath);
+    holder.exec("PRAGMA journal_mode = DELETE;");
+    holder.exec("CREATE TABLE IF NOT EXISTS lock_seed (id INTEGER PRIMARY KEY);");
+    holder.exec("BEGIN EXCLUSIVE;");
+    const modPath = join(import.meta.dirname, "../../../extensions/orchestrator/pi-config-review-state.ts");
+    const gateFile = join(coldDir, "go.gate");
+
+    const spawnSyncedWorker = (fn: string, idx: number) => new Promise<void>((res, rej) => {
+      const readyFile = join(coldDir, `ready-${idx}`);
+      const script = `
+        import { existsSync, writeFileSync } from "node:fs";
+        import { ${fn} } from ${JSON.stringify(modPath)};
+        writeFileSync(${JSON.stringify(readyFile)}, "1");
+        const buf = new Int32Array(new SharedArrayBuffer(4));
+        while (!existsSync(${JSON.stringify(gateFile)})) Atomics.wait(buf, 0, 0, 5);
+        for (let i = 0; i < 4; i++) ${fn}(process.argv[1]);
+      `;
+      const ch = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, coldDir], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let err = "";
+      ch.stderr.on("data", (d) => { err += String(d); });
+      ch.on("exit", (c) => c === 0 ? res() : rej(new Error(err)));
+    });
+
+    const workers = [
+      spawnSyncedWorker("markNeedsReview", 0),
+      spawnSyncedWorker("resetReviewState", 1),
+      spawnSyncedWorker("markNeedsReview", 2),
+      spawnSyncedWorker("resetReviewState", 3),
+    ];
+
+    // Wait until every child has loaded tsx + modules, then release the barrier while
+    // `holder` still holds the EXCLUSIVE rollback-journal lock for 150ms.
+    const pollStart = Date.now();
+    while (Date.now() - pollStart < 15_000) {
+      if ([0, 1, 2, 3].every((i) => existsSync(join(coldDir, `ready-${i}`)))) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    writeFileSync(gateFile, "go");
+    const releaseTimer = setTimeout(() => {
+      try { holder.exec("COMMIT;"); } catch { /* ignore */ }
+      try { holder.close(); } catch { /* ignore */ }
+    }, 150);
+
+    try {
+      await Promise.all(workers);
+    } finally {
+      clearTimeout(releaseTimer);
+      try { holder.close(); } catch { /* ignore */ }
+    }
+
+    // Verify persisted WAL mode and a real readable kv_state row (not silent fallback to "none").
+    const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const modeRow = checkDb.prepare("PRAGMA journal_mode;").get() as { journal_mode?: string } | undefined;
+      assert.equal(modeRow?.journal_mode?.toLowerCase(), "wal");
+      const kvRow = checkDb
+        .prepare("SELECT payload FROM kv_state WHERE store_key = 'pi-config-review-state'")
+        .get() as { payload?: string } | undefined;
+      assert.ok(kvRow && typeof kvRow.payload === "string", "expected persisted pi-config-review-state row");
+      const parsed = JSON.parse(kvRow.payload) as { status?: string };
+      assert.equal(existsSync(join(coldDir, ".pi", "run", "review-tracked")), parsed.status !== "none");
+    } finally {
+      checkDb.close();
+    }
   });
 
   it("isolates pi-config-review-state per git worktree while sharing memory-scoring via main checkout state.db", () => {

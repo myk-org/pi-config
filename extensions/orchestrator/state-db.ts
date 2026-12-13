@@ -260,34 +260,50 @@ function sleepSyncMs(ms: number): void {
  * `busy_timeout` (or returns `"delete"` without switching).
  */
 function enableWalModeWithRetry(db: DatabaseSync, dbPath: string): void {
-  for (let attempt = 0; attempt < STATE_DB_WAL_RETRY_ATTEMPTS; attempt++) {
-    try {
-      const current = db.prepare("PRAGMA journal_mode;").get() as { journal_mode?: string } | undefined;
-      if (current?.journal_mode?.toLowerCase() === "wal") return;
-      const switched = db.prepare("PRAGMA journal_mode = WAL;").get() as { journal_mode?: string } | undefined;
-      if (switched?.journal_mode?.toLowerCase() === "wal") return;
-      if (attempt === STATE_DB_WAL_RETRY_ATTEMPTS - 1) {
-        log.warn("state_db_wal_mode_unchanged", {
+  const deadline = Date.now() + STATE_DB_BUSY_TIMEOUT_MS;
+  try {
+    for (let attempt = 0; attempt < STATE_DB_WAL_RETRY_ATTEMPTS; attempt++) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      // Keep per-attempt SQLite busy wait bounded so total WAL setup shares one
+      // STATE_DB_BUSY_TIMEOUT_MS deadline instead of multiplying busy_timeout per attempt.
+      db.exec(`PRAGMA busy_timeout = ${Math.max(1, Math.min(remainingMs, 100))};`);
+      try {
+        const current = db.prepare("PRAGMA journal_mode;").get() as { journal_mode?: string } | undefined;
+        if (current?.journal_mode?.toLowerCase() === "wal") return;
+        const switched = db.prepare("PRAGMA journal_mode = WAL;").get() as { journal_mode?: string } | undefined;
+        if (switched?.journal_mode?.toLowerCase() === "wal") return;
+        const leftAfter = deadline - Date.now();
+        if (attempt === STATE_DB_WAL_RETRY_ATTEMPTS - 1 || leftAfter <= 0) {
+          log.warn("state_db_wal_mode_unchanged", {
+            path: dbPath,
+            mode: switched?.journal_mode ?? "unknown",
+          });
+          return;
+        }
+        const delayMs = Math.min(leftAfter, 250, 10 * (attempt + 1) + Math.floor(Math.random() * 15));
+        log.debug("state_db_wal_mode_retry", {
           path: dbPath,
+          attempt: attempt + 1,
           mode: switched?.journal_mode ?? "unknown",
+          delayMs,
         });
-        return;
+        sleepSyncMs(delayMs);
+      } catch (err) {
+        const leftAfter = deadline - Date.now();
+        if (!isSqliteBusyError(err) || attempt === STATE_DB_WAL_RETRY_ATTEMPTS - 1 || leftAfter <= 0) {
+          throw err;
+        }
+        const delayMs = Math.min(leftAfter, 250, 10 * (attempt + 1) + Math.floor(Math.random() * 15));
+        log.debug("state_db_wal_pragma_busy_retry", { path: dbPath, attempt: attempt + 1, delayMs });
+        sleepSyncMs(delayMs);
       }
-      const delayMs = Math.min(250, 10 * (attempt + 1) + Math.floor(Math.random() * 15));
-      log.debug("state_db_wal_mode_retry", {
-        path: dbPath,
-        attempt: attempt + 1,
-        mode: switched?.journal_mode ?? "unknown",
-        delayMs,
-      });
-      sleepSyncMs(delayMs);
-    } catch (err) {
-      if (!isSqliteBusyError(err) || attempt === STATE_DB_WAL_RETRY_ATTEMPTS - 1) {
-        throw err;
-      }
-      const delayMs = Math.min(250, 10 * (attempt + 1) + Math.floor(Math.random() * 15));
-      log.debug("state_db_wal_pragma_busy_retry", { path: dbPath, attempt: attempt + 1, delayMs });
-      sleepSyncMs(delayMs);
+    }
+  } finally {
+    try {
+      db.exec(`PRAGMA busy_timeout = ${STATE_DB_BUSY_TIMEOUT_MS};`);
+    } catch {
+      /* ignore restore failure on closed/errored handle */
     }
   }
 }
