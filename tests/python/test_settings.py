@@ -755,6 +755,20 @@ def test_commented_json_settings_parse_without_commentjson(
     assert get_setting("dco", cwd=_isolated_settings) is True
 
 
+def test_deeply_nested_unknown_key_does_not_drop_known_settings(_isolated_settings: Path) -> None:
+    """Qodo 61b22974: a 80-level-deep unknown key must not make the CLI drop valid settings."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    nested = '{"a": ' * 80 + "1" + "}" * 80
+    (pi_dir / "pi-config-settings.json").write_text(
+        f'{{"dco": true, "coms_max_hops": 9, "extra": {nested}}}',
+        encoding="utf-8",
+    )
+
+    assert get_setting("dco", cwd=_isolated_settings) is True
+    assert get_setting("coms_max_hops", cwd=_isolated_settings) == 9
+
+
 def test_retired_settings_keys_are_ignored_without_error(_isolated_settings: Path) -> None:
     """Retired keys (image_model #1447, lsp_*) in existing files must not break reads."""
     pi_dir = _isolated_settings / ".pi"

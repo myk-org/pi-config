@@ -602,12 +602,7 @@ def _read_settings_raw(path: Path) -> dict[str, Any] | None:
         # Log path and error class only — exception args and tracebacks can contain settings values.
         log.debug("settings_file_parse_failed path=%s error=%s", path, type(exc).__name__)
         return None
-    if not isinstance(raw, dict):
-        return None
-    if _exceeds_max_depth(raw):
-        log.debug("settings_file_parse_failed path=%s error=%s", path, "MaxDepthExceeded")
-        return None
-    return raw
+    return raw if isinstance(raw, dict) else None
 
 
 def _coerce_settings_dict(raw: dict[str, Any]) -> dict[str, Any]:
