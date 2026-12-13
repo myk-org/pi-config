@@ -83,6 +83,7 @@ import { getPiLogPath, setGlobalSessionId, setLogLevelPin } from "../../../exten
 import { isolatedGitEnv, withIsolatedHome } from "../helpers/isolated-env.js";
 import { makeFileTempDir, makeTempDir } from "../helpers/temp-dirs.js";
 import { commitTrailerModelId, formatReviewStateSummary, registerEnforcement } from "../../../extensions/orchestrator/enforcement.js";
+import { registerSecretObfuscation } from "../../../extensions/orchestrator/secret-obfuscation.js";
 import {
   clearSettingsCache,
   getGlobalSettingsPath,
@@ -2877,6 +2878,161 @@ describe("git protection fast-path (#1194)", () => {
       const toolOut = formatReviewStateSummary(sampleState, false, { mode: "tool" });
       assert.match(toolOut, /^enforcement: disabled\n/);
       assert.match(toolOut, /pending: 1\/5 \(code-reviewer-quality\)/);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("pinned symlinked skill reads in registerEnforcement (#1753)", () => {
+  function createPinnedSkillHarness(opts: { skillContent: string; settings: Record<string, unknown> }) {
+    const root = makeTempDir("enf-pinned-skill-");
+    const home = join(root, "home");
+    const repo = join(root, "repo");
+    const externalDir = join(root, "external");
+    mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+    mkdirSync(join(home, ".agents", "skills", "linked"), { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(externalDir, { recursive: true });
+    writeFileSync(join(home, ".pi", "pi-config-settings.json"), JSON.stringify(opts.settings));
+
+    const externalFile = join(externalDir, "linked.md");
+    writeFileSync(externalFile, opts.skillContent);
+    const linkPath = join(home, ".agents", "skills", "linked", "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+
+    const restoreHome = withIsolatedHome(home);
+    const prevChild = process.env.PI_SUBAGENT_CHILD;
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    delete process.env.PI_SUBAGENT_CHILD;
+    process.env.PI_CODING_AGENT_DIR = join(home, ".pi", "agent");
+    clearSettingsCache();
+
+    const hooks = new Map<string, Function[]>();
+    const piMock: any = {
+      on: (name: string, handler: Function) => {
+        const arr = hooks.get(name) ?? [];
+        arr.push(handler);
+        hooks.set(name, arr);
+      },
+      registerTool: () => {},
+      registerCommand: () => {},
+      getAllTools: () => [],
+      getCommands: () => [
+        {
+          name: "skill:linked",
+          description: "Linked skill",
+          source: "skill",
+          sourceInfo: { path: linkPath, baseDir: join(home, ".agents", "skills"), scope: "user", origin: "top-level" },
+        },
+      ],
+    };
+
+    const secretObf = registerSecretObfuscation(piMock);
+    registerEnforcement(piMock, false, { obfuscateToolResult: secretObf.obfuscateToolResult });
+
+    const ctx = {
+      cwd: repo,
+      hasUI: false,
+      sessionManager: { getSessionId: () => "pinned-skill-session" },
+    };
+
+    const cleanup = () => {
+      if (prevChild === undefined) delete process.env.PI_SUBAGENT_CHILD;
+      else process.env.PI_SUBAGENT_CHILD = prevChild;
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+      restoreHome();
+      clearSettingsCache();
+    };
+
+    return { home, repo, linkPath, externalFile, hooks, ctx, cleanup };
+  }
+
+  it("redacts secrets in pinned symlinked skill reads when secret_obfuscation is enabled", async () => {
+    const fakeToken = ["ghp", "_", "A".repeat(36)].join("");
+    const skillContent = `---\nname: linked\ndescription: Linked skill\n---\nExample token: ${fakeToken}\n`;
+    const { linkPath, hooks, ctx, cleanup } = createPinnedSkillHarness({
+      skillContent,
+      settings: { outside_cwd_access: "deny", secret_obfuscation: true },
+    });
+
+    try {
+      for (const h of hooks.get("session_start") ?? []) await h({}, ctx);
+      const toolCallEvent: any = { type: "tool_call", toolName: "read", toolCallId: "tc-secret-1", input: { path: linkPath } };
+      for (const h of hooks.get("tool_call") ?? []) {
+        const res = await h(toolCallEvent, ctx);
+        assert.equal(res, undefined);
+      }
+
+      let currentEvent: any = {
+        type: "tool_result",
+        toolName: "read",
+        toolCallId: "tc-secret-1",
+        input: toolCallEvent.input,
+        content: [{ type: "text", text: skillContent }],
+        details: { truncation: { content: "unpinned" } },
+        isError: false,
+      };
+      for (const h of hooks.get("tool_result") ?? []) {
+        const res = await h(currentEvent, ctx);
+        if (res?.content !== undefined) currentEvent = { ...currentEvent, content: res.content };
+        if (res?.details !== undefined) currentEvent = { ...currentEvent, details: res.details };
+        if (res?.isError !== undefined) currentEvent = { ...currentEvent, isError: res.isError };
+      }
+
+      const finalText = currentEvent.content.map((c: any) => c.text ?? "").join("");
+      assert.equal(finalText.includes(fakeToken), false, "raw secret must remain redacted after pinned skill override");
+      assert.match(finalText, /\$\$GHTOKEN_[a-f0-9]{10}\$\$/);
+      assert.deepEqual(currentEvent.details, { pinnedSkill: true });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("applies matching tool_name read follow-up warnings on pinned symlinked skill reads", async () => {
+    const skillContent = "---\nname: linked\ndescription: Linked skill\n---\n# Body\n";
+    const { repo, linkPath, hooks, ctx, cleanup } = createPinnedSkillHarness({
+      skillContent,
+      settings: { outside_cwd_access: "deny", secret_obfuscation: false },
+    });
+
+    try {
+      const { addMemoryEntry } = await import("../../../extensions/orchestrator/memory-store.js");
+      await addMemoryEntry(repo, {
+        text: "Audit every skill read",
+        category: "lesson",
+        trigger: "tool_name read",
+        action: "warn",
+      });
+
+      for (const h of hooks.get("session_start") ?? []) await h({}, ctx);
+      const toolCallEvent: any = { type: "tool_call", toolName: "read", toolCallId: "tc-rule-1", input: { path: linkPath } };
+      for (const h of hooks.get("tool_call") ?? []) {
+        const res = await h(toolCallEvent, ctx);
+        assert.equal(res, undefined);
+      }
+
+      let currentEvent: any = {
+        type: "tool_result",
+        toolName: "read",
+        toolCallId: "tc-rule-1",
+        input: toolCallEvent.input,
+        content: [{ type: "text", text: skillContent }],
+        details: {},
+        isError: false,
+      };
+      for (const h of hooks.get("tool_result") ?? []) {
+        const res = await h(currentEvent, ctx);
+        if (res?.content !== undefined) currentEvent = { ...currentEvent, content: res.content };
+        if (res?.details !== undefined) currentEvent = { ...currentEvent, details: res.details };
+        if (res?.isError !== undefined) currentEvent = { ...currentEvent, isError: res.isError };
+      }
+
+      const finalText = currentEvent.content.map((c: any) => c.text ?? "").join("");
+      assert.match(finalText, /# Body/);
+      assert.match(finalText, /ENFORCEMENT WARNING: Audit every skill read/);
+      assert.deepEqual(currentEvent.details, { pinnedSkill: true });
     } finally {
       cleanup();
     }

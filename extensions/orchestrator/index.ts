@@ -193,8 +193,8 @@ export default function (pi: ExtensionAPI) {
   // Reversible secret obfuscation (#1413): restore tool_call placeholders BEFORE
   // enforcement sees arguments, obfuscate tool_result BEFORE spill/LLM, and
   // obfuscate provider-bound context without mutating static system prompts.
-  registerSecretObfuscation(pi);
-  registerEnforcement(pi, IN_CONTAINER);
+  const secretObfuscation = registerSecretObfuscation(pi);
+  registerEnforcement(pi, IN_CONTAINER, { obfuscateToolResult: secretObfuscation.obfuscateToolResult });
   // A rejected-before-run tool call must force a retry, not end the turn silently.
   registerToolArgGuard(pi);
   // Bounded auto-recovery when a provider aborts with MALFORMED_RESPONSE (#1333).

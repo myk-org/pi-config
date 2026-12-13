@@ -55,6 +55,7 @@ import {
   normalizeToolPath,
   resolveCanonicalPath,
 } from "./restricted-folders.js";
+import { createSecretVault } from "./secret-obfuscation.js";
 import { skillsFromCommands } from "./skill-maintenance.js";
 import { getProjectStateDbPath } from "./state-db.js";
 import { evaluateToolPermissions, forgetToolHostApprovals } from "./tool-permissions.js";
@@ -82,13 +83,43 @@ function sessionIdOf(ctx: any): string | null {
   }
 }
 
-export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): void {
+export interface RegisterEnforcementOptions {
+  /** Optional secret-obfuscation adapter so pinned skill read results stay redacted when secret_obfuscation is enabled. */
+  obfuscateToolResult?: (
+    content: readonly { type: "text"; text: string }[],
+    ctx: any,
+  ) => Array<{ type: string; text?: string }>;
+}
+
+export function registerEnforcement(
+  pi: ExtensionAPI,
+  inContainer?: boolean,
+  options?: RegisterEnforcementOptions,
+): void {
   // #968 part B: enforcement prompts (dangerous-command approvals, trailer
   // selection) are bridged — answerable from TUI or pidash browser, first
   // answer wins, same enforcement semantics either way.
   const bridgedUi = createBridgedUi(pi);
   let pinnedLoadedSkills: LoadedSkillFilePin[] | undefined;
   const pinnedSkillReads = new Map<string, LoadedSkillFilePin>();
+  const obfuscatePinnedContent = (
+    content: Array<{ type: "text"; text: string }>,
+    ctx: any,
+  ): Array<{ type: "text"; text: string }> => {
+    if (options?.obfuscateToolResult) {
+      return options.obfuscateToolResult(content, ctx) as Array<{ type: "text"; text: string }>;
+    }
+    if (getSetting(ctx.cwd, "secret_obfuscation")) {
+      const fallbackVault = createSecretVault({
+        cwd: ctx.cwd,
+        sessionId: sessionIdOf(ctx),
+        persistDynamicMappings: true,
+        log,
+      });
+      return fallbackVault.obfuscateToolResult(content).content as Array<{ type: "text"; text: string }>;
+    }
+    return content;
+  };
 
   pi.on("session_start", (_event, ctx) => {
     cachedTrailerSelection = null;
@@ -442,6 +473,9 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
 
   // ── Memory-based enforcement (tool_result hook) ───────────────────
   pi.on("tool_result", async (event, ctx) => {
+    let pinnedOverride:
+      | { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown>; isError: boolean }
+      | undefined;
     const resultCallId = typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null;
     if (resultCallId && pinnedSkillReads.has(resultCallId)) {
       const pin = pinnedSkillReads.get(resultCallId)!;
@@ -465,10 +499,13 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       }
       // Always serve the verified slice directly from pin.contentText and replace details
       // so no unpinned bytes, digits, or metadata from the disk read can reach the model or PiDash.
-      return renderPinnedSkillReadResult(pin, (event as any).input);
+      // Re-run secret obfuscation over the pinned slice so redacted secrets stay redacted in
+      // session history and PiDash even though secret-obfuscation ran before enforcement.
+      const rendered = renderPinnedSkillReadResult(pin, (event as any).input);
+      pinnedOverride = { ...rendered, content: obfuscatePinnedContent(rendered.content, ctx) };
     }
 
-    if (process.env.PI_SUBAGENT_CHILD === "1") return;
+    if (process.env.PI_SUBAGENT_CHILD === "1") return pinnedOverride;
 
     const toolName = (event as any).toolName as string;
     const input = (event as any).input || {};
@@ -478,12 +515,12 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       entries = loadEnforcedEntries(ctx.cwd, (ctx as any).sessionManager?.getSessionId?.());
     } catch (e: any) {
       log.debug("enforcement: loadEnforcedEntries failed:", e?.message?.slice(0, 100));
-      return;
+      return pinnedOverride;
     }
     log.info("enforcement_loaded", entries.length);
-    if (entries.length === 0) return;
+    if (entries.length === 0) return pinnedOverride;
 
-    const isToolCallError = (event as any).isError === true;
+    const isToolCallError = pinnedOverride ? pinnedOverride.isError : (event as any).isError === true;
     if (isToolCallError && (toolName === "edit" || toolName === "write") && input?.path) {
       failedFileEditSkipMessage(toolName, input.path);
     }
@@ -561,15 +598,15 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       }
     }
 
-    if (matches.length === 0) return;
+    if (matches.length === 0) return pinnedOverride;
 
-    const currentContent = (event as any).content || [];
+    const currentContent = pinnedOverride ? pinnedOverride.content : (event as any).content || [];
     const appendMessages: Array<{ type: string; text: string }> = [];
 
     for (const { rule } of matches) {
       if (rule.action === "block") continue;
 
-      if (rule.action === "run_after" && rule.actionCommand && !(event as any).isError) {
+      if (rule.action === "run_after" && rule.actionCommand && !isToolCallError) {
         const result = executeAction(rule.actionCommand, ctx.cwd);
         if (result.success) {
           appendMessages.push({
@@ -594,10 +631,17 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     }
 
     if (appendMessages.length > 0) {
-      return {
-        content: [...currentContent, ...appendMessages],
-      };
+      return pinnedOverride
+        ? {
+            content: [...currentContent, ...appendMessages],
+            details: pinnedOverride.details,
+            isError: pinnedOverride.isError,
+          }
+        : {
+            content: [...currentContent, ...appendMessages],
+          };
     }
+    return pinnedOverride;
   });
 
   // ── Review state tracking (edit/write detection) ────────────────────
