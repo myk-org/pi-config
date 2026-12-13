@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
@@ -886,23 +886,92 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
 
   it("blocks read when a pinned symlinked SKILL.md target file is swapped to a different inode", async () => {
     const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const content = "---\nname: swapped\ndescription: Initial skill\n---\n# Skill\n";
     const externalFile = join(dir, "external", "swapped.md");
-    writeFileSync(externalFile, "---\nname: swapped\ndescription: Initial skill\n---\n# Skill\n");
+    writeFileSync(externalFile, content);
     const skillDir = join(home, ".agents", "skills", "swapped");
     mkdirSync(skillDir, { recursive: true });
     const linkPath = join(skillDir, "SKILL.md");
     symlinkSync(externalFile, linkPath);
     const pins = pinLoadedSkillFiles([linkPath], repo, home);
 
-    // Replace the external file at the same canonical path with a new inode
-    unlinkSync(externalFile);
-    writeFileSync(externalFile, "replacement secret\n");
+    // Create the replacement while the original file is still alive so the OS allocates
+    // a guaranteed distinct inode (unlike unlink+create, which can reuse the freed inode).
+    const replacement = join(dir, "external", "swapped.replacement.md");
+    writeFileSync(replacement, content);
+    assert.notEqual(statSync(replacement).ino, statSync(externalFile).ino);
+    renameSync(replacement, externalFile);
 
     assert.equal(
       (
         await evaluateCwdBoundaryAccess({
           toolName: "read",
           input: { path: "~/.agents/skills/swapped/SKILL.md" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          loadedSkillPins: pins,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("blocks read when a pinned symlinked SKILL.md target file is modified in-place", async () => {
+    const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const externalFile = join(dir, "external", "mutated.md");
+    writeFileSync(externalFile, "---\nname: mutated\ndescription: Initial skill\n---\n# Body1\n");
+    const skillDir = join(home, ".agents", "skills", "mutated");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+    const pins = pinLoadedSkillFiles([linkPath], repo, home);
+
+    // Overwrite in-place with identical length (same inode and size, different SHA-256)
+    writeFileSync(externalFile, "---\nname: mutated\ndescription: Initial skill\n---\n# Body2\n");
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/mutated/SKILL.md" },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          loadedSkillPins: pins,
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("refuses to pin a symlinked skill file whose frontmatter mismatches discovery metadata", async () => {
+    const { dir, home, repo, sibling, env } = setupSymlinkedIndividualSkills();
+    const skillDir = join(home, ".agents", "skills", "pre-swapped");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    // Symlink already points to an unrelated file before session_start pinning runs
+    symlinkSync(join(sibling, "secret.txt"), linkPath);
+
+    const fakeParser = (content: string) => {
+      const m = /^description:\s*(.+)$/m.exec(content);
+      return { frontmatter: m ? { description: m[1]!.trim() } : {} };
+    };
+    const pins = pinLoadedSkillFiles(
+      [{ filePath: linkPath, name: "pre-swapped", description: "Original skill description" }],
+      repo,
+      home,
+      fakeParser,
+    );
+    assert.deepEqual(pins, []);
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: "~/.agents/skills/pre-swapped/SKILL.md" },
           cwd: repo,
           mode: "deny",
           homeDir: home,

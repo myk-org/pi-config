@@ -14,7 +14,8 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -622,6 +623,16 @@ const PI_CONFIG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", ".
 const PI_BASH_SPILL_LOG_RE = /^\/tmp\/pi-bash-[^/]+\.log$/;
 const SAFE_DEV_PATH_RE = /^\/dev\/(null|stdin|stdout|stderr|zero|urandom|random|fd\/\d+)$/;
 
+export interface LoadedSkillPinInput {
+  filePath: string;
+  /** Exact skill name Pi loaded (without `skill:` prefix). */
+  name?: string;
+  /** Exact description string Pi parsed from frontmatter during discovery. */
+  description?: string;
+}
+
+export type FrontmatterParserFn = (content: string) => { frontmatter: Record<string, unknown> };
+
 export interface LoadedSkillFilePin {
   /** Lexical skill path as loaded by Pi (`sourceInfo.path`). */
   filePath: string;
@@ -629,31 +640,112 @@ export interface LoadedSkillFilePin {
   parentCanonical?: string;
   /** Canonical file target pinned when Pi discovered the skill. */
   canonicalTarget: string;
-  /** POSIX device + inode identity pinned when Pi discovered the skill. */
+  /** POSIX device + inode + size + content hash pinned when Pi discovered the skill. */
   dev?: number;
   ino?: number;
+  size?: number;
+  contentSha256?: string;
+}
+
+const MAX_PINNED_SKILL_FILE_BYTES = 1024 * 1024;
+
+function readPinnedFileSnapshot(
+  filePath: string,
+): { dev: number; ino: number; size: number; content: Buffer; contentSha256: string } | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_PINNED_SKILL_FILE_BYTES) return null;
+    const content = readFileSync(fd);
+    if (content.length !== st.size) return null;
+    const contentSha256 = createHash("sha256").update(content).digest("hex");
+    return { dev: st.dev, ino: st.ino, size: st.size, content, contentSha256 };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
 }
 
 /**
- * Snapshot canonical target and POSIX file identity (`dev`/`ino`) for skill files
- * loaded by Pi at `session_start`, so retargeting a symlink or swapping its target
- * after discovery cannot bypass the workspace read guard (#1753).
+ * Verify that `pin.canonicalTarget` still refers to the exact file identity (`dev`, `ino`,
+ * `size`, `contentSha256`) captured when Pi loaded the skill (#1753).
+ */
+export function verifyLoadedSkillPinTarget(pin: LoadedSkillFilePin): boolean {
+  const snap = readPinnedFileSnapshot(pin.canonicalTarget);
+  if (!snap) return false;
+  if (pin.dev !== undefined && snap.dev !== pin.dev) return false;
+  if (pin.ino !== undefined && snap.ino !== pin.ino) return false;
+  if (pin.size !== undefined && snap.size !== pin.size) return false;
+  if (pin.contentSha256 !== undefined && snap.contentSha256 !== pin.contentSha256) return false;
+  return true;
+}
+
+/**
+ * Snapshot canonical target, POSIX file identity (`dev`/`ino`/`size`), and SHA-256 content
+ * digest for skill files loaded by Pi at `session_start`. When `parseFrontmatterFn` and
+ * `description`/`name` metadata are provided, parses the exact bytes read from the open fd
+ * and refuses to pin any file whose manifest no longer matches what Pi loaded (#1753).
  */
 export function pinLoadedSkillFiles(
-  filePaths: readonly string[],
+  entries: ReadonlyArray<string | LoadedSkillPinInput>,
   cwd: string,
   homeDir = homedir(),
+  parseFrontmatterFn?: FrontmatterParserFn,
 ): LoadedSkillFilePin[] {
   const pins: LoadedSkillFilePin[] = [];
-  for (const rawPath of filePaths) {
-    if (typeof rawPath !== "string" || rawPath.trim() === "") continue;
-    const lexical = resolve(cwd, expandHomePath(rawPath, homeDir));
+  for (const rawEntry of entries) {
+    const entry: LoadedSkillPinInput = typeof rawEntry === "string" ? { filePath: rawEntry } : rawEntry;
+    if (!entry || typeof entry.filePath !== "string" || entry.filePath.trim() === "") continue;
+    const lexical = resolve(cwd, expandHomePath(entry.filePath, homeDir));
     try {
       const canon = resolveCanonicalPath(lexical, cwd, homeDir);
-      const st = statSync(canon);
-      if (!st.isFile()) continue;
+      const snap = readPinnedFileSnapshot(canon);
+      if (!snap) continue;
+      if (parseFrontmatterFn && entry.description !== undefined) {
+        let frontmatter: Record<string, unknown>;
+        try {
+          ({ frontmatter } = parseFrontmatterFn(snap.content.toString("utf8")));
+        } catch {
+          defaultLog.warn("loaded_skill_pin_frontmatter_parse_failed", { filePath: lexical, canonicalTarget: canon });
+          continue;
+        }
+        if (typeof frontmatter.description !== "string" || frontmatter.description !== entry.description) {
+          defaultLog.warn("loaded_skill_pin_description_mismatch", { filePath: lexical, canonicalTarget: canon });
+          continue;
+        }
+        if (entry.name !== undefined) {
+          const parsedName =
+            typeof frontmatter.name === "string" && frontmatter.name.trim() !== ""
+              ? frontmatter.name
+              : basename(dirname(lexical));
+          if (parsedName !== entry.name) {
+            defaultLog.warn("loaded_skill_pin_name_mismatch", {
+              filePath: lexical,
+              expected: entry.name,
+              actual: parsedName,
+            });
+            continue;
+          }
+        }
+      }
       const parentCanonical = resolveCanonicalPath(dirname(lexical), cwd, homeDir);
-      pins.push({ filePath: lexical, parentCanonical, canonicalTarget: canon, dev: st.dev, ino: st.ino });
+      pins.push({
+        filePath: lexical,
+        parentCanonical,
+        canonicalTarget: canon,
+        dev: snap.dev,
+        ino: snap.ino,
+        size: snap.size,
+        contentSha256: snap.contentSha256,
+      });
     } catch {
       continue;
     }
@@ -662,18 +754,17 @@ export function pinLoadedSkillFiles(
 }
 
 /**
- * True when a symlinked terminal file under a skill root matches a skill file identity
- * pinned when Pi loaded skills (`session_start`), never re-resolving the registered
- * symlink at authorization time so post-discovery retargeting stays blocked (#1753).
+ * Find and verify a matching `LoadedSkillFilePin` for a symlinked terminal file under a
+ * skill root without ever re-resolving the registered symlink at authorization time (#1753).
  */
-function isLoadedSkillFile(
+export function matchLoadedSkillFilePin(
   lexicalAbs: string,
   canonicalTarget: string,
   baseCwd: string,
   homeDir: string,
   loadedSkillPins?: readonly LoadedSkillFilePin[],
-): boolean {
-  if (!loadedSkillPins || loadedSkillPins.length === 0) return false;
+): LoadedSkillFilePin | null {
+  if (!loadedSkillPins || loadedSkillPins.length === 0) return null;
   const reqBase = basename(lexicalAbs);
   const reqParentCanon = resolveCanonicalPath(dirname(lexicalAbs), baseCwd, homeDir);
   for (const pin of loadedSkillPins) {
@@ -683,17 +774,20 @@ function isLoadedSkillFile(
     const pinParent = pin.parentCanonical ?? resolveCanonicalPath(dirname(loadedLexical), baseCwd, homeDir);
     if (pinParent !== reqParentCanon) continue;
     if (pin.canonicalTarget !== canonicalTarget) continue;
-    try {
-      const st = statSync(canonicalTarget);
-      if (!st.isFile()) continue;
-      if (pin.dev !== undefined && st.dev !== pin.dev) continue;
-      if (pin.ino !== undefined && st.ino !== pin.ino) continue;
-      return true;
-    } catch {
-      continue;
-    }
+    if (!verifyLoadedSkillPinTarget(pin)) continue;
+    return pin;
   }
-  return false;
+  return null;
+}
+
+function isLoadedSkillFile(
+  lexicalAbs: string,
+  canonicalTarget: string,
+  baseCwd: string,
+  homeDir: string,
+  loadedSkillPins?: readonly LoadedSkillFilePin[],
+): boolean {
+  return matchLoadedSkillFilePin(lexicalAbs, canonicalTarget, baseCwd, homeDir, loadedSkillPins) !== null;
 }
 
 function hasSkillManifest(dirPath: string): boolean {
