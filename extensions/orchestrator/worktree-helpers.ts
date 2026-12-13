@@ -179,7 +179,7 @@ export async function fetchOpenPrsByBranchAsync(
 
 export type RemoveGuardResult =
   | { allowed: true }
-  | { allowed: false; reason: string };
+  | { allowed: false; reason: string; needsForce?: boolean };
 
 export interface ReadLivePeersOptions {
   comsDir?: string;
@@ -363,25 +363,33 @@ export function attachPeersToWorktrees(
 /**
  * Guard `git worktree remove`: fails closed on main, current, live COMS peer,
  * unverifiable COMS peer state, locked, dirty, or unknown dirty state worktrees.
+ * Main, current, active/unverifiable COMS peers, and locked worktrees are strictly
+ * hard-blocked (`needsForce: false`). Dirty or unknown-dirty worktrees return
+ * `needsForce: true` unless `options.force` is explicitly set.
  */
-export function canRemoveWorktree(wt: WorktreeView): RemoveGuardResult {
+export function canRemoveWorktree(
+  wt: WorktreeView,
+  options?: { force?: boolean },
+): RemoveGuardResult {
   if (wt.isMain) {
-    return { allowed: false, reason: "Cannot remove the main worktree." };
+    return { allowed: false, reason: "Cannot remove the main worktree.", needsForce: false };
   }
   if (wt.isCurrent) {
-    return { allowed: false, reason: "Cannot remove the current session's worktree." };
+    return { allowed: false, reason: "Cannot remove the current session's worktree.", needsForce: false };
   }
   if (wt.peers.length > 0) {
     const names = wt.peers.map((p) => p.name).join(", ");
     return {
       allowed: false,
       reason: `Cannot remove worktree with active COMS peer${wt.peers.length > 1 ? "s" : ""}: ${names}.`,
+      needsForce: false,
     };
   }
   if (wt.peersUnverifiedReason) {
     return {
       allowed: false,
       reason: `Cannot verify active COMS peers (${wt.peersUnverifiedReason}) — refusing to remove worktree.`,
+      needsForce: false,
     };
   }
   if (wt.locked) {
@@ -389,23 +397,35 @@ export function canRemoveWorktree(wt: WorktreeView): RemoveGuardResult {
     return {
       allowed: false,
       reason: `Worktree is locked${detail} — unlock it first.`,
+      needsForce: false,
     };
   }
-  if (!wt.prunable && !wt.bare) {
+  if (!wt.prunable && !wt.bare && !options?.force) {
     if (wt.dirty === undefined) {
       return {
         allowed: false,
         reason: "Cannot verify clean working tree — refusing to remove worktree.",
+        needsForce: true,
       };
     }
     if (wt.dirty.total > 0) {
       return {
         allowed: false,
         reason: `Worktree has ${wt.dirty.total} uncommitted change${wt.dirty.total === 1 ? "" : "s"} — commit or discard them first.`,
+        needsForce: true,
       };
     }
   }
   return { allowed: true };
+}
+
+/**
+ * Detect git stderr output indicating `git worktree remove` requires `--force`
+ * (e.g. modified/untracked files or submodules). Never matches locked worktrees.
+ */
+export function isGitForceRemoveError(detail: string): boolean {
+  if (!detail || /\blocked\b/i.test(detail)) return false;
+  return /\buse --force\b|contains modified or untracked files|working trees containing submodules/i.test(detail);
 }
 
 /** Primary display label: branch name, detached short SHA, or (bare). */

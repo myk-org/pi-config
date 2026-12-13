@@ -1556,9 +1556,15 @@ export function registerPidash(
           const startEpoch = sessionEpoch;
           const cwd = client.lastCtx?.cwd || process.cwd();
           const targetPaths = parsed.paths !== undefined ? parsed.paths : parsed.path;
-          const result = await removeWorktreesOp(cwd, targetPaths, {
-            onWorktreesChanged: () => { pi.events.emit("orchestrator:worktrees-changed", { source: "pidash" }); },
-          });
+          const force = parsed.force === true;
+          const result = await removeWorktreesOp(
+            cwd,
+            targetPaths,
+            {
+              onWorktreesChanged: () => { pi.events.emit("orchestrator:worktrees-changed", { source: "pidash" }); },
+            },
+            { force },
+          );
           if (client.shuttingDown || !client.connected || startEpoch !== sessionEpoch) return;
           client.send({ type: "worktrees-op-result", requestId: parsed.requestId, ...result });
           const payload = await loadWorktreesPayload(cwd, { forceRefresh: true });

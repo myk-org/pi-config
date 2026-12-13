@@ -18,6 +18,7 @@ import type {
   WorktreeDetailPayload,
   WorktreeItem,
   WorktreeListPayload,
+  WorktreeOpFailure,
   WorktreeOpResult,
 } from "../shared/types.js";
 import {
@@ -363,6 +364,7 @@ export function buildWorktreeItem(wt: WorktreeView, cwd: string): WorktreeItem {
     ...(wt.peersUnverifiedReason ? { peersUnverifiedReason: wt.peersUnverifiedReason } : {}),
     ...(wt.pr ? { pr: { number: wt.pr.number, url: wt.pr.url } } : {}),
     canRemove: guard.allowed,
+    ...(!guard.allowed && guard.needsForce ? { canForceRemove: true } : {}),
     ...(guard.allowed ? {} : { removeBlockedReason: guard.reason }),
   };
 }
@@ -538,15 +540,17 @@ export async function pruneWorktreesOp(
 }
 
 /**
- * Guarded single or bulk `git worktree remove` via `executeGuardedWorktreeRemove`.
- * Server-side enforces main, current, locked, dirty, unknown dirty, active COMS peer,
- * and unverifiable COMS registry protections for every target path.
+ * Guarded single or bulk `git worktree remove [--force]` via `executeGuardedWorktreeRemove`.
+ * Server-side strictly enforces main, current, locked, active COMS peer, and unverifiable
+ * COMS registry protections even when `options.force` is true.
  */
 export async function removeWorktreesOp(
   cwd: string,
   rawPaths: unknown,
   deps: Pick<WorktreeDeps, "runGitAsync" | "readLivePeers" | "inspectLivePeers" | "onWorktreesChanged"> = {},
+  options?: { force?: boolean },
 ): Promise<WorktreeOpResult> {
+  const force = options?.force === true;
   const inputList = Array.isArray(rawPaths)
     ? rawPaths
     : typeof rawPaths === "string"
@@ -573,12 +577,12 @@ export async function removeWorktreesOp(
   }
 
   const removed: string[] = [];
-  const failed: Array<{ path: string; relativePath: string; reason: string }> = [];
+  const failed: WorktreeOpFailure[] = [];
   let singleMessage = "";
 
   for (const targetPath of paths) {
     try {
-      const res = await executeGuardedWorktreeRemove(cwd, targetPath, deps);
+      const res = await executeGuardedWorktreeRemove(cwd, targetPath, deps, { force });
       if (paths.length === 1) singleMessage = res.message;
       if (res.ok) {
         removed.push(targetPath);
@@ -587,6 +591,7 @@ export async function removeWorktreesOp(
           path: targetPath,
           relativePath: displayWorktreePath(targetPath, cwd),
           reason: res.message,
+          ...(res.needsForce ? { needsForce: true } : {}),
         });
       }
     } catch (e: any) {
@@ -601,6 +606,7 @@ export async function removeWorktreesOp(
   }
 
   const ok = failed.length === 0 && removed.length > 0;
+  const needsForce = failed.some((f) => f.needsForce === true);
   let message: string;
   if (paths.length === 1) {
     message = singleMessage || (ok ? `Removed worktree: ${displayWorktreePath(paths[0], cwd)}` : "Failed to remove worktree.");
@@ -617,7 +623,9 @@ export async function removeWorktreesOp(
     requested: paths.length,
     removed: removed.length,
     failed: failed.length,
+    ...(force ? { force: true } : {}),
+    ...(needsForce ? { needsForce: true } : {}),
   });
 
-  return { op: "remove", ok, message, removed, failed };
+  return { op: "remove", ok, message, ...(needsForce ? { needsForce: true } : {}), removed, failed };
 }

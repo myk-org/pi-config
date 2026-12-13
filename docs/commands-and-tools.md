@@ -234,7 +234,7 @@ Revert working-tree file changes made during the most recent file-mutating turn.
 Zero-arg fullscreen git worktrees overlay.
 
 - **Arguments:** none
-- **Keys in the overlay:** `↑↓`/`jk` navigate, `Space` multi-select, `d`/`x` guarded remove (single or multi-select with confirmation; cleans up `.pi/`/`graft`-only leftover directories after git unregisters them), `p` prune stale metadata and unregistered `.pi/`/`graft`-only ghost directories under `.worktrees/`, `r` refresh, `Enter` detail (`c` copy path, `d` remove, `p` prune, `r` refresh), `Esc` close
+- **Keys in the overlay:** `↑↓`/`jk` navigate, `Space` multi-select, `d`/`x` guarded remove (single or multi-select with confirmation; prompts `Cancel` / `Force remove` when `--force` is needed for dirty worktrees while keeping main, current, locked, and active-peer worktrees hard-blocked; cleans up `.pi/`/`graft`-only leftover directories after git unregisters them), `p` prune stale metadata and unregistered `.pi/`/`graft`-only ghost directories under `.worktrees/`, `r` refresh, `Enter` detail (`c` copy path, `d` remove / force-remove prompt, `p` prune, `r` refresh), `Esc` close
 - **No terminal / browser:** prints the plain-text markdown table of worktrees
 
 ```text

@@ -40,6 +40,7 @@ import {
   formatWorktreeStatusSummary,
   formatWorktreeTable,
   inspectLiveComsPeers,
+  isGitForceRemoveError,
   readLiveComsPeers,
   runClipboardCommand,
   type GhPrListRunner,
@@ -419,6 +420,134 @@ describe("COMS peer matching & cleanup guards (#1316)", () => {
     it("allows removing a prunable worktree without dirty status", () => {
       assert.equal(canRemoveWorktree({ ...baseView(), prunable: true, dirty: undefined }).allowed, true);
     });
+
+    it("distinguishes forceable dirty/unknown blockers from strictly hard-blocked worktrees (#1750)", () => {
+      const peer: WorktreePeerInfo = { name: "peer-x", project: "p", cwd: "/repo/.worktrees/clean", busy: false, pid: 1, purpose: "" };
+
+      // Hard-blocked: needsForce is false and stays blocked even when { force: true }
+      for (const hard of [
+        { ...baseView(), isMain: true },
+        { ...baseView(), isCurrent: true },
+        { ...baseView(), peers: [peer] },
+        { ...baseView(), peersUnverifiedReason: "unreadable registry" },
+        { ...baseView(), locked: true, lockedReason: "CI" },
+      ]) {
+        const res = canRemoveWorktree(hard);
+        assert.equal(res.allowed, false);
+        if (!res.allowed) assert.equal(res.needsForce, false);
+        const forced = canRemoveWorktree(hard, { force: true });
+        assert.equal(forced.allowed, false);
+        if (!forced.allowed) assert.equal(forced.needsForce, false);
+      }
+
+      // Dirty worktree: needsForce is true without force, allowed with { force: true }
+      const dirtyWt = { ...baseView(), dirty: { modified: 1, added: 0, deleted: 0, untracked: 1, total: 2 } };
+      const dirtyGuard = canRemoveWorktree(dirtyWt);
+      assert.equal(dirtyGuard.allowed, false);
+      if (!dirtyGuard.allowed) assert.equal(dirtyGuard.needsForce, true);
+      assert.deepEqual(canRemoveWorktree(dirtyWt, { force: true }), { allowed: true });
+
+      // Unknown dirty state: needsForce is true without force, allowed with { force: true }
+      const unknownDirtyWt = { ...baseView(), dirty: undefined };
+      const unknownGuard = canRemoveWorktree(unknownDirtyWt);
+      assert.equal(unknownGuard.allowed, false);
+      if (!unknownGuard.allowed) assert.equal(unknownGuard.needsForce, true);
+      assert.deepEqual(canRemoveWorktree(unknownDirtyWt, { force: true }), { allowed: true });
+    });
+
+    it("detects git stderr errors requiring --force without matching locked worktrees (#1750)", () => {
+      assert.equal(isGitForceRemoveError("fatal: '/repo/.worktrees/a' contains modified or untracked files, use --force to delete it"), true);
+      assert.equal(isGitForceRemoveError("fatal: working trees containing submodules cannot be moved or removed"), true);
+      assert.equal(isGitForceRemoveError("fatal: cannot remove a locked working tree; use 'remove -f -f' to override"), false);
+      assert.equal(isGitForceRemoveError("fatal: permission denied"), false);
+      assert.equal(isGitForceRemoveError(""), false);
+    });
+  });
+
+  it("executeGuardedWorktreeRemove supports --force for dirty worktrees, blocks hard guards even with force, and surfaces git needsForce (#1750)", async () => {
+    const calls: string[][] = [];
+    const dirtyRunner: GitAsyncRunner = async (args) => {
+      calls.push(args);
+      if (args[0] === "worktree" && args[1] === "list") return { stdout: SAMPLE_PORCELAIN, code: 0 };
+      if (args[0] === "status") return { stdout: " M dirty.ts\n?? untracked.txt\n", code: 0 };
+      return { stdout: "", stderr: "", code: 0 };
+    };
+
+    // Non-force on dirty returns needsForce: true without calling git remove
+    const blocked = await executeGuardedWorktreeRemove("/repo", "/repo/.worktrees/feat-a", {
+      runGitAsync: dirtyRunner,
+      readLivePeers: () => [],
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.needsForce, true);
+    assert.equal(calls.some((a) => a[0] === "worktree" && a[1] === "remove"), false);
+
+    // Force on dirty calls git worktree remove --force <path>
+    const forced = await executeGuardedWorktreeRemove(
+      "/repo",
+      "/repo/.worktrees/feat-a",
+      { runGitAsync: dirtyRunner, readLivePeers: () => [] },
+      { force: true },
+    );
+    assert.equal(forced.ok, true);
+    assert.equal(
+      calls.some((a) => a[0] === "worktree" && a[1] === "remove" && a[2] === "--force" && a[3] === "/repo/.worktrees/feat-a"),
+      true,
+    );
+
+    // Hard-blocked (locked / active peer) remain refused even with { force: true }
+    calls.length = 0;
+    const lockedForced = await executeGuardedWorktreeRemove(
+      "/repo",
+      "/repo/.worktrees/detached-wt",
+      { runGitAsync: dirtyRunner, readLivePeers: () => [] },
+      { force: true },
+    );
+    assert.equal(lockedForced.ok, false);
+    assert.equal(lockedForced.needsForce, undefined);
+    assert.equal(calls.some((a) => a[0] === "worktree" && a[1] === "remove"), false);
+
+    const peerForced = await executeGuardedWorktreeRemove(
+      "/repo",
+      "/repo/.worktrees/feat-a",
+      {
+        runGitAsync: dirtyRunner,
+        readLivePeers: () => [{ name: "peer-1", project: "p", cwd: "/repo/.worktrees/feat-a", busy: true, pid: 42, purpose: "" }],
+      },
+      { force: true },
+    );
+    assert.equal(peerForced.ok, false);
+    assert.equal(peerForced.needsForce, undefined);
+    assert.equal(calls.some((a) => a[0] === "worktree" && a[1] === "remove"), false);
+
+    // Clean pre-check where git remove fails with --force stderr returns needsForce: true when !force, and NOT when force: true
+    const gitForceErrRunner: GitAsyncRunner = async (args) => {
+      if (args[0] === "worktree" && args[1] === "list") return { stdout: SAMPLE_PORCELAIN, code: 0 };
+      if (args[0] === "status") return { stdout: "", code: 0 };
+      if (args[0] === "worktree" && args[1] === "remove") {
+        return {
+          stdout: "",
+          stderr: "fatal: '/repo/.worktrees/feat-a' contains modified or untracked files, use --force to delete it",
+          code: 128,
+        };
+      }
+      return { stdout: "", code: 0 };
+    };
+    const nonForceGitFail = await executeGuardedWorktreeRemove("/repo", "/repo/.worktrees/feat-a", {
+      runGitAsync: gitForceErrRunner,
+      readLivePeers: () => [],
+    });
+    assert.equal(nonForceGitFail.ok, false);
+    assert.equal(nonForceGitFail.needsForce, true);
+
+    const alreadyForcedGitFail = await executeGuardedWorktreeRemove(
+      "/repo",
+      "/repo/.worktrees/feat-a",
+      { runGitAsync: gitForceErrRunner, readLivePeers: () => [] },
+      { force: true },
+    );
+    assert.equal(alreadyForcedGitFail.ok, false);
+    assert.equal(alreadyForcedGitFail.needsForce, undefined, "already-forced failure must not set needsForce again");
   });
 
   it("refuses executeGuardedWorktreeRemove when COMS peer state cannot be verified", async () => {
@@ -1267,5 +1396,218 @@ describe("formatting & /worktree subcommands + overlay (#1316)", () => {
     } finally {
       rmSync(plainDir, { recursive: true, force: true });
     }
+  });
+
+  describe("openWorktreeOverlay Cancel / Force remove prompts (#1750)", () => {
+    it("list view 'd' on dirty worktree shows Cancel / Force remove select and only runs --force on Force remove", async () => {
+      const gitRemoveCalls: string[][] = [];
+      const selectCalls: Array<{ title: string; choices: string[] }> = [];
+      const notifications: Array<{ msg: string; level: string }> = [];
+      let dirtyRemoved = false;
+      const runner: GitAsyncRunner = async (args, cwd) => {
+        if (args[0] === "worktree" && args[1] === "list") {
+          const base = "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n";
+          const dirty = "\nworktree /repo/.worktrees/dirty-wt\nHEAD bbbb\nbranch refs/heads/feat/dirty\n";
+          return { stdout: dirtyRemoved ? base : base + dirty, stderr: "", code: 0 };
+        }
+        if (args[0] === "status") {
+          return { stdout: cwd === "/repo/.worktrees/dirty-wt" ? " M a.ts\n?? b.ts\n" : "", stderr: "", code: 0 };
+        }
+        if (args[0] === "worktree" && args[1] === "remove") {
+          gitRemoveCalls.push(args);
+          if (args.includes("--force")) dirtyRemoved = true;
+          return { stdout: "", stderr: "", code: 0 };
+        }
+        return { stdout: "", stderr: "", code: 0 };
+      };
+
+      const selectAnswers = ["Cancel", "Force remove"];
+      let listOpens = 0;
+      const ctx: any = {
+        hasUI: true,
+        cwd: "/repo",
+        ui: {
+          notify: (msg: string, level: string) => notifications.push({ msg, level }),
+          confirm: async () => {
+            throw new Error("confirm should not be called for pre-checked dirty worktree");
+          },
+          select: async (title: string, choices: string[]) => {
+            selectCalls.push({ title, choices });
+            return selectAnswers.shift();
+          },
+        },
+      };
+
+      await openWorktreeOverlay(ctx, {
+        runGitAsync: runner,
+        readLivePeers: () => [],
+        fetchOpenPrs: async () => new Map(),
+        openOverlay: (async (_c: any, opts: any) => {
+          listOpens++;
+          if (listOpens === 1 || listOpens === 2) {
+            const items = opts.listSpec.listItems();
+            const dirtyItem = items.find((w: any) => w.path === "/repo/.worktrees/dirty-wt");
+            assert.ok(dirtyItem);
+            opts.listSpec.onKey("d", dirtyItem, []);
+          }
+        }) as any,
+      });
+
+      assert.equal(selectCalls.length, 2);
+      assert.deepEqual(selectCalls[0].choices, ["Cancel", "Force remove"]);
+      assert.match(selectCalls[0].title, /dirty-wt/);
+      assert.match(selectCalls[0].title, /2 uncommitted changes/);
+      // First press chose Cancel (0 git calls); second chose Force remove (1 --force call)
+      assert.equal(gitRemoveCalls.length, 1);
+      assert.deepEqual(gitRemoveCalls[0], ["worktree", "remove", "--force", "/repo/.worktrees/dirty-wt"]);
+      assert.equal(dirtyRemoved, true);
+      assert.ok(notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
+    });
+
+    it("list view 'd' prompts Cancel / Force remove when non-force git remove fails with --force error, and never prompts on hard-blocked", async () => {
+      const gitRemoveCalls: string[][] = [];
+      const selectCalls: Array<{ title: string; choices: string[] }> = [];
+      const notifications: Array<{ msg: string; level: string }> = [];
+      let wtRemoved = false;
+      const runner: GitAsyncRunner = async (args) => {
+        if (args[0] === "worktree" && args[1] === "list") {
+          const base =
+            "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n\n" +
+            "worktree /repo/.worktrees/locked-wt\nHEAD cccc\nbranch refs/heads/feat/locked\nlocked CI\n";
+          const raceWt = "\nworktree /repo/.worktrees/race-wt\nHEAD bbbb\nbranch refs/heads/feat/race\n";
+          return { stdout: wtRemoved ? base : base + raceWt, stderr: "", code: 0 };
+        }
+        if (args[0] === "status") return { stdout: "", stderr: "", code: 0 };
+        if (args[0] === "worktree" && args[1] === "remove") {
+          gitRemoveCalls.push(args);
+          if (!args.includes("--force")) {
+            return {
+              stdout: "",
+              stderr: "fatal: '/repo/.worktrees/race-wt' contains modified or untracked files, use --force to delete it",
+              code: 128,
+            };
+          }
+          wtRemoved = true;
+          return { stdout: "", stderr: "", code: 0 };
+        }
+        return { stdout: "", stderr: "", code: 0 };
+      };
+
+      let listOpens = 0;
+      const ctx: any = {
+        hasUI: true,
+        cwd: "/repo",
+        ui: {
+          notify: (msg: string, level: string) => notifications.push({ msg, level }),
+          confirm: async () => true,
+          select: async (title: string, choices: string[]) => {
+            selectCalls.push({ title, choices });
+            return "Force remove";
+          },
+        },
+      };
+
+      await openWorktreeOverlay(ctx, {
+        runGitAsync: runner,
+        readLivePeers: () => [],
+        fetchOpenPrs: async () => new Map(),
+        openOverlay: (async (_c: any, opts: any) => {
+          listOpens++;
+          const items = opts.listSpec.listItems();
+          if (listOpens === 1) {
+            // Hard-blocked locked worktree: must warn and never invoke select
+            opts.listSpec.onKey("d", items.find((w: any) => w.path === "/repo/.worktrees/locked-wt"), []);
+          } else if (listOpens === 2) {
+            // Clean pre-check that fails git remove with --force error -> prompts select -> runs --force
+            opts.listSpec.onKey("d", items.find((w: any) => w.path === "/repo/.worktrees/race-wt"), []);
+          }
+        }) as any,
+      });
+
+      assert.ok(notifications.some((n) => n.level === "warning" && /locked/i.test(n.msg)));
+      assert.equal(selectCalls.length, 1);
+      assert.match(selectCalls[0].title, /race-wt/);
+      assert.match(selectCalls[0].title, /use --force/);
+      assert.deepEqual(gitRemoveCalls, [
+        ["worktree", "remove", "/repo/.worktrees/race-wt"],
+        ["worktree", "remove", "--force", "/repo/.worktrees/race-wt"],
+      ]);
+      assert.equal(wtRemoved, true);
+    });
+
+    it("detail view 'd' on dirty worktree shows Cancel / Force remove select and respects user choice", async () => {
+      const gitRemoveCalls: string[][] = [];
+      const selectCalls: Array<{ title: string; choices: string[] }> = [];
+      const notifications: Array<{ msg: string; level: string }> = [];
+      let dirtyRemoved = false;
+      const runner: GitAsyncRunner = async (args, cwd) => {
+        if (args[0] === "worktree" && args[1] === "list") {
+          const base = "worktree /repo\nHEAD aaaa\nbranch refs/heads/main\n";
+          const dirty = "\nworktree /repo/.worktrees/dirty-detail\nHEAD bbbb\nbranch refs/heads/feat/detail\n";
+          return { stdout: dirtyRemoved ? base : base + dirty, stderr: "", code: 0 };
+        }
+        if (args[0] === "log") return { stdout: "wip", stderr: "", code: 0 };
+        if (args[0] === "status") {
+          return { stdout: cwd === "/repo/.worktrees/dirty-detail" ? " M file.ts\n" : "", stderr: "", code: 0 };
+        }
+        if (args[0] === "worktree" && args[1] === "remove") {
+          gitRemoveCalls.push(args);
+          if (args.includes("--force")) dirtyRemoved = true;
+          return { stdout: "", stderr: "", code: 0 };
+        }
+        return { stdout: "", stderr: "", code: 0 };
+      };
+
+      let listOpens = 0;
+      const detailKeys = ["d", "d"];
+      const selectAnswers = ["Cancel", "Force remove"];
+      const theme = fakeTheme();
+      const tui = fakeTui();
+      const ctx: any = {
+        hasUI: true,
+        cwd: "/repo",
+        ui: {
+          theme,
+          notify: (msg: string, level: string) => notifications.push({ msg, level }),
+          confirm: async () => {
+            throw new Error("confirm should not be called for dirty worktree in detail view");
+          },
+          select: async (title: string, choices: string[]) => {
+            selectCalls.push({ title, choices });
+            return selectAnswers.shift();
+          },
+          custom: async (factory: any) => {
+            let resolveDone!: () => void;
+            const p = new Promise<void>((r) => { resolveDone = r; });
+            const comp = factory(tui, theme, {}, () => resolveDone());
+            comp.handleInput(detailKeys.shift() ?? "\x1b");
+            comp.dispose?.();
+            await p;
+            return null;
+          },
+        },
+      };
+
+      await openWorktreeOverlay(ctx, {
+        runGitAsync: runner,
+        readLivePeers: () => [],
+        fetchOpenPrs: async () => new Map(),
+        openOverlay: (async (_c: any, opts: any) => {
+          listOpens++;
+          if (listOpens === 1) {
+            const items = opts.listSpec.listItems();
+            opts.listSpec.onSelect(items.find((w: any) => w.path === "/repo/.worktrees/dirty-detail"));
+          }
+        }) as any,
+      });
+
+      assert.equal(selectCalls.length, 2);
+      assert.deepEqual(selectCalls[0].choices, ["Cancel", "Force remove"]);
+      assert.match(selectCalls[0].title, /dirty-detail/);
+      assert.match(selectCalls[0].title, /1 uncommitted change/);
+      assert.deepEqual(gitRemoveCalls, [["worktree", "remove", "--force", "/repo/.worktrees/dirty-detail"]]);
+      assert.equal(dirtyRemoved, true);
+      assert.ok(notifications.some((n) => n.level === "info" && n.msg.includes("Removed worktree")));
+    });
   });
 });
