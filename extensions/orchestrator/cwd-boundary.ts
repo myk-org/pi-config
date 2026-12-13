@@ -14,7 +14,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -616,6 +616,86 @@ const PI_CONFIG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", ".
 const PI_BASH_SPILL_LOG_RE = /^\/tmp\/pi-bash-[^/]+\.log$/;
 const SAFE_DEV_PATH_RE = /^\/dev\/(null|stdin|stdout|stderr|zero|urandom|random|fd\/\d+)$/;
 
+const MAX_SKILL_FRONTMATTER_BYTES = 8192;
+
+/**
+ * True when `filePath` starts with YAML frontmatter containing a non-empty `description`
+ * (the exact condition Pi's skill loader requires before advertising a skill file).
+ */
+function hasSkillFrontmatter(filePath: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(MAX_SKILL_FRONTMATTER_BYTES);
+    const bytesRead = readSync(fd, buf, 0, MAX_SKILL_FRONTMATTER_BYTES, 0);
+    if (bytesRead <= 0) return false;
+    const raw = buf.toString("utf8", 0, bytesRead).replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+    if (!raw.startsWith("---\n")) return false;
+    const endIdx = raw.indexOf("\n---", 4);
+    if (endIdx === -1) return false;
+    const afterEnd = raw[endIdx + 4];
+    if (afterEnd !== undefined && afterEnd !== "\n" && afterEnd !== " " && afterEnd !== "\t") return false;
+    const lines = raw.slice(4, endIdx).split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const match = /^description[ \t]*:[ \t]*(.*)$/.exec(lines[i]!);
+      if (!match) continue;
+      const value = match[1]!.trim();
+      if (value === "" || /^[|>][+-]?$/.test(value)) {
+        for (let j = i + 1; j < lines.length; j++) {
+          const next = lines[j]!;
+          if (next.trim() === "") continue;
+          if (/^[ \t]+/.test(next)) return next.trim().length > 0;
+          break;
+        }
+        return false;
+      }
+      const unquoted =
+        (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+        (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+          ? value.slice(1, -1).trim()
+          : value;
+      return unquoted.length > 0 && unquoted !== "null" && unquoted !== "~";
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
+/**
+ * True when a symlinked terminal file inside a skill root matches an advertised Pi skill file:
+ * - `SKILL.md` inside a skill root or subdirectory, or
+ * - a direct `.md` child of the skill root (`depth === 1`),
+ * whose canonical target is a regular file with valid skill frontmatter (`description`).
+ */
+function isAdvertisedSkillFile(canonTarget: string, part: string, depth: number): boolean {
+  const isDeclaredSkillFile = part === "SKILL.md";
+  const isRootMarkdownSkill = depth === 1 && part.endsWith(".md");
+  if (!isDeclaredSkillFile && !isRootMarkdownSkill) return false;
+  try {
+    if (!statSync(canonTarget).isFile()) return false;
+    return hasSkillFrontmatter(canonTarget);
+  } catch {
+    return false;
+  }
+}
+
+function hasSkillManifest(dirPath: string): boolean {
+  try {
+    return statSync(join(dirPath, "SKILL.md")).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * True when `dirPath` resolves to a directory containing a `SKILL.md` regular file
  * whose canonical path stays inside that directory (prevents spoofing a skill dir
@@ -719,12 +799,18 @@ export function isReadOnlyPiInternalPath(
       if (!rel) continue;
       const parts = rel.split(sep).filter(Boolean);
       let cur = skillRoot;
-      for (const part of parts) {
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!;
         cur = join(cur, part);
         try {
           if (lstatSync(cur).isSymbolicLink()) {
             const canonLink = resolveCanonicalPath(cur, baseCwd, homeDir);
-            if (isSkillDirectory(canonLink, baseCwd, homeDir) && isPathInsideFolder(canonicalTarget, canonLink)) {
+            const isTerminal = i === parts.length - 1;
+            const allowedDir =
+              isSkillDirectory(canonLink, baseCwd, homeDir) && isPathInsideFolder(canonicalTarget, canonLink);
+            const allowedFile =
+              isTerminal && canonicalTarget === canonLink && isAdvertisedSkillFile(canonLink, part, parts.length);
+            if (allowedDir || allowedFile) {
               defaultLog.debug("read_only_symlinked_skill_allowed", {
                 skillRoot,
                 symlinkPath: cur,
@@ -740,9 +826,9 @@ export function isReadOnlyPiInternalPath(
             });
             break;
           }
-          // Stop descending once inside a regular skill directory so symlinks nested
-          // inside a regular skill can never escape the workspace boundary.
-          if (isSkillDirectory(cur, baseCwd, homeDir)) {
+          // Mirror Pi's skill loader: once a directory already contains a SKILL.md,
+          // do not recurse into subdirectories (only allow reaching that directory's own SKILL.md).
+          if (i < parts.length - 1 && parts[i + 1] !== "SKILL.md" && hasSkillManifest(cur)) {
             break;
           }
         } catch {
