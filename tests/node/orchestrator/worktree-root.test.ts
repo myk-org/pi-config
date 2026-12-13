@@ -12,7 +12,7 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { tryResolveWorktreeRoot, tryResolveWorktreeRootAsync, resolveWorktreeRoot, mainCheckoutRoot } from "../../../extensions/orchestrator/utils.js";
@@ -75,11 +75,11 @@ describe("tryResolveWorktreeRoot", () => {
 });
 
 describe("tryResolveWorktreeRootAsync", () => {
-  it("resolves repositories and subdirectories asynchronously and shares the cache with sync callers", async () => {
+  it("resolves repository worktree root asynchronously with shared cache", async () => {
     const repo = makeRepo("async-repo");
     const nested = join(repo, "deep", "dir");
     mkdirSync(nested, { recursive: true });
-    const real = execFileSync("python3", ["-c", "import os,sys;print(os.path.realpath(sys.argv[1]))", repo], { encoding: "utf-8" }).trim();
+    const real = realpathSync(repo);
     const [r1, r2] = await Promise.all([tryResolveWorktreeRootAsync(nested), tryResolveWorktreeRootAsync(nested)]);
     assert.equal(r1, real);
     assert.equal(r2, real);

@@ -274,7 +274,6 @@ describe("Trail layout, worktree enablement, never cold-builds, fresh build, and
       const mock = mockPi();
       trail.registerTrail(mock.pi as any);
       await mock.handlers.get("session_start")![0]({ reason: "startup" }, { ...ctx(regRoot), mode: "print" });
-      for (let i = 0; i < 100 && mock.tools.size < 7; i++) await new Promise((res) => setTimeout(res, 10));
       assert.deepEqual([...mock.tools.keys()].sort(), ["trail_blast_radius", "trail_file_api", "trail_find_all", "trail_find_code", "trail_refresh", "trail_repo_map", "trail_trace_calls"]);
     } finally {
       rmSync(fresh, { recursive: true, force: true });
