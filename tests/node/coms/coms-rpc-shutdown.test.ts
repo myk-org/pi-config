@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { after, afterEach, describe, it } from "node:test";
@@ -180,29 +180,101 @@ setInterval(() => {}, 1000);
 	return { root, home, bin, coms, readyFile, sigtermMarker, shutdownMarker, tokenMismatchMarker, registryFile, socketPath };
 }
 
-function spawnSupervisor(args: string[], home: string, coms: string, bin: string, timeoutMs: number): ChildProcess {
-	const child = spawn(process.execPath, [SUPERVISOR_SCRIPT, ...args], {
-		env: isolatedChildEnv(home, { PI_COMS_DIR: coms, PATH: `${bin}:${process.env.PATH}`, PI_COMS_STOP_TIMEOUT_MS: String(timeoutMs) }),
+function spawnSupervisor(
+	args: string[],
+	home: string,
+	coms: string,
+	bin: string,
+	timeoutMs: number,
+	opts: { nodeArgs?: string[]; extraEnv?: Record<string, string> } = {},
+): ChildProcess {
+	const child = spawn(process.execPath, [...(opts.nodeArgs ?? []), SUPERVISOR_SCRIPT, ...args], {
+		env: isolatedChildEnv(home, {
+			PI_COMS_DIR: coms,
+			PATH: `${bin}:${process.env.PATH}`,
+			PI_COMS_STOP_TIMEOUT_MS: String(timeoutMs),
+			...(opts.extraEnv ?? {}),
+		}),
 		stdio: "ignore",
 	});
 	spawnedChildren.push(child);
 	return child;
 }
 
-function writeFakePodman(binDir: string, logPath: string, cid: string, opts: { envCapture?: string; waitRelease?: string } = {}): void {
+async function waitForExitWithTimeout(
+	child: ChildProcess,
+	timeoutMs = 8_000,
+): Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }> {
+	return await new Promise((resolve) => {
+		if (child.exitCode !== null || child.signalCode !== null) {
+			resolve({ code: child.exitCode, signal: child.signalCode, timedOut: false });
+			return;
+		}
+		const timer = setTimeout(() => {
+			try { child.kill("SIGKILL"); } catch { /* already gone */ }
+			resolve({ code: child.exitCode, signal: child.signalCode, timedOut: true });
+		}, timeoutMs);
+		child.once("exit", (code, signal) => {
+			clearTimeout(timer);
+			resolve({ code, signal, timedOut: false });
+		});
+	});
+}
+
+function writeFirstStateWriteSigtermProbe(dir: string): string {
+	const probePath = join(dir, "sigterm-on-first-state-write.mjs");
+	writeFileSync(
+		probePath,
+		`import fs from "node:fs";
+const targetPath = process.env.PI_TEST_STATE_PATH || "";
+const probeOut = process.env.PI_TEST_PROBE_OUT || "";
+let fired = false;
+const origWriteFileSync = fs.writeFileSync.bind(fs);
+fs.writeFileSync = function patchedWriteFileSync(filePath, ...rest) {
+  const res = origWriteFileSync(filePath, ...rest);
+  if (!fired && targetPath && String(filePath) === targetPath) {
+    fired = true;
+    if (probeOut) {
+      origWriteFileSync(probeOut, JSON.stringify({
+        sigtermListeners: process.listenerCount("SIGTERM"),
+        sigintListeners: process.listenerCount("SIGINT"),
+        sighupListeners: process.listenerCount("SIGHUP"),
+      }));
+    }
+    process.kill(process.pid, "SIGTERM");
+  }
+  return res;
+};
+`,
+	);
+	return probePath;
+}
+
+function writeFakePodman(
+	binDir: string,
+	logPath: string,
+	cid: string,
+	opts: { envCapture?: string; waitRelease?: string; inspectMarker?: string; inspectSleepSec?: number } = {},
+): void {
 	const captureLine = opts.envCapture
 		? `printf '{"instanceId":"%s","shutdownToken":"%s"}' "$PI_COMS_INSTANCE_ID" "$PI_COMS_SHUTDOWN_TOKEN" > "${opts.envCapture}"; `
 		: "";
+	const inspectBlock = opts.inspectSleepSec
+		? `${opts.inspectMarker ? `touch "${opts.inspectMarker}"; ` : ""}exec sleep ${opts.inspectSleepSec}`
+		: `echo "${process.pid}"`;
+	const stopReleaseLine = opts.waitRelease
+		? `if [ "$1" = "stop" ] || [ "$1" = "rm" ]; then case "$*" in *"${cid}"*) [ -f "${opts.waitRelease}" ] || echo 0 > "${opts.waitRelease}" ;; esac; exit 0; fi\n`
+		: "";
 	const waitBlock = opts.waitRelease
 		? `while [ ! -f "${opts.waitRelease}" ]; do sleep 0.05; done\n  cat "${opts.waitRelease}"`
-		: "sleep 30";
+		: "exec sleep 30";
 	writeFileSync(
 		join(binDir, "podman"),
 		`#!/usr/bin/env bash
 echo "$@" >> "${logPath}"
 if [ "$1" = "run" ]; then ${captureLine}echo "${cid}"; exit 0; fi
-if [ "$1" = "inspect" ]; then echo "${process.pid}"; exit 0; fi
-if [ "$1" = "wait" ]; then ${waitBlock}; exit 0; fi
+if [ "$1" = "inspect" ]; then ${inspectBlock}; exit 0; fi
+${stopReleaseLine}if [ "$1" = "wait" ]; then ${waitBlock}; exit 0; fi
 exit 0
 `,
 		{ mode: 0o755 },
@@ -420,38 +492,81 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 		}
 	});
 
-	it("handles immediate SIGTERM as soon as Podman peer state file appears without exitCode null or orphaned container (#1756)", async () => {
+	it("handles SIGTERM synchronously on first Podman state-file write and interrupts slow startup inspect (#1756)", async () => {
 		const repoDir = createTmp("pod-sigterm-r-");
 		initTempGitRepo(repoDir);
 
-		for (let i = 0; i < 3; i++) {
-			const tmpHome = createTmp(`pod-sigterm-h-${i}-`), binDir = createTmp(`pod-sigterm-b-${i}-`);
+		// 1. Deterministic barrier: deliver SIGTERM synchronously inside the very first writeFileSync(statePath)
+		{
+			const tmpHome = createTmp("pod-sigterm-h-"), binDir = createTmp("pod-sigterm-b-");
 			const comsDir = join(tmpHome, ".pi", "coms"), peersDir = join(comsDir, "peers"), podmanLog = join(tmpHome, "podman.log");
-			const cname = `ctr-race-${i}`, project = "demo", fakeCid = `${i}fedcba9`.repeat(8);
-			const stateFileName = `${cname}@${project}.json`, statePath = join(peersDir, stateFileName);
+			const waitRelease = join(tmpHome, "release-wait"), probeOut = join(tmpHome, "probe.json");
+			const cname = "ctr-race-0", project = "demo", fakeCid = "0fedcba9".repeat(8);
+			const statePath = join(peersDir, `${cname}@${project}.json`);
 			mkdirSync(peersDir, { recursive: true });
-			writeFakePodman(binDir, podmanLog, fakeCid);
+			writeFakePodman(binDir, podmanLog, fakeCid, { waitRelease });
+			const probePath = writeFirstStateWriteSigtermProbe(tmpHome);
 
-			const sup = spawnSupervisor([cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"], tmpHome, comsDir, binDir, 2_000);
-			const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-				sup.once("exit", (code, signal) => resolve({ code, signal }));
-			});
+			const sup = spawnSupervisor(
+				[cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+				tmpHome,
+				comsDir,
+				binDir,
+				2_000,
+				{
+					nodeArgs: ["--import", probePath],
+					extraEnv: { PI_TEST_STATE_PATH: statePath, PI_TEST_PROBE_OUT: probeOut },
+				},
+			);
+			const exit = await waitForExitWithTimeout(sup, 8_000);
+			assert.equal(exit.timedOut, false, "Podman supervisor did not exit within timeout after first-write SIGTERM");
+			assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
 
-			let sigtermSent = false;
-			const sendImmediateSigterm = () => {
-				if (sigtermSent || !existsSync(statePath)) return;
-				sigtermSent = true;
-				sup.kill("SIGTERM");
-			};
-			const watcher = watch(peersDir, (_event, filename) => {
-				if (!filename || filename === stateFileName) sendImmediateSigterm();
-			});
+			const probe = JSON.parse(readFileSync(probeOut, "utf-8"));
+			assert.ok(probe.sigtermListeners >= 1, "SIGTERM handler must be registered before first statePath write");
+			assert.ok(probe.sigintListeners >= 1, "SIGINT handler must be registered before first statePath write");
+			assert.ok(probe.sighupListeners >= 1, "SIGHUP handler must be registered before first statePath write");
+
+			const calls = readFileSync(podmanLog, "utf-8");
+			assert.match(calls, new RegExp(`stop -t \\d+ -- ${fakeCid}`));
+			assert.match(calls, new RegExp(`rm -f -- ${fakeCid}`));
+			assert.equal(existsSync(waitRelease), true, "fake podman waiter should be released on stop/rm");
+			const state = JSON.parse(readFileSync(statePath, "utf-8"));
+			assert.equal(state.containerId, fakeCid);
+			assert.equal(state.shutdownMode, "signal");
+			assert.equal(state.stopSignal, "SIGTERM");
+			assert.ok(state.exitedAt);
+		}
+
+		// 2. Startup SIGTERM during slow `podman inspect` aborts PID discovery immediately instead of stalling
+		{
+			const tmpHome = createTmp("pod-inspect-h-"), binDir = createTmp("pod-inspect-b-");
+			const comsDir = join(tmpHome, ".pi", "coms"), podmanLog = join(tmpHome, "podman.log");
+			const inspectMarker = join(tmpHome, "inspect-started");
+			const cname = "ctr-inspect", project = "demo", fakeCid = "1fedcba9".repeat(8);
+			const statePath = join(comsDir, "peers", `${cname}@${project}.json`);
+			writeFakePodman(binDir, podmanLog, fakeCid, { inspectMarker, inspectSleepSec: 4 });
+
+			const sup = spawnSupervisor(
+				[cname, "--project", project, "--cwd", repoDir, "--sandbox", "podman", "--image", "localhost/pi-peer:111122223333"],
+				tmpHome,
+				comsDir,
+				binDir,
+				2_000,
+			);
 			try {
-				sendImmediateSigterm();
-				assert.equal(await waitFor(() => { sendImmediateSigterm(); return sigtermSent; }, 8_000), true);
-				assert.deepEqual(await exitPromise, { code: 0, signal: null });
+				assert.equal(await waitFor(() => existsSync(inspectMarker), 8_000), true);
+				const stopStartedAt = Date.now();
+				sup.kill("SIGTERM");
+				const exit = await waitForExitWithTimeout(sup, 3_000);
+				const elapsedMs = Date.now() - stopStartedAt;
+				assert.equal(exit.timedOut, false, "Podman supervisor stalled on slow podman inspect after SIGTERM");
+				assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
+				assert.ok(elapsedMs < 3_000, `expected immediate shutdown during inspect, took ${elapsedMs}ms`);
 			} finally {
-				watcher.close();
+				if (sup.exitCode === null && sup.signalCode === null) {
+					try { sup.kill("SIGKILL"); } catch { /* already gone */ }
+				}
 			}
 
 			const calls = readFileSync(podmanLog, "utf-8");
@@ -459,7 +574,6 @@ describe("coms-peer-supervisor graceful RPC shutdown (#1488)", { concurrency: fa
 			assert.match(calls, new RegExp(`rm -f -- ${fakeCid}`));
 			const state = JSON.parse(readFileSync(statePath, "utf-8"));
 			assert.equal(state.containerId, fakeCid);
-			assert.equal(state.shutdownMode, "signal");
 			assert.equal(state.stopSignal, "SIGTERM");
 			assert.ok(state.exitedAt);
 		}

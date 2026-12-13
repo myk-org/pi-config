@@ -16,7 +16,7 @@
  *
  * State: ~/.pi/coms/peers/<cname>@<project>.json
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -546,9 +546,35 @@ async function startPodmanPeer() {
   let graceTimer = null;
   let forceTimer = null;
   let pollTimer = null;
+  let waiter = null;
+  let inspectProc = null;
+  let inspectDelayTimer = null;
+  let inspectDelayResolve = null;
   let exited = false;
   let containerRemoved = false;
   let cleanupError = null;
+
+  const stopWaiter = () => {
+    if (waiter && waiter.exitCode === null && waiter.signalCode === null) {
+      try { waiter.kill("SIGTERM"); } catch { /* already gone */ }
+    }
+  };
+
+  const abortHostPidInspect = () => {
+    if (inspectProc && inspectProc.exitCode === null && inspectProc.signalCode === null) {
+      try { inspectProc.kill("SIGTERM"); } catch { /* already gone */ }
+    }
+    inspectProc = null;
+    if (inspectDelayTimer) {
+      clearTimeout(inspectDelayTimer);
+      inspectDelayTimer = null;
+    }
+    if (inspectDelayResolve) {
+      const resolve = inspectDelayResolve;
+      inspectDelayResolve = null;
+      resolve();
+    }
+  };
 
   const isContainerGone = () => {
     try {
@@ -600,6 +626,8 @@ async function startPodmanPeer() {
   const finalize = (code, signal) => {
     if (exited) return;
     exited = true;
+    abortHostPidInspect();
+    stopWaiter();
     if (pollTimer) clearInterval(pollTimer);
     if (graceTimer) clearTimeout(graceTimer);
     if (forceTimer) clearTimeout(forceTimer);
@@ -662,8 +690,11 @@ async function startPodmanPeer() {
     stopSignal = signal;
     stoppedAt = new Date().toISOString();
     const stopStartedAt = Date.now();
+    abortHostPidInspect();
     const { owned } = preserveSessionAndCheckOwner();
     if (!owned) {
+      exited = true;
+      stopWaiter();
       log.info("podman_stop_skipped_not_owner", { containerName, cid: containerId.slice(0, 12), signal });
       // Still clean up ONLY our own containerId (never touching the replacement's containerName).
       removeOwnContainer();
@@ -731,22 +762,52 @@ async function startPodmanPeer() {
   process.on("SIGINT", () => stopContainer("SIGINT"));
   process.on("SIGHUP", () => stopContainer("SIGHUP"));
 
-  for (let attempt = 0; attempt < 20; attempt++) {
+  const inspectHostPidOnce = () => new Promise((resolve) => {
     try {
-      const raw = execFileSync("podman", ["inspect", "-f", "{{.State.Pid}}", "--", containerId], {
-        encoding: "utf8",
-        timeout: 5000,
-      }).trim();
-      const parsed = Number.parseInt(raw, 10);
-      if (isPidAlive(parsed)) {
-        hostPid = parsed;
-        break;
-      }
-    } catch { /* retry */ }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-  }
+      const proc = execFile(
+        "podman",
+        ["inspect", "-f", "{{.State.Pid}}", "--", containerId],
+        { encoding: "utf8", timeout: 5000 },
+        (err, stdout) => {
+          if (inspectProc === proc) inspectProc = null;
+          if (err) {
+            resolve(null);
+            return;
+          }
+          const parsed = Number.parseInt(String(stdout).trim(), 10);
+          resolve(isPidAlive(parsed) ? parsed : null);
+        },
+      );
+      inspectProc = proc;
+    } catch {
+      inspectProc = null;
+      resolve(null);
+    }
+  });
 
-  const waiter = spawn("podman", ["wait", "--", containerId], { stdio: ["ignore", "pipe", "ignore"] });
+  // Async PID discovery yields to the event loop so signals arriving during slow/failing
+  // `podman inspect` probes run `stopContainer` immediately instead of stalling up to ~100s.
+  for (let attempt = 0; attempt < 20 && !stopping && !exited; attempt++) {
+    const parsed = await inspectHostPidOnce();
+    if (stopping || exited) return;
+    if (parsed !== null) {
+      hostPid = parsed;
+      break;
+    }
+    await new Promise((resolve) => {
+      inspectDelayResolve = resolve;
+      inspectDelayTimer = setTimeout(() => {
+        inspectDelayTimer = null;
+        inspectDelayResolve = null;
+        resolve();
+      }, 100);
+      inspectDelayTimer.unref?.();
+    });
+    if (stopping || exited) return;
+  }
+  if (stopping || exited) return;
+
+  waiter = spawn("podman", ["wait", "--", containerId], { stdio: ["ignore", "pipe", "ignore"] });
   let waitOut = "";
   waiter.stdout.on("data", (d) => { waitOut += String(d); });
   waiter.on("exit", () => {
