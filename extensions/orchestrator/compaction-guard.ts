@@ -965,7 +965,11 @@ export function guardCompactionPreparation(
       fixedOverheadChars + previousSummaryLen,
       budgetRatio,
     );
-    if (budget.conversationBudgetTokens < MIN_GUARD_CONVERSATION_TOKENS) {
+    const budgetExhausted = budget.conversationBudgetTokens < MIN_GUARD_CONVERSATION_TOKENS;
+    if (budgetExhausted) {
+      // Explicit pass-through: `session_before_compact` cannot mutate caller `customInstructions`
+      // and must never empty a non-empty message array (emptying `messagesToSummarize` on a split
+      // turn causes Pi to skip history summarization). Leave messages untouched and log diagnostics.
       log.warn("compaction_guard_budget_exhausted_by_overhead", {
         reason: opts.reason,
         target: "messagesToSummarize",
@@ -973,10 +977,20 @@ export function guardCompactionPreparation(
         maxPromptTokens: budget.maxPromptTokens,
         overheadTokens: budget.overheadTokens,
         conversationBudgetTokens: budget.conversationBudgetTokens,
+        action: "pass_through",
       });
     }
     messagesResult = guardCompactionMessages(preparation.messagesToSummarize, budget.conversationBudgetTokens);
-    if (messagesResult.trimmed) {
+    if (budgetExhausted) {
+      log.debug("compaction_guard_skipped_budget_exhausted", {
+        reason: opts.reason,
+        target: "messagesToSummarize",
+        estimatedTokens: messagesResult.beforeTokens,
+        budgetTokens: messagesResult.budgetTokens,
+        contextWindow,
+        action: "pass_through",
+      });
+    } else if (messagesResult.trimmed) {
       log.info("compaction_guard_trimmed", {
         reason: opts.reason,
         target: "messagesToSummarize",
@@ -990,7 +1004,10 @@ export function guardCompactionPreparation(
         trimmedMessages: messagesResult.trimmedMessages,
         previousSummaryTrimmed,
       });
-    } else {
+    } else if (
+      preparation.messagesToSummarize.length > 0 &&
+      messagesResult.beforeTokens <= messagesResult.budgetTokens
+    ) {
       log.debug("compaction_guard_within_budget", {
         reason: opts.reason,
         target: "messagesToSummarize",
@@ -1012,7 +1029,9 @@ export function guardCompactionPreparation(
       TURN_PREFIX_OVERHEAD_CHARS + customInstructionsLen,
       budgetRatio,
     );
-    if (budget.conversationBudgetTokens < MIN_GUARD_CONVERSATION_TOKENS) {
+    const budgetExhausted = budget.conversationBudgetTokens < MIN_GUARD_CONVERSATION_TOKENS;
+    if (budgetExhausted) {
+      // Explicit pass-through when fixed prompt + customInstructions exhaust the prefix budget.
       log.warn("compaction_guard_budget_exhausted_by_overhead", {
         reason: opts.reason,
         target: "turnPrefixMessages",
@@ -1020,12 +1039,22 @@ export function guardCompactionPreparation(
         maxPromptTokens: budget.maxPromptTokens,
         overheadTokens: budget.overheadTokens,
         conversationBudgetTokens: budget.conversationBudgetTokens,
+        action: "pass_through",
       });
     }
     turnPrefixResult = guardCompactionMessages(preparation.turnPrefixMessages, budget.conversationBudgetTokens, {
       preserveTurnOpeningMessage: true,
     });
-    if (turnPrefixResult.trimmed) {
+    if (budgetExhausted) {
+      log.debug("compaction_guard_skipped_budget_exhausted", {
+        reason: opts.reason,
+        target: "turnPrefixMessages",
+        estimatedTokens: turnPrefixResult.beforeTokens,
+        budgetTokens: turnPrefixResult.budgetTokens,
+        contextWindow,
+        action: "pass_through",
+      });
+    } else if (turnPrefixResult.trimmed) {
       log.info("compaction_guard_trimmed", {
         reason: opts.reason,
         target: "turnPrefixMessages",
@@ -1037,8 +1066,12 @@ export function guardCompactionPreparation(
         elidedBlocks: turnPrefixResult.elidedBlocks,
         cappedBlocks: turnPrefixResult.cappedBlocks,
         trimmedMessages: turnPrefixResult.trimmedMessages,
+        previousSummaryTrimmed: false,
       });
-    } else {
+    } else if (
+      preparation.turnPrefixMessages.length > 0 &&
+      turnPrefixResult.beforeTokens <= turnPrefixResult.budgetTokens
+    ) {
       log.debug("compaction_guard_within_budget", {
         reason: opts.reason,
         target: "turnPrefixMessages",

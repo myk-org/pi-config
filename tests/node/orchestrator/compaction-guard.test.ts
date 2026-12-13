@@ -584,7 +584,146 @@ describe("compaction-guard", () => {
 
     assert.equal(prep.messagesToSummarize.length, 1, "must never wipe messagesToSummarize to empty array");
     assert.equal(res.messagesToSummarize?.trimmed, false);
-    assert.ok(entries.some((e) => e.level === "warn" && e.args[0] === "compaction_guard_budget_exhausted_by_overhead"));
+    const warnEntry = entries.find(
+      (e) =>
+        e.level === "warn" &&
+        e.args[0] === "compaction_guard_budget_exhausted_by_overhead" &&
+        e.args[1]?.target === "messagesToSummarize",
+    );
+    assert.ok(warnEntry);
+    assert.equal(warnEntry.args[1].action, "pass_through");
+    const skippedDebug = entries.find(
+      (e) =>
+        e.level === "debug" &&
+        e.args[0] === "compaction_guard_skipped_budget_exhausted" &&
+        e.args[1]?.target === "messagesToSummarize",
+    );
+    assert.ok(skippedDebug);
+    assert.equal(skippedDebug.args[1].action, "pass_through");
+    assert.equal(
+      entries.some((e) => e.args[0] === "compaction_guard_within_budget"),
+      false,
+      "must never emit compaction_guard_within_budget when budget is exhausted",
+    );
+  });
+
+  it("emits budget-exhausted pass-through diagnostics for turnPrefixMessages without logging within-budget", () => {
+    const { logger, entries } = createFakeLogger();
+    const prep = {
+      isSplitTurn: true,
+      previousSummary: "",
+      messagesToSummarize: [],
+      turnPrefixMessages: [makeUser("Split turn request: " + "r".repeat(500))],
+    };
+
+    const res = guardCompactionPreparation(prep, {
+      contextWindow: 16_384,
+      customInstructions: "I".repeat(40_000),
+      reason: "manual",
+      log: logger,
+    });
+
+    assert.equal(prep.turnPrefixMessages.length, 1);
+    assert.equal(res.turnPrefixMessages?.trimmed, false);
+    const warnEntry = entries.find(
+      (e) =>
+        e.level === "warn" &&
+        e.args[0] === "compaction_guard_budget_exhausted_by_overhead" &&
+        e.args[1]?.target === "turnPrefixMessages",
+    );
+    assert.ok(warnEntry);
+    assert.equal(warnEntry.args[1].action, "pass_through");
+    assert.ok(
+      entries.some(
+        (e) =>
+          e.level === "debug" &&
+          e.args[0] === "compaction_guard_skipped_budget_exhausted" &&
+          e.args[1]?.target === "turnPrefixMessages" &&
+          e.args[1]?.action === "pass_through",
+      ),
+    );
+    assert.equal(
+      entries.some((e) => e.args[0] === "compaction_guard_within_budget"),
+      false,
+    );
+  });
+
+  it("does not emit compaction_guard_within_budget when target arrays are empty", () => {
+    const { logger, entries } = createFakeLogger();
+    const prep = {
+      isSplitTurn: true,
+      previousSummary: "Existing summary",
+      messagesToSummarize: [],
+      turnPrefixMessages: [],
+    };
+
+    const res = guardCompactionPreparation(prep, {
+      contextWindow: 64_000,
+      reason: "manual",
+      log: logger,
+    });
+
+    assert.equal(res.guarded, true);
+    assert.equal(res.trimmed, false);
+    assert.equal(
+      entries.some((e) => e.args[0] === "compaction_guard_within_budget"),
+      false,
+    );
+  });
+
+  it("emits consistent compaction_guard_trimmed schema with previousSummaryTrimmed on turnPrefixMessages", () => {
+    const { logger, entries } = createFakeLogger();
+    const prep = {
+      isSplitTurn: true,
+      previousSummary: "",
+      messagesToSummarize: Array.from({ length: 30 }, (_, i) => makeUser(`History ${i}: ${"h".repeat(1_500)}`)),
+      turnPrefixMessages: [
+        makeUser("Opening request"),
+        ...Array.from({ length: 30 }, (_, i) => makeAssistant({ text: `Step ${i}: ${"p".repeat(1_500)}` })),
+      ],
+    };
+
+    guardCompactionPreparation(prep, {
+      contextWindow: 16_384,
+      reason: "overflow",
+      log: logger,
+    });
+
+    const msgLog = entries.find(
+      (e) => e.level === "info" && e.args[0] === "compaction_guard_trimmed" && e.args[1]?.target === "messagesToSummarize",
+    );
+    const prefixLog = entries.find(
+      (e) => e.level === "info" && e.args[0] === "compaction_guard_trimmed" && e.args[1]?.target === "turnPrefixMessages",
+    );
+    assert.ok(msgLog);
+    assert.ok(prefixLog);
+    assert.equal(prefixLog.args[1].previousSummaryTrimmed, false);
+    assert.deepEqual(Object.keys(prefixLog.args[1]).sort(), Object.keys(msgLog.args[1]).sort());
+  });
+
+  it("satisfies estimatedTokens <= budgetTokens whenever compaction_guard_within_budget is logged", () => {
+    const { logger, entries } = createFakeLogger();
+    const prep = {
+      isSplitTurn: true,
+      previousSummary: "## Goal\nShort",
+      messagesToSummarize: [makeUser("Small history")],
+      turnPrefixMessages: [makeUser("Small split turn")],
+    };
+
+    guardCompactionPreparation(prep, {
+      contextWindow: 64_000,
+      reason: "threshold",
+      log: logger,
+    });
+
+    const withinLogs = entries.filter((e) => e.level === "debug" && e.args[0] === "compaction_guard_within_budget");
+    assert.equal(withinLogs.length, 2);
+    for (const entry of withinLogs) {
+      assert.ok(
+        entry.args[1].estimatedTokens <= entry.args[1].budgetTokens,
+        `expected estimatedTokens (${entry.args[1].estimatedTokens}) <= budgetTokens (${entry.args[1].budgetTokens})`,
+      );
+    }
   });
 
   it("prevents clampMaxTokensToContext starvation on a 250% overflow transcript", () => {
