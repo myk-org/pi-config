@@ -707,17 +707,20 @@ export function verifyLoadedSkillPinTarget(pin: LoadedSkillFilePin): boolean {
 }
 
 const PI_READ_CONTINUATION_FOOTER_RE =
-  /\n\n\[(?:Showing lines \d+-\d+ of \d+(?: \([^)]+ limit\))?\. Use offset=\d+ to continue\.|\d+ more lines in file\. Use offset=\d+ to continue\.)\]$/;
+  /\n\n\[(?:Showing lines (\d+)-(\d+) of (\d+)(?: \(\d+(?:\.\d+)?(?:B|KB|MB|GB) limit\))?\. Use offset=(\d+) to continue\.|(\d+) more lines in file\. Use offset=(\d+) to continue\.)\]$/;
 
 /**
- * Verify that the actual `tool_result` content returned by Pi's `read` tool matches the
- * exact UTF-8 text pinned at skill discovery (`pin.contentText`) for the requested
- * `offset`/`limit` slice. Closes swap-and-restore TOCTOU during `read` (#1753).
+ * Verify that the actual `tool_result` content (and optional `details.truncation.content`)
+ * returned by Pi's `read` tool matches the exact UTF-8 text pinned at skill discovery
+ * (`pin.contentText`) for the requested `offset`/`limit` slice. Rejects arbitrary text or
+ * mismatched line counts in continuation footers so swap-and-restore TOCTOU cannot leak
+ * unpinned bytes (#1753).
  */
 export function verifyPinnedSkillReadContent(
   pin: LoadedSkillFilePin,
   resultContent: unknown,
   input?: Record<string, unknown>,
+  resultDetails?: unknown,
 ): boolean {
   if (typeof pin.contentText !== "string") return false;
   if (!Array.isArray(resultContent) || resultContent.length !== 1) return false;
@@ -731,12 +734,49 @@ export function verifyPinnedSkillReadContent(
   const endLine = rawLimit === undefined ? undefined : Math.min(startLine + rawLimit, allLines.length);
   const expectedSlice = allLines.slice(startLine, endLine).join("\n");
 
-  const stripped = block.text.replace(PI_READ_CONTINUATION_FOOTER_RE, "");
-  const hadFooter = stripped !== block.text;
-  if (!hadFooter) {
-    return stripped === expectedSlice;
+  // If Pi attached truncation details, ensure details.truncation.content is also strictly
+  // a line-aligned prefix of the pinned slice (never unpinned content).
+  if (resultDetails && typeof resultDetails === "object") {
+    const trunc = (resultDetails as { truncation?: unknown }).truncation;
+    if (trunc && typeof trunc === "object") {
+      const truncContent = (trunc as { content?: unknown }).content;
+      if (
+        typeof truncContent === "string" &&
+        expectedSlice !== truncContent &&
+        !expectedSlice.startsWith(`${truncContent}\n`)
+      ) {
+        return false;
+      }
+    }
   }
-  return expectedSlice === stripped || expectedSlice.startsWith(`${stripped}\n`);
+
+  const footerMatch = PI_READ_CONTINUATION_FOOTER_RE.exec(block.text);
+  if (!footerMatch) {
+    return block.text === expectedSlice;
+  }
+
+  const stripped = block.text.slice(0, footerMatch.index);
+  if (expectedSlice !== stripped && !expectedSlice.startsWith(`${stripped}\n`)) {
+    return false;
+  }
+
+  const shownLines = stripped.length === 0 ? 0 : stripped.split("\n").length;
+  const expectedStart = startLine + 1;
+  const expectedEnd = startLine + shownLines;
+  const expectedNext = expectedEnd + 1;
+
+  if (footerMatch[1] !== undefined) {
+    // `Showing lines <start>-<end> of <total> [(<size> limit)]. Use offset=<next> to continue.`
+    return (
+      Number(footerMatch[1]) === expectedStart &&
+      Number(footerMatch[2]) === expectedEnd &&
+      Number(footerMatch[3]) === allLines.length &&
+      Number(footerMatch[4]) === expectedNext
+    );
+  }
+  // `<remaining> more lines in file. Use offset=<next> to continue.`
+  const expectedRemaining = allLines.length - expectedEnd;
+  return Number(footerMatch[5]) === expectedRemaining && Number(footerMatch[6]) === expectedNext;
 }
 
 /**

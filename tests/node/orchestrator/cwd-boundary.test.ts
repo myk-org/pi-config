@@ -1038,14 +1038,15 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
     assert.equal(
       verifyPinnedSkillReadContent(
         pin,
-        [{ type: "text", text: "---\nname: slice\n\n[Showing lines 1-2 of 7. Use offset=3 to continue.]" }],
+        [{ type: "text", text: "---\nname: slice\n\n[Showing lines 1-2 of 7 (50.0KB limit). Use offset=3 to continue.]" }],
         {},
+        { truncation: { content: "---\nname: slice" } },
       ),
       true,
     );
   });
 
-  it("rejects tampered content or non-text blocks in verifyPinnedSkillReadContent", () => {
+  it("rejects tampered content, forged footers, or non-text blocks in verifyPinnedSkillReadContent", () => {
     const { dir, home, repo } = setupSymlinkedIndividualSkills();
     const content = "---\nname: check\ndescription: Check skill\n---\nauthorized\n";
     const externalFile = join(dir, "external", "check.md");
@@ -1062,6 +1063,34 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
         pin,
         [{ type: "text", text: "swapped secret\n\n[1 more lines in file. Use offset=2 to continue.]" }],
         {},
+      ),
+      false,
+    );
+    // Arbitrary text or newlines smuggled inside the parenthesized byte-limit field must fail
+    assert.equal(
+      verifyPinnedSkillReadContent(
+        pin,
+        [{ type: "text", text: "---\nname: check\n\n[Showing lines 1-2 of 6 (LEAKED_SECRET\nLINE2 limit). Use offset=3 to continue.]" }],
+        {},
+      ),
+      false,
+    );
+    // Forged line numbers in footer must fail
+    assert.equal(
+      verifyPinnedSkillReadContent(
+        pin,
+        [{ type: "text", text: "---\nname: check\n\n[Showing lines 1-2 of 999. Use offset=3 to continue.]" }],
+        {},
+      ),
+      false,
+    );
+    // Tampered details.truncation.content must fail
+    assert.equal(
+      verifyPinnedSkillReadContent(
+        pin,
+        [{ type: "text", text: content }],
+        {},
+        { truncation: { content: "leaked secret in details" } },
       ),
       false,
     );

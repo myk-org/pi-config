@@ -448,7 +448,8 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
       pinnedSkillReads.delete(resultCallId);
       const isErr = (event as any).isError === true;
       const diskOk = verifyLoadedSkillPinTarget(pin);
-      const contentOk = isErr || verifyPinnedSkillReadContent(pin, (event as any).content, (event as any).input);
+      const contentOk =
+        isErr || verifyPinnedSkillReadContent(pin, (event as any).content, (event as any).input, (event as any).details);
       if (!diskOk || !contentOk) {
         log.warn("cwd_boundary_pinned_skill_changed_during_read", {
           toolCallId: resultCallId,
@@ -464,6 +465,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
               text: `⛔ Outside working directory read blocked: pinned skill file changed during read (${pin.filePath}).`,
             },
           ],
+          details: { blocked: true, reason: "pinned_skill_changed" },
           isError: true,
         };
       }
