@@ -499,7 +499,15 @@ export class ComsRegistry {
 		if (!resolveSafeProjectDir(this.projectsDir(), project)) {
 			throw new Error(`Invalid project: ${project}`);
 		}
-		fs.mkdirSync(this.projectAgentsDir(project), { recursive: true });
+		const agentsDir = this.projectAgentsDir(project);
+		try {
+			if (fs.lstatSync(agentsDir).isSymbolicLink()) {
+				throw new Error(`Invalid symlinked agents directory for project: ${project}`);
+			}
+		} catch (err: unknown) {
+			if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+		}
+		fs.mkdirSync(agentsDir, { recursive: true });
 		if (process.platform !== "win32") {
 			fs.mkdirSync(this.socketsDir(), { recursive: true });
 			try { fs.chmodSync(this.comsDir, 0o700); } catch { /* best-effort */ }
@@ -544,7 +552,17 @@ export class ComsRegistry {
 			throw new Error(`Invalid project: ${project}`);
 		}
 		const dir = this.projectAgentsDir(project);
+		try {
+			if (fs.lstatSync(dir).isSymbolicLink()) {
+				throw new Error(`Invalid symlinked agents directory for project: ${project}`);
+			}
+		} catch (err: unknown) {
+			if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+		}
 		fs.mkdirSync(dir, { recursive: true });
+		if (!this.resolveContainedAgentsDir(project)) {
+			throw new Error(`Uncontained project agents directory: ${project}`);
+		}
 		const final = this.registryFilePath(project, entry.coms_session_id);
 		const tmp = `${final}.tmp`;
 		const { entry: fitted, payload, truncated } = fitRegistryEntry(entry);
@@ -842,6 +860,8 @@ export class ComsRegistry {
 	/**
 	 * Re-verify directory containment and `dev`/`ino` identity immediately before unlinking a
 	 * registry `.json` file so TOCTOU symlink/file swaps never unlink unintended targets (#1748).
+	 * On Linux, pins the `agents` directory via `O_DIRECTORY | O_NOFOLLOW` and operates through
+	 * `/proc/self/fd/<fd>/<name>` so replacing the parent `agents` entry mid-flight cannot redirect unlink.
 	 */
 	unlinkContainedEntryIfUnchanged(
 		project: string,
@@ -861,6 +881,36 @@ export class ComsRegistry {
 		}
 		const agentsDir = this.resolveContainedAgentsDir(project);
 		if (!agentsDir) return false;
+		if (process.platform === "linux" && fs.existsSync("/proc/self/fd")) {
+			let dirFd: number | null = null;
+			try {
+				const dirFlags =
+					fs.constants.O_RDONLY |
+					(fs.constants.O_DIRECTORY ?? 0) |
+					(fs.constants.O_NOFOLLOW ?? 0);
+				dirFd = fs.openSync(agentsDir, dirFlags);
+				const rootReal = fs.realpathSync(this.projectsDir());
+				const pinnedDirReal = fs.realpathSync(`/proc/self/fd/${dirFd}`);
+				if (!pinnedDirReal.startsWith(rootReal + path.sep)) {
+					log.debug("startup_prune_unlink_dir_escaped", { project, file: fileName });
+					return false;
+				}
+				const pinnedFile = `/proc/self/fd/${dirFd}/${fileName}`;
+				const st = fs.lstatSync(pinnedFile);
+				if (st.isSymbolicLink() || !st.isFile() || st.dev !== expectedDev || st.ino !== expectedIno) {
+					log.debug("startup_prune_unlink_identity_mismatch", { project, file: fileName });
+					return false;
+				}
+				fs.unlinkSync(pinnedFile);
+				return true;
+			} catch {
+				return false;
+			} finally {
+				if (dirFd !== null) {
+					try { fs.closeSync(dirFd); } catch { /* ignore */ }
+				}
+			}
+		}
 		const fp = path.join(agentsDir, fileName);
 		try {
 			const st = fs.lstatSync(fp);
@@ -936,10 +986,12 @@ export class ComsRegistry {
 				const expectedDev = res.dev;
 				const expectedIno = res.ino;
 				probeTasks.push(async () => {
-					// Re-check symlink containment right before probing.
+					// Re-check symlink containment right before probing .ping.
 					if (!this.resolveContainedSocketEndpoint(containedEndpoint)) return;
 					const shouldUnlink = await probePingForStartupPrune(pingEndpoint);
 					if (!shouldUnlink) return;
+					// Re-check symlink containment right before fallback main-socket probe (#1748).
+					if (!this.resolveContainedSocketEndpoint(containedEndpoint)) return;
 					// A just-booted peer's main socket is already listening while its ping worker thread starts up.
 					if (await probeAlive(containedEndpoint, STARTUP_PING_TIMEOUT_MS)) return;
 					this.unlinkContainedEntryIfUnchanged(proj, file, expectedDev, expectedIno);
@@ -996,15 +1048,35 @@ export class ComsRegistry {
 							}
 						}
 					}
-					for (const { sp, parentEndpoint, dev, ino } of orphanCandidates) {
-						if (!allEndpoints.has(parentEndpoint)) {
-							try {
-								const st = fs.lstatSync(sp);
-								if (!st.isSymbolicLink() && !st.isDirectory() && st.dev === dev && st.ino === ino) {
-									fs.unlinkSync(sp);
+					// Probe each remaining candidate parent socket before unlinking so a live peer whose
+					// registry record was skipped (e.g. oversized legacy record) is never disconnected (#1748).
+					const orphanParentAlive = new Map<string, boolean>();
+					const parentsToProbe = [...new Set(
+						orphanCandidates
+							.filter((c) => !allEndpoints.has(c.parentEndpoint))
+							.map((c) => c.parentEndpoint),
+					)];
+					for (let i = 0; i < parentsToProbe.length; i += PROBE_CONCURRENCY) {
+						await Promise.allSettled(
+							parentsToProbe.slice(i, i + PROBE_CONCURRENCY).map(async (parentEp) => {
+								const safeParent = this.resolveContainedSocketEndpoint(parentEp);
+								if (!safeParent || !fs.existsSync(safeParent)) {
+									orphanParentAlive.set(parentEp, false);
+									return;
 								}
-							} catch { /* ignore */ }
-						}
+								orphanParentAlive.set(parentEp, await probeAlive(safeParent, STARTUP_PING_TIMEOUT_MS));
+							}),
+						);
+					}
+					for (const { sp, parentEndpoint, dev, ino } of orphanCandidates) {
+						if (allEndpoints.has(parentEndpoint)) continue;
+						if (orphanParentAlive.get(parentEndpoint) === true) continue;
+						try {
+							const st = fs.lstatSync(sp);
+							if (!st.isSymbolicLink() && !st.isDirectory() && st.dev === dev && st.ino === ino) {
+								fs.unlinkSync(sp);
+							}
+						} catch { /* ignore */ }
 					}
 				}
 			} catch {

@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, it, type TestContext } from "node:test";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -69,15 +69,30 @@ function trySymlinkOrSkip(t: TestContext, target: string, linkPath: string): boo
 describe("coms_list scoping, containment, liveness, and schema contract (#1748)", () => {
 	const activePeers: Array<{ shutdown: () => Promise<void> }> = [];
 	const comsEnvRestorers: Array<() => void> = [];
+	const shortSocketDirs: string[] = [];
 
 	afterEach(async () => {
 		while (activePeers.length > 0) {
 			try { await activePeers.pop()!.shutdown(); } catch { /* ignore */ }
 		}
 		for (const restore of comsEnvRestorers.splice(0).reverse()) restore();
+		for (const dir of shortSocketDirs.splice(0)) {
+			try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+		}
 		resetSessionBridge({ all: true });
 		delete (globalThis as any).__piConfigSessionId;
 	});
+
+	/** Short POSIX dir guaranteed to keep `<dir>/sockets/a.sock.ping` under macOS's 103-byte sun_path limit. */
+	function makeShortSocketRoot(): string {
+		const candidate = makeTempDir("s");
+		if (Buffer.byteLength(join(candidate, "sockets", "a.sock.ping"), "utf-8") <= 96) {
+			return candidate;
+		}
+		const fallback = mkdtempSync(join("/tmp", "pc-"));
+		shortSocketDirs.push(fallback);
+		return fallback;
+	}
 
 	async function bootPeer(opts: {
 		name: string;
@@ -857,7 +872,8 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		writeFileSync(externalFile, "{corrupt json that would be unlinked if traversed");
 		mkdirSync(join(reg.projectsDir(), "proj-sym"), { recursive: true });
 		if (!trySymlinkOrSkip(t, outsideAgents, join(reg.projectsDir(), "proj-sym", "agents"))) return;
-		// Add an orphan socket so Pass 2's fresh rescan also runs across projects
+		// Add an orphan socket so Pass 2's fresh rescan also runs across projects (ensure socketsDir exists on Windows)
+		mkdirSync(reg.socketsDir(), { recursive: true });
 		writeFileSync(join(reg.socketsDir(), "orphan.sock"), "");
 
 		await reg.pruneStaleStartup();
@@ -936,10 +952,12 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			t.skip("Unix domain socket listener test is POSIX-only");
 			return;
 		}
-		const { root, comsDir, repoB } = setupWorkspace("coms-prune-forged-ep-");
+		const root = makeShortSocketRoot();
+		const comsDir = join(root, "c");
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 		const reg = new ComsRegistry(comsDir);
-		reg.ensureProjectDirs("proj-a");
-		const externalSock = join(root, "outside.sock");
+		reg.ensureProjectDirs("p");
+		const externalSock = join(root, "e.sock");
 		const externalPing = `${externalSock}.ping`;
 		let externalHits = 0;
 		const srvMain = net.createServer((s) => { externalHits += 1; s.destroy(); });
@@ -947,13 +965,41 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		await new Promise<void>((r) => srvMain.listen(externalSock, r));
 		await new Promise<void>((r) => srvPing.listen(externalPing, r));
 		try {
-			reg.writeEntryAtomic(makeEntry({ coms_session_id: "forged-ep", name: "forged", endpoint: externalSock, cwd: repoB }), "proj-a");
+			reg.writeEntryAtomic(makeEntry({ coms_session_id: "forged-ep", name: "forged", endpoint: externalSock, cwd: root }), "p");
 			await reg.pruneStaleStartup();
 			assert.equal(externalHits, 0, "must never probe sockets outside socketsDir()");
 			assert.equal(existsSync(externalSock), true);
 			assert.equal(existsSync(externalPing), true);
 		} finally {
 			await new Promise<void>((r) => srvMain.close(() => r()));
+			await new Promise<void>((r) => srvPing.close(() => r()));
+		}
+	});
+
+	it("pruneStaleStartup keeps live listening sockets when their registry record is oversized", async (t) => {
+		if (process.platform === "win32") {
+			t.skip("Unix domain socket listener test is POSIX-only");
+			return;
+		}
+		const comsDir = makeShortSocketRoot();
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
+		const reg = new ComsRegistry(comsDir);
+		reg.ensureProjectDirs("p");
+		const liveSock = reg.makeEndpoint("a");
+		const livePing = `${liveSock}.ping`;
+		const srvLive = net.createServer((s) => s.destroy());
+		const srvPing = net.createServer((s) => s.destroy());
+		await new Promise<void>((r) => srvLive.listen(liveSock, r));
+		await new Promise<void>((r) => srvPing.listen(livePing, r));
+		try {
+			const bigFile = join(reg.projectAgentsDir("p"), "a.json");
+			writeFileSync(bigFile, JSON.stringify(makeEntry({ coms_session_id: "a", purpose: "x".repeat(70_000), endpoint: liveSock, cwd: comsDir })));
+			await reg.pruneStaleStartup();
+			assert.equal(existsSync(bigFile), true);
+			assert.equal(existsSync(liveSock), true);
+			assert.equal(existsSync(livePing), true);
+		} finally {
+			await new Promise<void>((r) => srvLive.close(() => r()));
 			await new Promise<void>((r) => srvPing.close(() => r()));
 		}
 	});
@@ -993,33 +1039,35 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			t.skip("Unix orphan socket cleanup is POSIX-only");
 			return;
 		}
-		const { root, comsDir, repoB } = setupWorkspace("coms-prune-orphan-");
+		const comsDir = makeShortSocketRoot();
+		const outsideRoot = makeTempDir("o-");
+		comsEnvRestorers.push(withIsolatedComsEnv(comsDir));
 		const reg = new ComsRegistry(comsDir);
-		reg.ensureProjectDirs("proj-ok");
+		reg.ensureProjectDirs("p");
 
 		// 1. Live peer with listening socket + contained registry entry -> socket MUST survive
-		const liveSock = reg.makeEndpoint("live-keep");
+		const liveSock = reg.makeEndpoint("k");
 		const livePing = `${liveSock}.ping`;
 		const srvLive = net.createServer((s) => s.destroy());
 		const srvPing = net.createServer((s) => s.destroy());
 		await new Promise<void>((r) => srvLive.listen(liveSock, r));
 		await new Promise<void>((r) => srvPing.listen(livePing, r));
 		try {
-			reg.writeEntryAtomic(makeEntry({ coms_session_id: "live-keep", name: "live-keep", endpoint: liveSock, cwd: repoB }), "proj-ok");
+			reg.writeEntryAtomic(makeEntry({ coms_session_id: "k", name: "live-keep", endpoint: liveSock, cwd: outsideRoot }), "p");
 
-			// 2. Orphan socket referenced ONLY via a symlinked agents dir -> symlinked dir must NOT protect it
-			const orphanSock = reg.makeEndpoint("orphan-via-symlink");
+			// 2. Dead orphan socket referenced ONLY via a symlinked agents dir -> symlinked dir must NOT protect it
+			const orphanSock = reg.makeEndpoint("o");
 			writeFileSync(orphanSock, "");
-			const outsideAgents = join(root, "outside-orphan-agents");
+			const outsideAgents = join(outsideRoot, "oa");
 			mkdirSync(outsideAgents, { recursive: true });
-			writeFileSync(join(outsideAgents, "fake.json"), JSON.stringify(makeEntry({ coms_session_id: "fake", endpoint: orphanSock, cwd: repoB })));
-			mkdirSync(join(reg.projectsDir(), "proj-sym-orphan"), { recursive: true });
-			if (!trySymlinkOrSkip(t, outsideAgents, join(reg.projectsDir(), "proj-sym-orphan", "agents"))) return;
+			writeFileSync(join(outsideAgents, "fake.json"), JSON.stringify(makeEntry({ coms_session_id: "fake", endpoint: orphanSock, cwd: outsideRoot })));
+			mkdirSync(join(reg.projectsDir(), "ps"), { recursive: true });
+			if (!trySymlinkOrSkip(t, outsideAgents, join(reg.projectsDir(), "ps", "agents"))) return;
 
 			// 3. Symlinked .sock inside socketsDir -> must NOT be unlinked
-			const outsideTarget = join(root, "outside-sock-target");
+			const outsideTarget = join(outsideRoot, "ot");
 			writeFileSync(outsideTarget, "");
-			const symSock = join(reg.socketsDir(), "sym-do-not-unlink.sock");
+			const symSock = join(reg.socketsDir(), "s.sock");
 			if (!trySymlinkOrSkip(t, outsideTarget, symSock)) return;
 
 			await reg.pruneStaleStartup();
