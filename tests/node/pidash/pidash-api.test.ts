@@ -570,6 +570,12 @@ describe("pidash loopback /api/* surface", () => {
       assert.equal(git.settings.find((s: any) => s.key === "dco")?.source, "E");
       const enf = (await invokeRouter(router, { urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=Enforcement` })).response.json();
       assert.deepEqual(enf.settings.find((s: any) => s.key === "enforce_agent_routing")?.enum, ["off", "overrides", "all"]);
+      const ui = (await invokeRouter(router, { urlPath: `/api/settings?cwd=${encodeURIComponent(projDir)}&category=UI` })).response.json();
+      const desktopNotif = ui.settings.find((s: any) => s.key === "desktop_notifications");
+      assert.ok(desktopNotif);
+      assert.equal(desktopNotif.effective, true);
+      assert.equal(desktopNotif.source, "D");
+      assert.equal(desktopNotif.global_only, false);
     } finally {
       if (prevDco === undefined) delete process.env.PI_DCO;
       else process.env.PI_DCO = prevDco;

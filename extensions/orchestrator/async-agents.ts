@@ -701,7 +701,7 @@ export function buildAsyncFooterTooltip(
 
 export function registerAsyncAgents(
   pi: ExtensionAPI,
-  terminalNotify: (title: string, body: string) => void,
+  terminalNotify: (title: string, body: string, cwd?: string) => void,
   runtime: {
     spawnProcess?: typeof spawn;
     discoverAgents?: (cwd: string, scope: "both") => Pick<AgentDiscoveryResult, "agents">;
@@ -1757,7 +1757,11 @@ export function registerAsyncAgents(
       // Notify terminal per-agent (lightweight, non-conversational) — skip on quiet [NOOP] runs
       if (!shouldSuppressQuietNoop(job)) {
         const displayName = job.name || data.agent;
-        terminalNotify("pi", `Async agent ${displayName} ${data.success ? "completed" : "failed"} (${formatDuration(data.durationMs)})`);
+        terminalNotify(
+          "pi",
+          `Async agent ${displayName} ${data.success ? "completed" : "failed"} (${formatDuration(data.durationMs)})`,
+          getLiveAsyncCtx()?.cwd ?? job.projectCwd ?? job.cwd,
+        );
       }
 
       // Track reviewer completion for review loop enforcement

@@ -175,11 +175,13 @@ export default function (pi: ExtensionAPI) {
   // to inject getArgumentCompletions before other modules register their commands.
   registerExtendedAutocomplete(pi);
 
-  // Track the active session key before wiring notification callers so in-session COMS peer
-  // activation (`coms_start`) is reflected in desktop notification titles.
+  // Track the active session key and cwd before wiring notification callers so in-session
+  // COMS peer activation (`coms_start`) and per-project `desktop_notifications` settings are
+  // reflected in desktop notifications.
   let workloadSessionKey = DEFAULT_BRIDGE_SESSION_KEY;
-  const sessionTerminalNotify = (title: string, body: string): void => {
-    terminalNotify(title, body, { sessionKey: workloadSessionKey });
+  let sessionCwd: string | undefined;
+  const sessionTerminalNotify = (title: string, body: string, cwd?: string): void => {
+    terminalNotify(title, body, { sessionKey: workloadSessionKey, cwd: cwd ?? sessionCwd });
   };
 
   // Shared per-session AFK state (`/afk` + Auto-AFK prompt timeout) (#1540).
@@ -212,6 +214,9 @@ export default function (pi: ExtensionAPI) {
   // coms extension must read them here rather than scan for them.
   let unregisterWorkload: (() => void) | null = null;
   const publishOwnWorkload = (ctx?: any, preserveNamedOnMissingId = false): void => {
+    if (typeof ctx?.cwd === "string" && ctx.cwd) {
+      sessionCwd = ctx.cwd;
+    }
     const resolvedKey = ctx ? resolveBridgeSessionKey(ctx) : workloadSessionKey;
     const nextKey =
       preserveNamedOnMissingId &&

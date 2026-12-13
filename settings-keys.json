@@ -918,6 +918,13 @@
     "default": "alt+q",
     "group": "UI"
   },
+  "desktop_notifications": {
+    "description": "Send desktop notifications via notify-send when action is required, a task completes, or an async agent finishes",
+    "type": "bool",
+    "env": "PI_DESKTOP_NOTIFICATIONS",
+    "default": true,
+    "group": "UI"
+  },
   "session_spill_enabled": {
     "description": "Externalize oversized text tool results to session spill files (<session-dir>/local/<N>.log) with a bounded head/tail preview",
     "type": "bool",

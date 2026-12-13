@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { createLogger } from "../shared/logger.js";
 import { getComsPeerName } from "../shared/session-bridge.js";
 import {
+  getSetting,
   resolveMainCheckoutRoot as resolveMainCheckoutRootCore,
   tryResolveMainCheckoutRoot as tryResolveMainCheckoutRootCore,
 } from "./project-settings.js";
@@ -178,13 +179,20 @@ export function setTerminalNotifyExecForTests(fn: ((args: [string, string]) => v
   notifyAvailable = undefined;
 }
 
-/** Send a desktop notification via notify-send (Linux only, no-op if unavailable) */
+/** Send a desktop notification via notify-send (Linux only, no-op if disabled or unavailable) */
 export function terminalNotify(title: string, body: string, opts?: FormatNotificationTitleOptions): void {
   // Subagent children don't own a terminal (COMS peers intentionally keep desktop notifications on)
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
+
+  const resolvedCwd = path.resolve(opts?.cwd ?? process.cwd());
+  if (!getSetting(resolvedCwd, "desktop_notifications")) {
+    log.debug("desktop_notification_suppressed", { title, cwd: resolvedCwd });
+    return;
+  }
+
   if (notifyAvailable === false) return;
 
-  const formattedTitle = formatNotificationTitle(title, opts);
+  const formattedTitle = formatNotificationTitle(title, { ...opts, cwd: resolvedCwd });
   if (notifyExecOverride) {
     notifyExecOverride([formattedTitle, body]);
     return;

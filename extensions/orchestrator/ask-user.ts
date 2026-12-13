@@ -172,7 +172,7 @@ export function browserAskOptions(items: SelectItem[]): string[] {
 
 export function registerAskUser(
   pi: ExtensionAPI,
-  terminalNotify: (title: string, body: string) => void,
+  terminalNotify: (title: string, body: string, cwd?: string) => void,
 ): void {
   if (
     process.env.PI_SUBAGENT_CHILD === "1" ||
@@ -261,7 +261,7 @@ export function registerAskUser(
         };
       }
 
-      terminalNotify("pi", "Action required");
+      terminalNotify("pi", "Action required", ctx.cwd);
 
       const assembled = buildAskOptions(params.options);
 
