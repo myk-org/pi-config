@@ -6,7 +6,8 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -15,6 +16,7 @@ import {
   terminalNotify,
 } from "../../../extensions/orchestrator/utils.js";
 import { registerAskUser } from "../../../extensions/orchestrator/ask-user.js";
+import { registerAsyncAgents } from "../../../extensions/orchestrator/async-agents.js";
 import { registerStatusLine } from "../../../extensions/orchestrator/status-line.js";
 import {
   clearSettingsCache,
@@ -25,6 +27,11 @@ import {
   updateSetting,
 } from "../../../extensions/orchestrator/project-settings.js";
 import { CATEGORIES } from "../../../extensions/orchestrator/settings-tui-helpers.js";
+import {
+  getPiLogPath,
+  setGlobalSessionId,
+  setLogLevelPin,
+} from "../../../extensions/shared/file-logger.js";
 import { registerComs } from "../../../extensions/coms/coms-wrapper.js";
 import { resetSessionBridge, setComsActive } from "../../../extensions/shared/session-bridge.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
@@ -364,7 +371,7 @@ describe("terminalNotify", () => {
     else process.env.PI_DESKTOP_NOTIFICATIONS = savedDesktopNotificationsEnv;
   });
 
-  it("declares desktop_notifications schema in UI group with default true and PI_DESKTOP_NOTIFICATIONS env", () => {
+  it("declares desktop_notifications schema in UI group with default true", () => {
     const def = SETTINGS_KEYS.desktop_notifications;
     assert.ok(def, "desktop_notifications must exist in settings-keys.json");
     assert.equal(def.type, "bool");
@@ -412,8 +419,8 @@ describe("terminalNotify", () => {
     assert.deepEqual(calls[0], ["pi (my-repo · peer-inline)", "Task completed"]);
   });
 
-  it("sends by default and suppresses when desktop_notifications is false globally", () => {
-    const base = makeTempDir("terminal-notify-global-off-");
+  it("sends notification by default when desktop_notifications is unset", () => {
+    const base = makeTempDir("terminal-notify-default-on-");
     const repo = makeRealRepo(base, "my-repo");
     const calls: Array<[string, string]> = [];
     setTerminalNotifyExecForTests((args) => calls.push(args));
@@ -422,6 +429,13 @@ describe("terminalNotify", () => {
     assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repo), "D");
     terminalNotify("pi", "Default on", { cwd: repo, argv: ["node", "pi"] });
     assert.equal(calls.length, 1);
+  });
+
+  it("suppresses notification when desktop_notifications is false globally", () => {
+    const base = makeTempDir("terminal-notify-global-off-");
+    const repo = makeRealRepo(base, "my-repo");
+    const calls: Array<[string, string]> = [];
+    setTerminalNotifyExecForTests((args) => calls.push(args));
 
     writeFileSync(globalSettingsPath, JSON.stringify({ desktop_notifications: false }), "utf-8");
     clearSettingsCache();
@@ -429,26 +443,84 @@ describe("terminalNotify", () => {
     assert.equal(getSetting(repo, "desktop_notifications"), false);
     assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repo), "G");
     terminalNotify("pi", "Global off", { cwd: repo, argv: ["node", "pi"] });
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 0);
   });
 
-  it("supports per-project overrides in both directions (true -> false and false -> true)", () => {
-    const base = makeTempDir("terminal-notify-project-");
-    const repoMute = makeRealRepo(base, "noisy-repo");
-    const repoLoud = makeRealRepo(base, "important-repo");
+  it("suppresses notification immediately when another process writes a mute to disk", () => {
+    const base = makeTempDir("terminal-notify-cross-proc-");
+    const repo = makeRealRepo(base, "my-repo");
     const calls: Array<[string, string]> = [];
     setTerminalNotifyExecForTests((args) => calls.push(args));
 
-    // Global true (default) -> project false suppresses
+    // Warm the settings layer cache with an initial notification.
+    terminalNotify("pi", "Before external mute", { cwd: repo, argv: ["node", "pi"] });
+    assert.equal(calls.length, 1);
+
+    // Simulate another Pi process saving a global mute without clearing this process's cache.
+    writeFileSync(globalSettingsPath, JSON.stringify({ desktop_notifications: false }), "utf-8");
+
+    terminalNotify("pi", "After external mute", { cwd: repo, argv: ["node", "pi"] });
+    assert.equal(calls.length, 1);
+  });
+
+  it("logs desktop_notification_suppressed debug event when muted", () => {
+    const base = makeTempDir("terminal-notify-log-");
+    const repo = makeRealRepo(base, "muted-log-repo");
+    const fakeHome = makeTempDir("terminal-notify-log-home-");
+    const calls: Array<[string, string]> = [];
+    setTerminalNotifyExecForTests((args) => calls.push(args));
+    writeFileSync(globalSettingsPath, JSON.stringify({ desktop_notifications: false }), "utf-8");
+    clearSettingsCache();
+
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    const prevSid = (globalThis as any).__piConfigSessionId;
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+    setGlobalSessionId(`terminal-notify-log-${Date.now()}`);
+    setLogLevelPin("utils", "debug");
+    try {
+      terminalNotify("pi", "Muted alert", { cwd: repo, argv: ["node", "pi"] });
+      assert.equal(calls.length, 0);
+
+      const logPath = getPiLogPath("utils");
+      assert.ok(logPath, "expected utils log path");
+      const content = readFileSync(logPath, "utf-8");
+      assert.match(content, /desktop_notification_suppressed/);
+      assert.ok(content.includes(`"title":"pi"`), `expected title in log: ${content}`);
+      assert.ok(content.includes(repo), `expected cwd ${repo} in log: ${content}`);
+    } finally {
+      setLogLevelPin("utils", null);
+      (globalThis as any).__piConfigSessionId = prevSid;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+    }
+  });
+
+  it("suppresses notification when project overrides global true to false", () => {
+    const base = makeTempDir("terminal-notify-project-off-");
+    const repoMute = makeRealRepo(base, "noisy-repo");
+    const calls: Array<[string, string]> = [];
+    setTerminalNotifyExecForTests((args) => calls.push(args));
+
     mkdirSync(join(repoMute, ".pi"), { recursive: true });
     writeFileSync(join(repoMute, ".pi", "pi-config-settings.json"), JSON.stringify({ desktop_notifications: false }), "utf-8");
     clearSettingsCache();
+
     assert.equal(getSetting(repoMute, "desktop_notifications"), false);
     assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repoMute), "P");
     terminalNotify("pi", "Muted project", { cwd: repoMute, argv: ["node", "pi"] });
     assert.equal(calls.length, 0);
+  });
 
-    // Global false -> project true re-enables for one repo while keeping another muted
+  it("enables notification when project overrides global false to true", () => {
+    const base = makeTempDir("terminal-notify-project-on-");
+    const repoLoud = makeRealRepo(base, "important-repo");
+    const calls: Array<[string, string]> = [];
+    setTerminalNotifyExecForTests((args) => calls.push(args));
+
     writeFileSync(globalSettingsPath, JSON.stringify({ desktop_notifications: false }), "utf-8");
     mkdirSync(join(repoLoud, ".pi"), { recursive: true });
     writeFileSync(join(repoLoud, ".pi", "pi-config-settings.json"), JSON.stringify({ desktop_notifications: true }), "utf-8");
@@ -477,21 +549,26 @@ describe("terminalNotify", () => {
     assert.equal(calls.length, 0);
   });
 
-  it("honors PI_DESKTOP_NOTIFICATIONS env override with standard P > E > G > D precedence", () => {
-    const base = makeTempDir("terminal-notify-env-");
+  it("suppresses default notifications when PI_DESKTOP_NOTIFICATIONS=0", () => {
+    const base = makeTempDir("terminal-notify-env-off-");
     const repo = makeRealRepo(base, "env-repo");
     const calls: Array<[string, string]> = [];
     setTerminalNotifyExecForTests((args) => calls.push(args));
 
-    // Env 0 suppresses default true
     process.env.PI_DESKTOP_NOTIFICATIONS = "0";
     clearSettingsCache();
     assert.equal(getSetting(repo, "desktop_notifications"), false);
     assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repo), "E");
     terminalNotify("pi", "Env off", { cwd: repo, argv: ["node", "pi"] });
     assert.equal(calls.length, 0);
+  });
 
-    // Env 1 overrides global false
+  it("enables notifications over global false when PI_DESKTOP_NOTIFICATIONS=1", () => {
+    const base = makeTempDir("terminal-notify-env-on-");
+    const repo = makeRealRepo(base, "env-repo");
+    const calls: Array<[string, string]> = [];
+    setTerminalNotifyExecForTests((args) => calls.push(args));
+
     writeFileSync(globalSettingsPath, JSON.stringify({ desktop_notifications: false }), "utf-8");
     process.env.PI_DESKTOP_NOTIFICATIONS = "1";
     clearSettingsCache();
@@ -499,15 +576,22 @@ describe("terminalNotify", () => {
     assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repo), "E");
     terminalNotify("pi", "Env on", { cwd: repo, argv: ["node", "pi"] });
     assert.equal(calls.length, 1);
+  });
 
-    // Project override takes precedence over env (P > E > G > D)
+  it("lets project setting take precedence over PI_DESKTOP_NOTIFICATIONS", () => {
+    const base = makeTempDir("terminal-notify-env-proj-");
+    const repo = makeRealRepo(base, "env-repo");
+    const calls: Array<[string, string]> = [];
+    setTerminalNotifyExecForTests((args) => calls.push(args));
+
+    process.env.PI_DESKTOP_NOTIFICATIONS = "1";
     mkdirSync(join(repo, ".pi"), { recursive: true });
     writeFileSync(join(repo, ".pi", "pi-config-settings.json"), JSON.stringify({ desktop_notifications: false }), "utf-8");
     clearSettingsCache();
     assert.equal(getSetting(repo, "desktop_notifications"), false);
     assert.equal(detectSource("desktop_notifications", SETTINGS_KEYS.desktop_notifications, repo), "P");
     terminalNotify("pi", "Project beats env", { cwd: repo, argv: ["node", "pi"] });
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 0);
   });
 
   it("reflects live updateSetting toggles immediately without manual cache clearing", () => {
@@ -530,26 +614,15 @@ describe("terminalNotify", () => {
     assert.equal(calls.length, 2);
   });
 
-  it("forwards ctx.cwd from ask_user and status-line agent_settled to terminalNotify", async () => {
-    const base = makeTempDir("terminal-notify-callers-");
+  it("forwards ctx.cwd from ask_user to terminalNotify", async () => {
+    const base = makeTempDir("terminal-notify-ask-");
     const repo = makeRealRepo(base, "caller-repo");
     const received: Array<{ title: string; body: string; cwd?: string }> = [];
 
-    const { pi, tools, events } = makeComsTestPi();
+    const { pi, tools } = makeComsTestPi();
     registerAskUser(pi as any, (title, body, cwd) => {
       received.push({ title, body, cwd });
     });
-    registerStatusLine(
-      pi as any,
-      false,
-      (title, body, cwd) => {
-        received.push({ title, body, cwd });
-      },
-      {
-        runGitAsync: async () => ({ stdout: "", code: 1 }),
-        hasLinkedWorktreesHint: () => false,
-      },
-    );
 
     const askTool = tools.get("ask_user");
     assert.ok(askTool);
@@ -572,16 +645,137 @@ describe("terminalNotify", () => {
       },
     );
 
+    assert.deepEqual(received, [{ title: "pi", body: "Action required", cwd: repo }]);
+  });
+
+  it("forwards ctx.cwd from status-line agent_settled to terminalNotify", async () => {
+    const base = makeTempDir("terminal-notify-status-");
+    const repo = makeRealRepo(base, "caller-repo");
+    const received: Array<{ title: string; body: string; cwd?: string }> = [];
+
+    const { pi, events } = makeComsTestPi();
+    registerStatusLine(
+      pi as any,
+      false,
+      (title, body, cwd) => {
+        received.push({ title, body, cwd });
+      },
+      {
+        runGitAsync: async () => ({ stdout: "", code: 1 }),
+        hasLinkedWorktreesHint: () => false,
+      },
+    );
+
     const settledHandlers = events.get("agent_settled") ?? [];
     assert.equal(settledHandlers.length, 1);
     await settledHandlers[0]({ aborted: false }, { cwd: repo });
 
-    assert.deepEqual(received, [
-      { title: "pi", body: "Action required", cwd: repo },
-      { title: "pi", body: "Task completed", cwd: repo },
-    ]);
+    assert.deepEqual(received, [{ title: "pi", body: "Task completed", cwd: repo }]);
 
-    // Shut down status-line timers cleanly
     for (const h of events.get("session_shutdown") ?? []) h({});
+  });
+
+  it("forwards job.cwd from async-agents completion ahead of parent session cwd", async () => {
+    const base = makeTempDir("terminal-notify-async-");
+    const parentRepo = makeRealRepo(base, "parent-repo");
+    const workerRepo = makeRealRepo(base, "muted-worker-repo");
+    mkdirSync(join(parentRepo, ".pi"), { recursive: true });
+    writeFileSync(
+      join(parentRepo, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ async_poll_interval_ms: 40, desktop_notifications: true }),
+      "utf-8",
+    );
+    mkdirSync(join(workerRepo, ".pi"), { recursive: true });
+    writeFileSync(
+      join(workerRepo, ".pi", "pi-config-settings.json"),
+      JSON.stringify({ desktop_notifications: false }),
+      "utf-8",
+    );
+    clearSettingsCache();
+
+    const received: Array<{ title: string; body: string; cwd?: string }> = [];
+    const execCalls: Array<[string, string]> = [];
+    setTerminalNotifyExecForTests((args) => execCalls.push(args));
+
+    const { pi, events } = makeComsTestPi();
+    const fakeAgent = {
+      name: "worker",
+      description: "worker",
+      source: "package" as const,
+      filePath: "/tmp/worker.md",
+      systemPrompt: "worker",
+    };
+    const fakeSpawn = () =>
+      Object.assign(new EventEmitter(), {
+        pid: process.pid,
+        stderr: { pipe() {} },
+        unref() {},
+      }) as any;
+
+    const api = registerAsyncAgents(
+      pi as any,
+      (title, body, cwd) => {
+        received.push({ title, body, cwd });
+        terminalNotify(title, body, { cwd, argv: ["node", "pi"] });
+      },
+      {
+        spawnProcess: fakeSpawn,
+        discoverAgents: () => ({ agents: [fakeAgent] }),
+      },
+    );
+
+    const liveCtx = {
+      cwd: parentRepo,
+      mode: "tui",
+      hasUI: true,
+      ui: { notify() {}, setStatus() {}, setWidget() {} },
+      sessionManager: { getSessionId: () => "sess-async-notify" },
+    };
+    for (const h of events.get("session_start") ?? []) await h({}, liveCtx);
+
+    try {
+      const spawned = api.spawnAsyncAgent("worker", "check repo", workerRepo, [fakeAgent], { name: "WorkerJob" });
+      const liveJob = api.getAsyncJobs().find((j) => j.id === spawned.id)!;
+      const marker = JSON.parse(readFileSync(join(liveJob.workerDir, "session.json"), "utf-8"));
+      const resultsDir = marker.resultsDir as string;
+      mkdirSync(resultsDir, { recursive: true });
+      writeFileSync(
+        join(liveJob.workerDir, "status.json"),
+        JSON.stringify({
+          runId: spawned.id,
+          state: "complete",
+          agent: "worker",
+          task: "check repo",
+          startedAt: Date.now(),
+          pid: process.pid,
+          cwd: workerRepo,
+        }),
+      );
+      writeFileSync(
+        join(resultsDir, `${spawned.id}.json`),
+        JSON.stringify({
+          id: spawned.id,
+          agent: "worker",
+          task: "check repo",
+          success: true,
+          output: "done",
+          exitCode: 0,
+          durationMs: 120,
+          cwd: workerRepo,
+          workerDir: liveJob.workerDir,
+        }),
+      );
+
+      const deadline = Date.now() + 5000;
+      while (received.length < 1 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      assert.equal(received.length, 1);
+      assert.equal(received[0].cwd, workerRepo);
+      assert.equal(execCalls.length, 0, "notification for muted workerRepo must be suppressed");
+    } finally {
+      for (const h of events.get("session_shutdown") ?? []) await h({});
+    }
   });
 });

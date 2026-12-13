@@ -8,8 +8,8 @@ import * as path from "node:path";
 import { createLogger } from "../shared/logger.js";
 import { getComsPeerName } from "../shared/session-bridge.js";
 import {
-  getSetting,
   resolveMainCheckoutRoot as resolveMainCheckoutRootCore,
+  resolveSetting,
   tryResolveMainCheckoutRoot as tryResolveMainCheckoutRootCore,
 } from "./project-settings.js";
 
@@ -185,7 +185,7 @@ export function terminalNotify(title: string, body: string, opts?: FormatNotific
   if (process.env.PI_SUBAGENT_CHILD === "1") return;
 
   const resolvedCwd = path.resolve(opts?.cwd ?? process.cwd());
-  if (!getSetting(resolvedCwd, "desktop_notifications")) {
+  if (!resolveSetting(resolvedCwd, "desktop_notifications", { verifyFresh: true })?.value) {
     log.debug("desktop_notification_suppressed", { title, cwd: resolvedCwd });
     return;
   }

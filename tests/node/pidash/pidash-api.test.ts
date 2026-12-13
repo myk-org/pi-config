@@ -555,7 +555,9 @@ describe("pidash loopback /api/* surface", () => {
     );
     fs.writeFileSync(globalSettingsFile, JSON.stringify({ discord_bot_token: "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkw", dco: false }));
     const prevDco = process.env.PI_DCO;
+    const prevDesktopNotifications = process.env.PI_DESKTOP_NOTIFICATIONS;
     process.env.PI_DCO = "true";
+    delete process.env.PI_DESKTOP_NOTIFICATIONS;
     clearSettingsCache();
     try {
       const router = createPidashApiRouter(makeBaseDeps(tmpRoot));
@@ -579,6 +581,8 @@ describe("pidash loopback /api/* surface", () => {
     } finally {
       if (prevDco === undefined) delete process.env.PI_DCO;
       else process.env.PI_DCO = prevDco;
+      if (prevDesktopNotifications === undefined) delete process.env.PI_DESKTOP_NOTIFICATIONS;
+      else process.env.PI_DESKTOP_NOTIFICATIONS = prevDesktopNotifications;
       clearSettingsCache();
     }
   });

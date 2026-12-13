@@ -29,8 +29,11 @@ import { isolatedGitEnv } from "../helpers/isolated-env.js";
 describe("PiDash settings payload scope isolation (#1473)", () => {
   let projectDir: string;
   let globalDir: string;
+  let savedDesktopNotificationsEnv: string | undefined;
 
   beforeEach(() => {
+    savedDesktopNotificationsEnv = process.env.PI_DESKTOP_NOTIFICATIONS;
+    delete process.env.PI_DESKTOP_NOTIFICATIONS;
     projectDir = makeTempDir("pidash-1473-proj-");
     execFileSync("git", ["init", "-q", projectDir], { env: isolatedGitEnv() });
     mkdirSync(join(projectDir, ".pi"), { recursive: true });
@@ -41,6 +44,8 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
 
   afterEach(() => {
     setGlobalSettingsPath(null);
+    if (savedDesktopNotificationsEnv === undefined) delete process.env.PI_DESKTOP_NOTIFICATIONS;
+    else process.env.PI_DESKTOP_NOTIFICATIONS = savedDesktopNotificationsEnv;
     clearSettingsCache();
     rmSync(projectDir, { recursive: true, force: true });
     rmSync(globalDir, { recursive: true, force: true });
@@ -107,7 +112,7 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(getCopyableSettingValue(snapKey, false), "true");
   });
 
-  it("surfaces and updates desktop_notifications across global and project scopes in UI category (#1731)", () => {
+  it("surfaces desktop_notifications in UI category with default true (#1731)", () => {
     const initialGlobal = buildSettingsPayload(projectDir, "global");
     const initialKey = initialGlobal.keys.find((k) => k.key === "desktop_notifications");
     assert.ok(initialKey);
@@ -118,16 +123,21 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(initialKey.terminalOnly, undefined);
     assert.equal(initialKey.effective, true);
     assert.equal(initialKey.source, "D");
+  });
 
+  it("inherits global desktop_notifications false into project scope (#1731)", () => {
     assert.equal(applySetting(projectDir, "global", "desktop_notifications", false).ok, true);
     const afterGlobalOff = buildSettingsPayload(projectDir, "project").keys.find(
       (k) => k.key === "desktop_notifications",
     )!;
     assert.equal(afterGlobalOff.effective, false);
     assert.equal(afterGlobalOff.source, "G");
+  });
 
-    // Project override true over global false
+  it("isolates project desktop_notifications override from global scope (#1731)", () => {
+    assert.equal(applySetting(projectDir, "global", "desktop_notifications", false).ok, true);
     assert.equal(applySetting(projectDir, "project", "desktop_notifications", true).ok, true);
+
     const projOverride = buildSettingsPayload(projectDir, "project").keys.find(
       (k) => k.key === "desktop_notifications",
     )!;
@@ -135,7 +145,6 @@ describe("PiDash settings payload scope isolation (#1473)", () => {
     assert.equal(projOverride.effective, true);
     assert.equal(projOverride.source, "P");
 
-    // Global scope stays isolated from project override
     const globalIsolated = buildSettingsPayload(projectDir, "global").keys.find(
       (k) => k.key === "desktop_notifications",
     )!;

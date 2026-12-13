@@ -1760,7 +1760,7 @@ export function registerAsyncAgents(
         terminalNotify(
           "pi",
           `Async agent ${displayName} ${data.success ? "completed" : "failed"} (${formatDuration(data.durationMs)})`,
-          getLiveAsyncCtx()?.cwd ?? job.projectCwd ?? job.cwd,
+          job.cwd ?? job.projectCwd ?? getLiveAsyncCtx()?.cwd,
         );
       }
 
