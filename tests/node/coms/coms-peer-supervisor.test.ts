@@ -52,6 +52,26 @@ const stopAndWait = (child: ChildProcess) => {
   return p;
 };
 
+async function waitForExitWithTimeout(
+  child: ChildProcess,
+  timeoutMs = 8_000,
+): Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }> {
+  return await new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve({ code: child.exitCode, signal: child.signalCode, timedOut: false });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      resolve({ code: child.exitCode, signal: child.signalCode, timedOut: true });
+    }, timeoutMs);
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal, timedOut: false });
+    });
+  });
+}
+
 describe("coms-peer-supervisor shutdown & env forwarding", () => {
   it("waits for child exit on SIGTERM, deduplicates repeated signals, tolerates invalid timeout, and escalates to SIGKILL", async () => {
     // 1. Clean SIGTERM + repeated signal + invalid timeout fallback
@@ -79,6 +99,71 @@ describe("coms-peer-supervisor shutdown & env forwarding", () => {
     writeFileSync(h3.recordPath, JSON.stringify({ cname: "peer1", project: "proj", pid: 999999, childPid: 999998 }));
     assert.equal(await stopAndWait(c3), 0);
     assert.equal(JSON.parse(readFileSync(h3.recordPath, "utf8")).pid, 999999);
+  });
+
+  it("handles SIGTERM synchronously on first native peer state-file write without hanging (#1756)", async () => {
+    const h = harness({ exitAfterMs: 50 });
+    const probePath = join(h.root, "sigterm-on-first-state-write.mjs");
+    const probeOut = join(h.root, "probe.json");
+    writeFileSync(
+      probePath,
+      `import fs from "node:fs";
+const targetPath = process.env.PI_TEST_STATE_PATH || "";
+const probeOut = process.env.PI_TEST_PROBE_OUT || "";
+let fired = false;
+const origWriteFileSync = fs.writeFileSync.bind(fs);
+fs.writeFileSync = function patchedWriteFileSync(filePath, ...rest) {
+  const res = origWriteFileSync(filePath, ...rest);
+  if (!fired && targetPath && String(filePath) === targetPath) {
+    fired = true;
+    origWriteFileSync(probeOut, JSON.stringify({
+      sigtermListeners: process.listenerCount("SIGTERM"),
+      sigintListeners: process.listenerCount("SIGINT"),
+      sighupListeners: process.listenerCount("SIGHUP"),
+    }));
+    process.kill(process.pid, "SIGTERM");
+  }
+  return res;
+};
+`,
+    );
+
+    const child = spawn(process.execPath, ["--import", probePath, supervisor, "peer1", "--project", "proj", "--cwd", h.root], {
+      env: isolatedChildEnv(h.home, {
+        PI_COMS_DIR: h.coms,
+        PATH: `${h.bin}:${process.env.PATH}`,
+        PI_COMS_STOP_TIMEOUT_MS: "2000",
+        PI_TEST_STATE_PATH: h.recordPath,
+        PI_TEST_PROBE_OUT: probeOut,
+      }),
+      stdio: "ignore",
+    });
+    children.push(child);
+
+    try {
+      const exit = await waitForExitWithTimeout(child, 8_000);
+      assert.equal(exit.timedOut, false, "native supervisor did not exit within timeout after first-write SIGTERM");
+      assert.deepEqual({ code: exit.code, signal: exit.signal }, { code: 0, signal: null });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      }
+      try {
+        const rec = JSON.parse(readFileSync(h.recordPath, "utf8"));
+        if (typeof rec.childPid === "number" && rec.childPid > 0) {
+          try { process.kill(rec.childPid, "SIGKILL"); } catch { /* already gone */ }
+        }
+      } catch { /* no record or already gone */ }
+    }
+
+    const probe = JSON.parse(readFileSync(probeOut, "utf8"));
+    assert.ok(probe.sigtermListeners >= 1, "SIGTERM handler must be registered before first statePath write");
+    assert.ok(probe.sigintListeners >= 1, "SIGINT handler must be registered before first statePath write");
+    assert.ok(probe.sighupListeners >= 1, "SIGHUP handler must be registered before first statePath write");
+
+    const rec = JSON.parse(readFileSync(h.recordPath, "utf8"));
+    assert.equal(rec.stopSignal, "SIGTERM");
+    assert.ok(rec.stoppedAt && rec.exitedAt);
   });
 
   it("sets PI_COMS_SUPERVISED_PEER=1, adopts PI_COMS_SPAWN_INSTANCE_ID, and resolves --agent-dir precedence (#1403, #1490, #1680)", async () => {

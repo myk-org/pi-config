@@ -16,7 +16,7 @@
  *
  * State: ~/.pi/coms/peers/<cname>@<project>.json
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -215,6 +215,8 @@ function clearSupervisorStartupSlot() {
 
 process.on("exit", clearSupervisorStartupSlot);
 
+let stateRecordWritten = false;
+
 function writeStateRecord(baseFields, extra = {}) {
   const state = {
     cname,
@@ -231,6 +233,7 @@ function writeStateRecord(baseFields, extra = {}) {
   };
   try {
     fs.writeFileSync(statePath, JSON.stringify(state, null, 2), { mode: 0o600 });
+    stateRecordWritten = true;
     clearSupervisorStartupSlot();
   } catch (error) {
     log.warn("state_write_failed", { statePath, error: error?.message ?? String(error) });
@@ -242,6 +245,16 @@ function preserveSessionAndCheckOwner() {
   let owner = null;
   try { owner = JSON.parse(fs.readFileSync(statePath, "utf8")); } catch { /* no record yet */ }
   if (owner && owner.pid !== process.pid) {
+    // A revived peer starts while its predecessor's stopped/failed record is still on disk.
+    // Before this supervisor publishes its own record, supersede a retired predecessor rather
+    // than misclassifying it as a replacement supervisor.
+    const isRetiredPredecessor =
+      !stateRecordWritten
+      && Boolean(owner.exitedAt || owner.failedAt)
+      && (typeof owner.startedAt !== "string" || !owner.startedAt || owner.startedAt < startedAt);
+    if (isRetiredPredecessor) {
+      return { owned: true, preservedSessionId: {} };
+    }
     log.info("record_owned_by_replacement", { statePath, ownerPid: owner.pid });
     return { owned: false, preservedSessionId: {} };
   }
@@ -526,22 +539,7 @@ async function startPodmanPeer() {
   const containerId = cid;
 
   let hostPid = null;
-  for (let attempt = 0; attempt < 20; attempt++) {
-    try {
-      const raw = execFileSync("podman", ["inspect", "-f", "{{.State.Pid}}", "--", containerId], {
-        encoding: "utf8",
-        timeout: 5000,
-      }).trim();
-      const parsed = Number.parseInt(raw, 10);
-      if (isPidAlive(parsed)) {
-        hostPid = parsed;
-        break;
-      }
-    } catch { /* retry */ }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-  }
-
-  const baseFields = {
+  const getBaseFields = () => ({
     childPid: hostPid,
     cwd: workspacePath,
     container: containerName,
@@ -549,23 +547,6 @@ async function startPodmanPeer() {
     image: imageTag,
     sandbox: "podman",
     resources: podmanResources,
-  };
-  writeStateRecord(baseFields);
-  log.info("podman_peer_started", {
-    cname,
-    project,
-    containerName,
-    cid: containerId.slice(0, 12),
-    hostPid,
-    imageTag,
-    resources: podmanResources,
-    workspacePath,
-    pidashPort,
-    pidashBridge: Boolean(pidashBridge),
-    pidiffPort: pidiffPort ?? null,
-    pidiffBridge: Boolean(pidiffBridge),
-    hostGlobalGitignore: Boolean(mountableGlobalGitignorePath),
-    hostQodo: Boolean(hostQodoDir),
   });
 
   let stopping = false;
@@ -577,9 +558,36 @@ async function startPodmanPeer() {
   let forced = false;
   let graceTimer = null;
   let forceTimer = null;
+  let pollTimer = null;
+  let waiter = null;
+  let inspectProc = null;
+  let inspectDelayTimer = null;
+  let inspectDelayResolve = null;
   let exited = false;
   let containerRemoved = false;
   let cleanupError = null;
+
+  const stopWaiter = () => {
+    if (waiter && waiter.exitCode === null && waiter.signalCode === null) {
+      try { waiter.kill("SIGTERM"); } catch { /* already gone */ }
+    }
+  };
+
+  const abortHostPidInspect = () => {
+    if (inspectProc && inspectProc.exitCode === null && inspectProc.signalCode === null) {
+      try { inspectProc.kill("SIGTERM"); } catch { /* already gone */ }
+    }
+    inspectProc = null;
+    if (inspectDelayTimer) {
+      clearTimeout(inspectDelayTimer);
+      inspectDelayTimer = null;
+    }
+    if (inspectDelayResolve) {
+      const resolve = inspectDelayResolve;
+      inspectDelayResolve = null;
+      resolve();
+    }
+  };
 
   const isContainerGone = () => {
     try {
@@ -631,7 +639,9 @@ async function startPodmanPeer() {
   const finalize = (code, signal) => {
     if (exited) return;
     exited = true;
-    clearInterval(pollTimer);
+    abortHostPidInspect();
+    stopWaiter();
+    if (pollTimer) clearInterval(pollTimer);
     if (graceTimer) clearTimeout(graceTimer);
     if (forceTimer) clearTimeout(forceTimer);
     // Always remove THIS supervisor's exited container (by immutable containerId) so stopped
@@ -640,12 +650,17 @@ async function startPodmanPeer() {
     closeHostBridges();
     log.info("podman_peer_exited", { containerName, cid: containerId.slice(0, 12), code, signal, forced, shutdownMode, containerRemoved });
     const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-    if (!owned) process.exit(0);
+    const ownEntry = findOwnRegistryEntry();
+    if (!capturedSessionId && typeof ownEntry?.entry?.pi_session_id === "string" && ownEntry.entry.pi_session_id.trim()) {
+      capturedSessionId = ownEntry.entry.pi_session_id.trim();
+    }
+    // Always clean up THIS supervisor's exact instanceId registry entry (never touches replacements).
     cleanupOwnRegistryEntry();
+    if (!owned) process.exit(0);
     const sessionField = preservedSessionId.piSessionId
       ? preservedSessionId
       : (capturedSessionId ? { piSessionId: capturedSessionId } : {});
-    writeStateRecord(baseFields, {
+    writeStateRecord(getBaseFields(), {
       ...sessionField,
       ...(stopping ? { stoppedAt, stopSignal } : {}),
       ...(shutdownMode ? { shutdownMode } : {}),
@@ -684,7 +699,6 @@ async function startPodmanPeer() {
       removeOwnContainer();
       finalize(0, signal);
     }, STOP_TIMEOUT_MS + 3000);
-    forceTimer.unref?.();
   };
 
   const stopContainer = (signal) => {
@@ -693,11 +707,15 @@ async function startPodmanPeer() {
     stopSignal = signal;
     stoppedAt = new Date().toISOString();
     const stopStartedAt = Date.now();
+    abortHostPidInspect();
     const { owned } = preserveSessionAndCheckOwner();
     if (!owned) {
+      exited = true;
+      stopWaiter();
       log.info("podman_stop_skipped_not_owner", { containerName, cid: containerId.slice(0, 12), signal });
-      // Still clean up ONLY our own containerId (never touching the replacement's containerName).
+      // Still clean up ONLY our own containerId and instanceId (never touching the replacement).
       removeOwnContainer();
+      cleanupOwnRegistryEntry();
       closeHostBridges();
       process.exit(0);
     }
@@ -738,7 +756,6 @@ async function startPodmanPeer() {
             });
             escalateToPodmanStop(signal);
           }, remainingGraceMs);
-          graceTimer.unref?.();
           return;
         }
         shutdownMode = "signal";
@@ -756,11 +773,14 @@ async function startPodmanPeer() {
     escalateToPodmanStop(signal);
   };
 
+  // Register termination handlers and attach `podman wait` before inspecting hostPid or
+  // writing statePath so early signals, crashes, or failed probes without host bridges never
+  // let the supervisor exit prematurely or orphan the container (#1756).
   process.on("SIGTERM", () => stopContainer("SIGTERM"));
   process.on("SIGINT", () => stopContainer("SIGINT"));
   process.on("SIGHUP", () => stopContainer("SIGHUP"));
 
-  const waiter = spawn("podman", ["wait", "--", containerId], { stdio: ["ignore", "pipe", "ignore"] });
+  waiter = spawn("podman", ["wait", "--", containerId], { stdio: ["ignore", "pipe", "ignore"] });
   let waitOut = "";
   waiter.stdout.on("data", (d) => { waitOut += String(d); });
   waiter.on("exit", () => {
@@ -772,12 +792,76 @@ async function startPodmanPeer() {
     // Fall back to hostPid poll if `podman wait` fails to spawn
   });
 
-  const pollTimer = setInterval(() => {
+  const inspectHostPidOnce = () => new Promise((resolve) => {
+    try {
+      const proc = execFile(
+        "podman",
+        ["inspect", "-f", "{{.State.Pid}}", "--", containerId],
+        { encoding: "utf8", timeout: 5000 },
+        (err, stdout) => {
+          if (inspectProc === proc) inspectProc = null;
+          if (err) {
+            resolve(null);
+            return;
+          }
+          const parsed = Number.parseInt(String(stdout).trim(), 10);
+          resolve(isPidAlive(parsed) ? parsed : null);
+        },
+      );
+      inspectProc = proc;
+    } catch {
+      inspectProc = null;
+      resolve(null);
+    }
+  });
+
+  // Async PID discovery yields to the event loop so signals arriving during slow/failing
+  // `podman inspect` probes run `stopContainer` immediately instead of stalling up to ~100s.
+  // Keep `inspectDelayTimer` referenced (cleared by `abortHostPidInspect`) so Node stays alive
+  // across retries even when no host bridges are running and `podman wait` fails to spawn.
+  for (let attempt = 0; attempt < 20 && !stopping && !exited; attempt++) {
+    const parsed = await inspectHostPidOnce();
+    if (stopping || exited) return;
+    if (parsed !== null) {
+      hostPid = parsed;
+      break;
+    }
+    await new Promise((resolve) => {
+      inspectDelayResolve = resolve;
+      inspectDelayTimer = setTimeout(() => {
+        inspectDelayTimer = null;
+        inspectDelayResolve = null;
+        resolve();
+      }, 100);
+    });
+    if (stopping || exited) return;
+  }
+  if (stopping || exited) return;
+
+  pollTimer = setInterval(() => {
     if (!stopping && hostPid && !isPidAlive(hostPid)) {
       finalize(null, null);
     }
   }, 5000);
   pollTimer.unref?.();
+
+  writeStateRecord(getBaseFields());
+  log.info("podman_peer_started", {
+    cname,
+    project,
+    containerName,
+    cid: containerId.slice(0, 12),
+    hostPid,
+    imageTag,
+    resources: podmanResources,
+    workspacePath,
+    pidashPort,
+    pidashBridge: Boolean(pidashBridge),
+    pidiffPort: pidiffPort ?? null,
+    pidiffBridge: Boolean(pidiffBridge),
+    hostGlobalGitignore: Boolean(mountableGlobalGitignorePath),
+    hostQodo: Boolean(hostQodoDir),
+  });
 }
 
 // ── Native host process mode (default) ────────────────────────────────
@@ -796,34 +880,7 @@ function startNativePeer() {
   // Provisional startup slot before child spawn completes so cross-process cap checks count it immediately.
   writeSupervisorStartupSlot();
 
-  let child;
-  try {
-    child = spawn("pi", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
-  } catch (error) {
-    log.error("native_peer_start_failed", { cname, error: error?.message ?? String(error) });
-    process.exit(1);
-  }
-
-  const baseFields = () => ({ childPid: child.pid ?? null, cwd });
-
-  child.once("error", (error) => {
-    log.error("native_peer_spawn_error", { cname, error: error?.message ?? String(error) });
-    writeStateRecord(baseFields(), { failedAt: new Date().toISOString(), failure: String(error?.message ?? error) });
-    process.exit(1);
-  });
-  child.once("spawn", () => {
-    writeStateRecord(baseFields());
-    log.info("native_peer_started", { cname, supervisorPid: process.pid, childPid: child.pid });
-  });
-
-  child.stderr.on("data", (data) => {
-    const text = String(data);
-    if (/bind failed|Unknown option|error/i.test(text)) {
-      log.warn("native_peer_stderr", { cname, text: text.slice(0, 200).trim() });
-    }
-  });
-  child.stdout.on("data", () => { /* protocol stream: kept drained so the peer never blocks */ });
-
+  let child = null;
   let stopping = false;
   let stopSignal = null;
   let stoppedAt = null;
@@ -834,13 +891,15 @@ function startNativePeer() {
   let graceTimer = null;
   let stopTimer = null;
 
+  const baseFields = () => ({ childPid: child?.pid ?? null, cwd });
+
   const escalateToSignal = (remainingMs) => {
-    if (childExited) return;
+    if (childExited || !child) return;
     try { child.stdin.end(); } catch { /* already gone */ }
     try { child.kill("SIGTERM"); } catch { /* already gone */ }
     const sigkillDelayMs = Math.max(50, remainingMs);
     stopTimer = setTimeout(() => {
-      if (childExited) return;
+      if (childExited || !child) return;
       forced = true;
       log.warn("native_peer_sigkill", { cname, timeoutMs: STOP_TIMEOUT_MS });
       try { child.kill("SIGKILL"); } catch { /* already gone */ }
@@ -899,9 +958,40 @@ function startNativePeer() {
     shutdownMode = "signal";
     escalateToSignal(STOP_TIMEOUT_MS);
   };
+
+  // Register termination handlers before spawning the child or writing statePath (#1756).
   process.on("SIGTERM", () => stop("SIGTERM"));
   process.on("SIGINT", () => stop("SIGINT"));
   process.on("SIGHUP", () => stop("SIGHUP"));
+
+  try {
+    child = spawn("pi", args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  } catch (error) {
+    log.error("native_peer_start_failed", { cname, error: error?.message ?? String(error) });
+    process.exit(1);
+  }
+
+  child.once("error", (error) => {
+    childExited = true;
+    if (graceTimer) clearTimeout(graceTimer);
+    if (stopTimer) clearTimeout(stopTimer);
+    log.error("native_peer_spawn_error", { cname, error: error?.message ?? String(error) });
+    writeStateRecord(baseFields(), { failedAt: new Date().toISOString(), failure: String(error?.message ?? error) });
+    process.exit(1);
+  });
+  child.once("spawn", () => {
+    if (childExited) return;
+    writeStateRecord(baseFields());
+    log.info("native_peer_started", { cname, supervisorPid: process.pid, childPid: child.pid });
+  });
+
+  child.stderr.on("data", (data) => {
+    const text = String(data);
+    if (/bind failed|Unknown option|error/i.test(text)) {
+      log.warn("native_peer_stderr", { cname, text: text.slice(0, 200).trim() });
+    }
+  });
+  child.stdout.on("data", () => { /* protocol stream: kept drained so the peer never blocks */ });
 
   child.on("exit", (code, signal) => {
     childExited = true;
@@ -909,8 +999,8 @@ function startNativePeer() {
     if (stopTimer) clearTimeout(stopTimer);
     log.info("native_peer_exited", { cname, code, signal, shutdownMode });
     const { owned, preservedSessionId } = preserveSessionAndCheckOwner();
-    if (!owned) process.exit(0);
     cleanupOwnRegistryEntry();
+    if (!owned) process.exit(0);
     const sessionField = preservedSessionId.piSessionId
       ? preservedSessionId
       : (capturedSessionId ? { piSessionId: capturedSessionId } : {});
