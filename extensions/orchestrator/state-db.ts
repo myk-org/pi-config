@@ -236,7 +236,6 @@ function initSchema(db: DatabaseSync, dbPath: string): void {
 
 const SQLITE_BUSY_ERRCODE = 5;
 const SQLITE_LOCKED_ERRCODE = 6;
-const STATE_DB_WAL_RETRY_ATTEMPTS = 12;
 const busyWaitBuffer = new Int32Array(new SharedArrayBuffer(4));
 
 function isSqliteBusyError(err: unknown): boolean {
@@ -262,19 +261,18 @@ function sleepSyncMs(ms: number): void {
 function enableWalModeWithRetry(db: DatabaseSync, dbPath: string): void {
   const deadline = Date.now() + STATE_DB_BUSY_TIMEOUT_MS;
   try {
-    for (let attempt = 0; attempt < STATE_DB_WAL_RETRY_ATTEMPTS; attempt++) {
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) break;
+    for (let attempt = 0; ; attempt++) {
+      const remainingMs = Math.max(1, deadline - Date.now());
       // Keep per-attempt SQLite busy wait bounded so total WAL setup shares one
       // STATE_DB_BUSY_TIMEOUT_MS deadline instead of multiplying busy_timeout per attempt.
-      db.exec(`PRAGMA busy_timeout = ${Math.max(1, Math.min(remainingMs, 100))};`);
+      db.exec(`PRAGMA busy_timeout = ${Math.min(remainingMs, 100)};`);
       try {
         const current = db.prepare("PRAGMA journal_mode;").get() as { journal_mode?: string } | undefined;
         if (current?.journal_mode?.toLowerCase() === "wal") return;
         const switched = db.prepare("PRAGMA journal_mode = WAL;").get() as { journal_mode?: string } | undefined;
         if (switched?.journal_mode?.toLowerCase() === "wal") return;
         const leftAfter = deadline - Date.now();
-        if (attempt === STATE_DB_WAL_RETRY_ATTEMPTS - 1 || leftAfter <= 0) {
+        if (leftAfter <= 0) {
           log.warn("state_db_wal_mode_unchanged", {
             path: dbPath,
             mode: switched?.journal_mode ?? "unknown",
@@ -291,7 +289,7 @@ function enableWalModeWithRetry(db: DatabaseSync, dbPath: string): void {
         sleepSyncMs(delayMs);
       } catch (err) {
         const leftAfter = deadline - Date.now();
-        if (!isSqliteBusyError(err) || attempt === STATE_DB_WAL_RETRY_ATTEMPTS - 1 || leftAfter <= 0) {
+        if (!isSqliteBusyError(err) || leftAfter <= 0) {
           throw err;
         }
         const delayMs = Math.min(leftAfter, 250, 10 * (attempt + 1) + Math.floor(Math.random() * 15));
