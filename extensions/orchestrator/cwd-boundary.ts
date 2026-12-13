@@ -20,10 +20,11 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
-  extractCommandSubstitutionsPreservingQuotes,
+  extractCommandSubstitutionsWithOffsets,
   preprocessAnsiCQuotes,
   projectSettingsTrust,
   resolveEffectiveCwd,
+  resolveWriteSegmentCommand,
   stripHeredocBodiesPreservingOpeners,
   stripUnquotedShellComments,
   tokenize,
@@ -670,7 +671,6 @@ export function isReadOnlyPiInternalPath(
 
 const SHELL_OPERATORS = new Set(["|", "||", "&&", ";", "&", "(", ")", "{", "}", "!", "\n"]);
 const SHELL_WRAPPERS = new Set(["env", "sudo", "nice", "nohup", "command", "exec", "time", "builtin", "rtk"]);
-const SHELL_CONTROL_KEYWORDS = new Set(["if", "then", "else", "elif", "do", "while", "until", "!"]);
 const CD_TARGET_RE = /(?:^|[;&|(\n])\s*(?:builtin\s+)?(?:cd|pushd)(?:\s+-[LP]+)*(?:\s+--)?\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|)\n]+))/;
 const DYNAMIC_EXPANSION_RE = /\$\{|\$\(|`|\$[A-Za-z_@*#?0-9-]/;
 const REDIR_OP_ONLY_RE = /^[0-9]*(?:>>|>\|?|<|<&|>&|&>>?)$/;
@@ -753,58 +753,52 @@ function extractNestedShellBodies(tokens: string[]): string[] {
   return bodies;
 }
 
-function openerInvokesShell(openerLine: string): boolean {
-  const segs = unquotedSegments(openerLine);
-  const groups: (typeof segs)[] = [];
+/**
+ * Return the shell executable name (e.g. `"bash"`) if the pipeline containing
+ * the heredoc opener at `openerCol` invokes a shell without `-c`, else `null`.
+ */
+function openerInvokesShell(openerLine: string, openerCol?: number): string | null {
+  const segs = unquotedSegments(openerLine).filter((s) => s.text.trim().length > 0);
+  const groups: Array<{ segs: typeof segs; start: number; end: number }> = [];
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i]!;
+    const segEnd = seg.start + seg.text.length;
     const prev = i > 0 ? segs[i - 1]! : null;
     const prevEnd = prev ? prev.start + prev.text.length : -1;
-    if (prev && openerLine.slice(prevEnd, seg.start).trim() === "|") {
-      groups[groups.length - 1]!.push(seg);
+    const sepBetween = prev ? openerLine.slice(prevEnd, seg.start).trim() : "";
+    if (prev && (sepBetween === "|" || sepBetween === "|&")) {
+      const cur = groups[groups.length - 1]!;
+      cur.segs.push(seg);
+      cur.end = segEnd;
     } else {
-      groups.push([seg]);
+      groups.push({ segs: [seg], start: seg.start, end: segEnd });
     }
   }
 
   for (const group of groups) {
-    if (!group.some((seg) => seg.text.includes("<<"))) continue;
-    for (const seg of group) {
+    if (openerCol !== undefined) {
+      if (openerCol < group.start || openerCol > group.end) continue;
+    } else if (!group.segs.some((seg) => seg.text.includes("<<"))) {
+      continue;
+    }
+    for (const seg of group.segs) {
       const cleaned = seg.text.trim().replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=)?\$\(\s*|^\(\s*/, "");
       if (!cleaned) continue;
-      const tokens = tokenize(cleaned);
-      let cmdIdx = -1;
-      let cmdBase = "";
-      for (let i = 0; i < tokens.length; i++) {
-        const tok = tokens[i]!;
-        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) continue;
-        if (HEREDOC_OR_HERESTRING_OP_ONLY_RE.test(tok) || REDIR_OP_ONLY_RE.test(tok)) {
-          i++;
-          continue;
-        }
-        if (HEREDOC_OR_HERESTRING_ATTACHED_RE.test(tok) || REDIR_ATTACHED_RE.test(tok)) {
-          continue;
-        }
-        const base = stripOuterQuotes(tok).split("/").pop() ?? "";
-        if (SHELL_WRAPPERS.has(base) || SHELL_CONTROL_KEYWORDS.has(tok)) continue;
-        cmdIdx = i;
-        cmdBase = base;
-        break;
-      }
-      if (cmdIdx === -1 || !NESTED_SHELLS.has(cmdBase)) continue;
+      const resolved = resolveWriteSegmentCommand(tokenize(cleaned));
+      if (!resolved || !NESTED_SHELLS.has(resolved.word)) continue;
       let hasCommandFlag = false;
-      for (let j = cmdIdx + 1; j < tokens.length; j++) {
-        const tok = stripOuterQuotes(tokens[j]!);
+      for (let j = resolved.idx + 1; j < resolved.tokens.length; j++) {
+        const tok = stripOuterQuotes(resolved.tokens[j]!);
         if (tok === "--") break;
         if (/^-[a-zA-Z]*c/.test(tok)) {
           hasCommandFlag = true;
           break;
         }
       }
-      if (!hasCommandFlag) return true;
+      if (!hasCommandFlag) return resolved.word;
     }
   }
-  return false;
+  return null;
 }
 
 /**
@@ -825,9 +819,14 @@ const GENERAL_TEXT_VALUE_FLAGS = new Set([
 ]);
 const CMD_TEXT_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   gh: new Set(["-b", "-t"]),
-  git: new Set(["-m", "-S", "-G", "--grep"]),
 };
 const GIT_GLOBAL_PATH_FLAGS = new Set(["-C", "--git-dir", "--work-tree"]);
+const GIT_MESSAGE_SUBCOMMANDS = new Set(["commit", "tag", "merge", "stash", "notes"]);
+const GIT_PICKAXE_SUBCOMMANDS = new Set(["log", "diff", "show", "whatchanged", "rev-list", "shortlog"]);
+const GIT_PICKAXE_FLAGS = new Set(["-S", "-G", "--grep"]);
+const GIT_REF_ONLY_SUBCOMMANDS = new Set([
+  "merge-base", "rev-parse", "symbolic-ref", "show-ref", "name-rev", "describe",
+]);
 
 // ── Layer 1: Unified Foreign-Namespace Exec Grammar ────────────────────────
 
@@ -842,11 +841,15 @@ type PendingArgAction = "skip" | "path" | FlagValueHandler;
 interface FlagSpec {
   pathFlags?: ReadonlySet<string>;
   nonPathFlags?: ReadonlySet<string>;
+  /** Known boolean flags (no separate value). Unknown flags without `=` fail closed in foreign-exec stages. */
+  boolFlags?: ReadonlySet<string>;
+  /** Single-char boolean short flags allowed in combined clusters (e.g. `-it`, `-rm`). */
+  boolShortChars?: ReadonlySet<string>;
   /** Single-char short path flags that accept an attached path (`-f/path`, `-i/path`). */
   attachedPathShortFlags?: ReadonlySet<string>;
   /** Single-char short non-path flags that accept an attached value (`-H...`, `-f...`). */
   attachedNonPathShortFlags?: ReadonlySet<string>;
-  /** Custom flag value parsers (`--mount`, `-v`/`--volume`, ssh `-o`, curl `-d`/`-F`, forge `-F`). */
+  /** Custom flag value parsers (`--mount`, `-v`/`--volume`, ssh `-o`, mosh `--ssh`, curl `-d`/`-F`, forge `-F`). */
   flagHandlers?: Readonly<Record<string, FlagValueHandler>>;
   /** Combined short flag regex whose next token is a non-path value (`-itw /app`). */
   combinedNonPathRe?: RegExp;
@@ -854,6 +857,8 @@ interface FlagSpec {
   attachedNonPathRe?: RegExp;
   /** Combined short flag regex whose next token uses a custom value handler (`-itv /etc:/mnt`). */
   combinedHandled?: { re: RegExp; handler: FlagValueHandler };
+  /** When true, an unrecognized flag without `=` returns `"unknown-flag"` instead of assuming boolean. */
+  failClosedOnUnknownFlag?: boolean;
 }
 
 interface ForeignExecSpec extends FlagSpec {
@@ -863,6 +868,10 @@ interface ForeignExecSpec extends FlagSpec {
   positionalEntersForeign?: boolean;
   /** Whether `--` immediately transitions into `"foreign-args"`. */
   doubleDashEntersForeign?: boolean;
+  /** Whether CLI options may still appear after the 1st positional target before `--` (e.g. `kubectl exec POD --kubeconfig ... -- cmd`). */
+  flagsAfterTarget?: boolean;
+  /** Path flags that still apply in pflag-style CLIs if foreign args were entered without `--`. */
+  postTargetPathFlags?: ReadonlySet<string>;
 }
 
 type ForeignExecStage = ForeignExecSpec | "foreign-args" | "other";
@@ -872,16 +881,19 @@ interface ForeignExecStepResult {
   action:
     | "skip"
     | "skip-foreign-arg"
+    | "skip-target-keep-stage"
     | "skip-next-non-path"
     | "expect-host-path-next"
     | "expect-handled-next"
     | "scan-candidate"
     | "scan-nested-cmd"
     | "end-of-options"
+    | "unknown-flag"
     | "fallthrough";
   candidate?: string;
   nestedCmd?: string;
   handler?: FlagValueHandler;
+  enteredViaDoubleDash?: boolean;
 }
 
 function handleDockerVolumeValue(rawVal: string): FlagValueOutcome {
@@ -935,6 +947,11 @@ function handleSshOptionValue(rawVal: string): FlagValueOutcome {
   return { kind: "skip" };
 }
 
+function handleMoshSshValue(rawVal: string): FlagValueOutcome {
+  const cmd = stripOuterQuotes(rawVal).trim();
+  return cmd ? { kind: "nested-cmd", value: cmd } : { kind: "skip" };
+}
+
 function outcomeToForeignStep(stage: ForeignExecStage, outcome: FlagValueOutcome): ForeignExecStepResult {
   if (outcome.kind === "path") return { nextStage: stage, action: "scan-candidate", candidate: outcome.value };
   if (outcome.kind === "nested-cmd") return { nextStage: stage, action: "scan-nested-cmd", nestedCmd: outcome.value };
@@ -944,27 +961,46 @@ function outcomeToForeignStep(stage: ForeignExecStage, outcome: FlagValueOutcome
 const CONTAINER_GLOBAL_PATH_FLAGS = new Set([
   "--config", "--tlscacert", "--tlscert", "--tlskey", "--identity", "--root", "--runroot",
   "--tmpdir", "--network-config-dir", "--hooks-dir", "--volumepath", "--imagestore", "--conmon",
+  "--authfile", "--cert-dir",
 ]);
 const CONTAINER_GLOBAL_NON_PATH_FLAGS = new Set([
   "-c", "--context", "--connection", "-H", "--host", "--url", "-l", "--log-level",
   "--storage-driver", "--storage-opt", "--events-backend", "--cgroup-manager",
   "--runtime", "--runtime-flag", "--module", "--secret", "--address", "--namespace",
 ]);
+const CONTAINER_GLOBAL_BOOL_FLAGS = new Set([
+  "-D", "--debug", "--tls", "--tlsverify", "-r", "--remote", "--noout", "--syslog",
+  "--transient-store", "--version", "-v",
+]);
 const COMPOSE_GLOBAL_PATH_FLAGS = new Set(["-f", "--file", "--project-directory", "--env-file"]);
 const COMPOSE_GLOBAL_NON_PATH_FLAGS = new Set([
   "-p", "--project-name", "--profile", "--ansi", "--progress", "--parallel",
+]);
+const COMPOSE_GLOBAL_BOOL_FLAGS = new Set([
+  "--compatibility", "--dry-run", "--verbose", "--no-ansi", "--all-resources",
 ]);
 const CONTAINER_EXEC_SPEC: ForeignExecSpec = {
   pathFlags: new Set(["--env-file"]),
   nonPathFlags: new Set([
     "-e", "--env", "-u", "--user", "-w", "--workdir", "--detach-keys", "--index", "--preserve-fds",
   ]),
+  boolFlags: new Set([
+    "-i", "--interactive", "-t", "--tty", "-d", "--detach", "--privileged", "-T", "--no-TTY",
+    "--env-host", "--preserve-status",
+  ]),
+  boolShortChars: new Set(["i", "t", "d", "T"]),
   combinedNonPathRe: /^-[a-zA-Z]*[euw]$/,
   attachedNonPathRe: /^-[a-zA-Z]*e.+/,
   positionalEntersForeign: true,
+  failClosedOnUnknownFlag: true,
 };
 const CONTAINER_RUN_SPEC: ForeignExecSpec = {
-  pathFlags: new Set(["--env-file", "--cidfile", "--label-file", "--device"]),
+  pathFlags: new Set([
+    "--env-file", "--cidfile", "--label-file", "--device", "--authfile", "--init-path",
+    "--seccomp-policy", "--conmon-pidfile", "--pidfile", "--signature-policy",
+    "--decryption-key", "--cert-dir", "--cgroup-conf", "--chrootdirs", "--rootfs",
+    "--hooks-dir", "--passwd-entry", "--device-cgroup-rule",
+  ]),
   flagHandlers: {
     "-v": handleDockerVolumeValue,
     "--volume": handleDockerVolumeValue,
@@ -976,28 +1012,41 @@ const CONTAINER_RUN_SPEC: ForeignExecSpec = {
     "--cpus", "--platform", "--pull", "--log-driver", "--log-opt", "-l", "--label",
     "--cap-add", "--cap-drop", "--userns", "--pid", "--ipc", "--uts", "--shm-size", "--ulimit",
     "--stop-signal", "--health-cmd", "--tmpfs", "--add-host", "--dns", "--expose",
-    "--group-add", "--mac-address", "--runtime", "--security-opt", "--sysctl",
+    "--group-add", "--mac-address", "--runtime", "--security-opt", "--sysctl", "--tz",
   ]),
+  boolFlags: new Set([
+    "--rm", "-i", "--interactive", "-t", "--tty", "-d", "--detach", "--privileged",
+    "--read-only", "--init", "--oom-kill-disable", "-P", "--publish-all", "--sig-proxy",
+    "--no-healthcheck", "--replace", "--env-host", "--service-ports", "-T", "--no-TTY",
+    "--no-deps", "--quiet-pull", "--build", "--remove-orphans",
+  ]),
+  boolShortChars: new Set(["i", "t", "d", "P", "T"]),
   combinedNonPathRe: /^-[a-zA-Z]*[euwp]$/,
   attachedNonPathRe: /^-[a-zA-Z]*e.+/,
   combinedHandled: { re: /^-[a-zA-Z]*v$/, handler: handleDockerVolumeValue },
   positionalEntersForeign: true,
+  failClosedOnUnknownFlag: true,
 };
 const COMPOSE_GLOBAL_SPEC: ForeignExecSpec = {
   pathFlags: COMPOSE_GLOBAL_PATH_FLAGS,
   attachedPathShortFlags: new Set(["-f"]),
   nonPathFlags: COMPOSE_GLOBAL_NON_PATH_FLAGS,
+  boolFlags: COMPOSE_GLOBAL_BOOL_FLAGS,
   subcommands: { exec: CONTAINER_EXEC_SPEC, run: CONTAINER_RUN_SPEC },
+  failClosedOnUnknownFlag: true,
 };
 const CONTAINER_GLOBAL_SPEC: ForeignExecSpec = {
   pathFlags: CONTAINER_GLOBAL_PATH_FLAGS,
   nonPathFlags: CONTAINER_GLOBAL_NON_PATH_FLAGS,
+  boolFlags: CONTAINER_GLOBAL_BOOL_FLAGS,
+  boolShortChars: new Set(["D", "r", "v"]),
   subcommands: {
     exec: CONTAINER_EXEC_SPEC,
     run: CONTAINER_RUN_SPEC,
     create: CONTAINER_RUN_SPEC,
     compose: COMPOSE_GLOBAL_SPEC,
   },
+  failClosedOnUnknownFlag: true,
 };
 
 const KUBECTL_PATH_FLAGS = new Set([
@@ -1011,69 +1060,124 @@ const KUBECTL_NON_PATH_FLAGS = new Set([
   "--pod-running-timeout", "-l", "--selector", "--target", "--profile", "--restart",
   "--port", "--labels", "--annotations",
 ]);
+const KUBECTL_BOOL_FLAGS = new Set([
+  "-i", "--stdin", "-t", "--tty", "-q", "--quiet", "--rm", "--attach", "--command",
+  "--insecure-skip-tls-verify", "--disable-compression", "--warnings-as-errors",
+  "--copy-to", "--share-processes", "--same-node",
+]);
 const KUBECTL_TARGET_SPEC: ForeignExecSpec = {
   pathFlags: KUBECTL_PATH_FLAGS,
   attachedPathShortFlags: new Set(["-f"]),
   nonPathFlags: KUBECTL_NON_PATH_FLAGS,
+  boolFlags: KUBECTL_BOOL_FLAGS,
+  boolShortChars: new Set(["i", "t", "q"]),
   positionalEntersForeign: true,
   doubleDashEntersForeign: true,
+  flagsAfterTarget: true,
+  postTargetPathFlags: KUBECTL_PATH_FLAGS,
+  failClosedOnUnknownFlag: true,
 };
 const KUBECTL_GLOBAL_SPEC: ForeignExecSpec = {
   pathFlags: KUBECTL_PATH_FLAGS,
   attachedPathShortFlags: new Set(["-f"]),
   nonPathFlags: KUBECTL_NON_PATH_FLAGS,
+  boolFlags: KUBECTL_BOOL_FLAGS,
+  boolShortChars: new Set(["i", "t", "q"]),
   subcommands: {
     exec: KUBECTL_TARGET_SPEC,
     run: KUBECTL_TARGET_SPEC,
     debug: KUBECTL_TARGET_SPEC,
   },
+  failClosedOnUnknownFlag: true,
 };
 
 const SSH_PATH_FLAGS = new Set(["-i", "-F", "-S", "-E", "-b"]);
+const SSH_BOOL_CHARS = new Set([
+  "4", "6", "A", "a", "C", "f", "G", "g", "K", "k", "M", "N", "n", "q", "s", "T", "t", "V", "v", "X", "x", "Y", "y",
+]);
 const SSH_SPEC: ForeignExecSpec = {
   pathFlags: SSH_PATH_FLAGS,
   attachedPathShortFlags: SSH_PATH_FLAGS,
   flagHandlers: { "-o": handleSshOptionValue },
   nonPathFlags: new Set([
-    "-p", "-l", "-J", "-L", "-R", "-D", "-W", "-c", "-m", "-B", "-Q", "-w", "--ssh",
+    "-p", "-l", "-J", "-L", "-R", "-D", "-W", "-c", "-m", "-B", "-Q", "-w",
   ]),
+  boolShortChars: SSH_BOOL_CHARS,
   positionalEntersForeign: true,
+  failClosedOnUnknownFlag: true,
+};
+const MOSH_SPEC: ForeignExecSpec = {
+  pathFlags: SSH_PATH_FLAGS,
+  attachedPathShortFlags: SSH_PATH_FLAGS,
+  flagHandlers: {
+    "-o": handleSshOptionValue,
+    "--ssh": handleMoshSshValue,
+  },
+  nonPathFlags: new Set([
+    "-p", "--port", "--predict", "--client", "--server", "--bind-server", "--family",
+    "-a", "-n",
+  ]),
+  boolFlags: new Set([
+    "-4", "-6", "--local", "--experimental-remote-ip", "--no-init", "--no-ssh-pty",
+  ]),
+  boolShortChars: SSH_BOOL_CHARS,
+  positionalEntersForeign: true,
+  doubleDashEntersForeign: true,
+  failClosedOnUnknownFlag: true,
 };
 
 const LXC_GLOBAL_SPEC: ForeignExecSpec = {
+  boolFlags: new Set(["-v", "--verbose", "--debug", "-q", "--quiet", "--force-local"]),
   subcommands: {
     exec: {
       nonPathFlags: new Set(["--env", "--cwd", "--user", "--group", "--mode"]),
+      boolFlags: new Set(["-n", "--disable-stdin", "-t", "-T", "--force-interactive", "--force-noninteractive"]),
+      boolShortChars: new Set(["n", "t", "T"]),
       positionalEntersForeign: true,
       doubleDashEntersForeign: true,
+      flagsAfterTarget: true,
+      failClosedOnUnknownFlag: true,
     },
   },
+  failClosedOnUnknownFlag: true,
 };
 const MULTIPASS_GLOBAL_SPEC: ForeignExecSpec = {
+  boolFlags: new Set(["-v", "--verbose"]),
   subcommands: {
     exec: {
       nonPathFlags: new Set(["-d", "--working-directory"]),
       positionalEntersForeign: true,
       doubleDashEntersForeign: true,
+      flagsAfterTarget: true,
+      failClosedOnUnknownFlag: true,
     },
   },
+  failClosedOnUnknownFlag: true,
 };
 const LIMACTL_GLOBAL_SPEC: ForeignExecSpec = {
+  boolFlags: new Set(["--debug", "--tty"]),
   subcommands: {
     shell: {
       nonPathFlags: new Set(["--workdir", "--shell"]),
+      boolFlags: new Set(["--start", "--sync"]),
       positionalEntersForeign: true,
+      failClosedOnUnknownFlag: true,
     },
   },
+  failClosedOnUnknownFlag: true,
 };
 const VAGRANT_GLOBAL_SPEC: ForeignExecSpec = {
+  boolFlags: new Set(["--debug", "--color", "--no-color", "--machine-readable"]),
   subcommands: {
     ssh: {
       nonPathFlags: new Set(["-c", "--command"]),
+      boolFlags: new Set(["-p", "--plain", "-t", "--tty", "--no-tty", "--debug"]),
       attachedNonPathRe: /^-c.+/,
       positionalEntersForeign: false,
+      failClosedOnUnknownFlag: true,
     },
   },
+  failClosedOnUnknownFlag: true,
 };
 
 const FOREIGN_EXEC_SPECS: Readonly<Record<string, ForeignExecSpec>> = {
@@ -1087,7 +1191,7 @@ const FOREIGN_EXEC_SPECS: Readonly<Record<string, ForeignExecSpec>> = {
   oc: KUBECTL_GLOBAL_SPEC,
   ssh: SSH_SPEC,
   slogin: SSH_SPEC,
-  mosh: SSH_SPEC,
+  mosh: MOSH_SPEC,
   lxc: LXC_GLOBAL_SPEC,
   incus: LXC_GLOBAL_SPEC,
   multipass: MULTIPASS_GLOBAL_SPEC,
@@ -1095,11 +1199,22 @@ const FOREIGN_EXEC_SPECS: Readonly<Record<string, ForeignExecSpec>> = {
   vagrant: VAGRANT_GLOBAL_SPEC,
 };
 
+function isKnownBoolShortCluster(unqTok: string, boolShortChars?: ReadonlySet<string>): boolean {
+  if (!boolShortChars || unqTok.length < 2 || unqTok[0] !== "-" || unqTok[1] === "-") return false;
+  for (let i = 1; i < unqTok.length; i++) {
+    if (!boolShortChars.has(unqTok[i]!)) return false;
+  }
+  return true;
+}
+
 function matchFlagSpec(spec: FlagSpec, rawTok: string, unqTok: string): Omit<ForeignExecStepResult, "nextStage"> {
   const exactHandler = spec.flagHandlers?.[unqTok];
   if (exactHandler) return { action: "expect-handled-next", handler: exactHandler };
   if (spec.pathFlags?.has(unqTok)) return { action: "expect-host-path-next" };
   if (spec.nonPathFlags?.has(unqTok)) return { action: "skip-next-non-path" };
+  if (spec.boolFlags?.has(unqTok) || isKnownBoolShortCluster(unqTok, spec.boolShortChars)) {
+    return { action: "skip" };
+  }
 
   if (unqTok.length > 2 && unqTok[1] !== "-") {
     const shortFlag = unqTok.slice(0, 2);
@@ -1132,6 +1247,7 @@ function matchFlagSpec(spec: FlagSpec, rawTok: string, unqTok: string): Omit<For
     // Fail-closed: scan unknown or path `--flag=val` values as host path candidates.
     return { action: "scan-candidate", candidate: rawVal };
   }
+  if (spec.failClosedOnUnknownFlag) return { action: "unknown-flag" };
   return { action: "skip" };
 }
 
@@ -1140,19 +1256,26 @@ function stepForeignExecStage(
   rawTok: string,
   unqTok: string,
   endOfOptions: boolean,
+  seenForeignTarget: boolean,
 ): ForeignExecStepResult {
   if (stage === "foreign-args") return { nextStage: "foreign-args", action: "skip-foreign-arg" };
   if (stage === "other") return { nextStage: "other", action: "fallthrough" };
 
   if (!endOfOptions && unqTok === "--") {
     if (stage.doubleDashEntersForeign) {
-      return { nextStage: "foreign-args", action: "skip-foreign-arg" };
+      return { nextStage: "foreign-args", action: "skip-foreign-arg", enteredViaDoubleDash: true };
     }
     return { nextStage: stage, action: "end-of-options" };
   }
 
   if (!endOfOptions && unqTok.startsWith("-")) {
-    return { ...matchFlagSpec(stage, rawTok, unqTok), nextStage: stage };
+    const matched = matchFlagSpec(stage, rawTok, unqTok);
+    if (matched.action === "unknown-flag") {
+      // Fail closed on unrecognized options (e.g. an unlisted host-file option like `--authfile`):
+      // fall out of foreign-exec mode so its argument and subsequent tokens are scanned as host paths.
+      return { nextStage: "other", action: "skip" };
+    }
+    return { ...matched, nextStage: stage };
   }
 
   if (stage.subcommands) {
@@ -1160,7 +1283,11 @@ function stepForeignExecStage(
     return sub ? { nextStage: sub, action: "skip" } : { nextStage: "other", action: "fallthrough" };
   }
   if (stage.positionalEntersForeign) {
-    return { nextStage: "foreign-args", action: "skip-foreign-arg" };
+    if (stage.flagsAfterTarget && !seenForeignTarget) {
+      // Target name (e.g. kubectl pod name) — keep parsing host-side options until `--` or 2nd positional.
+      return { nextStage: stage, action: "skip-target-keep-stage" };
+    }
+    return { nextStage: "foreign-args", action: "skip-foreign-arg", enteredViaDoubleDash: false };
   }
   return { nextStage: stage, action: "fallthrough" };
 }
@@ -1173,10 +1300,28 @@ const AWK_BINARIES = new Set(["awk", "gawk", "mawk", "nawk"]);
 const JQ_YQ_BINARIES = new Set(["jq", "yq"]);
 const PROGRAM_FIRST_BINARIES = new Set([...SED_BINARIES, ...AWK_BINARIES, ...JQ_YQ_BINARIES]);
 const PROGRAM_FILE_FLAGS = new Set(["-f", "--file", "--from-file"]);
+const SED_BOOL_FLAGS = new Set([
+  "-n", "--quiet", "--silent", "-r", "-E", "--regexp-extended", "--posix",
+  "-s", "--separate", "-u", "--unbuffered", "-z", "--null-data", "-i", "--in-place",
+]);
+const SED_BOOL_SHORT_CHARS = new Set(["n", "r", "E", "s", "u", "z", "i"]);
 const AWK_NON_PATH_FLAGS = new Set(["-F", "-v"]);
+const AWK_EXTRA_PATH_FLAGS = new Set(["-i", "--include", "-l", "--load"]);
+const AWK_BOOL_FLAGS = new Set([
+  "-b", "-c", "-C", "-g", "-M", "-n", "-N", "-O", "-P", "-r", "-S", "-t", "-V",
+  "--posix", "--traditional", "--sandbox", "--lint", "--bignum", "--csv",
+]);
 const JQ_YQ_NON_PATH_FLAGS = new Set(["--indent", "-o", "--output-format", "-p", "--input-format"]);
+const JQ_YQ_PATH_FLAGS = new Set(["-L", "--library-path"]);
 const JQ_YQ_PAIR_NON_PATH_FLAGS = new Set(["--arg", "--argjson"]);
 const JQ_YQ_PAIR_FILE_FLAGS = new Set(["--rawfile", "--slurpfile"]);
+const JQ_YQ_BOOL_FLAGS = new Set([
+  "-c", "--compact-output", "-r", "--raw-output", "-R", "--raw-input", "-s", "--slurp",
+  "-S", "--sort-keys", "-n", "--null-input", "-e", "--exit-status", "-a", "--ascii-output",
+  "-M", "--monochrome-output", "-C", "--color-output", "-j", "--join-output", "-0", "--raw-output0",
+  "--tab", "--unbuffered", "--stream", "--seq",
+]);
+const JQ_YQ_BOOL_SHORT_CHARS = new Set(["c", "r", "R", "s", "S", "n", "e", "a", "M", "C", "j", "0"]);
 
 const INLINE_CODE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   python: new Set(["-c"]),
@@ -1184,7 +1329,7 @@ const INLINE_CODE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   node: new Set(["-e", "-E"]),
   perl: new Set(["-e", "-E"]),
   ruby: new Set(["-e", "-E"]),
-  lua: new Set(["-e", "-E"]),
+  lua: new Set(["-e"]),
   bun: new Set(["-e", "-E"]),
   php: new Set(["-r"]),
 };
@@ -1216,6 +1361,19 @@ function handleCurlDataValue(rawVal: string): FlagValueOutcome {
   return pathVal ? { kind: "path", value: pathVal } : { kind: "skip" };
 }
 
+function handleCurlDataUrlencodeValue(rawVal: string): FlagValueOutcome {
+  const unq = stripOuterQuotes(rawVal);
+  // Per curl(1): `@filename` or `name@filename` reads from a host file; `=content` or `name=content` is literal data.
+  if (unq.startsWith("=")) return { kind: "skip" };
+  const eqIdx = unq.indexOf("=");
+  const atIdx = unq.indexOf("@");
+  if (atIdx !== -1 && (eqIdx === -1 || atIdx < eqIdx)) {
+    const pathVal = stripOuterQuotes(unq.slice(atIdx + 1));
+    return pathVal ? { kind: "path", value: pathVal } : { kind: "skip" };
+  }
+  return { kind: "skip" };
+}
+
 function handleCurlFormValue(rawVal: string): FlagValueOutcome {
   const unq = stripOuterQuotes(rawVal);
   const m = /=[@<]([^;]+)/.exec(unq);
@@ -1229,7 +1387,7 @@ const CURL_FLAG_SPEC: FlagSpec = {
     "-H", "--header", "-X", "--request", "-A", "--user-agent", "-u", "--user",
     "-e", "--referer", "--resolve", "--connect-to", "-x", "--proxy",
     "-m", "--max-time", "--connect-timeout", "--retry",
-    "--data-raw", "--data-urlencode", "--oauth2-bearer", "--form-string",
+    "--data-raw", "--oauth2-bearer", "--form-string",
   ]),
   attachedNonPathShortFlags: new Set(["-H", "-X", "-A", "-u", "-e", "-x", "-m"]),
   attachedPathShortFlags: new Set(["-o", "-K", "-T", "-D", "-c", "-b", "-E"]),
@@ -1238,6 +1396,7 @@ const CURL_FLAG_SPEC: FlagSpec = {
     "--data": handleCurlDataValue,
     "--data-binary": handleCurlDataValue,
     "--data-ascii": handleCurlDataValue,
+    "--data-urlencode": handleCurlDataUrlencodeValue,
     "-F": handleCurlFormValue,
     "--form": handleCurlFormValue,
   },
@@ -1264,9 +1423,13 @@ export function scanBashOutsideCwdTargets(
 
   const decoded = preprocessAnsiCQuotes(rawCommand);
   const withoutComments = stripUnquotedShellComments(decoded);
-  const { stripped: command, expandedSubs, heredocs } = stripHeredocBodiesPreservingOpeners(withoutComments);
+  const { stripped: command, expandedSubs, heredocs, unclosed } =
+    stripHeredocBodiesPreservingOpeners(withoutComments, { omitMatchedOpeners: true });
   if (heredocs.length > 0) {
     defaultLog.debug("scan_bash_heredocs_stripped", { count: heredocs.length, expandedSubs: expandedSubs.length });
+  }
+  if (unclosed) {
+    unresolved.push({ raw: "<<", reason: "unclosed heredoc cannot be statically verified inside cwd" });
   }
   const effCwd = resolveEffectiveCwd(command, sessionCwd);
   if (effCwd !== sessionCwd) dirSet.add(effCwd);
@@ -1289,12 +1452,51 @@ export function scanBashOutsideCwdTargets(
 
   const mergeNestedScan = (inner: string, nestedCwd: string) => {
     if (!inner.trim()) return;
-    const nested = scanBashOutsideCwdTargets(inner, nestedCwd, boundaryRoot, homeDir, env, vars, depth + 1, dynamicVars);
+    const nested = scanBashOutsideCwdTargets(
+      inner,
+      nestedCwd,
+      boundaryRoot,
+      homeDir,
+      env,
+      new Map(vars),
+      depth + 1,
+      new Set(dynamicVars),
+    );
     for (const t of nested.targets) {
       if (t.isDirectoryHint) dirSet.add(t.path);
       else fileSet.add(t.path);
     }
     unresolved.push(...nested.unresolved);
+  };
+
+  const commandSubs =
+    command.includes("$(") || command.includes("`") || command.includes("<(") || command.includes(">(")
+      ? extractCommandSubstitutionsWithOffsets(command, true)
+      : [];
+  let nextSubIdx = 0;
+  let nextHeredocIdx = 0;
+
+  const flushNestedUpTo = (offset: number, nestedCwd: string) => {
+    while (nextSubIdx < commandSubs.length && commandSubs[nextSubIdx]!.offset <= offset) {
+      mergeNestedScan(commandSubs[nextSubIdx]!.text, nestedCwd);
+      nextSubIdx++;
+    }
+    while (nextHeredocIdx < heredocs.length && heredocs[nextHeredocIdx]!.strippedOffset <= offset) {
+      const h = heredocs[nextHeredocIdx]!;
+      nextHeredocIdx++;
+      for (const sub of h.expandedSubs) {
+        mergeNestedScan(sub, nestedCwd);
+      }
+      const shellName = openerInvokesShell(h.openerLine, h.openerCol);
+      if (shellName) {
+        defaultLog.debug("scan_bash_heredoc_shell_body", {
+          shell: shellName,
+          bodyLength: h.body.length,
+          expand: h.expand,
+        });
+        mergeNestedScan(h.body, nestedCwd);
+      }
+    }
   };
 
   for (const seg of unquotedSegments(command)) {
@@ -1348,6 +1550,9 @@ export function scanBashOutsideCwdTargets(
     let seenSearchPattern = false;
     let seenProgram = false;
     let foreignExecStage: ForeignExecStage | null = null;
+    let foreignExecPostTargetPathFlags: ReadonlySet<string> | null = null;
+    let foreignEnteredViaDoubleDash = false;
+    let seenForeignTarget = false;
     let skippedForeignExecArgs = 0;
     let endOfOptions = false;
     let expectRedirTarget = false;
@@ -1367,6 +1572,9 @@ export function scanBashOutsideCwdTargets(
       seenSearchPattern = false;
       seenProgram = false;
       foreignExecStage = null;
+      foreignExecPostTargetPathFlags = null;
+      foreignEnteredViaDoubleDash = false;
+      seenForeignTarget = false;
       skippedForeignExecArgs = 0;
       endOfOptions = false;
       expectRedirTarget = false;
@@ -1442,19 +1650,54 @@ export function scanBashOutsideCwdTargets(
             candidate = outcome.value;
           }
         } else if (foreignExecStage === "foreign-args") {
-          hostTokens.pop();
-          skippedForeignExecArgs++;
-          continue;
+          // For pflag-style CLIs (kubectl/oc) entered without `--`, keep checking host-side
+          // path flags (e.g. `--kubeconfig /tmp/kube`) that pflag still parses after the command.
+          if (!foreignEnteredViaDoubleDash && foreignExecPostTargetPathFlags) {
+            const unqPost = stripOuterQuotes(rawTok);
+            if (unqPost === "--") {
+              foreignEnteredViaDoubleDash = true;
+              hostTokens.pop();
+              skippedForeignExecArgs++;
+              continue;
+            }
+            if (foreignExecPostTargetPathFlags.has(unqPost)) {
+              pendingArgs.push("path");
+              continue;
+            }
+            const eq = rawTok.indexOf("=");
+            if (eq !== -1 && foreignExecPostTargetPathFlags.has(stripOuterQuotes(rawTok.slice(0, eq)))) {
+              candidate = rawTok.slice(eq + 1);
+            } else {
+              hostTokens.pop();
+              skippedForeignExecArgs++;
+              continue;
+            }
+          } else {
+            hostTokens.pop();
+            skippedForeignExecArgs++;
+            continue;
+          }
         } else {
           const unqTok = stripOuterQuotes(rawTok);
           let fallthroughToGeneral = true;
 
           if (foreignExecStage !== null && foreignExecStage !== "other") {
-            const step = stepForeignExecStage(foreignExecStage, rawTok, unqTok, endOfOptions);
+            const prevStage = foreignExecStage;
+            const step = stepForeignExecStage(prevStage, rawTok, unqTok, endOfOptions, seenForeignTarget);
             foreignExecStage = step.nextStage;
+            if (step.nextStage === "foreign-args") {
+              foreignEnteredViaDoubleDash = Boolean(step.enteredViaDoubleDash);
+              foreignExecPostTargetPathFlags = prevStage.postTargetPathFlags ?? null;
+            }
             if (step.action === "skip") continue;
             if (step.action === "end-of-options") {
               endOfOptions = true;
+              continue;
+            }
+            if (step.action === "skip-target-keep-stage") {
+              seenForeignTarget = true;
+              hostTokens.pop();
+              skippedForeignExecArgs++;
               continue;
             }
             if (step.action === "skip-foreign-arg") {
@@ -1553,12 +1796,20 @@ export function scanBashOutsideCwdTargets(
               }
             } else if (PROGRAM_FIRST_BINARIES.has(cmdBase)) {
               if (!endOfOptions && unqTok.startsWith("-")) {
-                if (PROGRAM_FILE_FLAGS.has(unqTok)) {
+                if (
+                  PROGRAM_FILE_FLAGS.has(unqTok) ||
+                  (SED_BINARIES.has(cmdBase) && /^-[a-zA-Z]*f$/.test(unqTok))
+                ) {
                   seenProgram = true;
                   pendingArgs.push("path");
                   continue;
                 }
-                if (unqTok.startsWith("-f") && unqTok.length > 2) {
+                const sedAttachedF = SED_BINARIES.has(cmdBase) ? /^-[a-zA-Z]*f(.+)$/.exec(unqTok) : null;
+                if (sedAttachedF) {
+                  seenProgram = true;
+                  const attached = sedAttachedF[1]!;
+                  candidate = attached.startsWith("=") ? attached.slice(1) : attached;
+                } else if (unqTok.startsWith("-f") && unqTok.length > 2) {
                   seenProgram = true;
                   const attached = rawTok.startsWith("-f") ? rawTok.slice(2) : unqTok.slice(2);
                   candidate = attached.startsWith("=") ? attached.slice(1) : attached;
@@ -1575,6 +1826,9 @@ export function scanBashOutsideCwdTargets(
                 ) {
                   seenProgram = true;
                   continue;
+                } else if (AWK_BINARIES.has(cmdBase) && AWK_EXTRA_PATH_FLAGS.has(unqTok)) {
+                  pendingArgs.push("path");
+                  continue;
                 } else if (AWK_BINARIES.has(cmdBase) && AWK_NON_PATH_FLAGS.has(unqTok)) {
                   pendingArgs.push("skip");
                   continue;
@@ -1584,6 +1838,12 @@ export function scanBashOutsideCwdTargets(
                   AWK_NON_PATH_FLAGS.has(unqTok.slice(0, 2))
                 ) {
                   continue;
+                } else if (JQ_YQ_BINARIES.has(cmdBase) && JQ_YQ_PATH_FLAGS.has(unqTok)) {
+                  pendingArgs.push("path");
+                  continue;
+                } else if (JQ_YQ_BINARIES.has(cmdBase) && unqTok.startsWith("-L") && unqTok.length > 2) {
+                  const attached = rawTok.startsWith("-L") ? rawTok.slice(2) : unqTok.slice(2);
+                  candidate = attached.startsWith("=") ? attached.slice(1) : attached;
                 } else if (JQ_YQ_BINARIES.has(cmdBase) && JQ_YQ_PAIR_NON_PATH_FLAGS.has(unqTok)) {
                   pendingArgs.push("skip", "skip");
                   continue;
@@ -1595,7 +1855,18 @@ export function scanBashOutsideCwdTargets(
                   continue;
                 } else {
                   const eq = rawTok.indexOf("=");
-                  if (eq === -1) continue;
+                  if (eq === -1) {
+                    const isKnownBool =
+                      (SED_BINARIES.has(cmdBase) &&
+                        (SED_BOOL_FLAGS.has(unqTok) || isKnownBoolShortCluster(unqTok, SED_BOOL_SHORT_CHARS))) ||
+                      (AWK_BINARIES.has(cmdBase) && AWK_BOOL_FLAGS.has(unqTok)) ||
+                      (JQ_YQ_BINARIES.has(cmdBase) &&
+                        (JQ_YQ_BOOL_FLAGS.has(unqTok) || isKnownBoolShortCluster(unqTok, JQ_YQ_BOOL_SHORT_CHARS)));
+                    // Fail closed: an unrecognized option without `=` could take a host path argument,
+                    // so do not discard the next token as the program/filter.
+                    if (!isKnownBool) seenProgram = true;
+                    continue;
+                  }
                   const flagName = stripOuterQuotes(rawTok.slice(0, eq));
                   if (PROGRAM_FILE_FLAGS.has(flagName)) {
                     seenProgram = true;
@@ -1642,7 +1913,7 @@ export function scanBashOutsideCwdTargets(
                 candidate = rawTok;
               }
             } else {
-              // Inline-code interpreter flags (`python -c`, `node/perl/ruby/lua/bun -e/-E`, `php -r`, `deno eval`)
+              // Inline-code interpreter flags (`python -c`, `node/perl/ruby/bun -e/-E`, `lua -e`, `php -r`, `deno eval`)
               const inlineFlags = INLINE_CODE_FLAGS[cmdBase];
               if (!endOfOptions && inlineFlags && unqTok.startsWith("-")) {
                 if (
@@ -1660,15 +1931,28 @@ export function scanBashOutsideCwdTargets(
                 seenProgram = true;
                 continue;
               }
+              // Subcommand-scoped git text/search flags (`commit -m`, `log -S/-G/--grep` — NOT `commit -S` signing!)
+              const isGitMsgFlag =
+                cmdBase === "git" && GIT_MESSAGE_SUBCOMMANDS.has(cmdSubcommand ?? "") && unqTok === "-m";
+              const isGitPickaxeFlag =
+                cmdBase === "git" && GIT_PICKAXE_SUBCOMMANDS.has(cmdSubcommand ?? "") && GIT_PICKAXE_FLAGS.has(unqTok);
               // Skip free-form prose & search-pattern flags (`--body "/verified cancel"`, `git log -S "/api"`).
               if (
                 !endOfOptions &&
-                (GENERAL_TEXT_VALUE_FLAGS.has(unqTok) || CMD_TEXT_VALUE_FLAGS[cmdBase]?.has(unqTok))
+                (GENERAL_TEXT_VALUE_FLAGS.has(unqTok) ||
+                  CMD_TEXT_VALUE_FLAGS[cmdBase]?.has(unqTok) ||
+                  isGitMsgFlag ||
+                  isGitPickaxeFlag)
               ) {
                 pendingArgs.push("skip");
                 continue;
               }
-              if (!endOfOptions && cmdBase === "git" && /^-[SGm].+/.test(unqTok)) {
+              if (
+                !endOfOptions &&
+                cmdBase === "git" &&
+                ((GIT_MESSAGE_SUBCOMMANDS.has(cmdSubcommand ?? "") && /^-m.+/.test(unqTok)) ||
+                  (GIT_PICKAXE_SUBCOMMANDS.has(cmdSubcommand ?? "") && /^-[SG].+/.test(unqTok)))
+              ) {
                 continue;
               }
               // Operand or `--flag=path`
@@ -1676,7 +1960,15 @@ export function scanBashOutsideCwdTargets(
                 const eq = rawTok.indexOf("=");
                 if (eq === -1) continue;
                 const flagName = stripOuterQuotes(rawTok.slice(0, eq));
-                if (GENERAL_TEXT_VALUE_FLAGS.has(flagName) || CMD_TEXT_VALUE_FLAGS[cmdBase]?.has(flagName)) continue;
+                if (
+                  GENERAL_TEXT_VALUE_FLAGS.has(flagName) ||
+                  CMD_TEXT_VALUE_FLAGS[cmdBase]?.has(flagName) ||
+                  (cmdBase === "git" &&
+                    GIT_PICKAXE_SUBCOMMANDS.has(cmdSubcommand ?? "") &&
+                    GIT_PICKAXE_FLAGS.has(flagName))
+                ) {
+                  continue;
+                }
                 candidate = rawTok.slice(eq + 1);
               } else {
                 candidate = rawTok;
@@ -1691,17 +1983,18 @@ export function scanBashOutsideCwdTargets(
       const varExpanded = expandKnownVars(unquoted, vars, dynamicVars);
 
       // Dynamic redirect targets (`> "$OUTSIDE"`) or path-shaped dynamic expansions (`$OUTSIDE/file`,
-      // `/tmp/$NAME`) cannot be statically verified inside cwd — surface as unresolved (#1732).
-      // Collapse `$(...)` bodies before checking path shape because command substitutions are
-      // already recursively scanned above and their internal args (e.g. `$(git rev-parse origin/main)`)
-      // should not make a non-path substitution value look like a host path.
+      // `/tmp/$NAME`, `cat "$(echo /etc/hosts)"`) cannot be statically verified inside cwd — surface
+      // as unresolved (#1732). Only git ref-only plumbing subcommands (e.g. `git merge-base`,
+      // `git rev-parse`) collapse `$(...)` bodies since their operands are git refs/SHAs, not host files.
       if (DYNAMIC_EXPANSION_RE.test(varExpanded)) {
-        let staticShape = varExpanded;
-        for (let prev = ""; prev !== staticShape; ) {
-          prev = staticShape;
-          staticShape = staticShape.replace(/\$\([^()]*\)/g, "$()");
+        let shapeToCheck = varExpanded;
+        if (!isRedirect && cmdBase === "git" && GIT_REF_ONLY_SUBCOMMANDS.has(cmdSubcommand ?? "")) {
+          for (let prev = ""; prev !== shapeToCheck; ) {
+            prev = shapeToCheck;
+            shapeToCheck = shapeToCheck.replace(/\$\([^()]*\)/g, "$()");
+          }
         }
-        if (isRedirect || looksLikePathToken(staticShape)) {
+        if (isRedirect || looksLikePathToken(shapeToCheck)) {
           unresolved.push({ raw: unquoted, reason: `dynamic path or redirect target (${unquoted}) cannot be statically verified inside cwd` });
         }
         continue;
@@ -1742,27 +2035,13 @@ export function scanBashOutsideCwdTargets(
     for (const inner of extractNestedShellBodies(hostTokens)) {
       mergeNestedScan(inner, activeCwd);
     }
+
+    // 4. Flush command substitutions and heredocs belonging to this segment with its exact cwd & vars
+    flushNestedUpTo(seg.start + seg.text.length, activeCwd);
   }
 
-  for (const sub of expandedSubs) {
-    mergeNestedScan(sub, effCwd);
-  }
-  if (
-    command.includes("$(") ||
-    command.includes("`") ||
-    command.includes("<(") ||
-    command.includes(">(")
-  ) {
-    for (const sub of extractCommandSubstitutionsPreservingQuotes(command, true)) {
-      mergeNestedScan(sub, effCwd);
-    }
-  }
-  for (const h of heredocs) {
-    if (openerInvokesShell(h.openerLine)) {
-      defaultLog.debug("scan_bash_heredoc_shell_body", { opener: h.openerLine.slice(0, 80) });
-      mergeNestedScan(h.body, effCwd);
-    }
-  }
+  // Flush any trailing substitutions/heredocs (e.g. at EOF) using the final top-level cwd.
+  flushNestedUpTo(command.length, running[0]!);
 
   const targets: Array<{ path: string; isDirectoryHint: boolean }> = [];
   for (const d of dirSet) {

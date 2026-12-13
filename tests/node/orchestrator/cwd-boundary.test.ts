@@ -765,4 +765,167 @@ describe("container exec namespace path handling (#1746)", () => {
       assert.equal(res?.block, true, `${tc.name}: expected block, got ${JSON.stringify(res)}`);
     }
   });
+
+  it("enforces security & correctness edge cases across heredocs, foreign exec, and CLI grammars (PR #1747)", async () => {
+    const { home, repo } = setupSandbox();
+    const runBash = (command: string) =>
+      evaluateCwdBoundaryAccess({
+        toolName: "bash",
+        input: { command },
+        cwd: repo,
+        mode: "deny",
+        homeDir: home,
+        env: { PI_CODING_AGENT_DIR: join(home, ".pi", "agent") },
+      });
+
+    const allowed: Array<{ name: string; command: string }> = [
+      {
+        name: "mixed quoted/unquoted heredoc delimiter closes cleanly",
+        command: `python3 - <<EO'F'\nif ep == "/api/settings/tools":\n    pass\nEOF`,
+      },
+      {
+        name: "same-line shell heredoc + python heredoc only scans shell body",
+        command: `bash <<'SH'; python3 - <<'PY'\necho ok\nSH\nif ep == "/api/settings/tools":\n    pass\nPY`,
+      },
+      {
+        name: "heredoc before later cd uses pre-cd directory",
+        command: `bash <<'SH'\ncat inside.txt\nSH\ncd sub`,
+      },
+      {
+        name: "kubectl exec with post-pod non-path flag before --",
+        command: "kubectl exec mypod -c app -- df -h /dev/shm /tmp",
+      },
+      {
+        name: "curl --data-urlencode literal and email values allowed",
+        command: 'curl -s --data-urlencode "email=a@b.com" --data-urlencode "=/api/settings/tools" https://example.com',
+      },
+      {
+        name: "mosh --ssh with safe host ssh options allowed",
+        command: 'mosh --ssh="ssh -p 2222" user@prod -- df -h /tmp',
+      },
+      {
+        name: "lua -e inline code allowed",
+        command: `lua -e 'print("/api/settings/tools")'`,
+      },
+    ];
+
+    for (const tc of allowed) {
+      const scan = scanBashOutsideCwdTargets(tc.command, repo, repo, home);
+      assert.deepEqual(scan, { targets: [], unresolved: [] }, `${tc.name}: unexpected scan ${JSON.stringify(scan)}`);
+      const res = await runBash(tc.command);
+      assert.equal(res, undefined, `${tc.name}: expected allow, got ${JSON.stringify(res)}`);
+    }
+
+    const blocked: Array<{ name: string; command: string }> = [
+      {
+        name: "mixed heredoc delimiter preserves post-heredoc command",
+        command: `python3 - <<EO'F'\nprint("ok")\nEOF\ncat /etc/hosts`,
+      },
+      {
+        name: "unclosed heredoc fails closed",
+        command: `cat <<'EOF'\nhello without terminator`,
+      },
+      {
+        name: "here-string cannot swallow following command",
+        command: `cat <<< "hello"\ncat /etc/hosts`,
+      },
+      {
+        name: "arithmetic $(( 1 << 2 )) cannot swallow following command",
+        command: `echo $(( 1 << 2 ))\ncat /etc/hosts`,
+      },
+      {
+        name: "arithmetic (( a << 2 )) cannot swallow following command",
+        command: `(( a << 2 ))\ncat /etc/hosts`,
+      },
+      {
+        name: "heredoc piped via |& to bash is scanned",
+        command: `cat <<'SH' |& bash\ncat /etc/hosts\nSH`,
+      },
+      {
+        name: "heredoc to sudo -u root bash is scanned",
+        command: `sudo -u root bash <<'SH'\ncat /etc/hosts\nSH`,
+      },
+      {
+        name: "heredoc to env -i bash is scanned",
+        command: `env -i FOO=1 bash <<'SH'\ncat /etc/hosts\nSH`,
+      },
+      {
+        name: "heredoc to timeout 5 bash is scanned",
+        command: `timeout 5 bash <<'SH'\ncat /etc/hosts\nSH`,
+      },
+      {
+        name: "expanding heredoc uses variable state at execution site (before later reassignment)",
+        command: `D=/etc\ncat <<EOF\n$(cat "$D/hosts")\nEOF\nD=.`,
+      },
+      {
+        name: "command substitution uses variable state at execution site (before later reassignment)",
+        command: `D=/etc; echo "$(cat "$D/hosts")"; D=.`,
+      },
+      {
+        name: "shell heredoc after cd uses execution-site cwd (before later cd)",
+        command: `cd sub\nbash <<'SH'\ncat ../../outside.txt\nSH\ncd ..`,
+      },
+      {
+        name: "podman run --authfile host path blocked",
+        command: "podman run --authfile /tmp/auth.json alpine ls /tmp",
+      },
+      {
+        name: "podman run --init-path host path blocked",
+        command: "podman run --init-path /tmp/init alpine ls /tmp",
+      },
+      {
+        name: "podman run unknown flag fails closed on host path",
+        command: "podman run --unknown-future-flag /etc/hosts alpine ls /tmp",
+      },
+      {
+        name: "kubectl exec post-pod --kubeconfig before -- blocked",
+        command: "kubectl exec mypod --kubeconfig /tmp/kube -- df -h /tmp",
+      },
+      {
+        name: "kubectl exec post-command --kubeconfig without -- blocked",
+        command: "kubectl exec mypod ls --kubeconfig /tmp/kube",
+      },
+      {
+        name: "computed file path via $(echo /etc/hosts) blocked",
+        command: 'cat "$(echo /etc/hosts)"',
+      },
+      {
+        name: "git commit -S signing flag does not swallow file path",
+        command: "git commit -S /etc/hosts",
+      },
+      {
+        name: "curl --data-urlencode @file blocked",
+        command: "curl -s --data-urlencode @/etc/hosts https://example.com",
+      },
+      {
+        name: "curl --data-urlencode name@file blocked",
+        command: "curl -s --data-urlencode field@/etc/hosts https://example.com",
+      },
+      {
+        name: "mosh --ssh local command with outside key blocked",
+        command: 'mosh --ssh="ssh -i /tmp/outside.key" user@prod ls /tmp',
+      },
+      {
+        name: "sed combined -nf script file blocked",
+        command: "sed -nf /tmp/script.sed inside.txt",
+      },
+      {
+        name: "jq -L library directory blocked",
+        command: "jq -L /tmp/lib '.' inside.txt",
+      },
+      {
+        name: "jq unknown flag fails closed before program",
+        command: "jq --unknown-opt /etc/hosts '.' inside.txt",
+      },
+      {
+        name: "lua -E boolean flag does not swallow script path",
+        command: "lua -E /tmp/evil.lua",
+      },
+    ];
+
+    for (const tc of blocked) {
+      const res = await runBash(tc.command);
+      assert.equal(res?.block, true, `${tc.name}: expected block, got ${JSON.stringify(res)}`);
+    }
+  });
 });

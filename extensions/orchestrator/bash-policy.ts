@@ -2177,8 +2177,90 @@ function getBashWritesRegexes(
 
 export interface StrippedHeredocBody {
   openerLine: string;
+  /** Character offset of this heredoc's `<<` within `openerLine`. */
+  openerCol: number;
+  /** Character offset in `stripped` where the opener line ends (for in-order scanning). */
+  strippedOffset: number;
   body: string;
   expand: boolean;
+  /** Command substitutions extracted from this heredoc body when `expand` is true. */
+  expandedSubs: string[];
+}
+
+/**
+ * Parse a POSIX heredoc opener starting at `start` (`<<` or `<<-`) performing
+ * full shell quote-removal across mixed quoted/unquoted delimiter words
+ * (e.g. `<<EO'F'`, `<<'EO'F`, `<<"EO"'F'`, `<<E\OF`) and stopping before
+ * unquoted shell metacharacters (`>`, `<`, `;`, `&`, `|`, `(`, `)`).
+ */
+function parseHeredocOpenerWord(
+  script: string,
+  start: number,
+): { delim: string; expand: boolean; stripTabs: boolean; length: number } | null {
+  if (script[start] !== "<" || script[start + 1] !== "<" || script[start + 2] === "<") {
+    return null;
+  }
+  let pos = start + 2;
+  let stripTabs = false;
+  if (script[pos] === "-") {
+    stripTabs = true;
+    pos++;
+  }
+  while (pos < script.length && (script[pos] === " " || script[pos] === "\t")) pos++;
+  const wordStart = pos;
+  let delim = "";
+  let quoted = false;
+
+  while (pos < script.length) {
+    const ch = script[pos]!;
+    if (ch === "'" ) {
+      quoted = true;
+      pos++;
+      const close = script.indexOf("'", pos);
+      if (close === -1) return null;
+      delim += script.slice(pos, close);
+      pos = close + 1;
+      continue;
+    }
+    if (ch === '"') {
+      quoted = true;
+      pos++;
+      let closed = false;
+      while (pos < script.length) {
+        const dch = script[pos]!;
+        if (dch === "\\" && pos + 1 < script.length) {
+          const next = script[pos + 1]!;
+          if (next === '"' || next === "\\" || next === "$" || next === "`" || next === "\n") {
+            if (next !== "\n") delim += next;
+            pos += 2;
+            continue;
+          }
+        }
+        if (dch === '"') {
+          pos++;
+          closed = true;
+          break;
+        }
+        delim += dch;
+        pos++;
+      }
+      if (!closed) return null;
+      continue;
+    }
+    if (ch === "\\" && pos + 1 < script.length) {
+      quoted = true;
+      const next = script[pos + 1]!;
+      if (next !== "\n") delim += next;
+      pos += 2;
+      continue;
+    }
+    if (/[\s;&|()<>`]/.test(ch)) break;
+    delim += ch;
+    pos++;
+  }
+
+  if (pos === wordStart || (!delim && !quoted)) return null;
+  return { delim, expand: !quoted, stripTabs, length: pos - start };
 }
 
 /**
@@ -2189,16 +2271,31 @@ export interface StrippedHeredocBody {
  */
 export function stripHeredocBodiesPreservingOpeners(
   script: string,
-): { stripped: string; expandedSubs: string[]; heredocs: StrippedHeredocBody[] } {
+  options?: { omitMatchedOpeners?: boolean },
+): { stripped: string; expandedSubs: string[]; heredocs: StrippedHeredocBody[]; unclosed: boolean } {
   if (!script.includes("<<") && !script.includes("\\\n") && !script.includes("\\\r\n")) {
-    return { stripped: script, expandedSubs: [], heredocs: [] };
+    return { stripped: script, expandedSubs: [], heredocs: [], unclosed: false };
   }
+  const omitMatchedOpeners = options?.omitMatchedOpeners ?? false;
   let out = "";
-  let lineStart = 0;
+  let rawLine = "";
+  let unclosed = false;
   const expandedSubs: string[] = [];
   const heredocs: StrippedHeredocBody[] = [];
   let quote: "'" | '"' | null = null;
   const pending: HeredocSpec[] = [];
+  const pendingCols: number[] = [];
+  const arithScanOpts: BalancedParenScanOptions = {
+    honorHeredocs: false,
+    honorAnsiC: true,
+    honorBacktick: true,
+    recurseDoubleQuote: true,
+  };
+  const appendBoth = (s: string) => {
+    out += s;
+    const nl = s.lastIndexOf("\n");
+    rawLine = nl === -1 ? rawLine + s : s.slice(nl + 1);
+  };
   for (let i = 0; i < script.length; i++) {
     const ch = script[i]!;
     if (quote !== "'") {
@@ -2210,90 +2307,128 @@ export function stripHeredocBodiesPreservingOpeners(
     }
     if (quote !== null) {
       if (quote === '"' && ch === "\\" && i + 1 < script.length) {
-        out += script.slice(i, i + 2);
+        appendBoth(script.slice(i, i + 2));
         i++;
         continue;
       }
       if (ch === quote) quote = null;
-      out += ch;
-      if (ch === "\n") lineStart = out.length;
+      appendBoth(ch);
       continue;
     }
     if (ch === "\\" && i + 1 < script.length) {
-      out += script.slice(i, i + 2);
+      appendBoth(script.slice(i, i + 2));
       i++;
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
-      out += ch;
+      appendBoth(ch);
       continue;
     }
-    if (ch === "<" && script[i + 1] === "<" && script[i + 2] !== "<") {
-      const opener = matchHeredocOpener(script.slice(i), "piped-commit");
-      if (opener) {
-        let delim = opener.delim;
-        let expand = opener.expand;
-        if (expand && delim.includes("\\")) {
-          delim = delim.replace(/\\(.)/g, "$1");
-          expand = false;
+    // Preserve arithmetic expressions `$(( ... ))` and single-line `(( ... ))`
+    // verbatim so bitwise left-shift (`<<`) is never mistaken for a heredoc opener.
+    if (ch === "$" && script[i + 1] === "(" && script[i + 2] === "(") {
+      const outerClose = scanBalancedParen(script, i + 1, arithScanOpts);
+      const innerClose = scanBalancedParen(script, i + 2, arithScanOpts);
+      if (outerClose !== null && innerClose === outerClose - 1) {
+        appendBoth(script.slice(i, outerClose + 1));
+        i = outerClose;
+        continue;
+      }
+    }
+    if (ch === "(" && script[i + 1] === "(") {
+      const outerClose = scanBalancedParen(script, i, arithScanOpts);
+      const innerClose = scanBalancedParen(script, i + 1, arithScanOpts);
+      if (outerClose !== null && innerClose === outerClose - 1) {
+        const chunk = script.slice(i, outerClose + 1);
+        if (!chunk.includes("\n")) {
+          appendBoth(chunk);
+          i = outerClose;
+          continue;
         }
-        pending.push({ delim, expand, stripTabs: opener.stripTabs });
-        out += script.slice(i, i + opener.length);
-        const nextCh = script[i + opener.length];
-        if (nextCh === ">" || nextCh === "<" || (nextCh === "&" && script[i + opener.length + 1] === ">")) {
+      }
+    }
+    // Consume all 3 `<` chars of a here-string (`<<<`) at once so the next
+    // iteration never retries at the 2nd `<` and misreads `<<` as a heredoc.
+    if (ch === "<" && script[i + 1] === "<" && script[i + 2] === "<") {
+      appendBoth("<<<");
+      i += 2;
+      continue;
+    }
+    if (ch === "<" && script[i + 1] === "<") {
+      const opener = parseHeredocOpenerWord(script, i);
+      if (opener) {
+        const openerText = script.slice(i, i + opener.length);
+        pending.push({ delim: opener.delim, expand: opener.expand, stripTabs: opener.stripTabs });
+        pendingCols.push(rawLine.length);
+        rawLine += openerText;
+        if (omitMatchedOpeners) {
           out += " ";
+        } else {
+          out += openerText;
+          const nextCh = script[i + opener.length];
+          if (nextCh === ">" || nextCh === "<" || (nextCh === "&" && script[i + opener.length + 1] === ">")) {
+            out += " ";
+          }
         }
         i += opener.length - 1;
         continue;
       }
     }
     if (ch === "\n" && pending.length > 0) {
-      const openerLine = out.slice(lineStart);
+      const openerLine = rawLine;
+      const strippedOffset = out.length;
       out += "\n";
-      lineStart = out.length;
+      rawLine = "";
       const bodies: string[][] = pending.map(() => []);
-      const { next } = skipHeredocBody(script, i + 1, pending, {
+      const { next, closed } = skipHeredocBody(script, i + 1, pending, {
         stripCr: true,
         onBodyLine: (line, hIdx) => {
           bodies[hIdx]!.push(line);
         },
       });
+      if (!closed) unclosed = true;
       // Inside an unquoted (expanding) heredoc, single and double quotes are
       // literal text and do NOT suppress `$(...)` or backtick execution.
       for (let hIdx = 0; hIdx < pending.length; hIdx++) {
         const bodyText = bodies[hIdx]!.join("\n");
         const expand = Boolean(pending[hIdx]?.expand);
-        heredocs.push({ openerLine, body: bodyText, expand });
-        if (!expand || bodies[hIdx]!.length === 0) continue;
-        if (!bodyText.includes("$(") && !bodyText.includes("`")) continue;
-        expandedSubs.push(...extractCommandSubstitutionsPreservingQuotes(bodyText, false));
+        const hExpandedSubs =
+          expand && bodies[hIdx]!.length > 0 && (bodyText.includes("$(") || bodyText.includes("`"))
+            ? extractCommandSubstitutionsPreservingQuotes(bodyText, false)
+            : [];
+        if (hExpandedSubs.length > 0) expandedSubs.push(...hExpandedSubs);
+        heredocs.push({
+          openerLine,
+          openerCol: pendingCols[hIdx] ?? 0,
+          strippedOffset,
+          body: bodyText,
+          expand,
+          expandedSubs: hExpandedSubs,
+        });
       }
       pending.length = 0;
+      pendingCols.length = 0;
       i = next - 1;
       continue;
     }
-    out += ch;
-    if (ch === "\n") lineStart = out.length;
+    appendBoth(ch);
   }
-  return { stripped: out, expandedSubs, heredocs };
+  if (pending.length > 0) unclosed = true;
+  return { stripped: out, expandedSubs, heredocs, unclosed };
 }
 
 /**
- * Extract active `$(...)`, `<(...)`, `>(...)`, and backtick substitutions while
- * preserving inner quotes so quoted `tee`/`sponge` targets stay visible.
- * When `honorOuterQuotes` is true (normal shell code), single-quoted literals
- * are skipped and `<(...)`/`>(...)` only match outside quotes. When false
- * (expanding heredoc bodies), quotes are literal characters and do not suppress
- * `$(...)` or backtick substitutions.
+ * Extract active `$(...)`, `<(...)`, `>(...)`, and backtick substitutions along
+ * with their start offset in `initialText` while preserving inner quotes.
  */
-export function extractCommandSubstitutionsPreservingQuotes(
+export function extractCommandSubstitutionsWithOffsets(
   initialText: string,
   initialHonorOuterQuotes = true,
-): string[] {
-  const results: string[] = [];
-  const worklist: Array<{ text: string; honorOuterQuotes: boolean }> = [
-    { text: initialText, honorOuterQuotes: initialHonorOuterQuotes },
+): Array<{ text: string; offset: number }> {
+  const results: Array<{ text: string; offset: number }> = [];
+  const worklist: Array<{ text: string; honorOuterQuotes: boolean; baseOffset: number }> = [
+    { text: initialText, honorOuterQuotes: initialHonorOuterQuotes, baseOffset: 0 },
   ];
   const scanOpts: BalancedParenScanOptions = {
     honorHeredocs: true,
@@ -2302,7 +2437,7 @@ export function extractCommandSubstitutionsPreservingQuotes(
     recurseDoubleQuote: true,
   };
   while (worklist.length > 0) {
-    const { text, honorOuterQuotes } = worklist.pop()!;
+    const { text, honorOuterQuotes, baseOffset } = worklist.pop()!;
     let quote: "'" | '"' | null = null;
     for (let i = 0; i < text.length; i++) {
       const ch = text[i]!;
@@ -2342,7 +2477,7 @@ export function extractCommandSubstitutionsPreservingQuotes(
             const expr =
               innerClose !== null ? text.slice(i + 3, innerClose) : text.slice(i + 3);
             if (expr.includes("$(") || expr.includes("`")) {
-              worklist.push({ text: expr, honorOuterQuotes: true });
+              worklist.push({ text: expr, honorOuterQuotes: true, baseOffset: baseOffset + i + 3 });
             }
             if (outerClose !== null) {
               i = outerClose;
@@ -2353,29 +2488,47 @@ export function extractCommandSubstitutionsPreservingQuotes(
         }
         const close = scanBalancedParen(text, i + 1, scanOpts);
         if (close !== null) {
-          results.push(text.slice(i + 2, close));
+          results.push({ text: text.slice(i + 2, close), offset: baseOffset + i });
           i = close;
           continue;
         }
         // Callers that pre-split with `unquotedSegments` can pass a fragment
         // whose `$(...)` was split at an inner separator; inspect the tail
         // rather than silently dropping it.
-        results.push(text.slice(i + 2));
+        results.push({ text: text.slice(i + 2), offset: baseOffset + i });
         break;
       }
       if (ch === "`") {
         const close = scanBacktickEnd(text, i);
         if (close !== null) {
-          results.push(text.slice(i + 1, close));
+          results.push({ text: text.slice(i + 1, close), offset: baseOffset + i });
           i = close;
           continue;
         }
-        results.push(text.slice(i + 1));
+        results.push({ text: text.slice(i + 1), offset: baseOffset + i });
         break;
       }
     }
   }
+  results.sort((a, b) => a.offset - b.offset);
   return results;
+}
+
+/**
+ * Extract active `$(...)`, `<(...)`, `>(...)`, and backtick substitutions while
+ * preserving inner quotes so quoted `tee`/`sponge` targets stay visible.
+ * When `honorOuterQuotes` is true (normal shell code), single-quoted literals
+ * are skipped and `<(...)`/`>(...)` only match outside quotes. When false
+ * (expanding heredoc bodies), quotes are literal characters and do not suppress
+ * `$(...)` or backtick substitutions.
+ */
+export function extractCommandSubstitutionsPreservingQuotes(
+  initialText: string,
+  initialHonorOuterQuotes = true,
+): string[] {
+  return extractCommandSubstitutionsWithOffsets(initialText, initialHonorOuterQuotes).map(
+    (entry) => entry.text,
+  );
 }
 
 /**
@@ -2383,7 +2536,7 @@ export function extractCommandSubstitutionsPreservingQuotes(
  * shell keywords, env assignments, leading redirections, and transparent
  * wrappers (`command`, `env`, `sudo`, `nice`, `stdbuf`, `timeout`, `rtk`, etc.).
  */
-function resolveWriteSegmentCommand(
+export function resolveWriteSegmentCommand(
   initialTokens: string[],
 ): { tokens: string[]; idx: number; word: string } | null {
   let tokens = initialTokens;
