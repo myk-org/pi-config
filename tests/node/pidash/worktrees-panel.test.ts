@@ -509,6 +509,23 @@ describe("WorktreesPanel component (#1427)", () => {
     const cleanReqId = view.sent.at(-1)?.extra?.requestId;
     assert.equal(view.sent.at(-1)?.extra?.force, undefined);
 
+    // Even if a concurrent worktrees-list refresh replaces feat-clean with a new HEAD/branch while the remove is in flight,
+    // the needsForce retry MUST keep the original confirmed HEAD/branch (never adopting the replacement's identity).
+    await view.emit({
+      type: "worktrees-list",
+      sourceSessionId: "s1",
+      cwd: "/repo",
+      repoRoot: "/repo",
+      linkedCount: 4,
+      dirtyCount: 2,
+      inLinkedWorktree: false,
+      worktrees: items.map((w) =>
+        w.path === "/repo/.worktrees/feat-clean"
+          ? { ...w, head: "9999999999", branch: "feat/replacement", label: "feat/replacement" }
+          : w,
+      ),
+    });
+
     await view.emit({
       type: "worktrees-op-result",
       op: "remove",
@@ -532,6 +549,7 @@ describe("WorktreesPanel component (#1427)", () => {
     );
     assert.ok(raceForceDialog, "needsForce result must open force confirmation modal");
     assert.ok(raceForceDialog!.textContent.includes("use --force"));
+    assert.ok(raceForceDialog!.textContent.includes("feat/clean"));
     const raceForceBtn = elements(raceForceDialog!, "button").find((b) => b.textContent.trim() === "Force remove");
     await act(async () => {
       raceForceBtn!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -539,6 +557,9 @@ describe("WorktreesPanel component (#1427)", () => {
     assert.equal(view.sent.at(-1)?.command, "worktrees-remove");
     assert.deepEqual(view.sent.at(-1)?.extra?.paths, ["/repo/.worktrees/feat-clean"]);
     assert.equal(view.sent.at(-1)?.extra?.force, true);
+    assert.deepEqual(view.sent.at(-1)?.extra?.expectedByPath, {
+      "/repo/.worktrees/feat-clean": { head: "2222222222", branch: "feat/clean" },
+    });
   });
 });
 

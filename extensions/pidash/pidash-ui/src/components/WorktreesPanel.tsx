@@ -35,13 +35,16 @@ function nextRequestId(prefix: string): string {
   return `${prefix}-${Date.now()}-${++requestSeq}`;
 }
 
-interface ForceConfirmTarget {
+interface ConfirmedWorktreeSnapshot {
   path: string;
   relativePath: string;
   label: string;
+  head: string;
+  branch: string | null;
+}
+
+interface ForceConfirmTarget extends ConfirmedWorktreeSnapshot {
   reason: string;
-  head?: string;
-  branch?: string | null;
 }
 
 interface Props {
@@ -72,11 +75,16 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
   const [confirmTargets, setConfirmTargets] = useState<WorktreeItem[] | null>(null);
   const [forceConfirmTargets, setForceConfirmTargets] = useState<ForceConfirmTarget[] | null>(null);
 
-  const worktreesRef = useRef<WorktreeItem[] | null>(null);
   const expandedPathRef = useRef<string | null>(null);
   const latestListReqRef = useRef<{ requestId: string; timer: ReturnType<typeof setTimeout> } | null>(null);
   const latestDetailReqRef = useRef<{ requestId: string; path: string; timer: ReturnType<typeof setTimeout> } | null>(null);
-  const pendingOpRef = useRef<{ requestId: string; op: "prune" | "remove"; force?: boolean; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const pendingOpRef = useRef<{
+    requestId: string;
+    op: "prune" | "remove";
+    force?: boolean;
+    targets?: Record<string, ConfirmedWorktreeSnapshot>;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const confirmCloseBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -90,10 +98,6 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
   const isForceDialogOpen = Boolean(forceConfirmTargets && forceConfirmTargets.length > 0);
   const isNormalDialogOpen = !isForceDialogOpen && Boolean(confirmTargets && confirmTargets.length > 0);
   const isAnyDialogOpen = isForceDialogOpen || isNormalDialogOpen;
-
-  useEffect(() => {
-    worktreesRef.current = worktrees;
-  }, [worktrees]);
 
   useEffect(() => {
     expandedPathRef.current = expandedPath;
@@ -272,32 +276,42 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
             ? res.failed.filter((f) => f.needsForce === true)
             : [];
         if (forceableFailures.length > 0) {
-          const byPath = new Map((worktreesRef.current ?? []).map((w) => [w.path, w]));
-          setForceConfirmTargets(
-            forceableFailures.map((f) => {
-              const wt = byPath.get(f.path);
-              return {
-                path: f.path,
-                relativePath: f.relativePath || wt?.relativePath || f.path,
-                label: wt?.label || f.relativePath || f.path,
-                reason: f.reason,
-                ...(wt ? { head: wt.head, branch: wt.branch } : {}),
-              };
-            }),
-          );
-          const nonForceFailures = (res.failed ?? []).filter((f) => f.needsForce !== true);
-          if (nonForceFailures.length > 0) {
-            notify(
-              `Cannot remove ${nonForceFailures.map((f) => `${f.relativePath} (${f.reason})`).join("; ")}`,
-              "error",
-            );
-          } else if (Array.isArray(res.removed) && res.removed.length > 0) {
-            notify(
-              `Removed ${res.removed.length} worktree(s); confirmation required for remaining`,
-              "info",
-            );
+          const forceTargets: ForceConfirmTarget[] = [];
+          const unmatchedForceFailures: typeof forceableFailures = [];
+          for (const f of forceableFailures) {
+            const snap = pending.targets?.[f.path];
+            if (!snap) {
+              unmatchedForceFailures.push(f);
+              continue;
+            }
+            forceTargets.push({
+              path: snap.path,
+              relativePath: f.relativePath || snap.relativePath,
+              label: snap.label,
+              head: snap.head,
+              branch: snap.branch,
+              reason: f.reason,
+            });
           }
-          return;
+          if (forceTargets.length > 0) {
+            setForceConfirmTargets(forceTargets);
+            const nonForceFailures = [
+              ...(res.failed ?? []).filter((f) => f.needsForce !== true),
+              ...unmatchedForceFailures,
+            ];
+            if (nonForceFailures.length > 0) {
+              notify(
+                `Cannot remove ${nonForceFailures.map((f) => `${f.relativePath} (${f.reason})`).join("; ")}`,
+                "error",
+              );
+            } else if (Array.isArray(res.removed) && res.removed.length > 0) {
+              notify(
+                `Removed ${res.removed.length} worktree(s); confirmation required for remaining`,
+                "info",
+              );
+            }
+            return;
+          }
         }
         notify(res.message || `${res.op} ${res.ok ? "succeeded" : "failed"}`, res.ok ? "info" : "error");
       }
@@ -371,7 +385,12 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
     };
   }, [isAnyDialogOpen, isForceDialogOpen]);
 
-  const armPendingOp = (op: "prune" | "remove", targetCount = 1, force = false): string => {
+  const armPendingOp = (
+    op: "prune" | "remove",
+    targetCount = 1,
+    force = false,
+    targets?: Record<string, ConfirmedWorktreeSnapshot>,
+  ): string => {
     clearPendingOp();
     const requestId = nextRequestId(`wt-${op}`);
     const timeoutMs = computeOpTimeoutMs(op, targetCount);
@@ -381,7 +400,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
       clearPendingOp();
       notify(`Worktree ${op} timed out — no response from session`, "error");
     }, timeoutMs);
-    pendingOpRef.current = { requestId, op, force, timer };
+    pendingOpRef.current = { requestId, op, force, ...(targets ? { targets } : {}), timer };
     setBusyOp(op);
     return requestId;
   };
@@ -397,11 +416,19 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
     if (!confirmTargets || confirmTargets.length === 0 || busyOp) return;
     const paths = confirmTargets.map((w) => w.path);
     const expectedByPath: Record<string, { head: string; branch: string | null }> = {};
+    const targetsByPath: Record<string, ConfirmedWorktreeSnapshot> = {};
     for (const w of confirmTargets) {
       expectedByPath[w.path] = { head: w.head, branch: w.branch };
+      targetsByPath[w.path] = {
+        path: w.path,
+        relativePath: w.relativePath,
+        label: w.label,
+        head: w.head,
+        branch: w.branch,
+      };
     }
     setConfirmTargets(null);
-    const requestId = armPendingOp("remove", paths.length, false);
+    const requestId = armPendingOp("remove", paths.length, false, targetsByPath);
     log.info("triggering guarded worktree remove", { sessionId, count: paths.length, requestId });
     sendCmd("worktrees-remove", { paths, expectedByPath, requestId });
   };
@@ -409,14 +436,9 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
   const handleConfirmForceRemove = () => {
     if (!forceConfirmTargets || forceConfirmTargets.length === 0 || busyOp) return;
     const paths = forceConfirmTargets.map((w) => w.path);
-    const expectedByPath: Record<string, { head?: string; branch?: string | null }> = {};
+    const expectedByPath: Record<string, { head: string; branch: string | null }> = {};
     for (const w of forceConfirmTargets) {
-      if (w.head !== undefined || w.branch !== undefined) {
-        expectedByPath[w.path] = {
-          ...(w.head !== undefined ? { head: w.head } : {}),
-          ...(w.branch !== undefined ? { branch: w.branch } : {}),
-        };
-      }
+      expectedByPath[w.path] = { head: w.head, branch: w.branch };
     }
     setForceConfirmTargets(null);
     const requestId = armPendingOp("remove", paths.length, true);
@@ -424,7 +446,7 @@ export function WorktreesPanel({ sessionId, cwd, sendCmd, onMessage, notify }: P
     sendCmd("worktrees-remove", {
       paths,
       force: true,
-      ...(Object.keys(expectedByPath).length > 0 ? { expectedByPath } : {}),
+      expectedByPath,
       requestId,
     });
   };
