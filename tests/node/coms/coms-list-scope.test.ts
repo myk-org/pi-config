@@ -11,7 +11,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, sy
 import { dirname, join } from "node:path";
 
 import { createComsPeerRuntime, type ComsPeerRuntime, type ComsPeerStopOptions } from "../../../extensions/coms/coms-p2p.js";
-import { ComsRegistry, isRegistryEntryAlive, isVerifiedComsContainer, type RegistryEntry } from "../../../extensions/coms/coms-registry.js";
+import { ComsRegistry, MAX_REGISTRY_ENTRY_BYTES, fitRegistryEntry, isRegistryEntryAlive, isVerifiedComsContainer, type RegistryEntry } from "../../../extensions/coms/coms-registry.js";
 import { registerComs as registerComsWrapper } from "../../../extensions/coms/coms-wrapper.js";
 import { clearLogLevelCache, getPiLogPath, setGlobalSessionId } from "../../../extensions/shared/file-logger.js";
 import { resetSessionBridge } from "../../../extensions/shared/session-bridge.js";
@@ -118,12 +118,13 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			allowSubagentChild: true,
 			registerSignalHandlers: false,
 		});
+		let idle = true;
 		const ctx: any = {
 			cwd: opts.cwd,
 			mode: "tui",
 			hasUI: false,
 			model: { id: "test-model" },
-			isIdle: () => true,
+			isIdle: () => idle,
 			ui: { notify() {}, setStatus() {}, setWidget() {}, setTheme: () => ({ success: true }), setTitle() {} },
 			sessionManager: { getSessionId: () => opts.sessionId, getEntries: () => [], getBranch: () => [] },
 		};
@@ -131,7 +132,7 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 		activePeers.push({ shutdown });
 		const self = await runtime.start(ctx, { origin: "tool" });
 		assert.ok(self);
-		return { self, tools, messages, runtime, handlers, ctx };
+		return { self, tools, messages, runtime, handlers, ctx, setIdle: (v: boolean) => { idle = v; } };
 	}
 
 	function setupWorkspace(prefix: string) {
@@ -441,9 +442,17 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 
 			const { comsDir, repoB } = setupWorkspace("coms-list-trunc-once-");
 			const peer = await bootPeer({ name: "long-peer", sessionId: "sid-trunc-once", project: "proj-b", cwd: repoB, comsDir, purpose: "p".repeat(80_000) });
-			// Trigger live-registry rewrites (adds heartbeat, queue, busy, context, workload fields)
+			// Toggle idle state so agent_start and agent_end genuinely execute writeLiveRegistry()
+			peer.setIdle(false);
 			await peer.handlers.get("agent_start")?.({}, peer.ctx);
+			const busyEntry = JSON.parse(readFileSync(peer.self.registryFile, "utf-8"));
+			assert.equal(busyEntry.busy, true);
+			assert.equal(typeof busyEntry.heartbeat_at, "string");
+
+			peer.setIdle(true);
 			await peer.handlers.get("agent_end")?.({ messages: [] }, peer.ctx);
+			const idleEntry = JSON.parse(readFileSync(peer.self.registryFile, "utf-8"));
+			assert.equal(idleEntry.busy, false);
 
 			const logPath = getPiLogPath("coms");
 			assert.ok(logPath);
@@ -460,6 +469,13 @@ describe("coms_list scoping, containment, liveness, and schema contract (#1748)"
 			if (savedLevel === undefined) delete process.env.PI_LOG_COMS; else process.env.PI_LOG_COMS = savedLevel;
 			clearLogLevelCache();
 		}
+	});
+
+	it("accepts startup records between soft headroom and the 64 KiB hard limit", () => {
+		const entry = makeEntry({ model: "m".repeat(64_500), purpose: "" });
+		const fitted = fitRegistryEntry(entry, MAX_REGISTRY_ENTRY_BYTES, ComsRegistry.STARTUP_PURPOSE_HEADROOM_BYTES);
+		assert.equal(fitted.truncated, false);
+		assert.ok(Buffer.byteLength(fitted.payload, "utf-8") <= MAX_REGISTRY_ENTRY_BYTES);
 	});
 
 	it("preserves padded project names verbatim", async () => {

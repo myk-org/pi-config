@@ -50,7 +50,7 @@ import { Worker } from "node:worker_threads";
 import { getSetting } from "../orchestrator/project-settings.js";
 import { createLogger } from "../shared/logger.js";
 import { setLogFilePrefix } from "../shared/file-logger.js";
-import { ComsRegistry, fitRegistryEntry, isRegistryEntryAlive, isValidProjectNamespace, parseRegistryWorkload, probeAlive, probeStaleSocket, readBoundedRegularJsonFile, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
+import { ComsRegistry, MAX_REGISTRY_ENTRY_BYTES, fitRegistryEntry, isRegistryEntryAlive, isValidProjectNamespace, parseRegistryWorkload, probeAlive, probeStaleSocket, readBoundedRegularJsonFile, resolveComsDir, type RegistryEntry } from "./coms-registry.js";
 import { isPeerBusy, isPeerSandboxed, peerRuntimeIcon } from "./coms-registry-core.js";
 import { isUserMessageDuringInbound, computeMixedTurn } from "./mixed-turn.js";
 import { buildQueuePreview, clearLocalQueue, type QueueRecoveryItem, type QueueRecoveryPreview } from "./queue-recovery.js";
@@ -3615,13 +3615,14 @@ export function createComsPeerRuntime(
 		let registryFile: string;
 		let normalizedPurpose = purpose;
 		try {
-			// Reserve headroom at startup so subsequent live heartbeat/workload fields fit
-			// without re-truncating or re-warning every 30s (#1748).
-			registryFile = registry.writeEntryAtomic(entry, project, ComsRegistry.STARTUP_ENTRY_MAX_BYTES);
-			normalizedPurpose = fitRegistryEntry(entry, ComsRegistry.STARTUP_ENTRY_MAX_BYTES).entry.purpose;
+			// Reserve soft purpose headroom at startup so subsequent live heartbeat/workload
+			// fields fit without re-truncating, while keeping the full 64 KiB hard limit (#1748).
+			registryFile = registry.writeEntryAtomic(entry, project, ComsRegistry.STARTUP_PURPOSE_HEADROOM_BYTES);
+			normalizedPurpose = fitRegistryEntry(entry, MAX_REGISTRY_ENTRY_BYTES, ComsRegistry.STARTUP_PURPOSE_HEADROOM_BYTES).entry.purpose;
 		} catch (err) {
 			ctx.ui?.notify?.(`📡 coms: registry write failed — ${err instanceof Error ? err.message : String(err)}`, "error");
-			// Close main server and destroy accepted sockets BEFORE awaiting ping-worker exit (#1748).
+			// Close main server, destroy accepted sockets, and unlink endpoint synchronously
+			// BEFORE awaiting ping-worker exit so a concurrent retry cannot have its socket unlinked (#1748).
 			const activeServer = server;
 			server = null;
 			if (activeServer) {
@@ -3633,14 +3634,14 @@ export function createComsPeerRuntime(
 					activeServer.unref();
 				} catch { /* ignore */ }
 			}
+			if (process.platform !== "win32") {
+				try { fs.unlinkSync(endpoint); } catch { /* ignore */ }
+			}
 			if (pingWorker) {
 				const worker = pingWorker;
 				pingWorker = null;
 				pingWorkerReady = false;
 				try { await stopPingWorker(worker); } catch { /* ignore */ }
-			}
-			if (process.platform !== "win32") {
-				try { fs.unlinkSync(endpoint); } catch { /* ignore */ }
 			}
 			return null;
 		}

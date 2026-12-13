@@ -270,36 +270,46 @@ export function parseRegistryWorkload(value: unknown): PeerWorkloadCounts | null
 }
 
 /**
- * Fit a `RegistryEntry` within `MAX_REGISTRY_ENTRY_BYTES` by UTF-8/surrogate-safe truncation
- * of `purpose` when needed. Throws if the entry still exceeds the byte limit after truncation.
+ * Fit a `RegistryEntry` within `maxBytes` (default `MAX_REGISTRY_ENTRY_BYTES`) by
+ * UTF-8/surrogate-safe truncation of `purpose` when needed. When `purposeHeadroomBytes > 0`,
+ * trims a non-empty `purpose` down to `maxBytes - purposeHeadroomBytes` so subsequent live
+ * fields fit without re-truncating, while keeping `maxBytes` as the hard acceptance limit.
+ * Throws only if the entry still exceeds `maxBytes` after trimming `purpose`.
  */
 export function fitRegistryEntry(
 	entry: RegistryEntry,
 	maxBytes = MAX_REGISTRY_ENTRY_BYTES,
+	purposeHeadroomBytes = 0,
 ): { entry: RegistryEntry; payload: string; truncated: boolean } {
 	let payload = JSON.stringify(entry, null, 2);
-	if (Buffer.byteLength(payload, "utf-8") <= maxBytes) {
-		return { entry, payload, truncated: false };
-	}
-	if (typeof entry.purpose === "string" && entry.purpose.length > 0) {
-		let lo = 0;
-		let hi = entry.purpose.length;
-		while (lo < hi) {
-			const mid = Math.ceil((lo + hi) / 2);
-			const candidate = JSON.stringify({ ...entry, purpose: entry.purpose.slice(0, mid) }, null, 2);
-			if (Buffer.byteLength(candidate, "utf-8") <= maxBytes) lo = mid;
-			else hi = mid - 1;
-		}
-		if (lo > 0) {
-			const code = entry.purpose.charCodeAt(lo - 1);
-			if (code >= 0xd800 && code <= 0xdbff) lo -= 1;
-		}
-		const trimmedPurpose = entry.purpose.slice(0, lo);
-		const normalized: RegistryEntry = { ...entry, purpose: trimmedPurpose };
-		payload = JSON.stringify(normalized, null, 2);
+	const targetBytes = Math.max(0, maxBytes - purposeHeadroomBytes);
+	const needsPurposeTrim =
+		typeof entry.purpose === "string" &&
+		entry.purpose.length > 0 &&
+		Buffer.byteLength(payload, "utf-8") > targetBytes;
+	if (!needsPurposeTrim) {
 		if (Buffer.byteLength(payload, "utf-8") <= maxBytes) {
-			return { entry: normalized, payload, truncated: true };
+			return { entry, payload, truncated: false };
 		}
+		throw new Error(`Registry entry exceeds ${maxBytes} byte limit`);
+	}
+	let lo = 0;
+	let hi = entry.purpose.length;
+	while (lo < hi) {
+		const mid = Math.ceil((lo + hi) / 2);
+		const candidate = JSON.stringify({ ...entry, purpose: entry.purpose.slice(0, mid) }, null, 2);
+		if (Buffer.byteLength(candidate, "utf-8") <= targetBytes) lo = mid;
+		else hi = mid - 1;
+	}
+	if (lo > 0) {
+		const code = entry.purpose.charCodeAt(lo - 1);
+		if (code >= 0xd800 && code <= 0xdbff) lo -= 1;
+	}
+	const trimmedPurpose = entry.purpose.slice(0, lo);
+	const normalized: RegistryEntry = { ...entry, purpose: trimmedPurpose };
+	payload = JSON.stringify(normalized, null, 2);
+	if (Buffer.byteLength(payload, "utf-8") <= maxBytes) {
+		return { entry: normalized, payload, truncated: trimmedPurpose.length < entry.purpose.length };
 	}
 	throw new Error(`Registry entry exceeds ${maxBytes} byte limit`);
 }
@@ -516,7 +526,7 @@ export class ComsRegistry {
 		return found;
 	}
 
-	writeEntryAtomic(entry: RegistryEntry, project: string, maxBytes = MAX_REGISTRY_ENTRY_BYTES): string {
+	writeEntryAtomic(entry: RegistryEntry, project: string, purposeHeadroomBytes = 0): string {
 		if (!resolveSafeProjectDir(this.projectsDir(), project)) {
 			throw new Error(`Invalid project: ${project}`);
 		}
@@ -524,7 +534,7 @@ export class ComsRegistry {
 		fs.mkdirSync(dir, { recursive: true });
 		const final = this.registryFilePath(project, entry.coms_session_id);
 		const tmp = `${final}.tmp`;
-		const { entry: fitted, payload, truncated } = fitRegistryEntry(entry, maxBytes);
+		const { entry: fitted, payload, truncated } = fitRegistryEntry(entry, MAX_REGISTRY_ENTRY_BYTES, purposeHeadroomBytes);
 		if (truncated) {
 			log.warn("coms_registry_entry_purpose_truncated", {
 				project,
@@ -538,8 +548,8 @@ export class ComsRegistry {
 		return final;
 	}
 
-	/** Byte budget reserved at startup so subsequent live-heartbeat fields fit without re-truncating. */
-	static readonly STARTUP_ENTRY_MAX_BYTES = MAX_REGISTRY_ENTRY_BYTES - LIVE_REGISTRY_HEADROOM_BYTES;
+	/** Soft purpose headroom reserved at startup so live heartbeat/workload fields fit without re-truncating. */
+	static readonly STARTUP_PURPOSE_HEADROOM_BYTES = LIVE_REGISTRY_HEADROOM_BYTES;
 
 	removeEntry(project: string, sessionId: string): void {
 		try {
