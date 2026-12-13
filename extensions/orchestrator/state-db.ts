@@ -234,6 +234,78 @@ function initSchema(db: DatabaseSync, dbPath: string): void {
 
 // ── Handle Lifecycle ───────────────────────────────────────────────────────
 
+const SQLITE_BUSY_ERRCODE = 5;
+const SQLITE_LOCKED_ERRCODE = 6;
+const busyWaitBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function isSqliteBusyError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { errcode?: unknown; message?: unknown };
+  if (rec.errcode === SQLITE_BUSY_ERRCODE || rec.errcode === SQLITE_LOCKED_ERRCODE) return true;
+  const msg = typeof rec.message === "string" ? rec.message.toLowerCase() : "";
+  return msg.includes("database is locked") || msg.includes("database table is locked");
+}
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(busyWaitBuffer, 0, 0, Math.max(1, ms));
+}
+
+/**
+ * Enable WAL mode with bounded jittered retry on `SQLITE_BUSY`.
+ *
+ * SQLite's `PRAGMA journal_mode = WAL` upgrades SHARED -> EXCLUSIVE on a brand-new
+ * database; when multiple processes open the DB simultaneously, SQLite detects a
+ * lock-upgrade deadlock and returns `SQLITE_BUSY` immediately without invoking
+ * `busy_timeout` (or returns `"delete"` without switching).
+ */
+function enableWalModeWithRetry(db: DatabaseSync, dbPath: string): void {
+  const deadline = Date.now() + STATE_DB_BUSY_TIMEOUT_MS;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      const remainingMs = Math.max(1, deadline - Date.now());
+      // Keep per-attempt SQLite busy wait bounded so total WAL setup shares one
+      // STATE_DB_BUSY_TIMEOUT_MS deadline instead of multiplying busy_timeout per attempt.
+      db.exec(`PRAGMA busy_timeout = ${Math.min(remainingMs, 100)};`);
+      try {
+        const current = db.prepare("PRAGMA journal_mode;").get() as { journal_mode?: string } | undefined;
+        if (current?.journal_mode?.toLowerCase() === "wal") return;
+        const switched = db.prepare("PRAGMA journal_mode = WAL;").get() as { journal_mode?: string } | undefined;
+        if (switched?.journal_mode?.toLowerCase() === "wal") return;
+        const leftAfter = deadline - Date.now();
+        if (leftAfter <= 0) {
+          log.warn("state_db_wal_mode_unchanged", {
+            path: dbPath,
+            mode: switched?.journal_mode ?? "unknown",
+          });
+          return;
+        }
+        const delayMs = Math.min(leftAfter, 250, 10 * (attempt + 1) + Math.floor(Math.random() * 15));
+        log.debug("state_db_wal_mode_retry", {
+          path: dbPath,
+          attempt: attempt + 1,
+          mode: switched?.journal_mode ?? "unknown",
+          delayMs,
+        });
+        sleepSyncMs(delayMs);
+      } catch (err) {
+        const leftAfter = deadline - Date.now();
+        if (!isSqliteBusyError(err) || leftAfter <= 0) {
+          throw err;
+        }
+        const delayMs = Math.min(leftAfter, 250, 10 * (attempt + 1) + Math.floor(Math.random() * 15));
+        log.debug("state_db_wal_pragma_busy_retry", { path: dbPath, attempt: attempt + 1, delayMs });
+        sleepSyncMs(delayMs);
+      }
+    }
+  } finally {
+    try {
+      db.exec(`PRAGMA busy_timeout = ${STATE_DB_BUSY_TIMEOUT_MS};`);
+    } catch {
+      /* ignore restore failure on closed/errored handle */
+    }
+  }
+}
+
 function getOrOpenStateDb(dbPath: string): CachedStateDb {
   const absPath = resolve(dbPath);
   const existing = dbCache.get(absPath);
@@ -256,7 +328,7 @@ function getOrOpenStateDb(dbPath: string): CachedStateDb {
   const db = new DatabaseSync(absPath, { timeout: STATE_DB_BUSY_TIMEOUT_MS });
   try {
     db.exec(`PRAGMA busy_timeout = ${STATE_DB_BUSY_TIMEOUT_MS};`);
-    db.exec("PRAGMA journal_mode = WAL;");
+    enableWalModeWithRetry(db, absPath);
     db.exec("PRAGMA synchronous = NORMAL;");
     initSchema(db, absPath);
   } catch (err) {
