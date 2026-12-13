@@ -2389,7 +2389,7 @@ export function stripHeredocBodiesPreservingOpeners(
       rawLine = "";
       const bodies: string[][] = pending.map(() => []);
       const { next, closed } = skipHeredocBody(script, i + 1, pending, {
-        stripCr: true,
+        stripCr: !pending.some((h) => h.delim.endsWith("\r")),
         onBodyLine: (line, hIdx) => {
           bodies[hIdx]!.push(line);
         },
@@ -2803,7 +2803,8 @@ function bashWritesToPathInternal(
     }
 
     const decoded = preprocessAnsiCQuotes(command);
-    const { stripped: withoutHeredocs, expandedSubs } = stripHeredocBodiesPreservingOpeners(decoded);
+    const { stripped, expandedSubs, unclosed } = stripHeredocBodiesPreservingOpeners(decoded);
+    const withoutHeredocs = unclosed ? decoded : stripped;
     for (const sub of expandedSubs) {
       pendingScripts.push({ command: sub, maskedCommand: maskQuotedRegions(sub) });
     }
