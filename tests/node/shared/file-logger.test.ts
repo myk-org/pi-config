@@ -57,6 +57,7 @@ describe("file-logger", () => {
     }
     delete process.env.__PI_CONFIG_SESSION_ID;
     delete (globalThis as any).__piConfigSessionId;
+    delete (globalThis as any).__piConfigPendingLogLines;
     if (originals.PI_LOG_TEST_LOGGER_INFO === undefined) delete process.env.PI_LOG_TEST_LOGGER_INFO;
     else process.env.PI_LOG_TEST_LOGGER_INFO = originals.PI_LOG_TEST_LOGGER_INFO;
     if (originals.PI_LOG_TEST_LOGGER_ERR === undefined) delete process.env.PI_LOG_TEST_LOGGER_ERR;
@@ -782,5 +783,195 @@ describe("file-logger", () => {
       if (prev === undefined) delete process.env[envKey];
       else process.env[envKey] = prev;
     }
+  });
+
+  it("flushes pre-session buffered logs across separate module instances without loss or duplication (#1759)", async () => {
+    tmpHome = makeTempDir("pi-file-log-cross-inst-");
+    process.env.HOME = tmpHome;
+    process.env.USERPROFILE = tmpHome;
+    delete process.env.__PI_CONFIG_SESSION_ID;
+    delete process.env.__PI_PARENT_SESSION_ID;
+    delete (globalThis as any).__piConfigSessionId;
+
+    const stamp = Date.now();
+    const instA = await import(`../../../extensions/shared/file-logger.ts?inst=a-${stamp}`);
+    const instB = await import(`../../../extensions/shared/file-logger.ts?inst=b-${stamp}`);
+    assert.notEqual(instA, instB, "query-string imports must produce distinct module instances");
+
+    instA.setLogLevelPin("coms", "info");
+    instB.setLogLevelPin("coms", "info");
+    try {
+      // Instance A logs startup lines before any session ID is set
+      assert.equal(instA.fileLog("coms", "warn", "coms", "startup-first"), true);
+      assert.equal(instA.fileLog("coms", "info", "coms", "startup-second"), true);
+      assert.equal(instA.getPiLogPath("coms"), null);
+
+      // Instance B sets the session ID — must immediately flush Instance A's buffered lines in order
+      instB.setGlobalSessionId("cross-inst-sid");
+      const logPath = instA.getPiLogPath("coms");
+      assert.equal(logPath, join(tmpHome, ".pi", "logs", "coms", "cross-inst-sid", "main.log"));
+      const afterFlush = readFileSync(logPath!, "utf-8").trimEnd().split("\n");
+      assert.equal(afterFlush.length, 2);
+      assert.match(afterFlush[0]!, /\[warn\] \[coms\] startup-first$/);
+      assert.match(afterFlush[1]!, /\[info\] \[coms\] startup-second$/);
+
+      // Subsequent writes from Instance A and Instance B append cleanly without duplicating buffered lines
+      assert.equal(instA.fileLog("coms", "info", "coms", "after-session-a"), true);
+      assert.equal(instB.fileLog("coms", "info", "coms", "after-session-b"), true);
+      const finalLines = readFileSync(logPath!, "utf-8").trimEnd().split("\n");
+      assert.equal(finalLines.length, 4);
+      assert.match(finalLines[0]!, /startup-first$/);
+      assert.match(finalLines[1]!, /startup-second$/);
+      assert.match(finalLines[2]!, /after-session-a$/);
+      assert.match(finalLines[3]!, /after-session-b$/);
+    } finally {
+      instA.setLogLevelPin("coms", null);
+      instB.setLogLevelPin("coms", null);
+    }
+  });
+
+  it("drains pre-session buffered logs in writeFileLogLine when session ID is set directly on globalThis (#1759)", async () => {
+    tmpHome = makeTempDir("pi-file-log-direct-sid-");
+    process.env.HOME = tmpHome;
+    process.env.USERPROFILE = tmpHome;
+    delete process.env.__PI_CONFIG_SESSION_ID;
+    delete process.env.__PI_PARENT_SESSION_ID;
+    delete (globalThis as any).__piConfigSessionId;
+
+    const stamp = Date.now();
+    const instA = await import(`../../../extensions/shared/file-logger.ts?direct=a-${stamp}`);
+    const instB = await import(`../../../extensions/shared/file-logger.ts?direct=b-${stamp}`);
+
+    instA.setLogLevelPin("coms", "info");
+    instB.setLogLevelPin("coms", "info");
+    try {
+      assert.equal(instA.fileLog("coms", "warn", "coms", "buffered-before-direct-sid"), true);
+      (globalThis as any).__piConfigSessionId = "direct-global-sid";
+
+      assert.equal(instB.fileLog("coms", "info", "coms", "written-after-direct-sid"), true);
+      const logPath = instA.getPiLogPath("coms")!;
+      const lines = readFileSync(logPath, "utf-8").trimEnd().split("\n");
+      assert.equal(lines.length, 2);
+      assert.match(lines[0]!, /buffered-before-direct-sid$/);
+      assert.match(lines[1]!, /written-after-direct-sid$/);
+    } finally {
+      instA.setLogLevelPin("coms", null);
+      instB.setLogLevelPin("coms", null);
+    }
+  });
+
+  it("preserves pre-session log file prefix across module instances when flushing (#1759)", async () => {
+    tmpHome = makeTempDir("pi-file-log-prefix-inst-");
+    process.env.HOME = tmpHome;
+    process.env.USERPROFILE = tmpHome;
+    delete process.env.__PI_CONFIG_SESSION_ID;
+    delete process.env.__PI_PARENT_SESSION_ID;
+    delete (globalThis as any).__piConfigSessionId;
+
+    const stamp = Date.now();
+    const instA = await import(`../../../extensions/shared/file-logger.ts?prefix=a-${stamp}`);
+    const instB = await import(`../../../extensions/shared/file-logger.ts?prefix=b-${stamp}`);
+
+    instA.setLogLevelPin("coms", "info");
+    try {
+      assert.equal(instA.fileLog("coms", "warn", "coms", "early-before-prefix"), true);
+      instA.setLogFilePrefix("coms", "peer-alpha");
+      assert.equal(instA.fileLog("coms", "info", "coms", "boot-with-prefix"), true);
+      instB.setGlobalSessionId("prefix-sid");
+
+      const prefixedPath = join(tmpHome, ".pi", "logs", "coms", "prefix-sid", "peer-alpha-main.log");
+      const unprefixedPath = join(tmpHome, ".pi", "logs", "coms", "prefix-sid", "main.log");
+      assert.equal(existsSync(prefixedPath), true);
+      assert.equal(existsSync(unprefixedPath), false);
+      const lines = readFileSync(prefixedPath, "utf-8").trimEnd().split("\n");
+      assert.equal(lines.length, 2);
+      assert.match(lines[0]!, /early-before-prefix$/);
+      assert.match(lines[1]!, /boot-with-prefix$/);
+    } finally {
+      instA.setLogLevelPin("coms", null);
+    }
+  });
+
+  it("does not leak previous peer filename prefix into a freshly reloaded module instance (#1759)", async () => {
+    tmpHome = makeTempDir("pi-file-log-reload-prefix-");
+    process.env.HOME = tmpHome;
+    process.env.USERPROFILE = tmpHome;
+    delete process.env.__PI_CONFIG_SESSION_ID;
+    delete process.env.__PI_PARENT_SESSION_ID;
+    delete (globalThis as any).__piConfigSessionId;
+
+    const stamp = Date.now();
+    const instOld = await import(`../../../extensions/shared/file-logger.ts?reload=old-${stamp}`);
+    const instReloaded = await import(`../../../extensions/shared/file-logger.ts?reload=new-${stamp}`);
+
+    instOld.setLogLevelPin("coms", "info");
+    instReloaded.setLogLevelPin("coms", "info");
+    try {
+      instOld.setGlobalSessionId("reload-prefix-sid");
+      instOld.setLogFilePrefix("coms", "peer-old");
+      assert.equal(instOld.fileLog("coms", "info", "coms", "old-peer-boot"), true);
+
+      // Fresh instance after /reload writes pre-boot startup log before naming itself
+      assert.equal(instReloaded.fileLog("coms", "info", "coms", "new-peer-pre-boot"), true);
+      instReloaded.setLogFilePrefix("coms", "peer-new");
+      assert.equal(instReloaded.fileLog("coms", "info", "coms", "new-peer-post-boot"), true);
+
+      const oldPath = join(tmpHome, ".pi", "logs", "coms", "reload-prefix-sid", "peer-old-main.log");
+      const newPath = join(tmpHome, ".pi", "logs", "coms", "reload-prefix-sid", "peer-new-main.log");
+      const mainPath = join(tmpHome, ".pi", "logs", "coms", "reload-prefix-sid", "main.log");
+      assert.equal(existsSync(mainPath), false, "main.log must be migrated to peer-new-main.log");
+      const oldLines = readFileSync(oldPath, "utf-8").trimEnd().split("\n");
+      assert.equal(oldLines.length, 1);
+      assert.match(oldLines[0]!, /old-peer-boot$/);
+      const newLines = readFileSync(newPath, "utf-8").trimEnd().split("\n");
+      assert.equal(newLines.length, 2);
+      assert.match(newLines[0]!, /new-peer-pre-boot$/);
+      assert.match(newLines[1]!, /new-peer-post-boot$/);
+    } finally {
+      instOld.setLogLevelPin("coms", null);
+      instReloaded.setLogLevelPin("coms", null);
+    }
+  });
+
+  it("evicts oldest pre-session lines when exceeding MAX_PENDING_LOG_LINES (#1759)", async () => {
+    tmpHome = makeTempDir("pi-file-log-cap-");
+    process.env.HOME = tmpHome;
+    process.env.USERPROFILE = tmpHome;
+    delete process.env.__PI_CONFIG_SESSION_ID;
+    delete process.env.__PI_PARENT_SESSION_ID;
+    delete (globalThis as any).__piConfigSessionId;
+
+    const stamp = Date.now();
+    const instA = await import(`../../../extensions/shared/file-logger.ts?cap=a-${stamp}`);
+    const instB = await import(`../../../extensions/shared/file-logger.ts?cap=b-${stamp}`);
+
+    const total = instA.MAX_PENDING_LOG_LINES + 5;
+    for (let i = 0; i < total; i++) {
+      assert.equal(instA.writeFileLogLine("coms", `2026-01-01T00:00:00.000Z [info] [coms] line-${i}\n`), true);
+    }
+    instB.setGlobalSessionId("cap-sid");
+    const capLogPath = instA.getPiLogPath("coms")!;
+    const capLines = readFileSync(capLogPath, "utf-8").trimEnd().split("\n");
+    assert.equal(capLines.length, instA.MAX_PENDING_LOG_LINES);
+    assert.match(capLines[0]!, /line-5$/);
+    assert.match(capLines[capLines.length - 1]!, new RegExp(`line-${total - 1}$`));
+  });
+
+  it("clearPendingLogLines discards buffered pre-session lines across module instances (#1759)", async () => {
+    tmpHome = makeTempDir("pi-file-log-clear-");
+    process.env.HOME = tmpHome;
+    process.env.USERPROFILE = tmpHome;
+    delete process.env.__PI_CONFIG_SESSION_ID;
+    delete process.env.__PI_PARENT_SESSION_ID;
+    delete (globalThis as any).__piConfigSessionId;
+
+    const stamp = Date.now();
+    const instA = await import(`../../../extensions/shared/file-logger.ts?clear=a-${stamp}`);
+    const instB = await import(`../../../extensions/shared/file-logger.ts?clear=b-${stamp}`);
+
+    assert.equal(instA.writeFileLogLine("coms", "2026-01-01T00:00:00.000Z [info] [coms] should-be-cleared\n"), true);
+    instB.clearPendingLogLines();
+    instB.setGlobalSessionId("cleared-sid");
+    assert.equal(existsSync(instA.getPiLogPath("coms")!), false);
   });
 });
