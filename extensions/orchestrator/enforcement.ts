@@ -50,6 +50,7 @@ import {
   loadRestrictedFolders,
   normalizeToolPath,
 } from "./restricted-folders.js";
+import { skillsFromCommands } from "./skill-maintenance.js";
 import { getProjectStateDbPath } from "./state-db.js";
 import { evaluateToolPermissions, forgetToolHostApprovals } from "./tool-permissions.js";
 import { resolveWorktreeRoot } from "./utils.js";
@@ -334,12 +335,23 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     // Working-directory boundary guard (`outside_cwd_access`, issue #1732).
     // Runs strictly AFTER restricted_folders and BEFORE tool_permissions so user tool rules can never weaken it.
     if (eventToolName) {
+      let loadedSkillPaths: string[] | undefined;
+      if (eventToolName === "read" && typeof pi.getCommands === "function") {
+        try {
+          loadedSkillPaths = skillsFromCommands(pi.getCommands()).map((s) => s.filePath);
+        } catch (err) {
+          log.warn("cwd_boundary_loaded_skills_lookup_failed", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
       const cwdBoundaryDecision = await evaluateCwdBoundaryAccess({
         toolName: eventToolName,
         input: toolPermInput,
         cwd: ctx.cwd,
         toolCallId: typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null,
         sessionId: sessionIdOf(ctx),
+        loadedSkillPaths,
         ui,
       });
       if (cwdBoundaryDecision) return withAfkDeferredNote(cwdBoundaryDecision);

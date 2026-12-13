@@ -14,9 +14,9 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLogger, type Logger } from "../shared/logger.js";
 import {
@@ -69,6 +69,8 @@ export interface EvaluateCwdBoundaryInput {
   boundaryRoot?: string;
   /** Optional explicit allowlists override for unit tests (defaults to settings layers). */
   allowlists?: OutsideCwdAllowlists;
+  /** Optional list of skill file paths actually loaded by Pi (`pi.getCommands()` / `skillsFromCommands`). */
+  loadedSkillPaths?: readonly string[];
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   log?: Logger;
@@ -620,76 +622,36 @@ const PI_CONFIG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", ".
 const PI_BASH_SPILL_LOG_RE = /^\/tmp\/pi-bash-[^/]+\.log$/;
 const SAFE_DEV_PATH_RE = /^\/dev\/(null|stdin|stdout|stderr|zero|urandom|random|fd\/\d+)$/;
 
-const MAX_SKILL_FRONTMATTER_BYTES = 8192;
-
 /**
- * True when `filePath` starts with YAML frontmatter containing a non-empty `description`
- * (the exact condition Pi's skill loader requires before advertising a skill file).
+ * True when a symlinked terminal file under a skill root matches a skill path actually
+ * loaded by Pi (from `pi.getCommands()` / `skillsFromCommands`), verifying both its
+ * location and canonical target so unloaded external files never bypass the guard (#1753).
  */
-function hasSkillFrontmatter(filePath: string): boolean {
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, "r");
-    const buf = Buffer.allocUnsafe(MAX_SKILL_FRONTMATTER_BYTES);
-    const bytesRead = readSync(fd, buf, 0, MAX_SKILL_FRONTMATTER_BYTES, 0);
-    if (bytesRead <= 0) return false;
-    const raw = buf.toString("utf8", 0, bytesRead).replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-    if (!raw.startsWith("---\n")) return false;
-    const endIdx = raw.indexOf("\n---", 4);
-    if (endIdx === -1) return false;
-    const afterEnd = raw[endIdx + 4];
-    if (afterEnd !== undefined && afterEnd !== "\n" && afterEnd !== " " && afterEnd !== "\t") return false;
-    const lines = raw.slice(4, endIdx).split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      const match = /^description[ \t]*:[ \t]*(.*)$/.exec(lines[i]!);
-      if (!match) continue;
-      const value = match[1]!.trim();
-      if (value === "" || /^[|>][+-]?$/.test(value)) {
-        for (let j = i + 1; j < lines.length; j++) {
-          const next = lines[j]!;
-          if (next.trim() === "") continue;
-          if (/^[ \t]+/.test(next)) return next.trim().length > 0;
-          break;
-        }
-        return false;
+function isLoadedSkillFile(
+  lexicalAbs: string,
+  canonicalTarget: string,
+  baseCwd: string,
+  homeDir: string,
+  loadedSkillPaths?: readonly string[],
+): boolean {
+  if (!loadedSkillPaths || loadedSkillPaths.length === 0) return false;
+  const reqBase = basename(lexicalAbs);
+  const reqParentCanon = resolveCanonicalPath(dirname(lexicalAbs), baseCwd, homeDir);
+  for (const rawSkillPath of loadedSkillPaths) {
+    if (typeof rawSkillPath !== "string" || rawSkillPath.trim() === "") continue;
+    const loadedLexical = resolve(baseCwd, expandHomePath(rawSkillPath, homeDir));
+    if (basename(loadedLexical) !== reqBase) continue;
+    if (resolveCanonicalPath(dirname(loadedLexical), baseCwd, homeDir) !== reqParentCanon) continue;
+    try {
+      if (!statSync(canonicalTarget).isFile()) continue;
+      if (resolveCanonicalPath(loadedLexical, baseCwd, homeDir) === canonicalTarget) {
+        return true;
       }
-      const unquoted =
-        (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
-        (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
-          ? value.slice(1, -1).trim()
-          : value;
-      return unquoted.length > 0 && unquoted !== "null" && unquoted !== "~";
-    }
-    return false;
-  } catch {
-    return false;
-  } finally {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close errors
-      }
+    } catch {
+      continue;
     }
   }
-}
-
-/**
- * True when a symlinked terminal file inside a skill root matches an advertised Pi skill file:
- * - `SKILL.md` inside a skill root or subdirectory, or
- * - a direct `.md` child of the skill root (`depth === 1`),
- * whose canonical target is a regular file with valid skill frontmatter (`description`).
- */
-function isAdvertisedSkillFile(canonTarget: string, part: string, depth: number): boolean {
-  const isDeclaredSkillFile = part === "SKILL.md";
-  const isRootMarkdownSkill = depth === 1 && part.endsWith(".md");
-  if (!isDeclaredSkillFile && !isRootMarkdownSkill) return false;
-  try {
-    if (!statSync(canonTarget).isFile()) return false;
-    return hasSkillFrontmatter(canonTarget);
-  } catch {
-    return false;
-  }
+  return false;
 }
 
 function hasSkillManifest(dirPath: string): boolean {
@@ -729,6 +691,7 @@ export function isReadOnlyPiInternalPath(
   homeDir = homedir(),
   rawCleanPath?: string,
   cwd?: string,
+  loadedSkillPaths?: readonly string[],
 ): boolean {
   if (PI_BASH_SPILL_LOG_RE.test(canonicalTarget)) return true;
 
@@ -813,7 +776,9 @@ export function isReadOnlyPiInternalPath(
             const allowedDir =
               isSkillDirectory(canonLink, baseCwd, homeDir) && isPathInsideFolder(canonicalTarget, canonLink);
             const allowedFile =
-              isTerminal && canonicalTarget === canonLink && isAdvertisedSkillFile(canonLink, part, parts.length);
+              isTerminal &&
+              canonicalTarget === canonLink &&
+              isLoadedSkillFile(lexicalAbs, canonicalTarget, baseCwd, homeDir, loadedSkillPaths);
             if (allowedDir || allowedFile) {
               defaultLog.debug("read_only_symlinked_skill_allowed", {
                 skillRoot,
@@ -2354,6 +2319,7 @@ function collectOutsideTargets(
   allowlists: OutsideCwdAllowlists,
   env: NodeJS.ProcessEnv,
   homeDir: string,
+  loadedSkillPaths?: readonly string[],
 ): { outside: OutsideTarget[]; unresolved: Array<{ raw: string; reason: string }> } {
   const outside: OutsideTarget[] = [];
   const unresolved: Array<{ raw: string; reason: string }> = [];
@@ -2365,7 +2331,7 @@ function collectOutsideTargets(
     if (isPathInsideFolder(canon, boundaryRoot)) return;
     const escapingSymlink = findEscapingSymlinkInCwd(clean, cwd, boundaryRoot, homeDir);
     if (isAllowedByOutsideAllowlists(canon, escapingSymlink, allowlists, cwd, boundaryRoot, homeDir)) return;
-    if (allowPiInternalRead && isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd)) return;
+    if (allowPiInternalRead && isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd, loadedSkillPaths)) return;
     outside.push({ rawTarget: rawPath, canonicalTarget: canon, isDirectoryHint, escapingSymlink });
   };
 
@@ -2474,6 +2440,7 @@ export async function evaluateCwdBoundaryAccess(
     allowlists,
     env,
     homeDir,
+    opts.loadedSkillPaths,
   );
 
   if (outside.length === 0 && unresolved.length === 0) return undefined;

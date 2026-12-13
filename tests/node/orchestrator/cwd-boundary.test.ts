@@ -807,13 +807,14 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
     );
   });
 
-  it("allows read of a symlinked SKILL.md file with valid skill frontmatter", async () => {
+  it("allows read of a Pi-loaded symlinked SKILL.md file", async () => {
     const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
     const externalFile = join(dir, "external", "linked-file.md");
     writeFileSync(externalFile, "---\nname: linked-file\ndescription: Linked skill file\n---\n# Linked\n");
     const skillDir = join(home, ".agents", "skills", "linked-file");
     mkdirSync(skillDir, { recursive: true });
-    symlinkSync(externalFile, join(skillDir, "SKILL.md"));
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
 
     assert.equal(
       await evaluateCwdBoundaryAccess({
@@ -822,17 +823,19 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
         cwd: repo,
         mode: "deny",
         homeDir: home,
+        loadedSkillPaths: [linkPath],
         env,
       }),
       undefined,
     );
   });
 
-  it("allows read of a symlinked root markdown skill file with valid skill frontmatter", async () => {
+  it("allows read of a Pi-loaded symlinked root markdown skill file", async () => {
     const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
     const externalFile = join(dir, "external", "quick.md");
-    writeFileSync(externalFile, "---\nname: quick\ndescription: >\n  Quick standalone skill\n---\n# Quick\n");
-    symlinkSync(externalFile, join(home, ".agents", "skills", "quick.md"));
+    writeFileSync(externalFile, "---\nname: quick\ndescription: Quick standalone skill\n---\n# Quick\n");
+    const linkPath = join(home, ".agents", "skills", "quick.md");
+    symlinkSync(externalFile, linkPath);
 
     assert.equal(
       await evaluateCwdBoundaryAccess({
@@ -841,47 +844,84 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
         cwd: repo,
         mode: "deny",
         homeDir: home,
+        loadedSkillPaths: [linkPath],
         env,
       }),
       undefined,
     );
   });
 
-  it("blocks symlinked markdown files lacking valid skill frontmatter or placed in subdirectories", async () => {
+  it("blocks unloaded symlinked skill files even with frontmatter-like text", async () => {
     const { dir, home, repo, sibling, env } = setupSymlinkedIndividualSkills();
-    // 1. Symlinked SKILL.md pointing to a file without skill frontmatter
+    // 1. Symlinked SKILL.md with non-string YAML description (rejected by Pi's loader)
+    const badYamlFile = join(dir, "external", "bad-yaml.md");
+    writeFileSync(badYamlFile, "---\nname: bad-yaml\ndescription: 123\n---\n# Not loaded\n");
+    const badYamlDir = join(home, ".agents", "skills", "bad-yaml");
+    mkdirSync(badYamlDir, { recursive: true });
+    symlinkSync(badYamlFile, join(badYamlDir, "SKILL.md"));
+    // 2. Symlinked SKILL.md pointing to plain secret file
     const noFmSkillDir = join(home, ".agents", "skills", "no-fm");
     mkdirSync(noFmSkillDir, { recursive: true });
     symlinkSync(join(sibling, "secret.txt"), join(noFmSkillDir, "SKILL.md"));
-    // 2. Root .md symlink without skill frontmatter
+    // 3. Unloaded root .md symlink
     symlinkSync(join(sibling, "secret.txt"), join(home, ".agents", "skills", "notes.md"));
-    // 3. Non-SKILL.md symlink inside a subdirectory (even with frontmatter — Pi only loads root .md or SKILL.md)
-    const externalValid = join(dir, "external", "sub-doc.md");
-    writeFileSync(externalValid, "---\nname: sub-doc\ndescription: Not advertised\n---\n# Sub\n");
-    const subDir = join(home, ".agents", "skills", "sub");
-    mkdirSync(subDir, { recursive: true });
-    symlinkSync(externalValid, join(subDir, "sub-doc.md"));
 
     for (const target of [
+      "~/.agents/skills/bad-yaml/SKILL.md",
       "~/.agents/skills/no-fm/SKILL.md",
       "~/.agents/skills/notes.md",
-      "~/.agents/skills/sub/sub-doc.md",
     ]) {
       assert.equal(
-        (await evaluateCwdBoundaryAccess({ toolName: "read", input: { path: target }, cwd: repo, mode: "deny", homeDir: home, env }))?.block,
+        (
+          await evaluateCwdBoundaryAccess({
+            toolName: "read",
+            input: { path: target },
+            cwd: repo,
+            mode: "deny",
+            homeDir: home,
+            loadedSkillPaths: [],
+            env,
+          })
+        )?.block,
         true,
-        `${target} must be blocked`,
+        `unloaded symlink ${target} must be blocked`,
       );
     }
   });
 
-  it("blocks write or edit on a symlinked SKILL.md file", async () => {
+  it("blocks direct read of a Pi-loaded symlinked skill file target outside skill roots", async () => {
+    const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
+    const externalFile = join(dir, "external", "direct-linked.md");
+    writeFileSync(externalFile, "---\nname: direct-linked\ndescription: Linked skill\n---\n# Linked\n");
+    const skillDir = join(home, ".agents", "skills", "direct-linked");
+    mkdirSync(skillDir, { recursive: true });
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
+
+    assert.equal(
+      (
+        await evaluateCwdBoundaryAccess({
+          toolName: "read",
+          input: { path: externalFile },
+          cwd: repo,
+          mode: "deny",
+          homeDir: home,
+          loadedSkillPaths: [linkPath],
+          env,
+        })
+      )?.block,
+      true,
+    );
+  });
+
+  it("blocks write or edit on a Pi-loaded symlinked SKILL.md file", async () => {
     const { dir, home, repo, env } = setupSymlinkedIndividualSkills();
     const externalFile = join(dir, "external", "ro-skill.md");
     writeFileSync(externalFile, "---\nname: ro-skill\ndescription: Read-only skill\n---\n# RO\n");
     const skillDir = join(home, ".agents", "skills", "ro-skill");
     mkdirSync(skillDir, { recursive: true });
-    symlinkSync(externalFile, join(skillDir, "SKILL.md"));
+    const linkPath = join(skillDir, "SKILL.md");
+    symlinkSync(externalFile, linkPath);
 
     for (const toolName of ["write", "edit"] as const) {
       assert.equal(
@@ -892,6 +932,7 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
             cwd: repo,
             mode: "deny",
             homeDir: home,
+            loadedSkillPaths: [linkPath],
             env,
           })
         )?.block,
