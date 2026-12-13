@@ -482,15 +482,28 @@ describe("state-db: review-state fail-closed resilience, bash commit-gate, concu
     // Concurrent resetReviewState + markNeedsReview keeps marker consistent with final DB status
     const cMarker = trackTempDir("state-db-marker-race-");
     const modPath = join(import.meta.dirname, "../../../extensions/orchestrator/pi-config-review-state.ts");
-    const runFn = (fn: string) => new Promise<void>((res, rej) => {
+    const runFn = (fn: string, dirPath = cMarker) => new Promise<void>((res, rej) => {
       const ch = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
-        `import { ${fn} } from ${JSON.stringify(modPath)}; for (let i = 0; i < 6; i++) ${fn}(process.argv[1]);`, cMarker], { stdio: ["ignore", "pipe", "pipe"] });
+        `import { ${fn} } from ${JSON.stringify(modPath)}; for (let i = 0; i < 6; i++) ${fn}(process.argv[1]);`, dirPath], { stdio: ["ignore", "pipe", "pipe"] });
       let err = "";
       ch.stderr.on("data", (d) => { err += String(d); });
       ch.on("exit", (c) => c === 0 ? res() : rej(new Error(err)));
     });
     await Promise.all([runFn("resetReviewState"), runFn("markNeedsReview")]);
     assert.equal(existsSync(join(cMarker, ".pi", "run", "review-tracked")), readReviewState(cMarker).status !== "none");
+
+    // Cold-open multi-process WAL race: 6 processes simultaneously creating a brand-new DB
+    // must not fail with SQLITE_BUSY during `PRAGMA journal_mode = WAL`.
+    const coldDir = trackTempDir("state-db-cold-wal-race-");
+    await Promise.all([
+      runFn("markNeedsReview", coldDir),
+      runFn("resetReviewState", coldDir),
+      runFn("markNeedsReview", coldDir),
+      runFn("resetReviewState", coldDir),
+      runFn("markNeedsReview", coldDir),
+      runFn("resetReviewState", coldDir),
+    ]);
+    assert.equal(existsSync(join(coldDir, ".pi", "run", "review-tracked")), readReviewState(coldDir).status !== "none");
   });
 
   it("isolates pi-config-review-state per git worktree while sharing memory-scoring via main checkout state.db", () => {
