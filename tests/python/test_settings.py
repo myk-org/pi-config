@@ -104,6 +104,36 @@ def test_settings_file_with_comments_still_parses(_isolated_settings: Path) -> N
     assert get_setting("coms_max_hops", cwd=_isolated_settings) == 7
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # commentjson/lark UnexpectedToken with token context
+        '{"internal_operations_model": "secret-token-value" "bad": 1}',
+        # commentjson ValueError('Unable to parse text', text) embedding the whole payload
+        "{bad_secret_token_value",
+    ],
+)
+def test_malformed_settings_debug_logs_omit_file_values(
+    _isolated_settings: Path,
+    caplog: pytest.LogCaptureFixture,
+    raw: str,
+) -> None:
+    """Parse-failure debug logs must never leak raw file values or tracebacks (Qodo #1766)."""
+    pi_dir = _isolated_settings / ".pi"
+    pi_dir.mkdir()
+    (pi_dir / "pi-config-settings.json").write_text(raw, encoding="utf-8")
+
+    with caplog.at_level(logging.DEBUG, logger="myk_pi_tools.settings.commands"):
+        assert get_setting("dco", cwd=_isolated_settings) is False
+
+    assert "settings_file_parse_failed" in caplog.text
+    assert "secret-token-value" not in caplog.text
+    assert "bad_secret_token_value" not in caplog.text
+    failed = [r for r in caplog.records if "settings_file_parse_failed" in r.getMessage()]
+    assert failed
+    assert all(r.exc_info is None for r in failed)
+
+
 def test_legacy_jsonc_settings_file_is_ignored(_isolated_settings: Path) -> None:
     pi_dir = _isolated_settings / ".pi"
     pi_dir.mkdir()

@@ -169,8 +169,9 @@ def _loads_commentjson(text: str) -> Any:
 
     try:
         return commentjson.loads(text)
-    except (commentjson.JSONLibraryException, commentjson.ParserException, LarkError) as exc:
-        raise ValueError("commentjson parse failed") from exc
+    except (ValueError, commentjson.JSONLibraryException, commentjson.ParserException, LarkError) as exc:
+        # Drop the cause chain so parser diagnostics containing raw file text cannot leak.
+        raise ValueError(f"commentjson parse failed ({type(exc).__name__})") from None
 
 
 def _migrate_legacy_settings(settings_dir: Path, scope: str = "project") -> None:
@@ -587,11 +588,13 @@ def _read_settings_raw(path: Path) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         try:
             raw = _loads_commentjson(text)
-        except (ValueError, RecursionError):
-            log.debug("settings_file_parse_failed path=%s", path, exc_info=True)
+        except (ValueError, RecursionError) as exc:
+            # Log path and error class only — exception args and tracebacks can contain settings values.
+            log.debug("settings_file_parse_failed path=%s error=%s", path, type(exc).__name__)
             return None
-    except (ValueError, RecursionError):
-        log.debug("settings_file_parse_failed path=%s", path, exc_info=True)
+    except (ValueError, RecursionError) as exc:
+        # Log path and error class only — exception args and tracebacks can contain settings values.
+        log.debug("settings_file_parse_failed path=%s error=%s", path, type(exc).__name__)
         return None
     return raw if isinstance(raw, dict) else None
 
