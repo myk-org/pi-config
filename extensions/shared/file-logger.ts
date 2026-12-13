@@ -28,6 +28,7 @@ export type FileLogLevel = "debug" | "info" | "warn" | "error";
 export interface PendingLogLine {
   name: string;
   line: string;
+  prefix?: string;
 }
 
 declare global {
@@ -35,8 +36,6 @@ declare global {
   var __piConfigSessionId: string | undefined;
   /** Pre-session buffered log lines shared across separate `jiti` module instances. */
   var __piConfigPendingLogLines: PendingLogLine[] | undefined;
-  /** Per-logger filename prefixes shared across separate `jiti` module instances. */
-  var __piConfigLogFilePrefixes: Map<string, string> | undefined;
 }
 
 const SESSION_ID_ENV_KEY = "__PI_CONFIG_SESSION_ID";
@@ -50,14 +49,6 @@ function getPendingLogLines(): PendingLogLine[] {
   return g.__piConfigPendingLogLines;
 }
 
-function getLogFilePrefixes(): Map<string, string> {
-  const g = globalThis as typeof globalThis & { __piConfigLogFilePrefixes?: Map<string, string> };
-  if (!(g.__piConfigLogFilePrefixes instanceof Map)) {
-    g.__piConfigLogFilePrefixes = new Map();
-  }
-  return g.__piConfigLogFilePrefixes;
-}
-
 /** Drop buffered pre-session log lines (tests). */
 export function clearPendingLogLines(): void {
   getPendingLogLines().length = 0;
@@ -69,9 +60,9 @@ function flushPendingLogLines(): void {
   if (!(globalThis as any).__piConfigSessionId) return;
   // Drain before writing so re-entrant writes cannot duplicate buffered lines.
   const batch = pending.splice(0, pending.length);
-  for (const { name, line } of batch) {
+  for (const { name, line, prefix } of batch) {
     try {
-      const logPath = getPiLogPath(name);
+      const logPath = resolvePiLogPath(name, prefix);
       if (logPath) writeResolvedLogLine(name, line, logPath);
     } catch (e) {
       recordWriteError(e);
@@ -272,13 +263,12 @@ export function getPiLogsDir(): string {
   return path.join(home, ".pi", "logs");
 }
 
-/** Pure path — no mkdir. Returns null if session ID not yet set. */
-export function getPiLogPath(name: string): string | null {
+function resolvePiLogPath(name: string, prefixOverride?: string): string | null {
   const sid = (globalThis as any).__piConfigSessionId;
   if (!sid) return null;
   const safeSid = sid.replace(/[^a-zA-Z0-9._-]/g, "_");
   const safe = name.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+$/, "_");
-  const prefix = getLogFilePrefixes().get(name);
+  const prefix = prefixOverride ?? logFilePrefixes.get(name);
 
   const parentSid = process.env.__PI_PARENT_SESSION_ID;
   if (parentSid && parentSid !== sid) {
@@ -292,6 +282,13 @@ export function getPiLogPath(name: string): string | null {
   const filename = prefix ? `${prefix}-main.log` : "main.log";
   return path.join(getPiLogsDir(), safe, safeSid, filename);
 }
+
+/** Pure path — no mkdir. Returns null if session ID not yet set. */
+export function getPiLogPath(name: string): string | null {
+  return resolvePiLogPath(name);
+}
+
+const logFilePrefixes: Map<string, string> = new Map();
 
 export function setLogFilePrefix(name: string, prefix: string): void {
   const sid = (globalThis as any).__piConfigSessionId;
@@ -309,7 +306,13 @@ export function setLogFilePrefix(name: string, prefix: string): void {
       }
     } catch {}
   }
-  getLogFilePrefixes().set(name, prefix);
+  // Stamp unprefixed pre-session buffered entries so cross-instance flushes route to this prefix.
+  for (const entry of getPendingLogLines()) {
+    if (entry.name === name && entry.prefix === undefined) {
+      entry.prefix = prefix;
+    }
+  }
+  logFilePrefixes.set(name, prefix);
 }
 
 function recordWriteError(err: unknown): void {
@@ -481,7 +484,8 @@ export function writeFileLogLine(name: string, line: string): boolean {
     if (pending.length >= MAX_PENDING_LOG_LINES) {
       pending.splice(0, pending.length - MAX_PENDING_LOG_LINES + 1);
     }
-    pending.push({ name, line });
+    const prefix = logFilePrefixes.get(name);
+    pending.push(prefix !== undefined ? { name, line, prefix } : { name, line });
     return true;
   }
   flushPendingLogLines();
