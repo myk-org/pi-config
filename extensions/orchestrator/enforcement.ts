@@ -31,9 +31,9 @@ import {
   evaluateCwdBoundaryAccess,
   type LoadedSkillFilePin,
   pinLoadedSkillFiles,
+  renderPinnedSkillReadResult,
   syncExistingOutsideSymlinksToAllowlist,
   verifyLoadedSkillPinTarget,
-  verifyPinnedSkillReadContent,
 } from "./cwd-boundary.js";
 import { executeAction, loadEnforcedEntries, matchBashCommand, matchToolCall } from "./enforcement-rules.js";
 import {
@@ -446,17 +446,11 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     if (resultCallId && pinnedSkillReads.has(resultCallId)) {
       const pin = pinnedSkillReads.get(resultCallId)!;
       pinnedSkillReads.delete(resultCallId);
-      const isErr = (event as any).isError === true;
-      const diskOk = verifyLoadedSkillPinTarget(pin);
-      const contentOk =
-        isErr || verifyPinnedSkillReadContent(pin, (event as any).content, (event as any).input, (event as any).details);
-      if (!diskOk || !contentOk) {
+      if (!verifyLoadedSkillPinTarget(pin)) {
         log.warn("cwd_boundary_pinned_skill_changed_during_read", {
           toolCallId: resultCallId,
           filePath: pin.filePath,
           canonicalTarget: pin.canonicalTarget,
-          diskOk,
-          contentOk,
         });
         return {
           content: [
@@ -469,6 +463,9 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
           isError: true,
         };
       }
+      // Always serve the verified slice directly from pin.contentText and replace details
+      // so no unpinned bytes, digits, or metadata from the disk read can reach the model or PiDash.
+      return renderPinnedSkillReadResult(pin, (event as any).input);
     }
 
     if (process.env.PI_SUBAGENT_CHILD === "1") return;

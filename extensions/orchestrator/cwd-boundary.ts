@@ -706,77 +706,89 @@ export function verifyLoadedSkillPinTarget(pin: LoadedSkillFilePin): boolean {
   return true;
 }
 
-const PI_READ_CONTINUATION_FOOTER_RE =
-  /\n\n\[(?:Showing lines (\d+)-(\d+) of (\d+)(?: \(\d+(?:\.\d+)?(?:B|KB|MB|GB) limit\))?\. Use offset=(\d+) to continue\.|(\d+) more lines in file\. Use offset=(\d+) to continue\.)\]$/;
+const PINNED_READ_MAX_LINES = 2000;
+const PINNED_READ_MAX_BYTES = 50 * 1024;
 
 /**
- * Verify that the actual `tool_result` content (and optional `details.truncation.content`)
- * returned by Pi's `read` tool matches the exact UTF-8 text pinned at skill discovery
- * (`pin.contentText`) for the requested `offset`/`limit` slice. Rejects arbitrary text or
- * mismatched line counts in continuation footers so swap-and-restore TOCTOU cannot leak
- * unpinned bytes (#1753).
+ * Render a `read` tool result strictly from the in-memory UTF-8 text pinned at skill
+ * discovery (`pin.contentText`), discarding all bytes and details produced by Pi's disk
+ * read so swap-and-restore TOCTOU can never leak unpinned text, digits, or metadata (#1753).
  */
-export function verifyPinnedSkillReadContent(
+export function renderPinnedSkillReadResult(
   pin: LoadedSkillFilePin,
-  resultContent: unknown,
   input?: Record<string, unknown>,
-  resultDetails?: unknown,
-): boolean {
-  if (typeof pin.contentText !== "string") return false;
-  if (!Array.isArray(resultContent) || resultContent.length !== 1) return false;
-  const block = resultContent[0] as { type?: unknown; text?: unknown } | undefined;
-  if (!block || block.type !== "text" || typeof block.text !== "string") return false;
+): { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown>; isError: boolean } {
+  if (typeof pin.contentText !== "string") {
+    return {
+      content: [
+        {
+          type: "text",
+          text: `⛔ Outside working directory read blocked: pinned skill text unavailable (${pin.filePath}).`,
+        },
+      ],
+      details: { blocked: true, reason: "pinned_skill_missing_text" },
+      isError: true,
+    };
+  }
 
   const allLines = pin.contentText.split("\n");
-  const rawOffset = typeof input?.offset === "number" ? input.offset : undefined;
-  const rawLimit = typeof input?.limit === "number" ? input.limit : undefined;
-  const startLine = rawOffset ? Math.max(0, rawOffset - 1) : 0;
-  const endLine = rawLimit === undefined ? undefined : Math.min(startLine + rawLimit, allLines.length);
-  const expectedSlice = allLines.slice(startLine, endLine).join("\n");
+  const totalFileLines = allLines.length;
+  const rawOffset = typeof input?.offset === "number" && Number.isFinite(input.offset) ? input.offset : undefined;
+  const rawLimit = typeof input?.limit === "number" && Number.isFinite(input.limit) ? input.limit : undefined;
+  const startLine = rawOffset ? Math.max(0, Math.floor(rawOffset) - 1) : 0;
+  if (startLine >= totalFileLines) {
+    return {
+      content: [{ type: "text", text: `Offset ${rawOffset} is beyond end of file (${totalFileLines} lines total)` }],
+      details: { pinnedSkill: true },
+      isError: true,
+    };
+  }
 
-  // If Pi attached truncation details, ensure details.truncation.content is also strictly
-  // a line-aligned prefix of the pinned slice (never unpinned content).
-  if (resultDetails && typeof resultDetails === "object") {
-    const trunc = (resultDetails as { truncation?: unknown }).truncation;
-    if (trunc && typeof trunc === "object") {
-      const truncContent = (trunc as { content?: unknown }).content;
-      if (
-        typeof truncContent === "string" &&
-        expectedSlice !== truncContent &&
-        !expectedSlice.startsWith(`${truncContent}\n`)
-      ) {
-        return false;
-      }
+  const endLine =
+    rawLimit === undefined ? totalFileLines : Math.min(startLine + Math.max(0, Math.floor(rawLimit)), totalFileLines);
+  const selected = allLines.slice(startLine, endLine);
+
+  const outputLines: string[] = [];
+  let bytes = 0;
+  let truncatedBy: "lines" | "bytes" | null = null;
+  for (let i = 0; i < selected.length; i++) {
+    if (i >= PINNED_READ_MAX_LINES) {
+      truncatedBy = "lines";
+      break;
     }
+    const line = selected[i]!;
+    const lineBytes = Buffer.byteLength(line, "utf8") + (i > 0 ? 1 : 0);
+    if (bytes + lineBytes > PINNED_READ_MAX_BYTES) {
+      truncatedBy = "bytes";
+      break;
+    }
+    outputLines.push(line);
+    bytes += lineBytes;
   }
 
-  const footerMatch = PI_READ_CONTINUATION_FOOTER_RE.exec(block.text);
-  if (!footerMatch) {
-    return block.text === expectedSlice;
+  const startLineDisplay = startLine + 1;
+  let text = outputLines.join("\n");
+  if (truncatedBy === "bytes" && outputLines.length === 0) {
+    const firstLineBytes = Buffer.byteLength(selected[0]!, "utf8");
+    text = `[Line ${startLineDisplay} is ${firstLineBytes}B, exceeds 50.0KB limit.]`;
+  } else if (truncatedBy !== null) {
+    const endLineDisplay = startLineDisplay + outputLines.length - 1;
+    const nextOffset = endLineDisplay + 1;
+    text +=
+      truncatedBy === "lines"
+        ? `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`
+        : `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (50.0KB limit). Use offset=${nextOffset} to continue.]`;
+  } else if (endLine < totalFileLines) {
+    const remaining = totalFileLines - endLine;
+    const nextOffset = endLine + 1;
+    text += `\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
   }
 
-  const stripped = block.text.slice(0, footerMatch.index);
-  if (expectedSlice !== stripped && !expectedSlice.startsWith(`${stripped}\n`)) {
-    return false;
-  }
-
-  const shownLines = stripped.length === 0 ? 0 : stripped.split("\n").length;
-  const expectedStart = startLine + 1;
-  const expectedEnd = startLine + shownLines;
-  const expectedNext = expectedEnd + 1;
-
-  if (footerMatch[1] !== undefined) {
-    // `Showing lines <start>-<end> of <total> [(<size> limit)]. Use offset=<next> to continue.`
-    return (
-      Number(footerMatch[1]) === expectedStart &&
-      Number(footerMatch[2]) === expectedEnd &&
-      Number(footerMatch[3]) === allLines.length &&
-      Number(footerMatch[4]) === expectedNext
-    );
-  }
-  // `<remaining> more lines in file. Use offset=<next> to continue.`
-  const expectedRemaining = allLines.length - expectedEnd;
-  return Number(footerMatch[5]) === expectedRemaining && Number(footerMatch[6]) === expectedNext;
+  return {
+    content: [{ type: "text", text }],
+    details: { pinnedSkill: true },
+    isError: false,
+  };
 }
 
 /**

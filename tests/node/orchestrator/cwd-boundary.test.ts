@@ -18,11 +18,11 @@ import {
   type LoadedSkillFilePin,
   loadOutsideCwdAllowlists,
   pinLoadedSkillFiles,
+  renderPinnedSkillReadResult,
   resolveCwdBoundaryRoot,
   scanBashOutsideCwdTargets,
   scanEscapingSymlinksInCwd,
   syncExistingOutsideSymlinksToAllowlist,
-  verifyPinnedSkillReadContent,
 } from "../../../extensions/orchestrator/cwd-boundary.js";
 import {
   clearSettingsCache,
@@ -1015,7 +1015,7 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
     assert.equal(captured[0]?.canonicalTarget, pins[0]?.canonicalTarget);
   });
 
-  it("accepts exact pinned skill content slices in verifyPinnedSkillReadContent", () => {
+  it("renders exact pinned skill content slices directly from pin.contentText", () => {
     const { dir, home, repo } = setupSymlinkedIndividualSkills();
     const content = "---\nname: slice\ndescription: Slice skill\n---\nline1\nline2\nline3";
     const externalFile = join(dir, "external", "slice.md");
@@ -1026,75 +1026,39 @@ describe("read-only access to symlinked skill roots, symlinked skills, session s
     symlinkSync(externalFile, linkPath);
     const pin = pinLoadedSkillFiles([linkPath], repo, home)[0]!;
 
-    assert.equal(verifyPinnedSkillReadContent(pin, [{ type: "text", text: content }], {}), true);
-    assert.equal(
-      verifyPinnedSkillReadContent(
-        pin,
-        [{ type: "text", text: "line1\nline2\n\n[1 more lines in file. Use offset=7 to continue.]" }],
-        { offset: 5, limit: 2 },
-      ),
-      true,
-    );
-    assert.equal(
-      verifyPinnedSkillReadContent(
-        pin,
-        [{ type: "text", text: "---\nname: slice\n\n[Showing lines 1-2 of 7 (50.0KB limit). Use offset=3 to continue.]" }],
-        {},
-        { truncation: { content: "---\nname: slice" } },
-      ),
-      true,
-    );
+    const full = renderPinnedSkillReadResult(pin, {});
+    assert.equal(full.isError, false);
+    assert.deepEqual(full.details, { pinnedSkill: true });
+    assert.equal(full.content[0]?.text, content);
+
+    const sliced = renderPinnedSkillReadResult(pin, { offset: 5, limit: 2 });
+    assert.equal(sliced.isError, false);
+    assert.equal(sliced.content[0]?.text, "line1\nline2\n\n[1 more lines in file. Use offset=7 to continue.]");
+
+    const oob = renderPinnedSkillReadResult(pin, { offset: 99 });
+    assert.equal(oob.isError, true);
+    assert.match(oob.content[0]?.text ?? "", /beyond end of file/);
   });
 
-  it("rejects tampered content, forged footers, or non-text blocks in verifyPinnedSkillReadContent", () => {
+  it("truncates oversized pinned skill content with fixed 50.0KB cap in renderPinnedSkillReadResult", () => {
     const { dir, home, repo } = setupSymlinkedIndividualSkills();
-    const content = "---\nname: check\ndescription: Check skill\n---\nauthorized\n";
-    const externalFile = join(dir, "external", "check.md");
-    writeFileSync(externalFile, content);
-    const skillDir = join(home, ".agents", "skills", "check");
+    const bigBody = Array.from({ length: 700 }, (_, i) => `line-${i}-${"x".repeat(100)}`).join("\n");
+    const externalFile = join(dir, "external", "big.md");
+    writeFileSync(externalFile, `---\nname: big\ndescription: Big skill\n---\n${bigBody}`);
+    const skillDir = join(home, ".agents", "skills", "big");
     mkdirSync(skillDir, { recursive: true });
     const linkPath = join(skillDir, "SKILL.md");
     symlinkSync(externalFile, linkPath);
     const pin = pinLoadedSkillFiles([linkPath], repo, home)[0]!;
 
-    assert.equal(verifyPinnedSkillReadContent(pin, [{ type: "text", text: "swapped secret\n" }], {}), false);
-    assert.equal(
-      verifyPinnedSkillReadContent(
-        pin,
-        [{ type: "text", text: "swapped secret\n\n[1 more lines in file. Use offset=2 to continue.]" }],
-        {},
-      ),
-      false,
-    );
-    // Arbitrary text or newlines smuggled inside the parenthesized byte-limit field must fail
-    assert.equal(
-      verifyPinnedSkillReadContent(
-        pin,
-        [{ type: "text", text: "---\nname: check\n\n[Showing lines 1-2 of 6 (LEAKED_SECRET\nLINE2 limit). Use offset=3 to continue.]" }],
-        {},
-      ),
-      false,
-    );
-    // Forged line numbers in footer must fail
-    assert.equal(
-      verifyPinnedSkillReadContent(
-        pin,
-        [{ type: "text", text: "---\nname: check\n\n[Showing lines 1-2 of 999. Use offset=3 to continue.]" }],
-        {},
-      ),
-      false,
-    );
-    // Tampered details.truncation.content must fail
-    assert.equal(
-      verifyPinnedSkillReadContent(
-        pin,
-        [{ type: "text", text: content }],
-        {},
-        { truncation: { content: "leaked secret in details" } },
-      ),
-      false,
-    );
-    assert.equal(verifyPinnedSkillReadContent(pin, [{ type: "image", data: "abc", mimeType: "image/png" }], {}), false);
+    const rendered = renderPinnedSkillReadResult(pin, {});
+    assert.equal(rendered.isError, false);
+    assert.deepEqual(rendered.details, { pinnedSkill: true });
+    assert.match(rendered.content[0]?.text ?? "", /\(50\.0KB limit\)\. Use offset=\d+ to continue\.\]$/);
+
+    const missingText = renderPinnedSkillReadResult({ filePath: linkPath, canonicalTarget: externalFile }, {});
+    assert.equal(missingText.isError, true);
+    assert.deepEqual(missingText.details, { blocked: true, reason: "pinned_skill_missing_text" });
   });
 
   it("does not hang when a symlinked skill target is replaced with a named pipe", () => {
