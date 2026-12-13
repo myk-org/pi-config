@@ -15,7 +15,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { tryResolveWorktreeRoot, resolveWorktreeRoot, mainCheckoutRoot } from "../../../extensions/orchestrator/utils.js";
+import { tryResolveWorktreeRoot, tryResolveWorktreeRootAsync, resolveWorktreeRoot, mainCheckoutRoot } from "../../../extensions/orchestrator/utils.js";
 import { makeTempDir } from "../helpers/temp-dirs.js";
 import { isolatedGitEnv } from "../helpers/isolated-env.js";
 
@@ -71,6 +71,25 @@ describe("tryResolveWorktreeRoot", () => {
     // a cache is verified without touching git: the second call short-circuits.
     execFileSync("git", ["init", "-q"], { cwd: plain, stdio: ["ignore", "pipe", "ignore"], env: isolatedGitEnv() });
     assert.equal(tryResolveWorktreeRoot(plain), null, "negative result is cached for the session");
+  });
+});
+
+describe("tryResolveWorktreeRootAsync", () => {
+  it("resolves repositories and subdirectories asynchronously and shares the cache with sync callers", async () => {
+    const repo = makeRepo("async-repo");
+    const nested = join(repo, "deep", "dir");
+    mkdirSync(nested, { recursive: true });
+    const real = execFileSync("python3", ["-c", "import os,sys;print(os.path.realpath(sys.argv[1]))", repo], { encoding: "utf-8" }).trim();
+    const [r1, r2] = await Promise.all([tryResolveWorktreeRootAsync(nested), tryResolveWorktreeRootAsync(nested)]);
+    assert.equal(r1, real);
+    assert.equal(r2, real);
+    assert.equal(tryResolveWorktreeRoot(nested), real);
+
+    const plain = join(base, "async-plain");
+    mkdirSync(plain, { recursive: true });
+    assert.equal(await tryResolveWorktreeRootAsync(plain), null);
+    execFileSync("git", ["init", "-q"], { cwd: plain, stdio: ["ignore", "pipe", "ignore"], env: isolatedGitEnv() });
+    assert.equal(await tryResolveWorktreeRootAsync(plain), null, "negative result cached");
   });
 });
 

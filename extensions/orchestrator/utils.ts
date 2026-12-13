@@ -598,6 +598,7 @@ export function mainCheckoutRoot(root: string): string | null {
  *  @param cwd — Directory to resolve from (any path inside the worktree)
  *  @returns The worktree's top-level directory, or `cwd` as fallback */
 const worktreeRootCache = new Map<string, string>();
+const worktreeRootPending = new Map<string, Promise<string | null>>();
 
 /**
  * Resolve the worktree root, or null when `cwd` is not inside a git worktree.
@@ -623,6 +624,50 @@ export function tryResolveWorktreeRoot(cwd: string): string | null {
   // "" is the not-a-worktree sentinel; resolveWorktreeRoot maps it back to cwd.
   worktreeRootCache.set(key, root ?? "");
   return root;
+}
+
+/**
+ * Non-blocking counterpart to {@link tryResolveWorktreeRoot}. Shares the same
+ * per-process cache and coalesces concurrent lookups for the same directory so
+ * slow filesystems (e.g. NFS) never block the event loop on startup or turns.
+ */
+export function tryResolveWorktreeRootAsync(cwd: string): Promise<string | null> {
+  const key = path.resolve(cwd);
+  const cached = worktreeRootCache.get(key);
+  if (cached !== undefined) return Promise.resolve(cached === "" ? null : cached);
+  const inFlight = worktreeRootPending.get(key);
+  if (inFlight) return inFlight;
+  const promise = new Promise<string | null>((resolvePromise) => {
+    const finish = (root: string | null, cacheable: boolean) => {
+      if (cacheable) worktreeRootCache.set(key, root ?? "");
+      worktreeRootPending.delete(key);
+      resolvePromise(root);
+    };
+    try {
+      execFile(
+        "git",
+        ["rev-parse", "--show-toplevel"],
+        { cwd, encoding: "utf-8", timeout: 3000 },
+        (err, stdout) => {
+          if (!err) {
+            const toplevel = String(stdout ?? "").trim();
+            const root = toplevel && !toplevel.startsWith("fatal") ? path.resolve(toplevel) : null;
+            finish(root, true);
+            return;
+          }
+          const timedOut = Boolean((err as any)?.killed) || (err as NodeJS.ErrnoException)?.code === "ETIMEDOUT";
+          log.debug("resolveWorktreeRootAsync", { cwd: key, timedOut, reason: err.message?.slice(0, 200) });
+          // Never poison the cache on transient NFS timeouts so a later retry/reload can recover.
+          finish(null, !timedOut);
+        },
+      );
+    } catch (err: any) {
+      log.debug("resolveWorktreeRootAsync", { cwd: key, reason: err?.message?.slice(0, 200) });
+      finish(null, false);
+    }
+  });
+  worktreeRootPending.set(key, promise);
+  return promise;
 }
 
 export function resolveWorktreeRoot(cwd: string): string {

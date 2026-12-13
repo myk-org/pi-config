@@ -1,7 +1,8 @@
 /** Local Trail-code integration: code-map tools, per-prompt retrieval, navigation gate. */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -15,7 +16,7 @@ import { isPiOneshotInvocation } from "../shared/oneshot.js";
 import { isLiveExtensionCtx } from "../shared/live-ctx.js";
 import { findSettingsFile, getSetting, parseSettingsFile } from "./project-settings.js";
 import { clearSlot, setSlot } from "./status-bar.js";
-import { getProjectTmpDir, mainCheckoutRoot, resolveWorktreeRoot, tryResolveWorktreeRoot } from "./utils.js";
+import { mainCheckoutRoot, tryResolveWorktreeRootAsync } from "./utils.js";
 import { formatCompactTotal } from "../shared/format-total.js";
 
 const exec = promisify(execFile);
@@ -54,7 +55,7 @@ export function trailToolsArgs(tools: readonly string[] | undefined, cwd: string
 export type TrailState = "syncing" | "ready" | "stale" | "absent" | "failed";
 export type TrailRun = (args: readonly string[], options: { cwd: string; timeoutMs?: number }) => Promise<{ stdout: string; stderr: string; code: number }>;
 type GraphStatus = "fresh" | "stale" | "absent";
-type Options = { enabled: boolean; setting?: (cwd: string, logger?: Logger) => boolean; executable?: () => Promise<boolean>; graph?: (cwd: string) => Promise<GraphStatus> | GraphStatus; retrieve?: (query: string, cwd: string) => Promise<{ pointers: string[] }>; worktree?: (cwd: string) => string | null; run?: TrailRun; interactiveTimeoutMs?: number; coldTimeoutMs?: number; logger?: Logger };
+type Options = { enabled: boolean; setting?: (cwd: string, logger?: Logger) => boolean; executable?: () => Promise<boolean>; graph?: (cwd: string) => Promise<GraphStatus> | GraphStatus; retrieve?: (query: string, cwd: string) => Promise<{ pointers: string[] }>; worktree?: (cwd: string) => Promise<string | null> | string | null; run?: TrailRun; interactiveTimeoutMs?: number; coldTimeoutMs?: number; logger?: Logger };
 type StatusTheme = { fg: (color: string, value: string) => string };
 type Hit = { title?: string; pointer?: string; snippet?: string; code?: string };
 type Ask = { coverage?: number; coverageStrong?: number; hits?: Hit[] };
@@ -110,10 +111,31 @@ export function trailMapDir(root: string, logger: Logger = log): string | null {
   logger.debug("map_dir_resolved", { root, layout: "none" });
   return null;
 }
+async function pathExists(p: string): Promise<boolean> {
+  try { await fsPromises.access(p); return true; } catch { return false; }
+}
+async function trailMapDirAsync(root: string, logger: Logger = log): Promise<string | null> {
+  const trail = join(root, ".trail", "cache");
+  if (await pathExists(join(trail, ".graph", "wiring.json"))) {
+    logger.debug("map_dir_resolved", { root, layout: "trail", dir: trail });
+    return trail;
+  }
+  const legacy = join(root, "graft");
+  if (await pathExists(join(legacy, ".graph", "wiring.json"))) {
+    logger.debug("map_dir_resolved", { root, layout: "legacy", dir: legacy });
+    return legacy;
+  }
+  if (await pathExists(trail) || await pathExists(join(root, ".trail", "learnings"))) {
+    logger.debug("map_dir_resolved", { root, layout: "trail_pending", dir: trail });
+    return trail;
+  }
+  logger.debug("map_dir_resolved", { root, layout: "none" });
+  return null;
+}
 /** A usable map on disk, not just the `.trail/` marker an unfinished build leaves behind. */
-function mapOnDisk(root: string, logger: Logger = log): boolean {
-  const dir = trailMapDir(root, logger);
-  return Boolean(dir && existsSync(join(dir, ".graph", "wiring.json")));
+async function mapOnDiskAsync(root: string, logger: Logger = log): Promise<boolean> {
+  const dir = await trailMapDirAsync(root, logger);
+  return Boolean(dir && await pathExists(join(dir, ".graph", "wiring.json")));
 }
 function buildCachedWiring(
   graph: TrailWiring,
@@ -177,6 +199,15 @@ function buildCachedWiring(
   };
 }
 
+function storeCachedWiring(file: string, built: CachedWiring): void {
+  if (wiringCache.has(file)) wiringCache.delete(file);
+  else if (wiringCache.size >= WIRING_CACHE_MAX) {
+    const oldest = wiringCache.keys().next().value;
+    if (oldest !== undefined) wiringCache.delete(oldest);
+  }
+  wiringCache.set(file, built);
+}
+
 function getCachedWiring(root: string, logger: Logger = log): CachedWiring | null {
   const dir = trailMapDir(root, logger);
   if (!dir) return null;
@@ -190,12 +221,29 @@ function getCachedWiring(root: string, logger: Logger = log): CachedWiring | nul
     }
     const parsed = JSON.parse(readFileSync(file, "utf8")) as TrailWiring;
     const built = buildCachedWiring(parsed, st);
-    if (wiringCache.has(file)) wiringCache.delete(file);
-    else if (wiringCache.size >= WIRING_CACHE_MAX) {
-      const oldest = wiringCache.keys().next().value;
-      if (oldest !== undefined) wiringCache.delete(oldest);
+    storeCachedWiring(file, built);
+    logger.debug("wiring_cache_parsed", { file, nodes: built.nodeCount, edges: parsed.edges?.length ?? 0 });
+    return built;
+  } catch {
+    wiringCache.delete(file);
+    return null;
+  }
+}
+
+async function getCachedWiringAsync(root: string, logger: Logger = log): Promise<CachedWiring | null> {
+  const dir = await trailMapDirAsync(root, logger);
+  if (!dir) return null;
+  const file = resolve(dir, ".graph/wiring.json");
+  try {
+    const st = await fsPromises.stat(file, { bigint: true });
+    const cached = wiringCache.get(file);
+    if (cached && cached.mtimeNs === st.mtimeNs && cached.ctimeNs === st.ctimeNs && cached.size === st.size) {
+      logger.debug("wiring_cache_hit", { file });
+      return cached;
     }
-    wiringCache.set(file, built);
+    const parsed = JSON.parse(await fsPromises.readFile(file, "utf8")) as TrailWiring;
+    const built = buildCachedWiring(parsed, st);
+    storeCachedWiring(file, built);
     logger.debug("wiring_cache_parsed", { file, nodes: built.nodeCount, edges: parsed.edges?.length ?? 0 });
     return built;
   } catch {
@@ -261,12 +309,14 @@ function savedTokens(output: string, logger: Logger = log): number {
   logger.debug("saved_tokens", { matches: matches.length, total });
   return total;
 }
-function savingsStore(ctx: any, root: string, logger: Logger = log): string {
+async function savingsStoreAsync(ctx: any, root: string, logger: Logger = log): Promise<string> {
   let id: unknown = process.env.PI_SUBAGENT_CHILD === "1" ? process.env.__PI_PARENT_SESSION_ID : undefined;
   const source = id ? "parent" : "session";
   try { id ||= ctx.sessionManager?.getSessionId?.(); } catch { logger.debug("savings_store_resolved", { source, available: false }); return ""; }
   if (typeof id !== "string" || !id) { logger.debug("savings_store_resolved", { source, available: false }); return ""; }
-  const dir = getProjectTmpDir(root); chmodSync(dir, 0o700);
+  const dir = join(root, ".pi", "tmp");
+  await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
+  await fsPromises.chmod(dir, 0o700);
   logger.debug("savings_store_resolved", { source, available: true });
   return join(dir, `trail-savings-${createHash("sha256").update(id).digest("hex")}.json`);
 }
@@ -274,6 +324,10 @@ function validSavings(value: unknown): number { return Number.isSafeInteger(valu
 function readSavings(file: string): number {
   if (!file) return 0;
   try { return validSavings(JSON.parse(readFileSync(file, "utf8"))?.tokenSavings); } catch { return 0; }
+}
+async function readSavingsAsync(file: string): Promise<number> {
+  if (!file) return 0;
+  try { return validSavings(JSON.parse(await fsPromises.readFile(file, "utf8"))?.tokenSavings); } catch { return 0; }
 }
 function writeSavings(file: string, delta: number, logger: Logger = log): number {
   if (!file || !delta) return readSavings(file);
@@ -333,6 +387,10 @@ export function classifyToolUse(name: unknown, input?: any): "trail" | "source" 
 }
 const MAP_RULE = "This project has a Trail code map. Start every code exploration with trail_find_code (describe the concept, not an identifier) before read/grep/find/glob or shell searches; it returns ranked file:line hits with source inlined.";
 const BUILD_NOTE = "[trail] This project has no code map yet. A bounded background `trail build` is starting now; trail_find_code (and the other trail_* tools) will return ranked file:line hits once it lands. This turn runs without the navigation gate — navigate the source directly.";
+const SYNCING_NOTE = "[trail] Code map initialization/sync is still running in the background. This turn runs without the navigation gate — navigate the source directly.";
+function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
+  return value !== null && (typeof value === "object" || typeof value === "function") && typeof (value as PromiseLike<T>).then === "function";
+}
 /**
  * This turn's query, and where it came from. A subagent task starts its run as
  * a custom message (`event.prompt` is undefined), and that turn needs the same
@@ -1284,7 +1342,7 @@ export function createTrailIntegration(options: Options) {
   // telemetry into ~/.pi/logs/trail, which is the G1-G3 measurement source for #978.
   const log = options.logger ?? createLogger("trail");
   const child = process.env.PI_SUBAGENT_CHILD === "1";
-  const state = { generation: 0, root: "", store: "", dirtySignal: "", enabled: false, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), ctx: undefined as any, gate: { active: false, retrieved: false, pointers: new Set<string>() } };
+  const state = { generation: 0, root: "", checkedCwd: "", store: "", dirtySignal: "", enabled: false, initPending: false, init: undefined as Promise<void> | undefined, toolsRegistered: false, events: undefined as ExtensionAPI["events"] | undefined, value: "stale" as TrailState, nodeCount: 0, tokenSavings: 0, trailReads: 0, sourceReads: 0, repoMapShown: false, dirty: false, buildAttempted: false, warmed: false, coldAttempts: 0, refresh: undefined as Promise<boolean> | undefined, mapPaths: new Set<string>(), mapDirs: new Set<string>(), deliveredHits: new Set<string>(), ctx: undefined as any, gate: { active: false, retrieved: false, pointers: new Set<string>() } };
   const publishSavings = () => {
     if (child || !state.events) return;
     state.events.emit("pidash:trail-savings", { tokenSavings: state.tokenSavings });
@@ -1302,15 +1360,17 @@ export function createTrailIntegration(options: Options) {
     setSlot("trail", formatTrailFooter({ state: value, tokenSavings: state.tokenSavings }, theme), state.ctx);
     publishSavings();
   };
-  const loadMap = (root: string) => {
+  const loadMapAsync = async (root: string, expectedGeneration?: number): Promise<CachedWiring | null> => {
     // One cached parse of wiring.json feeds all three: the node count, the indexed file
     // set, and the directory set. A directory counts as indexed when the map holds
     // any file beneath it, so `find src` cannot walk files the map already answers for.
-    const cached = getCachedWiring(root, log);
+    const cached = await getCachedWiringAsync(root, log);
+    if (expectedGeneration !== undefined && (state.generation !== expectedGeneration || state.root !== root)) return cached;
     state.nodeCount = cached?.nodeCount ?? 0;
     state.mapPaths = cached?.mapPaths ?? new Set();
     state.mapDirs = cached?.mapDirs ?? new Set(["."]);
     log.debug("map_loaded", { root, nodes: state.nodeCount, indexed: state.mapPaths.size, dirs: state.mapDirs.size });
+    return cached;
   };
   const addSavings = (amount: number) => { if (!amount) return; state.tokenSavings = state.store ? writeSavings(state.store, amount, log) : state.tokenSavings + amount; };
   const rawRun: TrailRun = options.run ?? (async (args, { cwd, timeoutMs }) => { try { const result = await exec("trail", args as string[], { cwd, timeout: timeoutMs ?? TIMEOUT_MS, maxBuffer: MAX_BUFFER, env: { ...process.env, DO_NOT_TRACK: "1", npm_config_offline: "true" } }); return { stdout: String(result.stdout).slice(0, MAX_BUFFER), stderr: String(result.stderr).slice(0, MAX_BUFFER), code: 0 }; } catch (error: any) { return { stdout: String(error?.stdout ?? "").slice(0, MAX_BUFFER), stderr: String(error?.stderr || error?.message || "").slice(0, MAX_BUFFER), code: Number(error?.code) || 1 }; } });
@@ -1324,10 +1384,21 @@ export function createTrailIntegration(options: Options) {
     return result;
   };
   const available = options.executable ?? (async () => (await run(["--version"], { cwd: state.root })).code === 0);
-  const worktree = options.worktree ?? tryResolveWorktreeRoot;
   // Map presence only: the old `check --json` probe cost ~12s at startup and
-  // every query self-refreshes anyway.
-  const graph = options.graph ?? ((cwd: string): GraphStatus => { loadMap(cwd); return existsSync(resolve(trailMapDir(cwd, log) ?? join(cwd, "graft"), ".graph/wiring.json")) ? "fresh" : "absent"; });
+  // every query self-refreshes anyway. Async I/O avoids stalling NFS mounts.
+  const graph = options.graph ?? (async (cwd: string): Promise<GraphStatus> => {
+    const generation = state.generation;
+    const cached = await loadMapAsync(cwd, generation);
+    if (cached) return "fresh";
+    const dir = await trailMapDirAsync(cwd, log);
+    return (await pathExists(resolve(dir ?? join(cwd, "graft"), ".graph/wiring.json"))) ? "fresh" : "absent";
+  });
+  const matchesRoot = async (cwd: unknown): Promise<boolean> => {
+    if (typeof cwd !== "string" || !cwd || !state.root) return false;
+    if (cwd === state.checkedCwd || resolve(cwd) === state.root) return true;
+    const resolved = (await tryResolveWorktreeRootAsync(cwd)) ?? cwd;
+    return resolved === state.root;
+  };
   const refresh = async (): Promise<boolean> => {
     if (child) return false;
     if (state.refresh) { log.info("refresh_join", { dirty: state.dirty }); return state.refresh; }
@@ -1349,13 +1420,20 @@ export function createTrailIntegration(options: Options) {
     pending = (async () => {
       const result = await run(["build"], { cwd: root });
       if (state.generation !== generation || state.root !== root) {
-        const nodeCount = trailNodes(root, log);
+        const nodeCount = (await getCachedWiringAsync(root, log))?.nodeCount ?? 0;
         log.info("refresh_end_stale", { root, ok: result.code === 0, nodes: nodeCount, elapsedMs: Date.now() - started });
         return false;
       }
-      loadMap(root); state.dirty = result.code !== 0;
+      await loadMapAsync(root, generation);
+      if (state.generation !== generation || state.root !== root) return false;
+      state.dirty = result.code !== 0;
       if (!result.code) state.deliveredHits.clear();
-      if (!result.code && state.dirtySignal) try { for (const signal of readdirSync(state.dirtySignal)) try { unlinkSync(join(state.dirtySignal, signal)); } catch {} } catch {}
+      if (!result.code && state.dirtySignal) {
+        try {
+          const signals = await fsPromises.readdir(state.dirtySignal);
+          await Promise.all(signals.map((signal) => fsPromises.unlink(join(state.dirtySignal, signal)).catch(() => {})));
+        } catch {}
+      }
       setState(result.code === 0 ? "ready" : state.nodeCount ? "stale" : "failed");
       const outcome = { ok: result.code === 0, code: result.code, nodes: state.nodeCount, elapsedMs: Date.now() - started };
       if (result.code) log.warn("refresh_end", outcome); else log.info("refresh_end", outcome);
@@ -1365,30 +1443,71 @@ export function createTrailIntegration(options: Options) {
     return pending;
   };
   const markDirty = (source: string) => { state.deliveredHits.clear(); if (state.dirty) { log.debug("graph_dirty_repeat", { source }); return; } state.dirty = true; setState(state.value === "absent" || state.value === "failed" ? state.value : "stale"); log.info("graph_dirty", { source }); };
-  const consumeDirtySignals = () => {
+  const consumeDirtySignalsAsync = async (generation: number) => {
     if (child || !state.dirtySignal) return;
+    const dirtyDir = state.dirtySignal;
     try {
-      const signals = readdirSync(state.dirtySignal); if (!signals.length) return;
+      const signals = await fsPromises.readdir(dirtyDir);
+      if (!signals.length || state.generation !== generation) return;
       markDirty("child");
       // A signal is a one-shot "a child edited": consume it here, otherwise every
       // prompt re-marks the map dirty (the footer never settles) and the signal
       // directory grows without bound.
-      for (const signal of signals) try { unlinkSync(join(state.dirtySignal, signal)); } catch {}
+      await Promise.all(signals.map((signal) => fsPromises.unlink(join(dirtyDir, signal)).catch(() => {})));
       log.info("child_dirty_consumed", { count: signals.length });
     } catch {}
   };
+  const initSavingsAsync = async (ctx: any, root: string, generation: number): Promise<void> => {
+    try {
+      const store = await savingsStoreAsync(ctx, root, log);
+      const dirtySignal = store ? `${store}.dirty` : "";
+      if (dirtySignal) {
+        await fsPromises.mkdir(dirtySignal, { recursive: true, mode: 0o700 });
+        await fsPromises.chmod(dirtySignal, 0o700);
+      }
+      const restored = await readSavingsAsync(store);
+      if (state.generation !== generation || state.root !== root || !state.enabled) return;
+      const pendingDelta = state.tokenSavings;
+      state.store = store;
+      state.dirtySignal = dirtySignal;
+      if (pendingDelta > 0) {
+        state.tokenSavings = store ? writeSavings(store, pendingDelta, log) : restored + pendingDelta;
+        setState(state.value);
+      } else if (restored > 0) {
+        state.tokenSavings = restored;
+        setState(state.value);
+      }
+    } catch (error: any) {
+      if (state.generation !== generation || state.root !== root || !state.enabled) return;
+      state.store = "";
+      state.dirtySignal = "";
+      state.tokenSavings = 0;
+      log.warn("savings_restore_failed", { code: error?.code });
+    }
+  };
   const invalidate = (ctx: any, reason: string) => {
-    state.generation++; state.ctx = ctx; state.enabled = false; state.root = ""; state.store = ""; state.dirtySignal = ""; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.deliveredHits.clear(); state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() };
+    state.generation++; state.ctx = ctx; state.enabled = false; state.initPending = false; state.init = undefined; state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.nodeCount = 0; state.tokenSavings = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]); state.deliveredHits.clear(); state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() };
     clearSlot("trail", ctx); publishSavings(); log.info("session_invalidated", { reason });
   };
   const invoke = async (args: string[]) => {
-    log.info("tool_invoke", { command: args[0], enabled: state.enabled, dirty: state.dirty }); if (!state.enabled || !state.root || !trusted(state.ctx) || resolveWorktreeRoot(state.ctx.cwd) !== state.root) return "Trail is disabled or untrusted for this project.";
+    log.info("tool_invoke", { command: args[0], enabled: state.enabled, dirty: state.dirty, initPending: state.initPending });
+    if (state.initPending) return "Trail is still initializing in the background; navigate the source directly or retry once synced.";
+    if (!state.enabled || !state.root || !trusted(state.ctx) || !(await matchesRoot(state.ctx?.cwd))) return "Trail is disabled or untrusted for this project.";
+    const generation = state.generation;
+    const root = state.root;
     if (args[0] === "build") return await refresh() ? "Trail map rebuilt." : "Trail rebuild was skipped or failed; the existing map remains available when present.";
-    let result = await run(args, { cwd: state.root });
+    let result = await run(args, { cwd: root });
+    const sepIdx = args.indexOf("--");
     const scoped = args.indexOf("--in");
-    if (result.code && scoped >= 0) { const retry = [...args]; retry.splice(scoped, 2); log.info("scope_retry_root", { command: args[0] }); result = await run(retry, { cwd: state.root }); }
+    if (result.code && scoped >= 0 && (sepIdx < 0 || scoped < sepIdx)) { const retry = [...args]; retry.splice(scoped, 2); log.info("scope_retry_root", { command: args[0] }); result = await run(retry, { cwd: root }); }
     if (result.code) return `Trail ${args[0]} failed: ${diagnostic(result.stderr)}`;
-    loadMap(state.root); state.dirty = false; setState("ready");
+    if (state.generation === generation && state.root === root) {
+      await loadMapAsync(root, generation);
+      if (state.generation === generation && state.root === root) {
+        state.dirty = false;
+        setState("ready");
+      }
+    }
     return result.stdout.slice(0, MAX_BUFFER);
   };
   /**
@@ -1453,49 +1572,97 @@ export function createTrailIntegration(options: Options) {
     const registerTools = () => {
       if (state.toolsRegistered) return; state.toolsRegistered = true;
       const tool = (name: string, description: string, parameters: any, args: (params: any) => string[] | null, special?: (params: any) => Promise<string> | string | null, annotations: ToolAnnotations = READ_ONLY_LOCAL_ANNOTATIONS) => pi.registerTool({ name, label: name.replace("trail_", "Trail ").replace(/_/g, " "), description, exposure: "codemode", namespace: TOOL_NAMESPACES.trail, annotations, parameters, async execute(_id, params) { const specialResult = special ? await special(params) : null; const command = specialResult ? null : args(params); return { content: [{ type: "text" as const, text: specialResult ?? (command ? await invoke(command) : "Invalid input: use an existing project-relative path.") }], details: {} }; } });
-      tool("trail_find_code", "Find compact ranked code references in the local Trail graph.", Type.Object({ query: Type.String(), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })), path: Type.Optional(Type.String()) }), p => { const q = text(p.query), file = p.path === undefined ? undefined : projectPath(state.root, p.path); return q && (p.path === undefined || file) ? ["ask", q, ".", "--limit", String(p.limit ?? 8), ...(file ? ["--in", file] : [])] : null; });
-      tool("trail_find_all", "Search indexed project files.", Type.Object({ pattern: Type.String(), path: Type.Optional(Type.String()), fixed: Type.Optional(Type.Boolean()) }), p => { const pattern = text(p.pattern), file = p.path === undefined ? undefined : projectPath(state.root, p.path); return pattern && (p.path === undefined || file) ? ["grep", ...(p.fixed ? ["--fixed"] : []), ...(file ? ["--in", file] : []), pattern] : null; });
-      tool("trail_file_api", "Get a signatures-only API view for a project file.", Type.Object({ path: Type.String() }), p => { const file = projectPath(state.root, p.path); return file ? ["skeleton", file] : null; });
-      tool("trail_trace_calls", "Trace callers or callees of a symbol.", Type.Object({ symbol: Type.String(), direction: Type.Optional(Type.Union([Type.Literal("in"), Type.Literal("out")])), depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })) }), p => { const symbol = text(p.symbol); return symbol ? ["callers", "--direction", p.direction ?? "in", "--depth", String(p.depth ?? 1), symbol] : null; });
+      tool("trail_find_code", "Find compact ranked code references in the local Trail graph.", Type.Object({ query: Type.String(), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })), path: Type.Optional(Type.String()) }), p => { const q = text(p.query), file = p.path === undefined ? undefined : projectPath(state.root, p.path); return q && (p.path === undefined || file) ? ["ask", "--limit", String(p.limit ?? 8), ...(file ? ["--in", file] : []), "--", q, "."] : null; });
+      tool("trail_find_all", "Search indexed project files.", Type.Object({ pattern: Type.String(), path: Type.Optional(Type.String()), fixed: Type.Optional(Type.Boolean()) }), p => { const pattern = text(p.pattern), file = p.path === undefined ? undefined : projectPath(state.root, p.path); return pattern && (p.path === undefined || file) ? ["grep", ...(p.fixed ? ["--fixed"] : []), ...(file ? ["--in", file] : []), "--", pattern] : null; });
+      tool("trail_file_api", "Get a signatures-only API view for a project file.", Type.Object({ path: Type.String() }), p => { const file = projectPath(state.root, p.path); return file ? ["skeleton", "--", file] : null; });
+      tool("trail_trace_calls", "Trace callers or callees of a symbol.", Type.Object({ symbol: Type.String(), direction: Type.Optional(Type.Union([Type.Literal("in"), Type.Literal("out")])), depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })) }), p => { const symbol = text(p.symbol); return symbol ? ["callers", "--direction", p.direction ?? "in", "--depth", String(p.depth ?? 1), "--", symbol] : null; });
       // The overview is a one-per-session orientation aid: ~6,900 repo_map calls
       // vs ~237 find_code calls (issue #978), so after the first one we redirect
       // instead of running the CLI again.
       tool("trail_repo_map", "Show a compact graph-based repository map.", Type.Object({ max_dirs: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })) }), p => ["map", "--max-dirs", String(p.max_dirs ?? 16)], () => { if (!state.repoMapShown) { state.repoMapShown = true; return null; } log.info("repo_map_capped", { root: state.root }); return "[trail] The repository map was already shown in this session. Use trail_find_code to search for the concept you need instead of re-orienting."; });
       if (!child) { tool("trail_refresh", "Rebuild the local Trail graph.", Type.Object({}), () => ["build"], undefined, { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }); tool("trail_blast_radius", "Find dependencies affected by the local diff.", Type.Object({ depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })) }), p => ["blast", "--depth", String(p.depth ?? 2)]); }
     };
-    pi.on("session_start", async (event: any, ctx: any) => {
+    pi.on("session_start", (event: any, ctx: any) => {
       state.ctx = ctx; log.info("session_start_enter", { reason: event?.reason, mode: ctx?.mode, trusted: trusted(ctx) });
       if (!trusted(ctx)) { invalidate(ctx, "untrusted"); log.info("session_start_exit", { decision: "untrusted" }); return; }
       const enabled = options.setting?.(ctx.cwd, log) ?? options.enabled;
       if (!enabled) { invalidate(ctx, "disabled"); log.info("session_start_exit", { decision: "disabled" }); return; }
-      // Check for a worktree BEFORE anything goes live. This has to sit above
-      // registerTools() and `state.enabled = true`: with those already set, the
-      // guards compare resolveWorktreeRoot(cwd) against state.root (both the
-      // cwd, since resolution falls back to it) and pass, so the integration
-      // stayed live outside a repo -- a read flipped the footer to "synced" and
-      // every prompt ran a subprocess in a plain directory.
-      if (!worktree(ctx.cwd)) { invalidate(ctx, "not_a_worktree"); setState("absent"); log.info("session_start_exit", { decision: "not_a_worktree", cwd: ctx.cwd }); return; }
       // Print/json/oneshot startups still get the tools and per-prompt gate below;
       // they only skip the binary probe, which a one-shot run cannot report on.
       // Returning here instead used to leave those sessions without any map tool.
       const probe = !child && (isEligibleTrailStartup(event, ctx) || ["new", "reload", "resume", "fork"].includes(event?.reason));
-      state.generation++; state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0; state.root = resolveWorktreeRoot(ctx.cwd); const root = state.root; state.deliveredHits.clear(); state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() }; state.trailReads = 0; state.sourceReads = 0;
-      state.enabled = true; loadMap(root); state.value = "syncing";
-      try { state.store = savingsStore(ctx, root, log); state.dirtySignal = state.store ? `${state.store}.dirty` : ""; if (state.dirtySignal) { mkdirSync(state.dirtySignal, { recursive: true, mode: 0o700 }); chmodSync(state.dirtySignal, 0o700); } state.tokenSavings = readSavings(state.store); } catch (error: any) { state.store = ""; state.dirtySignal = ""; state.tokenSavings = 0; log.warn("savings_restore_failed", { code: error?.code }); }
-      // Provisional state while we probe. This used to be "failed", which made
-      // every session start — including healthy ones — flash the error-red state
-      // for a moment before settling.
+      const generation = ++state.generation;
+      state.refresh = undefined; state.dirty = false; state.buildAttempted = false; state.warmed = false; state.coldAttempts = 0;
+      state.root = ""; state.checkedCwd = ""; state.store = ""; state.dirtySignal = ""; state.tokenSavings = 0;
+      state.nodeCount = 0; state.mapPaths = new Set(); state.mapDirs = new Set(["."]);
+      state.deliveredHits.clear(); state.repoMapShown = false; state.gate = { active: false, retrieved: false, pointers: new Set<string>() };
+      state.trailReads = 0; state.sourceReads = 0; state.enabled = false; state.initPending = true;
+      // Provisional state while background startup runs so Pi's TUI is immediately
+      // interactive even on slow filesystems (NFS) without flashing error-red (#1749).
       setState("syncing");
-      const generation = state.generation;
-      // The binary is the real gate: missing → failed, no tools registered.
-      if (probe) { const executable = await available(); if (state.generation !== generation || state.root !== root) return; if (!executable) { state.enabled = false; setState("failed"); log.info("session_start_exit", { decision: "unavailable" }); return; } }
-      registerTools();
-      const status = await graph(root);
-      if (state.generation !== generation || state.root !== root) return;
-      // Never cold-build here: the first `trail ask` seeds a worktree from the
-      // main checkout and repairs the branch diff by itself.
-      setState(status === "fresh" ? "ready" : "absent");
-      log.info("session_start_exit", { decision: status, probe, nodes: state.nodeCount, map: trailMapDir(root, log) });
+      const stale = () => state.generation !== generation;
+      let initPromise!: Promise<void>;
+      initPromise = (async () => {
+        try {
+          // Check for a worktree BEFORE anything goes live (non-blocking async when
+          // not injected by tests) so plain directories never arm the integration.
+          let wt: string | null;
+          if (options.worktree) {
+            const raw = options.worktree(ctx.cwd);
+            wt = isPromiseLike(raw) ? await raw : raw;
+          } else {
+            wt = await tryResolveWorktreeRootAsync(ctx.cwd);
+          }
+          if (stale()) { log.info("session_start_cancelled", { stage: "worktree" }); return; }
+          if (!wt) {
+            state.initPending = false;
+            invalidate(ctx, "not_a_worktree");
+            setState("absent");
+            log.info("session_start_exit", { decision: "not_a_worktree", cwd: ctx.cwd });
+            return;
+          }
+          const root = options.worktree
+            ? (wt === ctx.cwd ? wt : ((await tryResolveWorktreeRootAsync(ctx.cwd)) ?? ctx.cwd))
+            : wt;
+          if (stale()) { log.info("session_start_cancelled", { stage: "root" }); return; }
+          state.root = root; state.checkedCwd = ctx.cwd;
+          // The binary is the real gate: missing -> failed, no tools registered.
+          if (probe) {
+            const executable = await available();
+            if (stale() || state.root !== root) { log.info("session_start_cancelled", { stage: "executable" }); return; }
+            if (!executable) {
+              state.initPending = false; state.enabled = false; setState("failed");
+              log.info("session_start_exit", { decision: "unavailable" });
+              return;
+            }
+          }
+          state.enabled = true;
+          registerTools();
+          // Run savings restore and map warm-up concurrently with graph status so
+          // slow NFS I/O never stalls tool registration or TUI readiness.
+          const savingsPromise = initSavingsAsync(ctx, root, generation);
+          const mapWarm = options.graph ? loadMapAsync(root, generation) : undefined;
+          const status = await graph(root);
+          if (stale() || state.root !== root) { log.info("session_start_cancelled", { stage: "graph" }); return; }
+          state.initPending = false;
+          // Never cold-build here: the first `trail ask` seeds a worktree from the
+          // main checkout and repairs the branch diff by itself.
+          setState(status === "fresh" ? "ready" : "absent");
+          await Promise.all([savingsPromise, mapWarm]);
+          if (stale() || state.root !== root) return;
+          const mapDir = await trailMapDirAsync(root, log);
+          if (stale() || state.root !== root) return;
+          log.info("session_start_exit", { decision: status, probe, nodes: state.nodeCount, map: mapDir });
+        } catch (error: any) {
+          if (stale()) return;
+          state.initPending = false; state.enabled = false; setState("failed");
+          log.warn("session_start_failed", { error: error?.message ?? String(error) });
+        }
+      })().finally(() => {
+        if (!stale()) state.initPending = false;
+        if (state.init === initPromise) state.init = undefined;
+      });
+      state.init = initPromise;
     });
     pi.on("tool_call", (event: any) => {
       if (!state.enabled || !["ready", "stale"].includes(state.value) || !state.gate.active || state.gate.retrieved) return;
@@ -1539,7 +1706,7 @@ export function createTrailIntegration(options: Options) {
       if (kind === "trail") state.trailReads++; else if (kind === "source") state.sourceReads++;
       addSavings(savings);
       if (kind || savings) { setState(state.dirty ? "stale" : state.value === "absent" || state.value === "failed" ? state.value : "ready"); log.info("session_metric", { tool: event.toolName, kind, savings, trailReads: state.trailReads, sourceReads: state.sourceReads, tokenSavings: state.tokenSavings }); }
-      const eligible = state.enabled && !event.isError && ["write", "edit"].includes(event.toolName);
+      const eligible = state.enabled && !state.initPending && !event.isError && ["write", "edit"].includes(event.toolName);
       log.info("tool_result", { tool: event.toolName, eligible, kind, savings }); if (!eligible) return;
       // No rebuild on agent_end any more; the dirty flag only drives the footer
       // (and the next query repairs the map itself).
@@ -1556,9 +1723,19 @@ export function createTrailIntegration(options: Options) {
         return generationMatches && rootMatches && gateMatches;
       };
       const finish = (decision: string, extra = {}) => log.info("prompt_retrieval_exit", { decision, querySource, elapsedMs: Date.now() - started, ...extra });
-      log.info("prompt_retrieval_enter", { enabled: state.enabled, trusted: trusted(ctx), dirty: state.dirty, refreshing: Boolean(state.refresh), querySource, queryLength: query?.length ?? 0 });
-      if (!trusted(ctx) || !state.enabled || !state.root || resolveWorktreeRoot(ctx.cwd) !== state.root) { finish("disabled_or_untrusted"); return; }
-      consumeDirtySignals(); state.tokenSavings = Math.max(state.tokenSavings, readSavings(state.store)); setState(state.value);
+      log.info("prompt_retrieval_enter", { enabled: state.enabled, trusted: trusted(ctx), dirty: state.dirty, initPending: state.initPending, refreshing: Boolean(state.refresh), querySource, queryLength: query?.length ?? 0 });
+      if (!trusted(ctx)) { finish("disabled_or_untrusted"); return; }
+      if (state.initPending || state.value === "syncing" || Boolean(state.refresh)) {
+        finish("syncing", { initPending: state.initPending, refreshing: Boolean(state.refresh) });
+        return inject(event, [], SYNCING_NOTE);
+      }
+      if (!state.enabled || !state.root || !(await matchesRoot(ctx.cwd))) { finish("disabled_or_untrusted"); return; }
+      if (!current()) return;
+      await consumeDirtySignalsAsync(generation);
+      if (!current()) return;
+      const persistedSavings = await readSavingsAsync(state.store);
+      if (!current()) return;
+      state.tokenSavings = Math.max(state.tokenSavings, persistedSavings); setState(state.value);
       if (!["ready", "stale"].includes(state.value)) {
         const status = await graph(root);
         if (!current()) return;
@@ -1569,17 +1746,19 @@ export function createTrailIntegration(options: Options) {
           // Only a real map seeds. A main checkout that is "on trail" but never
           // built has `.trail/cache` and nothing to copy, so fall through to the
           // bounded background build instead of staying mapless forever.
-          if (main && mapOnDisk(main)) {
+          if (main && await mapOnDiskAsync(main, log)) {
+            if (!current()) return;
             // A worktree with no map of its own is seeded by the query from the
             // main checkout (a copy plus branch-diff repair, never a cold build).
             log.info("graph_seed_expected", { root, main });
           } else if (!child && query && substantive(query) && !state.buildAttempted) {
+            if (!current()) return;
             // No map anywhere: build one once, in the background and under the
             // build lock, so the next prompt has a map. The turn itself fails
             // open — no gate, no blocking — and says the map is on its way.
             state.buildAttempted = true;
             void refresh().catch((error: any) => log.warn("graph_build_failed", { code: error?.code }));
-            setState("syncing");
+            if (state.refresh) setState("syncing");
             log.info("graph_build_started", { root, refreshing: Boolean(state.refresh) });
             finish("graph_building");
             return inject(event, [], BUILD_NOTE);
@@ -1615,10 +1794,12 @@ export function createTrailIntegration(options: Options) {
           return { hits: result.pointers.map(pointer => ({ title: pointer, pointer })) };
         }
         // `--source` inlines the code, so a hit can be used without re-opening the file.
-        const result = await withTimeout(run(["ask", value, ".", "--json", "-n", "3", "--source"], { cwd: root, timeoutMs: remaining() }), remaining(), log);
+        // Place `--` after flags so prompts starting with `-` are never parsed as options (#1749).
+        const result = await withTimeout(run(["ask", "--json", "-n", "3", "--source", "--", value, "."], { cwd: root, timeoutMs: remaining() }), remaining(), log);
         if (!current()) return null;
         if (result.code) { const reason = diagnostic(result.stderr); return { hits: [], failure: { decision: "ask_failed", diagnostic: reason, note: `[trail] Retrieval failed: ${reason}. Call trail_find_code (describe the concept, not an identifier) for the map answer; raw navigation is available if it returns nothing relevant.` } }; }
-        const savings = savedTokens(result.stdout, log); addSavings(savings); setState(state.value); loadMap(root);
+        const savings = savedTokens(result.stdout, log); addSavings(savings); setState(state.value); await loadMapAsync(root, generation);
+        if (!current()) return null;
         const ask = parseAsk(result.stdout);
         if (!ask) return { hits: [], failure: { decision: "invalid_ask_json", note: "[trail] Retrieval returned malformed output. Call trail_find_code (describe the concept, not an identifier) for the map answer; raw navigation is available if it returns nothing relevant." } };
         state.warmed = true;
@@ -1629,7 +1810,7 @@ export function createTrailIntegration(options: Options) {
         let result = await attempt(query);
         // A long prompt is searched through its clamped prefix, which can miss
         // where the actual request sits: retry once with the first sentence.
-        if (result && !result.hits.length && !result.failure && query.length > QUERY_FALLBACK_CHARS) {
+        if (result && !result.hits.length && !result.failure && query.length > QUERY_FALLBACK_CHARS && deadline > Date.now()) {
           const fallback = fallbackQuery(query);
           if (fallback && fallback !== query) {
             log.info("retrieval_fallback", { queryLength: query.length, fallbackLength: fallback.length });
@@ -1660,13 +1841,19 @@ export function createTrailIntegration(options: Options) {
     });
     pi.on("session_shutdown", () => {
       log.info("session_shutdown", { state: state.value, dirty: state.dirty, trailReads: state.trailReads, sourceReads: state.sourceReads, tokenSavings: state.tokenSavings });
-      // Bump the generation so an in-flight refresh continuation (a trail
-      // build resolving across a reload/quit) aborts instead of mutating
-      // state and touching the now-stale ctx (reload crash postmortem, PR #950).
+      // Bump the generation so an in-flight startup init or refresh continuation
+      // (resolving across a reload/quit) aborts instead of mutating state and
+      // touching the now-stale ctx (reload crash postmortem, PR #950; #1749).
       state.generation++;
+      state.initPending = false;
+      state.init = undefined;
+      state.refresh = undefined;
       clearSlot("trail", state.ctx);
     });
   };
-  return { register };
+  const whenReady = async (): Promise<void> => {
+    await state.init;
+  };
+  return { register, whenReady };
 }
 export function registerTrail(pi: ExtensionAPI): void { createTrailIntegration({ enabled: true, setting: trailEnabled }).register(pi); }
