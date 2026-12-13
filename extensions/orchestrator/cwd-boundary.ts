@@ -69,8 +69,8 @@ export interface EvaluateCwdBoundaryInput {
   boundaryRoot?: string;
   /** Optional explicit allowlists override for unit tests (defaults to settings layers). */
   allowlists?: OutsideCwdAllowlists;
-  /** Optional list of skill file paths actually loaded by Pi (`pi.getCommands()` / `skillsFromCommands`). */
-  loadedSkillPaths?: readonly string[];
+  /** Optional skill file identity pins captured from Pi's loaded skill registry at `session_start`. */
+  loadedSkillPins?: readonly LoadedSkillFilePin[];
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   log?: Logger;
@@ -622,31 +622,73 @@ const PI_CONFIG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", ".
 const PI_BASH_SPILL_LOG_RE = /^\/tmp\/pi-bash-[^/]+\.log$/;
 const SAFE_DEV_PATH_RE = /^\/dev\/(null|stdin|stdout|stderr|zero|urandom|random|fd\/\d+)$/;
 
+export interface LoadedSkillFilePin {
+  /** Lexical skill path as loaded by Pi (`sourceInfo.path`). */
+  filePath: string;
+  /** Canonical parent directory pinned when Pi discovered the skill. */
+  parentCanonical?: string;
+  /** Canonical file target pinned when Pi discovered the skill. */
+  canonicalTarget: string;
+  /** POSIX device + inode identity pinned when Pi discovered the skill. */
+  dev?: number;
+  ino?: number;
+}
+
 /**
- * True when a symlinked terminal file under a skill root matches a skill path actually
- * loaded by Pi (from `pi.getCommands()` / `skillsFromCommands`), verifying both its
- * location and canonical target so unloaded external files never bypass the guard (#1753).
+ * Snapshot canonical target and POSIX file identity (`dev`/`ino`) for skill files
+ * loaded by Pi at `session_start`, so retargeting a symlink or swapping its target
+ * after discovery cannot bypass the workspace read guard (#1753).
+ */
+export function pinLoadedSkillFiles(
+  filePaths: readonly string[],
+  cwd: string,
+  homeDir = homedir(),
+): LoadedSkillFilePin[] {
+  const pins: LoadedSkillFilePin[] = [];
+  for (const rawPath of filePaths) {
+    if (typeof rawPath !== "string" || rawPath.trim() === "") continue;
+    const lexical = resolve(cwd, expandHomePath(rawPath, homeDir));
+    try {
+      const canon = resolveCanonicalPath(lexical, cwd, homeDir);
+      const st = statSync(canon);
+      if (!st.isFile()) continue;
+      const parentCanonical = resolveCanonicalPath(dirname(lexical), cwd, homeDir);
+      pins.push({ filePath: lexical, parentCanonical, canonicalTarget: canon, dev: st.dev, ino: st.ino });
+    } catch {
+      continue;
+    }
+  }
+  return pins;
+}
+
+/**
+ * True when a symlinked terminal file under a skill root matches a skill file identity
+ * pinned when Pi loaded skills (`session_start`), never re-resolving the registered
+ * symlink at authorization time so post-discovery retargeting stays blocked (#1753).
  */
 function isLoadedSkillFile(
   lexicalAbs: string,
   canonicalTarget: string,
   baseCwd: string,
   homeDir: string,
-  loadedSkillPaths?: readonly string[],
+  loadedSkillPins?: readonly LoadedSkillFilePin[],
 ): boolean {
-  if (!loadedSkillPaths || loadedSkillPaths.length === 0) return false;
+  if (!loadedSkillPins || loadedSkillPins.length === 0) return false;
   const reqBase = basename(lexicalAbs);
   const reqParentCanon = resolveCanonicalPath(dirname(lexicalAbs), baseCwd, homeDir);
-  for (const rawSkillPath of loadedSkillPaths) {
-    if (typeof rawSkillPath !== "string" || rawSkillPath.trim() === "") continue;
-    const loadedLexical = resolve(baseCwd, expandHomePath(rawSkillPath, homeDir));
+  for (const pin of loadedSkillPins) {
+    if (!pin || typeof pin.filePath !== "string" || typeof pin.canonicalTarget !== "string") continue;
+    const loadedLexical = resolve(baseCwd, expandHomePath(pin.filePath, homeDir));
     if (basename(loadedLexical) !== reqBase) continue;
-    if (resolveCanonicalPath(dirname(loadedLexical), baseCwd, homeDir) !== reqParentCanon) continue;
+    const pinParent = pin.parentCanonical ?? resolveCanonicalPath(dirname(loadedLexical), baseCwd, homeDir);
+    if (pinParent !== reqParentCanon) continue;
+    if (pin.canonicalTarget !== canonicalTarget) continue;
     try {
-      if (!statSync(canonicalTarget).isFile()) continue;
-      if (resolveCanonicalPath(loadedLexical, baseCwd, homeDir) === canonicalTarget) {
-        return true;
-      }
+      const st = statSync(canonicalTarget);
+      if (!st.isFile()) continue;
+      if (pin.dev !== undefined && st.dev !== pin.dev) continue;
+      if (pin.ino !== undefined && st.ino !== pin.ino) continue;
+      return true;
     } catch {
       continue;
     }
@@ -691,7 +733,7 @@ export function isReadOnlyPiInternalPath(
   homeDir = homedir(),
   rawCleanPath?: string,
   cwd?: string,
-  loadedSkillPaths?: readonly string[],
+  loadedSkillPins?: readonly LoadedSkillFilePin[],
 ): boolean {
   if (PI_BASH_SPILL_LOG_RE.test(canonicalTarget)) return true;
 
@@ -778,7 +820,7 @@ export function isReadOnlyPiInternalPath(
             const allowedFile =
               isTerminal &&
               canonicalTarget === canonLink &&
-              isLoadedSkillFile(lexicalAbs, canonicalTarget, baseCwd, homeDir, loadedSkillPaths);
+              isLoadedSkillFile(lexicalAbs, canonicalTarget, baseCwd, homeDir, loadedSkillPins);
             if (allowedDir || allowedFile) {
               defaultLog.debug("read_only_symlinked_skill_allowed", {
                 skillRoot,
@@ -2319,7 +2361,7 @@ function collectOutsideTargets(
   allowlists: OutsideCwdAllowlists,
   env: NodeJS.ProcessEnv,
   homeDir: string,
-  loadedSkillPaths?: readonly string[],
+  loadedSkillPins?: readonly LoadedSkillFilePin[],
 ): { outside: OutsideTarget[]; unresolved: Array<{ raw: string; reason: string }> } {
   const outside: OutsideTarget[] = [];
   const unresolved: Array<{ raw: string; reason: string }> = [];
@@ -2331,7 +2373,7 @@ function collectOutsideTargets(
     if (isPathInsideFolder(canon, boundaryRoot)) return;
     const escapingSymlink = findEscapingSymlinkInCwd(clean, cwd, boundaryRoot, homeDir);
     if (isAllowedByOutsideAllowlists(canon, escapingSymlink, allowlists, cwd, boundaryRoot, homeDir)) return;
-    if (allowPiInternalRead && isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd, loadedSkillPaths)) return;
+    if (allowPiInternalRead && isReadOnlyPiInternalPath(canon, env, homeDir, clean, cwd, loadedSkillPins)) return;
     outside.push({ rawTarget: rawPath, canonicalTarget: canon, isDirectoryHint, escapingSymlink });
   };
 
@@ -2440,7 +2482,7 @@ export async function evaluateCwdBoundaryAccess(
     allowlists,
     env,
     homeDir,
-    opts.loadedSkillPaths,
+    opts.loadedSkillPins,
   );
 
   if (outside.length === 0 && unresolved.length === 0) return undefined;

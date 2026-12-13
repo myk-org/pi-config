@@ -29,6 +29,8 @@ import {
 import {
   clearCwdBoundarySessionGrants,
   evaluateCwdBoundaryAccess,
+  type LoadedSkillFilePin,
+  pinLoadedSkillFiles,
   syncExistingOutsideSymlinksToAllowlist,
 } from "./cwd-boundary.js";
 import { executeAction, loadEnforcedEntries, matchBashCommand, matchToolCall } from "./enforcement-rules.js";
@@ -82,9 +84,25 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
   // selection) are bridged — answerable from TUI or pidash browser, first
   // answer wins, same enforcement semantics either way.
   const bridgedUi = createBridgedUi(pi);
+  let pinnedLoadedSkills: LoadedSkillFilePin[] | undefined;
 
   pi.on("session_start", (_event, ctx) => {
     cachedTrailerSelection = null;
+    // Pin loaded skill file identities at discovery time so post-discovery symlink
+    // retargeting cannot bypass the outside_cwd_access read guard (#1753).
+    if (typeof pi.getCommands === "function") {
+      try {
+        pinnedLoadedSkills = pinLoadedSkillFiles(
+          skillsFromCommands(pi.getCommands()).map((s) => s.filePath),
+          ctx.cwd,
+        );
+      } catch (err) {
+        pinnedLoadedSkills = undefined;
+        log.warn("cwd_boundary_loaded_skills_pin_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     // Prime the monotonic restricted_folders floor at session start before any tool runs.
     loadRestrictedFolders(ctx.cwd);
     if (ctx.hasUI && process.env.NODE_TEST_CONTEXT === undefined) {
@@ -128,6 +146,7 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
   // the extension while the same session keeps running, and the store lives
   // on globalThis precisely so the grants survive that.
   pi.on("session_shutdown", (event: any, ctx: any) => {
+    pinnedLoadedSkills = undefined;
     if (event?.reason === "reload") return;
     const sessionId = sessionIdOf(ctx);
     clearDangerousSessionApprovals(sessionId);
@@ -335,23 +354,13 @@ export function registerEnforcement(pi: ExtensionAPI, inContainer?: boolean): vo
     // Working-directory boundary guard (`outside_cwd_access`, issue #1732).
     // Runs strictly AFTER restricted_folders and BEFORE tool_permissions so user tool rules can never weaken it.
     if (eventToolName) {
-      let loadedSkillPaths: string[] | undefined;
-      if (eventToolName === "read" && typeof pi.getCommands === "function") {
-        try {
-          loadedSkillPaths = skillsFromCommands(pi.getCommands()).map((s) => s.filePath);
-        } catch (err) {
-          log.warn("cwd_boundary_loaded_skills_lookup_failed", {
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
       const cwdBoundaryDecision = await evaluateCwdBoundaryAccess({
         toolName: eventToolName,
         input: toolPermInput,
         cwd: ctx.cwd,
         toolCallId: typeof (event as any).toolCallId === "string" ? (event as any).toolCallId : null,
         sessionId: sessionIdOf(ctx),
-        loadedSkillPaths,
+        loadedSkillPins: eventToolName === "read" ? pinnedLoadedSkills : undefined,
         ui,
       });
       if (cwdBoundaryDecision) return withAfkDeferredNote(cwdBoundaryDecision);
